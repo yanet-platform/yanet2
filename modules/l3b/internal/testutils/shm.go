@@ -12,7 +12,7 @@ package testutils
 #cgo LDFLAGS: -L../../../../build/lib/dataplane/packet -lpacket
 #cgo LDFLAGS: -L../../../../build/lib/controlplane/agent -lagent
 #cgo LDFLAGS: -L../../../../build/lib/controlplane/config -lconfig_cp
-#cgo LDFLAGS: -L../../../../build/lib/filter -lfilter_compiler
+#cgo LDFLAGS: -L../../../../build/lib/classify -lclassify_compiler
 #cgo LDFLAGS: -L../../../../build/lib/statemap -lstatemap
 #cgo LDFLAGS: -L../../../../build/lib/l3state -ll3state
 #cgo LDFLAGS: -L../../../../build/lib/counters -lcounters

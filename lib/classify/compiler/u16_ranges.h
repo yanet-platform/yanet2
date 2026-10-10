@@ -117,14 +117,14 @@ filter_u16_commit_iterate(
 		struct value_table value_table;                                \
 	};                                                                     \
                                                                                \
-	static inline struct classify_compile_##tag                            \
-		*classify_compile_##tag##_create(                              \
-			struct memory_context *memory_context,                 \
-			const struct classifier_rule *const *rules,            \
-			uint32_t rule_count,                                   \
-			classify_u16_get_ranges_func adapted_get_ranges,       \
-			const char *name                                       \
-		) {                                                            \
+	static inline struct classify_compile_##tag *                          \
+	classify_compile_##tag##_create(                                       \
+		struct memory_context *memory_context,                         \
+		const struct classifier_rule *const *rules,                    \
+		uint32_t rule_count,                                           \
+		classify_u16_get_ranges_func adapted_get_ranges,               \
+		const char *name                                               \
+	) {                                                                    \
 		struct classify_compile_##tag *compile =                       \
 			(struct classify_compile_##tag *)memory_balloc(        \
 				memory_context,                                \
@@ -264,8 +264,8 @@ filter_u16_commit_iterate(
                                                                                \
 		return memcmp(first_ranges.items,                              \
 			      second_ranges.items,                             \
-			      first_ranges.count * sizeof(*first_ranges.items) \
-		       ) != 0;                                                 \
+			      first_ranges.count *                             \
+				      sizeof(*first_ranges.items)) != 0;       \
 	}                                                                      \
                                                                                \
 	static inline int classify_compile_##tag##_rule_iter(                  \
@@ -284,6 +284,16 @@ filter_u16_commit_iterate(
 			const struct filter_u16_span *span =                   \
 				ranges.items + range_idx;                      \
                                                                                \
+			/*                                                     \
+			 * Reversed endpoint pairs cover no values.            \
+			 *                                                     \
+			 * They add no collector blocks, so their boundaries   \
+			 * need not exist in the region index.                 \
+			 */                                                    \
+			if (span->from > span->to) {                           \
+				continue;                                      \
+			}                                                      \
+                                                                               \
 			uint8_t from_key[2];                                   \
 			uint8_t to_key[2];                                     \
 			from_key[0] = span->from >> 8;                         \
@@ -292,12 +302,20 @@ filter_u16_commit_iterate(
 			to_key[1] = span->to;                                  \
 			filter_key_inc(2, to_key);                             \
                                                                                \
+			/*                                                     \
+			 * Valid boundaries must resolve to region starts.     \
+			 * A missing boundary fails compilation safely.        \
+			 */                                                    \
 			uint32_t start = radix_lookup(                         \
 				&tag_compile->range_index.radix, 2, from_key   \
 			);                                                     \
 			uint32_t stop = radix_lookup(                          \
 				&tag_compile->range_index.radix, 2, to_key     \
 			);                                                     \
+			if (start == RADIX_VALUE_INVALID ||                    \
+			    stop == RADIX_VALUE_INVALID) {                     \
+				return -1;                                     \
+			}                                                      \
 			if (stop == 0) {                                       \
 				/*                                             \
 				 * The only chance get zero here is for        \
