@@ -13,10 +13,10 @@
 
 #include <rte_tcp.h>
 
-#include "common/lpm.h"
 #include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
-#include "modules/decap/dataplane/config.h"
+
+#include "decap_module.h"
 #endif
 
 #ifdef YANET_DATAPLANE_UT_CONTROLPLANE
@@ -27,64 +27,6 @@
 #include <rte_mbuf.h>
 
 #ifdef YANET_DATAPLANE_UT_CONTROLPLANE
-// Builds a decap module in the agent's memory that decapsulates every IPv4
-// destination, with an empty IPv6 prefix tree.
-//
-// A step that cannot be prepared undoes the steps before it.
-static struct cp_module *
-smoke_decap_module_new(
-	struct agent *agent, const char *name, yanet_error **err
-) {
-	struct decap_module_config *config =
-		(struct decap_module_config *)memory_balloc(
-			&agent->memory_context,
-			sizeof(struct decap_module_config)
-		);
-	if (config == NULL) {
-		yanet_error_add(err, "failed to allocate module");
-		return NULL;
-	}
-	if (cp_module_init(&config->cp_module, agent, "decap", name, err)) {
-		goto error_config;
-	}
-	struct memory_context *memory_context =
-		&config->cp_module.entity.memory_context;
-	if (lpm_init(&config->prefixes4, memory_context, "prefixes4")) {
-		goto error_module;
-	}
-	if (lpm_init(&config->prefixes6, memory_context, "prefixes6")) {
-		goto error_prefixes4;
-	}
-	if (lpm_insert(
-		    &config->prefixes4,
-		    4,
-		    (uint8_t[4]){0, 0, 0, 0},
-		    (uint8_t[4]){255, 255, 255, 255},
-		    1
-	    )) {
-		goto error_prefixes6;
-	}
-	return &config->cp_module;
-
-error_prefixes6:
-	lpm_free(&config->prefixes6);
-
-error_prefixes4:
-	lpm_free(&config->prefixes4);
-
-error_module:
-	cp_module_fini(&config->cp_module);
-
-error_config:
-	memory_bfree(
-		&agent->memory_context,
-		config,
-		sizeof(struct decap_module_config)
-	);
-	yanet_error_add(err, "failed to build decap module");
-	return NULL;
-}
-
 // Verifies that run_rounds reports -EINVAL when a module mutates mbuf
 // geometry: decap strips tunnel headers with rte_pktmbuf_adj, so the second
 // round's restore sees a packet whose length no longer matches the snapshot.
@@ -114,7 +56,8 @@ run_rounds_geometry_mismatch_test(void) {
 		agent_attach(shm, 0, "smoke-geometry-mismatch", 8u << 20, &err);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_module *decap = smoke_decap_module_new(agent, "unwrap", &err);
+	struct cp_module *decap =
+		decap_module_of_every_ipv4_destination(agent, "unwrap", &err);
 	TEST_ASSERT_NOT_NULL(decap, "building the decap module failed");
 
 	struct cp_module *modules[] = {decap};

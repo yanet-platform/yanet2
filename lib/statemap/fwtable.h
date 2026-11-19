@@ -283,26 +283,29 @@ fwtable_lookup_with_deadline(
 	);
 }
 
-// Insert or update key in the active layer, promoting any existing
-// value found in a stale layer.
+// Insert or update an entry in the table's current head layer, promoting
+// any existing value found in an older layer behind it.
 //
-// Locates the key in the head layer (allocating a new slot if needed),
-// then, for a fresh slot, searches lower layers for a prior value to
-// merge via the promote_value callback.  The value is then written
-// through the update_value callback.
-//
-// Returns the key index on success or -1 if the active layer is full
-// or the table is empty.
+// Returns the key index on success or -1 if the active layer is full or
+// the table is empty. When the layer output pointer is non-null, it
+// receives the layer written to on success and null on failure, so a
+// caller reading back the stored value under the returned write lock
+// inspects the exact layer modified even if a newer head is published
+// concurrently.
 static inline int64_t
-fwtable_insert(
+fwtable_insert_in_head(
 	fwtable_t *table,
 	uint16_t worker_idx,
 	uint64_t now,
 	uint64_t ttl,
 	const void *key,
 	const void *value,
-	rwlock_t **lock
+	rwlock_t **lock,
+	fwmap_t **head_out
 ) {
+	if (head_out != NULL) {
+		*head_out = NULL;
+	}
 	fwmap_t *active = ATOMIC_ADDR_OF(&table->head);
 	if (!active) {
 		return -1;
@@ -319,6 +322,9 @@ fwtable_insert(
 		fwmap_entry(active, worker_idx, now, ttl, key, lock);
 	if (!entry.key) {
 		return -1;
+	}
+	if (head_out != NULL) {
+		*head_out = active;
 	}
 
 	if (entry.empty) {
@@ -359,4 +365,24 @@ fwtable_insert(
 
 	update_value_fn(entry.value, value, entry.empty, active->value_size);
 	return (int64_t)entry.idx;
+}
+
+// Insert or update key in the active layer, promoting any existing
+// value found in a stale layer.
+//
+// Returns the key index on success or -1 if the active layer is full
+// or the table is empty.
+static inline int64_t
+fwtable_insert(
+	fwtable_t *table,
+	uint16_t worker_idx,
+	uint64_t now,
+	uint64_t ttl,
+	const void *key,
+	const void *value,
+	rwlock_t **lock
+) {
+	return fwtable_insert_in_head(
+		table, worker_idx, now, ttl, key, value, lock, NULL
+	);
 }

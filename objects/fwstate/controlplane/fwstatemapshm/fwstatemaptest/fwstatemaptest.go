@@ -32,8 +32,11 @@ var ErrRefused = errors.New("stash batch refused")
 //
 // A worker the stash has no slot for, a frame not of a sync frame's size or
 // of another family and a batch the slot has no room for are refused, and
-// the slot is left as it was.
+// the slot is left as it was. A nat64 map holds sessions, none of this.
 func AppendLocalEvents(fwMap *fwstatemapshm.Map, worker uint16, iteration uint64, frames ...[]byte) error {
+	if fwMap.Kind() == fwstatemapshm.KindNAT64 {
+		return fwstatemapshm.ErrNoFirewallState
+	}
 	stash := fwMap.Stash()
 	if worker >= stash.WorkerCount {
 		return fmt.Errorf("%w: worker %d of %d stash slots", ErrRefused, worker, stash.WorkerCount)
@@ -88,8 +91,11 @@ type StateLookup struct {
 //
 // The deadline is the state's expiry, which the workers keep equal to the
 // deadline of its bucket entry. A key of the other family's address size
-// is refused.
+// is refused, and a nat64 map holds sessions.
 func LookupState(fwMap *fwstatemapshm.Map, key fwstatemapshm.StateKey) (StateLookup, error) {
+	if fwMap.Kind() == fwstatemapshm.KindNAT64 {
+		return StateLookup{}, fwstatemapshm.ErrNoFirewallState
+	}
 	size := net.IPv4len
 	if fwMap.Kind() == fwstatemapshm.KindV6 {
 		size = net.IPv6len

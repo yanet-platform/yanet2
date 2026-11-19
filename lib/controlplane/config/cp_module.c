@@ -171,6 +171,13 @@ cp_module_fini(struct cp_module *cp_module) {
 	SET_OFFSET_OF(&cp_module->devices, NULL);
 	cp_module->device_count = 0;
 
+	cp_module_clear_objects(cp_module);
+
+	cp_entity_fini(&cp_module->entity);
+}
+
+void
+cp_module_clear_objects(struct cp_module *cp_module) {
 	struct cp_module_object *objects = ADDR_OF(&cp_module->objects);
 	if (objects != NULL) {
 		memory_bfree(
@@ -182,8 +189,6 @@ cp_module_fini(struct cp_module *cp_module) {
 	}
 	SET_OFFSET_OF(&cp_module->objects, NULL);
 	cp_module->object_count = 0;
-
-	cp_entity_fini(&cp_module->entity);
 }
 
 struct counter_registry *

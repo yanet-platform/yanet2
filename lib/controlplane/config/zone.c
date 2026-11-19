@@ -375,6 +375,21 @@ cp_config_update_modules(
 	struct cp_module **cp_modules,
 	yanet_error **err
 ) {
+	return cp_config_update_modules_validated(
+		dp_config, cp_config, module_count, cp_modules, NULL, NULL, err
+	);
+}
+
+int
+cp_config_update_modules_validated(
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	uint64_t module_count,
+	struct cp_module **cp_modules,
+	cp_config_gen_validate_fn validate,
+	void *validate_arg,
+	yanet_error **err
+) {
 	cp_config_lock(cp_config);
 
 	struct agent **owners = NULL;
@@ -541,6 +556,11 @@ cp_config_update_modules(
 	agent_unload_references(owners, module_count);
 	free(owners);
 	owners = NULL;
+
+	if (validate != NULL &&
+	    validate(new_config_gen, validate_arg, err) != 0) {
+		goto error_free;
+	}
 
 	if (cp_config_gen_install(dp_config, cp_config, new_config_gen, err)) {
 		goto error_free;

@@ -30,6 +30,9 @@ cgo_packages += {
   'modules/l3b/bindings/go/cl3b': {
     'libraries': [lib_l3b_cp, lib_statemap],
   },
+  'modules/nat64s/bindings/go/cnat64s': {
+    'libraries': [lib_nat64s_cp, lib_fwstate_objects],
+  },
   'modules/pdump/bindings/go/cpdump': {
     'libraries': [lib_pdump_cp],
     'archives': [lib_rte_bpf, lib_pcap_static],
@@ -60,6 +63,7 @@ cgo_packages += {
       lib_route_dp,
       lib_route_mpls_dp,
       lib_nat64_dp,
+      lib_nat64s_dp,
       lib_pdump_dp,
       lib_unrdup_dp,
       lib_dev_plain_dp,

@@ -5,6 +5,7 @@
 
 #include "lib/dataplane/packet/packet.h"
 
+struct cp_module;
 struct rte_mbuf;
 struct yanet_shm;
 struct dataplane_ut;
@@ -236,6 +237,34 @@ dataplane_ut_run(
 	struct dataplane_ut *ut,
 	size_t worker_idx,
 	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+);
+
+// Run the packet handler of one published module on worker_idx with the
+// given input, as the module's chain calls it and with the pipeline left
+// out.
+//
+// An input entry drops whatever its chain leaves behind, so a packet
+// leaves a pipeline only through a module that routes it to a device. A
+// suite whose subject is one module needs none behind it: here the
+// packets the handler lets through are the round's output and the ones it
+// refuses its drops. The module's own counters advance as the handler
+// bumps them; the receive, transmit, drop and pending counters a chain's
+// accounting fills stay at zero. The module is looked up over every entry
+// of every device in the worker's context, and the handler is called
+// once: what it leaves in its input ends in the drops, since this entry
+// calls it again for nothing.
+//
+// input is drained to empty on return, whatever the result. Returns 0, or
+// -EINVAL when worker_idx names no worker and -ENOENT when the worker's
+// context carries no chain with the module; either way the input is the
+// round's drops.
+int
+dataplane_ut_run_module(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const struct cp_module *cp_module,
 	struct packet_list *input,
 	struct dataplane_ut_round_result *result
 );

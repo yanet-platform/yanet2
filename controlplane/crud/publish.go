@@ -22,14 +22,34 @@ type Module interface {
 // config is freed when a build step or the publish fails, and a failed
 // free is joined onto that step's own error.
 func PublishModule[M Module](agent *ffi.Agent, module M, build func(module M) error) error {
+	return PublishModuleThrough(
+		module,
+		build,
+		func(module M) error {
+			if err := agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}); err != nil {
+				return fmt.Errorf("failed to publish module config: %w", err)
+			}
+			return nil
+		},
+	)
+}
+
+// PublishModuleThrough runs the build steps of a freshly created module
+// config and publishes it through the given step in place of the agent's
+// module update: a module whose publication validates something of its
+// own under the configuration lock publishes through that.
+//
+// The abandoned config is freed when a build step or the publish fails,
+// and a failed free is joined onto that step's own error.
+func PublishModuleThrough[M Module](module M, build, publish func(module M) error) error {
 	if build != nil {
 		if err := build(module); err != nil {
 			return abandoned(module, err)
 		}
 	}
 
-	if err := agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}); err != nil {
-		return abandoned(module, fmt.Errorf("failed to publish module config: %w", err))
+	if err := publish(module); err != nil {
+		return abandoned(module, err)
 	}
 
 	return nil

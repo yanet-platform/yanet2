@@ -38,13 +38,15 @@ pub(crate) fn parse_stash_size(raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("expected a size such as 4KiB, got {raw:?}"))
 }
 
-/// Address family of a fwstate-map object.
+/// Kind of the tables a fwstate-map object holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum MapKind {
     /// IPv4 state table.
     V4,
     /// IPv6 state table.
     V6,
+    /// The lan and wan session tables of one stateful NAT64 instance.
+    Nat64,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -53,7 +55,7 @@ pub struct CreateCmd {
     #[arg(long = "name", short = 'n')]
     pub map_name: String,
 
-    /// Address family of the state table this map owns.
+    /// Kind of the tables this map owns.
     #[arg(long)]
     pub kind: MapKind,
 
@@ -120,8 +122,9 @@ pub enum DirectionArg {
     Backward,
 }
 
-/// Arguments of `entries`: one fwstate-map owns a single family's table,
-/// so no family selection is needed.
+/// Arguments of `entries`: iterates the single table of an IPv4 or IPv6
+/// firewall-state map, so no table selector is needed (NAT64 session maps
+/// are refused by the service).
 #[derive(Debug, Clone, Parser)]
 pub struct EntriesCmd {
     /// Name of the fwstate-map to iterate.

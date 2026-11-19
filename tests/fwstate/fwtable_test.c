@@ -206,6 +206,93 @@ test_reclaimable_predicate_live_tail(void *arena) {
 	fprintf(stderr, "OK\n");
 }
 
+// The table, config and context the rotating update callback of the
+// insert-reporting test publishes a layer onto.
+static fwtable_t *rotating_table = NULL;
+static struct memory_context *rotating_context = NULL;
+static fwmap_config_t rotating_config;
+static fwmap_update_value_fn_t saved_update_value = NULL;
+
+// The default value update, then a rotation of the table under test.
+//
+// A layer is published as the head in the middle of the insert, after
+// the value is written and before the insert returns: the moment a
+// control plane's rotation lands while a worker inserts.
+static void
+rotating_update_value(void *dst, const void *src, bool dst_empty, size_t size) {
+	saved_update_value(dst, src, dst_empty, size);
+	assert(fwtable_insert_layer_cp(
+		       rotating_table, &rotating_config, rotating_context
+	       ) == 0);
+}
+
+// An insert reports the layer it wrote to, which is where its entry is
+// read back from.
+//
+// A caller that reads its entry back from the head it loads itself
+// misses it once a layer is published as the head while the insert ran:
+// the head is then the new layer, which holds nothing of this insert.
+static void
+test_insert_reports_the_layer_it_wrote_to(void *arena) {
+	fprintf(stderr, "Testing insert reporting its layer...\n");
+
+	struct memory_context *ctx = init_context_from_arena(
+		arena, ARENA_SIZE, "fwtable_insert_head"
+	);
+
+	fwtable_t table = {0};
+	rotating_config = table_test_config();
+	rotating_config.update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT;
+	saved_update_value = (fwmap_update_value_fn_t
+	)fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT];
+	fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT] =
+		(void *)rotating_update_value;
+	rotating_table = &table;
+	rotating_context = ctx;
+	assert(fwtable_insert_layer_cp(&table, &rotating_config, ctx) == 0);
+	fwmap_t *written_to = ADDR_OF(&table.head);
+
+	int key = 5, value = 55;
+	fwmap_t *head = NULL;
+	rwlock_t *lock = NULL;
+	int64_t idx = fwtable_insert_in_head(
+		&table, 0, now_time, 60, &key, &value, &lock, &head
+	);
+	assert(idx >= 0);
+	assert(lock != NULL);
+	rwlock_write_unlock(lock);
+
+	// The rotation landed inside the insert: the head moved on.
+	assert(ADDR_OF(&table.head) != written_to);
+	// The reported layer is the one the entry was written to.
+	assert(head == written_to);
+	assert(((int *)fwmap_get_value(head, (uint32_t)idx))[0] == 55);
+
+	fwmap_func_registry[FWMAP_UPDATE_VALUE_DEFAULT] =
+		(void *)saved_update_value;
+	rotating_table = NULL;
+	rotating_context = NULL;
+
+	// An insert into a table with no head reports no layer.
+	fwtable_t empty = {0};
+	head = (fwmap_t *)1;
+	lock = NULL;
+	assert(fwtable_insert_in_head(
+		       &empty, 0, now_time, 60, &key, &value, &lock, &head
+	       ) < 0);
+	assert(head == NULL);
+
+	fwmap_t *layer = ADDR_OF(&table.head);
+	while (layer != NULL) {
+		fwmap_t *next = (fwmap_t *)ADDR_OF(&layer->next);
+		fwmap_free(layer, ctx);
+		layer = next;
+	}
+
+	verify_memory_leaks(ctx, "fwtable_insert_head");
+	fprintf(stderr, "OK\n");
+}
+
 int
 main(void) {
 	printf("%s%s=== FWTable Lock Tests ===%s\n\n", C_BOLD, C_WHITE, C_RESET
@@ -222,6 +309,7 @@ main(void) {
 	test_lookup_head_miss_then_insert(arena);
 	test_reclaimable_predicate(arena);
 	test_reclaimable_predicate_live_tail(arena);
+	test_insert_reports_the_layer_it_wrote_to(arena);
 
 	free_arena(arena, ARENA_SIZE);
 
