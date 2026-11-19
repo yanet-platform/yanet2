@@ -88,6 +88,54 @@ The module config file is written as for a linked module. A field whose linked t
 
 Go callers of the framework pass the set as a new last argument of `operator.NewMethodRequest` and of the generic operator's `LoadRequest`, nil meaning the descriptors linked into the binary, and `operator.StaticTarget.Descriptors` names the set a target is resolved in.
 
+## Stateful NAT64 is the `nat64s` module
+
+The stateful NAT64 translator is a module of its own, `nat64s`, beside the
+stateless `nat64` one, and `yanet-cli-nat64s` reaches it only where the
+control-plane config lists that module. The packaged default config lists it.
+A config written before this release adds the block:
+
+```yaml
+modules:
+  nat64s:
+    instance_id: 0
+    memory_path: *memory_path
+    memory_requirements: 16MB
+```
+
+Place the module ahead of the `route` stage of a pipeline: the translation
+carries the hop count over as it is, and the routing stage is what consumes
+a hop in either address family.
+
+Under the Well-Known Prefix, `64:ff9b::/96`, only global IPv4 addresses cross
+in either direction, the source of an ICMP error included (RFC 6052 3.1): an
+error sent by a router with a private IPv4 address, path-MTU discovery among
+them, does not reach clients through that prefix. A network-specific prefix
+carries such an address.
+
+A config links its session map by name: a map of the fwstate map service's
+`nat64` kind, created before the config and listed by `yanet-cli-fwstatemap`.
+The module creates none, and a config naming a map the dataplane does not
+hold is refused with `FailedPrecondition`.
+
+```shell
+yanet-cli-fwstatemap create --name sessions --kind nat64
+```
+
+A map serves one instance: a second config linking it is refused while the
+first is published, and a map keeps the sessions of the instance that used
+it, so a new instance gets a map of its own. The maps allocate in the
+`fwstate` module's agent zone, about 240 MiB of it each at the default
+sizing — size that module's `memory_requirements` for the number of maps.
+
+The first layer of a map admits a fixed number of sessions, expired ones
+keeping their slots. Attach a layer to a live map with
+`yanet-cli-fwstatemap insert-layer --name sessions` and read how full its
+tables are with `yanet-cli-fwstatemap stats --name sessions`: a session
+refreshed after the attach moves to the new layer, and the one before is
+reclaimed once the deadlines it still holds have passed. Deciding when to
+attach a layer is left to an operator; nothing does it on its own.
+
 ## DSCP supports optional source prefixes
 
 DSCP configs may add `source_prefixes4` and `source_prefixes6`. Destinations are

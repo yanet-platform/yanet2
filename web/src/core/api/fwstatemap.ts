@@ -17,9 +17,12 @@ export enum Direction {
     BACKWARD = 1,
 }
 
+// The tables a map holds: one of an address family, or the lan and wan
+// session tables of one NAT64 instance.
 export enum MapKind {
     V4 = 0,
     V6 = 1,
+    NAT64 = 2,
 }
 
 export interface CreateMapRequest {
@@ -39,8 +42,8 @@ export interface DeleteMapRequest {
 export interface DeleteMapResponse {}
 
 // maps lists every registered map name; kinds additionally names each
-// map's family (MapKind value keyed by name), so callers can scope a
-// name to a family without a per-map lookup.
+// map's kind (MapKind value keyed by name), so callers can scope a
+// name to a kind without a per-map lookup.
 export interface ListMapsResponse {
     maps?: string[];
     kinds?: Record<string, MapKind>;
@@ -91,8 +94,12 @@ export interface GetMapStatsRequest {
     name?: string;
 }
 
+// A nat64 map reports two tables: stats describes its lan table and
+// wan_stats its wan one. A map of one address family leaves wan_stats
+// unset.
 export interface GetMapStatsResponse {
     stats?: MapStats;
+    wan_stats?: MapStats;
 }
 
 const fwStateMapService = createService('objects.fwstate.controlplane.fwstatemappb.v1.FWStateMapService');

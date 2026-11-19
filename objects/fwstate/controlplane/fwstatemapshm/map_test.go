@@ -23,21 +23,22 @@ import (
 )
 
 // ownerMemory is a test agent's memory before its arena: a dataplane zone
-// header whose object table names both map types, and the agent.
+// header whose object table names every map type, and the agent.
 type ownerMemory struct {
 	Dp      layout.DpConfig
-	Objects [2]layout.DpObject
+	Objects [3]layout.DpObject
 	Agent   layout.Agent
 }
 
 // newOwner returns an agent over an arena of about size bytes serving a
-// dataplane that knows both map types, all in one block of Go memory the
+// dataplane that knows every map type, all in one block of Go memory the
 // relative pointers stay within.
 func newOwner(size datasize.ByteSize) *agent.Agent {
 	backing := make([]byte, size.Bytes())
 	memory := (*ownerMemory)(unsafe.Pointer(&backing[0]))
 	shm.CopyString(memory.Objects[0].Name[:], "fwstate_map_v4")
 	shm.CopyString(memory.Objects[1].Name[:], "fwstate_map_v6")
+	shm.CopyString(memory.Objects[2].Name[:], "nat64state_map")
 	memory.Dp.ObjectCount = uint64(len(memory.Objects))
 	memory.Dp.DpObjects.Set(&memory.Objects[0])
 
@@ -183,7 +184,7 @@ func Test_NewMap_BuildsFamilyLayers(t *testing.T) {
 }
 
 // Test_NewMap_RefusesBeforeAllocating verifies that a bad name, an
-// unknown family, no workers, a stash outside its bounds and a layer the
+// unknown kind, no workers, a stash outside its bounds and a layer the
 // table cannot take are refused before anything is allocated.
 func Test_NewMap_RefusesBeforeAllocating(t *testing.T) {
 	cases := []struct {
@@ -195,7 +196,7 @@ func Test_NewMap_RefusesBeforeAllocating(t *testing.T) {
 	}{
 		{name: "name too long", mapName: strings.Repeat("m", 80), config: smallConfig(1), want: cpconfig.ErrInvalidName},
 		{name: "name with a NUL", mapName: "m\x00", config: smallConfig(1), want: cpconfig.ErrInvalidName},
-		{name: "unknown family", kind: 2, config: smallConfig(1), want: fwstatemapshm.ErrInvalidMap},
+		{name: "unknown kind", kind: 3, config: smallConfig(1), want: fwstatemapshm.ErrInvalidMap},
 		{name: "no workers", config: smallConfig(0), want: fwstatemapshm.ErrInvalidMap},
 		{name: "stash below one record", config: fwstatemapshm.Config{WorkerCount: 1, StashSize: 56}, want: fwstatemapshm.ErrInvalidMap},
 		{name: "stash above 1 MiB", config: fwstatemapshm.Config{WorkerCount: 1, StashSize: 1<<20 + 1}, want: fwstatemapshm.ErrInvalidMap},
@@ -223,7 +224,7 @@ func Test_NewMap_RefusesBeforeAllocating(t *testing.T) {
 // of its allocations in turn fails as exhausted and gives the agent back
 // every byte, its memory contexts unlinked.
 func Test_NewMap_FailsEachAllocation(t *testing.T) {
-	for _, kind := range []fwstatemapshm.Kind{fwstatemapshm.KindV4, fwstatemapshm.KindV6} {
+	for _, kind := range []fwstatemapshm.Kind{fwstatemapshm.KindV4, fwstatemapshm.KindV6, fwstatemapshm.KindNAT64} {
 		t.Run(kind.String(), func(t *testing.T) {
 			owner := newOwner(4 * datasize.MB)
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)

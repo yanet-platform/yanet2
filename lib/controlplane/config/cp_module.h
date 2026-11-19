@@ -144,6 +144,15 @@ cp_module_link_object(
 	yanet_error **err
 );
 
+/*
+ * Drop every object link of a module configuration.
+ *
+ * The links are released as the finalizer releases them, and none is left
+ * declared.
+ */
+void
+cp_module_clear_objects(struct cp_module *cp_module);
+
 /**
  * Initialize a module configuration structure.
  *

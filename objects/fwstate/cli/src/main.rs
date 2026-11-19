@@ -37,7 +37,8 @@ fn client(channel: LayeredChannel) -> FwStateMapServiceClient<LayeredChannel> {
         .accept_compressed(CompressionEncoding::Gzip)
 }
 
-/// Manages fwstate-map objects that fwstate and acl configs link by name.
+/// Manages fwstate-map objects that fwstate, acl and nat64s configs link
+/// by name.
 #[derive(Debug, Clone, Parser)]
 #[command(version = ync::version(), about)]
 #[command(flatten_help = true)]
@@ -67,13 +68,28 @@ fn note_generation(seen: &mut Option<u64>, generation: u64) {
     }
 }
 
+/// The wire kind of the tables the `--kind` argument names.
+fn kind_from_arg(kind: args::MapKind) -> Kind {
+    match kind {
+        args::MapKind::V4 => Kind::V4,
+        args::MapKind::V6 => Kind::V6,
+        args::MapKind::Nat64 => Kind::Nat64,
+    }
+}
+
+/// The name `list` prints for a map's kind.
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::V4 => "v4",
+        Kind::V6 => "v6",
+        Kind::Nat64 => "nat64",
+    }
+}
+
 async fn map_create(service: &mut FWStateMapService, cmd: CreateCmd) -> Result<(), Error> {
     let request = CreateMapRequest {
         name: cmd.map_name.clone(),
-        kind: match cmd.kind {
-            args::MapKind::V4 => fwstatemappb::Kind::V4.into(),
-            args::MapKind::V6 => fwstatemappb::Kind::V6.into(),
-        },
+        kind: kind_from_arg(cmd.kind).into(),
         index_size: cmd.index_size.unwrap_or(0),
         extra_bucket_count: cmd.extra_bucket_count.unwrap_or(0),
         worker_count: cmd.worker_count.unwrap_or(0),
@@ -115,21 +131,19 @@ async fn map_list(service: &mut FWStateMapService, _cmd: ListCmd) -> Result<(), 
 
     // The wire response's kinds map has no defined iteration order and
     // HashMap serialization is keyed by name only, so a stable payload
-    // pairs each name with its family, sorted by name. A
-    // kind the enum does not know (a server ahead of this CLI) reads
-    // as "unknown" rather than silently pretending to be a family.
+    // pairs each name with its kind, sorted by name. A kind the enum does
+    // not know (a server ahead of this CLI) reads as "unknown" rather than
+    // silently pretending to be one it is not.
     let mut listed: Vec<ListedMap> = response
         .maps
         .iter()
         .map(|name| ListedMap {
             name,
-            kind: match response.kinds.get(name).and_then(|raw| Kind::try_from(*raw).ok()) {
-                Some(Kind::V4) => "v4",
-                Some(Kind::V6) => "v6",
-                // Absent from the map or a discriminant this CLI's
-                // enum does not know (a server ahead of it).
-                None => "unknown",
-            },
+            kind: response
+                .kinds
+                .get(name)
+                .and_then(|raw| Kind::try_from(*raw).ok())
+                .map_or("unknown", kind_name),
         })
         .collect();
     listed.sort_by(|a, b| a.name.cmp(b.name));
@@ -140,7 +154,7 @@ async fn map_list(service: &mut FWStateMapService, _cmd: ListCmd) -> Result<(), 
             if listed.is_empty() {
                 output::empty_with_hint(
                     format_args!("No fwstate-map objects found."),
-                    format_args!("create one with 'yanet-cli-fwstatemap create --name <name> --kind <v4|v6>'"),
+                    format_args!("create one with 'yanet-cli-fwstatemap create --name <name> --kind <v4|v6|nat64>'"),
                 );
                 return;
             }
@@ -152,7 +166,7 @@ async fn map_list(service: &mut FWStateMapService, _cmd: ListCmd) -> Result<(), 
     Ok(())
 }
 
-/// One map of a `list`: its name paired with its address family.
+/// One map of a `list`: its name paired with its kind.
 #[derive(Serialize)]
 struct ListedMap<'a> {
     name: &'a str,
@@ -197,23 +211,37 @@ async fn map_stats(service: &mut FWStateMapService, cmd: StatsCmd) -> Result<(),
     output::data(
         || &response,
         || {
-            let mut block = display::KeyValue::new()
-                .row("index size", stats.index_size)
-                .row("extra buckets", stats.extra_bucket_count)
-                .row("max chain length", stats.max_chain_length)
-                .row("layers", stats.layer_count)
-                .row("stale layers", stats.stale_layer_count)
-                .row("elements", stats.total_elements)
-                .row("max deadline", format_deadline(stats.max_deadline, SystemTime::now()))
-                .row("memory used", bytesize::ByteSize::b(stats.memory_used));
-            if !stats.note.is_empty() {
-                block = block.row("note", &stats.note);
+            // A nat64 map reports two tables, each under its name.
+            match &response.wan_stats {
+                Some(wan) => {
+                    println!("{}", output::dim("lan table:"));
+                    stats_block(stats).print();
+                    println!("{}", output::dim("wan table:"));
+                    stats_block(wan).print();
+                }
+                None => stats_block(stats).print(),
             }
-            block.print();
         },
     );
 
     Ok(())
+}
+
+/// The rows of one table's statistics.
+fn stats_block(stats: &fwstatemappb::MapStats) -> display::KeyValue {
+    let mut block = display::KeyValue::new()
+        .row("index size", stats.index_size)
+        .row("extra buckets", stats.extra_bucket_count)
+        .row("max chain length", stats.max_chain_length)
+        .row("layers", stats.layer_count)
+        .row("stale layers", stats.stale_layer_count)
+        .row("elements", stats.total_elements)
+        .row("max deadline", format_deadline(stats.max_deadline, SystemTime::now()))
+        .row("memory used", bytesize::ByteSize::b(stats.memory_used));
+    if !stats.note.is_empty() {
+        block = block.row("note", &stats.note);
+    }
+    block
 }
 
 /// Formats a dataplane deadline, Unix nanoseconds, as an RFC 3339 instant
@@ -252,7 +280,7 @@ fn format_age_ns(timestamp_ns: u64, now: SystemTime) -> String {
 }
 
 async fn map_insert_layer(service: &mut FWStateMapService, cmd: InsertLayerCmd) -> Result<(), Error> {
-    // The map object carries its own address family; the request's kind
+    // The map object carries its own kind; the request's kind
     // field is redundant with it, so it is left at the default.
     let request = InsertLayerRequest {
         name: cmd.map_name.clone(),
@@ -539,5 +567,24 @@ mod tests {
 
         assert_eq!("42s", format_age_ns(1_699_999_958_900_000_000, now));
         assert_eq!("-", format_age_ns(0, now));
+    }
+
+    #[test]
+    fn kind_follows_the_argument_and_the_wire() {
+        assert_eq!(Kind::V4, kind_from_arg(args::MapKind::V4));
+        assert_eq!(Kind::V6, kind_from_arg(args::MapKind::V6));
+        assert_eq!(Kind::Nat64, kind_from_arg(args::MapKind::Nat64));
+        assert_eq!("nat64", kind_name(Kind::Nat64));
+    }
+
+    #[test]
+    fn stats_block_starts_with_the_index_and_leaves_an_empty_note_out() {
+        let block = stats_block(&fwstatemappb::MapStats {
+            index_size: 1024,
+            ..Default::default()
+        });
+
+        assert_eq!(("index size".to_owned(), vec!["1024".to_owned()]), block.entries()[0]);
+        assert!(block.entries().iter().all(|(key, _)| key != "note"));
     }
 }

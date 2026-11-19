@@ -18,6 +18,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -29,7 +30,7 @@ import (
 
 // newMapService returns a map service publishing through the agent
 // "fwstate", attached with an agent of the memory limit, 16 MB by default,
-// to a one-worker dataplane that loads both map types.
+// to a one-worker dataplane that loads every map type.
 func newMapService(t *testing.T, options ...fwstatemap.MapOption) (*fwstatemap.FWStateMapService, *nativetest.Dataplane) {
 	t.Helper()
 	return newMapServiceSized(t, 16*datasize.MB, options...)
@@ -40,7 +41,7 @@ func newMapServiceSized(t *testing.T, agentMemory datasize.ByteSize, options ...
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory:    uint64(64 * datasize.MB),
-		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6", "nat64state_map"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "fwstate", uint64(agentMemory))
 	require.NoError(t, err)
@@ -698,4 +699,219 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 			require.Equal(t, uint32(1), stats.GetStats().GetLayerCount())
 		})
 	}
+}
+
+// createMapAsServed creates a map as the gateway does, the request
+// validation ahead of the handler, and returns the status the caller would
+// see.
+func createMapAsServed(
+	t *testing.T,
+	svc *fwstatemap.FWStateMapService,
+	request *fwstatemappb.CreateMapRequest,
+) error {
+	t.Helper()
+
+	_, err := xgrpc.ValidateUnaryInterceptor()(
+		t.Context(),
+		request,
+		&grpc.UnaryServerInfo{},
+		func(ctx context.Context, message any) (any, error) {
+			return svc.CreateMap(ctx, message.(*fwstatemappb.CreateMapRequest))
+		},
+	)
+	return err
+}
+
+// Test_FWStateMapService_CreateMap_NAT64KindPassesRequestValidation
+// verifies that a create of a nat64 map reaches the handler through the
+// request validation every server chains ahead of it, while a kind outside
+// the enum is still refused there.
+func Test_FWStateMapService_CreateMap_NAT64KindPassesRequestValidation(t *testing.T) {
+	svc, _ := newMapService(t)
+
+	require.NoError(t, createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+		Name:             "sessions",
+		Kind:             fwstatemappb.Kind_NAT64,
+		IndexSize:        1024,
+		ExtraBucketCount: 64,
+	}))
+
+	err := createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+		Name: "another",
+		Kind: fwstatemappb.Kind(3),
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+// Test_FWStateMapService_CreateMap_OutOfMemoryIsResourceExhausted verifies
+// that a map the agent's zone has no room for is refused with
+// ResourceExhausted, whatever its kind, for a client to tell capacity from
+// a defect.
+func Test_FWStateMapService_CreateMap_OutOfMemoryIsResourceExhausted(t *testing.T) {
+	// An index of so many buckets outgrows the agent's zone.
+	svc, _ := newMapServiceSized(t, 16*datasize.MB)
+
+	for _, kind := range []fwstatemappb.Kind{
+		fwstatemappb.Kind_V4,
+		fwstatemappb.Kind_V6,
+		fwstatemappb.Kind_NAT64,
+	} {
+		err := createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+			Name:      "huge-" + kind.String(),
+			Kind:      kind,
+			IndexSize: 1 << 24,
+		})
+		require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", kind)
+	}
+}
+
+// newNAT64MapService provides a map service with one small nat64 map
+// created, on a dataplane that has published a time.
+func newNAT64MapService(t *testing.T) (*fwstatemap.FWStateMapService, *nativetest.Dataplane) {
+	t.Helper()
+
+	svc, dataplane := newMapService(t)
+	require.NoError(t, dataplane.SetTime(time.Unix(1, 0)))
+	require.NoError(t, createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+		Name:             "sessions",
+		Kind:             fwstatemappb.Kind_NAT64,
+		IndexSize:        1024,
+		ExtraBucketCount: 64,
+	}))
+	return svc, dataplane
+}
+
+// Test_ListMapsCarriesNAT64Kind verifies that a nat64 map is listed under
+// its kind.
+func Test_ListMapsCarriesNAT64Kind(t *testing.T) {
+	svc, _ := newNAT64MapService(t)
+
+	resp, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"sessions"}, resp.GetMaps())
+	require.Equal(t, fwstatemappb.Kind_NAT64, resp.GetKinds()["sessions"])
+}
+
+// Test_GetMapStats_ReportsBothTablesOfANAT64Map verifies that the
+// statistics of a nat64 map describe its lan table in stats and its wan
+// table in wan_stats, each of the layer a rotation left at their head.
+//
+// The rotation reclaims the drained first layer of both tables, so one
+// layer remains in each. The two tables are told apart by their size: the
+// lan key carries two IPv6 addresses and the wan key two IPv4 ones.
+func Test_GetMapStats_ReportsBothTablesOfANAT64Map(t *testing.T) {
+	svc, _ := newNAT64MapService(t)
+
+	_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{
+		Name:             "sessions",
+		IndexSize:        2048,
+		ExtraBucketCount: 128,
+	})
+	require.NoError(t, err)
+
+	resp, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{
+		Name: "sessions",
+	})
+	require.NoError(t, err)
+	for name, stats := range map[string]*fwstatemappb.MapStats{
+		"stats": resp.GetStats(), "wan_stats": resp.GetWanStats(),
+	} {
+		require.Equal(t, uint32(2048), stats.GetIndexSize(), name)
+		require.Equal(t, uint32(1), stats.GetLayerCount(), name)
+	}
+	require.Greater(
+		t,
+		resp.GetStats().GetMemoryUsed(),
+		resp.GetWanStats().GetMemoryUsed(),
+		"stats must describe the lan table and wan_stats the wan one",
+	)
+}
+
+// Test_GetMapStats_LeavesTheSecondTableUnsetForOneFamily verifies that a
+// map of one address family reports no wan table.
+func Test_GetMapStats_LeavesTheSecondTableUnsetForOneFamily(t *testing.T) {
+	svc, _ := newMapService(t)
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+		Name:             "states-v4",
+		Kind:             fwstatemappb.Kind_V4,
+		IndexSize:        1024,
+		ExtraBucketCount: 64,
+	})
+	require.NoError(t, err)
+
+	resp, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{
+		Name: "states-v4",
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint32(1024), resp.GetStats().GetIndexSize())
+	require.Nil(t, resp.GetWanStats())
+}
+
+// Test_ListEntries_RefusesANAT64Map verifies that the entry cursor, which
+// reads firewall state, refuses a nat64 map as a failed precondition.
+func Test_ListEntries_RefusesANAT64Map(t *testing.T) {
+	svc, _ := newNAT64MapService(t)
+
+	_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+		MapName:   "sessions",
+		Direction: fwstatemappb.Direction_FORWARD,
+		BatchSize: 10,
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "sessions")
+}
+
+// Test_FWStateMapService_MetricsEmitBothTablesOfANAT64Map verifies that a
+// nat64 map exports one gauge set per table, each under the address family
+// its keys are of.
+func Test_FWStateMapService_MetricsEmitBothTablesOfANAT64Map(t *testing.T) {
+	svc, _ := newNAT64MapService(t)
+
+	collected, err := svc.Metrics()
+	require.NoError(t, err)
+
+	var families []string
+	for _, metric := range collected {
+		if metric.Name != "fwstate_index_size" {
+			continue
+		}
+		labels := map[string]string{}
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
+		}
+		require.Equal(t, "sessions", labels["map"])
+		families = append(families, labels["af"])
+	}
+	require.ElementsMatch(t, []string{"ipv4", "ipv6"}, families)
+}
+
+// Test_FWStateMapService_MetricsNameTheFamilyOfAV6Map verifies that a map
+// of the IPv6 family exports its gauges under that family, as one of the
+// IPv4 family does under its own.
+func Test_FWStateMapService_MetricsNameTheFamilyOfAV6Map(t *testing.T) {
+	svc, _ := newMapService(t)
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+		Name:             "gauges-v6",
+		Kind:             fwstatemappb.Kind_V6,
+		IndexSize:        1024,
+		ExtraBucketCount: 64,
+	})
+	require.NoError(t, err)
+
+	collected, err := svc.Metrics()
+	require.NoError(t, err)
+
+	var families []string
+	for _, metric := range collected {
+		if metric.Name != "fwstate_index_size" {
+			continue
+		}
+		labels := map[string]string{}
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
+		}
+		require.Equal(t, "gauges-v6", labels["map"])
+		families = append(families, labels["af"])
+	}
+	require.Equal(t, []string{"ipv6"}, families)
 }

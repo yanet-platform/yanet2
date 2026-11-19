@@ -249,7 +249,7 @@ func (m *FWStateMapService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Me
 }
 
 // collectMapStats emits the gauge metric set derived from the table
-// statistics of every live map, one series set per map object.
+// statistics of every live map, one series set per table.
 func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -258,16 +258,14 @@ func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 
 	result := make([]*commonpb.Metric, 0, len(m.maps)*8)
 	for name, fwMap := range m.maps {
-		af := "ipv4"
-		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
-			af = "ipv6"
+		// A nat64 map is one set per table, each under the address family
+		// its keys are of.
+		for _, table := range fwMap.Config().TablesStats() {
+			result = append(
+				result,
+				mapStatsGauges(name, table.AF, now, haveNow, table.Stats)...,
+			)
 		}
-		result = append(
-			result,
-			mapStatsGauges(
-				name, af, now, haveNow, fwMap.Config().Stats(),
-			)...,
-		)
 	}
 
 	return result
@@ -327,7 +325,7 @@ func (m *FWStateMapService) mapRetention() func(metrics.MetricID) bool {
 	}
 }
 
-// CreateMap creates a new named fwstate-map for one address family and
+// CreateMap creates a new named fwstate-map for one kind of tables and
 // publishes it to the dataplane.
 func (m *FWStateMapService) CreateMap(
 	ctx context.Context,
@@ -392,7 +390,8 @@ func (m *FWStateMapService) CreateMap(
 // DeleteMap removes a named fwstate-map.
 //
 // Deletion is refused at the config level while any published module
-// config — an fwstate or ACL module of any agent on this instance —
+// config — an fwstate, ACL or nat64s module of any agent on this
+// instance —
 // declares a link to the name: with the object gone, building that
 // module's execution context would fail and wedge every later config
 // change. Updating or deleting the linking module unpins the map, after
@@ -447,7 +446,7 @@ func (m *FWStateMapService) DeleteMap(
 }
 
 // ListMaps returns the names of all registered fwstate-map objects,
-// with each map's address family alongside its name.
+// with each map's kind alongside its name.
 func (m *FWStateMapService) ListMaps(
 	ctx context.Context,
 	req *fwstatemappb.ListMapsRequest,
@@ -461,17 +460,12 @@ func (m *FWStateMapService) ListMaps(
 	}
 	for name, fwMap := range m.maps {
 		response.Maps = append(response.Maps, name)
-		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
-			response.Kinds[name] = fwstatemappb.Kind_V6
-		} else {
-			response.Kinds[name] = fwstatemappb.Kind_V4
-		}
+		response.Kinds[name] = kindToProto(fwMap.Config().Kind())
 	}
 	return response, nil
 }
 
-// GetMapStats returns statistics for the single fwtable of a named
-// fwstate-map.
+// GetMapStats returns statistics for the tables of a named fwstate-map.
 func (m *FWStateMapService) GetMapStats(
 	ctx context.Context,
 	req *fwstatemappb.GetMapStatsRequest,
@@ -486,9 +480,15 @@ func (m *FWStateMapService) GetMapStats(
 		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", name)
 	}
 
-	return &fwstatemappb.GetMapStatsResponse{
-		Stats: MapStatsToProto(fwMap.Config().Stats()),
-	}, nil
+	tables := fwMap.Config().TablesStats()
+	response := &fwstatemappb.GetMapStatsResponse{
+		Stats: MapStatsToProto(tables[0].Stats),
+	}
+	// The second table is a nat64 map's wan one.
+	if len(tables) == 2 {
+		response.WanStats = MapStatsToProto(tables[1].Stats)
+	}
+	return response, nil
 }
 
 // InsertLayer inserts a new layer into the fwtable chain of a named
@@ -575,6 +575,18 @@ func (m *FWStateMapService) ListEntries(
 	if !ok {
 		m.mu.Unlock()
 		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", mapName)
+	}
+
+	// The cursor reads firewall state. A nat64 map's entries are sessions
+	// of the instance linking it, which it does not read.
+	if fwMap.Config().Kind() == fwstatemapshm.KindNAT64 {
+		m.mu.Unlock()
+		return nil, status.Errorf(
+			codes.FailedPrecondition,
+			"fwstate-map %q holds the sessions of a NAT64 instance; "+
+				"its entries are not firewall state",
+			mapName,
+		)
 	}
 
 	mapCfg := fwMap.Config()
@@ -882,12 +894,28 @@ func MapStatsToProto(stats mapStats) *fwstatemappb.MapStats {
 	}
 }
 
-// kindFromProto converts a validated proto Kind to the map's family.
+// kindFromProto converts a validated proto Kind to the map's kind.
 func kindFromProto(kind fwstatemappb.Kind) fwstatemapshm.Kind {
-	if kind == fwstatemappb.Kind_V6 {
+	switch kind {
+	case fwstatemappb.Kind_V6:
 		return fwstatemapshm.KindV6
+	case fwstatemappb.Kind_NAT64:
+		return fwstatemapshm.KindNAT64
+	default:
+		return fwstatemapshm.KindV4
 	}
-	return fwstatemapshm.KindV4
+}
+
+// kindToProto converts a map's kind to its wire form.
+func kindToProto(kind fwstatemapshm.Kind) fwstatemappb.Kind {
+	switch kind {
+	case fwstatemapshm.KindV6:
+		return fwstatemappb.Kind_V6
+	case fwstatemapshm.KindNAT64:
+		return fwstatemappb.Kind_NAT64
+	default:
+		return fwstatemappb.Kind_V4
+	}
 }
 
 // mapStatus returns the status a failed map operation reports: a map the

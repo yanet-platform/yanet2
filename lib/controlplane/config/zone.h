@@ -208,6 +208,35 @@ cp_config_update_modules(
 	yanet_error **err
 );
 
+// A validation of the generation a module update is about to install
+//
+// It runs under the configuration lock, on the generation as it will be
+// published, the modules carried over from the published one included, so
+// that whatever it reads of other control planes' modules is what the
+// dataplane will hold next. It returns 0 to let the update through, -1
+// with the error filled to refuse it whole.
+typedef int (*cp_config_gen_validate_fn)(
+	struct cp_config_gen *config_gen, void *arg, yanet_error **err
+);
+
+// cp_config_update_modules whose generation the validator admits first.
+//
+// A module whose claim on something shared must hold exactly once in the
+// published configuration — one owner of an object, say — validates it
+// here rather than ahead of the update: between a check ahead of it and
+// the update another control plane may publish its own claim, while every
+// generation is built from the published one under the lock.
+int
+cp_config_update_modules_validated(
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	uint64_t module_count,
+	struct cp_module **cp_modules,
+	cp_config_gen_validate_fn validate,
+	void *validate_arg,
+	yanet_error **err
+);
+
 int
 cp_config_update_functions(
 	struct dp_config *dp_config,

@@ -173,6 +173,13 @@ modules:
     instance_id: 0
     memory_path: *memory_path
     memory_requirements: 16MB
+  nat64s:
+    instance_id: 0
+    memory_path: *memory_path
+    # The session maps nat64s configs link are the fwstate map service's
+    # objects and allocate in that module's agent zone; this one holds the
+    # configs alone.
+    memory_requirements: 16MB
   pdump:
     instance_id: 0
     memory_path: *memory_path
@@ -192,7 +199,8 @@ modules:
     instance_id: 0
     memory_path: *memory_path
     # The fwstate-map objects linked by acl and fwstate configs allocate
-    # in this module's agent zone.
+    # in this module's agent zone, and so do the nat64 session maps: one
+    # of the default sizing takes about 240 MiB of the zone.
     memory_requirements: 8GB
   blackhole:
     instance_id: 0

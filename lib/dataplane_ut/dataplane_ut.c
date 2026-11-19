@@ -924,6 +924,118 @@ dataplane_ut_run(
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 }
 
+// The context of a published module in a worker's context: whichever chain
+// of whichever entry, input or output, of whichever device carries it.
+static struct module_ectx *
+config_gen_ectx_find_module(
+	struct config_gen_ectx *generation, const struct cp_module *cp_module
+) {
+	for (uint64_t device_idx = 0; device_idx < generation->device_count;
+	     ++device_idx) {
+		struct device_ectx *device =
+			config_gen_ectx_get_device(generation, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct device_entry_ectx *entries[] = {
+			device->abs_input_pipelines,
+			device->abs_output_pipelines,
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct device_entry_ectx *entry = entries[entry_idx];
+			if (entry == NULL) {
+				continue;
+			}
+			for (uint64_t pipeline_idx = 0;
+			     pipeline_idx < entry->pipeline_count;
+			     ++pipeline_idx) {
+				const struct pipeline_ectx *pipeline =
+					entry->abs_pipelines[pipeline_idx];
+				for (uint64_t function_idx = 0;
+				     function_idx < pipeline->length;
+				     ++function_idx) {
+					const struct function_ectx *function =
+						pipeline->functions
+							[function_idx];
+					for (uint64_t chain_idx = 0;
+					     chain_idx < function->chain_count;
+					     ++chain_idx) {
+						const struct chain_ectx *chain =
+							function->abs_chains
+								[chain_idx];
+						for (uint64_t module_idx = 0;
+						     module_idx < chain->length;
+						     ++module_idx) {
+							struct module_ectx *module =
+								chain->modules
+									[module_idx];
+							if (module->abs_cp_module ==
+							    cp_module) {
+								return module;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+int
+dataplane_ut_run_module(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const struct cp_module *cp_module,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
+	packet_list_init(&result->output);
+	packet_list_init(&result->drop);
+	if (worker_idx >= ut->dp_config->worker_count) {
+		packet_list_concat(&result->drop, input);
+		return -EINVAL;
+	}
+	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
+	struct dp_worker *dp_worker = ADDR_OF(&workers[worker_idx]);
+
+	// Held across the call, as a round holds it: the context the module
+	// was looked up in cannot be retired underneath the handler.
+	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
+	struct worker_round round =
+		worker_round_prepare(dp_worker, ut->mock_time_ns);
+	struct module_ectx *module_ectx =
+		round.config_gen_ectx == NULL
+			? NULL
+			: config_gen_ectx_find_module(
+				  round.config_gen_ectx, cp_module
+			  );
+	if (module_ectx == NULL) {
+		packet_list_concat(&result->drop, input);
+		pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config
+		));
+		return -ENOENT;
+	}
+
+	// The handler runs on a front of its own, as it does on a chain's:
+	// the packets it lets through are the round's output, the ones it
+	// refuses its drops. A chain would call it again over what it leaves
+	// in the input; this entry counts that as refused.
+	struct packet_front front;
+	packet_front_init(&front);
+	struct packet *packet;
+	while ((packet = packet_list_pop(input)) != NULL) {
+		packet_front_input(&front, packet);
+	}
+	module_ectx->handler(dp_worker, module_ectx, &front);
+	packet_list_concat(&result->output, &front.output);
+	packet_list_concat(&result->drop, &front.drop);
+	packet_list_concat(&result->drop, &front.input);
+
+	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
+	return 0;
+}
+
 // Saved per-packet state used by dataplane_ut_run_rounds.
 struct saved_packet {
 	struct packet *pkt;

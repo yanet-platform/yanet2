@@ -70,7 +70,8 @@ func (m *CreateMapRequest) Validate() error {
 	if err := ValidateMapNameField("name", m.GetName()); err != nil {
 		return err
 	}
-	if kind := m.GetKind(); kind != Kind_V4 && kind != Kind_V6 {
+	if kind := m.GetKind(); kind != Kind_V4 && kind != Kind_V6 &&
+		kind != Kind_NAT64 {
 		return fmt.Errorf("kind unknown value %d", kind)
 	}
 	if size := m.GetStashSize(); size != 0 && size < MinStashSize {

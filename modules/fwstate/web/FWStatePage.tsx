@@ -1129,7 +1129,7 @@ interface MapNameFieldProps {
     value: string;
     /** Names of this field's family only, feeding the suggestions. */
     familyMapNames: string[];
-    /** Every known map's family keyed by name, scoping existence checks. */
+    /** Every known map's kind keyed by name, scoping existence checks. */
     mapKinds: Record<string, MapKind>;
     busy: boolean;
     error?: string;
@@ -1144,9 +1144,9 @@ interface MapNameFieldProps {
 
 // One family's map-name field: free-text input with this family's map
 // names as datalist suggestions, plus the create and delete affordances.
-// Existence is scoped to the field's family: a name registered for the
-// other family neither enables delete here nor allows creating a same
-// name (the registry's namespace spans both families).
+// Existence is scoped to the field's family: a name registered for a
+// map of another kind neither enables delete here nor allows creating a
+// same name (the registry's namespace spans every kind).
 const MapNameField: React.FC<MapNameFieldProps> = ({
     label,
     kind,
@@ -1168,19 +1168,26 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
     const stashSizeError = isValidStashSizeInput(stashSize) ? undefined : 'a byte count';
     const knownKind = trimmed !== '' ? mapKinds[trimmed] : undefined;
     const exists = knownKind === kind;
-    const existsOtherFamily = knownKind !== undefined && knownKind !== kind;
-    const familyLabel = kind === MapKind.V4 ? 'IPv6' : 'IPv4';
+    const existsOtherKind = knownKind !== undefined && knownKind !== kind;
+    // The kind of the map that holds the name, as a reader names it.
+    const heldBy = knownKind === MapKind.V4
+        ? 'IPv4'
+        : knownKind === MapKind.V6
+            ? 'IPv6'
+            : 'NAT64';
     const createTitle = trimmed === ''
         ? 'Type a map name to create it'
-        : existsOtherFamily
-            ? `Name "${trimmed}" is already used by a ${familyLabel} map`
+        : existsOtherKind
+            ? `Name "${trimmed}" is already used by a ${heldBy} map`
             : exists
                 ? `Map "${trimmed}" already exists`
                 : `Create map "${trimmed}" with default sizing`;
     const deleteTitle = trimmed === ''
         ? 'Enter the name of an existing map'
-        : existsOtherFamily
-            ? `Map "${trimmed}" belongs to the ${familyLabel} family; manage it beside that family's field`
+        : existsOtherKind
+            ? knownKind === MapKind.NAT64
+                ? `Map "${trimmed}" holds the sessions of a NAT64 instance; manage it with yanet-cli-fwstatemap`
+                : `Map "${trimmed}" belongs to the ${heldBy} family; manage it beside that family's field`
             : exists
                 ? `Delete map "${trimmed}"`
                 : `No map named "${trimmed}" exists`;
