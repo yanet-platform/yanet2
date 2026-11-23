@@ -73,6 +73,7 @@ cgo_packages += {
   'modules/route/bindings/go/croute': {
     'libraries': [lib_route_cp],
   },
+  'modules/l3b/internal/authority': {},
   'modules/route-mpls/bindings/go/croutempls': {
     'libraries': [lib_route_mpls_cp],
   },

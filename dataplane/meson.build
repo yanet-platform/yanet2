@@ -50,9 +50,24 @@ dataplane_exe_deps = [
   lib_dataplane_dep,
 ] + dataplane_module_deps + dataplane_object_deps + dataplane_device_deps
 
+l3b_layout_source = files('l3b_layout_probe.c')
+l3b_layout_probe = static_library(
+  'l3b-layout-probe',
+  l3b_layout_source,
+  include_directories: yanet_rootdir,
+  override_options: ['b_lto=false', 'b_sanitize=none'],
+  build_by_default: false,
+)
+l3b_layout_digest = custom_target(
+  'l3b-dataplane-layout-digest',
+  input: l3b_layout_probe.extract_objects(l3b_layout_source),
+  output: 'l3b_dataplane_layout_digest.h',
+  command: [python3, files('l3b_layout_digest.py'), '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'yanet-dataplane',
-  files('main.c'),
+  files('main.c') + [l3b_layout_digest],
   dependencies: dataplane_exe_deps,
   install: true,
   # Plugins loaded at run time resolve the dataplane symbols they call against

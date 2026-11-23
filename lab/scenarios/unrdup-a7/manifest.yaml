@@ -1,0 +1,36 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: unrdup-a7
+description: Verify that unrdup rejects a mismatched carrier destination and clones a matching ICMP error to peer egress.
+files:
+  - source: unrdup-lab.yaml
+    destination: /tmp/yanet/config/unrdup-lab.yaml
+steps:
+  - name: configure-unrdup
+    argv: [/tmp/yanet/cli/yanet-cli-unrdup, update, --name, unrdup_lab, /tmp/yanet/config/unrdup-lab.yaml]
+  - name: attach-unrdup
+    argv:
+      - /tmp/yanet/cli/yanet-cli-function
+      - update
+      - --name=fn:lab
+      - --chains
+      - default:1=unrdup:unrdup_lab,forward:forward0
+  - name: inspect-unrdup
+    argv: [/tmp/yanet/cli/yanet-cli-unrdup, show, --name, unrdup_lab]
+probes:
+  - name: mismatched-carrier-drops-before-peer-egress
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: mismatch.pcap
+    expect:
+      drop: true
+  - name: matching-carrier-clones-to-peer-egress
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: matching.pcap
+    expect:
+      pcap: expected-peer-egress.pcap

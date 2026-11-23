@@ -68,3 +68,38 @@ func Test_Config_AttachmentYAML(t *testing.T) {
 		})
 	}
 }
+
+// Test_Config_PolicyYAML verifies that omitted and null duration settings
+// default, and only in-range integer overrides are accepted.
+func Test_Config_PolicyYAML(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		yaml        string
+		permit, wlc uint32
+	}{
+		{"omitted", "", 300000, 20},
+		{"null policy", "policy: null\n", 300000, 20},
+		{"null durations", "policy: {create_permit_lifetime_ms: null, wlc_recompute_interval_ms: null}\n", 300000, 20},
+		{"minimum settings", "policy: {create_permit_lifetime_ms: 1, wlc_recompute_interval_ms: 10}\n", 1, 10},
+		{"maximum settings", "policy: {create_permit_lifetime_ms: 4294967295, wlc_recompute_interval_ms: 20}\n", 4294967295, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := l3b.DefaultConfig()
+			require.NoError(t, xcfg.Decode([]byte("instance_id: 0\n"+tc.yaml), cfg))
+			permit, wlc := cfg.Policy.Milliseconds()
+			require.Equal(t, tc.permit, permit)
+			require.Equal(t, tc.wlc, wlc)
+		})
+	}
+	for _, setting := range []string{
+		"create_permit_lifetime_ms: 0", "create_permit_lifetime_ms: -1",
+		"create_permit_lifetime_ms: 4294967296", "create_permit_lifetime_ms: 1.5",
+		"create_permit_lifetime_ms: '1'", "wlc_recompute_interval_ms: 9",
+		"wlc_recompute_interval_ms: 21", "wlc_recompute_interval_ms: 10.0",
+	} {
+		t.Run(setting, func(t *testing.T) {
+			cfg := l3b.DefaultConfig()
+			require.Error(t, xcfg.Decode([]byte("instance_id: 0\npolicy:\n  "+setting), cfg))
+		})
+	}
+}

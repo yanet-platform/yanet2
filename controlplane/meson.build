@@ -9,6 +9,20 @@ controlplane_ld_flags = '-X github.com/yanet-platform/yanet2/controlplane/intern
 
 if yanet_go_binaries
   custom_target(
+      'l3b-supervisor',
+      output: 'l3b-supervisor',
+      command: [
+          go, 'build', '-buildvcs=false', '-o', '@OUTPUT@',
+          join_paths(meson.project_source_root(), 'modules', 'l3b', 'cmd', 'l3b-supervisor'),
+      ],
+      env: yanet_go_env,
+      depends: cgo_controlplane_deps,
+      build_by_default: true,
+      build_always_stale: true,
+      install: false,
+  )
+
+  custom_target(
       'yanet-controlplane',
       output: 'yanet-controlplane',
       command: [

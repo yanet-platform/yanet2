@@ -9,6 +9,10 @@
 #include "lib/dataplane/object/object.h"
 #include "lib/l3state/l3state.h"
 
+#include "l3b_enrollment.h"
+#include "l3b_flow_key.h"
+#include "l3b_pool.h"
+
 struct cp_object *
 l3b_session_table_object_create(
 	struct agent *agent,

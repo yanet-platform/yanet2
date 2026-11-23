@@ -1024,6 +1024,18 @@ func (f *TestFramework) getDumpFilePaths() (string, string) {
 //	    log.Fatalf("YANET startup failed: %v", err)
 //	}
 func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) error {
+	return f.startYANET(dataplaneConfig, controlplaneConfig, false)
+}
+
+// StartYANETWithL3BGuestAuthority starts both processes under a guest owner.
+//
+// Legacy packet processing is unchanged. Use a fresh or pre-YANET guest;
+// a regular restart does not preserve this bootstrap-only instance.
+func (f *TestFramework) StartYANETWithL3BGuestAuthority(dataplaneConfig, controlplaneConfig string) error {
+	return f.startYANET(dataplaneConfig, controlplaneConfig, true)
+}
+
+func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, supervised bool) error {
 	yanetStart := time.Now()
 	f.log.Info("Starting YANET in VM...")
 
@@ -1059,6 +1071,16 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 		p.BuildDir + "/dataplane/yanet-dataplane",
 		p.BuildDir + "/controlplane/yanet-controlplane",
 	}
+	supervisor := p.BuildDir + "/controlplane/l3b-supervisor"
+	if supervised {
+		sharedSupervisor := DefaultGuestPaths().BuildDir + "/controlplane/l3b-supervisor"
+		if supervisor != sharedSupervisor {
+			if _, err := f.cli.ExecuteCommand("cp " + sharedSupervisor + " " + supervisor); err != nil {
+				return fmt.Errorf("copy l3b guest supervisor: %w", err)
+			}
+		}
+		allBinaries = append(allBinaries, supervisor)
+	}
 	for _, name := range CLIBinaryNames {
 		allBinaries = append(allBinaries, p.CLI(name))
 	}
@@ -1086,10 +1108,18 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 
 	// Start dataplane in background
 	f.log.Debug("Starting YANET dataplane...")
-	dataplaneCmd := fmt.Sprintf(
-		"bash -c 'nohup %s/dataplane/yanet-dataplane %s/dataplane.yaml > %s/yanet-dataplane.log 2>&1 &'",
-		p.BuildDir, p.ConfigDir, p.LogDir,
-	)
+	dataplaneLog := p.LogDir + "/yanet-dataplane.log"
+	controlplaneLog := p.LogDir + "/yanet-controlplane.log"
+	dataplane := p.BuildDir + "/dataplane/yanet-dataplane"
+	controlplane := p.BuildDir + "/controlplane/yanet-controlplane"
+	dataplaneConfigPath := p.ConfigDir + "/dataplane.yaml"
+	controlplaneConfigPath := p.ConfigDir + "/controlplane.yaml"
+	dataplaneLaunch := dataplane + " " + dataplaneConfigPath
+	if supervised {
+		dataplaneLog = controlplaneLog
+		dataplaneLaunch = strings.Join([]string{supervisor, dataplane, dataplaneConfigPath, controlplane, controlplaneConfigPath}, " ")
+	}
+	dataplaneCmd := fmt.Sprintf("bash -c 'nohup %s > %s 2>&1 &'", dataplaneLaunch, dataplaneLog)
 	output, err := f.cli.ExecuteCommand(dataplaneCmd)
 	if err != nil {
 		return fmt.Errorf("failed to start dataplane: %w", err)
@@ -1105,23 +1135,23 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	}
 	f.log.Infof("kni0 appeared after %v", time.Since(dpStart).Round(time.Millisecond))
 
-	// Start controlplane in background
-	f.log.Debug("Starting YANET controlplane...")
-	controlplaneCmd := fmt.Sprintf(
-		"bash -c 'nohup %s/controlplane/yanet-controlplane -c %s/controlplane.yaml > %s/yanet-controlplane.log 2>&1 &'",
-		p.BuildDir, p.ConfigDir, p.LogDir,
-	)
-	output, err = f.cli.ExecuteCommand(controlplaneCmd)
-	if err != nil {
-		return fmt.Errorf("failed to start controlplane: %w", err)
+	if !supervised {
+		f.log.Debug("Starting YANET controlplane...")
+		controlplaneCmd := fmt.Sprintf("bash -c 'nohup %s -c %s > %s 2>&1 &'", controlplane, controlplaneConfigPath, controlplaneLog)
+		output, err = f.cli.ExecuteCommand(controlplaneCmd)
+		if err != nil {
+			return fmt.Errorf("failed to start controlplane: %w", err)
+		}
+		f.log.Infof("Controlplane started: %s (total YANET startup: %v)", output, time.Since(yanetStart).Round(time.Millisecond))
 	}
-	f.log.Infof("Controlplane started: %s (total YANET startup: %v)", output, time.Since(yanetStart).Round(time.Millisecond))
 
 	// Verify services are running
 	f.log.Debug("Verifying YANET services are running...")
 
-	err = f.WaitOutputPresent("cat "+p.LogDir+"/yanet-controlplane.log", func(output string) bool {
-		return strings.Contains(output, "all built-in modules ready")
+	err = f.WaitOutputPresent("cat "+controlplaneLog, func(output string) bool {
+		return strings.Contains(output, "all built-in modules ready") &&
+			(!supervised || (strings.Contains(output, "attached l3b guest authority") &&
+				strings.Contains(output, "attached l3b guest dataplane authority")))
 	}, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("failed to start controlplane: %w", err)
@@ -1130,8 +1160,10 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	checkCmds := []string{
 		"ps awux | grep [y]anet-dataplane",
 		"ps awux | grep [y]anet-controlplane",
-		"cat " + p.LogDir + "/yanet-dataplane.log",
-		"cat " + p.LogDir + "/yanet-controlplane.log",
+		"cat " + controlplaneLog,
+	}
+	if !supervised {
+		checkCmds = append(checkCmds, "cat "+dataplaneLog)
 	}
 
 	_, err = f.cli.ExecuteCommands(checkCmds...)

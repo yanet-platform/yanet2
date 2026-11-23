@@ -8,6 +8,7 @@
 #include "common/buildinfo.h"
 #include "config.h"
 #include "dataplane.h"
+#include "l3b_guest.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/logging/log.h"
 #include "yanet_build_stamp.h"
@@ -85,8 +86,8 @@ main(int argc, char **argv) {
 	const char *config_path = NULL;
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "c:vh", long_options, NULL)) != -1
-	) {
+	while ((opt = getopt_long(argc, argv, "c:vh", long_options, NULL)) !=
+	       -1) {
 		switch (opt) {
 		case 'c':
 			config_path = optarg;
@@ -142,6 +143,12 @@ main(int argc, char **argv) {
 	}
 
 	log_enable_name(config->loglevel);
+
+	if (!l3b_guest_bootstrap()) {
+		LOG(ERROR, "failed to attach l3b guest dataplane authority");
+		dataplane_config_free(config);
+		return -1;
+	}
 
 	struct dataplane dataplane;
 

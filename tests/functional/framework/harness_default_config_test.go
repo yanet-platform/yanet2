@@ -39,6 +39,7 @@ func TestDefaultControlplaneConfig_StartsIntendedSet(t *testing.T) {
 	require.NotNil(t, cfg.Modules.ACL.Unwrap())
 	require.NotNil(t, cfg.Modules.Mirror.Unwrap())
 	require.NotNil(t, cfg.Modules.Blackhole.Unwrap())
+	require.NotNil(t, cfg.Modules.Unrdup.Unwrap())
 
 	require.NotNil(t, cfg.Devices.Plain.Unwrap())
 	require.NotNil(t, cfg.Devices.Vlan.Unwrap())
