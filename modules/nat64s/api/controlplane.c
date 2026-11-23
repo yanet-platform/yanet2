@@ -284,7 +284,9 @@ nat64s_module_config_update(
 	// The timeouts arrive narrowed to their knob already, the largest
 	// value it represents included. Zero stays zero: the dataplane
 	// resolves each knob's zero to that knob's own default.
-	config->timeouts.timeout = update->timeouts.timeout;
+	config->timeouts.udp_timeout = update->timeouts.udp_timeout;
+	config->timeouts.icmp_timeout = update->timeouts.icmp_timeout;
+	config->timeouts.tcp_transitory = update->timeouts.tcp_transitory;
 	config->timeouts.tcp_established = update->timeouts.tcp_established;
 
 	// Zero selects the defaults; the translation core's length
@@ -466,4 +468,90 @@ nat64s_publish_module(
 		return -1;
 	}
 	return 0;
+}
+
+struct nat64state_timeouts
+nat64s_module_config_timeouts(struct cp_module *cp_module) {
+	const struct nat64s_module_config *config =
+		container_of(cp_module, struct nat64s_module_config, cp_module);
+	return config->timeouts;
+}
+
+int
+nat64s_module_config_sessions(
+	struct agent *agent,
+	const char *config_name,
+	int64_t pos,
+	uint32_t *limit,
+	uint64_t now,
+	uint32_t count,
+	struct nat64s_session *out,
+	int64_t *next
+) {
+	// A module's name is stored cut to its field, so the lookup matches
+	// it cut the same way.
+	char name[CP_MODULE_NAME_LEN];
+	strtcpy(name, config_name, sizeof(name));
+	*next = pos;
+
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	cp_config_lock(cp_config);
+
+	struct cp_config_gen *config_gen = cp_config_current_gen(cp_config);
+	struct cp_module *module = cp_config_gen_lookup_module(
+		config_gen, NAT64S_MODULE_TYPE, name
+	);
+	if (module == NULL) {
+		cp_config_unlock(cp_config);
+		errno = ENOENT;
+		return -1;
+	}
+	struct nat64s_module_config *config =
+		container_of(module, struct nat64s_module_config, cp_module);
+	if (config->map_object_link_idx == NAT64S_OBJECT_LINK_NONE) {
+		cp_config_unlock(cp_config);
+		errno = ENODATA;
+		return -1;
+	}
+
+	// A published config links an object its generation holds: the
+	// publish refused one naming a map that was missing.
+	const struct cp_module_object *link =
+		&ADDR_OF(&module->objects)[config->map_object_link_idx];
+	struct cp_object *object =
+		cp_config_gen_lookup_object(config_gen, link->type, link->name);
+	if (*limit == 0) {
+		*limit = fwstate_map_nat64_object_lan_slots(object);
+	}
+
+	// The walk hands pointers into the table's layer store, which a
+	// reclamation frees once the lock is released: every entry is copied
+	// out here, under the lock, a window at a time.
+	uint32_t collected = 0;
+	while (collected < count) {
+		struct fwstate_nat64_session window[64];
+		uint32_t batch = count - collected;
+		if (batch > 64) {
+			batch = 64;
+		}
+		uint32_t read = fwstate_map_nat64_object_lan_walk(
+			object, pos, *limit, now, batch, window, next
+		);
+		for (uint32_t idx = 0; idx < read; ++idx) {
+			out[collected].key =
+				*(const struct nat64state_lan_key *)window[idx]
+					 .key;
+			out[collected].value = *window[idx].value;
+			++collected;
+		}
+		pos = *next;
+		// A walk that returns less than it was asked has reached its
+		// end.
+		if (read < batch) {
+			break;
+		}
+	}
+
+	cp_config_unlock(cp_config);
+	return (int)collected;
 }

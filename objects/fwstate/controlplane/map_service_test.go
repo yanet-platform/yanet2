@@ -848,7 +848,8 @@ func Test_GetMapStats_LeavesTheSecondTableUnsetForOneFamily(t *testing.T) {
 }
 
 // Test_ListEntries_RefusesANAT64Map verifies that the entry cursor, which
-// reads firewall state, refuses a nat64 map as a failed precondition.
+// reads firewall state, refuses a nat64 map and says where its sessions
+// are shown instead.
 func Test_ListEntries_RefusesANAT64Map(t *testing.T) {
 	svc, _ := newNAT64MapService(t)
 
@@ -858,7 +859,7 @@ func Test_ListEntries_RefusesANAT64Map(t *testing.T) {
 		BatchSize: 10,
 	})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.Contains(t, status.Convert(err).Message(), "sessions")
+	require.Contains(t, status.Convert(err).Message(), "nat64s")
 }
 
 // Test_FWStateMapService_MetricsEmitBothTablesOfANAT64Map verifies that a

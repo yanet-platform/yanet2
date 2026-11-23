@@ -6,6 +6,13 @@ package cnat64s
 #include "api/agent.h"
 #include "lib/fwstate/nat64state.h"
 #include "modules/nat64s/api/controlplane.h"
+
+// The lifetime of a session's last refresh, in nanoseconds. The field is
+// a bit-field, which cgo cannot name.
+static inline uint64_t
+cnat64s_session_last_ttl(const struct nat64state_value *value) {
+	return value->last_ttl;
+}
 */
 import "C"
 
@@ -37,7 +44,7 @@ type ModuleUpdate struct {
 	Prefixes [][]byte
 	// Pool is the public IPv4 pool in network byte order.
 	Pool []uint32
-	// Timeout carries the two session timeouts; zero knobs select
+	// Timeout carries the four session timeouts; zero knobs select
 	// their defaults.
 	Timeout SessionTimeout
 	MTUv4   uint16
@@ -52,17 +59,30 @@ type ModuleUpdate struct {
 	MapName string
 }
 
-// SessionTimeout carries the two session timeouts in seconds: one for
-// every session, and a longer one for a TCP session the remote has
-// answered.
+// SessionTimeout carries the four session timeouts in seconds, one per
+// lifetime RFC 6146 gives a session: a UDP session's, an ICMP query
+// session's, and a TCP session's — the transitory one until the remote
+// answers it and again once both ends have closed it or a reset has
+// parked it, and the established one once the remote has answered.
 type SessionTimeout struct {
-	Timeout        uint16
+	UDP            uint16
+	ICMP           uint16
+	TCPTransitory  uint16
 	TCPEstablished uint16
 }
 
 // TimeoutMax is the largest session timeout in seconds the session state
 // holds, the bound of its 16-bit knobs.
 const TimeoutMax = C.NAT64STATE_TIMEOUT_MAX
+
+// The smallest timeout in seconds three knobs hold, the minimum RFC 6146
+// states for their lifetimes. The request boundary enforces the same
+// numbers.
+const (
+	UDPTimeoutMin            = C.NAT64STATE_UDP_MIN
+	TCPTransitoryTimeoutMin  = C.NAT64STATE_TCP_TRANSITORY_MIN
+	TCPEstablishedTimeoutMin = C.NAT64STATE_TCP_ESTABLISHED_MIN
+)
 
 // PortHiMax is the largest exclusive upper bound of the translated port
 // window, one past the last port a 16-bit field carries.
@@ -155,7 +175,9 @@ func (m *ModuleConfig) Update(update ModuleUpdate) error {
 	cUpdate := C.struct_nat64s_module_update{
 		map_name: cMapName,
 		timeouts: C.struct_nat64state_timeouts{
-			timeout:         C.uint16_t(update.Timeout.Timeout),
+			udp_timeout:     C.uint16_t(update.Timeout.UDP),
+			icmp_timeout:    C.uint16_t(update.Timeout.ICMP),
+			tcp_transitory:  C.uint16_t(update.Timeout.TCPTransitory),
 			tcp_established: C.uint16_t(update.Timeout.TCPEstablished),
 		},
 		mtu_ipv4: C.uint16_t(update.MTUv4),
@@ -188,6 +210,21 @@ func (m *ModuleConfig) Update(update ModuleUpdate) error {
 		)
 	}
 	return nil
+}
+
+// Timeouts returns the session timeouts the config holds, as its last
+// update set them.
+func (m *ModuleConfig) Timeouts() (SessionTimeout, error) {
+	if m.ptr.AsRawPtr() == nil {
+		return SessionTimeout{}, fmt.Errorf("module config is free")
+	}
+	timeouts := C.nat64s_module_config_timeouts(m.asRawPtr())
+	return SessionTimeout{
+		UDP:            uint16(timeouts.udp_timeout),
+		ICMP:           uint16(timeouts.icmp_timeout),
+		TCPTransitory:  uint16(timeouts.tcp_transitory),
+		TCPEstablished: uint16(timeouts.tcp_established),
+	}, nil
 }
 
 // Free destroys the module config, or reports ffi.ErrStillReferenced
@@ -229,4 +266,85 @@ func MapHolder(agent *ffi.Agent, mapName, excludeConfig string) (string, bool, e
 			errno,
 		)
 	}
+}
+
+// ReadSessions returns one page of the sessions the active layer of the
+// map the published config links holds, and the cursor to resume from.
+//
+// The page is read under the configuration lock, which every generation
+// barrier takes as well, so no layer of the map can be freed underneath
+// the read: the entries are copied out before the lock is released. A
+// config that links no map is ErrNoSessionMap and one no longer published
+// not found. The cursor means what its type says, and an operator
+// attaching a layer to the map between two pages gives it a new active
+// layer, so the dump can then repeat or miss sessions.
+func ReadSessions(
+	agent *ffi.Agent,
+	config string,
+	cursor SessionCursor,
+	now uint64,
+	count uint32,
+) ([]Session, SessionCursor, error) {
+	if agent == nil {
+		return nil, cursor, fmt.Errorf("agent cannot be nil")
+	}
+	if count == 0 {
+		return nil, cursor, nil
+	}
+	if count > maxSessionBatch {
+		count = maxSessionBatch
+	}
+
+	cConfig := C.CString(config)
+	defer C.free(unsafe.Pointer(cConfig))
+
+	pages := make([]C.struct_nat64s_session, count)
+	limit := C.uint32_t(cursor.Limit)
+	next := C.int64_t(cursor.Pos)
+	read, errno := C.nat64s_module_config_sessions(
+		(*C.struct_agent)(agent.AsRawPtr()), cConfig,
+		C.int64_t(cursor.Pos), &limit, C.uint64_t(now), C.uint32_t(count),
+		&pages[0], &next,
+	)
+	if read < 0 {
+		switch {
+		case errors.Is(errno, syscall.ENODATA):
+			return nil, cursor, ErrNoSessionMap
+		case errors.Is(errno, syscall.ENOENT):
+			return nil, cursor, fmt.Errorf(
+				"config %q is not published: %w", config, ffi.ErrNotFound,
+			)
+		default:
+			return nil, cursor, fmt.Errorf(
+				"failed to read the sessions of config %q: %w", config, errno,
+			)
+		}
+	}
+
+	sessions := make([]Session, 0, int(read))
+	for idx := range int(read) {
+		page := pages[idx]
+		key := (*C.struct_nat64state_lan_key)(unsafe.Pointer(&page.key))
+		value := (*C.struct_nat64state_value)(unsafe.Pointer(&page.value))
+
+		session := Session{
+			Proto:        uint16(key.hdr.proto),
+			ClientPort:   uint16(key.hdr.src_port),
+			RemotePort:   uint16(key.hdr.dst_port),
+			ExternalPort: uint16(value.port),
+			Established:  bool(value.tcp_established),
+			ClientClosed: bool(value.lan_closed),
+			RemoteClosed: bool(value.wan_closed),
+			Reset:        bool(value.reset),
+			CreatedAt:    uint64(value.created_at),
+			UpdatedAt:    uint64(value.updated_at),
+			LastTTLNs:    uint64(C.cnat64s_session_last_ttl(value)),
+		}
+		copy(session.ClientAddr[:], C.GoBytes(unsafe.Pointer(&key.src_addr[0]), 16))
+		copy(session.RemoteAddr[:], C.GoBytes(unsafe.Pointer(&key.dst_addr[0]), 16))
+		copy(session.ExternalAddr[:], C.GoBytes(unsafe.Pointer(&value.ip4), 4))
+		session.ExpiresAt = session.UpdatedAt + session.LastTTLNs
+		sessions = append(sessions, session)
+	}
+	return sessions, SessionCursor{Pos: int64(next), Limit: uint32(limit)}, nil
 }

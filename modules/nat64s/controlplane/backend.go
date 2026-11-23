@@ -17,6 +17,18 @@ type Backend interface {
 	Update(name string, config *NAT64sConfig) (crud.Handle, error)
 	// Delete removes a module config.
 	Delete(name string) error
+	// Sessions returns one page of the named config's sessions and the
+	// cursor to resume from. The zero cursor starts at the beginning; an
+	// empty page ends the dump.
+	//
+	// Every page is judged at the instant the caller passes, and walks up
+	// to the end the first page took, so the pages of one dump agree on
+	// which sessions are live and the dump ends where the table ended at
+	// its start.
+	Sessions(name string, cursor cnat64s.SessionCursor, now uint64, count uint32) ([]cnat64s.Session, cnat64s.SessionCursor, error)
+	// DataplaneTime returns the dataplane's clock, or false when the
+	// dataplane is not running.
+	DataplaneTime() (uint64, bool)
 }
 
 type backend struct {
@@ -106,4 +118,19 @@ func (m *backend) Delete(name string) error {
 	// published, holds no reservation here either.
 	m.maps.KeepOnly(name, "")
 	return nil
+}
+
+// ErrNoSessionMap reports a config that links no session map.
+var ErrNoSessionMap = cnat64s.ErrNoSessionMap
+
+func (m *backend) Sessions(
+	name string, cursor cnat64s.SessionCursor, now uint64, count uint32,
+) ([]cnat64s.Session, cnat64s.SessionCursor, error) {
+	// A dump creates nothing: it reads the map the published config
+	// links, and a config that links none has no sessions to show.
+	return cnat64s.ReadSessions(m.agent, name, cursor, now, count)
+}
+
+func (m *backend) DataplaneTime() (uint64, bool) {
+	return m.agent.DPConfig().CurrentTime()
 }

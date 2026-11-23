@@ -3,6 +3,7 @@ package nat64s
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -13,6 +14,8 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/modules/nat64s/bindings/go/cnat64s"
 	nat64spb "github.com/yanet-platform/yanet2/modules/nat64s/controlplane/nat64spb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 )
@@ -41,8 +44,11 @@ func WithServiceLog(log *zap.Logger) ServiceOption {
 type NAT64sService struct {
 	nat64spb.UnimplementedNAT64SServiceServer
 
-	core *crud.Core[*NAT64sConfig]
-	log  *zap.Logger
+	// core owns config publication; the backend stays for the reads that
+	// are not about a config's stored form, the session dump.
+	backend Backend
+	core    *crud.Core[*NAT64sConfig]
+	log     *zap.Logger
 }
 
 // NAT64sConfig is the decoded, whole configuration of one named config.
@@ -61,10 +67,15 @@ type NAT64sConfig struct {
 	MapName string
 }
 
-// SessionTimeout carries the two session timeouts in seconds: one for
-// every session, and a longer one for an established TCP session.
+// SessionTimeout carries the four session timeouts in seconds, one per
+// lifetime RFC 6146 gives a session: a UDP session's, an ICMP query
+// session's, and a TCP session's — the transitory one until the remote
+// answers it and again once both ends have closed it or a reset has parked
+// it, and the established one once the remote has answered.
 type SessionTimeout struct {
-	Timeout        uint16
+	UDP            uint16
+	ICMP           uint16
+	TCPTransitory  uint16
 	TCPEstablished uint16
 }
 
@@ -90,8 +101,9 @@ func NewNAT64sService(backend Backend, options ...ServiceOption) *NAT64sService 
 	}
 
 	return &NAT64sService{
-		core: crud.NewCore(backend),
-		log:  opts.Log,
+		backend: backend,
+		core:    crud.NewCore(backend),
+		log:     opts.Log,
 	}
 }
 
@@ -160,6 +172,98 @@ func validateInProcess(request interface{ Validate() error }) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil
+}
+
+// defaultSessionsPageSize is the page size of a session dump whose
+// request leaves it zero.
+const defaultSessionsPageSize uint32 = 1024
+
+// ShowSessions streams the live sessions the active layer of the named
+// config's session map holds, a page per message, until a page comes back
+// empty.
+//
+// Every page is judged live at the dataplane instant read once before
+// the first, so a session does not flicker between pages as the dump
+// runs, and a page that leaves the cursor where it was would repeat
+// itself forever, so the stream ends there instead.
+func (m *NAT64sService) ShowSessions(
+	req *nat64spb.ShowSessionsRequest,
+	stream nat64spb.NAT64SService_ShowSessionsServer,
+) error {
+	name := req.GetName()
+	if _, ok := m.core.Get(name); !ok {
+		return status.Errorf(codes.NotFound, "config %q not found", name)
+	}
+	now, ok := m.backend.DataplaneTime()
+	if !ok {
+		return status.Error(codes.Unavailable, "the dataplane is not running")
+	}
+
+	pageSize := req.GetPageSize()
+	if pageSize == 0 {
+		pageSize = defaultSessionsPageSize
+	}
+
+	// No real table reaches this many slots: a cursor beyond it is one
+	// the walk cannot have produced.
+	const maxCursor = int64(1) << 62
+	for cursor := (cnat64s.SessionCursor{}); ; {
+		if err := stream.Context().Err(); err != nil {
+			return err
+		}
+		sessions, next, err := m.backend.Sessions(name, cursor, now, pageSize)
+		switch {
+		case errors.Is(err, ErrNoSessionMap):
+			return status.Errorf(
+				codes.FailedPrecondition, "config %q links no session map", name,
+			)
+		case errors.Is(err, ffi.ErrNotFound):
+			// Deleted between the lookup above and the read.
+			return status.Errorf(codes.NotFound, "config %q not found", name)
+		case err != nil:
+			return status.Error(codes.Internal, err.Error())
+		}
+		if len(sessions) == 0 {
+			return nil
+		}
+		page := &nat64spb.SessionsPage{
+			Sessions: make([]*nat64spb.Session, 0, len(sessions)),
+			Now:      now,
+		}
+		for _, session := range sessions {
+			page.Sessions = append(page.Sessions, encodeSession(&session))
+		}
+		if err := stream.Send(page); err != nil {
+			return err
+		}
+		if next.Pos <= cursor.Pos || next.Pos > maxCursor {
+			// A walk that did not move past what it returned would
+			// repeat that page forever: the stream ends here instead.
+			return nil
+		}
+		cursor = next
+	}
+}
+
+// encodeSession converts one session as the binding read it to its wire
+// form. The address bytes are already in network order on both sides.
+func encodeSession(session *cnat64s.Session) *nat64spb.Session {
+	return &nat64spb.Session{
+		Proto:        uint32(session.Proto),
+		ClientAddr:   &commonpb.IPAddress{Addr: session.ClientAddr[:]},
+		ClientPort:   uint32(session.ClientPort),
+		RemoteAddr:   &commonpb.IPAddress{Addr: session.RemoteAddr[:]},
+		RemotePort:   uint32(session.RemotePort),
+		ExternalAddr: &commonpb.IPv4Address{Addr: binary.BigEndian.Uint32(session.ExternalAddr[:])},
+		ExternalPort: uint32(session.ExternalPort),
+		Established:  session.Established,
+		ClientClosed: session.ClientClosed,
+		RemoteClosed: session.RemoteClosed,
+		ResetParked:  session.Reset,
+		CreatedAt:    session.CreatedAt,
+		UpdatedAt:    session.UpdatedAt,
+		ExpiresAt:    session.ExpiresAt,
+	}
 }
 
 // decodeConfig converts a whole wire config into its stored form,
@@ -233,16 +337,14 @@ func decodeConfig(wire *nat64spb.Config) (*NAT64sConfig, error) {
 		config.Pool = append(config.Pool, addr)
 	}
 
-	if err := nat64spb.ValidateTimeout("timeout", wire.GetTimeout()); err != nil {
-		return nil, err
+	// The timeouts were judged at the request boundary, which every
+	// path into this decode runs first.
+	config.Timeout = SessionTimeout{
+		UDP:            uint16(wire.GetUdpTimeout()),
+		TCPTransitory:  uint16(wire.GetTcpTransitoryTimeout()),
+		TCPEstablished: uint16(wire.GetTcpEstablishedTimeout()),
+		ICMP:           uint16(wire.GetIcmpTimeout()),
 	}
-	if err := nat64spb.ValidateTimeout(
-		"tcp_established_timeout", wire.GetTcpEstablishedTimeout(),
-	); err != nil {
-		return nil, err
-	}
-	config.Timeout.Timeout = uint16(wire.GetTimeout())
-	config.Timeout.TCPEstablished = uint16(wire.GetTcpEstablishedTimeout())
 
 	// The request boundary applies the same rule; a config decoded for
 	// an in-process caller gets it here.
@@ -284,8 +386,10 @@ func decodeConfig(wire *nat64spb.Config) (*NAT64sConfig, error) {
 func encodeConfig(config *NAT64sConfig) *nat64spb.Config {
 	wire := &nat64spb.Config{
 		Pool:                  make([]*commonpb.IPv4Address, 0, len(config.Pool)),
-		Timeout:               uint32(config.Timeout.Timeout),
+		UdpTimeout:            uint32(config.Timeout.UDP),
+		IcmpTimeout:           uint32(config.Timeout.ICMP),
 		TcpEstablishedTimeout: uint32(config.Timeout.TCPEstablished),
+		TcpTransitoryTimeout:  uint32(config.Timeout.TCPTransitory),
 		Mtu: &nat64spb.MTUConfig{
 			Ipv4Mtu: config.MTU.IPv4MTU,
 			Ipv6Mtu: config.MTU.IPv6MTU,

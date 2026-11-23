@@ -1,6 +1,7 @@
 package nat64spb_test
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -38,4 +39,89 @@ func Test_Config_Validate_RefusesTooManyPrefixes(t *testing.T) {
 		oneMore.Validate(),
 		"prefixes: at most 16, got 17",
 	)
+}
+
+// Test_Config_Validate_JudgesEachTimeoutOnItsOwnRange verifies that the
+// request boundary holds each timeout to the range of its own lifetime
+// alone: a value below a lifetime's minimum is refused for that lifetime
+// and named, the minimum itself is kept, and a value between two minima
+// belongs to the lifetime with the lower one.
+func Test_Config_Validate_JudgesEachTimeoutOnItsOwnRange(t *testing.T) {
+	knobs := []struct {
+		field string
+		min   uint32
+		set   func(*nat64spb.Config, uint32)
+	}{
+		{"udp_timeout", nat64spb.MinUDPTimeout, func(c *nat64spb.Config, v uint32) {
+			c.UdpTimeout = v
+		}},
+		{"tcp_transitory_timeout", nat64spb.MinTCPTransitoryTimeout, func(c *nat64spb.Config, v uint32) {
+			c.TcpTransitoryTimeout = v
+		}},
+		{"tcp_established_timeout", nat64spb.MinTCPEstablishedTimeout, func(c *nat64spb.Config, v uint32) {
+			c.TcpEstablishedTimeout = v
+		}},
+	}
+	// The minima differ, so a knob held to another lifetime's minimum
+	// would refuse a value of its own that it must keep.
+	require.Less(t, nat64spb.MinUDPTimeout, nat64spb.MinTCPTransitoryTimeout)
+	require.Less(
+		t,
+		nat64spb.MinTCPTransitoryTimeout,
+		nat64spb.MinTCPEstablishedTimeout,
+	)
+
+	for _, knob := range knobs {
+		t.Run(knob.field, func(t *testing.T) {
+			// Below its minimum, every other knob unset: refused, and
+			// named.
+			config := &nat64spb.Config{Map: "sessions"}
+			knob.set(config, knob.min-1)
+			require.EqualError(
+				t,
+				config.Validate(),
+				fmt.Sprintf(
+					"%s %d is below the minimum of %d seconds",
+					knob.field, knob.min-1, knob.min,
+				),
+			)
+
+			// The minimum itself: kept.
+			knob.set(config, knob.min)
+			require.NoError(t, config.Validate())
+
+			// Past the largest value the knob holds: refused.
+			knob.set(config, nat64spb.MaxTimeout+1)
+			require.EqualError(
+				t,
+				config.Validate(),
+				fmt.Sprintf(
+					"%s %d exceeds the maximum of %d seconds",
+					knob.field, nat64spb.MaxTimeout+1, nat64spb.MaxTimeout,
+				),
+			)
+		})
+	}
+
+	// A value between two minima is the UDP lifetime's to keep and the
+	// transitory one's to refuse.
+	config := &nat64spb.Config{
+		Map:                  "sessions",
+		UdpTimeout:           nat64spb.MinTCPTransitoryTimeout - 1,
+		TcpTransitoryTimeout: nat64spb.MinTCPTransitoryTimeout - 1,
+	}
+	err := config.Validate()
+	require.EqualError(
+		t,
+		err,
+		fmt.Sprintf(
+			"tcp_transitory_timeout %d is below the minimum of %d seconds",
+			nat64spb.MinTCPTransitoryTimeout-1,
+			nat64spb.MinTCPTransitoryTimeout,
+		),
+	)
+
+	// An ICMP session's lifetime has no minimum: one second is kept.
+	config = &nat64spb.Config{Map: "sessions", IcmpTimeout: 1}
+	require.NoError(t, config.Validate())
 }

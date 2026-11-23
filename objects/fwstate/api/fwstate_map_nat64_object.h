@@ -113,6 +113,41 @@ fwstate_map_nat64_object_lan_table(const struct cp_object *cp_object);
 fwtable_t *
 fwstate_map_nat64_object_wan_table(const struct cp_object *cp_object);
 
+// One session of a page read from the lan table: the slot's key and
+// value, in the table's layer store.
+struct fwstate_nat64_session {
+	const void *key;
+	const struct nat64state_value *value;
+};
+
+// The slots the lan table's active layer holds, zero when it has none.
+uint32_t
+fwstate_map_nat64_object_lan_slots(const struct cp_object *cp_object);
+
+// Read up to count sessions live at now from the lan table's active layer
+// into out, from slot pos up to the walk's end, and leave in next the slot
+// to resume from. Returns the number of sessions written.
+//
+// The end is the smaller of limit and what the layer holds, so a caller
+// that passes the slot count it took at the start of its walk reads the
+// table as it stood then. A slot whose value was never written, whose
+// session expired by now, or whose session was created after now is
+// skipped; a count of zero reads nothing. The read holds no table lock
+// and the dataplane mutates the table concurrently, so a session may
+// change between the read and the caller's use of it: the key and the
+// value are the layer's own memory and stay what they point at only
+// while their layer is allocated.
+uint32_t
+fwstate_map_nat64_object_lan_walk(
+	const struct cp_object *cp_object,
+	int64_t pos,
+	uint32_t limit,
+	uint64_t now,
+	uint32_t count,
+	struct fwstate_nat64_session *out,
+	int64_t *next
+);
+
 // Return the object's generation counter for the opening sample of a
 // seqlock read: load with acquire, reject an odd value, walk the tables.
 uint64_t

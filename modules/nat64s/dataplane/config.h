@@ -99,9 +99,11 @@ struct nat64s_module_config {
 	uint32_t port_lo;
 	uint32_t port_hi;
 
-	/* The two session lifetimes in seconds, one for every session and a
-	 * longer one for an established TCP session, as the request carried
-	 * them. Their rules are stated with the structure. */
+	/* The four session lifetimes in seconds, as the request carried them,
+	 * one per lifetime RFC 6146 gives a session: a UDP session's, an ICMP
+	 * query session's, a TCP session's once the remote has answered it,
+	 * and a TCP session's in every other state. Their rules are stated
+	 * with the structure. */
 	struct nat64state_timeouts timeouts;
 
 	/* The MTU limits the translation works with, in bytes, stored as a

@@ -415,6 +415,10 @@ func (m *Map) Kind() Kind {
 
 // Tables returns the map's tables in their order: the one of an address
 // family, the lan and the wan one of a nat64 map.
+//
+// The caller keeps the map alive, and makes a walk of a table safe against
+// layer rotation: the owning service's mutex does, or the configuration
+// lock, as the nat64 session dump reads.
 func (m *Map) Tables() []*layout.Fwtable {
 	return m.tables()
 }

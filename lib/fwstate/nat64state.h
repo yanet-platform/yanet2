@@ -52,20 +52,38 @@ struct nat64state_wan_key {
 /**
  * @brief The session timeouts of a stateful NAT64 instance
  *
- * Two knobs in seconds: one for every session whatever its protocol,
- * and a longer one for a TCP session once the remote has answered it —
- * the idle established connection RFC 6146 3.5.2.2 gives its two-hour
- * timer. Zero selects each knob's default.
+ * Four knobs in seconds, one per lifetime RFC 6146 gives a session: a
+ * UDP session's (3.5.1), an ICMP query session's (3.5.3), and the two of
+ * a TCP session (3.5.2.2) — the transitory one it ages on until the
+ * remote answers it, and again once both ends have closed it or a reset
+ * has parked it, and the established one once the remote has answered.
+ * Zero selects each knob's default.
+ *
+ * The minimum the RFC states for a lifetime is a constant here as well;
+ * the request boundary holds the same number, and a test keeps the two
+ * equal.
  */
 struct nat64state_timeouts {
-	uint16_t timeout;
+	uint16_t udp_timeout;
+	uint16_t icmp_timeout;
+	uint16_t tcp_transitory;
 	uint16_t tcp_established;
 };
 
-#define NAT64STATE_TIMEOUT_DEFAULT 60
-// RFC 6146 3.5.2.2: the two-hour TCP_est timer plus the four-minute
-// transitory one.
+// RFC 6146 3.5.1 and 4: five minutes by default, and never less than two.
+#define NAT64STATE_UDP_DEFAULT 300
+#define NAT64STATE_UDP_MIN 120
+// RFC 6146 3.5.3 and 4: a minute, with no minimum stated.
+#define NAT64STATE_ICMP_DEFAULT 60
+// RFC 6146 3.5.2.2 and 4: a TCP session lives four minutes in every state
+// but the established one, and never less; in that one it lives two hours
+// at least. The default is that two-hour timer followed by the transitory
+// one, the two the RFC adds up to what an idle established connection
+// gets.
+#define NAT64STATE_TCP_TRANSITORY_DEFAULT 240
+#define NAT64STATE_TCP_TRANSITORY_MIN 240
 #define NAT64STATE_TCP_ESTABLISHED_DEFAULT 7440
+#define NAT64STATE_TCP_ESTABLISHED_MIN 7200
 // The largest timeout the uint16_t knob can represent; the config
 // boundary refuses larger values instead of silently narrowing them.
 #define NAT64STATE_TIMEOUT_MAX 65535
@@ -93,11 +111,30 @@ struct nat64state_value {
 	/** TTL (ns) of the last refresh; expiry is updated_at + last_ttl */
 	uint64_t last_ttl : 48;
 	uint64_t _pad0 : 16;
-	/** Whether the TCP session is established: once set, stays set,
-	 * and the session ages on the established timeout. The module
-	 * sets it when the remote's SYN answers the session (RFC 6146
-	 * 3.5.2.2), and on no other packet. */
+	/** Whether the TCP session is established: once set, stays set.
+	 * The module sets it when the remote's SYN answers the session (RFC
+	 * 6146 3.5.2.2), and on no other packet. An established session
+	 * ages on the established timeout for as long as fewer than both
+	 * ends have closed it and no reset has parked it. */
 	bool tcp_established;
+	/** Whether each end has closed its half of the TCP session: the
+	 * client's on the lan side, the remote's on the wan side, each set
+	 * by a FIN from that end. The session ages on the transitory
+	 * timeout once both are set; until then a half-closed session keeps
+	 * the lifetime it had, since the open half may still carry data
+	 * (RFC 6146 3.5.2.2). */
+	bool lan_closed;
+	bool wan_closed;
+	/** Whether a reset parks the session on the transitory timeout (RFC
+	 * 6146 3.5.2.2). It is the one state that does not latch: the next
+	 * segment that is not a reset ends the parking, as a peer that keeps
+	 * sending has not taken the reset. */
+	bool reset;
+	/** Carried by the refresh of a segment that opens a new connection
+	 * on the session's tuple, a SYN from the client. The merge then
+	 * drops the closing state it stored: the connection before is over,
+	 * and the session ages as the new one runs. */
+	bool reopening;
 	/** Pool IPv4 address (network order) of the lan-side allocation */
 	uint32_t ip4;
 	/** Pool port (host order) of the lan-side allocation */
@@ -112,37 +149,104 @@ struct nat64state_value {
 };
 
 /**
- * @brief The session TTL of a stateful NAT64 instance
+ * @brief The lifetimes a session of a stateful NAT64 instance ages on
  *
- * A TCP session the remote has answered ages on the established knob,
- * everything else on the general one; a zero knob selects its default
- * rather than an already-expired session.
+ * A UDP session and an ICMP query session each have a lifetime of their
+ * own. A TCP session ages as established while the remote has answered
+ * it, fewer than both ends have closed it and no reset has parked it
+ * (RFC 6146 3.5.2.2); every other TCP session is transitory, one the
+ * remote has not answered and one both ends have closed included.
+ */
+enum nat64state_lifetime {
+	NAT64STATE_LIFETIME_UDP,
+	NAT64STATE_LIFETIME_ICMP,
+	NAT64STATE_LIFETIME_TRANSITORY,
+	NAT64STATE_LIFETIME_ESTABLISHED,
+};
+
+/**
+ * @brief The lifetime one session ages on
  *
- * @param proto IP protocol number of the session
+ * @param proto IP protocol number of the session, ICMP standing for both
+ *   ICMP families
  * @param tcp_established whether the remote has answered the TCP session
- * @param timeouts the timeout knobs
+ * @param both_closed whether both ends have closed the TCP session
+ * @param reset whether a reset parks the session
  *
- * @return TTL in nanoseconds
+ * @return the lifetime the session ages on
+ */
+static inline enum nat64state_lifetime
+nat64state_lifetime(
+	uint16_t proto, bool tcp_established, bool both_closed, bool reset
+) {
+	if (proto == IPPROTO_TCP) {
+		if (tcp_established && !both_closed && !reset) {
+			return NAT64STATE_LIFETIME_ESTABLISHED;
+		}
+		return NAT64STATE_LIFETIME_TRANSITORY;
+	}
+	return proto == IPPROTO_UDP ? NAT64STATE_LIFETIME_UDP
+				    : NAT64STATE_LIFETIME_ICMP;
+}
+
+/**
+ * @brief One timeout knob resolved: its value, or its default when unset
+ *
+ * @param value the knob as configured
+ * @param fallback the knob's default
+ *
+ * @return the timeout in seconds
  */
 static inline uint16_t
 nat64state_timeout(uint16_t value, uint16_t fallback) {
 	return value ? value : fallback;
 }
 
+/**
+ * @brief The session TTL of a stateful NAT64 instance: the knob of the
+ * lifetime the session ages on, resolved
+ *
+ * A zero knob selects its default rather than an already-expired session.
+ *
+ * @param proto IP protocol number of the session
+ * @param tcp_established whether the remote has answered the TCP session
+ * @param both_closed whether both ends have closed the TCP session
+ * @param reset whether a reset parks the session
+ * @param timeouts the timeout knobs
+ *
+ * @return TTL in nanoseconds
+ */
 static inline uint64_t
 nat64state_entry_ttl(
 	uint16_t proto,
 	bool tcp_established,
+	bool both_closed,
+	bool reset,
 	const struct nat64state_timeouts *t
 ) {
-	if (proto == IPPROTO_TCP && tcp_established) {
-		return (uint64_t)nat64state_timeout(
-			       t->tcp_established,
-			       NAT64STATE_TCP_ESTABLISHED_DEFAULT
-		       ) *
-		       1000000000ull;
+	uint16_t seconds;
+	switch (nat64state_lifetime(proto, tcp_established, both_closed, reset)
+	) {
+	case NAT64STATE_LIFETIME_UDP:
+		seconds = nat64state_timeout(
+			t->udp_timeout, NAT64STATE_UDP_DEFAULT
+		);
+		break;
+	case NAT64STATE_LIFETIME_ICMP:
+		seconds = nat64state_timeout(
+			t->icmp_timeout, NAT64STATE_ICMP_DEFAULT
+		);
+		break;
+	case NAT64STATE_LIFETIME_TRANSITORY:
+		seconds = nat64state_timeout(
+			t->tcp_transitory, NAT64STATE_TCP_TRANSITORY_DEFAULT
+		);
+		break;
+	default:
+		seconds = nat64state_timeout(
+			t->tcp_established, NAT64STATE_TCP_ESTABLISHED_DEFAULT
+		);
+		break;
 	}
-	return (uint64_t
-	       )nat64state_timeout(t->timeout, NAT64STATE_TIMEOUT_DEFAULT) *
-	       1000000000ull;
+	return (uint64_t)seconds * 1000000000ull;
 }

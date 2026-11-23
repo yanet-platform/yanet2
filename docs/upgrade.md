@@ -125,7 +125,7 @@ yanet-cli-fwstatemap create --name sessions --kind nat64
 A map serves one instance: a second config linking it is refused while the
 first is published, and a map keeps the sessions of the instance that used
 it, so a new instance gets a map of its own. The maps allocate in the
-`fwstate` module's agent zone, about 240 MiB of it each at the default
+`fwstate` module's agent zone, about 272 MiB of it each at the default
 sizing — size that module's `memory_requirements` for the number of maps.
 
 The first layer of a map admits a fixed number of sessions, expired ones
@@ -135,6 +135,10 @@ tables are with `yanet-cli-fwstatemap stats --name sessions`: a session
 refreshed after the attach moves to the new layer, and the one before is
 reclaimed once the deadlines it still holds have passed. Deciding when to
 attach a layer is left to an operator; nothing does it on its own.
+
+A session dump, `yanet-cli-nat64s sessions`, lists the active layer alone.
+After a layer is attached, a session of the layer before is live but not
+listed until a packet of it refreshes it into the new layer.
 
 ## DSCP supports optional source prefixes
 

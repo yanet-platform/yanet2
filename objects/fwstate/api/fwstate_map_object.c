@@ -967,6 +967,70 @@ fwstate_map_nat64_object_wan_table(const struct cp_object *cp_object) {
 	return &self->wan;
 }
 
+// The active layer of a table, NULL when it has none.
+static fwmap_t *
+fwstate_map_active_layer(const fwtable_t *table) {
+	return ADDR_OF(&table->head);
+}
+
+uint32_t
+fwstate_map_nat64_object_lan_slots(const struct cp_object *cp_object) {
+	fwmap_t *layer = fwstate_map_active_layer(
+		fwstate_map_nat64_object_lan_table(cp_object)
+	);
+	if (layer == NULL) {
+		return 0;
+	}
+	return __atomic_load_n(&layer->key_cursor, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+fwstate_map_nat64_object_lan_walk(
+	const struct cp_object *cp_object,
+	int64_t pos,
+	uint32_t limit,
+	uint64_t now,
+	uint32_t count,
+	struct fwstate_nat64_session *out,
+	int64_t *next
+) {
+	fwmap_t *layer = fwstate_map_active_layer(
+		fwstate_map_nat64_object_lan_table(cp_object)
+	);
+	if (layer == NULL || count == 0) {
+		*next = pos;
+		return 0;
+	}
+	uint32_t held = __atomic_load_n(&layer->key_cursor, __ATOMIC_ACQUIRE);
+	uint32_t end = held < limit ? held : limit;
+	uint32_t collected = 0;
+	while (collected < count && pos >= 0 && pos < (int64_t)end) {
+		const struct nat64state_value *value =
+			(const struct nat64state_value *)fwmap_get_value(
+				layer, (uint32_t)pos
+			);
+		pos += 1;
+		if (value == NULL || value->updated_at == 0) {
+			continue;
+		}
+		if (now >= value->updated_at + value->last_ttl) {
+			continue;
+		}
+		if (value->created_at > now) {
+			continue;
+		}
+		const void *key = fwmap_get_key(layer, (uint32_t)(pos - 1));
+		if (key == NULL) {
+			continue;
+		}
+		out[collected].key = key;
+		out[collected].value = value;
+		++collected;
+	}
+	*next = pos;
+	return collected;
+}
+
 uint64_t
 fwstate_map_nat64_object_generation(const struct cp_object *cp_object) {
 	struct fwstate_map_nat64_object *self = container_of(

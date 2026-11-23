@@ -15,6 +15,7 @@ if not dataplane_only
     lib_nat64s_dp_dep,
     lib_fwstate_objects_dep,
     lib_errors_dep,
+    dependency('threads'),
   ]
 endif
 

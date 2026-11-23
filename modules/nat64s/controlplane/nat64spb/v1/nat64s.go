@@ -26,6 +26,15 @@ const MaxTimeout = math.MaxUint16
 // so their count bounds what a packet costs.
 const MaxPrefixes = 16
 
+// The smallest timeout in seconds three knobs accept, the minimum RFC 6146
+// states for their lifetimes (section 4: UDP_MIN, TCP_TRANS and TCP_EST).
+// The ICMP query lifetime has none.
+const (
+	MinUDPTimeout            = 120
+	MinTCPTransitoryTimeout  = 240
+	MinTCPEstablishedTimeout = 7200
+)
+
 // PortRangeHiMax is the largest exclusive upper bound of the translated
 // source-port window: one past the last port a 16-bit field carries.
 const PortRangeHiMax = 65536
@@ -65,6 +74,11 @@ func (m *DeleteConfigRequest) Validate() error {
 	return commonpb.ValidateModuleName("name", m.GetName())
 }
 
+// Validate checks that a sessions request names a configuration.
+func (m *ShowSessionsRequest) Validate() error {
+	return commonpb.ValidateModuleName("name", m.GetName())
+}
+
 // Validate checks the limits only the request can judge; the rest is
 // judged when the config is decoded into its stored form.
 func (m *Config) Validate() error {
@@ -86,22 +100,43 @@ func (m *Config) Validate() error {
 	if err := m.GetMtu().Validate(); err != nil {
 		return fmt.Errorf("mtu: %w", err)
 	}
-	if err := ValidateTimeout("timeout", m.GetTimeout()); err != nil {
-		return err
+	knobs := []struct {
+		Field string
+		Value uint32
+		Min   uint32
+	}{
+		{"udp_timeout", m.GetUdpTimeout(), MinUDPTimeout},
+		{"tcp_transitory_timeout", m.GetTcpTransitoryTimeout(), MinTCPTransitoryTimeout},
+		{"tcp_established_timeout", m.GetTcpEstablishedTimeout(), MinTCPEstablishedTimeout},
+		{"icmp_timeout", m.GetIcmpTimeout(), 0},
+	}
+	for _, knob := range knobs {
+		if err := ValidateTimeout(knob.Field, knob.Value, knob.Min); err != nil {
+			return err
+		}
 	}
 
-	return ValidateTimeout("tcp_established_timeout", m.GetTcpEstablishedTimeout())
+	return nil
 }
 
 // ValidateTimeout checks that one session timeout in seconds fits what
-// the dataplane holds.
-func ValidateTimeout(field string, value uint32) error {
+// the dataplane holds and is not below the minimum of its lifetime. Zero
+// leaves the default, which is never below it.
+func ValidateTimeout(field string, value, min uint32) error {
 	if value > MaxTimeout {
 		return fmt.Errorf(
 			"%s %d exceeds the maximum of %d seconds",
 			field,
 			value,
 			MaxTimeout,
+		)
+	}
+	if value != 0 && value < min {
+		return fmt.Errorf(
+			"%s %d is below the minimum of %d seconds",
+			field,
+			value,
+			min,
 		)
 	}
 

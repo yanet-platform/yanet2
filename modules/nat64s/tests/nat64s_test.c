@@ -23,7 +23,10 @@
 #include "lib/statemap/fwtable.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <netinet/ip_icmp.h>
 #include <rte_ether.h>
@@ -147,12 +150,21 @@ struct nat64s_env_settings {
 	uint64_t pool_count;
 };
 
+// The suite's timeouts, in seconds: alike for every lifetime, so that a
+// scenario shaping its own writes the config. The request boundary would
+// refuse two of them, the minimums of their lifetimes lying above.
+#define NAT64S_TEST_TIMEOUTS                                                   \
+	{.udp_timeout = 300,                                                   \
+	 .icmp_timeout = 300,                                                  \
+	 .tcp_transitory = 300,                                                \
+	 .tcp_established = 300}
+
 // The suite's own settings. The client's port (50000) falls outside the
 // window, so its session is rewritten into it.
 static const struct nat64s_env_settings nat64s_suite_settings = {
 	.port_lo = 1024,
 	.port_hi = 4096,
-	.timeouts = {.timeout = 300, .tcp_established = 300},
+	.timeouts = NAT64S_TEST_TIMEOUTS,
 };
 
 // The module update carrying one settings block over the suite's map link.
@@ -631,6 +643,87 @@ nat64s_make_v6_datagram(
 		datagram->dgram_len =
 			rte_cpu_to_be_16(sizeof(struct rte_udp_hdr));
 	}
+
+	struct packet *packet = mbuf_to_packet(mbuf);
+	memset(packet, 0, sizeof(*packet));
+	packet->mbuf = mbuf;
+	TEST_ASSERT_SUCCESS(parse_packet(packet), "parse_packet failed");
+	*out = packet;
+	return TEST_SUCCESS;
+}
+
+// Build a parsed IPv6 UDP datagram from the client to the remote under
+// the NAT64 prefix.
+static int
+nat64s_make_v6_udp(
+	struct nat64s_env *env, uint16_t client_port, struct packet **out
+) {
+	struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(env->ut);
+	TEST_ASSERT_NOT_NULL(mbuf, "dataplane_ut_alloc_mbuf returned NULL");
+
+	uint8_t *data = (uint8_t *)rte_pktmbuf_append(
+		mbuf,
+		sizeof(struct rte_ether_hdr) + sizeof(struct rte_ipv6_hdr) +
+			sizeof(struct rte_udp_hdr)
+	);
+	TEST_ASSERT_NOT_NULL(data, "packet payload allocation failed");
+	memset(data, 0, rte_pktmbuf_data_len(mbuf));
+
+	struct rte_ether_hdr *ether = (struct rte_ether_hdr *)data;
+	ether->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
+
+	struct rte_ipv6_hdr *ipv6 = (struct rte_ipv6_hdr *)(ether + 1);
+	memcpy(ipv6->src_addr, client_addr, 16);
+	memcpy(ipv6->dst_addr, nat64_prefix, 12);
+	memcpy(&ipv6->dst_addr[12], remote4, 4);
+	ipv6->proto = IPPROTO_UDP;
+	ipv6->payload_len = rte_cpu_to_be_16(sizeof(struct rte_udp_hdr));
+
+	struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(ipv6 + 1);
+	udp->src_port = rte_cpu_to_be_16(client_port);
+	udp->dst_port = rte_cpu_to_be_16(REMOTE_PORT);
+	udp->dgram_len = rte_cpu_to_be_16(sizeof(struct rte_udp_hdr));
+
+	struct packet *packet = mbuf_to_packet(mbuf);
+	memset(packet, 0, sizeof(*packet));
+	packet->mbuf = mbuf;
+	TEST_ASSERT_SUCCESS(parse_packet(packet), "parse_packet failed");
+	*out = packet;
+	return TEST_SUCCESS;
+}
+
+// Build a parsed IPv4 UDP datagram from the remote towards the pool.
+static int
+nat64s_make_v4_udp_reply(
+	struct nat64s_env *env, uint16_t allocated_port, struct packet **out
+) {
+	struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(env->ut);
+	TEST_ASSERT_NOT_NULL(mbuf, "dataplane_ut_alloc_mbuf returned NULL");
+
+	uint8_t *data = (uint8_t *)rte_pktmbuf_append(
+		mbuf,
+		sizeof(struct rte_ether_hdr) + sizeof(struct rte_ipv4_hdr) +
+			sizeof(struct rte_udp_hdr)
+	);
+	TEST_ASSERT_NOT_NULL(data, "packet payload allocation failed");
+	memset(data, 0, rte_pktmbuf_data_len(mbuf));
+
+	struct rte_ether_hdr *ether = (struct rte_ether_hdr *)data;
+	ether->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+
+	struct rte_ipv4_hdr *ipv4 = (struct rte_ipv4_hdr *)(ether + 1);
+	ipv4->version_ihl = RTE_IPV4_VHL_DEF;
+	ipv4->total_length = rte_cpu_to_be_16(
+		sizeof(struct rte_ipv4_hdr) + sizeof(struct rte_udp_hdr)
+	);
+	ipv4->next_proto_id = IPPROTO_UDP;
+	ipv4->src_addr = remote_addr;
+	ipv4->dst_addr = pool_addrs[0];
+
+	struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(ipv4 + 1);
+	udp->src_port = rte_cpu_to_be_16(REMOTE_PORT);
+	udp->dst_port = rte_cpu_to_be_16(allocated_port);
+	udp->dgram_len = rte_cpu_to_be_16(sizeof(struct rte_udp_hdr));
 
 	struct packet *packet = mbuf_to_packet(mbuf);
 	memset(packet, 0, sizeof(*packet));
@@ -1776,7 +1869,7 @@ test_session_keeps_own_prefix(struct nat64s_env *env) {
 // ACK establishes the session too.
 static int
 test_reverse_syn_establishes(struct nat64s_env *env) {
-	env->config->timeouts.timeout = 30;
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	dataplane_ut_set_time_ns(env->ut, 4000000000000ull);
@@ -1808,7 +1901,7 @@ test_reverse_syn_establishes(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the reverse SYN must not be dropped");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the session must still answer: the
+	// Past the transitory timeout the session must still answer: the
 	// reverse SYN latched it.
 	dataplane_ut_set_time_ns(
 		env->ut, 4000000000000ull + 60ull * 1000000000ull
@@ -1820,21 +1913,22 @@ test_reverse_syn_establishes(struct nat64s_env *env) {
 	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
 		!dropped,
-		"a simultaneous-open session must outlive the general timeout"
+		"a simultaneous-open session must outlive the transitory "
+		"timeout"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
 
 // The established latch: a return SYN-ACK moves the session onto the
-// established timeout, so it outlives the general one.
+// established timeout, so it outlives the transitory one.
 static int
 test_established_latch(struct nat64s_env *env) {
-	// Short general timeout, long established one.
-	env->config->timeouts.timeout = 30;
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	dataplane_ut_set_time_ns(env->ut, 3000000000000ull);
@@ -1857,7 +1951,7 @@ test_established_latch(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the SYN-ACK must not be dropped");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the session must still answer: the
+	// Past the transitory timeout the session must still answer: the
 	// remote's SYN latched it onto the established one.
 	dataplane_ut_set_time_ns(
 		env->ut, 3000000000000ull + 60ull * 1000000000ull
@@ -1869,12 +1963,766 @@ test_established_latch(struct nat64s_env *env) {
 	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
 		!dropped,
-		"an established session must outlive the general timeout"
+		"an established session must outlive the transitory timeout"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
 	// Restore the suite's timeouts.
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// Set the TCP flags of a packet built by one of the TCP builders.
+static void
+nat64s_test_set_tcp_flags(struct packet *packet, uint8_t flags) {
+	struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(packet),
+		struct rte_tcp_hdr *,
+		packet->transport_header.offset
+	);
+	tcp->tcp_flags = flags;
+}
+
+// The identity of one established test session: the client's own port and
+// the translated port the remote sees, which its return segments target.
+struct nat64s_test_session {
+	uint16_t client_port;
+	uint16_t allocated_port;
+};
+
+// Open a session for the client port: its SYN goes out, and the remote
+// has not answered yet. The translated port is read off the outbound
+// packet.
+static int
+nat64s_open_session(
+	struct nat64s_env *env,
+	uint64_t now,
+	uint16_t client_port,
+	struct nat64s_test_session *session
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v6_syn(env, client_port, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the SYN must not be dropped");
+	TEST_ASSERT_NOT_NULL(out, "the SYN must be translated");
+	struct rte_tcp_hdr *out_tcp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_tcp_hdr *,
+		out->transport_header.offset
+	);
+	session->client_port = client_port;
+	session->allocated_port = rte_be_to_cpu_16(out_tcp->src_port);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	return TEST_SUCCESS;
+}
+
+// Establish a session for the client port: a SYN out, its SYN-ACK back.
+static int
+nat64s_establish_session(
+	struct nat64s_env *env,
+	uint64_t now,
+	uint16_t client_port,
+	struct nat64s_test_session *session
+) {
+	TEST_ASSERT_SUCCESS(
+		nat64s_open_session(env, now, client_port, session), "open"
+	);
+
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_reply(env, session->allocated_port, &in),
+		"build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the SYN-ACK must not be dropped");
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	return TEST_SUCCESS;
+}
+
+// Run one built packet of a session through the pipeline. Returns 1
+// when the translator forwarded it, 0 when it dropped it.
+static int
+nat64s_forward(struct nat64s_env *env, struct packet *in) {
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	if (out != NULL) {
+		rte_pktmbuf_free(packet_to_mbuf(out));
+	}
+	return dropped ? 0 : 1;
+}
+
+// One TCP segment of the session at the given time, client to remote or
+// back. Returns 1 when the translator forwarded it, 0 when it dropped it.
+static int
+nat64s_send_segment_at(
+	struct nat64s_env *env,
+	uint64_t now,
+	const struct nat64s_test_session *session,
+	bool from_client,
+	uint8_t flags
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	if (from_client) {
+		TEST_ASSERT_SUCCESS(
+			nat64s_make_v6_syn(env, session->client_port, &in),
+			"build failed"
+		);
+	} else {
+		TEST_ASSERT_SUCCESS(
+			nat64s_make_v4_reply(env, session->allocated_port, &in),
+			"build failed"
+		);
+	}
+	nat64s_test_set_tcp_flags(in, flags);
+	return nat64s_forward(env, in);
+}
+
+// Open a UDP session for the client port: one datagram goes out. The
+// translated port is read off the outbound packet.
+static int
+nat64s_open_udp(
+	struct nat64s_env *env,
+	uint64_t now,
+	uint16_t client_port,
+	struct nat64s_test_session *session
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v6_udp(env, client_port, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the datagram must not be dropped");
+	TEST_ASSERT_NOT_NULL(out, "the datagram must be translated");
+	struct rte_udp_hdr *udp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_udp_hdr *,
+		out->transport_header.offset
+	);
+	session->client_port = client_port;
+	session->allocated_port = rte_be_to_cpu_16(udp->src_port);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	return TEST_SUCCESS;
+}
+
+// One UDP datagram of the session at the given time, client to remote or
+// back. Returns 1 when the translator forwarded it, 0 when it dropped it.
+static int
+nat64s_send_udp_at(
+	struct nat64s_env *env,
+	uint64_t now,
+	const struct nat64s_test_session *session,
+	bool from_client
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	if (from_client) {
+		TEST_ASSERT_SUCCESS(
+			nat64s_make_v6_udp(env, session->client_port, &in),
+			"build failed"
+		);
+	} else {
+		TEST_ASSERT_SUCCESS(
+			nat64s_make_v4_udp_reply(
+				env, session->allocated_port, &in
+			),
+			"build failed"
+		);
+	}
+	return nat64s_forward(env, in);
+}
+
+// Open an echo session for the client's identifier: one request goes
+// out. The identifier it left with is what the remote's replies target.
+static int
+nat64s_open_echo(
+	struct nat64s_env *env,
+	uint64_t now,
+	uint16_t ident,
+	uint16_t *translated
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v6_echo(env, ident, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the echo request must not be dropped");
+	TEST_ASSERT_NOT_NULL(out, "the echo request must be translated");
+	struct rte_icmp_hdr *icmp4 = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_icmp_hdr *,
+		out->transport_header.offset
+	);
+	*translated = rte_be_to_cpu_16(icmp4->icmp_ident);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	return TEST_SUCCESS;
+}
+
+// One echo reply of the session at the given time, from the remote.
+// Returns 1 when the translator forwarded it, 0 when it dropped it.
+static int
+nat64s_send_echo_reply_at(
+	struct nat64s_env *env, uint64_t now, uint16_t translated
+) {
+	dataplane_ut_set_time_ns(env->ut, now);
+	struct packet *in = NULL;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_echo_reply(env, translated, &in), "build failed"
+	);
+	return nat64s_forward(env, in);
+}
+
+// A half-closed session keeps its established lifetime: RFC 6146
+// 3.5.2.2 keeps the session alive for the half that may still carry data,
+// so one end's FIN alone must not start the transitory timer. Covered in
+// both orders on separate sessions, since each side's refresh path
+// decides on its own.
+static int
+test_half_close_keeps_established(struct nat64s_env *env) {
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 30;
+
+	const uint64_t base = 8000000000000ull;
+	const uint64_t step = 1000000000000ull;
+	const uint64_t idle = 120ull * 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	// The client closes its half; long after, the remote's still-open
+	// half must still reach the client.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base, 2001, &session), "establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 1 * 1000000000ull,
+			&session,
+			true,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's FIN must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + idle, &session, false, RTE_TCP_ACK_FLAG
+		) == 1,
+		"a session only the client closed must keep its established "
+		"timeout"
+	);
+
+	// The other order: the remote closes first, the client keeps
+	// talking.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base + step, 2002, &session),
+		"establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + step + 1 * 1000000000ull,
+			&session,
+			false,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's FIN must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + step + idle,
+			&session,
+			true,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"a session only the remote closed must keep its established "
+		"timeout"
+	);
+
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// Both ends closed: the session moves to the transitory timeout and
+// expires soon after, releasing its external tuple while an established
+// session with the same idle time would have lived on. Covered in both
+// orders on separate sessions.
+static int
+test_full_close_goes_transitory(struct nat64s_env *env) {
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 30;
+
+	const uint64_t base = 9000000000000ull;
+	const uint64_t step = 1000000000000ull;
+	const uint64_t sec = 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	for (int client_first = 1; client_first >= 0; --client_first) {
+		const uint64_t at = client_first ? base : base + step;
+		TEST_ASSERT_SUCCESS(
+			nat64s_establish_session(
+				env, at, client_first ? 2003 : 2004, &session
+			),
+			"establish"
+		);
+		const bool first_fin = client_first;
+		const bool second_fin = !client_first;
+
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 1 * sec,
+				&session,
+				first_fin,
+				RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"the first FIN must be translated"
+		);
+		// One FIN alone is not enough: past the transitory timeout the
+		// session must still answer.
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 60 * sec,
+				&session,
+				second_fin,
+				RTE_TCP_ACK_FLAG
+			) == 1,
+			"one FIN must not yet start the transitory timeout"
+		);
+
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 61 * sec,
+				&session,
+				second_fin,
+				RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"the second FIN must be translated"
+		);
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 61 * sec + 60 * sec,
+				&session,
+				second_fin,
+				RTE_TCP_ACK_FLAG
+			) == 0,
+			"a session both ends closed must expire on the "
+			"transitory "
+			"timeout"
+		);
+	}
+
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// A UDP session translates like a TCP one: the client's datagram leaves
+// under a port of the window, the remote's reply returns to the client's
+// own port, and a reply to a port no session holds is dropped.
+static int
+test_udp_session_translates(struct nat64s_env *env) {
+	const uint64_t base = 12000000000000ull;
+	dataplane_ut_set_time_ns(env->ut, base);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+
+	// The client's port lies outside the window, so the session is
+	// rewritten into it.
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v6_udp(env, CLIENT_PORT, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the datagram must not be dropped");
+	TEST_ASSERT_NOT_NULL(out, "the datagram must be translated");
+	struct rte_udp_hdr *out_udp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_udp_hdr *,
+		out->transport_header.offset
+	);
+	uint16_t allocated = rte_be_to_cpu_16(out_udp->src_port);
+	TEST_ASSERT(
+		allocated >= 1024 && allocated < 4096,
+		"the datagram must leave under a port of the window"
+	);
+	TEST_ASSERT_EQUAL(
+		rte_be_to_cpu_16(out_udp->dst_port),
+		REMOTE_PORT,
+		"the remote's port must be kept"
+	);
+	TEST_ASSERT_EQUAL(
+		out->network_header.type,
+		rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4),
+		"the datagram must be translated to IPv4"
+	);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+
+	// The remote's reply returns to the client's own port.
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_udp_reply(env, allocated, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the reply must not be dropped");
+	TEST_ASSERT_NOT_NULL(out, "the reply must be translated");
+	struct rte_udp_hdr *reply_udp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_udp_hdr *,
+		out->transport_header.offset
+	);
+	TEST_ASSERT_EQUAL(
+		rte_be_to_cpu_16(reply_udp->dst_port),
+		CLIENT_PORT,
+		"the reply must return to the client's own port"
+	);
+	TEST_ASSERT_EQUAL(
+		out->network_header.type,
+		rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6),
+		"the reply must be translated back to IPv6"
+	);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+
+	// A reply to a port no session holds is dropped.
+	uint16_t orphan = allocated == 1024 ? 1025 : 1024;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_udp_reply(env, orphan, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT_NULL(
+		out, "a reply to a port no session holds must not be translated"
+	);
+	TEST_ASSERT(
+		dropped, "a reply to a port no session holds must be dropped"
+	);
+
+	return TEST_SUCCESS;
+}
+
+// A reset parks an established session on the transitory lifetime, from
+// either end alone: RFC 6146 3.5.2.2 moves the session to its transitory
+// state on a RST, and does not wait for both ends to close. Another reset
+// keeps it parked, so the session expires on the transitory timeout
+// counted from the last of them. Covered from both ends on separate
+// sessions, since each side's refresh path decides on its own.
+static int
+test_reset_parks_established_session(struct nat64s_env *env) {
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 30;
+
+	const uint64_t base = 9500000000000ull;
+	const uint64_t step = 1000000000000ull;
+	const uint64_t sec = 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	for (int from_client = 1; from_client >= 0; --from_client) {
+		const uint64_t at = from_client ? base : base + step;
+		TEST_ASSERT_SUCCESS(
+			nat64s_establish_session(
+				env, at, from_client ? 2005 : 2006, &session
+			),
+			"establish"
+		);
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 1 * sec,
+				&session,
+				from_client,
+				RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"the reset must be translated"
+		);
+		// Another reset keeps the session where the first one put it.
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 25 * sec,
+				&session,
+				from_client,
+				RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"a second reset must be translated"
+		);
+		// Half a minute past the second reset, the session is gone.
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				at + 56 * sec,
+				&session,
+				!from_client,
+				RTE_TCP_ACK_FLAG
+			) == 0,
+			"a reset session must expire on the transitory timeout"
+		);
+	}
+
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// A segment that is not a reset ends the parking: RFC 6146 3.5.2.2 moves
+// a transitory session back on any packet but a RST, as a peer that keeps
+// sending has not taken the reset. Data restores the established
+// lifetime, and a FIN the half-closed one: neither ages on the
+// transitory timeout as a session both ends closed does.
+static int
+test_segment_after_reset_restores_lifetime(struct nat64s_env *env) {
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 30;
+
+	const uint64_t base = 9700000000000ull;
+	const uint64_t step = 1000000000000ull;
+	const uint64_t sec = 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	// The client's data after the remote's reset: established again, so
+	// the session lives on for the established timeout.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base, 2007, &session), "establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 1 * sec,
+			&session,
+			false,
+			RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 25 * sec, &session, true, RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's data after a reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 300 * sec, &session, false, RTE_TCP_ACK_FLAG
+		) == 1,
+		"data after a reset must restore the established timeout"
+	);
+
+	// The remote's FIN after the client's reset: half closed, and the
+	// client's open half keeps its lifetime.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base + step, 2008, &session),
+		"establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + step + 1 * sec,
+			&session,
+			true,
+			RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + step + 25 * sec,
+			&session,
+			false,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's FIN after a reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + step + 125 * sec,
+			&session,
+			true,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"a FIN after a reset must leave the session half closed"
+	);
+
+	// The other order: the client's FIN after the remote's reset.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base + 2 * step, 2009, &session),
+		"establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 2 * step + 1 * sec,
+			&session,
+			false,
+			RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 2 * step + 25 * sec,
+			&session,
+			true,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's FIN after a reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 2 * step + 125 * sec,
+			&session,
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"a FIN after a reset must leave the session half closed"
+	);
+
+	env->config->timeouts.tcp_established = 300;
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// A reset does not touch a session the remote has not answered: RFC 6146
+// 3.5.2.2 leaves a session still being opened as it is on every packet
+// but the remote's SYN, so a reset neither ends the session nor moves it
+// to another lifetime. It goes on aging on the transitory timeout,
+// refreshed like any segment.
+static int
+test_reset_leaves_unanswered_session_alone(struct nat64s_env *env) {
+	env->config->timeouts.tcp_transitory = 30;
+
+	const uint64_t base = 9900000000000ull;
+	const uint64_t sec = 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	TEST_ASSERT_SUCCESS(
+		nat64s_open_session(env, base, 2010, &session), "open"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 1 * sec,
+			&session,
+			false,
+			RTE_TCP_RST_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's reset must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 25 * sec, &session, false, RTE_TCP_ACK_FLAG
+		) == 1,
+		"a reset must not end an unanswered session"
+	);
+	// Half a minute past that segment, the session is gone: the reset
+	// moved it to no longer lifetime.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 56 * sec, &session, false, RTE_TCP_ACK_FLAG
+		) == 0,
+		"an unanswered session must expire on the transitory timeout, "
+		"a reset or not"
+	);
+
+	env->config->timeouts.tcp_transitory = 300;
+	return TEST_SUCCESS;
+}
+
+// A SYN from the client opens a new connection on the tuple: whatever
+// closed the one before, both halves, is forgotten, and the session ages
+// as the new connection runs, for as long as that one does.
+static int
+test_syn_reopens_closed_session(struct nat64s_env *env) {
+	env->config->timeouts.tcp_transitory = 30;
+	env->config->timeouts.tcp_established = 300;
+
+	const uint64_t base = 10100000000000ull;
+	const uint64_t sec = 1000000000ull;
+	struct nat64s_test_session session = {0};
+
+	// The first connection is established, then closed by both ends.
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base, 2005, &session), "establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 1 * sec,
+			&session,
+			true,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's FIN must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 2 * sec,
+			&session,
+			false,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's FIN must be translated"
+	);
+
+	// Ten seconds in, a new connection opens on the same tuple.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 10 * sec, &session, true, RTE_TCP_SYN_FLAG
+		) == 1,
+		"the new connection's SYN must be translated"
+	);
+	// Forty seconds later, past the transitory timeout and short of
+	// the established one, its answer still arrives: the SYN's own
+	// refresh already carried the established lifetime.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 50 * sec,
+			&session,
+			false,
+			RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the new connection's answer must arrive past the transitory "
+		"timeout"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 50 * sec, &session, true, RTE_TCP_ACK_FLAG
+		) == 1,
+		"the new connection's acknowledgement must be translated"
+	);
+
+	// Thirty-one seconds after its acknowledgement, the new connection
+	// still answers: it ages as established, not as the closed
+	// connection before it.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env, base + 81 * sec, &session, false, RTE_TCP_ACK_FLAG
+		) == 1,
+		"a reopened session must age on the established timeout"
+	);
+
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -1924,17 +2772,6 @@ test_session_expires(struct nat64s_env *env) {
 	return TEST_SUCCESS;
 }
 
-// Set the TCP flags of a packet built by one of the TCP builders.
-static void
-nat64s_test_set_tcp_flags(struct packet *packet, uint8_t flags) {
-	struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
-		packet_to_mbuf(packet),
-		struct rte_tcp_hdr *,
-		packet->transport_header.offset
-	);
-	tcp->tcp_flags = flags;
-}
-
 // Move the tail of a built TCP packet's header into a second segment,
 // keeping the given number of its leading bytes in the first.
 //
@@ -1981,12 +2818,12 @@ nat64s_test_split_tcp_header(
 
 // A client's own ACK does not establish its session (RFC 6146 3.5.2.2).
 //
-// Until the remote answers, the session ages on the general timeout
+// Until the remote answers, the session ages on the transitory timeout
 // whatever its client sends after the SYN.
 static int
 test_client_ack_keeps_init_lifetime(struct nat64s_env *env) {
-	// Short general timeout, long established one.
-	env->config->timeouts.timeout = 30;
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	dataplane_ut_set_time_ns(env->ut, 3500000000000ull);
@@ -2012,7 +2849,7 @@ test_client_ack_keeps_init_lifetime(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the client's ACK must be translated");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the session is gone, as one the remote
+	// Past the transitory timeout the session is gone, as one the remote
 	// never answered.
 	dataplane_ut_set_time_ns(
 		env->ut, 3500000000000ull + 60ull * 1000000000ull
@@ -2029,7 +2866,7 @@ test_client_ack_keeps_init_lifetime(struct nat64s_env *env) {
 	TEST_ASSERT(dropped, "the reply to an expired session must be dropped");
 
 	// Restore the suite's timeouts.
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -2037,11 +2874,11 @@ test_client_ack_keeps_init_lifetime(struct nat64s_env *env) {
 // Only the remote's SYN establishes a session (RFC 6146 3.5.2.2).
 //
 // The remote's refusal of the connection, a reset carrying an ACK, is
-// forwarded but leaves the session on the general timeout.
+// forwarded but leaves the session on the transitory timeout.
 static int
 test_remote_reset_does_not_establish(struct nat64s_env *env) {
-	// Short general timeout, long established one.
-	env->config->timeouts.timeout = 30;
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	dataplane_ut_set_time_ns(env->ut, 3600000000000ull);
@@ -2069,7 +2906,7 @@ test_remote_reset_does_not_establish(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the remote's reset must be translated");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the session is gone, as one the remote
+	// Past the transitory timeout the session is gone, as one the remote
 	// never answered with a SYN.
 	dataplane_ut_set_time_ns(
 		env->ut, 3600000000000ull + 60ull * 1000000000ull
@@ -2081,12 +2918,12 @@ test_remote_reset_does_not_establish(struct nat64s_env *env) {
 	TEST_ASSERT_NULL(
 		out,
 		"a session the remote answered without a SYN must keep the "
-		"general timeout"
+		"transitory timeout"
 	);
 	TEST_ASSERT(dropped, "the reply to an expired session must be dropped");
 
 	// Restore the suite's timeouts.
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -2126,6 +2963,75 @@ nat64s_test_latch(fwtable_t *table, uint64_t now, const void *key) {
 	if (lock != NULL) {
 		rwlock_read_unlock(lock);
 	}
+	return TEST_SUCCESS;
+}
+
+// Latch the closing halves of the entry a key names in one of the
+// session tables, by hand.
+//
+// That is the half-state a FIN of the session's other side leaves between
+// another packet's lookup and its insert, which one worker cannot produce
+// by interleaving.
+static int
+nat64s_test_latch_close(
+	fwtable_t *table,
+	uint64_t now,
+	const void *key,
+	bool lan_closed,
+	bool wan_closed
+) {
+	void *found = NULL;
+	rwlock_t *lock = NULL;
+	bool from_stale = false;
+	TEST_ASSERT(
+		fwtable_lookup(table, now, key, &found, &lock, &from_stale) >=
+			0,
+		"the entry to latch must exist"
+	);
+	((struct nat64state_value *)found)->lan_closed = lan_closed;
+	((struct nat64state_value *)found)->wan_closed = wan_closed;
+	if (lock != NULL) {
+		rwlock_read_unlock(lock);
+	}
+	return TEST_SUCCESS;
+}
+
+// Check that a session table holds a live entry under the key which
+// records the given closing halves.
+static int
+nat64s_test_assert_close(
+	fwtable_t *table,
+	uint64_t now,
+	const void *key,
+	bool lan_closed,
+	bool wan_closed
+) {
+	void *found = NULL;
+	rwlock_t *lock = NULL;
+	bool from_stale = false;
+	bool live =
+		fwtable_lookup(table, now, key, &found, &lock, &from_stale) >=
+		0;
+	struct nat64state_value value = {0};
+	if (live) {
+		value = *(const struct nat64state_value *)found;
+	}
+	if (lock != NULL) {
+		rwlock_read_unlock(lock);
+	}
+	TEST_ASSERT(live, "the entry must be live");
+	TEST_ASSERT_EQUAL(
+		value.lan_closed,
+		lan_closed,
+		"the entry must record the client's close as %d",
+		lan_closed
+	);
+	TEST_ASSERT_EQUAL(
+		value.wan_closed,
+		wan_closed,
+		"the entry must record the remote's close as %d",
+		wan_closed
+	);
 	return TEST_SUCCESS;
 }
 
@@ -2217,11 +3123,11 @@ nat64s_test_wan_key(uint16_t allocated_port) {
 // session as not established, refreshes on the established timeout.
 //
 // Otherwise the session ages out as one the remote never answered: past
-// the general timeout neither side's packet would find it.
+// the transitory timeout neither side's packet would find it.
 static int
 test_latched_wan_entry_holds_client_refresh(struct nat64s_env *env) {
-	// Short general timeout, long established one.
-	env->config->timeouts.timeout = 30;
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	const uint64_t base = 3700000000000ull;
@@ -2259,7 +3165,7 @@ test_latched_wan_entry_holds_client_refresh(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the client's ACK must be translated");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the client's entry still stands on its
+	// Past the transitory timeout the client's entry still stands on its
 	// own, then the remote's on its own.
 	dataplane_ut_set_time_ns(env->ut, base + 60 * sec);
 	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2023, &in), "build failed");
@@ -2267,7 +3173,7 @@ test_latched_wan_entry_holds_client_refresh(struct nat64s_env *env) {
 	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
 		!dropped,
-		"the client's entry must outlive the general timeout once "
+		"the client's entry must outlive the transitory timeout once "
 		"established"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
@@ -2279,12 +3185,13 @@ test_latched_wan_entry_holds_client_refresh(struct nat64s_env *env) {
 	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
 		!dropped,
-		"the session must outlive the general timeout once established"
+		"the session must outlive the transitory timeout once "
+		"established"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
 	// Restore the suite's timeouts.
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -2292,13 +3199,13 @@ test_latched_wan_entry_holds_client_refresh(struct nat64s_env *env) {
 // A return packet that finds the lan entry latched, though it read the
 // session as not established, refreshes it on the established timeout.
 //
-// Otherwise the client's entry dies with the general timeout while the
+// Otherwise the client's entry dies with the transitory timeout while the
 // session is established, and the client's next packet is dropped as a
 // new flow.
 static int
 test_latched_lan_entry_holds_return_refresh(struct nat64s_env *env) {
-	// Short general timeout, long established one.
-	env->config->timeouts.timeout = 30;
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	const uint64_t base = 3800000000000ull;
@@ -2339,36 +3246,36 @@ test_latched_lan_entry_holds_return_refresh(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the remote's ACK must be translated");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Past the general timeout the client's ACK still finds its entry.
+	// Past the transitory timeout the client's ACK still finds its entry.
 	dataplane_ut_set_time_ns(env->ut, base + 60 * sec);
 	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2024, &in), "build failed");
 	nat64s_test_set_tcp_flags(in, RTE_TCP_ACK_FLAG);
 	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
 		!dropped,
-		"the client's entry must outlive the general timeout once the "
+		"the client's entry must outlive the transitory timeout once "
+		"the "
 		"session is established"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
 	// Restore the suite's timeouts.
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
-
 // A session outlives the client's silence: return traffic alone keeps
 // the client's entry alive.
 //
-// A client that stayed quiet past the general timeout still finds its
+// A client that stayed quiet past the transitory timeout still finds its
 // session, instead of being taken for a new flow and dropped by the
 // SYN-only rule.
 static int
 test_return_traffic_keeps_lan_entry(struct nat64s_env *env) {
-	// A short general timeout, so the lan entry would expire inside
+	// A short transitory timeout, so the lan entry would expire inside
 	// this test without the refresh; the established one is long, so
 	// the session itself stays live.
-	env->config->timeouts.timeout = 30;
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	// A fresh client port, so this test does not disturb the suite's
@@ -2402,7 +3309,7 @@ test_return_traffic_keeps_lan_entry(struct nat64s_env *env) {
 	TEST_ASSERT(!dropped, "the SYN-ACK must not be dropped");
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// The client stays silent. Well past the general timeout the remote
+	// The client stays silent. Well past the transitory timeout the remote
 	// is still sending, which is what keeps the session alive.
 	TEST_ASSERT_SUCCESS(
 		nat64s_make_v4_reply(env, allocated, &in), "build failed"
@@ -2451,7 +3358,7 @@ test_return_traffic_keeps_lan_entry(struct nat64s_env *env) {
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -2976,7 +3883,7 @@ test_taken_top_port_wraps_to_window_start(struct nat64s_env *env) {
 	const struct nat64s_env_settings narrow = {
 		.port_lo = 2000,
 		.port_hi = 2003,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &narrow), "reconfigure failed"
@@ -3120,7 +4027,7 @@ test_taken_port_probes_within_source_parity(struct nat64s_env *env) {
 	const struct nat64s_env_settings narrow = {
 		.port_lo = 2000,
 		.port_hi = 2006,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &narrow), "reconfigure failed"
@@ -3190,7 +4097,7 @@ test_one_port_window_serves_the_parity_it_lacks(struct nat64s_env *env) {
 	const struct nat64s_env_settings top = {
 		.port_lo = 65535,
 		.port_hi = 65536,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &top), "reconfigure failed"
@@ -3241,7 +4148,7 @@ static int
 test_default_window_ends_with_last_port(struct nat64s_env *env) {
 	// A window left unset selects the default one.
 	const struct nat64s_env_settings full = {
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &full), "reconfigure failed"
@@ -3335,7 +4242,7 @@ test_ipv6_mtu_above_carried_is_held_down(struct nat64s_env *env) {
 	const struct nat64s_env_settings large = {
 		.port_lo = 1024,
 		.port_hi = 4096,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 		.mtu_ipv6 = 40000,
 	};
 	TEST_ASSERT_SUCCESS(
@@ -4511,7 +5418,7 @@ test_refused_translation_takes_no_session(struct nat64s_env *env) {
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
 	// A refused packet of an existing session does not keep it alive:
-	// past the general timeout without a translatable packet, the
+	// past the transitory timeout without a translatable packet, the
 	// session is gone.
 	const uint16_t live_port = 2116;
 	TEST_ASSERT_SUCCESS(
@@ -4551,7 +5458,7 @@ test_exhausted_window_drops_new_flow(struct nat64s_env *env) {
 	const struct nat64s_env_settings narrow = {
 		.port_lo = 2000,
 		.port_hi = 2004,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &narrow), "reconfigure failed"
@@ -4805,15 +5712,18 @@ test_unpaired_wan_entry_does_not_outlive_its_moment(struct nat64s_env *env) {
 	return TEST_SUCCESS;
 }
 
-// Timeouts left unset reach the dataplane unset, and each resolves to its
-// own default there: a TCP session the remote has answered lives for
-// hours, one that it has not lives for a minute.
+// Timeouts left unset reach the dataplane unset, and each resolves there
+// to the default of its own lifetime: an echo session lives a minute, a
+// TCP session the remote has not answered and one both ends have closed
+// four minutes, a UDP session five, and a TCP session the remote has
+// answered over two hours. Every flow has a twin probed just past its
+// default where the first is probed just short of it.
 static int
 test_default_timeouts_follow_each_knob(struct nat64s_env *env) {
 	const struct nat64s_env_settings defaults = {
 		.port_lo = 1024,
 		.port_hi = 4096,
-		.timeouts = {.timeout = 0, .tcp_established = 0},
+		.timeouts = {0},
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &defaults), "reconfigure failed"
@@ -4821,68 +5731,153 @@ test_default_timeouts_follow_each_knob(struct nat64s_env *env) {
 
 	const uint64_t base = 25000000000000ull;
 	const uint64_t sec = 1000000000ull;
-	struct packet *in = NULL;
-	struct packet *out = NULL;
-	bool dropped = false;
+	struct nat64s_test_session unanswered[2] = {0};
+	struct nat64s_test_session closed[2] = {0};
+	struct nat64s_test_session established[2] = {0};
+	struct nat64s_test_session datagram[2] = {0};
+	uint16_t echoed[2] = {0};
 
-	// Flow A is opened and answered with a SYN-ACK; flow B only opens.
-	dataplane_ut_set_time_ns(env->ut, base);
-	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2013, &in), "build failed");
-	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
-	TEST_ASSERT(!dropped, "the established flow's SYN must not be dropped");
-	TEST_ASSERT_NOT_NULL(out, "the established flow's SYN must translate");
-	struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
-		packet_to_mbuf(out),
-		struct rte_tcp_hdr *,
-		out->transport_header.offset
-	);
-	uint16_t established_port = rte_be_to_cpu_16(tcp->src_port);
-	rte_pktmbuf_free(packet_to_mbuf(out));
+	// Every flow opens at one instant; the twins differ in nothing but
+	// when they are probed.
+	for (int twin = 0; twin < 2; ++twin) {
+		TEST_ASSERT_SUCCESS(
+			nat64s_open_session(
+				env, base, 2030 + twin, &unanswered[twin]
+			),
+			"open"
+		);
+		TEST_ASSERT_SUCCESS(
+			nat64s_establish_session(
+				env, base, 2032 + twin, &established[twin]
+			),
+			"establish"
+		);
+		TEST_ASSERT_SUCCESS(
+			nat64s_open_udp(
+				env, base, 2034 + twin, &datagram[twin]
+			),
+			"open"
+		);
+		TEST_ASSERT_SUCCESS(
+			nat64s_open_echo(env, base, 2036 + twin, &echoed[twin]),
+			"open"
+		);
+		TEST_ASSERT_SUCCESS(
+			nat64s_establish_session(
+				env, base, 2038 + twin, &closed[twin]
+			),
+			"establish"
+		);
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				base,
+				&closed[twin],
+				true,
+				RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"the client's FIN must be translated"
+		);
+		TEST_ASSERT(
+			nat64s_send_segment_at(
+				env,
+				base,
+				&closed[twin],
+				false,
+				RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+			) == 1,
+			"the remote's FIN must be translated"
+		);
+	}
 
-	TEST_ASSERT_SUCCESS(
-		nat64s_make_v4_reply(env, established_port, &in), "build failed"
-	);
-	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
-	TEST_ASSERT(!dropped, "the SYN-ACK must not be dropped");
-	rte_pktmbuf_free(packet_to_mbuf(out));
-
-	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2014, &in), "build failed");
-	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	// A minute: the echo sessions part on either side of it.
 	TEST_ASSERT(
-		!dropped, "the unestablished flow's SYN must not be dropped"
+		nat64s_send_echo_reply_at(env, base + 59 * sec, echoed[0]) == 1,
+		"an echo session must live its default of a minute"
 	);
-	TEST_ASSERT_NOT_NULL(
-		out, "the unestablished flow's SYN must translate"
-	);
-	tcp = rte_pktmbuf_mtod_offset(
-		packet_to_mbuf(out),
-		struct rte_tcp_hdr *,
-		out->transport_header.offset
-	);
-	uint16_t unestablished_port = rte_be_to_cpu_16(tcp->src_port);
-	rte_pktmbuf_free(packet_to_mbuf(out));
-
-	// A minute in, the unestablished flow is gone.
-	dataplane_ut_set_time_ns(env->ut, base + 61 * sec);
-	TEST_ASSERT_SUCCESS(
-		nat64s_make_v4_reply(env, unestablished_port, &in),
-		"build failed"
-	);
-	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
-	TEST_ASSERT_NULL(
-		out, "an unestablished flow must expire after a minute"
-	);
-	TEST_ASSERT(dropped, "an unestablished flow's reply must be dropped");
-
-	// Two minutes in, the established one still answers.
-	dataplane_ut_set_time_ns(env->ut, base + 120 * sec);
-	TEST_ASSERT_SUCCESS(
-		nat64s_make_v4_reply(env, established_port, &in), "build failed"
-	);
-	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
 	TEST_ASSERT(
-		!dropped,
-		"an established flow must outlive the unestablished default"
+		nat64s_send_echo_reply_at(env, base + 61 * sec, echoed[1]) == 0,
+		"an echo session must expire after its default of a minute"
+	);
+
+	// Four minutes: the sessions the remote has not answered, and the
+	// ones both ends have closed.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 239 * sec,
+			&unanswered[0],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"an unanswered session must live its default of four minutes"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 239 * sec,
+			&closed[0],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"a closed session must live its default of four minutes"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 241 * sec,
+			&unanswered[1],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 0,
+		"an unanswered session must expire after its default of four "
+		"minutes"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 241 * sec,
+			&closed[1],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 0,
+		"a closed session must expire after its default of four minutes"
+	);
+
+	// Five minutes: the UDP sessions.
+	TEST_ASSERT(
+		nat64s_send_udp_at(
+			env, base + 299 * sec, &datagram[0], false
+		) == 1,
+		"a UDP session must live its default of five minutes"
+	);
+	TEST_ASSERT(
+		nat64s_send_udp_at(
+			env, base + 301 * sec, &datagram[1], false
+		) == 0,
+		"a UDP session must expire after its default of five minutes"
+	);
+
+	// Two hours and four minutes: the sessions the remote has answered.
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 7439 * sec,
+			&established[0],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"an established session must live its default"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 7441 * sec,
+			&established[1],
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 0,
+		"an established session must expire after its default"
 	);
 
 	TEST_ASSERT_SUCCESS(
@@ -4915,7 +5910,7 @@ test_well_known_prefix_refuses_non_global(struct nat64s_env *env) {
 	const struct nat64s_env_settings well_known = {
 		.port_lo = 1024,
 		.port_hi = 4096,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 		.well_known = true,
 	};
 	TEST_ASSERT_SUCCESS(
@@ -6334,7 +7329,7 @@ test_hairpin_error_reaches_the_peer(struct nat64s_env *env) {
 // one the remote has not answered.
 static int
 test_own_segment_through_hairpin_establishes_nothing(struct nat64s_env *env) {
-	env->config->timeouts.timeout = 30;
+	env->config->timeouts.tcp_transitory = 30;
 	env->config->timeouts.tcp_established = 300;
 
 	const uint64_t base = 13400000000000ull;
@@ -6390,7 +7385,7 @@ test_own_segment_through_hairpin_establishes_nothing(struct nat64s_env *env) {
 		dropped, "a client's own SYN must not establish its session"
 	);
 
-	env->config->timeouts.timeout = 300;
+	env->config->timeouts.tcp_transitory = 300;
 	env->config->timeouts.tcp_established = 300;
 	return TEST_SUCCESS;
 }
@@ -6444,13 +7439,17 @@ test_counters_registered(struct nat64s_env *env) {
 // The largest timeout a knob represents reaches the session whole.
 //
 // One configured with it still answers half a second short of it, on
-// either knob.
+// every knob.
 static int
 test_largest_timeout_kept_whole(struct nat64s_env *env) {
 	const struct nat64s_env_settings largest = {
 		.port_lo = 1024,
 		.port_hi = 4096,
-		.timeouts = {.timeout = 65535, .tcp_established = 65535},
+		.timeouts =
+			{.udp_timeout = 65535,
+			 .icmp_timeout = 65535,
+			 .tcp_established = 65535,
+			 .tcp_transitory = 65535},
 	};
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &largest), "reconfigure failed"
@@ -6499,7 +7498,41 @@ test_largest_timeout_kept_whole(struct nat64s_env *env) {
 	uint16_t unestablished_port = rte_be_to_cpu_16(tcp->src_port);
 	rte_pktmbuf_free(packet_to_mbuf(out));
 
-	// Half a second short of the largest timeout, both still answer.
+	// Flow C is established, then both ends close it.
+	struct nat64s_test_session closing = {0};
+	TEST_ASSERT_SUCCESS(
+		nat64s_establish_session(env, base, 2019, &closing), "establish"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base,
+			&closing,
+			true,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the client's FIN must be translated"
+	);
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base,
+			&closing,
+			false,
+			RTE_TCP_FIN_FLAG | RTE_TCP_ACK_FLAG
+		) == 1,
+		"the remote's FIN must be translated"
+	);
+
+	// A UDP session and an echo session go out as well.
+	struct nat64s_test_session datagram = {0};
+	TEST_ASSERT_SUCCESS(
+		nat64s_open_udp(env, base, 2020, &datagram), "open"
+	);
+	uint16_t echoed = 0;
+	TEST_ASSERT_SUCCESS(nat64s_open_echo(env, base, 2022, &echoed), "open");
+
+	// Half a second short of the largest timeout, all five still answer.
 	dataplane_ut_set_time_ns(env->ut, base + 65534 * sec + sec / 2);
 	TEST_ASSERT_SUCCESS(
 		nat64s_make_v4_reply(env, established_port, &in), "build failed"
@@ -6521,6 +7554,30 @@ test_largest_timeout_kept_whole(struct nat64s_env *env) {
 		"an unestablished session must live for the largest timeout"
 	);
 	rte_pktmbuf_free(packet_to_mbuf(out));
+
+	TEST_ASSERT(
+		nat64s_send_segment_at(
+			env,
+			base + 65534 * sec + sec / 2,
+			&closing,
+			false,
+			RTE_TCP_ACK_FLAG
+		) == 1,
+		"a closed session must live for the largest transitory timeout"
+	);
+
+	TEST_ASSERT(
+		nat64s_send_udp_at(
+			env, base + 65534 * sec + sec / 2, &datagram, false
+		) == 1,
+		"a UDP session must live for the largest UDP timeout"
+	);
+	TEST_ASSERT(
+		nat64s_send_echo_reply_at(
+			env, base + 65534 * sec + sec / 2, echoed
+		) == 1,
+		"an echo session must live for the largest ICMP timeout"
+	);
 
 	TEST_ASSERT_SUCCESS(
 		nat64s_env_reconfigure(env, &nat64s_suite_settings),
@@ -6957,7 +8014,7 @@ test_error_from_unroutable_source_refused(struct nat64s_env *env) {
 	const struct nat64s_env_settings well_known = {
 		.port_lo = 1024,
 		.port_hi = 4096,
-		.timeouts = {.timeout = 300, .tcp_established = 300},
+		.timeouts = NAT64S_TEST_TIMEOUTS,
 		.well_known = true,
 	};
 	TEST_ASSERT_SUCCESS(
@@ -7121,6 +8178,269 @@ test_module_update_replaces_map_link(struct nat64s_env *env) {
 	return TEST_SUCCESS;
 }
 
+// A return packet's refresh of the client's half reads back a close of
+// that half which its lookup missed, and the half ages as one both ends
+// closed.
+//
+// A FIN lands in the client's half between the remote's lookup of its own
+// half and the refresh that follows it, a state one worker cannot produce
+// by interleaving, so it is latched by hand. Either the client's FIN sits
+// in the client's half alone, and the remote's FIN closes the other half;
+// or the remote's FIN sits in the client's half alone, the client's close
+// standing in both halves, and a plain segment of the remote's carries
+// the refresh. Either way the client's half then records both closes and
+// ages on the transitory timeout. Otherwise it keeps the established
+// timeout with both closes recorded, and the client's segments find a
+// closed session for hours.
+static int
+latched_close_read_back(struct nat64s_env *env, bool remote_close_missed) {
+	// Short transitory timeout, long established one.
+	env->config->timeouts.tcp_transitory = 30;
+	env->config->timeouts.tcp_established = 300;
+
+	// Past the last deadline any scenario before left in the shared map,
+	// the largest timeout after the latest refresh. The client's port lies
+	// inside the window and names the external port of its session: a
+	// flow of an earlier scenario, opened at a later instant on that
+	// port, would still hold it here, a deadline being absolute wherever
+	// the clock returns.
+	const uint64_t base = 100000000000000ull;
+	const uint64_t sec = 1000000000ull;
+	dataplane_ut_set_time_ns(env->ut, base);
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2024, &in), "build failed");
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the SYN must not be dropped");
+	struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
+		packet_to_mbuf(out),
+		struct rte_tcp_hdr *,
+		out->transport_header.offset
+	);
+	uint16_t allocated_port = rte_be_to_cpu_16(tcp->src_port);
+	rte_pktmbuf_free(packet_to_mbuf(out));
+
+	// The remote answers: the session is established.
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_reply(env, allocated_port, &in), "build failed"
+	);
+	nat64s_test_set_tcp_flags(in, RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the remote's SYN-ACK must be translated");
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	struct nat64state_lan_key lan_key = nat64s_test_lan_key(2024);
+	struct nat64state_wan_key wan_key = nat64s_test_wan_key(allocated_port);
+	fwtable_t *lan =
+		fwstate_map_nat64_object_lan_table(&env->map->cp_object);
+	fwtable_t *wan =
+		fwstate_map_nat64_object_wan_table(&env->map->cp_object);
+
+	// The FIN latched behind the remote's next lookup.
+	if (remote_close_missed) {
+		// The client's close stands in both halves, the remote's in
+		// the client's half alone.
+		TEST_ASSERT_SUCCESS(
+			nat64s_test_latch_close(
+				lan, base, &lan_key, true, true
+			),
+			"latch failed"
+		);
+		TEST_ASSERT_SUCCESS(
+			nat64s_test_latch_close(
+				wan, base, &wan_key, true, false
+			),
+			"latch failed"
+		);
+	} else {
+		// The client's close in the client's half alone.
+		TEST_ASSERT_SUCCESS(
+			nat64s_test_latch_close(
+				lan, base, &lan_key, true, false
+			),
+			"latch failed"
+		);
+	}
+
+	// The remote's segment: a FIN to close the other half, or a plain
+	// one when both closes are already latched.
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v4_reply(env, allocated_port, &in), "build failed"
+	);
+	uint8_t flags = RTE_TCP_ACK_FLAG;
+	if (!remote_close_missed) {
+		flags |= RTE_TCP_FIN_FLAG;
+	}
+	nat64s_test_set_tcp_flags(in, flags);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the remote's segment must be translated");
+	rte_pktmbuf_free(packet_to_mbuf(out));
+	TEST_ASSERT_SUCCESS(
+		nat64s_test_assert_close(lan, base, &lan_key, true, true),
+		"the client's half must record both closes"
+	);
+
+	// A minute on, past the transitory timeout, the client's half is
+	// gone: it aged as one both ends closed, not as one established, so
+	// the client's segment finds no session.
+	dataplane_ut_set_time_ns(env->ut, base + 60 * sec);
+	TEST_ASSERT_SUCCESS(nat64s_make_v6_syn(env, 2024, &in), "build failed");
+	nat64s_test_set_tcp_flags(in, RTE_TCP_ACK_FLAG);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(
+		dropped,
+		"a client's half both ends closed must expire on the "
+		"transitory "
+		"timeout, whichever close its refresh's lookup missed"
+	);
+
+	// Restore the suite's timeouts.
+	env->config->timeouts.tcp_transitory = 300;
+	env->config->timeouts.tcp_established = 300;
+	return TEST_SUCCESS;
+}
+
+// The client's FIN landed in the client's half behind the remote's
+// lookup, and the remote's FIN closes the other half: see
+// latched_close_read_back.
+static int
+test_latched_client_close_read_back_ends_the_established_lifetime(
+	struct nat64s_env *env
+) {
+	return latched_close_read_back(env, false);
+}
+
+// The remote's FIN landed in the client's half behind its own next
+// lookup, and a plain segment of the remote's refreshes that half: see
+// latched_close_read_back.
+static int
+test_latched_remote_close_read_back_ends_the_established_lifetime(
+	struct nat64s_env *env
+) {
+	return latched_close_read_back(env, true);
+}
+
+// The configuration lock held by a thread of its own: the lock records
+// the thread that took it, so it is released where it was taken.
+struct lock_holder {
+	struct cp_config *cp_config;
+	sem_t held;
+	sem_t release;
+};
+
+static void *
+hold_the_configuration_lock(void *arg) {
+	struct lock_holder *holder = arg;
+	cp_config_lock(holder->cp_config);
+	sem_post(&holder->held);
+	sem_wait(&holder->release);
+	cp_config_unlock(holder->cp_config);
+	return NULL;
+}
+
+// One page of sessions read by a thread of its own, so a scenario can
+// tell whether the read waits.
+struct session_reader {
+	struct agent *agent;
+	uint64_t now;
+	int read;
+	int done;
+};
+
+static void *
+read_a_session_page(void *arg) {
+	struct session_reader *reader = arg;
+	struct nat64s_session sessions[8];
+	int64_t next = 0;
+	uint32_t limit = 0;
+	reader->read = nat64s_module_config_sessions(
+		reader->agent, "t0", 0, &limit, reader->now, 8, sessions, &next
+	);
+	__atomic_store_n(&reader->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+// A page of sessions is read under the configuration lock: with another
+// thread holding it the read waits, and reads whole once the lock is
+// released.
+//
+// The lock is what keeps a layer of the map allocated under the read:
+// every barrier a reclamation waits for takes it.
+static int
+test_sessions_page_waits_for_the_configuration_lock(struct nat64s_env *env) {
+	// Past the last deadline any scenario before left in the shared map,
+	// the largest timeout after the latest refresh, so the session
+	// refreshed now is the one live session.
+	dataplane_ut_set_time_ns(env->ut, 200000000000000ull);
+	// One session for the page to find.
+	struct packet *in = NULL;
+	struct packet *out = NULL;
+	bool dropped = false;
+	TEST_ASSERT_SUCCESS(
+		nat64s_make_v6_syn(env, CLIENT_PORT, &in), "build failed"
+	);
+	TEST_ASSERT_SUCCESS(nat64s_run(env, in, &out, &dropped), "run failed");
+	TEST_ASSERT(!dropped, "the SYN must not be dropped");
+	rte_pktmbuf_free(packet_to_mbuf(out));
+
+	struct lock_holder holder = {
+		.cp_config = ADDR_OF(&env->agent->cp_config),
+	};
+	TEST_ASSERT_EQUAL(sem_init(&holder.held, 0, 0), 0, "sem_init failed");
+	TEST_ASSERT_EQUAL(
+		sem_init(&holder.release, 0, 0), 0, "sem_init failed"
+	);
+	pthread_t holder_thread;
+	TEST_ASSERT_EQUAL(
+		pthread_create(
+			&holder_thread,
+			NULL,
+			hold_the_configuration_lock,
+			&holder
+		),
+		0,
+		"the lock holder must start"
+	);
+	TEST_ASSERT_EQUAL(
+		sem_wait(&holder.held), 0, "the lock holder must signal"
+	);
+
+	struct session_reader reader = {
+		.agent = env->agent,
+		.now = dataplane_ut_get_time_ns(env->ut),
+	};
+	pthread_t reader_thread;
+	TEST_ASSERT_EQUAL(
+		pthread_create(
+			&reader_thread, NULL, read_a_session_page, &reader
+		),
+		0,
+		"the reader must start"
+	);
+	// A read that took no lock would be over in microseconds.
+	usleep(100000);
+	TEST_ASSERT(
+		__atomic_load_n(&reader.done, __ATOMIC_ACQUIRE) == 0,
+		"the read must wait for the configuration lock"
+	);
+
+	TEST_ASSERT_EQUAL(sem_post(&holder.release), 0, "sem_post failed");
+	TEST_ASSERT_EQUAL(
+		pthread_join(holder_thread, NULL), 0, "the holder must end"
+	);
+	TEST_ASSERT_EQUAL(
+		pthread_join(reader_thread, NULL), 0, "the reader must end"
+	);
+	TEST_ASSERT_EQUAL(
+		reader.read,
+		1,
+		"the page must hold the session once the lock is released"
+	);
+	sem_destroy(&holder.held);
+	sem_destroy(&holder.release);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -7168,10 +8488,31 @@ main(void) {
 		res = test_reverse_syn_establishes(&env);
 	}
 	if (res == TEST_SUCCESS) {
+		res = test_half_close_keeps_established(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_full_close_goes_transitory(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_reset_parks_established_session(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_segment_after_reset_restores_lifetime(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_reset_leaves_unanswered_session_alone(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_syn_reopens_closed_session(&env);
+	}
+	if (res == TEST_SUCCESS) {
 		res = test_session_survives_refresh_window(&env);
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_session_expires(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_udp_session_translates(&env);
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_client_ack_keeps_init_lifetime(&env);
@@ -7329,7 +8670,20 @@ main(void) {
 		res = test_module_update_replaces_map_link(&env);
 	}
 	if (res == TEST_SUCCESS) {
+		res = test_latched_client_close_read_back_ends_the_established_lifetime(
+			&env
+		);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_latched_remote_close_read_back_ends_the_established_lifetime(
+			&env
+		);
+	}
+	if (res == TEST_SUCCESS) {
 		res = test_unpaired_wan_entry_does_not_outlive_its_moment(&env);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_sessions_page_waits_for_the_configuration_lock(&env);
 	}
 
 	nat64s_env_fini(&env);
