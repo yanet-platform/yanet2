@@ -191,6 +191,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/dataplane"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -549,6 +550,59 @@ func (m *Harness) SetWorkerCounter(worker int, name string, value uint64) error 
 		C.uint64_t(value),
 	); rc != 0 {
 		return fmt.Errorf("failed to set worker %d counter %q", worker, name)
+	}
+	return nil
+}
+
+// ProbePrepare overrides the prepared buffer size and the context
+// commit hook a loaded module type declared: the hook becomes a recording
+// one, or none without record.
+//
+// The generations published from then on give each context of the type a
+// buffer of the size; the recording hook's calls are read with
+// PrepareCalls. An error is returned when the dataplane loaded no module
+// type of the name.
+func (m *Harness) ProbePrepare(module string, preparedSize uint64, record bool) error {
+	cModule := C.CString(module)
+	defer C.free(unsafe.Pointer(cModule))
+	cRecord := C.int(0)
+	if record {
+		cRecord = 1
+	}
+	if C.dataplane_ut_module_prepare_probe(m.ptr, cModule, C.uint64_t(preparedSize), cRecord) != 0 {
+		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
+	}
+	return nil
+}
+
+// PrepareCalls returns the calls of the prepare probe's recording hook in
+// this harness, in call order, as offsets of the harness storage.
+//
+// An error is returned when the probe's log lost a call.
+func (m *Harness) PrepareCalls() ([]helperproto.PrepareCall, error) {
+	var calls [C.DATAPLANE_UT_PREPARE_LOG_SIZE]C.struct_dataplane_ut_prepare_call
+	count := C.dataplane_ut_prepare_calls(m.ptr, &calls[0], C.size_t(len(calls)))
+	if count < 0 {
+		return nil, errors.New("the prepare probe's log lost a call")
+	}
+	out := make([]helperproto.PrepareCall, count)
+	for idx := range out {
+		out[idx] = helperproto.PrepareCall{
+			ModuleEctx: uint64(calls[idx].module_ectx),
+			Module:     uint64(calls[idx].cp_module),
+			Buffer:     uint64(calls[idx].buffer),
+		}
+	}
+	return out, nil
+}
+
+// Reassign runs the assignment pass of the published generation again,
+// under the round lock, as its delivery ran it.
+//
+// An error is returned when no generation is published.
+func (m *Harness) Reassign() error {
+	if C.dataplane_ut_reassign(m.ptr) != 0 {
+		return errors.New("no generation is published")
 	}
 	return nil
 }

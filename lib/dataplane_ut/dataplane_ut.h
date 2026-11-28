@@ -153,6 +153,53 @@ dataplane_ut_set_worker_counter(
 	uint64_t value
 );
 
+// One call of the prepare probe's recording hook: the module context, its
+// configuration and the prepared buffer the hook was handed, as offsets of
+// the harness storage.
+struct dataplane_ut_prepare_call {
+	uint64_t module_ectx;
+	uint64_t cp_module;
+	uint64_t buffer;
+};
+
+// The calls the prepare probe's log holds; a call past them is lost.
+#define DATAPLANE_UT_PREPARE_LOG_SIZE 64
+
+// Probe the per-context prepare pass of a loaded module type.
+//
+// Overrides the prepared buffer size and the execution-context commit hook
+// the type's constructor declared: the hook becomes a recording one, or
+// none when record is zero. The generations published from then on give
+// each context of the type a buffer of the size, and every call of the
+// recording hook is logged for the reader below. Returns 0, or -1 when the
+// dataplane loaded no module type of the name.
+int
+dataplane_ut_module_prepare_probe(
+	struct dataplane_ut *ut,
+	const char *module,
+	uint64_t prepared_size,
+	int record
+);
+
+// Copy the logged calls of the recording hook in this harness, in call
+// order, into calls.
+//
+// Returns how many were logged, or -1 when the log lost a call or holds
+// more than capacity.
+int
+dataplane_ut_prepare_calls(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_prepare_call *calls,
+	size_t capacity
+);
+
+// Run the assignment pass of the published generation again, under the
+// round lock, as its delivery ran it, with the generation pinned.
+//
+// Returns 0, or -1 when no generation is published.
+int
+dataplane_ut_reassign(struct dataplane_ut *ut);
+
 // Run one pipeline round on worker_idx with the given input.
 //
 // input is drained to empty on return; result->output and result->drop
