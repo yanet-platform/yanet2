@@ -51,8 +51,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 )
@@ -86,18 +86,18 @@ type datasetRule struct {
 func datasetActionKind(t testing.TB, kind string) uint32 {
 	switch kind {
 	case "ACTION_KIND_PASS":
-		return uint32(cacl.ActionAllow)
+		return uint32(aclshm.ActionAllow)
 	case "ACTION_KIND_DENY":
-		return uint32(cacl.ActionDeny)
+		return uint32(aclshm.ActionDeny)
 	case "ACTION_KIND_COUNT":
-		return uint32(cacl.ActionCount)
+		return uint32(aclshm.ActionCount)
 	case "ACTION_KIND_CHECK_STATE", "ACTION_KIND_CREATE_STATE":
 		// Stateful actions are neutralized: the benchmark recycles one
 		// packet list across rounds and wires no state backend, so
 		// per-round state traffic would only distort the measurement.
-		return uint32(cacl.ActionCount)
+		return uint32(aclshm.ActionCount)
 	case "ACTION_KIND_LOG":
-		return uint32(cacl.ActionLog)
+		return uint32(aclshm.ActionLog)
 	default:
 		t.Fatalf("unknown action kind %q", kind)
 		return 0
@@ -124,15 +124,15 @@ func datasetNet6(t testing.TB, s string) xnetip.BiContiguous {
 	return typed
 }
 
-func convertDatasetRule(t testing.TB, raw datasetRule) cacl.ACLRule {
-	rule := cacl.ACLRule{
+func convertDatasetRule(t testing.TB, raw datasetRule) aclshm.ACLRule {
+	rule := aclshm.ACLRule{
 		Counter:  raw.Counter,
 		Fragment: filter.Fragment(raw.Fragment.Kind),
 	}
 	for _, action := range raw.Actions {
 		rule.Actions = append(
 			rule.Actions,
-			cacl.ACLAction{Kind: datasetActionKind(t, action.Kind)},
+			aclshm.ACLAction{Kind: datasetActionKind(t, action.Kind)},
 		)
 	}
 	for _, device := range raw.Devices {
@@ -179,14 +179,14 @@ func convertDatasetRule(t testing.TB, raw datasetRule) cacl.ACLRule {
 	return rule
 }
 
-func loadDatasetRules(t testing.TB, path string) []cacl.ACLRule {
+func loadDatasetRules(t testing.TB, path string) []aclshm.ACLRule {
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var doc struct {
 		Rules []datasetRule `json:"rules"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &doc))
-	rules := make([]cacl.ACLRule, 0, len(doc.Rules))
+	rules := make([]aclshm.ACLRule, 0, len(doc.Rules))
 	for _, raw := range doc.Rules {
 		rules = append(rules, convertDatasetRule(t, raw))
 	}
@@ -236,7 +236,7 @@ func randomNet4(r *rand.Rand) xnetip.Contiguous[xnetip.Network4] {
 // the vast majority are IPv6 rules with port constraints, sources are
 // far more diverse than destinations, prefixes nest inside a small set
 // of supernets, and a catch-all deny terminates the set.
-func generateDatasetRules(count int) []cacl.ACLRule {
+func generateDatasetRules(count int) []aclshm.ACLRule {
 	r := rand.New(rand.NewPCG(42, 0))
 
 	supernets := make([]netip.Addr, 64)
@@ -279,19 +279,19 @@ func generateDatasetRules(count int) []cacl.ACLRule {
 		return datasetProtoUDP
 	}
 
-	action := func() []cacl.ACLAction {
+	action := func() []aclshm.ACLAction {
 		if r.IntN(100) < 70 {
-			return []cacl.ACLAction{{Kind: uint32(cacl.ActionAllow)}}
+			return []aclshm.ACLAction{{Kind: uint32(aclshm.ActionAllow)}}
 		}
-		return []cacl.ACLAction{
-			{Kind: uint32(cacl.ActionCount)},
-			{Kind: uint32(cacl.ActionDeny)},
+		return []aclshm.ACLAction{
+			{Kind: uint32(aclshm.ActionCount)},
+			{Kind: uint32(aclshm.ActionDeny)},
 		}
 	}
 
-	rules := make([]cacl.ACLRule, 0, count+1)
+	rules := make([]aclshm.ACLRule, 0, count+1)
 	for idx := range count {
-		rule := cacl.ACLRule{
+		rule := aclshm.ACLRule{
 			Counter:     fmt.Sprintf("dataset_%d", idx),
 			Actions:     action(),
 			ProtoRanges: []filter.ProtoRange{proto()},
@@ -327,11 +327,11 @@ func generateDatasetRules(count int) []cacl.ACLRule {
 		rules = append(rules, rule)
 	}
 
-	rules = append(rules, cacl.ACLRule{
+	rules = append(rules, aclshm.ACLRule{
 		Counter: "dataset_catch_all",
-		Actions: []cacl.ACLAction{
-			{Kind: uint32(cacl.ActionCount)},
-			{Kind: uint32(cacl.ActionDeny)},
+		Actions: []aclshm.ACLAction{
+			{Kind: uint32(aclshm.ActionCount)},
+			{Kind: uint32(aclshm.ActionDeny)},
 		},
 		Src4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -472,7 +472,7 @@ func hostInNet(network flowNet, hostBits int) net.IP {
 // cells the way mixed real traffic does. Uniform sampling over rules is
 // a worst-case-ish cache workload — real traffic is more skewed.
 func synthesizeDatasetPackets(
-	tb testing.TB, rules []cacl.ACLRule, limit int,
+	tb testing.TB, rules []aclshm.ACLRule, limit int,
 ) []gopacket.Packet {
 	type flowSeed struct {
 		src flowNet
@@ -576,7 +576,7 @@ func synthesizeDatasetPackets(
 // synthesized production-shaped set.
 func datasetBenchRules(
 	b *testing.B,
-) ([]cacl.ACLRule, datasize.ByteSize, datasize.ByteSize, error) {
+) ([]aclshm.ACLRule, datasize.ByteSize, datasize.ByteSize, error) {
 	if path := os.Getenv("ACL_DATASET_RULES"); path != "" {
 		rules := loadDatasetRules(b, path)
 		return rules, 24 * datasize.GB, 16 * datasize.GB, nil
@@ -597,7 +597,7 @@ func datasetBenchRules(
 // datasetBenchPackets resolves the benchmark traffic: a real capture
 // from ACL_DATASET_PCAP or flows synthesized from the ruleset.
 func datasetBenchPackets(
-	b *testing.B, rules []cacl.ACLRule,
+	b *testing.B, rules []aclshm.ACLRule,
 ) ([]gopacket.Packet, error) {
 	if path := os.Getenv("ACL_DATASET_PCAP"); path != "" {
 		return loadDatasetPackets(path, 4096)
@@ -749,7 +749,7 @@ var (
 // production. The remaining replayed devices deliberately stay
 // rule-free: in the production dump they carry traffic but no rules,
 // so their share of the replay exercises the genuine no-match path.
-func assignDatasetTopoDevices(rules []cacl.ACLRule) {
+func assignDatasetTopoDevices(rules []aclshm.ACLRule) {
 	ruleBearing := []filter.Device{
 		{Name: "lp.kni0.1619"},
 		{Name: "lp.kni0.1600"},

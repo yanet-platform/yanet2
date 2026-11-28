@@ -9,8 +9,8 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
 )
 
@@ -71,7 +71,7 @@ func TestACL_FWStateAgentSharing_TypedDestroyIsolatedPerModule(t *testing.T) {
 	// An ACL update on the shared agent must not touch anything but its
 	// own acl modules: destruction runs only through each owner's own
 	// free path.
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

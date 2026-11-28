@@ -5,6 +5,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // backend is the production Backend implementation backed by *ffi.Agent.
@@ -19,7 +20,7 @@ func NewBackend(agent *ffi.Agent) Backend {
 
 func (m *backend) NewModule(
 	name string,
-	rules []cacl.ACLRule,
+	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (ModuleHandle, error) {
 	handle, err := cacl.NewModuleConfig(

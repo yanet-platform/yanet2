@@ -14,7 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // udpSubtypeZeroProto matches the zero subtype of UDP only: a UDP
@@ -45,8 +45,8 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		udpSubtypeZeroProto,
 	)
-	deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
-	rules := []cacl.ACLRule{
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	rules := []aclshm.ACLRule{
 		deny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -110,8 +110,8 @@ func TestACL_UDPSubtypeZeroMixedTCP(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		udpTcpMixedProto,
 	)
-	deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
-	rules := []cacl.ACLRule{
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	rules := []aclshm.ACLRule{
 		deny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

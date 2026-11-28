@@ -14,6 +14,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // MaxActions is the capacity of the C per-rule action storage.
@@ -37,7 +38,7 @@ type ModuleConfig struct {
 func NewModuleConfig(
 	agent *ffi.Agent,
 	name string,
-	rules []ACLRule,
+	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (*ModuleConfig, error) {
 	pinner := &runtime.Pinner{}
@@ -45,7 +46,7 @@ func NewModuleConfig(
 
 	cRules := make([]C.struct_acl_rule, len(rules))
 	for idx, rule := range rules {
-		cRules[idx] = rule.cBuild(pinner)
+		cRules[idx] = cBuildRule(&rule, pinner)
 	}
 
 	var cRulesPtr *C.struct_acl_rule

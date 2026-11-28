@@ -1,4 +1,4 @@
-package cacl_test
+package aclshm_test
 
 import (
 	"testing"
@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 var wholePorts = filter.PortRanges{{From: 0, To: 65535}}
@@ -23,7 +23,7 @@ var (
 // byte sub-spans clamped at the protocol edges for the transport
 // leaves.
 func TestSplitProtoRanges(t *testing.T) {
-	split := cacl.SplitProtoRanges(filter.ProtoRanges{
+	split := aclshm.SplitProtoRanges(filter.ProtoRanges{
 		// Protos 1..3 with whole transport bytes.
 		{From: 1 << 8, To: 3<<8 | 0xff},
 		// TCP only, flags 0..0x3f.
@@ -35,19 +35,19 @@ func TestSplitProtoRanges(t *testing.T) {
 		{From: 58<<8 | 0x80, To: 58<<8 | 0xff},
 	})
 
-	assert.Equal(t, []cacl.LineRange{
+	assert.Equal(t, []aclshm.LineRange{
 		{From: 1, To: 3},
 		{From: 6, To: 6},
 		{From: 6, To: 17},
 		{From: 58, To: 58},
 	}, split.IpProto)
 
-	assert.Equal(t, []cacl.LineRange{
+	assert.Equal(t, []aclshm.LineRange{
 		{From: 0, To: 0x3f},
 		{From: 0x40, To: 0xff},
 	}, split.TCPFlags)
 
-	assert.Equal(t, []cacl.LineRange{
+	assert.Equal(t, []aclshm.LineRange{
 		{From: 0, To: 0xff},
 		{From: 0x80, To: 0xff},
 	}, split.ICMPTypes)
@@ -75,13 +75,13 @@ func TestRulePathMembership(t *testing.T) {
 		protos   filter.ProtoRanges
 		srcPorts filter.PortRanges
 		fragment filter.Fragment
-		want     cacl.PathFlags
+		want     aclshm.PathFlags
 	}{
 		{
 			name:     "whole_byte_full_ports_is_plain",
 			protos:   filter.ProtoRanges{{From: 0, To: 0xffff}},
 			srcPorts: wholePorts,
-			want:     cacl.PathFlags{Plain: true},
+			want:     aclshm.PathFlags{Plain: true},
 		},
 		{
 			// The empty authored set is the wildcard the line
@@ -90,7 +90,7 @@ func TestRulePathMembership(t *testing.T) {
 			name:     "no_proto_ranges_full_ports_is_plain",
 			protos:   filter.ProtoRanges{},
 			srcPorts: wholePorts,
-			want:     cacl.PathFlags{Plain: true},
+			want:     aclshm.PathFlags{Plain: true},
 		},
 		{
 			// A port restriction keeps the wildcard rule off the
@@ -99,23 +99,23 @@ func TestRulePathMembership(t *testing.T) {
 			name:     "no_proto_ranges_partial_ports_matches_nothing",
 			protos:   filter.ProtoRanges{},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     cacl.PathFlags{},
+			want:     aclshm.PathFlags{},
 		},
 		{
 			name:     "whole_byte_partial_ports_is_tcp",
 			protos:   filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     cacl.PathFlags{TCP: true},
+			want:     aclshm.PathFlags{TCP: true},
 		},
 		{
 			name:   "udp_zero_subtype_partial_span_is_udp",
 			protos: filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 0x7f}},
-			want:   cacl.PathFlags{UDP: true},
+			want:   aclshm.PathFlags{UDP: true},
 		},
 		{
 			name:   "udp_subtype_without_zero_matches_nothing",
 			protos: filter.ProtoRanges{{From: 17<<8 | 0x40, To: 17<<8 | 0x7f}},
-			want:   cacl.PathFlags{},
+			want:   aclshm.PathFlags{},
 		},
 		{
 			name: "mixed_udp_zero_and_tcp_whole_keeps_plain",
@@ -123,7 +123,7 @@ func TestRulePathMembership(t *testing.T) {
 				{From: 17 << 8, To: 17 << 8},
 				filter.NewProtoRange(6, filter.AnySubtype()),
 			},
-			want: cacl.PathFlags{
+			want: aclshm.PathFlags{
 				Plain: true, TCP: true, UDP: true,
 			},
 		},
@@ -131,17 +131,17 @@ func TestRulePathMembership(t *testing.T) {
 			name:     "icmp_partial_ports_stays_out",
 			protos:   filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     cacl.PathFlags{},
+			want:     aclshm.PathFlags{},
 		},
 		{
 			name:   "icmp_whole_span_whole_byte_is_plain",
 			protos: filter.ProtoRanges{{From: 1 << 8, To: 58<<8 | 0xff}},
-			want:   cacl.PathFlags{Plain: true},
+			want:   aclshm.PathFlags{Plain: true},
 		},
 		{
 			name:   "icmp_partial_type_span_is_icmp",
 			protos: filter.ProtoRanges{{From: 1 << 8, To: 1<<8 | 0x7f}},
-			want:   cacl.PathFlags{ICMP: true},
+			want:   aclshm.PathFlags{ICMP: true},
 		},
 		{
 			name: "mixed_whole_icmp_and_partial_udp_keeps_plain",
@@ -149,7 +149,7 @@ func TestRulePathMembership(t *testing.T) {
 				{From: 1 << 8, To: 1<<8 | 0xff},
 				{From: 17 << 8, To: 17<<8 | 0x7f},
 			},
-			want: cacl.PathFlags{
+			want: aclshm.PathFlags{
 				Plain: true, UDP: true, ICMP: true,
 			},
 		},
@@ -163,7 +163,7 @@ func TestRulePathMembership(t *testing.T) {
 				tcpSyn,
 				greWhole,
 			},
-			want: cacl.PathFlags{Plain: true, TCP: true},
+			want: aclshm.PathFlags{Plain: true, TCP: true},
 		},
 		{
 			name: "mixed_tcp_syn_and_tcp_whole_is_plain_and_tcp",
@@ -171,7 +171,7 @@ func TestRulePathMembership(t *testing.T) {
 				tcpSyn,
 				filter.NewProtoRange(6, filter.AnySubtype()),
 			},
-			want: cacl.PathFlags{Plain: true, TCP: true},
+			want: aclshm.PathFlags{Plain: true, TCP: true},
 		},
 		{
 			name: "mixed_icmp_type_and_gre_is_plain_and_icmp",
@@ -179,7 +179,7 @@ func TestRulePathMembership(t *testing.T) {
 				filter.NewProtoRange(1, filter.ExactSubtype(8)),
 				greWhole,
 			},
-			want: cacl.PathFlags{Plain: true, ICMP: true},
+			want: aclshm.PathFlags{Plain: true, ICMP: true},
 		},
 		{
 			// A port restriction keeps the packets without ports
@@ -191,17 +191,17 @@ func TestRulePathMembership(t *testing.T) {
 				greWhole,
 			},
 			srcPorts: filter.PortRanges{{From: 100, To: 200}},
-			want:     cacl.PathFlags{TCP: true},
+			want:     aclshm.PathFlags{TCP: true},
 		},
 		{
 			name:     "fragment_constrained_whole_byte_is_plain",
 			protos:   filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
 			fragment: filter.FragmentFrag,
-			want:     cacl.PathFlags{Plain: true},
+			want:     aclshm.PathFlags{Plain: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := cacl.RulePathMembership(
+			got := aclshm.RulePathMembership(
 				tc.protos, tc.srcPorts, wholePorts, tc.fragment,
 			)
 			assert.Equal(t, tc.want, got)

@@ -35,8 +35,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 )
@@ -111,8 +111,8 @@ func setupACLBackend(
 func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action uint32) {
 	t.Helper()
 
-	rule := cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: action}},
+	rule := aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: action}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -125,7 +125,7 @@ func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action u
 		},
 		Fragment: filter.FragmentAny,
 	}
-	handle, err := backend.NewModule(name, []cacl.ACLRule{rule}, "", "")
+	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
@@ -141,7 +141,7 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 	const configName = "zw-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-test")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	// Register an ACL function whose single chain has weight 0, which the
 	// dataplane treats as fully disabled.
@@ -201,8 +201,8 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 
 	// The funcA function allows every matching UDP IPv4 packet.
 	// The funcB function then drops them all.
-	publishMatchAllACL(t, backend, aclA, cacl.ActionAllow)
-	publishMatchAllACL(t, backend, aclB, cacl.ActionDeny)
+	publishMatchAllACL(t, backend, aclA, aclshm.ActionAllow)
+	publishMatchAllACL(t, backend, aclB, aclshm.ActionDeny)
 
 	// Wire both single-chain functions into one pipeline in order.
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
@@ -270,7 +270,7 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 	const configName = "zw-dev-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-dev-test")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
 		Name: configName,
@@ -326,7 +326,7 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	const forwardName = configName + "-fwd"
 
 	h, agent, backend := setupACLBackend(t, "sp-dev-test", "forward")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	forwardBackend := forward.NewBackend(agent)
 	rule := cforward.ForwardRule{

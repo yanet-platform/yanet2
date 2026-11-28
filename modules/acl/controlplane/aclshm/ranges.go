@@ -1,4 +1,4 @@
-package cacl
+package aclshm
 
 import "github.com/yanet-platform/yanet2/common/go/filter"
 

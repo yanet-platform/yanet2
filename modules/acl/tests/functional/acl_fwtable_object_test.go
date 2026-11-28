@@ -14,8 +14,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/tests/functional/fwtable"
 	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 )
@@ -64,11 +64,11 @@ func setupACLFWTableHarnessSized(
 
 // checkStateDeny4Rule builds a rule that allows a packet only when its
 // reverse direction has state in the linked fwtable.
-func checkStateDeny4Rule() cacl.ACLRule {
-	return cacl.ACLRule{
-		Actions: []cacl.ACLAction{
-			{Kind: cacl.ActionCheckState},
-			{Kind: cacl.ActionDeny},
+func checkStateDeny4Rule() aclshm.ACLRule {
+	return aclshm.ACLRule{
+		Actions: []aclshm.ACLAction{
+			{Kind: aclshm.ActionCheckState},
+			{Kind: aclshm.ActionDeny},
 		},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -102,7 +102,7 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 	t.Cleanup(func() { _ = map6.Free() })
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -178,7 +178,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	t.Cleanup(func() { _ = map6.Free() })
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -247,7 +247,7 @@ func TestACL_FWTableObjectFallbackWithoutNames(t *testing.T) {
 	h, agent, backend := setupACLFWTableHarness(t)
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -286,7 +286,7 @@ func TestACL_FWTableObjectUnknownNameRejected(t *testing.T) {
 	_, _, backend := setupACLFWTableHarness(t)
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "no-such-map", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "no-such-map", "",
 	)
 	require.NoError(t, err, "construction only declares the link and must succeed")
 	t.Cleanup(func() { _ = handle.Free() })
@@ -320,7 +320,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	t.Cleanup(func() { _ = map6.Free() })
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -333,7 +333,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	require.Contains(t, err.Error(), "is linked by module")
 
 	unlinked, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unlinked.Free() })
