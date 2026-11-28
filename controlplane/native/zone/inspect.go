@@ -11,6 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 // Worker is one dataplane worker of an instance.
@@ -81,7 +82,8 @@ type ChainModule struct {
 	Name string `json:"name"`
 }
 
-// Agent is a control-plane agent registered in an instance.
+// Agent is a control-plane agent registered in an instance; its pid,
+// limit, generation and loaded entity count are its latest attachment's.
 type Agent struct {
 	Name              string `json:"name"`
 	Pid               int32  `json:"pid"`
@@ -91,6 +93,20 @@ type Agent struct {
 	// Superseded counts the earlier agents of the same name still
 	// holding memory.
 	Superseded int `json:"superseded"`
+	// Instances lists every attachment of the name still holding memory,
+	// the latest first, as cp_agent_info lists them.
+	Instances []AgentInstance `json:"instances"`
+}
+
+// AgentInstance is one attachment of an agent, as cp_agent_instance_info
+// reports it.
+type AgentInstance struct {
+	Pid         int32  `json:"pid"`
+	MemoryLimit uint64 `json:"memory_limit"`
+	Generation  uint64 `json:"generation"`
+	// FreeBytes is what the attachment's allocator still holds, so
+	// MemoryLimit less FreeBytes is what it uses.
+	FreeBytes uint64 `json:"free_bytes"`
 }
 
 // Workers returns the instance's workers (attach: trust).
@@ -254,8 +270,9 @@ func ownerName(item *layout.RegistryItem) string {
 	return ""
 }
 
-// Agents returns the agents registered in the instance, under the agent
-// registry lock (attach: trust).
+// Agents returns the agents registered in the instance with the memory
+// of each attachment, under the agent registry lock, as
+// yanet_get_cp_agent_list_info reads them (attach: trust).
 func (m *Instance) Agents() []Agent {
 	shm.LockSpin(&m.Cp.AgentLock.Locked)
 	defer shm.UnlockSpin(&m.Cp.AgentLock.Locked)
@@ -278,9 +295,15 @@ func (m *Instance) Agents() []Agent {
 			Generation:        agent.Gen,
 			LoadedEntityCount: atomic.LoadUint64(&agent.LoadedEntityCount),
 		}
-		for previous := agent.Prev.Get(); previous != nil; previous = previous.Prev.Get() {
-			entry.Superseded++
+		for attachment := agent; attachment != nil; attachment = attachment.Prev.Get() {
+			entry.Instances = append(entry.Instances, AgentInstance{
+				Pid:         attachment.Pid,
+				MemoryLimit: attachment.MemoryLimit,
+				Generation:  attachment.Gen,
+				FreeBytes:   uint64(shmalloc.FreeSize(&attachment.BlockAllocator)),
+			})
 		}
+		entry.Superseded = len(entry.Instances) - 1
 		agents = append(agents, entry)
 	}
 	return agents

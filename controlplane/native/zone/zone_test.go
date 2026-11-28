@@ -13,6 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -160,6 +161,12 @@ func Test_Storage_ReadsPublishedTopology(t *testing.T) {
 				Pid:         int32(os.Getpid()),
 				MemoryLimit: uint64(agentLimit),
 				Generation:  memory.AttachedAt,
+				Instances: []zone.AgentInstance{{
+					Pid:         int32(os.Getpid()),
+					MemoryLimit: uint64(agentLimit),
+					Generation:  memory.AttachedAt,
+					FreeBytes:   uint64(shmalloc.FreeSize(&memory.Owner.Agent.BlockAllocator)),
+				}},
 			}, agents[0])
 		}},
 		{"loaded entity count", func(t *testing.T) {
@@ -174,18 +181,64 @@ func Test_Storage_ReadsPublishedTopology(t *testing.T) {
 	}
 }
 
-// Test_Instance_AgentsCountsSuperseded verifies that an agent attached
-// again under its name reports the earlier one, which still holds
-// configurations, as superseded.
-func Test_Instance_AgentsCountsSuperseded(t *testing.T) {
-	memory := newPublished(t)
-	_, err := agent.Attach(memory.Instance, "native-demo", uint64(agentLimit))
-	require.NoError(t, err)
+// agentNamed returns the agent of the name the instance lists.
+func agentNamed(t *testing.T, instance *zone.Instance, name string) zone.Agent {
+	t.Helper()
+	for _, entry := range instance.Agents() {
+		if entry.Name == name {
+			return entry
+		}
+	}
+	require.Fail(t, "no agent of that name", name)
+	return zone.Agent{}
+}
 
-	agents := memory.Instance.Agents()
-	require.Len(t, agents, 1)
-	require.Equal(t, "native-demo", agents[0].Name)
-	require.Equal(t, 1, agents[0].Superseded)
+// Test_Instance_AgentsReportsAttachmentMemory verifies that a fresh
+// agent reports its whole limit free less what it allocated.
+func Test_Instance_AgentsReportsAttachmentMemory(t *testing.T) {
+	memory := newPublished(t)
+	fresh, err := agent.Attach(memory.Instance, "fresh", uint64(agentLimit))
+	require.NoError(t, err)
+	// The red zones fit the block, so it takes exactly one 4 KiB block.
+	const used = 4096
+	require.NotNil(t, shmalloc.ContextAlloc(&fresh.Agent.MemoryContext, used-2*shmalloc.RedZone))
+
+	require.Equal(t, []zone.AgentInstance{{
+		Pid:         int32(os.Getpid()),
+		MemoryLimit: uint64(agentLimit),
+		Generation:  memory.Generation(),
+		FreeBytes:   uint64(agentLimit) - used,
+	}}, agentNamed(t, memory.Instance, "fresh").Instances)
+}
+
+// Test_Instance_AgentsListsSupersededAttachments verifies that an agent
+// attached again under its name lists the earlier one, which still holds
+// configurations, as a superseded attachment with its own memory, after
+// the latest one.
+func Test_Instance_AgentsListsSupersededAttachments(t *testing.T) {
+	memory := newPublished(t)
+	_, err := agent.Attach(memory.Instance, "native-demo", uint64(2*agentLimit))
+	require.NoError(t, err)
+	earlierFree := uint64(shmalloc.FreeSize(&memory.Owner.Agent.BlockAllocator))
+	require.Less(t, earlierFree, uint64(agentLimit), "the earlier agent holds its configurations")
+
+	got := agentNamed(t, memory.Instance, "native-demo")
+
+	require.Equal(t, 1, got.Superseded)
+	require.Equal(t, []zone.AgentInstance{
+		{
+			Pid:         int32(os.Getpid()),
+			MemoryLimit: uint64(2 * agentLimit),
+			Generation:  memory.Generation(),
+			FreeBytes:   uint64(2 * agentLimit),
+		},
+		{
+			Pid:         int32(os.Getpid()),
+			MemoryLimit: uint64(agentLimit),
+			Generation:  memory.AttachedAt,
+			FreeBytes:   earlierFree,
+		},
+	}, got.Instances)
 }
 
 // Test_Generation_ModulesSkipsDeleted verifies that a module configuration

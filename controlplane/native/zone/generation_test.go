@@ -58,13 +58,7 @@ func newGenerationDataplane(t *testing.T) *nativetest.Dataplane {
 // memory.
 func superseded(t *testing.T, instance *zone.Instance, name string) int {
 	t.Helper()
-	for _, entry := range instance.Agents() {
-		if entry.Name == name {
-			return entry.Superseded
-		}
-	}
-	require.Fail(t, "no agent of that name", name)
-	return 0
+	return agentNamed(t, instance, name).Superseded
 }
 
 // restartAndRepublish publishes a blackhole configuration from an agent,
