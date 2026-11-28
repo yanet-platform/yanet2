@@ -21,6 +21,7 @@
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/pipeline/econtext.h"
+#include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
 
 // The versions a native attach expects, which become typed Go constants.
@@ -50,6 +51,19 @@ enum native_layout_allocator {
 	native_layout_memory_block_allocator_max_size =
 		MEMORY_BLOCK_ALLOCATOR_MAX_SIZE,
 	native_layout_asan_red_zone = ASAN_RED_ZONE,
+};
+
+// The values module configurations hold as their dataplane reads them: the
+// action codes of an ACL target and the index of an absent fwstate map
+// link.
+enum native_layout_modules {
+	native_layout_acl_action_allow = ACTION_ALLOW,
+	native_layout_acl_action_deny = ACTION_DENY,
+	native_layout_acl_action_count = ACTION_COUNT,
+	native_layout_acl_action_check_state = ACTION_CHECK_STATE,
+	native_layout_acl_action_create_state = ACTION_CREATE_STATE,
+	native_layout_acl_action_log = ACTION_LOG,
+	native_layout_acl_object_link_none = ACL_OBJECT_LINK_NONE,
 };
 
 int

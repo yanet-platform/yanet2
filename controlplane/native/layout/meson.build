@@ -94,10 +94,13 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'classify_attr_port',
     'classify_attr_ipfrag',
     'decap_module_config',
+    'acl_module_config',
+    'acl_target',
   ]
   # The enumerations of c/types.c that carry the values a native attach
-  # expects and the block allocator's geometry.
-  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator']
+  # expects, the block allocator's geometry and the module configurations'
+  # values.
+  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules']
   native_layout_dir = meson.current_source_dir()
 
   # Always stale: shmgen's own sources and the generated files are outside

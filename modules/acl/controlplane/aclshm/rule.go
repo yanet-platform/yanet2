@@ -1,5 +1,8 @@
-// Package aclshm holds the ACL rules the module's configurations are built
-// from, without cgo.
+// Package aclshm builds ACL module configurations in shared memory without
+// cgo, as the C ACL api does: the module header, the per-rule targets and
+// counters, the device and fwstate map links, and the classifiers and
+// filters of the l2, IPv4 and IPv6 paths the dataplane matches packets
+// through. It holds the rules the configurations are built from.
 package aclshm
 
 import (
