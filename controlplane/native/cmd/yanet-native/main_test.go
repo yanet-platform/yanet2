@@ -140,6 +140,7 @@ func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 	counters, err := pinned.Counters(nil)
 	pinned.Release()
 	require.NoError(t, err)
+	agents := instance.Agents()
 
 	var report Report
 	require.NoError(t, json.Unmarshal(inspect(t, path), &report))
@@ -190,11 +191,9 @@ func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 			}}, got.Functions)
 		}},
 		{"agents", func(t *testing.T) {
-			var names []string
-			for _, entry := range got.Agents {
-				names = append(names, entry.Name)
-			}
-			require.Equal(t, []string{"native-demo"}, names)
+			// The reader's own tests pin each attachment's memory.
+			require.Len(t, agents, 1)
+			require.Equal(t, agents, got.Agents)
 		}},
 		{"counters", func(t *testing.T) {
 			// The device and its two pipelines count; the reader's own
