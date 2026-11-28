@@ -20,6 +20,7 @@ var nativeKinds = []struct {
 	{cpconfig.ErrRepeated, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingObject, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingModule, cerrors.FailedPrecondition},
+	{cpconfig.ErrObjectLinked, cerrors.Busy},
 	{cpconfig.ErrInvalidName, cerrors.InvalidArgument},
 	{cpconfig.ErrStillReferenced, cerrors.ErrStillReferenced},
 	{shmalloc.ErrNoMemory, cerrors.ResourceExhausted},
