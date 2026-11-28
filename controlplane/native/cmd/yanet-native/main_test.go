@@ -88,8 +88,9 @@ func inspect(t *testing.T, path string) []byte {
 
 // Test_Inspector_ReportsPublishedTopology verifies that the command, run
 // as a separate process on a dataplane's storage, reports the instance,
-// module and object types, published generation, modules and objects,
-// agents, counters and dataplane time of the topology an agent published.
+// module and object types, published generation, modules, objects and
+// functions, agents, counters and dataplane time of the topology an agent
+// published.
 func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 	dataplane, path := keptDataplane(t, nativetest.Config{
 		Workers:     2,
@@ -109,6 +110,16 @@ func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 		modules = append(modules, module)
 	}
 	require.NoError(t, cpconfig.UpdateModules(instance, modules, deliver))
+	require.NoError(t, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
+		Name: "drop",
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 2,
+			Chain: cpconfig.ChainConfig{
+				Name:    "drop_chain",
+				Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "second"}},
+			},
+		}},
+	}}, deliver))
 	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{{Name: "input"}, {Name: "output"}}, deliver))
 	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
 		Name:   "port0",
@@ -168,6 +179,16 @@ func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 		{"published objects", func(t *testing.T) {
 			require.Equal(t, []zone.Object{{Type: "ring", Name: "events", Agent: "native-demo"}}, got.Objects)
 		}},
+		{"published functions", func(t *testing.T) {
+			require.Equal(t, []zone.Function{{
+				Name: "drop",
+				Chains: []zone.FunctionChain{{
+					Name:    "drop_chain",
+					Weight:  2,
+					Modules: []zone.ChainModule{{Type: "blackhole", Name: "second"}},
+				}},
+			}}, got.Functions)
+		}},
 		{"agents", func(t *testing.T) {
 			var names []string
 			for _, entry := range got.Agents {
@@ -202,7 +223,7 @@ func Test_Inspector_PrintsEmptyLists(t *testing.T) {
 
 	require.Len(t, report["instances"], 1)
 	instance := report["instances"][0]
-	for _, key := range []string{"dataplane_modules", "dataplane_objects", "modules", "objects", "agents", "counters"} {
+	for _, key := range []string{"dataplane_modules", "dataplane_objects", "modules", "objects", "functions", "agents", "counters"} {
 		require.Equal(t, []any{}, instance[key], key)
 	}
 }

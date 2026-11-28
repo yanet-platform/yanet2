@@ -60,6 +60,27 @@ type Object struct {
 	Agent string `json:"agent"`
 }
 
+// Function is a function a generation publishes, with its chains in
+// order.
+type Function struct {
+	Name   string          `json:"name"`
+	Chains []FunctionChain `json:"chains"`
+}
+
+// FunctionChain is a chain of a function with the weight its packets are
+// spread by and the modules it runs, in order.
+type FunctionChain struct {
+	Name    string        `json:"name"`
+	Weight  uint64        `json:"weight"`
+	Modules []ChainModule `json:"modules"`
+}
+
+// ChainModule names a module configuration a chain runs.
+type ChainModule struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
 // Agent is a control-plane agent registered in an instance.
 type Agent struct {
 	Name              string `json:"name"`
@@ -184,6 +205,44 @@ func (m *Generation) Objects() []Object {
 		})
 	}
 	return objects
+}
+
+// Functions returns the functions the generation publishes, in registry
+// order, as cp_config_gen_get_function reads them slot by slot (attach:
+// trust).
+//
+// A function no pipeline or device runs is reported too.
+func (m *Generation) Functions() []Function {
+	if m.Gen == nil {
+		return nil
+	}
+	var functions []Function
+	for _, item := range registry.Items(&m.Gen.FunctionRegistry.Registry) {
+		function := registry.Function(item)
+		chains := function.Chains(int(function.ChainCount))
+		entry := Function{
+			Name:   shm.String(function.Name[:]),
+			Chains: make([]FunctionChain, 0, len(chains)),
+		}
+		for idx := range chains {
+			chain := chains[idx].CpChain.Get()
+			modules := chain.Modules(int(chain.Length))
+			weighted := FunctionChain{
+				Name:    shm.String(chain.Name[:]),
+				Weight:  chains[idx].Weight,
+				Modules: make([]ChainModule, 0, len(modules)),
+			}
+			for moduleIdx := range modules {
+				weighted.Modules = append(weighted.Modules, ChainModule{
+					Type: shm.String(modules[moduleIdx].Type[:]),
+					Name: shm.String(modules[moduleIdx].Name[:]),
+				})
+			}
+			entry.Chains = append(entry.Chains, weighted)
+		}
+		functions = append(functions, entry)
+	}
+	return functions
 }
 
 // ownerName returns the name of the agent an entity belongs to, or an
