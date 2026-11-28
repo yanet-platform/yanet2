@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -105,13 +105,13 @@ func randomNet6Rules(seed uint64, count int) []classify.Net6Rule {
 // the address.
 func requireNet6MatchesReference(t *testing.T, block []byte, rules []classify.Net6Rule) *classify.Net6 {
 	t.Helper()
-	memory := classifytest.LayOut(block)
-	attr := classifytest.Alloc[layout.ClassifyAttrNet6](memory)
+	memory := layOut(block)
+	attr := alloc[layout.ClassifyAttrNet6](memory)
 	nets, err := classify.CompileNet6(rules, attr, &memory.Context, "net6")
 	require.NoError(t, err)
 
 	classes := classifytest.ReadNet6(attr)
-	err = classifytest.CheckStage(
+	err = checkStage(
 		nets.Stage(),
 		classifytest.Net6Keys(rules),
 		classes.Class,
@@ -173,8 +173,8 @@ func Test_CompileNet6_RefusesMaskHalvesThatAreNotPrefixes(t *testing.T) {
 			network := net6Network(0x2001_0db8_0000_0000, 64, 1, 64)
 			network.Mask[tc.hole] = 0
 			rules := []classify.Net6Rule{{Networks: []classify.Net6Network{net6Network(0x2001_0db8_0000_0000, 32, 0, 0)}}, {Networks: []classify.Net6Network{network}}}
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrNet6](memory)
+			memory := layOut(make([]byte, memorySize))
+			attr := alloc[layout.ClassifyAttrNet6](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
 			_, err := classify.CompileNet6(rules, attr, &memory.Context, "net6")
@@ -210,8 +210,8 @@ func Test_CompileNet6_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	rules := []classify.Net6Rule{{Networks: []classify.Net6Network{host}}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrNet6](memory)
+			memory := layOut(make([]byte, memorySize))
+			attr := alloc[layout.ClassifyAttrNet6](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -272,8 +272,8 @@ type net6Filter struct {
 // which requires every byte back.
 func commitNet6Filter(t *testing.T, rules []classify.Net6Rule) func(destination [16]byte) uint32 {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	filter := classifytest.Alloc[net6Filter](memory)
+	memory := layOut(make([]byte, memorySize))
+	filter := alloc[net6Filter](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	nets, err := classify.CompileNet6(rules, &filter.Dst, &memory.Context, "test_net6_dst")
 	require.NoError(t, err)
@@ -369,8 +369,8 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 	sourceRules := []classify.Net6Rule{{Networks: sources[:1]}, {Networks: sources[:1]}, {Networks: sources[1:]}}
 	destinationRules := []classify.Net6Rule{{Networks: destinations[:1]}, {Networks: destinations[1:]}, {Networks: destinations[:1]}}
 
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	filter := classifytest.Alloc[net6PairFilter](memory)
+	memory := layOut(make([]byte, memorySize))
+	filter := alloc[net6PairFilter](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	source, err := classify.CompileNet6(sourceRules, &filter.Src, &memory.Context, "test_net6_src")
 	require.NoError(t, err)
@@ -402,8 +402,8 @@ func Test_CompileNet6_SrcDst(t *testing.T) {
 // and leaves an attribute that held garbage zeroed.
 func Test_CompileNet6_FailedCompileZeroesAttr(t *testing.T) {
 	rules := []classify.Net6Rule{{Networks: []classify.Net6Network{net6Network(0x2000_0000_0000_0000, 16, 0, 8)}}}
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrNet6](memory)
+	memory := layOut(make([]byte, memorySize))
+	attr := alloc[layout.ClassifyAttrNet6](memory)
 	garbage := unsafe.Slice((*byte)(unsafe.Pointer(attr)), unsafe.Sizeof(*attr))
 	for idx := range garbage {
 		garbage[idx] = 0x5a

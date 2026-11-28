@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -82,11 +81,11 @@ type namesArtefacts struct {
 // pass, as context_names.c builds its composition, and returns the
 // memory, the artefacts carved from it and the allocator's free bytes
 // before the commits.
-func composeNames(t *testing.T) (*classifytest.Memory, *namesArtefacts, uintptr) {
+func composeNames(t *testing.T) (*testMemory, *namesArtefacts, uintptr) {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	free := shmalloc.FreeSize(&memory.Allocator)
-	artefacts := classifytest.Alloc[namesArtefacts](memory)
+	artefacts := alloc[namesArtefacts](memory)
 
 	devices, err := classify.CompileDevice(namesDeviceRules)
 	require.NoError(t, err)
@@ -134,7 +133,7 @@ func composeNames(t *testing.T) (*classifytest.Memory, *namesArtefacts, uintptr)
 }
 
 // rootChildren returns the names of the root context's children.
-func rootChildren(memory *classifytest.Memory) []string {
+func rootChildren(memory *testMemory) []string {
 	var names []string
 	for child := memory.Context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
 		names = append(names, shm.String(child.Name[:]))
@@ -166,7 +165,7 @@ func Test_LeafName_NoSiblingNameCollision(t *testing.T) {
 // leaf, so the leaf telling siblings apart survives and the cut stays
 // visible in the memory tree.
 func Test_LeafName_LongEntryNameCutsBeforeTheLeaf(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	entry := strings.Repeat("x", 2*len(layout.MemoryContext{}.Name)-1)
 
 	nets, err := classify.CompileNet4(nil)

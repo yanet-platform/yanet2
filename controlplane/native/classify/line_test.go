@@ -5,13 +5,14 @@ package classify_test
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -20,6 +21,23 @@ import (
 // memorySize is the size of a test's memory: the largest prefix tree a
 // random ruleset commits fits it.
 const memorySize = 16 << 20
+
+// lineKeys returns both ends of every elementary interval the ranges of
+// the rules cut a line domain of size points into, ascending.
+func lineKeys(rules []classify.LineRule, size uint32) []uint32 {
+	keys := []uint32{0, size - 1}
+	for _, rule := range rules {
+		for _, span := range rule.Ranges {
+			for _, key := range []uint32{span.From, span.From - 1, span.To, span.To + 1} {
+				if key < size {
+					keys = append(keys, key)
+				}
+			}
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
 
 // requireZeroed requires every byte of a value to be zero.
 func requireZeroed[T any](t *testing.T, value *T, what string) {
@@ -67,16 +85,16 @@ func randomLineRules(seed uint64, count int, size uint32) []classify.LineRule {
 // matching the point.
 func requireLineMatchesReference(t *testing.T, rules []classify.LineRule, size uint32) {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	line, err := classify.CompileLine(rules, size)
 	require.NoError(t, err)
 	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
 
 	classes := classifytest.Values(&memory.Line.Line)
 	require.Len(t, classes, int(size))
-	err = classifytest.CheckStage(
+	err = checkStage(
 		line.Stage(),
-		classifytest.LineKeys(rules, size),
+		lineKeys(rules, size),
 		func(point uint32) uint32 { return classes[point] },
 		func(rule int, point uint32) bool { return classifytest.LineMatches(rules[rule], point) },
 	)
@@ -120,7 +138,7 @@ func Test_LineCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
+			memory := layOut(make([]byte, memorySize))
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -136,7 +154,7 @@ func Test_LineCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 // attribute zeroes it and gives the allocator back every byte the commit
 // took.
 func Test_FreeLine_ReturnsEveryByte(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	free := shmalloc.FreeSize(&memory.Allocator)
 	line, err := classify.CompileLine(randomLineRules(1, 16, 0x10000), 0x10000)
 	require.NoError(t, err)

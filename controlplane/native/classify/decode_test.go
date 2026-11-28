@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -29,13 +29,13 @@ func Test_Decode_MapsEveryValueToTheFirstMemberRule(t *testing.T) {
 			lines, err := classify.CompileLine(randomLineRules(seed, random.IntN(40), 0x100), 0x100)
 			require.NoError(t, err)
 			stage := lines.Stage()
-			ruleGroups, groups := stage.RuleGroups(), classifytest.Groups(stage)
+			ruleGroups, groups := stage.RuleGroups(), stageGroups(stage)
 			members := make([]bool, len(ruleGroups))
 			for rule := range members {
 				members[rule] = random.IntN(4) != 0
 			}
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			line := classifytest.Alloc[layout.Vline](memory)
+			memory := layOut(make([]byte, memorySize))
+			line := alloc[layout.Vline](memory)
 			require.NoError(t, stage.Decode(members, line, &memory.Context, "rules"))
 
 			ruleMap := classifytest.Values(line)
@@ -60,8 +60,8 @@ func Test_Decode_MapsEveryValueToTheFirstMemberRule(t *testing.T) {
 func Test_Decode_RefusesMembersOfOtherRuleCount(t *testing.T) {
 	devices, err := classify.CompileDevice(randomDeviceRules(1, 4))
 	require.NoError(t, err)
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	line := classifytest.Alloc[layout.Vline](memory)
+	memory := layOut(make([]byte, memorySize))
+	line := alloc[layout.Vline](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
 	err = devices.Stage().Decode(make([]bool, 3), line, &memory.Context, "rules")
@@ -85,8 +85,8 @@ func Test_Decode_ExhaustedLeavesLineZeroed(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			line := classifytest.Alloc[layout.Vline](memory)
+			memory := layOut(make([]byte, memorySize))
+			line := alloc[layout.Vline](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -158,7 +158,7 @@ type forwardShaped struct {
 
 // commitForwardShaped compiles the rules as the forward module does and
 // commits the composition into a holder carved from the memory.
-func commitForwardShaped(t *testing.T, rules []forwardRule, memory *classifytest.Memory) *forwardShaped {
+func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) *forwardShaped {
 	t.Helper()
 	deviceRules := make([]classify.DeviceRule, len(rules))
 	vlanRules := make([]classify.LineRule, len(rules))
@@ -174,7 +174,7 @@ func commitForwardShaped(t *testing.T, rules []forwardRule, memory *classifytest
 		sourceRules[idx] = classify.Net6Rule{Networks: rule.Sources, Absent: !ip6[idx]}
 		destinationRules[idx] = classify.Net6Rule{Networks: rule.Destinations, Absent: !ip6[idx]}
 	}
-	holder := classifytest.Alloc[forwardShaped](memory)
+	holder := alloc[forwardShaped](memory)
 	context := &memory.Context
 
 	devices, err := classify.CompileDevice(deviceRules)
@@ -254,7 +254,7 @@ func Test_Decode_ForwardShapedResolvesFirstMatch(t *testing.T) {
 	for seed := range uint64(16) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			rules := randomForwardRules(seed, 24)
-			memory := classifytest.LayOut(make([]byte, memorySize))
+			memory := layOut(make([]byte, memorySize))
 			holder := commitForwardShaped(t, rules, memory)
 
 			deviceClasses := classifytest.Values(&holder.Device.Line)
@@ -321,7 +321,7 @@ type coreRule struct {
 // memory: the core over every rule, the ports over the port-scoped
 // projection joined to the core in a rule table or, flat, over every
 // rule joined to the core and decoded.
-func commitCoreShaped(t *testing.T, memory *classifytest.Memory, rules []coreRule, ip6, ports []bool, flat bool) *coreShaped {
+func commitCoreShaped(t *testing.T, memory *testMemory, rules []coreRule, ip6, ports []bool, flat bool) *coreShaped {
 	t.Helper()
 	// The rules name no devices and no protocols, so they match any.
 	devices := make([]classify.DeviceRule, len(rules))
@@ -336,7 +336,7 @@ func commitCoreShaped(t *testing.T, memory *classifytest.Memory, rules []coreRul
 		sourcePorts[idx] = classify.PortRule{Ranges: []classify.PortRange{rule.SourcePort}, Absent: !flat && !ports[idx]}
 		destinationPorts[idx] = classify.PortRule{Ranges: []classify.PortRange{rule.DestinationPort}, Absent: !flat && !ports[idx]}
 	}
-	holder := classifytest.Alloc[coreShaped](memory)
+	holder := alloc[coreShaped](memory)
 	context := &memory.Context
 
 	device, err := classify.CompileDevice(devices)
@@ -439,7 +439,7 @@ func Test_Decode_CoreComposedAgreesWithFlat(t *testing.T) {
 		{Source: netB, Destination: netA, SourcePort: full, DestinationPort: window},
 	}
 	ip6, ports := []bool{true, false, false}, []bool{false, true, true}
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	free := shmalloc.FreeSize(&memory.Allocator)
 	composed := commitCoreShaped(t, memory, rules, ip6, ports, false)
 	flat := commitCoreShaped(t, memory, rules, ip6, ports, true)

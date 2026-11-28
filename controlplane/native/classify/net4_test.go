@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -74,13 +74,13 @@ func randomNet4Rules(seed uint64, count int) []classify.Net4Rule {
 // address.
 func requireNet4MatchesReference(t *testing.T, rules []classify.Net4Rule) *classify.Net4 {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	nets, err := classify.CompileNet4(rules)
 	require.NoError(t, err)
 	require.NoError(t, nets.Commit(&memory.Net4, &memory.Context, "net4"))
 
 	classes := classifytest.ReadNet4(&memory.Net4)
-	err = classifytest.CheckStage(
+	err = checkStage(
 		nets.Stage(),
 		classifytest.Net4Keys(rules),
 		classes.Class,
@@ -171,7 +171,7 @@ func Test_Net4Commit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
+			memory := layOut(make([]byte, memorySize))
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -187,7 +187,7 @@ func Test_Net4Commit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 // network attribute zeroes it and gives the allocator back every byte the
 // commit took.
 func Test_FreeNet4_ReturnsEveryByte(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	free := shmalloc.FreeSize(&memory.Allocator)
 	nets, err := classify.CompileNet4(chunkedNet4Rules())
 	require.NoError(t, err)

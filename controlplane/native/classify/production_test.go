@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -163,7 +162,7 @@ func ipv6Networks(addresses []string) []classify.Net6Network {
 func Test_ProductionShaped_ResolvesFirstMatch(t *testing.T) {
 	for idx, ruleset := range loadProductionRulesets(t) {
 		t.Run(fmt.Sprintf("ruleset %d", idx), func(t *testing.T) {
-			memory := classifytest.Map(t, productionMemorySize)
+			memory := mapMemory(t, productionMemorySize)
 			free := shmalloc.FreeSize(&memory.Allocator)
 			holder := commitRatelimitShaped(t, memory, ruleset)
 
@@ -187,7 +186,7 @@ func Test_ProductionShaped_ResolvesFirstMatch(t *testing.T) {
 func Benchmark_ProductionShaped(b *testing.B) {
 	for idx, ruleset := range loadProductionRulesets(b) {
 		b.Run(fmt.Sprintf("ruleset %d", idx), func(b *testing.B) {
-			memory := classifytest.Map(b, productionMemorySize)
+			memory := mapMemory(b, productionMemorySize)
 			for b.Loop() {
 				freeRatelimitShaped(memory, commitRatelimitShaped(b, memory, ruleset))
 			}

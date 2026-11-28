@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -24,15 +24,15 @@ import (
 // pair's classes included, to equal the join built cell by cell.
 func requireJoinMatchesReference(t *testing.T, left, right *classify.Stage) {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.ValueTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.ValueTable](memory)
 	joint, err := left.Join(right, table, &memory.Context, "joint")
 	require.NoError(t, err)
 
-	want := classifytest.JoinReference(left, right)
+	want := joinReference(left, right)
 	require.Equal(t, want.Table, classifytest.Table(table), "the table")
 	require.Equal(t, want.RuleGroups, joint.RuleGroups(), "the pair of every rule")
-	require.Equal(t, want.Groups, classifytest.Groups(joint), "the classes of every pair")
+	require.Equal(t, want.Groups, stageGroups(joint), "the classes of every pair")
 	require.Equal(t, want.MaxValue, joint.MaxValue(), "the largest class")
 }
 
@@ -47,8 +47,8 @@ func Test_Join_MatchesReference(t *testing.T) {
 			require.NoError(t, err)
 			devices, err := classify.CompileDevice(randomDeviceRules(seed, count))
 			require.NoError(t, err)
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrNet6](memory)
+			memory := layOut(make([]byte, memorySize))
+			attr := alloc[layout.ClassifyAttrNet6](memory)
 			nets, err := classify.CompileNet6(randomNet6Rules(seed, count), attr, &memory.Context, "net6")
 			require.NoError(t, err)
 			defer classify.FreeNet6(attr)
@@ -66,8 +66,8 @@ func Test_Join_RefusesStagesOfOtherRuleCounts(t *testing.T) {
 	require.NoError(t, err)
 	right, err := classify.CompileDevice(randomDeviceRules(1, 4))
 	require.NoError(t, err)
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.ValueTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.ValueTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 
 	_, err = left.Stage().Join(right.Stage(), table, &memory.Context, "joint")
@@ -78,8 +78,8 @@ func Test_Join_RefusesStagesOfOtherRuleCounts(t *testing.T) {
 // Test_Join_ZeroStagesJoinAsEmpty verifies that zero stages join as
 // stages of no rules over one value: one cell of one class.
 func Test_Join_ZeroStagesJoinAsEmpty(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.ValueTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.ValueTable](memory)
 	joint, err := (&classify.Stage{}).Join(&classify.Stage{}, table, &memory.Context, "joint")
 	require.NoError(t, err)
 
@@ -178,8 +178,8 @@ func Test_Join_ExhaustedLeavesTableZeroed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			table := classifytest.Alloc[layout.ValueTable](memory)
+			memory := layOut(make([]byte, memorySize))
+			table := alloc[layout.ValueTable](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -271,8 +271,8 @@ func Test_Join_ScratchDoesNotGrowWithPairsSharingLeftGroup(t *testing.T) {
 	const rows = 4096
 	allocated := func(pairs int) uint64 {
 		left, right := sharedLeftLines(t, rows, pairs)
-		memory := classifytest.LayOut(make([]byte, memorySize))
-		table := classifytest.Alloc[layout.ValueTable](memory)
+		memory := layOut(make([]byte, memorySize))
+		table := alloc[layout.ValueTable](memory)
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
