@@ -33,7 +33,7 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 

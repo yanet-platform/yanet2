@@ -17,8 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // ModuleHandle is a handle to an ACL module configuration written to
@@ -27,7 +27,7 @@ import (
 type ModuleHandle interface {
 	Free() error
 	AsFFIModule() ffi.ModuleConfig
-	GetInfo() *cacl.ACLConfigInfo
+	GetInfo() *aclshm.ConfigInfo
 }
 
 // Backend abstracts shared-memory operations for the ACL service.
@@ -37,7 +37,7 @@ type Backend interface {
 	// linked. The returned handle is not yet published to the dataplane.
 	NewModule(
 		name string,
-		rules []cacl.ACLRule,
+		rules []aclshm.ACLRule,
 		fw4MapName, fw6MapName string,
 	) (ModuleHandle, error)
 	// UpdateModule publishes handle to dp_config_gen so the dataplane
@@ -88,7 +88,7 @@ type aclConfig struct {
 	rules      []*aclpb.Rule
 	fw4MapName string
 	fw6MapName string
-	info       cacl.ACLConfigInfo
+	info       aclshm.ConfigInfo
 }
 
 // Rules returns the rules held by the config.
@@ -97,7 +97,7 @@ func (m *aclConfig) Rules() []*aclpb.Rule {
 }
 
 // Info returns the compile metadata of the config's module.
-func (m *aclConfig) Info() cacl.ACLConfigInfo {
+func (m *aclConfig) Info() aclshm.ConfigInfo {
 	return m.info
 }
 
@@ -233,9 +233,9 @@ func (m *ACLService) retention() func(metrics.MetricID) bool {
 }
 
 // configInfos returns the compile metadata of every published config.
-func (m *ACLService) configInfos() map[string]cacl.ACLConfigInfo {
+func (m *ACLService) configInfos() map[string]aclshm.ConfigInfo {
 	names := m.core.List()
-	infos := make(map[string]cacl.ACLConfigInfo, len(names))
+	infos := make(map[string]aclshm.ConfigInfo, len(names))
 	for _, name := range names {
 		if config, ok := m.core.Get(name); ok {
 			infos[name] = config.Info()
@@ -258,8 +258,8 @@ func labeler(fullMethod string, req any) metrics.Labels {
 	}
 }
 
-func convertRules(reqRules []*aclpb.Rule) ([]cacl.ACLRule, error) {
-	rules := make([]cacl.ACLRule, 0, len(reqRules))
+func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
+	rules := make([]aclshm.ACLRule, 0, len(reqRules))
 	for _, reqRule := range reqRules {
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)
 		if err != nil {
@@ -301,7 +301,7 @@ func convertRules(reqRules []*aclpb.Rule) ([]cacl.ACLRule, error) {
 		if err != nil {
 			return nil, err
 		}
-		rule := cacl.ACLRule{
+		rule := aclshm.ACLRule{
 			Actions:       actions,
 			Counter:       reqRule.GetCounter(),
 			Devices:       devices,

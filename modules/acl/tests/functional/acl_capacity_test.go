@@ -6,8 +6,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity verifies that
@@ -30,12 +30,12 @@ func TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity(t *testing.T) {
 
 	cases := []struct {
 		name  string
-		rules []cacl.ACLRule
+		rules []aclshm.ACLRule
 	}{
 		{"empty ruleset", nil},
-		{"ipv4-only ruleset", []cacl.ACLRule{rule4}},
-		{"ipv6-only ruleset", []cacl.ACLRule{rule6}},
-		{"dual-family ruleset", []cacl.ACLRule{rule4, rule6}},
+		{"ipv4-only ruleset", []aclshm.ACLRule{rule4}},
+		{"ipv6-only ruleset", []aclshm.ACLRule{rule6}},
+		{"dual-family ruleset", []aclshm.ACLRule{rule4, rule6}},
 	}
 
 	for _, tc := range cases {

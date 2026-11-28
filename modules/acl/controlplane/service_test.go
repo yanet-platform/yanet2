@@ -28,6 +28,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 const metricsConcurrencyTestTimeout = 5 * time.Second
@@ -53,7 +54,7 @@ func waitOnChan(t *testing.T, ch <-chan struct{}, msg string) {
 type fakeHandle struct {
 	mu         sync.Mutex
 	name       string
-	rules      []cacl.ACLRule
+	rules      []aclshm.ACLRule
 	fw4MapName string
 	fw6MapName string
 	freeCount  int
@@ -85,19 +86,19 @@ func (m *fakeHandle) Name() string {
 }
 
 // Rules returns a copy of the rules the handle was constructed with.
-func (m *fakeHandle) Rules() []cacl.ACLRule {
+func (m *fakeHandle) Rules() []aclshm.ACLRule {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return append([]cacl.ACLRule(nil), m.rules...)
+	return append([]aclshm.ACLRule(nil), m.rules...)
 }
 
 func (m *fakeHandle) AsFFIModule() ffi.ModuleConfig {
 	return ffi.ModuleConfig{}
 }
 
-func (m *fakeHandle) GetInfo() *cacl.ACLConfigInfo {
-	return &cacl.ACLConfigInfo{
+func (m *fakeHandle) GetInfo() *aclshm.ConfigInfo {
+	return &aclshm.ConfigInfo{
 		CompilationTimeNs:  42,
 		FilterRuleCountIp4: 7,
 	}
@@ -278,7 +279,7 @@ func newMetricsSnapshotHarness(testingTB testing.TB) (*dataplaneut.Harness, *ffi
 
 func (m *fakeBackend) NewModule(
 	name string,
-	rules []cacl.ACLRule,
+	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (acl.ModuleHandle, error) {
 	m.mu.Lock()
@@ -481,7 +482,7 @@ func (m *compileBlockingBackend) entryOrder() []string {
 
 func (m *compileBlockingBackend) NewModule(
 	name string,
-	rules []cacl.ACLRule,
+	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (acl.ModuleHandle, error) {
 	block := m.recordEntry(name)

@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // The case this file pins: full-range port catch-alls resolve on the plain
@@ -48,17 +48,17 @@ func catchAllProto(idx int) filter.ProtoRanges {
 //
 // Each restricted rule takes one destination port over one shared
 // network, each catch-all one network inside it.
-func catchAllRuleset() []cacl.ACLRule {
+func catchAllRuleset() []aclshm.ACLRule {
 	shared := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("3fff::/20")}
 	anyNetwork := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("::/0")}
 	devices := filter.Devices{{Name: "port0"}}
 
-	rules := make([]cacl.ACLRule, 0, catchAllRestricted+catchAllVacuous)
+	rules := make([]aclshm.ACLRule, 0, catchAllRestricted+catchAllVacuous)
 	for idx := range catchAllRestricted {
 		port := uint16(1024 + idx)
-		rules = append(rules, cacl.ACLRule{
+		rules = append(rules, aclshm.ACLRule{
 			Devices:       devices,
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionDeny}},
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
 			ProtoRanges:   catchAllProto(idx),
 			SrcPortRanges: allPorts,
 			DstPortRanges: filter.PortRanges{{From: port, To: port}},
@@ -70,9 +70,9 @@ func catchAllRuleset() []cacl.ACLRule {
 		network := xnetip.MustParseBiContiguous(
 			fmt.Sprintf("3fff:0:%x::/48", idx),
 		)
-		rules = append(rules, cacl.ACLRule{
+		rules = append(rules, aclshm.ACLRule{
 			Devices:       devices,
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			ProtoRanges:   catchAllProto(idx),
 			SrcPortRanges: allPorts,
 			DstPortRanges: allPorts,

@@ -483,6 +483,48 @@ func (m *Dataplane) SetTime(now time.Time) error {
 	return err
 }
 
+// ProbePrepare runs the helper harness's ProbePrepare; a refusal comes
+// back as the helper's error.
+func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool) error {
+	_, err := m.exchange("probe prepare", &helperproto.Request{
+		Op:           helperproto.OpProbePrepare,
+		Module:       module,
+		PreparedSize: preparedSize,
+		Record:       record,
+	})
+	return err
+}
+
+// PrepareCalls returns the helper harness's PrepareCalls, the offsets
+// Offset gives for this process's addresses.
+func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
+	reply, err := m.exchange("prepare calls", &helperproto.Request{Op: helperproto.OpPrepareCalls})
+	if err != nil {
+		return nil, err
+	}
+	return reply.Calls, nil
+}
+
+// Offset returns the storage offset of an address in this process's
+// mapping, as the helper reports addresses; an address outside the storage
+// fails the test.
+func (m *Dataplane) Offset(address unsafe.Pointer) uint64 {
+	m.t.Helper()
+	offset := uintptr(address) - uintptr(unsafe.Pointer(&m.memory[0]))
+	if offset >= uintptr(len(m.memory)) {
+		m.t.Fatalf("address %p lies outside the dataplane storage", address)
+	}
+	return uint64(offset)
+}
+
+// Reassign runs the helper harness's Reassign.
+func (m *Dataplane) Reassign() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.exchangeLocked("reassign", &helperproto.Request{Op: helperproto.OpReassign, Marks: m.Marks()})
+	return err
+}
+
 // Abandon keeps the storage mapped past the end of the test, for a test
 // that fails while a publication still runs on it; the helper is killed
 // then and its end logged.

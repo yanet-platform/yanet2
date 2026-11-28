@@ -37,6 +37,12 @@ const (
 	OpTime
 	// OpQuit frees the harness and ends the helper.
 	OpQuit
+	// OpProbePrepare runs the harness's ProbePrepare.
+	OpProbePrepare
+	// OpPrepareCalls runs the harness's PrepareCalls.
+	OpPrepareCalls
+	// OpReassign runs the harness's Reassign.
+	OpReassign
 )
 
 // Request is a request of the client.
@@ -51,9 +57,13 @@ type Request struct {
 	Frames [][]byte
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
+	// Module, PreparedSize and Record are a prepare probe's arguments.
+	Module       string
+	PreparedSize uint64
+	Record       bool
 	// Marks are the runs of the control-plane zone the client's sanitizer
-	// holds unaddressable, sent with deliveries and rounds in
-	// AddressSanitizer builds.
+	// holds unaddressable, sent with deliveries, reassignments and rounds
+	// in AddressSanitizer builds.
 	Marks []Range
 }
 
@@ -72,6 +82,17 @@ type Reply struct {
 	// Output and Drop are the frames a round put out and dropped.
 	Output [][]byte
 	Drop   [][]byte
+	// Calls are the prepare probe's recorded calls.
+	Calls []PrepareCall
+}
+
+// PrepareCall is one call of the prepare probe's recording hook: the
+// module context, its configuration and the prepared buffer the hook was
+// handed, as storage offsets.
+type PrepareCall struct {
+	ModuleEctx uint64
+	Module     uint64
+	Buffer     uint64
 }
 
 // Fault is a failure the client's own tests make the helper show on
@@ -79,7 +100,7 @@ type Reply struct {
 //
 // The exit status strikes at quit, the red zone at ready and the read past
 // the generation at the first delivery; every other fault strikes at the
-// first delivery, round or time request.
+// first request but quit.
 type Fault string
 
 const (

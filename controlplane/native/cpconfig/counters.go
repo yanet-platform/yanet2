@@ -100,6 +100,15 @@ func counterInsert(counters *layout.CounterRegistry, name string, size uint64, a
 	return counters.Count - 1, nil
 }
 
+// CheckCounterName refuses a counter name a counter registry cannot hold
+// whole.
+//
+// A typed build checks the counters it registers before it allocates
+// anything.
+func CheckCounterName(name string) error {
+	return checkNames("counter", nameField{"name", name, counterNameSize})
+}
+
 // RegisterCounter registers a counter of that many values in a module's
 // or an object's counter registry, as counter_registry_register does.
 //
@@ -112,7 +121,7 @@ func RegisterCounter(counters *layout.CounterRegistry, name string, size uint64)
 	case size > counterMaxSize:
 		return counterUnplaced, fmt.Errorf("counter %q: size %d, at most %d", name, size, counterMaxSize)
 	}
-	if err := checkNames("counter", nameField{"name", name, counterNameSize}); err != nil {
+	if err := CheckCounterName(name); err != nil {
 		return counterUnplaced, err
 	}
 	if index := counterLookup(counters, name); index != registry.Invalid {

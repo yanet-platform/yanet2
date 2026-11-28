@@ -209,13 +209,24 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	case helperproto.OpTime:
 		m.harness.SetCurrentTime(time.Unix(0, request.Time))
 		return &helperproto.Reply{}, nil
+	case helperproto.OpProbePrepare:
+		return &helperproto.Reply{}, m.harness.ProbePrepare(request.Module, request.PreparedSize, request.Record)
+	case helperproto.OpPrepareCalls:
+		calls, err := m.harness.PrepareCalls()
+		if err != nil {
+			return nil, err
+		}
+		return &helperproto.Reply{Calls: calls}, nil
+	case helperproto.OpReassign:
+		poison(m.storage, m.cpStart, request.Marks)
+		return &helperproto.Reply{}, m.harness.Reassign()
 	default:
 		return nil, fmt.Errorf("unknown request %d", request.Op)
 	}
 }
 
 // inject shows the fault the helper was started with, at its first
-// delivery, round or time request; an error refuses that request.
+// request but quit; an error refuses that request.
 func (m *helper) inject() error {
 	fault := m.fault
 	switch fault {

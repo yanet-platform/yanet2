@@ -8,7 +8,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	cfilter "github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
 // MirrorMode defines the mirroring direction.
@@ -83,12 +84,12 @@ func (m *MirrorRule) cBuild(pinner *runtime.Pinner) C.struct_mirror_rule {
 
 	cRule.mode = m.Mode.toC()
 
-	filter.CBuildDevices(&cRule.devices, m.Devices, pinner)
-	filter.CBuildVlanLineRanges(&cRule.vlan_ranges, m.VlanRanges, pinner)
-	filter.CBuildNet4s(&cRule.src_net4s, m.Src4s, pinner)
-	filter.CBuildNet4s(&cRule.dst_net4s, m.Dst4s, pinner)
-	filter.CBuildNet6s(&cRule.src_net6s, m.Src6s, pinner)
-	filter.CBuildNet6s(&cRule.dst_net6s, m.Dst6s, pinner)
+	cfilter.CBuildDevices(&cRule.devices, m.Devices, pinner)
+	cfilter.CBuildVlanLineRanges(&cRule.vlan_ranges, m.VlanRanges, pinner)
+	cfilter.CBuildNet4s(&cRule.src_net4s, m.Src4s, pinner)
+	cfilter.CBuildNet4s(&cRule.dst_net4s, m.Dst4s, pinner)
+	cfilter.CBuildNet6s(&cRule.src_net6s, m.Src6s, pinner)
+	cfilter.CBuildNet6s(&cRule.dst_net6s, m.Dst6s, pinner)
 
 	return cRule
 }

@@ -15,13 +15,13 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
@@ -119,20 +119,20 @@ func syncStatePacket6(t *testing.T) gopacket.Packet {
 
 // createStateRules returns the IPv4 and IPv6 rules that create state for
 // and allow every TCP packet.
-func createStateRules() []cacl.ACLRule {
+func createStateRules() []aclshm.ACLRule {
 	rule4 := allow4Rule(
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		tcpProto,
 	)
-	rule4.Actions = []cacl.ACLAction{{Kind: cacl.ActionCreateState}, {Kind: cacl.ActionAllow}}
+	rule4.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
 	rule6 := allow6Rule(
 		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		tcpProto,
 	)
-	rule6.Actions = []cacl.ACLAction{{Kind: cacl.ActionCreateState}, {Kind: cacl.ActionAllow}}
-	return []cacl.ACLRule{rule4, rule6}
+	rule6.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
+	return []aclshm.ACLRule{rule4, rule6}
 }
 
 // Test_ACL_UpdateRules_StashesSyncRecord verifies that state creation
@@ -305,13 +305,13 @@ func Test_ACL_Fragment_ShortNonInitialSkipsStateCreation(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		tcpProto,
 	)
-	rule.Actions = []cacl.ACLAction{{Kind: cacl.ActionCreateState}, {Kind: cacl.ActionAllow}}
+	rule.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
 
 	h, agent, backend := setupACLFWStateSyncHarness(t)
 	map4, map6 := publishSyncMaps(t, agent)
 
 	handle, err := backend.NewModule(
-		"fragment-state", []cacl.ACLRule{rule}, map4.Name(), map6.Name(),
+		"fragment-state", []aclshm.ACLRule{rule}, map4.Name(), map6.Name(),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -415,9 +415,9 @@ func Test_ACL_FWState_StashedEventEmitsConfiguredDestinations(t *testing.T) {
 				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 				tcpProto,
 			)
-			rule.Actions = []cacl.ACLAction{{Kind: cacl.ActionCreateState}, {Kind: cacl.ActionAllow}}
+			rule.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
 			aclConfig, err := backend.NewModule(
-				"sync-acl", []cacl.ACLRule{rule}, map4.Name(), map6.Name(),
+				"sync-acl", []aclshm.ACLRule{rule}, map4.Name(), map6.Name(),
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = aclConfig.Free() })

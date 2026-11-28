@@ -259,10 +259,18 @@ func lookupDataplaneModule(dp *layout.DpConfig, name string) (uint64, bool) {
 // context. A name its field cannot hold whole is refused before the
 // module is touched.
 func LinkDevice(module *layout.CpModule, name string) (uint64, error) {
-	if err := checkNames("device", nameField{"name", name, len(layout.CpModuleDevice{}.Name)}); err != nil {
+	if err := CheckDeviceName(name); err != nil {
 		return 0, err
 	}
 	return linkDevice(module, name)
+}
+
+// CheckDeviceName refuses a device name a module's device link cannot hold
+// whole.
+//
+// A typed build checks the devices it links before it allocates anything.
+func CheckDeviceName(name string) error {
+	return checkNames("device", nameField{"name", name, len(layout.CpModuleDevice{}.Name)})
 }
 
 // linkDevice is LinkDevice for a name already checked.

@@ -16,11 +16,11 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // Memory sizes are generous because every graph compiles one ACL module in
@@ -60,8 +60,8 @@ func publishACL(t *testing.T, agent *ffi.Agent, name string) {
 	t.Helper()
 
 	backend := acl.NewBackend(agent)
-	rule := cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rule := aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -74,7 +74,7 @@ func publishACL(t *testing.T, agent *ffi.Agent, name string) {
 		},
 		Fragment: filter.FragmentAny,
 	}
-	handle, err := backend.NewModule(name, []cacl.ACLRule{rule}, "", "")
+	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))

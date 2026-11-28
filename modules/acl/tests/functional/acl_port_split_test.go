@@ -10,8 +10,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // TestACL_VacuousPortsFirstMatchWins verifies that rules resolving
@@ -32,9 +32,9 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 		DstIP:    net.ParseIP("10.0.0.1"),
 	}
 
-	base := func(action uint32, ports filter.PortRanges) cacl.ACLRule {
-		return cacl.ACLRule{
-			Actions:       []cacl.ACLAction{{Kind: action}},
+	base := func(action uint32, ports filter.PortRanges) aclshm.ACLRule {
+		return aclshm.ACLRule{
+			Actions:       []aclshm.ACLAction{{Kind: action}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -46,12 +46,12 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 		}
 	}
 
-	vacuousAllow := base(cacl.ActionAllow, allPorts)
-	restrictedDeny := base(cacl.ActionDeny, filter.PortRanges{{From: 200, To: 400}})
-	vacuousDeny := base(cacl.ActionDeny, allPorts)
-	restrictedAllow := base(cacl.ActionAllow, filter.PortRanges{{From: 200, To: 400}})
+	vacuousAllow := base(aclshm.ActionAllow, allPorts)
+	restrictedDeny := base(aclshm.ActionDeny, filter.PortRanges{{From: 200, To: 400}})
+	vacuousDeny := base(aclshm.ActionDeny, allPorts)
+	restrictedAllow := base(aclshm.ActionAllow, filter.PortRanges{{From: 200, To: 400}})
 
-	run := func(t *testing.T, rules []cacl.ACLRule, dstPort layers.TCPPort, wantPass bool) {
+	run := func(t *testing.T, rules []aclshm.ACLRule, dstPort layers.TCPPort, wantPass bool) {
 		t.Helper()
 		tcp := layers.TCP{SrcPort: 12345, DstPort: dstPort}
 		tcp.SetNetworkLayerForChecksum(&ip4)
@@ -75,25 +75,25 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 	t.Run("vacuous_allow_before_restricted_deny", func(t *testing.T) {
 		// The packet matches both rules; the vacuous allow comes
 		// first, so the without-ports decoding must win the merge.
-		run(t, []cacl.ACLRule{vacuousAllow, restrictedDeny}, 300, true)
+		run(t, []aclshm.ACLRule{vacuousAllow, restrictedDeny}, 300, true)
 	})
 
 	t.Run("vacuous_deny_before_restricted_allow", func(t *testing.T) {
-		run(t, []cacl.ACLRule{vacuousDeny, restrictedAllow}, 300, false)
+		run(t, []aclshm.ACLRule{vacuousDeny, restrictedAllow}, 300, false)
 	})
 
 	t.Run("restricted_wins_when_earlier_and_matching", func(t *testing.T) {
 		// Both rules match and the restricted one comes first: the
 		// with-ports decoding must win over the later vacuous rule.
-		run(t, []cacl.ACLRule{restrictedAllow, vacuousDeny}, 300, true)
-		run(t, []cacl.ACLRule{restrictedDeny, vacuousAllow}, 300, false)
+		run(t, []aclshm.ACLRule{restrictedAllow, vacuousDeny}, 300, true)
+		run(t, []aclshm.ACLRule{restrictedDeny, vacuousAllow}, 300, false)
 	})
 
 	t.Run("vacuous_decides_when_restricted_does_not_match", func(t *testing.T) {
 		// The restricted rule does not match the port; only the
 		// vacuous rule resolves the packet either way around.
-		run(t, []cacl.ACLRule{vacuousAllow, restrictedDeny}, 500, true)
-		run(t, []cacl.ACLRule{restrictedDeny, vacuousAllow}, 500, true)
+		run(t, []aclshm.ACLRule{vacuousAllow, restrictedDeny}, 500, true)
+		run(t, []aclshm.ACLRule{restrictedDeny, vacuousAllow}, 500, true)
 	})
 }
 
@@ -115,9 +115,9 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 		DstIP:    net.ParseIP("10.0.0.1"),
 	}
 
-	base := func(action uint32, ports filter.PortRanges) cacl.ACLRule {
-		return cacl.ACLRule{
-			Actions:       []cacl.ACLAction{{Kind: action}},
+	base := func(action uint32, ports filter.PortRanges) aclshm.ACLRule {
+		return aclshm.ACLRule{
+			Actions:       []aclshm.ACLAction{{Kind: action}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -129,12 +129,12 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 		}
 	}
 
-	vacuousAllow := base(cacl.ActionAllow, allPorts)
-	restrictedDeny := base(cacl.ActionDeny, filter.PortRanges{{From: 200, To: 400}})
-	vacuousDeny := base(cacl.ActionDeny, allPorts)
-	restrictedAllow := base(cacl.ActionAllow, filter.PortRanges{{From: 200, To: 400}})
+	vacuousAllow := base(aclshm.ActionAllow, allPorts)
+	restrictedDeny := base(aclshm.ActionDeny, filter.PortRanges{{From: 200, To: 400}})
+	vacuousDeny := base(aclshm.ActionDeny, allPorts)
+	restrictedAllow := base(aclshm.ActionAllow, filter.PortRanges{{From: 200, To: 400}})
 
-	run := func(t *testing.T, rules []cacl.ACLRule, dstPort layers.UDPPort, wantPass bool) {
+	run := func(t *testing.T, rules []aclshm.ACLRule, dstPort layers.UDPPort, wantPass bool) {
 		t.Helper()
 		udp := layers.UDP{SrcPort: 12345, DstPort: dstPort}
 		udp.SetNetworkLayerForChecksum(&ip4)
@@ -156,17 +156,17 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 	}
 
 	t.Run("vacuous_allow_before_restricted_deny", func(t *testing.T) {
-		run(t, []cacl.ACLRule{vacuousAllow, restrictedDeny}, 300, true)
+		run(t, []aclshm.ACLRule{vacuousAllow, restrictedDeny}, 300, true)
 	})
 	t.Run("vacuous_deny_before_restricted_allow", func(t *testing.T) {
-		run(t, []cacl.ACLRule{vacuousDeny, restrictedAllow}, 300, false)
+		run(t, []aclshm.ACLRule{vacuousDeny, restrictedAllow}, 300, false)
 	})
 	t.Run("restricted_wins_when_earlier_and_matching", func(t *testing.T) {
-		run(t, []cacl.ACLRule{restrictedAllow, vacuousDeny}, 300, true)
-		run(t, []cacl.ACLRule{restrictedDeny, vacuousAllow}, 300, false)
+		run(t, []aclshm.ACLRule{restrictedAllow, vacuousDeny}, 300, true)
+		run(t, []aclshm.ACLRule{restrictedDeny, vacuousAllow}, 300, false)
 	})
 	t.Run("vacuous_decides_when_restricted_does_not_match", func(t *testing.T) {
-		run(t, []cacl.ACLRule{vacuousAllow, restrictedDeny}, 500, true)
-		run(t, []cacl.ACLRule{restrictedDeny, vacuousAllow}, 500, true)
+		run(t, []aclshm.ACLRule{vacuousAllow, restrictedDeny}, 500, true)
+		run(t, []aclshm.ACLRule{restrictedDeny, vacuousAllow}, 500, true)
 	})
 }

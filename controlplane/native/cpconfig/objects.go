@@ -79,6 +79,18 @@ func lookupDataplaneObject(dp *layout.DpConfig, name string) (uint64, bool) {
 	return 0, false
 }
 
+// CheckLinkedObjectNames refuses an object type or name a module's object
+// link cannot hold whole.
+//
+// A typed build checks the objects it links before it allocates anything.
+func CheckLinkedObjectNames(objectType, name string) error {
+	return checkNames(
+		"linked object",
+		nameField{"type", objectType, len(layout.CpModuleObject{}.Type)},
+		nameField{"name", name, len(layout.CpModuleObject{}.Name)},
+	)
+}
+
 // LinkObject returns the index of the object of a type and name among
 // those the module links, appending it when missing, as
 // cp_module_link_object does.
@@ -87,12 +99,7 @@ func lookupDataplaneObject(dp *layout.DpConfig, name string) (uint64, bool) {
 // type or name its field cannot hold whole is refused before the module
 // is touched.
 func LinkObject(module *layout.CpModule, objectType, name string) (uint64, error) {
-	err := checkNames(
-		"linked object",
-		nameField{"type", objectType, len(layout.CpModuleObject{}.Type)},
-		nameField{"name", name, len(layout.CpModuleObject{}.Name)},
-	)
-	if err != nil {
+	if err := CheckLinkedObjectNames(objectType, name); err != nil {
 		return 0, err
 	}
 	links := registry.Slice(module.Objects.Get(), module.ObjectCount)

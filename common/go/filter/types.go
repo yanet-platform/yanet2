@@ -1,8 +1,14 @@
+// Package filter holds the rule attributes the filter-based modules match
+// packets by, without cgo.
 package filter
 
 import (
 	"github.com/yanet-platform/xnetip"
 )
+
+// MaxDeviceNameLen is the size of the C filter device name buffer,
+// including the terminating NUL.
+const MaxDeviceNameLen = 80
 
 type Device struct {
 	Name string
