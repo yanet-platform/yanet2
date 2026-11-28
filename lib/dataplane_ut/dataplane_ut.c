@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1163,6 +1164,22 @@ dataplane_ut_limit_headroom(
 		packet = packet->next;
 	}
 	return 0;
+}
+
+uint16_t
+dataplane_ut_tailroom(const struct packet *packet) {
+	return rte_pktmbuf_tailroom(packet_to_mbuf(packet));
+}
+
+uint16_t
+dataplane_ut_buffer_slack(const struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	// The mbuf starts the allocation, and the buffer ends where its
+	// length says.
+	size_t used =
+		(uintptr_t)mbuf->buf_addr + mbuf->buf_len - (uintptr_t)mbuf;
+
+	return (uint16_t)(malloc_usable_size(mbuf) - used);
 }
 
 void

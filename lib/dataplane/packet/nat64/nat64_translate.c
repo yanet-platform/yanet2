@@ -7,6 +7,7 @@
  */
 /* System headers */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
@@ -50,6 +51,26 @@ RTE_LOG_REGISTER_DEFAULT(nat64_logtype, DEBUG);
 #else
 RTE_LOG_REGISTER_DEFAULT(nat64_logtype, INFO);
 #endif
+
+/**
+ * @brief Bytes of the transport header an ICMP error quotes at least
+ *
+ * An error message carries the IP header and 64 bits of the datagram that
+ * triggered it (RFC791, RFC4443), so a quote never legitimately ends inside
+ * these bytes. A longer transport header may still be cut short.
+ */
+#define NAT64_QUOTED_TRANSPORT_MIN 8
+
+/**
+ * @brief Offset just past the checksum field of a quoted TCP header
+ *
+ * The field closes at the eighteenth byte of the header. A quote holding
+ * its two bytes carries the sender's checksum over; one ending before them
+ * has nothing to carry.
+ */
+#define NAT64_QUOTED_TCP_CKSUM_END                                             \
+	(offsetof(struct rte_tcp_hdr, cksum) +                                 \
+	 sizeof(((struct rte_tcp_hdr *)0)->cksum))
 
 enum fragment_total_len_check {
 	FRAGMENT_TOTAL_LEN_SKIP = 0,
@@ -108,6 +129,101 @@ validate_fragment_params(
 	}
 
 	return 0;
+}
+
+/**
+ * @brief One's-complement sum of the IPv4 pseudo-header words that have no
+ * counterpart of equal value in the IPv6 pseudo-header
+ *
+ * The IPv4 pseudo-header (RFC 793, RFC 768) and the IPv6 one (RFC 8200
+ * section 8.1) both hold the length of the whole transport message. That
+ * length cancels out of an incremental update and is left out here: the
+ * addresses and the protocol number are what change.
+ *
+ * @param ipv4_header IPv4 header of the datagram
+ * @return Unreduced partial sum
+ */
+static uint32_t
+nat64_v4_pseudo_words(const struct rte_ipv4_hdr *ipv4_header) {
+	uint8_t protocol_pad[2] = {0, ipv4_header->next_proto_id};
+
+	return __rte_raw_cksum(
+		protocol_pad,
+		sizeof(protocol_pad),
+		__rte_raw_cksum(&ipv4_header->src_addr, 8, 0)
+	);
+}
+
+/**
+ * @brief One's-complement sum of the IPv6 pseudo-header words that have no
+ * counterpart of equal value in the IPv4 pseudo-header
+ *
+ * The Next Header closes the pseudo-header (RFC 8200 section 8.1): three
+ * zero bytes come before it, as a zero byte comes before the protocol of
+ * the IPv4 one.
+ *
+ * @param ipv6_header IPv6 header of the datagram
+ * @param next_header Protocol of the transport header, which the Fragment
+ * Header names when there is one
+ * @return Unreduced partial sum
+ */
+static uint32_t
+nat64_v6_pseudo_words(
+	const struct rte_ipv6_hdr *ipv6_header, uint8_t next_header
+) {
+	uint8_t next_header_pad[4] = {0, 0, 0, next_header};
+
+	return __rte_raw_cksum(
+		next_header_pad,
+		sizeof(next_header_pad),
+		__rte_raw_cksum(&ipv6_header->src_addr, 32, 0)
+	);
+}
+
+/**
+ * @brief Carries a transport checksum over to the other IP version
+ *
+ * The incremental update of RFC 1624 over the words that changed: the
+ * pseudo-header, and for an ICMP message its type word and length as well.
+ * The transport data takes no part, which is what makes the update right
+ * for a first fragment: its checksum covers a datagram the translator does
+ * not hold, and neither would a sum over the fragment.
+ *
+ * @param cksum Checksum the sender stored in the transport header
+ * @param old_words Sum of the words dropped from the checksum
+ * @param new_words Sum of the words added in their place
+ * @return Checksum to store in the transport header
+ */
+static uint16_t
+nat64_carry_pseudo_cksum(
+	rte_be16_t cksum, uint32_t old_words, uint32_t new_words
+) {
+	uint32_t sum = (~(uint32_t)cksum & 0xffff) +
+		       (~__rte_raw_cksum_reduce(old_words) & 0xffff) +
+		       __rte_raw_cksum_reduce(new_words);
+
+	return (uint16_t)~__rte_raw_cksum_reduce(sum);
+}
+
+/**
+ * @brief Types a translated packet by the transport protocol it carries
+ *
+ * The stages after the translator read the transport type off the packet,
+ * not off its header. An echo or an error changes its number between the two
+ * families, TCP and UDP keep theirs, and a fragment other than the first
+ * keeps the tag that marks its transport header unavailable.
+ *
+ * @param packet Packet just translated
+ * @param next_header Transport protocol of the packet as translated: the
+ * protocol of the new IPv4 header, or over IPv6 the Next Header that a
+ * Fragment Header holds when there is one and the IPv6 header holds
+ * otherwise
+ */
+static void
+nat64_retype_transport(struct packet *packet, uint8_t next_header) {
+	packet->transport_header.type =
+		(packet->transport_header.type & UINT16_C(0xff00)) |
+		next_header;
 }
 
 /**
@@ -409,8 +525,13 @@ icmp_v6_to_v4(
 
 		case ICMP6_PARAMPROB_NEXTHEADER:
 			// RFC7915: Translate to Protocol Unreachable
+			//
+			// The pointer has no counterpart in the ICMPv4 message;
+			// its bytes are unused there and are cleared.
 			type = ICMP_DEST_UNREACH;
 			code = ICMP_PROT_UNREACH;
+			((struct yanet_icmp_hdr *)icmp_header)
+				->icmp_hun.ih_void = 0;
 			LOG_DBG(NAT64,
 				"Next Header Problem -> Protocol Unreachable\n"
 			);
@@ -523,21 +644,13 @@ icmp_v6_to_v4(
 			return -1;
 		}
 
-		// RFC7915: Validate embedded IPv6 payload length against
-		// actual buffer size to prevent buffer overflows during
-		// checksum calculation
-		uint16_t ipv6_payload_len =
-			rte_be_to_cpu_16(ipv6_payload_header->payload_len);
-		uint16_t max_payload_len =
-			remaining_len - sizeof(struct rte_ipv6_hdr);
-		if (ipv6_payload_len > max_payload_len) {
-			LOG_DBG(NAT64,
-				"Embedded IPv6 payload length (%u) exceeds "
-				"available data (%u)\n",
-				ipv6_payload_len,
-				max_payload_len);
-			return -1;
-		}
+		// RFC7915 5.3: the quoted packet is translated like any other
+		//
+		// A router quotes the start of the offending datagram, so the
+		// declared payload length is usually larger than the bytes
+		// present. The declared length describes the original datagram
+		// and is kept, and so is the transport checksum, which covers
+		// that whole datagram.
 
 		// RFC7915: Validate embedded packet length
 		uint16_t embedded_total_len =
@@ -545,25 +658,53 @@ icmp_v6_to_v4(
 			rte_ipv4_hdr_len(new_ipv4_header) -
 			sizeof(struct yanet_icmp6_hdr);
 
+		// The error message is rewritten in place within the first
+		// segment
+		//
+		// A message that ends within the first segment is translated
+		// whatever follows in later segments; one that reaches into a
+		// later segment cannot be rewritten where it lies.
 		if (remaining_len < embedded_total_len) {
 			LOG_DBG(NAT64,
-				"Embedded packet length (%u) exceeds remaining "
-				"space (%u)\n",
+				"Quoted packet of %u bytes exceeds the %u "
+				"bytes "
+				"present in the first segment\n",
 				embedded_total_len,
 				remaining_len);
+			nat64_stats_malformed(ctx);
 			return -1;
 		}
+		// Nothing behind the message belongs to the quotation: the
+		// bytes present are counted up to its end.
+		remaining_len = embedded_total_len;
+
+		// The quotation is read no further than the message declares.
+
+		// Whatever the segment holds behind it, the padding of a short
+		// frame or bytes a sender appended, is not quoted: a quotation
+		// shorter than the header it starts with is not translated.
+		if (remaining_len < sizeof(struct rte_ipv6_hdr)) {
+			LOG_DBG(NAT64,
+				"Quoted packet of %u bytes is shorter than "
+				"its %u-byte header\n",
+				remaining_len,
+				(unsigned int)sizeof(struct rte_ipv6_hdr));
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
+		uint16_t quoted_end = embedded_offset + remaining_len;
 
 		// RFC7915: Check for nested ICMP errors (not allowed)
 		if (ipv6_payload_header->proto == IPPROTO_ICMPV6) {
 			if (embedded_offset + sizeof(struct rte_ipv6_hdr) +
 				    sizeof(struct yanet_icmp6_hdr) >
-			    rte_pktmbuf_data_len(mbuf)) {
+			    quoted_end) {
 				LOG_DBG(NAT64,
-					"Embedded ICMPv6 header offset (%u) "
-					"exceeds mbuf data_len (%u)\n",
-					embedded_offset,
-					rte_pktmbuf_data_len(mbuf));
+					"Embedded ICMPv6 header at %u is cut "
+					"inside the quotation ending at %u\n",
+					(uint16_t)(embedded_offset +
+						   sizeof(struct rte_ipv6_hdr)),
+					quoted_end);
 				nat64_stats_malformed(ctx);
 				return -1;
 			}
@@ -608,7 +749,7 @@ icmp_v6_to_v4(
 		uint8_t next_header = ipv6_payload_header->proto;
 		uint8_t count_header = 0;
 		uint16_t offset = sizeof(struct rte_ipv6_hdr);
-		uint32_t embedded_fragment_id = 0;
+		uint16_t embedded_fragment_id = 0;
 		uint16_t embedded_fragment_offset = 0;
 		uint16_t embedded_fragment_flags = 0;
 
@@ -715,7 +856,10 @@ icmp_v6_to_v4(
 				return -1;
 			}
 
-			embedded_fragment_id = frag_hdr->identification;
+			// RFC7915 5.1.1: the IPv4 identification takes the
+			// low-order 16 bits of the IPv6 one
+			embedded_fragment_id = (uint16_t
+			)rte_be_to_cpu_32(frag_hdr->identification);
 			uint16_t frag_data =
 				rte_be_to_cpu_16(frag_hdr->offset_flag);
 			embedded_fragment_offset =
@@ -726,6 +870,26 @@ icmp_v6_to_v4(
 			next_header = frag_hdr->next_header;
 			offset += sizeof(struct yanet_ipv6_ext_fragment);
 		}
+		// RFC7915 5.1: the extension headers skipped above are no part
+		// of the IPv4 packet
+		//
+		// The quoted header reports the length of the whole datagram,
+		// so the declared payload length is used even when the quote
+		// holds fewer bytes.
+		uint16_t payload_length =
+			rte_be_to_cpu_16(ipv6_payload_header->payload_len);
+		uint16_t skipped_len = offset - sizeof(struct rte_ipv6_hdr);
+		if (payload_length < skipped_len) {
+			LOG_DBG(NAT64,
+				"Quoted payload length (%u) is shorter than "
+				"its extension headers (%u)\n",
+				payload_length,
+				skipped_len);
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
+		uint16_t transport_length = payload_length - skipped_len;
+
 		// Calculate the delta for header size difference
 		int16_t delta = offset - sizeof(struct rte_ipv4_hdr);
 
@@ -758,6 +922,17 @@ icmp_v6_to_v4(
 		// TODO: check prefix?
 		rte_memcpy(&src_addr, &ipv6_payload_header->src_addr[12], 4);
 
+		// A quote is translated like the packet it comes from
+		// (RFC7915 5.3), checksum included
+		//
+		// It holds part of a datagram, and the checksum in its
+		// transport header stands for the whole of it: carried over
+		// to the IPv4 pseudo-header, never summed over the quoted
+		// bytes. The words of the sender's pseudo-header are read
+		// before the quoted header gives way.
+		uint32_t embedded_old_words =
+			nat64_v6_pseudo_words(ipv6_payload_header, next_header);
+
 		// Translate the embedded IPv6 header to IPv4
 		new_ipv4_payload_header->version_ihl = RTE_IPV4_VHL_DEF;
 		new_ipv4_payload_header->type_of_service =
@@ -766,20 +941,19 @@ icmp_v6_to_v4(
 			0xFF;
 
 		// Set the total length
-		uint16_t payload_length =
-			rte_be_to_cpu_16(ipv6_payload_header->payload_len);
 		new_ipv4_payload_header->total_length = rte_cpu_to_be_16(
-			payload_length + sizeof(struct rte_ipv4_hdr)
+			transport_length + sizeof(struct rte_ipv4_hdr)
 		);
 
 		// Set identification, flags, and fragment offset
 		if (is_fragmented) {
+			// RFC7915 5.1.1: both offsets count 8-octet units
 			new_ipv4_payload_header->packet_id =
-				embedded_fragment_id;
+				rte_cpu_to_be_16(embedded_fragment_id);
 
 			new_ipv4_payload_header->fragment_offset =
 				rte_cpu_to_be_16(
-					(embedded_fragment_offset << 3) |
+					embedded_fragment_offset |
 					(embedded_fragment_flags
 						 ? RTE_IPV4_HDR_MF_FLAG
 						 : 0)
@@ -819,13 +993,14 @@ icmp_v6_to_v4(
 			case IPPROTO_ICMPV6: {
 				if (transport_offset +
 					    sizeof(struct yanet_icmp6_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded ICMPv6 header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Embedded ICMPv6 header at %u "
+						"is cut "
+						"inside the quotation ending "
+						"at %u\n",
 						transport_offset,
-						rte_pktmbuf_data_len(mbuf));
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
@@ -848,7 +1023,17 @@ icmp_v6_to_v4(
 				}
 
 				// Comprehensive translation of embedded ICMPv6
-				// to ICMPv4
+				// to ICMPv4. The sender's checksum and the type
+				// word are read first: the checksum is carried
+				// over, off the IPv6 pseudo-header and across
+				// the change of type.
+				// The words join sums taken over the bytes as
+				// they lie, as the checksum does: none is
+				// turned to the host order.
+				rte_be16_t quoted_cksum =
+					embedded_icmp6->icmp6_cksum;
+				uint16_t quoted_type_word =
+					*(const rte_be16_t *)embedded_icmp6;
 				switch (embedded_icmp6->icmp6_type) {
 				case ICMP6_ECHO_REQUEST:
 					embedded_icmp6->icmp6_type = ICMP_ECHO;
@@ -874,27 +1059,25 @@ icmp_v6_to_v4(
 				new_ipv4_payload_header->next_proto_id =
 					IPPROTO_ICMP;
 
-				// Recalculate the ICMP checksum
+				// Carry the ICMP checksum over
+				//
+				// Off the IPv6 pseudo-header, which ICMPv4 has
+				// none of, and across the change of type. An
+				// ICMPv6 pseudo-header counts the length of its
+				// message, where the one of UDP or TCP holds a
+				// length that stays and cancels out. A computed
+				// zero is transmitted as all ones.
 				struct yanet_icmp_hdr *embedded_icmp4 =
 					(struct yanet_icmp_hdr *)embedded_icmp6;
 
-				// Validate ICMP payload length
-				uint16_t available_payload_len =
-					rte_pktmbuf_data_len(mbuf) -
-					transport_offset;
-
-				if (payload_length > available_payload_len) {
-					LOG_DBG(NAT64,
-						"ICMP payload length (%u) "
-						"exceeds available data (%u)\n",
-						payload_length,
-						available_payload_len);
-					return -1;
-				}
-
-				embedded_icmp4->icmp_cksum = 0;
-				embedded_icmp4->icmp_cksum = ~rte_raw_cksum(
-					embedded_icmp4, payload_length
+				embedded_icmp4
+					->icmp_cksum = nat64_carry_pseudo_cksum(
+					quoted_cksum,
+					embedded_old_words + quoted_type_word +
+						rte_cpu_to_be_16(
+							transport_length
+						),
+					*(const rte_be16_t *)embedded_icmp4
 				);
 				if (embedded_icmp4->icmp_cksum == 0) {
 					embedded_icmp4->icmp_cksum = 0xffff;
@@ -904,18 +1087,18 @@ icmp_v6_to_v4(
 			case IPPROTO_UDP: {
 				if (transport_offset +
 					    sizeof(struct rte_udp_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded UDP header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Embedded UDP header at %u is "
+						"cut "
+						"inside the quotation ending "
+						"at %u\n",
 						transport_offset,
-						rte_pktmbuf_data_len(mbuf));
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
 
-				// Recalculate UDP checksum
 				struct rte_udp_hdr *udp_hdr =
 					rte_pktmbuf_mtod_offset(
 						mbuf,
@@ -931,61 +1114,47 @@ icmp_v6_to_v4(
 					return -1;
 				}
 
-				// Validate UDP payload length
-				uint16_t udp_payload_len =
-					rte_be_to_cpu_16(new_ipv4_payload_header
-								 ->total_length
-					) -
-					rte_ipv4_hdr_len(new_ipv4_payload_header
-					);
-				uint16_t available_payload_len =
-					rte_pktmbuf_data_len(mbuf) -
-					transport_offset;
-
-				if (udp_payload_len > available_payload_len) {
-					LOG_DBG(NAT64,
-						"UDP payload length (%u) "
-						"exceeds available data (%u)\n",
-						udp_payload_len,
-						available_payload_len);
-					return -1;
+				// The sender's checksum is carried over
+				//
+				// It covers the whole datagram, which a quote
+				// never holds whole and whose first fragment
+				// declares another length than its UDP header
+				// does. Nothing is read by that length, so the
+				// two are left as they are.
+				if (udp_hdr->dgram_cksum != 0) {
+					udp_hdr->dgram_cksum =
+						nat64_carry_pseudo_cksum(
+							udp_hdr->dgram_cksum,
+							embedded_old_words,
+							nat64_v4_pseudo_words(
+								new_ipv4_payload_header
+							)
+						);
+					// RFC768: a computed zero is
+					// transmitted as all ones
+					if (udp_hdr->dgram_cksum == 0) {
+						udp_hdr->dgram_cksum = 0xffff;
+					}
 				}
-
-				// Validate UDP header length matches IPv4
-				// payload length Drop corrupted packets with
-				// mismatched lengths
-				uint16_t udp_dgram_len =
-					rte_be_to_cpu_16(udp_hdr->dgram_len);
-				if (udp_dgram_len != udp_payload_len) {
-					LOG_DBG(NAT64,
-						"UDP length mismatch: hdr=%u, "
-						"calc=%u, dropping packet\n",
-						udp_dgram_len,
-						udp_payload_len);
-					return -1;
-				}
-
-				udp_hdr->dgram_cksum = 0;
-				udp_hdr->dgram_cksum = rte_ipv4_udptcp_cksum(
-					new_ipv4_payload_header, udp_hdr
-				);
 				break;
 			}
 			case IPPROTO_TCP: {
 				if (transport_offset +
-					    sizeof(struct rte_tcp_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+					    NAT64_QUOTED_TRANSPORT_MIN >
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded TCP header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Quoted TCP header at %u holds "
+						"less "
+						"than %u bytes inside a "
+						"quotation "
+						"ending at %u\n",
 						transport_offset,
-						rte_pktmbuf_data_len(mbuf));
+						NAT64_QUOTED_TRANSPORT_MIN,
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
 
-				// Recalculate TCP checksum
 				struct rte_tcp_hdr *tcp_hdr =
 					rte_pktmbuf_mtod_offset(
 						mbuf,
@@ -1001,29 +1170,30 @@ icmp_v6_to_v4(
 					return -1;
 				}
 
-				// Validate TCP payload length
-				uint16_t tcp_payload_len =
-					rte_be_to_cpu_16(new_ipv4_payload_header
-								 ->total_length
-					) -
-					rte_ipv4_hdr_len(new_ipv4_payload_header
-					);
+				// RFC7915 5.3: a quote may end inside the
+				// header
+				//
+				// The partial header is carried over as quoted.
+				// Its checksum covers the whole segment, which
+				// the quote never holds whole: the checksum is
+				// carried over once the quote holds both its
+				// bytes, and left alone when it ends inside
+				// them.
 				uint16_t available_payload_len =
-					rte_pktmbuf_data_len(mbuf) -
-					transport_offset;
-
-				if (tcp_payload_len > available_payload_len) {
-					LOG_DBG(NAT64,
-						"TCP payload length (%u) "
-						"exceeds available data (%u)\n",
-						tcp_payload_len,
-						available_payload_len);
-					return -1;
+					quoted_end - transport_offset;
+				if (available_payload_len <
+				    NAT64_QUOTED_TCP_CKSUM_END) {
+					break;
 				}
 
-				tcp_hdr->cksum = 0;
-				tcp_hdr->cksum = rte_ipv4_udptcp_cksum(
-					new_ipv4_payload_header, tcp_hdr
+				// The sender's checksum is carried over to the
+				// IPv4 pseudo-header
+				tcp_hdr->cksum = nat64_carry_pseudo_cksum(
+					tcp_hdr->cksum,
+					embedded_old_words,
+					nat64_v4_pseudo_words(
+						new_ipv4_payload_header
+					)
 				);
 				break;
 			}
@@ -1061,11 +1231,14 @@ icmp_v6_to_v4(
 		}
 		memmove(dst, src, len);
 
-		// Adjust the packet length
-		if (rte_pktmbuf_trim(mbuf, delta) != 0) {
+		// The packet shrank behind its first segment, where the message
+		// was shortened
+		if (delta > rte_pktmbuf_data_len(mbuf)) {
 			RTE_LOG(ERR, NAT64, "Failed to trim mbuf\n");
 			return -1;
 		}
+		mbuf->data_len = (uint16_t)(mbuf->data_len - delta);
+		mbuf->pkt_len -= delta;
 		packet_refresh_data_len(packet);
 		new_ipv4_header->total_length = rte_cpu_to_be_16(
 			rte_be_to_cpu_16(new_ipv4_header->total_length) - delta
@@ -1208,7 +1381,7 @@ reject_malformed_extension_headers(const struct nat64_ctx *ctx) {
  *                   Valid only if is_fragmented is 1.
  * @param frag_flags [out] Pointer to store fragment flags (M bit).
  *                  Valid only if is_fragmented is 1.
- * @param frag_id [out] Pointer to store fragment ID.
+ * @param frag_id [out] Pointer to store fragment ID in host byte order.
  *               Valid only if is_fragmented is 1.
  * @param ext_hdrs_len [out] Pointer to store total length of all extension
  *                    headers in bytes.
@@ -1518,7 +1691,7 @@ process_ipv6_extension_headers(
 				rte_be_to_cpu_16(frag_hdr->offset_flag);
 			*frag_offset = RTE_IPV6_GET_FO(frag_data);
 			*frag_flags = RTE_IPV6_GET_MF(frag_data);
-			*frag_id = frag_hdr->identification;
+			*frag_id = rte_be_to_cpu_32(frag_hdr->identification);
 
 			// RFC7915: Drop fragmented ICMP
 			if (frag_hdr->next_header == IPPROTO_ICMPV6) {
@@ -1592,138 +1765,125 @@ process_ipv6_extension_headers(
 }
 
 /**
- * @brief Handles IPv6 to IPv4 packet translation according to RFC7915
+ * @brief Removes bytes that follow the link header in the first segment
  *
- * This function implements the core IPv6-to-IPv4 translation logic as specified
- * in RFC7915. It performs the following steps:
- * 1. Extracts and validates IPv6 header
- * 2. Looks up IPv4 address mapping for source IPv6 address
- * 3. Processes IPv6 extension headers (if any)
- * 4. Validates fragmentation parameters
- * 5. Translates IP headers and adjusts packet size
- * 6. Performs protocol-specific translations:
- *    - ICMPv6 to ICMPv4 (including embedded packet translation)
- *    - TCP/UDP checksum recalculation
+ * Everything after the removed range moves toward the link header and the
+ * segment shrinks by the number of bytes removed. Later segments are not
+ * touched.
  *
- * The function handles:
- * - Header translation and address mapping
- * - Extension header processing
- * - Fragmentation handling
- * - Protocol-specific translations (ICMP, TCP, UDP)
- * - Checksum recalculation
+ * @param mbuf First segment of the packet
+ * @param from Offset of the first byte removed
+ * @param to Offset the following bytes move to
+ * @return 0 on success, -1 when the first segment ends before @p from
+ */
+static int
+nat64_shrink_head(struct rte_mbuf *mbuf, uint16_t from, uint16_t to) {
+	uint16_t tail_len;
+
+	if (rte_pktmbuf_data_len(mbuf) < from) {
+		return -1;
+	}
+	tail_len = (uint16_t)(rte_pktmbuf_data_len(mbuf) - from);
+	memmove(rte_pktmbuf_mtod_offset(mbuf, char *, to),
+		rte_pktmbuf_mtod_offset(mbuf, char *, from),
+		tail_len);
+	mbuf->data_len = (uint16_t)(mbuf->data_len - (from - to));
+	mbuf->pkt_len -= from - to;
+	return 0;
+}
+
+/**
+ * @brief Fills the IPv6 header, and the Fragment Header, of a translated IPv4
+ * packet
  *
- * @param ctx Translation context
- *                     - Address mappings
- *                     - MTU settings
- *                     - NAT64 prefixes
- * @param packet Pointer to the packet structure containing:
- *               - Network header offset
- *               - Transport header offset
- *               - IPv6 header and payload
+ * RFC7915 section 4.1. The payload length leaves out the IPv4 header with
+ * its options, which are not translated, and counts the Fragment Header.
  *
- * @return 0 on successful translation,
- *         -1 on failure with the following possible reasons:
- *         - Failed to get packet headers
- *         - No matching IPv4 address mapping found
- *         - Invalid extension headers
- *         - Invalid fragmentation parameters
- *         - Unsupported protocol or message type
- *         - Memory allocation/buffer size issues
+ * Every IPv4 field is read before anything is written: the two headers
+ * overlap, and coincide when the IPv4 header is 40 bytes long.
  *
- * @note The function modifies the packet in-place, adjusting offsets and
- *       recalculating checksums as needed.
- *
- * @see RFC7915 - IP/ICMP Translation Algorithm
- * @see process_ipv6_extension_headers() For extension header handling
- * @see icmp_v6_to_v4() For ICMPv6 translation
+ * @param ipv4_header IPv4 header of the packet
+ * @param new_ipv6_header IPv6 header written over it
+ * @param frag_hdr Fragment Header written after the IPv6 header, or NULL when
+ * the packet is not a fragment
+ * @param prefix 12-byte prefix of the IPv4-mapped address
+ * @param ip6 Counterpart IPv6 address, 16 bytes
+ * @param swap_addr The packet comes from the mapping: ip6 is its source
+ * and its destination is mapped from the IPv4 one. Otherwise the packet
+ * goes to the mapping.
+ * @return 0 on success, -1 when the IPv4 total length is shorter than the
+ * header
  */
 static int
 copy_ipv4_to_ipv6_hdr(
-	struct rte_mbuf *mbuf,
-	struct rte_ipv4_hdr *ipv4_header,
+	const struct rte_ipv4_hdr *ipv4_header,
 	struct rte_ipv6_hdr *new_ipv6_header,
-	uint16_t l3_off,
+	struct rte_ipv6_fragment_ext *frag_hdr,
 	uint8_t *prefix,
-	uint8_t *ip6,
-	uint8_t is_fragmented,
-	int16_t delta, // theoretically may be less than zero
+	const uint8_t *ip6,
 	bool swap_addr
 ) {
+	uint16_t header_len = rte_ipv4_hdr_len(ipv4_header);
+	uint16_t total_length = rte_be_to_cpu_16(ipv4_header->total_length);
+	uint16_t packet_id = rte_be_to_cpu_16(ipv4_header->packet_id);
+	uint16_t frag_data = rte_be_to_cpu_16(ipv4_header->fragment_offset);
+	uint8_t type_of_service = ipv4_header->type_of_service;
+	uint8_t time_to_live = ipv4_header->time_to_live;
+	uint8_t next_proto_id = ipv4_header->next_proto_id;
+	uint32_t src_addr = ipv4_header->src_addr;
+	uint32_t dst_addr = ipv4_header->dst_addr;
+
+	if (total_length < header_len) {
+		LOG_DBG(NAT64,
+			"IPv4 total length (%u) is shorter than its header "
+			"(%u)\n",
+			total_length,
+			header_len);
+		return -1;
+	}
+
 	new_ipv6_header->vtc_flow = rte_cpu_to_be_32(
-		(6 << 28) |
-		(ipv4_header->type_of_service << RTE_IPV6_HDR_TC_SHIFT)
+		(6 << 28) | (type_of_service << RTE_IPV6_HDR_TC_SHIFT)
 	);
+	new_ipv6_header->payload_len = rte_cpu_to_be_16(
+		(uint16_t)(total_length - header_len +
+			   (frag_hdr ? RTE_IPV6_FRAG_HDR_SIZE : 0))
+	);
+	new_ipv6_header->hop_limits = time_to_live;
+	new_ipv6_header->proto = next_proto_id;
 
-	// save transport payload length. - ip header len.
-	uint16_t payload_len =
-		rte_be_to_cpu_16(ipv4_header->total_length) - delta;
-
-	new_ipv6_header->payload_len = rte_cpu_to_be_16(payload_len);
-
-	new_ipv6_header->hop_limits = ipv4_header->time_to_live;
-	new_ipv6_header->proto = ipv4_header->next_proto_id;
-	uint32_t dst_addr = ipv4_header->dst_addr; // may be overwrite bellow
-
-	if (is_fragmented) {
-		// RFC7915: Handle IPv4 fragments
-		uint16_t frag_offset =
-			rte_be_to_cpu_16(ipv4_header->fragment_offset);
-		uint16_t more_fragments =
-			!!(frag_offset & RTE_IPV4_HDR_MF_FLAG);
-		uint16_t offset_value = (frag_offset & RTE_IPV4_HDR_OFFSET_MASK)
+	if (frag_hdr) {
+		// RFC7915 4.1: both offsets count 8-octet units
+		uint16_t offset_value = (frag_data & RTE_IPV4_HDR_OFFSET_MASK)
 					<< 3;
+		uint16_t more_fragments = !!(frag_data & RTE_IPV4_HDR_MF_FLAG);
 
 		LOG_DBG(NAT64,
 			"IPv4 fragment: offset=%u, more_fragments=%u, "
 			"id=0x%x\n",
 			offset_value,
 			more_fragments,
-			rte_be_to_cpu_16(ipv4_header->packet_id));
-
-		// RFC7915: Fragment offset must be a multiple of 8
-		if (offset_value % 8) {
-			LOG_DBG(NAT64,
-				"Invalid IPv4 fragment offset (not multiple of "
-				"8): %u\n",
-				offset_value);
-			return -1;
-		}
+			packet_id);
 
 		// Set IPv6 header next protocol to Fragment
 		new_ipv6_header->proto = IPPROTO_FRAGMENT;
 
-		// Create IPv6 fragment header
-		struct rte_ipv6_fragment_ext *frag_hdr =
-			rte_pktmbuf_mtod_offset(
-				mbuf,
-				struct rte_ipv6_fragment_ext *,
-				l3_off + sizeof(struct rte_ipv6_hdr)
-			);
-
-		if (!frag_hdr) {
-			LOG_DBG(NAT64,
-				"Failed to get space for IPv6 fragment header\n"
-			);
-			return -1;
-		}
-
 		// Set fragment header fields
-		frag_hdr->next_header =
-			ipv4_header->next_proto_id == IPPROTO_ICMP
-				? IPPROTO_ICMPV6
-				: ipv4_header->next_proto_id;
+		frag_hdr->next_header = next_proto_id == IPPROTO_ICMP
+						? IPPROTO_ICMPV6
+						: next_proto_id;
 		frag_hdr->reserved = 0;
 
 		// Set fragment offset and M flag using DPDK macros
-		frag_hdr->frag_data = rte_cpu_to_be_16(RTE_IPV6_SET_FRAG_DATA(
-			offset_value >> 3, // Convert offset to units of 8 bytes
-			more_fragments
-		));
+		//
+		// The macro takes the offset in bytes: it clears the three
+		// flag bits itself.
+		frag_hdr->frag_data = rte_cpu_to_be_16(
+			RTE_IPV6_SET_FRAG_DATA(offset_value, more_fragments)
+		);
 
 		// Copy IPv4 ID to IPv6 fragment ID and ensure proper byte order
-		frag_hdr->id =
-			rte_cpu_to_be_32(rte_be_to_cpu_16(ipv4_header->packet_id
-			));
+		frag_hdr->id = rte_cpu_to_be_32(packet_id);
 
 		LOG_DBG(NAT64,
 			"Created IPv6 fragment header: next_header=%u, "
@@ -1731,7 +1891,7 @@ copy_ipv4_to_ipv6_hdr(
 			frag_hdr->next_header,
 			offset_value,
 			more_fragments,
-			rte_be_to_cpu_32(frag_hdr->id));
+			packet_id);
 	}
 
 	if (swap_addr) {
@@ -1744,15 +1904,43 @@ copy_ipv4_to_ipv6_hdr(
 	} else {
 		// bellow we write in original ip4 header memory add
 		SET_IPV4_MAPPED_IPV6(
-			&new_ipv6_header->src_addr,
-			prefix,
-			&ipv4_header->src_addr
+			&new_ipv6_header->src_addr, prefix, &src_addr
 		);
 		rte_memcpy(
 			&new_ipv6_header->dst_addr, ip6, 16 * sizeof(uint8_t)
 		);
 	}
 
+	return 0;
+}
+
+/**
+ * @brief MTU to report when a router omits it from a Fragmentation Needed
+ * error
+ *
+ * RFC7915 section 4.2 refers to the plateau values of RFC1191: the greatest
+ * one below the total length of the datagram that could not be forwarded,
+ * and at least 1280, reported as it is: the twenty bytes the IPv6 header
+ * grows by are not added to a plateau, unlike the MTU a router reports.
+ * When no plateau qualifies, zero: the minimum IPv6 MTU is the floor the
+ * caller applies.
+ *
+ * @param total_length Total length of the quoted datagram
+ * @return MTU in bytes, zero when no plateau qualifies
+ */
+static uint32_t
+nat64_derived_mtu(uint16_t total_length) {
+	// Table 7-1 of RFC1191, the values of at least 1280 bytes, largest
+	// first
+	static const uint32_t plateaus[] = {
+		65535, 32000, 17914, 8166, 4352, 2002, 1492
+	};
+
+	for (size_t i = 0; i < RTE_DIM(plateaus); i++) {
+		if (plateaus[i] < total_length) {
+			return plateaus[i];
+		}
+	}
 	return 0;
 }
 
@@ -1777,6 +1965,18 @@ icmp_v4_to_v6(
 	uint8_t *ip6
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+
+	// The message header must be inside the packet before it is read
+	if (packet->transport_header.offset + sizeof(struct yanet_icmp_hdr) >
+	    rte_pktmbuf_data_len(mbuf)) {
+		LOG_DBG(NAT64,
+			"ICMP message header does not fit the %u bytes "
+			"present\n",
+			rte_pktmbuf_data_len(mbuf) -
+				packet->transport_header.offset);
+		nat64_stats_malformed(ctx);
+		return -1;
+	}
 
 	struct yanet_icmp_hdr *icmp_header = rte_pktmbuf_mtod_offset(
 		mbuf, struct yanet_icmp_hdr *, packet->transport_header.offset
@@ -1900,14 +2100,60 @@ icmp_v4_to_v6(
 				rte_be_to_cpu_16(icmp_header->yanet_icmp_nextmtu
 				);
 
-			// RFC7915: If MTU is 0, router doesn't implement
-			// RFC1191
+			// RFC7915 4.2: a router that does not implement
+			// RFC1191 leaves the MTU zero
+			//
+			// A likely path MTU is derived from the total length
+			// of the quoted datagram, whose header must be present
+			// in full inside the message, as the message declares
+			// it: the bytes the segment holds behind the message
+			// are not quoted.
 			if (mtu == 0) {
-				// TODO: RFC1191 values
-				// Use configured MTU
-				mtu = ctx->mtu_ipv4;
+				uint16_t quoted_offset =
+					packet->transport_header.offset +
+					sizeof(struct rte_icmp_hdr);
+				uint32_t message_end =
+					(uint32_t
+					)packet->transport_header.offset +
+					rte_be_to_cpu_16(
+						new_ipv6_header->payload_len
+					);
+
+				if (quoted_offset + sizeof(struct rte_ipv4_hdr
+						    ) >
+					    rte_pktmbuf_data_len(mbuf) ||
+				    quoted_offset + sizeof(struct rte_ipv4_hdr
+						    ) >
+					    message_end) {
+					LOG_DBG(NAT64,
+						"Quoted IPv4 header at %u does "
+						"not fit the message of %u "
+						"bytes\n",
+						quoted_offset,
+						rte_be_to_cpu_16(
+							new_ipv6_header
+								->payload_len
+						));
+					nat64_stats_malformed(ctx);
+					return -1;
+				}
+				const struct rte_ipv4_hdr *quoted_header =
+					rte_pktmbuf_mtod_offset(
+						mbuf,
+						const struct rte_ipv4_hdr *,
+						quoted_offset
+					);
+
+				mtu = nat64_derived_mtu(rte_be_to_cpu_16(
+					quoted_header->total_length
+				));
+			} else {
+				// RFC7915 4.2: the MTU a router reports
+				// grows by the twenty bytes the IPv6 header
+				// is longer; a plateau value is reported
+				// as it is
+				mtu += 20;
 			}
-			mtu += 20;
 
 			// Apply configured MTU limits if set
 			if (ctx->mtu_ipv6 > 0) {
@@ -2083,135 +2329,208 @@ icmp_v4_to_v6(
 
 	// translate rest if error type
 	if (type < 128) {
-		struct rte_ipv4_hdr *ipv4_payload_header =
-			rte_pktmbuf_mtod_offset(
-				mbuf,
-				struct rte_ipv4_hdr *,
-				packet->transport_header.offset +
-					sizeof(struct rte_icmp_hdr)
-			);
-		int16_t delta = sizeof(struct rte_ipv6_hdr) -
-				rte_ipv4_hdr_len(ipv4_payload_header);
+		uint16_t embedded_offset = packet->transport_header.offset +
+					   sizeof(struct rte_icmp_hdr);
 
-		uint8_t is_fragmented =
-			ipv4_payload_header->fragment_offset &
-			RTE_BE16(
-				RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK
-			);
-
-		if (is_fragmented) {
-			delta += RTE_IPV6_FRAG_HDR_SIZE;
-		}
-
-		if (delta < 0) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to translate icmp payload with ipv4 "
-				"header "
-				"with options\n");
+		// The error message is rewritten in place within the first
+		// segment
+		//
+		// A message that ends within the first segment is translated
+		// whatever follows in later segments; one that reaches into a
+		// later segment cannot be rewritten where it lies.
+		uint16_t payload_len =
+			rte_be_to_cpu_16(new_ipv6_header->payload_len);
+		if (packet->transport_header.offset + payload_len >
+		    rte_pktmbuf_data_len(mbuf)) {
+			LOG_DBG(NAT64,
+				"ICMP error message of %u bytes reaches beyond "
+				"the %u bytes present in its first segment\n",
+				payload_len,
+				rte_pktmbuf_data_len(mbuf) -
+					packet->transport_header.offset);
+			nat64_stats_malformed(ctx);
 			return -1;
 		}
 
-		uint16_t payload_len =
-			rte_be_to_cpu_16(new_ipv6_header->payload_len);
-		uint16_t new_payload_len = payload_len + delta;
-		int16_t mtu_overflow =
-			ctx->mtu_ipv6 -
-			(packet->transport_header.offset + new_payload_len -
-			 (new_ipv6_header->proto == IPPROTO_FRAGMENT
-				  ? RTE_IPV6_FRAG_HDR_SIZE
-				  : 0));
-		if (mtu_overflow < 0) {
-			new_payload_len += mtu_overflow;
+		// The message is read no further than it declares.
+
+		// Whatever the segment holds behind it, the padding of a short
+		// frame or bytes a sender appended, takes no part in the
+		// translation.
+		uint16_t quoted_end =
+			packet->transport_header.offset + payload_len;
+
+		// The quoted IPv4 header is read whole; a quote that ends
+		// inside it would be completed from bytes beyond the message
+		if (embedded_offset + sizeof(struct rte_ipv4_hdr) >
+		    quoted_end) {
+			LOG_DBG(NAT64,
+				"Quoted IPv4 header at %u is cut inside "
+				"the quotation ending at %u\n",
+				embedded_offset,
+				quoted_end);
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
+
+		struct rte_ipv4_hdr *ipv4_payload_header =
+			rte_pktmbuf_mtod_offset(
+				mbuf, struct rte_ipv4_hdr *, embedded_offset
+			);
+		uint16_t quoted_hdr_len = rte_ipv4_hdr_len(ipv4_payload_header);
+
+		// The options of the quoted header are dropped, but the header
+		// is read whole
+		if (embedded_offset + quoted_hdr_len > quoted_end) {
+			LOG_DBG(NAT64,
+				"Quoted IPv4 header of %u bytes at %u is "
+				"cut inside the quotation ending at %u\n",
+				quoted_hdr_len,
+				embedded_offset,
+				quoted_end);
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
+
+		// RFC7915 4.1: the more-fragments flag or a nonzero offset make
+		// a fragment
+		//
+		// A fragment other than the first carries payload where the
+		// transport header would be, so its header is not translated.
+		uint16_t frag_data =
+			rte_be_to_cpu_16(ipv4_payload_header->fragment_offset);
+		bool is_fragmented =
+			(frag_data & (RTE_IPV4_HDR_MF_FLAG |
+				      RTE_IPV4_HDR_OFFSET_MASK)) != 0;
+		bool skip_translate =
+			(frag_data & RTE_IPV4_HDR_OFFSET_MASK) != 0;
+		uint16_t new_hdr_len =
+			sizeof(struct rte_ipv6_hdr) +
+			(is_fragmented ? RTE_IPV6_FRAG_HDR_SIZE : 0);
+
+		// RFC7915 4.1: the options are not translated, so the quotation
+		// grows or shrinks by the difference between the two headers
+		int32_t delta = (int32_t)new_hdr_len - quoted_hdr_len;
+		// Bytes present after the quoted header
+		uint16_t after_header = rte_pktmbuf_data_len(mbuf) -
+					embedded_offset - quoted_hdr_len;
+
+		uint32_t new_payload_len = payload_len + delta;
+
+		// The error is cut to the MTU of the IPv6 side so that it is
+		// not dropped there; the cut comes off the quotation
+		//
+		// The MTU limit is compared with the whole frame, link header
+		// included. An unset limit, zero, leaves the error whole.
+		int32_t mtu_overflow = 0;
+		if (ctx->mtu_ipv6 > 0) {
+			mtu_overflow =
+				(int32_t)ctx->mtu_ipv6 -
+				((int32_t)packet->transport_header.offset +
+				 (int32_t)new_payload_len);
+		}
+		// Bytes the cut removes from the quotation
+		uint32_t cut = mtu_overflow < 0 ? (uint32_t)-mtu_overflow : 0;
+		new_payload_len -= cut;
+
+		// The quotation must keep room for its translated header, and
+		// the cut cannot take more bytes than are present
+		if (new_payload_len <
+			    sizeof(struct rte_icmp_hdr) + new_hdr_len ||
+		    cut > after_header) {
+			LOG_DBG(NAT64,
+				"ICMPv6 message of %u bytes cannot hold its "
+				"quoted header, or the MTU cut of %u bytes "
+				"exceeds the %u quoted bytes present\n",
+				new_payload_len,
+				cut,
+				(unsigned int)after_header);
+			nat64_stats_malformed(ctx);
+			return -1;
 		}
 		// adjust payload length
 		new_ipv6_header->payload_len =
 			rte_cpu_to_be_16(new_payload_len);
 
-		uint16_t buff_delta =
-			delta + (mtu_overflow < 0 ? mtu_overflow : 0
-				); // no sense append oveflow
+		// Bytes the packet grows or shrinks by
+		int32_t buff_delta = delta - (int32_t)cut;
 
+		// Room for growth is taken behind the first segment before the
+		// quotation moves into it
 		if (buff_delta > 0) {
-			if (!rte_pktmbuf_append(mbuf, buff_delta)) {
-				RTE_LOG(ERR,
-					NAT64,
-					"Failed to append mbuf for icmpv6 "
-					"payload\n");
+			if ((uint32_t)buff_delta > rte_pktmbuf_tailroom(mbuf)) {
+				LOG_DBG(NAT64,
+					"No room to grow a quotation by %d "
+					"bytes\n",
+					buff_delta);
+				nat64_stats_malformed(ctx);
 				return -1;
 			}
-		} else {
-			if (rte_pktmbuf_trim(mbuf, -buff_delta)) {
-				RTE_LOG(ERR,
-					NAT64,
-					"Failed to trim mbuf for icmpv6 "
-					"payload\n");
-				return -1;
-			}
+			mbuf->data_len =
+				(uint16_t)(mbuf->data_len + buff_delta);
+			mbuf->pkt_len += buff_delta;
+		}
+
+		// The quoted header gives way to the translated one: what
+		// follows it moves by the difference between the two lengths,
+		// less what the cut takes off its end
+		//
+		// Only bytes present in the first segment are moved, so nothing
+		// is read past the packet; the move ends where the packet ends
+		// once it has shrunk, so nothing is written past it either.
+		memmove(rte_pktmbuf_mtod_offset(
+				mbuf, void *, embedded_offset + new_hdr_len
+			),
+			rte_pktmbuf_mtod_offset(
+				mbuf, void *, embedded_offset + quoted_hdr_len
+			),
+			(uint16_t)(after_header - cut));
+
+		// The shrink is taken behind the first segment, once the
+		// quotation no longer lies in the bytes removed
+		if (buff_delta < 0) {
+			mbuf->data_len =
+				(uint16_t)(mbuf->data_len + buff_delta);
+			mbuf->pkt_len += buff_delta;
 		}
 		packet_refresh_data_len(packet);
+		// The quotation now ends where the translated message declares
+		quoted_end = packet->transport_header.offset + new_payload_len;
+		// A quote is translated like the packet it comes from
+		// (RFC7915 4.3), checksum included
+		//
+		// It holds part of a datagram, and the checksum in its
+		// transport header stands for the whole of it: carried over
+		// to the IPv6 pseudo-header, never summed over the quoted
+		// bytes. The words of the sender's pseudo-header are read
+		// before the quoted header gives way.
+		uint32_t quoted_old_words =
+			nat64_v4_pseudo_words(ipv4_payload_header);
+		// The length of the quoted message as its sender declared it,
+		// read off the quoted header while it still stands: an ICMPv6
+		// pseudo-header counts the length of its message.
+		uint16_t quoted_message_len =
+			rte_be_to_cpu_16(ipv4_payload_header->total_length) -
+			quoted_hdr_len;
 
-		uint16_t move_len =
-			new_payload_len - sizeof(struct rte_icmp_hdr);
-		uint16_t move_offset = packet->transport_header.offset +
-				       sizeof(struct rte_icmp_hdr);
-		if (move_offset > rte_pktmbuf_data_len(mbuf)) {
-			LOG_DBG(NAT64,
-				"ICMP move offset (%u) exceeds mbuf "
-				"data_len (%u)\n",
-				move_offset,
-				rte_pktmbuf_data_len(mbuf));
-			nat64_stats_malformed(ctx);
-			return -1;
-		}
-		uint16_t available_for_move =
-			rte_pktmbuf_data_len(mbuf) - move_offset;
-		if (move_len > available_for_move) {
-			LOG_DBG(NAT64,
-				"ICMP payload move length (%u) "
-				"exceeds available data (%u)\n",
-				move_len,
-				available_for_move);
-			return -1;
-		}
-
-		// move(because overlap) icmp payload
-		memmove(rte_pktmbuf_mtod_offset(
-				mbuf,
-				void *,
-				packet->transport_header.offset +
-					sizeof(struct rte_icmp_hdr)
-			) + delta,
-			rte_pktmbuf_mtod_offset(
-				mbuf,
-				void *,
-				packet->transport_header.offset +
-					sizeof(struct rte_icmp_hdr)
-			),
-			move_len);
-
-		// new ipv6 payload header at old place
+		// The translated header is written over the quoted one
 		struct rte_ipv6_hdr *new_ipv6_payload_header =
 			(struct rte_ipv6_hdr *)ipv4_payload_header;
-		// new place for ipv4 payload header
-		ipv4_payload_header = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->transport_header.offset +
-				sizeof(struct rte_icmp_hdr) + delta
-		);
-		uint8_t skip_translate = ipv4_payload_header->fragment_offset &
-					 RTE_BE16(RTE_IPV4_HDR_OFFSET_MASK);
+		struct rte_ipv6_fragment_ext *frag_hdr =
+			is_fragmented
+				? rte_pktmbuf_mtod_offset(
+					  mbuf,
+					  struct rte_ipv6_fragment_ext *,
+					  embedded_offset +
+						  sizeof(struct rte_ipv6_hdr)
+				  )
+				: NULL;
 		if (copy_ipv4_to_ipv6_hdr(
-			    mbuf,
 			    ipv4_payload_header,
 			    new_ipv6_payload_header,
-			    packet->transport_header.offset +
-				    sizeof(struct rte_icmp_hdr),
+			    frag_hdr,
 			    prefix,
 			    ip6,
-			    is_fragmented,
-			    delta,
 			    true
 		    )) {
 			RTE_LOG(ERR,
@@ -2227,17 +2546,33 @@ icmp_v4_to_v6(
 				sizeof(struct rte_icmp_hdr) +
 				sizeof(struct rte_ipv6_hdr) +
 				(is_fragmented ? RTE_IPV6_FRAG_HDR_SIZE : 0);
-			switch (new_ipv6_payload_header->proto) {
+
+			// RFC8200 8.1: behind a Fragment Header the transport
+			// header is the one it names
+			uint8_t quoted_proto = new_ipv6_payload_header->proto;
+			if (frag_hdr) {
+				quoted_proto = frag_hdr->next_header;
+			}
+			// An echo of ICMPv4 becomes one of ICMPv6, which is the
+			// Next Header its new pseudo-header names
+			uint8_t quoted_pseudo_proto =
+				quoted_proto == IPPROTO_ICMP ? IPPROTO_ICMPV6
+							     : quoted_proto;
+			uint32_t quoted_new_words = nat64_v6_pseudo_words(
+				new_ipv6_payload_header, quoted_pseudo_proto
+			);
+			switch (quoted_proto) {
 			case IPPROTO_ICMP:
 				if (payload_offset +
 					    sizeof(struct rte_icmp_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded ICMP header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Embedded ICMP header at %u is "
+						"cut "
+						"inside the quotation ending "
+						"at %u\n",
 						payload_offset,
-						rte_pktmbuf_data_len(mbuf));
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
@@ -2250,6 +2585,18 @@ icmp_v4_to_v6(
 						struct rte_icmp_hdr *,
 						payload_offset
 					);
+				// The sender's checksum and the type word are
+				// read first: the checksum is carried over,
+				// onto the IPv6 pseudo-header and across the
+				// change of type.
+				// The words join sums taken over the bytes as
+				// they lie, as the checksum does: none is
+				// turned to the host order.
+				rte_be16_t quoted_cksum =
+					icmp_header_payload->icmp_cksum;
+				uint16_t quoted_type_word =
+					*(const rte_be16_t *)
+						icmp_header_payload;
 				if (icmp_header_payload->icmp_type ==
 				    ICMP_ECHO) {
 					icmp_header_payload->icmp_type =
@@ -2267,48 +2614,38 @@ icmp_v4_to_v6(
 					return -1;
 				}
 
-				// Recalculate ICMP checksum for IPv6 embeded
-				icmp_header_payload->icmp_cksum = 0;
-				uint16_t embedded_payload_len =
-					rte_be_to_cpu_16(new_ipv6_payload_header
-								 ->payload_len);
-				uint16_t available_embedded_len =
-					rte_pktmbuf_data_len(mbuf) -
-					payload_offset;
-				if (embedded_payload_len >
-				    available_embedded_len) {
-					LOG_DBG(NAT64,
-						"Embedded ICMP payload length "
-						"(%u) exceeds available data "
-						"(%u)\n",
-						embedded_payload_len,
-						available_embedded_len);
-					return -1;
-				}
-
-				uint32_t sum = rte_ipv6_phdr_cksum(
-					new_ipv6_payload_header, 0
+				// Carry the ICMP checksum over
+				//
+				// Onto the IPv6 pseudo-header and across the
+				// change of type. ICMPv4 has no pseudo-header
+				// to drop, and the ICMPv6 one counts the length
+				// of its message where the pseudo-header of UDP
+				// or TCP holds a length that stays and cancels
+				// out.
+				icmp_header_payload
+					->icmp_cksum = nat64_carry_pseudo_cksum(
+					quoted_cksum,
+					quoted_type_word,
+					quoted_new_words +
+						rte_cpu_to_be_16(
+							quoted_message_len
+						) +
+						*(const rte_be16_t *)
+							icmp_header_payload
 				);
-				sum = __rte_raw_cksum(
-					icmp_header_payload,
-					embedded_payload_len,
-					sum
-				);
-
-				icmp_header_payload->icmp_cksum =
-					~__rte_raw_cksum_reduce(sum);
 				break;
 
 			case IPPROTO_UDP: {
 				if (payload_offset +
 					    sizeof(struct rte_udp_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded UDP header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Embedded UDP header at %u is "
+						"cut "
+						"inside the quotation ending "
+						"at %u\n",
 						payload_offset,
-						rte_pktmbuf_data_len(mbuf));
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
@@ -2328,26 +2665,39 @@ icmp_v4_to_v6(
 					return -1;
 				}
 
-				// Recalculate UDP checksum for IPv6
-				udp_header->dgram_cksum = 0;
-				udp_header->dgram_cksum =
-					rte_ipv6_udptcp_cksum_mbuf(
-						mbuf,
-						new_ipv6_payload_header,
-						payload_offset
-					);
+				// The sender's checksum is carried over to the
+				// IPv6 pseudo-header: it covers the whole
+				// datagram, which a quote never holds whole.
+				// One left empty by the sender stays empty.
+				if (udp_header->dgram_cksum != 0) {
+					udp_header->dgram_cksum =
+						nat64_carry_pseudo_cksum(
+							udp_header->dgram_cksum,
+							quoted_old_words,
+							quoted_new_words
+						);
+					// RFC768: a computed zero is
+					// transmitted as all ones
+					if (udp_header->dgram_cksum == 0) {
+						udp_header->dgram_cksum =
+							0xffff;
+					}
+				}
 				break;
 			}
 			case IPPROTO_TCP: {
 				if (payload_offset +
-					    sizeof(struct rte_tcp_hdr) >
-				    rte_pktmbuf_data_len(mbuf)) {
+					    NAT64_QUOTED_TRANSPORT_MIN >
+				    quoted_end) {
 					LOG_DBG(NAT64,
-						"Embedded TCP header offset "
-						"(%u) exceeds mbuf data_len "
-						"(%u)\n",
+						"Quoted TCP header at %u holds "
+						"less "
+						"than %u bytes inside a "
+						"quotation "
+						"ending at %u\n",
 						payload_offset,
-						rte_pktmbuf_data_len(mbuf));
+						NAT64_QUOTED_TRANSPORT_MIN,
+						quoted_end);
 					nat64_stats_malformed(ctx);
 					return -1;
 				}
@@ -2367,12 +2717,27 @@ icmp_v4_to_v6(
 					return -1;
 				}
 
-				// Recalculate TCP checksum for IPv6
-				tcp_header->cksum = 0;
-				tcp_header->cksum = rte_ipv6_udptcp_cksum_mbuf(
-					mbuf,
-					new_ipv6_payload_header,
-					payload_offset
+				// RFC7915 4.3: a quote may end inside the
+				// header
+				//
+				// The partial header is carried over as quoted.
+				// Its checksum covers the whole segment, which
+				// the quote never holds whole: the checksum is
+				// carried over once the quote holds both its
+				// bytes, and left alone when it ends inside
+				// them.
+				if (payload_offset +
+					    NAT64_QUOTED_TCP_CKSUM_END >
+				    quoted_end) {
+					break;
+				}
+
+				// The sender's checksum is carried over to the
+				// IPv6 pseudo-header
+				tcp_header->cksum = nat64_carry_pseudo_cksum(
+					tcp_header->cksum,
+					quoted_old_words,
+					quoted_new_words
 				);
 				break;
 			}
@@ -2474,6 +2839,7 @@ nat64_translate_v6_to_v4(
 
 	// From here on the extension headers are no longer than the declared
 	// payload, so subtracting their length from it never wraps.
+	uint16_t payload_length = rte_be_to_cpu_16(ipv6_header->payload_len);
 
 	// If packet is fragmented, validate fragment parameters
 	if (is_fragmented) {
@@ -2533,10 +2899,19 @@ nat64_translate_v6_to_v4(
 		return -1;
 	}
 
-	uint16_t payload_length = rte_be_to_cpu_16(ipv6_header->payload_len);
 	uint16_t translated_payload_length = payload_length - ext_hdrs_len;
 	uint32_t dst_addr = 0;
 	rte_memcpy(&dst_addr, &ipv6_header->dst_addr[12], sizeof(dst_addr));
+
+	// The transport checksum of a first fragment is carried over
+	//
+	// It covers the whole datagram, which the translator does not hold.
+	// The words of the sender's pseudo-header are read before the IPv6
+	// header gives way.
+	uint32_t old_words =
+		(is_fragmented && frag_offset == 0)
+			? nat64_v6_pseudo_words(ipv6_header, next_header)
+			: 0;
 
 	new_ipv4_header->version_ihl = RTE_IPV4_VHL_DEF;
 	new_ipv4_header->type_of_service =
@@ -2547,7 +2922,10 @@ nat64_translate_v6_to_v4(
 
 	// Set packet ID and fragment offset if the packet is fragmented
 	if (is_fragmented) {
-		new_ipv4_header->packet_id = frag_id;
+		// RFC7915 5.1.1: the IPv4 identification takes the low-order
+		// 16 bits of the IPv6 one
+		new_ipv4_header->packet_id =
+			rte_cpu_to_be_16((uint16_t)frag_id);
 		new_ipv4_header->fragment_offset = rte_cpu_to_be_16(
 			frag_offset | (frag_flags ? RTE_IPV4_HDR_MF_FLAG : 0)
 		);
@@ -2566,20 +2944,18 @@ nat64_translate_v6_to_v4(
 
 	// handle ICMP, TCP, UDP
 	if (has_transport_header && next_header == IPPROTO_ICMPV6) {
-		new_ipv4_header->next_proto_id = IPPROTO_ICMP;
-
-		struct yanet_icmp6_hdr *icmp_header = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct yanet_icmp6_hdr *,
-			packet->transport_header.offset
-		);
-
-		if (!icmp_header) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to get ICMPv6 header from mbuf\n");
+		// The ICMPv6 header is rewritten in place: it must lie in the
+		// first segment
+		if (packet->transport_header.offset +
+			    sizeof(struct yanet_icmp6_hdr) >
+		    rte_pktmbuf_data_len(mbuf)) {
+			LOG_DBG(NAT64,
+				"ICMPv6 header does not fit the first mbuf "
+				"segment\n");
+			nat64_stats_malformed(ctx);
 			return -1;
 		}
+		new_ipv4_header->next_proto_id = IPPROTO_ICMP;
 
 		int result = icmp_v6_to_v4(
 			ctx,
@@ -2593,47 +2969,99 @@ nat64_translate_v6_to_v4(
 			return -1;
 		}
 	} else if (has_transport_header && next_header == IPPROTO_UDP) {
-		// Recalculate UDP checksum for IPv4
+		// The transport header is rewritten in place: it must lie in
+		// the first segment
+		if (packet->transport_header.offset +
+			    sizeof(struct rte_udp_hdr) >
+		    rte_pktmbuf_data_len(mbuf)) {
+			LOG_DBG(NAT64,
+				"UDP header does not fit the first mbuf "
+				"segment\n");
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
 		struct rte_udp_hdr *udp_hdr = rte_pktmbuf_mtod_offset(
 			mbuf,
 			struct rte_udp_hdr *,
 			packet->transport_header.offset
 		);
 
-		if (!udp_hdr) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to get UDP header from mbuf\n");
-			return -1;
+		if (is_fragmented && udp_hdr->dgram_cksum != 0) {
+			// The checksum behind a Fragment Header covers the
+			// whole datagram, which the translator does not
+			// hold; it is carried over from the sender
+			udp_hdr->dgram_cksum = nat64_carry_pseudo_cksum(
+				udp_hdr->dgram_cksum,
+				old_words,
+				nat64_v4_pseudo_words(new_ipv4_header)
+			);
+			// RFC768: a computed zero is transmitted as all ones
+			if (udp_hdr->dgram_cksum == 0) {
+				udp_hdr->dgram_cksum = 0xffff;
+			}
+		} else {
+			// A first fragment without a UDP checksum is dropped
+			//
+			// RFC7915 4.5 has it of a first fragment arriving over
+			// IPv4: a stateless translator cannot compute the UDP
+			// checksum of a datagram it does not hold, and drops
+			// the fragment that carries none. The same holds of one
+			// arriving over IPv6.
+			if (is_fragmented && frag_flags) {
+				LOG_DBG(NAT64,
+					"First fragment of a UDP datagram "
+					"without checksum\n");
+				nat64_stats_malformed(ctx);
+				return -1;
+			}
+			// Recalculate UDP checksum for IPv4
+			udp_hdr->dgram_cksum = 0;
+			udp_hdr->dgram_cksum = rte_ipv4_udptcp_cksum_mbuf(
+				mbuf,
+				new_ipv4_header,
+				packet->transport_header.offset
+			);
 		}
-
-		udp_hdr->dgram_cksum = 0;
-		udp_hdr->dgram_cksum = rte_ipv4_udptcp_cksum_mbuf(
-			mbuf, new_ipv4_header, packet->transport_header.offset
-		);
 		LOG_DBG(NAT64,
 			"UDP checksum calculated: 0x%04X\n",
 			rte_be_to_cpu_16(udp_hdr->dgram_cksum));
 
 	} else if (has_transport_header && next_header == IPPROTO_TCP) {
-		// Recalculate TCP checksum for IPv4
+		// The transport header is rewritten in place: it must lie in
+		// the first segment
+		if (packet->transport_header.offset +
+			    sizeof(struct rte_tcp_hdr) >
+		    rte_pktmbuf_data_len(mbuf)) {
+			LOG_DBG(NAT64,
+				"TCP header does not fit the first mbuf "
+				"segment\n");
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
 		struct rte_tcp_hdr *tcp_hdr = rte_pktmbuf_mtod_offset(
 			mbuf,
 			struct rte_tcp_hdr *,
 			packet->transport_header.offset
 		);
 
-		if (!tcp_hdr) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to get TCP header from mbuf\n");
-			return -1;
+		if (is_fragmented) {
+			// The checksum behind a Fragment Header covers the
+			// whole datagram, which the translator does not
+			// hold; it is carried over from the sender
+			tcp_hdr->cksum = nat64_carry_pseudo_cksum(
+				tcp_hdr->cksum,
+				old_words,
+				nat64_v4_pseudo_words(new_ipv4_header)
+			);
+		} else {
+			// Recalculate TCP checksum for IPv4
+			tcp_hdr->cksum = 0;
+			tcp_hdr->cksum = rte_ipv4_udptcp_cksum_mbuf(
+				mbuf,
+				new_ipv4_header,
+				packet->transport_header.offset
+			);
 		}
-
-		tcp_hdr->cksum = 0;
-		tcp_hdr->cksum = rte_ipv4_udptcp_cksum_mbuf(
-			mbuf, new_ipv4_header, packet->transport_header.offset
-		);
 	}
 	// copy l2 header
 	rte_memcpy(
@@ -2669,6 +3097,7 @@ nat64_translate_v6_to_v4(
 	*next_header_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
 
 	packet->network_header.type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	nat64_retype_transport(packet, new_ipv4_header->next_proto_id);
 
 	return 0;
 }
@@ -2717,34 +3146,17 @@ nat64_translate_v4_to_v6(
 				break;
 			}
 
-			// Check for source route options (LSRR=0x83, SSRR=0x89)
+			// RFC7915 4.1: a source route option is not translated
+			//
+			// The packet is dropped as it is. The error message the
+			// RFC recommends returning to the sender is not
+			// generated.
 			if ((option_type == IPOPT_LSRR) ||
 			    (option_type == IPOPT_SSRR)) {
 				LOG_DBG(NAT64,
-					"Source route option found (type "
-					"0x%x), sending ICMP error\n",
-					option_type);
-
-				// RFC7915: Send ICMP error for source route
-				// options
-				struct rte_icmp_hdr *icmp_hdr =
-					(struct rte_icmp_hdr *)(options_end + 1
-					);
-
-				icmp_hdr->icmp_type = ICMP_DEST_UNREACH;
-				icmp_hdr->icmp_code = ICMP_SR_FAILED;
-				icmp_hdr->icmp_cksum = 0;
-				icmp_hdr->icmp_cksum = ~rte_raw_cksum(
-					icmp_hdr, sizeof(struct rte_icmp_hdr)
-				);
-				if (icmp_hdr->icmp_cksum == 0) {
-					icmp_hdr->icmp_cksum = 0xffff;
-				}
-
-				// FIXME: send icmp error packet instead drop
-				LOG_DBG(NAT64,
 					"Dropping packet with source route "
-					"option\n");
+					"option 0x%x\n",
+					option_type);
 				return -1;
 			}
 
@@ -2788,8 +3200,8 @@ nat64_translate_v4_to_v6(
 	uint16_t frag_data = rte_be_to_cpu_16(ipv4_header->fragment_offset);
 	uint16_t frag_offset = (frag_data & RTE_IPV4_HDR_OFFSET_MASK) << 3;
 	bool more_fragments = !!(frag_data & RTE_IPV4_HDR_MF_FLAG);
-	uint8_t is_fragmented =
-		frag_data & (RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK);
+	bool is_fragmented = (frag_data & (RTE_IPV4_HDR_MF_FLAG |
+					   RTE_IPV4_HDR_OFFSET_MASK)) != 0;
 
 	if (is_fragmented) {
 		// Calculate fragment size
@@ -2800,13 +3212,17 @@ nat64_translate_v4_to_v6(
 		uint16_t frag_size = total_len - header_len;
 
 		// Validate fragment parameters
+		//
+		// The offset locates the fragment in its original datagram,
+		// not in this packet, so it is not checked against the packet
+		// length.
 		if (validate_fragment_params(
 			    frag_offset,
 			    frag_size,
 			    total_len,
 			    more_fragments,
 			    ipv4_header->next_proto_id == IPPROTO_ICMP,
-			    FRAGMENT_TOTAL_LEN_CHECK
+			    FRAGMENT_TOTAL_LEN_SKIP
 		    ) != 0) {
 			return -1;
 		}
@@ -2814,34 +3230,39 @@ nat64_translate_v4_to_v6(
 		delta += RTE_IPV6_FRAG_HDR_SIZE;
 	}
 
-	char *nmbuf = NULL;
+	// RFC7915 4.1: IPv4 options are not translated
+	//
+	// The IPv6 header takes their place. When it is shorter than the
+	// IPv4 header, the payload moves toward the link header; otherwise
+	// the link header moves away to make room.
 	if (delta >= 0) {
-		nmbuf = packet_headroom_prepend(mbuf, delta);
+		if (!packet_headroom_prepend(mbuf, delta)) {
+			RTE_LOG(ERR, NAT64, "Failed to resize mbuf\n");
+			return -1;
+		}
+		packet_refresh_data_len(packet);
+		rte_memcpy(
+			rte_pktmbuf_mtod(mbuf, char *),
+			rte_pktmbuf_mtod_offset(mbuf, char *, delta),
+			packet->network_header.offset
+		);
 	} else {
-		// RFC7915 1.2 ( -> .. -> RFC2765 1.1) does not translate any
-		// IPv4 options.
-		LOG_DBG(NAT64,
-			"ip4 header bigger than ip6 header(s) " IPv4_BYTES_FMT
-			" -> " IPv4_BYTES_FMT "\n",
-			IPv4_BYTES_LE(ipv4_header->src_addr),
-			IPv4_BYTES_LE(ipv4_header->dst_addr));
-		RTE_LOG(ERR,
-			NAT64,
-			"no support translation with ip4 header bigger than "
-			"ip6 header(s)\n");
-		return -1;
+		if (nat64_shrink_head(
+			    mbuf,
+			    packet->transport_header.offset,
+			    (uint16_t)(packet->network_header.offset +
+				       sizeof(struct rte_ipv6_hdr) +
+				       (is_fragmented ? RTE_IPV6_FRAG_HDR_SIZE
+						      : 0))
+		    )) {
+			LOG_DBG(NAT64,
+				"IPv4 header with options does not fit the "
+				"first mbuf segment\n");
+			nat64_stats_malformed(ctx);
+			return -1;
+		}
+		packet_refresh_data_len(packet);
 	}
-	if (!nmbuf) {
-		RTE_LOG(ERR, NAT64, "Failed to resize mbuf\n");
-		return -1;
-	}
-	packet_refresh_data_len(packet);
-
-	rte_memcpy(
-		rte_pktmbuf_mtod(mbuf, char *),
-		rte_pktmbuf_mtod_offset(mbuf, char *, delta),
-		packet->network_header.offset
-	);
 
 	struct rte_ipv6_hdr *new_ipv6_header = rte_pktmbuf_mtod_offset(
 		mbuf, struct rte_ipv6_hdr *, packet->network_header.offset
@@ -2853,80 +3274,148 @@ nat64_translate_v4_to_v6(
 		return -1;
 	}
 
+	// The transport checksum of a first fragment is carried over
+	//
+	// It covers the whole datagram, which the translator does not hold.
+	// The words of the sender's pseudo-header are read before the IPv4
+	// header gives way.
+	uint32_t old_words = (is_fragmented && frag_offset == 0)
+				     ? nat64_v4_pseudo_words(ipv4_header)
+				     : 0;
+	struct rte_ipv6_fragment_ext *frag_hdr =
+		is_fragmented ? rte_pktmbuf_mtod_offset(
+					mbuf,
+					struct rte_ipv6_fragment_ext *,
+					packet->network_header.offset +
+						sizeof(struct rte_ipv6_hdr)
+				)
+			      : NULL;
+
 	if (copy_ipv4_to_ipv6_hdr(
-		    mbuf,
-		    ipv4_header,
-		    new_ipv6_header,
-		    packet->network_header.offset,
-		    prefix,
-		    ip6,
-		    is_fragmented,
-		    delta,
-		    false
+		    ipv4_header, new_ipv6_header, frag_hdr, prefix, ip6, false
 	    )) {
 		RTE_LOG(ERR,
 			NAT64,
 			"Failed to copy IPv4 header to IPv6 header\n");
+		nat64_stats_malformed(ctx);
 		return -1;
 	}
 
 	packet->transport_header.offset += delta;
-	if (new_ipv6_header->proto == IPPROTO_ICMP) {
-		new_ipv6_header->proto = IPPROTO_ICMPV6;
-		int result = icmp_v4_to_v6(
-			ctx, packet, new_ipv6_header, prefix, ip6
-		);
-		if (result) {
+
+	// RFC8200 8.1: behind a Fragment Header the transport header is the
+	// one it names
+	uint8_t transport_proto =
+		frag_hdr ? frag_hdr->next_header : new_ipv6_header->proto;
+	uint16_t l4_offset = packet->transport_header.offset;
+
+	// RFC7915 4.1: only the first fragment of a datagram carries the
+	// transport header; the others carry payload where it would be
+	if (!is_fragmented || frag_offset == 0) {
+		if (transport_proto == IPPROTO_ICMP) {
+			new_ipv6_header->proto = IPPROTO_ICMPV6;
+			int result = icmp_v4_to_v6(
+				ctx, packet, new_ipv6_header, prefix, ip6
+			);
+			if (result) {
+				LOG_DBG(NAT64,
+					"ICMP translation failed, dropping "
+					"packet\n");
+				return -1;
+			}
+		} else if (transport_proto == IPPROTO_UDP) {
+			// The transport header is rewritten in place: it must
+			// lie in the first segment
+			if (l4_offset + sizeof(struct rte_udp_hdr) >
+			    rte_pktmbuf_data_len(mbuf)) {
+				LOG_DBG(NAT64,
+					"UDP header does not fit the first "
+					"mbuf "
+					"segment\n");
+				nat64_stats_malformed(ctx);
+				return -1;
+			}
+			struct rte_udp_hdr *udp_header =
+				rte_pktmbuf_mtod_offset(
+					mbuf, struct rte_udp_hdr *, l4_offset
+				);
+
+			if (is_fragmented) {
+				// The checksum of a first fragment covers its
+				// whole datagram, which the translator does not
+				// hold; it is carried over from the sender
+				if (udp_header->dgram_cksum == 0) {
+					// RFC7915 4.5: a stateless translator
+					// cannot give a fragmented datagram a
+					// UDP checksum
+					LOG_DBG(NAT64,
+						"First fragment of a UDP "
+						"datagram "
+						"without checksum\n");
+					nat64_stats_malformed(ctx);
+					return -1;
+				}
+				udp_header->dgram_cksum =
+					nat64_carry_pseudo_cksum(
+						udp_header->dgram_cksum,
+						old_words,
+						nat64_v6_pseudo_words(
+							new_ipv6_header,
+							transport_proto
+						)
+					);
+				// RFC768: a computed zero is transmitted as all
+				// ones
+				if (udp_header->dgram_cksum == 0) {
+					udp_header->dgram_cksum = 0xffff;
+				}
+			} else {
+				// Recalculate UDP checksum for IPv6
+				udp_header->dgram_cksum = 0;
+				udp_header->dgram_cksum =
+					rte_ipv6_udptcp_cksum_mbuf(
+						mbuf, new_ipv6_header, l4_offset
+					);
+			}
 			LOG_DBG(NAT64,
-				"ICMP translation failed, dropping packet\n");
-			return -1;
+				"UDP checksum calculated: 0x%04X\n",
+				rte_be_to_cpu_16(udp_header->dgram_cksum));
+		} else if (transport_proto == IPPROTO_TCP) {
+			// The transport header is rewritten in place: it must
+			// lie in the first segment
+			if (l4_offset + sizeof(struct rte_tcp_hdr) >
+			    rte_pktmbuf_data_len(mbuf)) {
+				LOG_DBG(NAT64,
+					"TCP header does not fit the first "
+					"mbuf "
+					"segment\n");
+				nat64_stats_malformed(ctx);
+				return -1;
+			}
+			struct rte_tcp_hdr *tcp_header =
+				rte_pktmbuf_mtod_offset(
+					mbuf, struct rte_tcp_hdr *, l4_offset
+				);
+
+			if (is_fragmented) {
+				// The checksum of a first fragment covers its
+				// whole datagram, which the translator does not
+				// hold; it is carried over from the sender
+				tcp_header->cksum = nat64_carry_pseudo_cksum(
+					tcp_header->cksum,
+					old_words,
+					nat64_v6_pseudo_words(
+						new_ipv6_header, transport_proto
+					)
+				);
+			} else {
+				// Recalculate TCP checksum for IPv6
+				tcp_header->cksum = 0;
+				tcp_header->cksum = rte_ipv6_udptcp_cksum_mbuf(
+					mbuf, new_ipv6_header, l4_offset
+				);
+			}
 		}
-	} else if (new_ipv6_header->proto == IPPROTO_UDP) {
-		struct rte_udp_hdr *udp_header = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_udp_hdr *,
-			packet->transport_header.offset
-		);
-
-		if (!udp_header) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to get UDP header from mbuf\n");
-			return -1;
-		}
-
-		// Recalculate UDP checksum for IPv6
-		udp_header->dgram_cksum = 0;
-		// Use rte_ipv6_udptcp_cksum_mbuf for more accurate checksum
-		// calculation
-		udp_header->dgram_cksum = rte_ipv6_udptcp_cksum_mbuf(
-			mbuf, new_ipv6_header, packet->transport_header.offset
-		);
-		LOG_DBG(NAT64,
-			"UDP ipv6 phd checksum: %x\n",
-			rte_ipv6_phdr_cksum(new_ipv6_header, 0));
-		LOG_DBG(NAT64,
-			"UDP checksum calculated: 0x%04X\n",
-			rte_be_to_cpu_16(udp_header->dgram_cksum));
-	} else if (new_ipv6_header->proto == IPPROTO_TCP) {
-		struct rte_tcp_hdr *tcp_header = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_tcp_hdr *,
-			packet->transport_header.offset
-		);
-
-		if (!tcp_header) {
-			RTE_LOG(ERR,
-				NAT64,
-				"Failed to get TCP header from mbuf\n");
-			return -1;
-		}
-
-		// Recalculate TCP checksum for IPv6
-		tcp_header->cksum = 0;
-		tcp_header->cksum = rte_ipv6_udptcp_cksum_mbuf(
-			mbuf, new_ipv6_header, packet->transport_header.offset
-		);
 	}
 
 	struct rte_ether_hdr *eth_header =
@@ -2939,6 +3428,10 @@ nat64_translate_v4_to_v6(
 	eth_header->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 
 	packet->network_header.type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
+	nat64_retype_transport(
+		packet,
+		frag_hdr ? frag_hdr->next_header : new_ipv6_header->proto
+	);
 
 	return 0;
 }

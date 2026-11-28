@@ -757,6 +757,56 @@ func Test_HandleSegmentedPacketsWithHeadroom_RejectsInvalidHeadroom(t *testing.T
 	}
 }
 
+// Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom verifies that
+// a packet enters the round with the tailroom asked for it and its bytes
+// intact, and that a packet without an entry gets none.
+func Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom(t *testing.T) {
+	h, err := NewHarness(Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(h.Free)
+	frames := make([][]byte, 3)
+	for idx := range frames {
+		frames[idx] = make([]byte, 60)
+		frames[idx][0] = byte(0x42 + idx)
+	}
+
+	result, err := h.HandleSegmentedPacketsWithTailroom(
+		[]uint16{0, 40},
+		[][]byte{frames[0]}, [][]byte{frames[1]}, [][]byte{frames[2]},
+	)
+
+	require.NoError(t, err)
+	require.Equal(t, frames, result.Drop)
+	tailroom := make([]uint16, 0, len(result.DropDescriptors))
+	for _, descriptor := range result.DropDescriptors {
+		tailroom = append(tailroom, descriptor.Tailroom)
+	}
+	require.Equal(t, []uint16{0, 40, 0}, tailroom)
+}
+
+// Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom verifies
+// that a round is refused when more tailroom entries than packets are given.
+func Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom(t *testing.T) {
+	h, err := NewHarness(Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(h.Free)
+
+	result, err := h.HandleSegmentedPacketsWithTailroom(
+		[]uint16{0, 0}, [][]byte{make([]byte, 60)},
+	)
+
+	require.ErrorContains(t, err, "exceeds packets length")
+	require.Nil(t, result)
+}
+
 // Test_HandleSegmentedPackets_ReclaimLostPackets_KeepsListedPackets verifies
 // that a round which reclaims the packets it left on no list still returns,
 // and does not free, the packets it left on a list.
