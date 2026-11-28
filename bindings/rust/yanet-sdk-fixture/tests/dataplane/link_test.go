@@ -4,9 +4,11 @@ package dataplane_test
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
@@ -198,6 +200,67 @@ func Test_Stash_Run_WritesTheLinkedSlots(t *testing.T) {
 	bed.run(0, arpFrames(6)...)
 
 	require.Equal(t, []uint64{30, 31, 22, 23}, slots(t, object))
+}
+
+// Test_Stash_Run_AddsToTheLockedCount verifies that the module adds one per
+// packet to the linked object's locked count, from the seed the control
+// plane wrote there.
+func Test_Stash_Run_AddsToTheLockedCount(t *testing.T) {
+	bed, object := servedStash(t)
+
+	bed.run(0, arpFrames(3)...)
+
+	require.Equal(t, uint64(13), sdkfixture.StateLocked(object.entity))
+}
+
+// Test_Stash_Run_LockedCount_CountsEveryAddUnderContention verifies that
+// adds from control-plane goroutines and from workers running packets, all
+// under the count's lock, are each counted once.
+//
+// The workers take the lock in the plugin and the goroutines in Go, on the
+// same 32-bit word. Everyone starts together, the goroutines add until the
+// workers stop, and the workers run at least one round that starts after a
+// goroutine has added, so the two always overlap and a lost add means they
+// do not exclude each other.
+func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
+	const goroutines, minRounds, packets = 4, 1000, 32
+	bed, object := servedStash(t)
+	frames := make([][][]byte, 0, packets)
+	for _, frame := range arpFrames(packets) {
+		frames = append(frames, [][]byte{frame})
+	}
+
+	start := make(chan struct{})
+	var stopped atomic.Bool
+	var adds atomic.Uint64
+	rounds := 0
+	var group errgroup.Group
+	group.Go(func() error {
+		defer stopped.Store(true)
+		<-start
+		for overlapped := false; rounds < minRounds || !overlapped; rounds++ {
+			overlapped = adds.Load() > 0
+			if _, err := bed.harness.HandleSegmentedPacketsOnDevice(rounds%workerCount, 0, frames...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for range goroutines {
+		group.Go(func() error {
+			<-start
+			for !stopped.Load() {
+				sdkfixture.StateLockedAdd(object.entity, 1)
+				adds.Add(1)
+			}
+			return nil
+		})
+	}
+	close(start)
+	require.NoError(t, group.Wait())
+
+	want := 10 + adds.Load() + uint64(rounds*packets)
+	require.Equal(t, want, sdkfixture.StateLocked(object.entity))
 }
 
 // Test_Stash_Run_ObjectWithoutSlots_PassesEveryPacket verifies that the
