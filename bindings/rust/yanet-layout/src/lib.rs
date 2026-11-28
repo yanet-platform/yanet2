@@ -18,9 +18,10 @@ use yanet_sdk::layout::{Field, Kind, Node};
 /// as `zz_layout_<arch>.go` and `zz_layout_<arch>_test.go` into the directory
 /// of the Go package of the given import path.
 ///
-/// Fails on a type without a layout description that holds bytes and on an
-/// atomic narrower than Go's, naming where it was reached, and on two types
-/// under one Go name; a file that already holds its output is left alone.
+/// Fails on a type without a layout description that holds bytes, on an
+/// atomic narrower than Go's and on a mutex value Go would place other than
+/// Rust, naming where it was reached, and on two types under one Go name; a
+/// file that already holds its output is left alone.
 pub fn generate(
     dir: &Path,
     import: &str,
@@ -105,6 +106,7 @@ impl Views {
                         }
                     }
                 }
+                check_held_by_value(node, context)?;
                 if !generic && !self.instances.contains(&node) {
                     self.instances.push(node);
                 }
@@ -326,6 +328,59 @@ fn same_shape(left: &Node, right: &Node) -> bool {
             (left.name, left.ty) == (right.name, right.ty) && (left.offset == right.offset || by_value(left))
         })
         && (placed_by_argument || (left.size, left.align) == (right.size, right.align))
+}
+
+/// Refuses a field type instance whose member holding a type argument by
+/// value Go cannot place where Rust does: a zero-sized value, which Go
+/// pads, or one whose view Go aligns other than Rust aligns the value.
+fn check_held_by_value(node: &Node, context: &str) -> Result<(), String> {
+    let Kind::Edge { kind, args, .. } = node.kind else {
+        return Ok(());
+    };
+    let mut end = 0;
+    for field in members(node) {
+        let Kind::Param { index } = field.ty.kind else {
+            end = field.offset + field.ty.size;
+            continue;
+        };
+        let value = args[index];
+        if let Kind::Param { .. } = value.kind {
+            continue;
+        }
+        if value.size == 0 {
+            return Err(format!("{context}: no Go view of a {kind} of a zero-sized value"));
+        }
+        let align = go_align(node);
+        let offset = end.next_multiple_of(go_align(value));
+        if (offset, (offset + value.size).next_multiple_of(align)) != (field.offset, node.size) {
+            return Err(format!(
+                "{context}: no Go view of a {kind} of a value Rust aligns to {}, its Go view to {}",
+                value.align,
+                go_align(value)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The alignment Go gives the view of a type: an integer's size, at most
+/// 8, and the largest of its parts for anything else.
+fn go_align(node: &Node) -> usize {
+    match node.kind {
+        Kind::Int { .. } => node.size,
+        Kind::Array { elem, .. } => go_align(elem),
+        Kind::Ptr { .. } => 8,
+        Kind::C { .. } => node.align.min(8),
+        Kind::Struct { .. } | Kind::Edge { .. } => members(node)
+            .iter()
+            .map(|field| match (&field.ty.kind, &node.kind) {
+                (Kind::Param { index }, Kind::Edge { args, .. }) => go_align(args[*index]),
+                _ => go_align(field.ty),
+            })
+            .max()
+            .unwrap_or(1),
+        Kind::Param { .. } | Kind::Opaque => 1,
+    }
 }
 
 /// Writes the Go struct of a struct or a field type's shape, with the given
@@ -575,6 +630,20 @@ mod tests {
         padded: Mutex<Padded>,
     }
 
+    /// A payload aligned past what Go gives its view.
+    #[derive(Clone, Copy, ShmLayout)]
+    #[repr(C, align(64))]
+    struct Wide {
+        bytes: [u8; 64],
+    }
+
+    /// A payload of a 32-bit word, aligned to 8.
+    #[derive(Clone, Copy, ShmLayout)]
+    #[repr(C, align(8))]
+    struct Overaligned {
+        word: u32,
+    }
+
     /// A struct of a narrow atomic.
     #[derive(ShmLayout)]
     #[repr(C)]
@@ -711,5 +780,22 @@ mod tests {
         let dir = env::temp_dir().join("yanet-layout-test-narrow");
         fs::create_dir_all(&dir).unwrap();
         assert_matches!(generate(&dir, "example.com/views", &[Narrow::LAYOUT], &[]), Err(_));
+    }
+
+    /// Verifies that a mutex whose value Go would place or size other than
+    /// Rust fails generation: a zero-sized value, one aligned past Go's
+    /// largest alignment and one aligned past its fields; the directory
+    /// exists, so only the refusal can make it fail.
+    #[test]
+    fn test_generate_refuses_a_mutex_value_go_places_otherwise() {
+        let dir = env::temp_dir().join("yanet-layout-test-mutex-refused");
+        fs::create_dir_all(&dir).unwrap();
+        for root in [
+            <Mutex<[u8; 0]>>::LAYOUT,
+            <Mutex<Wide>>::LAYOUT,
+            <Mutex<Overaligned>>::LAYOUT,
+        ] {
+            assert_matches!(generate(&dir, "example.com/views", &[root], &[]), Err(_));
+        }
     }
 }
