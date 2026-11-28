@@ -28,6 +28,7 @@ func Test_NativeError_TagsKind(t *testing.T) {
 		{name: "repeated config", refusal: cpconfig.ErrRepeated, kind: cerrors.FailedPrecondition},
 		{name: "missing linked object", refusal: cpconfig.ErrMissingObject, kind: cerrors.FailedPrecondition},
 		{name: "missing chained module", refusal: cpconfig.ErrMissingModule, kind: cerrors.FailedPrecondition},
+		{name: "object a published module links", refusal: cpconfig.ErrObjectLinked, kind: cerrors.Busy},
 		{name: "invalid name", refusal: cpconfig.ErrInvalidName, kind: cerrors.InvalidArgument},
 		{name: "still referenced", refusal: cpconfig.ErrStillReferenced, kind: cerrors.ErrStillReferenced},
 		{name: "memory exhausted", refusal: shmalloc.ErrNoMemory, kind: cerrors.ResourceExhausted},

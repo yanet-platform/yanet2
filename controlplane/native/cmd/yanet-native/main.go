@@ -3,8 +3,8 @@
 // Command yanet-native inspects a running YANET dataplane through its
 // shared memory, without cgo: it maps the storage file and prints the
 // instances, workers, module and object types, published module
-// configurations and objects, agents, counters and dataplane time it
-// finds, as JSON.
+// configurations, objects and functions, agents, counters and dataplane
+// time it finds, as JSON.
 //
 // It is a developer tool that reads as the control plane does, so it
 // writes to the storage too: it needs write access to the file, takes the
@@ -45,6 +45,7 @@ type InstanceReport struct {
 	Generation       uint64                 `json:"generation"`
 	Modules          []zone.Module          `json:"modules"`
 	Objects          []zone.Object          `json:"objects"`
+	Functions        []zone.Function        `json:"functions"`
 	Agents           []zone.Agent           `json:"agents"`
 	// Counters holds every counter storage the generation publishes.
 	Counters []zone.CounterGroup `json:"counters"`
@@ -109,6 +110,7 @@ func readGeneration(instance *zone.Instance, entry *InstanceReport) error {
 	}
 	entry.Modules = orEmpty(generation.Modules())
 	entry.Objects = orEmpty(generation.Objects())
+	entry.Functions = orEmpty(generation.Functions())
 	counters, err := generation.Counters(nil)
 	if err != nil {
 		return err
