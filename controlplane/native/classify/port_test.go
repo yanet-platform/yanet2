@@ -11,7 +11,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -67,8 +67,8 @@ func drawPortRules(t *rapid.T, label string, count int) []classify.PortRule {
 // the class of both ends of every elementary interval to reach, through
 // the stage, exactly the rules matching the port.
 func checkPortMatchesReference(t *rapid.T, rules []classify.PortRule) {
-	memory := classifytest.LayOut(make([]byte, portMemorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrPort](memory)
+	memory := layOut(make([]byte, portMemorySize))
+	attr := alloc[layout.ClassifyAttrPort](memory)
 	ports := classify.CompilePort(rules)
 	require.NoError(t, ports.Commit(attr, &memory.Context, "port"))
 
@@ -87,7 +87,7 @@ func checkPortMatchesReference(t *rapid.T, rules []classify.PortRule) {
 		wantClasses[class] = uint32(class)
 	}
 	require.Equal(t, wantClasses, slices.Compact(keyClasses), "the classes of the ports")
-	err := classifytest.CheckStage(
+	err := checkStage(
 		stage,
 		keys,
 		func(port uint16) uint32 { return classes[port] },
@@ -130,8 +130,8 @@ func Test_PortCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	ports := classify.CompilePort([]classify.PortRule{{Ranges: []classify.PortRange{{From: 80, To: 443}}}})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, portMemorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrPort](memory)
+			memory := layOut(make([]byte, portMemorySize))
+			attr := alloc[layout.ClassifyAttrPort](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -147,8 +147,8 @@ func Test_PortCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 // attribute zeroes it and gives the allocator back every byte the commit
 // took.
 func Test_FreePort_ReturnsEveryByte(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, portMemorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrPort](memory)
+	memory := layOut(make([]byte, portMemorySize))
+	attr := alloc[layout.ClassifyAttrPort](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	ports := classify.CompilePort([]classify.PortRule{{Ranges: []classify.PortRange{{From: 1000, To: 2000}}}, {}})
 	require.NoError(t, ports.Commit(attr, &memory.Context, "port"))

@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -47,8 +47,8 @@ func randomDeviceRules(seed uint64, count int) []classify.DeviceRule {
 // the rules matching the device.
 func requireDeviceMatchesReference(t *testing.T, rules []classify.DeviceRule) {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrDevice](memory)
+	memory := layOut(make([]byte, memorySize))
+	attr := alloc[layout.ClassifyAttrDevice](memory)
 	devices, err := classify.CompileDevice(rules)
 	require.NoError(t, err)
 	require.NoError(t, devices.Commit(attr, &memory.Context, "device"))
@@ -58,7 +58,7 @@ func requireDeviceMatchesReference(t *testing.T, rules []classify.DeviceRule) {
 	for id := range ids {
 		ids[id] = uint32(id)
 	}
-	err = classifytest.CheckStage(
+	err = checkStage(
 		devices.Stage(),
 		ids,
 		func(id uint32) uint32 { return classes[id] },
@@ -113,8 +113,8 @@ func Test_DeviceCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrDevice](memory)
+			memory := layOut(make([]byte, memorySize))
+			attr := alloc[layout.ClassifyAttrDevice](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 

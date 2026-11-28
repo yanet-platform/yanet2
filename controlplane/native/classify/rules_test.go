@@ -13,7 +13,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -29,8 +29,8 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 	}
 	fragments, err := classify.CompileFragment(rapid.SliceOfN(fragmentRule, count, count).Draw(t, label+" fragments"))
 	require.NoError(t, err)
-	memory := classifytest.LayOut(make([]byte, portMemorySize))
-	joint, err := ports.Stage().Join(fragments.Stage(), classifytest.Alloc[layout.ValueTable](memory), &memory.Context, "joint")
+	memory := layOut(make([]byte, portMemorySize))
+	joint, err := ports.Stage().Join(fragments.Stage(), alloc[layout.ValueTable](memory), &memory.Context, "joint")
 	require.NoError(t, err)
 	return joint
 }
@@ -39,11 +39,11 @@ func drawJointStage(t *rapid.T, label string, count int) *classify.Stage {
 // requires every cell to hold the first member rule reaching it, and
 // every row to be stored as the reference numbers it.
 func checkRuleTableMatchesReference(t *rapid.T, left, right *classify.Stage, members []bool) {
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.RuleTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.RuleTable](memory)
 	require.NoError(t, left.JoinRules(right, members, table, &memory.Context, "rules"))
 
-	cells, classMap := classifytest.RuleTableReference(left, right, members)
+	cells, classMap := ruleTableReference(left, right, members)
 	require.Equal(t, cells, classifytest.RuleTable(table), "the cells")
 	require.Equal(t, classMap, classifytest.Values(&table.ClassMap), "the stored row of every left value")
 	require.Equal(t, slices.Max(classMap)+1, table.ClassCount, "the stored rows")
@@ -89,8 +89,8 @@ func Test_JoinRules_RefusesOtherRuleCounts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			table := classifytest.Alloc[layout.RuleTable](memory)
+			memory := layOut(make([]byte, memorySize))
+			table := alloc[layout.RuleTable](memory)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
 			err := three.JoinRules(tc.right, tc.members, table, &memory.Context, "rules")
@@ -122,8 +122,8 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			table := classifytest.Alloc[layout.RuleTable](memory)
+			memory := layOut(make([]byte, memorySize))
+			table := alloc[layout.RuleTable](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -140,8 +140,8 @@ func Test_JoinRules_ExhaustedLeavesTableZeroed(t *testing.T) {
 // zeroes it and gives the allocator back every byte the join took.
 func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 	left, right := splitLines(t, 4, 6, []classify.LineRange{{From: 1, To: 2}}, nil)
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.RuleTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+4+6), table, &memory.Context, "rules"))
 
@@ -156,8 +156,8 @@ func Test_FreeRuleTable_ReturnsEveryByte(t *testing.T) {
 // with the classes leaf under it, as classify_join_rules names them.
 func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 	left, right := splitLines(t, 2, 2, nil, nil)
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	table := classifytest.Alloc[layout.RuleTable](memory)
+	memory := layOut(make([]byte, memorySize))
+	table := alloc[layout.RuleTable](memory)
 	require.NoError(t, left.Stage().JoinRules(right.Stage(), slices.Repeat([]bool{true}, 1+2+2), table, &memory.Context, "ip4:udp_root_joint"))
 
 	require.Equal(t, []string{"ip4:udp_root_joint"}, rootChildren(memory))
@@ -170,8 +170,8 @@ func Test_JoinRules_TitlesTableWithEntryName(t *testing.T) {
 // byte back.
 func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, members []bool) (*layout.RuleTable, func(leftPoint, rightPoint uint32) uint32) {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, size))
-	table := classifytest.Alloc[layout.RuleTable](memory)
+	memory := layOut(make([]byte, size))
+	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	require.NoError(t, left.Stage().JoinRules(right.Stage(), members, table, &memory.Context, "join"))
 	t.Cleanup(func() {
@@ -190,7 +190,7 @@ func commitLineRuleTable(t *testing.T, size int, left, right *classify.Line, mem
 // its commit writes them.
 func classifyLine(t *testing.T, line *classify.Line) []uint32 {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
+	memory := layOut(make([]byte, memorySize))
 	require.NoError(t, line.Commit(&memory.Line, &memory.Context, "line"))
 	return classifytest.Values(&memory.Line.Line)
 }
@@ -268,8 +268,8 @@ func Test_JoinRules_UncoveredClasses(t *testing.T) {
 func Test_JoinRules_FailedJoinCleanup(t *testing.T) {
 	left, big := splitLines(t, 64, 16384, nil, nil)
 	smallLeft, small := splitLines(t, 64, 256, nil, nil)
-	memory := classifytest.LayOut(make([]byte, 16<<10))
-	table := classifytest.Alloc[layout.RuleTable](memory)
+	memory := layOut(make([]byte, 16<<10))
+	table := alloc[layout.RuleTable](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	members := func(count int) []bool {
 		members := make([]bool, count)
@@ -326,8 +326,8 @@ func Test_JoinRules_ZeroClassConsumers(t *testing.T) {
 			require.NoError(t, err)
 			b, err := classify.CompileLine([]classify.LineRule{point(tc.firstPoint), point(1)}, 2)
 			require.NoError(t, err)
-			memory := classifytest.LayOut(make([]byte, memorySize))
-			filter := classifytest.Alloc[zeroClassFilter](memory)
+			memory := layOut(make([]byte, memorySize))
+			filter := alloc[zeroClassFilter](memory)
 			context := &memory.Context
 			members := slices.Repeat([]bool{true}, 2)
 
@@ -472,8 +472,8 @@ type ratelimitShaped struct {
 
 // commitRatelimitShaped compiles the ruleset as the ratelimit module does
 // and commits the classifier into a holder carved from the memory.
-func commitRatelimitShaped(t require.TestingT, memory *classifytest.Memory, ruleset ratelimitRuleset) *ratelimitShaped {
-	holder := classifytest.Alloc[ratelimitShaped](memory)
+func commitRatelimitShaped(t require.TestingT, memory *testMemory, ruleset ratelimitRuleset) *ratelimitShaped {
+	holder := alloc[ratelimitShaped](memory)
 	context := &memory.Context
 	transport := func(protocols []classify.LineRule, ports []classify.PortRule, protocolAttr *layout.ClassifyAttrLine, portAttr *layout.ClassifyAttrPort, table *layout.ValueTable, family string) *classify.Stage {
 		protocol, err := classify.CompileLine(protocols, 0x100)
@@ -514,7 +514,7 @@ func commitRatelimitShaped(t require.TestingT, memory *classifytest.Memory, rule
 
 // freeRatelimitShaped frees a committed ratelimit-shaped classifier and
 // its holder.
-func freeRatelimitShaped(memory *classifytest.Memory, holder *ratelimitShaped) {
+func freeRatelimitShaped(memory *testMemory, holder *ratelimitShaped) {
 	classify.FreeRuleTable(&holder.Rules4)
 	classify.FreeRuleTable(&holder.Rules6)
 	for _, table := range []*layout.ValueTable{&holder.Nets4, &holder.Transport4, &holder.Nets6, &holder.Transport6} {
@@ -652,7 +652,7 @@ func (m ratelimitClassifier) Classify(packet ratelimitPacket) uint32 {
 func Test_JoinRules_RatelimitShapedResolvesFirstMatch(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		ruleset := drawRatelimitRuleset(t)
-		memory := classifytest.LayOut(make([]byte, memorySize))
+		memory := layOut(make([]byte, memorySize))
 		free := shmalloc.FreeSize(&memory.Allocator)
 		holder := commitRatelimitShaped(t, memory, ruleset)
 
@@ -722,8 +722,8 @@ type aclShaped struct {
 // commitACLShaped compiles the ruleset as the ACL module composes an
 // IPv4 family and commits the classifier into a holder carved from the
 // memory.
-func commitACLShaped(t require.TestingT, memory *classifytest.Memory, ruleset aclRuleset) *aclShaped {
-	holder := classifytest.Alloc[aclShaped](memory)
+func commitACLShaped(t require.TestingT, memory *testMemory, ruleset aclRuleset) *aclShaped {
+	holder := alloc[aclShaped](memory)
 	context := &memory.Context
 
 	device, err := classify.CompileDevice(ruleset.Devices)
@@ -767,7 +767,7 @@ func commitACLShaped(t require.TestingT, memory *classifytest.Memory, ruleset ac
 }
 
 // freeACLShaped frees a committed ACL-shaped classifier and its holder.
-func freeACLShaped(memory *classifytest.Memory, holder *aclShaped) {
+func freeACLShaped(memory *testMemory, holder *aclShaped) {
 	classify.FreeRuleTable(&holder.PortRules)
 	classify.FreeDecode(&holder.PlainRules)
 	for _, table := range []*layout.ValueTable{&holder.Nets, &holder.Mid, &holder.Core, &holder.Root, &holder.Ports} {
@@ -821,7 +821,7 @@ func (m aclRuleset) FirstMatch(packet aclPacket) (uint32, uint32) {
 func Test_JoinRules_ACLShapedResolvesFirstMatch(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		ruleset := drawACLRuleset(t)
-		memory := classifytest.LayOut(make([]byte, memorySize))
+		memory := layOut(make([]byte, memorySize))
 		free := shmalloc.FreeSize(&memory.Allocator)
 		holder := commitACLShaped(t, memory, ruleset)
 

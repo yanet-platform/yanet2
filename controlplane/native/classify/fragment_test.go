@@ -11,7 +11,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify/internal/classifytest"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -57,13 +57,13 @@ func FuzzCompileFragment(f *testing.F) {
 // whole packets.
 func fragmentProperty(t *rapid.T) {
 	rules := rapid.SliceOfN(fragmentRule, 0, 16).Draw(t, "rules")
-	memory := classifytest.LayOut(make([]byte, fragmentMemorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrIpfrag](memory)
+	memory := layOut(make([]byte, fragmentMemorySize))
+	attr := alloc[layout.ClassifyAttrIpfrag](memory)
 	fragments, err := classify.CompileFragment(rules)
 	require.NoError(t, err)
 	require.NoError(t, fragments.Commit(attr, &memory.Context, "ipfrag"))
 
-	err = classifytest.CheckStage(
+	err = checkStage(
 		fragments.Stage(),
 		[]bool{false, true},
 		func(fragment bool) uint32 { return fragmentClass(attr, fragment) },
@@ -98,8 +98,8 @@ func Test_FragmentCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := classifytest.LayOut(make([]byte, fragmentMemorySize))
-			attr := classifytest.Alloc[layout.ClassifyAttrIpfrag](memory)
+			memory := layOut(make([]byte, fragmentMemorySize))
+			attr := alloc[layout.ClassifyAttrIpfrag](memory)
 			nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
 			free := shmalloc.FreeSize(&memory.Allocator)
 
@@ -115,8 +115,8 @@ func Test_FragmentCommit_ExhaustedLeavesAttributeZeroed(t *testing.T) {
 // fragment attribute zeroes it and gives the allocator back every byte
 // the commit took.
 func Test_FreeFragment_ReturnsEveryByte(t *testing.T) {
-	memory := classifytest.LayOut(make([]byte, fragmentMemorySize))
-	attr := classifytest.Alloc[layout.ClassifyAttrIpfrag](memory)
+	memory := layOut(make([]byte, fragmentMemorySize))
+	attr := alloc[layout.ClassifyAttrIpfrag](memory)
 	free := shmalloc.FreeSize(&memory.Allocator)
 	fragments, err := classify.CompileFragment([]classify.FragmentRule{{Fragment: classify.FragmentNone}})
 	require.NoError(t, err)
@@ -150,8 +150,8 @@ type plainFilter struct {
 // protocol, a fragment or not, resolves to.
 func commitPlainFilter(t *testing.T, protocols []classify.LineRange, fragments []classify.Fragment) func(protocol uint32, fragment bool) uint32 {
 	t.Helper()
-	memory := classifytest.LayOut(make([]byte, memorySize))
-	filter := classifytest.Alloc[plainFilter](memory)
+	memory := layOut(make([]byte, memorySize))
+	filter := alloc[plainFilter](memory)
 	context := &memory.Context
 	any4 := []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 	devices := make([]classify.DeviceRule, len(protocols))
