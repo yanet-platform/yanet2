@@ -218,24 +218,29 @@ func Test_Stash_Run_AddsToTheLockedCount(t *testing.T) {
 // under the count's lock, are each counted once.
 //
 // The workers take the lock in the plugin and the goroutines in Go, on the
-// same 32-bit word, and the goroutines add for as long as the workers run,
-// so a lost add means the two do not exclude each other.
+// same 32-bit word. Everyone starts together, the goroutines add until the
+// workers stop, and the workers run at least one round that starts after a
+// goroutine has added, so the two always overlap and a lost add means they
+// do not exclude each other.
 func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
-	const goroutines, rounds, packets = 4, 1000, 32
+	const goroutines, minRounds, packets = 4, 1000, 32
 	bed, object := servedStash(t)
 	frames := make([][][]byte, 0, packets)
 	for _, frame := range arpFrames(packets) {
 		frames = append(frames, [][]byte{frame})
 	}
 
-	var running atomic.Bool
-	running.Store(true)
+	start := make(chan struct{})
+	var stopped atomic.Bool
 	var adds atomic.Uint64
+	rounds := 0
 	var group errgroup.Group
 	group.Go(func() error {
-		defer running.Store(false)
-		for round := range rounds {
-			if _, err := bed.harness.HandleSegmentedPacketsOnDevice(round%workerCount, 0, frames...); err != nil {
+		defer stopped.Store(true)
+		<-start
+		for overlapped := false; rounds < minRounds || !overlapped; rounds++ {
+			overlapped = adds.Load() > 0
+			if _, err := bed.harness.HandleSegmentedPacketsOnDevice(rounds%workerCount, 0, frames...); err != nil {
 				return err
 			}
 		}
@@ -243,16 +248,19 @@ func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
 	})
 	for range goroutines {
 		group.Go(func() error {
-			for running.Load() {
+			<-start
+			for !stopped.Load() {
 				sdkfixture.StateLockedAdd(object.entity, 1)
 				adds.Add(1)
 			}
 			return nil
 		})
 	}
+	close(start)
 	require.NoError(t, group.Wait())
 
-	require.Equal(t, 10+adds.Load()+rounds*packets, sdkfixture.StateLocked(object.entity))
+	want := 10 + adds.Load() + uint64(rounds*packets)
+	require.Equal(t, want, sdkfixture.StateLocked(object.entity))
 }
 
 // Test_Stash_Run_ObjectWithoutSlots_PassesEveryPacket verifies that the
