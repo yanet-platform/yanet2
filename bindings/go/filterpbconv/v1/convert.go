@@ -1,8 +1,8 @@
-// Package filterpbconv translates protobuf filter messages into cgo-bound
-// filter values.
+// Package filterpbconv translates protobuf filter messages into filter
+// values.
 //
 // Keeping the translation in this bridge package lets message-only consumers
-// avoid the C toolchain.
+// import the messages without the filter values.
 package filterpbconv
 
 import (
@@ -10,9 +10,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
 // ToDevices converts protobuf Device messages to filter Devices.

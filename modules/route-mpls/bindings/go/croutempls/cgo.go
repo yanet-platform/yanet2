@@ -26,7 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	cfilter "github.com/yanet-platform/yanet2/bindings/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 )
 
@@ -112,8 +112,8 @@ func (m *ModuleConfig) Update(rules []Rule) error {
 		}
 
 		cRule := &cRules[idx]
-		filter.CBuildNet4s(&cRule.net4s, rule.Dst4s, pinner)
-		filter.CBuildNet6s(&cRule.net6s, rule.Dst6s, pinner)
+		cfilter.CBuildNet4s(&cRule.net4s, rule.Dst4s, pinner)
+		cfilter.CBuildNet6s(&cRule.net6s, rule.Dst6s, pinner)
 
 		pinner.Pin(&cNextHops[0])
 		cRule.nexthops = &cNextHops[0]

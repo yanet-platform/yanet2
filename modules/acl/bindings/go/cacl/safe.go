@@ -9,7 +9,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	cfilter "github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
 // Action kind constants mirror the C ACL_RULE_ACTION_KIND_* enum values.
@@ -153,11 +154,11 @@ func (m *ACLRule) cBuild(pinner *runtime.Pinner) C.struct_acl_rule {
 	counter := unsafe.Slice((*byte)(unsafe.Pointer(&cRule.counter[0])), C.COUNTER_NAME_LEN)
 	copy(counter, m.Counter)
 
-	filter.CBuildDevices(&cRule.devices, m.Devices, pinner)
-	filter.CBuildNet4s(&cRule.src_net4s, m.Src4s, pinner)
-	filter.CBuildNet4s(&cRule.dst_net4s, m.Dst4s, pinner)
-	filter.CBuildNet6s(&cRule.src_net6s, m.Src6s, pinner)
-	filter.CBuildNet6s(&cRule.dst_net6s, m.Dst6s, pinner)
+	cfilter.CBuildDevices(&cRule.devices, m.Devices, pinner)
+	cfilter.CBuildNet4s(&cRule.src_net4s, m.Src4s, pinner)
+	cfilter.CBuildNet4s(&cRule.dst_net4s, m.Dst4s, pinner)
+	cfilter.CBuildNet6s(&cRule.src_net6s, m.Src6s, pinner)
+	cfilter.CBuildNet6s(&cRule.dst_net6s, m.Dst6s, pinner)
 	split := SplitProtoRanges(m.ProtoRanges)
 	cBuildLineRanges(&cRule.ipproto_ranges, split.IpProto, pinner)
 	cBuildLineRanges(&cRule.tcp_flags_ranges, split.TCPFlags, pinner)
@@ -173,8 +174,8 @@ func (m *ACLRule) cBuild(pinner *runtime.Pinner) C.struct_acl_rule {
 	cRule.path_tcp = C.bool(flags.TCP)
 	cRule.path_udp = C.bool(flags.UDP)
 	cRule.path_icmp = C.bool(flags.ICMP)
-	filter.CBuildPortRanges(&cRule.src_port_ranges, m.SrcPortRanges, pinner)
-	filter.CBuildPortRanges(&cRule.dst_port_ranges, m.DstPortRanges, pinner)
+	cfilter.CBuildPortRanges(&cRule.src_port_ranges, m.SrcPortRanges, pinner)
+	cfilter.CBuildPortRanges(&cRule.dst_port_ranges, m.DstPortRanges, pinner)
 
 	switch m.Fragment {
 	case filter.FragmentNone:

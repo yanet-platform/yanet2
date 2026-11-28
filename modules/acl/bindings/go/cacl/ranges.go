@@ -1,6 +1,6 @@
 package cacl
 
-import "github.com/yanet-platform/yanet2/bindings/go/filter"
+import "github.com/yanet-platform/yanet2/common/go/filter"
 
 // The IP protocol numbers of the transport specific attributes.
 const (
