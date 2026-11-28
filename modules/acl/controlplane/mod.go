@@ -1,6 +1,8 @@
 package acl
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -9,10 +11,7 @@ import (
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
-const (
-	moduleType = "acl"
-	agentName  = moduleType
-)
+const moduleType = "acl"
 
 // ModuleOption configures the ACLModule constructor.
 type ModuleOption = modulebase.Option
@@ -20,6 +19,12 @@ type ModuleOption = modulebase.Option
 // WithModuleLog sets the logger for the ACL module.
 func WithModuleLog(log *zap.Logger) ModuleOption {
 	return modulebase.WithLog(log)
+}
+
+// WithReadyDeadline bounds the ACL module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) ModuleOption {
+	return modulebase.WithReadyDeadline(deadline)
 }
 
 // ACLModule is a control-plane component for ACL (Access Control List)
@@ -32,13 +37,13 @@ type ACLModule struct {
 
 // NewACLModule creates a new ACL module instance.
 func NewACLModule(cfg *Config, options ...ModuleOption) (*ACLModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
 	aclService := NewACLService(
-		NewBackend(base.Agent()),
+		NewBackend(base.NativeAgent()),
 		WithLog(base.Log()),
 		WithMetrics(grpcmetrics.NewFactory(
 			grpcmetrics.WithLabeler(labeler),

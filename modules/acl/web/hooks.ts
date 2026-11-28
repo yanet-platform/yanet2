@@ -42,7 +42,7 @@ const coversAllVlans = (ranges: VlanRange[]): boolean => {
  *
  * CIDRs are rendered verbatim — no sentinel collapsing. The classification
  * booleans (isL2, isDead, isDeadIp, isDeadProto) reflect the dataplane
- * semantics from modules/acl/api/controlplane.c:235-289:
+ * semantics of newRuleset in modules/acl/controlplane/aclshm/build.go:
  * - isL2: no IP entries on either side — rule fires on L2 frames only.
  * - isDeadIp: asymmetric src/dst IP families — no family matched on both sides.
  * - isDeadProto: IP rule with an empty proto_ranges array — matches no traffic.

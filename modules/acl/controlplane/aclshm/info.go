@@ -5,7 +5,7 @@ package aclshm
 import "github.com/yanet-platform/yanet2/controlplane/native/layout"
 
 // Info returns the compile time and the rule counts of the projections an
-// ACL configuration was built with, as acl_module_config_get_info does.
+// ACL configuration was built with.
 func Info(module *layout.CpModule) ConfigInfo {
 	config := configOf(module)
 	return ConfigInfo{

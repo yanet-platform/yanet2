@@ -39,9 +39,6 @@ cgo_packages += {
   'devices/vxlan/bindings/go/cvxlan': {
     'libraries': [lib_dev_vxlan_api],
   },
-  'modules/acl/bindings/go/cacl': {
-    'libraries': [lib_acl_cp, lib_fwstate_objects],
-  },
   'modules/blackhole/bindings/go/cblackhole': {
     'libraries': [lib_blackhole_cp],
   },

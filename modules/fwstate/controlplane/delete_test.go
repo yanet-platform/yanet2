@@ -12,8 +12,10 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
@@ -103,16 +105,19 @@ func newFWStateTestMaps(
 	}
 }
 
+// newACLDeleteTestConfig builds an empty ACL config of the name natively
+// through the agent, freed when the test ends.
 func newACLDeleteTestConfig(
 	testingTB testing.TB,
+	harness *dataplaneut.Harness,
 	agent *ffi.Agent,
 	name string,
-) *cacl.ModuleConfig {
+) *layout.CpModule {
 	testingTB.Helper()
 
-	config, err := cacl.NewModuleConfig(agent, name, nil, "", "")
+	config, err := aclshm.NewConfig(harness.NativeAgent(testingTB, agent), name, nil, "", "")
 	require.NoError(testingTB, err)
-	testingTB.Cleanup(func() { _ = config.Free() })
+	testingTB.Cleanup(func() { _ = aclshm.FreeConfig(config) })
 
 	return config
 }
@@ -120,9 +125,13 @@ func newACLDeleteTestConfig(
 func TestFWStateDeleteKeepsSameNamedACLConfig(t *testing.T) {
 	const configName = "shared-name"
 
-	_, agent := newDeleteTestHarness(t, []string{"acl", "fwstate"}, "acl")
-	aclConfig := newACLDeleteTestConfig(t, agent, configName)
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{aclConfig.AsFFIModule()}))
+	harness, agent := newDeleteTestHarness(t, []string{"acl", "fwstate"}, "acl")
+	aclConfig := newACLDeleteTestConfig(t, harness, agent, configName)
+	require.NoError(t, cpconfig.UpdateModules(
+		harness.NativeAgent(t, agent).Instance,
+		[]*layout.CpModule{aclConfig},
+		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+	))
 	maps := newFWStateTestMaps(t, agent, configName, 1024)
 
 	service := fwstate.NewFWStateService(agent)

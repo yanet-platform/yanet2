@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,13 +20,16 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
@@ -93,8 +97,8 @@ func (m *fakeHandle) Rules() []aclshm.ACLRule {
 	return append([]aclshm.ACLRule(nil), m.rules...)
 }
 
-func (m *fakeHandle) AsFFIModule() ffi.ModuleConfig {
-	return ffi.ModuleConfig{}
+func (m *fakeHandle) Module() *layout.CpModule {
+	return nil
 }
 
 func (m *fakeHandle) GetInfo() *aclshm.ConfigInfo {
@@ -114,7 +118,7 @@ type fakeBackend struct {
 	updateErr    error
 	deleteErr    error
 	deleteCalls  int
-	dpConfig     *ffi.DPConfig
+	instance     *zone.Instance
 }
 
 type updateBlock struct {
@@ -131,9 +135,9 @@ type blockingUpdateBackend struct {
 	nextBlock *updateBlock
 }
 
-// blockingDPConfigBackend pauses one DPConfig call after metrics capture its
+// blockingPinBackend pauses one Pin call after metrics capture their
 // metadata snapshot, allowing deletion to race with metric collection.
-type blockingDPConfigBackend struct {
+type blockingPinBackend struct {
 	*fakeBackend
 	blockMu   sync.Mutex
 	nextBlock *updateBlock
@@ -172,13 +176,13 @@ func (m *blockingUpdateBackend) UpdateModule(handle acl.ModuleHandle) error {
 	return m.fakeBackend.UpdateModule(handle)
 }
 
-func newBlockingDPConfigBackend(dpConfig *ffi.DPConfig) *blockingDPConfigBackend {
+func newBlockingPinBackend(instance *zone.Instance) *blockingPinBackend {
 	backend := newFakeBackend()
-	backend.dpConfig = dpConfig
-	return &blockingDPConfigBackend{fakeBackend: backend}
+	backend.instance = instance
+	return &blockingPinBackend{fakeBackend: backend}
 }
 
-func (m *blockingDPConfigBackend) blockNextDPConfig() (<-chan struct{}, func()) {
+func (m *blockingPinBackend) blockNextPin() (<-chan struct{}, func()) {
 	m.blockMu.Lock()
 	defer m.blockMu.Unlock()
 
@@ -193,7 +197,7 @@ func (m *blockingDPConfigBackend) blockNextDPConfig() (<-chan struct{}, func()) 
 	})
 }
 
-func (m *blockingDPConfigBackend) DPConfig() *ffi.DPConfig {
+func (m *blockingPinBackend) Pin() (*zone.Generation, error) {
 	m.blockMu.Lock()
 	block := m.nextBlock
 	m.nextBlock = nil
@@ -204,7 +208,7 @@ func (m *blockingDPConfigBackend) DPConfig() *ffi.DPConfig {
 		<-block.release
 	}
 
-	return m.fakeBackend.DPConfig()
+	return m.fakeBackend.Pin()
 }
 
 func newFakeBackend() *fakeBackend {
@@ -213,48 +217,45 @@ func newFakeBackend() *fakeBackend {
 	}
 }
 
-func newMetricsSnapshotHarness(testingTB testing.TB) (*dataplaneut.Harness, *ffi.Agent) {
+// newMetricsSnapshotHarness returns the instance of a one-worker dataplane
+// whose device port0 runs the empty ACL configurations acl0, a, b, c and
+// d, in this order, in the one chain of its input pipeline.
+func newMetricsSnapshotHarness(testingTB testing.TB) *zone.Instance {
 	testingTB.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(128 * datasize.MB),
-		DPMemory:      uint64(64 * datasize.MB),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"acl"},
-		DevicesToLoad: []string{"plain"},
+	dataplane := nativetest.NewDataplane(testingTB, nativetest.Config{
+		CPMemory:    uint64(128 * datasize.MB),
+		DPMemory:    uint64(64 * datasize.MB),
+		Devices:     []string{"port0"},
+		Modules:     []string{"acl"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(testingTB, err)
-	testingTB.Cleanup(harness.Free)
+	instance := dataplane.Instance()
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
 
-	agent, err := harness.SharedMemory().AgentAttach(
-		"acl-metrics-snapshot",
-		0,
-		64*datasize.MB,
-	)
+	owner, err := agent.Attach(instance, "acl-metrics-snapshot", uint64(64*datasize.MB))
 	require.NoError(testingTB, err)
-	testingTB.Cleanup(func() { _ = agent.CleanUp() })
 
 	moduleNames := []string{"acl0", "a", "b", "c", "d"}
-	moduleConfigs := make([]ffi.ModuleConfig, 0, len(moduleNames))
+	moduleConfigs := make([]*layout.CpModule, 0, len(moduleNames))
 	for _, name := range moduleNames {
-		moduleConfig, moduleErr := cacl.NewModuleConfig(agent, name, nil, "", "")
+		moduleConfig, moduleErr := aclshm.NewConfig(owner, name, nil, "", "")
 		require.NoError(testingTB, moduleErr)
-		testingTB.Cleanup(func() { _ = moduleConfig.Free() })
-		moduleConfigs = append(moduleConfigs, moduleConfig.AsFFIModule())
+		testingTB.Cleanup(func() { _ = aclshm.FreeConfig(moduleConfig) })
+		moduleConfigs = append(moduleConfigs, moduleConfig)
 	}
-	require.NoError(testingTB, agent.UpdateModules(moduleConfigs))
+	require.NoError(testingTB, cpconfig.UpdateModules(instance, moduleConfigs, deliver))
 
-	require.NoError(testingTB, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(testingTB, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
 		Name: "function0",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: "chain0",
-				Modules: func() []ffi.ChainModuleConfig {
-					modules := make([]ffi.ChainModuleConfig, 0, len(moduleNames))
+				Modules: func() []cpconfig.ChainModuleConfig {
+					modules := make([]cpconfig.ChainModuleConfig, 0, len(moduleNames))
 					for _, name := range moduleNames {
-						modules = append(modules, ffi.ChainModuleConfig{
+						modules = append(modules, cpconfig.ChainModuleConfig{
 							Type: "acl",
 							Name: name,
 						})
@@ -263,18 +264,19 @@ func newMetricsSnapshotHarness(testingTB testing.TB) (*dataplaneut.Harness, *ffi
 				}(),
 			},
 		}},
-	}))
-	require.NoError(testingTB, agent.UpdatePipeline(ffi.PipelineConfig{
+	}}, deliver))
+	require.NoError(testingTB, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{{
 		Name:      "pipeline0",
 		Functions: []string{"function0"},
-	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	}}, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
 		Name:  "port0",
-		Input: []ffi.DevicePipelineConfig{{Name: "pipeline0", Weight: 1}},
-	}})
+		Input: []cpconfig.DevicePipelineConfig{{Name: "pipeline0", Weight: 1}},
+	})
 	require.NoError(testingTB, err)
+	require.NoError(testingTB, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
 
-	return harness, agent
+	return instance
 }
 
 func (m *fakeBackend) NewModule(
@@ -332,7 +334,7 @@ func (m *fakeBackend) DeleteModule(name string) error {
 	}
 	if _, ok := m.modules[name]; !ok {
 		// Like the dataplane, which runs no module under the name.
-		return ffi.ErrNotFound
+		return cerrors.NotFound
 	}
 
 	m.deleteCalls++
@@ -340,11 +342,17 @@ func (m *fakeBackend) DeleteModule(name string) error {
 	return nil
 }
 
-func (m *fakeBackend) DPConfig() *ffi.DPConfig {
+// Pin pins the generation the backend's instance publishes now, or
+// returns an empty generation when the backend serves no dataplane.
+func (m *fakeBackend) Pin() (*zone.Generation, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	instance := m.instance
+	m.mu.Unlock()
 
-	return m.dpConfig
+	if instance == nil {
+		return &zone.Generation{}, nil
+	}
+	return instance.Pin()
 }
 
 // PublishCalls returns the number of UpdateModule calls observed.
@@ -642,7 +650,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 		svc := newTestService(b)
 		b.SetUpdateErr(fmt.Errorf(
 			"linked object 'fwstate_map_v4:missing-map' not found for module 'acl:acl0': %w",
-			ffi.ErrFailedPrecondition,
+			cerrors.FailedPrecondition,
 		))
 
 		_, err := svc.UpdateConfig(t.Context(), request)
@@ -700,6 +708,106 @@ func TestUpdateConfig_ErrorPropagation(t *testing.T) {
 	require.Len(t, resp.Rules, len(initialRules))
 	for idx := range initialRules {
 		assert.True(t, proto.Equal(initialRules[idx], resp.Rules[idx]), "config rules must not have changed after failed update")
+	}
+}
+
+// newNativeService returns an ACL service publishing through the real
+// backend on an agent of the memory limit, attached to a one-worker
+// dataplane that loads the acl module and the fwstate map types.
+func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *acl.ACLService {
+	t.Helper()
+
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		Devices:     []string{"port0"},
+		Modules:     []string{"acl"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "acl", uint64(agentMemory))
+	require.NoError(t, err)
+	return acl.NewACLService(acl.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+}
+
+// Test_ACLService_UpdateConfig_ReportsRefusalStatuses verifies that an
+// update the real backend refuses reports the status of the refusal's
+// kind: an invalid rule or an over-long name as an invalid argument,
+// exhausted agent memory as exhausted resources and a link to a map no
+// generation publishes as a failed precondition.
+func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
+	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
+	counted := make([]*aclpb.Rule, 16384)
+	for idx := range counted {
+		counted[idx] = &aclpb.Rule{Actions: pass, Counter: fmt.Sprintf("counter-%d", idx)}
+	}
+
+	cases := []struct {
+		name        string
+		agentMemory datasize.ByteSize
+		request     *aclpb.UpdateConfigRequest
+		code        codes.Code
+	}{
+		{
+			name:        "more actions than a target holds",
+			agentMemory: 16 * datasize.MB,
+			request: &aclpb.UpdateConfigRequest{
+				Name: "acl0",
+				Rules: []*aclpb.Rule{{Actions: []*aclpb.Action{
+					{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
+					{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
+					{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
+					{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
+					{Kind: aclpb.ActionKind_ACTION_KIND_PASS},
+				}}},
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:        "over-long counter name",
+			agentMemory: 16 * datasize.MB,
+			request: &aclpb.UpdateConfigRequest{
+				Name:  "acl0",
+				Rules: []*aclpb.Rule{{Actions: pass, Counter: strings.Repeat("c", 128)}},
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:        "over-long device name",
+			agentMemory: 16 * datasize.MB,
+			request: &aclpb.UpdateConfigRequest{
+				Name:  "acl0",
+				Rules: []*aclpb.Rule{{Actions: pass, Devices: []*filterpb.Device{{Name: strings.Repeat("d", 80)}}}},
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:        "agent memory exhausted",
+			agentMemory: 8 * datasize.MB,
+			request:     &aclpb.UpdateConfigRequest{Name: "acl0", Rules: counted},
+			code:        codes.ResourceExhausted,
+		},
+		{
+			name:        "unpublished fwstate map",
+			agentMemory: 16 * datasize.MB,
+			request: &aclpb.UpdateConfigRequest{
+				Name:          "acl0",
+				Rules:         []*aclpb.Rule{{Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_CHECK_STATE}}}},
+				FwtableNameV4: "no-such-map",
+			},
+			code: codes.FailedPrecondition,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newNativeService(t, tc.agentMemory)
+
+			_, err := service.UpdateConfig(t.Context(), tc.request)
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			_, err = service.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: "acl0"})
+			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
+		})
 	}
 }
 
@@ -845,7 +953,7 @@ func TestDeleteConfig_Refused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'acl:acl0' not found in chain 'chain0': %w", ffi.ErrFailedPrecondition),
+			err:  fmt.Errorf("module 'acl:acl0' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
 			code: codes.FailedPrecondition,
 		},
 		{
@@ -1083,8 +1191,8 @@ func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 }
 
 func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingDPConfigBackend(agent.DPConfig())
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingPinBackend(instance)
 	svc := newTestService(backend)
 
 	_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
@@ -1093,8 +1201,8 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	dpConfigEntered, releaseDPConfig := backend.blockNextDPConfig()
-	t.Cleanup(releaseDPConfig)
+	pinEntered, releasePin := backend.blockNextPin()
+	t.Cleanup(releasePin)
 
 	type metricsResult struct {
 		metrics []*commonpb.Metric
@@ -1107,24 +1215,24 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 	}()
 
 	select {
-	case <-dpConfigEntered:
+	case <-pinEntered:
 	case <-time.After(metricsConcurrencyTestTimeout):
-		releaseDPConfig()
-		t.Fatal("Metrics did not reach the blocked dataplane config")
+		releasePin()
+		t.Fatal("Metrics did not reach the blocked pin")
 	}
 
 	if _, err := svc.DeleteConfig(t.Context(), &aclpb.DeleteConfigRequest{Name: "acl0"}); err != nil {
-		releaseDPConfig()
+		releasePin()
 		t.Fatalf("DeleteConfig failed while Metrics was blocked: %v", err)
 	}
-	releaseDPConfig()
+	releasePin()
 
 	var result metricsResult
 	select {
 	case result = <-metricsDone:
 	case <-time.After(metricsConcurrencyTestTimeout):
-		releaseDPConfig()
-		t.Fatal("Metrics did not finish after the dataplane config was released")
+		releasePin()
+		t.Fatal("Metrics did not finish after the pin was released")
 	}
 	require.NoError(t, result.err)
 	compilationTime := findMetricWithLabels(
@@ -1163,9 +1271,9 @@ func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
 // must not publish a stale snapshot after a later mutation. The test checks
 // the settled state without relying on a particular scheduling interleaving.
 func TestMetricsSnapshotOrderingSurvivesConcurrentBarrage(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
+	instance := newMetricsSnapshotHarness(t)
 	backend := newFakeBackend()
-	backend.dpConfig = agent.DPConfig()
+	backend.instance = instance
 	svc := newTestService(backend)
 
 	names := []string{"a", "b", "c", "d"}

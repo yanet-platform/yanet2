@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
@@ -64,9 +64,9 @@ type blockingCounterSpyBackend struct {
 	reads     int
 }
 
-func newBlockingCounterSpyBackend(dataplaneConfig *ffi.DPConfig) *blockingCounterSpyBackend {
+func newBlockingCounterSpyBackend(instance *zone.Instance) *blockingCounterSpyBackend {
 	backend := newFakeBackend()
-	backend.dpConfig = dataplaneConfig
+	backend.instance = instance
 	return &blockingCounterSpyBackend{fakeBackend: backend}
 }
 
@@ -90,10 +90,10 @@ func (m *blockingCounterSpyBackend) blockNextRead() (<-chan struct{}, func()) {
 // ModuleCounters pauses on the armed block, then returns a fixed
 // counter set for every position.
 func (m *blockingCounterSpyBackend) ModuleCounters(
-	dataplaneConfig *ffi.DPConfig,
-	position ffi.ModuleReference,
+	generation *zone.Generation,
+	position zone.ModulePosition,
 	counterNames []string,
-) []ffi.CounterInfo {
+) ([]zone.Counter, error) {
 	m.blockMu.Lock()
 	m.reads++
 	block := m.nextBlock
@@ -105,13 +105,13 @@ func (m *blockingCounterSpyBackend) ModuleCounters(
 		<-block.release
 	}
 
-	return []ffi.CounterInfo{
+	return []zone.Counter{
 		{Name: "rx", Values: [][]uint64{{1, 100}, {2, 200}}},
 		{Name: "tx", Values: [][]uint64{{3, 300}, {4, 400}}},
 		{Name: "drop", Values: [][]uint64{{5, 500}, {6, 600}}},
 		{Name: "pending_input", Values: [][]uint64{{7, 700}, {8, 800}}},
 		{Name: "pending_output", Values: [][]uint64{{9, 900}, {10, 1000}}},
-	}
+	}, nil
 }
 
 // Reads returns the number of module counter reads observed so far.
@@ -131,17 +131,16 @@ type blockingRuleCounterBackend struct {
 	blockMu   sync.Mutex
 	nextBlock *readBlock
 	reads     int
-	read      func(readIdx int) ([]ffi.CounterGroup, error)
-	lastTags  []ffi.CounterTag
-	lastQuery []string
+	read      func(readIdx int) ([]zone.CounterGroup, error)
+	lastTags  []zone.CounterTag
 }
 
 func newBlockingRuleCounterBackend(
-	dataplaneConfig *ffi.DPConfig,
-	read func(readIdx int) ([]ffi.CounterGroup, error),
+	instance *zone.Instance,
+	read func(readIdx int) ([]zone.CounterGroup, error),
 ) *blockingRuleCounterBackend {
 	backend := newFakeBackend()
-	backend.dpConfig = dataplaneConfig
+	backend.instance = instance
 	return &blockingRuleCounterBackend{fakeBackend: backend, read: read}
 }
 
@@ -165,15 +164,13 @@ func (m *blockingRuleCounterBackend) blockNextRead() (<-chan struct{}, func()) {
 // CountersByTags pauses on the armed block, then produces the data the
 // test assigned to this read's ordinal.
 func (m *blockingRuleCounterBackend) CountersByTags(
-	dataplaneConfig *ffi.DPConfig,
-	tags []ffi.CounterTag,
-	query []string,
-) ([]ffi.CounterGroup, error) {
+	generation *zone.Generation,
+	tags []zone.CounterTag,
+) ([]zone.CounterGroup, error) {
 	m.blockMu.Lock()
 	readIdx := m.reads
 	m.reads++
-	m.lastTags = append([]ffi.CounterTag(nil), tags...)
-	m.lastQuery = append([]string(nil), query...)
+	m.lastTags = append([]zone.CounterTag(nil), tags...)
 	block := m.nextBlock
 	m.nextBlock = nil
 	m.blockMu.Unlock()
@@ -194,41 +191,40 @@ func (m *blockingRuleCounterBackend) Reads() int {
 	return m.reads
 }
 
-// LastRead returns the tags and the name query of the most recent
-// rule-counter read.
-func (m *blockingRuleCounterBackend) LastRead() ([]ffi.CounterTag, []string) {
+// LastRead returns the tags of the most recent rule-counter read.
+func (m *blockingRuleCounterBackend) LastRead() []zone.CounterTag {
 	m.blockMu.Lock()
 	defer m.blockMu.Unlock()
 
-	return m.lastTags, m.lastQuery
+	return m.lastTags
 }
 
 // ruleCounterGroups builds two tagged rule-counter groups, one per
 // config name, whose counters carry the given nonzero packet and byte
 // totals so zero-suppression keeps every counter.
-func ruleCounterGroups(packets uint64) []ffi.CounterGroup {
-	return []ffi.CounterGroup{
+func ruleCounterGroups(packets uint64) []zone.CounterGroup {
+	return []zone.CounterGroup{
 		{
-			Tags: []ffi.CounterTag{
+			Tags: []zone.CounterTag{
 				{Key: "module_name", Value: "acl0"},
 				{Key: "device", Value: "port0"},
 				{Key: "pipeline", Value: "pipeline0"},
 				{Key: "function", Value: "function0"},
 				{Key: "chain", Value: "chain0"},
 			},
-			Counters: []ffi.CounterInfo{
+			Counters: []zone.Counter{
 				{Name: "rule_a", Values: [][]uint64{{packets, packets * 10}}},
 			},
 		},
 		{
-			Tags: []ffi.CounterTag{
+			Tags: []zone.CounterTag{
 				{Key: "module_name", Value: "acl1"},
 				{Key: "device", Value: "port1"},
 				{Key: "pipeline", Value: "pipeline1"},
 				{Key: "function", Value: "function1"},
 				{Key: "chain", Value: "chain1"},
 			},
-			Counters: []ffi.CounterInfo{
+			Counters: []zone.Counter{
 				{Name: "rule_b", Values: [][]uint64{{packets, packets * 10}}},
 			},
 		},
@@ -239,8 +235,8 @@ func ruleCounterGroups(packets uint64) []ffi.CounterGroup {
 // scrapes overlapping on the structural counter family share one flight
 // of position reads and receive equal metric sets.
 func Test_ACLMetrics_ConcurrentScrapesShareOneCounterRead(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingCounterSpyBackend(agent.DPConfig())
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingCounterSpyBackend(instance)
 	service := acl.NewACLService(backend)
 
 	entered, release := backend.blockNextRead()
@@ -284,8 +280,8 @@ func Test_ACLMetrics_ConcurrentScrapesShareOneCounterRead(t *testing.T) {
 // two rule scrapes with different selectors share one read and each
 // receives its own selection of the same values.
 func Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(7), nil
 	})
 	service := acl.NewACLService(backend)
@@ -324,12 +320,10 @@ func Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead(t *testing.T) {
 	require.NoError(t, group.Wait())
 
 	require.Equal(t, 1, backend.Reads())
-	tags, query := backend.LastRead()
-	require.Equal(t, []ffi.CounterTag{
+	require.Equal(t, []zone.CounterTag{
 		{Key: "module_type", Value: "acl"},
 		{Key: "kind", Value: "runtime"},
-	}, tags)
-	require.Empty(t, query)
+	}, backend.LastRead())
 
 	fullPackets := findMetricWithLabels(
 		all,
@@ -355,8 +349,8 @@ func Test_ACLMetrics_ConcurrentRuleScrapesShareOneCounterRead(t *testing.T) {
 // a rule scrape arriving after a completed flight starts a fresh read
 // instead of reusing the earlier result.
 func Test_ACLMetrics_RequestAfterCompletedFlightStartsNewRead(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(uint64(10 * (readIdx + 1))), nil
 	})
 	service := acl.NewACLService(backend)
@@ -386,8 +380,8 @@ func Test_ACLMetrics_RequestAfterCompletedFlightStartsNewRead(t *testing.T) {
 // Test_ACLMetrics_ErrorReachesAllWaiters verifies that a failed merged
 // read reaches every overlapping scraper as the same internal error.
 func Test_ACLMetrics_ErrorReachesAllWaiters(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return nil, errors.New("counter read failed")
 	})
 	service := acl.NewACLService(backend)
@@ -452,8 +446,8 @@ func Test_ACLMetrics_ErrorReachesAllWaiters(t *testing.T) {
 // waiter finishes, so the release waiting behind it cannot unmap memory
 // under the read.
 func Test_ACLService_DrainMetricsReads_WaitsForInFlightCollection(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(7), nil
 	})
 	service := acl.NewACLService(backend)
@@ -534,8 +528,8 @@ func Test_ACLService_DrainMetricsReads_WaitsForInFlightCollection(t *testing.T) 
 // cancelling one waiter neither aborts the shared read nor leaves its
 // result behind for the next scraper.
 func Test_ACLMetrics_CancelledWaiterDoesNotAbortFlight(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(7), nil
 	})
 	service := acl.NewACLService(backend)
@@ -613,8 +607,8 @@ func Test_ACLMetrics_CancelledWaiterDoesNotAbortFlight(t *testing.T) {
 // read instead of starting a second one, and filters the shared result
 // on its own.
 func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(7), nil
 	})
 	service := acl.NewACLService(backend)
@@ -657,12 +651,10 @@ func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
 	require.NoError(t, group.Wait())
 
 	require.Equal(t, 1, backend.Reads())
-	tags, query := backend.LastRead()
-	require.Equal(t, []ffi.CounterTag{
+	require.Equal(t, []zone.CounterTag{
 		{Key: "module_type", Value: "acl"},
 		{Key: "kind", Value: "runtime"},
-	}, tags)
-	require.Empty(t, query)
+	}, backend.LastRead())
 
 	rules := <-rulesDone
 	require.NotNil(t, findMetricWithLabels(
@@ -688,8 +680,8 @@ func Test_ACLMetrics_RulesCountersShareRuleScrapeRead(t *testing.T) {
 // the drain also blocks behind a rules-counters request's shared read,
 // so the release waiting behind it cannot unmap memory under the read.
 func Test_ACLService_DrainMetricsReads_WaitsForRulesCounters(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	backend := newBlockingRuleCounterBackend(agent.DPConfig(), func(readIdx int) ([]ffi.CounterGroup, error) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newBlockingRuleCounterBackend(instance, func(readIdx int) ([]zone.CounterGroup, error) {
 		return ruleCounterGroups(7), nil
 	})
 	service := acl.NewACLService(backend)

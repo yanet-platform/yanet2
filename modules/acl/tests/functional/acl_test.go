@@ -25,8 +25,9 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
@@ -107,29 +108,38 @@ func setupACLHarnessSized(
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
+	backend := newBackend(tb, h, agent)
 	return h, agent, backend
+}
+
+// newBackend returns an ACL backend building and publishing natively
+// through the agent the cgo control plane attached to the harness,
+// handing the workers their contexts as the harness needs.
+func newBackend(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent) acl.Backend {
+	tb.Helper()
+	return acl.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
 }
 
 // Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that
 // repeated counter registration failures leave a valid config compilable.
 func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
-	_, agent, _ := setupACLHarness(t, []string{"port0"})
+	h, agent, _ := setupACLHarness(t, []string{"port0"})
+	owner := h.NativeAgent(t, agent)
 	rule := aclshm.ACLRule{
 		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Counter: strings.Repeat("a", 128),
 	}
 
 	for range 20 {
-		config, err := cacl.NewModuleConfig(agent, "counter-boundary", []aclshm.ACLRule{rule}, "", "")
-		require.ErrorContains(t, err, "name length exceeds max")
+		config, err := aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{rule}, "", "")
+		require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 		require.Nil(t, config)
 
 		validRule := rule
 		validRule.Counter = strings.Repeat("a", 127)
-		config, err = cacl.NewModuleConfig(agent, "counter-boundary", []aclshm.ACLRule{validRule}, "", "")
+		config, err = aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{validRule}, "", "")
 		require.NoError(t, err)
-		require.NoError(t, config.Free())
+		require.NoError(t, aclshm.FreeConfig(config))
 	}
 }
 
@@ -138,7 +148,8 @@ func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T
 func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
 	// Recovery compiles need sanitizer headroom, while the full ruleset
 	// must still exhaust counter storage.
-	_, agent, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
+	h, agent, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
+	owner := h.NativeAgent(t, agent)
 	rules := make([]aclshm.ACLRule, 16384)
 	for idx := range rules {
 		rules[idx] = aclshm.ACLRule{
@@ -148,13 +159,13 @@ func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
 	}
 
 	for range 20 {
-		config, err := cacl.NewModuleConfig(agent, "counter-allocation", rules, "", "")
-		require.ErrorContains(t, err, "failed to allocate counter names")
+		config, err := aclshm.NewConfig(owner, "counter-allocation", rules, "", "")
+		require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 		require.Nil(t, config)
 
-		config, err = cacl.NewModuleConfig(agent, "counter-allocation", rules[:1], "", "")
+		config, err = aclshm.NewConfig(owner, "counter-allocation", rules[:1], "", "")
 		require.NoError(t, err)
-		require.NoError(t, config.Free())
+		require.NoError(t, aclshm.FreeConfig(config))
 	}
 }
 
@@ -1292,7 +1303,7 @@ func serializeFragPacket(t *testing.T, lyrs ...gopacket.SerializableLayer) gopac
 
 // TestACL_Counters exercises both size-2 per-rule COUNT counters and size-1
 // action counters to verify the counter semantics documented in
-// modules/acl/api/controlplane.c.
+// modules/acl/controlplane/aclshm.
 func TestACL_Counters(t *testing.T) {
 	t.Run("per_rule_count_action", func(t *testing.T) {
 		// Rule: COUNT (size 2: packets+bytes) then ALLOW.
@@ -1456,8 +1467,8 @@ func TestACL_Counters(t *testing.T) {
 		pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 		pktSize := uint64(len(pkt.Data()))
 
-		h, agent, _ := setupACLHarness(t, []string{"port0"})
-		svc := acl.NewACLService(acl.NewBackend(agent))
+		h, agent, backend := setupACLHarness(t, []string{"port0"})
+		svc := acl.NewACLService(backend)
 		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 			Name:  "test",
 			Rules: pbRules,

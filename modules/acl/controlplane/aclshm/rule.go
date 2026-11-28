@@ -1,8 +1,8 @@
 // Package aclshm builds ACL module configurations in shared memory without
-// cgo, as the C ACL api does: the module header, the per-rule targets and
-// counters, the device and fwstate map links, and the classifiers and
-// filters of the l2, IPv4 and IPv6 paths the dataplane matches packets
-// through. It holds the rules the configurations are built from.
+// cgo: the module header, the per-rule targets and counters, the device
+// and fwstate map links, and the classifiers and filters of the l2, IPv4
+// and IPv6 paths the dataplane matches packets through. It holds the rules
+// the configurations are built from.
 package aclshm
 
 import (
@@ -11,7 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
-// The action kinds of a rule, with the values of the C rule action kinds.
+// The action kinds of a rule.
 const (
 	ActionAllow = iota
 	ActionDeny

@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -16,7 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
@@ -26,7 +28,7 @@ import (
 // updated afterwards; Free releases it.
 type ModuleHandle interface {
 	Free() error
-	AsFFIModule() ffi.ModuleConfig
+	Module() *layout.CpModule
 	GetInfo() *aclshm.ConfigInfo
 }
 
@@ -45,9 +47,9 @@ type Backend interface {
 	UpdateModule(handle ModuleHandle) error
 	// DeleteModule removes a module config from the dataplane.
 	DeleteModule(name string) error
-	// DPConfig returns the dataplane configuration handle for counter
-	// and position queries.
-	DPConfig() *ffi.DPConfig
+	// Pin pins the generation the dataplane runs now for counter and
+	// position reads; the reader releases it when the read ends.
+	Pin() (*zone.Generation, error)
 }
 
 // Option configures an ACLService.
@@ -137,7 +139,7 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 		name, rules, payload.Fw4MapName(), payload.Fw6MapName(),
 	)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to create module config: %v", err)
+		return nil, err
 	}
 
 	if err := m.backend.UpdateModule(handle); err != nil {
@@ -145,10 +147,7 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 			m.log.Error("failed to free unpublished acl module",
 				zap.Error(err))
 		}
-		if errors.Is(err, ffi.ErrFailedPrecondition) {
-			return nil, status.Errorf(codes.FailedPrecondition, "failed to update module: %v", err)
-		}
-		return nil, status.Errorf(codes.Internal, "failed to update module: %v", err)
+		return nil, fmt.Errorf("failed to update module: %w", err)
 	}
 
 	payload.CaptureInfo(handle)
@@ -174,7 +173,7 @@ type ACLService struct {
 	// ruleMetricsFlight coalesces concurrent per-rule counter reads of
 	// both rule RPCs into one shared-memory read, equally without
 	// holding a config lock.
-	ruleMetricsFlight metricsFlight[[]ffi.CounterGroup]
+	ruleMetricsFlight metricsFlight[[]zone.CounterGroup]
 
 	log *zap.Logger
 }
@@ -193,7 +192,7 @@ func NewACLService(backend Backend, options ...Option) *ACLService {
 			log:     opts.Log,
 		}),
 		moduleMetricsFlight: newMetricsFlight[[]*commonpb.Metric]("module_metrics"),
-		ruleMetricsFlight:   newMetricsFlight[[]ffi.CounterGroup]("rule_metrics"),
+		ruleMetricsFlight:   newMetricsFlight[[]zone.CounterGroup]("rule_metrics"),
 		log:                 opts.Log,
 	}
 	if opts.Metrics != nil {
@@ -353,7 +352,7 @@ func (m *ACLService) UpdateConfig(
 		}, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, crud.PublishError(name, err)
 	}
 
 	return &aclpb.UpdateConfigResponse{}, nil
@@ -418,12 +417,7 @@ func (m *ACLService) GetRulesCounters(
 		}
 	}
 
-	dpConfig := m.backend.DPConfig()
-	if dpConfig == nil {
-		return &aclpb.GetRulesCountersResponse{}, nil
-	}
-
-	groups, err := m.readRuleCounterGroups(ctx, dpConfig)
+	groups, err := m.readRuleCounterGroups(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
