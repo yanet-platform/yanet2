@@ -30,7 +30,6 @@
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
 #include "modules/decap/api/controlplane.h"
-#include "modules/dscp/api/controlplane.h"
 
 #define PREPARE_TEST_MEMORY_LIMIT (8u * 1024u * 1024u)
 #define PREPARE_TEST_BUFFER_SIZE 64
@@ -83,6 +82,35 @@ prepare_test_patch_module(
 	dp_modules[idx].prepared_size = prepared_size;
 
 	return TEST_SUCCESS;
+}
+
+// Builds a bare module of a loaded type in the agent's memory: the module
+// header alone, as a typed builder starts its configuration.
+//
+// The scenarios publish it without running packets, so the module's own
+// configuration is never read. A header that cannot be prepared returns the
+// block.
+static struct cp_module *
+prepare_test_module_new(
+	struct agent *agent,
+	const char *type,
+	const char *name,
+	yanet_error **err
+) {
+	struct cp_module *module = (struct cp_module *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_module)
+	);
+	if (module == NULL) {
+		yanet_error_add(err, "failed to allocate module");
+		return NULL;
+	}
+	if (cp_module_init(module, agent, type, name, err)) {
+		memory_bfree(
+			&agent->memory_context, module, sizeof(struct cp_module)
+		);
+		return NULL;
+	}
+	return module;
 }
 
 // Walks the context tree along the control-plane-owned relative
@@ -268,14 +296,14 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 	);
 
 	struct cp_module *hook_a =
-		dscp_module_config_new(env->agent, "hook-a", &err);
+		prepare_test_module_new(env->agent, "dscp", "hook-a", &err);
 	TEST_ASSERT_NOT_NULL(
 		hook_a,
 		"dscp module 'hook-a' failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *hook_b =
-		dscp_module_config_new(env->agent, "hook-b", &err);
+		prepare_test_module_new(env->agent, "dscp", "hook-b", &err);
 	TEST_ASSERT_NOT_NULL(
 		hook_b,
 		"dscp module 'hook-b' failed: %s",

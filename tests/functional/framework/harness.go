@@ -64,7 +64,7 @@ type DataplaneOptions struct {
 // opts.
 func DataplaneConfig(opts DataplaneOptions) string {
 	plugins := ""
-	cpMemory := "128 MiB"
+	cpMemory := "256 MiB"
 	packetRecircLimit := ""
 	if opts.PacketRecircLimit != 0 {
 		packetRecircLimit = fmt.Sprintf(
@@ -79,7 +79,7 @@ func DataplaneConfig(opts DataplaneOptions) string {
 				plugins += "    - " + module + "\n"
 			}
 		}
-		cpMemory = "160 MiB"
+		cpMemory = "288 MiB"
 	}
 	if len(opts.Objects) > 0 {
 		plugins += "  objects:\n"
@@ -88,12 +88,17 @@ func DataplaneConfig(opts DataplaneOptions) string {
 		}
 	}
 
-	// The cp_memory value defaults to 128 MiB, matching the built-in main pool.
+	// The cp_memory value fits a control-plane restart beside a running
+	// dataplane: 256 MiB by default.
 	//
-	// The plugin-loading configuration bumps it to 160 MiB to carry headroom
-	// for a standalone module control plane's agent, alongside the ephemeral
-	// per-update agents the gateway's builtin function and pipeline services
-	// attach.
+	// The default modules and devices attach about 114 MiB of agents. An
+	// agent whose configuration a generation still holds keeps its arena
+	// until the configuration is republished, so a restarted control plane
+	// attaches its agents beside the old ones; the pool holds both sets
+	// with room for the generations. The plugin-loading configuration adds
+	// 32 MiB of headroom for a standalone module control plane's agent,
+	// alongside the ephemeral per-update agents the gateway's builtin
+	// function and pipeline services attach.
 	return `
 dataplane:
   storage: /dev/hugepages/yanet

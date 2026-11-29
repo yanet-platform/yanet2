@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"pgregory.net/rapid"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -29,13 +30,8 @@ type keyRange struct {
 
 // prefixRange returns the insert of every address of a prefix.
 func prefixRange(prefix string, value uint32) keyRange {
-	parsed := netip.MustParsePrefix(prefix)
-	from := parsed.Masked().Addr().AsSlice()
-	to := parsed.Masked().Addr().AsSlice()
-	for bit := parsed.Bits(); bit < len(to)*8; bit++ {
-		to[bit/8] |= 0x80 >> (bit % 8)
-	}
-	return keyRange{From: from, To: to, Value: value}
+	network := xnetip.MustParseNetwork(prefix)
+	return keyRange{From: network.Addr().AsSlice(), To: network.LastAddr().AsSlice(), Value: value}
 }
 
 // chunkedRanges returns count /25 ranges over distinct second octets,
@@ -86,6 +82,77 @@ func Test_Insert_RefusesKeySizes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, lpm.Insert(&layout.Lpm{}, tc.from, tc.to, 1))
+		})
+	}
+}
+
+// Test_InsertPrefix_MapsNetwork verifies that a prefix maps its network's
+// first through last address, host bits cleared, and nothing around it.
+func Test_InsertPrefix_MapsNetwork(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		before []byte
+		first  []byte
+		last   []byte
+		after  []byte
+	}{
+		{
+			name:   "ipv4 prefix with host bits",
+			prefix: "10.1.2.77/24",
+			before: []byte{10, 1, 1, 255},
+			first:  []byte{10, 1, 2, 0},
+			last:   []byte{10, 1, 2, 255},
+			after:  []byte{10, 1, 3, 0},
+		},
+		{
+			name:   "ipv6 prefix",
+			prefix: "2001:db8::1/127",
+			before: netip.MustParseAddr("2001:db7:ffff:ffff:ffff:ffff:ffff:ffff").AsSlice(),
+			first:  netip.MustParseAddr("2001:db8::").AsSlice(),
+			last:   netip.MustParseAddr("2001:db8::1").AsSlice(),
+			after:  netip.MustParseAddr("2001:db8::2").AsSlice(),
+		},
+		{
+			name:   "ipv4-mapped prefix in an ipv6 tree",
+			prefix: "::ffff:10.1.2.0/120",
+			before: netip.MustParseAddr("::ffff:10.1.1.255").AsSlice(),
+			first:  netip.MustParseAddr("::ffff:10.1.2.0").AsSlice(),
+			last:   netip.MustParseAddr("::ffff:10.1.2.255").AsSlice(),
+			after:  netip.MustParseAddr("::ffff:10.1.3.0").AsSlice(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newTreeMemory()
+			require.NoError(t, lpm.Init(&memory.Tree, &memory.Context, "tree"))
+			t.Cleanup(func() { lpm.Free(&memory.Tree) })
+
+			require.NoError(t, lpm.InsertPrefix(&memory.Tree, netip.MustParsePrefix(tc.prefix), 7))
+
+			require.Equal(t, lpm.InvalidValue, lookup(&memory.Tree, tc.before), "the address before the network")
+			require.Equal(t, uint32(7), lookup(&memory.Tree, tc.first), "the network's first address")
+			require.Equal(t, uint32(7), lookup(&memory.Tree, tc.last), "the network's last address")
+			require.Equal(t, lpm.InvalidValue, lookup(&memory.Tree, tc.after), "the address after the network")
+		})
+	}
+}
+
+// Test_InsertPrefix_RefusesInvalidPrefix verifies that an invalid prefix
+// is refused before the tree is touched.
+//
+// The tree has no pages, so any write to it would fault.
+func Test_InsertPrefix_RefusesInvalidPrefix(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix netip.Prefix
+	}{
+		{name: "zero prefix"},
+		{name: "prefix longer than its address", prefix: netip.PrefixFrom(netip.MustParseAddr("10.0.0.0"), 33)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, lpm.InsertPrefix(&layout.Lpm{}, tc.prefix, 1))
 		})
 	}
 }

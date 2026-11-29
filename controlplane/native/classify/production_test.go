@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -135,22 +136,11 @@ func ipv6Networks(addresses []string) []classify.Net6Network {
 		if !strings.Contains(address, ":") {
 			continue
 		}
-		addr, mask, found := strings.Cut(address, "/")
-		var network classify.Net6Network
-		network.Addr = netip.MustParseAddr(addr).As16()
-		switch {
-		case !found:
-			for idx := range network.Mask {
-				network.Mask[idx] = 0xff
-			}
-		case strings.Contains(mask, ":"):
-			network.Mask = netip.MustParseAddr(mask).As16()
-		default:
-			for bit := range netip.MustParsePrefix(address).Bits() {
-				network.Mask[bit/8] |= 0x80 >> (bit % 8)
-			}
-		}
-		networks = append(networks, network)
+		addr, _, _ := strings.Cut(address, "/")
+		networks = append(networks, classify.Net6Network{
+			Addr: netip.MustParseAddr(addr).As16(),
+			Mask: xnetip.MustParseNetwork(address).Mask().As16(),
+		})
 	}
 	return networks
 }

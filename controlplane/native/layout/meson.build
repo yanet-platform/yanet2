@@ -94,6 +94,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'classify_attr_port',
     'classify_attr_ipfrag',
     'decap_module_config',
+    'dscp_module_config',
     'acl_module_config',
     'acl_target',
     'forward_module_config',

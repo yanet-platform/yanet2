@@ -42,9 +42,6 @@ cgo_packages += {
   'modules/blackhole/bindings/go/cblackhole': {
     'libraries': [lib_blackhole_cp],
   },
-  'modules/dscp/bindings/go/cdscp': {
-    'libraries': [lib_dscp_cp],
-  },
   'modules/fwstate/bindings/go/cfwstate': {
     'libraries': [lib_fwstate_cp, lib_fwstate_objects],
   },

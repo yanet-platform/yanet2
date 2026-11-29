@@ -14,7 +14,10 @@ import (
 	"bytes"
 	"fmt"
 	"math/bits"
+	"net/netip"
 	"unsafe"
+
+	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -238,4 +241,19 @@ func Insert(tree *layout.Lpm, from, to []byte, value uint32) error {
 		}
 	}
 	return insertPage(insert, page(tree, 0), 0, true, true)
+}
+
+// InsertPrefix maps every address of a prefix's network, host bits
+// cleared, to the value.
+//
+// A tree of IPv4 keys takes an IPv4 prefix and a tree of IPv6 keys any
+// other, an IPv4-mapped one included. An invalid prefix, the zero one
+// included, is refused before the tree is touched; otherwise it fails as
+// the insert of the network's first through last address does.
+func InsertPrefix(tree *layout.Lpm, prefix netip.Prefix, value uint32) error {
+	network, ok := xnetip.NetworkFromPrefix(prefix)
+	if !ok {
+		return fmt.Errorf("invalid prefix %s", prefix)
+	}
+	return Insert(tree, network.Addr().AsSlice(), network.LastAddr().AsSlice(), value)
 }
