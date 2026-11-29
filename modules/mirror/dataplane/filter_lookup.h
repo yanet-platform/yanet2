@@ -7,8 +7,8 @@
  * produced and yields the class of every packet of the batch; the
  * network getters are batched so the parsing loops amortize over the
  * batch. The dispatchers below pair the leaves with the joints of the
- * classifier structs exactly as the compile stages of
- * modules/mirror/api/controlplane.c joined them.
+ * classifier structs exactly as the control plane's builder joined
+ * them.
  */
 
 #include <rte_ip.h>
