@@ -176,3 +176,125 @@ func Test_Walk_RandomTrees(t *testing.T) {
 		requireWalkMatches(t, ranges, keySize, lookup)
 	})
 }
+
+// buildTree returns a tree built from the inserts, in their order.
+func buildTree(t require.TestingT, ranges []keyRange) *layout.Lpm {
+	memory := newTreeMemory()
+	require.NoError(t, lpm.Init(&memory.Tree, &memory.Context, "tree"))
+	for _, insert := range ranges {
+		require.NoError(t, lpm.Insert(&memory.Tree, insert.From, insert.To, insert.Value))
+	}
+	return &memory.Tree
+}
+
+// collectRanges returns the runs Ranges visits, their keys copied out.
+func collectRanges(tree *layout.Lpm, keySize int) []keyRange {
+	var runs []keyRange
+	lpm.Ranges(tree, keySize, func(from, to []byte, value uint32) {
+		runs = append(runs, keyRange{From: bytes.Clone(from), To: bytes.Clone(to), Value: value})
+	})
+	return runs
+}
+
+// Test_Ranges_Trees verifies that the runs of a tree merge equal values
+// across page boundaries and split at unmapped gaps and at nested inserts
+// of another value, as lpm_iter yields them.
+func Test_Ranges_Trees(t *testing.T) {
+	cases := []struct {
+		name    string
+		keySize int
+		ranges  []keyRange
+		want    []keyRange
+	}{
+		{name: "no ranges", keySize: 4},
+		{
+			name:    "one insert across a page boundary",
+			keySize: 2,
+			ranges:  []keyRange{{From: []byte{0x00, 0xff}, To: []byte{0x01, 0x00}, Value: 1}},
+			want:    []keyRange{{From: []byte{0x00, 0xff}, To: []byte{0x01, 0x00}, Value: 1}},
+		},
+		{
+			name:    "neighbouring inserts of one value on two pages",
+			keySize: 4,
+			ranges:  []keyRange{prefixRange("10.0.0.128/25", 1), prefixRange("10.0.1.0/25", 1)},
+			want:    []keyRange{{From: []byte{10, 0, 0, 128}, To: []byte{10, 0, 1, 127}, Value: 1}},
+		},
+		{
+			name:    "unmapped gap between inserts of one value",
+			keySize: 4,
+			ranges:  []keyRange{prefixRange("10.0.0.0/24", 1), prefixRange("10.0.2.0/24", 1)},
+			want:    []keyRange{prefixRange("10.0.0.0/24", 1), prefixRange("10.0.2.0/24", 1)},
+		},
+		{
+			name:    "nested insert of another value",
+			keySize: 4,
+			ranges:  []keyRange{prefixRange("10.0.0.0/8", 1), prefixRange("10.1.0.0/16", 2)},
+			want: []keyRange{
+				{From: []byte{10, 0, 0, 0}, To: []byte{10, 0, 255, 255}, Value: 1},
+				prefixRange("10.1.0.0/16", 2),
+				{From: []byte{10, 2, 0, 0}, To: []byte{10, 255, 255, 255}, Value: 1},
+			},
+		},
+		{
+			name:    "whole ipv6 key space",
+			keySize: 16,
+			ranges:  []keyRange{prefixRange("::/0", 7)},
+			want:    []keyRange{prefixRange("::/0", 7)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, collectRanges(buildTree(t, tc.ranges), tc.keySize))
+		})
+	}
+}
+
+// Test_Ranges_RandomTrees verifies that the runs of random trees cover
+// exactly the mapped keys, each with its lookup value, in ascending order,
+// and that no two neighbouring runs share a value.
+//
+// A run's value must hold at its ends and at every insert's start and
+// past its end that falls in it; those same keys, the key past each run
+// and the zero key outside every run must be unmapped. The value changes
+// only at those keys, so they cover every key.
+func Test_Ranges_RandomTrees(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		keySize, ranges := drawTree(t)
+		tree := buildTree(t, ranges)
+		runs := collectRanges(tree, keySize)
+
+		keys := [][]byte{make([]byte, keySize)}
+		for idx, run := range runs {
+			require.NotEqual(t, lpm.InvalidValue, run.Value, "a run of unmapped keys")
+			require.LessOrEqual(t, bytes.Compare(run.From, run.To), 0, "a run ends before its start")
+			keys = append(keys, run.From, run.To)
+			if past, ok := nextKey(run.To); ok {
+				keys = append(keys, past)
+			}
+			if idx == 0 {
+				continue
+			}
+			previous := runs[idx-1]
+			require.Negative(t, bytes.Compare(previous.To, run.From), "runs ascend without overlap")
+			if next, _ := nextKey(previous.To); bytes.Equal(next, run.From) {
+				require.NotEqual(t, previous.Value, run.Value, "neighbouring runs of one value at %x", run.From)
+			}
+		}
+		for _, insert := range ranges {
+			keys = append(keys, insert.From)
+			if past, ok := nextKey(insert.To); ok {
+				keys = append(keys, past)
+			}
+		}
+		for _, key := range keys {
+			want := lpm.InvalidValue
+			idx, _ := slices.BinarySearchFunc(runs, key, func(run keyRange, key []byte) int {
+				return bytes.Compare(run.To, key)
+			})
+			if idx < len(runs) && bytes.Compare(runs[idx].From, key) <= 0 {
+				want = runs[idx].Value
+			}
+			require.Equal(t, lookup(tree, key), want, "the value of key %x", key)
+		}
+	})
+}

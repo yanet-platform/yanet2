@@ -40,3 +40,30 @@ func walkPage(current *layout.LpmPage, hop int, from, to []byte, visit func(from
 		visit(from, to, uint32(value>>1))
 	}
 }
+
+// Ranges calls visit with every maximal run of keys the tree maps to one
+// value, in ascending key order, as lpm_iter does over the whole key space.
+//
+// A run goes on across page boundaries for as long as neighbouring keys
+// keep its value, and keys no insert mapped are skipped, so two runs of a
+// value meet only across a gap or a run of another value. The first and
+// last key of a run come as slices of keySize bytes, valid only during the
+// call.
+func Ranges(tree *layout.Lpm, keySize int, visit func(from, to []byte, value uint32)) {
+	from := make([]byte, keySize)
+	to := make([]byte, keySize)
+	value := InvalidValue
+	Walk(tree, keySize, func(stretchFrom, stretchTo []byte, stretchValue uint32) {
+		if stretchValue != value {
+			if value != InvalidValue {
+				visit(from, to, value)
+			}
+			value = stretchValue
+			copy(from, stretchFrom)
+		}
+		copy(to, stretchTo)
+	})
+	if value != InvalidValue {
+		visit(from, to, value)
+	}
+}
