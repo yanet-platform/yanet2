@@ -235,3 +235,82 @@ func Test_Generation_Functions_ReleasedGenerationReportsNothing(t *testing.T) {
 
 	require.Nil(t, generation.Functions())
 }
+
+// publishPlainDevice publishes a plain device of the name whose input
+// runs the pipelines drop at weight 2 and dummy at weight 3, and whose
+// output runs none.
+func publishPlainDevice(t *testing.T, memory *published, name string) *layout.CpDevice {
+	t.Helper()
+	device, err := cpconfig.NewPlainDevice(memory.Owner, cpconfig.DeviceConfig{
+		Name:  name,
+		Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 2}, {Name: "dummy", Weight: 3}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(memory.Instance, []*layout.CpDevice{device}, memory.Deliver()))
+	return device
+}
+
+// publishedDevices returns the devices the pinned generation publishes.
+func publishedDevices(t *testing.T, instance *zone.Instance) []zone.Device {
+	t.Helper()
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	return generation.Devices()
+}
+
+// Test_Generation_Devices_ReportsPublishedInRegistryOrder verifies that
+// the published devices are reported in registry order with their type,
+// slot and weighted pipelines.
+func Test_Generation_Devices_ReportsPublishedInRegistryOrder(t *testing.T) {
+	memory := newPublished(t)
+	publishPlainDevice(t, memory, "virt")
+
+	devices := publishedDevices(t, memory.Instance)
+
+	require.Equal(t, []zone.Device{
+		{
+			Type:   "plain",
+			Name:   "port0",
+			Index:  0,
+			Input:  []zone.DevicePipeline{{Name: "drop", Weight: 1}},
+			Output: []zone.DevicePipeline{{Name: "dummy", Weight: 1}},
+		},
+		{
+			Type:   "plain",
+			Name:   "virt",
+			Index:  1,
+			Input:  []zone.DevicePipeline{{Name: "drop", Weight: 2}, {Name: "dummy", Weight: 3}},
+			Output: []zone.DevicePipeline{},
+		},
+	}, devices)
+}
+
+// Test_Generation_Devices_SkipsDeleted verifies that a device deleted
+// after its publication is not reported by a later generation, while the
+// device past its freed slot keeps its slot.
+func Test_Generation_Devices_SkipsDeleted(t *testing.T) {
+	memory := newPublished(t)
+	publishPlainDevice(t, memory, "gone")
+	publishPlainDevice(t, memory, "last")
+	require.NoError(t, cpconfig.DeleteDevice(memory.Instance, "gone", memory.Deliver()))
+
+	devices := publishedDevices(t, memory.Instance)
+
+	require.Len(t, devices, 2)
+	require.Equal(t, "port0", devices[0].Name)
+	require.Equal(t, "last", devices[1].Name)
+	require.Equal(t, uint64(2), devices[1].Index)
+}
+
+// Test_Generation_Devices_ReleasedGenerationReportsNothing verifies that
+// a released pin no longer reads the devices of the generation it held.
+func Test_Generation_Devices_ReleasedGenerationReportsNothing(t *testing.T) {
+	memory := newPublished(t)
+	generation, err := memory.Instance.Pin()
+	require.NoError(t, err)
+
+	generation.Release()
+
+	require.Empty(t, generation.Devices())
+}

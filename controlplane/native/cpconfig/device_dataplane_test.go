@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -376,4 +378,108 @@ func Test_UpdateDevices_DataplaneRunsGoTopology(t *testing.T) {
 	require.Equal(t, uint64(4), counterTotal(t, memory, "input_rx", deviceTags...))
 	runtimeTags := []zone.CounterTag{{Key: "module_name", Value: "sink"}, {Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}}
 	require.Zero(t, counterTotal(t, memory, "hits", runtimeTags...), "the runtime registry has a storage")
+}
+
+// deleteDevice deletes the device of a name, delivering the contexts to
+// the workers.
+func deleteDevice(t testing.TB, memory *publishedFixture, name string) error {
+	t.Helper()
+	return cpconfig.DeleteDevice(memory.Instance(), name, memory.deliver())
+}
+
+// publishedDevices returns the devices the published generation lists.
+func publishedDevices(t *testing.T, memory *publishedFixture) []zone.Device {
+	t.Helper()
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	return pinned.Devices()
+}
+
+// deviceNames returns the type and name of each device, in order.
+func deviceNames(devices []zone.Device) []string {
+	var names []string
+	for _, device := range devices {
+		names = append(names, device.Type+":"+device.Name)
+	}
+	return names
+}
+
+// Test_DeleteDevice_RemovesDevice verifies that deleting a published
+// device empties its registry slot, drops its owner's loaded count and
+// releases it for its free, and that the workers run the generation
+// published without it.
+func Test_DeleteDevice_RemovesDevice(t *testing.T) {
+	memory := newPublishedFixture(t)
+	device := newPlainDevice(t, memory.owner, "virt", 1)
+	require.NoError(t, updateDevices(t, memory, device))
+	loaded := atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount)
+
+	require.NoError(t, deleteDevice(t, memory, "virt"))
+
+	require.Equal(t, []string{"plain:port0"}, deviceNames(publishedDevices(t, memory)))
+	require.Equal(t, loaded-1, atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount))
+	require.NoError(t, cpconfig.FreePlainDevice(device), "no generation holds the device")
+	requireWorkersRunPublished(t, memory)
+}
+
+// Test_DeleteDevice_RemovesDeviceOfAnyType verifies that a delete matches
+// a device by its name alone, as C does, and removes a device published
+// under another type than plain.
+func Test_DeleteDevice_RemovesDeviceOfAnyType(t *testing.T) {
+	memory := newPublishedFixture(t)
+	device := newPlainDevice(t, memory.owner, "tagged", 1)
+	shm.CopyString(device.Type[:], "vlan")
+	require.NoError(t, updateDevices(t, memory, device))
+	require.Equal(t, []string{"plain:port0", "vlan:tagged"}, deviceNames(publishedDevices(t, memory)))
+
+	require.NoError(t, deleteDevice(t, memory, "tagged"))
+
+	require.Equal(t, []string{"plain:port0"}, deviceNames(publishedDevices(t, memory)))
+	require.ErrorIs(t, deleteDevice(t, memory, "tagged"), cpconfig.ErrNotFound)
+}
+
+// Test_DeleteDevice_RefusesAbsentOrTopologyDevice verifies that a delete
+// of a device the generation does not publish, or of a topology port's
+// device, publishes nothing and takes nothing.
+func Test_DeleteDevice_RefusesAbsentOrTopologyDevice(t *testing.T) {
+	cases := []struct {
+		name   string
+		device string
+		want   error
+	}{
+		{"device not published", "absent", cpconfig.ErrNotFound},
+		{"topology port's device", "port0", cpconfig.ErrTopologyDevice},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
+
+			err := deleteDevice(t, memory, tc.device)
+
+			require.ErrorIs(t, err, tc.want)
+			requireLeftAsFound[*layout.CpDevice](t, before, memory)
+		})
+	}
+}
+
+// Test_UpdateDevices_RefusesWeightSumPastBound verifies that a device
+// whose pipelines each weigh within the bound but sum past it is refused
+// by the contexts' build as an invalid argument, publishing nothing and
+// taking nothing.
+func Test_UpdateDevices_RefusesWeightSumPastBound(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:  "port0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 40000}, {Name: "dummy", Weight: 40000}},
+	})
+	require.NoError(t, err)
+
+	err = updateDevices(t, memory, device)
+
+	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
+	require.ErrorIs(t, crud.NativeError(err), cerrors.InvalidArgument)
+	requireLeftAsFound(t, before, memory, device)
 }

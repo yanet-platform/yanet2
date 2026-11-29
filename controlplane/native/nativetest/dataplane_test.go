@@ -286,6 +286,31 @@ func Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime(t *testing.T) {
 	require.Equal(t, uint64(now.UnixNano()), current)
 }
 
+// Test_Dataplane_RunStage_RunsDeviceEntry verifies that a stage runs the
+// published device entry it names: the device's output entry sends the
+// frames out of the port it backs, and its input entry runs the pipeline
+// a blackhole drops them in.
+func Test_Dataplane_RunStage_RunsDeviceEntry(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name:    "drop",
+		Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+	frame := udpFrame(t)
+
+	output, err := dataplane.RunStage(nativetest.Stage{Worker: 1, Output: true}, frame)
+	require.NoError(t, err)
+	input, err := dataplane.RunStage(nativetest.Stage{Worker: 1}, frame)
+	require.NoError(t, err)
+
+	require.Equal(t, [][]byte{frame}, output.Output)
+	require.Empty(t, output.Drop)
+	require.Empty(t, input.Output)
+	require.Equal(t, [][]byte{frame}, input.Drop)
+}
+
 // Test_Dataplane_Round_ErrorReplyFailsCaller verifies that a request the
 // helper refuses fails the caller, not the test, and that the helper
 // answers the next request.

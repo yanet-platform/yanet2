@@ -459,6 +459,35 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
 }
 
+// Stage is a device entry a stage runs: the worker it runs on, the
+// device's slot in the published generation, which may lie past the
+// topology's ports, and its direction.
+type Stage struct {
+	Worker int
+	Device uint16
+	Output bool
+}
+
+// RunStage runs a published device entry on the frames, with the entries
+// its modules route them to, after a round that polls no entry, and
+// returns the frames it put out and dropped.
+func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reply, err := m.exchangeLocked("stage", &helperproto.Request{
+		Op:     helperproto.OpStage,
+		Worker: stage.Worker,
+		Device: stage.Device,
+		Output: stage.Output,
+		Frames: frames,
+		Marks:  m.Marks(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+}
+
 // Marks returns the ranges of the control-plane zone this process's
 // AddressSanitizer holds unaddressable; other builds hold none.
 //

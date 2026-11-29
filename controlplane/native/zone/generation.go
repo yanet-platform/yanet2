@@ -85,6 +85,17 @@ func (m *Generation) LookupObject(objectType, name string) *layout.CpObject {
 	return registry.LookupObject(&m.Gen.ObjectRegistry, objectType, name)
 }
 
+// LookupDevice returns the device of a type and name the generation
+// publishes, or nil, as cp_device_registry_lookup does.
+//
+// A generation that publishes nothing or was released finds nothing.
+func (m *Generation) LookupDevice(deviceType, name string) *layout.CpDevice {
+	if m.Gen == nil {
+		return nil
+	}
+	return registry.LookupDevice(&m.Gen.DeviceRegistry, deviceType, name)
+}
+
 // ModulePosition is a place in the topology where a chain runs a module
 // configuration.
 //

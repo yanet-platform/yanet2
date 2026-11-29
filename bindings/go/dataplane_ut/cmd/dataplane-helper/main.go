@@ -206,6 +206,17 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 			return nil, err
 		}
 		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+	case helperproto.OpStage:
+		poison(m.storage, m.cpStart, request.Marks)
+		if err := m.harness.BeginRound(request.Worker); err != nil {
+			return nil, err
+		}
+		stage := dataplaneut.Stage{Worker: request.Worker, DeviceID: request.Device, Output: request.Output}
+		result, err := m.harness.RunStage(stage, request.Frames...)
+		if err != nil {
+			return nil, err
+		}
+		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
 	case helperproto.OpTime:
 		m.harness.SetCurrentTime(time.Unix(0, request.Time))
 		return &helperproto.Reply{}, nil

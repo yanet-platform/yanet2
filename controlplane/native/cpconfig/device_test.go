@@ -52,16 +52,17 @@ func Test_InitDevice_RefusesInvalidInput(t *testing.T) {
 		name       string
 		deviceType string
 		config     cpconfig.DeviceConfig
+		want       error
 	}{
-		{"type with an inner NUL", "plain\x00other", cpconfig.DeviceConfig{Name: "port0"}},
+		{"type with an inner NUL", "plain\x00other", cpconfig.DeviceConfig{Name: "port0"}, cpconfig.ErrInvalidName},
 		{"input pipeline past the weight bound", "plain", cpconfig.DeviceConfig{
 			Name:  "port0",
 			Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 65536}},
-		}},
+		}, cpconfig.ErrInvalidWeight},
 		{"output pipeline past the weight bound", "plain", cpconfig.DeviceConfig{
 			Name:   "port0",
 			Output: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 65536}},
-		}},
+		}, cpconfig.ErrInvalidWeight},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,7 +70,7 @@ func Test_InitDevice_RefusesInvalidInput(t *testing.T) {
 
 			err := cpconfig.InitDevice(&device, &agent.Agent{}, tc.deviceType, tc.config)
 
-			require.Error(t, err)
+			require.ErrorIs(t, err, tc.want)
 			require.Equal(t, uint64(1), device.DpDeviceIdx, "the header is untouched")
 		})
 	}
@@ -83,4 +84,18 @@ func Test_UpdateDevices_RefusesNilDevice(t *testing.T) {
 	err := cpconfig.UpdateDevices(&zone.Instance{}, []*layout.CpDevice{{}, nil})
 
 	require.Error(t, err)
+}
+
+// Test_DeleteDevice_RefusesNameItsFieldCannotHold verifies that a delete
+// naming a device C would cut short is refused before the instance is
+// touched.
+//
+// The instance has no zones, so reading its topology would fault.
+func Test_DeleteDevice_RefusesNameItsFieldCannotHold(t *testing.T) {
+	for _, tc := range invalidNames(len(layout.CpDevice{}.Name)) {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cpconfig.DeleteDevice(&zone.Instance{}, tc.value)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+		})
+	}
 }

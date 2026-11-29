@@ -208,6 +208,31 @@ func Replace(
 			return false
 		}
 	}
+	put(registry, hash, index, item, free)
+	return true
+}
+
+// Scan returns the slot of the first item that matches, in slot order, as
+// registry_lookup does for a match the index is not built on.
+func Scan(registry *layout.Registry, match Match) (uint64, bool) {
+	for idx, item := range Items(registry) {
+		if match(item) {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
+// put puts an item in a slot, or empties the slot for a nil item, as
+// registry_replace does once it found the slot; the displaced item loses
+// the slot's reference.
+func put(
+	registry *layout.Registry,
+	hash ItemHash,
+	index uint64,
+	item *layout.RegistryItem,
+	free func(item *layout.RegistryItem),
+) {
 	old := Item(registry, index)
 	if item != nil {
 		atomic.AddUint64(&item.Refcnt, 1)
@@ -226,7 +251,6 @@ func Replace(
 	if old != nil && atomic.AddUint64(&old.Refcnt, ^uint64(0)) == 0 && free != nil {
 		free(old)
 	}
-	return true
 }
 
 // Fini drops every item's reference and frees the registry's storage, as

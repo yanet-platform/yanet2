@@ -3,6 +3,7 @@
 package nativetest
 
 import (
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -61,4 +62,65 @@ func BlockRequest(size uintptr) uintptr {
 		return 0
 	}
 	return size - 2*shmalloc.RedZone
+}
+
+// FailEachAllocation runs a build with the allocator out of memory at each
+// of its allocations in turn, then once with memory for all of them, and
+// returns the count of allocations it failed.
+//
+// The build returns its error, or frees what it built and returns nil.
+// Each failed run must fail as exhausted and each run must give the
+// allocator back every byte. The allocator keeps blocks for a prefix of
+// the build's requests, one more each time: the smallest block that lets
+// the build allocate further is the one its failing request takes.
+func FailEachAllocation(t testing.TB, allocator *layout.BlockAllocator, build func() error) int {
+	t.Helper()
+	// attempt runs the build with blocks kept for the requests and returns
+	// the count of allocations it made and whether it succeeded.
+	attempt := func(kept []uintptr) (uint64, bool) {
+		restore := LeaveOnly(t, allocator, kept...)
+		defer restore()
+		free := shmalloc.FreeSize(allocator)
+		before := allocations(allocator)
+
+		err := build()
+
+		made := allocations(allocator) - before
+		require.Equal(t, free, shmalloc.FreeSize(allocator), "the allocator's free bytes after %d allocations", made)
+		if err != nil {
+			require.ErrorIs(t, err, shmalloc.ErrNoMemory, "after %d allocations", made)
+		}
+		return made, err == nil
+	}
+
+	var kept []uintptr
+	for {
+		made, built := attempt(kept)
+		if built {
+			t.Logf("failed each of %d allocations in turn", len(kept))
+			return len(kept)
+		}
+		grown := false
+		for pool := range shmalloc.PoolCount {
+			request := BlockRequest(uintptr(1) << (shmalloc.MinBits + pool))
+			if request == 0 {
+				continue
+			}
+			if further, _ := attempt(append(slices.Clone(kept), request)); further > made {
+				kept = append(kept, request)
+				grown = true
+				break
+			}
+		}
+		require.True(t, grown, "no block lets the build past its allocation %d", made+1)
+	}
+}
+
+// allocations returns the count of allocations the allocator served.
+func allocations(allocator *layout.BlockAllocator) uint64 {
+	var total uint64
+	for idx := range allocator.Pools {
+		total += allocator.Pools[idx].Allocate
+	}
+	return total
 }

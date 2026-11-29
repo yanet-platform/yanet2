@@ -91,7 +91,10 @@ func checkFunction(function FunctionConfig) error {
 	for _, weighted := range function.Chains {
 		chain := weighted.Chain
 		if weighted.Weight > maxWeightSum {
-			return fmt.Errorf("function %q: chain %q weighs %d, past %d", function.Name, chain.Name, weighted.Weight, maxWeightSum)
+			return fmt.Errorf(
+				"%w: function %q: chain %q weighs %d, past %d",
+				ErrInvalidWeight, function.Name, chain.Name, weighted.Weight, maxWeightSum,
+			)
 		}
 		if err := checkNames("chain", nameField{"name", chain.Name, len(layout.CpChain{}.Name)}); err != nil {
 			return err

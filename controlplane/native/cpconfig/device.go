@@ -36,7 +36,7 @@ type DeviceConfig struct {
 // Names its fields cannot hold whole and pipeline weights past the bound
 // are refused before the agent is touched.
 func NewPlainDevice(owner *agent.Agent, config DeviceConfig) (*layout.CpDevice, error) {
-	if err := checkDevice("plain", config); err != nil {
+	if err := CheckDevice("plain", config); err != nil {
 		return nil, err
 	}
 	context := &owner.Agent.MemoryContext
@@ -79,16 +79,19 @@ func FreePlainDevice(device *layout.CpDevice) error {
 // again, its memory context unlinked from the agent's. No generation
 // references the device until an update publishes it.
 func InitDevice(device *layout.CpDevice, owner *agent.Agent, deviceType string, config DeviceConfig) error {
-	if err := checkDevice(deviceType, config); err != nil {
+	if err := CheckDevice(deviceType, config); err != nil {
 		return err
 	}
 	return initDevice(device, owner, deviceType, config)
 }
 
-// checkDevice refuses a device whose names its fields cannot hold whole
+// CheckDevice refuses a device whose names its fields cannot hold whole
 // or whose pipeline weighs past the bound, as C's device configuration
 // refuses the weight.
-func checkDevice(deviceType string, config DeviceConfig) error {
+//
+// A typed build checks the device before it allocates its block, so a
+// refused device leaves the agent untouched.
+func CheckDevice(deviceType string, config DeviceConfig) error {
 	err := checkNames(
 		"device",
 		nameField{"type", deviceType, len(layout.CpDevice{}.Type)},
@@ -101,8 +104,8 @@ func checkDevice(deviceType string, config DeviceConfig) error {
 		for _, pipeline := range pipelines {
 			if pipeline.Weight > maxWeightSum {
 				return fmt.Errorf(
-					"device %q: pipeline %q weighs %d, past %d",
-					config.Name, pipeline.Name, pipeline.Weight, maxWeightSum,
+					"%w: device %q: pipeline %q weighs %d, past %d",
+					ErrInvalidWeight, config.Name, pipeline.Name, pipeline.Weight, maxWeightSum,
 				)
 			}
 			err := checkNames("device pipeline", nameField{"name", pipeline.Name, len(layout.CpDevicePipeline{}.Name)})
@@ -258,6 +261,39 @@ func UpdateDevices(instance *zone.Instance, devices []*layout.CpDevice, options 
 	})
 }
 
+// DeleteDevice publishes a generation without the device of a name, as
+// cp_config_delete_device does.
+//
+// It returns once every worker runs the generation. A name its field
+// cannot hold whole is refused before the instance is touched, and a
+// topology port's device before the configuration lock is taken. The
+// device deleted is the first of that name in registry order, whatever
+// its type, as C matches it by name alone. A name the published
+// generation does not hold is refused as not found after the copy, which
+// is freed; nothing is published then.
+func DeleteDevice(instance *zone.Instance, name string, options ...UpdateOption) error {
+	err := checkNames("device", nameField{"name", name, len(layout.CpDevice{}.Name)})
+	if err != nil {
+		return err
+	}
+	topology := &instance.Dp.DpTopology
+	ports := registry.Slice(topology.Devices.Get(), topology.DeviceCount)
+	for idx := range ports {
+		if registry.FieldKey(shm.String(ports[idx].DeviceName[:]), len(layout.CpDevice{}.Name)) == name {
+			return fmt.Errorf("device %q: %w", name, ErrTopologyDevice)
+		}
+	}
+	return publish(instance, options, change{
+		Put: func(m *build) error {
+			devices := &m.gen.DeviceRegistry.EntityRegistry
+			if !registry.DeleteScannedEntity(devices, deviceHash, registry.DeviceNameMatch(name)) {
+				return fmt.Errorf("delete device %q: %w", name, ErrNotFound)
+			}
+			return nil
+		},
+	})
+}
+
 // upsertDevice puts a device into the generation's registry, as
 // cp_device_registry_upsert does.
 //
@@ -268,7 +304,7 @@ func (m *build) upsertDevice(device *layout.CpDevice) error {
 	devices := &m.gen.DeviceRegistry.EntityRegistry
 	deviceType, name := shm.String(device.Type[:]), shm.String(device.Name[:])
 	var oldCounters *layout.CounterRegistry
-	if index, found := registry.Lookup(&devices.Registry, deviceKeyHash(deviceType, name), deviceMatch(deviceType, name)); found {
+	if index, found := registry.Lookup(&devices.Registry, registry.DeviceKeyHash(deviceType, name), registry.DeviceMatch(deviceType, name)); found {
 		old := registry.Container[layout.CpDevice](registry.Item(&devices.Registry, index), 0)
 		oldCounters = &old.CounterRegistry
 	}
@@ -276,30 +312,12 @@ func (m *build) upsertDevice(device *layout.CpDevice) error {
 		return fmt.Errorf("link counter registry: %w", err)
 	}
 	if !registry.ReplaceEntity(
-		devices, deviceHash, deviceKeyHash(deviceType, name),
-		deviceMatch(deviceType, name), &device.Entity.ConfigItem,
+		devices, deviceHash, registry.DeviceKeyHash(deviceType, name),
+		registry.DeviceMatch(deviceType, name), &device.Entity.ConfigItem,
 	) {
 		return fmt.Errorf("replace device in registry: %w", errZoneMemory)
 	}
 	return nil
-}
-
-// deviceKeyHash hashes a device's type and name as the device registry's
-// index does.
-func deviceKeyHash(deviceType, name string) uint64 {
-	return registry.HashNamePair(
-		registry.FieldKey(name, len(layout.CpDevice{}.Name)),
-		registry.FieldKey(deviceType, len(layout.CpDevice{}.Type)),
-	)
-}
-
-// deviceMatch matches the device of a type and name.
-func deviceMatch(deviceType, name string) registry.Match {
-	return func(item *layout.RegistryItem) bool {
-		device := registry.Container[layout.CpDevice](item, 0)
-		return shm.Equal(device.Name[:], registry.FieldKey(name, len(device.Name))) &&
-			shm.Equal(device.Type[:], registry.FieldKey(deviceType, len(device.Type)))
-	}
 }
 
 // lookupDataplaneDevice returns the index of the dataplane's device type

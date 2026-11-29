@@ -1,6 +1,7 @@
 package dataplaneut
 
 import (
+	"errors"
 	"testing"
 	"unsafe"
 
@@ -8,6 +9,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -50,6 +52,36 @@ func (m *Harness) NativeDelivery(t testing.TB) func(*layout.DpConfig, *layout.Cp
 			t.Errorf("deliver generation %d: %v", gen.Gen, err)
 		}
 	}
+}
+
+// UpdatePlainDevices builds plain devices in the native view of an agent
+// the cgo control plane attached and publishes them to the harness's
+// workers, returning them in order.
+//
+// A failed build or publish frees what was built and fails the test.
+func (m *Harness) UpdatePlainDevices(t testing.TB, attached *ffi.Agent, devices ...cpconfig.DeviceConfig) []*layout.CpDevice {
+	t.Helper()
+	owner := m.NativeAgent(t, attached)
+	built := make([]*layout.CpDevice, 0, len(devices))
+	abandon := func(err error) {
+		t.Helper()
+		for _, device := range built {
+			err = errors.Join(err, cpconfig.FreePlainDevice(device))
+		}
+		require.NoError(t, err)
+	}
+	for _, config := range devices {
+		device, err := cpconfig.NewPlainDevice(owner, config)
+		if err != nil {
+			abandon(err)
+		}
+		built = append(built, device)
+	}
+	err := cpconfig.UpdateDevices(owner.Instance, built, cpconfig.WithDelivery(m.NativeDelivery(t)))
+	if err != nil {
+		abandon(err)
+	}
+	return built
 }
 
 // CounterPath identifies a per-module counter inside the dataplane

@@ -82,6 +82,24 @@ type ChainModule struct {
 	Name string `json:"name"`
 }
 
+// Device is a device a generation publishes, with the pipelines its input
+// and output entries run, in order.
+type Device struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+	// Index is the device's slot in the generation's device registry.
+	Index  uint64           `json:"index"`
+	Input  []DevicePipeline `json:"input"`
+	Output []DevicePipeline `json:"output"`
+}
+
+// DevicePipeline is a pipeline a device entry runs, with the weight its
+// packets are spread by.
+type DevicePipeline struct {
+	Name   string `json:"name"`
+	Weight uint64 `json:"weight"`
+}
+
 // Agent is a control-plane agent registered in an instance; its pid,
 // limit, generation and loaded entity count are its latest attachment's.
 type Agent struct {
@@ -259,6 +277,40 @@ func (m *Generation) Functions() []Function {
 		functions = append(functions, entry)
 	}
 	return functions
+}
+
+// Devices returns the devices the generation publishes, in registry
+// order, as yanet_get_cp_device_list_info reads them slot by slot
+// (attach: trust).
+func (m *Generation) Devices() []Device {
+	if m.Gen == nil {
+		return nil
+	}
+	var devices []Device
+	for idx, item := range registry.Items(&m.Gen.DeviceRegistry.EntityRegistry.Registry) {
+		device := registry.Container[layout.CpDevice](item, 0)
+		devices = append(devices, Device{
+			Type:   shm.String(device.Type[:]),
+			Name:   shm.String(device.Name[:]),
+			Index:  idx,
+			Input:  devicePipelines(device.InputPipelines.Get()),
+			Output: devicePipelines(device.OutputPipelines.Get()),
+		})
+	}
+	return devices
+}
+
+// devicePipelines returns the pipelines a device entry runs, in order.
+func devicePipelines(entry *layout.CpDeviceEntry) []DevicePipeline {
+	pipelines := entry.Pipelines(int(entry.PipelineCount))
+	weighted := make([]DevicePipeline, 0, len(pipelines))
+	for idx := range pipelines {
+		weighted = append(weighted, DevicePipeline{
+			Name:   shm.String(pipelines[idx].Name[:]),
+			Weight: pipelines[idx].Weight,
+		})
+	}
+	return weighted
 }
 
 // ownerName returns the name of the agent an entity belongs to, or an

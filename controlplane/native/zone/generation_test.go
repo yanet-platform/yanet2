@@ -220,13 +220,16 @@ func publishRing(t *testing.T, memory *published, name string) *layout.CpObject 
 }
 
 // pinLookupTopology publishes the topology with ring objects "first" and
-// "gone", deletes "gone" and the module "second", and pins the generation.
+// "gone" and the plain device "gone", deletes them and the module
+// "second", and pins the generation.
 func pinLookupTopology(t *testing.T) *zone.Generation {
 	t.Helper()
 	memory := newPublished(t)
 	publishRing(t, memory, "first")
 	publishRing(t, memory, "gone")
+	publishPlainDevice(t, memory, "gone")
 	require.NoError(t, cpconfig.DeleteObject(memory.Instance, "ring", "gone", memory.Deliver()))
+	require.NoError(t, cpconfig.DeleteDevice(memory.Instance, "gone", memory.Deliver()))
 	require.NoError(t, cpconfig.DeleteModule(memory.Instance, "blackhole", "second", memory.Deliver()))
 	generation, err := memory.Instance.Pin()
 	require.NoError(t, err)
@@ -291,11 +294,36 @@ func Test_Generation_LookupObject_FindsPublishedObjectByTypeAndName(t *testing.T
 	}
 }
 
+// Test_Generation_LookupDevice_FindsPublishedDeviceByTypeAndName verifies
+// that a device is found only under its published type and name.
+func Test_Generation_LookupDevice_FindsPublishedDeviceByTypeAndName(t *testing.T) {
+	generation := pinLookupTopology(t)
+	cases := []lookupCase{
+		{"published device", "plain", "port0", true},
+		{"unpublished name", "plain", "port1", false},
+		{"deleted device", "plain", "gone", false},
+		{"name under another type", "vlan", "port0", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			device := generation.LookupDevice(tc.entityType, tc.entityName)
+			if !tc.found {
+				require.Nil(t, device)
+				return
+			}
+			require.NotNil(t, device)
+			require.Equal(t, tc.entityType, shm.String(device.Type[:]))
+			require.Equal(t, tc.entityName, shm.String(device.Name[:]))
+		})
+	}
+}
+
 // Test_Generation_Lookup_ReadsThePinnedGeneration verifies that lookups
 // read the generation a pin holds, not a later one.
 //
-// A pin taken before a module and an object are republished still finds
-// the replaced ones, and a pin taken after finds their replacements.
+// A pin taken before a module, an object and a device are republished
+// still finds the replaced ones, and a pin taken after finds their
+// replacements.
 func Test_Generation_Lookup_ReadsThePinnedGeneration(t *testing.T) {
 	memory := newPublished(t)
 	oldObject := publishRing(t, memory, "first")
@@ -304,11 +332,14 @@ func Test_Generation_Lookup_ReadsThePinnedGeneration(t *testing.T) {
 	defer pinned.Release()
 	oldModule := pinned.LookupModule("blackhole", "first")
 	require.NotNil(t, oldModule)
+	oldDevice := pinned.LookupDevice("plain", "port0")
+	require.NotNil(t, oldDevice)
 
 	newModule, err := cpconfig.NewBlackhole(memory.Owner, "first")
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(memory.Instance, []*layout.CpModule{newModule}, memory.Deliver()))
 	newObject := publishRing(t, memory, "first")
+	newDevice := publishPlainDevice(t, memory, "port0")
 	fresh, err := memory.Instance.Pin()
 	require.NoError(t, err)
 	defer fresh.Release()
@@ -317,6 +348,8 @@ func Test_Generation_Lookup_ReadsThePinnedGeneration(t *testing.T) {
 	require.Same(t, oldObject, pinned.LookupObject("ring", "first"))
 	require.Same(t, newModule, fresh.LookupModule("blackhole", "first"))
 	require.Same(t, newObject, fresh.LookupObject("ring", "first"))
+	require.Same(t, oldDevice, pinned.LookupDevice("plain", "port0"))
+	require.Same(t, newDevice, fresh.LookupDevice("plain", "port0"))
 }
 
 // Test_Generation_Lookup_ReleasedGenerationFindsNothing verifies that a
@@ -331,6 +364,7 @@ func Test_Generation_Lookup_ReleasedGenerationFindsNothing(t *testing.T) {
 
 	require.Nil(t, generation.LookupModule("blackhole", "first"))
 	require.Nil(t, generation.LookupObject("ring", "first"))
+	require.Nil(t, generation.LookupDevice("plain", "port0"))
 }
 
 // publishTwoChainTopology republishes the topology so its device runs one
