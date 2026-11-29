@@ -181,7 +181,9 @@ func linkedModuleContext(t *testing.T, memory *publishedFixture) *layout.ModuleE
 // Test_UpdateModules_LinksObjectsAndDevices verifies that a module
 // context reaches the objects, runtime storages and devices it names.
 //
-// Weights and ports shape the device and function tables as well.
+// Weights and ports shape the device and function tables as well. The
+// counter storage of an object link is found under the tags of both the
+// module's path and the object, and carries the object's link counter.
 func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 	memory := newRichFixture(t)
 	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
@@ -215,6 +217,21 @@ func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 	require.NotNil(t, object)
 	require.Equal(t, "events", shm.String(object.CpObject.Get().Name[:]))
 	require.NotNil(t, link.CounterStorage.Get())
+	generation, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	groups, err := generation.Counters([]zone.CounterTag{
+		{Key: "device", Value: "port0"},
+		{Key: "chain", Value: "heavy"},
+		{Key: "module_type", Value: "blackhole"},
+		{Key: "module_name", Value: "linked"},
+		{Key: "object_type", Value: "ring"},
+		{Key: "object_name", Value: "events"},
+	})
+	require.NoError(t, err)
+	require.Len(t, groups, 1, "the tags of the module path and the object find the link storage alone")
+	require.Len(t, groups[0].Counters, 1)
+	require.Equal(t, "hits", groups[0].Counters[0].Name, "the link storage carries the object's link counter")
 	require.Equal(t, uint64(1), linked.RuntimeCounterStorageCount)
 	require.NotNil(t, unsafe.Slice(linked.RuntimeCounterStorages.Get(), 1)[0].Get())
 
