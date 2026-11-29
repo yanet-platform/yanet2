@@ -24,8 +24,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 const (
@@ -75,24 +75,24 @@ func wireDecapPipeline(t *testing.T, agent *ffi.Agent, configName string) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sinkRules := []cforward.ForwardRule{
+	sinkRules := []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: "port0"}},
 		},
@@ -772,9 +772,9 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 	t.Cleanup(func() { _ = decapHandle.Free() })
 
 	forwardBackend := forward.NewBackend(agent)
-	loopHandle, err := forwardBackend.Update("nested-loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+	loopHandle, err := forwardBackend.Update("nested-loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 		Target:  "port0",
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "loop",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
@@ -782,17 +782,17 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loopHandle.Free() })
 
-	sinkHandle, err := forwardBackend.Update("nested-sink", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	sinkHandle, err := forwardBackend.Update("nested-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: "port0"}},
 		},
@@ -895,9 +895,9 @@ func Test_Decap_NestedIPIPStopsAtTotalLimit(t *testing.T) {
 			t.Cleanup(func() { _ = decapHandle.Free() })
 
 			forwardHandle, err := forward.NewBackend(agent).Update(
-				"loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+				"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 					Target:  "port0",
-					Mode:    cforward.ModeIn,
+					Mode:    forwardshm.ModeIn,
 					Counter: "loop",
 					Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 					Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
@@ -969,9 +969,9 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 	t.Cleanup(func() { _ = decapHandle.Free() })
 
 	forwardHandle, err := forward.NewBackend(agent).Update(
-		"loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+		"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 			Target:  "port0",
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: "loop",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

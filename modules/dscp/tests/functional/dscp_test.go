@@ -25,6 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/dscp/bindings/go/cdscp"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -97,9 +98,9 @@ func setupDSCPSelectionHarness(
 	sink, err := cforward.NewModuleConfig(agent, "sink")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sink.Free() })
-	require.NoError(t, sink.Update([]cforward.ForwardRule{{
+	require.NoError(t, sink.Update([]forwardshm.ForwardRule{{
 		Target:  "port0",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "egress",
 		Devices: filter.Devices{{Name: "port0"}},
 	}}))

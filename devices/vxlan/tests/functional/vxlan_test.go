@@ -26,8 +26,8 @@ import (
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/bindings/go/cblackhole"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 const (
@@ -158,17 +158,17 @@ func createTunnelWithPipelines(
 func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
 	t.Helper()
 
-	sinkHandle, err := forward.NewBackend(agent).Update("sink", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	sinkHandle, err := forward.NewBackend(agent).Update("sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -177,17 +177,17 @@ func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
-	toTunInHandle, err := forward.NewBackend(agent).Update("to-tun-in", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	toTunInHandle, err := forward.NewBackend(agent).Update("to-tun-in", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "tun0",
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: "to_tun_in4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "tun0",
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: "to_tun_in6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -196,17 +196,17 @@ func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = toTunInHandle.Free() })
 
-	toTunOutHandle, err := forward.NewBackend(agent).Update("to-tun-out", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	toTunOutHandle, err := forward.NewBackend(agent).Update("to-tun-out", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "tun0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "to_tun_out4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "tun0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "to_tun_out6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -267,10 +267,10 @@ func wirePortInput(t *testing.T, agent *ffi.Agent, pipeline string) {
 func wireUnderlayPipeline(t *testing.T, agent *ffi.Agent) {
 	t.Helper()
 
-	underlayHandle, err := forward.NewBackend(agent).Update("underlay-check", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	underlayHandle, err := forward.NewBackend(agent).Update("underlay-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "underlay4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(tunnelSrcIP + "/32")},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -280,7 +280,7 @@ func wireUnderlayPipeline(t *testing.T, agent *ffi.Agent) {
 			// since the outer header bytes read as an IPv6 source can
 			// never start with 2001:db8:7654:3210.
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "underlay6",
 			Src6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:7654:3210::/64")},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -324,10 +324,10 @@ func wireUnderlayPipeline(t *testing.T, agent *ffi.Agent) {
 func wireUntaggedPipeline(t *testing.T, agent *ffi.Agent) {
 	t.Helper()
 
-	untaggedHandle, err := forward.NewBackend(agent).Update("untagged-check", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	untaggedHandle, err := forward.NewBackend(agent).Update("untagged-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:     "port0",
-			Mode:       cforward.ModeOut,
+			Mode:       forwardshm.ModeOut,
 			Counter:    "untagged_hit",
 			VlanRanges: filter.VlanRanges{{From: 0, To: 0}},
 		},
@@ -370,10 +370,10 @@ func wireUntaggedPipeline(t *testing.T, agent *ffi.Agent) {
 func wireL2SinkPipeline(t *testing.T, agent *ffi.Agent) {
 	t.Helper()
 
-	l2SinkHandle, err := forward.NewBackend(agent).Update("l2-sink", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	l2SinkHandle, err := forward.NewBackend(agent).Update("l2-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "l2_sink",
 		},
 	}})
