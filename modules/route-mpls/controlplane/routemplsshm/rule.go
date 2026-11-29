@@ -1,4 +1,9 @@
-package croutempls
+// Package routemplsshm builds route-mpls module configurations in shared
+// memory without cgo: the module header, a target per rule with its
+// weighted nexthop selection map, nexthops and counters, and the IPv4 and
+// IPv6 destination classifiers the dataplane matches packets through. It
+// holds the rules the configurations are built from.
+package routemplsshm
 
 import (
 	"github.com/yanet-platform/xnetip"
@@ -9,7 +14,7 @@ import (
 type Kind uint16
 
 const (
-	// KindNone indicates a drop/no-route action.
+	// KindNone passes the packet on without a tunnel.
 	KindNone Kind = iota
 	// KindTun indicates a tunnel encapsulation action.
 	KindTun

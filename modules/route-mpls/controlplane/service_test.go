@@ -12,10 +12,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
@@ -36,7 +36,7 @@ func (m *mockBackend) Update(name string, payload *routeMPLSConfig) (crud.Handle
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
 // flakyBackend publishes the first config and fails every later update.

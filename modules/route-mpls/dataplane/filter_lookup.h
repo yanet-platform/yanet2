@@ -6,7 +6,7 @@
  * Each family reads the destination address of every packet of a batch,
  * classifies it through the network classifier the compile side produced
  * and resolves the class into the first rule covering it, as
- * modules/route-mpls/api/controlplane.c compiled them.
+ * modules/route-mpls/controlplane/routemplsshm compiled them.
  */
 
 #include <stdint.h>

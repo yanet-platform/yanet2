@@ -28,6 +28,7 @@
 #include "modules/decap/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
+#include "modules/route-mpls/dataplane/config.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -59,8 +60,9 @@ enum native_layout_allocator {
 };
 
 // The values module configurations hold as their dataplane reads them: the
-// action codes of an ACL target, the index of an absent fwstate map link and
-// the modes of a forward and a mirror target.
+// action codes of an ACL target, the index of an absent fwstate map link, the
+// modes of a forward and a mirror target and the types of a route-mpls
+// nexthop.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -75,6 +77,10 @@ enum native_layout_modules {
 	native_layout_mirror_mode_none = MIRROR_MODE_NONE,
 	native_layout_mirror_mode_in = MIRROR_MODE_IN,
 	native_layout_mirror_mode_out = MIRROR_MODE_OUT,
+	native_layout_route_mpls_nexthop_type_none =
+		ROUTE_MPLS_NEXTHOP_TYPE_NONE,
+	native_layout_route_mpls_nexthop_type_v4 = ROUTE_MPLS_NEXTHOP_TYPE_V4,
+	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
 };
 
 int

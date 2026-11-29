@@ -17,8 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/bindings/go/croutempls"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
 
 // RouteMPLSServiceOption configures the RouteMPLSService constructor.
@@ -104,20 +104,20 @@ type routeMPLSConfig struct {
 }
 
 // BuildRules iterates the maptrie from longest to shortest prefix and
-// assembles the croutempls.Rule slice, appending default drop rules for both
+// assembles the rules, appending default rules without a tunnel for both
 // IPv4 and IPv6 at the end.
-func (m *routeMPLSConfig) BuildRules() []croutempls.Rule {
-	rules := make([]croutempls.Rule, 0)
+func (m *routeMPLSConfig) BuildRules() []routemplsshm.Rule {
+	rules := make([]routemplsshm.Rule, 0)
 
 	for prefixLen := 128; prefixLen >= 0; prefixLen-- {
 		for prefix, nextHopList := range m.Prefixes[prefixLen] {
-			nexthops := make([]croutempls.Nexthop, 0, len(nextHopList.NextHops))
+			nexthops := make([]routemplsshm.Nexthop, 0, len(nextHopList.NextHops))
 			for _, nh := range nextHopList.NextHops {
-				nexthops = append(nexthops, nh.ToFFI())
+				nexthops = append(nexthops, nh.ToTunnel())
 			}
 			normalizeWeights(nexthops)
 
-			rule := croutempls.Rule{Nexthops: nexthops}
+			rule := routemplsshm.Rule{Nexthops: nexthops}
 			if net4, ok := xnetip.ContiguousFromPrefix4(prefix); ok {
 				rule.Dst4s = []xnetip.Contiguous[xnetip.Network4]{net4}
 			} else if net6, ok := xnetip.ContiguousFromPrefix6(prefix); ok {
@@ -128,22 +128,22 @@ func (m *routeMPLSConfig) BuildRules() []croutempls.Rule {
 		}
 	}
 
-	rules = append(rules, croutempls.Rule{
+	rules = append(rules, routemplsshm.Rule{
 		Dst4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		Nexthops: []croutempls.Nexthop{
+		Nexthops: []routemplsshm.Nexthop{
 			{
-				Kind:    croutempls.KindNone,
+				Kind:    routemplsshm.KindNone,
 				Weight:  1,
 				Counter: "no route mpls v4",
 			},
 		},
 	})
 
-	rules = append(rules, croutempls.Rule{
+	rules = append(rules, routemplsshm.Rule{
 		Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		Nexthops: []croutempls.Nexthop{
+		Nexthops: []routemplsshm.Nexthop{
 			{
-				Kind:    croutempls.KindNone,
+				Kind:    routemplsshm.KindNone,
 				Weight:  1,
 				Counter: "no route mpls v6",
 			},
@@ -166,7 +166,7 @@ const maxSelectionSlots = 4000
 // Dividing by their greatest common divisor keeps every share exact. A sum
 // still above the bound is scaled down in proportion, each nonzero weight
 // keeping at least one slot, and divided again by the new common divisor.
-func normalizeWeights(nexthops []croutempls.Nexthop) {
+func normalizeWeights(nexthops []routemplsshm.Nexthop) {
 	if !divideByCommonDivisor(nexthops) {
 		return
 	}
@@ -205,7 +205,7 @@ func normalizeWeights(nexthops []croutempls.Nexthop) {
 
 // divideByCommonDivisor divides the weights by their greatest common
 // divisor, reporting false when every weight is zero.
-func divideByCommonDivisor(nexthops []croutempls.Nexthop) bool {
+func divideByCommonDivisor(nexthops []routemplsshm.Nexthop) bool {
 	var divisor uint64
 	for _, nexthop := range nexthops {
 		divisor = greatestCommonDivisor(divisor, nexthop.Weight)
@@ -229,11 +229,11 @@ func greatestCommonDivisor(first uint64, second uint64) uint64 {
 	return first
 }
 
-// ToFFI converts the nexthop into its bindings representation for the
-// route-mpls dataplane.
-func (m *NextHop) ToFFI() croutempls.Nexthop {
-	return croutempls.Nexthop{
-		Kind:        croutempls.KindTun,
+// ToTunnel converts the nexthop into the tunnel nexthop a route-mpls
+// configuration is built of.
+func (m *NextHop) ToTunnel() routemplsshm.Nexthop {
+	return routemplsshm.Nexthop{
+		Kind:        routemplsshm.KindTun,
 		Source:      m.Source,
 		Destination: m.Destination,
 		MPLSLabel:   m.MPLSLabel,
