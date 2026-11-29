@@ -618,7 +618,7 @@ fn render_enum(views: &Views, out: &mut String, node: &Node, name: &str) {
 }
 
 /// The import block of a Go source: the given imports, and each shared
-/// package the source names as a qualifier.
+/// package the source names as a qualifier, each once.
 fn imports(source: &str, always: &[&str]) -> String {
     let mut paths = always.to_vec();
     for (package, path) in [
@@ -635,6 +635,7 @@ fn imports(source: &str, always: &[&str]) -> String {
         }
     }
     paths.sort();
+    paths.dedup();
     let lines: String = paths.iter().map(|path| format!("\t{path:?}\n")).collect();
     format!("import (\n{lines})\n")
 }
@@ -941,6 +942,7 @@ mod tests {
         ] {
             assert!(test.contains(pinned), "{pinned} in {test}");
         }
+        assert_eq!(1, test.matches("\t\"unsafe\"\n").count(), "{test}");
     }
 
     /// An enum whose variant view takes the name of its alignment constant.
