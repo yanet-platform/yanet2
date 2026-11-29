@@ -2,7 +2,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
-use syn::{Data, DeriveInput, Fields, GenericParam, Generics, LitInt, spanned::Spanned};
+use syn::{Data, DataEnum, DeriveInput, Fields, GenericParam, Generics, Ident, LitInt, spanned::Spanned};
 
 /// Checks the representation: `C`, optionally with alignments, which it
 /// returns; the expansion bounds each by the maximum shared-memory alignment.
@@ -58,11 +58,15 @@ fn bind_generics(generics: &Generics, p: &TokenStream) -> syn::Result<Generics> 
 
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let name = &input.ident;
-    let Data::Struct(data) = &input.data else {
-        return Err(syn::Error::new(
-            name.span(),
-            "ShmLayout can only be derived for a struct",
-        ));
+    let data = match &input.data {
+        Data::Struct(data) => data,
+        Data::Enum(data) => return expand_enum(input, data),
+        Data::Union(_) => {
+            return Err(syn::Error::new(
+                name.span(),
+                "ShmLayout can only be derived for a struct or an enum",
+            ));
+        }
     };
     let Fields::Named(fields) = &data.fields else {
         return Err(syn::Error::new(name.span(), "ShmLayout requires named fields"));
@@ -141,10 +145,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
         // SAFETY: a repr(C) struct, not packed, without drop glue, whose
         // every field is shared-memory data for every argument its bounds
-        // admit (checked above), accepts every bit pattern. Each field is
-        // aligned to at most 64 by its own layout and every alignment hint
-        // of the repr is bounded likewise, so the struct is too. Padding is never
-        // accessed as data.
+        // admit (checked above), accepts every bit pattern its fields
+        // accept. Each field is aligned to at most 64 by its own layout and
+        // every alignment hint of the repr is bounded likewise, so the struct
+        // is too. Padding is never accessed as data.
         unsafe impl #impl_generics #p::ShmLayout for #ty #where_clause {
             const LAYOUT: &'static #p::LayoutNode = &#p::LayoutNode::of::<Self>(#p::LayoutKind::Struct {
                 name: #core::concat!(#core::module_path!(), "::", #core::stringify!(#name)),
@@ -152,5 +156,213 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                 args: &[#(<#type_params as #p::ShmLayout>::LAYOUT),*],
             });
         }
+    })
+}
+
+/// Checks the representation of an enum: `C`, optionally with the integer
+/// of its tag, which it returns.
+fn check_enum_repr(input: &DeriveInput) -> syn::Result<Option<Ident>> {
+    const INTS: [&str; 8] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
+    let mut repr_c = false;
+    let mut int = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("repr")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("C") {
+                repr_c = true;
+                Ok(())
+            } else if let Some(ident) = meta
+                .path
+                .get_ident()
+                .filter(|ident| INTS.contains(&ident.to_string().as_str()))
+            {
+                int = Some(ident.clone());
+                Ok(())
+            } else {
+                Err(meta.error("ShmLayout supports only repr(C) for an enum, optionally with its tag's integer"))
+            }
+        })?;
+    }
+    if repr_c {
+        Ok(int)
+    } else {
+        Err(syn::Error::new(
+            input.ident.span(),
+            "ShmLayout requires #[repr(C)] for an enum: only it fixes where the tag and the fields lie",
+        ))
+    }
+}
+
+/// Derives `ShmLayout` for a `#[repr(C)]` enum.
+///
+/// The Rust reference defines its layout by a `#[repr(C)]` struct of a
+/// fieldless tag enum with the same discriminants and a `#[repr(C)]` union of
+/// one `#[repr(C)]` struct per variant. The expansion declares those types,
+/// asserts that they lay out as the enum does, and takes every offset and
+/// every tag of the description from them.
+fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream> {
+    let name = &input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "ShmLayout cannot be derived for a generic enum",
+        ));
+    }
+    if data.variants.is_empty() {
+        return Err(syn::Error::new(name.span(), "ShmLayout requires at least one variant"));
+    }
+    let int = check_enum_repr(input)?;
+    let sdk = format_ident!("__yanet_sdk_for_{}", name);
+    let core = format_ident!("__yanet_core_for_{}", name);
+    let p = quote!(#sdk::__private);
+    let tag_repr = match &int {
+        Some(int) => quote!(#[repr(#int)]),
+        None => quote!(#[repr(C)]),
+    };
+    // A C enum is an `int`.
+    let signed = int.as_ref().is_none_or(|int| int.to_string().starts_with('i'));
+
+    let mut tags = Vec::new();
+    let mut shadows = Vec::new();
+    let mut members = Vec::new();
+    let mut bounds = Vec::new();
+    let mut variants = Vec::new();
+    for (idx, variant) in data.variants.iter().enumerate() {
+        let ident = &variant.ident;
+        let fields: Vec<_> = match &variant.fields {
+            Fields::Named(fields) => fields.named.iter().collect(),
+            Fields::Unit => Vec::new(),
+            Fields::Unnamed(_) => {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "ShmLayout requires named fields or none in each variant",
+                ));
+            }
+        };
+        let discriminant = variant.discriminant.as_ref().map(|(eq, expr)| quote!(#eq #expr));
+        tags.push(quote!(#ident #discriminant));
+
+        let shadow = format_ident!("__Variant{}", idx);
+        let idents: Vec<_> = fields
+            .iter()
+            .map(|field| field.ident.as_ref().expect("named field"))
+            .collect();
+        let types: Vec<_> = fields.iter().map(|field| &field.ty).collect();
+        shadows.push(quote! {
+            #[repr(C)]
+            struct #shadow { #(#idents: #types),* }
+        });
+        if !fields.is_empty() {
+            let member = format_ident!("v{}", idx);
+            members.push(quote!(#member: #core::mem::ManuallyDrop<#shadow>));
+        }
+        for ty in &types {
+            bounds.push(quote_spanned! {ty.span()=>
+                __field_is_shm_layout::<#ty>();
+            });
+        }
+        let layout_fields = idents.iter().zip(&types).map(|(ident, ty)| {
+            let layout_name = ident.to_string();
+            quote_spanned! {ty.span()=>
+                #p::LayoutField {
+                    name: #layout_name,
+                    offset: #core::mem::offset_of!(#shadow, #ident),
+                    ty: <#ty as #p::ShmLayout>::LAYOUT,
+                }
+            }
+        });
+        variants.push(quote! {
+            #p::LayoutVariant {
+                name: #core::stringify!(#ident),
+                tag: __Tag::#ident as u64,
+                fields: &#p::LayoutNode::of::<#shadow>(#p::LayoutKind::Struct {
+                    name: #core::concat!(
+                        #core::module_path!(), "::", #core::stringify!(#name), "::", #core::stringify!(#ident)
+                    ),
+                    fields: &[#(#layout_fields),*],
+                    args: &[],
+                }),
+            }
+        });
+    }
+    let variant_tags = data.variants.iter().map(|variant| &variant.ident);
+    let count = data.variants.len();
+
+    // Without a field, the enum is its tag alone, as a fieldless C enum.
+    let (repr, payload) = if members.is_empty() {
+        (
+            quote!(
+                type __Repr = __Tag;
+            ),
+            quote!(#core::mem::size_of::<#name>()),
+        )
+    } else {
+        (
+            quote! {
+                #[repr(C)]
+                union __Payload { #(#members),* }
+                #[repr(C)]
+                struct __Repr {
+                    tag: __Tag,
+                    payload: __Payload,
+                }
+            },
+            quote!(#core::mem::offset_of!(__Repr, payload)),
+        )
+    };
+
+    let drop_msg = format!("ShmLayout: `{name}` needs drop; shared-memory types are never dropped");
+    let align_msg = format!("ShmLayout: `{name}` is aligned to more than the block allocator's MAX_ALIGN");
+    let repr_msg = format!("ShmLayout: `{name}` is not laid out as its repr(C) definition");
+    let zero_msg = format!("ShmLayout: no variant of `{name}` has the tag 0, so zeroed memory would hold no value");
+
+    Ok(quote! {
+        #[allow(non_snake_case)]
+        extern crate yanet_sdk as #sdk;
+        #[allow(non_snake_case)]
+        extern crate core as #core;
+
+        #[allow(dead_code)]
+        const _: () = {
+            #tag_repr
+            #[derive(Clone, Copy)]
+            enum __Tag { #(#tags),* }
+            #(#shadows)*
+            #repr
+
+            fn __field_is_shm_layout<T: #p::ShmLayout>() {}
+            fn __fields() {
+                #(#bounds)*
+            }
+            #core::assert!(!#core::mem::needs_drop::<#name>(), #drop_msg);
+            #core::assert!(#core::mem::align_of::<#name>() <= #p::MAX_ALIGN, #align_msg);
+            #core::assert!(
+                #core::mem::size_of::<__Repr>() == #core::mem::size_of::<#name>()
+                    && #core::mem::align_of::<__Repr>() == #core::mem::align_of::<#name>(),
+                #repr_msg
+            );
+            const __TAGS: [u64; #count] = [#(__Tag::#variant_tags as u64),*];
+            let mut idx = 0;
+            while idx < #count && __TAGS[idx] != 0 {
+                idx += 1;
+            }
+            #core::assert!(idx < #count, #zero_msg);
+
+            // SAFETY: a repr(C) enum without drop glue, laid out as its
+            // repr(C) definition (asserted above), whose every field is
+            // shared-memory data (checked above), so each is aligned to at
+            // most 64, as the enum is (asserted above). A variant's fields
+            // accept every bit pattern their layouts accept. Its tag is valid
+            // for every value its producers write, which are the variants'
+            // tags, and for zero, the tag of a variant (asserted above).
+            // Padding is never accessed as data.
+            unsafe impl #p::ShmLayout for #name {
+                const LAYOUT: &'static #p::LayoutNode = &#p::LayoutNode::of::<Self>(#p::LayoutKind::Enum {
+                    name: #core::concat!(#core::module_path!(), "::", #core::stringify!(#name)),
+                    tag: &#p::LayoutNode::of::<__Tag>(#p::LayoutKind::Int { signed: #signed, atomic: false }),
+                    payload: #payload,
+                    variants: &[#(#variants),*],
+                });
+            }
+        };
     })
 }

@@ -63,6 +63,18 @@ pub enum Kind {
         /// Layouts of its type arguments, which tell its instances apart.
         args: &'static [&'static Node],
     },
+    /// A `#[repr(C)]` enum of `#[derive(ShmLayout)]`: its tag, then a union
+    /// of its variants' fields.
+    Enum {
+        /// Path of the enum.
+        name: &'static str,
+        /// Layout of the tag, an integer at offset zero.
+        tag: &'static Node,
+        /// Byte offset of the union of the variants' fields.
+        payload: usize,
+        /// Variants, in declaration order.
+        variants: &'static [Variant],
+    },
     /// A field type of the SDK.
     Edge {
         /// Which field type it is.
@@ -101,6 +113,19 @@ pub struct Field {
     /// Layout of the field's type; a member's is over [`Param`] type
     /// arguments.
     pub ty: &'static Node,
+}
+
+/// A variant of an enum.
+#[derive(Debug, PartialEq)]
+pub struct Variant {
+    /// Name of the variant.
+    pub name: &'static str,
+    /// Value of the tag that names the variant, sign-extended for a signed
+    /// tag.
+    pub tag: u64,
+    /// The variant's fields as a `#[repr(C)]` struct at the payload's
+    /// offset, with no fields for a unit variant.
+    pub fields: &'static Node,
 }
 
 /// The placeholder of the type argument at index `N` of a field type, which

@@ -2,10 +2,12 @@
 //!
 //! A configuration is a `#[repr(C)]` struct implementing `ShmLayout`. The
 //! trait is `unsafe`; this crate implements it for an allow-list of leaves,
-//! arrays and the owned edges, and a struct gets it from
+//! arrays and the owned edges, and a struct or an enum gets it from
 //! `#[derive(ShmLayout)]`, so every implementor is valid for every bit pattern
-//! C may write, needs no drop and is aligned to at most 64. Padding may be
-//! uninitialized and is never accessed as data. An IPv4 or IPv6 address of
+//! C may write, needs no drop and is aligned to at most 64. An enum's tag is
+//! the one exception: its producers write only its variants' tags, and zero is
+//! one of them, so zeroed memory holds a value. Padding may be uninitialized
+//! and is never accessed as data. An IPv4 or IPv6 address of
 //! `core::net` is a leaf too: the standard library documents no layout for
 //! it, so the build checks the one this crate relies on.
 
@@ -39,7 +41,11 @@ pub const MAX_ALIGN: usize = 64;
 ///
 /// Implementors are `#[repr(C)]` structs, allow-listed leaves, arrays or the
 /// owned edges such that every bit pattern is a valid value, dropping is a
-/// no-op and the alignment is at most [`MAX_ALIGN`]. Padding may be
+/// no-op and the alignment is at most [`MAX_ALIGN`]. A `#[repr(C)]` enum
+/// relaxes the first for its tag alone, wherever the enum lies, in a struct,
+/// an array or another field type too: its producers write the tag only from
+/// its variants, as they write an edge only from a block, and one variant's
+/// tag is zero, so zeroed memory holds a valid value. Padding may be
 /// uninitialized; this trait permits typed field access, not viewing the
 /// object representation as an initialized byte slice.
 pub unsafe trait ShmLayout: Sized + 'static {
@@ -109,7 +115,7 @@ unsafe impl ShmLayout for Ipv6Addr {
 }
 
 // SAFETY: an array of layout elements has no padding between elements and
-// no invalid pattern.
+// accepts every bit pattern its elements accept.
 unsafe impl<T: ShmLayout, const N: usize> ShmLayout for [T; N] {
     const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Array { len: N, elem: T::LAYOUT });
 }
