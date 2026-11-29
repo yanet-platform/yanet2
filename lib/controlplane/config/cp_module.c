@@ -43,8 +43,9 @@ cp_module_init(
 		    &cp_module->counter_registry,
 		    &cp_module->entity.memory_context
 	    )) {
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to initialize counter registry for module "
 			"'%s:%s'",
 			module_type,
@@ -217,8 +218,9 @@ cp_module_counter_registry(
 			&cp_module->entity.memory_context, sizeof(*slot)
 		);
 	if (slot == NULL) {
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to allocate counter registry '%s' for module "
 			"'%s:%s'",
 			tag,
@@ -234,8 +236,9 @@ cp_module_counter_registry(
 		memory_bfree(
 			&cp_module->entity.memory_context, slot, sizeof(*slot)
 		);
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to initialize counter registry '%s' for module "
 			"'%s:%s'",
 			tag,
@@ -255,8 +258,9 @@ cp_module_counter_registry(
 		memory_bfree(
 			&cp_module->entity.memory_context, slot, sizeof(*slot)
 		);
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to allocate counter registry '%s' for module "
 			"'%s:%s'",
 			tag,

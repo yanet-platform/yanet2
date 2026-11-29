@@ -117,7 +117,11 @@ counter_registry_expand(
 		memory_context, sizeof(struct counter) * new_capacity
 	);
 	if (new_names == NULL) {
-		yanet_error_add(err, "failed to allocate counter names");
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
+			"failed to allocate counter names"
+		);
 		return -1;
 	}
 
@@ -174,7 +178,11 @@ counter_registry_insert(
 		    counter_registry_read_index,
 		    registry
 	    )) {
-		yanet_error_add(err, "failed to insert counter registry index");
+		yanet_error_add_kind(
+			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
+			"failed to insert counter registry index"
+		);
 		return -1;
 	}
 
@@ -259,8 +267,10 @@ counter_registry_free_slot_push(
 			memory_context, sizeof(uint64_t) * new_capacity
 		);
 		if (new_slots == NULL) {
-			yanet_error_add(
-				err, "failed to allocate free counter slots"
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_RESOURCE_EXHAUSTED,
+				"failed to allocate free counter slots"
 			);
 			return -1;
 		}
