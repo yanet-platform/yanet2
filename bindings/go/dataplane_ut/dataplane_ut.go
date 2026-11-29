@@ -29,6 +29,36 @@ struct dataplane_ut_frames {
 	uint32_t failed;
 };
 
+// dataplane_ut_build_frames builds packets of the frames in mbufs of the
+// harness pool onto the output list of built, which it initialises.
+//
+// A frame that cannot become a packet fails the build with the return
+// value of dataplane_ut_frame_packet and leaves built empty.
+static int
+dataplane_ut_build_frames(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	struct dataplane_ut_round_result *built
+) {
+	packet_list_init(&built->output);
+	packet_list_init(&built->drop);
+	const uint8_t *data = frames->data;
+	for (uint32_t idx = 0; idx < frames->count; ++idx) {
+		struct packet *packet;
+		int rc = dataplane_ut_frame_packet(
+			ut, data, frames->lens[idx], &packet
+		);
+		if (rc != 0) {
+			frames->failed = idx;
+			dataplane_ut_round_result_free(built);
+			return rc;
+		}
+		packet_list_add(&built->output, packet);
+		data += frames->lens[idx];
+	}
+	return 0;
+}
+
 // dataplane_ut_run_frames runs one round of frames in mbufs of the harness
 // pool.
 //
@@ -42,25 +72,35 @@ dataplane_ut_run_frames(
 	struct dataplane_ut_round_result *result
 ) {
 	struct dataplane_ut_round_result built;
-	packet_list_init(&built.output);
-	packet_list_init(&built.drop);
-	const uint8_t *data = frames->data;
-	for (uint32_t idx = 0; idx < frames->count; ++idx) {
-		struct packet *packet;
-		int rc = dataplane_ut_frame_packet(
-			ut, data, frames->lens[idx], &packet
-		);
-		if (rc != 0) {
-			frames->failed = idx;
-			// A failed build leaves the frames built so far.
-			dataplane_ut_round_result_free(&built);
-			return rc;
-		}
-		packet_list_add(&built.output, packet);
-		data += frames->lens[idx];
+	int rc = dataplane_ut_build_frames(ut, frames, &built);
+	if (rc != 0) {
+		return rc;
 	}
 	dataplane_ut_run(ut, worker, frames->devices, &built.output, result);
 	return 0;
+}
+
+// dataplane_ut_run_frame_rounds runs rounds pipeline rounds on worker 0
+// over packets of the frames in mbufs of the harness pool, recycled as
+// dataplane_ut_run_rounds recycles them, and leaves the packet set on the
+// output list of held, which it initialises.
+//
+// It returns the build's failure, which leaves held empty, or the run's.
+static int
+dataplane_ut_run_frame_rounds(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	uint64_t rounds,
+	int reset,
+	struct dataplane_ut_round_result *held
+) {
+	int rc = dataplane_ut_build_frames(ut, frames, held);
+	if (rc != 0) {
+		return rc;
+	}
+	return dataplane_ut_run_rounds(
+		ut, 0, frames->devices, &held->output, rounds, reset
+	);
 }
 
 // dataplane_ut_set_hashes writes hashes[i] into the hash field of the
@@ -182,6 +222,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -580,22 +621,77 @@ func (m *Harness) ProbePrepare(module string, preparedSize uint64, record bool) 
 // PrepareCalls returns the calls of the prepare probe's recording hook in
 // this harness, in call order, as offsets of the harness storage.
 //
-// An error is returned when the probe's log lost a call.
+// An error is returned when the probes' log lost a call.
 func (m *Harness) PrepareCalls() ([]helperproto.PrepareCall, error) {
-	var calls [C.DATAPLANE_UT_PREPARE_LOG_SIZE]C.struct_dataplane_ut_prepare_call
-	count := C.dataplane_ut_prepare_calls(m.ptr, &calls[0], C.size_t(len(calls)))
-	if count < 0 {
-		return nil, errors.New("the prepare probe's log lost a call")
-	}
-	out := make([]helperproto.PrepareCall, count)
-	for idx := range out {
+	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_PREPARE)
+	out := make([]helperproto.PrepareCall, len(calls))
+	for idx, call := range calls {
 		out[idx] = helperproto.PrepareCall{
-			ModuleEctx: uint64(calls[idx].module_ectx),
-			Module:     uint64(calls[idx].cp_module),
-			Buffer:     uint64(calls[idx].buffer),
+			ModuleEctx: uint64(call.module_ectx),
+			Module:     uint64(call.cp_module),
+			Buffer:     uint64(call.buffer),
+		}
+	}
+	return out, err
+}
+
+// ProbeHandler replaces the packet handler a loaded module type declared
+// with one that passes every packet on and logs each call, read with
+// HandlerCalls.
+//
+// The generations published from then on run it. An error is returned
+// when the dataplane loaded no module type of the name.
+func (m *Harness) ProbeHandler(module string) error {
+	cModule := C.CString(module)
+	defer C.free(unsafe.Pointer(cModule))
+	if C.dataplane_ut_module_handler_probe(m.ptr, cModule) != 0 {
+		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
+	}
+	return nil
+}
+
+// HandlerCall is one call of a probed handler: the device entry the
+// generation context named as executing, zero when it named none, and the
+// module context the handler ran in, as offsets of the harness storage.
+type HandlerCall struct {
+	Entry      uint64
+	ModuleEctx uint64
+}
+
+// HandlerCalls returns the calls of the probed handlers in this harness,
+// in call order.
+//
+// An error is returned when the probes' log lost a call.
+func (m *Harness) HandlerCalls() ([]HandlerCall, error) {
+	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_HANDLER)
+	out := make([]HandlerCall, len(calls))
+	for idx, call := range calls {
+		out[idx] = HandlerCall{Entry: uint64(call.entry), ModuleEctx: uint64(call.module_ectx)}
+	}
+	return out, err
+}
+
+// probeCalls returns the logged calls of the probes' hook in this harness,
+// in call order.
+func (m *Harness) probeCalls(hook C.uint64_t) ([]C.struct_dataplane_ut_probe_call, error) {
+	var calls [C.DATAPLANE_UT_PROBE_LOG_SIZE]C.struct_dataplane_ut_probe_call
+	count := C.dataplane_ut_probe_calls(m.ptr, &calls[0], C.size_t(len(calls)))
+	if count < 0 {
+		return nil, errors.New("the probes' log lost a call")
+	}
+	var out []C.struct_dataplane_ut_probe_call
+	for _, call := range calls[:count] {
+		if call.hook == hook {
+			out = append(out, call)
 		}
 	}
 	return out, nil
+}
+
+// Offset returns the offset in the harness storage of an address in it,
+// as the probes report addresses.
+func (m *Harness) Offset(address unsafe.Pointer) uint64 {
+	return uint64(uintptr(address) - uintptr(unsafe.Pointer(unsafe.SliceData(m.storage()))))
 }
 
 // Reassign runs the assignment pass of the published generation again,
@@ -808,36 +904,14 @@ func (m *Harness) HandleFramesOnDevice(
 	if err := m.validateWorkerIdx(worker); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
-	// The round dispatch indexes per-device scheduling arrays by the
-	// packet device id.
-	if int(deviceID) >= m.deviceCount {
-		return nil, fmt.Errorf(
-			"%w: device id %d exceeds topology device count %d",
-			ErrInvalidArgument,
-			deviceID,
-			m.deviceCount,
-		)
+	// One spare device keeps the first address valid for no frames.
+	devices, err := m.packetDevices(slices.Repeat([]uint16{deviceID}, len(frames)+1), len(frames)+1)
+	if err != nil {
+		return nil, err
 	}
-	// One spare element keeps the first address valid for no frames.
-	lens := make([]C.uint32_t, len(frames)+1)
-	devices := make([]C.uint16_t, len(frames)+1)
-	for idx, frame := range frames {
-		lens[idx] = C.uint32_t(len(frame))
-		devices[idx] = C.uint16_t(deviceID)
-	}
-	data := append(bytes.Join(frames, nil), 0)
-
 	pinner := runtime.Pinner{}
 	defer pinner.Unpin()
-	pinner.Pin(&data[0])
-	pinner.Pin(&lens[0])
-	pinner.Pin(&devices[0])
-	round := C.struct_dataplane_ut_frames{
-		data:    (*C.uint8_t)(&data[0]),
-		lens:    &lens[0],
-		devices: &devices[0],
-		count:   C.uint32_t(len(frames)),
-	}
+	round := frameSet(&pinner, frames, devices)
 	var result C.struct_dataplane_ut_round_result
 	rc := C.dataplane_ut_run_frames(m.ptr, C.size_t(worker), &round, &result)
 	// The lists point into the result, which C reads again to free them.
@@ -850,7 +924,7 @@ func (m *Harness) HandleFramesOnDevice(
 	case -C.ENOMEM:
 		return nil, fmt.Errorf("frame %d: the mbuf pool is empty: %w", failed, syscall.ENOMEM)
 	case -C.EMSGSIZE:
-		return nil, fmt.Errorf("frame %d of %d bytes does not fit an mbuf: %w", failed, lens[failed], syscall.EMSGSIZE)
+		return nil, fmt.Errorf("frame %d of %d bytes does not fit an mbuf: %w", failed, len(frames[failed]), syscall.EMSGSIZE)
 	case -C.EINVAL:
 		return nil, fmt.Errorf("frame %d does not parse: %w", failed, syscall.EINVAL)
 	default:
@@ -858,6 +932,28 @@ func (m *Harness) HandleFramesOnDevice(
 	}
 
 	return &FrameResult{Output: frameBytes(&result.output), Drop: frameBytes(&result.drop)}, nil
+}
+
+// frameSet lays the frames out for C back to back, each received on the
+// device of its index, pinning what C reads.
+//
+// The devices hold one id more than the frames, which keeps the first
+// address valid for no frames.
+func frameSet(pinner *runtime.Pinner, frames [][]byte, devices []uint16) C.struct_dataplane_ut_frames {
+	lens := make([]C.uint32_t, len(frames)+1)
+	for idx, frame := range frames {
+		lens[idx] = C.uint32_t(len(frame))
+	}
+	data := append(bytes.Join(frames, nil), 0)
+	pinner.Pin(&data[0])
+	pinner.Pin(&lens[0])
+	pinner.Pin(&devices[0])
+	return C.struct_dataplane_ut_frames{
+		data:    (*C.uint8_t)(&data[0]),
+		lens:    &lens[0],
+		devices: (*C.uint16_t)(&devices[0]),
+		count:   C.uint32_t(len(frames)),
+	}
 }
 
 // frameBytes copies the whole bytes of every packet of a list.
@@ -1192,30 +1288,34 @@ func WithDeviceIDs(ids []uint16) BenchOption {
 	}
 }
 
-// benchDevices returns the executing device id of each of count packets:
-// the ids the options give, then device 0.
+// packetDevices returns the executing device id of each of count
+// packets: the ids given, then device 0.
 //
 // The round dispatch indexes per-device scheduling arrays by the packet
-// device id, so an id outside the registered topology would corrupt memory
-// on the C side and fails the benchmark here.
-func (m *Harness) benchDevices(
-	b *testing.B, opts *benchOptions, count int,
-) []uint16 {
-	b.Helper()
-
-	for idx, deviceID := range opts.DeviceIDs {
+// device id, so an id outside the registered topology, which would corrupt
+// memory on the C side, is refused.
+func (m *Harness) packetDevices(ids []uint16, count int) ([]uint16, error) {
+	for idx, deviceID := range ids {
 		if int(deviceID) >= m.deviceCount {
-			b.Fatalf(
-				"device id %d at packet %d exceeds topology device count %d",
-				deviceID,
-				idx,
-				m.deviceCount,
+			return nil, fmt.Errorf(
+				"%w: device id %d at packet %d exceeds topology device count %d",
+				ErrInvalidArgument, deviceID, idx, m.deviceCount,
 			)
 		}
 	}
-
 	devices := make([]uint16, count)
-	copy(devices, opts.DeviceIDs)
+	copy(devices, ids)
+	return devices, nil
+}
+
+// benchDevices returns the executing device id of each of count packets,
+// as packetDevices does, failing the benchmark on a refused id.
+func (m *Harness) benchDevices(b *testing.B, opts *benchOptions, count int) []uint16 {
+	b.Helper()
+	devices, err := m.packetDevices(opts.DeviceIDs, count)
+	if err != nil {
+		b.Fatal(err)
+	}
 	return devices
 }
 
@@ -1282,6 +1382,40 @@ func (m *Harness) Bench(
 	}
 
 	reportThroughput(b, totalBytes, numPkts)
+}
+
+// RunRounds runs rounds pipeline rounds on worker 0 over packets of the
+// frames in mbufs of the harness pool, recycling them between rounds as
+// Bench does, and returns the frames of the packet set after the run.
+//
+// The options mean what they mean to Bench. A round whose handler changed
+// packet geometry the resets do not put back fails the run with
+// syscall.EINVAL; the packet set comes back then too. The packets are
+// freed before return.
+func (m *Harness) RunRounds(rounds uint64, frames [][]byte, options ...BenchOption) ([][]byte, error) {
+	opts := newBenchOptions()
+	for _, o := range options {
+		o(opts)
+	}
+	// One spare device keeps the first address valid for no frames.
+	devices, err := m.packetDevices(opts.DeviceIDs, len(frames)+1)
+	if err != nil {
+		return nil, err
+	}
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	set := frameSet(&pinner, frames, devices)
+	var held C.struct_dataplane_ut_round_result
+	rc := C.dataplane_ut_run_frame_rounds(m.ptr, &set, C.uint64_t(rounds), opts.reset(), &held)
+	// The lists point into the result, which C reads again to free them.
+	pinner.Pin(&held)
+	defer C.dataplane_ut_round_result_free(&held)
+
+	returned := frameBytes(&held.output)
+	if rc != 0 {
+		return returned, fmt.Errorf("run %d rounds: %w", rounds, syscall.Errno(-rc))
+	}
+	return returned, nil
 }
 
 // toCStringArray converts a Go string slice to a slice of *C.char values and
