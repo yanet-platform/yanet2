@@ -143,7 +143,11 @@ func buildServices(
 			Name:       "dscp module",
 			Configured: modulesCfg.DSCP.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return dscp.NewDSCPModule(modulesCfg.DSCP.Unwrap(), dscp.WithLog(log))
+				return dscp.NewDSCPModule(
+					modulesCfg.DSCP.Unwrap(),
+					dscp.WithLog(log),
+					dscp.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

@@ -18,9 +18,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
-	"github.com/yanet-platform/yanet2/modules/dscp/bindings/go/cdscp"
+	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -244,13 +245,17 @@ func markDSCP(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Agent)
 	t.Helper()
 
 	return func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
-		mark, err := cdscp.NewModuleConfig(agent, "mark")
+		mark, err := dscpshm.NewConfig(harness.NativeAgent(t, agent), "mark", dscpshm.Config{
+			DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+			// The highest marking flag marks every packet.
+			Flag: uint8(layout.DscpMarkAlways),
+			Mark: 42,
+		})
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = mark.Free() })
-		require.NoError(t, mark.DestinationPrefixAdd(netip.MustParsePrefix("0.0.0.0/0")))
-		// The highest marking flag marks every packet.
-		require.NoError(t, mark.SetDscpMarking(cdscp.MaxMarkFlag, 42))
-		require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{mark.AsFFIModule()}))
+		t.Cleanup(func() { _ = dscpshm.FreeConfig(mark) })
+		require.NoError(t, agent.UpdateModules(
+			[]ffi.ModuleConfig{ffi.NewModuleConfig(unsafe.Pointer(mark))},
+		))
 		return ffi.ChainModuleConfig{Type: "dscp", Name: "mark"}
 	}
 }

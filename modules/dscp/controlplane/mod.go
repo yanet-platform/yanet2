@@ -1,6 +1,8 @@
 package dscp
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -16,6 +18,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the dscp module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // DscpModule is a control-plane component of a module that is responsible for
 // DSCP marking of packets.
 type DscpModule struct {
@@ -23,12 +31,12 @@ type DscpModule struct {
 }
 
 func NewDSCPModule(cfg *Config, options ...Option) (*DscpModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	dscpService := NewDscpService(newBackend(base.Agent()))
+	dscpService := NewDscpService(NewBackend(base.NativeAgent()))
 	base.AddService(dscppb.DscpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		dscppb.RegisterDscpServiceServer(server, dscpService)
 	})

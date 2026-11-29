@@ -40,21 +40,19 @@ make fuzz [MODULE=<name>]
 
 - `lab/` — local QEMU lab library; `cmd/yanet-lab/` — developer-only lab CLI (not packaged); `tests/functional/framework/` — QEMU harness shared by functional tests and the lab (imports `testing`).
 
-### Module layout (canonical — dscp, forward, route as reference)
+### Module layout (canonical — forward, unrdup, dscp as reference)
 
 ```
 modules/<name>/
-  api/           C library for control-plane FFI (controlplane.c/h)
-  bindings/go/   CGO wrapper consumed by controlplane
-  controlplane/  <name>pb/ protos, mod.go (BuiltInModule, New(opts)), backend.go (shm write path), service.go (+_test), cfg.go
+  controlplane/  <name>pb/ protos, <name>shm/ (native cgo-free builder), mod.go (BuiltInModule, New(opts)), backend.go (publish path), service.go (+_test), cfg.go
   dataplane/     config.h (shm config struct), dataplane.c/h (entry; hot paths are static inline in headers)
   cli/           Rust crate (build.rs runs ync-build)
   tests/  fuzzing/  [internal/]
 ```
 
-Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy shape: `pdump` (CGO in `controlplane/ffi.go`, no `bindings/`); `fwstate` partially migrated. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
+Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy cgo shape (`api/` C library, `bindings/go/` wrapper): modules not yet native; `fwstate` partially migrated. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
-Shared-memory pattern: `ffi.SharedMemory` → `shm.AgentAttach(name, instanceIdx, size)` → write the C config through FFI (`<name>_module_config_update()`) with Go memory pinned by `runtime.Pinner` → the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
+Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Legacy cgo modules write through their C api via `ffi.SharedMemory`, Go memory pinned by `runtime.Pinner`. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
 
 Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
 

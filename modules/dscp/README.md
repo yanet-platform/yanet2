@@ -66,3 +66,25 @@ clients use the explicit direction names; protobuf field numbers are unchanged.
 When a configuration must also be read by older code, use the legacy YAML
 destination aliases. Older permissive readers ignore source fields and keep
 destination-only behavior; a source-only config selects no packets there.
+
+## Control plane
+
+The control plane builds dscp configurations in shared memory without cgo.
+`controlplane/dscpshm` writes what the dataplane reads
+(`dataplane/config.h`): the module header, a source and a destination prefix
+tree per address family, whether each direction holds a prefix, and the
+marking. Each prefix is inserted with its host bits cleared. The service
+attaches its agent natively, publishes and deletes configurations through the
+native control plane and frees a replaced one once no generation holds it.
+
+A refused update reports its status through the gRPC API; the first two
+refusals come before anything is allocated:
+
+| Request | Status |
+| --- | --- |
+| A prefix of the other family, a mode above `2` or a mark above `63` | InvalidArgument |
+| A module name its field cannot hold whole | InvalidArgument |
+| Agent memory exhausted | ResourceExhausted |
+
+The API refuses a mode or a mark out of range, and a name of 80 bytes or
+more, before the service sees the request.
