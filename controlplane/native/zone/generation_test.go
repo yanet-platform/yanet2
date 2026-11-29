@@ -3,13 +3,17 @@
 package zone_test
 
 import (
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -451,4 +455,82 @@ func Test_Generation_ModulePositions_WalksTopology(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, tc.check)
 	}
+}
+
+// The shape of the pin race: writers publish devices of rotating names
+// while readers pin and walk the published generation.
+const (
+	pinRaceWriters   = 2
+	pinRaceReaders   = 4
+	pinRaceWrites    = 800
+	pinRacePipelines = 4
+)
+
+// publishRaceDevice publishes a plain device of the name whose input runs
+// every race pipeline at weight one, leaving the device it replaces to the
+// agent's memory.
+func publishRaceDevice(owner *agent.Agent, deliver cpconfig.UpdateOption, name string) error {
+	config := cpconfig.DeviceConfig{Name: name}
+	for idx := range pinRacePipelines {
+		config.Input = append(config.Input, cpconfig.DevicePipelineConfig{Name: fmt.Sprintf("race-pipe-%d", idx), Weight: 1})
+	}
+	device, err := cpconfig.NewPlainDevice(owner, config)
+	if err != nil {
+		return err
+	}
+	return cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, deliver)
+}
+
+// Test_Instance_Pin_RacesPublications verifies that readers pinning the
+// published generation and walking it with no lock of their own, while
+// writers keep publishing, find every pinned generation whole, holding a
+// race device, and that every publication succeeds.
+//
+// A pin that slipped onto a freed or half-built generation shows up as a
+// crash, a sanitizer report or a walk finding no race device.
+func Test_Instance_Pin_RacesPublications(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(256 * datasize.MB),
+		Workers:     2,
+		Devices:     []string{"port0"},
+		DeviceTypes: []string{"plain"},
+	})
+	instance := dataplane.Instance()
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	// Replaced devices stay in the agent's memory, which holds every one.
+	owner, err := agent.Attach(instance, "pin-race", uint64(32*datasize.MB))
+	require.NoError(t, err)
+	var pipelines []cpconfig.PipelineConfig
+	for idx := range pinRacePipelines {
+		pipelines = append(pipelines, cpconfig.PipelineConfig{Name: fmt.Sprintf("race-pipe-%d", idx)})
+	}
+	require.NoError(t, cpconfig.UpdatePipelines(instance, pipelines, deliver))
+	require.NoError(t, publishRaceDevice(owner, deliver, "race-dev-0"))
+
+	var race readRace
+	race.Run(t, pinRaceReaders, func() error {
+		generation, err := instance.Pin()
+		if err != nil {
+			return err
+		}
+		found := slices.ContainsFunc(generation.Devices(), func(device zone.Device) bool {
+			return strings.HasPrefix(device.Name, "race-dev-")
+		})
+		generation.Release()
+		if !found {
+			return errors.New("a pinned generation holds no race device")
+		}
+		return nil
+	}, func(writers *errgroup.Group) {
+		for range pinRaceWriters {
+			writers.Go(func() error {
+				for idx := range pinRaceWrites {
+					if err := publishRaceDevice(owner, deliver, fmt.Sprintf("race-dev-%d", idx%8)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	})
 }

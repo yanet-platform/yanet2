@@ -3,6 +3,8 @@
 package zone_test
 
 import (
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -10,7 +12,9 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -313,4 +317,179 @@ func Test_Generation_Devices_ReleasedGenerationReportsNothing(t *testing.T) {
 	generation.Release()
 
 	require.Empty(t, generation.Devices())
+}
+
+// snapshotPair names the two configurations of a kind a snapshot reads,
+// so a read mixing two generations cannot look whole.
+var snapshotPair = []string{"snapshot", "snapshot-peer"}
+
+// The weights the snapshot configurations are published at first and
+// after their replacement.
+const (
+	snapshotOldWeight = 17
+	snapshotNewWeight = 29
+)
+
+// publishSnapshotDevices publishes the plain devices of the snapshot pair,
+// each taking input through the pipeline drop at the weight, and returns
+// them.
+func publishSnapshotDevices(t *testing.T, memory *published, weight uint64) []*layout.CpDevice {
+	t.Helper()
+	var devices []*layout.CpDevice
+	for _, name := range snapshotPair {
+		device, err := cpconfig.NewPlainDevice(memory.Owner, cpconfig.DeviceConfig{
+			Name:  name,
+			Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: weight}},
+		})
+		require.NoError(t, err)
+		devices = append(devices, device)
+	}
+	require.NoError(t, cpconfig.UpdateDevices(memory.Instance, devices, memory.Deliver()))
+	return devices
+}
+
+// publishSnapshotFunctions publishes the functions of the snapshot pair,
+// each of one chain running blackhole first at the weight.
+func publishSnapshotFunctions(t *testing.T, memory *published, weight uint64) {
+	t.Helper()
+	var functions []cpconfig.FunctionConfig
+	for _, name := range snapshotPair {
+		functions = append(functions, cpconfig.FunctionConfig{
+			Name:   name,
+			Chains: []cpconfig.FunctionChainConfig{blackholeChain("snapshot-chain", weight, "first")},
+		})
+	}
+	require.NoError(t, cpconfig.UpdateFunctions(memory.Instance, functions, memory.Deliver()))
+}
+
+// publishSnapshotPipelines publishes the pipelines of the snapshot pair,
+// each running the function.
+func publishSnapshotPipelines(t *testing.T, memory *published, function string) {
+	t.Helper()
+	var pipelines []cpconfig.PipelineConfig
+	for _, name := range snapshotPair {
+		pipelines = append(pipelines, cpconfig.PipelineConfig{Name: name, Functions: []string{function}})
+	}
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, pipelines, memory.Deliver()))
+}
+
+// Test_Generation_PinnedReadKeepsReplacedConfigurations verifies that a
+// read of a pinned generation reports the snapshot pair as that
+// generation published it, whole, after a publication replaced both, and
+// that a read pinning the generation published since reports the
+// replacements.
+//
+// The publication goes on while the pin is held. Every case replaces the
+// snapshot devices along, so the retired generation shows it stays only
+// through the pin: a replaced device is refused to free until the pin is
+// released.
+func Test_Generation_PinnedReadKeepsReplacedConfigurations(t *testing.T) {
+	cases := []struct {
+		name string
+		// publish publishes the pair and the snapshot devices, replaced
+		// when asked, and returns the devices it built.
+		publish func(t *testing.T, memory *published, replaced bool) []*layout.CpDevice
+		// read describes the pair a generation publishes.
+		read func(t *testing.T, generation *zone.Generation) []string
+		old  []string
+		new  []string
+	}{
+		{
+			name: "devices",
+			publish: func(t *testing.T, memory *published, replaced bool) []*layout.CpDevice {
+				if replaced {
+					return publishSnapshotDevices(t, memory, snapshotNewWeight)
+				}
+				return publishSnapshotDevices(t, memory, snapshotOldWeight)
+			},
+			read: func(t *testing.T, generation *zone.Generation) []string {
+				var pair []string
+				for _, device := range generation.Devices() {
+					if device.Name == snapshotPair[0] || device.Name == snapshotPair[1] {
+						require.Len(t, device.Input, 1)
+						require.Empty(t, device.Output)
+						pair = append(pair, fmt.Sprintf("%s:%s@%d", device.Name, device.Input[0].Name, device.Input[0].Weight))
+					}
+				}
+				return pair
+			},
+			old: []string{"snapshot:drop@17", "snapshot-peer:drop@17"},
+			new: []string{"snapshot:drop@29", "snapshot-peer:drop@29"},
+		},
+		{
+			name: "functions",
+			publish: func(t *testing.T, memory *published, replaced bool) []*layout.CpDevice {
+				if replaced {
+					publishSnapshotFunctions(t, memory, snapshotNewWeight)
+					return publishSnapshotDevices(t, memory, snapshotNewWeight)
+				}
+				publishSnapshotFunctions(t, memory, snapshotOldWeight)
+				return publishSnapshotDevices(t, memory, snapshotOldWeight)
+			},
+			read: func(t *testing.T, generation *zone.Generation) []string {
+				var pair []string
+				for _, function := range generation.Functions() {
+					if function.Name == snapshotPair[0] || function.Name == snapshotPair[1] {
+						require.Len(t, function.Chains, 1)
+						chain := function.Chains[0]
+						pair = append(pair, fmt.Sprintf("%s:%s@%d", function.Name, chain.Name, chain.Weight))
+					}
+				}
+				return pair
+			},
+			old: []string{"snapshot:snapshot-chain@17", "snapshot-peer:snapshot-chain@17"},
+			new: []string{"snapshot:snapshot-chain@29", "snapshot-peer:snapshot-chain@29"},
+		},
+		{
+			name: "pipelines",
+			publish: func(t *testing.T, memory *published, replaced bool) []*layout.CpDevice {
+				publishSnapshotFunctions(t, memory, snapshotOldWeight)
+				if replaced {
+					publishSnapshotPipelines(t, memory, snapshotPair[1])
+					return publishSnapshotDevices(t, memory, snapshotNewWeight)
+				}
+				publishSnapshotPipelines(t, memory, snapshotPair[0])
+				return publishSnapshotDevices(t, memory, snapshotOldWeight)
+			},
+			read: func(t *testing.T, generation *zone.Generation) []string {
+				var pair []string
+				for _, name := range snapshotPair {
+					pipeline := registry.LookupPipeline(&generation.Gen.PipelineRegistry, name)
+					require.NotNil(t, pipeline, "pipeline %q", name)
+					functions := pipeline.Functions(int(pipeline.Length))
+					require.Len(t, functions, 1)
+					pair = append(pair, name+":"+shm.String(functions[0].Name[:]))
+				}
+				return pair
+			},
+			old: []string{"snapshot:snapshot", "snapshot-peer:snapshot"},
+			new: []string{"snapshot:snapshot-peer", "snapshot-peer:snapshot-peer"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublished(t)
+			replaced := tc.publish(t, memory, false)
+			require.Len(t, replaced, len(snapshotPair))
+			pinned, err := memory.Instance.Pin()
+			require.NoError(t, err)
+
+			tc.publish(t, memory, true)
+
+			require.NotSame(t, pinned.Gen, memory.Instance.Cp.CpConfigGen.Get(), "the pinned generation is retired")
+			require.Equal(t, uint64(1), atomic.LoadUint64(&pinned.Gen.Refcnt), "the pin holds the last reference")
+			for _, device := range replaced {
+				require.ErrorIs(t, cpconfig.FreePlainDevice(device), cpconfig.ErrStillReferenced, "the pin holds the retired generation")
+			}
+			require.Equal(t, tc.old, tc.read(t, pinned), "the pinned read")
+			pinned.Release()
+			current, err := memory.Instance.Pin()
+			require.NoError(t, err)
+			defer current.Release()
+			require.Equal(t, tc.new, tc.read(t, current), "the read of the current generation")
+			for _, device := range replaced {
+				require.NoError(t, cpconfig.FreePlainDevice(device), "the release drops the retired generation")
+			}
+		})
+	}
 }
