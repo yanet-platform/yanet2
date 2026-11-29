@@ -161,6 +161,7 @@ deploy/packages/
 .agents/skills/*
 !.agents/skills/bmad-*/
 !.agents/skills/autopilot
+!.agents/skills/backport
 !.agents/skills/better-comment
 !.agents/skills/bump-version
 !.agents/skills/code-cli
@@ -174,6 +175,7 @@ deploy/packages/
 .claude/skills/*
 !.claude/skills/bmad-*
 !.claude/skills/autopilot
+!.claude/skills/backport
 !.claude/skills/better-comment
 !.claude/skills/bump-version
 !.claude/skills/code-cli

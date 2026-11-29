@@ -187,7 +187,7 @@ cmd_next() {
 	}
 	version_gt "$next" "$latest" || fail "$next is not above the latest release v$latest"
 	if [[ ${next%.*} == "${latest%.*}" && $latest != "$base" ]]; then
-		fail "v$latest is not on the history of $target, release $next from release/${latest%.*} by hand"
+		fail "v$latest is not on the history of $target, release $next from release/${latest%.*} with the backport skill"
 	fi
 	# Release preflight publishes a patch only after the previous one, so a line
 	# has one next version: the patch after the latest tag, or X.Y.0 when new.
