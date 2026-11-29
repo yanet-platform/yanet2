@@ -6,11 +6,15 @@
 #include <string.h>
 
 #include "lib/dataplane/config/zone.h"
-#include "modules/unrdup/api/controlplane.h"
 #include "modules/unrdup/dataplane/config.h"
 #include "modules/unrdup/dataplane/dataplane.h"
 
+#include "common/container_of.h"
 #include "common/strutils.h"
+#include "lib/classify/compiler/helper.h"
+#include "lib/classify/compiler/net4.h"
+#include "lib/classify/compiler/net6.h"
+#include "lib/classify/compiler/u16_ranges.h"
 #include "lib/fuzzing/fuzzing.h"
 
 static struct fuzzing_params fuzz_params = {0};
@@ -78,21 +82,160 @@ unrdup_fuzz_memory_init(void) {
 	);
 }
 
+// The one classifier rule of a family: its VIP and the service port, whose
+// endpoint is the first and only one.
+struct unrdup_fuzz_rule {
+	struct classifier_rule rule;
+	struct net4 net4;
+	struct net6 net6;
+	struct filter_u16_span port;
+};
+
+static inline void
+unrdup_fuzz_get_net4_srcs(
+	const struct classifier_rule *rule, struct filter_net4s *nets
+) {
+	struct unrdup_fuzz_rule *fuzz_rule =
+		container_of(rule, struct unrdup_fuzz_rule, rule);
+	nets->items = &fuzz_rule->net4;
+	nets->count = 1;
+}
+
+static inline void
+unrdup_fuzz_get_net6_srcs(
+	const struct classifier_rule *rule, struct filter_net6s *nets
+) {
+	struct unrdup_fuzz_rule *fuzz_rule =
+		container_of(rule, struct unrdup_fuzz_rule, rule);
+	nets->items = &fuzz_rule->net6;
+	nets->count = 1;
+}
+
+static inline void
+unrdup_fuzz_get_port_srcs(
+	const struct classifier_rule *rule, struct filter_u16_ranges *ranges
+) {
+	const struct unrdup_fuzz_rule *fuzz_rule =
+		container_of(rule, struct unrdup_fuzz_rule, rule);
+	ranges->items = &fuzz_rule->port;
+	ranges->count = 1;
+}
+
+CLASSIFY_NET4_COMPILE(unrdup_fuzz_net4_src, unrdup_fuzz_get_net4_srcs)
+CLASSIFY_NET6_COMPILE(unrdup_fuzz_net6_src, unrdup_fuzz_get_net6_srcs)
+CLASSIFY_U16_RANGES_COMPILE(
+	unrdup_fuzz_port_src,
+	struct classify_attr_port,
+	unrdup_fuzz_get_port_srcs
+)
+
+/*
+ * Compiles a family's classifier of its one rule as the control plane does:
+ * the VIP and the port, joined and decoded into the endpoint.
+ */
+static int
+unrdup_fuzz_classifier_init(
+	struct memory_context *memory_context,
+	int is4,
+	struct unrdup_fuzz_rule *fuzz_rule,
+	void *classifier
+) {
+	struct unrdup_classifier_ip4 *cls4 = classifier;
+	struct unrdup_classifier_ip6 *cls6 = classifier;
+	const struct classifier_rule *rules[] = {&fuzz_rule->rule};
+
+	struct classifier stage_net = {0};
+	struct classifier stage_port = {0};
+	struct classifier stage_endpoint = {0};
+	int rc = -1;
+
+	if (is4 ? classify_unrdup_fuzz_net4_src_compile(
+			  memory_context,
+			  "ip4:net4_src",
+			  rules,
+			  1,
+			  &cls4->src_attr,
+			  &stage_net
+		  )
+		: classify_unrdup_fuzz_net6_src_compile(
+			  memory_context,
+			  "ip6:net6_src",
+			  rules,
+			  1,
+			  &cls6->src_attr,
+			  &stage_net
+		  )) {
+		goto out;
+	}
+	if (classify_unrdup_fuzz_port_src_compile(
+		    memory_context,
+		    is4 ? "ip4:port_src" : "ip6:port_src",
+		    rules,
+		    1,
+		    is4 ? &cls4->port_attr : &cls6->port_attr,
+		    &stage_port
+	    )) {
+		goto out;
+	}
+	if (classify_join(
+		    memory_context,
+		    is4 ? "ip4:root_joint" : "ip6:root_joint",
+		    &stage_net,
+		    &stage_port,
+		    1,
+		    is4 ? &cls4->root_joint : &cls6->root_joint,
+		    &stage_endpoint
+	    )) {
+		goto out;
+	}
+	if (classify_decode(
+		    memory_context,
+		    is4 ? "ip4:rules" : "ip6:rules",
+		    &stage_endpoint,
+		    rules,
+		    1,
+		    is4 ? &cls4->rule_map : &cls6->rule_map
+	    )) {
+		goto out;
+	}
+	rc = 0;
+
+out:
+	classifier_fini(&stage_net, memory_context, 1);
+	classifier_fini(&stage_port, memory_context, 1);
+	classifier_fini(&stage_endpoint, memory_context, 1);
+	return rc;
+}
+
+static void *
+unrdup_fuzz_zalloc(struct memory_context *memory_context, size_t size) {
+	void *block = memory_balloc(memory_context, size);
+	if (block != NULL) {
+		memset(block, 0, size);
+	}
+	return block;
+}
+
+/*
+ * Builds the configuration the fuzzer runs; a failed setup ends the fuzzer,
+ * so nothing is released on the way out.
+ *
+ * It holds both sources, an IPv4 and an IPv6 service with a peer of each
+ * family, and per family the endpoint of the service port over TCP and UDP
+ * with its classifier.
+ */
 static int
 unrdup_test_config(struct cp_module **cp_module, yanet_error **err) {
 	if (unrdup_fuzz_memory_init()) {
 		return -ENOMEM;
 	}
 
-	struct unrdup_module_config *config =
-		(struct unrdup_module_config *)memory_balloc(
-			&unrdup_fuzz_mctx, sizeof(struct unrdup_module_config)
-		);
+	struct unrdup_module_config *config = unrdup_fuzz_zalloc(
+		&unrdup_fuzz_mctx, sizeof(struct unrdup_module_config)
+	);
 	if (config == NULL) {
 		return -ENOMEM;
 	}
-
-	memset(config, 0, sizeof(*config));
 
 	strtcpy(config->cp_module.name,
 		"unrdup_test",
@@ -102,80 +245,133 @@ unrdup_test_config(struct cp_module **cp_module, yanet_error **err) {
 		&unrdup_fuzz_mctx,
 		"unrdup_test"
 	);
-	config->cp_module.dp_module_idx = 0;
-	config->cp_module.entity.agent = NULL;
+	struct memory_context *memory_context =
+		&config->cp_module.entity.memory_context;
 
-	struct unrdup_peer_config peers[2] = {0};
+	memcpy(config->source4.v4.addr, fuzz_source4, NET4_LEN);
+	memcpy(config->source4.v4.mask, fuzz_mask4, NET4_LEN);
+	memcpy(config->source6.v6.addr, fuzz_source6, NET6_LEN);
+	memcpy(config->source6.v6.mask, fuzz_mask6, NET6_LEN);
+
+	struct unrdup_peer *peers = unrdup_fuzz_zalloc(
+		memory_context, 2 * sizeof(struct unrdup_peer)
+	);
+	struct unrdup_service *services = unrdup_fuzz_zalloc(
+		memory_context, 2 * sizeof(struct unrdup_service)
+	);
+	struct unrdup_endpoint *endpoints4 = unrdup_fuzz_zalloc(
+		memory_context, sizeof(struct unrdup_endpoint)
+	);
+	struct unrdup_endpoint *endpoints6 = unrdup_fuzz_zalloc(
+		memory_context, sizeof(struct unrdup_endpoint)
+	);
+	struct unrdup_classifier_ip4 *classifier4 = unrdup_fuzz_zalloc(
+		memory_context, sizeof(struct unrdup_classifier_ip4)
+	);
+	struct unrdup_classifier_ip6 *classifier6 = unrdup_fuzz_zalloc(
+		memory_context, sizeof(struct unrdup_classifier_ip6)
+	);
+	if (peers == NULL || services == NULL || endpoints4 == NULL ||
+	    endpoints6 == NULL || classifier4 == NULL || classifier6 == NULL) {
+		return -ENOMEM;
+	}
+
 	peers[0].family = ip_family_ip4;
 	memcpy(peers[0].addr.v4.bytes, fuzz_peer4, NET4_LEN);
 	peers[1].family = ip_family_ip6;
 	memcpy(peers[1].addr.v6.bytes, fuzz_peer6, NET6_LEN);
 
-	struct unrdup_port_config ports[2] = {
-		{.port = FUZZ_SERVICE_PORT, .proto = IPPROTO_TCP},
-		{.port = FUZZ_SERVICE_PORT, .proto = IPPROTO_UDP},
-	};
-
-	struct unrdup_service_config services[2] = {0};
-	services[0].family = ip_family_ip4;
-	memcpy(services[0].vip.v4.bytes, fuzz_vip4, NET4_LEN);
-	services[1].family = ip_family_ip6;
-	memcpy(services[1].vip.v6.bytes, fuzz_vip6, NET6_LEN);
-
 	for (uint64_t idx = 0; idx < 2; ++idx) {
-		services[idx].peers = peers;
 		services[idx].peer_count = 2;
-		services[idx].ports = ports;
-		services[idx].port_count = 2;
+		SET_OFFSET_OF(&services[idx].peers, peers);
 	}
+	SET_OFFSET_OF(&config->services, services);
+	config->service_count = 2;
 
-	if (unrdup_module_config_set_source(
-		    &config->cp_module,
-		    ip_family_ip4,
-		    fuzz_source4,
-		    fuzz_mask4,
-		    err
-	    )) {
-		goto error;
-	}
+	uint32_t both = UNRDUP_PROTO_TCP_BIT | UNRDUP_PROTO_UDP_BIT;
+	endpoints4->service_idx = 0;
+	endpoints4->proto_mask = both;
+	endpoints6->service_idx = 1;
+	endpoints6->proto_mask = both;
 
-	if (unrdup_module_config_set_source(
-		    &config->cp_module,
-		    ip_family_ip6,
-		    fuzz_source6,
-		    fuzz_mask6,
-		    err
-	    )) {
-		goto error;
-	}
+	struct unrdup_fuzz_rule rule4;
+	memset(&rule4, 0, sizeof(rule4));
+	memcpy(rule4.net4.addr, fuzz_vip4, NET4_LEN);
+	memset(rule4.net4.mask, 0xff, NET4_LEN);
+	rule4.port.from = FUZZ_SERVICE_PORT;
+	rule4.port.to = FUZZ_SERVICE_PORT;
 
-	if (unrdup_module_config_update_services(
-		    &config->cp_module, services, 2, err
+	struct unrdup_fuzz_rule rule6;
+	memset(&rule6, 0, sizeof(rule6));
+	memcpy(rule6.net6.addr, fuzz_vip6, NET6_LEN);
+	memset(rule6.net6.mask, 0xff, NET6_LEN);
+	rule6.port.from = FUZZ_SERVICE_PORT;
+	rule6.port.to = FUZZ_SERVICE_PORT;
+
+	if (unrdup_fuzz_classifier_init(
+		    memory_context, 1, &rule4, classifier4
+	    ) ||
+	    unrdup_fuzz_classifier_init(
+		    memory_context, 0, &rule6, classifier6
 	    )) {
-		goto error;
+		return -EINVAL;
 	}
+	SET_OFFSET_OF(&config->classifier4, classifier4);
+	SET_OFFSET_OF(&config->endpoints4, endpoints4);
+	config->endpoint4_count = 1;
+	SET_OFFSET_OF(&config->classifier6, classifier6);
+	SET_OFFSET_OF(&config->endpoints6, endpoints6);
+	config->endpoint6_count = 1;
 
 	if (counter_registry_init(
 		    &config->cp_module.counter_registry, &fuzz_params.mctx
 	    )) {
-		goto free_services;
+		return -ENOMEM;
 	}
 
-	if (unrdup_module_config_register_counters(&config->cp_module, err)) {
-		goto free_registry;
+	struct {
+		const char *name;
+		uint64_t size;
+		uint64_t *dst;
+	} counters[] = {
+		{"unrdup_redistributed", 2, &config->redistributed_counter_id},
+		{"unrdup_tunneled_received",
+		 2,
+		 &config->tunneled_received_counter_id},
+		{"unrdup_clones_sent", 2, &config->clones_sent_counter_id},
+		{"unrdup_clone_failed", 1, &config->clone_failed_counter_id},
+		{"unrdup_encap_failed", 1, &config->encap_failed_counter_id},
+		{"unrdup_peer_no_source", 1, &config->peer_no_source_counter_id
+		},
+		{"unrdup_unserved", 1, &config->unserved_counter_id},
+		{"unrdup_misaddressed", 1, &config->misaddressed_counter_id},
+		{"unrdup_malformed", 1, &config->malformed_counter_id},
+	};
+	for (size_t idx = 0; idx < sizeof(counters) / sizeof(counters[0]);
+	     ++idx) {
+		uint64_t id = counter_registry_register(
+			&config->cp_module.counter_registry,
+			counters[idx].name,
+			counters[idx].size,
+			err
+		);
+		if (id == (uint64_t)-1) {
+			return -ENOMEM;
+		}
+		*counters[idx].dst = id;
 	}
 
 	if (counter_registry_link(
 		    &config->cp_module.counter_registry, NULL, err
 	    )) {
-		goto free_registry;
+		return -EINVAL;
 	}
 
 	struct counter_storage *counter_storage = counter_storage_spawn(
 		&fuzz_params.mctx, NULL, &config->cp_module.counter_registry
 	);
 	if (counter_storage == NULL) {
-		goto free_registry;
+		return -ENOMEM;
 	}
 	SET_OFFSET_OF(
 		&fuzz_params.module_ectx.counter_storage, counter_storage
@@ -184,16 +380,6 @@ unrdup_test_config(struct cp_module **cp_module, yanet_error **err) {
 
 	*cp_module = &config->cp_module;
 	return 0;
-
-free_registry:
-	counter_registry_fini(&config->cp_module.counter_registry);
-free_services:
-	unrdup_module_config_data_fini(config);
-error:
-	memory_bfree(
-		&unrdup_fuzz_mctx, config, sizeof(struct unrdup_module_config)
-	);
-	return -EINVAL;
 }
 
 static int

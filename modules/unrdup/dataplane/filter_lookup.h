@@ -4,9 +4,9 @@
  * Packet lookups of the unrdup endpoint classifiers.
  *
  * Each family reads the source address and the source port of a packet,
- * classifies them through the attribute classifiers the compile side
- * produced and joins and decodes the classes into the endpoint serving
- * both, as modules/unrdup/api/controlplane.c compiled them.
+ * classifies them through the attribute classifiers the control plane
+ * compiled and joins and decodes the classes into the endpoint serving
+ * both.
  */
 
 #include <stdint.h>
