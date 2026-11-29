@@ -9,7 +9,10 @@ use yanet_sdk_fixture::{
     Config, FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET,
     FIXTURE_MODE_FORWARD, FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER,
     FIXTURE_MODE_RESOLVE, FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, RouteFib, StashConfig,
-    State, StateConfig, TallyConfig, assign::AssignConfig, hosts::HostsConfig, scatter::ScatterConfig,
+    State, StateConfig, TallyConfig,
+    assign::AssignConfig,
+    hosts::HostsConfig,
+    scatter::{Array, ArrayConfig, LinkedScatterConfig, ScatterConfig},
 };
 
 fn main() -> ExitCode {
@@ -29,9 +32,12 @@ fn main() -> ExitCode {
             TallyConfig::LAYOUT,
             HostsConfig::LAYOUT,
             ScatterConfig::LAYOUT,
+            ArrayConfig::LAYOUT,
+            LinkedScatterConfig::LAYOUT,
         ],
         &[
             ("STATE_TYPE", Constant::Str(State::TYPE)),
+            ("ARRAY_TYPE", Constant::Str(Array::TYPE)),
             ("FIXTURE_MODE_PASS", Constant::U64(FIXTURE_MODE_PASS)),
             ("FIXTURE_MODE_FORGET", Constant::U64(FIXTURE_MODE_FORGET)),
             ("FIXTURE_MODE_SHUFFLE", Constant::U64(FIXTURE_MODE_SHUFFLE)),

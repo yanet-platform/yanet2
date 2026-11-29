@@ -57,9 +57,9 @@ func newBed(t *testing.T, adjust ...func(*dataplaneut.Config)) *bed {
 		DPMemory:      uint64(4 * datasize.MB),
 		WorkerCount:   workerCount,
 		Devices:       []string{"port0"},
-		Modules:       []string{"fixture", "tally", "fib", "assign", "hosts", "scatter", "stash"},
+		Modules:       []string{"fixture", "tally", "fib", "assign", "hosts", "scatter", "linked_scatter", "stash"},
 		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{sdkfixture.StateType},
+		ObjectsToLoad: []string{sdkfixture.StateType, sdkfixture.ArrayType},
 		PluginDir:     dataplane.PluginDir,
 		// The fixture forgets packets on purpose and keeps none beyond a round.
 		ReclaimLostPackets: true,

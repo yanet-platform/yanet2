@@ -13,8 +13,21 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// scatterType is the dataplane module a scatter configuration configures.
-const scatterType = "scatter"
+const (
+	// scatterType is the dataplane module a scatter configuration
+	// configures.
+	scatterType = "scatter"
+	// linkedScatterType is the dataplane module a linked scatter
+	// configuration configures.
+	linkedScatterType = "linked_scatter"
+)
+
+// arrayObject is the block of an array object: the object header, then
+// the body.
+type arrayObject struct {
+	Header layout.CpObject
+	Body   ArrayConfig
+}
 
 // NewScatterConfig builds a scatter configuration named name in the
 // agent's memory: a big array of at least count zeroed values per worker,
@@ -57,6 +70,113 @@ func ScatterValue(module *layout.CpModule, worker, idx uint64) (uint64, bool) {
 		return 0, false
 	}
 	return *value, true
+}
+
+// NewArrayObject builds an array object named name in the agent's memory:
+// a big array of at least count zeroed values per worker.
+//
+// A name its field cannot hold is refused before anything is allocated,
+// and a count whose chunk table is past the largest block before the
+// values are. A failure frees what the build took through the object's
+// own free; an exhausted agent fails with the allocator's out-of-memory
+// error.
+func NewArrayObject(owner *agent.Agent, name string, count uint64) (*layout.CpObject, error) {
+	if err := cpconfig.CheckObjectNames(ArrayType, name); err != nil {
+		return nil, err
+	}
+	context := &owner.Agent.MemoryContext
+	object := shmalloc.AllocNode[arrayObject](context, 0)
+	if object == nil {
+		return nil, fmt.Errorf("allocate array object %q: %w", name, shmalloc.ErrNoMemory)
+	}
+	object.Body = ArrayConfig{}
+	if err := cpconfig.InitObject(&object.Header, owner, ArrayType, name); err != nil {
+		shmalloc.FreeNode(context, object, 0)
+		return nil, err
+	}
+	values := &object.Body.Values
+	if err := newBigArrays(&object.Header.Entity.MemoryContext, values, owner.Instance.Dp.WorkerCount, count); err != nil {
+		destroyArray(object)
+		return nil, fmt.Errorf("build array object %q: values: %w", name, err)
+	}
+	return &object.Header, nil
+}
+
+// FreeArrayObject frees an array object no generation holds.
+//
+// One a generation holds is refused as still referenced, and nothing is
+// freed.
+func FreeArrayObject(object *layout.CpObject) error {
+	if err := cpconfig.TryDestroyObject(object); err != nil {
+		return err
+	}
+	owner := object.Entity.Agent.Get()
+	destroyArray((*arrayObject)(unsafe.Pointer(object)))
+	cpconfig.DestroyReleased(owner)
+	return nil
+}
+
+// ArrayValue returns the value at the index of the worker's big array of
+// an array object, as ScatterValue does.
+func ArrayValue(object *layout.CpObject, worker, idx uint64) (uint64, bool) {
+	value := bigArrayValue(&(*arrayObject)(unsafe.Pointer(object)).Body.Values, worker, idx)
+	if value == nil {
+		return 0, false
+	}
+	return *value, true
+}
+
+// destroyArray frees the values, then the header and the block.
+func destroyArray(object *arrayObject) {
+	freeBigArrays(&object.Header.Entity.MemoryContext, &object.Body.Values)
+	owner := object.Header.Entity.Agent.Get()
+	cpconfig.FiniObject(&object.Header)
+	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
+}
+
+// NewLinkedScatterConfig builds a linked scatter configuration named name
+// in the agent's memory: a link to the array object named array, which a
+// generation must hold when the configuration is published, the stride,
+// and the counters counted and missed.
+//
+// A name its field cannot hold, the array's included, is refused before
+// anything is allocated. A failure frees what the build took.
+func NewLinkedScatterConfig(owner *agent.Agent, name, array string, stride uint64) (*layout.CpModule, error) {
+	if err := cpconfig.CheckObjectNames(ArrayType, array); err != nil {
+		return nil, err
+	}
+	build := func(config *moduleBlock[LinkedScatterConfig]) error {
+		return buildLinkedScatter(config, array, stride)
+	}
+	return newModule(owner, linkedScatterType, name, build, finiModule[LinkedScatterConfig])
+}
+
+// FreeLinkedScatterConfig frees a linked scatter configuration no
+// generation holds.
+//
+// One a generation holds is refused as still referenced, and nothing is
+// freed.
+func FreeLinkedScatterConfig(module *layout.CpModule) error {
+	return freeModule(module, finiModule[LinkedScatterConfig])
+}
+
+// buildLinkedScatter builds the body in its order: the link, the stride,
+// then the counters.
+func buildLinkedScatter(config *moduleBlock[LinkedScatterConfig], array string, stride uint64) error {
+	module := &config.Header
+	body := &config.Body
+	var err error
+	if body.Array.Index, err = cpconfig.LinkObject(module, ArrayType, array); err != nil {
+		return fmt.Errorf("array %q: %w", array, err)
+	}
+	body.Stride = stride
+	if body.Counted.ID, err = cpconfig.RegisterCounter(&module.CounterRegistry, "counted", countValues); err != nil {
+		return fmt.Errorf("counter counted: %w", err)
+	}
+	if body.Missed.ID, err = cpconfig.RegisterCounter(&module.CounterRegistry, "missed", countValues); err != nil {
+		return fmt.Errorf("counter missed: %w", err)
+	}
+	return nil
 }
 
 // buildScatter builds the body in its order: the values, the stride, then

@@ -12,6 +12,7 @@ import (
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
 // startHarness starts a harness that loads the requested modules from the
@@ -75,7 +76,7 @@ func Test_PluginDir_RequestedModuleWithoutPlugin_RefusesToStart(t *testing.T) {
 // onlyJoinedPlugin returns an adjust that starts a bed's harness from a
 // directory holding, as the stash module's plugin, the fixture plugin that
 // exports the stash module with the state object type, and asks it for that
-// module alone.
+// module and that type alone.
 func onlyJoinedPlugin(t *testing.T) func(*dataplaneut.Config) {
 	t.Helper()
 
@@ -85,6 +86,7 @@ func onlyJoinedPlugin(t *testing.T) func(*dataplaneut.Config) {
 	return func(config *dataplaneut.Config) {
 		config.PluginDir = dir
 		config.Modules = []string{"stash"}
+		config.ObjectsToLoad = []string{sdkfixture.StateType}
 	}
 }
 

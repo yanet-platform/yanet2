@@ -16,6 +16,8 @@ rust_sdk_fixture_plugins = custom_target(
     'libassign_dp.so',
     'libhosts_dp.so',
     'libscatter_dp.so',
+    'liblinked_scatter_dp.so',
+    'libfixture_array_dp.so',
     'libfixture_state_dp.so',
     'libstash_dp.so',
     'libstash_state_plugin.so',
