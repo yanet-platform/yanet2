@@ -96,6 +96,10 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'decap_module_config',
     'acl_module_config',
     'acl_target',
+    'cp_device_vlan',
+    'cp_device_vxlan',
+    'cp_device_trafgen',
+    'trafgen_worker_state',
   ]
   # The enumerations of c/types.c that carry the values a native attach
   # expects, the block allocator's geometry and the module configurations'

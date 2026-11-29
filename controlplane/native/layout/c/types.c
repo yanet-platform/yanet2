@@ -8,6 +8,9 @@
 
 #include "common/lpm.h"
 #include "common/value.h"
+#include "devices/trafgen/dataplane/config.h"
+#include "devices/vlan/dataplane/config.h"
+#include "devices/vxlan/dataplane/config.h"
 #include "lib/classify/classifiers/device.h"
 #include "lib/classify/classifiers/ipfrag.h"
 #include "lib/classify/classifiers/line.h"

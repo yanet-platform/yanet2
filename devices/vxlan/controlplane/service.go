@@ -12,8 +12,8 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/devices/vxlan/bindings/go/cvxlan"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
 )
 
 // DeviceState is the published payload: the last applied configuration
@@ -22,7 +22,7 @@ import (
 type DeviceState struct {
 	Input    []commonpb.Pipeline
 	Output   []commonpb.Pipeline
-	Settings cvxlan.Settings
+	Settings vxlanshm.Settings
 	Device   *commonpb.Device
 }
 
@@ -129,43 +129,43 @@ func copyDevice(device *commonpb.Device) *commonpb.Device {
 //
 // Every field is checked before any shared-memory call, so an invalid
 // request never reaches shared memory.
-func newSettings(request *vxlanpb.UpdateDeviceVxlanRequest) (cvxlan.Settings, error) {
+func newSettings(request *vxlanpb.UpdateDeviceVxlanRequest) (vxlanshm.Settings, error) {
 	vni := request.GetVni()
 	if vni > 0xFFFFFF {
-		return cvxlan.Settings{}, fmt.Errorf("vni %d exceeds the 24-bit limit", vni)
+		return vxlanshm.Settings{}, fmt.Errorf("vni %d exceeds the 24-bit limit", vni)
 	}
 
 	dstPort := request.GetDstPort()
 	if dstPort == 0 || dstPort > 0xFFFF {
-		return cvxlan.Settings{}, fmt.Errorf("destination port %d must be in 1..65535", dstPort)
+		return vxlanshm.Settings{}, fmt.Errorf("destination port %d must be in 1..65535", dstPort)
 	}
 
 	srcMAC, err := parseMAC(request.GetSrcMac())
 	if err != nil {
-		return cvxlan.Settings{}, fmt.Errorf("invalid source mac: %w", err)
+		return vxlanshm.Settings{}, fmt.Errorf("invalid source mac: %w", err)
 	}
 	dstMAC, err := parseMAC(request.GetDstMac())
 	if err != nil {
-		return cvxlan.Settings{}, fmt.Errorf("invalid destination mac: %w", err)
+		return vxlanshm.Settings{}, fmt.Errorf("invalid destination mac: %w", err)
 	}
 
 	srcIP, err := netip.ParseAddr(request.GetSrcIp())
 	if err != nil {
-		return cvxlan.Settings{}, fmt.Errorf("invalid source ip: %w", err)
+		return vxlanshm.Settings{}, fmt.Errorf("invalid source ip: %w", err)
 	}
 	if !srcIP.Is4() {
-		return cvxlan.Settings{}, fmt.Errorf("source ip %q must be an IPv4 address", request.GetSrcIp())
+		return vxlanshm.Settings{}, fmt.Errorf("source ip %q must be an IPv4 address", request.GetSrcIp())
 	}
 
 	dstIP, err := netip.ParseAddr(request.GetDstIp())
 	if err != nil {
-		return cvxlan.Settings{}, fmt.Errorf("invalid destination ip: %w", err)
+		return vxlanshm.Settings{}, fmt.Errorf("invalid destination ip: %w", err)
 	}
 	if !dstIP.Is4() {
-		return cvxlan.Settings{}, fmt.Errorf("destination ip %q must be an IPv4 address", request.GetDstIp())
+		return vxlanshm.Settings{}, fmt.Errorf("destination ip %q must be an IPv4 address", request.GetDstIp())
 	}
 
-	return cvxlan.Settings{
+	return vxlanshm.Settings{
 		VNI:     vni,
 		DstPort: uint16(dstPort),
 		SrcMAC:  srcMAC,

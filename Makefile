@@ -282,15 +282,18 @@ native-layout:
 	ninja -C build native-layout
 
 # The packages the native control plane is built from: its own, the
-# module configuration builders on top of it and the module control planes
-# that run on nothing else, the rule attributes they take
+# module configuration and device builders on top of it and the module
+# control planes that run on nothing else, the rule attributes they take
 # and their conversion from the API, the base native modules attach through
 # and the config store their services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
 	./modules/decap/controlplane/decapshm/... \
-	./modules/acl/controlplane/...
+	./modules/acl/controlplane/... \
+	./devices/vlan/controlplane/vlanshm/... \
+	./devices/vxlan/controlplane/vxlanshm/... \
+	./devices/trafgen/controlplane/trafgenshm/...
 
 # Builds every native control-plane package without cgo.
 native-nocgo: native-layout
