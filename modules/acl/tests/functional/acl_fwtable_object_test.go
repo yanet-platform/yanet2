@@ -353,7 +353,10 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 	h, agent, backend := setupACLFWTableHarness(t)
 
-	fwstateAgent, err := h.SharedMemory().AgentAttach("fwstate", 0, aclMemSize)
+	// The fwstate agent holds two small maps at most, so a quarter of the
+	// ACL agent's arena leaves the control-plane zone room for both
+	// arenas, red zones included under the sanitizers.
+	fwstateAgent, err := h.SharedMemory().AgentAttach("fwstate", 0, aclMemSize/4)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fwstateAgent.CleanUp() })
 
