@@ -5,6 +5,7 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -952,6 +953,7 @@ func TestNAT64_ICMPv6PacketTooBigMTUFloor(t *testing.T) {
 
 const (
 	ipv6ProtocolHopOptions              = 0
+	ipv6ProtocolDestinationOptions      = 60
 	ipv6ProtocolFragment                = 44
 	ipv6ProtocolNone                    = 59
 	ipProtocolICMPv6                    = 58
@@ -1006,8 +1008,8 @@ func nat64EmbeddedOuterDestination() [16]byte {
 	return address
 }
 
-// runNAT64EmbeddedPacket preserves raw bytes and checks native pool ownership.
-func runNAT64EmbeddedPacket(t *testing.T, harness *dataplaneut.Harness, packet []byte) *dataplaneut.RawResult {
+// runNAT64RawPacket preserves raw bytes and checks native pool ownership.
+func runNAT64RawPacket(t *testing.T, harness *dataplaneut.Harness, packet []byte) *dataplaneut.RawResult {
 	t.Helper()
 	outstanding := harness.OutstandingMbufs()
 	result, err := harness.HandleSegmentedPackets([][]byte{packet})
@@ -1058,6 +1060,49 @@ func putICMPv6Error(buffer, embedded []byte) []byte {
 	return append(buffer, embedded...)
 }
 
+// putExtensionHeader appends a minimal eight-byte extension header that
+// announces the given next protocol.
+func putExtensionHeader(buffer []byte, nextHeader uint8) []byte {
+	buffer = append(buffer, nextHeader, 0)
+	return append(buffer, 0, 0, 0, 0, 0, 0)
+}
+
+// putFragmentHeader appends a zero-identification Fragment header that
+// announces the given next protocol and places the fragment data at the given
+// offset in eight-byte units, with the More Fragments flag as given.
+func putFragmentHeader(buffer []byte, nextHeader uint8, offset uint16, moreFragments bool) []byte {
+	fragmentData := offset << 3
+	if moreFragments {
+		fragmentData |= 1
+	}
+	buffer = append(buffer, nextHeader, 0)
+	buffer = binary.BigEndian.AppendUint16(buffer, fragmentData)
+	return binary.BigEndian.AppendUint32(buffer, 0)
+}
+
+// putUDPHeader appends a checksum-less UDP header without payload.
+func putUDPHeader(buffer []byte) []byte {
+	buffer = binary.BigEndian.AppendUint16(buffer, 53)
+	buffer = binary.BigEndian.AppendUint16(buffer, 53)
+	buffer = binary.BigEndian.AppendUint16(buffer, 8)
+	return binary.BigEndian.AppendUint16(buffer, 0)
+}
+
+// putExtensionFrame returns an IPv6 frame whose header declares the given
+// payload length and announces the given extension header type, then holds the
+// given extension header and the given trailing bytes.
+func putExtensionFrame(declaredLength uint16, headerType uint8, header, tail []byte) []byte {
+	frame := putIPv6(
+		putEther(nil),
+		declaredLength,
+		headerType,
+		nat64EmbeddedMappings[0].IPv6.As16(),
+		nat64EmbeddedOuterDestination(),
+	)
+	frame = append(frame, header...)
+	return append(frame, tail...)
+}
+
 // Test_NAT64_ICMPv6EmbeddedFragTruncatedDropped verifies that a one-byte
 // embedded Fragment header is dropped and counted as malformed.
 func Test_NAT64_ICMPv6EmbeddedFragTruncatedDropped(t *testing.T) {
@@ -1074,7 +1119,7 @@ func Test_NAT64_ICMPv6EmbeddedFragTruncatedDropped(t *testing.T) {
 	packet = putICMPv6Header(packet, icmpv6DestinationUnreachable, icmpv6DestinationUnreachableNoRoute)
 	packet = append(packet, embedded...)
 
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Empty(t, result.Output, "truncated embedded Fragment header must not be forwarded")
 	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded Fragment header")
@@ -1097,7 +1142,7 @@ func Test_NAT64_ICMPv6EmbeddedExtTruncatedCountedMalformed(t *testing.T) {
 	packet = putICMPv6Header(packet, icmpv6DestinationUnreachable, icmpv6DestinationUnreachableNoRoute)
 	packet = append(packet, embedded...)
 
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Empty(t, result.Output, "truncated embedded extension header must not be forwarded")
 	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded extension header")
@@ -1116,7 +1161,7 @@ func Test_NAT64_ICMPv6EmbeddedICMPv6TruncatedCountedMalformed(t *testing.T) {
 	require.Len(t, embedded, 52)
 
 	packet := putICMPv6Error(nil, embedded)
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Empty(t, result.Output, "truncated embedded ICMPv6 header must not be forwarded")
 	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded ICMPv6 header")
@@ -1133,7 +1178,7 @@ func Test_NAT64_ICMPv6EmbeddedUDPTruncatedCountedMalformed(t *testing.T) {
 	require.Len(t, embedded, 44)
 
 	packet := putICMPv6Error(nil, embedded)
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Empty(t, result.Output, "truncated embedded UDP header must not be forwarded")
 	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded UDP header")
@@ -1150,7 +1195,7 @@ func Test_NAT64_ICMPv6EmbeddedTCPTruncatedCountedMalformed(t *testing.T) {
 	require.Len(t, embedded, 52)
 
 	packet := putICMPv6Error(nil, embedded)
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Empty(t, result.Output, "truncated embedded TCP header must not be forwarded")
 	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded TCP header")
@@ -1182,7 +1227,7 @@ func Test_NAT64_ICMPv6EmbeddedExtFragTranslated(t *testing.T) {
 	packet = putICMPv6Header(packet, icmpv6DestinationUnreachable, icmpv6DestinationUnreachableNoRoute)
 	packet = append(packet, embedded...)
 
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 
 	require.Len(t, result.Output, 1, "expected the translated ICMPv6 error to be forwarded")
 	require.Empty(t, result.Drop, "well-formed embedded extension and Fragment headers must not drop")
@@ -1224,7 +1269,7 @@ func Test_NAT64_MalformedDiagnosticFollowsPublishedConfig(t *testing.T) {
 	embedded = append(embedded, 0, 0, 0, 0)
 	packet := putICMPv6Error(nil, embedded)
 
-	result := runNAT64EmbeddedPacket(t, harness, packet)
+	result := runNAT64RawPacket(t, harness, packet)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 1)
 	require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
@@ -1236,8 +1281,198 @@ func Test_NAT64_MalformedDiagnosticFollowsPublishedConfig(t *testing.T) {
 	require.Greater(t, harness.PublishedGeneration(), generation)
 	require.Zero(t, readNAT64MalformedPackets(t, harness))
 
-	result = runNAT64EmbeddedPacket(t, harness, packet)
+	result = runNAT64RawPacket(t, harness, packet)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 1)
 	require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
+}
+
+// Test_NAT64_IPv6ExtensionHeadersOutsideDeclaredPayload verifies that
+// extension headers reaching the end of the declared payload drop the packet
+// as malformed when an upper-layer header is still expected.
+//
+// The frame parser accepts bytes past the declared payload, so the headers
+// beyond it ride in the frame tail: their length subtracted from the declared
+// payload length wrapped into the IPv4 total length. It also stops after a
+// non-initial Fragment header while the translation walk goes on, so fragment
+// payload that looks like a header reaches the guards inside the walk.
+func Test_NAT64_IPv6ExtensionHeadersOutsideDeclaredPayload(t *testing.T) {
+	// Sixteen bytes long: the length field counts eight-byte units beyond the first.
+	longDestinationOptions := append(putExtensionHeader(nil, ipProtocolUDP), make([]byte, 8)...)
+	longDestinationOptions[1] = 1
+
+	for _, tc := range []struct {
+		name           string
+		declaredLength uint16
+		headerType     uint8
+		header         []byte
+		tail           []byte
+	}{
+		{
+			name:           "second extension header beyond the declared payload",
+			declaredLength: 8,
+			headerType:     ipv6ProtocolHopOptions,
+			header:         putExtensionHeader(nil, ipv6ProtocolDestinationOptions),
+			tail:           slices.Concat(putExtensionHeader(nil, ipProtocolUDP), putUDPHeader(nil)),
+		},
+		{
+			name:           "fragment header beyond the declared payload",
+			declaredLength: 8,
+			headerType:     ipv6ProtocolHopOptions,
+			header:         putExtensionHeader(nil, ipv6ProtocolFragment),
+			tail:           slices.Concat(putFragmentHeader(nil, ipProtocolUDP, 0, false), putUDPHeader(nil)),
+		},
+		{
+			name:           "upper-layer header beyond the declared payload",
+			declaredLength: 8,
+			headerType:     ipv6ProtocolHopOptions,
+			header:         putExtensionHeader(nil, ipProtocolUDP),
+			tail:           putUDPHeader(nil),
+		},
+		{
+			name:           "frame ends with the extension header",
+			declaredLength: 8,
+			headerType:     ipv6ProtocolHopOptions,
+			header:         putExtensionHeader(nil, ipProtocolICMPv6),
+		},
+		{
+			name:           "fragment payload as a header ending beyond the declared payload",
+			declaredLength: 16,
+			headerType:     ipv6ProtocolFragment,
+			header:         putFragmentHeader(nil, ipv6ProtocolDestinationOptions, 1, true),
+			tail:           slices.Concat(longDestinationOptions, putUDPHeader(nil)),
+		},
+		{
+			name:           "fragment payload as a one-byte header",
+			declaredLength: 9,
+			headerType:     ipv6ProtocolFragment,
+			header:         putFragmentHeader(nil, ipv6ProtocolDestinationOptions, 1, true),
+			tail:           []byte{ipProtocolUDP},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _ := setupNAT64EmbeddedHarness(t)
+			frame := putExtensionFrame(tc.declaredLength, tc.headerType, tc.header, tc.tail)
+
+			result := runNAT64RawPacket(t, harness, frame)
+
+			require.Empty(t, result.Output, "no upper-layer header inside the declared payload must be forwarded")
+			require.Len(t, result.Drop, 1, "expected the packet to be dropped")
+			require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
+		})
+	}
+}
+
+// Test_NAT64_IPv6ExtensionHeadersInsideDeclaredPayload verifies that
+// extension headers ending before the declared payload still translate, with
+// the bytes past the declared payload left out of the IPv4 total length.
+func Test_NAT64_IPv6ExtensionHeadersInsideDeclaredPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail []byte
+	}{
+		{name: "frame ends at the declared payload"},
+		{name: "frame carries bytes past the declared payload", tail: make([]byte, 40)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _ := setupNAT64EmbeddedHarness(t)
+
+			// Eight bytes of extension header and eight of UDP fill the declared payload.
+			frame := putExtensionFrame(
+				16,
+				ipv6ProtocolHopOptions,
+				putExtensionHeader(nil, ipProtocolUDP),
+				slices.Concat(putUDPHeader(nil), tc.tail),
+			)
+
+			result := runNAT64RawPacket(t, harness, frame)
+
+			require.Len(t, result.Output, 1, "expected the packet to be translated")
+			require.Empty(t, result.Drop)
+			require.EqualValues(t, 0, readNAT64MalformedPackets(t, harness))
+
+			// The IPv4 header follows the 14-byte Ethernet header.
+			const (
+				ethernetHeaderLength = 14
+				ipv4HeaderLength     = 20
+				totalLengthOffset    = ethernetHeaderLength + 2
+			)
+			output := result.Output[0]
+			require.GreaterOrEqual(t, len(output), totalLengthOffset+2)
+			require.EqualValues(
+				t,
+				ipv4HeaderLength+8,
+				binary.BigEndian.Uint16(output[totalLengthOffset:totalLengthOffset+2]),
+				"IPv4 total length",
+			)
+		})
+	}
+}
+
+// Test_NAT64_IPv6NoNextHeaderEndingDeclaredPayload verifies that a packet
+// whose last header announces No Next Header translates to an empty IPv4
+// packet when the extension headers end with the declared payload.
+//
+// Such a packet is complete without an upper-layer header, whether or not
+// padding follows it in the frame.
+func Test_NAT64_IPv6NoNextHeaderEndingDeclaredPayload(t *testing.T) {
+	headerOnly := putIPv6(
+		putEther(nil),
+		0,
+		ipv6ProtocolNone,
+		nat64EmbeddedMappings[0].IPv6.As16(),
+		nat64EmbeddedOuterDestination(),
+	)
+	padding := make([]byte, 6)
+
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+	}{
+		{
+			name:  "header-only packet with Ethernet padding",
+			frame: slices.Concat(headerOnly, padding),
+		},
+		{
+			name: "extension headers ending the declared payload",
+			frame: putExtensionFrame(
+				8,
+				ipv6ProtocolHopOptions,
+				putExtensionHeader(nil, ipv6ProtocolNone),
+				nil,
+			),
+		},
+		{
+			name: "extension headers ending the declared payload with Ethernet padding",
+			frame: putExtensionFrame(
+				8,
+				ipv6ProtocolHopOptions,
+				putExtensionHeader(nil, ipv6ProtocolNone),
+				padding,
+			),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _ := setupNAT64EmbeddedHarness(t)
+
+			result := runNAT64RawPacket(t, harness, tc.frame)
+
+			require.Len(t, result.Output, 1, "expected the packet to be translated")
+			require.Empty(t, result.Drop)
+			require.EqualValues(t, 0, readNAT64MalformedPackets(t, harness))
+
+			// The IPv4 header follows the 14-byte Ethernet header.
+			const ethernetHeaderLength = 14
+			const ipv4HeaderLength = 20
+			output := result.Output[0]
+			require.GreaterOrEqual(t, len(output), ethernetHeaderLength+ipv4HeaderLength)
+			require.EqualValues(
+				t,
+				ipv4HeaderLength,
+				binary.BigEndian.Uint16(output[ethernetHeaderLength+2:ethernetHeaderLength+4]),
+				"IPv4 total length",
+			)
+			require.EqualValues(t, ipv6ProtocolNone, output[ethernetHeaderLength+9], "IPv4 protocol")
+		})
+	}
 }
