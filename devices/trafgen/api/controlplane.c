@@ -231,6 +231,35 @@ cp_device_trafgen_set_frames(
 	struct memory_context *memory_context =
 		&cp_device->entity.memory_context;
 
+	// Every frame must end inside the frames buffer, and within the range
+	// a frame offset can address.
+
+	// The dataplane copies each frame from its offset with no bounds check
+	// of its own, and a length sum past 32 bits wraps the offset of every
+	// later frame.
+	uint64_t frame_end = 0;
+	for (uint32_t idx = 0; idx < frame_count; ++idx) {
+		frame_end += lengths[idx];
+		if (frame_end > frames_size) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_INVALID_ARGUMENT,
+				"frame %u ends past the frames buffer",
+				idx
+			);
+			return -1;
+		}
+		if (frame_end > UINT32_MAX) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_INVALID_ARGUMENT,
+				"frame %u ends past the 32-bit offset range",
+				idx
+			);
+			return -1;
+		}
+	}
+
 	if (frame_count == 0 || frames_size == 0) {
 		return 0;
 	}
