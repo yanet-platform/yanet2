@@ -61,10 +61,12 @@ cp_device_trafgen_set_rate(struct cp_device *cp_device, uint64_t rate_pps);
 
 // Replace the frame set replayed by the generator.
 //
-// frames is the concatenation of frame_count raw L2 frames whose individual
-// lengths are given by lengths; frames_size must equal the sum of lengths. The
-// data is copied into shared memory, so the caller keeps ownership of frames
-// and lengths.
+// The frames buffer holds the raw L2 frames to replay back to back, and the
+// lengths array their byte counts. Every frame must end inside the frames
+// buffer and within the range a frame offset can address: a frame set whose
+// lengths run past the buffer, or past that range, is refused with an error
+// and leaves the device unchanged. The data is copied into shared memory, so
+// the caller keeps ownership of the frames and the lengths.
 int
 cp_device_trafgen_set_frames(
 	struct cp_device *cp_device,
