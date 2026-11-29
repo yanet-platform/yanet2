@@ -2,8 +2,10 @@
 
 #include <stdint.h>
 
+#include "common/filter_views.h"
 #include "common/network.h"
-#include "lib/filter/rule.h"
+
+#include "lib/classify/classify.h"
 
 #include "lib/counters/counters.h"
 
@@ -26,7 +28,7 @@ struct route_mpls_ip6_tunnel {
 	uint8_t dst[16];
 };
 
-struct route_mpls_nexthop {
+struct route_mpls_nexthop_config {
 	uint16_t kind;
 	uint16_t pad;
 	union {
@@ -39,10 +41,12 @@ struct route_mpls_nexthop {
 };
 
 struct route_mpls_rule {
+	struct classifier_rule rule;
+
 	struct filter_net4s net4s;
 	struct filter_net6s net6s;
 
-	struct route_mpls_nexthop *nexthops;
+	struct route_mpls_nexthop_config *nexthops;
 	uint64_t nexthop_count;
 };
 

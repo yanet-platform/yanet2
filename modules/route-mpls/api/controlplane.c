@@ -11,43 +11,70 @@
 
 #include "lib/controlplane/agent/agent.h"
 
-#include "lib/filter/compiler.h"
+#include "lib/classify/compiler/helper.h"
+#include "lib/classify/compiler/net4.h"
+#include "lib/classify/compiler/net6.h"
 
-FILTER_COMPILER_DECLARE(FILTER_IP4_TAG, net4_dst);
-FILTER_COMPILER_DECLARE(FILTER_IP6_TAG, net6_dst);
+// The destination attributes borrow their networks from the rules.
+static inline void
+route_mpls_rule_get_net4_dsts(
+	const struct classifier_rule *rule, struct filter_net4s *nets
+) {
+	*nets = container_of(rule, struct route_mpls_rule, rule)->net4s;
+}
+
+static inline void
+route_mpls_rule_get_net6_dsts(
+	const struct classifier_rule *rule, struct filter_net6s *nets
+) {
+	*nets = container_of(rule, struct route_mpls_rule, rule)->net6s;
+}
+
+CLASSIFY_NET4_COMPILE(route_mpls_net4_dst, route_mpls_rule_get_net4_dsts)
+CLASSIFY_NET6_COMPILE(route_mpls_net6_dst, route_mpls_rule_get_net6_dsts)
 
 static inline uint64_t
 target_memory_size(uint64_t nexthop_map_size) {
-	return sizeof(struct target) + sizeof(uint64_t) * nexthop_map_size;
+	return sizeof(struct route_mpls_target) +
+	       sizeof(uint64_t) * nexthop_map_size;
 }
 
 // Returns the most slots a selection map can have: a target and its map
 // share one allocator block.
 static inline uint64_t
 target_map_size_max(void) {
-	return (MEMORY_BLOCK_ALLOCATOR_MAX_SIZE - sizeof(struct target)) /
+	return (MEMORY_BLOCK_ALLOCATOR_MAX_SIZE -
+		sizeof(struct route_mpls_target)) /
 	       sizeof(uint64_t);
 }
 
 static void
-route_mpls_module_config_fini(struct module_config *config) {
+route_mpls_module_config_fini(struct route_mpls_module_config *config) {
 	struct memory_context *memory_context =
 		&config->cp_module.entity.memory_context;
 
-	filter_free(&config->filter_ip6, FILTER_IP6_TAG);
-	memset(&config->filter_ip6, 0, sizeof(config->filter_ip6));
-	filter_free(&config->filter_ip4, FILTER_IP4_TAG);
-	memset(&config->filter_ip4, 0, sizeof(config->filter_ip4));
+	// Each free is safe on a zeroed classifier, and the classifier is
+	// zeroed after it, so a second pass finds nothing to free.
+	classify_attr_net6_free(
+		memory_context, &config->classifier_ip6.dst_attr
+	);
+	vline_free(&config->classifier_ip6.rule_map);
+	memset(&config->classifier_ip6, 0, sizeof(config->classifier_ip6));
+	classify_attr_net4_free(
+		memory_context, &config->classifier_ip4.dst_attr
+	);
+	vline_free(&config->classifier_ip4.rule_map);
+	memset(&config->classifier_ip4, 0, sizeof(config->classifier_ip4));
 
 	// A failed update finalizes the config and its destroy finalizes it
 	// again, so the second pass must find no targets left.
-	struct target **targets = ADDR_OF(&config->targets);
+	struct route_mpls_target **targets = ADDR_OF(&config->targets);
 	if (targets == NULL) {
 		return;
 	}
 
 	for (uint64_t idx = 0; idx < config->target_count; ++idx) {
-		struct target *target = ADDR_OF(targets + idx);
+		struct route_mpls_target *target = ADDR_OF(targets + idx);
 		if (target == NULL) {
 			continue;
 		}
@@ -56,7 +83,8 @@ route_mpls_module_config_fini(struct module_config *config) {
 			memory_bfree(
 				memory_context,
 				ADDR_OF(&target->nexthops),
-				sizeof(struct nexthop) * target->nexthop_count
+				sizeof(struct route_mpls_nexthop) *
+					target->nexthop_count
 			);
 		}
 		SET_OFFSET_OF(&target->nexthops, NULL);
@@ -70,7 +98,7 @@ route_mpls_module_config_fini(struct module_config *config) {
 	memory_bfree(
 		memory_context,
 		targets,
-		sizeof(struct target *) * config->target_count
+		sizeof(struct route_mpls_target *) * config->target_count
 	);
 	SET_OFFSET_OF(&config->targets, NULL);
 	config->target_count = 0;
@@ -78,8 +106,9 @@ route_mpls_module_config_fini(struct module_config *config) {
 
 static void
 route_mpls_module_config_destroy(struct cp_module *cp_module) {
-	struct module_config *config =
-		container_of(cp_module, struct module_config, cp_module);
+	struct route_mpls_module_config *config = container_of(
+		cp_module, struct route_mpls_module_config, cp_module
+	);
 
 	route_mpls_module_config_fini(config);
 
@@ -88,7 +117,9 @@ route_mpls_module_config_destroy(struct cp_module *cp_module) {
 	cp_module_fini(cp_module);
 
 	memory_bfree(
-		&agent->memory_context, config, sizeof(struct module_config)
+		&agent->memory_context,
+		config,
+		sizeof(struct route_mpls_module_config)
 	);
 }
 
@@ -96,9 +127,11 @@ struct cp_module *
 route_mpls_module_config_new(
 	struct agent *agent, const char *name, yanet_error **err
 ) {
-	struct module_config *config = (struct module_config *)memory_balloc(
-		&agent->memory_context, sizeof(struct module_config)
-	);
+	struct route_mpls_module_config *config =
+		(struct route_mpls_module_config *)memory_balloc(
+			&agent->memory_context,
+			sizeof(struct route_mpls_module_config)
+		);
 	if (config == NULL) {
 		yanet_error_add(err, "failed to allocate config");
 		return NULL;
@@ -111,13 +144,13 @@ route_mpls_module_config_new(
 		memory_bfree(
 			&agent->memory_context,
 			config,
-			sizeof(struct module_config)
+			sizeof(struct route_mpls_module_config)
 		);
 		return NULL;
 	}
 
-	memset(&config->filter_ip4, 0, sizeof(config->filter_ip4));
-	memset(&config->filter_ip6, 0, sizeof(config->filter_ip6));
+	memset(&config->classifier_ip4, 0, sizeof(config->classifier_ip4));
+	memset(&config->classifier_ip6, 0, sizeof(config->classifier_ip6));
 	config->target_count = 0;
 	SET_OFFSET_OF(&config->targets, NULL);
 
@@ -141,56 +174,27 @@ typedef int (*route_mpls_rule_check_func)(
 	const struct route_mpls_rule *route_mpls_rule
 );
 
+// Projects the rules onto one family: a rule the check refuses is absent
+// from the projection, and the rest keep their rule indices.
 static void
-make_filter_rules(
+route_mpls_rules_project(
 	struct route_mpls_rule *route_mpls_rules,
-	uint32_t route_mpls_rule_count,
-	struct filter_rule *filter_rules
-) {
-	for (uint32_t route_mpls_rule_idx = 0;
-	     route_mpls_rule_idx < route_mpls_rule_count;
-	     ++route_mpls_rule_idx) {
-		struct route_mpls_rule *route_mpls_rule =
-			route_mpls_rules + route_mpls_rule_idx;
-
-		struct filter_rule *filter_rule =
-			filter_rules + route_mpls_rule_idx;
-
-		memset(filter_rule, 0, sizeof(struct filter_rule));
-
-		filter_rule->net4.dst_count = route_mpls_rule->net4s.count;
-		filter_rule->net4.dsts = route_mpls_rule->net4s.items;
-
-		filter_rule->net6.dst_count = route_mpls_rule->net6s.count;
-		filter_rule->net6.dsts = route_mpls_rule->net6s.items;
-	}
-}
-
-static uint32_t
-filter_route_mpls_rules(
-	struct route_mpls_rule *route_mpls_rules,
-	uint32_t route_mpls_rule_count,
-	const struct filter_rule *filter_rules,
-	const struct filter_rule **filter_rule_ptrs,
+	uint64_t route_mpls_rule_count,
+	const struct classifier_rule **rule_ptrs,
 	route_mpls_rule_check_func check
 ) {
-	uint32_t filter_rule_idx = 0;
-	for (uint32_t route_mpls_rule_idx = 0;
+	for (uint64_t route_mpls_rule_idx = 0;
 	     route_mpls_rule_idx < route_mpls_rule_count;
 	     ++route_mpls_rule_idx) {
 		struct route_mpls_rule *route_mpls_rule =
 			route_mpls_rules + route_mpls_rule_idx;
 
 		if (!check(route_mpls_rule)) {
-			filter_rule_ptrs[route_mpls_rule_idx] = NULL;
+			rule_ptrs[route_mpls_rule_idx] = NULL;
 		} else {
-			filter_rule_ptrs[route_mpls_rule_idx] =
-				filter_rules + route_mpls_rule_idx;
-			++filter_rule_idx;
+			rule_ptrs[route_mpls_rule_idx] = &route_mpls_rule->rule;
 		}
 	}
-
-	return filter_rule_idx;
 }
 
 static int
@@ -203,77 +207,120 @@ check_route_mpls_rule_ip6(const struct route_mpls_rule *route_mpls_rule) {
 	return route_mpls_rule->net6s.count;
 }
 
+// Compiles the IPv4 destination classifier: the network classes of the
+// family projection, decoded into the first rule covering each.
+//
+// The classifier belongs to the config, whose finalization releases a
+// partial one; the compile stage is released here either way.
 static int
 route_mpls_module_init_ip4(
-	struct cp_module *cp_module,
+	struct route_mpls_module_config *config,
 	struct route_mpls_rule *route_mpls_rules,
 	uint64_t route_mpls_rule_count,
-	const struct filter_rule *filter_rules,
-	const struct filter_rule **filter_rule_ptrs,
+	const struct classifier_rule **rule_ptrs,
 	yanet_error **err
 ) {
-	struct module_config *config =
-		container_of(cp_module, struct module_config, cp_module);
+	struct memory_context *memory_context =
+		&config->cp_module.entity.memory_context;
+	struct route_mpls_classifier_ip4 *cls = &config->classifier_ip4;
+	struct classifier stage = {0};
+	int rc = -1;
 
-	filter_route_mpls_rules(
+	route_mpls_rules_project(
 		route_mpls_rules,
 		route_mpls_rule_count,
-		filter_rules,
-		filter_rule_ptrs,
+		rule_ptrs,
 		check_route_mpls_rule_ip4
 	);
 
-	int rc = filter_init(
-		&config->filter_ip4,
-		FILTER_IP4_TAG,
-		filter_rule_ptrs,
-		route_mpls_rule_count,
-		&cp_module->entity.memory_context,
-		"filter_ip4",
-		err
-	);
+	if (classify_route_mpls_net4_dst_compile(
+		    memory_context,
+		    "ip4:net4_dst",
+		    rule_ptrs,
+		    route_mpls_rule_count,
+		    &cls->dst_attr,
+		    &stage
+	    )) {
+		goto out;
+	}
+
+	if (classify_decode(
+		    memory_context,
+		    "ip4:rules",
+		    &stage,
+		    rule_ptrs,
+		    route_mpls_rule_count,
+		    &cls->rule_map
+	    )) {
+		goto out;
+	}
+
+	rc = 0;
+
+out:
+	classifier_fini(&stage, memory_context, route_mpls_rule_count);
 	if (rc) {
-		yanet_error_add(err, "failed to init filter_ip4");
+		yanet_error_add(err, "failed to compile the ip4 classifier");
 	}
 	return rc;
 }
 
+// Compiles the IPv6 destination classifier in the same shape as the IPv4
+// one.
 static int
 route_mpls_module_init_ip6(
-	struct cp_module *cp_module,
+	struct route_mpls_module_config *config,
 	struct route_mpls_rule *route_mpls_rules,
 	uint64_t route_mpls_rule_count,
-	const struct filter_rule *filter_rules,
-	const struct filter_rule **filter_rule_ptrs,
+	const struct classifier_rule **rule_ptrs,
 	yanet_error **err
 ) {
-	struct module_config *config =
-		container_of(cp_module, struct module_config, cp_module);
+	struct memory_context *memory_context =
+		&config->cp_module.entity.memory_context;
+	struct route_mpls_classifier_ip6 *cls = &config->classifier_ip6;
+	struct classifier stage = {0};
+	int rc = -1;
 
-	filter_route_mpls_rules(
+	route_mpls_rules_project(
 		route_mpls_rules,
 		route_mpls_rule_count,
-		filter_rules,
-		filter_rule_ptrs,
+		rule_ptrs,
 		check_route_mpls_rule_ip6
 	);
 
-	int rc = filter_init(
-		&config->filter_ip6,
-		FILTER_IP6_TAG,
-		filter_rule_ptrs,
-		route_mpls_rule_count,
-		&cp_module->entity.memory_context,
-		"filter_ip6",
-		err
-	);
+	if (classify_route_mpls_net6_dst_compile(
+		    memory_context,
+		    "ip6:net6_dst",
+		    rule_ptrs,
+		    route_mpls_rule_count,
+		    &cls->dst_attr,
+		    &stage
+	    )) {
+		goto out;
+	}
+
+	if (classify_decode(
+		    memory_context,
+		    "ip6:rules",
+		    &stage,
+		    rule_ptrs,
+		    route_mpls_rule_count,
+		    &cls->rule_map
+	    )) {
+		goto out;
+	}
+
+	rc = 0;
+
+out:
+	classifier_fini(&stage, memory_context, route_mpls_rule_count);
 	if (rc) {
-		yanet_error_add(err, "failed to init filter_ip6");
+		yanet_error_add(err, "failed to compile the ip6 classifier");
 	}
 	return rc;
 }
 
-static struct target *
+static struct route_mpls_target *
 route_mpls_rule_target_new(
 	struct cp_module *cp_module,
 	struct counter_registry *routes_registry,
@@ -291,7 +338,7 @@ route_mpls_rule_target_new(
 	for (uint64_t nexthop_idx = 0;
 	     nexthop_idx < route_mpls_rule->nexthop_count;
 	     ++nexthop_idx) {
-		struct route_mpls_nexthop *nexthop =
+		struct route_mpls_nexthop_config *nexthop =
 			route_mpls_rule->nexthops + nexthop_idx;
 		if (nexthop->weight > target_map_size_max() - map_size) {
 			yanet_error_add_kind(
@@ -307,9 +354,8 @@ route_mpls_rule_target_new(
 		map_size += nexthop->weight;
 	}
 
-	struct target *target = (struct target *)memory_balloc(
-		memory_context, target_memory_size(map_size)
-	);
+	struct route_mpls_target *target = (struct route_mpls_target *)
+		memory_balloc(memory_context, target_memory_size(map_size));
 	if (target == NULL) {
 		yanet_error_add_kind(
 			err,
@@ -324,10 +370,12 @@ route_mpls_rule_target_new(
 	memset(target, 0, target_memory_size(map_size));
 	target->nexthop_map_size = map_size;
 
-	struct nexthop *nexthops = (struct nexthop *)memory_balloc(
-		memory_context,
-		sizeof(struct nexthop) * route_mpls_rule->nexthop_count
-	);
+	struct route_mpls_nexthop *nexthops =
+		(struct route_mpls_nexthop *)memory_balloc(
+			memory_context,
+			sizeof(struct route_mpls_nexthop) *
+				route_mpls_rule->nexthop_count
+		);
 	if (nexthops == NULL) {
 		yanet_error_add_kind(
 			err,
@@ -340,14 +388,15 @@ route_mpls_rule_target_new(
 
 	memset(nexthops,
 	       0,
-	       sizeof(struct nexthop) * route_mpls_rule->nexthop_count);
+	       sizeof(struct route_mpls_nexthop) *
+		       route_mpls_rule->nexthop_count);
 	SET_OFFSET_OF(&target->nexthops, nexthops);
 	target->nexthop_count = route_mpls_rule->nexthop_count;
 
 	uint64_t map_pos = 0;
 
 	for (uint64_t idx = 0; idx < route_mpls_rule->nexthop_count; ++idx) {
-		struct route_mpls_nexthop *route_mpls_nexthop =
+		struct route_mpls_nexthop_config *route_mpls_nexthop =
 			route_mpls_rule->nexthops + idx;
 
 		if ((nexthops[idx].counter_id = counter_registry_register(
@@ -360,7 +409,7 @@ route_mpls_rule_target_new(
 		}
 
 		if (route_mpls_nexthop->kind == ROUTE_MPLS_TYPE_V4) {
-			nexthops[idx].type = ROUTE_TYPE_V4;
+			nexthops[idx].type = ROUTE_MPLS_NEXTHOP_TYPE_V4;
 			memcpy(nexthops[idx].ip4_tunnel.src,
 			       route_mpls_nexthop->ip4_tunnel.src,
 			       4);
@@ -368,7 +417,7 @@ route_mpls_rule_target_new(
 			       route_mpls_nexthop->ip4_tunnel.dst,
 			       4);
 		} else if (route_mpls_nexthop->kind == ROUTE_MPLS_TYPE_V6) {
-			nexthops[idx].type = ROUTE_TYPE_V6;
+			nexthops[idx].type = ROUTE_MPLS_NEXTHOP_TYPE_V6;
 			memcpy(nexthops[idx].ip6_tunnel.src,
 			       route_mpls_nexthop->ip6_tunnel.src,
 			       16);
@@ -376,7 +425,7 @@ route_mpls_rule_target_new(
 			       route_mpls_nexthop->ip6_tunnel.dst,
 			       16);
 		} else {
-			nexthops[idx].type = ROUTE_TYPE_NONE;
+			nexthops[idx].type = ROUTE_MPLS_NEXTHOP_TYPE_NONE;
 		}
 
 		nexthops[idx].mpls_label = route_mpls_nexthop->mpls_label;
@@ -394,7 +443,8 @@ error_counter:
 	memory_bfree(
 		memory_context,
 		ADDR_OF(&target->nexthops),
-		sizeof(struct nexthop) * route_mpls_rule->nexthop_count
+		sizeof(struct route_mpls_nexthop) *
+			route_mpls_rule->nexthop_count
 	);
 
 error_target:
@@ -412,8 +462,9 @@ route_mpls_module_config_update(
 	struct memory_context *memory_context =
 		&cp_module->entity.memory_context;
 
-	struct module_config *config =
-		container_of(cp_module, struct module_config, cp_module);
+	struct route_mpls_module_config *config = container_of(
+		cp_module, struct route_mpls_module_config, cp_module
+	);
 
 	// An empty ruleset or a rule without nexthops would size an allocation
 	// at zero bytes, which the allocator refuses as if memory ran out.
@@ -445,9 +496,12 @@ route_mpls_module_config_update(
 		goto error;
 	}
 
-	struct target **targets = (struct target **)memory_balloc(
-		memory_context, sizeof(struct target *) * route_mpls_rule_count
-	);
+	struct route_mpls_target **targets =
+		(struct route_mpls_target **)memory_balloc(
+			memory_context,
+			sizeof(struct route_mpls_target *) *
+				route_mpls_rule_count
+		);
 
 	if (targets == NULL) {
 		yanet_error_add_kind(
@@ -458,12 +512,14 @@ route_mpls_module_config_update(
 		);
 		return -1;
 	}
-	memset(targets, 0, sizeof(struct target *) * route_mpls_rule_count);
+	memset(targets,
+	       0,
+	       sizeof(struct route_mpls_target *) * route_mpls_rule_count);
 	SET_OFFSET_OF(&config->targets, targets);
 	config->target_count = route_mpls_rule_count;
 
 	for (uint64_t idx = 0; idx < route_mpls_rule_count; ++idx) {
-		struct target *target = route_mpls_rule_target_new(
+		struct route_mpls_target *target = route_mpls_rule_target_new(
 			cp_module, routes_registry, route_mpls_rules + idx, err
 		);
 
@@ -474,60 +530,42 @@ route_mpls_module_config_update(
 		SET_OFFSET_OF(targets + idx, target);
 	}
 
-	// Create per filter rule list
-	struct filter_rule *filter_rules = (struct filter_rule *)malloc(
-		sizeof(struct filter_rule) * route_mpls_rule_count
-	);
-	if (filter_rules == NULL) {
-		yanet_error_add(err, "failed to allocate filter rules");
+	// One projection array serves both families in turn.
+	const struct classifier_rule **rule_ptrs =
+		(const struct classifier_rule **)malloc(
+			sizeof(struct classifier_rule *) * route_mpls_rule_count
+		);
+	if (rule_ptrs == NULL) {
+		yanet_error_add(err, "failed to allocate rule pointers");
 		goto error;
 	}
 
-	make_filter_rules(
-		route_mpls_rules, route_mpls_rule_count, filter_rules
-	);
-
-	const struct filter_rule **filter_rule_ptrs =
-		(const struct filter_rule **)malloc(
-			sizeof(struct filter_rule *) * route_mpls_rule_count
-		);
-	if (filter_rule_ptrs == NULL) {
-		yanet_error_add(err, "failed to allocate filter rule pointers");
-		goto error_rules;
-	}
-
 	if (route_mpls_module_init_ip4(
-		    cp_module,
+		    config,
 		    route_mpls_rules,
 		    route_mpls_rule_count,
-		    filter_rules,
-		    filter_rule_ptrs,
+		    rule_ptrs,
 		    err
 	    )) {
 		goto error_rule_ptrs;
 	}
 
 	if (route_mpls_module_init_ip6(
-		    cp_module,
+		    config,
 		    route_mpls_rules,
 		    route_mpls_rule_count,
-		    filter_rules,
-		    filter_rule_ptrs,
+		    rule_ptrs,
 		    err
 	    )) {
 		goto error_rule_ptrs;
 	}
 
-	free(filter_rule_ptrs);
-	free(filter_rules);
+	free(rule_ptrs);
 
 	return 0;
 
 error_rule_ptrs:
-	free(filter_rule_ptrs);
-
-error_rules:
-	free(filter_rules);
+	free(rule_ptrs);
 
 error:
 
