@@ -1,8 +1,10 @@
 package unrdup_test
 
 import (
+	"cmp"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -16,10 +18,15 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/unrdup/bindings/go/cunrdup"
+	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
 const (
@@ -56,10 +63,10 @@ func setupHarness(
 ) *dataplaneut.Harness {
 	t.Helper()
 
-	return setupServices(t, sources, []cunrdup.Service{{
+	return setupServices(t, sources, []unrdupshm.Service{{
 		VIP:       vip,
 		Peers:     peers,
-		Endpoints: []cunrdup.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
 	}})
 }
 
@@ -68,8 +75,20 @@ func setupHarness(
 func setupServices(
 	t *testing.T,
 	sources []xnetip.Network,
-	services []cunrdup.Service,
+	services []unrdupshm.Service,
 ) *dataplaneut.Harness {
+	t.Helper()
+
+	harness, agent := newHarness(t)
+	publishServices(t, newBackend(t, harness, agent), sources, services)
+	wirePipeline(t, agent)
+
+	return harness
+}
+
+// newHarness returns a one-worker harness of port0 with an agent attached
+// and nothing published.
+func newHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 	t.Helper()
 
 	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -87,19 +106,43 @@ func setupServices(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	module, err := cunrdup.NewModuleConfig(agent, configName)
+	return harness, agent
+}
+
+// newBackend returns an unrdup backend publishing natively through the
+// agent, delivering each generation to the harness's workers.
+func newBackend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) unrdup.Backend {
+	t.Helper()
+	return unrdup.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
+// moduleConfig returns the configuration of the sources, each taken as
+// its family's, and the services.
+func moduleConfig(sources []xnetip.Network, services []unrdupshm.Service) *unrdup.ModuleConfig {
+	config := &unrdup.ModuleConfig{Services: services}
+	for _, source := range sources {
+		if source.Addr().Is4() {
+			config.SourceV4 = source
+		} else {
+			config.SourceV6 = source
+		}
+	}
+	return config
+}
+
+// publishServices publishes the configuration of the sources and services
+// under the test's name through the backend.
+func publishServices(
+	t *testing.T,
+	backend unrdup.Backend,
+	sources []xnetip.Network,
+	services []unrdupshm.Service,
+) {
+	t.Helper()
+
+	module, err := backend.Update(configName, moduleConfig(sources, services))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = module.Free() })
-
-	for _, source := range sources {
-		require.NoError(t, module.SetSource(source))
-	}
-	require.NoError(t, module.UpdateServices(services))
-
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
-	wirePipeline(t, agent)
-
-	return harness
 }
 
 func bothSources() []xnetip.Network {
@@ -447,11 +490,11 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 	const otherPort = 8443
 	const highestPort = 65535
 
-	harness := setupServices(t, bothSources(), []cunrdup.Service{
+	harness := setupServices(t, bothSources(), []unrdupshm.Service{
 		{
 			VIP:   vip,
 			Peers: []netip.Addr{peerV4},
-			Endpoints: []cunrdup.Endpoint{
+			Endpoints: []unrdupshm.Endpoint{
 				{Port: servicePort, Proto: ipprotoTCP},
 				{Port: servicePort, Proto: ipprotoUDP},
 				{Port: highestPort, Proto: ipprotoTCP},
@@ -460,12 +503,12 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 		{
 			VIP:       vip,
 			Peers:     []netip.Addr{peerV6},
-			Endpoints: []cunrdup.Endpoint{{Port: otherPort, Proto: ipprotoUDP}},
+			Endpoints: []unrdupshm.Endpoint{{Port: otherPort, Proto: ipprotoUDP}},
 		},
 		{
 			VIP:   vip6,
 			Peers: []netip.Addr{peerV4, peerV6},
-			Endpoints: []cunrdup.Endpoint{
+			Endpoints: []unrdupshm.Endpoint{
 				{Port: servicePort, Proto: ipprotoTCP},
 				{Port: otherPort, Proto: ipprotoUDP},
 			},
@@ -563,4 +606,66 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_Unrdup_RefusesInvalidUpdates verifies that the backend refuses an
+// update it cannot build as an invalid argument.
+func Test_Unrdup_RefusesInvalidUpdates(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   string
+		services []unrdupshm.Service
+		want     error
+	}{
+		{name: "vip of no family", services: []unrdupshm.Service{{Peers: []netip.Addr{peerV4}}}, want: unrdupshm.ErrInvalidService},
+		{name: "peer of no family", services: []unrdupshm.Service{{VIP: vip, Peers: []netip.Addr{{}}}}, want: unrdupshm.ErrInvalidService},
+		{
+			name:   "module name without room for its terminator",
+			config: strings.Repeat("n", len(layout.CpModule{}.Name)),
+			want:   cpconfig.ErrInvalidName,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, agent := newHarness(t)
+			backend := newBackend(t, harness, agent)
+
+			_, err := backend.Update(cmp.Or(tc.config, configName), moduleConfig(nil, tc.services))
+
+			require.ErrorIs(t, err, tc.want)
+			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
+		})
+	}
+}
+
+// Test_Unrdup_FailedUpdateKeepsThePublishedConfig verifies that an update
+// the agent's memory cannot hold fails as exhausted and changes nothing.
+//
+// The update gives back every byte it took, and the published
+// configuration keeps serving.
+func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
+	harness, agent := newHarness(t)
+	backend := newBackend(t, harness, agent)
+	sources := []xnetip.Network{mustNetwork(sourceV4)}
+	services := []unrdupshm.Service{{
+		VIP:       vip,
+		Peers:     []netip.Addr{peerV4},
+		Endpoints: []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+	}}
+	publishServices(t, backend, sources, services)
+	wirePipeline(t, agent)
+	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+	free := shmalloc.FreeSize(allocator)
+
+	restore := nativetest.LeaveOnly(t, allocator)
+	_, err := backend.Update(configName, moduleConfig(sources, services))
+	restore()
+
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
+	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+	result, err := harness.HandlePackets(icmpError(t, net.IP(vip.AsSlice()), servicePort))
+	require.NoError(t, err)
+	require.Len(t, result.Output, 1, "the published configuration still clones")
+	require.Len(t, result.Drop, 1, "the published configuration still consumes the error")
 }

@@ -6,14 +6,11 @@ import (
 	"net/netip"
 
 	"github.com/yanet-platform/xnetip"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/modules/unrdup/bindings/go/cunrdup"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
-)
+	"golang.org/x/sys/unix"
 
-const (
-	ipprotoTCP uint8 = 6
-	ipprotoUDP uint8 = 17
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
 type endpointKey struct {
@@ -39,7 +36,7 @@ func configFromProto(request *unrduppb.Config) (*ModuleConfig, error) {
 
 	served := map[endpointKey]int{}
 
-	services := make([]cunrdup.Service, 0, len(request.GetServices()))
+	services := make([]unrdupshm.Service, 0, len(request.GetServices()))
 	for idx, service := range request.GetServices() {
 		converted, err := serviceFromProto(service, sourceV4, sourceV6)
 		if err != nil {
@@ -76,15 +73,15 @@ func serviceFromProto(
 	service *unrduppb.Service,
 	sourceV4 xnetip.Network,
 	sourceV6 xnetip.Network,
-) (cunrdup.Service, error) {
+) (unrdupshm.Service, error) {
 	vip, err := service.GetVip().ToAddr()
 	if err != nil {
-		return cunrdup.Service{}, fmt.Errorf("vip: %w", err)
+		return unrdupshm.Service{}, fmt.Errorf("vip: %w", err)
 	}
 
 	vip = vip.Unmap()
 	if vip.IsUnspecified() {
-		return cunrdup.Service{}, errors.New("vip must not be unspecified")
+		return unrdupshm.Service{}, errors.New("vip must not be unspecified")
 	}
 
 	peers := make([]netip.Addr, 0, len(service.GetPeers()))
@@ -92,52 +89,52 @@ func serviceFromProto(
 	for _, peer := range service.GetPeers() {
 		addr, err := peer.ToAddr()
 		if err != nil {
-			return cunrdup.Service{}, fmt.Errorf("peer: %w", err)
+			return unrdupshm.Service{}, fmt.Errorf("peer: %w", err)
 		}
 
 		addr = addr.Unmap()
 		if addr.IsUnspecified() {
-			return cunrdup.Service{}, errors.New("peer address must not be unspecified")
+			return unrdupshm.Service{}, errors.New("peer address must not be unspecified")
 		}
 
 		if _, ok := seen[addr]; ok {
-			return cunrdup.Service{}, fmt.Errorf("peer %s is listed twice", addr)
+			return unrdupshm.Service{}, fmt.Errorf("peer %s is listed twice", addr)
 		}
 		seen[addr] = struct{}{}
 
 		if addr.Is4() && !sourceIsSet(sourceV4) {
-			return cunrdup.Service{}, fmt.Errorf("peer %s needs source_v4 to be set", addr)
+			return unrdupshm.Service{}, fmt.Errorf("peer %s needs source_v4 to be set", addr)
 		}
 		if addr.Is6() && !sourceIsSet(sourceV6) {
-			return cunrdup.Service{}, fmt.Errorf("peer %s needs source_v6 to be set", addr)
+			return unrdupshm.Service{}, fmt.Errorf("peer %s needs source_v6 to be set", addr)
 		}
 
 		peers = append(peers, addr)
 	}
 
-	endpoints := make([]cunrdup.Endpoint, 0, len(service.GetEndpoints()))
+	endpoints := make([]unrdupshm.Endpoint, 0, len(service.GetEndpoints()))
 	for _, endpoint := range service.GetEndpoints() {
 		converted := endpointFromProto(endpoint)
 		endpoints = append(endpoints, converted)
 	}
 
-	return cunrdup.Service{
+	return unrdupshm.Service{
 		VIP:       vip,
 		Peers:     peers,
 		Endpoints: endpoints,
 	}, nil
 }
 
-func endpointFromProto(endpoint *unrduppb.Endpoint) cunrdup.Endpoint {
+func endpointFromProto(endpoint *unrduppb.Endpoint) unrdupshm.Endpoint {
 	var proto uint8
 	switch endpoint.GetProtocol() {
 	case unrduppb.Protocol_PROTOCOL_TCP:
-		proto = ipprotoTCP
+		proto = unix.IPPROTO_TCP
 	case unrduppb.Protocol_PROTOCOL_UDP:
-		proto = ipprotoUDP
+		proto = unix.IPPROTO_UDP
 	}
 
-	return cunrdup.Endpoint{
+	return unrdupshm.Endpoint{
 		Port:  uint16(endpoint.GetPort()),
 		Proto: proto,
 	}
@@ -200,7 +197,7 @@ func (m *ModuleConfig) ToProto() *unrduppb.Config {
 	}
 }
 
-func serviceToProto(service *cunrdup.Service) *unrduppb.Service {
+func serviceToProto(service *unrdupshm.Service) *unrduppb.Service {
 	peers := make([]*commonpb.IPAddress, 0, len(service.Peers))
 	for _, peer := range service.Peers {
 		peers = append(peers, commonpb.NewIPAddressFromAddr(peer))
@@ -210,9 +207,9 @@ func serviceToProto(service *cunrdup.Service) *unrduppb.Service {
 	for _, endpoint := range service.Endpoints {
 		protocol := unrduppb.Protocol_PROTOCOL_UNSPECIFIED
 		switch endpoint.Proto {
-		case ipprotoTCP:
+		case unix.IPPROTO_TCP:
 			protocol = unrduppb.Protocol_PROTOCOL_TCP
-		case ipprotoUDP:
+		case unix.IPPROTO_UDP:
 			protocol = unrduppb.Protocol_PROTOCOL_UDP
 		}
 

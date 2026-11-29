@@ -294,6 +294,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/mirror/controlplane/mirrorshm/... \
 	./modules/acl/controlplane/... \
 	./modules/route-mpls/controlplane/... \
+	./modules/unrdup/controlplane/... \
 	./devices/vlan/controlplane/vlanshm/... \
 	./devices/vxlan/controlplane/vxlanshm/... \
 	./devices/trafgen/controlplane/trafgenshm/...

@@ -8,8 +8,8 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/unrdup/bindings/go/cunrdup"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
 // ModuleConfig is the published payload: the source addresses the
@@ -18,7 +18,7 @@ import (
 type ModuleConfig struct {
 	SourceV4 xnetip.Network
 	SourceV6 xnetip.Network
-	Services []cunrdup.Service
+	Services []unrdupshm.Service
 }
 
 func (m *ModuleConfig) Sources() []xnetip.Network {

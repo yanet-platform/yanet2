@@ -103,6 +103,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'route_mpls_module_config',
     'route_mpls_target',
     'route_mpls_nexthop',
+    'unrdup_module_config',
     'cp_device_vlan',
     'cp_device_vxlan',
     'cp_device_trafgen',
