@@ -2,7 +2,6 @@ package forward
 
 import (
 	"context"
-	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -64,30 +63,13 @@ func (m *ForwardService) ShowConfig(ctx context.Context, req *forwardpb.ShowConf
 	return &forwardpb.ShowConfigResponse{Name: req.Name, Rules: ruleSet.Rules}, nil
 }
 
-// materializeCounter builds the default counter name for a rule that left
-// it empty: "to_" plus the target, bounded to the counter-name limit.
-//
-// The cut lands on a rune boundary because a name split mid-rune is not
-// valid UTF-8, and a ShowConfig response carrying it would fail to marshal.
-func materializeCounter(target string) string {
-	name := "to_" + target
-	if len(name) <= cforward.CounterNameMaxLen {
-		return name
-	}
-
-	cut := cforward.CounterNameMaxLen
-	for cut > 0 && !utf8.RuneStart(name[cut]) {
-		cut--
-	}
-	return name[:cut]
-}
-
 // UpdateConfig replaces the rule set for a named forward module config and
 // publishes it to the dataplane.
 //
 // A rule that leaves its counter empty is stored with "to_" plus its
-// target, bounded to the counter-name limit, so ShowConfig never returns an
-// empty name for a rule applied here. A non-empty counter is passed through
+// target, so ShowConfig never returns an empty name for a rule applied here.
+// The request validation keeps a target within a device name, so the derived
+// name always fits a counter name. A non-empty counter is passed through
 // verbatim.
 func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.UpdateConfigRequest) (*forwardpb.UpdateConfigResponse, error) {
 	name := req.GetName()
@@ -102,7 +84,7 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 		// the backend call both read this same action, so one assignment
 		// here keeps the shared-memory write and ShowConfig in agreement.
 		if action.Counter == "" {
-			action.Counter = materializeCounter(action.Target)
+			action.Counter = "to_" + action.Target
 		}
 
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)

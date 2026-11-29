@@ -23,8 +23,7 @@ const computeIsAllVlans = (ranges: VlanRange[] | undefined): boolean => {
  * Counter name to display for a rule.
  *
  * An explicit counter wins. Otherwise this mirrors the server's
- * `to_<target>` default, minus its length truncation, so a long target
- * reads untruncated until the saved config is refetched.
+ * `to_<target>` default.
  */
 export const effectiveCounterName = (counter: string, target: string): string =>
     counter || `to_${target}`;

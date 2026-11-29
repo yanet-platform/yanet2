@@ -1,6 +1,7 @@
 package forward_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -11,12 +12,16 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
@@ -421,38 +426,43 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 	}
 }
 
-// TestForward_EmptyCounterLongTargetRegistersInCounterRegistry verifies that
-// the C counter registry accepts and registers a counter name cut to the
-// shared-memory limit — the layer no Go-level test can reach.
+// updateConfig serves an update as the gateway does, request validation
+// ahead of the handler, and returns the status the caller would see.
+func updateConfig(
+	t *testing.T,
+	svc *forward.ForwardService,
+	request *forwardpb.UpdateConfigRequest,
+) error {
+	t.Helper()
+
+	_, err := xgrpc.ValidateUnaryInterceptor()(
+		t.Context(),
+		request,
+		&grpc.UnaryServerInfo{},
+		func(ctx context.Context, message any) (any, error) {
+			return svc.UpdateConfig(ctx, message.(*forwardpb.UpdateConfigRequest))
+		},
+	)
+	return err
+}
+
+// Test_Forward_LongestTargetRegistersDefaultCounter verifies that a target
+// of the longest device name applies, and that the counter registry
+// registers its default counter whole.
 //
 // The target need not name a real device: cp_module_link_device only
 // records it in the module's own device table.
-func TestForward_EmptyCounterLongTargetRegistersInCounterRegistry(t *testing.T) {
+func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	svc := forward.NewForwardService(backend)
 
-	target := strings.Repeat("a", 300)
+	target := strings.Repeat("a", commonpb.MaxDeviceNameLen-1)
 
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "test",
-		Rules: []*forwardpb.Rule{
-			{
-				Action: &forwardpb.Action{
-					Target: target,
-					Mode:   forwardpb.ForwardMode_NONE,
-				},
-			},
-		},
+	err := updateConfig(t, svc, &forwardpb.UpdateConfigRequest{
+		Name:  "test",
+		Rules: []*forwardpb.Rule{{Action: &forwardpb.Action{Target: target}}},
 	})
 	require.NoError(t, err)
-
-	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "test"})
-	require.NoError(t, err)
-	require.Len(t, response.GetRules(), 1)
-
-	wantCounter := response.GetRules()[0].GetAction().GetCounter()
-	require.NotEmpty(t, wantCounter)
-	require.Len(t, wantCounter, 127, "materialised counter must be cut to the registry's usable limit")
 
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
@@ -464,7 +474,30 @@ func TestForward_EmptyCounterLongTargetRegistersInCounterRegistry(t *testing.T) 
 	for _, counter := range registered {
 		names = append(names, counter.Name)
 	}
-	require.Contains(t, names, wantCounter)
+	require.Contains(t, names, "to_"+target)
+}
+
+// Test_Forward_TargetLongerThanDeviceNameRefused verifies that a target one
+// byte longer than the longest device name is refused as an invalid argument
+// and publishes nothing.
+//
+// Such a target can never name a device.
+func Test_Forward_TargetLongerThanDeviceNameRefused(t *testing.T) {
+	_, _, backend := setupForwardHarness(t, []string{"port0"})
+	svc := forward.NewForwardService(backend)
+
+	err := updateConfig(t, svc, &forwardpb.UpdateConfigRequest{
+		Name: "test",
+		Rules: []*forwardpb.Rule{{
+			Action: &forwardpb.Action{
+				Target: strings.Repeat("a", commonpb.MaxDeviceNameLen),
+			},
+		}},
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	_, err = svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "test"})
+	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // TestForward_ModeIn_IPv4 verifies that an IPv4 packet matched by a ModeIn

@@ -1,17 +1,14 @@
 package forward_test
 
 import (
-	"strings"
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
@@ -194,71 +191,6 @@ func TestUpdateConfigEmptyCounterEmptyTarget(t *testing.T) {
 	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
 	require.NoError(t, err)
 	require.Equal(t, "to_", response.GetRules()[0].GetAction().GetCounter())
-}
-
-// TestUpdateConfigMaterializesEmptyCounterLongTarget verifies that a target
-// long enough to overflow the counter-name limit still applies, with the
-// counter cut to exactly that limit.
-//
-// The expected length (127) is asserted as a literal, not derived from
-// cforward.CounterNameMaxLen, so an off-by-one in that constant would not
-// make this test pass vacuously.
-func TestUpdateConfigMaterializesEmptyCounterLongTarget(t *testing.T) {
-	backend := &recordingBackend{}
-	svc := forward.NewForwardService(backend)
-
-	target := strings.Repeat("a", 300)
-
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "config",
-		Rules: []*forwardpb.Rule{
-			{
-				Action: &forwardpb.Action{Target: target},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Len(t, backend.rules, 1)
-	require.Len(t, backend.rules[0].Counter, 127)
-	require.True(t, strings.HasPrefix(backend.rules[0].Counter, "to_aaa"))
-
-	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
-	require.NoError(t, err)
-	require.Equal(t, backend.rules[0].Counter, response.GetRules()[0].GetAction().GetCounter())
-}
-
-// TestUpdateConfigMaterializesEmptyCounterUTF8Boundary verifies that when
-// the counter-name cut would otherwise split a multi-byte rune, UpdateConfig
-// backs it off to the previous rune boundary instead.
-//
-// The target places a two-byte "é" rune where a byte-wise cut would land on
-// its continuation byte. proto.Marshal is the oracle, not utf8.ValidString
-// alone, because a marshal failure is what a real ShowConfig call would hit.
-func TestUpdateConfigMaterializesEmptyCounterUTF8Boundary(t *testing.T) {
-	backend := &recordingBackend{}
-	svc := forward.NewForwardService(backend)
-
-	target := strings.Repeat("a", 123) + "é" + strings.Repeat("b", 10)
-
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "config",
-		Rules: []*forwardpb.Rule{
-			{
-				Action: &forwardpb.Action{Target: target},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Len(t, backend.rules, 1)
-	require.True(t, utf8.ValidString(backend.rules[0].Counter), "counter must be valid UTF-8")
-
-	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
-	require.NoError(t, err)
-
-	_, err = proto.Marshal(response)
-	require.NoError(t, err, "ShowConfigResponse carrying the materialised counter must marshal")
 }
 
 // v4net builds an IPv4Network message from xnetip network text, in any
