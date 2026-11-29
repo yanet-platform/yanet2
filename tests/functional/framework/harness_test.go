@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 )
 
 func TestBaselineTemplatePath(t *testing.T) {
@@ -53,7 +55,7 @@ func TestBaselineTemplatePath(t *testing.T) {
 }
 
 func TestBootedTemplatePath(t *testing.T) {
-	want := "/tmp/yanet-test-booted-v3.qcow2"
+	want := "/tmp/yanet-test-booted-v4.qcow2"
 	if got := BootedImagePath("/tmp/yanet-test.qcow2"); got != want {
 		t.Errorf("BootedImagePath() = %q, want %q", got, want)
 	}
@@ -344,4 +346,61 @@ func Test_DataplaneConfig_ListsObjectsWithoutPlugins(t *testing.T) {
 
 	require.Contains(t, config, "  loglevel: trace\n  objects:\n    - ring\n  instances:\n")
 	require.NotContains(t, config, "plugin_dir")
+}
+
+// mebibytes returns the bytes of a size the dataplane configuration spells
+// in MiB.
+func mebibytes(t *testing.T, size string) uint64 {
+	t.Helper()
+	count, ok := strings.CutSuffix(size, " MiB")
+	require.True(t, ok, "size %q is not in MiB", size)
+	value, err := strconv.ParseUint(count, 10, 64)
+	require.NoError(t, err)
+	return value << 20
+}
+
+// imageHugepages returns the count of 2 MiB hugepages the test image
+// reserves at boot, as its cloud-init configuration sets it.
+func imageHugepages(t *testing.T) uint64 {
+	t.Helper()
+	data, err := os.ReadFile("../cloud-init-user-data.yaml")
+	require.NoError(t, err)
+	match := regexp.MustCompile(`vm\.nr_hugepages = (\d+)`).FindSubmatch(data)
+	require.NotNil(t, match, "the image's hugepage reservation")
+	count, err := strconv.ParseUint(string(match[1]), 10, 64)
+	require.NoError(t, err)
+	return count
+}
+
+// Test_DataplaneConfig_FitsHugepages verifies that the hugepages the test
+// image reserves hold the DPDK memory and every instance's zones of each
+// dataplane configuration the harness writes.
+func Test_DataplaneConfig_FitsHugepages(t *testing.T) {
+	cases := []struct {
+		name    string
+		options DataplaneOptions
+	}{
+		{name: "default configuration"},
+		{name: "plugin-loading configuration", options: DataplaneOptions{PluginDir: "/tmp/plugins", Modules: []string{"module"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var config struct {
+				Dataplane struct {
+					DpdkMemory uint64 `yaml:"dpdk_memory"`
+					Instances  []struct {
+						DpMemory string `yaml:"dp_memory"`
+						CpMemory string `yaml:"cp_memory"`
+					} `yaml:"instances"`
+				} `yaml:"dataplane"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(DataplaneConfig(tc.options)), &config))
+
+			total := config.Dataplane.DpdkMemory << 20
+			for _, instance := range config.Dataplane.Instances {
+				total += mebibytes(t, instance.DpMemory) + mebibytes(t, instance.CpMemory)
+			}
+			require.LessOrEqual(t, total, imageHugepages(t)<<21, "the dataplane's hugepage memory")
+		})
+	}
 }

@@ -164,7 +164,7 @@ const (
 	// clean boot. When a pool VM's overlay contains this snapshot, Start()
 	// restores it instantly via -loadvm instead of waiting ~44s for boot.
 	BootedSnapshotName    = "booted"
-	bootedTemplateVersion = "v3"
+	bootedTemplateVersion = "v4"
 )
 
 // OverlayHasSnapshot returns true if the given qcow2 image contains a
