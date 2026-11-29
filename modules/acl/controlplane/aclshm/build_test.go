@@ -218,70 +218,27 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	}
 }
 
-// allocations returns the count of blocks the allocator has given out.
-func allocations(allocator *layout.BlockAllocator) uint64 {
-	var total uint64
-	for idx := range allocator.Pools {
-		total += allocator.Pools[idx].Allocate
-	}
-	return total
-}
-
 // Test_NewConfig_ExhaustionFreesEverything verifies that a build the
 // agent's memory runs out for at any of its allocations fails as
 // exhausted and gives the agent back every byte, unlinks its memory
 // contexts and returns its hold on the agent.
 //
-// The agent keeps blocks for a prefix of the build's requests, one more
-// each time: the smallest block that lets the build allocate further is
-// the one its failing request takes, so every allocation fails in turn
-// until the build succeeds.
+// Every allocation fails in turn until the build succeeds, and the built
+// configuration's free does the same.
 func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 	owner := newOwner()
-	allocator := &owner.Agent.BlockAllocator
 	rules := mixedRules()
-	// attempt builds with blocks kept for the requests and returns the
-	// count of allocations the build made and whether it succeeded.
-	attempt := func(kept []uintptr) (uint64, bool) {
-		restore := nativetest.LeaveOnly(t, allocator, kept...)
-		defer restore()
-		free := shmalloc.FreeSize(allocator)
-		before := allocations(allocator)
 
+	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
+		free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 		module, err := aclshm.NewConfig(owner, "acl0", rules, "fw4", "fw6")
-
-		made := allocations(allocator) - before
 		if err == nil {
-			require.NoError(t, aclshm.FreeConfig(module))
-			requireAgentAsFound(t, owner, free)
-			return made, true
+			err = aclshm.FreeConfig(module)
+			require.NoError(t, err)
 		}
-		require.ErrorIs(t, err, shmalloc.ErrNoMemory, "after %d allocations", made)
 		requireAgentAsFound(t, owner, free)
-		return made, false
-	}
-
-	var kept []uintptr
-	for {
-		made, built := attempt(kept)
-		if built {
-			break
-		}
-		grown := false
-		for pool := range shmalloc.PoolCount {
-			request := nativetest.BlockRequest(uintptr(1) << (shmalloc.MinBits + pool))
-			if request == 0 {
-				continue
-			}
-			if further, _ := attempt(append(slices.Clone(kept), request)); further > made {
-				kept = append(kept, request)
-				grown = true
-				break
-			}
-		}
-		require.True(t, grown, "no block lets the build past its allocation %d", made+1)
-	}
-	t.Logf("failed each of %d allocations in turn", len(kept))
+		return err
+	})
 }
 
 // Test_NewConfig_RegistersModuleCounters verifies that a configuration

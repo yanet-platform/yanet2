@@ -43,6 +43,9 @@ const (
 	OpPrepareCalls
 	// OpReassign runs the harness's Reassign.
 	OpReassign
+	// OpStage runs one device entry of a worker on frames, after a round
+	// that polls no entry.
+	OpStage
 )
 
 // Request is a request of the client.
@@ -51,10 +54,12 @@ type Request struct {
 	// Offset is the storage offset of the generation a delivery hands
 	// over.
 	Offset uint64
-	// Worker, Device and Frames are a round's.
+	// Worker, Device and Frames are a round's and a stage's; Output
+	// runs a stage's output entry in place of its input one.
 	Worker int
 	Device uint16
 	Frames [][]byte
+	Output bool
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
 	// Module, PreparedSize and Record are a prepare probe's arguments.
@@ -63,7 +68,7 @@ type Request struct {
 	Record       bool
 	// Marks are the runs of the control-plane zone the client's sanitizer
 	// holds unaddressable, sent with deliveries, reassignments and rounds
-	// in AddressSanitizer builds.
+	// and stages in AddressSanitizer builds.
 	Marks []Range
 }
 
@@ -79,7 +84,8 @@ type Reply struct {
 	Err string
 	// RedZone is the red zone of the helper's blocks, in the ready reply.
 	RedZone uint32
-	// Output and Drop are the frames a round put out and dropped.
+	// Output and Drop are the frames a round or a stage put out and
+	// dropped.
 	Output [][]byte
 	Drop   [][]byte
 	// Calls are the prepare probe's recorded calls.

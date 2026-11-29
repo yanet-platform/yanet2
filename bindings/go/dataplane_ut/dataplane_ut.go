@@ -136,6 +136,7 @@ keep_refs(void **ptrs) {
 	extern struct device *new_device_plain(void);
 	extern struct device *new_device_vlan(void);
 	extern struct device *new_device_vxlan(void);
+	extern struct device *new_device_trafgen(void);
 
 	extern struct object *new_object_fwstate_map_v4(void);
 	extern struct object *new_object_fwstate_map_v6(void);
@@ -162,6 +163,7 @@ keep_refs(void **ptrs) {
 		new_device_plain,
 		new_device_vlan,
 		new_device_vxlan,
+		new_device_trafgen,
 
 		new_object_fwstate_map_v4,
 		new_object_fwstate_map_v6,

@@ -107,6 +107,7 @@ cgo_packages += {
       lib_dev_plain_dp,
       lib_dev_vlan_dp,
       lib_dev_vxlan_dp,
+      lib_dev_trafgen_dp,
       lib_dataplane_ut,
       lib_filter_compiler,
       lib_agent_counters,
