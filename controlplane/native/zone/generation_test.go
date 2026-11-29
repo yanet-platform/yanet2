@@ -507,45 +507,30 @@ func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	require.NoError(t, cpconfig.UpdatePipelines(instance, pipelines, deliver))
 	require.NoError(t, publishRaceDevice(owner, deliver, "race-dev-0"))
 
-	var readers, writers errgroup.Group
-	var stop atomic.Bool
-	// The writers start once every reader runs.
-	running := make(chan struct{}, pinRaceReaders)
-	for range pinRaceReaders {
-		readers.Go(func() error {
-			running <- struct{}{}
-			for !stop.Load() {
-				generation, err := instance.Pin()
-				if err != nil {
-					return err
-				}
-				found := slices.ContainsFunc(generation.Devices(), func(device zone.Device) bool {
-					return strings.HasPrefix(device.Name, "race-dev-")
-				})
-				generation.Release()
-				if !found {
-					return errors.New("a pinned generation holds no race device")
-				}
-			}
-			return nil
+	var race readRace
+	race.Run(t, pinRaceReaders, func() error {
+		generation, err := instance.Pin()
+		if err != nil {
+			return err
+		}
+		found := slices.ContainsFunc(generation.Devices(), func(device zone.Device) bool {
+			return strings.HasPrefix(device.Name, "race-dev-")
 		})
-	}
-	for range pinRaceReaders {
-		<-running
-	}
-	for range pinRaceWriters {
-		writers.Go(func() error {
-			for idx := range pinRaceWrites {
-				if err := publishRaceDevice(owner, deliver, fmt.Sprintf("race-dev-%d", idx%8)); err != nil {
-					return err
+		generation.Release()
+		if !found {
+			return errors.New("a pinned generation holds no race device")
+		}
+		return nil
+	}, func(writers *errgroup.Group) {
+		for range pinRaceWriters {
+			writers.Go(func() error {
+				for idx := range pinRaceWrites {
+					if err := publishRaceDevice(owner, deliver, fmt.Sprintf("race-dev-%d", idx%8)); err != nil {
+						return err
+					}
 				}
-			}
-			return nil
-		})
-	}
-	written := writers.Wait()
-	stop.Store(true)
-
-	require.NoError(t, written, "every publication succeeds")
-	require.NoError(t, readers.Wait())
+				return nil
+			})
+		}
+	})
 }

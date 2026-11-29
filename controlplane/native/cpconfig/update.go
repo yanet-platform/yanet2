@@ -56,6 +56,10 @@ var (
 	// ErrUnknownType marks a configuration of a module, object or device
 	// type the dataplane did not load; C refuses it without a kind.
 	ErrUnknownType = errors.New("unknown type")
+	// ErrStorageRegistered marks a counter storage registering under the
+	// tags of one a worker's contexts already registered; C refuses it
+	// without a kind.
+	ErrStorageRegistered = errors.New("counter storage already registered")
 )
 
 // Deliver hands a published generation's contexts to the workers of a

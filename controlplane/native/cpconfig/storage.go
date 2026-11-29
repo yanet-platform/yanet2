@@ -4,7 +4,6 @@ package cpconfig
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -164,7 +163,7 @@ func (m *build) registerStorage(tags *tagSet, hash uint32, storage *layout.Count
 		return err
 	}
 	if storageIndex(storages, tags, hash) != registry.Invalid {
-		return errors.New("already registered")
+		return ErrStorageRegistered
 	}
 	if storages.Count == storages.Capacity {
 		context := storages.MemoryContext.Get()

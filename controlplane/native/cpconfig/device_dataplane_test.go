@@ -669,15 +669,59 @@ func Test_DeleteDevice_RefusesTopologyDeviceUnderLongerName(t *testing.T) {
 // capacity twice.
 const growthPipelines = 20
 
+// growthSeed returns the value a growth pipeline's counters are seeded
+// with on a worker, of its own for every pipeline and worker.
+func growthSeed(pipeline string, worker int) uint64 {
+	var idx int
+	_, _ = fmt.Sscanf(pipeline, "growth-%d", &idx)
+	return uint64(idx+1)*16 + uint64(worker)
+}
+
+// seedGrowthCounters sets every value of every growth pipeline's storage
+// in the published generation to that pipeline's seed on its worker.
+func seedGrowthCounters(t *testing.T, memory *publishedFixture) {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	seeded := 0
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		items := registry.Slice(storages.Items.Get(), storages.Count)
+		for idx := range items {
+			pipeline := ""
+			for _, tag := range items[idx].Tags[:items[idx].TagCount] {
+				if shm.String(tag.Key[:]) == "pipeline" {
+					pipeline = shm.String(tag.Value[:])
+				}
+			}
+			if !strings.HasPrefix(pipeline, "growth-") {
+				continue
+			}
+			storage := items[idx].Storage.Get()
+			counters := storage.Registry.Get()
+			handles := registry.Slice(storage.CounterValueHandles.Get(), counters.Count)
+			names := registry.Slice(counters.Names.Get(), counters.Count)
+			for slot := range names {
+				values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[slot].Get())), names[slot].Size)
+				for value := range values {
+					values[value] = growthSeed(pipeline, worker)
+				}
+			}
+			seeded++
+		}
+	}
+	require.Equal(t, 2*growthPipelines, seeded, "every pipeline's storage on both workers")
+}
+
 // Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage verifies
 // that the counter storages of a device whose pipelines grow every
 // worker's storage registry past its first capacity each resolve by
 // their exact tags once the index was rehashed.
 //
-// A replacement of the device continues every pipeline's counters, which
-// it finds by those tags in the previous generation's grown registry; the
-// reader finds each pipeline's storage alone by its tags and every one by
-// a predicate.
+// A replacement of the device continues every pipeline's counters, seeded
+// with values of their own pipeline and worker, which it finds by those
+// tags in the previous generation's grown registry; the reader finds each
+// pipeline's storage alone by its tags and every one by a predicate.
 func Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage(t *testing.T) {
 	memory := newPublishedFixture(t)
 	config := cpconfig.DeviceConfig{Name: "virt"}
@@ -691,7 +735,7 @@ func Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage(t *testing.T) {
 	first, err := cpconfig.NewPlainDevice(memory.owner, config)
 	require.NoError(t, err)
 	require.NoError(t, updateDevices(t, memory, first))
-	countAll(memory)
+	seedGrowthCounters(t, memory)
 
 	replacement, err := cpconfig.NewPlainDevice(memory.owner, config)
 	require.NoError(t, err)
@@ -710,7 +754,8 @@ func Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage(t *testing.T) {
 		require.Len(t, groups, 1, "pipeline %q resolves to its storage alone", pipeline.Name)
 		for _, counter := range groups[0].Counters {
 			for worker, values := range counter.Values {
-				require.Equal(t, uint64(1), values[0], "pipeline %q continues %q on worker %d", pipeline.Name, counter.Name, worker)
+				want := growthSeed(pipeline.Name, worker)
+				require.Equal(t, want, values[0], "pipeline %q continues %q on worker %d", pipeline.Name, counter.Name, worker)
 			}
 		}
 	}
@@ -734,8 +779,6 @@ func Test_UpdateDevices_RefusesPipelineRunTwice(t *testing.T) {
 
 	err = updateDevices(t, memory, device)
 
-	// The build refuses the second registration with no error kind, as C
-	// does.
-	require.Error(t, err)
+	require.ErrorIs(t, err, cpconfig.ErrStorageRegistered)
 	requireLeftAsFound(t, before, memory, device)
 }
