@@ -157,6 +157,37 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 	return groups, nil
 }
 
+// ModuleCounters returns a module position's counters of the names asked,
+// every counter for no names, as the cgo agent's module counter reader does.
+//
+// The read selects the module's own storage by the position's tags and
+// picks the names exactly: the counter-name patterns of the cgo reader's
+// query are not supported. Counters keep the storage's order.
+func (m *Generation) ModuleCounters(position ModulePosition, names []string) ([]Counter, error) {
+	groups, err := m.Counters([]CounterTag{
+		{Key: "device", Value: position.Device},
+		{Key: "pipeline", Value: position.Pipeline},
+		{Key: "function", Value: position.Function},
+		{Key: "chain", Value: position.Chain},
+		{Key: "module_type", Value: position.ModuleType},
+		{Key: "module_name", Value: position.ModuleName},
+		{Key: "kind", Value: "module"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var counters []Counter
+	for _, group := range groups {
+		for _, counter := range group.Counters {
+			if len(names) == 0 || slices.Contains(names, counter.Name) {
+				counters = append(counters, counter)
+			}
+		}
+	}
+	return counters, nil
+}
+
 // readStorage sets a worker's values of a storage's counters in the
 // group, adding the counters it does not hold yet. A counter whose values
 // cannot be reached reads as zeroes for the worker.

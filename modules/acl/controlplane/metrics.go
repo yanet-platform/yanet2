@@ -305,7 +305,7 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 		if counterReader, ok := m.backend.(moduleCounterReader); ok {
 			counters, err = counterReader.ModuleCounters(generation, pos, names)
 		} else {
-			counters, err = readModuleCounters(generation, pos, names)
+			counters, err = generation.ModuleCounters(pos, names)
 		}
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to read module counters: %v", err)
@@ -462,34 +462,4 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 	}
 
 	return result, nil
-}
-
-// readModuleCounters reads the module counters of the names an ACL
-// configuration holds at a position of the pinned generation.
-//
-// The read selects the storage by the position's tags only, so the names
-// are picked here.
-func readModuleCounters(generation *zone.Generation, position zone.ModulePosition, counterNames []string) ([]zone.Counter, error) {
-	groups, err := generation.Counters([]zone.CounterTag{
-		{Key: "device", Value: position.Device},
-		{Key: "pipeline", Value: position.Pipeline},
-		{Key: "function", Value: position.Function},
-		{Key: "chain", Value: position.Chain},
-		{Key: "module_type", Value: position.ModuleType},
-		{Key: "module_name", Value: position.ModuleName},
-		{Key: "kind", Value: "module"},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var counters []zone.Counter
-	for _, group := range groups {
-		for _, counter := range group.Counters {
-			if slices.Contains(counterNames, counter.Name) {
-				counters = append(counters, counter)
-			}
-		}
-	}
-	return counters, nil
 }
