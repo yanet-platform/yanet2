@@ -56,7 +56,9 @@
 // widens every block allocator's lock and moves cp_config's agent lock.
 // 54: the Rust SDK mutex's lock widened from a byte to a 32-bit word,
 // which moves the value of every mutex in a plugin's configuration.
-#define YANET_MODULE_ABI_VERSION 54
+// 55: the route-mpls configuration carries per-family destination
+// classifiers with rule maps in place of its filters.
+#define YANET_MODULE_ABI_VERSION 55
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

@@ -8,13 +8,13 @@ package croutempls
 //#include "modules/route-mpls/api/controlplane.h"
 //
 //static inline void
-//set_ip4_tunnel(struct route_mpls_nexthop *nexthop, const uint8_t *src, const uint8_t *dst) {
+//set_ip4_tunnel(struct route_mpls_nexthop_config *nexthop, const uint8_t *src, const uint8_t *dst) {
 //	memcpy(&nexthop->ip4_tunnel.src, src, 4);
 //	memcpy(&nexthop->ip4_tunnel.dst, dst, 4);
 //}
 //
 //static inline void
-//set_ip6_tunnel(struct route_mpls_nexthop *nexthop, const uint8_t *src, const uint8_t *dst) {
+//set_ip6_tunnel(struct route_mpls_nexthop_config *nexthop, const uint8_t *src, const uint8_t *dst) {
 //	memcpy(&nexthop->ip6_tunnel.src, src, 16);
 //	memcpy(&nexthop->ip6_tunnel.dst, dst, 16);
 //}
@@ -79,7 +79,7 @@ func (m *ModuleConfig) Update(rules []Rule) error {
 	cRules := make([]C.struct_route_mpls_rule, len(rules))
 
 	for idx, rule := range rules {
-		cNextHops := make([]C.struct_route_mpls_nexthop, len(rule.Nexthops))
+		cNextHops := make([]C.struct_route_mpls_nexthop_config, len(rule.Nexthops))
 
 		for jdx, nexthop := range rule.Nexthops {
 			cNextHops[jdx].weight = C.uint64_t(nexthop.Weight)
@@ -115,15 +115,23 @@ func (m *ModuleConfig) Update(rules []Rule) error {
 		cfilter.CBuildNet4s(&cRule.net4s, rule.Dst4s, pinner)
 		cfilter.CBuildNet6s(&cRule.net6s, rule.Dst6s, pinner)
 
-		pinner.Pin(&cNextHops[0])
-		cRule.nexthops = &cNextHops[0]
+		// An empty list reaches C as NULL, which refuses it.
+		if len(cNextHops) > 0 {
+			pinner.Pin(&cNextHops[0])
+			cRule.nexthops = &cNextHops[0]
+		}
 		cRule.nexthop_count = C.uint64_t(len(cNextHops))
+	}
+
+	var cRulesPtr *C.struct_route_mpls_rule
+	if len(cRules) > 0 {
+		cRulesPtr = &cRules[0]
 	}
 
 	var cErr *C.yanet_error
 	rc := C.route_mpls_module_config_update(
 		m.asRawPtr(),
-		&cRules[0],
+		cRulesPtr,
 		C.uint64_t(len(cRules)),
 		&cErr,
 	)
