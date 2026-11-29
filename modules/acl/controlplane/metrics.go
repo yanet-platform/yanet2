@@ -10,8 +10,9 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -21,11 +22,11 @@ type metricsSource interface {
 }
 
 type moduleCounterReader interface {
-	ModuleCounters(dataplaneConfig *ffi.DPConfig, position ffi.ModuleReference, counterNames []string) []ffi.CounterInfo
+	ModuleCounters(generation *zone.Generation, position zone.ModulePosition, counterNames []string) ([]zone.Counter, error)
 }
 
 type countersByTagsReader interface {
-	CountersByTags(dataplaneConfig *ffi.DPConfig, tags []ffi.CounterTag, query []string) ([]ffi.CounterGroup, error)
+	CountersByTags(generation *zone.Generation, tags []zone.CounterTag) ([]zone.CounterGroup, error)
 }
 
 // MetricsService exposes ACL module metrics over its own gRPC service.
@@ -62,16 +63,25 @@ func (m *MetricsService) GetMetricsRules(ctx context.Context, req *aclpb.GetMetr
 }
 
 // aclStructuralCounters lists the fixed ACL counters whose metrics carry no
-// "counter" label.
+// "counter" label: the counters every module registers, then the ones
+// every ACL configuration registers.
 //
-// It MUST mirror the named cases of the switch in collectDataplaneMetrics.
-// A per-rule counter is anything not in this set; the metrics read queries
+// Each MUST have a named case in the switch of collectDataplaneMetrics.
+// A per-rule counter is anything not in this set; the metrics read keeps
 // only these names, so per-rule counters are never read for metrics.
-var aclStructuralCounters = []string{
-	"acl_no_match", "acl_action_allow", "acl_action_deny", "acl_action_count",
-	"acl_action_check_state", "acl_action_create_state", "acl_action_unknown",
-	"acl_state_miss", "acl_sync_sent", "acl_sync_overflow", "rx", "tx", "drop",
-	"pending_input", "pending_output",
+var aclStructuralCounters = slices.Concat(
+	[]string{"rx", "tx", "drop", "pending_input", "pending_output"},
+	moduleCounterNames(),
+)
+
+// moduleCounterNames returns the names of the counters every ACL
+// configuration registers.
+func moduleCounterNames() []string {
+	names := make([]string, 0, len(aclshm.ModuleCounters))
+	for _, counter := range aclshm.ModuleCounters {
+		names = append(names, counter.Name)
+	}
+	return names
 }
 
 // Metrics returns ACL module metrics matching tags: per-pipeline packet
@@ -132,12 +142,7 @@ func (m *ACLService) Metrics(ctx context.Context, tags ...*commonpb.MetricTag) (
 //   - chain:     pipeline chain name
 //   - counter:   rule counter name
 func (m *ACLService) RuleMetrics(ctx context.Context, req *aclpb.GetMetricsRulesRequest) ([]*commonpb.Metric, error) {
-	dpConfig := m.backend.DPConfig()
-	if dpConfig == nil {
-		return []*commonpb.Metric{}, nil
-	}
-
-	groups, err := m.readRuleCounterGroups(ctx, dpConfig)
+	groups, err := m.readRuleCounterGroups(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
@@ -210,20 +215,27 @@ func (m *ACLService) DrainMetricsReads() {
 // The merged read carries no request selectors: every caller filters
 // the shared result on its own, so one shared-memory read of the family
 // is in flight at a time and releasing that memory is safe after the
-// drain.
-func (m *ACLService) readRuleCounterGroups(ctx context.Context, dpConfig *ffi.DPConfig) ([]ffi.CounterGroup, error) {
-	return m.ruleMetricsFlight.Do(ctx, func() ([]ffi.CounterGroup, error) {
-		if reader, ok := m.backend.(countersByTagsReader); ok {
-			return reader.CountersByTags(dpConfig, ruleCounterBaseTags(), nil)
+// drain. The read pins the dataplane's current generation and releases
+// it when done.
+func (m *ACLService) readRuleCounterGroups(ctx context.Context) ([]zone.CounterGroup, error) {
+	return m.ruleMetricsFlight.Do(ctx, func() ([]zone.CounterGroup, error) {
+		generation, err := m.backend.Pin()
+		if err != nil {
+			return nil, err
 		}
-		return dpConfig.CountersByTags(ruleCounterBaseTags(), nil)
+		defer generation.Release()
+
+		if reader, ok := m.backend.(countersByTagsReader); ok {
+			return reader.CountersByTags(generation, ruleCounterBaseTags())
+		}
+		return generation.Counters(ruleCounterBaseTags())
 	})
 }
 
 // ruleCounterBaseTags returns the fixed tag set every per-rule counter
 // read matches on: the module's own counters of the runtime kind.
-func ruleCounterBaseTags() []ffi.CounterTag {
-	return []ffi.CounterTag{
+func ruleCounterBaseTags() []zone.CounterTag {
+	return []zone.CounterTag{
 		{Key: "module_type", Value: moduleType},
 		{Key: "kind", Value: "runtime"},
 	}
@@ -250,7 +262,7 @@ func requestSelectors(req *aclpb.GetMetricsRulesRequest) [][2]string {
 	}
 }
 
-func groupLocation(tags []ffi.CounterTag) map[string]string {
+func groupLocation(tags []zone.CounterTag) map[string]string {
 	location := make(map[string]string, len(tags))
 	for _, tag := range tags {
 		location[tag.Key] = tag.Value
@@ -259,23 +271,26 @@ func groupLocation(tags []ffi.CounterTag) map[string]string {
 	return location
 }
 
+// collectDataplaneMetrics reads the structural counters of every position
+// the dataplane's current generation runs an ACL configuration at, all
+// from one pin of that generation, and the compile metadata of each
+// configuration it runs.
 func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
-	// Taken before the dataplane config, so a config deleted while the
-	// scrape runs still reports the metadata it was published with.
+	// Taken before the generation is pinned, so a config deleted while
+	// the scrape runs still reports the metadata it was published with.
 	infos := m.configInfos()
 
-	dpConfig := m.backend.DPConfig()
-	if dpConfig == nil {
-		return []*commonpb.Metric{}, nil
+	generation, err := m.backend.Pin()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to pin the dataplane configuration: %v", err)
 	}
-
-	positions := dpConfig.AllModulePositions(moduleType)
+	defer generation.Release()
 
 	names := aclStructuralCounters
 
 	result := make([]*commonpb.Metric, 0)
 	gaugesEmitted := make(map[string]struct{})
-	for pos := range positions {
+	for pos := range generation.ModulePositions(moduleType) {
 		configName := pos.ModuleName
 
 		baseLabels := []*commonpb.Label{
@@ -286,19 +301,14 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 			{Name: "chain", Value: pos.Chain},
 		}
 
-		var counters []ffi.CounterInfo
+		var counters []zone.Counter
 		if counterReader, ok := m.backend.(moduleCounterReader); ok {
-			counters = counterReader.ModuleCounters(dpConfig, pos, names)
+			counters, err = counterReader.ModuleCounters(generation, pos, names)
 		} else {
-			counters = dpConfig.ModuleCounters(
-				pos.Device,
-				pos.Pipeline,
-				pos.Function,
-				pos.Chain,
-				moduleType,
-				configName,
-				names,
-			)
+			counters, err = readModuleCounters(generation, pos, names)
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to read module counters: %v", err)
 		}
 
 		for _, counter := range counters {
@@ -332,30 +342,30 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 					commonpb.NewMetricCounter("acl_action_deny_packets", packets, baseLabels...),
 					commonpb.NewMetricCounter("acl_action_deny_bytes", bytes, baseLabels...),
 				)
-			case "acl_action_count":
+			case "acl_action_check_pass":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_count_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_count_bytes", bytes, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_check_pass_packets", packets, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_check_pass_bytes", bytes, baseLabels...),
 				)
-			case "acl_action_check_state":
+			case "acl_action_check_miss":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_check_state_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_check_state_bytes", bytes, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_check_miss_packets", packets, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_check_miss_bytes", bytes, baseLabels...),
 				)
 			case "acl_action_create_state":
 				result = append(result,
 					commonpb.NewMetricCounter("acl_action_create_state_packets", packets, baseLabels...),
 					commonpb.NewMetricCounter("acl_action_create_state_bytes", bytes, baseLabels...),
 				)
-			case "acl_action_unknown":
+			case "acl_action_invalid":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_action_unknown_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_action_unknown_bytes", bytes, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_invalid_packets", packets, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_invalid_bytes", bytes, baseLabels...),
 				)
-			case "acl_state_miss":
+			case "acl_action_non_term":
 				result = append(result,
-					commonpb.NewMetricCounter("acl_state_miss_packets", packets, baseLabels...),
-					commonpb.NewMetricCounter("acl_state_miss_bytes", bytes, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_non_term_packets", packets, baseLabels...),
+					commonpb.NewMetricCounter("acl_action_non_term_bytes", bytes, baseLabels...),
 				)
 			case "acl_sync_sent":
 				result = append(result,
@@ -452,4 +462,34 @@ func (m *ACLService) collectDataplaneMetrics() ([]*commonpb.Metric, error) {
 	}
 
 	return result, nil
+}
+
+// readModuleCounters reads the module counters of the names an ACL
+// configuration holds at a position of the pinned generation.
+//
+// The read selects the storage by the position's tags only, so the names
+// are picked here.
+func readModuleCounters(generation *zone.Generation, position zone.ModulePosition, counterNames []string) ([]zone.Counter, error) {
+	groups, err := generation.Counters([]zone.CounterTag{
+		{Key: "device", Value: position.Device},
+		{Key: "pipeline", Value: position.Pipeline},
+		{Key: "function", Value: position.Function},
+		{Key: "chain", Value: position.Chain},
+		{Key: "module_type", Value: position.ModuleType},
+		{Key: "module_name", Value: position.ModuleName},
+		{Key: "kind", Value: "module"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var counters []zone.Counter
+	for _, group := range groups {
+		for _, counter := range group.Counters {
+			if slices.Contains(counterNames, counter.Name) {
+				counters = append(counters, counter)
+			}
+		}
+	}
+	return counters, nil
 }

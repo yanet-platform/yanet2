@@ -11,8 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// FreeConfig frees an ACL configuration no generation holds, as
-// acl_module_config_free does.
+// FreeConfig frees an ACL configuration no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -34,7 +33,7 @@ func configOf(module *layout.CpModule) *layout.AclModuleConfig {
 }
 
 // destroy frees an ACL configuration's targets, filters and classifiers,
-// its header and its block, as acl_module_config_destroy does.
+// its header and its block.
 //
 // The filters go before the classifiers they join. Every free is safe on
 // a part left zeroed, so a configuration whose build failed part way takes

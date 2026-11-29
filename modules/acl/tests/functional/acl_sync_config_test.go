@@ -756,7 +756,7 @@ func setupACLFWStateSyncHarnessTopology(
 	agent, err := h.SharedMemory().AgentAttach("acl-fwstate-sync", 0, aclMemSize)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
-	return h, agent, acl.NewBackend(agent)
+	return h, agent, newBackend(t, h, agent)
 }
 
 // wireACLFWStateSyncPipeline connects the state producer directly to the state

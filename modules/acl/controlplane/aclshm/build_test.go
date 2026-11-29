@@ -21,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -368,6 +369,12 @@ func Test_NewConfig_MapsActions(t *testing.T) {
 	require.Equal(t, [8]uint64{1}, targets[1].Actions)
 }
 
+// Test_MaxActions_MatchesC verifies that the pure-Go action bound matches
+// the C per-rule storage capacity.
+func Test_MaxActions_MatchesC(t *testing.T) {
+	require.Equal(t, aclpb.MaxActions, len(layout.AclTarget{}.Actions))
+}
+
 // Test_NewConfig_EmptyRulesetHoldsNoTargets verifies that a configuration
 // without rules holds no targets, its rules registry empty.
 func Test_NewConfig_EmptyRulesetHoldsNoTargets(t *testing.T) {
@@ -449,7 +456,7 @@ func contextNames(context *layout.MemoryContext) []string {
 
 // Test_NewConfig_NamesMemoryContexts verifies that the classifiers and
 // filters of a configuration hold their memory in contexts under the
-// module's, named as the C build names them.
+// module's, named after the path and the role of each.
 func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	config := newConfig(t, newOwner(), mixedRules(), "", "")
 

@@ -51,7 +51,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -668,7 +667,7 @@ func datasetBenchSetup(b *testing.B) *datasetBenchState {
 			datasetBenchErr = err
 			return
 		}
-		backend := acl.NewBackend(agent)
+		backend := newBackend(b, harness, agent)
 
 		handle, err := backend.NewModule("dataset", rules, "", "")
 		if err != nil {
@@ -819,7 +818,7 @@ func datasetTopoBenchSetup(b *testing.B) *datasetBenchState {
 			topoBenchErr = err
 			return
 		}
-		backend := acl.NewBackend(agent)
+		backend := newBackend(b, harness, agent)
 
 		handle, err := backend.NewModule("dataset", rules, "", "")
 		if err != nil {

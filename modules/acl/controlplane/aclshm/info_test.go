@@ -14,8 +14,7 @@ import (
 
 // Test_Info_ReportsProjectionRuleCounts verifies that the info of a
 // configuration reports the rules of each projection it was built over,
-// counted over the whole ruleset as the C build counts them, whatever the
-// rules' families.
+// counted over the whole ruleset, whatever the rules' families.
 func Test_Info_ReportsProjectionRuleCounts(t *testing.T) {
 	config := newConfig(t, newOwner(), mixedRules(), "", "")
 

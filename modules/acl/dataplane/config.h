@@ -253,8 +253,8 @@ struct acl_module_config {
 	// resolved against this registry's per-worker storage.
 	uint64_t rules_registry_idx;
 
-	// Object link indices for the v4 and v6 fwtables, declared by
-	// acl_module_config_update via cp_module_link_object and resolved at
+	// Object link indices for the v4 and v6 fwtables, declared by the
+	// control plane's builder as object links and resolved at
 	// ectx build time into per-worker object_ectx entries. The
 	// ACL_OBJECT_LINK_NONE sentinel marks an absent link, and CHECK_STATE
 	// then finds no state for that family.
@@ -272,7 +272,7 @@ struct acl_module_config {
 	uint64_t filter_rule_count_ip6_udp;
 	uint64_t filter_rule_count_ip6_icmp;
 
-	// Module-level counters, registered by acl_module_config_init
+	// Module-level counters, registered by the control plane's builder
 	uint64_t no_match_counter_id;
 	uint64_t action_allow_counter_id;
 	uint64_t action_deny_counter_id;

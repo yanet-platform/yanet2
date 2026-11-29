@@ -3,11 +3,13 @@ package acl_test
 import (
 	"context"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
@@ -23,38 +25,55 @@ type spyMetricsSource struct {
 }
 
 type counterRead struct {
-	dataplaneConfig *ffi.DPConfig
-	counterNames    []string
+	generation   *zone.Generation
+	counterNames []string
 }
 
 type counterSpyBackend struct {
 	*fakeBackend
 
+	pinned       []*zone.Generation
 	counterReads []counterRead
-	counters     map[string][]ffi.CounterInfo
+	counters     map[string][]zone.Counter
 }
 
-// newCounterSpyBackend returns a backend that records bounded counter reads.
+// newCounterSpyBackend returns a backend that records its pins and bounded
+// counter reads.
 func newCounterSpyBackend(
-	dataplaneConfig *ffi.DPConfig,
-	counters map[string][]ffi.CounterInfo,
+	instance *zone.Instance,
+	counters map[string][]zone.Counter,
 ) *counterSpyBackend {
 	backend := newFakeBackend()
-	backend.dpConfig = dataplaneConfig
+	backend.instance = instance
 	return &counterSpyBackend{fakeBackend: backend, counters: counters}
+}
+
+// Pin records the generation it pins.
+func (m *counterSpyBackend) Pin() (*zone.Generation, error) {
+	generation, err := m.fakeBackend.Pin()
+	if err != nil {
+		return nil, err
+	}
+	m.pinned = append(m.pinned, generation)
+	return generation, nil
 }
 
 // ModuleCounters records the requested names before returning fixed values.
 func (m *counterSpyBackend) ModuleCounters(
-	dataplaneConfig *ffi.DPConfig,
-	position ffi.ModuleReference,
+	generation *zone.Generation,
+	position zone.ModulePosition,
 	counterNames []string,
-) []ffi.CounterInfo {
+) ([]zone.Counter, error) {
 	m.counterReads = append(m.counterReads, counterRead{
-		dataplaneConfig: dataplaneConfig,
-		counterNames:    append([]string(nil), counterNames...),
+		generation:   generation,
+		counterNames: append([]string(nil), counterNames...),
 	})
-	return append([]ffi.CounterInfo(nil), m.counters[position.ModuleName]...)
+	return append([]zone.Counter(nil), m.counters[position.ModuleName]...), nil
+}
+
+// Pinned returns the generations the backend pinned.
+func (m *counterSpyBackend) Pinned() []*zone.Generation {
+	return append([]*zone.Generation(nil), m.pinned...)
 }
 
 // CounterReads returns the counter reads observed by the backend.
@@ -75,9 +94,8 @@ func (m *spyMetricsSource) RuleMetrics(ctx context.Context, req *aclpb.GetMetric
 // verifies that an untagged scrape reads only the fixed counter set and
 // exports generic worker totals without histogram or rule metrics.
 func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
-	_, agent := newMetricsSnapshotHarness(t)
-	dataplaneConfig := agent.DPConfig()
-	backend := newCounterSpyBackend(dataplaneConfig, map[string][]ffi.CounterInfo{
+	instance := newMetricsSnapshotHarness(t)
+	backend := newCounterSpyBackend(instance, map[string][]zone.Counter{
 		"acl0": {
 			{Name: "rx", Values: [][]uint64{{1, 100}, {2, 200}}},
 			{Name: "tx", Values: [][]uint64{{3, 300}, {4, 400}}},
@@ -95,15 +113,17 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 	require.NoError(t, err)
 
 	expectedQuery := []string{
-		"acl_no_match", "acl_action_allow", "acl_action_deny", "acl_action_count",
-		"acl_action_check_state", "acl_action_create_state", "acl_action_unknown",
-		"acl_state_miss", "acl_sync_sent", "acl_sync_overflow", "rx", "tx", "drop",
-		"pending_input", "pending_output",
+		"rx", "tx", "drop", "pending_input", "pending_output", "acl_no_match",
+		"acl_action_allow", "acl_action_deny", "acl_action_check_pass",
+		"acl_action_check_miss", "acl_action_create_state", "acl_action_invalid",
+		"acl_action_non_term", "acl_sync_sent", "acl_sync_overflow",
 	}
+	pinned := backend.Pinned()
+	require.Len(t, pinned, 1)
 	reads := backend.CounterReads()
 	require.Len(t, reads, 5)
 	for _, read := range reads {
-		require.Same(t, dataplaneConfig, read.dataplaneConfig)
+		require.Same(t, pinned[0], read.generation)
 		require.Equal(t, expectedQuery, read.counterNames)
 	}
 
@@ -126,6 +146,68 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 	}
 	require.Len(t, collected, len(expectedMetrics))
 	require.Equal(t, expectedMetrics, actualMetrics)
+}
+
+// Test_ACLMetrics_QueriesRegisteredCounters verifies that the structural
+// counter read asks for exactly the counters a built configuration's
+// counter registry holds, so no registered counter goes unread and no
+// name is queried that no configuration registers.
+func Test_ACLMetrics_QueriesRegisteredCounters(t *testing.T) {
+	instance := newMetricsSnapshotHarness(t)
+	backend := newCounterSpyBackend(instance, nil)
+	service := acl.NewACLService(backend)
+
+	_, err := service.Metrics(t.Context())
+	require.NoError(t, err)
+
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	t.Cleanup(generation.Release)
+	module := generation.LookupModule("acl", "acl0")
+	require.NotNil(t, module)
+	registry := &module.CounterRegistry
+	var registered []string
+	for _, name := range unsafe.Slice(registry.Names.Get(), registry.Count) {
+		registered = append(registered, shm.String(name.Name[:]))
+	}
+
+	reads := backend.CounterReads()
+	require.NotEmpty(t, reads)
+	for _, read := range reads {
+		require.ElementsMatch(t, registered, read.counterNames)
+	}
+}
+
+// Test_ACLMetrics_ExportsActionCounters verifies that every action and
+// state counter an ACL configuration registers reaches the scrape as a
+// packets and a bytes metric.
+func Test_ACLMetrics_ExportsActionCounters(t *testing.T) {
+	names := []string{
+		"acl_no_match", "acl_action_allow", "acl_action_deny",
+		"acl_action_check_pass", "acl_action_check_miss",
+		"acl_action_create_state", "acl_action_invalid", "acl_action_non_term",
+		"acl_sync_sent",
+	}
+	counters := make([]zone.Counter, 0, len(names))
+	expected := map[string]uint64{}
+	for idx, name := range names {
+		packets := uint64(idx + 1)
+		counters = append(counters, zone.Counter{Name: name, Values: [][]uint64{{packets, 100 * packets}}})
+		expected[name+"_packets"] = packets
+		expected[name+"_bytes"] = 100 * packets
+	}
+	instance := newMetricsSnapshotHarness(t)
+	backend := newCounterSpyBackend(instance, map[string][]zone.Counter{"acl0": counters})
+	service := acl.NewACLService(backend)
+
+	collected, err := service.Metrics(t.Context())
+	require.NoError(t, err)
+
+	actual := map[string]uint64{}
+	for _, metric := range collected {
+		actual[metric.GetName()] = metric.GetCounter()
+	}
+	require.Equal(t, expected, actual)
 }
 
 // TestMetricsServiceGetMetricsForwardsTags verifies that GetMetrics forwards

@@ -63,8 +63,7 @@ type ModuleCounter struct {
 }
 
 // ModuleCounters are the counters every ACL configuration registers in its
-// module counter registry, in the order acl_module_config_init registers
-// them.
+// module counter registry, in registration order.
 var ModuleCounters = []ModuleCounter{
 	{Name: "acl_no_match", Size: 1},
 	{Name: "acl_action_allow", Size: 1},
@@ -106,8 +105,8 @@ var targetActions = map[uint32]uint64{
 	ActionLog:         layout.AclActionLog,
 }
 
-// NewConfig builds an ACL configuration of the rules in the agent's memory,
-// as acl_module_config_init does.
+// NewConfig builds an ACL configuration of the rules in the agent's
+// memory.
 //
 // The configuration matches packets against the rules, first match
 // winning, and links the fwstate maps of the names given, none for an
@@ -192,7 +191,7 @@ func checkRequest(rules []ACLRule, fw4MapName, fw6MapName string) error {
 }
 
 // compileRules compiles the rules into a configuration with its module
-// counters registered, as acl_module_compile_rules does.
+// counters registered.
 //
 // It links the devices of the rules in rule order, writes the targets and
 // their counters, builds the l2, IPv4 and IPv6 classifiers and filters
@@ -343,8 +342,8 @@ type rule struct {
 }
 
 // newRuleset converts the rules, with the indexes of their linked
-// devices, into the attributes and the projections the C build derives
-// from its rule view.
+// devices, into the attributes the classifiers compile and the projections
+// the paths select.
 func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 	set := &ruleset{Rules: make([]rule, len(rules))}
 	for _, item := range []*projection{
@@ -497,8 +496,7 @@ func (m *ruleset) Fragments(members []bool) []classify.FragmentRule {
 }
 
 // buildL2 builds the l2 classifier and filter: the device attribute over
-// the rules without networks, decoded straight into the rule map, as
-// acl_module_build_l2 and acl_module_derive_l2 do.
+// the rules without networks, decoded straight into the rule map.
 func buildL2(config *layout.AclModuleConfig, set *ruleset) error {
 	context := &config.CpModule.Entity.MemoryContext
 	device, err := classify.CompileDevice(set.Devices(set.L2.Members))
@@ -512,8 +510,7 @@ func buildL2(config *layout.AclModuleConfig, set *ruleset) error {
 	return device.Stage().Decode(set.L2.Members, &config.FilterL2.RuleMap, context, "l2:rules")
 }
 
-// buildIP4 builds the IPv4 core classifier and the plain IPv4 filter, as
-// acl_module_build_ip4_classifier and acl_module_derive_ip4 do, and
+// buildIP4 builds the IPv4 core classifier and the plain IPv4 filter, and
 // returns the core's stage the paths join onto.
 func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
 	context := &config.CpModule.Entity.MemoryContext
@@ -555,8 +552,7 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 	})
 }
 
-// buildIP6 builds the IPv6 core classifier and the plain IPv6 filter, as
-// acl_module_build_ip6_classifier and acl_module_derive_ip6 do, and
+// buildIP6 builds the IPv6 core classifier and the plain IPv6 filter, and
 // returns the core's stage the paths join onto.
 func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, error) {
 	context := &config.CpModule.Entity.MemoryContext
@@ -723,10 +719,10 @@ func paths6(config *layout.AclModuleConfig) pathTables {
 	}
 }
 
-// buildPaths builds a family's protocol paths onto its core, as
-// acl_module_build_paths does: the ports pair over the port-restricted
-// rules, the UDP, TCP and ICMP root rule tables, and the without-ports
-// tables of the vacuous port rules, each only when it has members.
+// buildPaths builds a family's protocol paths onto its core: the ports
+// pair over the port-restricted rules, the UDP, TCP and ICMP root rule
+// tables, and the without-ports tables of the vacuous port rules, each
+// only when it has members.
 func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tables pathTables) error {
 	context := &module.Entity.MemoryContext
 	name := func(role string) string { return tables.Prefix + ":" + role }

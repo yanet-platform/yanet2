@@ -185,7 +185,7 @@ func setupACLHarnessLarge(b *testing.B, devices []string) (*dataplaneut.Harness,
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
+	backend := newBackend(b, h, agent)
 	return h, agent, backend
 }
 

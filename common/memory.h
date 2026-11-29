@@ -166,8 +166,8 @@ memory_bfree(struct memory_context *context, void *block, size_t size) {
 	}
 // Verified reproducing: gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, release
 // build flags (-O2 -g -Wall -Wextra -Werror -march=haswell -fPIC), e.g.
-// modules/acl/api/controlplane.c inlining memory_bfree into
-// acl_module_config_free. context is derived from a relative offset
+// the former C ACL builder inlining memory_bfree into its configuration
+// free. context is derived from a relative offset
 // pointer (ADDR_OF) at every caller. GCC compiles the theoretical,
 // architecturally-unreachable branch where the stored offset is exactly 0
 // (ADDR_OF's own NULL case), folds it into a literal near-null address,

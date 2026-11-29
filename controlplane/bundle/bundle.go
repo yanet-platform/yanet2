@@ -174,7 +174,11 @@ func buildServices(
 			Name:       "acl module",
 			Configured: modulesCfg.ACL.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return acl.NewACLModule(modulesCfg.ACL.Unwrap(), acl.WithModuleLog(log))
+				return acl.NewACLModule(
+					modulesCfg.ACL.Unwrap(),
+					acl.WithModuleLog(log),
+					acl.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
