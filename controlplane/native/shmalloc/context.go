@@ -3,6 +3,7 @@
 package shmalloc
 
 import (
+	"math/bits"
 	"sync/atomic"
 	"unsafe"
 
@@ -170,6 +171,43 @@ func FreeArray[T any](context *layout.MemoryContext, array []T) {
 		return
 	}
 	ContextFree(context, unsafe.Pointer(&array[0]), unsafe.Sizeof(array[0])*uintptr(len(array)))
+}
+
+// ExpandArray makes room for one more item at the end of an array that
+// grows by doubling, as mem_array_expand_exp does, and reports whether it
+// did.
+//
+// An array of no items, or of a power of two of them, is full: it moves to
+// a block of twice its items, or of one item when it has none, keeping its
+// items, and the array then names the new block. The count grows by one. A
+// growth no free block serves leaves the array and the count as they were.
+func ExpandArray[T any](context *layout.MemoryContext, array **T, count *uint64) bool {
+	if *count&(*count-1) == 0 {
+		itemSize := unsafe.Sizeof(**array)
+		oldSize := itemSize * uintptr(*count)
+		newSize := 2 * oldSize
+		if newSize == 0 {
+			newSize = itemSize
+		}
+		moved := ContextRealloc(context, unsafe.Pointer(*array), oldSize, newSize)
+		if moved == nil {
+			return false
+		}
+		*array = (*T)(moved)
+	}
+	*count++
+	return true
+}
+
+// FreeExpArray returns an array ExpandArray grew to a context at the
+// capacity it grew to, the power of two its count reached, as
+// mem_array_free_exp does; an array of no items is ignored.
+func FreeExpArray[T any](context *layout.MemoryContext, array *T, count uint64) {
+	if count == 0 {
+		return
+	}
+	capacity := uint64(1) << bits.Len64(count-1)
+	ContextFree(context, unsafe.Pointer(array), unsafe.Sizeof(*array)*uintptr(capacity))
 }
 
 // AllocNode allocates a T followed by tail bytes from a context, holding

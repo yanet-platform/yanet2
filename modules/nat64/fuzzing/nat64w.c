@@ -5,25 +5,49 @@
 #include <rte_ip.h>
 #include <rte_mbuf.h>
 
-#include "modules/nat64/api/nat64cp.h"
+#include "modules/nat64/dataplane/config.h"
 #include "modules/nat64/dataplane/nat64dp.h"
+
+#include "common/lpm.h"
+#include "common/memory.h"
+#include "common/memory_address.h"
+#include "common/strutils.h"
 
 #include "lib/fuzzing/fuzzing.h"
 
 static struct fuzzing_params fuzz_params = {0};
 
-static int
-nat64_test_config(struct cp_module **cp_module) {
-	struct nat64_module_config *config =
-		(struct nat64_module_config *)memory_balloc(
-			&fuzz_params.mctx, sizeof(struct nat64_module_config)
-		);
+// The IPv6 prefix 2001:db8::/96 the mappings synthesize addresses in.
+static const uint8_t fuzz_prefix[12] = {0x20, 0x01, 0x0d, 0xb8};
 
-	if (!config) {
+// The mappings of 198.51.100.1-4 to 2001:db8::4 down to 2001:db8::1.
+static const struct {
+	uint8_t ip4[4];
+	uint8_t ip6[16];
+} fuzz_mappings[] = {
+	{{198, 51, 100, 1}, {0x20, 0x01, 0x0d, 0xb8, [15] = 4}},
+	{{198, 51, 100, 2}, {0x20, 0x01, 0x0d, 0xb8, [15] = 3}},
+	{{198, 51, 100, 3}, {0x20, 0x01, 0x0d, 0xb8, [15] = 2}},
+	{{198, 51, 100, 4}, {0x20, 0x01, 0x0d, 0xb8, [15] = 1}},
+};
+
+#define FUZZ_MAPPING_COUNT (sizeof(fuzz_mappings) / sizeof(fuzz_mappings[0]))
+
+/*
+ * Builds the configuration the target translates by, as the control plane
+ * lays it out: the prefix and the mappings in arrays of the capacity their
+ * growth reaches, both found through their prefix trees.
+ *
+ * A failure leaves the memory to the process, which exits.
+ */
+static int
+nat64_fuzz_config(struct cp_module **cp_module) {
+	struct nat64_module_config *config =
+		memory_balloc(&fuzz_params.mctx, sizeof(*config));
+	if (config == NULL) {
 		return -ENOMEM;
 	}
-
-	// Initialize cp_module fields
+	memset(config, 0, sizeof(*config));
 	strtcpy(config->cp_module.name,
 		"nat64_test",
 		sizeof(config->cp_module.name));
@@ -32,108 +56,67 @@ nat64_test_config(struct cp_module **cp_module) {
 		&fuzz_params.mctx,
 		"nat64_test"
 	);
-
-	config->cp_module.dp_module_idx = 0;
-	config->cp_module.entity.agent = NULL;
-	config->mappings.count = 0;
-	config->mappings.list = NULL;
-	config->prefixes.prefixes = NULL;
-	config->prefixes.count = 0;
 	config->mtu.ipv4 = 1450;
 	config->mtu.ipv6 = 1280;
 
 	struct memory_context *memory_context =
 		&config->cp_module.entity.memory_context;
-	if (lpm_init(&config->mappings.v4_to_v6, memory_context, "v4_to_v6")) {
-		goto error_config;
-	}
-	if (lpm_init(&config->mappings.v6_to_v4, memory_context, "v6_to_v4")) {
-		goto error_lpm_v4;
-	}
-	if (lpm_init(
+	if (lpm_init(&config->mappings.v4_to_v6, memory_context, "v4_to_v6") ||
+	    lpm_init(&config->mappings.v6_to_v4, memory_context, "v6_to_v4") ||
+	    lpm_init(
 		    &config->prefixes.v6_prefixes, memory_context, "v6_prefixes"
 	    )) {
-		goto error_lpm_v6;
+		return -ENOMEM;
 	}
 
-	// Add prefix
-	uint8_t pfx[12] = {0x20, 0x01, 0x0d, 0xb8, [11] = 0x00};
-	if (nat64_module_config_add_prefix((struct cp_module *)config, pfx) <
-	    0) {
-		goto error_lpm_prefixes;
+	struct nat64_prefix *prefixes =
+		memory_balloc(memory_context, sizeof(*prefixes));
+	struct ip4to6 *mappings = memory_balloc(
+		memory_context, FUZZ_MAPPING_COUNT * sizeof(*mappings)
+	);
+	if (prefixes == NULL || mappings == NULL) {
+		return -ENOMEM;
 	}
 
-	struct mapping_item {
-		uint32_t ip4;
-		uint32_t ip6[4];
-	} mappings[] = {
-		{
-			.ip4 = RTE_BE32(0xC6336401U), // 198.51.100.1
-			.ip6 = {RTE_BE32(0x20010DB8U), 0, 0, RTE_BE32(0x4U)},
-		},
-		{
-			.ip4 = RTE_BE32(0xC6336402U), // 198.51.100.2
-			.ip6 = {RTE_BE32(0x20010DB8U), 0, 0, RTE_BE32(0x3U)},
-		},
-		{
-			.ip4 = RTE_BE32(0xC6336403U), // 198.51.100.3
-			.ip6 = {RTE_BE32(0x20010DB8U), 0, 0, RTE_BE32(0x2U)},
-		},
-		{
-			.ip4 = RTE_BE32(0xC6336404U), // 198.51.100.4
-			.ip6 = {RTE_BE32(0x20010DB8U), 0, 0, RTE_BE32(0x1U)},
-		},
-	};
+	memcpy(prefixes[0].prefix, fuzz_prefix, sizeof(fuzz_prefix));
+	SET_OFFSET_OF(&config->prefixes.prefixes, prefixes);
+	config->prefixes.count = 1;
+	if (lpm_insert(
+		    &config->prefixes.v6_prefixes,
+		    sizeof(fuzz_prefix),
+		    fuzz_prefix,
+		    fuzz_prefix,
+		    0
+	    )) {
+		return -ENOMEM;
+	}
 
-	// Add mappings
-	for (uint32_t i = 0; i < 4; i++) {
-		if (nat64_module_config_add_mapping(
-			    (struct cp_module *)config,
-			    mappings[i].ip4,
-			    (uint8_t *)mappings[i].ip6,
-			    0
-		    ) < 0) {
-			goto error_mappings;
+	for (uint32_t idx = 0; idx < FUZZ_MAPPING_COUNT; idx++) {
+		mappings[idx] = (struct ip4to6){.prefix_index = 0};
+		memcpy(&mappings[idx].ip4, fuzz_mappings[idx].ip4, 4);
+		memcpy(mappings[idx].ip6, fuzz_mappings[idx].ip6, 16);
+		if (lpm_insert(
+			    &config->mappings.v6_to_v4,
+			    16,
+			    fuzz_mappings[idx].ip6,
+			    fuzz_mappings[idx].ip6,
+			    idx
+		    ) ||
+		    lpm_insert(
+			    &config->mappings.v4_to_v6,
+			    4,
+			    fuzz_mappings[idx].ip4,
+			    fuzz_mappings[idx].ip4,
+			    idx
+		    )) {
+			return -ENOMEM;
 		}
 	}
+	SET_OFFSET_OF(&config->mappings.list, mappings);
+	config->mappings.count = FUZZ_MAPPING_COUNT;
 
-	*cp_module = (struct cp_module *)config;
+	*cp_module = &config->cp_module;
 	return 0;
-
-error_mappings:
-	if (config->mappings.list) {
-		memory_bfree(
-			&config->cp_module.entity.memory_context,
-			config->mappings.list,
-			sizeof(struct ip4to6) * config->mappings.count
-		);
-	}
-	if (config->prefixes.prefixes) {
-		memory_bfree(
-			&config->cp_module.entity.memory_context,
-			config->prefixes.prefixes,
-			sizeof(struct nat64_prefix) * config->prefixes.count
-		);
-	}
-
-error_lpm_prefixes:
-	lpm_free(&config->prefixes.v6_prefixes);
-
-error_lpm_v6:
-	lpm_free(&config->mappings.v6_to_v4);
-
-error_lpm_v4:
-	lpm_free(&config->mappings.v4_to_v6);
-
-error_config:
-	if (config) {
-		memory_bfree(
-			&fuzz_params.mctx,
-			config,
-			sizeof(struct nat64_module_config)
-		);
-	}
-	return -EINVAL;
 }
 
 static int
@@ -144,7 +127,7 @@ fuzz_setup() {
 		return EXIT_FAILURE;
 	}
 
-	return nat64_test_config(&fuzz_params.cp_module);
+	return nat64_fuzz_config(&fuzz_params.cp_module);
 }
 
 RTE_LOG_REGISTER_DEFAULT(nat64test_logtype, EMERG);

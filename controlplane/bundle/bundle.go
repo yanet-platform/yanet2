@@ -172,7 +172,11 @@ func buildServices(
 			Name:       "nat64 module",
 			Configured: modulesCfg.NAT64.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return nat64.NewNAT64Module(modulesCfg.NAT64.Unwrap(), nat64.WithLog(log))
+				return nat64.NewNAT64Module(
+					modulesCfg.NAT64.Unwrap(),
+					nat64.WithLog(log),
+					nat64.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

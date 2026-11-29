@@ -28,6 +28,7 @@
 #include "modules/decap/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
+#include "modules/nat64/dataplane/config.h"
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
 
