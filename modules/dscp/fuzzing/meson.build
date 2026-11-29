@@ -5,7 +5,6 @@ fuzzing_targets += {
     'deps': [
       lib_packet_dp_dep,
       lib_dscp_dp_dep,
-      lib_dscp_cp_dep,
     ],
   }
 }
