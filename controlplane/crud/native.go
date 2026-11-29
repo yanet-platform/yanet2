@@ -9,8 +9,7 @@ import (
 )
 
 // nativeKinds pairs the refusals of the native control plane with the
-// kinds the cgo one tags the same refusals with, which the statuses of a
-// service map.
+// kinds the services report them as, which the statuses of a service map.
 var nativeKinds = []struct {
 	Refusal error
 	Kind    error
@@ -20,14 +19,17 @@ var nativeKinds = []struct {
 	{cpconfig.ErrRepeated, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingObject, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingModule, cerrors.FailedPrecondition},
+	{cpconfig.ErrMissingPipeline, cerrors.FailedPrecondition},
+	{cpconfig.ErrTopologyDevice, cerrors.FailedPrecondition},
 	{cpconfig.ErrObjectLinked, cerrors.Busy},
 	{cpconfig.ErrInvalidName, cerrors.InvalidArgument},
+	{cpconfig.ErrInvalidWeight, cerrors.InvalidArgument},
 	{cpconfig.ErrStillReferenced, cerrors.ErrStillReferenced},
 	{shmalloc.ErrNoMemory, cerrors.ResourceExhausted},
 }
 
 // NativeError tags a refusal of the native control plane with the kind
-// the cgo control plane reports for it.
+// the services report it as.
 //
 // The refusals of a module's own builder that mean a wrong request are
 // given as invalid and report an invalid argument. Any other error passes

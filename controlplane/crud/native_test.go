@@ -14,8 +14,7 @@ import (
 )
 
 // Test_NativeError_TagsKind verifies that a native refusal, wrapped or not,
-// matches the kind the cgo control plane reports for it and still matches
-// itself.
+// matches the kind the services report it as and still matches itself.
 func Test_NativeError_TagsKind(t *testing.T) {
 	errInvalidRule := errors.New("invalid rule")
 	cases := []struct {
@@ -28,8 +27,11 @@ func Test_NativeError_TagsKind(t *testing.T) {
 		{name: "repeated config", refusal: cpconfig.ErrRepeated, kind: cerrors.FailedPrecondition},
 		{name: "missing linked object", refusal: cpconfig.ErrMissingObject, kind: cerrors.FailedPrecondition},
 		{name: "missing chained module", refusal: cpconfig.ErrMissingModule, kind: cerrors.FailedPrecondition},
+		{name: "missing device pipeline", refusal: cpconfig.ErrMissingPipeline, kind: cerrors.FailedPrecondition},
+		{name: "topology device", refusal: cpconfig.ErrTopologyDevice, kind: cerrors.FailedPrecondition},
 		{name: "object a published module links", refusal: cpconfig.ErrObjectLinked, kind: cerrors.Busy},
 		{name: "invalid name", refusal: cpconfig.ErrInvalidName, kind: cerrors.InvalidArgument},
+		{name: "device pipeline weight past the bound", refusal: cpconfig.ErrInvalidWeight, kind: cerrors.InvalidArgument},
 		{name: "still referenced", refusal: cpconfig.ErrStillReferenced, kind: cerrors.ErrStillReferenced},
 		{name: "memory exhausted", refusal: shmalloc.ErrNoMemory, kind: cerrors.ResourceExhausted},
 		{name: "module's own invalid argument", refusal: errInvalidRule, kind: cerrors.InvalidArgument},

@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -129,6 +131,24 @@ func Test_UpdateFunctions_RefusesMissingModule(t *testing.T) {
 	})
 
 	require.ErrorIs(t, err, cpconfig.ErrMissingModule)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
+}
+
+// Test_UpdateFunctions_RefusesWeightSumPastBound verifies that a function
+// whose chains each weigh within the bound but sum past it is refused by
+// the contexts' build as an invalid argument, publishing nothing and
+// taking nothing.
+func Test_UpdateFunctions_RefusesWeightSumPastBound(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+
+	err := updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name:   "drop",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("heavy", 40000, "a"), chainOf("light", 40000, "b")},
+	})
+
+	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
+	require.ErrorIs(t, crud.NativeError(err), cerrors.InvalidArgument)
 	requireLeftAsFound[*layout.CpModule](t, before, memory)
 }
 

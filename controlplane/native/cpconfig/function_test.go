@@ -69,5 +69,5 @@ func Test_UpdateFunctions_RefusesWeightPastBound(t *testing.T) {
 
 	err := cpconfig.UpdateFunctions(&zone.Instance{}, []cpconfig.FunctionConfig{function})
 
-	require.ErrorContains(t, err, "weighs 65536")
+	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
 }

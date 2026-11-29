@@ -282,7 +282,7 @@ func (m *build) entry(
 	sum := uint64(0)
 	for idx := range named {
 		if named[idx].Weight > maxWeightSum-sum {
-			return nil, fmt.Errorf("device %q: pipeline weights sum past %d", path.Device, maxWeightSum)
+			return nil, fmt.Errorf("%w: device %q: pipeline weights sum past %d", ErrInvalidWeight, path.Device, maxWeightSum)
 		}
 		sum += named[idx].Weight
 	}
@@ -396,7 +396,7 @@ func (m *build) function(
 	sum := uint64(0)
 	for idx := range weighted {
 		if weighted[idx].Weight > maxWeightSum-sum {
-			return nil, fmt.Errorf("function %q: chain weights sum past %d", path.Function, maxWeightSum)
+			return nil, fmt.Errorf("%w: function %q: chain weights sum past %d", ErrInvalidWeight, path.Function, maxWeightSum)
 		}
 		sum += weighted[idx].Weight
 	}

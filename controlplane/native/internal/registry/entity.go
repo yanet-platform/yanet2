@@ -126,6 +126,44 @@ func LookupObject(objects *layout.CpObjectRegistry, objectType, name string) *la
 	return Container[layout.CpObject](Item(&objects.EntityRegistry.Registry, index), 0)
 }
 
+// DeviceKeyHash hashes a device's type and name as the device registry's
+// index does.
+func DeviceKeyHash(deviceType, name string) uint64 {
+	return HashNamePair(
+		FieldKey(name, len(layout.CpDevice{}.Name)),
+		FieldKey(deviceType, len(layout.CpDevice{}.Type)),
+	)
+}
+
+// DeviceMatch matches the device of a type and name.
+func DeviceMatch(deviceType, name string) Match {
+	return func(item *layout.RegistryItem) bool {
+		device := Container[layout.CpDevice](item, 0)
+		return shm.Equal(device.Name[:], FieldKey(name, len(device.Name))) &&
+			shm.Equal(device.Type[:], FieldKey(deviceType, len(device.Type)))
+	}
+}
+
+// DeviceNameMatch matches a device of a name, whatever its type, as
+// cp_device_registry_name_cmp does.
+func DeviceNameMatch(name string) Match {
+	return func(item *layout.RegistryItem) bool {
+		device := Container[layout.CpDevice](item, 0)
+		return shm.Equal(device.Name[:], FieldKey(name, len(device.Name)))
+	}
+}
+
+// LookupDevice returns the device of a type and name in the registry, or
+// nil, as cp_device_registry_lookup does.
+func LookupDevice(devices *layout.CpDeviceRegistry, deviceType, name string) *layout.CpDevice {
+	entities := &devices.EntityRegistry.Registry
+	index, found := Lookup(entities, DeviceKeyHash(deviceType, name), DeviceMatch(deviceType, name))
+	if !found {
+		return nil
+	}
+	return Container[layout.CpDevice](Item(entities, index), 0)
+}
+
 // CopyEntities copies an entity registry and counts each copied item
 // into its agent's loaded entities, as cp_entity_registry_copy does.
 func CopyEntities(context *layout.MemoryContext, hash ItemHash, fresh, old *layout.CpEntityRegistry) bool {
@@ -164,6 +202,23 @@ func ReplaceEntity(
 	if old != nil {
 		countOwner(old, -1)
 	}
+	return true
+}
+
+// DeleteScannedEntity deletes the first item that matches, in slot order,
+// and drops the loaded-entity count of its agent.
+//
+// It is cp_entity_registry_replace's delete for a match the index is not
+// built on, which finds the item by a scan of the slots. It fails when no
+// item matches.
+func DeleteScannedEntity(registry *layout.CpEntityRegistry, hash ItemHash, match Match) bool {
+	index, found := Scan(&registry.Registry, match)
+	if !found {
+		return false
+	}
+	old := Item(&registry.Registry, index)
+	put(&registry.Registry, hash, index, nil, nil)
+	countOwner(old, -1)
 	return true
 }
 
