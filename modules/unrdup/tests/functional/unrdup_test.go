@@ -2,6 +2,7 @@ package unrdup_test
 
 import (
 	"cmp"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"strings"
@@ -677,4 +678,552 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Output, 1, "the published configuration still clones")
 	require.Len(t, result.Drop, 1, "the published configuration still consumes the error")
+}
+
+// The addresses the frames of the dataplane cases carry.
+var (
+	errorVIP6    = netip.MustParseAddr("2001:db8::1")
+	unservedVIP  = netip.MustParseAddr("192.0.2.9")
+	errorClient4 = netip.MustParseAddr("198.51.100.7")
+	errorClient6 = netip.MustParseAddr("2001:db8::7")
+	errorRouter4 = netip.MustParseAddr("203.0.113.1")
+	errorRouter6 = netip.MustParseAddr("fe80::1")
+	tunnelSource = netip.MustParseAddr("10.0.0.1")
+)
+
+// The lengths of the headers the dataplane cases build frames of by hand,
+// and where each header starts in an ICMP error.
+const (
+	ipv4HeaderLen = 20
+	ipv6HeaderLen = 40
+	icmpHeaderLen = 8
+	extensionLen  = 8
+
+	outer4At = etherHeaderLen
+	inner4At = etherHeaderLen + ipv4HeaderLen + icmpHeaderLen
+	inner6At = etherHeaderLen + ipv6HeaderLen + icmpHeaderLen
+)
+
+// How much of the offending packet an ICMP error quotes: its IP header and
+// its ports, its IP header alone, or part of an IPv4 header.
+const (
+	quoted4Full      = ipv4HeaderLen + 4
+	quoted4NoPorts   = ipv4HeaderLen
+	quoted4PartialIP = 12
+	quoted6Full      = ipv6HeaderLen + 4
+	quoted6NoPorts   = ipv6HeaderLen
+	quoted6FullExt   = quoted6Full + extensionLen
+)
+
+// The IP protocol numbers and ICMP types the dataplane cases use.
+const (
+	protoICMP         = 1
+	protoIPv6         = 41
+	protoHopOptions   = 0
+	protoAuthHeader   = 51
+	protoICMPv6       = 58
+	protoDestOptions  = 60
+	icmpDestUnreach   = 3
+	icmpEcho          = 8
+	icmp6PacketTooBig = 2
+)
+
+// quotedPacketLength is the length the IP header of a quoted packet
+// declares, more than any error quotes, as of a full-sized packet.
+const quotedPacketLength = 1400
+
+// quotedError is an ICMP error a router sends the VIP of its family about
+// a packet from the source address and port to the client.
+type quotedError struct {
+	Type   uint8
+	Source netip.Addr
+	Proto  uint8
+	Port   uint16
+	// Quoted is the count of the offending packet's bytes the error
+	// carries.
+	Quoted int
+	// Extension puts a destination options header before an IPv6
+	// packet's transport.
+	Extension bool
+}
+
+// frame returns the error as an Ethernet frame from the router of the
+// source's family to the VIP of that family.
+func (m quotedError) frame() []byte {
+	if m.Source.Is4() {
+		quote := make([]byte, quoted4Full)
+		quote[0] = 0x45
+		binary.BigEndian.PutUint16(quote[2:], quotedPacketLength)
+		quote[8] = 64
+		quote[9] = m.Proto
+		copy(quote[12:], m.Source.AsSlice())
+		copy(quote[16:], errorClient4.AsSlice())
+		binary.BigEndian.PutUint16(quote[ipv4HeaderLen:], m.Port)
+		icmp := append([]byte{m.Type, 0, 0, 0, 0, 0, 0, 0}, quote[:m.Quoted]...)
+		return ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(errorRouter4, vip, protoICMP, icmp))
+	}
+
+	quote := make([]byte, quoted6FullExt)
+	quote[0] = 0x60
+	binary.BigEndian.PutUint16(quote[4:], quotedPacketLength-ipv6HeaderLen)
+	quote[6] = m.Proto
+	quote[7] = 64
+	copy(quote[8:], m.Source.AsSlice())
+	copy(quote[24:], errorClient6.AsSlice())
+	transport := ipv6HeaderLen
+	if m.Extension {
+		quote[6] = protoDestOptions
+		quote[ipv6HeaderLen] = m.Proto
+		transport += extensionLen
+	}
+	binary.BigEndian.PutUint16(quote[transport:], m.Port)
+	icmp := append([]byte{m.Type, 0, 0, 0, 0, 0, 0, 0}, quote[:m.Quoted]...)
+	return ethernetFrame(layers.EthernetTypeIPv6, ipv6Packet(errorRouter6, errorVIP6, protoICMPv6, icmp))
+}
+
+// ethernetFrame returns the payload behind an Ethernet header of the type.
+func ethernetFrame(etherType layers.EthernetType, payload []byte) []byte {
+	frame := make([]byte, etherHeaderLen, etherHeaderLen+len(payload))
+	binary.BigEndian.PutUint16(frame[12:], uint16(etherType))
+	return append(frame, payload...)
+}
+
+// ipv4Packet returns the payload behind an IPv4 header of the protocol
+// between the addresses, with its length and checksum set.
+func ipv4Packet(src, dst netip.Addr, proto uint8, payload []byte) []byte {
+	header := make([]byte, ipv4HeaderLen, ipv4HeaderLen+len(payload))
+	header[0] = 0x45
+	binary.BigEndian.PutUint16(header[2:], uint16(ipv4HeaderLen+len(payload)))
+	header[8] = 64
+	header[9] = proto
+	copy(header[12:], src.AsSlice())
+	copy(header[16:], dst.AsSlice())
+	var sum uint32
+	for idx := 0; idx < ipv4HeaderLen; idx += 2 {
+		sum += uint32(binary.BigEndian.Uint16(header[idx:]))
+	}
+	for sum > 0xffff {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(header[10:], ^uint16(sum))
+	return append(header, payload...)
+}
+
+// ipv6Packet returns the payload behind an IPv6 header of the next header
+// between the addresses, with its payload length set.
+func ipv6Packet(src, dst netip.Addr, next uint8, payload []byte) []byte {
+	header := make([]byte, ipv6HeaderLen, ipv6HeaderLen+len(payload))
+	header[0] = 0x60
+	binary.BigEndian.PutUint16(header[4:], uint16(len(payload)))
+	header[6] = next
+	header[7] = 64
+	copy(header[8:], src.AsSlice())
+	copy(header[24:], dst.AsSlice())
+	return append(header, payload...)
+}
+
+// servedError returns the error quoting the whole IP header and the ports
+// of a TCP packet from the service port of the IPv4 VIP.
+func servedError() quotedError {
+	return quotedError{Type: icmpDestUnreach, Source: vip, Proto: ipprotoTCP, Port: servicePort, Quoted: quoted4Full}
+}
+
+// servedError6 returns the error quoting the whole IP header and the ports
+// of a TCP packet from the service port of the IPv6 VIP.
+func servedError6() quotedError {
+	return quotedError{Type: icmp6PacketTooBig, Source: errorVIP6, Proto: ipprotoTCP, Port: servicePort, Quoted: quoted6Full}
+}
+
+// errorCase is the configuration a dataplane case runs on.
+//
+// An IPv4 and an IPv6 VIP each serve the service port over TCP to the
+// first Peers of the IPv4 and the IPv6 peer. The IPv4 source has the
+// prefix length Bits4, a whole address when zero; the IPv6 source is set
+// when Source6 asks for it.
+type errorCase struct {
+	Peers   int
+	Bits4   int
+	Source6 bool
+}
+
+// setup returns a harness running unrdup over the case's configuration.
+func (m errorCase) setup(t *testing.T) *dataplaneut.Harness {
+	t.Helper()
+
+	sources := []xnetip.Network{mustNetwork(netip.PrefixFrom(tunnelSource, cmp.Or(m.Bits4, 32)))}
+	if m.Source6 {
+		sources = append(sources, mustNetwork(sourceV6))
+	}
+	peers := []netip.Addr{peerV4, peerV6}[:m.Peers]
+	endpoints := []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}}
+
+	return setupServices(t, sources, []unrdupshm.Service{
+		{VIP: vip, Peers: peers, Endpoints: endpoints},
+		{VIP: errorVIP6, Peers: peers, Endpoints: endpoints},
+	})
+}
+
+// runFrame runs one round of the frame and returns what it put out and
+// dropped.
+func runFrame(t *testing.T, harness *dataplaneut.Harness, frame []byte) *dataplaneut.FrameResult {
+	t.Helper()
+
+	result, err := harness.HandleFramesOnDevice(0, 0, frame)
+	require.NoError(t, err)
+	return result
+}
+
+// moduleCounters returns the values of the unrdup module counters by
+// name, as the worker counted them.
+func moduleCounters(harness *dataplaneut.Harness) map[string][]uint64 {
+	return dataplaneut.ValueCounters(harness.SharedMemory().DPConfig(0).ModuleCounters(
+		deviceName, configName, configName, configName+"_chain", "unrdup", configName, nil,
+	))
+}
+
+// Test_Unrdup_ConsumesServedErrors verifies that an ICMP error quoting a
+// served endpoint of a service without peers is consumed, cloned nowhere.
+func Test_Unrdup_ConsumesServedErrors(t *testing.T) {
+	withExtension := servedError6()
+	withExtension.Extension = true
+	withExtension.Quoted = quoted6FullExt
+	cases := []struct {
+		name   string
+		quoted quotedError
+	}{
+		{name: "ipv4 error", quoted: servedError()},
+		{name: "ipv6 error", quoted: servedError6()},
+		{name: "ipv6 error quoting an extension header", quoted: withExtension},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+
+			result := runFrame(t, harness, tc.quoted.frame())
+
+			require.Empty(t, result.Output, "nothing goes out")
+			require.Len(t, result.Drop, 1, "the error is consumed")
+		})
+	}
+}
+
+// Test_Unrdup_PassesWhatItDoesNotRedistribute verifies that a packet the
+// module does not redistribute travels on untouched.
+//
+// Such a packet is no ICMP error, or an error the module cannot read, that
+// quotes no served endpoint or is not addressed to the VIP it quotes.
+func Test_Unrdup_PassesWhatItDoesNotRedistribute(t *testing.T) {
+	// with returns the error with a change made to it.
+	with := func(quoted quotedError, change func(*quotedError)) quotedError {
+		change(&quoted)
+		return quoted
+	}
+	// patched returns the frame of the error with a change made to its
+	// bytes.
+	patched := func(quoted quotedError, patch func([]byte)) []byte {
+		frame := quoted.frame()
+		patch(frame)
+		return frame
+	}
+	served6Ext := with(servedError6(), func(quoted *quotedError) {
+		quoted.Extension = true
+		quoted.Quoted = quoted6FullExt
+	})
+	cases := []struct {
+		name  string
+		frame []byte
+	}{
+		{
+			name:  "not icmp",
+			frame: ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(errorClient4, vip, ipprotoTCP, make([]byte, 20))),
+		},
+		{name: "informational icmp", frame: with(servedError(), func(quoted *quotedError) { quoted.Type = icmpEcho }).frame()},
+		{name: "vip without a service", frame: with(servedError(), func(quoted *quotedError) { quoted.Source = unservedVIP }).frame()},
+		{name: "port without a service", frame: with(servedError(), func(quoted *quotedError) { quoted.Port = unservedPort }).frame()},
+		{name: "transport the port is not served over", frame: with(servedError(), func(quoted *quotedError) { quoted.Proto = ipprotoUDP }).frame()},
+		{name: "quoted packet of no transport", frame: with(servedError(), func(quoted *quotedError) { quoted.Proto = protoICMP }).frame()},
+		{name: "quote ending before the ports", frame: with(servedError(), func(quoted *quotedError) { quoted.Quoted = quoted4NoPorts }).frame()},
+		{name: "quote ending inside the ip header", frame: with(servedError(), func(quoted *quotedError) { quoted.Quoted = quoted4PartialIP }).frame()},
+		{name: "error quoting nothing", frame: with(servedError(), func(quoted *quotedError) { quoted.Quoted = 0 }).frame()},
+		{
+			name:  "icmpv6 over ipv4",
+			frame: patched(servedError(), func(frame []byte) { frame[outer4At+9] = protoICMPv6 }),
+		},
+		{
+			name:  "later fragment of the error",
+			frame: patched(servedError(), func(frame []byte) { binary.BigEndian.PutUint16(frame[outer4At+6:], 1) }),
+		},
+		{
+			name:  "first fragment of the error",
+			frame: patched(servedError(), func(frame []byte) { frame[outer4At+6] = 0x20 }),
+		},
+		{
+			name:  "quoted later fragment",
+			frame: patched(servedError(), func(frame []byte) { binary.BigEndian.PutUint16(frame[inner4At+6:], 1) }),
+		},
+		{
+			name:  "quoted packet of another ip version",
+			frame: patched(servedError(), func(frame []byte) { frame[inner4At] = 0x65 }),
+		},
+		{
+			name:  "quoted packet declaring no bytes past its ip header",
+			frame: patched(servedError(), func(frame []byte) { binary.BigEndian.PutUint16(frame[inner4At+2:], ipv4HeaderLen) }),
+		},
+		{
+			name:  "quoted packet declaring a transport shorter than its header",
+			frame: patched(servedError(), func(frame []byte) { binary.BigEndian.PutUint16(frame[inner4At+2:], ipv4HeaderLen+2) }),
+		},
+		{
+			name:  "error of another ip version",
+			frame: patched(servedError(), func(frame []byte) { frame[outer4At] = 0x65 }),
+		},
+		{
+			name: "error declaring an end before the quoted ports",
+			frame: patched(servedError(), func(frame []byte) {
+				binary.BigEndian.PutUint16(frame[outer4At+2:], ipv4HeaderLen+icmpHeaderLen+quoted4NoPorts)
+			}),
+		},
+		{
+			name:  "quoted authentication header shorter than its minimum",
+			frame: patched(served6Ext, func(frame []byte) { frame[inner6At+6] = protoAuthHeader }),
+		},
+		{
+			name:  "error addressed away from the vip it quotes",
+			frame: patched(servedError(), func(frame []byte) { copy(frame[outer4At+16:], unservedVIP.AsSlice()) }),
+		},
+		{
+			name:  "quoted ip header shorter than its minimum",
+			frame: patched(servedError(), func(frame []byte) { frame[inner4At] = 0x44 }),
+		},
+		{name: "ipv6 quote ending before the ports", frame: with(servedError6(), func(quoted *quotedError) { quoted.Quoted = quoted6NoPorts }).frame()},
+		{
+			name: "ipv6 quote ending inside the extension header",
+			frame: with(served6Ext, func(quoted *quotedError) {
+				quoted.Quoted = quoted6NoPorts + extensionLen
+			}).frame(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+
+			result := runFrame(t, harness, tc.frame)
+
+			require.Equal(t, [][]byte{tc.frame}, result.Output, "the packet travels on untouched")
+			require.Empty(t, result.Drop)
+		})
+	}
+}
+
+// Test_Unrdup_TunnelsWithTheWholeSource verifies that an IPv4 error is
+// tunnelled to an IPv4 peer from a whole-address source as it is.
+func Test_Unrdup_TunnelsWithTheWholeSource(t *testing.T) {
+	harness := errorCase{Peers: 1}.setup(t)
+
+	result := runFrame(t, harness, servedError().frame())
+
+	require.Len(t, result.Output, 1, "one clone")
+	require.Len(t, result.Drop, 1, "the error is consumed")
+	clone := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
+	require.Equal(t, layers.EthernetTypeIPv4, clone.Layer(layers.LayerTypeEthernet).(*layers.Ethernet).EthernetType)
+	outer := clone.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+	require.Equal(t, layers.IPProtocolIPv4, outer.Protocol, "ipv4 in ipv4 tunnel")
+	require.Equal(t, peerV4.String(), outer.DstIP.String(), "the peer")
+	require.Equal(t, tunnelSource.String(), outer.SrcIP.String(), "the source")
+}
+
+// Test_Unrdup_TunnelsAnIPv6ErrorToEachPeer verifies that an IPv6 error is
+// tunnelled to each peer in the peer's family, behind one outer header.
+func Test_Unrdup_TunnelsAnIPv6ErrorToEachPeer(t *testing.T) {
+	harness := errorCase{Peers: 2, Source6: true}.setup(t)
+	frame := servedError6().frame()
+
+	result := runFrame(t, harness, frame)
+
+	require.Len(t, result.Output, 2, "one clone per peer")
+	require.Len(t, result.Drop, 1, "the error is consumed")
+
+	clone4 := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
+	outer4 := clone4.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+	require.Equal(t, layers.IPProtocolIPv6, outer4.Protocol, "ipv6 in ipv4 tunnel")
+	require.Equal(t, peerV4.String(), outer4.DstIP.String(), "the ipv4 peer")
+	require.Len(t, result.Output[0], len(frame)+ipv4HeaderLen, "the ipv4 clone grows by its outer header")
+
+	clone6 := gopacket.NewPacket(result.Output[1], layers.LayerTypeEthernet, gopacket.Default)
+	outer6 := clone6.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
+	require.Equal(t, layers.IPProtocolIPv6, outer6.NextHeader, "ipv6 in ipv6 tunnel")
+	require.Equal(t, peerV6.String(), outer6.DstIP.String(), "the ipv6 peer")
+	require.Len(t, result.Output[1], len(frame)+ipv6HeaderLen, "the ipv6 clone grows by its outer header")
+}
+
+// cloneSource returns the outer source of the clone an error quoting a
+// packet to the client sends the IPv4 peer.
+func cloneSource(t *testing.T, harness *dataplaneut.Harness, client netip.Addr) netip.Addr {
+	t.Helper()
+
+	frame := servedError().frame()
+	copy(frame[inner4At+16:], client.AsSlice())
+	result := runFrame(t, harness, frame)
+	require.Len(t, result.Output, 1, "one clone")
+
+	source, ok := netip.AddrFromSlice(result.Output[0][outer4At+12 : outer4At+16])
+	require.True(t, ok)
+	return source
+}
+
+// Test_Unrdup_SourceVariesWithTheFlow verifies that errors about flows to
+// two clients leave from two sources of the source prefix.
+func Test_Unrdup_SourceVariesWithTheFlow(t *testing.T) {
+	harness := errorCase{Peers: 1, Bits4: 24}.setup(t)
+
+	first := cloneSource(t, harness, errorClient4)
+	second := cloneSource(t, harness, netip.MustParseAddr("198.51.100.8"))
+
+	require.NotEqual(t, first, second, "two clients do not share a source")
+}
+
+// Test_Unrdup_SourceAvoidsReservedAddresses verifies that a source prefix
+// of four addresses never tunnels from its subnet or broadcast address.
+func Test_Unrdup_SourceAvoidsReservedAddresses(t *testing.T) {
+	harness := errorCase{Peers: 1, Bits4: 30}.setup(t)
+
+	for client := range byte(8) {
+		source := cloneSource(t, harness, netip.AddrFrom4([4]byte{198, 51, 100, client}))
+
+		host := source.As4()[3] & 0x03
+		require.True(t, host != 0 && host != 0x03, "client %d: the source %s is reserved", client, source)
+	}
+}
+
+// Test_Unrdup_CountsRedistributedErrors verifies that a cloned error counts
+// as redistributed and each of its clones as sent, with their bytes.
+func Test_Unrdup_CountsRedistributedErrors(t *testing.T) {
+	harness := errorCase{Peers: 2, Source6: true}.setup(t)
+	frame := servedError().frame()
+
+	result := runFrame(t, harness, frame)
+
+	cloneBytes := 0
+	for _, clone := range result.Output {
+		cloneBytes += len(clone)
+	}
+	counters := moduleCounters(harness)
+	require.Equal(t, []uint64{1, uint64(len(frame))}, counters["unrdup_redistributed"], "the error")
+	require.Equal(t, []uint64{2, uint64(cloneBytes)}, counters["unrdup_clones_sent"], "one clone per peer")
+}
+
+// Test_Unrdup_CountsAPeerWithoutASource verifies that a peer of a family
+// without a source counts as skipped and the other peer's clone as sent.
+func Test_Unrdup_CountsAPeerWithoutASource(t *testing.T) {
+	harness := errorCase{Peers: 2}.setup(t)
+
+	runFrame(t, harness, servedError().frame())
+
+	counters := moduleCounters(harness)
+	require.Equal(t, []uint64{1}, counters["unrdup_peer_no_source"], "the peer without a source")
+	require.Equal(t, uint64(1), counters["unrdup_clones_sent"][0], "the reachable peer")
+}
+
+// Test_Unrdup_CountsRejectedErrors verifies that an error the module
+// passes counts under the reason it was not redistributed.
+func Test_Unrdup_CountsRejectedErrors(t *testing.T) {
+	unserved := servedError()
+	unserved.Source = unservedVIP
+	malformed := servedError()
+	malformed.Quoted = quoted4NoPorts
+	cases := []struct {
+		name    string
+		frame   []byte
+		counter string
+	}{
+		{
+			name: "error naming no served endpoint",
+			frame: func() []byte {
+				frame := unserved.frame()
+				copy(frame[outer4At+16:], unservedVIP.AsSlice())
+				return frame
+			}(),
+			counter: "unrdup_unserved",
+		},
+		{
+			name: "error addressed away from its own quote",
+			frame: func() []byte {
+				frame := servedError().frame()
+				copy(frame[outer4At+16:], unservedVIP.AsSlice())
+				return frame
+			}(),
+			counter: "unrdup_misaddressed",
+		},
+		{name: "error whose quote stops before the ports", frame: malformed.frame(), counter: "unrdup_malformed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+
+			runFrame(t, harness, tc.frame)
+
+			require.Equal(t, []uint64{1}, moduleCounters(harness)[tc.counter])
+		})
+	}
+}
+
+// receivedClone returns the clone a served IPv4 error sends the IPv4 peer,
+// as the peer's own unrdup receives it: still tunnelled.
+func receivedClone(t *testing.T, harness *dataplaneut.Harness) []byte {
+	t.Helper()
+
+	result := runFrame(t, harness, servedError().frame())
+	require.Len(t, result.Output, 1, "one clone")
+	return result.Output[0]
+}
+
+// Test_Unrdup_PassesTunnelledClones verifies that a clone another unrdup
+// tunnelled travels on untouched.
+//
+// A tunnelled ICMP error counts with its bytes as received; a tunnelled
+// packet that is no error counts nowhere.
+func Test_Unrdup_PassesTunnelledClones(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame func(t *testing.T, harness *dataplaneut.Harness) []byte
+		count bool
+	}{
+		{name: "clone of an error", frame: receivedClone, count: true},
+		{
+			name: "clone of no error",
+			frame: func(t *testing.T, harness *dataplaneut.Harness) []byte {
+				frame := receivedClone(t, harness)
+				frame[outer4At+2*ipv4HeaderLen] = icmpEcho
+				return frame
+			},
+		},
+		{
+			name: "ipv6 error behind an extension header",
+			frame: func(t *testing.T, harness *dataplaneut.Harness) []byte {
+				icmp := ipv6Packet(errorRouter6, errorVIP6, protoHopOptions, []byte{
+					protoICMPv6, 0, 0, 0, 0, 0, 0, 0,
+					icmp6PacketTooBig, 0, 0, 0, 0, 0, 0, 0,
+				})
+				return ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(tunnelSource, peerV4, protoIPv6, icmp))
+			},
+			count: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{Peers: 1}.setup(t)
+			frame := tc.frame(t, harness)
+			before := moduleCounters(harness)["unrdup_tunneled_received"]
+
+			result := runFrame(t, harness, frame)
+
+			require.Equal(t, [][]byte{frame}, result.Output, "the packet travels on untouched")
+			require.Empty(t, result.Drop)
+			want := before
+			if tc.count {
+				want = []uint64{before[0] + 1, before[1] + uint64(len(frame))}
+			}
+			require.Equal(t, want, moduleCounters(harness)["unrdup_tunneled_received"])
+		})
+	}
 }
