@@ -13,11 +13,29 @@ mod shm_layout;
 use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
 
-/// Derives `ShmLayout` for a shared-memory struct.
+/// Derives `ShmLayout` for a shared-memory struct or enum.
 ///
-/// Accepts only a `#[repr(C)]` struct with named fields (an alignment up to 64
+/// Accepts a `#[repr(C)]` struct with named fields (an alignment up to 64
 /// may be added), every field of which is `ShmLayout`, with no drop glue.
 /// Padding is never read as data.
+///
+/// Accepts a `#[repr(C)]` enum too, its tag's integer optionally named, as
+/// `#[repr(C, u8)]`: not generic, each variant with named fields or none,
+/// every field `ShmLayout`, with no drop glue. One variant's tag must be 0, so
+/// zeroed memory holds a value. Its tag is the one part of a shared-memory
+/// type not valid for every bit pattern: its producers write only the
+/// variants' tags, as the methods of its Go view do.
+///
+/// ```
+/// use yanet_sdk::ShmLayout;
+///
+/// #[derive(ShmLayout)]
+/// #[repr(C, u8)]
+/// enum Limit {
+///     Off,
+///     Rate { pps: u64, burst: u32 },
+/// }
+/// ```
 ///
 /// A struct may take type and const parameters, but no lifetime: each type
 /// parameter is bound by `ShmLayout`, and every field must be `ShmLayout` for
@@ -99,7 +117,73 @@ mod doctests {
     /// ```
     struct U8FlagAccepted;
 
-    /// An enum is refused.
+    /// An enum whose layout only the compiler knows, without `C` in its
+    /// representation, is refused.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(u8)]
+    /// enum Config {
+    ///     Off,
+    ///     Rate { pps: u64 },
+    /// }
+    /// ```
+    struct EnumWithoutReprCRefused;
+
+    /// A `#[repr(C)]` enum, with its tag's integer or without, is accepted.
+    ///
+    /// ```
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C, u8)]
+    /// enum Config {
+    ///     Off,
+    ///     Rate { pps: u64 },
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum State {
+    ///     Off,
+    ///     On,
+    /// }
+    /// ```
+    struct ReprCEnumAccepted;
+
+    /// An enum none of whose variants has the tag 0 is refused: zeroed
+    /// memory would hold no value of it.
+    ///
+    /// ```compile_fail,E0080
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config {
+    ///     Off = 1,
+    ///     On = 2,
+    /// }
+    /// ```
+    struct EnumWithoutZeroTagRefused;
+
+    /// An enum whose explicit tags include 0 is accepted.
+    ///
+    /// ```
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config {
+    ///     On = 2,
+    ///     Off = 0,
+    /// }
+    /// ```
+    struct EnumWithZeroTagAccepted;
+
+    /// A variant of unnamed fields is refused: its fields have no names for
+    /// the Go view.
     ///
     /// ```compile_fail
     /// use yanet_sdk::ShmLayout;
@@ -108,10 +192,52 @@ mod doctests {
     /// #[repr(C)]
     /// enum Config {
     ///     Off,
-    ///     On,
+    ///     Rate(u64),
     /// }
     /// ```
-    struct EnumRefused;
+    struct TupleVariantRefused;
+
+    /// A variant field that is not shared-memory data is refused.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config {
+    ///     Off,
+    ///     Rate { strict: bool },
+    /// }
+    /// ```
+    struct BoolVariantFieldRefused;
+
+    /// A generic enum is refused.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config<T> {
+    ///     Off,
+    ///     Rate { value: T },
+    /// }
+    /// ```
+    struct GenericEnumRefused;
+
+    /// A union is refused.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// union Config {
+    ///     rate: u64,
+    ///     state: u32,
+    /// }
+    /// ```
+    struct UnionRefused;
 
     /// A struct is accepted.
     ///

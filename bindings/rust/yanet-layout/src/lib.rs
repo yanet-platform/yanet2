@@ -61,12 +61,12 @@ pub enum Constant {
     Str(&'static str),
 }
 
-/// The structs and the field types the roots reach, each declared once, in
-/// the order they are reached.
+/// The structs, the enums and the field types the roots reach, each
+/// declared once, in the order they are reached.
 #[derive(Default)]
 struct Views {
-    /// Each struct instance, and one instance of each field type, whose
-    /// members give its shape.
+    /// Each struct instance and enum, and one instance of each field type,
+    /// whose members give its shape.
     declared: Vec<&'static Node>,
     /// Every distinct field type instance, which the test pins.
     instances: Vec<&'static Node>,
@@ -114,6 +114,17 @@ impl Views {
                     self.reach(arg, context, generic)?;
                 }
             }
+            Kind::Enum { name, variants, .. } => {
+                if !self.declared.contains(&node) {
+                    self.declared.push(node);
+                    for variant in variants {
+                        for field in members(variant.fields) {
+                            let context = format!("{}.{}.{}", go_name(name), variant.name, field.name);
+                            self.reach(field.ty, &context, generic)?;
+                        }
+                    }
+                }
+            }
             Kind::Int { atomic: true, .. } if node.size < 4 => {
                 return Err(format!("{context}: no Go view of an atomic of {} bits", node.size * 8));
             }
@@ -123,19 +134,31 @@ impl Views {
         Ok(())
     }
 
-    /// Refuses two declarations under one Go name: structs of one name from
-    /// two paths, a struct named as a field type, or instances whose type
-    /// arguments give one suffix.
+    /// Refuses two declarations under one Go name: structs or enums of one
+    /// name from two paths, one named as a field type, as an enum's variant
+    /// view `{Enum}{Variant}` or as an alignment constant `{Type}Align`, or
+    /// instances whose type arguments give one suffix; and two methods of
+    /// one enum's view under one name.
     fn check_names(&self) -> Result<(), String> {
-        let mut names: Vec<_> = self.declared.iter().map(|node| self.name(node)).collect();
-        names.sort_unstable();
-        match names.windows(2).find(|pair| pair[0] == pair[1]) {
-            Some(pair) => Err(format!("no Go view of two types named {}", pair[0])),
+        let mut names = Vec::new();
+        for node in &self.declared {
+            let name = self.name(node);
+            if matches!(node.kind, Kind::Struct { .. } | Kind::Enum { .. }) {
+                names.push(format!("{name}Align"));
+            }
+            names.extend(variant_views(node).map(|(variant, _)| format!("{name}{variant}")));
+            if let Some(method) = first_duplicate(enum_methods(node)) {
+                return Err(format!("no Go view of {name} with two methods named {method}"));
+            }
+            names.push(name);
+        }
+        match first_duplicate(names) {
+            Some(name) => Err(format!("no Go view of two declarations named {name}")),
             None => Ok(()),
         }
     }
 
-    /// The Go name of a struct or of a field type's shape.
+    /// The Go name of a struct, an enum or a field type's shape.
     ///
     /// A struct is named by the last segment of its path, and an instance
     /// of a generic struct reached in several instances also by its type
@@ -154,8 +177,9 @@ impl Views {
                 let suffix: Vec<_> = args.iter().map(|arg| self.suffix(arg)).collect();
                 go_name(path) + &suffix.join("x")
             }
+            Kind::Enum { name: path, .. } => go_name(path),
             Kind::Edge { kind, .. } => camel(kind),
-            _ => unreachable!("only a struct or a field type is declared"),
+            _ => unreachable!("only a struct, an enum or a field type is declared"),
         }
     }
 
@@ -173,7 +197,7 @@ impl Views {
                 let sign = if signed { "Int" } else { "Uint" };
                 format!("{atomic}{sign}{}", node.size * 8)
             }
-            Kind::Struct { .. } => self.name(node),
+            Kind::Struct { .. } | Kind::Enum { .. } => self.name(node),
             Kind::Edge { kind, args, .. } => {
                 let args: String = args.iter().map(|arg| self.suffix(arg)).collect();
                 camel(kind) + &args
@@ -211,7 +235,7 @@ impl Views {
                         format!("[{} any]", params.join(", "))
                     };
                     let _ = writeln!(body, "\n// {name} is the SDK field type {kind}.");
-                    render_struct(self, &mut body, node, &params);
+                    render_struct(self, &mut body, node, &name, &params);
                 }
                 Kind::Struct { name: path, .. } => {
                     let (size, align) = (node.size, node.align);
@@ -219,13 +243,14 @@ impl Views {
                         body,
                         "\n// {name} is the Rust struct {path},\n// {size} bytes aligned to {align}."
                     );
-                    render_struct(self, &mut body, node, "");
+                    render_struct(self, &mut body, node, &name, "");
                     let _ = writeln!(
                         body,
                         "\n// {name}Align is the alignment Rust gives {name}.\nconst {name}Align = {align}"
                     );
                 }
-                _ => unreachable!("only a struct or a field type is declared"),
+                Kind::Enum { .. } => render_enum(self, &mut body, node, &name),
+                _ => unreachable!("only a struct, an enum or a field type is declared"),
             }
         }
         format!("{header}package {package}\n\n{}{body}", imports(&body, &[]))
@@ -268,6 +293,42 @@ impl Views {
                     format!("{qualifier}{name}Align % unsafe.Alignof({value})"),
                     0,
                 );
+            }
+        }
+        // An enum's tag and payload are unexported: the tag lies first, and
+        // the view pins the payload's offset. The test pins the enum's size
+        // and alignment and each variant's view.
+        let enums = self
+            .declared
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Enum { .. }));
+        for node in enums {
+            let name = self.name(node);
+            let value = format!("{qualifier}{name}{{}}");
+            case(format!("{name} size"), format!("unsafe.Sizeof({value})"), node.size);
+            case(
+                format!("{name} align"),
+                format!("{qualifier}{name}Align % unsafe.Alignof({value})"),
+                0,
+            );
+            for (variant, fields) in variant_views(node) {
+                let view = format!("{name}{variant}");
+                let value = format!("{qualifier}{view}{{}}");
+                for field in members(fields) {
+                    let selector = format!("{value}.{}", go_field(field.name));
+                    let member = format!("{view}.{}", go_field(field.name));
+                    case(
+                        format!("{member} offset"),
+                        format!("unsafe.Offsetof({selector})"),
+                        field.offset,
+                    );
+                    case(
+                        format!("{member} size"),
+                        format!("unsafe.Sizeof({selector})"),
+                        field.ty.size,
+                    );
+                }
+                case(format!("{view} size"), format!("unsafe.Sizeof({value})"), fields.size);
             }
         }
         let body = format!(
@@ -371,6 +432,7 @@ fn go_align(node: &Node) -> usize {
         Kind::Array { elem, .. } => go_align(elem),
         Kind::Ptr { .. } => 8,
         Kind::C { .. } => node.align.min(8),
+        Kind::Enum { tag, .. } => tag.size.max(payload_word(node).map_or(1, |(word, _)| word)),
         Kind::Struct { .. } | Kind::Edge { .. } => members(node)
             .iter()
             .map(|field| match (&field.ty.kind, &node.kind) {
@@ -383,13 +445,14 @@ fn go_align(node: &Node) -> usize {
     }
 }
 
-/// Writes the Go struct of a struct or a field type's shape, with the given
-/// type parameters and padding where Rust leaves bytes.
+/// Writes the Go struct of a struct, a field type's shape or an enum
+/// variant's fields under the given name, with the given type parameters and
+/// padding where Rust leaves bytes.
 ///
 /// A member holding a type argument by value gets no padding before or after
 /// it: Go places it by the alignment of the argument's view, as Rust places it
 /// by the argument's, which the test pins per instance.
-fn render_struct(views: &Views, out: &mut String, node: &Node, params: &str) {
+fn render_struct(views: &Views, out: &mut String, node: &Node, name: &str, params: &str) {
     let mut lines = Vec::new();
     let mut cursor = 0;
     // Go places a member held by value, and what follows it, by itself.
@@ -406,11 +469,152 @@ fn render_struct(views: &Views, out: &mut String, node: &Node, params: &str) {
         lines.push(("_".to_owned(), format!("[{}]byte", node.size - cursor)));
     }
     let width = lines.iter().map(|(field, _)| field.len()).max().unwrap_or(0);
-    let _ = writeln!(out, "type {}{params} struct {{", views.name(node));
+    let _ = writeln!(out, "type {name}{params} struct {{");
     for (field, ty) in lines {
         let _ = writeln!(out, "\t{field:width$} {ty}");
     }
     out.push_str("}\n");
+}
+
+/// The variants of an enum that hold data, each with its fields: those with a
+/// view of their own; none for another type.
+fn variant_views(node: &Node) -> impl Iterator<Item = (&'static str, &'static Node)> {
+    let variants = match node.kind {
+        Kind::Enum { variants, .. } => variants,
+        _ => &[],
+    };
+    variants
+        .iter()
+        .filter(|variant| !members(variant.fields).is_empty())
+        .map(|variant| (variant.name, variant.fields))
+}
+
+/// The methods of an enum's view, per variant its setter and its getter or
+/// its test; none for another type.
+fn enum_methods(node: &Node) -> Vec<String> {
+    let variants = match node.kind {
+        Kind::Enum { variants, .. } => variants,
+        _ => &[],
+    };
+    variants
+        .iter()
+        .flat_map(|variant| {
+            let read = if members(variant.fields).is_empty() {
+                format!("Is{}", variant.name)
+            } else {
+                variant.name.to_owned()
+            };
+            [format!("Set{}", variant.name), read]
+        })
+        .collect()
+}
+
+/// A name the names hold twice, if any.
+fn first_duplicate(mut names: Vec<String>) -> Option<String> {
+    names.sort_unstable();
+    names
+        .windows(2)
+        .find(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0].clone())
+}
+
+/// The words of an enum's payload in its view: their size, the largest
+/// alignment of the variants up to Go's 8, and their number; none for an
+/// enum without data.
+///
+/// The variants' views are placed over the payload, so its words align them
+/// as Rust aligns the union of their fields.
+fn payload_word(node: &Node) -> Option<(usize, usize)> {
+    let Kind::Enum { payload, variants, .. } = node.kind else {
+        return None;
+    };
+    if payload == node.size {
+        return None;
+    }
+    let word = variants
+        .iter()
+        .map(|variant| variant.fields.align)
+        .max()
+        .unwrap_or(1)
+        .min(8);
+    Some((word, (node.size - payload) / word))
+}
+
+/// Writes the Go view of an enum under the given name: its tag and payload,
+/// unexported, and per variant a method that makes the view that variant and
+/// one that reads it, so Go writes no tag other than a variant's.
+///
+/// The view pins where its payload lies at compile time: Go's own `stringer`
+/// idiom of an array index that is out of range for any other offset.
+fn render_enum(views: &Views, out: &mut String, node: &Node, name: &str) {
+    let Kind::Enum { name: path, tag, payload, variants } = node.kind else {
+        unreachable!("an enum is rendered as an enum");
+    };
+    let (size, align) = (node.size, node.align);
+    let bits = tag.size * 8;
+    let mut lines = vec![("tag".to_owned(), format!("uint{bits}"))];
+    let word = payload_word(node);
+    if let Some((word, count)) = word {
+        if payload > tag.size {
+            lines.push(("_".to_owned(), format!("[{}]byte", payload - tag.size)));
+        }
+        lines.push(("payload".to_owned(), format!("[{count}]uint{}", word * 8)));
+    } else if size > tag.size {
+        lines.push(("_".to_owned(), format!("[{}]byte", size - tag.size)));
+    }
+    let width = lines.iter().map(|(field, _)| field.len()).max().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "\n// {name} is the Rust enum {path},\n// {size} bytes aligned to {align}: a tag naming a variant, then that \
+         variant's\n// fields. Only its methods write it, so its tag names a variant."
+    );
+    let _ = writeln!(out, "type {name} struct {{");
+    for (field, ty) in lines {
+        let _ = writeln!(out, "\t{field:width$} {ty}");
+    }
+    out.push_str("}\n");
+    let _ = writeln!(
+        out,
+        "\n// {name}Align is the alignment Rust gives {name}.\nconst {name}Align = {align}"
+    );
+    if word.is_some() {
+        let _ = writeln!(
+            out,
+            "\n// The payload of {name} lies where Rust places it, or this index is out of\n// range.\nfunc _() \
+             {{\n\tvar x [1]struct{{}}\n\t_ = x[unsafe.Offsetof({name}{{}}.payload)-{payload}]\n}}"
+        );
+    }
+    // A signed tag is sign-extended in the description, and its view holds
+    // its bits.
+    let mask = u64::MAX >> (64 - bits);
+    for variant in variants {
+        let (variant_name, value) = (variant.name, variant.tag & mask);
+        if members(variant.fields).is_empty() {
+            let _ = writeln!(
+                out,
+                "\n// Set{variant_name} makes m the variant {variant_name}.\nfunc (m *{name}) Set{variant_name}() \
+                 {{\n\t*m = {name}{{}}\n\tm.tag = {value}\n}}\n\n// Is{variant_name} reports whether m is the \
+                 variant {variant_name}.\nfunc (m *{name}) Is{variant_name}() bool {{\n\treturn m.tag == \
+                 {value}\n}}"
+            );
+            continue;
+        }
+        let view = format!("{name}{variant_name}");
+        let _ = writeln!(
+            out,
+            "\n// {view} is the fields of the variant {variant_name} of {name}."
+        );
+        render_struct(views, out, variant.fields, &view, "");
+        let _ = writeln!(
+            out,
+            "\n// Set{variant_name} makes m the variant {variant_name} with the fields.\nfunc (m *{name}) \
+             Set{variant_name}(fields {view}) {{\n\t*m = {name}{{}}\n\tm.tag = {value}\n\t*(*{view})(unsafe.\
+             Pointer(&m.payload)) = fields\n}}\n\n// {variant_name} returns the fields of the variant {variant_name}, \
+             and false when m is\n// another variant.\nfunc (m *{name}) {variant_name}() ({view}, bool) {{\n\tif \
+             m.tag != {value} {{\n\t\treturn {view}{{}}, false\n\t}}\n\treturn *(*{view})(unsafe.\
+             Pointer(&m.payload)), true\n}}"
+        );
+    }
 }
 
 /// The import block of a Go source: the given imports, and each shared
@@ -421,8 +625,9 @@ fn imports(source: &str, always: &[&str]) -> String {
         ("atomic", "sync/atomic"),
         ("layout", "github.com/yanet-platform/yanet2/controlplane/native/layout"),
         ("shm", "github.com/yanet-platform/yanet2/controlplane/native/shm"),
+        ("unsafe", "unsafe"),
     ] {
-        if [" ", "[", "]"]
+        if [" ", "[", "]", "("]
             .iter()
             .any(|before| source.contains(&format!("{before}{package}.")))
         {
@@ -448,7 +653,9 @@ fn go_type(views: &Views, node: &Node, qualifier: &str) -> String {
             }
         }
         Kind::Array { len, elem } => format!("[{len}]{}", go_type(views, elem, qualifier)),
-        Kind::Struct { .. } | Kind::Edge { args: [], .. } => qualifier.to_owned() + &views.name(node),
+        Kind::Struct { .. } | Kind::Enum { .. } | Kind::Edge { args: [], .. } => {
+            qualifier.to_owned() + &views.name(node)
+        }
         Kind::Edge { kind, args, .. } => {
             let args: Vec<_> = args.iter().map(|arg| go_type(views, arg, qualifier)).collect();
             format!("{qualifier}{}[{}]", camel(kind), args.join(", "))
@@ -649,6 +856,135 @@ mod tests {
     #[repr(C)]
     struct Narrow {
         flag: AtomicU8,
+    }
+
+    /// An enum on a byte tag: a unit variant, a variant of a word and one
+    /// aligned past its first field, which places the payload at 8. Only its
+    /// layout is read.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C, u8)]
+    enum Mode {
+        Off,
+        Word { value: u32 },
+        Pair { narrow: u8, wide: u64 },
+    }
+
+    /// An enum of a negative tag. Only its layout is read.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C, i8)]
+    enum Signed {
+        Zero = 0,
+        Minus { value: u8 } = -1,
+    }
+
+    /// An enum without fields, a C enum. Only its layout is read.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    enum Plain {
+        Off,
+        On,
+    }
+
+    /// Verifies that an enum's description takes Rust's tag, payload offset
+    /// and each variant's tag and field offsets.
+    #[test]
+    fn test_derive_describes_an_enum_as_rust_lays_it_out() {
+        let Kind::Enum { tag, payload, variants, .. } = Mode::LAYOUT.kind else {
+            panic!("an enum is described as an enum");
+        };
+        assert_eq!((24, 8), (Mode::LAYOUT.size, Mode::LAYOUT.align));
+        assert_eq!((1, 8), (tag.size, payload));
+        let tags: Vec<_> = variants.iter().map(|variant| (variant.name, variant.tag)).collect();
+        assert_eq!(vec![("Off", 0), ("Word", 1), ("Pair", 2)], tags);
+        let pair: Vec<_> = members_of(variants[2].fields);
+        assert_eq!(vec![("narrow", 0), ("wide", 8)], pair);
+    }
+
+    /// The name and offset of each field of a variant.
+    fn members_of(fields: &Node) -> Vec<(&'static str, usize)> {
+        match fields.kind {
+            Kind::Struct { fields, .. } => fields.iter().map(|field| (field.name, field.offset)).collect(),
+            _ => panic!("a variant's fields are a struct"),
+        }
+    }
+
+    /// Verifies that an enum's view holds its tag and payload unexported,
+    /// pins the payload's offset, gives each variant with data a view of its
+    /// fields, and writes the tag only in its variant's setter.
+    #[test]
+    fn test_generate_renders_an_enum_with_a_setter_per_variant() {
+        let (view, test) = generated("yanet-layout-test-enum", &[Mode::LAYOUT], &[]);
+
+        for rendered in [
+            "type Mode struct {\n\ttag     uint8\n\t_       [7]byte\n\tpayload [2]uint64\n}\n",
+            "_ = x[unsafe.Offsetof(Mode{}.payload)-8]",
+            "type ModeWord struct {\n\tValue uint32\n}\n",
+            "type ModePair struct {\n\tNarrow uint8\n\t_      [7]byte\n\tWide   uint64\n}\n",
+            "func (m *Mode) SetOff() {\n\t*m = Mode{}\n\tm.tag = 0\n}\n",
+            "func (m *Mode) IsOff() bool {\n\treturn m.tag == 0\n}\n",
+            "func (m *Mode) SetPair(fields ModePair) {\n\t*m = Mode{}\n\tm.tag = 2\n\t*(*ModePair)(unsafe.Pointer(&m.\
+             payload)) = fields\n}\n",
+            "func (m *Mode) Pair() (ModePair, bool) {\n\tif m.tag != 2 {\n\t\treturn ModePair{}, false\n\t}\n\treturn \
+             *(*ModePair)(unsafe.Pointer(&m.payload)), true\n}\n",
+            "\t\"unsafe\"\n",
+        ] {
+            assert!(view.contains(rendered), "{rendered} in {view}");
+        }
+        for pinned in [
+            "{\"Mode size\", unsafe.Sizeof(views.Mode{}), 24}",
+            "{\"Mode align\", views.ModeAlign % unsafe.Alignof(views.Mode{}), 0}",
+            "{\"ModePair.Wide offset\", unsafe.Offsetof(views.ModePair{}.Wide), 8}",
+            "{\"ModePair size\", unsafe.Sizeof(views.ModePair{}), 16}",
+        ] {
+            assert!(test.contains(pinned), "{pinned} in {test}");
+        }
+    }
+
+    /// An enum whose variant view takes the name of its alignment constant.
+    /// Only its layout is read.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    enum Shape {
+        Off,
+        Align { value: u32 },
+    }
+
+    /// An enum whose setter of one variant takes the name of another's.
+    /// Only its layout is read.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    enum Twice {
+        Rate,
+        SetRate { value: u32 },
+    }
+
+    /// Verifies that an enum whose view would declare one name twice fails
+    /// generation: a variant view named as the alignment constant, and one
+    /// method name for two variants; the directory exists, so only the
+    /// refusal can make it fail.
+    #[test]
+    fn test_generate_refuses_an_enum_whose_view_repeats_a_name() {
+        let dir = env::temp_dir().join("yanet-layout-test-enum-names");
+        fs::create_dir_all(&dir).unwrap();
+        for root in [Shape::LAYOUT, Twice::LAYOUT] {
+            assert_matches!(generate(&dir, "example.com/views", &[root], &[]), Err(_));
+        }
+    }
+
+    /// Verifies that a negative tag is written as the bits of the tag's
+    /// width, and that an enum without fields is its tag alone.
+    #[test]
+    fn test_generate_renders_signed_and_fieldless_enums() {
+        let (view, _) = generated("yanet-layout-test-enum-tags", &[Signed::LAYOUT, Plain::LAYOUT], &[]);
+
+        assert!(view.contains("m.tag = 255\n"), "{view}");
+        assert!(view.contains("type Plain struct {\n\ttag uint32\n}\n"), "{view}");
+        assert!(!view.contains("Offsetof(Plain{}"), "{view}");
     }
 
     /// Generates the views of the roots into a directory of the given name

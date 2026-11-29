@@ -149,7 +149,7 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod __private {
     pub use yanet_shm::{
-        layout::{Field as LayoutField, Kind as LayoutKind, Node as LayoutNode},
+        layout::{Field as LayoutField, Kind as LayoutKind, Node as LayoutNode, Variant as LayoutVariant},
         shm::{MAX_ALIGN, ShmLayout},
     };
 }

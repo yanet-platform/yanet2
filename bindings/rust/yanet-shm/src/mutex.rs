@@ -107,9 +107,10 @@ where
 // holder's access, and the payload can be transferred between threads.
 unsafe impl<T> Sync for Mutex<T> where T: Copy + ShmLayout + Send {}
 
-// SAFETY: the lock word and payload accept every bit pattern and need no
-// drop. C representation aligns the payload; padding is never accessed as
-// data, and the whole value has the payload's permitted alignment.
+// SAFETY: the lock word accepts every bit pattern and the payload every one
+// its layout accepts, and neither needs drop. C representation aligns the
+// payload; padding is never accessed as data, and the whole value has the
+// payload's permitted alignment.
 unsafe impl<T> ShmLayout for Mutex<T>
 where
     T: Copy + ShmLayout,

@@ -80,8 +80,9 @@ impl<K: HashIndexKey> HashIndexSlot<K> {
     }
 }
 
-// SAFETY: a key of a fixed layout and a 32-bit word, both valid for every bit
-// pattern and needing no drop, aligned as the larger of the two.
+// SAFETY: a key of a fixed layout, valid for every bit pattern its layout
+// accepts, and a 32-bit word, valid for every bit pattern, neither needing
+// drop, aligned as the larger of the two.
 unsafe impl<K: ShmLayout> ShmLayout for HashIndexSlot<K> {
     const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Struct {
         name: concat!(module_path!(), "::HashIndexSlot"),
