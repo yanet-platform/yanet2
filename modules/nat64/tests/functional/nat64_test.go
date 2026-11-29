@@ -1,17 +1,21 @@
 package nat64_test
 
 import (
+	"cmp"
 	"encoding/binary"
 	"github.com/yanet-platform/xnetip"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
@@ -20,13 +24,15 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/nat64/bindings/go/cnat64"
 	nat64 "github.com/yanet-platform/yanet2/modules/nat64/controlplane"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
 const (
@@ -41,7 +47,7 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 	t.Helper()
 
 	h, agent := newNAT64Harness(t)
-	svc := nat64.NewNAT64Service(nat64.NewBackend(agent))
+	svc := nat64.NewNAT64Service(newNAT64Backend(t, h, agent))
 	mustUpdateConfig(t, svc, "nat64-test", &nat64pb.Config{})
 	wireNAT64Pipeline(t, h, agent, "nat64-test")
 	return h, svc
@@ -68,6 +74,13 @@ func newNAT64Harness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
 	return h, agent
+}
+
+// newNAT64Backend returns a nat64 backend publishing natively through the
+// agent, delivering each generation to the harness's workers.
+func newNAT64Backend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) nat64.Backend {
+	t.Helper()
+	return nat64.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
@@ -1031,7 +1044,7 @@ func runNAT64RawPacket(t *testing.T, harness *dataplaneut.Harness, packet []byte
 // readNAT64MalformedPackets reads the active module's malformed diagnostic.
 func readNAT64MalformedPackets(t *testing.T, harness *dataplaneut.Harness) uint64 {
 	t.Helper()
-	value, err := cnat64.MalformedPackets(harness.SharedMemory(), 0, "nat64-test")
+	value, err := nat64shm.MalformedPackets(harness.NativeInstance(t), "nat64-test")
 	require.NoError(t, err)
 	return value
 }
@@ -1517,7 +1530,7 @@ func nat64ConfigOfSizes(t *testing.T, prefixCount, mappingCount int) *nat64pb.Co
 // of two, so each array must go back at the capacity it grew to.
 func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
 	harness, agent := newNAT64Harness(t)
-	service := nat64.NewNAT64Service(nat64.NewBackend(agent))
+	service := nat64.NewNAT64Service(newNAT64Backend(t, harness, agent))
 	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 	config := nat64ConfigOfSizes(t, 5, 9)
@@ -1528,4 +1541,83 @@ func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+}
+
+// Test_NAT64_RefusesInvalidUpdates verifies that the service refuses an
+// update the build cannot take as an invalid argument, the agent keeping
+// every byte.
+//
+// The calls go to the service directly, past the request validation of
+// the gateway, so the refusals are the builder's.
+func Test_NAT64_RefusesInvalidUpdates(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		mtu    *nat64pb.MTUConfig
+	}{
+		{name: "module name without room for its terminator", config: strings.Repeat("n", len(layout.CpModule{}.Name))},
+		{name: "ipv4 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: nat64pb.MaxMTU + 1, Ipv6Mtu: 1280}},
+		{name: "ipv6 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: 1450, Ipv6Mtu: nat64pb.MaxMTU + 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, agent := newNAT64Harness(t)
+			service := nat64.NewNAT64Service(newNAT64Backend(t, harness, agent))
+			allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+			free := shmalloc.FreeSize(allocator)
+			config := nat64Config(t, nat64Mapping("192.0.2.10", "2001:db8::10"))
+			config.Mtu = tc.mtu
+
+			_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{
+				Name:   cmp.Or(tc.config, "nat64-test"),
+				Config: config,
+			})
+
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+		})
+	}
+}
+
+// Test_NAT64_FailedUpdateKeepsThePublishedConfig verifies that an update
+// the agent's memory cannot hold fails as exhausted and changes nothing.
+//
+// The update gives back every byte it took, and the published
+// configuration keeps translating.
+func Test_NAT64_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
+	harness, agent := newNAT64Harness(t)
+	service := nat64.NewNAT64Service(newNAT64Backend(t, harness, agent))
+	config := nat64Config(t, nat64Mapping("192.0.2.10", "2001:db8::10"))
+	mustUpdateConfig(t, service, "nat64-test", config)
+	wireNAT64Pipeline(t, harness, agent, "nat64-test")
+	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+	free := shmalloc.FreeSize(allocator)
+
+	restore := nativetest.LeaveOnly(t, allocator)
+	_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{Name: "nat64-test", Config: config})
+	restore()
+
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+	ip6 := layers.IPv6{
+		Version:    6,
+		HopLimit:   64,
+		NextHeader: layers.IPProtocolUDP,
+		SrcIP:      net.ParseIP("2001:db8::10"),
+		DstIP:      net.ParseIP("2001:db8::198.51.100.2"),
+	}
+	udp := layers.UDP{SrcPort: 12345, DstPort: 10053}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(&ip6))
+	result, err := harness.HandlePackets(xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       xerror.Unwrap(net.ParseMAC("00:11:22:33:44:55")),
+			DstMAC:       xerror.Unwrap(net.ParseMAC("66:77:88:99:aa:bb")),
+			EthernetType: layers.EthernetTypeIPv6,
+		},
+		&ip6, &udp, gopacket.Payload([]byte{1, 2, 3, 4}),
+	))
+	require.NoError(t, err)
+	ip4 := parseOneOutput(t, result).Layer(layers.LayerTypeIPv4)
+	require.NotNil(t, ip4, "the published configuration still translates")
+	require.Equal(t, net.ParseIP("192.0.2.10").To4(), ip4.(*layers.IPv4).SrcIP.To4())
 }

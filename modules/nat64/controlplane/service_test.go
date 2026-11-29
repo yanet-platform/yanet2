@@ -11,10 +11,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 )
 
@@ -54,7 +54,7 @@ func mustMapping(ipv4, ipv6 string, prefixIndex uint32) *nat64pb.Mapping {
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
 // Test_NAT64Service_DeleteConfig_MissingConfig verifies that deleting a

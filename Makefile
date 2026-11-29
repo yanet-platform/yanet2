@@ -293,7 +293,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/forward/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
-	./modules/nat64/controlplane/nat64shm/... \
+	./modules/nat64/controlplane/... \
 	./modules/route-mpls/controlplane/... \
 	./modules/unrdup/controlplane/... \
 	./devices/vlan/controlplane/vlanshm/... \
