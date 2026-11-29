@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -222,4 +223,141 @@ func Test_ContextRealloc_KeepsBlockWhenExhausted(t *testing.T) {
 	require.Equal(t, want, block)
 	require.Equal(t, counts, bytesOf(context), "the context")
 	require.Equal(t, free, shmalloc.FreeSize(allocator))
+}
+
+// expandCounts are the item counts the growable array cases grow to: none,
+// one, both sides of the first doublings and past the fourth.
+var expandCounts = []uint64{0, 1, 2, 3, 4, 5, 8, 9, 17}
+
+// itemBytes views the bytes of an array's item idx.
+func itemBytes[T any](array *T, idx uint64) []byte {
+	item := unsafe.Add(unsafe.Pointer(array), uintptr(idx)*unsafe.Sizeof(*array))
+	return unsafe.Slice((*byte)(item), unsafe.Sizeof(*array))
+}
+
+// growArray grows an array of T in the context one item at a time to the
+// count, filling each new item with the byte one past its index, and
+// returns the array.
+func growArray[T any](t *testing.T, context *layout.MemoryContext, count uint64) (*T, uint64) {
+	t.Helper()
+	var array *T
+	var grown uint64
+	for grown < count {
+		require.True(t, shmalloc.ExpandArray(context, &array, &grown), "growth to %d items", grown+1)
+		item := itemBytes(array, grown-1)
+		for idx := range item {
+			item[idx] = byte(grown)
+		}
+	}
+	return array, grown
+}
+
+// requireItems fails unless each of the array's items holds the byte one
+// past its index.
+func requireItems[T any](t *testing.T, array *T, count uint64) {
+	t.Helper()
+	for idx := range count {
+		require.Equal(t, bytes.Repeat([]byte{byte(idx + 1)}, int(unsafe.Sizeof(*array))), itemBytes(array, idx), "item %d", idx)
+	}
+}
+
+// expandArrayDoubles grows an array of T to 17 items and checks the blocks
+// it moved through and its items.
+func expandArrayDoubles[T any](t *testing.T) {
+	memory, allocator := newAllocatorRegion(t)
+	context := (*layout.MemoryContext)(memory.context(0))
+	shmalloc.ContextInit(context, "array", allocator)
+	itemSize := uint64(unsafe.Sizeof(*new(T)))
+
+	var array *T
+	var count uint64
+	var blocks []uint64
+	for count < 17 {
+		allocated := context.BallocSize
+		require.True(t, shmalloc.ExpandArray(context, &array, &count))
+		item := itemBytes(array, count-1)
+		for idx := range item {
+			item[idx] = byte(count)
+		}
+		if moved := context.BallocSize - allocated; moved != 0 {
+			blocks = append(blocks, moved/itemSize)
+		}
+	}
+
+	require.Equal(t, []uint64{1, 2, 4, 8, 16, 32}, blocks, "the items of each block in turn")
+	requireItems(t, array, count)
+	require.Equal(t, 32*itemSize, context.BallocSize-context.BfreeSize, "the bytes the array holds")
+}
+
+// Test_ExpandArray_DoublesAtPowersOfTwo verifies that an array moves to a
+// block of twice its items each time its count reaches a power of two,
+// starting from one item, and keeps its items across the moves.
+func Test_ExpandArray_DoublesAtPowersOfTwo(t *testing.T) {
+	t.Run("12-byte items", expandArrayDoubles[[12]byte])
+	t.Run("32-byte items", expandArrayDoubles[[32]byte])
+}
+
+// expandArrayRefused grows an array of T to each count, then grows it once
+// more with no free block left.
+func expandArrayRefused[T any](t *testing.T) {
+	for _, count := range expandCounts {
+		t.Run(fmt.Sprintf("%d items", count), func(t *testing.T) {
+			memory, allocator := newAllocatorRegion(t)
+			context := (*layout.MemoryContext)(memory.context(0))
+			shmalloc.ContextInit(context, "array", allocator)
+			array, grown := growArray[T](t, context, count)
+			before := array
+			counts := bytes.Clone(bytesOf(context))
+			full := count&(count-1) == 0
+
+			restore := nativetest.LeaveOnly(t, allocator)
+			grew := shmalloc.ExpandArray(context, &array, &grown)
+			restore()
+
+			if full {
+				require.False(t, grew, "a full array grows only into a new block")
+				require.Equal(t, count, grown, "the count")
+				require.Equal(t, counts, bytesOf(context), "the context")
+			} else {
+				require.True(t, grew, "an array with room grows in place")
+				require.Equal(t, count+1, grown, "the count")
+			}
+			require.Same(t, before, array, "the array")
+			requireItems(t, array, count)
+		})
+	}
+}
+
+// Test_ExpandArray_RefusedGrowthKeepsArray verifies that a full array no
+// free block can take stays where it was, its count and items unchanged,
+// while an array with room grows without a block.
+func Test_ExpandArray_RefusedGrowthKeepsArray(t *testing.T) {
+	t.Run("12-byte items", expandArrayRefused[[12]byte])
+	t.Run("32-byte items", expandArrayRefused[[32]byte])
+}
+
+// freeExpArrayBalances grows an array of T to each count, then frees it.
+func freeExpArrayBalances[T any](t *testing.T) {
+	for _, count := range expandCounts {
+		t.Run(fmt.Sprintf("%d items", count), func(t *testing.T) {
+			memory, allocator := newAllocatorRegion(t)
+			context := (*layout.MemoryContext)(memory.context(0))
+			shmalloc.ContextInit(context, "array", allocator)
+			free := shmalloc.FreeSize(allocator)
+			array, grown := growArray[T](t, context, count)
+
+			shmalloc.FreeExpArray(context, array, grown)
+
+			require.Equal(t, free, shmalloc.FreeSize(allocator), "the allocator's free bytes")
+			requireBalanced(t, context)
+		})
+	}
+}
+
+// Test_FreeExpArray_ReturnsEveryByte verifies that freeing an array at the
+// capacity its count grew it to gives the allocator back every byte, and
+// that an array of no items frees nothing.
+func Test_FreeExpArray_ReturnsEveryByte(t *testing.T) {
+	t.Run("12-byte items", freeExpArrayBalances[[12]byte])
+	t.Run("32-byte items", freeExpArrayBalances[[32]byte])
 }
