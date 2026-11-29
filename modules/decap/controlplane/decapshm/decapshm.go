@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"unsafe"
 
+	"github.com/yanet-platform/xnetip"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -157,11 +159,9 @@ func finiData(config *layout.DecapModuleConfig) {
 // The range starts at the prefix's address as written, host bits
 // included, and ends at the last address of its network.
 func addPrefix(config *layout.DecapModuleConfig, prefix netip.Prefix) error {
+	network, _ := xnetip.NetworkFromPrefix(prefix)
 	from := prefix.Addr().AsSlice()
-	to := prefix.Masked().Addr().AsSlice()
-	for bit := prefix.Bits(); bit < len(to)*8; bit++ {
-		to[bit/8] |= 0x80 >> (bit % 8)
-	}
+	to := network.LastAddr().AsSlice()
 	if prefix.Addr().Is4() {
 		return lpm.Insert(&config.Prefixes4, from, to, 1)
 	}
