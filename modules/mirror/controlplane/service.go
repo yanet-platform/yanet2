@@ -99,7 +99,7 @@ func (m *MirrorService) UpdateConfig(
 
 		rule := mirrorshm.MirrorRule{
 			Target:     action.Target,
-			Mode:       mirrorshm.ModeNone,
+			Mode:       ruleMode(action.Mode),
 			Counter:    action.Counter,
 			Devices:    devices,
 			VlanRanges: vlanRanges,
@@ -107,13 +107,6 @@ func (m *MirrorService) UpdateConfig(
 			Dst4s:      dst4s,
 			Src6s:      src6s,
 			Dst6s:      dst6s,
-		}
-
-		if action.Mode == mirrorpb.MirrorMode_IN {
-			rule.Mode = mirrorshm.ModeIn
-		}
-		if action.Mode == mirrorpb.MirrorMode_OUT {
-			rule.Mode = mirrorshm.ModeOut
 		}
 
 		rules = append(rules, rule)
@@ -136,4 +129,18 @@ func (m *MirrorService) DeleteConfig(
 	}
 
 	return &mirrorpb.DeleteConfigResponse{}, nil
+}
+
+// ruleMode returns the shared-memory mode of a request's mode; an unknown
+// mode passes through for the build to refuse.
+func ruleMode(mode mirrorpb.MirrorMode) mirrorshm.MirrorMode {
+	switch mode {
+	case mirrorpb.MirrorMode_NONE:
+		return mirrorshm.ModeNone
+	case mirrorpb.MirrorMode_IN:
+		return mirrorshm.ModeIn
+	case mirrorpb.MirrorMode_OUT:
+		return mirrorshm.ModeOut
+	}
+	return mirrorshm.MirrorMode(mode)
 }

@@ -3,6 +3,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/reclaim.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/zone.h"
 #include "modules/pdump/dataplane/config.h"
 
 #include "snapshot.h"
@@ -58,6 +59,17 @@ pdump_test_free_worker(struct yanet_shm *shm) {
 	memory_bfree(&config->memory_context, workers, sizeof(*workers));
 	config->workers = NULL;
 	config->worker_count = 0;
+}
+
+void *
+pdump_test_storage(struct yanet_shm *shm, size_t *size) {
+	*size = shm->size;
+	return shm->base;
+}
+
+void
+pdump_test_deliver(struct dp_config *dp_config, struct cp_config_gen *gen) {
+	dp_config_wait_for_gen(dp_config, gen);
 }
 
 void

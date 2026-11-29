@@ -17,10 +17,11 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/mirror/bindings/go/cmirror"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
@@ -71,8 +72,17 @@ func setupMirrorHarnessWithLimit(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := mirror.NewBackend(agent)
+	backend := mirror.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	return h, agent, backend
+}
+
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 }
 
 // applyRules pushes the given rules via the backend.
@@ -133,13 +143,14 @@ func catchAllForwardRules(device string) []forwardshm.ForwardRule {
 // after applyRules.
 func wireMirrorPipeline(
 	t *testing.T,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	primaryDevice, configName string,
 	extraDevices []string,
 ) {
 	t.Helper()
 
-	fwdBackend := forward.NewBackend(agent)
+	fwdBackend := newForwardBackend(t, h, agent)
 
 	// Primary device sink: appended after the test module in the chain so
 	// packets that pass through (originals and ModeNone mirrors) reach the
@@ -274,7 +285,7 @@ func TestMirror_NoMatch(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{noMatchRule})
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -283,17 +294,12 @@ func TestMirror_NoMatch(t *testing.T) {
 }
 
 // Test_MirrorBackend_UpdateWithEmptyRules verifies that an empty ruleset
-// is rejected with an actionable error.
+// is rejected as an invalid rule.
 func Test_MirrorBackend_UpdateWithEmptyRules(t *testing.T) {
 	_, _, backend := setupMirrorHarness(t, []string{"port0"})
 
 	_, err := backend.Update("test", mirror.RuleSet{})
-	require.EqualError(
-		t,
-		err,
-		"failed to update module config: failed to update mirror config: "+
-			"mirror config must contain at least one rule",
-	)
+	require.ErrorIs(t, err, mirrorshm.ErrInvalidRule)
 }
 
 // TestMirror_ModeNone_IPv4 verifies that an IPv4 packet matched by an ip4
@@ -314,7 +320,7 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -350,7 +356,7 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -391,7 +397,7 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
 	// Port 1 gets a dummy input pipeline — the re-routed packet passes through
 	// it unchanged and ends up in packet_front.output.
-	wireMirrorPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -435,7 +441,7 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
 	// Only port0 is wired. "phantom" has no cp_device entry.
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -480,7 +486,7 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -540,7 +546,7 @@ func TestMirror_NonIP(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -593,7 +599,7 @@ func TestMirror_MinAction(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", rules)
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -631,7 +637,7 @@ func TestMirror_EmptyRound(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, agent, "port0", "test", nil)
+	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
 	path := dataplaneut.CounterPath{
 		Device:     "port0",
@@ -663,7 +669,7 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
-	forwardHandle, err := forward.NewBackend(agent).Update(
+	forwardHandle, err := newForwardBackend(t, h, agent).Update(
 		"sink", forward.RuleSet{Compiled: catchAllForwardRules("port0")})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = forwardHandle.Free() })
@@ -728,14 +734,15 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 // under ASAN red zones; fewer rules round both into the same pool and hide a
 // leak in either array from BlockAllocatorFreeSize.
 //
-// A published handle's free is refused and queued; the next round's
-// publish retires the previous generation and the update's own retry of
-// the pending free destroys that round's module. Each round below
+// A published configuration's free is refused and parked; the next
+// round's publish retires the previous generation and the test's retry of
+// the parked free destroys that round's configuration. Each round below
 // publishes and frees one "mirror0" generation, so from round 1 the arena
-// holds one published generation plus one queued free, and every round's
-// free byte count must match the last.
+// holds one published generation plus one parked configuration, and every
+// round's free byte count must match the last.
 func TestMirrorConfigMemoryLeak(t *testing.T) {
-	_, agent, _ := setupMirrorHarness(t, []string{"port0"})
+	h, agent, _ := setupMirrorHarness(t, []string{"port0"})
+	owner := h.NativeAgent(t, agent)
 
 	rules := make([]mirrorshm.MirrorRule, 8)
 	for idx := range rules {
@@ -749,12 +756,15 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 	var parkedHandles modulePark
 	var baseline uint64
 	for round := range 4 {
-		module, err := cmirror.NewModuleConfig(agent, "mirror0")
-		require.NoErrorf(t, err, "round %d: construct failed", round)
-		require.NoErrorf(t, module.Update(rules), "round %d: update failed", round)
+		module, err := mirrorshm.NewConfig(owner, "mirror0", rules)
+		require.NoErrorf(t, err, "round %d: build failed", round)
 		require.NoErrorf(
 			t,
-			agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}),
+			cpconfig.UpdateModules(
+				owner.Instance,
+				[]*layout.CpModule{module},
+				cpconfig.WithDelivery(h.NativeDelivery(t)),
+			),
 			"round %d: publish failed", round,
 		)
 		// The publish retired the previous round's generation, so the
@@ -782,26 +792,26 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 	}
 }
 
-// modulePark holds module handles whose free was refused because a live
-// generation still referenced them, mirroring what the module control
-// plane keeps: the owner remembers the handle and retries it once the
-// generations drain.
-type modulePark []crud.Handle
+// modulePark holds the configurations whose free a live generation refused.
+//
+// The test retries them once the generations drain, as the module control
+// plane keeps a refused handle and retries it.
+type modulePark []*layout.CpModule
 
-func (m *modulePark) freeOrPark(handle crud.Handle) {
-	if handle == nil {
+func (m *modulePark) freeOrPark(module *layout.CpModule) {
+	if module == nil {
 		return
 	}
-	if err := handle.Free(); errors.Is(err, ffi.ErrStillReferenced) {
-		*m = append(*m, handle)
+	if err := mirrorshm.FreeConfig(module); errors.Is(err, cpconfig.ErrStillReferenced) {
+		*m = append(*m, module)
 	}
 }
 
 func (m *modulePark) retry() {
 	kept := (*m)[:0]
-	for _, handle := range *m {
-		if err := handle.Free(); errors.Is(err, ffi.ErrStillReferenced) {
-			kept = append(kept, handle)
+	for _, module := range *m {
+		if err := mirrorshm.FreeConfig(module); errors.Is(err, cpconfig.ErrStillReferenced) {
+			kept = append(kept, module)
 		}
 	}
 	clear((*m)[len(kept):])

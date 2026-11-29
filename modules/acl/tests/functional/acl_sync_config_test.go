@@ -149,7 +149,7 @@ func Test_ACL_UpdateRules_StashesSyncRecord(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 
 	require.NoError(t, backend.UpdateModule(handle))
-	wireACLPipeline(t, agent, "port0", "sync-emit")
+	wireACLPipeline(t, h, agent, "port0", "sync-emit")
 
 	packet4 := syncStatePacket(t)
 	packet6 := syncStatePacket6(t)
@@ -182,7 +182,7 @@ func Test_ACL_UpdateRules_WithoutStateMapWritesNothing(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
-	wireACLPipeline(t, agent, "port0", "sync-without-state")
+	wireACLPipeline(t, h, agent, "port0", "sync-without-state")
 
 	result, err := h.HandlePackets(syncStatePacket(t), syncStatePacket6(t))
 	require.NoError(t, err)
@@ -222,7 +222,7 @@ func Test_ACL_UpdateRules_FullStashCountsOverflow(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = handle.Free() })
 			require.NoError(t, backend.UpdateModule(handle))
-			wireACLPipeline(t, agent, "port0", "sync-overflow")
+			wireACLPipeline(t, h, agent, "port0", "sync-overflow")
 
 			result, err := h.HandlePackets(tc.packet(t), tc.packet(t), tc.packet(t))
 			require.NoError(t, err)
@@ -262,7 +262,7 @@ func Test_ACL_Fragment_IPv6NonInitialSkipsStateCreation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
-	wireACLPipeline(t, agent, "port0", "fragment-state6")
+	wireACLPipeline(t, h, agent, "port0", "fragment-state6")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -317,7 +317,7 @@ func Test_ACL_Fragment_ShortNonInitialSkipsStateCreation(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 
 	require.NoError(t, backend.UpdateModule(handle))
-	wireACLPipeline(t, agent, "port0", "fragment-state")
+	wireACLPipeline(t, h, agent, "port0", "fragment-state")
 
 	fragment := rawIPv4Frame(false, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{fragment})
@@ -422,7 +422,7 @@ func Test_ACL_FWState_StashedEventEmitsConfiguredDestinations(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = aclConfig.Free() })
 			require.NoError(t, backend.UpdateModule(aclConfig))
-			wireACLFWStateSyncPipeline(t, agent, "sync-acl", "sync-fwstate")
+			wireACLFWStateSyncPipeline(t, h, agent, "sync-acl", "sync-fwstate")
 			h.SetCurrentTime(time.Unix(1, 0))
 
 			first, err := h.HandlePackets(syncStatePacket(t))
@@ -513,7 +513,7 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = aclConfig.Free() })
 	require.NoError(t, backend.UpdateModule(aclConfig))
-	wireACLForwardFWStatePipeline(t, agent, "chain-acl", "fwstate-up", "fwstate-down")
+	wireACLForwardFWStatePipeline(t, h, agent, "chain-acl", "fwstate-up", "fwstate-down")
 	h.SetCurrentTime(time.Unix(1, 0))
 
 	packet4 := syncStatePacket(t)
@@ -604,7 +604,7 @@ func Test_ACL_FWState_SecondWorkerUsesItsOwnSlotAndCursor(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = aclConfig.Free() })
 	require.NoError(t, backend.UpdateModule(aclConfig))
-	wireACLFWStateSyncPipeline(t, agent, "sync-acl", "sync-fwstate")
+	wireACLFWStateSyncPipeline(t, h, agent, "sync-acl", "sync-fwstate")
 	h.SetCurrentTime(time.Unix(1, 0))
 
 	result, err := h.HandlePacketsOnWorker(1, syncStatePacket(t))
@@ -666,7 +666,7 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update("shared-sink", forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update("shared-sink", forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
@@ -761,7 +761,7 @@ func setupACLFWStateSyncHarnessTopology(
 
 // wireACLFWStateSyncPipeline connects the state producer directly to the state
 // consumer before forwarding packets to the test device.
-func wireACLFWStateSyncPipeline(t *testing.T, agent *ffi.Agent, aclName, fwstateName string) {
+func wireACLFWStateSyncPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, aclName, fwstateName string) {
 	t.Helper()
 
 	sinkName := aclName + "-sink"
@@ -769,7 +769,7 @@ func wireACLFWStateSyncPipeline(t *testing.T, agent *ffi.Agent, aclName, fwstate
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -801,7 +801,7 @@ func wireACLFWStateSyncPipeline(t *testing.T, agent *ffi.Agent, aclName, fwstate
 // for any module between the state producer and its consumers, the named
 // fwstate configurations in order, and a final forwarding module that sends
 // what the fwstate configurations emit to the test device.
-func wireACLForwardFWStatePipeline(t *testing.T, agent *ffi.Agent, aclName string, fwstateNames ...string) {
+func wireACLForwardFWStatePipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, aclName string, fwstateNames ...string) {
 	t.Helper()
 
 	sinkRules := []forwardshm.ForwardRule{
@@ -811,7 +811,7 @@ func wireACLForwardFWStatePipeline(t *testing.T, agent *ffi.Agent, aclName strin
 	middleName := aclName + "-middle"
 	sinkName := aclName + "-sink"
 	for _, name := range []string{middleName, sinkName} {
-		handle, err := forward.NewBackend(agent).Update(name, forward.RuleSet{Compiled: sinkRules})
+		handle, err := newForwardBackend(t, h, agent).Update(name, forward.RuleSet{Compiled: sinkRules})
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = handle.Free() })
 	}

@@ -9,7 +9,9 @@ import (
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/nat64/bindings/go/cnat64"
 )
 
@@ -33,16 +35,19 @@ func Test_MalformedPackets_PublishedModuleLookup(t *testing.T) {
 	moduleName := "nat64-test"
 	module, err := cnat64.NewModuleConfig(agent, moduleName)
 	require.NoError(t, err)
-	wrongType, err := cforward.NewModuleConfig(agent, "forward-only")
+	owner := harness.NativeAgent(t, agent)
+	delivery := cpconfig.WithDelivery(harness.NativeDelivery(t))
+	wrongType, err := forwardshm.NewConfig(
+		owner, "forward-only", []forwardshm.ForwardRule{{Target: "forward-only", Counter: "forward-only"}},
+	)
 	require.NoError(t, err)
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{
-		module.AsFFIModule(), wrongType.AsFFIModule(),
-	}))
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{wrongType}, delivery))
+	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
 	t.Cleanup(func() {
 		require.NoError(t, agent.DeleteModuleConfig("nat64", moduleName))
 		require.NoError(t, module.Free())
-		require.NoError(t, agent.DeleteModuleConfig("forward", "forward-only"))
-		require.NoError(t, wrongType.Free())
+		require.NoError(t, cpconfig.DeleteModule(owner.Instance, "forward", "forward-only", delivery))
+		require.NoError(t, forwardshm.FreeConfig(wrongType))
 	})
 
 	for _, tc := range []struct {

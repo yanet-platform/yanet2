@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -54,11 +55,20 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 
 	svc := nat64.NewNAT64Service(nat64.NewBackend(agent))
 	mustUpdateConfig(t, svc, "nat64-test", &nat64pb.Config{})
-	wireNAT64Pipeline(t, agent, "nat64-test")
+	wireNAT64Pipeline(t, h, agent, "nat64-test")
 	return h, svc
 }
 
-func wireNAT64Pipeline(t *testing.T, agent *ffi.Agent, name string) {
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
+func wireNAT64Pipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string) {
 	t.Helper()
 
 	sinkName := name + "-sink"
@@ -78,7 +88,7 @@ func wireNAT64Pipeline(t *testing.T, agent *ffi.Agent, name string) {
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 

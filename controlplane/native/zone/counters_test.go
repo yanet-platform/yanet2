@@ -356,3 +356,49 @@ func Test_Instance_CurrentTimeReadsWorkersTime(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(now.UnixNano()), got)
 }
+
+// Test_Generation_ModuleCountersReadsPositionByName verifies that the
+// module counter reader returns a position's counters of the names asked.
+//
+// The counters keep the storage's order. No names read every counter of
+// the position, and a position no module runs at reads nothing.
+func Test_Generation_ModuleCountersReadsPositionByName(t *testing.T) {
+	memory := newPublished(t)
+	pinned, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	t.Cleanup(pinned.Release)
+	position := zone.ModulePosition{
+		Device:     "port0",
+		Pipeline:   "drop",
+		Function:   "drop",
+		Chain:      "drop_chain",
+		ModuleType: "blackhole",
+		ModuleName: "first",
+	}
+	every := counterGroup(nil, nil, 0, "rx", "tx", "drop", "pending_input", "pending_output").Counters
+	unplaced := position
+	unplaced.ModuleName = "second"
+
+	cases := []struct {
+		name     string
+		position zone.ModulePosition
+		names    []string
+		want     []zone.Counter
+	}{
+		{"every counter for no names", position, nil, every},
+		{
+			"named counters in storage order",
+			position,
+			[]string{"drop", "missing", "rx"},
+			[]zone.Counter{every[0], every[2]},
+		},
+		{"a module the position does not run", unplaced, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := pinned.ModuleCounters(tc.position, tc.names)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

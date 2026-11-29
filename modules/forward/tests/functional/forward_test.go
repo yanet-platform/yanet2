@@ -25,8 +25,9 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -78,7 +79,7 @@ func setupForwardHarnessWithLimit(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := forward.NewBackend(agent)
+	backend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	return h, agent, backend
 }
 
@@ -135,18 +136,17 @@ func catchAllForwardRules(device string) []forwardshm.ForwardRule {
 // wireForwardPipeline wires a chain[forward:configName -> forward:sink] ->
 // function -> pipeline -> plain-device topology.
 //
-// Each name in extraDevices gets its own input pipeline with a forward sink so
-// packets re-routed via ModeIn reach the output stage. Must be called after
-// applyRules.
+// The sinks publish through the backend. Each name in extraDevices gets
+// its own input pipeline with a forward sink so packets re-routed via
+// ModeIn reach the output stage. Must be called after applyRules.
 func wireForwardPipeline(
 	t *testing.T,
 	agent *ffi.Agent,
+	fwdBackend forward.Backend,
 	primaryDevice, configName string,
 	extraDevices []string,
 ) {
 	t.Helper()
-
-	fwdBackend := forward.NewBackend(agent)
 
 	// Primary device sink: appended after the test module in the chain so
 	// packets that pass through (ModeNone/NoMatch) reach the output stage.
@@ -280,7 +280,7 @@ func TestForward_NoMatch(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{noMatchRule})
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -306,7 +306,7 @@ func TestForward_ModeNone_IPv4(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -342,7 +342,7 @@ func TestForward_ModeOut_IPv4(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -398,7 +398,7 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 
 	// The config is now applied and owned by the service. Wiring the
 	// pipeline afterward matches applyRules's own ordering requirement.
-	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -425,6 +425,83 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 	for _, counter := range registered {
 		require.NotEmpty(t, counter.Name, "module must not register an unnamed counter")
 	}
+}
+
+// Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition verifies
+// that the metrics read reports a configuration's rule counters per position.
+//
+// The configuration runs on two devices. An exact counter tag keeps the
+// one counter, and a tag naming a counter outside the rules reads none.
+func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
+	eth, ip4, _, icmp := fwdEtherLayers()
+	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
+	pktSize := uint64(len(pkt.Data()))
+
+	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
+	svc := forward.NewForwardService(backend)
+	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
+		Name: "test",
+		Rules: []*forwardpb.Rule{
+			{
+				Action: &forwardpb.Action{Target: "port1", Mode: forwardpb.ForwardMode_OUT, Counter: "ip4"},
+				Sources4: []*commonpb.IPv4Network{
+					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("0.0.0.0/0")),
+				},
+				Destinations4: []*commonpb.IPv4Network{
+					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/24")),
+				},
+			},
+			{Action: &forwardpb.Action{Target: "port1", Mode: forwardpb.ForwardMode_OUT, Counter: "l2"}},
+		},
+	})
+	require.NoError(t, err)
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"port1"})
+	// The second device runs the configuration as well.
+	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+		Name:   "port1",
+		Input:  []ffi.DevicePipelineConfig{{Name: "test", Weight: 1}},
+		Output: []ffi.DevicePipelineConfig{{Name: "dummy_extra_out_port1", Weight: 1}},
+	}})
+	require.NoError(t, err)
+
+	result, err := h.HandlePackets(pkt)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 1)
+
+	// counters returns the metric values keyed by name, device and counter.
+	counters := func(tags ...*commonpb.MetricTag) map[string]uint64 {
+		t.Helper()
+		all, err := svc.Metrics(tags...)
+		require.NoError(t, err)
+		values := map[string]uint64{}
+		for _, metric := range all {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabels() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			require.Equal(t, "test", labels["config"])
+			values[metric.GetName()+"/"+labels["device"]+"/"+labels["counter"]] = metric.GetCounter()
+		}
+		return values
+	}
+
+	require.Equal(t, map[string]uint64{
+		"forward_rule_packets/port0/ip4": 1,
+		"forward_rule_bytes/port0/ip4":   pktSize,
+		"forward_rule_packets/port0/l2":  0,
+		"forward_rule_bytes/port0/l2":    0,
+		"forward_rule_packets/port1/ip4": 0,
+		"forward_rule_bytes/port1/ip4":   0,
+		"forward_rule_packets/port1/l2":  0,
+		"forward_rule_bytes/port1/l2":    0,
+	}, counters())
+	require.Equal(t, map[string]uint64{
+		"forward_rule_packets/port0/ip4": 1,
+		"forward_rule_bytes/port0/ip4":   pktSize,
+		"forward_rule_packets/port1/ip4": 0,
+		"forward_rule_bytes/port1/ip4":   0,
+	}, counters(&commonpb.MetricTag{Name: "counter", Value: "ip4"}))
+	require.Empty(t, counters(&commonpb.MetricTag{Name: "counter", Value: "rx"}))
 }
 
 // updateConfig serves an update as the gateway does, request validation
@@ -465,7 +542,7 @@ func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	registered := h.SharedMemory().DPConfig(0).ModuleCounters(
 		"port0", "test", "test", "test_chain", "forward", "test", nil,
@@ -521,7 +598,7 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Port 1 gets a dummy input pipeline — the re-routed packet passes through
 	// it unchanged and ends up in packet_front.output.
-	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -563,7 +640,7 @@ func Test_Forward_ModeInSelfTargetStopsAtTotalLimit(t *testing.T) {
 
 	h, agent, backend := setupForwardHarnessWithLimit(t, []string{"port0"}, 4)
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -923,7 +1000,7 @@ func TestForward_UnmappedDevice(t *testing.T) {
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Only port0 is wired. "phantom" has no cp_device entry.
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -968,7 +1045,7 @@ func TestForward_IPv6_ModeOut(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1028,7 +1105,7 @@ func TestForward_NonIP(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1081,7 +1158,7 @@ func TestForward_MinAction(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", rules)
-	wireForwardPipeline(t, agent, "port0", "test", nil)
+	wireForwardPipeline(t, agent, backend, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1109,14 +1186,15 @@ func TestForward_MinAction(t *testing.T) {
 // under ASAN red zones; fewer rules round both into the same pool and hide a
 // leak in either array from BlockAllocatorFreeSize.
 //
-// A published handle's free is refused and recorded; the next round's
-// publish retires the previous generation and the update's own retry of
-// the pending free destroys that round's module. Each round below
+// A published configuration's free is refused and parked; the next
+// round's publish retires the previous generation and the test's retry of
+// the parked free destroys that round's configuration. Each round below
 // publishes and frees one "forward0" generation, so from round 1 the
-// arena holds one published generation plus one queued free, and every
-// round's free byte count must match the last.
+// arena holds one published generation plus one parked configuration, and
+// every round's free byte count must match the last.
 func TestForwardConfigMemoryLeak(t *testing.T) {
-	_, agent, _ := setupForwardHarness(t, []string{"port0"})
+	h, agent, _ := setupForwardHarness(t, []string{"port0"})
+	owner := h.NativeAgent(t, agent)
 
 	rules := make([]forwardshm.ForwardRule, 8)
 	for idx := range rules {
@@ -1130,12 +1208,15 @@ func TestForwardConfigMemoryLeak(t *testing.T) {
 	var parkedHandles modulePark
 	var baseline uint64
 	for round := range 4 {
-		module, err := cforward.NewModuleConfig(agent, "forward0")
-		require.NoErrorf(t, err, "round %d: construct failed", round)
-		require.NoErrorf(t, module.Update(rules), "round %d: update failed", round)
+		module, err := forwardshm.NewConfig(owner, "forward0", rules)
+		require.NoErrorf(t, err, "round %d: build failed", round)
 		require.NoErrorf(
 			t,
-			agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}),
+			cpconfig.UpdateModules(
+				owner.Instance,
+				[]*layout.CpModule{module},
+				cpconfig.WithDelivery(h.NativeDelivery(t)),
+			),
 			"round %d: publish failed", round,
 		)
 		// The publish retired the previous round's generation, so the
@@ -1163,26 +1244,26 @@ func TestForwardConfigMemoryLeak(t *testing.T) {
 	}
 }
 
-// modulePark holds module handles whose free was refused because a live
-// generation still referenced them, mirroring what the module control
-// plane keeps: the owner remembers the handle and retries it once the
-// generations drain.
-type modulePark []crud.Handle
+// modulePark holds the configurations whose free a live generation refused.
+//
+// The test retries them once the generations drain, as the module control
+// plane keeps a refused handle and retries it.
+type modulePark []*layout.CpModule
 
-func (m *modulePark) freeOrPark(handle crud.Handle) {
-	if handle == nil {
+func (m *modulePark) freeOrPark(module *layout.CpModule) {
+	if module == nil {
 		return
 	}
-	if err := handle.Free(); errors.Is(err, ffi.ErrStillReferenced) {
-		*m = append(*m, handle)
+	if err := forwardshm.FreeConfig(module); errors.Is(err, cpconfig.ErrStillReferenced) {
+		*m = append(*m, module)
 	}
 }
 
 func (m *modulePark) retry() {
 	kept := (*m)[:0]
-	for _, handle := range *m {
-		if err := handle.Free(); errors.Is(err, ffi.ErrStillReferenced) {
-			kept = append(kept, handle)
+	for _, module := range *m {
+		if err := forwardshm.FreeConfig(module); errors.Is(err, cpconfig.ErrStillReferenced) {
+			kept = append(kept, module)
 		}
 	}
 	clear((*m)[len(kept):])
@@ -1300,7 +1381,7 @@ func Test_Forward_MultiBatchBurst(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "multibatch", []forwardshm.ForwardRule{rule4, rule6, ruleL2})
-	wireForwardPipeline(t, agent, "port0", "multibatch", []string{"port1"})
+	wireForwardPipeline(t, agent, backend, "port0", "multibatch", []string{"port1"})
 
 	counts := make([]int, fwdKindCount)
 	sizes := make([]int, fwdKindCount)
@@ -1368,7 +1449,7 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, agent, "port0", "test", []string{"sink"})
+	wireForwardPipeline(t, agent, backend, "port0", "test", []string{"sink"})
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)

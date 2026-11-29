@@ -53,7 +53,7 @@ func BenchmarkACLAllow(b *testing.B) {
 
 	h, agent, backend := setupACLHarness(b, []string{"port0"})
 	applyACLRules(b, backend, "bench", rules)
-	wireACLPipeline(b, agent, "port0", "bench")
+	wireACLPipeline(b, h, agent, "port0", "bench")
 
 	for _, n := range benchBatchSizes {
 		b.Run(fmt.Sprintf("batch=%d", n), func(b *testing.B) {
@@ -99,7 +99,7 @@ func BenchmarkACLDeny(b *testing.B) {
 
 	h, agent, backend := setupACLHarness(b, []string{"port0"})
 	applyACLRules(b, backend, "bench", rules)
-	wireACLPipeline(b, agent, "port0", "bench")
+	wireACLPipeline(b, h, agent, "port0", "bench")
 
 	for _, n := range benchBatchSizes {
 		b.Run(fmt.Sprintf("batch=%d", n), func(b *testing.B) {
@@ -227,7 +227,7 @@ func BenchmarkACLAllowRuleScale(b *testing.B) {
 
 			h, agent, backend := setupACLHarnessLarge(b, []string{"port0"})
 			applyACLRules(b, backend, "bench-scale", rules)
-			wireACLPipeline(b, agent, "port0", "bench-scale")
+			wireACLPipeline(b, h, agent, "port0", "bench-scale")
 
 			pkts := make([]gopacket.Packet, benchRuleScaleBatch)
 			for idx := range benchRuleScaleBatch {
@@ -258,7 +258,7 @@ func BenchmarkACLAllowDiverseFlow(b *testing.B) {
 
 	h, agent, backend := setupACLHarness(b, []string{"port0"})
 	applyACLRules(b, backend, "bench-diverse", rules)
-	wireACLPipeline(b, agent, "port0", "bench-diverse")
+	wireACLPipeline(b, h, agent, "port0", "bench-diverse")
 
 	for _, n := range benchBatchSizes {
 		b.Run(fmt.Sprintf("batch=%d", n), func(b *testing.B) {

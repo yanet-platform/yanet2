@@ -150,14 +150,22 @@ func buildServices(
 			Name:       "forward module",
 			Configured: modulesCfg.Forward.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return forward.NewForwardModule(modulesCfg.Forward.Unwrap(), forward.WithLog(log))
+				return forward.NewForwardModule(
+					modulesCfg.Forward.Unwrap(),
+					forward.WithLog(log),
+					forward.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "mirror module",
 			Configured: modulesCfg.Mirror.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return mirror.NewMirrorModule(modulesCfg.Mirror.Unwrap(), mirror.WithLog(log))
+				return mirror.NewMirrorModule(
+					modulesCfg.Mirror.Unwrap(),
+					mirror.WithLog(log),
+					mirror.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

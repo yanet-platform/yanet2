@@ -18,7 +18,9 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -32,6 +34,7 @@ import (
 type ringFixture struct {
 	service *ring.RingService
 	client  ringpb.RingServiceClient
+	harness *dataplaneut.Harness
 	agent   *ffi.Agent
 	shm     *ffi.SharedMemory
 }
@@ -77,6 +80,7 @@ func newRingFixture(t *testing.T, extraModules ...string) *ringFixture {
 	return &ringFixture{
 		service: service,
 		client:  ringpb.NewRingServiceClient(conn),
+		harness: h,
 		agent:   agent,
 		shm:     h.SharedMemory(),
 	}
@@ -288,10 +292,18 @@ func Test_RingService_DeleteRing_PinnedRingStaysUsable(t *testing.T) {
 		{
 			name: "module link",
 			pin: func(t *testing.T, f *ringFixture, name string) func() {
-				config, err := cforward.NewModuleConfig(f.agent, "ring-linker")
+				owner := f.harness.NativeAgent(t, f.agent)
+				config, err := forwardshm.NewConfig(
+					owner, "ring-linker", []forwardshm.ForwardRule{{Target: "ring-linker", Counter: "ring-linker"}},
+				)
 				require.NoError(t, err)
-				require.NoError(t, ringtest.LinkRing(config.AsFFIModule().AsRawPtr(), name))
-				require.NoError(t, f.agent.UpdateModules([]ffi.ModuleConfig{config.AsFFIModule()}))
+				_, err = cpconfig.LinkObject(config, cring.ObjectType, name)
+				require.NoError(t, err)
+				require.NoError(t, cpconfig.UpdateModules(
+					owner.Instance,
+					[]*layout.CpModule{config},
+					cpconfig.WithDelivery(f.harness.NativeDelivery(t)),
+				))
 				return func() { require.NoError(t, f.agent.DeleteModuleConfig("forward", "ring-linker")) }
 			},
 		},
