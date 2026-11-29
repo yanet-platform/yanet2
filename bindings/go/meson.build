@@ -61,9 +61,6 @@ cgo_packages += {
   'modules/route/bindings/go/croute': {
     'libraries': [lib_route_cp],
   },
-  'modules/unrdup/bindings/go/cunrdup': {
-    'libraries': [lib_unrdup_cp],
-  },
   'objects/fwstate/bindings/go/cfwstate': {
     'libraries': [lib_fwstate_objects],
   },

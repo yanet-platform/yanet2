@@ -9,12 +9,12 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/unrdup/bindings/go/cunrdup"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
 // fakeHandle is a shared-memory handle whose release always succeeds.
@@ -29,7 +29,7 @@ func (m *fakeHandle) Free() error {
 type fakeBackend struct {
 	calls    int
 	sources  []xnetip.Network
-	services []cunrdup.Service
+	services []unrdupshm.Service
 }
 
 func (m *fakeBackend) Update(name string, payload *unrdup.ModuleConfig) (crud.Handle, error) {
@@ -40,7 +40,7 @@ func (m *fakeBackend) Update(name string, payload *unrdup.ModuleConfig) (crud.Ha
 }
 
 func (m *fakeBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
 // ipAddr returns the address message for valid address text.
@@ -96,7 +96,7 @@ func Test_UnrdupService_UpdateConfig_PublishesConvertedConfig(t *testing.T) {
 	stored := backend.services[0]
 	require.Equal(t, netip.MustParseAddr("192.0.2.1"), stored.VIP)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.10")}, stored.Peers)
-	require.Equal(t, []cunrdup.Endpoint{{Port: 443, Proto: 6}}, stored.Endpoints)
+	require.Equal(t, []unrdupshm.Endpoint{{Port: 443, Proto: 6}}, stored.Endpoints)
 }
 
 // Test_UnrdupService_UpdateConfig_OneSourceFamily verifies that a config

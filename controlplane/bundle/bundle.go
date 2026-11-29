@@ -218,7 +218,11 @@ func buildServices(
 			Name:       "unrdup module",
 			Configured: modulesCfg.Unrdup.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return unrdup.NewUnrdupModule(modulesCfg.Unrdup.Unwrap(), unrdup.WithLog(log))
+				return unrdup.NewUnrdupModule(
+					modulesCfg.Unrdup.Unwrap(),
+					unrdup.WithLog(log),
+					unrdup.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

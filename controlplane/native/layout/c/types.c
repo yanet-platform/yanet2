@@ -29,6 +29,7 @@
 #include "modules/forward/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/route-mpls/dataplane/config.h"
+#include "modules/unrdup/dataplane/config.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -59,10 +60,11 @@ enum native_layout_allocator {
 	native_layout_asan_red_zone = ASAN_RED_ZONE,
 };
 
-// The values module configurations hold as their dataplane reads them: the
-// action codes of an ACL target, the index of an absent fwstate map link, the
-// modes of a forward and a mirror target and the types of a route-mpls
-// nexthop.
+// The values module configurations hold as their dataplane reads them.
+//
+// They are the action codes of an ACL target, the index of an absent fwstate
+// map link, the modes of a forward and a mirror target, the types of a
+// route-mpls nexthop and the transport bits of an unrdup endpoint.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -81,6 +83,8 @@ enum native_layout_modules {
 		ROUTE_MPLS_NEXTHOP_TYPE_NONE,
 	native_layout_route_mpls_nexthop_type_v4 = ROUTE_MPLS_NEXTHOP_TYPE_V4,
 	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
+	native_layout_unrdup_proto_tcp_bit = UNRDUP_PROTO_TCP_BIT,
+	native_layout_unrdup_proto_udp_bit = UNRDUP_PROTO_UDP_BIT,
 };
 
 int

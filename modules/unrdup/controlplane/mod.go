@@ -1,6 +1,8 @@
 package unrdup
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -16,18 +18,24 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the unrdup module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // UnrdupModule is the control-plane component of the unrdup module.
 type UnrdupModule struct {
 	*modulebase.Base
 }
 
 func NewUnrdupModule(cfg *Config, options ...Option) (*UnrdupModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	unrdupService := NewUnrdupService(newBackend(base.Agent()))
+	unrdupService := NewUnrdupService(NewBackend(base.NativeAgent()))
 	base.AddService(unrduppb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		unrduppb.RegisterUnrdupServiceServer(server, unrdupService)
 	})
