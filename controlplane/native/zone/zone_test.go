@@ -3,11 +3,16 @@
 package zone_test
 
 import (
+	"fmt"
 	"os"
+	"runtime"
+	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -250,4 +255,97 @@ func Test_Generation_ModulesSkipsDeleted(t *testing.T) {
 	modules := publishedModules(t, memory.Instance)
 	require.Len(t, modules, 1)
 	require.Equal(t, "first", modules[0].Name)
+}
+
+// The shape of the agent listing race: each writer supersedes the agent
+// of its name again and again while readers list the agents.
+const (
+	listRaceReaders  = 2
+	listRaceAttaches = 200
+)
+
+// Test_Instance_Agents_RacesAttachments verifies that listing the agents
+// under the agent lock alone stays whole while writers supersede the
+// agents of their names, each attach sweeping the drained predecessors,
+// and every fourth attach publishes a device that keeps its agent until a
+// later publication replaces it.
+//
+// A listing that slipped onto a swept agent shows up as a crash, a
+// sanitizer report or a torn entry; after the race no agent of a
+// writer keeps more than the predecessor its published device holds.
+func Test_Instance_Agents_RacesAttachments(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		Devices:     []string{"port0"},
+		DeviceTypes: []string{"plain"},
+	})
+	instance := dataplane.Instance()
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	names := []string{"list-race-a", "list-race-b"}
+	for _, name := range names {
+		_, err := agent.Attach(instance, name, uint64(agentLimit))
+		require.NoError(t, err)
+	}
+
+	var readers, writers errgroup.Group
+	var stop atomic.Bool
+	// The writers start once every reader runs.
+	running := make(chan struct{}, listRaceReaders)
+	for range listRaceReaders {
+		readers.Go(func() error {
+			running <- struct{}{}
+			for !stop.Load() {
+				listed := instance.Agents()
+				if len(listed) != len(names) {
+					return fmt.Errorf("the listing holds %d agents, not %d", len(listed), len(names))
+				}
+				for _, entry := range listed {
+					if !slices.Contains(names, entry.Name) {
+						return fmt.Errorf("the listing holds a torn agent %+v", entry)
+					}
+					for _, attachment := range entry.Instances {
+						if attachment.MemoryLimit != uint64(agentLimit) || attachment.Pid != int32(os.Getpid()) {
+							return fmt.Errorf("the listing holds a torn attachment %+v of agent %q", attachment, entry.Name)
+						}
+					}
+				}
+				// A listing back to back would keep the writers backing
+				// off on the agent lock.
+				runtime.Gosched()
+			}
+			return nil
+		})
+	}
+	for range listRaceReaders {
+		<-running
+	}
+	for _, name := range names {
+		writers.Go(func() error {
+			for idx := range listRaceAttaches {
+				owner, err := agent.Attach(instance, name, uint64(agentLimit))
+				if err != nil {
+					return err
+				}
+				if idx%4 != 0 {
+					continue
+				}
+				device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "race-dev-" + name})
+				if err != nil {
+					return err
+				}
+				if err := cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	written := writers.Wait()
+	stop.Store(true)
+
+	require.NoError(t, written)
+	require.NoError(t, readers.Wait())
+	for _, name := range names {
+		require.LessOrEqual(t, agentNamed(t, instance, name).Superseded, 1, "agent %q keeps no drained predecessor", name)
+	}
 }

@@ -495,9 +495,11 @@ func failurePlace(t *testing.T, err error) string {
 }
 
 // supersedeOwner attaches the agent "owner" again, as a restarted process
-// does; the published configurations keep the superseded one alive.
-func supersedeOwner(t testing.TB, memory *publishedFixture) {
+// does, and returns the successor; the published configurations keep the
+// superseded one alive.
+func supersedeOwner(t testing.TB, memory *publishedFixture) *agent.Agent {
 	t.Helper()
-	_, err := agent.Attach(memory.Instance(), "owner", uint64(2*datasize.MB))
+	successor, err := agent.Attach(memory.Instance(), "owner", uint64(2*datasize.MB))
 	require.NoError(t, err)
+	return successor
 }

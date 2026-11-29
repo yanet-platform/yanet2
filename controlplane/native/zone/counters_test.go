@@ -402,3 +402,165 @@ func Test_Generation_ModuleCountersReadsPositionByName(t *testing.T) {
 		})
 	}
 }
+
+// echoFrame returns the frame of an echo request blackhole first drops.
+func echoFrame(t *testing.T) []byte {
+	t.Helper()
+	eth := layers.Ethernet{
+		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
+		DstMAC:       xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := layers.IPv4{
+		Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4,
+		SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(192, 168, 1, 1),
+	}
+	icmp := layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)}
+	return xpacket.LayersToPacket(t, &eth, &ip, &icmp).Data()
+}
+
+// pinnedCounters returns the counter groups of the tags the published
+// generation holds, read under a pin released before it returns.
+func pinnedCounters(t *testing.T, instance *zone.Instance, tags ...zone.CounterTag) []zone.CounterGroup {
+	t.Helper()
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	groups, err := pinned.Counters(tags)
+	require.NoError(t, err)
+	return groups
+}
+
+// inputPipelineTags select the storage of port0's input pipeline drop.
+var inputPipelineTags = []zone.CounterTag{
+	{Key: "device", Value: "port0"},
+	{Key: "pipeline", Value: "drop"},
+	{Key: "kind", Value: "pipeline"},
+}
+
+// Test_Generation_Counters_ReadSurvivesRemovedStorage verifies that the
+// values a read returned stay as read after a publication removes the
+// storage they were read from (GH#885).
+//
+// The read counted frames on both workers; the device is published again
+// without its input pipeline, which frees that pipeline's storage, and a
+// later read finds none.
+func Test_Generation_Counters_ReadSurvivesRemovedStorage(t *testing.T) {
+	memory := newPublished(t)
+	frame := echoFrame(t)
+	for worker := range 2 {
+		_, err := memory.Dataplane.Round(worker, 0, frame)
+		require.NoError(t, err)
+	}
+	groups := pinnedCounters(t, memory.Instance, inputPipelineTags...)
+	require.Len(t, groups, 1)
+	read := groups[0].Counters[0].Name
+	before := slices.Clone(groups[0].Counters[0].Values[1])
+	require.NotZero(t, before[0], "worker 1 counted the frame")
+
+	device, err := cpconfig.NewPlainDevice(memory.Owner, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(memory.Instance, []*layout.CpDevice{device}, memory.Deliver()))
+
+	require.Empty(t, pinnedCounters(t, memory.Instance, inputPipelineTags...), "the pipeline's storage is gone")
+	require.Equal(t, read, groups[0].Counters[0].Name)
+	require.Equal(t, before, groups[0].Counters[0].Values[1], "the read keeps its values")
+}
+
+// Test_Generation_Counters_ReadSurvivesGenerationSwap verifies that the
+// tags a read returned stay as read after a publication frees the
+// generation they were read from (GH#885).
+func Test_Generation_Counters_ReadSurvivesGenerationSwap(t *testing.T) {
+	memory := newPublished(t)
+	groups := pinnedCounters(t, memory.Instance, zone.CounterTag{Key: "device", Value: "port0"}, zone.CounterTag{Key: "kind", Value: "device"})
+	require.Len(t, groups, 1)
+	require.NotEmpty(t, groups[0].Counters)
+	retired := memory.Instance.Cp.CpConfigGen.Get()
+
+	require.NoError(t, cpconfig.UpdateModules(memory.Instance, nil, memory.Deliver()))
+
+	require.NotSame(t, retired, memory.Instance.Cp.CpConfigGen.Get(), "the update published a generation")
+	require.Equal(t, []zone.CounterTag{{Key: "device", Value: "port0"}, {Key: "kind", Value: "device"}}, groups[0].Tags)
+}
+
+// Test_Generation_Counters_KeepsEachWorkersValues verifies that a counter
+// every worker's storage holds reports each worker's own values, with the
+// storage's other counters in the same group.
+func Test_Generation_Counters_KeepsEachWorkersValues(t *testing.T) {
+	memory := newPublished(t)
+	frame := echoFrame(t)
+	for worker, frames := range [][][]byte{{frame}, {frame, frame}} {
+		_, err := memory.Dataplane.Round(worker, 0, frames...)
+		require.NoError(t, err)
+	}
+
+	groups := pinnedCounters(t, memory.Instance, inputPipelineTags...)
+
+	require.Len(t, groups, 1, "the pipeline's storage makes one group")
+	require.Greater(t, len(groups[0].Counters), 1, "the group holds the storage's counters")
+	input := groups[0].Counters[slices.IndexFunc(groups[0].Counters, func(counter zone.Counter) bool {
+		return counter.Name == "input"
+	})]
+	require.Equal(t, uint64(1), input.Values[0][0], "worker 0's input")
+	require.Equal(t, uint64(2), input.Values[1][0], "worker 1's input")
+}
+
+// Test_Generation_Counters_StorageOfOneWorker verifies that a storage only
+// the second worker's contexts register is reported with that worker's
+// values, the first worker's read as zeroes, under every tag the storage
+// registered.
+func Test_Generation_Counters_StorageOfOneWorker(t *testing.T) {
+	memory := &arena{memory: make([]uint64, 1<<16)}
+	gen := &alloc[layout.CpConfigGen](memory, 1)[0]
+	dp := &alloc[layout.DpConfig](memory, 1)[0]
+	dp.WorkerCount = 2
+	gen.DpConfig.Set(dp)
+	roots := alloc[shm.Ptr[layout.ConfigGenEctx]](memory, 2)
+	gen.ConfigGenEctxs.Set(&roots[0])
+	gen.ConfigGenEctxCount = 2
+	for worker := range roots {
+		root := &alloc[layout.ConfigGenEctx](memory, 1)[0]
+		roots[worker].Set(root)
+		registry := &alloc[layout.CpConfigCounterStorageRegistry](memory, 1)[0]
+		root.CounterStorageRegistry.Set(registry)
+		if worker == 0 {
+			continue
+		}
+		items := alloc[layout.CpCounterStorage](memory, 1)
+		registry.Items.Set(&items[0])
+		registry.Count = 1
+		tags := []zone.CounterTag{{Key: "kind", Value: "object"}, {Key: "object_name", Value: "w1"}, {Key: "object_type", Value: "extra"}}
+		for idx, tag := range tags {
+			copy(items[0].Tags[idx].Key[:], tag.Key)
+			copy(items[0].Tags[idx].Value[:], tag.Value)
+		}
+		items[0].TagCount = uint64(len(tags))
+		storage := &alloc[layout.CounterStorage](memory, 1)[0]
+		counters := &alloc[layout.CounterRegistry](memory, 1)[0]
+		names := alloc[layout.Counter](memory, 1)
+		handles := alloc[shm.Ptr[byte]](memory, 1)
+		values := alloc[uint64](memory, 2)
+		copy(names[0].Name[:], "w1_only")
+		names[0].Size = 2
+		values[0], values[1] = 0xaa, 0xbb
+		handles[0].Set((*byte)(unsafe.Pointer(&values[0])))
+		counters.Count = 1
+		counters.Names.Set(&names[0])
+		storage.Registry.Set(counters)
+		storage.CounterValueHandles.Set(&handles[0])
+		items[0].Storage.Set(storage)
+	}
+	generation := zone.Generation{Gen: gen}
+
+	groups, err := generation.Counters([]zone.CounterTag{{Key: "object_name", Value: "w1"}, {Key: "kind", Value: "object"}})
+
+	require.NoError(t, err)
+	require.Equal(t, []zone.CounterGroup{{
+		Tags:     []zone.CounterTag{{Key: "kind", Value: "object"}, {Key: "object_name", Value: "w1"}, {Key: "object_type", Value: "extra"}},
+		Counters: []zone.Counter{{Name: "w1_only", Values: [][]uint64{{0, 0}, {0xaa, 0xbb}}}},
+	}}, groups)
+	runtime.KeepAlive(memory)
+}

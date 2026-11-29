@@ -17,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
 )
@@ -174,5 +175,41 @@ func Test_FreeDevice_RefusesPublishedDevice(t *testing.T) {
 
 	require.NoError(t, cpconfig.DeleteDevice(dataplane.Instance(), "vlan0", cpconfig.WithDelivery(dataplane.Deliver)))
 	require.NoError(t, vlanshm.FreeDevice(device))
+	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_FreeDevice_FreesOnlyItsOwnDevice verifies that a plain and a vlan
+// device of one agent, published in one generation, are both refused to
+// free while it holds them, and that once it retires each type's free
+// destroys its own device alone: the vlan free gives its bytes back and
+// leaves the plain device whole for its own free, which gives back the
+// rest.
+func Test_FreeDevice_FreesOnlyItsOwnDevice(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+	plain, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:  "d0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 1}},
+	})
+	require.NoError(t, err)
+	tagged, err := vlanshm.NewDevice(owner, cpconfig.DeviceConfig{
+		Name:  "v0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 1}},
+	}, 100)
+	require.NoError(t, err)
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateDevices(dataplane.Instance(), []*layout.CpDevice{plain, tagged}, deliver))
+
+	require.ErrorIs(t, cpconfig.FreePlainDevice(plain), cpconfig.ErrStillReferenced)
+	require.ErrorIs(t, vlanshm.FreeDevice(tagged), cpconfig.ErrStillReferenced)
+	require.NoError(t, cpconfig.DeleteDevice(dataplane.Instance(), "d0", deliver))
+	require.NoError(t, cpconfig.DeleteDevice(dataplane.Instance(), "v0", deliver))
+	held := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+
+	require.NoError(t, vlanshm.FreeDevice(tagged))
+
+	require.Greater(t, shmalloc.FreeSize(&owner.Agent.BlockAllocator), held, "the vlan free gives its bytes back")
+	require.Equal(t, "d0", shm.String(plain.Name[:]), "the plain device stays whole")
+	require.NoError(t, cpconfig.FreePlainDevice(plain))
 	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
 }

@@ -5,6 +5,8 @@ package cpconfig_test
 import (
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -141,17 +143,21 @@ func Test_UpdateDevices_RefusesMissingPipeline(t *testing.T) {
 }
 
 // Test_UpdateDevices_RefusesSupersededOwner verifies that a device of a
-// superseded agent is refused, publishing nothing and taking nothing.
+// superseded agent is refused as a failed precondition, publishing
+// nothing and taking nothing, while the successor's device of the same
+// name publishes.
 func Test_UpdateDevices_RefusesSupersededOwner(t *testing.T) {
 	memory := newPublishedFixture(t)
-	supersedeOwner(t, memory)
+	successor := supersedeOwner(t, memory)
 	before := sharedState(memory)
 	device := newPlainDevice(t, memory.owner, "port0", 1)
 
 	err := updateDevices(t, memory, device)
 
 	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 	requireLeftAsFound(t, before, memory, device)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, successor, "port0", 1)))
 }
 
 // Test_UpdateDevices_RefusesRepeatedDevice verifies that an update naming
@@ -481,5 +487,255 @@ func Test_UpdateDevices_RefusesWeightSumPastBound(t *testing.T) {
 
 	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
 	require.ErrorIs(t, crud.NativeError(err), cerrors.InvalidArgument)
+	requireLeftAsFound(t, before, memory, device)
+}
+
+// Test_UpdateDevices_ReplacingLastDeviceReclaimsSupersededAgent verifies
+// that a superseded agent whose device the published generation holds
+// survives the sweeps, and that the update replacing that device reclaims
+// it before it returns.
+//
+// The successor's device then counts on its own agent alone.
+func Test_UpdateDevices_ReplacingLastDeviceReclaimsSupersededAgent(t *testing.T) {
+	memory := newPublishedFixture(t)
+	original := attachRestarting(t, memory)
+	device := newPlainDevice(t, original, "virt", 1)
+	require.NoError(t, updateDevices(t, memory, device))
+	require.Equal(t, uint64(1), atomic.LoadUint64(&original.Agent.LoadedEntityCount), "the published device counts")
+	require.ErrorIs(t, cpconfig.FreePlainDevice(device), cpconfig.ErrStillReferenced)
+
+	// The attach sweeps the superseded agents and keeps the original.
+	successor := attachRestarting(t, memory)
+	require.Equal(t, 1, supersededCount(memory, "restarting"), "the agent of a published device stays")
+
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, successor, "virt", 1)))
+
+	require.Equal(t, uint64(1), atomic.LoadUint64(&successor.Agent.LoadedEntityCount))
+	require.Zero(t, supersededCount(memory, "restarting"), "the replacement reclaims the original")
+}
+
+// Test_UpdateDevices_PinnedRetiredGenerationKeepsSupersededAgent verifies
+// that a generation a reader pinned keeps the device of a superseded
+// agent past its retirement, so the sweeps keep the agent, and that the
+// pin's release frees the generation and reclaims the agent.
+func Test_UpdateDevices_PinnedRetiredGenerationKeepsSupersededAgent(t *testing.T) {
+	memory := newPublishedFixture(t)
+	instance := memory.Instance()
+	original := attachRestarting(t, memory)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, original, "virt", 1)))
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	successor := attachRestarting(t, memory)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, successor, "virt", 1)))
+	require.NotSame(t, pinned.Gen, instance.Cp.CpConfigGen.Get(), "the pinned generation is retired")
+	require.Equal(t, uint64(1), atomic.LoadUint64(&pinned.Gen.Refcnt), "the reader holds the last reference")
+	require.Equal(t, uint64(1), atomic.LoadUint64(&original.Agent.LoadedEntityCount), "the retired generation holds the device")
+
+	// The attach of another agent sweeps the superseded agents.
+	_, err = agent.Attach(instance, "sweeping", uint64(restartingMemory))
+	require.NoError(t, err)
+	require.Equal(t, 1, supersededCount(memory, "restarting"), "the pinned generation keeps the original")
+
+	pinned.Release()
+
+	require.Zero(t, supersededCount(memory, "restarting"), "the last release reclaims the original")
+}
+
+// Test_UpdateDevices_RepublishedDeviceCountsOnce verifies that publishing
+// the published device again leaves its agent's loaded count at one, so
+// the device stays refused to free while published and frees once
+// deleted.
+func Test_UpdateDevices_RepublishedDeviceCountsOnce(t *testing.T) {
+	memory := newPublishedFixture(t)
+	owner := attachRestarting(t, memory)
+	device := newPlainDevice(t, owner, "virt", 1)
+	require.NoError(t, updateDevices(t, memory, device))
+	require.Equal(t, uint64(1), atomic.LoadUint64(&owner.Agent.LoadedEntityCount))
+
+	require.NoError(t, updateDevices(t, memory, device))
+
+	require.Equal(t, uint64(1), atomic.LoadUint64(&owner.Agent.LoadedEntityCount), "the device counts once")
+	require.ErrorIs(t, cpconfig.FreePlainDevice(device), cpconfig.ErrStillReferenced)
+	require.NoError(t, deleteDevice(t, memory, "virt"))
+	require.Zero(t, atomic.LoadUint64(&owner.Agent.LoadedEntityCount))
+	require.NoError(t, cpconfig.FreePlainDevice(device))
+}
+
+// longestName returns a name of the letter that fills a field of that
+// size but its terminating zero, the longest name the field holds whole.
+func longestName(letter string, size int) string {
+	return strings.Repeat(letter, size-1)
+}
+
+// Test_DeleteDevice_LongestNamesFoundAndDeleted verifies that a module,
+// function, pipeline and device published under the longest names their
+// fields hold are found by those names, and that the device and the
+// module are deleted by them, giving the agent back every byte and its
+// loaded count.
+func Test_DeleteDevice_LongestNamesFoundAndDeleted(t *testing.T) {
+	memory := newPublishedFixture(t)
+	owner := attachRestarting(t, memory)
+	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+	moduleName := longestName("m", len(layout.CpModule{}.Name))
+	functionName := longestName("f", len(layout.CpPipelineFunction{}.Name))
+	pipelineName := longestName("p", len(layout.CpDevicePipeline{}.Name))
+	deviceName := longestName("d", len(layout.CpDevice{}.Name))
+	module, err := cpconfig.NewBlackhole(owner, moduleName)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, module))
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name:   functionName,
+		Chains: []cpconfig.FunctionChainConfig{chainOf("longest", 1, moduleName)},
+	}))
+	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: pipelineName, Functions: []string{functionName}}))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:  deviceName,
+		Input: []cpconfig.DevicePipelineConfig{{Name: pipelineName, Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, device))
+
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	require.Same(t, module, pinned.LookupModule("blackhole", moduleName))
+	require.Same(t, device, pinned.LookupDevice("plain", deviceName))
+	require.Contains(t, slices.Collect(pinned.ModulePositions("blackhole")), zone.ModulePosition{
+		Device:     deviceName,
+		Pipeline:   pipelineName,
+		Function:   functionName,
+		Chain:      "longest",
+		ModuleType: "blackhole",
+		ModuleName: moduleName,
+	}, "the device runs the pipeline, the function and the module by their names")
+	pinned.Release()
+
+	require.NoError(t, deleteDevice(t, memory, deviceName))
+	require.NoError(t, cpconfig.FreePlainDevice(device))
+	require.NoError(t, cpconfig.DeleteModule(memory.Instance(), "blackhole", moduleName, memory.deliver()))
+	require.NoError(t, cpconfig.FreeBlackhole(module))
+
+	pinned, err = memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	require.Nil(t, pinned.LookupModule("blackhole", moduleName))
+	require.Nil(t, pinned.LookupDevice("plain", deviceName))
+	require.Zero(t, atomic.LoadUint64(&owner.Agent.LoadedEntityCount))
+	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_DeleteDevice_RefusesTopologyDeviceUnderLongerName verifies that a
+// topology device is never deleted under a name longer than the field it
+// is stored in: the name filling the field and the name a configured port
+// name is cut to are refused as topology devices, a longer name as one
+// the field cannot hold, and both devices stay published.
+func Test_DeleteDevice_RefusesTopologyDeviceUnderLongerName(t *testing.T) {
+	size := len(layout.CpDevice{}.Name)
+	full := longestName("u", size)
+	configured := longestName("q", 2*size)
+	cut := longestName("q", size)
+	memory := newFixture(t, nativetest.Config{
+		Devices:     []string{"port0", full, configured},
+		DeviceTypes: []string{"plain"},
+	})
+	cases := []struct {
+		name   string
+		device string
+		want   error
+	}{
+		{"name filling the field", full, cpconfig.ErrTopologyDevice},
+		{"that name and one byte more", full + "x", cpconfig.ErrInvalidName},
+		{"configured name the field cuts", configured, cpconfig.ErrInvalidName},
+		{"configured name as the field cut it", cut, cpconfig.ErrTopologyDevice},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := sharedState(memory)
+
+			err := deleteDevice(t, memory, tc.device)
+
+			require.ErrorIs(t, err, tc.want)
+			requireLeftAsFound[*layout.CpDevice](t, before, memory)
+		})
+	}
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	require.NotNil(t, pinned.LookupDevice("plain", full), "the device of the full name stays published")
+	require.NotNil(t, pinned.LookupDevice("plain", cut), "the device of the configured name stays published")
+}
+
+// growthPipelines is how many pipelines the growth fixture's device runs,
+// enough to grow every worker's counter storage registry past its first
+// capacity twice.
+const growthPipelines = 20
+
+// Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage verifies
+// that the counter storages of a device whose pipelines grow every
+// worker's storage registry past its first capacity each resolve by
+// their exact tags once the index was rehashed.
+//
+// A replacement of the device continues every pipeline's counters, which
+// it finds by those tags in the previous generation's grown registry; the
+// reader finds each pipeline's storage alone by its tags and every one by
+// a predicate.
+func Test_UpdateDevices_GrownStorageRegistryResolvesEveryStorage(t *testing.T) {
+	memory := newPublishedFixture(t)
+	config := cpconfig.DeviceConfig{Name: "virt"}
+	var pipelines []cpconfig.PipelineConfig
+	for idx := range growthPipelines {
+		name := fmt.Sprintf("growth-%02d", idx)
+		pipelines = append(pipelines, cpconfig.PipelineConfig{Name: name})
+		config.Input = append(config.Input, cpconfig.DevicePipelineConfig{Name: name, Weight: 1})
+	}
+	require.NoError(t, updatePipelines(t, memory, pipelines...))
+	first, err := cpconfig.NewPlainDevice(memory.owner, config)
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, first))
+	countAll(memory)
+
+	replacement, err := cpconfig.NewPlainDevice(memory.owner, config)
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, replacement))
+
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	for _, pipeline := range pipelines {
+		groups, err := pinned.Counters([]zone.CounterTag{
+			{Key: "device", Value: "virt"},
+			{Key: "pipeline", Value: pipeline.Name},
+			{Key: "kind", Value: "pipeline"},
+		})
+		require.NoError(t, err)
+		require.Len(t, groups, 1, "pipeline %q resolves to its storage alone", pipeline.Name)
+		for _, counter := range groups[0].Counters {
+			for worker, values := range counter.Values {
+				require.Equal(t, uint64(1), values[0], "pipeline %q continues %q on worker %d", pipeline.Name, counter.Name, worker)
+			}
+		}
+	}
+	groups, err := pinned.Counters([]zone.CounterTag{{Key: "device", Value: "virt"}, {Key: "pipeline", Value: "*"}})
+	require.NoError(t, err)
+	require.Len(t, groups, growthPipelines, "the predicate finds every pipeline's storage")
+}
+
+// Test_UpdateDevices_RefusesPipelineRunTwice verifies that a device entry
+// running one pipeline twice, whose second storage would register under
+// the tags of the first, fails the contexts' build, publishing nothing
+// and taking nothing.
+func Test_UpdateDevices_RefusesPipelineRunTwice(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:  "port0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 1}, {Name: "drop", Weight: 1}},
+	})
+	require.NoError(t, err)
+
+	err = updateDevices(t, memory, device)
+
+	// The build refuses the second registration with no error kind, as C
+	// does.
+	require.Error(t, err)
 	requireLeftAsFound(t, before, memory, device)
 }

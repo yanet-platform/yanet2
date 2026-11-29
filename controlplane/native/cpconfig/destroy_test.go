@@ -3,6 +3,7 @@
 package cpconfig_test
 
 import (
+	"os"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/internal/teardown"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -162,4 +165,67 @@ func Test_TryDestroyObject_ReleaseThenFree(t *testing.T) {
 	cpconfig.DestroyReleased(owner)
 
 	require.Zero(t, supersededCount(memory, "restarting"))
+}
+
+// strandRestarting leaves the agent "restarting" superseded and
+// unreferenced but not reclaimed, and returns its device and its
+// successor.
+//
+// The agent's device is published, a reader pins that generation, and
+// the successor's device replaces it. The pin's release then runs as C
+// releases a pin under the configuration lock, on the publication path:
+// it frees the generation and leaves the sweep to the lock's holder,
+// which runs none here.
+func strandRestarting(t *testing.T, memory *publishedFixture) (*layout.CpDevice, *agent.Agent) {
+	t.Helper()
+	instance := memory.Instance()
+	stranded := newPlainDevice(t, attachRestarting(t, memory), "virt", 1)
+	require.NoError(t, updateDevices(t, memory, stranded))
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	successor := attachRestarting(t, memory)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, successor, "virt", 1)))
+
+	gen := pinned.Gen
+	pinned.Gen = nil
+	lock := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+	require.Zero(t, atomic.AddUint64(&gen.Refcnt, ^uint64(0)), "the reader held the last reference")
+	teardown.FreeGeneration(instance.Cp, gen)
+	lock.Unlock()
+	require.Equal(t, 1, supersededCount(memory, "restarting"), "the release left the agent stranded")
+	return stranded, successor
+}
+
+// Test_FreePlainDevice_ReclaimsStrandedAgentOfItsDevice verifies that the
+// free of a stranded agent's own device reclaims the agent once it
+// returns its hold, the destroy gate's sweep having kept the agent on the
+// strength of that hold.
+//
+// A later attach then keeps the successor, whose device is published.
+func Test_FreePlainDevice_ReclaimsStrandedAgentOfItsDevice(t *testing.T) {
+	memory := newPublishedFixture(t)
+	stranded, _ := strandRestarting(t, memory)
+
+	require.NoError(t, cpconfig.FreePlainDevice(stranded))
+
+	require.Zero(t, supersededCount(memory, "restarting"), "the free reclaims the stranded agent")
+	attachRestarting(t, memory)
+	require.Equal(t, 1, supersededCount(memory, "restarting"), "the attach keeps the referenced successor")
+}
+
+// Test_FreePlainDevice_GateSweepsStrandedAgent verifies that the destroy
+// gate sweeps under its locks: the free of a never-published device of
+// the successor reclaims the stranded agent, with no update, attach or
+// listing in between.
+//
+// The successor's own count stays above zero, so the hold's return makes
+// no sweep of its own.
+func Test_FreePlainDevice_GateSweepsStrandedAgent(t *testing.T) {
+	memory := newPublishedFixture(t)
+	_, successor := strandRestarting(t, memory)
+	device := newPlainDevice(t, successor, "gate", 1)
+
+	require.NoError(t, cpconfig.FreePlainDevice(device))
+
+	require.Zero(t, supersededCount(memory, "restarting"), "the gate reclaims the stranded agent")
 }

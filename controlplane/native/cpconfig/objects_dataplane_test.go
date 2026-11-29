@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -187,8 +189,8 @@ func Test_UpdateObjects_ReplacingLastObjectReclaimsSupersededAgent(t *testing.T)
 }
 
 // Test_UpdateObjects_RefusesSupersededOwner verifies that an update
-// holding an object of a superseded agent is refused, publishing nothing
-// and taking nothing.
+// holding an object of a superseded agent is refused as a failed
+// precondition, publishing nothing and taking nothing.
 //
 // A current agent's object ahead of it gives back the hold its agent took.
 func Test_UpdateObjects_RefusesSupersededOwner(t *testing.T) {
@@ -215,6 +217,7 @@ func Test_UpdateObjects_RefusesSupersededOwner(t *testing.T) {
 			err := updateObjects(t, memory, objects...)
 
 			require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+			require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 			requireLeftAsFound(t, before, memory, objects...)
 		})
 	}

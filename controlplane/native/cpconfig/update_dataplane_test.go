@@ -16,8 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -244,7 +246,8 @@ func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 }
 
 // Test_UpdateModules_RefusesSupersededOwner verifies that a module of a
-// superseded agent is refused, publishing nothing and taking nothing.
+// superseded agent is refused as a failed precondition, publishing
+// nothing and taking nothing.
 func Test_UpdateModules_RefusesSupersededOwner(t *testing.T) {
 	memory := newPublishedFixture(t)
 	supersedeOwner(t, memory)
@@ -254,6 +257,7 @@ func Test_UpdateModules_RefusesSupersededOwner(t *testing.T) {
 	err := updateModules(t, memory, module)
 
 	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 	requireLeftAsFound(t, before, memory, module)
 }
 
