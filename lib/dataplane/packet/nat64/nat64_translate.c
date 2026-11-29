@@ -1160,6 +1160,22 @@ icmp_v6_to_v4(
 #define SEEN_ESP 0x20
 
 /**
+ * @brief Rejects an extension-header chain that does not fit its packet
+ *
+ * Counts the packet as malformed, as every guard of the extension-header
+ * walk that stops on the packet bounds does.
+ *
+ * @param ctx Translation context (malformed-packet counter)
+ *
+ * @return -1, the walk's failure code, for the caller to return
+ */
+static int
+reject_malformed_extension_headers(const struct nat64_ctx *ctx) {
+	nat64_stats_malformed(ctx);
+	return -1;
+}
+
+/**
  * @brief Processes IPv6 extension headers according to RFC7915
  *
  * This function processes IPv6 extension headers in order as specified by
@@ -1174,8 +1190,14 @@ icmp_v6_to_v4(
  * The function updates packet offsets and extracts fragmentation information
  * needed for NAT64 translation.
  *
- * @param ctx Translation context
- *                     Currently unused but kept for future extensions.
+ * The walk never leaves the declared payload. On success the accumulated
+ * extension headers length never exceeds the payload length and may be
+ * subtracted from it: it is smaller, unless the last header announces No
+ * Next Header and the headers end with the payload. A chain that is cut
+ * short, or that reaches the end of the payload with an upper-layer header
+ * still expected, is counted as malformed.
+ *
+ * @param ctx Translation context (malformed-packet counter)
  * @param packet Pointer to packet structure containing header offsets.
  *               Will be updated with new transport header offset.
  * @param next_header [out] Pointer to store final next header type after
@@ -1222,7 +1244,6 @@ process_ipv6_extension_headers(
 	uint32_t *frag_id,
 	uint16_t *ext_hdrs_len
 ) {
-	(void)ctx;
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (!mbuf) {
 		RTE_LOG(ERR, NAT64, "Failed to get mbuf from packet\n");
@@ -1250,12 +1271,21 @@ process_ipv6_extension_headers(
 	uint16_t current_offset =
 		packet->network_header.offset + sizeof(struct rte_ipv6_hdr);
 
+	// The walk stops at the end of the declared payload, or of the frame
+	// when that is shorter: no header of this packet crosses that limit.
+	uint32_t walk_end = (uint32_t)current_offset +
+			    rte_be_to_cpu_16(ipv6_hdr->payload_len);
+	uint32_t data_len = rte_pktmbuf_data_len(mbuf);
+	if (walk_end > data_len) {
+		walk_end = data_len;
+	}
+
 	uint8_t seen_headers = 0;  // Bitmap of seen header types
 	uint8_t dstopts_count = 0; // Count of Destination Options headers
 	uint8_t count_header = 0;
 
 	// RFC7915 Section 5.1: Process extension headers in order
-	while (current_offset < rte_pktmbuf_data_len(mbuf)) {
+	while (current_offset < walk_end) {
 		// Check if we've reached a non-extension header
 		if (*next_header != IPPROTO_HOPOPTS &&
 		    *next_header != IPPROTO_ROUTING &&
@@ -1386,15 +1416,23 @@ process_ipv6_extension_headers(
 			// RFC7915: Process Hop-by-Hop and Destination Options
 			struct yanet_ipv6_ext_2byte *hdr =
 				(struct yanet_ipv6_ext_2byte *)ext_hdr;
+
+			// Validate the fixed part before reading its length
+			if (current_offset + sizeof(*hdr) > walk_end) {
+				LOG_DBG(NAT64,
+					"Extension header fixed part exceeds "
+					"packet bounds\n");
+				return reject_malformed_extension_headers(ctx);
+			}
+
 			uint8_t hdr_len = (hdr->extension_length + 1) * 8;
 
 			// Validate header length
-			if (current_offset + hdr_len >
-			    rte_pktmbuf_data_len(mbuf)) {
+			if (current_offset + hdr_len > walk_end) {
 				LOG_DBG(NAT64,
 					"Extension header exceeds packet "
 					"bounds\n");
-				return -1;
+				return reject_malformed_extension_headers(ctx);
 			}
 
 			*next_header = hdr->next_header;
@@ -1415,6 +1453,17 @@ process_ipv6_extension_headers(
 			struct yanet_ipv6_ext_2byte *hdr =
 				(struct yanet_ipv6_ext_2byte *)ext_hdr;
 
+			// Validate the fixed part before reading it: the
+			// routing type is its third byte
+			if (current_offset +
+				    sizeof(struct rte_ipv6_routing_ext) >
+			    walk_end) {
+				LOG_DBG(NAT64,
+					"Routing header fixed part exceeds "
+					"packet bounds\n");
+				return reject_malformed_extension_headers(ctx);
+			}
+
 			// Check for Type 0 Routing Header (deprecated)
 			if (((uint8_t *)hdr)[2] == 0) {
 				LOG_DBG(NAT64,
@@ -1426,12 +1475,11 @@ process_ipv6_extension_headers(
 			uint8_t hdr_len = (hdr->extension_length + 1) * 8;
 
 			// Validate header length
-			if (current_offset + hdr_len >
-			    rte_pktmbuf_data_len(mbuf)) {
+			if (current_offset + hdr_len > walk_end) {
 				LOG_DBG(NAT64,
 					"Routing header exceeds packet bounds\n"
 				);
-				return -1;
+				return reject_malformed_extension_headers(ctx);
 			}
 
 			*next_header = hdr->next_header;
@@ -1454,13 +1502,12 @@ process_ipv6_extension_headers(
 			struct yanet_ipv6_ext_fragment *frag_hdr =
 				(struct yanet_ipv6_ext_fragment *)ext_hdr;
 
-			// Validate fragment header
-			if (current_offset + sizeof(*frag_hdr) >
-			    rte_pktmbuf_data_len(mbuf)) {
+			// Validate fragment header before reading it
+			if (current_offset + sizeof(*frag_hdr) > walk_end) {
 				LOG_DBG(NAT64,
 					"Fragment header exceeds packet "
 					"bounds\n");
-				return -1;
+				return reject_malformed_extension_headers(ctx);
 			}
 
 			*is_fragmented = 1;
@@ -1514,9 +1561,19 @@ process_ipv6_extension_headers(
 		}
 	}
 
-	if (current_offset >= rte_pktmbuf_data_len(mbuf)) {
-		RTE_LOG(ERR, NAT64, "Extension header exceeds packet bounds\n");
-		return -1;
+	// No Next Header ends a packet with nothing after the extension
+	// headers, so a chain that spends the whole declared payload is
+	// complete when it ends there. Any other chain reaching its end
+	// leaves no upper-layer header.
+	bool ends_without_upper_layer =
+		*next_header == IPPROTO_NONE && current_offset == walk_end &&
+		*ext_hdrs_len == rte_be_to_cpu_16(ipv6_hdr->payload_len);
+
+	if (current_offset >= walk_end && !ends_without_upper_layer) {
+		LOG_DBG(NAT64,
+			"Extension headers leave no room for an upper-layer "
+			"header\n");
+		return reject_malformed_extension_headers(ctx);
 	}
 
 	// Update transport header offset to account for all extension headers
@@ -2414,6 +2471,9 @@ nat64_translate_v6_to_v4(
 	if (ret) {
 		return ret;
 	}
+
+	// From here on the extension headers are no longer than the declared
+	// payload, so subtracting their length from it never wraps.
 
 	// If packet is fragmented, validate fragment parameters
 	if (is_fragmented) {
