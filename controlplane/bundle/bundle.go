@@ -121,7 +121,11 @@ func buildServices(
 			Name:       "route mpls module",
 			Configured: modulesCfg.RouteMPLS.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return route_mpls.NewRouteMPLSModule(modulesCfg.RouteMPLS.Unwrap(), route_mpls.WithLog(log))
+				return route_mpls.NewRouteMPLSModule(
+					modulesCfg.RouteMPLS.Unwrap(),
+					route_mpls.WithLog(log),
+					route_mpls.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

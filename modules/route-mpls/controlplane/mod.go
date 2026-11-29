@@ -1,6 +1,8 @@
 package route_mpls
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -21,6 +23,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the route-mpls module's wait for the
+// dataplane's instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // RouteMPLSModule is the controlplane part of the route-mpls module that owns
 // shared memory and exposes the routemplspb.RouteMPLSService gRPC surface.
 type RouteMPLSModule struct {
@@ -29,12 +37,12 @@ type RouteMPLSModule struct {
 
 // NewRouteMPLSModule creates a new RouteMPLSModule.
 func NewRouteMPLSModule(cfg *Config, options ...Option) (*RouteMPLSModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	service := NewRouteMPLSService(NewBackend(base.Agent()), WithRouteMPLSServiceLog(base.Log()))
+	service := NewRouteMPLSService(NewBackend(base.NativeAgent()), WithRouteMPLSServiceLog(base.Log()))
 	base.AddService(routemplspb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		routemplspb.RegisterRouteMPLSServiceServer(server, service)
 	})
