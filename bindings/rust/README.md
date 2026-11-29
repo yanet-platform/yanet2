@@ -143,12 +143,19 @@ from the layout description of its `ShmLayout` types: the derive gives rustc's
 own offsets of every field, private ones included, and each SDK field type its
 members over placeholder type arguments. `HashIndex` takes no type argument
 in its description: its slots hold the key, so a module's indices take one key
-type. `Mutex` is its 32-bit lock word and its value, which Go places by the
-value's alignment as Rust does; a value Go would place otherwise, zero-sized
-or aligned past its view, fails generation. The native control plane takes the
-lock with `shm.Lock`. A generic struct reached in several instances has a view
-of each, named with a suffix of its type arguments (`Pair4x16`). A type without
-a description and an atomic narrower than 32 bits fail generation.
+type. `Mutex` is its 32-bit lock word and its value, which the generic
+`Mutex[T]` view places by the value's alignment as Rust does. A mutex whose
+value that view would place otherwise, such as one Rust aligns past its view,
+gets a view of its own named by its argument (`MutexWide`), padded to Rust's
+offsets and with an alignment constant, as an over-aligned struct has. A
+mutex of a zero-sized value is viewed as its lock word, an `atomic.Uint32`,
+or, when Rust aligns the value past the lock word, as a view of its own
+padded to Rust's size. The native control plane takes the lock with
+`shm.Lock`. A generic struct reached in several instances has a view of
+each, named with a suffix of its type arguments (`Pair4x16`). A type without
+a description, an atomic narrower than 32 bits, a struct or an enum over a
+type parameter, a type parameter held by value inside a field type's member
+and a root that reaches no view fail generation.
 `yanet-layout` lists the fixture modules' roots;
 `make native-layout` runs it, with the plugins' profile and target, when the
 fixtures are on (see the `sdkfixture` package for what it writes). Views for
