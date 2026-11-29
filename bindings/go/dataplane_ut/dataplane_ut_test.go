@@ -16,6 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -813,7 +814,7 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	assert.Equal(t, uint32(0), workerCounters[0].DeviceID)
 	assert.Equal(t, uint32(1), workerCounters[1].DeviceID)
 
-	backend := forward.NewBackend(agent)
+	backend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	rule := forwardshm.ForwardRule{
 		Target:  "port1",
 		Mode:    forwardshm.ModeOut,

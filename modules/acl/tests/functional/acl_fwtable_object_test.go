@@ -108,7 +108,7 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
 	h.SetCurrentTime(now)
@@ -184,7 +184,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
 	h.SetCurrentTime(now)
@@ -253,7 +253,7 @@ func TestACL_FWTableObjectFallbackWithoutNames(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	eth := layers.Ethernet{
 		EthernetType: layers.EthernetTypeIPv4,
@@ -305,7 +305,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	// The scenario holds two ACL configs alive at once (the linked one
 	// stays referenced by its published generation), so the agent needs
 	// a doubled memory budget.
-	_, agent, backend := setupACLFWTableHarnessSized(t, aclMemSize*2)
+	h, agent, backend := setupACLFWTableHarnessSized(t, aclMemSize*2)
 
 	map4, err := objfwstate.NewMapObjectConfig(agent, "obj4", objfwstate.KindV4)
 	require.NoError(t, err)
@@ -326,7 +326,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	err = objfwstate.DeleteMapObject(agent, objfwstate.KindV4.ObjectType(), "obj4")
 	require.Error(t, err, "deleting a map a published module links must be refused")
@@ -379,7 +379,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	require.ErrorIs(t, original.Free(), ffi.ErrStillReferenced,
 		"the linked map must stay while the published generation holds it")

@@ -31,7 +31,7 @@ type Backend interface {
 	Delete(name string) error
 	// ModuleCounters returns selected dataplane counters collected for a module config.
 	// If counterNames is nil or empty, it returns all counters for the module config.
-	ModuleCounters(name string, counterNames []string) []CounterView
+	ModuleCounters(name string, counterNames []string) ([]CounterView, error)
 }
 
 type ForwardService struct {
@@ -114,7 +114,7 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 
 		rule := forwardshm.ForwardRule{
 			Target:     action.Target,
-			Mode:       forwardshm.ModeNone,
+			Mode:       ruleMode(action.Mode),
 			Counter:    action.Counter,
 			Devices:    devices,
 			VlanRanges: vlanRanges,
@@ -122,13 +122,6 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 			Dst4s:      dst4s,
 			Src6s:      src6s,
 			Dst6s:      dst6s,
-		}
-
-		if action.Mode == forwardpb.ForwardMode_IN {
-			rule.Mode = forwardshm.ModeIn
-		}
-		if action.Mode == forwardpb.ForwardMode_OUT {
-			rule.Mode = forwardshm.ModeOut
 		}
 
 		rules = append(rules, rule)
@@ -148,4 +141,18 @@ func (m *ForwardService) DeleteConfig(ctx context.Context, req *forwardpb.Delete
 	}
 
 	return &forwardpb.DeleteConfigResponse{}, nil
+}
+
+// ruleMode returns the shared-memory mode of a request's mode; an unknown
+// mode passes through for the build to refuse.
+func ruleMode(mode forwardpb.ForwardMode) forwardshm.ForwardMode {
+	switch mode {
+	case forwardpb.ForwardMode_NONE:
+		return forwardshm.ModeNone
+	case forwardpb.ForwardMode_IN:
+		return forwardshm.ModeIn
+	case forwardpb.ForwardMode_OUT:
+		return forwardshm.ModeOut
+	}
+	return forwardshm.ForwardMode(mode)
 }

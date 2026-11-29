@@ -21,10 +21,11 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/dscp/bindings/go/cdscp"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -95,18 +96,21 @@ func setupDSCPSelectionHarness(
 	}
 	require.NoError(t, module.SetDscpMarking(flag, mark))
 
-	sink, err := cforward.NewModuleConfig(agent, "sink")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sink.Free() })
-	require.NoError(t, sink.Update([]forwardshm.ForwardRule{{
+	owner := harness.NativeAgent(t, agent)
+	sink, err := forwardshm.NewConfig(owner, "sink", []forwardshm.ForwardRule{{
 		Target:  "port0",
 		Mode:    forwardshm.ModeOut,
 		Counter: "egress",
 		Devices: filter.Devices{{Name: "port0"}},
-	}}))
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{
-		module.AsFFIModule(), sink.AsFFIModule(),
-	}))
+	}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = forwardshm.FreeConfig(sink) })
+	require.NoError(t, cpconfig.UpdateModules(
+		owner.Instance,
+		[]*layout.CpModule{sink},
+		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+	))
+	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
 		Name: "mark",
 		Chains: []ffi.FunctionChainConfig{{

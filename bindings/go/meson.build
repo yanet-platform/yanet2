@@ -45,17 +45,11 @@ cgo_packages += {
   'modules/dscp/bindings/go/cdscp': {
     'libraries': [lib_dscp_cp],
   },
-  'modules/forward/bindings/go/cforward': {
-    'libraries': [lib_forward_cp],
-  },
   'modules/fwstate/bindings/go/cfwstate': {
     'libraries': [lib_fwstate_cp, lib_fwstate_objects],
   },
   'modules/l3b/bindings/go/cl3b': {
     'libraries': [lib_l3b_cp, lib_statemap],
-  },
-  'modules/mirror/bindings/go/cmirror': {
-    'libraries': [lib_mirror_cp],
   },
   'modules/nat64/bindings/go/cnat64': {
     'libraries': [lib_nat64_cp],

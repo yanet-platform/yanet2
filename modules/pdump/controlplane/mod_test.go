@@ -13,12 +13,15 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	"github.com/yanet-platform/yanet2/modules/pdump/internal/testutils"
 	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
-	"github.com/yanet-platform/yanet2/objects/ring/tests/ringtest"
 )
 
 // cleanupStorage provides native publications with an idle worker, not packet I/O.
@@ -37,6 +40,19 @@ func cleanupStorage(t *testing.T, extraModules ...string) (string, *ffi.SharedMe
 	require.NoError(t, err)
 	testutils.SetWorkerTime(agent, 1_000_000)
 	return path, memory, agent
+}
+
+// attachNative attaches a native agent of the name to the storage's dataplane.
+//
+// It reads the storage through the cgo control plane's mapping, so both
+// see the same AddressSanitizer marks.
+func attachNative(t *testing.T, memory *ffi.SharedMemory, name string) *agent.Agent {
+	t.Helper()
+	storage, err := zone.FromMemory(testutils.Storage(memory))
+	require.NoError(t, err)
+	owner, err := agent.Attach(storage.Instances[0], name, uint64(4*datasize.MB))
+	require.NoError(t, err)
+	return owner
 }
 
 // cleanupConfig selects a sufficient fresh startup arena for the file fixture.
@@ -125,9 +141,16 @@ func Test_PdumpModule_StartupPreservesFunctionShape(t *testing.T) {
 	publishCleanupCapture(t, old, "old-capture", "old-ring")
 	publishCleanupRing(t, observerAgent, "foreign-ring")
 	publishCleanupCapture(t, observerAgent, "foreign-capture", "foreign-ring")
-	keep, err := cforward.NewModuleConfig(observerAgent, "keep")
+	forwardAgent := attachNative(t, memory, "forward")
+	keep, err := forwardshm.NewConfig(
+		forwardAgent, "keep", []forwardshm.ForwardRule{{Target: "keep", Counter: "keep"}},
+	)
 	require.NoError(t, err)
-	require.NoError(t, observerAgent.UpdateModules([]ffi.ModuleConfig{keep.AsFFIModule()}))
+	require.NoError(t, cpconfig.UpdateModules(
+		forwardAgent.Instance,
+		[]*layout.CpModule{keep},
+		cpconfig.WithDelivery(testutils.Deliver),
+	))
 	err = observerAgent.UpdateFunction(ffi.FunctionConfig{
 		Name: "function",
 		Chains: []ffi.FunctionChainConfig{
@@ -187,15 +210,23 @@ func Test_PdumpModule_StartupPreservesFunctionShape(t *testing.T) {
 // Test_PdumpModule_StartupRetainsForeignConsumerRing verifies that a non-pdump
 // consumer protects its ring and old arena until a later startup can remove it.
 func Test_PdumpModule_StartupRetainsForeignConsumerRing(t *testing.T) {
-	path, memory, observerAgent := cleanupStorage(t, "forward")
+	path, memory, _ := cleanupStorage(t, "forward")
 	old, err := memory.AgentAttach("pdump", 0, 16*datasize.MB)
 	require.NoError(t, err)
 	publishCleanupRing(t, old, "shared")
 	publishCleanupCapture(t, old, "old-capture", "shared")
-	foreign, err := cforward.NewModuleConfig(observerAgent, "consumer")
+	forwardAgent := attachNative(t, memory, "forward")
+	foreign, err := forwardshm.NewConfig(
+		forwardAgent, "consumer", []forwardshm.ForwardRule{{Target: "consumer", Counter: "consumer"}},
+	)
 	require.NoError(t, err)
-	require.NoError(t, ringtest.LinkRing(foreign.AsFFIModule().AsRawPtr(), "shared"))
-	require.NoError(t, observerAgent.UpdateModules([]ffi.ModuleConfig{foreign.AsFFIModule()}))
+	_, err = cpconfig.LinkObject(foreign, cring.ObjectType, "shared")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(
+		forwardAgent.Instance,
+		[]*layout.CpModule{foreign},
+		cpconfig.WithDelivery(testutils.Deliver),
+	))
 	require.NoError(t, old.Close())
 	logCore, logs := observer.New(zap.WarnLevel)
 

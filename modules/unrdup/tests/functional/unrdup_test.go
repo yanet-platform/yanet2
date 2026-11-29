@@ -16,6 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -97,7 +98,7 @@ func setupServices(
 	require.NoError(t, module.UpdateServices(services))
 
 	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
-	wirePipeline(t, agent)
+	wirePipeline(t, harness, agent)
 
 	return harness
 }
@@ -118,11 +119,20 @@ func mustNetwork(prefix netip.Prefix) xnetip.Network {
 	return network
 }
 
-func wirePipeline(t *testing.T, agent *ffi.Agent) {
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
+func wirePipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sink, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: catchAllRules()})
+	sink, err := newForwardBackend(t, harness, agent).Update(sinkName, forward.RuleSet{Compiled: catchAllRules()})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sink.Free() })
 

@@ -17,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -73,7 +74,8 @@ func newRewritingHarness(
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
 
-	handle, err := forward.NewBackend(agent).Update(
+	backend := forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	handle, err := backend.Update(
 		"bench",
 		forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)

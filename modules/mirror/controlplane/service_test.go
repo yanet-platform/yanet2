@@ -1,16 +1,22 @@
 package mirror_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
@@ -32,7 +38,7 @@ func (m *mockBackend) Update(name string, payload mirror.RuleSet) (crud.Handle, 
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
 // recordingBackend captures the rules handed to the update so a test
@@ -177,4 +183,79 @@ func TestUpdateConfigPreservesWithinFamilyNetworkOrder(t *testing.T) {
 		xnetip.MustParseBiContiguous("2001:db8:2::/48"),
 		xnetip.MustParseBiContiguous("2001:db8:3::/48"),
 	}, rule.Dst6s)
+}
+
+// newNativeService returns a mirror service publishing through the real
+// backend on an agent of the memory limit.
+//
+// The agent is attached to a one-worker dataplane that loads the mirror
+// module.
+func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *mirror.MirrorService {
+	t.Helper()
+
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		Devices:     []string{"port0"},
+		Modules:     []string{"mirror"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "mirror", uint64(agentMemory))
+	require.NoError(t, err)
+	return mirror.NewMirrorService(mirror.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+}
+
+// Test_MirrorService_UpdateConfig_ReportsRefusalStatuses verifies that an
+// update the real backend refuses reports the status of the refusal's kind.
+//
+// An empty ruleset, an over-long counter name and an unknown mode report an
+// invalid argument, exhausted agent memory exhausted resources, and none of
+// them publishes the configuration.
+func Test_MirrorService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
+	counted := make([]*mirrorpb.Rule, 4096)
+	for idx := range counted {
+		counted[idx] = &mirrorpb.Rule{Action: &mirrorpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
+	}
+
+	cases := []struct {
+		name        string
+		agentMemory datasize.ByteSize
+		rules       []*mirrorpb.Rule
+		code        codes.Code
+	}{
+		{
+			name:        "empty ruleset",
+			agentMemory: 16 * datasize.MB,
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "over-long counter name",
+			agentMemory: 16 * datasize.MB,
+			rules:       []*mirrorpb.Rule{{Action: &mirrorpb.Action{Target: "port0", Counter: strings.Repeat("c", 128)}}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "unknown mode",
+			agentMemory: 16 * datasize.MB,
+			rules:       []*mirrorpb.Rule{{Action: &mirrorpb.Action{Target: "port0", Mode: mirrorpb.MirrorMode(7)}}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "agent memory exhausted",
+			agentMemory: datasize.MB,
+			rules:       counted,
+			code:        codes.ResourceExhausted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newNativeService(t, tc.agentMemory)
+
+			_, err := service.UpdateConfig(t.Context(), &mirrorpb.UpdateConfigRequest{Name: "mirror0", Rules: tc.rules})
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			_, err = service.ShowConfig(t.Context(), &mirrorpb.ShowConfigRequest{Name: "mirror0"})
+			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
+		})
+	}
 }

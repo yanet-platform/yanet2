@@ -290,8 +290,8 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
 	./modules/decap/controlplane/decapshm/... \
-	./modules/forward/controlplane/forwardshm/... \
-	./modules/mirror/controlplane/mirrorshm/... \
+	./modules/forward/controlplane/... \
+	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/route-mpls/controlplane/... \
 	./devices/vlan/controlplane/vlanshm/... \

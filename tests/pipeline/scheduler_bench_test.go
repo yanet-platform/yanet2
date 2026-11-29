@@ -24,6 +24,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -99,7 +100,7 @@ func setupHarness(
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := forward.NewBackend(agent)
+	backend := forward.NewBackend(h.NativeAgent(b, agent), cpconfig.WithDelivery(h.NativeDelivery(b)))
 	return h, agent, backend
 }
 

@@ -119,7 +119,7 @@ func Test_L3bVirtualService_RealServerAllocationFailureReclaimsCandidate(t *test
 // rejecting a later real preserves linked state and the borrowed table through retry.
 func Test_L3bVirtualService_InvalidRealFamilyPreservesActiveState(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	table, err := cl3bobject.CreateSessionTable(agent, "svc", 1, 64)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = table.Free() })
@@ -195,7 +195,7 @@ func Test_L3bBackend_RequiredCounterFailurePreservesActiveState(t *testing.T) {
 	for _, tc := range testutils.RequiredCounterFailures() {
 		t.Run(tc.Name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, harness, agent, "port0", "test")
 			backend := l3b.NewBackend(agent)
 			request := &l3bpb.VirtualService{
 				Name:             "svc",

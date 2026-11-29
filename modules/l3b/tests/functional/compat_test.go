@@ -50,7 +50,7 @@ type compatEnv struct {
 func setupCompatEnv(t *testing.T) *compatEnv {
 	t.Helper()
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 	return &compatEnv{h: h, agent: agent}
 }
 
@@ -643,7 +643,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update("sink", forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update("sink", forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 

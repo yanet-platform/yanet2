@@ -120,6 +120,15 @@ func newBackend(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent) acl.Bac
 	return acl.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
 }
 
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	tb.Helper()
+	return forward.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
+}
+
 // Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that
 // repeated counter registration failures leave a valid config compilable.
 func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
@@ -199,6 +208,7 @@ func applyACLRules(
 // before UpdatePlainDevices resolves chain module references.
 func wireACLPipeline(
 	tb testing.TB,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	device, configName string,
 ) {
@@ -217,7 +227,7 @@ func wireACLPipeline(
 			Counter: "sink6",
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -384,7 +394,7 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -463,8 +473,8 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 		require.NoError(t, group.Wait())
 
 		if round == 0 {
-			wireACLPipeline(t, agent, "port0", "a")
-			wireACLPipeline(t, agent, "port0", "b")
+			wireACLPipeline(t, h, agent, "port0", "a")
+			wireACLPipeline(t, h, agent, "port0", "b")
 		}
 
 		cases := []struct {
@@ -541,7 +551,7 @@ func TestACL_TCP_SYNFlag(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	t.Run("syn_matches", func(t *testing.T) {
 		result, err := h.HandlePackets(synPkt)
@@ -585,7 +595,7 @@ func TestACL_Allow_UDP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -624,7 +634,7 @@ func TestACL_Deny_UDP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -670,7 +680,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -685,7 +695,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -733,7 +743,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(missPkt, matchPkt)
 		require.NoError(t, err)
@@ -777,7 +787,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(missPkt, matchPkt)
 		require.NoError(t, err)
@@ -816,7 +826,7 @@ func TestACL_Subnet_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -924,7 +934,7 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 				broad.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: broadAction}}
 				applyACLRules(t, backend, "generated", []aclshm.ACLRule{first, shadowed, broad})
 				if round == 0 {
-					wireACLPipeline(t, agent, "port0", "generated")
+					wireACLPipeline(t, harness, agent, "port0", "generated")
 				}
 				result, err := harness.HandlePackets(packets...)
 				require.NoError(t, err)
@@ -984,7 +994,7 @@ func TestACL_TCP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1025,7 +1035,7 @@ func TestACL_ICMP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1068,7 +1078,7 @@ func TestACL_IPv6_TCP(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1109,7 +1119,7 @@ func TestACL_IPv6_ICMP(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1177,7 +1187,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1194,7 +1204,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1211,7 +1221,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1228,7 +1238,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1274,7 +1284,7 @@ func TestACL_NonIP_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1339,7 +1349,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 3 {
 			result, err := h.HandlePackets(pkt)
@@ -1410,7 +1420,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		// Send 3 packets through rule 0.
 		for range 3 {
@@ -1474,7 +1484,7 @@ func TestACL_Counters(t *testing.T) {
 			Rules: pbRules,
 		})
 		require.NoError(t, err)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 3 {
 			result, err := h.HandlePackets(pkt)
@@ -1623,7 +1633,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 2 {
 			result, err := h.HandlePackets(pkt)
@@ -1671,7 +1681,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1723,7 +1733,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		// Send two allow packets (from 10.0.0.1).
 		for range 2 {
@@ -1787,7 +1797,7 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1836,7 +1846,7 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1894,7 +1904,7 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1947,7 +1957,7 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1991,7 +2001,7 @@ func TestACL_IPv4Fragment_LaterFragment_NoPortRule(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2051,7 +2061,7 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2107,7 +2117,7 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2167,7 +2177,7 @@ func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	fragment := rawIPv4Frame(true, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{fragment})
@@ -2214,7 +2224,7 @@ func TestACL_Fragment_TCPFragRuleDeny(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	tcpFragment := rawIPv4Frame(false, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{tcpFragment})
@@ -2271,7 +2281,7 @@ func TestACL_Fragment_ProtoZeroRuleSkipsFragments(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	tcpFragment := rawIPv4Frame(true, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{tcpFragment})
@@ -2456,7 +2466,7 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 	applyACLRules(t, backend, "multibatch", []aclshm.ACLRule{
 		udp4, tcp4, icmp4, udp6, tcp6, icmp6,
 	})
-	wireACLPipeline(t, agent, "port0", "multibatch")
+	wireACLPipeline(t, h, agent, "port0", "multibatch")
 
 	counts := make([]int, kindCount)
 	sizes := make([]int, kindCount)
@@ -2574,7 +2584,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2596,7 +2606,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2618,7 +2628,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2631,7 +2641,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandleSegmentedPackets([][]byte{gre})
 		require.NoError(t, err)
@@ -2647,7 +2657,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandleSegmentedPackets([][]byte{frag})
 		require.NoError(t, err)
@@ -2671,7 +2681,7 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandleSegmentedPackets([][]byte{gre})
 	require.NoError(t, err)
@@ -2700,7 +2710,7 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	t.Run("gre_denied", func(t *testing.T) {
 		gre := rawIPv4Frame(false, false, 0, layers.IPProtocolGRE, grePayload)
