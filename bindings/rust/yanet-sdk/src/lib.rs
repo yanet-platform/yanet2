@@ -144,8 +144,8 @@ pub use yanet_sys::{
 /// Everything a module crate usually imports.
 pub mod prelude {
     pub use crate::{
-        Batch, Counter, CounterRef, Cx, Device, Module, Packet, PerWorker, PerWorkerSlice, PrepareCx, ShmBox,
-        ShmLayout, ShmSlice, Traffic, Verdict, WorkerSlice, WorkerSlot,
+        Batch, Counter, CounterRef, Cx, Device, Module, Packet, PerWorker, PerWorkerBigArray, PerWorkerSlice,
+        PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerBigArray, WorkerSlice, WorkerSlot,
     };
 }
 
