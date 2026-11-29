@@ -26,7 +26,6 @@ func FreeConfig(module *layout.CpModule) error {
 	return nil
 }
 
-// configOf returns the mirror configuration a module header opens.
 func configOf(module *layout.CpModule) *layout.MirrorModuleConfig {
 	offset := unsafe.Offsetof(layout.MirrorModuleConfig{}.CpModule)
 	return (*layout.MirrorModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))

@@ -19,24 +19,19 @@ const (
 	ModeOut  MirrorMode = 2
 )
 
-// MirrorRule describes a single mirroring rule in Go types.
+// MirrorRule matches a packet by its device and VLAN sets, an empty one
+// matching any, and by both network sides of the packet's family; a rule
+// without networks matches by device and VLAN alone.
 type MirrorRule struct {
-	// Target is the mirroring target device name.
+	// Target names the device the in and out modes send a copy to.
 	Target string
-	// Mode selects how matched packets are handled.
-	Mode MirrorMode
-	// Counter is the counter name for traffic accounting.
-	Counter string
-	// Devices is the device match set.
-	Devices filter.Devices
-	// VlanRanges is the VLAN range match set.
+	Mode   MirrorMode
+	// Counter names the counter of the packets the rule matches.
+	Counter    string
+	Devices    filter.Devices
 	VlanRanges filter.VlanRanges
-	// Src4s is the contiguous IPv4 source match set.
-	Src4s []xnetip.Contiguous[xnetip.Network4]
-	// Dst4s is the contiguous IPv4 destination match set.
-	Dst4s []xnetip.Contiguous[xnetip.Network4]
-	// Src6s is the bi-contiguous IPv6 source match set.
-	Src6s []xnetip.BiContiguous
-	// Dst6s is the bi-contiguous IPv6 destination match set.
-	Dst6s []xnetip.BiContiguous
+	Src4s      []xnetip.Contiguous[xnetip.Network4]
+	Dst4s      []xnetip.Contiguous[xnetip.Network4]
+	Src6s      []xnetip.BiContiguous
+	Dst6s      []xnetip.BiContiguous
 }

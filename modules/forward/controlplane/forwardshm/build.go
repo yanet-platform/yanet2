@@ -15,28 +15,21 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// moduleType is the dataplane module a forward configuration configures.
-const moduleType = "forward"
+const (
+	moduleType = "forward"
+	configSize = unsafe.Sizeof(layout.ForwardModuleConfig{})
+	targetSize = unsafe.Sizeof(layout.ForwardTarget{})
+)
 
-// configSize is the size of the block a forward configuration takes from
-// its agent.
-const configSize = unsafe.Sizeof(layout.ForwardModuleConfig{})
-
-// targetSize is the size of one rule's target.
-const targetSize = unsafe.Sizeof(layout.ForwardTarget{})
-
-// vlanDomain is the count of VLAN identifiers the vlan attribute spans.
+// VLAN identifiers are 12 bits wide.
 const vlanDomain = 4096
 
-// ruleCounterSize is the count of values a per-rule counter holds: the
-// packets and the bytes.
+// A per-rule counter holds packets and bytes.
 const ruleCounterSize = 2
 
 // ErrInvalidRule marks a ruleset the configuration cannot take.
 var ErrInvalidRule = errors.New("invalid forward rule")
 
-// targetModes are the modes the dataplane reads, by the rule mode they
-// come from.
 var targetModes = map[ForwardMode]uint8{
 	ModeNone: uint8(layout.ForwardModeNone),
 	ModeIn:   uint8(layout.ForwardModeIn),
@@ -195,7 +188,7 @@ type ruleset struct {
 	L2, Has4, Has6, Any []bool
 }
 
-// rule is one rule as the classifier attributes read it.
+// rule holds a rule's match sets in the classifier's types.
 type rule struct {
 	Devices    []uint32
 	Vlans      []classify.LineRange
@@ -241,7 +234,6 @@ func newRuleset(rules []ForwardRule, devices [][]uint32) *ruleset {
 	return set
 }
 
-// Devices returns the device attribute rules of a projection.
 func (m *ruleset) Devices(members []bool) []classify.DeviceRule {
 	out := make([]classify.DeviceRule, len(m.Rules))
 	for idx := range m.Rules {
@@ -250,7 +242,6 @@ func (m *ruleset) Devices(members []bool) []classify.DeviceRule {
 	return out
 }
 
-// Vlans returns the vlan attribute rules of a projection.
 func (m *ruleset) Vlans(members []bool) []classify.LineRule {
 	out := make([]classify.LineRule, len(m.Rules))
 	for idx := range m.Rules {
@@ -259,7 +250,6 @@ func (m *ruleset) Vlans(members []bool) []classify.LineRule {
 	return out
 }
 
-// Net4s returns one side's IPv4 network rules of a projection.
 func (m *ruleset) Net4s(members []bool, side func(*rule) []netip.Prefix) []classify.Net4Rule {
 	out := make([]classify.Net4Rule, len(m.Rules))
 	for idx := range m.Rules {
@@ -268,7 +258,6 @@ func (m *ruleset) Net4s(members []bool, side func(*rule) []netip.Prefix) []class
 	return out
 }
 
-// Net6s returns one side's IPv6 network rules of a projection.
 func (m *ruleset) Net6s(members []bool, side func(*rule) []classify.Net6Network) []classify.Net6Rule {
 	out := make([]classify.Net6Rule, len(m.Rules))
 	for idx := range m.Rules {

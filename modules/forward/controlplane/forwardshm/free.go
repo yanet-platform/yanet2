@@ -26,7 +26,6 @@ func FreeConfig(module *layout.CpModule) error {
 	return nil
 }
 
-// configOf returns the forward configuration a module header opens.
 func configOf(module *layout.CpModule) *layout.ForwardModuleConfig {
 	offset := unsafe.Offsetof(layout.ForwardModuleConfig{}.CpModule)
 	return (*layout.ForwardModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
