@@ -29,6 +29,36 @@ struct dataplane_ut_frames {
 	uint32_t failed;
 };
 
+// dataplane_ut_build_frames builds packets of the frames in mbufs of the
+// harness pool onto the output list of built, which it initialises.
+//
+// A frame that cannot become a packet fails the build with the return
+// value of dataplane_ut_frame_packet and leaves built empty.
+static int
+dataplane_ut_build_frames(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	struct dataplane_ut_round_result *built
+) {
+	packet_list_init(&built->output);
+	packet_list_init(&built->drop);
+	const uint8_t *data = frames->data;
+	for (uint32_t idx = 0; idx < frames->count; ++idx) {
+		struct packet *packet;
+		int rc = dataplane_ut_frame_packet(
+			ut, data, frames->lens[idx], &packet
+		);
+		if (rc != 0) {
+			frames->failed = idx;
+			dataplane_ut_round_result_free(built);
+			return rc;
+		}
+		packet_list_add(&built->output, packet);
+		data += frames->lens[idx];
+	}
+	return 0;
+}
+
 // dataplane_ut_run_frames runs one round of frames in mbufs of the harness
 // pool.
 //
@@ -42,25 +72,35 @@ dataplane_ut_run_frames(
 	struct dataplane_ut_round_result *result
 ) {
 	struct dataplane_ut_round_result built;
-	packet_list_init(&built.output);
-	packet_list_init(&built.drop);
-	const uint8_t *data = frames->data;
-	for (uint32_t idx = 0; idx < frames->count; ++idx) {
-		struct packet *packet;
-		int rc = dataplane_ut_frame_packet(
-			ut, data, frames->lens[idx], &packet
-		);
-		if (rc != 0) {
-			frames->failed = idx;
-			// A failed build leaves the frames built so far.
-			dataplane_ut_round_result_free(&built);
-			return rc;
-		}
-		packet_list_add(&built.output, packet);
-		data += frames->lens[idx];
+	int rc = dataplane_ut_build_frames(ut, frames, &built);
+	if (rc != 0) {
+		return rc;
 	}
 	dataplane_ut_run(ut, worker, frames->devices, &built.output, result);
 	return 0;
+}
+
+// dataplane_ut_run_frame_rounds runs rounds pipeline rounds on worker 0
+// over packets of the frames in mbufs of the harness pool, recycled as
+// dataplane_ut_run_rounds recycles them, and leaves the packet set on the
+// output list of held, which it initialises.
+//
+// It returns the build's failure, which leaves held empty, or the run's.
+static int
+dataplane_ut_run_frame_rounds(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	uint64_t rounds,
+	int reset,
+	struct dataplane_ut_round_result *held
+) {
+	int rc = dataplane_ut_build_frames(ut, frames, held);
+	if (rc != 0) {
+		return rc;
+	}
+	return dataplane_ut_run_rounds(
+		ut, 0, frames->devices, &held->output, rounds, reset
+	);
 }
 
 // dataplane_ut_set_hashes writes hashes[i] into the hash field of the
@@ -132,6 +172,7 @@ keep_refs(void **ptrs) {
 	extern struct module *new_module_nat64(void);
 	extern struct module *new_module_pdump(void);
 	extern struct module *new_module_unrdup(void);
+	extern struct module *new_module_entry_probe(void);
 
 	extern struct device *new_device_plain(void);
 	extern struct device *new_device_vlan(void);
@@ -159,6 +200,7 @@ keep_refs(void **ptrs) {
 		new_module_nat64,
 		new_module_pdump,
 		new_module_unrdup,
+		new_module_entry_probe,
 
 		new_device_plain,
 		new_device_vlan,
@@ -596,6 +638,40 @@ func (m *Harness) PrepareCalls() ([]helperproto.PrepareCall, error) {
 		}
 	}
 	return out, nil
+}
+
+// EntryCall is one call of the entry probe's handler: the device entry
+// the generation context named as executing, zero when it named none, and
+// the module context the handler ran in, as offsets of the harness
+// storage.
+type EntryCall struct {
+	Entry      uint64
+	ModuleEctx uint64
+}
+
+// EntryCalls returns the calls of the entry probe's handler in this
+// harness since the last read, in call order.
+//
+// The entry probe is the module type "entry_probe" every harness can
+// load; its configuration is a bare module of the type. An error is
+// returned when the probe's log lost a call.
+func (m *Harness) EntryCalls() ([]EntryCall, error) {
+	var calls [C.DATAPLANE_UT_ENTRY_LOG_SIZE]C.struct_dataplane_ut_entry_call
+	count := C.dataplane_ut_entry_calls(m.ptr, &calls[0], C.size_t(len(calls)))
+	if count < 0 {
+		return nil, errors.New("the entry probe's log lost a call")
+	}
+	out := make([]EntryCall, count)
+	for idx := range out {
+		out[idx] = EntryCall{Entry: uint64(calls[idx].entry), ModuleEctx: uint64(calls[idx].module_ectx)}
+	}
+	return out, nil
+}
+
+// Offset returns the offset in the harness storage of an address in it,
+// as the probes report addresses.
+func (m *Harness) Offset(address unsafe.Pointer) uint64 {
+	return uint64(uintptr(address) - uintptr(unsafe.Pointer(unsafe.SliceData(m.storage()))))
 }
 
 // Reassign runs the assignment pass of the published generation again,
@@ -1282,6 +1358,62 @@ func (m *Harness) Bench(
 	}
 
 	reportThroughput(b, totalBytes, numPkts)
+}
+
+// RunRounds runs rounds pipeline rounds on worker 0 over packets of the
+// frames in mbufs of the harness pool, recycling them between rounds as
+// Bench does, and returns the frames of the packet set after the run.
+//
+// The options mean what they mean to Bench. A round whose handler changed
+// packet geometry the resets do not put back fails the run with
+// syscall.EINVAL; the packet set comes back then too. The packets are
+// freed before return.
+func (m *Harness) RunRounds(rounds uint64, frames [][]byte, options ...BenchOption) ([][]byte, error) {
+	opts := newBenchOptions()
+	for _, o := range options {
+		o(opts)
+	}
+	// One spare element keeps the first address valid for no frames.
+	lens := make([]C.uint32_t, len(frames)+1)
+	devices := make([]C.uint16_t, len(frames)+1)
+	for idx, frame := range frames {
+		lens[idx] = C.uint32_t(len(frame))
+	}
+	for idx, deviceID := range opts.DeviceIDs {
+		if int(deviceID) >= m.deviceCount {
+			return nil, fmt.Errorf(
+				"%w: device id %d exceeds topology device count %d",
+				ErrInvalidArgument, deviceID, m.deviceCount,
+			)
+		}
+		if idx < len(frames) {
+			devices[idx] = C.uint16_t(deviceID)
+		}
+	}
+	data := append(bytes.Join(frames, nil), 0)
+
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	pinner.Pin(&data[0])
+	pinner.Pin(&lens[0])
+	pinner.Pin(&devices[0])
+	set := C.struct_dataplane_ut_frames{
+		data:    (*C.uint8_t)(&data[0]),
+		lens:    &lens[0],
+		devices: &devices[0],
+		count:   C.uint32_t(len(frames)),
+	}
+	var held C.struct_dataplane_ut_round_result
+	rc := C.dataplane_ut_run_frame_rounds(m.ptr, &set, C.uint64_t(rounds), opts.reset(), &held)
+	// The lists point into the result, which C reads again to free them.
+	pinner.Pin(&held)
+	defer C.dataplane_ut_round_result_free(&held)
+
+	returned := frameBytes(&held.output)
+	if rc != 0 {
+		return returned, fmt.Errorf("run %d rounds: %w", rounds, syscall.Errno(-rc))
+	}
+	return returned, nil
 }
 
 // toCStringArray converts a Go string slice to a slice of *C.char values and

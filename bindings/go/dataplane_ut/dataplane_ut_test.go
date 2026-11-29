@@ -3,6 +3,8 @@ package dataplaneut
 import (
 	"math"
 	"net"
+	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,8 +18,11 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -917,4 +922,76 @@ func Test_NewHarness_RefusesMisalignedControlPlaneZone(t *testing.T) {
 		harness.Free()
 	}
 	require.Error(t, err)
+}
+
+// greFrame returns an Ethernet frame of a TCP segment in IPv4 in GRE in
+// IPv4, which a decap module of every IPv4 destination unwraps.
+func greFrame(t *testing.T) []byte {
+	t.Helper()
+	inner := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(10, 0, 0, 2)}
+	tcp := &layers.TCP{SrcPort: 12345, DstPort: 80}
+	require.NoError(t, tcp.SetNetworkLayerForChecksum(inner))
+	return xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		&layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolGRE, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 1)},
+		&layers.GRE{Protocol: layers.EthernetTypeIPv4},
+		inner,
+		tcp,
+	).Data()
+}
+
+// Test_Harness_RunRounds_RefusesChangedGeometry verifies that a run of
+// rounds whose module strips a header, recycled with the payload reset
+// alone, fails as invalid once a round finds the packet's geometry
+// changed, gives the packet back and leaks no mbuf.
+//
+// A decap module of the native control plane unwraps the GRE packets the
+// device dev0 takes as input.
+func Test_Harness_RunRounds_RefusesChangedGeometry(t *testing.T) {
+	harness, err := NewHarness(Config{
+		CPMemory:      uint64(32 * datasize.MB),
+		DPMemory:      uint64(datasize.MB),
+		WorkerCount:   1,
+		Devices:       []string{"dev0"},
+		Modules:       []string{"decap"},
+		DevicesToLoad: []string{"plain"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+	instance := harness.NativeInstance(t)
+	deliver := cpconfig.WithDelivery(harness.NativeDelivery(t))
+	owner, err := agent.Attach(instance, "smoke-geometry-mismatch", uint64(8*datasize.MB))
+	require.NoError(t, err)
+	unwrap, err := decapshm.NewConfig(owner, "unwrap", []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{unwrap}, deliver))
+	require.NoError(t, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
+		Name: "function",
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 1,
+			Chain:  cpconfig.ChainConfig{Name: "chain", Modules: []cpconfig.ChainModuleConfig{{Type: "decap", Name: "unwrap"}}},
+		}},
+	}}, deliver))
+	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{
+		{Name: "input", Functions: []string{"function"}},
+		{Name: "output"},
+	}, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:   "dev0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
+	outstanding := harness.OutstandingMbufs()
+
+	frames, err := harness.RunRounds(3, [][]byte{greFrame(t)}, WithPayloadReset())
+
+	require.ErrorIs(t, err, syscall.EINVAL)
+	require.Len(t, frames, 1, "the run gives the packet back")
+	require.Equal(t, outstanding, harness.OutstandingMbufs(), "the run leaks no mbuf")
 }

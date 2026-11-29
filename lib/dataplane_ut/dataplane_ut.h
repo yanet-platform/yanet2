@@ -193,6 +193,38 @@ dataplane_ut_prepare_calls(
 	size_t capacity
 );
 
+// One call of the entry probe's handler: the device entry the generation
+// context named as executing, zero when it named none, and the module
+// context the handler ran in, as offsets of the harness storage.
+struct dataplane_ut_entry_call {
+	uint64_t entry;
+	uint64_t module_ectx;
+};
+
+// The calls the entry probe's log holds; a call past them is lost.
+#define DATAPLANE_UT_ENTRY_LOG_SIZE 64
+
+// The entry probe: a module type of the name "entry_probe" every harness
+// can load, whose handler passes its packets on and logs each call for
+// the reader below.
+//
+// Its constructor is exported for the module loader, as a module
+// library's is. The configuration it runs is a bare module of the type.
+struct module *
+new_module_entry_probe(void);
+
+// Move the logged calls of the entry probe's handler in this harness, in
+// call order, into calls, leaving none of them logged.
+//
+// Returns how many were logged, or -1 when the log lost a call or holds
+// more than capacity; the calls are dropped then too.
+int
+dataplane_ut_entry_calls(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_entry_call *calls,
+	size_t capacity
+);
+
 // Run the assignment pass of the published generation again, under the
 // round lock, as its delivery ran it, with the generation pinned.
 //

@@ -8,6 +8,7 @@
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/pipeline/pipeline.h"
+#include "lib/dataplane/pipeline/schedule.h"
 #include "lib/dataplane/worker/pipeline_ready.h"
 #include "lib/dataplane/worker/pipeline_round.h"
 #include "lib/dataplane/worker/round.h"
@@ -102,6 +103,33 @@ dataplane_ut_arm_due(struct dataplane_ut *ut, size_t worker_idx) {
 	}
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 	return result;
+}
+
+int
+dataplane_ut_arm_entry(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	uint16_t device_id,
+	bool output,
+	uint64_t deadline_ns
+) {
+	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
+	struct config_gen_ectx *context = (struct config_gen_ectx *)
+		dataplane_ut_worker_ectx(ut, worker_idx);
+	struct device_ectx *device = NULL;
+	if (context != NULL && device_id < context->device_count) {
+		device = config_gen_ectx_get_device(context, device_id);
+	}
+	if (device != NULL) {
+		device_entry_ectx_arm(
+			context,
+			output ? device->abs_output_pipelines
+			       : device->abs_input_pipelines,
+			deadline_ns
+		);
+	}
+	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
+	return device == NULL ? -EINVAL : 0;
 }
 
 int
