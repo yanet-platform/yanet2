@@ -58,8 +58,8 @@ type Mapping struct {
 	PrefixIndex uint32
 }
 
-// NewConfig builds a nat64 configuration in the agent's memory, as the C
-// nat64 api's create, prefix and mapping adds and setters do.
+// NewConfig builds a nat64 configuration in the agent's memory: the
+// prefixes, then the mappings, each grown into its array and its trees.
 //
 // A module name its field cannot hold whole is refused as an invalid name,
 // a prefix not of 12 bytes, a mapping of no IPv4 address, of no IPv6 or an
@@ -159,7 +159,7 @@ func checkConfig(config *Config) error {
 }
 
 // addPrefix appends a 12-byte network to the prefixes and maps it to its
-// index in the prefix tree, as nat64_module_config_add_prefix does.
+// index in the prefix tree.
 func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
 	prefixes := config.Prefixes.Prefixes.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &prefixes, &config.Prefixes.Count) {
@@ -173,8 +173,7 @@ func addPrefix(config *layout.Nat64ModuleConfig, prefix []byte) error {
 }
 
 // addMapping appends a mapping and maps each of its addresses to its index
-// in the tree of its family, the IPv6 one first, as
-// nat64_module_config_add_mapping does.
+// in the tree of its family, the IPv6 one first.
 func addMapping(config *layout.Nat64ModuleConfig, mapping *Mapping) error {
 	list := config.Mappings.List.Get()
 	if !shmalloc.ExpandArray(&config.CpModule.Entity.MemoryContext, &list, &config.Mappings.Count) {

@@ -11,8 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// FreeConfig frees a nat64 configuration no generation holds, as
-// nat64_module_config_free does.
+// FreeConfig frees a nat64 configuration no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -34,8 +33,7 @@ func configOf(module *layout.CpModule) *layout.Nat64ModuleConfig {
 }
 
 // destroy frees a nat64 configuration's prefix trees, its mappings and
-// prefixes at the capacity they grew to, its header and its block, as
-// nat64_module_config_destroy does.
+// prefixes at the capacity they grew to, its header and its block.
 //
 // Every free is safe on a part left zeroed, so a configuration whose build
 // failed part way takes the same walk.
