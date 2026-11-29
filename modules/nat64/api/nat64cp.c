@@ -195,22 +195,21 @@ nat64_module_config_data_destroy(
 	lpm_free(&config->mappings.v6_to_v4);
 	lpm_free(&config->prefixes.v6_prefixes);
 
-	if (config->mappings.list) {
-		struct ip4to6 *mapping_list = ADDR_OF(&config->mappings.list);
-		size_t mappings_size =
-			sizeof(struct ip4to6) * config->mappings.count;
+	struct ip4to6 *mapping_list = ADDR_OF(&config->mappings.list);
+	mem_array_free_exp(
+		memory_context,
+		mapping_list,
+		sizeof(*mapping_list),
+		config->mappings.count
+	);
 
-		memory_bfree(memory_context, mapping_list, mappings_size);
-	}
-
-	if (config->prefixes.prefixes) {
-		size_t prefixes_size =
-			sizeof(struct nat64_prefix) * config->prefixes.count;
-		struct nat64_prefix *prefixes =
-			ADDR_OF(&config->prefixes.prefixes);
-
-		memory_bfree(memory_context, prefixes, prefixes_size);
-	}
+	struct nat64_prefix *prefixes = ADDR_OF(&config->prefixes.prefixes);
+	mem_array_free_exp(
+		memory_context,
+		prefixes,
+		sizeof(*prefixes),
+		config->prefixes.count
+	);
 }
 
 int

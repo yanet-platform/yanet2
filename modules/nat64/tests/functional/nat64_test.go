@@ -20,6 +20,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -39,6 +40,18 @@ var nat64Prefix96 = netip.MustParsePrefix("2001:db8::/96")
 func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service) {
 	t.Helper()
 
+	h, agent := newNAT64Harness(t)
+	svc := nat64.NewNAT64Service(nat64.NewBackend(agent))
+	mustUpdateConfig(t, svc, "nat64-test", &nat64pb.Config{})
+	wireNAT64Pipeline(t, h, agent, "nat64-test")
+	return h, svc
+}
+
+// newNAT64Harness returns a one-worker harness of port0 with an agent
+// attached and nothing published.
+func newNAT64Harness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
+	t.Helper()
+
 	h, err := dataplaneut.NewHarness(dataplaneut.Config{
 		CPMemory:      uint64(nat64CPSize),
 		DPMemory:      uint64(nat64DPSize),
@@ -54,10 +67,7 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	svc := nat64.NewNAT64Service(nat64.NewBackend(agent))
-	mustUpdateConfig(t, svc, "nat64-test", &nat64pb.Config{})
-	wireNAT64Pipeline(t, h, agent, "nat64-test")
-	return h, svc
+	return h, agent
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
@@ -1475,4 +1485,47 @@ func Test_NAT64_IPv6NoNextHeaderEndingDeclaredPayload(t *testing.T) {
 			require.EqualValues(t, ipv6ProtocolNone, output[ethernetHeaderLength+9], "IPv4 protocol")
 		})
 	}
+}
+
+// nat64ConfigOfSizes returns a config of the given counts of /96 prefixes
+// and mappings, the mappings spread over the prefixes in turn.
+func nat64ConfigOfSizes(t *testing.T, prefixCount, mappingCount int) *nat64pb.Config {
+	t.Helper()
+
+	config := &nat64pb.Config{}
+	for idx := range prefixCount {
+		address := [16]byte{0x20, 0x01, 0x0d, 0xb8, 4: byte(idx)}
+		prefix, err := commonpb.NewIPv6PrefixFromPrefix(netip.PrefixFrom(netip.AddrFrom16(address), 96))
+		require.NoError(t, err)
+		config.Prefixes = append(config.Prefixes, prefix)
+	}
+	for idx := range mappingCount {
+		config.Mappings = append(config.Mappings, &nat64pb.Mapping{
+			Ipv4:        commonpb.NewIPv4Address([4]byte{198, 51, 100, byte(idx + 1)}),
+			Ipv6:        commonpb.NewIPv6Address([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xff, 15: byte(idx + 1)}),
+			PrefixIndex: uint32(idx % prefixCount),
+		})
+	}
+	return config
+}
+
+// Test_NAT64_ReplaceAndDeleteGiveBackEveryByte verifies that replacing and
+// then deleting a configuration gives the agent back every byte its builds
+// took.
+//
+// Five prefixes and nine mappings fill neither growable array to a power
+// of two, so each array must go back at the capacity it grew to.
+func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
+	harness, agent := newNAT64Harness(t)
+	service := nat64.NewNAT64Service(nat64.NewBackend(agent))
+	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+	free := shmalloc.FreeSize(allocator)
+	config := nat64ConfigOfSizes(t, 5, 9)
+
+	mustUpdateConfig(t, service, "nat64-test", config)
+	mustUpdateConfig(t, service, "nat64-test", config)
+	_, err := service.DeleteConfig(t.Context(), &nat64pb.DeleteConfigRequest{Name: "nat64-test"})
+	require.NoError(t, err)
+
+	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
 }
