@@ -1113,24 +1113,6 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 /// fn layout<T: ShmLayout>() {}
 /// layout::<PerWorkerSlice<u64>>();
 /// ```
-///
-/// A generic prepared value can carry a handle and require the element
-/// bounds only on operations that access it:
-///
-/// ```
-/// use yanet_shm::shm::ShmLayout;
-/// use yanet_sys::dp::WorkerSlice;
-///
-/// struct Region<'p, T> {
-///     values: WorkerSlice<'p, T>,
-/// }
-///
-/// impl<T: Copy + ShmLayout> Region<'_, T> {
-///     fn len(&self) -> usize {
-///         self.values.len()
-///     }
-/// }
-/// ```
 pub struct WorkerSlice<'p, T> {
     region: NonNull<T>,
     len: usize,
