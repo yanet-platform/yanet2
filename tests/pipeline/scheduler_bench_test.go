@@ -25,8 +25,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the scheduler benchmark harness.
@@ -121,14 +121,14 @@ func wireRedirect(
 
 	const name = "bench"
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  extra[0],
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: name,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
-	handle, err := backend.Update(name, forward.RuleSet{Compiled: []cforward.ForwardRule{rule}})
+	handle, err := backend.Update(name, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = handle.Free() })
 

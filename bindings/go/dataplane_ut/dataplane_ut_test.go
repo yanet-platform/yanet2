@@ -17,8 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // TestHarnessLifecycle exercises construction, shared-memory access, and
@@ -814,13 +814,13 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	assert.Equal(t, uint32(1), workerCounters[1].DeviceID)
 
 	backend := forward.NewBackend(agent)
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "port1_rule",
 		Devices: filter.Devices{{Name: "port1"}},
 	}
-	moduleHandle, err := backend.Update("demux", forward.RuleSet{Compiled: []cforward.ForwardRule{rule}})
+	moduleHandle, err := backend.Update("demux", forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = moduleHandle.Free() })
 

@@ -16,8 +16,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
 	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 )
@@ -144,17 +144,17 @@ func wireFWSPipeline(t *testing.T, agent *ffi.Agent, name string) {
 	t.Helper()
 
 	sinkName := name + "-sink"
-	sinkRules := []cforward.ForwardRule{
+	sinkRules := []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},

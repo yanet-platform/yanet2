@@ -38,8 +38,8 @@ import (
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the dispatch regression harness.
@@ -330,15 +330,15 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	forwardBackend := forward.NewBackend(agent)
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: forwardName,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
 	handle, err := forwardBackend.Update(
-		forwardName, forward.RuleSet{Compiled: []cforward.ForwardRule{rule}},
+		forwardName, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })

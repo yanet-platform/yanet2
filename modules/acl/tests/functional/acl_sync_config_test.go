@@ -22,8 +22,8 @@ import (
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
 	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 )
@@ -662,9 +662,9 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 	t.Cleanup(func() { _ = aclConfig.Free() })
 	require.NoError(t, backend.UpdateModule(aclConfig))
 
-	sinkRules := []cforward.ForwardRule{
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink6"},
+	sinkRules := []forwardshm.ForwardRule{
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	sinkHandle, err := forward.NewBackend(agent).Update("shared-sink", forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
@@ -765,9 +765,9 @@ func wireACLFWStateSyncPipeline(t *testing.T, agent *ffi.Agent, aclName, fwstate
 	t.Helper()
 
 	sinkName := aclName + "-sink"
-	sinkRules := []cforward.ForwardRule{
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink6"},
+	sinkRules := []forwardshm.ForwardRule{
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
@@ -804,9 +804,9 @@ func wireACLFWStateSyncPipeline(t *testing.T, agent *ffi.Agent, aclName, fwstate
 func wireACLForwardFWStatePipeline(t *testing.T, agent *ffi.Agent, aclName string, fwstateNames ...string) {
 	t.Helper()
 
-	sinkRules := []cforward.ForwardRule{
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink4"},
-		{Target: "port0", Mode: cforward.ModeOut, Counter: "sink6"},
+	sinkRules := []forwardshm.ForwardRule{
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
+		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
 	middleName := aclName + "-middle"
 	sinkName := aclName + "-sink"

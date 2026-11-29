@@ -17,8 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/bindings/go/croutempls"
 	routempls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 )
@@ -404,25 +404,25 @@ func requirePassthrough(t *testing.T, raw []byte, input gopacket.Packet) {
 //
 // The input entry point is not allowed to transmit directly, so route-mpls
 // output needs a catch-all egress rule behind it to reach the output stage.
-func catchAllForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{
+func catchAllForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: device}},
 		},
@@ -431,10 +431,10 @@ func catchAllForwardRules(device string) []cforward.ForwardRule {
 
 // loopForwardRules returns one forward rule that sends every IPv4 packet back
 // into the device's input stage, so the chain runs on it again.
-func loopForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{{
+func loopForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{{
 		Target:  device,
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "loop4",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -491,7 +491,7 @@ func newAgent(t *testing.T, recircLimit uint16) (*dataplaneut.Harness, *ffi.Agen
 func deployChain(
 	t *testing.T,
 	rules []croutempls.Rule,
-	sinkRules []cforward.ForwardRule,
+	sinkRules []forwardshm.ForwardRule,
 	recircLimit uint16,
 ) *dataplaneut.Harness {
 	t.Helper()

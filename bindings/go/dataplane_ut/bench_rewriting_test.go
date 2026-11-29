@@ -19,8 +19,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // The addresses of the frames the rewriting tests run, and where an IPv4
@@ -51,7 +51,7 @@ const rewritingCounter = "matched"
 // before it, in the order given.
 func newRewritingHarness(
 	t *testing.T,
-	rule cforward.ForwardRule,
+	rule forwardshm.ForwardRule,
 	before ...func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig,
 ) *dataplaneut.Harness {
 	t.Helper()
@@ -75,7 +75,7 @@ func newRewritingHarness(
 
 	handle, err := forward.NewBackend(agent).Update(
 		"bench",
-		forward.RuleSet{Compiled: []cforward.ForwardRule{rule}},
+		forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -153,9 +153,9 @@ func rewritingPackets(t *testing.T) []gopacket.Packet {
 // runs once before each round, with an index equal to the rounds run before
 // it.
 func Test_BenchRewriting_RewritesBeforeEachRound(t *testing.T) {
-	harness := newRewritingHarness(t, cforward.ForwardRule{
+	harness := newRewritingHarness(t, forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: rewritingCounter,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -187,9 +187,9 @@ func Test_BenchRewriting_RewritesBeforeEachRound(t *testing.T) {
 // Test_BenchRewriting_ModuleReadsRewrittenFrames verifies that the module
 // reads every round's frames as the callback rewrote them.
 func Test_BenchRewriting_ModuleReadsRewrittenFrames(t *testing.T) {
-	harness := newRewritingHarness(t, cforward.ForwardRule{
+	harness := newRewritingHarness(t, forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: rewritingCounter,
 		Src4s: []xnetip.Contiguous[xnetip.Network4]{
 			xnetip.MustParseContiguous4(rewritingDestination.String() + "/32"),
@@ -237,10 +237,10 @@ func stripTunnel(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Age
 
 // innerPacketRule returns a rule that matches only what stripTunnel leaves
 // of a tunnel packet: a packet addressed to the rewriting destination.
-func innerPacketRule() cforward.ForwardRule {
-	return cforward.ForwardRule{
+func innerPacketRule() forwardshm.ForwardRule {
+	return forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: rewritingCounter,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s: []xnetip.Contiguous[xnetip.Network4]{

@@ -14,9 +14,9 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // mockModuleHandle is a shared-memory handle whose release always succeeds.
@@ -62,7 +62,7 @@ func (m *blockingMetricsBackend) ModuleCounters(name string, counterNames []stri
 type recordingBackend struct {
 	mockBackend
 
-	rules []cforward.ForwardRule
+	rules []forwardshm.ForwardRule
 }
 
 func (m *recordingBackend) Update(name string, payload forward.RuleSet) (crud.Handle, error) {

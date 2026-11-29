@@ -11,9 +11,9 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/mirror/bindings/go/cmirror"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
 // mockModuleHandle is a shared-memory handle whose release always succeeds.
@@ -40,7 +40,7 @@ func (m *mockBackend) Delete(name string) error {
 type recordingBackend struct {
 	mockBackend
 
-	rules []cmirror.MirrorRule
+	rules []mirrorshm.MirrorRule
 }
 
 func (m *recordingBackend) Update(name string, payload mirror.RuleSet) (crud.Handle, error) {

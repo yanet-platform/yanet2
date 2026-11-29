@@ -52,8 +52,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 type datasetRange struct {
@@ -851,12 +851,12 @@ func wireACLTopoPipeline(tb testing.TB, agent *ffi.Agent, configName string) {
 	tb.Helper()
 
 	sinkName := configName + "-sink"
-	sinkRules := make([]cforward.ForwardRule, 0, len(datasetTopoACLDevices))
+	sinkRules := make([]forwardshm.ForwardRule, 0, len(datasetTopoACLDevices))
 	for _, deviceIdx := range datasetTopoACLDevices {
 		dev := datasetTopoDevices[deviceIdx]
-		sinkRules = append(sinkRules, cforward.ForwardRule{
+		sinkRules = append(sinkRules, forwardshm.ForwardRule{
 			Target:  dev,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_" + dev,
 			Devices: filter.Devices{{Name: dev}},
 		})

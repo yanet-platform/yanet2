@@ -26,6 +26,8 @@
 #include "lib/dataplane/pipeline/econtext.h"
 #include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
+#include "modules/forward/dataplane/config.h"
+#include "modules/mirror/dataplane/config.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -57,8 +59,8 @@ enum native_layout_allocator {
 };
 
 // The values module configurations hold as their dataplane reads them: the
-// action codes of an ACL target and the index of an absent fwstate map
-// link.
+// action codes of an ACL target, the index of an absent fwstate map link and
+// the modes of a forward and a mirror target.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -67,6 +69,12 @@ enum native_layout_modules {
 	native_layout_acl_action_create_state = ACTION_CREATE_STATE,
 	native_layout_acl_action_log = ACTION_LOG,
 	native_layout_acl_object_link_none = ACL_OBJECT_LINK_NONE,
+	native_layout_forward_mode_none = FORWARD_MODE_NONE,
+	native_layout_forward_mode_in = FORWARD_MODE_IN,
+	native_layout_forward_mode_out = FORWARD_MODE_OUT,
+	native_layout_mirror_mode_none = MIRROR_MODE_NONE,
+	native_layout_mirror_mode_in = MIRROR_MODE_IN,
+	native_layout_mirror_mode_out = MIRROR_MODE_OUT,
 };
 
 int

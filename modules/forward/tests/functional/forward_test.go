@@ -29,6 +29,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the forward functional harness.
@@ -90,7 +91,7 @@ func applyRules(
 	t *testing.T,
 	backend forward.Backend,
 	name string,
-	rules []cforward.ForwardRule,
+	rules []forwardshm.ForwardRule,
 ) crud.Handle {
 	t.Helper()
 
@@ -106,25 +107,25 @@ func applyRules(
 //
 // The input entry point is not allowed to transmit directly, so pass-through
 // packets need a catch-all ModeOut rule to reach egress via pending_output.
-func catchAllForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{
+func catchAllForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: device}},
 		},
@@ -266,9 +267,9 @@ func TestForward_NoMatch(t *testing.T) {
 	// by check_has_ip4 (which requires both src and dst). Such a rule also
 	// fails check_forward_rule_l2 (which rejects rules with any ip condition).
 	// The rule therefore appears in no filter, so every packet misses it.
-	noMatchRule := cforward.ForwardRule{
+	noMatchRule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: "unmatchable",
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		// Src4s deliberately absent — makes the rule invisible to all filters.
@@ -278,7 +279,7 @@ func TestForward_NoMatch(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{noMatchRule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{noMatchRule})
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
@@ -295,16 +296,16 @@ func TestForward_ModeNone_IPv4(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: "rule0",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
@@ -331,16 +332,16 @@ func TestForward_ModeOut_IPv4(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule0",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
@@ -508,16 +509,16 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "rule0",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Port 1 gets a dummy input pipeline — the re-routed packet passes through
 	// it unchanged and ends up in packet_front.output.
 	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
@@ -552,16 +553,16 @@ func Test_Forward_ModeInSelfTargetStopsAtTotalLimit(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "self",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}
 
 	h, agent, backend := setupForwardHarnessWithLimit(t, []string{"port0"}, 4)
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
@@ -605,9 +606,9 @@ func Test_Forward_ModeInCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 		t, []string{"port0", "port1"}, 4,
 	)
 	for _, route := range routes {
-		applyRules(t, backend, route.name, []cforward.ForwardRule{{
+		applyRules(t, backend, route.name, []forwardshm.ForwardRule{{
 			Target:  route.target,
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: route.name,
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -675,16 +676,16 @@ func Test_Forward_MixedModeLoopSharesTotalLimit(t *testing.T) {
 	h, agent, backend := setupForwardHarnessWithLimit(
 		t, []string{"port0", "port1"}, 4,
 	)
-	applyRules(t, backend, "to_input", []cforward.ForwardRule{{
+	applyRules(t, backend, "to_input", []forwardshm.ForwardRule{{
 		Target:  "port1",
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "to_input",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
-	applyRules(t, backend, "to_output", []cforward.ForwardRule{{
+	applyRules(t, backend, "to_output", []forwardshm.ForwardRule{{
 		Target:  "port0",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "to_output",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -841,9 +842,9 @@ func Test_Forward_ModeOutCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 		{name: "loop1", target: "port0"},
 	}
 	for _, route := range routes {
-		applyRules(t, backend, route.name, []cforward.ForwardRule{{
+		applyRules(t, backend, route.name, []forwardshm.ForwardRule{{
 			Target:  route.target,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: route.name,
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -911,16 +912,16 @@ func TestForward_UnmappedDevice(t *testing.T) {
 
 	// The "phantom" target is never registered via UpdatePlainDevices. Its
 	// mc_index entry stays at the initial sentinel value of -1.
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "phantom",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule0",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Only port0 is wired. "phantom" has no cp_device entry.
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
@@ -957,16 +958,16 @@ func TestForward_IPv6_ModeOut(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip6, &icmp6)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule0",
 		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", []string{"port1"})
 
 	result, err := h.HandlePackets(pkt)
@@ -1017,16 +1018,16 @@ func TestForward_NonIP(t *testing.T) {
 	// A rule with no ip conditions qualifies for the L2 filter only. An ARP
 	// packet will match it because neither ip4 nor ip6 filter branches are
 	// entered — the final action stays at vlan_result.
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: "l2rule",
 		Devices: filter.Devices{{Name: "port0"}},
 		// No Src4s/Dst4s/Src6s/Dst6s — L2-only rule.
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", nil)
 
 	result, err := h.HandlePackets(pkt)
@@ -1057,12 +1058,12 @@ func TestForward_MinAction(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rules := []cforward.ForwardRule{
+	rules := []forwardshm.ForwardRule{
 		{
 			// Rule 0: L2-only. Qualifies for filter_vlan (no ip conditions).
 			// An IPv4 packet with device "port0" matches here -> vlan_result = 0.
 			Target:  "port0",
-			Mode:    cforward.ModeNone,
+			Mode:    forwardshm.ModeNone,
 			Counter: "l2win",
 			Devices: filter.Devices{{Name: "port0"}},
 		},
@@ -1071,7 +1072,7 @@ func TestForward_MinAction(t *testing.T) {
 			// The same IPv4 packet matches here -> ip4_result = 1.
 			// min(0, 1) = 0, so rule 1 never fires.
 			Target:  "port0",
-			Mode:    cforward.ModeNone,
+			Mode:    forwardshm.ModeNone,
 			Counter: "ip4lose",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
@@ -1117,11 +1118,11 @@ func TestForward_MinAction(t *testing.T) {
 func TestForwardConfigMemoryLeak(t *testing.T) {
 	_, agent, _ := setupForwardHarness(t, []string{"port0"})
 
-	rules := make([]cforward.ForwardRule, 8)
+	rules := make([]forwardshm.ForwardRule, 8)
 	for idx := range rules {
-		rules[idx] = cforward.ForwardRule{
+		rules[idx] = forwardshm.ForwardRule{
 			Target:  "port0",
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: fmt.Sprintf("rule%d", idx),
 		}
 	}
@@ -1276,29 +1277,29 @@ func fwdMultibatchPacket(t *testing.T, kind, idx int) gopacket.Packet {
 // counter holds exactly the packets and bytes of its kind, and nothing is
 // dropped across the batch boundaries.
 func Test_Forward_MultiBatchBurst(t *testing.T) {
-	rule4 := cforward.ForwardRule{
+	rule4 := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule4",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/255.255.255.0")},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}
-	rule6 := cforward.ForwardRule{
+	rule6 := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule6",
 		Src6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/ffff:ffff::")},
 		Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 	}
-	ruleL2 := cforward.ForwardRule{
+	ruleL2 := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeNone,
+		Mode:    forwardshm.ModeNone,
 		Counter: "rule_l2",
 		Devices: filter.Devices{{Name: "port0"}},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
-	applyRules(t, backend, "multibatch", []cforward.ForwardRule{rule4, rule6, ruleL2})
+	applyRules(t, backend, "multibatch", []forwardshm.ForwardRule{rule4, rule6, ruleL2})
 	wireForwardPipeline(t, agent, "port0", "multibatch", []string{"port1"})
 
 	counts := make([]int, fwdKindCount)
@@ -1357,16 +1358,16 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  "sink",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "rule0",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
-	applyRules(t, backend, "test", []cforward.ForwardRule{rule})
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	wireForwardPipeline(t, agent, "port0", "test", []string{"sink"})
 
 	result, err := h.HandlePackets(pkt)

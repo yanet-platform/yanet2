@@ -8,8 +8,8 @@ import (
 
 	filterpbconv "github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // RuleSet is the published payload: the accepted rule document together
@@ -19,7 +19,7 @@ type RuleSet struct {
 	Rules []*forwardpb.Rule
 	// Compiled is the rule document in the representation shared memory
 	// publishes.
-	Compiled []cforward.ForwardRule
+	Compiled []forwardshm.ForwardRule
 }
 
 // Backend abstracts shared memory operations.
@@ -75,7 +75,7 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 	name := req.GetName()
 	reqRules := req.Rules
 
-	rules := make([]cforward.ForwardRule, 0, len(reqRules))
+	rules := make([]forwardshm.ForwardRule, 0, len(reqRules))
 	for _, reqRule := range reqRules {
 		action := reqRule.GetAction()
 
@@ -112,9 +112,9 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 			return nil, err
 		}
 
-		rule := cforward.ForwardRule{
+		rule := forwardshm.ForwardRule{
 			Target:     action.Target,
-			Mode:       cforward.ModeNone,
+			Mode:       forwardshm.ModeNone,
 			Counter:    action.Counter,
 			Devices:    devices,
 			VlanRanges: vlanRanges,
@@ -125,10 +125,10 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 		}
 
 		if action.Mode == forwardpb.ForwardMode_IN {
-			rule.Mode = cforward.ModeIn
+			rule.Mode = forwardshm.ModeIn
 		}
 		if action.Mode == forwardpb.ForwardMode_OUT {
-			rule.Mode = cforward.ModeOut
+			rule.Mode = forwardshm.ModeOut
 		}
 
 		rules = append(rules, rule)
