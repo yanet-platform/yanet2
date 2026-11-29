@@ -7,7 +7,10 @@
 //! of each SDK field type the roots reach, a view of each struct with Rust's
 //! padding, and a test that pins every size, offset and alignment the views
 //! take from Rust. A generic struct reached in several instances has a view of
-//! each, named with a suffix of its type arguments.
+//! each, named with a suffix of its type arguments, and so has a field type
+//! instance whose members the generic shape would place other than Rust or
+//! that holds a zero-sized value. A mutex of a zero-sized value is viewed as
+//! its lock word.
 
 use core::fmt::Write as _;
 use std::{env::consts::ARCH, fs, path::Path};
@@ -18,10 +21,12 @@ use yanet_sdk::layout::{Field, Kind, Node};
 /// as `zz_layout_<arch>.go` and `zz_layout_<arch>_test.go` into the directory
 /// of the Go package of the given import path.
 ///
-/// Fails on a type without a layout description that holds bytes, on an
-/// atomic narrower than Go's and on a mutex value Go would place other than
-/// Rust, naming where it was reached, and on two types under one Go name; a
-/// file that already holds its output is left alone.
+/// Fails, naming where it was reached, on a type without a layout
+/// description that holds bytes, an atomic narrower than Go's, a struct or
+/// an enum over a type parameter, a type parameter held by value inside a
+/// member and an instance over a type parameter that needs a view of its
+/// own; and on a root that reaches no view and two types under one Go name.
+/// A file that already holds its output is left alone.
 pub fn generate(
     dir: &Path,
     import: &str,
@@ -34,8 +39,16 @@ pub fn generate(
         other => return Err(format!("no Go views for the architecture {other}")),
     };
     let mut views = Views::default();
+    // The test pins a root by the view it reaches, and a test of none is no
+    // Go.
+    if roots.is_empty() {
+        return Err("no Go view of no roots".to_owned());
+    }
     for root in roots {
         views.reach(root, "a root", false)?;
+        if !has_view(root) {
+            return Err("a root: no Go view of a root that reaches no struct, enum or field type".to_owned());
+        }
     }
     views.check_names()?;
     let package = &import[import.rfind('/').map_or(0, |idx| idx + 1)..];
@@ -75,11 +88,19 @@ struct Views {
 impl Views {
     /// Records a type and everything it reaches, refusing what has no Go
     /// view and naming where it was reached; the members of a field type's
-    /// shape are no instance the test pins.
+    /// shape are no instance the test pins, but for one of its own view,
+    /// which holds no type parameter.
     fn reach(&mut self, node: &'static Node, context: &str, generic: bool) -> Result<(), String> {
         match node.kind {
             Kind::Array { elem, .. } => self.reach(elem, context, generic)?,
             Kind::Ptr { target } => self.reach(target, context, generic)?,
+            // Their views are concrete.
+            Kind::Struct { name, .. } | Kind::Enum { name, .. } if nests_param(node) => {
+                return Err(format!(
+                    "{context}: no Go view of {} over a type parameter",
+                    go_name(name)
+                ));
+            }
             Kind::Struct { name, .. } => {
                 if !self.declared.contains(&node) {
                     self.declared.push(node);
@@ -88,30 +109,54 @@ impl Views {
                     }
                 }
             }
-            Kind::Edge { kind, args, .. } => {
+            Kind::Edge { .. } if let Some(lock) = bare_view(node) => self.reach(lock, context, generic)?,
+            Kind::Edge { kind, members: all, args } => {
                 let name = camel(kind);
-                let shape = self
-                    .declared
-                    .iter()
-                    .find(|seen| matches!(seen.kind, Kind::Edge { kind: other, .. } if other == kind));
-                match shape {
-                    // Instances of one field type differ in their arguments
-                    // alone.
-                    Some(seen) if same_shape(seen, node) => {}
-                    Some(_) => return Err(format!("{context}: no Go view of two field types named {name}")),
-                    None => {
-                        self.declared.push(node);
-                        for field in members(node) {
-                            self.reach(field.ty, &format!("{name}.{}", field.name), true)?;
-                        }
+                // Rust describes such a member at the placeholder's size, which
+                // may be none.
+                if let Some(field) = all.iter().find(|field| nests_param_by_value(field.ty)) {
+                    return Err(format!(
+                        "{context}: no Go view of {name}.{} holding a type parameter by value inside it",
+                        field.name
+                    ));
+                }
+                let own = own_view(node);
+                // Its view would be neither generic nor concrete.
+                if own && args.iter().any(|arg| nests_param(arg)) {
+                    return Err(format!(
+                        "{context}: no Go view of a {name} over a type parameter that needs a view of its own"
+                    ));
+                }
+                let declared = if own {
+                    self.declared.contains(&node)
+                } else {
+                    let shape = self.declared.iter().find(|seen| {
+                        matches!(seen.kind, Kind::Edge { kind: other, .. } if other == kind) && !own_view(seen)
+                    });
+                    match shape {
+                        // Instances of one field type differ in their
+                        // arguments alone.
+                        Some(seen) if same_shape(seen, node) => true,
+                        Some(_) => return Err(format!("{context}: no Go view of two field types named {name}")),
+                        None => false,
+                    }
+                };
+                if !declared {
+                    self.declared.push(node);
+                    for field in members(node) {
+                        self.reach(field.ty, &format!("{name}.{}", field.name), true)?;
                     }
                 }
-                check_held_by_value(node, context)?;
-                if !generic && !self.instances.contains(&node) {
+                if (!generic || own) && !self.instances.contains(&node) {
                     self.instances.push(node);
                 }
-                for arg in args {
-                    self.reach(arg, context, generic)?;
+                // An own view holds only the arguments its members use, and
+                // one it leaves out needs no description.
+                let kept = members(node);
+                for (index, arg) in args.iter().enumerate() {
+                    if !own || kept.iter().any(|field| uses_param(field.ty, index)) {
+                        self.reach(arg, context, generic)?;
+                    }
                 }
             }
             Kind::Enum { name, variants, .. } => {
@@ -143,7 +188,7 @@ impl Views {
         let mut names = Vec::new();
         for node in &self.declared {
             let name = self.name(node);
-            if matches!(node.kind, Kind::Struct { .. } | Kind::Enum { .. }) {
+            if matches!(node.kind, Kind::Struct { .. } | Kind::Enum { .. }) || own_view(node) {
                 names.push(format!("{name}Align"));
             }
             names.extend(variant_views(node).map(|(variant, _)| format!("{name}{variant}")));
@@ -158,11 +203,14 @@ impl Views {
         }
     }
 
-    /// The Go name of a struct, an enum or a field type's shape.
+    /// The Go name of a struct, an enum, a field type's shape or a field type
+    /// instance of a view of its own.
     ///
     /// A struct is named by the last segment of its path, and an instance
     /// of a generic struct reached in several instances also by its type
-    /// arguments: `Pair4x16` for one over a 4-byte and a 16-byte address.
+    /// arguments: `Pair4x16` for one over a 4-byte and a 16-byte address. A
+    /// field type instance of its own view is named by its kind and its type
+    /// arguments: `MutexWide` for a mutex of a `Wide`.
     fn name(&self, node: &Node) -> String {
         match node.kind {
             Kind::Struct { name: path, args, .. } => {
@@ -174,18 +222,27 @@ impl Views {
                 if instances < 2 {
                     return go_name(path);
                 }
-                let suffix: Vec<_> = args.iter().map(|arg| self.suffix(arg)).collect();
-                go_name(path) + &suffix.join("x")
+                self.instance_name(path, args)
             }
             Kind::Enum { name: path, .. } => go_name(path),
+            Kind::Edge { .. } if own_view(node) => self.suffix(node),
             Kind::Edge { kind, .. } => camel(kind),
             _ => unreachable!("only a struct, an enum or a field type is declared"),
         }
     }
 
+    /// The name of a generic struct's instance: its Go name and a suffix of
+    /// each type argument.
+    fn instance_name(&self, path: &str, args: &[&'static Node]) -> String {
+        let suffix: Vec<_> = args.iter().map(|arg| self.suffix(arg)).collect();
+        go_name(path) + &suffix.join("x")
+    }
+
     /// The part of an instance's name that a type argument gives: the
     /// length of an array of bytes, as of an address, and the Go name of
-    /// anything else, without its punctuation.
+    /// anything else, without its punctuation. A struct no view declares, as
+    /// a value an own view leaves out, is named by all its arguments, and a
+    /// type of no description by its size and alignment.
     fn suffix(&self, node: &Node) -> String {
         match node.kind {
             Kind::Array { len, elem } if matches!(elem.kind, Kind::Int { atomic: false, .. }) && elem.size == 1 => {
@@ -197,15 +254,17 @@ impl Views {
                 let sign = if signed { "Int" } else { "Uint" };
                 format!("{atomic}{sign}{}", node.size * 8)
             }
+            Kind::Struct { name: path, args, .. } if !self.declared.contains(&node) => self.instance_name(path, args),
             Kind::Struct { .. } | Kind::Enum { .. } => self.name(node),
+            Kind::Edge { .. } if let Some(lock) = bare_view(node) => self.suffix(lock),
             Kind::Edge { kind, args, .. } => {
-                let args: String = args.iter().map(|arg| self.suffix(arg)).collect();
-                camel(kind) + &args
+                let args: Vec<_> = args.iter().map(|arg| self.suffix(arg)).collect();
+                camel(kind) + &args.join("x")
             }
             Kind::Ptr { target } => format!("Ptr{}", self.suffix(target)),
             Kind::Param { index } => format!("T{index}"),
             Kind::C { name } => camel(name),
-            Kind::Opaque => "Opaque".to_owned(),
+            Kind::Opaque => format!("OpaqueSize{}Align{}", node.size, node.align),
         }
     }
 
@@ -227,6 +286,10 @@ impl Views {
         for node in &self.declared {
             let name = self.name(node);
             match node.kind {
+                Kind::Edge { kind, .. } if own_view(node) => {
+                    let what = format!("an instance of the SDK field type {kind}");
+                    render_aligned(self, &mut body, node, &name, &what);
+                }
                 Kind::Edge { kind, args, .. } => {
                     let params: Vec<_> = (0..args.len()).map(|idx| format!("T{idx}")).collect();
                     let params = if params.is_empty() {
@@ -238,16 +301,7 @@ impl Views {
                     render_struct(self, &mut body, node, &name, &params);
                 }
                 Kind::Struct { name: path, .. } => {
-                    let (size, align) = (node.size, node.align);
-                    let _ = writeln!(
-                        body,
-                        "\n// {name} is the Rust struct {path},\n// {size} bytes aligned to {align}."
-                    );
-                    render_struct(self, &mut body, node, &name, "");
-                    let _ = writeln!(
-                        body,
-                        "\n// {name}Align is the alignment Rust gives {name}.\nconst {name}Align = {align}"
-                    );
+                    render_aligned(self, &mut body, node, &name, &format!("the Rust struct {path}"));
                 }
                 Kind::Enum { .. } => render_enum(self, &mut body, node, &name),
                 _ => unreachable!("only a struct, an enum or a field type is declared"),
@@ -270,8 +324,8 @@ impl Views {
             .filter(|node| matches!(node.kind, Kind::Struct { .. }));
         for node in structs.chain(&self.instances) {
             let (name, value) = (
-                go_type(self, node, ""),
-                format!("{}{{}}", go_type(self, node, &qualifier)),
+                go_type(self, node, "", &[]),
+                format!("{}{{}}", go_type(self, node, &qualifier, &[])),
             );
             for field in members(node) {
                 let selector = format!("{value}.{}", go_field(field.name));
@@ -280,14 +334,11 @@ impl Views {
                 case(format!("{member} offset"), offset, field.offset);
                 // A member holding a type argument by value takes the
                 // argument's size.
-                let size = match (&field.ty.kind, &node.kind) {
-                    (Kind::Param { index }, Kind::Edge { args, .. }) => args[*index].size,
-                    _ => field.ty.size,
-                };
+                let size = held(node, field).size;
                 case(format!("{member} size"), format!("unsafe.Sizeof({selector})"), size);
             }
             case(format!("{name} size"), format!("unsafe.Sizeof({value})"), node.size);
-            if let Kind::Struct { .. } = node.kind {
+            if matches!(node.kind, Kind::Struct { .. }) || own_view(node) {
                 case(
                     format!("{name} align"),
                     format!("{qualifier}{name}Align % unsafe.Alignof({value})"),
@@ -354,7 +405,8 @@ impl Views {
 ///
 /// A zero-sized field holds no data and is left out: Go pads a struct that
 /// ends in one, Rust does not. A member holding a type argument by value
-/// stays, whatever the argument's size.
+/// stays in a shape, and is left out of an instance holding a zero-sized
+/// argument as a zero-sized field is.
 fn members(node: &Node) -> Vec<&'static Field> {
     let fields = match node.kind {
         Kind::Struct { fields, .. } => fields,
@@ -363,7 +415,9 @@ fn members(node: &Node) -> Vec<&'static Field> {
     };
     let mut fields: Vec<_> = fields
         .iter()
-        .filter(|field| field.ty.size != 0 || matches!(field.ty.kind, Kind::Param { .. }))
+        .filter(|field| {
+            (field.ty.size != 0 || matches!(field.ty.kind, Kind::Param { .. })) && !holds_empty(node, field)
+        })
         .collect();
     fields.sort_by_key(|field| field.offset);
     fields
@@ -391,37 +445,119 @@ fn same_shape(left: &Node, right: &Node) -> bool {
         && (placed_by_argument || (left.size, left.align) == (right.size, right.align))
 }
 
-/// Refuses a field type instance whose member holding a type argument by
-/// value Go cannot place where Rust does: a zero-sized value, which Go
-/// pads, or one whose view Go aligns other than Rust aligns the value.
-fn check_held_by_value(node: &Node, context: &str) -> Result<(), String> {
-    let Kind::Edge { kind, args, .. } = node.kind else {
-        return Ok(());
+/// The type of a member as an instance holds it: a type argument held by
+/// value is the argument.
+fn held(node: &Node, field: &Field) -> &'static Node {
+    match (&field.ty.kind, &node.kind) {
+        (Kind::Param { index }, Kind::Edge { args, .. }) => args[*index],
+        _ => field.ty,
+    }
+}
+
+/// Whether a member holds a type argument by value that is no type
+/// parameter of a shape and holds no bytes.
+fn holds_empty(node: &Node, field: &Field) -> bool {
+    let value = held(node, field);
+    matches!(field.ty.kind, Kind::Param { .. }) && !matches!(value.kind, Kind::Param { .. }) && value.size == 0
+}
+
+/// The one member a field type instance is viewed as when every value it
+/// holds is zero-sized and that member spans it, nesting no type parameter:
+/// a mutex of no value is its lock word.
+fn bare_view(node: &Node) -> Option<&'static Node> {
+    let Kind::Edge { members, .. } = node.kind else {
+        return None;
     };
-    let mut end = 0;
+    let (empty, rest): (Vec<_>, Vec<_>) = members.iter().partition(|field| holds_empty(node, field));
+    match rest[..] {
+        [only] if !empty.is_empty() && !nests_param(only.ty) && only.ty.size == node.size => Some(only.ty),
+        _ => None,
+    }
+}
+
+/// Whether a root reaches a view of its own: a struct, an enum or a field
+/// type, alone or behind an array or a pointer, a bare field type by the
+/// member it is viewed as.
+fn has_view(node: &Node) -> bool {
+    match node.kind {
+        Kind::Struct { .. } | Kind::Enum { .. } => true,
+        Kind::Edge { .. } => bare_view(node).is_none_or(has_view),
+        Kind::Array { elem: inner, .. } | Kind::Ptr { target: inner } => has_view(inner),
+        _ => false,
+    }
+}
+
+/// Whether a type is or holds a type parameter.
+fn nests_param(node: &Node) -> bool {
+    match node.kind {
+        Kind::Param { .. } => true,
+        Kind::Array { elem: inner, .. } | Kind::Ptr { target: inner } => nests_param(inner),
+        Kind::Edge { args, .. } => args.iter().any(|arg| nests_param(arg)),
+        Kind::Struct { fields, .. } => fields.iter().any(|field| nests_param(field.ty)),
+        Kind::Enum { variants, .. } => variants.iter().any(|variant| nests_param(variant.fields)),
+        _ => false,
+    }
+}
+
+/// Whether a type holds a type parameter by value inside it: in an array or
+/// a field type's member held by value, but not behind a pointer. A struct
+/// or an enum over one is refused when reached.
+fn nests_param_by_value(node: &Node) -> bool {
+    let by_value = |node: &Node| matches!(node.kind, Kind::Param { .. }) || nests_param_by_value(node);
+    match node.kind {
+        Kind::Array { elem, .. } => by_value(elem),
+        Kind::Edge { members, args, .. } => members.iter().any(|field| match field.ty.kind {
+            Kind::Param { index } => by_value(args[index]),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a type is or holds the type parameter of the index given.
+fn uses_param(node: &Node, index: usize) -> bool {
+    match node.kind {
+        Kind::Param { index: other } => other == index,
+        Kind::Array { elem: inner, .. } | Kind::Ptr { target: inner } => uses_param(inner, index),
+        Kind::Edge { args, .. } => args.iter().any(|arg| uses_param(arg, index)),
+        _ => false,
+    }
+}
+
+/// Whether a field type instance takes a view of its own: one holding a
+/// zero-sized value, which Go would pad, other than a bare lock, and one
+/// whose members from the first held by value on the generic shape would
+/// place or size other than Rust, as Go places them by the alignment of their
+/// views.
+fn own_view(node: &Node) -> bool {
+    let Kind::Edge { members: all, .. } = node.kind else {
+        return false;
+    };
+    if bare_view(node).is_some() {
+        return false;
+    }
+    if all.iter().any(|field| holds_empty(node, field)) {
+        return true;
+    }
+    let (mut end, mut placed_by_go) = (0, false);
     for field in members(node) {
-        let Kind::Param { index } = field.ty.kind else {
+        let value = held(node, field);
+        // A shape's member over a type parameter is placed per instance.
+        if matches!(value.kind, Kind::Param { .. }) {
+            return false;
+        }
+        placed_by_go |= matches!(field.ty.kind, Kind::Param { .. });
+        if !placed_by_go {
             end = field.offset + field.ty.size;
             continue;
-        };
-        let value = args[index];
-        if let Kind::Param { .. } = value.kind {
-            continue;
         }
-        if value.size == 0 {
-            return Err(format!("{context}: no Go view of a {kind} of a zero-sized value"));
-        }
-        let align = go_align(node);
         let offset = end.next_multiple_of(go_align(value));
-        if (offset, (offset + value.size).next_multiple_of(align)) != (field.offset, node.size) {
-            return Err(format!(
-                "{context}: no Go view of a {kind} of a value Rust aligns to {}, its Go view to {}",
-                value.align,
-                go_align(value)
-            ));
+        if offset != field.offset {
+            return true;
         }
+        end = offset + value.size;
     }
-    Ok(())
+    placed_by_go && end.next_multiple_of(go_align(node)) != node.size
 }
 
 /// The alignment Go gives the view of a type: an integer's size, at most
@@ -435,35 +571,50 @@ fn go_align(node: &Node) -> usize {
         Kind::Enum { tag, .. } => tag.size.max(payload_word(node).map_or(1, |(word, _)| word)),
         Kind::Struct { .. } | Kind::Edge { .. } => members(node)
             .iter()
-            .map(|field| match (&field.ty.kind, &node.kind) {
-                (Kind::Param { index }, Kind::Edge { args, .. }) => go_align(args[*index]),
-                _ => go_align(field.ty),
-            })
+            .map(|field| go_align(held(node, field)))
             .max()
             .unwrap_or(1),
         Kind::Param { .. } | Kind::Opaque => 1,
     }
 }
 
+/// Writes the Go struct of a struct or a field type instance of its own
+/// view, described as given, and the alignment Rust gives it.
+fn render_aligned(views: &Views, out: &mut String, node: &Node, name: &str, what: &str) {
+    let (size, align) = (node.size, node.align);
+    let _ = writeln!(out, "\n// {name} is {what},\n// {size} bytes aligned to {align}.");
+    render_struct(views, out, node, name, "");
+    let _ = writeln!(
+        out,
+        "\n// {name}Align is the alignment Rust gives {name}.\nconst {name}Align = {align}"
+    );
+}
+
 /// Writes the Go struct of a struct, a field type's shape or an enum
 /// variant's fields under the given name, with the given type parameters and
 /// padding where Rust leaves bytes.
 ///
-/// A member holding a type argument by value gets no padding before or after
-/// it: Go places it by the alignment of the argument's view, as Rust places it
-/// by the argument's, which the test pins per instance.
+/// A member of a shape holding a type argument by value gets no padding
+/// before or after it: Go places it by the alignment of the argument's view,
+/// as Rust places it by the argument's, which the test pins per instance. An
+/// instance of its own view holds its arguments wherever its members name
+/// them, padded as any field.
 fn render_struct(views: &Views, out: &mut String, node: &Node, name: &str, params: &str) {
     let mut lines = Vec::new();
     let mut cursor = 0;
     // Go places a member held by value, and what follows it, by itself.
     let mut placed_by_go = false;
+    let args = match node.kind {
+        Kind::Edge { args, .. } if own_view(node) => args,
+        _ => &[],
+    };
     for field in members(node) {
-        placed_by_go |= matches!(field.ty.kind, Kind::Param { .. });
+        placed_by_go |= args.is_empty() && matches!(field.ty.kind, Kind::Param { .. });
         if !placed_by_go && field.offset > cursor {
             lines.push(("_".to_owned(), format!("[{}]byte", field.offset - cursor)));
         }
-        lines.push((go_field(field.name), go_type(views, field.ty, "")));
-        cursor = field.offset + field.ty.size;
+        lines.push((go_field(field.name), go_type(views, field.ty, "", args)));
+        cursor = field.offset + held(node, field).size;
     }
     if !placed_by_go && node.size > cursor {
         lines.push(("_".to_owned(), format!("[{}]byte", node.size - cursor)));
@@ -641,8 +792,9 @@ fn imports(source: &str, always: &[&str]) -> String {
 }
 
 /// The Go type of a reached type, with the generated declarations qualified
-/// where another package names them.
-fn go_type(views: &Views, node: &Node, qualifier: &str) -> String {
+/// where another package names them and the type parameters an instance
+/// gives its type arguments.
+fn go_type(views: &Views, node: &Node, qualifier: &str, args: &[&'static Node]) -> String {
     match node.kind {
         Kind::Int { signed, atomic } => {
             let bits = node.size * 8;
@@ -653,16 +805,21 @@ fn go_type(views: &Views, node: &Node, qualifier: &str) -> String {
                 (false, false) => format!("uint{bits}"),
             }
         }
-        Kind::Array { len, elem } => format!("[{len}]{}", go_type(views, elem, qualifier)),
+        Kind::Array { len, elem } => format!("[{len}]{}", go_type(views, elem, qualifier, args)),
+        Kind::Edge { .. } if let Some(lock) = bare_view(node) => go_type(views, lock, qualifier, args),
         Kind::Struct { .. } | Kind::Enum { .. } | Kind::Edge { args: [], .. } => {
             qualifier.to_owned() + &views.name(node)
         }
-        Kind::Edge { kind, args, .. } => {
-            let args: Vec<_> = args.iter().map(|arg| go_type(views, arg, qualifier)).collect();
+        Kind::Edge { .. } if own_view(node) => qualifier.to_owned() + &views.name(node),
+        Kind::Edge { kind, args: inner, .. } => {
+            let args: Vec<_> = inner.iter().map(|arg| go_type(views, arg, qualifier, args)).collect();
             format!("{qualifier}{}[{}]", camel(kind), args.join(", "))
         }
-        Kind::Ptr { target } => format!("shm.Ptr[{}]", go_type(views, target, qualifier)),
-        Kind::Param { index } => format!("T{index}"),
+        Kind::Ptr { target } => format!("shm.Ptr[{}]", go_type(views, target, qualifier, args)),
+        Kind::Param { index } => match args.get(index) {
+            Some(arg) => go_type(views, arg, qualifier, &[]),
+            None => format!("T{index}"),
+        },
         Kind::C { name } => format!("layout.{}", camel(name)),
         Kind::Opaque => unreachable!("an opaque type is refused when reached"),
     }
@@ -718,13 +875,13 @@ mod tests {
     use core::{
         assert_matches,
         net::{Ipv4Addr, Ipv6Addr},
-        sync::atomic::AtomicU8,
+        sync::atomic::{AtomicU8, AtomicU32},
     };
     use std::{env, fs};
 
     use yanet_sdk::{
         HashIndex, Mutex, ShmBox, ShmLayout,
-        layout::{Field, Kind, Node},
+        layout::{Field, Kind, Node, Param},
     };
 
     use super::{Constant, generate};
@@ -851,6 +1008,228 @@ mod tests {
     struct Overaligned {
         word: u32,
     }
+
+    /// Bare locks beside a count: mutexes of no value and of an empty array.
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    struct Bare {
+        unit: Mutex<()>,
+        empty: Mutex<[u8; 0]>,
+        count: u32,
+    }
+
+    /// Mutexes of payloads the generic shape places as Rust does and
+    /// otherwise.
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    struct Aligned {
+        narrow: Mutex<u8>,
+        wide: Mutex<Wide>,
+        over: Mutex<Overaligned>,
+    }
+
+    /// A zero-sized type of the alignment and kind given.
+    const fn empty(align: usize, kind: Kind) -> Node {
+        Node { size: 0, align, kind }
+    }
+
+    /// A pointer to the type given.
+    const fn ptr(target: &'static Node) -> Node {
+        Node {
+            size: 8,
+            align: 8,
+            kind: Kind::Ptr { target },
+        }
+    }
+
+    /// A member of the name, offset and type given.
+    const fn field(name: &'static str, offset: usize, ty: &'static Node) -> Field {
+        Field { name, offset, ty }
+    }
+
+    /// A field type of the kind, size, alignment, members and arguments given.
+    const fn edge(
+        kind: &'static str,
+        size: usize,
+        align: usize,
+        members: &'static [Field],
+        args: &'static [&'static Node],
+    ) -> Node {
+        Node {
+            size,
+            align,
+            kind: Kind::Edge { kind, members, args },
+        }
+    }
+
+    /// A field type holding an empty value beside two words.
+    static EMPTY_BESIDE_WORDS: Node = edge(
+        "pair",
+        8,
+        4,
+        &[
+            field("left", 0, u32::LAYOUT),
+            field("right", 4, u32::LAYOUT),
+            field("value", 8, <Param<0>>::LAYOUT),
+        ],
+        &[<[u8; 0]>::LAYOUT],
+    );
+
+    /// A field type holding an empty value beside a struct that spans it.
+    static EMPTY_BESIDE_STRUCT: Node = edge(
+        "wrapped",
+        16,
+        8,
+        &[
+            field("inner", 0, Padded::LAYOUT),
+            field("value", 16, <Param<0>>::LAYOUT),
+        ],
+        &[<[u8; 0]>::LAYOUT],
+    );
+
+    /// An empty payload aligned past the lock word.
+    #[derive(Clone, Copy, ShmLayout)]
+    #[repr(C, align(64))]
+    struct EmptyWide {
+        bytes: [u8; 0],
+    }
+
+    /// A mutex of an empty payload aligned past its lock word.
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    struct EmptyLock {
+        lock: Mutex<EmptyWide>,
+    }
+
+    /// An empty generic payload aligned past a lock word.
+    #[derive(Clone, Copy, ShmLayout)]
+    #[repr(C, align(64))]
+    struct Marker<T: Copy> {
+        bytes: [T; 0],
+    }
+
+    /// Mutexes of two instances of that payload.
+    #[derive(ShmLayout)]
+    #[repr(C)]
+    struct Markers {
+        narrow: Mutex<Marker<u8>>,
+        wide: Mutex<Marker<u16>>,
+    }
+
+    /// A field type holding a type argument by value, then a mutex Go would
+    /// place by an alignment other than Rust's, in an instance over a byte.
+    static VALUE_THEN_GUARD: Node = edge(
+        "slot",
+        192,
+        64,
+        &[
+            field("value", 0, <Param<0>>::LAYOUT),
+            field("guard", 64, <Mutex<Wide>>::LAYOUT),
+        ],
+        &[u8::LAYOUT],
+    );
+
+    /// A field type holding a mutex of its own view as a member.
+    static GUARDED: Node = edge("guarded", 128, 64, &[field("guard", 0, <Mutex<Wide>>::LAYOUT)], &[]);
+
+    /// Empty values of no layout description, aligned to a line, to half of
+    /// one, and an empty array of the first.
+    static OPAQUES: [Node; 3] = [
+        empty(64, Kind::Opaque),
+        empty(32, Kind::Opaque),
+        empty(64, Kind::Array { len: 0, elem: &OPAQUES[0] }),
+    ];
+
+    /// The members of a mutex whose value lies at the offset given.
+    const fn mutex_members<const OFFSET: usize>() -> [Field; 2] {
+        [
+            field("lock", 0, AtomicU32::LAYOUT),
+            field("value", OFFSET, <Param<0>>::LAYOUT),
+        ]
+    }
+
+    /// The members of mutexes of values aligned to a line and to half of one.
+    static MUTEX_MEMBERS: [[Field; 2]; 2] = [mutex_members::<64>(), mutex_members::<32>()];
+
+    /// Mutexes of those values, as Rust lays them out.
+    static OPAQUE_LOCKS: [Node; 3] = [
+        edge("mutex", 64, 64, &MUTEX_MEMBERS[0], &[&OPAQUES[0]]),
+        edge("mutex", 32, 32, &MUTEX_MEMBERS[1], &[&OPAQUES[1]]),
+        edge("mutex", 64, 64, &MUTEX_MEMBERS[0], &[&OPAQUES[2]]),
+    ];
+
+    /// Pointers to the second and the third type argument.
+    static PTRS: [Node; 2] = [ptr(<Param<1>>::LAYOUT), ptr(<Param<2>>::LAYOUT)];
+
+    /// The members of a field type of an empty value and pointers to its
+    /// second and third type arguments.
+    static PTR_MEMBERS: [Field; 3] = [
+        field("value", 0, <Param<0>>::LAYOUT),
+        field("second", 0, &PTRS[0]),
+        field("third", 8, &PTRS[1]),
+    ];
+
+    /// That field type with one pointer over a 64-bit word, and with two over
+    /// arrays whose suffixes run together alike.
+    static BOXED: [Node; 3] = [
+        edge(
+            "boxed",
+            8,
+            8,
+            PTR_MEMBERS.split_at(2).0,
+            &[<[u8; 0]>::LAYOUT, u64::LAYOUT],
+        ),
+        edge(
+            "triple",
+            16,
+            8,
+            &PTR_MEMBERS,
+            &[<[u8; 0]>::LAYOUT, <[u8; 1]>::LAYOUT, <[u8; 23]>::LAYOUT],
+        ),
+        edge(
+            "triple",
+            16,
+            8,
+            &PTR_MEMBERS,
+            &[<[u8; 0]>::LAYOUT, <[u8; 12]>::LAYOUT, <[u8; 3]>::LAYOUT],
+        ),
+    ];
+
+    /// A field type holding the one-pointer field type over its own type
+    /// parameter.
+    static OUTER_OF_BOXED: Node = edge("outer", 8, 8, &[field("inner", 0, &BOXED_OVER_PARAM)], &[u64::LAYOUT]);
+
+    /// The one-pointer field type over a type parameter.
+    static BOXED_OVER_PARAM: Node = edge(
+        "boxed",
+        8,
+        8,
+        PTR_MEMBERS.split_at(2).0,
+        &[<[u8; 0]>::LAYOUT, <Param<0>>::LAYOUT],
+    );
+
+    /// A field type holding its type argument behind a pointer inside a
+    /// struct.
+    static STRUCT_OVER_PARAM: Node = edge(
+        "holder",
+        16,
+        8,
+        &[Field {
+            name: "pair",
+            offset: 0,
+            ty: <Pair<ShmBox<Param<0>>, u8>>::LAYOUT,
+        }],
+        &[u64::LAYOUT],
+    );
+
+    /// A field type holding its type argument by value in an array.
+    static ARRAY_BY_VALUE: Node = edge(
+        "row",
+        4,
+        1,
+        &[field("cells", 0, <[Param<0>; 4]>::LAYOUT)],
+        &[u8::LAYOUT],
+    );
 
     /// A struct of a narrow atomic.
     #[derive(ShmLayout)]
@@ -1120,20 +1499,164 @@ mod tests {
         assert_matches!(generate(&dir, "example.com/views", &[Narrow::LAYOUT], &[]), Err(_));
     }
 
-    /// Verifies that a mutex whose value Go would place or size other than
-    /// Rust fails generation: a zero-sized value, one aligned past Go's
-    /// largest alignment and one aligned past its fields; the directory
-    /// exists, so only the refusal can make it fail.
+    /// Generates the views of the roots into a directory of the given name
+    /// and asserts that the view holds each declaration and the test each
+    /// case.
+    fn assert_generates(name: &str, roots: &[&'static Node], declared: &[&str], pinned: &[&str]) {
+        let (view, test) = generated(name, roots, &[]);
+        for declared in declared {
+            assert!(view.contains(declared), "{declared} in {view}");
+        }
+        for pinned in pinned {
+            assert!(test.contains(pinned), "{pinned} in {test}");
+        }
+    }
+
+    /// Verifies that a mutex of a zero-sized value is viewed as its lock word,
+    /// with no mutex shape, and the test pins the fields after it.
     #[test]
-    fn test_generate_refuses_a_mutex_value_go_places_otherwise() {
-        let dir = env::temp_dir().join("yanet-layout-test-mutex-refused");
-        fs::create_dir_all(&dir).unwrap();
-        for root in [
-            <Mutex<[u8; 0]>>::LAYOUT,
-            <Mutex<Wide>>::LAYOUT,
-            <Mutex<Overaligned>>::LAYOUT,
+    fn test_generate_views_a_mutex_of_no_value_as_its_lock_word() {
+        let (view, test) = generated("yanet-layout-test-mutex-bare", &[Bare::LAYOUT], &[]);
+
+        let bare = "type Bare struct {\n\tUnit  atomic.Uint32\n\tEmpty atomic.Uint32\n\tCount uint32\n}\n";
+        assert!(view.contains(bare), "{view}");
+        assert!(!view.contains("type Mutex"), "{view}");
+        for pinned in [
+            "{\"Bare.Empty offset\", unsafe.Offsetof(views.Bare{}.Empty), 4}",
+            "{\"Bare.Count offset\", unsafe.Offsetof(views.Bare{}.Count), 8}",
+            "{\"Bare size\", unsafe.Sizeof(views.Bare{}), 12}",
         ] {
-            assert_matches!(generate(&dir, "example.com/views", &[root], &[]), Err(_));
+            assert!(test.contains(pinned), "{pinned} in {test}");
+        }
+    }
+
+    /// Verifies that a field type instance the generic shape would place
+    /// other than Rust gets a view of its own, padded to Rust's offsets and
+    /// holding its type arguments where its members name them, while another
+    /// keeps the shape: mutexes of a value aligned past Go's largest alignment
+    /// and of one aligned past its fields, a member after a value Go would
+    /// place by another alignment, and a pointer to a type argument.
+    #[test]
+    fn test_generate_gives_an_instance_go_places_otherwise_a_view_of_its_own() {
+        assert_generates(
+            "yanet-layout-test-mutex-own",
+            &[Aligned::LAYOUT, &VALUE_THEN_GUARD, &BOXED[0]],
+            &[
+                "type Mutex[T0 any] struct {\n\tLock  atomic.Uint32\n\tValue T0\n}\n",
+                "type MutexWide struct {\n\tLock  atomic.Uint32\n\t_     [60]byte\n\tValue Wide\n}\n",
+                "const MutexWideAlign = 64\n",
+                "type MutexOveraligned struct {\n\tLock  atomic.Uint32\n\t_     [4]byte\n\tValue Overaligned\n}\n",
+                "\tWide   MutexWide\n\tOver   MutexOveraligned\n",
+                "type SlotUint8 struct {\n\tValue uint8\n\t_     [63]byte\n\tGuard MutexWide\n}\n",
+                "type Boxed0xUint64 struct {\n\tSecond shm.Ptr[uint64]\n}\n",
+            ],
+            &[
+                "{\"MutexWide.Value offset\", unsafe.Offsetof(views.MutexWide{}.Value), 64}",
+                "{\"MutexWide size\", unsafe.Sizeof(views.MutexWide{}), 128}",
+                "{\"MutexWide align\", views.MutexWideAlign % unsafe.Alignof(views.MutexWide{}), 0}",
+                "{\"MutexOveraligned.Value offset\", unsafe.Offsetof(views.MutexOveraligned{}.Value), 8}",
+                "{\"Aligned.Over offset\", unsafe.Offsetof(views.Aligned{}.Over), 192}",
+                "{\"SlotUint8.Guard offset\", unsafe.Offsetof(views.SlotUint8{}.Guard), 64}",
+            ],
+        );
+    }
+
+    /// Verifies that a mutex of its own view reached as a member of a field
+    /// type's shape alone is pinned, as a struct reached there is.
+    #[test]
+    fn test_generate_pins_an_own_view_reached_from_a_shape() {
+        assert_generates(
+            "yanet-layout-test-mutex-shape",
+            &[&GUARDED],
+            &["\tGuard MutexWide\n"],
+            &["{\"MutexWide size\", unsafe.Sizeof(views.MutexWide{}), 128}"],
+        );
+    }
+
+    /// Verifies that own views leave out the zero-sized values they hold,
+    /// padding to Rust's size, and that a left-out value needs no layout
+    /// description, alone or in an empty array.
+    #[test]
+    fn test_generate_leaves_empty_values_out_of_own_views() {
+        assert_generates(
+            "yanet-layout-test-empty-values",
+            &[
+                EmptyLock::LAYOUT,
+                &EMPTY_BESIDE_WORDS,
+                &OPAQUE_LOCKS[0],
+                &OPAQUE_LOCKS[2],
+            ],
+            &[
+                "type MutexEmptyWide struct {\n\tLock atomic.Uint32\n\t_    [60]byte\n}\n",
+                "const MutexEmptyWideAlign = 64\n",
+                "type Pair0 struct {\n\tLeft  uint32\n\tRight uint32\n}\n",
+                "type MutexOpaqueSize0Align64 struct {\n\tLock atomic.Uint32\n\t_    [60]byte\n}\n",
+                "type Mutex0OpaqueSize0Align64 struct {",
+            ],
+            &[
+                "{\"MutexEmptyWide size\", unsafe.Sizeof(views.MutexEmptyWide{}), 64}",
+                "{\"Pair0 size\", unsafe.Sizeof(views.Pair0{}), 8}",
+            ],
+        );
+    }
+
+    /// Verifies that own views are named apart by their arguments: suffixes
+    /// that would run together, the arguments of values they leave out, and
+    /// the layouts of values of no description.
+    #[test]
+    fn test_generate_names_own_views_apart() {
+        assert_generates(
+            "yanet-layout-test-own-names",
+            &[
+                &BOXED[1],
+                &BOXED[2],
+                Markers::LAYOUT,
+                &OPAQUE_LOCKS[0],
+                &OPAQUE_LOCKS[1],
+            ],
+            &[
+                "type Triple0x1x23 struct {",
+                "type Triple0x12x3 struct {",
+                "type MutexMarkerUint8 struct {",
+                "type MutexMarkerUint16 struct {",
+                "type MutexOpaqueSize0Align64 struct {",
+                "type MutexOpaqueSize0Align32 struct {",
+            ],
+            &[],
+        );
+    }
+
+    /// Verifies that roots reaching a view through an array or as the member
+    /// a bare field type is viewed as are pinned by that view.
+    #[test]
+    fn test_generate_pins_the_views_roots_reach() {
+        assert_generates(
+            "yanet-layout-test-roots",
+            &[<[Padded; 2]>::LAYOUT, &EMPTY_BESIDE_STRUCT],
+            &[],
+            &["{\"Padded size\", unsafe.Sizeof(views.Padded{}), 16}"],
+        );
+    }
+
+    /// Verifies that layouts Go cannot view fail generation: roots that reach
+    /// no view, alone or beside one that does, a struct over a type
+    /// parameter, a type parameter by value in an array and an instance over a
+    /// type parameter that needs a view of its own; the directory exists, so
+    /// only the refusal can make it fail.
+    #[test]
+    fn test_generate_refuses_layouts_go_cannot_view() {
+        let dir = env::temp_dir().join("yanet-layout-test-refused");
+        fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &[&'static Node]); 6] = [
+            ("a bare lock", &[<Mutex<()>>::LAYOUT]),
+            ("an integer", &[u32::LAYOUT]),
+            ("a bare lock beside a struct", &[Bare::LAYOUT, <Mutex<()>>::LAYOUT]),
+            ("a struct over a type parameter", &[&STRUCT_OVER_PARAM]),
+            ("an array of a type parameter", &[&ARRAY_BY_VALUE]),
+            ("an own view over a type parameter", &[&OUTER_OF_BOXED]),
+        ];
+        for (case, roots) in cases {
+            assert!(generate(&dir, "example.com/views", roots, &[]).is_err(), "{case}");
         }
     }
 }

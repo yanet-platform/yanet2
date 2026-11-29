@@ -118,8 +118,9 @@ where
     // The lock as the atomic word it is, and the payload as the type argument.
     //
     // The payload's offset and the mutex's size follow the payload's
-    // alignment, so each instance describes its own; a Go view places the
-    // payload by the alignment of the argument's view.
+    // alignment, so each instance describes its own; the generic Go view
+    // places the payload by the alignment of the argument's view, and an
+    // instance it would place otherwise has a view of its own.
     const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
         kind: "mutex",
         members: &[
