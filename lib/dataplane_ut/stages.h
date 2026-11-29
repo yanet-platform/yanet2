@@ -15,27 +15,25 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx);
 int
 dataplane_ut_arm_due(struct dataplane_ut *ut, size_t worker_idx);
 
-// Arm a device entry of the context the worker runs for an invocation at
-// the deadline, as the entry's own handler arms it: the arm only lowers
-// the entry's deadline and the context's earliest one.
-//
-// Returns 0, or -EINVAL when the worker runs no context or the context
-// no device of the index.
-int
-dataplane_ut_arm_entry(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	uint16_t device_id,
-	bool output,
-	uint64_t deadline_ns
-);
-
 struct dataplane_ut_stage {
 	size_t worker_idx;
 	uint16_t device_id;
 	bool output;
 	uint16_t packet_flags;
 };
+
+// Arm the device entry a stage names, in the context its worker runs, for
+// an invocation at the deadline, as the entry's own handler arms it: the
+// arm only lowers the entry's deadline and the context's earliest one.
+//
+// Returns 0, or -EINVAL when the worker runs no context or the context
+// no device of the index.
+int
+dataplane_ut_arm_entry(
+	struct dataplane_ut *ut,
+	const struct dataplane_ut_stage *stage,
+	uint64_t deadline_ns
+);
 
 // Execute one published device entry and all redirects it schedules.
 //

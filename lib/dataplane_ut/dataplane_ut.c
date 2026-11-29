@@ -36,26 +36,41 @@
 
 #include "dataplane_ut.inc.h"
 
-// A call the prepare probe's recording hook logged, and the dataplane it
-// came from.
-struct dataplane_ut_prepare_entry {
+// A call a probe's hook logged, and the dataplane it came from.
+struct dataplane_ut_probe_entry {
 	struct dp_config *dp_config;
+	enum dataplane_ut_probe_hook hook;
 	struct module_ectx *module_ectx;
 	struct cp_module *cp_module;
 	void *buffer;
+	struct device_entry_ectx *entry;
 };
 
-// The prepare probe's log of the recording hook's calls.
+// The probes' log of their hooks' calls.
 //
-// The hook gets no harness, so the log is the process's: each call names
+// The hooks get no harness, so the log is the process's: each call names
 // the dataplane it came from, and a harness reads and drops only its own.
 // A call the full log loses fails every read until the log empties.
 static struct {
 	pthread_mutex_t lock;
-	struct dataplane_ut_prepare_entry calls[DATAPLANE_UT_PREPARE_LOG_SIZE];
+	struct dataplane_ut_probe_entry calls[DATAPLANE_UT_PROBE_LOG_SIZE];
 	size_t count;
 	bool lost;
-} dataplane_ut_prepare_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
+} dataplane_ut_probe_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// Logs a call of a probe's hook in a module context.
+static void
+dataplane_ut_probe_record(struct dataplane_ut_probe_entry call) {
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	size_t idx = dataplane_ut_probe_log.count;
+	if (idx < DATAPLANE_UT_PROBE_LOG_SIZE) {
+		dataplane_ut_probe_log.calls[idx] = call;
+		dataplane_ut_probe_log.count = idx + 1;
+	} else {
+		dataplane_ut_probe_log.lost = true;
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+}
 
 // Logs a call of the prepare pass: the context, its configuration and the
 // buffer the pass derived for it.
@@ -63,123 +78,51 @@ static void
 dataplane_ut_prepare_record(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
-	pthread_mutex_lock(&dataplane_ut_prepare_log.lock);
-	size_t idx = dataplane_ut_prepare_log.count;
-	if (idx < DATAPLANE_UT_PREPARE_LOG_SIZE) {
-		dataplane_ut_prepare_log.calls[idx] =
-			(struct dataplane_ut_prepare_entry){
-				.dp_config = module_ectx_dp_config(module_ectx),
-				.module_ectx = module_ectx,
-				.cp_module = cp_module,
-				.buffer = module_ectx->abs_module_prepared,
-			};
-		dataplane_ut_prepare_log.count = idx + 1;
-	} else {
-		dataplane_ut_prepare_log.lost = true;
-	}
-	pthread_mutex_unlock(&dataplane_ut_prepare_log.lock);
+	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
+		.dp_config = module_ectx_dp_config(module_ectx),
+		.hook = DATAPLANE_UT_PROBE_PREPARE,
+		.module_ectx = module_ectx,
+		.cp_module = cp_module,
+		.buffer = module_ectx->abs_module_prepared,
+	});
+}
+
+// Logs a call of the packet handler with the entry executing it, and
+// passes the packets on.
+static void
+dataplane_ut_handler_record(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	(void)dp_worker;
+	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
+		.dp_config = module_ectx_dp_config(module_ectx),
+		.hook = DATAPLANE_UT_PROBE_HANDLER,
+		.module_ectx = module_ectx,
+		.entry = module_ectx_current_entry(module_ectx),
+	});
+	packet_front_pass(packet_front);
 }
 
 // Drops the logged calls of a harness's dataplane, so a later harness
 // at the same address starts without them, and forgets a lost call once
 // no call is left.
 static void
-dataplane_ut_prepare_log_drop(struct dp_config *dp_config) {
-	pthread_mutex_lock(&dataplane_ut_prepare_log.lock);
+dataplane_ut_probe_log_drop(struct dp_config *dp_config) {
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
 	size_t kept = 0;
-	for (size_t idx = 0; idx < dataplane_ut_prepare_log.count; ++idx) {
-		if (dataplane_ut_prepare_log.calls[idx].dp_config !=
-		    dp_config) {
-			dataplane_ut_prepare_log.calls[kept++] =
-				dataplane_ut_prepare_log.calls[idx];
+	for (size_t idx = 0; idx < dataplane_ut_probe_log.count; ++idx) {
+		if (dataplane_ut_probe_log.calls[idx].dp_config != dp_config) {
+			dataplane_ut_probe_log.calls[kept++] =
+				dataplane_ut_probe_log.calls[idx];
 		}
 	}
-	dataplane_ut_prepare_log.count = kept;
+	dataplane_ut_probe_log.count = kept;
 	if (kept == 0) {
-		dataplane_ut_prepare_log.lost = false;
+		dataplane_ut_probe_log.lost = false;
 	}
-	pthread_mutex_unlock(&dataplane_ut_prepare_log.lock);
-}
-
-// A call the entry probe's handler logged, and the dataplane it came from.
-struct dataplane_ut_entry_entry {
-	struct dp_config *dp_config;
-	struct device_entry_ectx *entry;
-	struct module_ectx *module_ectx;
-};
-
-// The entry probe's log of its handler's calls, shaped as the prepare
-// probe's: each call names the dataplane it came from, a harness moves
-// out only its own, and a lost call fails every read until the log
-// empties.
-static struct {
-	pthread_mutex_t lock;
-	struct dataplane_ut_entry_entry calls[DATAPLANE_UT_ENTRY_LOG_SIZE];
-	size_t count;
-	bool lost;
-} dataplane_ut_entry_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
-
-// Logs the executing entry the handler observes and passes the packets on.
-static void
-dataplane_ut_entry_probe_handle(
-	struct dp_worker *dp_worker,
-	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
-) {
-	(void)dp_worker;
-	pthread_mutex_lock(&dataplane_ut_entry_log.lock);
-	size_t idx = dataplane_ut_entry_log.count;
-	if (idx < DATAPLANE_UT_ENTRY_LOG_SIZE) {
-		dataplane_ut_entry_log.calls[idx] =
-			(struct dataplane_ut_entry_entry){
-				.dp_config = module_ectx_dp_config(module_ectx),
-				.entry = module_ectx_current_entry(module_ectx),
-				.module_ectx = module_ectx,
-			};
-		dataplane_ut_entry_log.count = idx + 1;
-	} else {
-		dataplane_ut_entry_log.lost = true;
-	}
-	pthread_mutex_unlock(&dataplane_ut_entry_log.lock);
-	packet_front_pass(packet_front);
-}
-
-static void
-dataplane_ut_entry_probe_commit(
-	struct dp_config *dp_config, struct cp_module *cp_module
-) {
-	(void)dp_config;
-	(void)cp_module;
-}
-
-__attribute__((visibility("default"))) struct module *
-new_module_entry_probe(void) {
-	struct module *module = (struct module *)calloc(1, sizeof(*module));
-	if (module == NULL) {
-		return NULL;
-	}
-	strtcpy(module->name, "entry_probe", sizeof(module->name));
-	module->handler = dataplane_ut_entry_probe_handle;
-	module->commit_handler = dataplane_ut_entry_probe_commit;
-	return module;
-}
-
-// Drops the logged calls of a harness's dataplane, and with them the
-// lost mark once none is left, as the prepare probe's log drops them; the
-// caller holds the log's lock.
-static void
-dataplane_ut_entry_log_drop(struct dp_config *dp_config) {
-	size_t kept = 0;
-	for (size_t idx = 0; idx < dataplane_ut_entry_log.count; ++idx) {
-		if (dataplane_ut_entry_log.calls[idx].dp_config != dp_config) {
-			dataplane_ut_entry_log.calls[kept++] =
-				dataplane_ut_entry_log.calls[idx];
-		}
-	}
-	dataplane_ut_entry_log.count = kept;
-	if (kept == 0) {
-		dataplane_ut_entry_log.lost = false;
-	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
 }
 
 struct dataplane_ut *
@@ -605,10 +548,7 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 	free(ut->stage_rounds);
 
 	if (ut->dp_config != NULL) {
-		dataplane_ut_prepare_log_drop(ut->dp_config);
-		pthread_mutex_lock(&dataplane_ut_entry_log.lock);
-		dataplane_ut_entry_log_drop(ut->dp_config);
-		pthread_mutex_unlock(&dataplane_ut_entry_log.lock);
+		dataplane_ut_probe_log_drop(ut->dp_config);
 	}
 
 	if (ut->mempool != NULL) {
@@ -815,54 +755,37 @@ dataplane_ut_module_prepare_probe(
 }
 
 int
-dataplane_ut_prepare_calls(
-	struct dataplane_ut *ut,
-	struct dataplane_ut_prepare_call *calls,
-	size_t capacity
-) {
-	uintptr_t base = (uintptr_t)ut->arena;
-	int count = 0;
-	pthread_mutex_lock(&dataplane_ut_prepare_log.lock);
-	if (dataplane_ut_prepare_log.lost) {
-		count = -1;
+dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module) {
+	uint64_t idx;
+	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
+		return -1;
 	}
-	for (size_t idx = 0; count >= 0 && idx < dataplane_ut_prepare_log.count;
-	     ++idx) {
-		struct dataplane_ut_prepare_entry *entry =
-			dataplane_ut_prepare_log.calls + idx;
-		if (entry->dp_config != ut->dp_config) {
-			continue;
-		}
-		if ((size_t)count == capacity) {
-			count = -1;
-			break;
-		}
-		calls[count++] = (struct dataplane_ut_prepare_call){
-			.module_ectx = (uintptr_t)entry->module_ectx - base,
-			.cp_module = (uintptr_t)entry->cp_module - base,
-			.buffer = (uintptr_t)entry->buffer - base,
-		};
-	}
-	pthread_mutex_unlock(&dataplane_ut_prepare_log.lock);
-	return count;
+	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
+	dp_modules[idx].handler = dataplane_ut_handler_record;
+	return 0;
+}
+
+// The offset of an address in the harness storage, zero for none.
+static uint64_t
+dataplane_ut_offset(struct dataplane_ut *ut, const void *address) {
+	return address == NULL ? 0 : (uintptr_t)address - (uintptr_t)ut->arena;
 }
 
 int
-dataplane_ut_entry_calls(
+dataplane_ut_probe_calls(
 	struct dataplane_ut *ut,
-	struct dataplane_ut_entry_call *calls,
+	struct dataplane_ut_probe_call *calls,
 	size_t capacity
 ) {
-	uintptr_t base = (uintptr_t)ut->arena;
 	int count = 0;
-	pthread_mutex_lock(&dataplane_ut_entry_log.lock);
-	if (dataplane_ut_entry_log.lost) {
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	if (dataplane_ut_probe_log.lost) {
 		count = -1;
 	}
-	for (size_t idx = 0; count >= 0 && idx < dataplane_ut_entry_log.count;
+	for (size_t idx = 0; count >= 0 && idx < dataplane_ut_probe_log.count;
 	     ++idx) {
-		struct dataplane_ut_entry_entry *entry =
-			dataplane_ut_entry_log.calls + idx;
+		struct dataplane_ut_probe_entry *entry =
+			dataplane_ut_probe_log.calls + idx;
 		if (entry->dp_config != ut->dp_config) {
 			continue;
 		}
@@ -870,15 +793,16 @@ dataplane_ut_entry_calls(
 			count = -1;
 			break;
 		}
-		calls[count++] = (struct dataplane_ut_entry_call){
-			.entry = entry->entry == NULL
-					 ? 0
-					 : (uintptr_t)entry->entry - base,
-			.module_ectx = (uintptr_t)entry->module_ectx - base,
+		calls[count++] = (struct dataplane_ut_probe_call){
+			.hook = entry->hook,
+			.module_ectx =
+				dataplane_ut_offset(ut, entry->module_ectx),
+			.cp_module = dataplane_ut_offset(ut, entry->cp_module),
+			.buffer = dataplane_ut_offset(ut, entry->buffer),
+			.entry = dataplane_ut_offset(ut, entry->entry),
 		};
 	}
-	dataplane_ut_entry_log_drop(ut->dp_config);
-	pthread_mutex_unlock(&dataplane_ut_entry_log.lock);
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
 	return count;
 }
 

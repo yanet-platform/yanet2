@@ -21,6 +21,14 @@ type Stage struct {
 	PacketFlags uint16
 }
 
+// c returns the stage as C takes it.
+func (m Stage) c() C.struct_dataplane_ut_stage {
+	return C.struct_dataplane_ut_stage{
+		worker_idx: C.size_t(m.Worker), device_id: C.uint16_t(m.DeviceID),
+		output: C.bool(m.Output), packet_flags: C.uint16_t(m.PacketFlags),
+	}
+}
+
 // StageResult owns copied packet bytes and observations taken before disposal.
 type StageResult struct {
 	RawResult
@@ -66,9 +74,8 @@ func (m *Harness) ArmEntry(stage Stage, deadline uint64) error {
 	if err := m.validateWorkerIdx(stage.Worker); err != nil {
 		return err
 	}
-	status := C.dataplane_ut_arm_entry(
-		m.ptr, C.size_t(stage.Worker), C.uint16_t(stage.DeviceID), C.bool(stage.Output), C.uint64_t(deadline),
-	)
+	cStage := stage.c()
+	status := C.dataplane_ut_arm_entry(m.ptr, &cStage, C.uint64_t(deadline))
 	if status != 0 {
 		return fmt.Errorf("%w: worker %d runs no device %d", ErrInvalidArgument, stage.Worker, stage.DeviceID)
 	}
@@ -108,10 +115,7 @@ func (m *Harness) RunStage(stage Stage, packets ...[]byte) (*StageResult, error)
 			return nil, fmt.Errorf("build stage packet %d: %d", idx, status)
 		}
 	}
-	cStage := C.struct_dataplane_ut_stage{
-		worker_idx: C.size_t(stage.Worker), device_id: C.uint16_t(stage.DeviceID),
-		output: C.bool(stage.Output), packet_flags: C.uint16_t(stage.PacketFlags),
-	}
+	cStage := stage.c()
 	var result C.struct_dataplane_ut_round_result
 	pinner.Pin(&result)
 	pinner.Pin(&cStage)

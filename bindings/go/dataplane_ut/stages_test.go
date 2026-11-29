@@ -20,7 +20,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 	"github.com/yanet-platform/yanet2/devices/vlan/bindings/go/cvlan"
@@ -220,8 +219,9 @@ func deadlineFrame(t *testing.T) []byte {
 }
 
 // newDeadlineHarness returns a one-worker harness whose port dev0 takes
-// input through a pipeline running the entry probe and has an empty
-// output pipeline, published by the native control plane.
+// input through a pipeline running the blackhole configuration probe,
+// whose handler is probed, and has an empty output pipeline, published by
+// the native control plane.
 func newDeadlineHarness(t *testing.T) *dataplaneut.Harness {
 	t.Helper()
 	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -229,7 +229,7 @@ func newDeadlineHarness(t *testing.T) *dataplaneut.Harness {
 		DPMemory:      uint64(datasize.MB),
 		WorkerCount:   1,
 		Devices:       []string{"dev0"},
-		Modules:       []string{"entry_probe"},
+		Modules:       []string{"blackhole"},
 		DevicesToLoad: []string{"plain"},
 	})
 	require.NoError(t, err)
@@ -239,15 +239,15 @@ func newDeadlineHarness(t *testing.T) *dataplaneut.Harness {
 	owner, err := agent.Attach(instance, "entry-deadline", uint64(8*datasize.MB))
 	require.NoError(t, err)
 
-	probe := shmalloc.AllocNode[layout.CpModule](&owner.Agent.MemoryContext, 0)
-	require.NotNil(t, probe)
-	require.NoError(t, cpconfig.InitModule(probe, owner, "entry_probe", "probe"))
+	require.NoError(t, harness.ProbeHandler("blackhole"))
+	probe, err := cpconfig.NewBlackhole(owner, "probe")
+	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{probe}, deliver))
 	require.NoError(t, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
 		Name: "function",
 		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain:  cpconfig.ChainConfig{Name: "chain", Modules: []cpconfig.ChainModuleConfig{{Type: "entry_probe", Name: "probe"}}},
+			Chain:  cpconfig.ChainConfig{Name: "chain", Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "probe"}}},
 		}},
 	}}, deliver))
 	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{
@@ -292,12 +292,19 @@ func firstModule(entry *layout.DeviceEntryEctx) *layout.ModuleEctx {
 	return chain.ModulePtrs.Get().Get()
 }
 
-// entryCalls returns the entry probe's calls since the last read.
-func entryCalls(t *testing.T, harness *dataplaneut.Harness) []dataplaneut.EntryCall {
+// handlerCalls reads the calls of a harness's probed handlers.
+type handlerCalls struct {
+	seen int
+}
+
+// Next returns the calls the reads before did not return.
+func (m *handlerCalls) Next(t *testing.T, harness *dataplaneut.Harness) []dataplaneut.HandlerCall {
 	t.Helper()
-	calls, err := harness.EntryCalls()
+	calls, err := harness.HandlerCalls()
 	require.NoError(t, err)
-	return calls
+	fresh := calls[m.seen:]
+	m.seen = len(calls)
+	return fresh
 }
 
 // Test_HarnessStages_EntryDeadline verifies the device-entry deadline
@@ -320,16 +327,17 @@ func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	require.Zero(t, output.DeadlineNs, "the output entry is armed at zero on apply")
 	require.Zero(t, context.NearestDeadlineNs, "the earliest deadline is zero on apply")
 	stage := dataplaneut.Stage{}
+	var calls handlerCalls
 
 	// An invocation by a packet far before the deadline consumes it.
 	require.NoError(t, harness.ArmEntry(stage, deadlineNow+100_000))
 	_, err := harness.RunStage(stage, deadlineFrame(t))
 	require.NoError(t, err)
 	require.Equal(t, uint64(deadlineNever), input.DeadlineNs, "an invocation consumes the armed deadline")
-	require.Equal(t, []dataplaneut.EntryCall{{
+	require.Equal(t, []dataplaneut.HandlerCall{{
 		Entry:      harness.Offset(unsafe.Pointer(input)),
 		ModuleEctx: harness.Offset(unsafe.Pointer(firstModule(input))),
-	}}, entryCalls(t, harness), "the module observes the executing entry and its own context")
+	}}, calls.Next(t, harness), "the module observes the executing entry and its own context")
 	require.Zero(t, context.CurrentEntry, "no entry executes after the invocation")
 
 	// From the never deadline an arm only lowers it.
@@ -346,7 +354,7 @@ func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	require.Equal(t, uint64(deadlineNever), input.DeadlineNs, "a due invocation consumes the lowered deadline")
 	require.Equal(t, uint64(deadlineNever), output.DeadlineNs, "a due invocation consumes the deadline of apply")
 	require.Equal(t, uint64(deadlineNever), context.NearestDeadlineNs, "the sweep recomputes the earliest deadline")
-	entryCalls(t, harness)
+	calls.Next(t, harness)
 
 	// The sweep alone, before the deadline, moves nothing.
 	require.NoError(t, harness.ArmEntry(stage, deadlineNow+3000))
@@ -367,9 +375,9 @@ func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	_, err = harness.RunStage(stage, deadlineFrame(t))
 	require.NoError(t, err)
 	require.Equal(t, uint64(deadlineNever), input.DeadlineNs, "the invocation consumes the deadline")
-	calls := entryCalls(t, harness)
-	require.Len(t, calls, 1, "the ready entry runs once")
-	require.Equal(t, harness.Offset(unsafe.Pointer(input)), calls[0].Entry)
+	ran := calls.Next(t, harness)
+	require.Len(t, ran, 1, "the ready entry runs once")
+	require.Equal(t, harness.Offset(unsafe.Pointer(input)), ran[0].Entry)
 }
 
 // newTrafgenHarness returns a one-worker harness whose generator gen0

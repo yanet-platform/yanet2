@@ -153,17 +153,29 @@ dataplane_ut_set_worker_counter(
 	uint64_t value
 );
 
-// One call of the prepare probe's recording hook: the module context, its
-// configuration and the prepared buffer the hook was handed, as offsets of
-// the harness storage.
-struct dataplane_ut_prepare_call {
+// The hook of a module type a probe logged a call of.
+enum dataplane_ut_probe_hook {
+	// The per-context prepare pass, through the prepare probe's commit
+	// hook.
+	DATAPLANE_UT_PROBE_PREPARE = 1,
+	// The packet handler the handler probe put in place.
+	DATAPLANE_UT_PROBE_HANDLER = 2,
+};
+
+// One call a probe logged, as offsets of the harness storage, zero for
+// none: its hook and the module context; of the prepare pass, the
+// context's configuration and the prepared buffer it was handed; of the
+// handler, the device entry the generation context named as executing.
+struct dataplane_ut_probe_call {
+	uint64_t hook;
 	uint64_t module_ectx;
 	uint64_t cp_module;
 	uint64_t buffer;
+	uint64_t entry;
 };
 
-// The calls the prepare probe's log holds; a call past them is lost.
-#define DATAPLANE_UT_PREPARE_LOG_SIZE 64
+// The calls the probes' log holds; a call past them is lost.
+#define DATAPLANE_UT_PROBE_LOG_SIZE 64
 
 // Probe the per-context prepare pass of a loaded module type.
 //
@@ -181,47 +193,25 @@ dataplane_ut_module_prepare_probe(
 	int record
 );
 
-// Copy the logged calls of the recording hook in this harness, in call
-// order, into calls.
+// Probe the packet handler of a loaded module type.
+//
+// Replaces the handler the type's constructor declared with one that
+// passes every packet on and logs each call, with the device entry
+// executing it, for the reader below. The generations published from
+// then on run it. Returns 0, or -1 when the dataplane loaded no module
+// type of the name.
+int
+dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module);
+
+// Copy the logged calls of the probes in this harness, in call order,
+// into calls.
 //
 // Returns how many were logged, or -1 when the log lost a call or holds
 // more than capacity.
 int
-dataplane_ut_prepare_calls(
+dataplane_ut_probe_calls(
 	struct dataplane_ut *ut,
-	struct dataplane_ut_prepare_call *calls,
-	size_t capacity
-);
-
-// One call of the entry probe's handler: the device entry the generation
-// context named as executing, zero when it named none, and the module
-// context the handler ran in, as offsets of the harness storage.
-struct dataplane_ut_entry_call {
-	uint64_t entry;
-	uint64_t module_ectx;
-};
-
-// The calls the entry probe's log holds; a call past them is lost.
-#define DATAPLANE_UT_ENTRY_LOG_SIZE 64
-
-// The entry probe: a module type of the name "entry_probe" every harness
-// can load, whose handler passes its packets on and logs each call for
-// the reader below.
-//
-// Its constructor is exported for the module loader, as a module
-// library's is. The configuration it runs is a bare module of the type.
-struct module *
-new_module_entry_probe(void);
-
-// Move the logged calls of the entry probe's handler in this harness, in
-// call order, into calls, leaving none of them logged.
-//
-// Returns how many were logged, or -1 when the log lost a call or holds
-// more than capacity; the calls are dropped then too.
-int
-dataplane_ut_entry_calls(
-	struct dataplane_ut *ut,
-	struct dataplane_ut_entry_call *calls,
+	struct dataplane_ut_probe_call *calls,
 	size_t capacity
 );
 
