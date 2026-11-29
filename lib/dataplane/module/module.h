@@ -58,7 +58,9 @@
 // which moves the value of every mutex in a plugin's configuration.
 // 55: the route-mpls configuration carries per-family destination
 // classifiers with rule maps in place of its filters.
-#define YANET_MODULE_ABI_VERSION 55
+// 56: the unrdup configuration carries per-family endpoint classifiers in
+// place of its filters.
+#define YANET_MODULE_ABI_VERSION 56
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

@@ -32,6 +32,7 @@ const (
 	servicePort    = 443
 	unservedPort   = 8080
 	ipprotoTCP     = 6
+	ipprotoUDP     = 17
 	deviceName     = "port0"
 	configName     = "test"
 	outerHeaderV4  = 20
@@ -52,6 +53,22 @@ func setupHarness(
 	t *testing.T,
 	sources []xnetip.Network,
 	peers []netip.Addr,
+) *dataplaneut.Harness {
+	t.Helper()
+
+	return setupServices(t, sources, []cunrdup.Service{{
+		VIP:       vip,
+		Peers:     peers,
+		Endpoints: []cunrdup.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
+	}})
+}
+
+// setupServices returns a harness whose pipeline runs unrdup over the given
+// sources and services, then a sink forwarding every packet back out.
+func setupServices(
+	t *testing.T,
+	sources []xnetip.Network,
+	services []cunrdup.Service,
 ) *dataplaneut.Harness {
 	t.Helper()
 
@@ -77,11 +94,7 @@ func setupHarness(
 	for _, source := range sources {
 		require.NoError(t, module.SetSource(source))
 	}
-	require.NoError(t, module.UpdateServices([]cunrdup.Service{{
-		VIP:       vip,
-		Peers:     peers,
-		Endpoints: []cunrdup.Endpoint{{Port: servicePort, Proto: ipprotoTCP}},
-	}}))
+	require.NoError(t, module.UpdateServices(services))
 
 	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
 	wirePipeline(t, agent)
@@ -331,4 +344,223 @@ func TestUnrdup_SkipsAPeerWithoutASource(t *testing.T) {
 	require.Len(t, result.Output, 1, "only the peer whose family has a source")
 	require.Len(t, result.Drop, 1, "the error is still consumed")
 	require.True(t, result.Output[0].IsIPv4)
+}
+
+// offendingFlow is the packet an ICMP error quotes: sent from a port of the
+// VIP to the client over TCP or UDP.
+type offendingFlow struct {
+	vip   netip.Addr
+	port  uint16
+	proto layers.IPProtocol
+}
+
+// icmpErrorFor returns the ICMP error a router sends the VIP about the flow:
+// Destination Unreachable over IPv4 and Packet Too Big over IPv6.
+func icmpErrorFor(t *testing.T, flow offendingFlow) gopacket.Packet {
+	t.Helper()
+
+	client6 := net.ParseIP("2001:db8:c::7")
+	router6 := net.ParseIP("2001:db8:d::1")
+	vipIP := net.IP(flow.vip.AsSlice())
+
+	var offendingIP gopacket.NetworkLayer
+	var offendingIPLayer gopacket.SerializableLayer
+	if flow.vip.Is4() {
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: flow.proto, SrcIP: vipIP, DstIP: client}
+		offendingIP, offendingIPLayer = ip, ip
+	} else {
+		ip := &layers.IPv6{Version: 6, HopLimit: 64, NextHeader: flow.proto, SrcIP: vipIP, DstIP: client6}
+		offendingIP, offendingIPLayer = ip, ip
+	}
+
+	var transport gopacket.SerializableLayer
+	if flow.proto == layers.IPProtocolUDP {
+		udp := &layers.UDP{SrcPort: layers.UDPPort(flow.port), DstPort: 12345}
+		require.NoError(t, udp.SetNetworkLayerForChecksum(offendingIP))
+		transport = udp
+	} else {
+		tcp := &layers.TCP{SrcPort: layers.TCPPort(flow.port), DstPort: 12345}
+		require.NoError(t, tcp.SetNetworkLayerForChecksum(offendingIP))
+		transport = tcp
+	}
+
+	buf := gopacket.NewSerializeBuffer()
+	require.NoError(t, gopacket.SerializeLayers(
+		buf,
+		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+		offendingIPLayer,
+		transport,
+	))
+	offending := buf.Bytes()
+
+	eth := &layers.Ethernet{
+		SrcMAC: xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
+		DstMAC: xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
+	}
+
+	if flow.vip.Is4() {
+		eth.EthernetType = layers.EthernetTypeIPv4
+		ip := &layers.IPv4{
+			Version:  4,
+			TTL:      64,
+			Protocol: layers.IPProtocolICMPv4,
+			SrcIP:    router,
+			DstIP:    vipIP,
+		}
+		icmp := &layers.ICMPv4{
+			TypeCode: layers.CreateICMPv4TypeCode(
+				layers.ICMPv4TypeDestinationUnreachable,
+				layers.ICMPv4CodeFragmentationNeeded,
+			),
+		}
+
+		return xpacket.LayersToPacket(t, eth, ip, icmp, gopacket.Payload(offending))
+	}
+
+	eth.EthernetType = layers.EthernetTypeIPv6
+	ip := &layers.IPv6{
+		Version:    6,
+		HopLimit:   64,
+		NextHeader: layers.IPProtocolICMPv6,
+		SrcIP:      router6,
+		DstIP:      vipIP,
+	}
+	icmp := &layers.ICMPv6{
+		TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypePacketTooBig, 0),
+	}
+	require.NoError(t, icmp.SetNetworkLayerForChecksum(ip))
+
+	// The message body opens with the MTU the error reports.
+	mtu := []byte{0, 0, 0x05, 0x00}
+
+	return xpacket.LayersToPacket(t, eth, ip, icmp, gopacket.Payload(append(mtu, offending...)))
+}
+
+// Test_Unrdup_ClassifiesTheQuotedEndpoint verifies that an ICMP error is
+// cloned to the peers of the service serving the quoted VIP, port and
+// transport, and that an error quoting any other endpoint passes untouched.
+//
+// Each error is addressed to the VIP it quotes, so every case reaches the
+// endpoint lookup.
+func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
+	vip6 := netip.MustParseAddr("2001:db8::1")
+	const otherPort = 8443
+	const highestPort = 65535
+
+	harness := setupServices(t, bothSources(), []cunrdup.Service{
+		{
+			VIP:   vip,
+			Peers: []netip.Addr{peerV4},
+			Endpoints: []cunrdup.Endpoint{
+				{Port: servicePort, Proto: ipprotoTCP},
+				{Port: servicePort, Proto: ipprotoUDP},
+				{Port: highestPort, Proto: ipprotoTCP},
+			},
+		},
+		{
+			VIP:       vip,
+			Peers:     []netip.Addr{peerV6},
+			Endpoints: []cunrdup.Endpoint{{Port: otherPort, Proto: ipprotoUDP}},
+		},
+		{
+			VIP:   vip6,
+			Peers: []netip.Addr{peerV4, peerV6},
+			Endpoints: []cunrdup.Endpoint{
+				{Port: servicePort, Proto: ipprotoTCP},
+				{Port: otherPort, Proto: ipprotoUDP},
+			},
+		},
+	})
+
+	tcp, udp := layers.IPProtocolTCP, layers.IPProtocolUDP
+	cases := []struct {
+		name  string
+		flow  offendingFlow
+		peers []netip.Addr
+	}{
+		{
+			name:  "tcp endpoint of an ipv4 vip",
+			flow:  offendingFlow{vip, servicePort, tcp},
+			peers: []netip.Addr{peerV4},
+		},
+		{
+			name:  "udp endpoint sharing the tcp endpoint's port",
+			flow:  offendingFlow{vip, servicePort, udp},
+			peers: []netip.Addr{peerV4},
+		},
+		{
+			name:  "another service's port on the same vip",
+			flow:  offendingFlow{vip, otherPort, udp},
+			peers: []netip.Addr{peerV6},
+		},
+		{
+			name:  "highest port",
+			flow:  offendingFlow{vip, highestPort, tcp},
+			peers: []netip.Addr{peerV4},
+		},
+		{
+			name:  "tcp endpoint of an ipv6 vip",
+			flow:  offendingFlow{vip6, servicePort, tcp},
+			peers: []netip.Addr{peerV4, peerV6},
+		},
+		{
+			name:  "udp endpoint of an ipv6 vip",
+			flow:  offendingFlow{vip6, otherPort, udp},
+			peers: []netip.Addr{peerV4, peerV6},
+		},
+		{
+			name: "ipv4 vip without a service",
+			flow: offendingFlow{netip.MustParseAddr("192.0.2.9"), servicePort, tcp},
+		},
+		{
+			name: "ipv6 vip without a service",
+			flow: offendingFlow{netip.MustParseAddr("2001:db8::9"), servicePort, tcp},
+		},
+		{
+			name: "ipv4 port without a service",
+			flow: offendingFlow{vip, unservedPort, tcp},
+		},
+		{
+			name: "ipv6 port without a service",
+			flow: offendingFlow{vip6, unservedPort, tcp},
+		},
+		{
+			name: "port zero",
+			flow: offendingFlow{vip, 0, tcp},
+		},
+		{
+			name: "transport the port is not served over",
+			flow: offendingFlow{vip, otherPort, tcp},
+		},
+		{
+			name: "transport the highest port is not served over",
+			flow: offendingFlow{vip, highestPort, udp},
+		},
+		{
+			name: "ipv6 transport the port is not served over",
+			flow: offendingFlow{vip6, servicePort, udp},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			packet := icmpErrorFor(t, tc.flow)
+
+			result, err := harness.HandlePackets(packet)
+			require.NoError(t, err)
+
+			if len(tc.peers) == 0 {
+				require.Len(t, result.Output, 1, "the error travels on untouched")
+				require.Empty(t, result.Drop)
+				require.Equal(t, packet.Data(), result.Output[0].RawData)
+				return
+			}
+
+			require.Len(t, result.Output, len(tc.peers), "one clone per peer of the service")
+			require.Len(t, result.Drop, 1, "the error itself is consumed")
+			for idx, peer := range tc.peers {
+				require.Equal(t, peer.String(), result.Output[idx].DstIP.String())
+			}
+		})
+	}
 }

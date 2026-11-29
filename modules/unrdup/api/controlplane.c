@@ -9,12 +9,58 @@
 #include "common/memory_address.h"
 #include "lib/errors/errors.h"
 
+#include "lib/classify/compiler/helper.h"
+#include "lib/classify/compiler/net4.h"
+#include "lib/classify/compiler/net6.h"
+#include "lib/classify/compiler/u16_ranges.h"
 #include "lib/controlplane/agent/agent.h"
-#include "lib/filter/compiler.h"
-#include "lib/filter/rule.h"
 
-FILTER_COMPILER_DECLARE(UNRDUP_FILTER4_TAG, net4_src, port_src);
-FILTER_COMPILER_DECLARE(UNRDUP_FILTER6_TAG, net6_src, port_src);
+// One slot per compiled rule: the rule and everything it points at live
+// together so the whole batch is a single allocation.
+struct unrdup_rule_slot {
+	struct classifier_rule rule;
+	struct net4 net4;
+	struct net6 net6;
+	struct filter_u16_span port;
+	struct unrdup_endpoint endpoint;
+};
+
+// The attributes borrow the VIP and the port of a rule from its slot.
+static inline void
+unrdup_rule_get_net4_srcs(
+	const struct classifier_rule *rule, struct filter_net4s *nets
+) {
+	struct unrdup_rule_slot *slot =
+		container_of(rule, struct unrdup_rule_slot, rule);
+	nets->items = &slot->net4;
+	nets->count = 1;
+}
+
+static inline void
+unrdup_rule_get_net6_srcs(
+	const struct classifier_rule *rule, struct filter_net6s *nets
+) {
+	struct unrdup_rule_slot *slot =
+		container_of(rule, struct unrdup_rule_slot, rule);
+	nets->items = &slot->net6;
+	nets->count = 1;
+}
+
+static inline void
+unrdup_rule_get_port_srcs(
+	const struct classifier_rule *rule, struct filter_u16_ranges *ranges
+) {
+	const struct unrdup_rule_slot *slot =
+		container_of(rule, struct unrdup_rule_slot, rule);
+	ranges->items = &slot->port;
+	ranges->count = 1;
+}
+
+CLASSIFY_NET4_COMPILE(unrdup_net4_src, unrdup_rule_get_net4_srcs)
+CLASSIFY_NET6_COMPILE(unrdup_net6_src, unrdup_rule_get_net6_srcs)
+CLASSIFY_U16_RANGES_COMPILE(
+	unrdup_port_src, struct classify_attr_port, unrdup_rule_get_port_srcs
+)
 
 static void
 unrdup_services_free(
@@ -41,18 +87,34 @@ unrdup_services_free(
 	);
 }
 
+// Releases a family's classifier with its block; safe on a missing one and
+// on a partially compiled one.
 static void
-unrdup_filter_free(
+unrdup_classifier_free(
 	struct memory_context *memory_context,
-	struct filter *filter,
-	const struct filter_compiler *compiler
+	enum ip_family family,
+	void *classifier
 ) {
-	if (filter == NULL) {
+	if (classifier == NULL) {
 		return;
 	}
 
-	filter_free(filter, compiler);
-	memory_bfree(memory_context, filter, sizeof(struct filter));
+	if (family == ip_family_ip4) {
+		struct unrdup_classifier_ip4 *cls = classifier;
+		classify_attr_net4_free(memory_context, &cls->src_attr);
+		classify_attr_port_free(memory_context, &cls->port_attr);
+		value_table_free(&cls->root_joint);
+		vline_free(&cls->rule_map);
+		memory_bfree(memory_context, cls, sizeof(*cls));
+		return;
+	}
+
+	struct unrdup_classifier_ip6 *cls = classifier;
+	classify_attr_net6_free(memory_context, &cls->src_attr);
+	classify_attr_port_free(memory_context, &cls->port_attr);
+	value_table_free(&cls->root_joint);
+	vline_free(&cls->rule_map);
+	memory_bfree(memory_context, cls, sizeof(*cls));
 }
 
 static void
@@ -80,8 +142,8 @@ unrdup_module_config_data_init(struct unrdup_module_config *config) {
 	SET_OFFSET_OF(&config->services, NULL);
 	config->service_count = 0;
 
-	SET_OFFSET_OF(&config->filter4, NULL);
-	SET_OFFSET_OF(&config->filter6, NULL);
+	SET_OFFSET_OF(&config->classifier4, NULL);
+	SET_OFFSET_OF(&config->classifier6, NULL);
 
 	SET_OFFSET_OF(&config->endpoints4, NULL);
 	config->endpoint4_count = 0;
@@ -101,19 +163,9 @@ unrdup_proto_bit(uint8_t proto) {
 	return 0;
 }
 
-// One slot per compiled rule: the rule and everything it points at live
-// together so the whole batch is a single allocation.
-struct unrdup_rule_slot {
-	struct filter_rule rule;
-	struct net4 net4;
-	struct net6 net6;
-	struct filter_port_range port;
-	struct unrdup_endpoint endpoint;
-};
-
 // What one family contributes to a published configuration.
 struct unrdup_family_view {
-	struct filter *filter;
+	void *classifier;
 	struct unrdup_endpoint *endpoints;
 	uint64_t endpoint_count;
 };
@@ -121,35 +173,14 @@ struct unrdup_family_view {
 static void
 unrdup_family_view_free(
 	struct memory_context *memory_context,
-	struct unrdup_family_view *view,
-	const struct filter_compiler *compiler
+	enum ip_family family,
+	struct unrdup_family_view *view
 ) {
-	unrdup_filter_free(memory_context, view->filter, compiler);
+	unrdup_classifier_free(memory_context, family, view->classifier);
 	unrdup_endpoints_free(
 		memory_context, view->endpoints, view->endpoint_count
 	);
 	memset(view, 0, sizeof(*view));
-}
-
-static void
-unrdup_family_clear(
-	struct memory_context *memory_context,
-	struct filter **filter,
-	struct unrdup_endpoint **endpoints,
-	uint64_t *endpoint_count,
-	const struct filter_compiler *compiler
-) {
-	struct unrdup_family_view view = {
-		.filter = ADDR_OF(filter),
-		.endpoints = ADDR_OF(endpoints),
-		.endpoint_count = *endpoint_count,
-	};
-
-	unrdup_family_view_free(memory_context, &view, compiler);
-
-	SET_OFFSET_OF(filter, NULL);
-	SET_OFFSET_OF(endpoints, NULL);
-	*endpoint_count = 0;
 }
 
 // Endpoints of one VIP and port share a rule, so a service reachable over both
@@ -186,19 +217,13 @@ unrdup_slots_add(
 
 	slot->port.from = port_config->port;
 	slot->port.to = port_config->port;
-	slot->rule.transport.src_count = 1;
-	slot->rule.transport.srcs = &slot->port;
 
 	if (is4) {
 		memcpy(slot->net4.addr, service_config->vip.v4.bytes, NET4_LEN);
 		memset(slot->net4.mask, 0xff, NET4_LEN);
-		slot->rule.net4.src_count = 1;
-		slot->rule.net4.srcs = &slot->net4;
 	} else {
 		memcpy(slot->net6.addr, service_config->vip.v6.bytes, NET6_LEN);
 		memset(slot->net6.mask, 0xff, NET6_LEN);
-		slot->rule.net6.src_count = 1;
-		slot->rule.net6.srcs = &slot->net6;
 	}
 
 	slot->endpoint.service_idx = service_idx;
@@ -212,20 +237,25 @@ unrdup_module_config_data_fini(struct unrdup_module_config *config) {
 	struct memory_context *memory_context =
 		&config->cp_module.entity.memory_context;
 
-	unrdup_family_clear(
-		memory_context,
-		&config->filter4,
-		&config->endpoints4,
-		&config->endpoint4_count,
-		UNRDUP_FILTER4_TAG
-	);
-	unrdup_family_clear(
-		memory_context,
-		&config->filter6,
-		&config->endpoints6,
-		&config->endpoint6_count,
-		UNRDUP_FILTER6_TAG
-	);
+	struct unrdup_family_view view4 = {
+		.classifier = ADDR_OF(&config->classifier4),
+		.endpoints = ADDR_OF(&config->endpoints4),
+		.endpoint_count = config->endpoint4_count,
+	};
+	unrdup_family_view_free(memory_context, ip_family_ip4, &view4);
+	SET_OFFSET_OF(&config->classifier4, NULL);
+	SET_OFFSET_OF(&config->endpoints4, NULL);
+	config->endpoint4_count = 0;
+
+	struct unrdup_family_view view6 = {
+		.classifier = ADDR_OF(&config->classifier6),
+		.endpoints = ADDR_OF(&config->endpoints6),
+		.endpoint_count = config->endpoint6_count,
+	};
+	unrdup_family_view_free(memory_context, ip_family_ip6, &view6);
+	SET_OFFSET_OF(&config->classifier6, NULL);
+	SET_OFFSET_OF(&config->endpoints6, NULL);
+	config->endpoint6_count = 0;
 
 	struct unrdup_service *services = ADDR_OF(&config->services);
 	if (services != NULL) {
@@ -407,13 +437,117 @@ unrdup_service_init(
 	return 0;
 }
 
+/*
+ * Compiles a family's endpoint classifier: the VIP and the port of every
+ * rule, joined and decoded into the rule index, which is the endpoint's.
+ *
+ * The classifier keeps relative pointers into itself, so it is built in a
+ * block of its own and published by swapping the pointer. The compile
+ * stages are released here either way, and so is a partial classifier.
+ */
+static void *
+unrdup_classifier_new(
+	struct memory_context *memory_context,
+	enum ip_family family,
+	const struct classifier_rule **rule_ptrs,
+	uint32_t rule_count
+) {
+	int is4 = family == ip_family_ip4;
+	size_t size = is4 ? sizeof(struct unrdup_classifier_ip4)
+			  : sizeof(struct unrdup_classifier_ip6);
+
+	void *classifier = memory_balloc(memory_context, size);
+	if (classifier == NULL) {
+		return NULL;
+	}
+	memset(classifier, 0, size);
+
+	struct unrdup_classifier_ip4 *cls4 = classifier;
+	struct unrdup_classifier_ip6 *cls6 = classifier;
+
+	struct classifier stage_net = {0};
+	struct classifier stage_port = {0};
+	struct classifier stage_endpoint = {0};
+	int rc = -1;
+
+	if (is4) {
+		if (classify_unrdup_net4_src_compile(
+			    memory_context,
+			    "ip4:net4_src",
+			    rule_ptrs,
+			    rule_count,
+			    &cls4->src_attr,
+			    &stage_net
+		    )) {
+			goto out;
+		}
+	} else {
+		if (classify_unrdup_net6_src_compile(
+			    memory_context,
+			    "ip6:net6_src",
+			    rule_ptrs,
+			    rule_count,
+			    &cls6->src_attr,
+			    &stage_net
+		    )) {
+			goto out;
+		}
+	}
+
+	if (classify_unrdup_port_src_compile(
+		    memory_context,
+		    is4 ? "ip4:port_src" : "ip6:port_src",
+		    rule_ptrs,
+		    rule_count,
+		    is4 ? &cls4->port_attr : &cls6->port_attr,
+		    &stage_port
+	    )) {
+		goto out;
+	}
+
+	if (classify_join(
+		    memory_context,
+		    is4 ? "ip4:root_joint" : "ip6:root_joint",
+		    &stage_net,
+		    &stage_port,
+		    rule_count,
+		    is4 ? &cls4->root_joint : &cls6->root_joint,
+		    &stage_endpoint
+	    )) {
+		goto out;
+	}
+
+	if (classify_decode(
+		    memory_context,
+		    is4 ? "ip4:rules" : "ip6:rules",
+		    &stage_endpoint,
+		    rule_ptrs,
+		    rule_count,
+		    is4 ? &cls4->rule_map : &cls6->rule_map
+	    )) {
+		goto out;
+	}
+
+	rc = 0;
+
+out:
+	classifier_fini(&stage_net, memory_context, rule_count);
+	classifier_fini(&stage_port, memory_context, rule_count);
+	classifier_fini(&stage_endpoint, memory_context, rule_count);
+
+	if (rc != 0) {
+		unrdup_classifier_free(memory_context, family, classifier);
+		return NULL;
+	}
+	return classifier;
+}
+
 static int
 unrdup_family_publish(
 	struct cp_module *cp_module,
 	const struct unrdup_service_config *service_configs,
 	uint64_t service_count,
 	enum ip_family family,
-	const struct filter_compiler *compiler,
 	const char *name,
 	struct unrdup_family_view *view,
 	yanet_error **err
@@ -436,8 +570,8 @@ unrdup_family_publish(
 
 	struct unrdup_rule_slot *slots =
 		calloc(capacity, sizeof(struct unrdup_rule_slot));
-	const struct filter_rule **rule_ptrs =
-		calloc(capacity, sizeof(struct filter_rule *));
+	const struct classifier_rule **rule_ptrs =
+		calloc(capacity, sizeof(struct classifier_rule *));
 	if (slots == NULL || rule_ptrs == NULL) {
 		yanet_error_add(err, "failed to allocate %s rules", name);
 		goto error_slots;
@@ -484,33 +618,17 @@ unrdup_family_publish(
 		rule_ptrs[idx] = &slots[idx].rule;
 	}
 
-	// The filter keeps relative pointers into itself, so it is built where
-	// it will stay and published by swapping the pointer.
-	struct filter *filter = (struct filter *)memory_balloc(
-		memory_context, sizeof(struct filter)
+	void *classifier = unrdup_classifier_new(
+		memory_context, family, rule_ptrs, (uint32_t)count
 	);
-	if (filter == NULL) {
-		yanet_error_add(err, "failed to allocate %s", name);
+	if (classifier == NULL) {
+		yanet_error_add(
+			err, "failed to compile the %s classifier", name
+		);
 		goto error_endpoints;
 	}
 
-	memset(filter, 0, sizeof(struct filter));
-
-	if (filter_init(
-		    filter,
-		    compiler,
-		    rule_ptrs,
-		    (uint32_t)count,
-		    memory_context,
-		    name,
-		    err
-	    )) {
-		yanet_error_add(err, "failed to init %s", name);
-		memory_bfree(memory_context, filter, sizeof(struct filter));
-		goto error_endpoints;
-	}
-
-	view->filter = filter;
+	view->classifier = classifier;
 	view->endpoints = endpoints;
 	view->endpoint_count = count;
 
@@ -579,8 +697,7 @@ unrdup_module_config_update_services(
 		    service_configs,
 		    service_count,
 		    ip_family_ip4,
-		    UNRDUP_FILTER4_TAG,
-		    "unrdup_filter4",
+		    "ip4",
 		    &view4,
 		    err
 	    )) {
@@ -593,14 +710,11 @@ unrdup_module_config_update_services(
 		    service_configs,
 		    service_count,
 		    ip_family_ip6,
-		    UNRDUP_FILTER6_TAG,
-		    "unrdup_filter6",
+		    "ip6",
 		    &view6,
 		    err
 	    )) {
-		unrdup_family_view_free(
-			memory_context, &view4, UNRDUP_FILTER4_TAG
-		);
+		unrdup_family_view_free(memory_context, ip_family_ip4, &view4);
 		unrdup_services_free(memory_context, services, service_count);
 		return -1;
 	}
@@ -610,11 +724,11 @@ unrdup_module_config_update_services(
 	SET_OFFSET_OF(&config->services, services);
 	config->service_count = service_count;
 
-	SET_OFFSET_OF(&config->filter4, view4.filter);
+	SET_OFFSET_OF(&config->classifier4, view4.classifier);
 	SET_OFFSET_OF(&config->endpoints4, view4.endpoints);
 	config->endpoint4_count = view4.endpoint_count;
 
-	SET_OFFSET_OF(&config->filter6, view6.filter);
+	SET_OFFSET_OF(&config->classifier6, view6.classifier);
 	SET_OFFSET_OF(&config->endpoints6, view6.endpoints);
 	config->endpoint6_count = view6.endpoint_count;
 

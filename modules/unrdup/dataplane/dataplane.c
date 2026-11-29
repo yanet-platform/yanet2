@@ -25,10 +25,8 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane/worker/worker.h"
-#include "lib/filter/query.h"
 
-FILTER_QUERY_DECLARE(unrdup_query4, net4_src, port_src);
-FILTER_QUERY_DECLARE(unrdup_query6, net6_src, port_src);
+#include "filter_lookup.h"
 
 #define UNRDUP_TUNNEL_TTL 64
 
@@ -481,27 +479,24 @@ unrdup_find_service(
 	struct packet *packet,
 	const struct unrdup_offending_flow *flow
 ) {
-	struct filter *filter;
-	const struct filter_query *query;
+	const void *classifier;
 	struct unrdup_endpoint *endpoints;
 	uint64_t endpoint_count;
 	uint16_t network_type;
 
 	if (flow->family == ip_family_ip4) {
-		filter = ADDR_OF(&config->filter4);
-		query = unrdup_query4;
+		classifier = ADDR_OF(&config->classifier4);
 		endpoints = ADDR_OF(&config->endpoints4);
 		endpoint_count = config->endpoint4_count;
 		network_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
 	} else {
-		filter = ADDR_OF(&config->filter6);
-		query = unrdup_query6;
+		classifier = ADDR_OF(&config->classifier6);
 		endpoints = ADDR_OF(&config->endpoints6);
 		endpoint_count = config->endpoint6_count;
 		network_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 	}
 
-	if (endpoint_count == 0 || filter == NULL) {
+	if (endpoint_count == 0 || classifier == NULL) {
 		return NULL;
 	}
 
@@ -513,15 +508,17 @@ unrdup_find_service(
 	quoted.transport_header.type = flow->proto;
 	quoted.transport_header.offset = (uint16_t)flow->transport_offset;
 
-	struct packet *quoted_ptr = &quoted;
-	uint32_t action = FILTER_RULE_INVALID;
-	filter_query(filter, query, &quoted_ptr, &action, 1);
+	uint32_t endpoint_idx =
+		flow->family == ip_family_ip4
+			? unrdup_classify_ip4(classifier, &quoted)
+			: unrdup_classify_ip6(classifier, &quoted);
 
-	if (action == FILTER_RULE_INVALID || action >= endpoint_count) {
+	if (endpoint_idx == CLASSIFY_RULE_INVALID ||
+	    endpoint_idx >= endpoint_count) {
 		return NULL;
 	}
 
-	const struct unrdup_endpoint *endpoint = endpoints + action;
+	const struct unrdup_endpoint *endpoint = endpoints + endpoint_idx;
 
 	uint32_t bit = flow->proto == IPPROTO_TCP ? UNRDUP_PROTO_TCP_BIT
 						  : UNRDUP_PROTO_UDP_BIT;
