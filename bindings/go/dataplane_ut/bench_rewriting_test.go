@@ -17,8 +17,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
+	"github.com/yanet-platform/yanet2/modules/dscp/bindings/go/cdscp"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -61,7 +63,7 @@ func newRewritingHarness(
 		DPMemory:      uint64(4 * datasize.MB),
 		WorkerCount:   1,
 		Devices:       []string{"port0"},
-		Modules:       []string{"forward", "decap"},
+		Modules:       []string{"forward", "decap", "dscp"},
 		DevicesToLoad: []string{"plain"},
 	})
 	require.NoError(t, err)
@@ -73,7 +75,8 @@ func newRewritingHarness(
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
 
-	handle, err := forward.NewBackend(agent).Update(
+	backend := forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	handle, err := backend.Update(
 		"bench",
 		forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)
@@ -235,6 +238,23 @@ func stripTunnel(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Age
 	}
 }
 
+// markDSCP returns the configuration of a dscp module that marks every
+// IPv4 packet, for newRewritingHarness to run before its rule.
+func markDSCP(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
+	t.Helper()
+
+	return func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
+		mark, err := cdscp.NewModuleConfig(agent, "mark")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = mark.Free() })
+		require.NoError(t, mark.DestinationPrefixAdd(netip.MustParsePrefix("0.0.0.0/0")))
+		// The highest marking flag marks every packet.
+		require.NoError(t, mark.SetDscpMarking(cdscp.MaxMarkFlag, 42))
+		require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{mark.AsFFIModule()}))
+		return ffi.ChainModuleConfig{Type: "dscp", Name: "mark"}
+	}
+}
+
 // innerPacketRule returns a rule that matches only what stripTunnel leaves
 // of a tunnel packet: a packet addressed to the rewriting destination.
 func innerPacketRule() forwardshm.ForwardRule {
@@ -337,4 +357,55 @@ func Test_BenchRewriting_GeometryReset_ReturnsFramesWhole(t *testing.T) {
 	require.NotZero(t, result.N, "the benchmark failed")
 	require.Zero(t, changed)
 	require.Equal(t, rounds*len(packets), int(matchedPackets(t, harness)))
+}
+
+// Test_BenchRewriting_PayloadReset_RestoresLoopedPackets verifies that
+// every round starts from the packets as given, whatever the last one did.
+//
+// A dscp module rewrites the payload and a forward rule redirects the
+// packets into the device until their budget runs out. The callback gets
+// the frames whole, each round loops the packets as often as a first lone
+// round, and the rounds keep no buffer.
+func Test_BenchRewriting_PayloadReset_RestoresLoopedPackets(t *testing.T) {
+	harness := newRewritingHarness(t, forwardshm.ForwardRule{
+		Target:  "port0",
+		Mode:    forwardshm.ModeIn,
+		Counter: rewritingCounter,
+		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+	}, markDSCP(t))
+	packets := rewritingPackets(t)
+	whole := xpacket.PacketsGoPayload(packets...)
+
+	result, err := harness.HandlePackets(packets...)
+	require.NoError(t, err)
+	require.Len(t, result.Drop, len(packets), "the redirect budget ends every loop")
+	for _, dropped := range result.Drop {
+		ip := gopacket.NewPacket(dropped.RawData, layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeIPv4)
+		require.NotNil(t, ip)
+		require.Equal(t, uint8(42), ip.(*layers.IPv4).TOS>>2, "the dscp module rewrote the packet")
+	}
+	perRound := matchedPackets(t, harness)
+	require.Greater(t, perRound, uint64(len(packets)), "the rule redirects every packet more than once")
+	outstanding := harness.OutstandingMbufs()
+
+	rounds, changed := 0, 0
+	benchmark := testing.Benchmark(func(b *testing.B) {
+		harness.BenchRewriting(
+			b, packets,
+			func(_ int, frames [][]byte) {
+				for idx, frame := range frames {
+					if !bytes.Equal(whole[idx], frame) {
+						changed++
+					}
+				}
+			},
+			dataplaneut.WithPayloadReset(),
+		)
+		rounds += b.N
+	})
+	require.NotZero(t, benchmark.N, "the benchmark failed")
+	require.Zero(t, changed)
+	require.Equal(t, perRound*uint64(rounds+1), matchedPackets(t, harness))
+	require.Equal(t, outstanding, harness.OutstandingMbufs())
 }

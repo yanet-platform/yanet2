@@ -329,7 +329,7 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	h, agent, backend := setupACLBackend(t, "sp-dev-test", "forward")
 	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
-	forwardBackend := forward.NewBackend(agent)
+	forwardBackend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	rule := forwardshm.ForwardRule{
 		Target:  "port0",
 		Mode:    forwardshm.ModeOut,

@@ -700,7 +700,7 @@ func BenchmarkACLDataset(b *testing.B) {
 	state := datasetBenchSetup(b)
 	b.Logf("distinct flows loaded: %d", len(state.packets))
 
-	wireACLPipeline(b, state.agent, state.device, "dataset")
+	wireACLPipeline(b, state.harness, state.agent, state.device, "dataset")
 
 	for _, batchSize := range []int{32, 512, 4096} {
 		if batchSize > len(state.packets) {
@@ -847,7 +847,7 @@ func datasetTopoBenchSetup(b *testing.B) *datasetBenchState {
 // The input entry point is not allowed to transmit directly, so a forward
 // sink with per-device ModeOut rules routes allowed packets to their
 // ingress device's output stage via pending_output.
-func wireACLTopoPipeline(tb testing.TB, agent *ffi.Agent, configName string) {
+func wireACLTopoPipeline(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent, configName string) {
 	tb.Helper()
 
 	sinkName := configName + "-sink"
@@ -861,7 +861,7 @@ func wireACLTopoPipeline(tb testing.TB, agent *ffi.Agent, configName string) {
 			Devices: filter.Devices{{Name: dev}},
 		})
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -920,7 +920,7 @@ func BenchmarkACLDatasetTopo(b *testing.B) {
 	state := datasetTopoBenchSetup(b)
 	b.Logf("distinct flows loaded: %d", len(state.packets))
 
-	wireACLTopoPipeline(b, state.agent, "dataset")
+	wireACLTopoPipeline(b, state.harness, state.agent, "dataset")
 
 	deviceIDs := make([]uint16, len(state.packets))
 	for idx := range deviceIDs {

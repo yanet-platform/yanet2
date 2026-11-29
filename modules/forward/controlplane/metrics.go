@@ -3,6 +3,9 @@ package forward
 import (
 	"context"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -68,7 +71,11 @@ func (m *ForwardService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 			continue
 		}
 
-		for _, counter := range m.backend.ModuleCounters(configName, names) {
+		counters, err := m.backend.ModuleCounters(configName, names)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to read counters of config %q: %v", configName, err)
+		}
+		for _, counter := range counters {
 			var packets, bytes uint64
 			for _, instance := range counter.Values {
 				if len(instance) > 0 {

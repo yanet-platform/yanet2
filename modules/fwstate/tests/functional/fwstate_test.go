@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -134,13 +135,22 @@ func configureFWState(t *testing.T, agent *ffi.Agent, name string) {
 	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{modCfg.AsFFIModule()}))
 }
 
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
 // wireFWSPipeline wires chain[fwstate:name -> forward:sink] into a pipeline
 // bound to port0.
 //
 // The input entry point is not allowed to transmit directly, so a catch-all
 // forward rule with ModeOut routes packets that pass through fwstate to the
 // device output stage via pending_output.
-func wireFWSPipeline(t *testing.T, agent *ffi.Agent, name string) {
+func wireFWSPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string) {
 	t.Helper()
 
 	sinkName := name + "-sink"
@@ -160,7 +170,7 @@ func wireFWSPipeline(t *testing.T, agent *ffi.Agent, name string) {
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -304,7 +314,7 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 		// must be consumed by fwstate: it is processed and dropped (not forwarded).
 		h, agent := setupFWStateHarness(t)
 		configureFWState(t, agent, "test")
-		wireFWSPipeline(t, agent, "test")
+		wireFWSPipeline(t, h, agent, "test")
 
 		pkt := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, syncFrame)...)
 		result, err := h.HandlePackets(pkt)
@@ -322,7 +332,7 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 		// so the packet is passed to output. Pre-fix, fwstate walks off segment 0.
 		h, agent := setupFWStateHarness(t)
 		configureFWState(t, agent, "test")
-		wireFWSPipeline(t, agent, "test")
+		wireFWSPipeline(t, h, agent, "test")
 
 		seg0 := buildSyncHeaderBytes(externalSrc, uint16(len(syncFrame)))
 		seg1 := make([]byte, len(syncFrame))

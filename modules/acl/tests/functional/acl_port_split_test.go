@@ -59,7 +59,7 @@ func TestACL_VacuousPortsFirstMatchWins(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -142,7 +142,7 @@ func TestACL_VacuousPortsFirstMatchWinsUDP(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)

@@ -12,11 +12,7 @@ if not dataplane_only
   smoke_test_dependencies += [
     lib_dev_plain_api_dep,
     lib_decap_cp_dep,
-    lib_dscp_cp_dep,
-    lib_forward_cp_dep,
     lib_decap_dp_dep,
-    lib_dscp_dp_dep,
-    lib_forward_dp_dep,
     lib_errors_dep,
     lib_packet_dp_dep,
   ]

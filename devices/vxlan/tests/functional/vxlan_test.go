@@ -22,6 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
@@ -149,16 +150,25 @@ func createTunnelWithPipelines(
 	require.NoError(t, err)
 }
 
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
 // wireVxlanPipelines installs the forward modules, functions and pipelines
 // the tunnel tests route through.
 //
 // Forward target names are recorded by name and resolved when the devices
 // are registered later, so the modules may be created before "tun0" and
 // "port0" exist.
-func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
+func wireVxlanPipelines(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
 	t.Helper()
 
-	sinkHandle, err := forward.NewBackend(agent).Update("sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	sinkHandle, err := newForwardBackend(t, harness, agent).Update("sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
 			Mode:    forwardshm.ModeOut,
@@ -177,7 +187,7 @@ func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
-	toTunInHandle, err := forward.NewBackend(agent).Update("to-tun-in", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	toTunInHandle, err := newForwardBackend(t, harness, agent).Update("to-tun-in", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "tun0",
 			Mode:    forwardshm.ModeIn,
@@ -196,7 +206,7 @@ func wireVxlanPipelines(t *testing.T, agent *ffi.Agent) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = toTunInHandle.Free() })
 
-	toTunOutHandle, err := forward.NewBackend(agent).Update("to-tun-out", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	toTunOutHandle, err := newForwardBackend(t, harness, agent).Update("to-tun-out", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "tun0",
 			Mode:    forwardshm.ModeOut,
@@ -264,10 +274,10 @@ func wirePortInput(t *testing.T, agent *ffi.Agent, pipeline string) {
 // A matched packet is routed out of port0 and emitted; an unmatched one falls
 // through the forward stage and is dropped by the blackhole, so the pipeline
 // turns "the metadata described the outer headers" into an observable emit.
-func wireUnderlayPipeline(t *testing.T, agent *ffi.Agent) {
+func wireUnderlayPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
 	t.Helper()
 
-	underlayHandle, err := forward.NewBackend(agent).Update("underlay-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	underlayHandle, err := newForwardBackend(t, harness, agent).Update("underlay-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
 			Mode:    forwardshm.ModeOut,
@@ -321,10 +331,10 @@ func wireUnderlayPipeline(t *testing.T, agent *ffi.Agent) {
 // the outer frame bytes, so a matched packet is routed out of port0 and
 // emitted while an unmatched one falls through and is dropped by the
 // blackhole.
-func wireUntaggedPipeline(t *testing.T, agent *ffi.Agent) {
+func wireUntaggedPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
 	t.Helper()
 
-	untaggedHandle, err := forward.NewBackend(agent).Update("untagged-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	untaggedHandle, err := newForwardBackend(t, harness, agent).Update("untagged-check", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:     "port0",
 			Mode:       forwardshm.ModeOut,
@@ -367,10 +377,10 @@ func wireUntaggedPipeline(t *testing.T, agent *ffi.Agent) {
 // The round drops a device input handler's output unless a module routes it
 // into a device entry, so the decapsulated non-IP inner needs this catch-all
 // to reach the emitted output.
-func wireL2SinkPipeline(t *testing.T, agent *ffi.Agent) {
+func wireL2SinkPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
 	t.Helper()
 
-	l2SinkHandle, err := forward.NewBackend(agent).Update("l2-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
+	l2SinkHandle, err := newForwardBackend(t, harness, agent).Update("l2-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
 			Mode:    forwardshm.ModeOut,
@@ -500,7 +510,7 @@ func requireSingleOutputEquals(t *testing.T, result *dataplaneut.Result, expecte
 // input yields the decapsulated inner frame.
 func TestVxlan_Decap(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -517,8 +527,8 @@ func TestVxlan_Decap(t *testing.T) {
 // comes out encapsulated with the configured outer headers.
 func TestVxlan_Encap(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireUnderlayPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
 	wirePortInput(t, agent, "vxlan-out")
 
@@ -631,7 +641,7 @@ func lazyPacket(frame []byte) gopacket.Packet {
 // the tunnel, so a non-matching frame has nowhere else to go.
 func TestVxlan_InputDropsMalformedFrames(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -823,7 +833,7 @@ func TestVxlan_InputDropsMalformedFrames(t *testing.T) {
 // 20-byte one.
 func TestVxlan_DecapOuterIpOptions(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -847,7 +857,7 @@ func TestVxlan_DecapOuterIpOptions(t *testing.T) {
 // the UDP payload end, without the trailing padding the frame carried.
 func TestVxlan_DecapTrimsTrailingPadding(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -871,8 +881,8 @@ func TestVxlan_DecapTrimsTrailingPadding(t *testing.T) {
 // L2 catch-all, so an improperly injected inner would surface as an output.
 func TestVxlan_DecapDropsInnerBeyondUdpDatagram(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireL2SinkPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireL2SinkPipeline(t, harness, agent)
 	createTunnelWithPipelines(t, service, "tun-l2", "tun-dummy")
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -894,7 +904,7 @@ func TestVxlan_DecapDropsInnerBeyondUdpDatagram(t *testing.T) {
 // ends exactly at the UDP payload boundary.
 func TestVxlan_DecapTrimsToUdpDatagramEnd(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -925,8 +935,8 @@ func TestVxlan_DecapTrimsToUdpDatagramEnd(t *testing.T) {
 // asserted from Go.
 func TestVxlan_DecapNonIpInner(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireL2SinkPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireL2SinkPipeline(t, harness, agent)
 	createTunnelWithPipelines(t, service, "tun-l2", "tun-dummy")
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -947,7 +957,7 @@ func TestVxlan_DecapNonIpInner(t *testing.T) {
 // stripped.
 func TestVxlan_DecapMultiSegment(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -975,7 +985,7 @@ func TestVxlan_DecapMultiSegment(t *testing.T) {
 // in the second segment would be read outside the head segment's data.
 func TestVxlan_DecapDropsNonResidentInnerHeader(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
+	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
 	wirePortInput(t, agent, "vxlan-in")
 
@@ -1052,8 +1062,8 @@ func fixedInnerFrame(t *testing.T) gopacket.Packet {
 // parse time.
 func TestVxlan_EncapSourcePortDeterministic(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireUnderlayPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
 	wirePortInput(t, agent, "vxlan-out")
 
@@ -1096,8 +1106,8 @@ func jumboInnerSegments(t *testing.T, length int) ([][]byte, []byte) {
 // encapsulated at all.
 func TestVxlan_EncapJumboBoundary(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireUnderlayPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
 	wirePortInput(t, agent, "vxlan-out")
 
@@ -1210,8 +1220,8 @@ func vlanInnerFrame(t *testing.T) gopacket.Packet {
 // ends in the blackhole.
 func TestVxlan_EncapRebasesParseMetadata(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireUnderlayPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
 	wirePortInput(t, agent, "vxlan-out")
 
@@ -1261,8 +1271,8 @@ func TestVxlan_EncapRebasesParseMetadata(t *testing.T) {
 // in the blackhole.
 func TestVxlan_EncapResetsVlanMetadata(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
-	wireVxlanPipelines(t, agent)
-	wireUntaggedPipeline(t, agent)
+	wireVxlanPipelines(t, harness, agent)
+	wireUntaggedPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-untagged")
 	wirePortInput(t, agent, "vxlan-out")
 

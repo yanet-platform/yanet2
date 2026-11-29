@@ -14,6 +14,7 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/devices/vlan/bindings/go/cvlan"
 )
@@ -37,6 +38,15 @@ func newStageHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0", Input: []ffi.DevicePipelineConfig{{Name: "wire", Weight: 1}}, Output: []ffi.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}}})
 	require.NoError(t, err)
 	return harness, agent
+}
+
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
 }
 
 // Test_HarnessStages_RoundAndGenerationValidation verifies that only the opened
@@ -126,7 +136,7 @@ func Test_HarnessStages_InvalidPacketsLeaveRoundUsable(t *testing.T) {
 // runs its scheduled output through the same production dispatch and counters.
 func Test_HarnessStages_RedirectMatchesOrdinaryRound(t *testing.T) {
 	harness, agent := newStageHarness(t)
-	_, err := forward.NewBackend(agent).Update("redirect", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{Target: "port0", Mode: forwardshm.ModeOut, Counter: "forwarded"}}})
+	_, err := newForwardBackend(t, harness, agent).Update("redirect", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{Target: "port0", Mode: forwardshm.ModeOut, Counter: "forwarded"}}})
 	require.NoError(t, err)
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{Name: "redirect", Chains: []ffi.FunctionChainConfig{{Weight: 1, Chain: ffi.ChainConfig{Name: "redirect", Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "redirect"}}}}}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "redirect", Functions: []string{"redirect"}}))
@@ -152,7 +162,7 @@ func Test_HarnessStages_RedirectMatchesOrdinaryRound(t *testing.T) {
 // published logical entry can run even when its index exceeds the wire ports.
 func Test_HarnessStages_LogicalDeviceBeyondPhysicalTopology(t *testing.T) {
 	harness, agent := newStageHarness(t)
-	_, err := forward.NewBackend(agent).Update("logical-route", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{Target: "port0", Mode: forwardshm.ModeOut, Counter: "forwarded"}}})
+	_, err := newForwardBackend(t, harness, agent).Update("logical-route", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{Target: "port0", Mode: forwardshm.ModeOut, Counter: "forwarded"}}})
 	require.NoError(t, err)
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{Name: "logical-route", Chains: []ffi.FunctionChainConfig{{Weight: 1, Chain: ffi.ChainConfig{Name: "logical-route", Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "logical-route"}}}}}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "logical-route", Functions: []string{"logical-route"}}))
