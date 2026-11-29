@@ -109,6 +109,7 @@ pub use cx::{
 pub use fields::{
     Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, TaggedCounter,
     TaggedCounters, Traffic, WorkerSlice, WorkerSlot,
+    big_array::{PerWorkerBigArray, WorkerBigArray},
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};

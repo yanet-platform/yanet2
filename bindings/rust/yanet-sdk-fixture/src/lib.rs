@@ -21,6 +21,7 @@
 
 pub mod assign;
 pub mod hosts;
+pub mod scatter;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

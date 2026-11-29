@@ -6,7 +6,7 @@ use core::{assert_matches, sync::atomic::AtomicU64};
 
 use yanet_sdk::{
     Counter, Decode, Join, LineAttr, Net4Attr, Object, ObjectCommitCx, ObjectCounter, ObjectLink, PerWorker,
-    PerWorkerSlice, PortAttr, Rules, ShmBox, ShmLayout, ShmSlice, Traffic,
+    PerWorkerBigArray, PerWorkerSlice, PortAttr, Rules, ShmBox, ShmLayout, ShmSlice, Traffic,
     layout::{Kind, Node},
 };
 
@@ -121,6 +121,7 @@ fn test_layout_edge_members_cover_their_bytes() {
         <ObjectLink<State>>::LAYOUT,
         <PerWorker<u64>>::LAYOUT,
         <PerWorkerSlice<u64>>::LAYOUT,
+        <PerWorkerBigArray<u64>>::LAYOUT,
         Pair::LAYOUT,
         <Rules<Pair, Join<LineAttr, PortAttr>>>::LAYOUT,
         <Decode<Pair>>::LAYOUT,

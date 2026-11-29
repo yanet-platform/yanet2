@@ -57,7 +57,7 @@ func newBed(t *testing.T, adjust ...func(*dataplaneut.Config)) *bed {
 		DPMemory:      uint64(4 * datasize.MB),
 		WorkerCount:   workerCount,
 		Devices:       []string{"port0"},
-		Modules:       []string{"fixture", "tally", "fib", "assign", "hosts", "stash"},
+		Modules:       []string{"fixture", "tally", "fib", "assign", "hosts", "scatter", "stash"},
 		DevicesToLoad: []string{"plain"},
 		ObjectsToLoad: []string{sdkfixture.StateType},
 		PluginDir:     dataplane.PluginDir,

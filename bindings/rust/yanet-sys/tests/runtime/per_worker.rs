@@ -1,7 +1,7 @@
 //! Miri reach of per-worker state: a handler reads and writes its worker's
-//! slot or region, borrowed shared or exclusive, through the handle a
-//! module's or an object's prepare step made, across calls and next to other
-//! workers' slots and regions.
+//! slot, region or big array value, borrowed shared or exclusive, through the
+//! handle a module's or an object's prepare step made, across calls and next to
+//! other workers' slots and regions.
 
 use core::cell::Cell;
 
@@ -10,8 +10,8 @@ use yanet_shm::shm::ShmLayout;
 use yanet_sys::{
     bindings,
     dp::{
-        Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectConfig, ObjectLink, PerWorker, PerWorkerSlice,
-        Verdict, WorkerSlice, WorkerSlot,
+        Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectConfig, ObjectLink, PerWorker, PerWorkerBigArray,
+        PerWorkerSlice, Verdict, WorkerBigArray, WorkerSlice, WorkerSlot,
     },
 };
 
@@ -626,4 +626,254 @@ fn test_per_worker_slice_handle_of_an_object_is_read_through_a_link() {
     let mut counted = vec![0; LEN];
     counted[0] = 3;
     assert_eq!([vec![0; LEN], counted, vec![0; LEN]], regions(&ectx, blocks.get(), LEN));
+}
+
+/// Values in each chunk of a big array, not a power of two.
+const CHUNK_LEN: usize = 3;
+
+/// Chunks of each worker's big array.
+const CHUNKS: usize = 2;
+
+/// Values in a worker's big array.
+const BIG_LEN: usize = CHUNK_LEN * CHUNKS;
+
+/// Configuration of a big-array-counting module: a big array of `u64`s per
+/// worker.
+#[repr(C)]
+struct Big {
+    array: PerWorkerBigArray<u64>,
+}
+
+// SAFETY: a per-worker big array field, an offset and three counts, which
+// accept every bit pattern, with no padding and no drop.
+unsafe impl ShmLayout for Big {}
+
+/// Lays out the table and the zeroed chunks of [`WORKERS`] big arrays of
+/// [`CHUNKS`] chunks of [`CHUNK_LEN`] values at an address, and returns each
+/// worker's chunk blocks.
+///
+/// # Safety
+///
+/// The address is a per-worker big array field in a block of the arena that
+/// nothing references.
+unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize) -> [Vec<usize>; WORKERS] {
+    let table = arena.alloc(WORKERS * CHUNKS * size_of::<isize>()).as_ptr().addr();
+    let size = PerWorkerBigArray::<u64>::chunk_block(CHUNK_LEN).expect("chunk size");
+    let blocks: [Vec<usize>; WORKERS] =
+        core::array::from_fn(|_| (0..CHUNKS).map(|_| arena.alloc(size).as_ptr().addr()).collect());
+    // SAFETY: the table holds a word per chunk of each worker, just
+    // allocated, and the field its four words (caller contract).
+    unsafe {
+        for (worker, chunks) in blocks.iter().enumerate() {
+            for (chunk, block) in chunks.iter().enumerate() {
+                let entry = table + (worker * CHUNKS + chunk) * size_of::<isize>();
+                write(arena, entry, *block as isize - entry as isize);
+            }
+        }
+        write(
+            arena,
+            field,
+            [
+                table as isize - field as isize,
+                WORKERS as isize,
+                CHUNKS as isize,
+                CHUNK_LEN as isize,
+            ],
+        );
+    }
+    blocks
+}
+
+/// The values of each worker's big array in the chunk blocks.
+fn big_values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>; WORKERS]) -> [Vec<u64>; WORKERS] {
+    core::array::from_fn(|worker| {
+        (0..BIG_LEN)
+            .map(|idx| {
+                let first = PerWorkerBigArray::<u64>::first_element(blocks[worker][idx / CHUNK_LEN]);
+                let within = idx % CHUNK_LEN;
+                // SAFETY: each value lies in its chunk, aligned, and was
+                // zeroed by the arena or written by a handler that has
+                // returned.
+                unsafe { ectx.arena.root().ptr::<u64>(first + within * size_of::<u64>()).read() }
+            })
+            .collect()
+    })
+}
+
+/// Counts each packet of its worker in the value of its worker's big array at
+/// the index its first byte gives, read shared and written mutably through the
+/// handle its prepare step made, and passes the packets; a packet past the
+/// array changes nothing.
+#[cfg(miri)]
+struct Scatter;
+
+#[cfg(miri)]
+impl Module for Scatter {
+    const NAME: &'static str = "scatter";
+    type Config = Big;
+    type Prepared<'p> = Option<WorkerBigArray<'p, u64>>;
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let array = *cx.prepared();
+        batch.dispatch(|packet| {
+            let Some(array) = array else {
+                return Verdict::Pass;
+            };
+            let idx = usize::from(packet.data()[0]);
+            let before = array.get(cx, idx).copied();
+            if let (Some(before), Some(value)) = (before, array.get_mut(cx, idx)) {
+                *value = before + 1;
+            }
+            Verdict::Pass
+        });
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config().array.handle(cx)
+    }
+}
+
+/// verifies that a handler changing values of its worker's big array, in
+/// every chunk, finds what its earlier call left there, that an index past the
+/// array reaches nothing, and that no other worker's array changes.
+#[cfg(miri)]
+#[test]
+fn test_per_worker_big_array_get_mut_changes_values_across_chunks_and_calls() {
+    PREPARE_WORKER.with(|worker| worker.set(1));
+    let mut blocks = Default::default();
+    // SAFETY: the setup lays out the field the configuration starts with; the
+    // module counts no counter and redirects no packet.
+    let mut ectx = unsafe { Ectx::<Scatter>::new(&[], |arena, body, _| blocks = lay_out_chunks(arena, body)) };
+    ectx.set_worker(1);
+
+    ectx.run(&mut numbered(7));
+    ectx.run(&mut numbered(3));
+
+    // First bytes 0 to 6, one past the array, then 0 to 2.
+    assert_eq!(
+        [vec![0; BIG_LEN], vec![2, 2, 2, 1, 1, 1], vec![0; BIG_LEN]],
+        big_values(&ectx, &blocks)
+    );
+}
+
+/// verifies that a field of no values makes the handle of an empty array,
+/// which the handler borrows nothing of.
+#[cfg(miri)]
+#[test]
+fn test_per_worker_big_array_handle_of_no_values_is_empty() {
+    PREPARE_WORKER.with(|worker| worker.set(2));
+    // SAFETY: the words are a field of no table, three workers, no chunks and
+    // a chunk length; the module counts no counter and redirects no packet.
+    let mut ectx = unsafe { Ectx::<Scatter>::new(&[0, WORKERS as u64, 0, CHUNK_LEN as u64], |_, _, _| {}) };
+    ectx.set_worker(2);
+
+    ectx.run(&mut numbered(3));
+
+    assert_eq!(Some(0), ectx.prepared().map(|array| array.len()));
+}
+
+/// verifies that a module's prepare step on a worker past the arrays of its
+/// field, laid out for fewer workers than the one running, makes no handle,
+/// and that no array changes.
+#[cfg(miri)]
+#[test]
+fn test_per_worker_big_array_handle_of_a_worker_past_the_arrays_is_none() {
+    PREPARE_WORKER.with(|worker| worker.set(WORKERS as u64));
+    let mut blocks = Default::default();
+    // SAFETY: the setup lays out the field the configuration starts with; the
+    // module counts no counter and redirects no packet.
+    let mut ectx = unsafe { Ectx::<Scatter>::new(&[], |arena, body, _| blocks = lay_out_chunks(arena, body)) };
+    ectx.set_worker(WORKERS as u64);
+
+    ectx.run(&mut numbered(7));
+
+    assert!(ectx.prepared().is_none());
+    assert_eq!(
+        [vec![0; BIG_LEN], vec![0; BIG_LEN], vec![0; BIG_LEN]],
+        big_values(&ectx, &blocks)
+    );
+}
+
+/// An object with a big array per worker, which prepares the handle of its
+/// context's worker.
+struct Sessions;
+
+impl Object for Sessions {
+    const TYPE: &'static str = "sessions";
+    type Config = Big;
+    type Prepared<'p> = Option<WorkerBigArray<'p, u64>>;
+
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config().array.handle(cx)
+    }
+}
+
+/// Counts each packet of its worker in the value of the big array the linked
+/// object prepared at the index its first byte gives, and passes them.
+struct LinkedSessions;
+
+impl Module for LinkedSessions {
+    const NAME: &'static str = "linked_sessions";
+    type Config = ObjectLink<Sessions>;
+    type Prepared<'p> = ();
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let array = *cx.config().prepared(cx);
+        batch.dispatch(|packet| {
+            if let Some(value) = array.and_then(|array| array.get_mut(cx, usize::from(packet.data()[0]))) {
+                *value += 1;
+            }
+            Verdict::Pass
+        });
+    }
+
+    fn prepare(_: &CommitCx<'_, Self>) {}
+}
+
+/// verifies that an object's prepare step makes the handle of the big array of
+/// the worker its context records, and that a module linking the object
+/// counts in that array, in every chunk, through the object's prepared value.
+#[test]
+fn test_per_worker_big_array_handle_of_an_object_is_read_through_a_link() {
+    let blocks = core::cell::RefCell::new(Default::default());
+    // SAFETY: the configuration names link 0, which the setup lays out; the
+    // module redirects no packet.
+    let mut ectx = unsafe {
+        Ectx::<LinkedSessions>::new(&[0], |arena, _, context| {
+            let root = arena.root();
+            let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+            let (object, object_ectx, prepared, links) = (
+                alloc(size_of::<ObjectConfig<Big>>()),
+                alloc(size_of::<bindings::object_ectx>()),
+                alloc(size_of::<Option<WorkerBigArray<'static, u64>>>()),
+                alloc(size_of::<bindings::module_object_link_ectx>()),
+            );
+            *blocks.borrow_mut() = lay_out_chunks(arena, object + ObjectConfig::<Big>::BODY_OFFSET);
+            let object_context = bindings::object_ectx {
+                abs_cp_object: root.ptr(object),
+                abs_object_prepared: root.ptr(prepared),
+                worker_idx: 1,
+                ..Default::default()
+            };
+            let link = bindings::module_object_link_ectx {
+                abs_object_ectx: root.ptr(object_ectx),
+                ..Default::default()
+            };
+            write(arena, object_ectx, object_context);
+            commit_object::<Sessions>(arena, object_ectx, object);
+            write(arena, links, link);
+            context.object_link_count = 1;
+            context.abs_object_links = root.ptr(links);
+        })
+    };
+    ectx.set_worker(1);
+
+    ectx.run(&mut numbered(7));
+    ectx.run(&mut numbered(4));
+
+    // First bytes 0 to 6, one past the array, then 0 to 3.
+    assert_eq!(
+        [vec![0; BIG_LEN], vec![2, 2, 2, 2, 1, 1], vec![0; BIG_LEN]],
+        big_values(&ectx, &blocks.borrow())
+    );
 }

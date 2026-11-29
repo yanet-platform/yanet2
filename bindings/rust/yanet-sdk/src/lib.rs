@@ -62,7 +62,10 @@
 //! table, is a [`PerWorkerSlice`] field: a region of values per worker, each
 //! its own block, built from one value repeated over a length chosen at build
 //! time, which the handler borrows in place through the [`WorkerSlice`] handle
-//! its prepare step keeps.
+//! its prepare step keeps. State too large for one block per worker, such as a
+//! session table, is a [`PerWorkerBigArray`] field: equal chunks of values per
+//! worker, each its own block, whose values the handler borrows one at a time
+//! through the [`WorkerBigArray`] handle its prepare step keeps.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
@@ -132,8 +135,9 @@ pub use yanet_sys::{
     dp::{
         Batch, BoundCounter, CommitCx, Counter, CounterLayout, CounterRef, Cx, Device, DeviceRef, Gauge, Module,
         ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, OuterDscp, Packet, PacketMeta,
-        PacketView, ParseError, PerWorker, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
-        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerSlice, WorkerSlot,
+        PacketView, ParseError, PerWorker, PerWorkerBigArray, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError,
+        Rss, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerBigArray,
+        WorkerSlice, WorkerSlot,
     },
 };
 
@@ -220,6 +224,37 @@ mod doctests {
     /// }
     /// ```
     struct PerWorkerSlicePlainAccepted;
+
+    /// A per-worker big array holds plain values only, as a region does.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{PerWorkerBigArray, ShmLayout, ShmSlice};
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     edges: PerWorkerBigArray<ShmSlice<u64>>,
+    /// }
+    /// ```
+    struct PerWorkerBigArrayEdgeRefused;
+
+    /// A per-worker big array of plain values builds, the accepted twin of the
+    /// refusal above.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorkerBigArray, ShmLayout};
+    /// #[derive(Clone, Copy, ShmLayout)]
+    /// #[repr(C)]
+    /// struct Session {
+    ///     key: u64,
+    ///     seen: u64,
+    /// }
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     sessions: PerWorkerBigArray<Session>,
+    /// }
+    /// ```
+    struct PerWorkerBigArrayPlainAccepted;
 
     /// A caller's replacement alignment limit cannot admit over-aligned
     /// storage.

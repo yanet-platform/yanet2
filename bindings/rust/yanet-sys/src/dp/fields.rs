@@ -1,6 +1,8 @@
 //! Configuration field types backed by C registries of the module or the
 //! object, and the per-worker state of a configuration.
 
+pub mod big_array;
+
 use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
 use yanet_shm::{
