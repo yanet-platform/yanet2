@@ -8,33 +8,20 @@ import (
 	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
+// The address families and the table entries live with the native
+// builder, which reads them the same way.
 const (
-	AddressFamilyIPv4 = 4
-	AddressFamilyIPv6 = 6
+	AddressFamilyIPv4 = routeshm.AddressFamilyIPv4
+	AddressFamilyIPv6 = routeshm.AddressFamilyIPv6
 )
 
-// FIBNexthop represents a single ECMP nexthop in the FIB.
-type FIBNexthop struct {
-	DstMAC net.HardwareAddr
-	SrcMAC net.HardwareAddr
-	Device string
-
-	// Counter is the per-nexthop dataplane counter name.
-	//
-	// Empty means no name was read, ordinarily because the nexthop isn't
-	// individually counted.
-	Counter string
-}
-
-// FIBEntry represents a single FIB prefix with its nexthops.
-type FIBEntry struct {
-	AddressFamily uint8
-	PrefixFrom    netip.Addr
-	PrefixTo      netip.Addr
-	Nexthops      []FIBNexthop
-}
+type (
+	FIBNexthop = routeshm.FIBNexthop
+	FIBEntry   = routeshm.FIBEntry
+)
 
 // LinkDevice links a device by name and returns its index in the module's
 // device table, the index a table object's nexthops name it by.
