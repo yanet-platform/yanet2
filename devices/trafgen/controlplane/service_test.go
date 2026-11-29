@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
@@ -15,10 +18,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 )
 
@@ -415,4 +422,100 @@ func Test_TrafgenService_DeleteDevice_RefusedDeleteKeepsConfig(t *testing.T) {
 	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"trafgen0"}, list.Configs)
+}
+
+// udpFrame returns an Ethernet frame of an IPv4 UDP datagram to the port,
+// which the dataplane parses.
+func udpFrame(t *testing.T, port layers.UDPPort) []byte {
+	t.Helper()
+	ip := &layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    net.IPv4(192, 0, 2, 1),
+		DstIP:    net.IPv4(198, 51, 100, 1),
+	}
+	udp := &layers.UDP{SrcPort: 12345, DstPort: port}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(ip))
+	return xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		ip,
+		udp,
+		gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)),
+	).Data()
+}
+
+// Test_TrafgenService_DataplaneEmitsUploadedFrames verifies that a
+// generator the service publishes to the dataplane, with uploaded frames,
+// a rate and an input pipeline set by separate calls, replays the frames
+// in order into that pipeline at the rate.
+//
+// The first round anchors the pacing and emits nothing; two milliseconds
+// later the bucket of a 1000 pps generator on one worker pays for two
+// frames, which the empty input pipeline counts and drops.
+func Test_TrafgenService_DataplaneEmitsUploadedFrames(t *testing.T) {
+	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
+		CPMemory:      uint64(32 * datasize.MB),
+		DPMemory:      uint64(4 * datasize.MB),
+		WorkerCount:   1,
+		DevicesToLoad: []string{"trafgen"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+	agent, err := harness.SharedMemory().AgentAttach("trafgen", 0, 4*datasize.MB)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = agent.CleanUp() })
+	err = cpconfig.UpdatePipelines(
+		harness.NativeInstance(t),
+		[]cpconfig.PipelineConfig{{Name: "in"}, {Name: "out"}},
+		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+	)
+	require.NoError(t, err)
+	svc := NewTrafgenService(NewBackend(agent))
+	ctx := t.Context()
+	frames := [][]byte{udpFrame(t, 9), udpFrame(t, 7)}
+
+	_, err = svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: "gen0", Pcap: buildPcap(t, frames)})
+	require.NoError(t, err)
+	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "gen0", RatePps: 1000})
+	require.NoError(t, err)
+	_, err = svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
+		Name: "gen0",
+		Device: &commonpb.Device{
+			Input:  []*commonpb.DevicePipeline{{Name: "in", Weight: 1}},
+			Output: []*commonpb.DevicePipeline{{Name: "out", Weight: 1}},
+		},
+	})
+	require.NoError(t, err)
+
+	start := time.Unix(1_700_000_000, 0)
+	harness.SetCurrentTime(start)
+	anchored, err := harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	harness.SetCurrentTime(start.Add(2 * time.Millisecond))
+	replayed, err := harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+
+	require.Empty(t, anchored.Output)
+	require.Empty(t, anchored.Drop)
+	require.Empty(t, replayed.Output)
+	require.Equal(t, frames, replayed.Drop)
+	pinned, err := harness.NativeInstance(t).Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	groups, err := pinned.Counters([]zone.CounterTag{
+		{Key: "device", Value: "gen0"},
+		{Key: "pipeline", Value: "in"},
+		{Key: "kind", Value: "pipeline"},
+	})
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	input := groups[0].Counters[slices.IndexFunc(groups[0].Counters, func(counter zone.Counter) bool {
+		return counter.Name == "input"
+	})]
+	require.Equal(t, uint64(len(frames)), input.Values[0][0], "the frames enter the input pipeline")
 }
