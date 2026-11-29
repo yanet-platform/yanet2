@@ -58,6 +58,10 @@ route_mpls_module_config_new(
 int
 route_mpls_module_config_free(struct cp_module *cp_module, yanet_error **err);
 
+// Builds the module's targets and classifiers from the rules.
+//
+// An empty ruleset and a rule without nexthops are refused as invalid
+// arguments before anything is allocated.
 int
 route_mpls_module_config_update(
 	struct cp_module *cp_module,

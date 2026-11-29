@@ -787,6 +787,37 @@ func Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted(t *testing.T) {
 	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
 }
 
+// Test_RouteMPLS_NothingToInstall_InvalidArgument verifies that an empty
+// ruleset and a rule without nexthops are refused as invalid, not as
+// exhausted memory.
+func Test_RouteMPLS_NothingToInstall_InvalidArgument(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []croutempls.Rule
+	}{
+		{
+			name:  "empty ruleset",
+			rules: []croutempls.Rule{},
+		},
+		{
+			name: "rule without nexthops after a valid one",
+			rules: []croutempls.Rule{
+				rule4("10.0.0.0/8", tunnel4.nexthop(1)),
+				rule6("2001:db8::/32"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, agent := newAgent(t, 0)
+
+			_, err := routempls.NewBackend(agent).UpdateModule(mplsConfigName, tc.rules)
+			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
+		})
+	}
+}
+
 // Test_RouteMPLS_ECMP_SelectsByWeightedHash verifies that the packet hash
 // modulo the weight sum selects the nexthop and reaches the UDP source port.
 //

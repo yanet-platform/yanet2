@@ -415,6 +415,26 @@ route_mpls_module_config_update(
 	struct module_config *config =
 		container_of(cp_module, struct module_config, cp_module);
 
+	// An empty ruleset or a rule without nexthops would size an allocation
+	// at zero bytes, which the allocator refuses as if memory ran out.
+	if (route_mpls_rule_count == 0) {
+		yanet_error_add_kind(
+			err, YANET_ERROR_INVALID_ARGUMENT, "no rules to install"
+		);
+		return -1;
+	}
+	for (uint64_t idx = 0; idx < route_mpls_rule_count; ++idx) {
+		if (route_mpls_rules[idx].nexthop_count == 0) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_INVALID_ARGUMENT,
+				"rule %" PRIu64 " has no nexthops",
+				idx
+			);
+			return -1;
+		}
+	}
+
 	// Per-nexthop counters live in a dedicated "routes" registry so they
 	// are separated from the module's predefined counters in the
 	// per-worker storages and the counter storage registry.

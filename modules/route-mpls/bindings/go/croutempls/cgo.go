@@ -115,15 +115,23 @@ func (m *ModuleConfig) Update(rules []Rule) error {
 		cfilter.CBuildNet4s(&cRule.net4s, rule.Dst4s, pinner)
 		cfilter.CBuildNet6s(&cRule.net6s, rule.Dst6s, pinner)
 
-		pinner.Pin(&cNextHops[0])
-		cRule.nexthops = &cNextHops[0]
+		// An empty list reaches C as NULL, which refuses it.
+		if len(cNextHops) > 0 {
+			pinner.Pin(&cNextHops[0])
+			cRule.nexthops = &cNextHops[0]
+		}
 		cRule.nexthop_count = C.uint64_t(len(cNextHops))
+	}
+
+	var cRulesPtr *C.struct_route_mpls_rule
+	if len(cRules) > 0 {
+		cRulesPtr = &cRules[0]
 	}
 
 	var cErr *C.yanet_error
 	rc := C.route_mpls_module_config_update(
 		m.asRawPtr(),
-		&cRules[0],
+		cRulesPtr,
 		C.uint64_t(len(cRules)),
 		&cErr,
 	)
