@@ -26,6 +26,7 @@
 #include "lib/dataplane/pipeline/econtext.h"
 #include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
+#include "modules/dscp/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/route-mpls/dataplane/config.h"
@@ -63,8 +64,10 @@ enum native_layout_allocator {
 // The values module configurations hold as their dataplane reads them.
 //
 // They are the action codes of an ACL target, the index of an absent fwstate
-// map link, the modes of a forward and a mirror target, the types of a
-// route-mpls nexthop and the transport bits of an unrdup endpoint.
+// map link, the marking modes and the mark's place in the traffic-class
+// byte of a dscp configuration, the modes of a forward and a mirror target,
+// the types of a route-mpls nexthop and the transport bits of an unrdup
+// endpoint.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -73,6 +76,11 @@ enum native_layout_modules {
 	native_layout_acl_action_create_state = ACTION_CREATE_STATE,
 	native_layout_acl_action_log = ACTION_LOG,
 	native_layout_acl_object_link_none = ACL_OBJECT_LINK_NONE,
+	native_layout_dscp_mark_never = DSCP_MARK_NEVER,
+	native_layout_dscp_mark_default = DSCP_MARK_DEFAULT,
+	native_layout_dscp_mark_always = DSCP_MARK_ALWAYS,
+	native_layout_dscp_mark_mask = DSCP_MARK_MASK,
+	native_layout_dscp_mark_shift = DSCP_MARK_SHIFT,
 	native_layout_forward_mode_none = FORWARD_MODE_NONE,
 	native_layout_forward_mode_in = FORWARD_MODE_IN,
 	native_layout_forward_mode_out = FORWARD_MODE_OUT,

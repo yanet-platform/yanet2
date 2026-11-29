@@ -290,6 +290,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
 	./modules/decap/controlplane/decapshm/... \
+	./modules/dscp/controlplane/dscpshm/... \
 	./modules/forward/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
