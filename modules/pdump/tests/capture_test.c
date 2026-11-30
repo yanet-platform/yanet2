@@ -755,7 +755,6 @@ run_rate_unlimited_body(
 	struct packet_front *pf
 ) {
 	pdump_rate_init(&fx->rate_bucket, 1000, fx->dp_worker.current_time);
-	SET_OFFSET_OF(&fx->config.rate_bucket_raw, &fx->rate_bucket);
 	fx->config.rate_bucket = NULL;
 	fx->module->commit_ectx_handler(
 		&fx->module_ectx, &fx->config.cp_module
