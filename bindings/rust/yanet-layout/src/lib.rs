@@ -213,26 +213,27 @@ impl Views {
     /// arguments: `MutexWide` for a mutex of a `Wide`.
     fn name(&self, node: &Node) -> String {
         match node.kind {
-            Kind::Struct { name: path, args, .. } => {
+            Kind::Struct { name: path, args, .. } | Kind::Enum { name: path, args, .. } => {
                 let instances = self
                     .declared
                     .iter()
-                    .filter(|seen| matches!(seen.kind, Kind::Struct { name, .. } if name == path))
+                    .filter(
+                        |seen| matches!(seen.kind, Kind::Struct { name, .. } | Kind::Enum { name, .. } if name == path),
+                    )
                     .count();
                 if instances < 2 {
                     return go_name(path);
                 }
                 self.instance_name(path, args)
             }
-            Kind::Enum { name: path, .. } => go_name(path),
             Kind::Edge { .. } if own_view(node) => self.suffix(node),
             Kind::Edge { kind, .. } => camel(kind),
             _ => unreachable!("only a struct, an enum or a field type is declared"),
         }
     }
 
-    /// The name of a generic struct's instance: its Go name and a suffix of
-    /// each type argument.
+    /// The name of a generic struct's or enum's instance: its Go name and a
+    /// suffix of each type argument.
     fn instance_name(&self, path: &str, args: &[&'static Node]) -> String {
         let suffix: Vec<_> = args.iter().map(|arg| self.suffix(arg)).collect();
         go_name(path) + &suffix.join("x")
@@ -254,7 +255,11 @@ impl Views {
                 let sign = if signed { "Int" } else { "Uint" };
                 format!("{atomic}{sign}{}", node.size * 8)
             }
-            Kind::Struct { name: path, args, .. } if !self.declared.contains(&node) => self.instance_name(path, args),
+            Kind::Struct { name: path, args, .. } | Kind::Enum { name: path, args, .. }
+                if !self.declared.contains(&node) =>
+            {
+                self.instance_name(path, args)
+            }
             Kind::Struct { .. } | Kind::Enum { .. } => self.name(node),
             Kind::Edge { .. } if let Some(lock) = bare_view(node) => self.suffix(lock),
             Kind::Edge { kind, args, .. } => {
@@ -698,7 +703,10 @@ fn payload_word(node: &Node) -> Option<(usize, usize)> {
 /// The view pins where its payload lies at compile time: Go's own `stringer`
 /// idiom of an array index that is out of range for any other offset.
 fn render_enum(views: &Views, out: &mut String, node: &Node, name: &str) {
-    let Kind::Enum { name: path, tag, payload, variants } = node.kind else {
+    let Kind::Enum {
+        name: path, tag, payload, variants, ..
+    } = node.kind
+    else {
         unreachable!("an enum is rendered as an enum");
     };
     let (size, align) = (node.size, node.align);
@@ -1288,6 +1296,66 @@ mod tests {
         match fields.kind {
             Kind::Struct { fields, .. } => fields.iter().map(|field| (field.name, field.offset)).collect(),
             _ => panic!("a variant's fields are a struct"),
+        }
+    }
+
+    /// Variants share one payload but have different padding per argument.
+    /// Only the layout and constructed occupied values are used in tests.
+    #[allow(dead_code)]
+    #[derive(ShmLayout)]
+    #[repr(C, u8)]
+    enum Entry<T> {
+        Vacant { next: u32 },
+        Occupied { prefix: u8, value: T },
+        Empty,
+    }
+
+    /// Generic field offsets must describe the actual Rust enum, including
+    /// payload alignment and padding after a narrow prefix.
+    #[test]
+    fn test_generic_enum_layout_matches_resident_fields() {
+        fn check<T>(entry: Entry<T>)
+        where
+            T: ShmLayout,
+        {
+            let Kind::Enum { payload, variants, args, .. } = Entry::<T>::LAYOUT.kind else {
+                panic!("an enum is described as an enum");
+            };
+            let Entry::Occupied { prefix, value } = &entry else {
+                panic!("the fixture holds an occupied value");
+            };
+            let base = core::ptr::from_ref(&entry).addr();
+            let fields = members_of(variants[1].fields);
+
+            assert_eq!(args, &[T::LAYOUT]);
+            assert_eq!(payload + fields[0].1, core::ptr::from_ref(prefix).addr() - base);
+            assert_eq!(payload + fields[1].1, core::ptr::from_ref(value).addr() - base);
+            assert_eq!(Entry::<T>::LAYOUT.size, size_of_val(&entry));
+            assert_eq!(Entry::<T>::LAYOUT.align, align_of_val(&entry));
+        }
+
+        check(Entry::Occupied { prefix: 1, value: 2u8 });
+        check(Entry::Occupied { prefix: 1, value: 2u64 });
+        check(Entry::Occupied {
+            prefix: 1,
+            value: Wide { bytes: [2; 64] },
+        });
+    }
+
+    /// Multiple concrete instances need distinct Go types and setters so
+    /// their differently sized payloads cannot be confused.
+    #[test]
+    fn test_generate_names_generic_enum_instances() {
+        let roots = [Entry::<u8>::LAYOUT, Entry::<u64>::LAYOUT, Entry::<Wide>::LAYOUT];
+
+        let (view, _) = generated("yanet-layout-test-generic-enum", &roots, &[]);
+
+        for name in ["EntryUint8", "EntryUint64", "EntryWide"] {
+            assert!(view.contains(&format!("type {name} struct {{")), "{view}");
+            assert!(
+                view.contains(&format!("func (m *{name}) SetOccupied(fields {name}Occupied)")),
+                "{view}"
+            );
         }
     }
 

@@ -151,9 +151,8 @@ offsets and with an alignment constant, as an over-aligned struct has. A
 mutex of a zero-sized value is viewed as its lock word, an `atomic.Uint32`,
 or, when Rust aligns the value past the lock word, as a view of its own
 padded to Rust's size. The native control plane takes the lock with
-`shm.Lock`. A generic struct reached in several instances has a view of
-each, named with a suffix of its type arguments (`Pair4x16`). A type without
-a description, an atomic narrower than 32 bits, a struct or an enum over a
+`shm.Lock`. A generic struct or enum reached in several instances has a view of each, named with a suffix of its type arguments (`Pair4x16`).
+A type without a description, an atomic narrower than 32 bits, a struct or an enum over a
 type parameter, a type parameter held by value inside a field type's member
 and a root that reaches no view fail generation.
 `yanet-layout` lists the fixture modules' roots;
@@ -162,6 +161,8 @@ fixtures are on (see the `sdkfixture` package for what it writes). Views for
 arm64 come from `make native-layout` in a build directory configured on arm64.
 
 `PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
+
+`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. Every type argument and variant field must implement `ShmLayout`. Each type argument must also have nonzero size, checked during compile-time evaluation of the concrete `LAYOUT`. Merely naming the enum or using a `ShmLayout` bound does not evaluate that constant. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums. The generated description records type arguments and uses rustc's instantiated variant layouts, without adding runtime checks.
 
 ## Worker counter cells
 
