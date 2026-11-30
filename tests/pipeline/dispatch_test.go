@@ -46,9 +46,9 @@ import (
 // They are generous because a single test compiles two ACL modules in one
 // agent arena.
 const (
-	dispatchCPSize  = 256 * datasize.MB
+	dispatchCPSize  = 32 * datasize.MB
 	dispatchDPSize  = 16 * datasize.MB
-	dispatchMemSize = 128 * datasize.MB
+	dispatchMemSize = 16 * datasize.MB
 )
 
 // dispatchUDPPacket builds a single Ethernet/IPv4/UDP packet whose source and

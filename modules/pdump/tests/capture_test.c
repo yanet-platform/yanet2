@@ -911,7 +911,7 @@ main(void) {
 	const char *modules[] = {"pdump"};
 	struct dataplane_ut_config cfg = {
 		// Detached agents retain arenas.
-		.cp_memory = 1u << 28,
+		.cp_memory = 1u << 26,
 		.dp_memory = 1u << 20,
 		.worker_count = 2,
 		.modules = modules,
