@@ -90,8 +90,9 @@
  * @brief Translation context supplied by the owning module
  *
  * Holds the per-module knobs the generic translation code needs: the MTU
- * limits used for RFC1191 adjustments and a pointer to the module's
- * malformed-packet counter, bumped whenever a guard rejects a packet.
+ * limits used for RFC1191 adjustments, a pointer to the module's
+ * malformed-packet counter, bumped whenever a guard rejects a packet, and
+ * a pointer to the counter of the identifications.
  */
 struct nat64_ctx {
 	uint16_t mtu_ipv4; /**< IPv4 MTU limit, 0 disables the check */
@@ -104,6 +105,16 @@ struct nat64_ctx {
 	 * concurrently.
 	 */
 	uint64_t *malformed;
+
+	/**
+	 * @brief Counter the identifications of unfragmented translations come
+	 * from
+	 *
+	 * The module owns it and sees to it that translations of different
+	 * workers never share an identification. NULL leaves the identification
+	 * at zero.
+	 */
+	uint16_t *identification;
 };
 
 /**
@@ -127,7 +138,7 @@ nat64_stats_malformed(const struct nat64_ctx *ctx) {
  * the original IPv6 source is the caller's policy. The destination is the
  * last 4 bytes of the IPv6 destination address.
  *
- * @param ctx Translation context (MTU limits, malformed counter)
+ * @param ctx Translation context
  * @param packet Packet with parsed network/transport header offsets
  * @param src_ip4 IPv4 source address in network byte order
  *
@@ -150,7 +161,7 @@ nat64_translate_v6_to_v4(
  * is the IPv4-mapped @p prefix form of the IPv4 destination: how they are
  * chosen is the caller's policy.
  *
- * @param ctx Translation context (MTU limits, malformed counter)
+ * @param ctx Translation context
  * @param packet Packet with parsed network/transport header offsets
  * @param prefix 12-byte IPv6 prefix for the IPv4-mapped destination
  * @param ip6 IPv6 source address (16 bytes)

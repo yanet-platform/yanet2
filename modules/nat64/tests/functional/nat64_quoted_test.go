@@ -233,13 +233,13 @@ func runNAT64Segments(t *testing.T, harness *dataplaneut.Harness, tailroom uint1
 	return result
 }
 
-// requireRawTranslated fails unless the round puts the frame out as the wanted
-// one, byte for byte, and drops nothing.
-func requireRawTranslated(t *testing.T, result *dataplaneut.RawResult, want []byte) {
+// requireRawTranslated fails unless the round run on the input frame puts it
+// out as the wanted one and drops nothing.
+func requireRawTranslated(t *testing.T, input []byte, result *dataplaneut.RawResult, want []byte) {
 	t.Helper()
 	require.Empty(t, result.Drop, "the frame is not dropped")
 	require.Len(t, result.Output, 1, "the frame is put out")
-	require.Equal(t, want, result.Output[0], "the frame put out")
+	requirePutOut(t, input, want, result.Output[0])
 }
 
 // requireRawDroppedAsMalformed fails unless the round puts nothing out, drops
@@ -359,7 +359,7 @@ func Test_NAT64_LeavesAQuotedTCPChecksumCutInHalfAsSent(t *testing.T) {
 			result := runNAT64Frame(t, harness, input)
 			require.Empty(t, result.Drop, "the error is not dropped")
 			require.Len(t, result.Output, 1, "the error is put out")
-			require.Equal(t, want, result.Output[0], "the error put out")
+			requirePutOut(t, input, want, result.Output[0])
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 		})
 	}
@@ -453,10 +453,11 @@ func Test_NAT64_BoundsTheQuotationByItsDeclaredLength(t *testing.T) {
 			} else {
 				frame, translated = fromIPv6.timeExceededOverIPv6(t, fromMapping6), fromIPv6.timeExceededOverIPv4(t, fromMapping4)
 			}
-			result := runNAT64Frame(t, harness, slices.Concat(frame, trailing))
+			input := slices.Concat(frame, trailing)
+			result := runNAT64Frame(t, harness, input)
 			require.Empty(t, result.Drop, "the frame is not dropped")
 			require.Len(t, result.Output, 1, "the frame is put out")
-			require.Equal(t, slices.Concat(translated, trailing), result.Output[0], "the frame put out")
+			requirePutOut(t, input, slices.Concat(translated, trailing), result.Output[0])
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 		})
 	}
@@ -801,7 +802,7 @@ func Test_NAT64_TranslatesAnErrorEndingInTheFirstSegment(t *testing.T) {
 				message, translated = direction.error.timeExceededOverIPv6(t, whole6[:48]), direction.error.timeExceededOverIPv4(t, whole4[:28])
 			}
 
-			requireRawTranslated(t, runNAT64Segments(t, harness, tailroom, message, trailing), translated)
+			requireRawTranslated(t, message, runNAT64Segments(t, harness, tailroom, message, trailing), translated)
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 		})
 	}
@@ -935,7 +936,7 @@ func Test_NAT64_GrowsAQuotationOnlyWithinTheRoomBehindIt(t *testing.T) {
 				requireRawDroppedAsMalformed(t, harness, result)
 				return
 			}
-			requireRawTranslated(t, result, fromIPv4.timeExceededOverIPv6(t, whole6[:tc.quoted+20-tc.cut]))
+			requireRawTranslated(t, fromIPv4.timeExceededOverIPv4(t, whole4[:tc.quoted]), result, fromIPv4.timeExceededOverIPv6(t, whole6[:tc.quoted+20-tc.cut]))
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 		})
 	}
