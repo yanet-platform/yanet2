@@ -888,7 +888,7 @@ mod tests {
     use std::{env, fs};
 
     use yanet_sdk::{
-        HashIndex, Mutex, ShmBox, ShmLayout,
+        HashIndex, Mutex, ObjectConfig, ShmBox, ShmLayout,
         layout::{Field, Kind, Node, Param},
     };
 
@@ -1564,6 +1564,51 @@ mod tests {
         ] {
             assert!(test.contains(pinned), "{pinned} in {test}");
         }
+    }
+
+    #[test]
+    fn test_generate_object_roots_preserve_header_and_body_offsets() {
+        let (view, test) = generated(
+            "yanet-layout-test-object-roots",
+            &[
+                ObjectConfig::<Wide>::LAYOUT,
+                ObjectConfig::<u64>::LAYOUT,
+                ObjectConfig::<()>::LAYOUT,
+            ],
+            &[],
+        );
+        for (name, offset, size, align) in [
+            (
+                "ObjectConfigWide",
+                ObjectConfig::<Wide>::BODY_OFFSET,
+                size_of::<ObjectConfig<Wide>>(),
+                64,
+            ),
+            (
+                "ObjectConfigUint64",
+                ObjectConfig::<u64>::BODY_OFFSET,
+                size_of::<ObjectConfig<u64>>(),
+                8,
+            ),
+        ] {
+            assert!(
+                view.contains(&format!("type {name} struct {{\n\tHeader layout.CpObject\n")),
+                "{view}"
+            );
+            assert!(view.contains(&format!("const {name}Align = {align}")), "{view}");
+            assert!(
+                test.contains(&format!("unsafe.Offsetof(views.{name}{{}}.Body), {offset}")),
+                "{test}"
+            );
+            assert!(
+                test.contains(&format!("unsafe.Sizeof(views.{name}{{}}), {size}")),
+                "{test}"
+            );
+        }
+        assert!(
+            view.contains("type ObjectConfigOpaqueSize0Align1 struct {\n\tHeader layout.CpObject\n}\n"),
+            "{view}"
+        );
     }
 
     /// Verifies that an atomic narrower than Go's fails generation; the

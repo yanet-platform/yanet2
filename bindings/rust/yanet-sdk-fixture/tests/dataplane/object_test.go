@@ -5,6 +5,7 @@ package dataplane_test
 import (
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -115,6 +116,18 @@ func Test_StateObject_Publish_IsAccepted(t *testing.T) {
 	err := bed.updateObjects(object)
 
 	require.NoError(t, err)
+}
+
+// Test_StateObject_Build_AlignsBody verifies that a shared-memory allocation
+// places the object's body on the boundary required by the Rust dataplane.
+func Test_StateObject_Build_AlignsBody(t *testing.T) {
+	bed := newBed(t)
+	object := bed.state("state", 10)
+	root := (*sdkfixture.ObjectConfig)(unsafe.Pointer(object.entity))
+
+	require.Equal(t, 64, sdkfixture.StateConfigAlign)
+	require.Zero(t, uintptr(unsafe.Pointer(&root.Body))%sdkfixture.StateConfigAlign)
+	require.Equal(t, uint64(10), root.Body.Seed)
 }
 
 // Test_StateObject_Build_Failure_ReportsItsKind verifies that a refused build

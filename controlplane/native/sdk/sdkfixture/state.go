@@ -35,13 +35,6 @@ const (
 	lineSlack = shmalloc.RedZone
 )
 
-// stateObject is the block of a state object: the object header, then
-// the body.
-type stateObject struct {
-	Header layout.CpObject
-	Body   StateConfig
-}
-
 // NewStateObject builds a state object named name of count slots in the
 // agent's memory: slot n holds seed + n, wrapping, and each worker's slot,
 // both values of its region and the locked count hold the seed, beside the
@@ -60,7 +53,7 @@ func NewStateObject(owner *agent.Agent, name string, seed, count uint64) (*layou
 	}
 
 	context := &owner.Agent.MemoryContext
-	object := shmalloc.AllocNode[stateObject](context, 0)
+	object := shmalloc.AllocNode[ObjectConfig](context, 0)
 	if object == nil {
 		return nil, fmt.Errorf("allocate state object %q: %w", name, shmalloc.ErrNoMemory)
 	}
@@ -85,14 +78,14 @@ func FreeStateObject(object *layout.CpObject) error {
 		return err
 	}
 	owner := object.Entity.Agent.Get()
-	destroyState((*stateObject)(unsafe.Pointer(object)))
+	destroyState((*ObjectConfig)(unsafe.Pointer(object)))
 	cpconfig.DestroyReleased(owner)
 	return nil
 }
 
 // buildState builds the body in the SDK's order: the seed, the slots,
 // the slot per worker, the regions, the gauge and the locked count.
-func buildState(object *stateObject, workers, seed, count uint64) error {
+func buildState(object *ObjectConfig, workers, seed, count uint64) error {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	body.Seed = seed
@@ -204,7 +197,7 @@ func newRegions[T any](context *layout.MemoryContext, field *PerWorkerSlice[T], 
 
 // destroyState frees what the body holds in the SDK's release order,
 // field by field, then the header and the block.
-func destroyState(object *stateObject) {
+func destroyState(object *ObjectConfig) {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	freeSlice(context, &body.Slots)
@@ -250,7 +243,7 @@ type StateShape struct {
 
 // stateOf returns the body of a state object.
 func stateOf(object *layout.CpObject) *StateConfig {
-	return &(*stateObject)(unsafe.Pointer(object)).Body
+	return &(*ObjectConfig)(unsafe.Pointer(object)).Body
 }
 
 // stateSlots returns the slots of a state object.

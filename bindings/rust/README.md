@@ -38,6 +38,17 @@ module that lists it,
 module's plugin carries its object types, or in a plugin of its own through
 `export_object!`: every plugin exports one `yanet_module_abi_version`.
 
+Generate an object's complete allocation by listing
+`ObjectConfig::<StateConfig>::LAYOUT` as a root instead of its body alone.
+The generated Go view contains `Header layout.CpObject` and `Body StateConfig`,
+with the padding, total size and body offset taken from Rust. A sole object
+root is named `ObjectConfig`; multiple body types add their type suffixes.
+Allocate that generated type through the shared-memory allocator, which
+provides the alignment Rust requires, and pass its `Header` to publication.
+Go's own struct alignment is not sufficient for bodies aligned above eight
+bytes. The fixture's native builder in
+`controlplane/native/sdk/sdkfixture/state.go` uses this path.
+
 ## Build
 
 The build script of `yanet-sys` reads the C flags of the dataplane

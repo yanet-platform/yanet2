@@ -1,9 +1,13 @@
 //! The object trait: one impl per object type binds its type name and its
 //! configuration.
 
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 
-use yanet_shm::{opaque::Opaque, shm::ShmLayout};
+use yanet_shm::{
+    layout::{Field, Kind, Node},
+    opaque::Opaque,
+    shm::ShmLayout,
+};
 
 use crate::{bindings, dp::cx::ObjectCommitCx};
 
@@ -117,6 +121,27 @@ pub trait Object: Sized + 'static {
 pub struct ObjectConfig<B> {
     header: Opaque<bindings::cp_object>,
     body: B,
+}
+
+// SAFETY: the opaque header accepts every bit pattern and needs no drop;
+// the body upholds the shared-memory contract, including its alignment.
+unsafe impl<B: ShmLayout> ShmLayout for ObjectConfig<B> {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Struct {
+        name: concat!(module_path!(), "::ObjectConfig"),
+        fields: &[
+            Field {
+                name: "header",
+                offset: offset_of!(Self, header),
+                ty: &Node::of::<Opaque<bindings::cp_object>>(Kind::C { name: "cp_object" }),
+            },
+            Field {
+                name: "body",
+                offset: offset_of!(Self, body),
+                ty: B::LAYOUT,
+            },
+        ],
+        args: &[B::LAYOUT],
+    });
 }
 
 impl<B> ObjectConfig<B> {

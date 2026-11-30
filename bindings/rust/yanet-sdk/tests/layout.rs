@@ -5,8 +5,8 @@
 use core::{assert_matches, sync::atomic::AtomicU64};
 
 use yanet_sdk::{
-    Counter, Decode, Join, LineAttr, Net4Attr, Object, ObjectCommitCx, ObjectCounter, ObjectLink, PerWorker,
-    PerWorkerSlice, PortAttr, Rules, ShmBox, ShmLayout, ShmSlice, Traffic,
+    Counter, Decode, Join, LineAttr, Net4Attr, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink,
+    PerWorker, PerWorkerSlice, PortAttr, Rules, ShmBox, ShmLayout, ShmSlice, Traffic,
     layout::{Kind, Node},
 };
 
@@ -59,6 +59,22 @@ fn fields(node: &Node) -> Vec<(&'static str, usize, usize)> {
         .iter()
         .map(|field| (field.name, field.offset, field.ty.size))
         .collect()
+}
+
+#[test]
+fn test_layout_object_root_describes_header_and_aligned_body() {
+    type Root = ObjectConfig<Outer>;
+    let node = Root::LAYOUT;
+    assert_eq!((size_of::<Root>(), align_of::<Root>()), (node.size, node.align));
+    let Kind::Struct { fields, args, .. } = node.kind else {
+        panic!("an object root is a struct");
+    };
+    assert_eq!(&[Outer::LAYOUT], args);
+    assert_eq!(2, fields.len());
+    assert_eq!(("header", 0), (fields[0].name, fields[0].offset));
+    assert_matches!(fields[0].ty.kind, Kind::C { name: "cp_object" });
+    assert_eq!(("body", Root::BODY_OFFSET), (fields[1].name, fields[1].offset));
+    assert_eq!(Outer::LAYOUT, fields[1].ty);
 }
 
 /// The byte ranges the members of an SDK field type take, in order.

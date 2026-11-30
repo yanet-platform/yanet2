@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use yanet_layout::Constant;
-use yanet_sdk::{Object, ShmLayout};
+use yanet_sdk::{Object, ObjectConfig, ShmLayout};
 use yanet_sdk_fixture::{
     Config, FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET,
     FIXTURE_MODE_FORWARD, FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER,
@@ -25,7 +25,7 @@ fn main() -> ExitCode {
             Config::LAYOUT,
             RouteFib::LAYOUT,
             StashConfig::LAYOUT,
-            StateConfig::LAYOUT,
+            ObjectConfig::<StateConfig>::LAYOUT,
             TallyConfig::LAYOUT,
             HostsConfig::LAYOUT,
         ],
