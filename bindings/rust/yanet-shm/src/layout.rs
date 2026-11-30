@@ -74,6 +74,8 @@ pub enum Kind {
         payload: usize,
         /// Variants, in declaration order.
         variants: &'static [Variant],
+        /// Layouts of its type arguments, which tell its instances apart.
+        args: &'static [&'static Node],
     },
     /// A field type of the SDK.
     Edge {

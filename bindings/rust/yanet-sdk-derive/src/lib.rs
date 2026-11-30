@@ -20,11 +20,15 @@ use syn::{DeriveInput, parse_macro_input};
 /// Padding is never read as data.
 ///
 /// Accepts a `#[repr(C)]` enum too, its tag's integer optionally named, as
-/// `#[repr(C, u8)]`: not generic, each variant with named fields or none,
-/// every field `ShmLayout`, with no drop glue. One variant's tag must be 0, so
+/// `#[repr(C, u8)]`: each variant with named fields or none, every field
+/// `ShmLayout`, with no drop glue. One variant's tag must be 0, so
 /// zeroed memory holds a value. Its tag is the one part of a shared-memory
 /// type not valid for every bit pattern: its producers write only the
 /// variants' tags, as the methods of its Go view do.
+///
+/// Enums may take type parameters, but no const parameters or lifetimes.
+/// Each type argument must have nonzero size. This is checked when its
+/// concrete `LAYOUT` is evaluated, without a runtime check.
 ///
 /// ```
 /// use yanet_sdk::ShmLayout;
@@ -211,19 +215,106 @@ mod doctests {
     /// ```
     struct BoolVariantFieldRefused;
 
-    /// A generic enum is refused.
+    /// Different variants may use different type arguments, or neither.
     ///
-    /// ```compile_fail
+    /// ```
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C, u8)]
+    /// enum Config<T, U> {
+    ///     Off,
+    ///     First { value: T },
+    ///     Second { value: U },
+    ///     Fixed { value: u32 },
+    /// }
+    ///
+    /// assert_eq!(Config::<u8, u64>::LAYOUT.size, 16);
+    /// assert_eq!(Config::<u32, u8>::LAYOUT.size, 8);
+    /// ```
+    struct GenericEnumAccepted;
+
+    /// A nonempty variant does not make a zero-sized type argument valid.
+    ///
+    /// ```compile_fail,E0080
+    /// use yanet_sdk::{ShmLayout, layout::Node};
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config<T> {
+    ///     Off,
+    ///     Value { count: u64, value: T },
+    /// }
+    ///
+    /// const _: &Node = Config::<()>::LAYOUT;
+    /// ```
+    struct GenericEnumZeroSizedRefused;
+
+    /// A generic enum cannot supply its own destructor, even before a
+    /// concrete layout is requested.
+    ///
+    /// ```compile_fail,E0119
     /// use yanet_sdk::ShmLayout;
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// enum Config<T> {
     ///     Off,
-    ///     Rate { value: T },
+    ///     Value { value: T },
+    /// }
+    ///
+    /// impl<T> Drop for Config<T> {
+    ///     fn drop(&mut self) {}
     /// }
     /// ```
-    struct GenericEnumRefused;
+    struct GenericEnumDropRefused;
+
+    /// Generic enum fields must remain shared-memory data.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::{ShmLayout, layout::Node};
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config<T> {
+    ///     Off,
+    ///     Value { value: T },
+    /// }
+    ///
+    /// const _: &Node = Config::<bool>::LAYOUT;
+    /// ```
+    struct GenericEnumNonLayoutRefused;
+
+    /// Worker fields constrain the implementation without adding bounds
+    /// to the enum declaration.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorkerSlice, ShmLayout, layout::Node};
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// enum Config<T> {
+    ///     Off,
+    ///     Values { slots: PerWorkerSlice<T> },
+    /// }
+    ///
+    /// const _: &Node = Config::<u64>::LAYOUT;
+    /// ```
+    struct GenericEnumWorkerFieldsAccepted;
+
+    /// A generic enum still needs a zero tag for zero-initialized storage.
+    ///
+    /// ```compile_fail,E0080
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C, u8)]
+    /// enum Config<T> {
+    ///     Off = 1,
+    ///     Value { value: T } = 2,
+    /// }
+    /// ```
+    struct GenericEnumWithoutZeroTagRefused;
 
     /// A union is refused.
     ///
