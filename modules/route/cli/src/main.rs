@@ -4,14 +4,14 @@ mod fib;
 
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, error::ErrorKind};
+use clap::{CommandFactory, Parser, error::ErrorKind as ClapErrorKind};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{LayeredChannel, Service},
     completion, display,
-    errors::Error,
+    errors::{Error, ErrorKind},
     output::{self, CommonFormat},
     yaml,
 };
@@ -52,27 +52,16 @@ pub struct Cmd {
 
 #[derive(Debug, Clone, Parser)]
 pub enum ModeCmd {
-    /// FIB (Forwarding Information Base) operations.
+    /// Manage FIB (Forwarding Information Base) configurations.
+    ///
+    /// With no subcommand, show the entries of the only FIB configuration.
     Fib(FibCmd),
-}
-
-impl ModeCmd {
-    fn action(&self) -> &'static str {
-        match self {
-            Self::Fib(cmd) => match &cmd.action {
-                FibAction::List => "list",
-                FibAction::Show(..) => "show",
-                FibAction::Update(..) => "update",
-                FibAction::Delete(..) => "delete",
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Parser)]
 pub struct FibCmd {
     #[clap(subcommand)]
-    pub action: FibAction,
+    pub action: Option<FibAction>,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -85,6 +74,17 @@ pub enum FibAction {
     Update(FibUpdateCmd),
     /// Delete a config.
     Delete(FibDeleteCmd),
+}
+
+impl FibAction {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Show(..) => "show",
+            Self::Update(..) => "update",
+            Self::Delete(..) => "delete",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -104,7 +104,7 @@ pub struct FibDeleteCmd {
     pub config_name: String,
 }
 
-#[derive(Debug, Clone, Parser)]
+#[derive(Debug, Clone, Default, Parser)]
 pub struct FibShowCmd {
     /// Show only IPv4 FIB entries.
     #[arg(long, short = '4', conflicts_with = "ipv6")]
@@ -112,9 +112,9 @@ pub struct FibShowCmd {
     /// Show only IPv6 FIB entries.
     #[arg(long, short = '6')]
     pub ipv6: bool,
-    /// Route config name.
+    /// Route config name (defaults to the only configuration).
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
-    pub config_name: String,
+    pub config_name: Option<String>,
     /// Show each range as the CIDR prefixes that cover it.
     #[arg(long)]
     pub cidr: bool,
@@ -138,31 +138,30 @@ fn config_candidates() -> Vec<CompletionCandidate> {
 }
 
 async fn run(cmd: Cmd) -> Result<(), Error> {
-    let action = cmd.mode.action();
+    let ModeCmd::Fib(fib) = cmd.mode;
+    let action = fib.action.unwrap_or_else(|| FibAction::Show(FibShowCmd::default()));
 
     // Prefixes are only a human rendering of the ranges: the JSON of show
     // always carries the wire ranges.
-    if let ModeCmd::Fib(FibCmd { action: FibAction::Show(show) }) = &cmd.mode
+    if let FibAction::Show(show) = &action
         && show.cidr
         && cmd.globals.format == CommonFormat::Json
     {
         Cmd::command()
             .error(
-                ErrorKind::ArgumentConflict,
+                ClapErrorKind::ArgumentConflict,
                 "--cidr cannot be used with '--format json', which always lists the ranges",
             )
             .exit();
     }
 
-    let mut service = Service::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
+    let mut service = Service::connect_for(&cmd.globals.connection, action.verb(), SERVICE_NAME, client).await?;
 
-    match cmd.mode {
-        ModeCmd::Fib(cmd) => match cmd.action {
-            FibAction::List => list_fibs(&mut service).await,
-            FibAction::Show(cmd) => show_fib(&mut service, cmd).await,
-            FibAction::Update(cmd) => update_fib(&mut service, cmd).await,
-            FibAction::Delete(cmd) => delete_fib(&mut service, cmd).await,
-        },
+    match action {
+        FibAction::List => list_fibs(&mut service).await,
+        FibAction::Show(cmd) => show_fib(&mut service, cmd).await,
+        FibAction::Update(cmd) => update_fib(&mut service, cmd).await,
+        FibAction::Delete(cmd) => delete_fib(&mut service, cmd).await,
     }
 }
 
@@ -204,18 +203,23 @@ async fn delete_fib(service: &mut RouteService, cmd: FibDeleteCmd) -> Result<(),
     Ok(())
 }
 
-async fn list_fibs(service: &mut RouteService) -> Result<(), Error> {
+async fn list_fib_names(service: &mut RouteService, verb: &'static str) -> Result<Vec<String>, Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary(verb, ListConfigsRequest {}, async |client, request| {
             client.list_configs(request).await
         })
         .await?;
+    Ok(response.configs)
+}
+
+async fn list_fibs(service: &mut RouteService) -> Result<(), Error> {
+    let names = list_fib_names(service, "list").await?;
 
     output::data(
-        || &response.configs,
+        || &names,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                &names,
                 format_args!("No FIB configurations found."),
                 format_args!("create one with 'yanet-cli-route fib update --name <name> <path>'"),
             )
@@ -225,8 +229,26 @@ async fn list_fibs(service: &mut RouteService) -> Result<(), Error> {
 }
 
 async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Error> {
+    let config_name = match cmd.config_name {
+        Some(name) => name,
+        None => match list_fib_names(service, "show").await?.as_slice() {
+            [name] => name.clone(),
+            [] => {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "show",
+                    service.endpoint(),
+                    "No FIB configurations found.",
+                ));
+            }
+            _ => {
+                return Err(Error::invalid_argument("show", service.endpoint(), "Multiple FIB configurations exist.")
+                    .with_hint("Run 'yanet-cli route fib list' and select one with 'yanet-cli route fib show --name <name>'."));
+            }
+        },
+    };
     let request = ShowFibRequest {
-        name: cmd.config_name.clone(),
+        name: config_name.clone(),
         ipv4_only: cmd.ipv4,
         ipv6_only: cmd.ipv6,
     };
@@ -235,7 +257,7 @@ async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Err
         .unary_with(
             "show",
             request,
-            service.not_found("show", &format!("config '{}'", cmd.config_name)),
+            service.not_found("show", &format!("config '{config_name}'")),
             async |client, request| client.show_fib(request).await,
         )
         .await?;
@@ -245,7 +267,7 @@ async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Err
         || &entries,
         || {
             if entries.is_empty() {
-                output::empty(format_args!("No FIB entries found for '{}'.", cmd.config_name));
+                output::empty(format_args!("No FIB entries found for '{config_name}'."));
                 return;
             }
 
