@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -91,7 +92,7 @@ var counterNames = slices.Sorted(maps.Keys(counterMappings))
 // exact tag naming anything outside a config's own reachable names leaves
 // that config with nothing to read — a module-level or foreign-config
 // counter can never surface under this family.
-func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) []*commonpb.Metric {
+func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
 	result := make([]*commonpb.Metric, 0)
 	for _, configName := range m.configs.Names() {
 		entry, ok := m.configs.Get(configName)
@@ -103,7 +104,11 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) []*comm
 			continue
 		}
 
-		for _, counter := range m.backend.NexthopCounters(configName, names) {
+		counters, err := m.backend.NexthopCounters(configName, names)
+		if err != nil {
+			return nil, fmt.Errorf("read nexthop counters of config %q: %w", configName, err)
+		}
+		for _, counter := range counters {
 			var packets, bytes uint64
 			for _, instance := range counter.Values {
 				if len(instance) > 0 {
@@ -130,7 +135,7 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) []*comm
 		}
 	}
 
-	return result
+	return result, nil
 }
 
 // collectDataplaneMetrics gathers the module-level packet and byte counters
@@ -142,15 +147,19 @@ func (m *RouteService) collectNexthopMetrics(tags []*commonpb.MetricTag) []*comm
 // disappears and reappears breaks rate() in Prometheus, and the empty
 // route list counters are invariant canaries expected to read zero
 // forever, which only works if they are visible.
-func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) []*commonpb.Metric {
+func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
 	names, read := metrics.Query(tags, metrics.WithStructuralCounters(counterNames))
 	if !read {
-		return []*commonpb.Metric{}
+		return []*commonpb.Metric{}, nil
 	}
 
 	result := make([]*commonpb.Metric, 0)
 	for _, configName := range m.configs.Names() {
-		for _, counter := range m.backend.ModuleCounters(configName, names) {
+		counters, err := m.backend.ModuleCounters(configName, names)
+		if err != nil {
+			return nil, fmt.Errorf("read counters of config %q: %w", configName, err)
+		}
+		for _, counter := range counters {
 			mapping, ok := counterMappings[counter.Name]
 			if !ok {
 				continue
@@ -185,5 +194,5 @@ func (m *RouteService) collectDataplaneMetrics(tags []*commonpb.MetricTag) []*co
 		}
 	}
 
-	return result
+	return result, nil
 }

@@ -201,8 +201,12 @@ type fakeBackend struct {
 	deleteFIBCalls    []string
 
 	counters []route.CounterView
+	// countersErr fails ModuleCounters.
+	countersErr error
 	// nexthopCounters backs NexthopCounters, the per-nexthop read.
 	nexthopCounters []route.CounterView
+	// nexthopCountersErr fails NexthopCounters.
+	nexthopCountersErr error
 	// queries records the counterNames argument of every ModuleCounters
 	// call, in call order.
 	queries [][]string
@@ -405,20 +409,20 @@ func (m *fakeBackend) DumpFIB(name string) ([]croute.FIBEntry, error) {
 	return m.dumpEntries[name], nil
 }
 
-func (m *fakeBackend) ModuleCounters(name string, counterNames []string) []route.CounterView {
+func (m *fakeBackend) ModuleCounters(name string, counterNames []string) ([]route.CounterView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.queries = append(m.queries, append([]string(nil), counterNames...))
-	return m.counters
+	return m.counters, m.countersErr
 }
 
-func (m *fakeBackend) NexthopCounters(name string, counterNames []string) []route.CounterView {
+func (m *fakeBackend) NexthopCounters(name string, counterNames []string) ([]route.CounterView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.nexthopQueries = append(m.nexthopQueries, append([]string(nil), counterNames...))
-	return m.nexthopCounters
+	return m.nexthopCounters, m.nexthopCountersErr
 }
 
 // newServiceWithConfig returns a service holding a single applied config
@@ -1036,6 +1040,37 @@ func TestNexthopMetricsSumWorkerInstances(t *testing.T) {
 
 	bytes := requireMetric(t, all, "route_nexthop_bytes", wantLabels)
 	require.Equal(t, uint64(300), bytes.GetCounter())
+}
+
+// Test_RouteService_Metrics_ReportsFailedCounterRead verifies that a scrape
+// whose module or nexthop counters cannot be read fails with that error
+// instead of reporting the counters as absent.
+func Test_RouteService_Metrics_ReportsFailedCounterRead(t *testing.T) {
+	errUnreadable := errors.New("topology unreadable")
+	cases := []struct {
+		name string
+		fail func(backend *fakeBackend)
+	}{
+		{name: "module counters", fail: func(backend *fakeBackend) { backend.countersErr = errUnreadable }},
+		{name: "nexthop counters", fail: func(backend *fakeBackend) { backend.nexthopCountersErr = errUnreadable }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newFakeBackend()
+			service := route.NewRouteService(backend)
+			entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
+			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+				ModuleName: "cfg",
+				Entries:    []*routepb.FIBEntry{entry},
+			})
+			require.NoError(t, err)
+			tc.fail(backend)
+
+			_, err = service.Metrics()
+
+			require.ErrorIs(t, err, errUnreadable)
+		})
+	}
 }
 
 // TestNexthopMetricsExactTagNeverReadsForeignCounter verifies that an exact

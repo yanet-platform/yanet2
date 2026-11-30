@@ -22,6 +22,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // ModuleConfig is a Go wrapper around a C cp_module pointer, representing a
@@ -193,6 +194,26 @@ func ValidateDeviceName(name string) error {
 type Agent struct {
 	name string
 	ptr  *C.struct_agent
+	// shm is the mapping the agent was attached through, serving the
+	// dataplane instance of the index.
+	shm         *SharedMemory
+	instanceIdx uint32
+}
+
+// NativeInstance returns the native view of the dataplane instance the
+// agent serves, read through the mapping it was attached through, for
+// the native control plane to pin generations of.
+//
+// The view stays valid while that mapping is attached.
+func (m *Agent) NativeInstance() (*zone.Instance, error) {
+	storage, err := m.shm.Storage()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the storage of agent %q: %w", m.name, err)
+	}
+	if int(m.instanceIdx) >= len(storage.Instances) {
+		return nil, fmt.Errorf("agent %q serves instance %d, the storage holds %d", m.name, m.instanceIdx, len(storage.Instances))
+	}
+	return storage.Instances[m.instanceIdx], nil
 }
 
 // BlockAllocatorFreeSize returns the total free memory in the agent's block

@@ -97,12 +97,14 @@ type Backend interface {
 	// wraps ffi.ErrNotFound when the config is not published.
 	DumpFIB(name string) ([]croute.FIBEntry, error)
 	// ModuleCounters reads the named counters back from every position
-	// at which the named config is installed.
-	ModuleCounters(name string, counterNames []string) []CounterView
+	// at which the named config is installed. The error reports a
+	// topology that cannot be read.
+	ModuleCounters(name string, counterNames []string) ([]CounterView, error)
 	// NexthopCounters reads the named per-nexthop counters, which the
 	// module counts on its link to the table object, from every position
-	// at which the named config is installed.
-	NexthopCounters(name string, counterNames []string) []CounterView
+	// at which the named config is installed. The error reports a
+	// topology that cannot be read.
+	NexthopCounters(name string, counterNames []string) ([]CounterView, error)
 }
 
 // ErrTooManyNexthops reports a FIB that resolves to more distinct hardware
@@ -274,13 +276,13 @@ func (m *backend) DeleteFIB(name string) error {
 	return m.agent.DeleteObject(fibObjectType, name)
 }
 
-func (m *backend) ModuleCounters(name string, counterNames []string) []CounterView {
+func (m *backend) ModuleCounters(name string, counterNames []string) ([]CounterView, error) {
 	return m.counters(name, counterNames, func(d, p, f, c, mt, mn string, q []string) []ffi.CounterInfo {
 		return m.agent.DPConfig().ModuleCounters(d, p, f, c, mt, mn, q)
 	})
 }
 
-func (m *backend) NexthopCounters(name string, counterNames []string) []CounterView {
+func (m *backend) NexthopCounters(name string, counterNames []string) ([]CounterView, error) {
 	return m.counters(name, counterNames, func(d, p, f, c, mt, mn string, q []string) []ffi.CounterInfo {
 		infos, err := m.agent.DPConfig().ModuleObjectLinkCounters(d, p, f, c, mt, mn, fibObjectType, name, q)
 		if err != nil {
@@ -292,15 +294,26 @@ func (m *backend) NexthopCounters(name string, counterNames []string) []CounterV
 
 // counters reads the selected counters from every position at which the
 // named config is installed, through the supplied per-position read.
+//
+// The positions come from one pinned generation; a storage or generation
+// that cannot be read fails the read.
 func (m *backend) counters(
 	name string,
 	counterNames []string,
 	read func(string, string, string, string, string, string, []string) []ffi.CounterInfo,
-) []CounterView {
-	dpConfig := m.agent.DPConfig()
+) ([]CounterView, error) {
+	instance, err := m.agent.NativeInstance()
+	if err != nil {
+		return nil, err
+	}
+	gen, err := instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer gen.Release()
 
 	var views []CounterView
-	for pos := range dpConfig.AllModulePositions(moduleType) {
+	for pos := range gen.ModulePositions(moduleType) {
 		if pos.ModuleName != name {
 			continue
 		}
@@ -326,7 +339,7 @@ func (m *backend) counters(
 		}
 	}
 
-	return views
+	return views, nil
 }
 
 // HardwareRoute is the dataplane's Layer 2 forwarding identity.
