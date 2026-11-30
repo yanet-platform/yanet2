@@ -23,15 +23,13 @@ use crate::{
     rel::{RelPtr, ShmBox, ShmSlice},
 };
 
-/// Largest alignment a shared-memory type may require.
+/// Largest alignment a shared-memory type may require: a cache line.
 ///
-/// The block allocator aligns a block to at least the smaller of this and its
-/// size rounded up to a power of two, so a type aligned to at most this is
-/// aligned in any block of at least its size.
-///
-/// C's `MEMORY_BLOCK_MAX_ALIGN` (`common/memory_block.h`); blocks are
-/// naturally aligned up to the 2 MiB hugepage. This crate has no C, so
-/// `yanet-sys` asserts the two are equal.
+/// The block allocator aligns a block to its size rounded up to a power of
+/// two, up to the 2 MiB hugepage, so a type aligned to at most this is
+/// aligned in any block of at least its size. C's `MEMORY_BLOCK_MAX_ALIGN`
+/// (`common/memory_block.h`); this crate has no C, so `yanet-sys` asserts
+/// the two are equal.
 #[doc(alias = "MEMORY_BLOCK_MAX_ALIGN")]
 pub const MAX_ALIGN: usize = 64;
 

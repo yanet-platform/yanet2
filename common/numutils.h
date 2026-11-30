@@ -49,5 +49,3 @@ static inline uint64_t
 next_divisible_pow2(uint64_t n, uint64_t pow2) {
 	return (n + (pow2 - 1)) & ~(pow2 - 1);
 }
-
-#define ALIGN_DOWN_POW2(x) (1UL << (63 - __builtin_clzl(x)))

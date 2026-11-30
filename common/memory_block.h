@@ -11,6 +11,11 @@
 #include "memory_address.h"
 #include "memory_block_stats.h"
 
+// The largest alignment a type kept in shared memory may require: a cache
+// line.
+//
+// A block is aligned to its size rounded up to a power of two, up to the
+// hugepage, so such a type is aligned in any block of at least its size.
 #define MEMORY_BLOCK_MAX_ALIGN 64
 
 #define MEMORY_BLOCK_ALLOCATOR_MIN_BITS 3

@@ -471,10 +471,17 @@ unsafe impl<O: Object> ShmLayout for ObjectLink<O> {
 /// block of whole lines holds them from its start.
 const SLOT_LINE: usize = 128;
 
-/// The first 128-byte line at or after the address.
+/// The start of a slot or region block of `T` at the given address, which
+/// starts on a line since the block holds whole lines.
+///
+/// A zero-sized `T` takes no block, so its address need not be on a line.
 #[inline(always)]
-const fn next_line(addr: usize) -> usize {
-    addr.wrapping_add(SLOT_LINE - 1) & !(SLOT_LINE - 1)
+const fn line_start<T>(block: usize) -> usize {
+    debug_assert!(
+        size_of::<T>() == 0 || block.is_multiple_of(SLOT_LINE),
+        "per-worker block off a 128-byte line"
+    );
+    block
 }
 
 /// One value of `T` per dataplane worker; the control plane builds every slot
@@ -519,11 +526,11 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     }
 
     /// Address of the first slot of the slot block at the given address:
-    /// the next 128-byte line.
+    /// the block's start.
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_slot(block: usize) -> usize {
-        next_line(block)
+        line_start::<T>(block)
     }
 
     /// Number of slots, one per worker.
@@ -907,11 +914,11 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     }
 
     /// Address of the first value of the region block at the given address:
-    /// the next 128-byte line.
+    /// the block's start.
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_element(block: usize) -> usize {
-        next_line(block)
+        line_start::<T>(block)
     }
 
     /// Number of regions, one per worker.
