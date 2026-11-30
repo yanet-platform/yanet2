@@ -1,16 +1,36 @@
 package functional
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
+
+// cmpOpts returns the options to compare a packet received in reply to one
+// sent over IPv6 with the one expected.
+//
+// A translation to IPv4 takes its identification from the translator's
+// counter, which differs from run to run, and the checksum of its IPv4
+// header follows the identification: both are left out of the comparison,
+// the checksum being checked to be valid first.
+func cmpOpts(t *testing.T, sent, received gopacket.Packet) []cmp.Option {
+	t.Helper()
+	ipv4, ok := received.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+	if !ok || sent.Layer(layers.LayerTypeIPv6) == nil {
+		return framework.CmpStdOpts
+	}
+	_, verified := ipv4.VerifyChecksum()
+	require.True(t, verified.Valid, "the header checksum of the packet translated to IPv4")
+	return append(slices.Clone(framework.CmpStdOpts), cmpopts.IgnoreFields(layers.IPv4{}, "Id", "Checksum"))
+}
 
 // TestTest_009_nat64stateless verifies that stateless NAT64 translates TCP
 // and ICMP traffic in both directions for the configured prefix and mapping.
@@ -102,7 +122,7 @@ func TestTest_009_nat64stateless(t *testing.T) {
 			for idx, expectedPkt := range expectedPackets {
 				actualPkt := receivedPackets[idx]
 
-				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), framework.CmpStdOpts...)
+				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), cmpOpts(t, sendPackets[idx], actualPkt)...)
 				require.Emptyf(t, diff, "Packet layers mismatch for index %d", idx)
 			}
 		})
@@ -151,7 +171,7 @@ func TestTest_009_nat64stateless(t *testing.T) {
 			for idx, expectedPkt := range expectedPackets {
 				actualPkt := receivedPackets[idx]
 
-				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), framework.CmpStdOpts...)
+				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), cmpOpts(t, sendPackets[idx], actualPkt)...)
 				require.Emptyf(t, diff, "Packet layers mismatch for index %d", idx)
 			}
 		})
@@ -200,7 +220,7 @@ func TestTest_009_nat64stateless(t *testing.T) {
 			for idx, expectedPkt := range expectedPackets {
 				actualPkt := receivedPackets[idx]
 
-				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), framework.CmpStdOpts...)
+				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), cmpOpts(t, sendPackets[idx], actualPkt)...)
 				require.Emptyf(t, diff, "Packet layers mismatch for index %d", idx)
 			}
 		})
@@ -249,7 +269,7 @@ func TestTest_009_nat64stateless(t *testing.T) {
 			for idx, expectedPkt := range expectedPackets {
 				actualPkt := receivedPackets[idx]
 
-				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), framework.CmpStdOpts...)
+				diff := cmp.Diff(expectedPkt.Layers(), actualPkt.Layers(), cmpOpts(t, sendPackets[idx], actualPkt)...)
 				require.Emptyf(t, diff, "Packet layers mismatch for index %d", idx)
 			}
 		})

@@ -17,6 +17,9 @@
 
 static struct fuzzing_params fuzz_params = {0};
 
+// The module's state of the one execution context that runs the target.
+static struct nat64_prepared fuzz_prepared;
+
 // The IPv6 prefix 2001:db8::/96 the mappings synthesize addresses in.
 static const uint8_t fuzz_prefix[12] = {0x20, 0x01, 0x0d, 0xb8};
 
@@ -126,6 +129,11 @@ fuzz_setup() {
 	    ) != 0) {
 		return EXIT_FAILURE;
 	}
+
+	// Place the context's state where the module's handler finds it.
+	memset(&fuzz_prepared, 0, sizeof(fuzz_prepared));
+	SET_OFFSET_OF(&fuzz_params.module_ectx.module_prepared, &fuzz_prepared);
+	fuzz_params.module_ectx.abs_module_prepared = &fuzz_prepared;
 
 	return nat64_fuzz_config(&fuzz_params.cp_module);
 }
