@@ -25,16 +25,7 @@ cgo_packages += {
     'libraries': [lib_logging],
   },
   'controlplane/ffi': {
-    'libraries': [lib_dev_plain_api, lib_dev_vlan_api, lib_agent_counters],
-  },
-  'devices/plain/bindings/go/cplain': {
-    'libraries': [lib_dev_plain_api],
-  },
-  'devices/trafgen/bindings/go/ctrafgen': {
-    'libraries': [lib_dev_trafgen_api],
-  },
-  'devices/vlan/bindings/go/cvlan': {
-    'libraries': [lib_dev_vlan_api],
+    'libraries': [lib_agent_cp, lib_agent_counters],
   },
   'modules/blackhole/bindings/go/cblackhole': {
     'libraries': [lib_blackhole_cp],
