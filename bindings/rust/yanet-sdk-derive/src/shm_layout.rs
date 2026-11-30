@@ -36,19 +36,26 @@ fn check_repr(input: &DeriveInput) -> syn::Result<Vec<LitInt>> {
     }
 }
 
-/// Implementation generics requiring `ShmLayout` for every type parameter.
+/// Implementation generics with inherited and layout bounds in one where
+/// clause.
 ///
 /// Shared memory holds only `'static` data, so a lifetime is refused.
 fn bind_generics(generics: &Generics, p: &TokenStream) -> syn::Result<Generics> {
     let mut bound = generics.clone();
-    for param in &generics.params {
+    let Generics { params, where_clause, .. } = &mut bound;
+    for param in params {
         match param {
             GenericParam::Type(ty) => {
                 let ident = &ty.ident;
-                bound
-                    .make_where_clause()
+                let mut bounds = core::mem::take(&mut ty.bounds);
+                bounds.push(syn::parse_quote!(#p::ShmLayout));
+                where_clause
+                    .get_or_insert_with(|| syn::WhereClause {
+                        where_token: Default::default(),
+                        predicates: Default::default(),
+                    })
                     .predicates
-                    .push(syn::parse_quote!(#ident: #p::ShmLayout));
+                    .push(syn::parse_quote!(#ident: #bounds));
             }
             GenericParam::Const(_) => {}
             GenericParam::Lifetime(lifetime) => {
