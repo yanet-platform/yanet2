@@ -111,8 +111,8 @@ A snapshot takes the allocator lock for a bounded scan of its pool
 counters, without walking free lists or allocating from shared memory.
 The total, largest block and all class counts describe the same instant
 within one allocator; different allocators are sampled independently.
-Sizes are internal block sizes, including allocator rounding and ASan red
-zones when enabled, rather than maximum usable payload sizes.
+Sizes are block sizes: a free block of size `B` serves any request up to
+`B`.
 
 For a valid request rounded to a block size `B`, `free_bytes >= B` with
 `largest_free_block_bytes < B` identifies insufficient large blocks

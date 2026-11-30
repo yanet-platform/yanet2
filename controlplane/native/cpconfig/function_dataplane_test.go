@@ -179,9 +179,8 @@ var buildPlace = regexp.MustCompile(
 // unless it stops at every one of the places.
 //
 // An update that runs out of memory must leave the shared state as it
-// found it. A budget may also carry the update through: the contexts'
-// sizes differ between release and sanitizer builds, so the budgets past
-// the update's own requests overlap to stop it in each worker of both.
+// found it. A budget may also carry the update through: the budgets past
+// the update's own requests overlap to stop it in each worker.
 func requireExhaustionLeavesAsFound(
 	t *testing.T,
 	fixture func(t testing.TB) *publishedFixture,
@@ -219,8 +218,7 @@ func requireExhaustionLeavesAsFound(
 }
 
 // contextTails are the further requests that carry a build into the
-// workers' contexts and stop it in each of them, in release and sanitizer
-// builds alike.
+// workers' contexts and stop it in each of them.
 var contextTails = [][]uintptr{
 	{32 * kilobyte},
 	{64 * kilobyte},

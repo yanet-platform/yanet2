@@ -155,8 +155,8 @@ func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T
 // Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry verifies that
 // counter allocation failures leave a smaller configuration compilable.
 func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
-	// Recovery compiles need sanitizer headroom, while the full ruleset
-	// must still exhaust counter storage.
+	// The agent fits the recovery compiles, while the full ruleset must
+	// still exhaust counter storage.
 	h, agent, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
 	owner := h.NativeAgent(t, agent)
 	rules := make([]aclshm.ACLRule, 16384)
@@ -440,7 +440,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
 	// A round holds two published and two compiling configs, which the
-	// production default agent memory fits even with sanitizer red zones.
+	// production default agent memory fits.
 	h, agent, backend := setupACLHarnessSized(t, []string{"port0"}, 128*datasize.MB, 64*datasize.MB)
 	svc := acl.NewACLService(backend)
 

@@ -11,8 +11,8 @@ if yanet_go_binaries
   custom_target(
       'yanet-controlplane',
       output: 'yanet-controlplane',
-      # The native Go allocator shares free lists with the C one, so its red
-      # zones must match: an AddressSanitizer build builds it with -asan.
+      # The native Go allocator shares free lists with the C one, so it must
+      # poison blocks as C does: an AddressSanitizer build builds it with -asan.
       command: [
           go,
           'build',

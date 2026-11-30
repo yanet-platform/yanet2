@@ -52,10 +52,6 @@
 #define DP_ZONE_SIZE (1 << 20)
 #define CP_ZONE_SIZE (24 << 20)
 #define SEGMENT_SIZE (DP_ZONE_SIZE + CP_ZONE_SIZE)
-// Keep the arena request below the allocator's 16 MiB pool boundary: the
-// sanitizer build pads every request into the next power-of-two size class,
-// and a 16 MiB request would then need a 32 MiB block that this segment can
-// never hold.
 #define AGENT_MEMORY (8 << 20)
 
 #define DEFAULT_HEADROOM 128

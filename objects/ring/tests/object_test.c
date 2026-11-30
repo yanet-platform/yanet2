@@ -38,9 +38,7 @@
 // The aligned allocation rounds the array start and each entry size up.
 //
 // Both go up to the requested alignment, and the matching free restores the
-// arena. A buddy block is always aligned to at least its own size. So only
-// the ASan red zone can shift the raw block off the alignment. The checks
-// hold in both cases.
+// arena. The checks do not rely on the alignment of the raw block.
 static int
 run_ring_object_align_alloc_test(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -111,8 +109,7 @@ run_ring_object_align_alloc_test(struct yanet_shm *shm) {
 
 // Smallest power of two above the allocator's largest block.
 //
-// It is a too-big capacity that is still a power of two. This holds with
-// or without ASan, whose red zones lower the largest block.
+// It is a too-big capacity that is still a power of two.
 static uint32_t
 oversize_capacity(void) {
 	uint64_t capacity = next_power_of_two(

@@ -911,7 +911,7 @@ main(void) {
 	const char *objs_to_load[] = {RING_OBJECT_TYPE};
 	const char *modules[] = {"pdump"};
 	struct dataplane_ut_config cfg = {
-		// Detached agents retain arenas; allow for sanitizer red zones.
+		// Detached agents retain arenas.
 		.cp_memory = 1u << 28,
 		.dp_memory = 1u << 20,
 		.worker_count = 2,

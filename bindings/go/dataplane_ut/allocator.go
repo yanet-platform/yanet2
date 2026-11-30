@@ -10,8 +10,8 @@ package dataplaneut
 // Takes one block of the size from the agent's allocator, counts the bytes of
 // its payload that differ from fill, and returns the block.
 //
-// The first word of the payload is skipped: without ASan it is the word the
-// allocator linked the free block through. Returns -1 when no block serves.
+// The first word of the payload is skipped: it is the word the allocator
+// linked the free block through. Returns -1 when no block serves.
 static int64_t
 dataplane_ut_alloc_probe_fill(struct agent *agent, uint64_t size, uint8_t fill) {
 	struct block_allocator *allocator = &agent->block_allocator;

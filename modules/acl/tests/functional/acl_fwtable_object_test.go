@@ -355,7 +355,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 
 	// The fwstate agent holds two small maps at most, so a quarter of the
 	// ACL agent's arena leaves the control-plane zone room for both
-	// arenas, red zones included under the sanitizers.
+	// arenas.
 	fwstateAgent, err := h.SharedMemory().AgentAttach("fwstate", 0, aclMemSize/4)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fwstateAgent.CleanUp() })

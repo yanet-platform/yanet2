@@ -23,9 +23,9 @@
  *
  * ## Architecture
  * The big_array splits a large logical array into multiple subarrays. All
- * subarrays except the last have the largest power-of-two size that fits one
- * allocator block (typically 64MB, 32MB under AddressSanitizer). The last
- * subarray is allocated with only the remaining size to avoid wasting memory.
+ * subarrays except the last have the size of the largest allocator block
+ * (64MB). The last subarray is allocated with only the remaining
+ * size to avoid wasting memory.
  * The implementation uses bit manipulation to efficiently calculate which
  * subarray contains a given index and the offset within that subarray.
  *

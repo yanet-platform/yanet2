@@ -17,9 +17,6 @@
 
 // Forward module filter compilation needs more memory than the default 1 MB
 // arena.
-//
-// ASAN redzones inflate allocations significantly, so 16 MB is needed for
-// fuzzing builds.
 #define FORWARD_EXTRA_ARENA_SIZE (16 << 20)
 
 // The fuzzed configuration holds one rule per filter: l2, IPv4 and IPv6.
