@@ -161,6 +161,8 @@ and a root that reaches no view fail generation.
 fixtures are on (see the `sdkfixture` package for what it writes). Views for
 arm64 come from `make native-layout` in a build directory configured on arm64.
 
+`PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
+
 ## Worker counter cells
 
 Counter layouts use typed worker-local `Cell<u64>` storage: one cell for
