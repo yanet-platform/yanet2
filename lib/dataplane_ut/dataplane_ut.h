@@ -317,6 +317,21 @@ dataplane_ut_limit_headroom(
 	struct packet_list *list, const uint16_t *headroom, size_t count
 );
 
+// Bytes a handler can still append to the first segment of the packet.
+uint16_t
+dataplane_ut_tailroom(const struct packet *packet);
+
+// Bytes of the allocation that hold nothing behind the first segment's buffer
+// of a packet just built from segments: zero when the buffer ends where the
+// allocation does.
+//
+// Only such a packet may be read: its mbuf starts an allocation, which no mbuf
+// of the pool does, and the allocator is asked for the size of the block.
+// Exact under AddressSanitizer, which sizes an allocation as asked; the libc
+// allocator rounds the size up, and so many bytes more are reported here.
+uint16_t
+dataplane_ut_buffer_slack(const struct packet *packet);
+
 // Install one named empty pipeline, forcing a generation switch.
 //
 // Returns 0 on success. The switch runs synchronously under the harness

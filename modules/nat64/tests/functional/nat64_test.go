@@ -56,8 +56,9 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 }
 
 // newNAT64Harness returns a one-worker harness of port0 with an agent
-// attached and nothing published.
-func newNAT64Harness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
+// attached and nothing published, the translator, the forward sink and the
+// modules given loaded.
+func newNAT64Harness(t *testing.T, modules ...string) (*dataplaneut.Harness, *ffi.Agent) {
 	t.Helper()
 
 	h, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -65,7 +66,7 @@ func newNAT64Harness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 		DPMemory:      uint64(nat64DPSize),
 		WorkerCount:   1,
 		Devices:       []string{"port0"},
-		Modules:       []string{"nat64", "forward"},
+		Modules:       append([]string{"nat64", "forward"}, modules...),
 		DevicesToLoad: []string{"plain"},
 	})
 	require.NoError(t, err)
@@ -94,7 +95,8 @@ func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Ag
 	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
 }
 
-func wireNAT64Pipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string) {
+// The stages given run between the translator and the sink.
+func wireNAT64Pipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string, stages ...ffi.ChainModuleConfig) {
 	t.Helper()
 
 	sinkName := name + "-sink"
@@ -124,10 +126,11 @@ func wireNAT64Pipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, n
 			Weight: 1,
 			Chain: ffi.ChainConfig{
 				Name: name + "_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: append([]ffi.ChainModuleConfig{
 					{Type: "nat64", Name: name},
-					{Type: "forward", Name: sinkName},
-				},
+				}, append(slices.Clone(stages),
+					ffi.ChainModuleConfig{Type: "forward", Name: sinkName},
+				)...),
 			},
 		}},
 	}))
@@ -1194,21 +1197,47 @@ func Test_NAT64_ICMPv6EmbeddedUDPTruncatedCountedMalformed(t *testing.T) {
 	require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
 }
 
-// Test_NAT64_ICMPv6EmbeddedTCPTruncatedCountedMalformed verifies that
-// a twelve-byte embedded TCP header is dropped and counted as malformed.
-func Test_NAT64_ICMPv6EmbeddedTCPTruncatedCountedMalformed(t *testing.T) {
+// Test_NAT64_ICMPv6EmbeddedTCPCutShortTranslated verifies that an embedded
+// IPv6 packet quoting twelve bytes of a TCP header is forwarded with the
+// partial header carried over.
+//
+// A router quotes the start of the offending segment, so the quote ends
+// inside the TCP header. The quoted IPv4 header reports the whole segment and
+// the quoted bytes stay as they are: the quote holds neither the checksum
+// field nor the segment it covers.
+func Test_NAT64_ICMPv6EmbeddedTCPCutShortTranslated(t *testing.T) {
 	harness, _ := setupNAT64EmbeddedHarness(t)
 
-	embedded := putIPv6(nil, 12, layers.IPProtocolTCP, nat64EmbeddedMappings[0].IPv6.As16(), nat64EmbeddedMappings[1].IPv6.As16())
-	embedded = append(embedded, make([]byte, 12)...)
-	require.Len(t, embedded, 52)
+	// Ports, sequence number, acknowledgement number and the first byte
+	// of the data offset of a 1480-byte segment.
+	tcpPrefix := []byte{
+		0x01, 0xbb, 0xc3, 0x50,
+		0x11, 0x22, 0x33, 0x44,
+		0x55, 0x66, 0x77, 0x88,
+	}
+	embedded := putIPv6(nil, 1480, layers.IPProtocolTCP, nat64Synthesized(nat64EmbeddedOuterIPv4), nat64EmbeddedMappings[0].IPv6.As16())
+	embedded = append(embedded, tcpPrefix...)
 
 	packet := putICMPv6Error(nil, embedded)
 	result := runNAT64RawPacket(t, harness, packet)
 
-	require.Empty(t, result.Output, "truncated embedded TCP header must not be forwarded")
-	require.Len(t, result.Drop, 1, "expected a drop for the truncated embedded TCP header")
-	require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
+	require.Len(t, result.Output, 1, "expected the translated ICMPv4 error to be forwarded")
+	require.Empty(t, result.Drop, "a cut-short embedded TCP header must not drop")
+	require.EqualValues(t, 0, readNAT64MalformedPackets(t, harness))
+
+	// The translated embedded IPv4 header follows ether(14) + ipv4(20) +
+	// icmp(8) in the output packet, the quoted TCP bytes follow it.
+	const embeddedIPv4Offset = 14 + 20 + 8
+	output := result.Output[0]
+	require.GreaterOrEqual(t, len(output), embeddedIPv4Offset+20+len(tcpPrefix))
+
+	embeddedIPv4 := output[embeddedIPv4Offset : embeddedIPv4Offset+20]
+	require.EqualValues(t, 1500, binary.BigEndian.Uint16(embeddedIPv4[2:4]), "translated embedded IPv4 total length is wrong")
+	require.EqualValues(t, layers.IPProtocolTCP, embeddedIPv4[9], "translated embedded IPv4 protocol is wrong")
+	require.Equal(t, nat64EmbeddedOuterIPv4[:], embeddedIPv4[12:16], "translated embedded IPv4 source is wrong")
+	hostIPv4 := nat64EmbeddedMappings[0].IPv4.As4()
+	require.Equal(t, hostIPv4[:], embeddedIPv4[16:20], "translated embedded IPv4 destination is wrong")
+	require.Equal(t, tcpPrefix, output[embeddedIPv4Offset+20:embeddedIPv4Offset+20+len(tcpPrefix)], "quoted TCP header bytes were changed")
 }
 
 // Test_NAT64_ICMPv6EmbeddedExtFragTranslated verifies that complete
@@ -1257,17 +1286,14 @@ func Test_NAT64_ICMPv6EmbeddedExtFragTranslated(t *testing.T) {
 	require.GreaterOrEqual(t, len(output), embeddedIPv4Offset+20)
 
 	embeddedIPv4 := output[embeddedIPv4Offset : embeddedIPv4Offset+20]
-	packetID := binary.BigEndian.Uint16(embeddedIPv4[4:6])
-	fragmentOffset := binary.BigEndian.Uint16(embeddedIPv4[6:8])
 
-	// These expectations preserve existing fragment-encoding deviations during
-	// the harness migration.
-	//
-	// Identification narrowing retains the high-order half, and the offset uses
-	// bytes instead of eight-octet units. Correcting either protocol deviation is
-	// a separate behavior change and must update these expectations.
-	require.EqualValues(t, 0x1234, packetID, "translated embedded Fragment identification is wrong")
-	require.EqualValues(t, (2<<3)|0x2000, fragmentOffset, "translated embedded Fragment offset is wrong")
+	// The quoted packet loses its two extension headers; the IPv4
+	// identification is the low-order half of the IPv6 one, and the
+	// fragment offset keeps its eight-octet units next to the
+	// more-fragments flag.
+	require.EqualValues(t, 28, binary.BigEndian.Uint16(embeddedIPv4[2:4]), "translated embedded IPv4 total length is wrong")
+	require.EqualValues(t, 0x5678, binary.BigEndian.Uint16(embeddedIPv4[4:6]), "translated embedded Fragment identification is wrong")
+	require.EqualValues(t, 2|0x2000, binary.BigEndian.Uint16(embeddedIPv4[6:8]), "translated embedded Fragment offset is wrong")
 }
 
 // Test_NAT64_MalformedDiagnosticFollowsPublishedConfig verifies that replacing
@@ -2336,45 +2362,10 @@ func quotedHeader6(nextHeader layers.IPProtocol, payloadLength uint16) *layers.I
 	return header
 }
 
-// Test_NAT64_DropsQuotedPacketsLongerThanTheFrame verifies that an ICMP
-// error quoting a packet whose declared length, translated, would overrun
-// the frame is dropped without counting as malformed.
-//
-// The uncounted drop tells the check of the declared length from the
-// counting guards of missing headers.
-func Test_NAT64_DropsQuotedPacketsLongerThanTheFrame(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		frame func(t *testing.T) []byte
-	}{
-		{
-			name: "ipv6 quoting a tcp packet of 1000 bytes",
-			frame: func(t *testing.T) []byte {
-				return quotingFrame6(t, serializeAsSet(t, quotedHeader6(layers.IPProtocolTCP, 1000), tcpSyn()))
-			},
-		},
-		{
-			name: "ipv4 quoting an icmp packet of 1000 bytes",
-			frame: func(t *testing.T) []byte {
-				return quotingFrame4(t, serializeAsSet(t,
-					quotedHeader4(layers.IPProtocolICMPv4, 1000), echo4(layers.ICMPv4TypeEchoRequest, 1, 1),
-				))
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			harness, _ := setupNAT64EmbeddedHarness(t)
-
-			requireDropped(t, harness, tc.frame(t))
-			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
-		})
-	}
-}
-
 // Test_NAT64_BoundsQuotedPackets verifies that an ICMP error whose quoted
-// packet lacks the header its protocol announces is dropped as malformed,
-// while one quoting a packet whose protocol has no header to translate
-// still translates.
+// packet holds nothing of the transport header its protocol announces is
+// dropped as malformed, while one quoting a cut-short transport header, or a
+// packet whose protocol has no header to translate, still translates.
 //
 // The quoted headers lie in the frame, so each guard is reached through
 // real parsing, and the count tells a guard's drop from any other.
@@ -2400,7 +2391,8 @@ func Test_NAT64_BoundsQuotedPackets(t *testing.T) {
 			quoted: func(t *testing.T) []byte {
 				return serialize(t, quotedHeader4(layers.IPProtocolTCP, 0), gopacket.Payload(make([]byte, 12)))
 			},
-			quoting: quotingFrame4,
+			quoting:    quotingFrame4,
+			translated: true,
 		},
 		{
 			name:    "ipv6 quoting an icmpv6 packet of no payload",
@@ -2595,50 +2587,30 @@ func Test_NAT64_TranslatesFragmentationNeededQuotingATruncatedDatagram(t *testin
 	require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 }
 
-// Test_NAT64_DropsPacketTooBigQuotingATruncatedUDPDatagram verifies that a
-// Packet Too Big quoting the start of a UDP datagram is dropped, uncounted,
-// by the checks that the quoted datagram is whole, while one quoting the
-// whole datagram translates.
-//
-// The two errors differ only in the lengths the quoted headers declare.
-// The drop keeps IPv4 senders from discovering the path MTU (#3622); the
-// fix turns the truncated case into a translation.
-func Test_NAT64_DropsPacketTooBigQuotingATruncatedUDPDatagram(t *testing.T) {
-	outer6 := nat64Synthesized(nat64EmbeddedOuterIPv4)
-	mapping := nat64EmbeddedMappings[0]
-	data := make([]byte, 100)
-
+// Test_NAT64_TranslatesPacketTooBigQuotingTheStartOfAUDPDatagram verifies
+// that a Packet Too Big quoting the start of a UDP datagram, as routers send
+// it, becomes a Fragmentation Needed with the MTU adjusted and the quotation
+// translated as far as it was quoted: the quoted header declares the whole
+// datagram and the UDP checksum is the one of all of it.
+func Test_NAT64_TranslatesPacketTooBigQuotingTheStartOfAUDPDatagram(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		declared   uint16
-		translated bool
+		name    string
+		payload int // payload bytes of the datagram quoted
+		quoted  int // bytes of it the quote holds, the IPv6 header included
 	}{
-		{name: "quoting the whole datagram translates", declared: uint16(8 + len(data)), translated: true},
-		{name: "quoting the first 108 bytes of a 1360-byte datagram is dropped", declared: 1360},
+		{name: "the whole datagram", payload: 100, quoted: 40 + 8 + 100},
+		{name: "the first 108 bytes of a 1360-byte datagram", payload: 1360 - 8, quoted: 108},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
-			quotedHeader := ipv6(layers.IPProtocolUDP, outer6, mapping.IPv6.As16())
-			quotedHeader.Length = tc.declared
-			quotedUDP := udpHeader()
-			quotedUDP.Length = tc.declared
-			quoted := serializeAsSet(t, quotedHeader, quotedUDP, gopacket.Payload(data))
-			frame := frame6(t, layers.IPProtocolICMPv6, mapping.IPv6.As16(), outer6,
-				&layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypePacketTooBig, 0)},
-				gopacket.Payload(slices.Concat(binary.BigEndian.AppendUint32(nil, 1280), quoted)),
+			whole6 := quotedV6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6, nil, tc.payload)
+			whole4 := quotedV4(t, layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4, tc.payload)
+
+			requireTranslated(t, harness,
+				fromIPv6.packetTooBig(t, 1280, whole6[:tc.quoted]),
+				fromIPv6.fragmentationNeeded(t, 1260, whole4[:tc.quoted-20]),
 			)
-
-			result := runNAT64Frame(t, harness, frame)
-
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
-			if tc.translated {
-				require.Empty(t, result.Drop)
-				require.Len(t, result.Output, 1, "the error is translated")
-				requireOtherFamily(t, frame, result.Output[0])
-				return
-			}
-			require.Empty(t, result.Output, "the error is not translated")
-			require.Len(t, result.Drop, 1, "the error is dropped")
 		})
 	}
 }

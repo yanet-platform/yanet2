@@ -3,6 +3,7 @@ package dataplane
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"net"
 	"runtime"
 	"testing"
@@ -428,4 +429,58 @@ func TestPacket_IPv6ShortExtChainAccepted(t *testing.T) {
 	_, _, transportType, _ := packet.fragmentMetadata()
 	assert.Equal(t, ipProtoNone, transportType,
 		"the chain's terminal next header is the transport type")
+}
+
+// Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLength
+// verifies that a first segment whose headroom, bytes and tailroom do not fit
+// the sixteen-bit length of an mbuf buffer is refused, while a large one that
+// fits is built.
+func Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLength(
+	t *testing.T,
+) {
+	for _, tc := range []struct {
+		name  string
+		build func() (*Packet, error)
+	}{
+		{
+			name: "a first segment as wide as the length field",
+			build: func() (*Packet, error) {
+				return NewPacketFromSegments(
+					[][]byte{make([]byte, math.MaxUint16)},
+				)
+			},
+		},
+		{
+			name: "a first segment as wide as the length field with one byte of tailroom",
+			build: func() (*Packet, error) {
+				return NewPacketFromSegmentsWithTailroom(
+					[][]byte{make([]byte, math.MaxUint16)},
+					1,
+				)
+			},
+		},
+		{
+			name: "a tailroom as wide as the length field",
+			build: func() (*Packet, error) {
+				return NewPacketFromSegmentsWithTailroom(
+					[][]byte{make([]byte, 60)},
+					math.MaxUint16,
+				)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packet, err := tc.build()
+
+			require.Error(t, err, "the first segment must be refused")
+			require.Nil(t, packet)
+		})
+	}
+
+	packet, err := NewPacketFromSegmentsWithTailroom(
+		[][]byte{make([]byte, 60000)},
+		4000,
+	)
+	require.NoError(t, err, "a large first segment that fits is built")
+	t.Cleanup(packet.Free)
 }

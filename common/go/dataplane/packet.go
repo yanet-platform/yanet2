@@ -38,14 +38,41 @@ func PacketsData(packets ...gopacket.Packet) []PacketData {
 type Packet C.struct_packet
 
 // NewPacketFromSegments builds a chained (multi-segment) packet from the given
-// segments, copied in order into separate tightly-sized mbuf segments.
+// segments, each copied into an mbuf segment of its own.
 //
-// Each element of segments becomes one mbuf segment allocated at exactly that
-// segment's length, so an over-read past a segment boundary is detectable by
-// AddressSanitizer. parse_packet is run on the assembled head mbuf.
-// Returns an error if segments is empty, the total payload is zero, or the
-// underlying C call fails.
+// Each element of segments becomes one mbuf segment holding that segment alone,
+// in a buffer rounded up to the alignment of the mbuf: an over-read past a
+// segment's bytes is detectable by AddressSanitizer once past that rounding.
+// parse_packet is run on the assembled head mbuf.
+// Returns an error if segments is empty, the total payload is zero, the first
+// segment does not fit the buffer an mbuf can hold, or the underlying C call
+// fails.
 func NewPacketFromSegments(segments [][]byte) (*Packet, error) {
+	return newPacketFromSegments(segments, 0, false)
+}
+
+// NewPacketFromSegmentsWithTailroom is NewPacketFromSegments leaving tailroom
+// bytes behind the first segment.
+//
+// A module that grows a packet takes the room behind its first segment before
+// it chains another one. The buffer ends where that room does, none asked for
+// as well, so a write past it, like a read past a segment, is detectable by
+// AddressSanitizer. A first segment whose bytes and tailroom do not fit the
+// buffer an mbuf can hold is refused.
+func NewPacketFromSegmentsWithTailroom(
+	segments [][]byte,
+	tailroom uint16,
+) (*Packet, error) {
+	return newPacketFromSegments(segments, tailroom, true)
+}
+
+// newPacketFromSegments builds the packet, its first segment's buffer ending
+// where its allocation does when bufferAtEnd.
+func newPacketFromSegments(
+	segments [][]byte,
+	tailroom uint16,
+	bufferAtEnd bool,
+) (*Packet, error) {
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("failed to create segmented packet: no segments provided")
 	}
@@ -81,12 +108,23 @@ func NewPacketFromSegments(segments [][]byte) (*Packet, error) {
 		size: C.uint16_t(len(payload)),
 	}
 
-	rc := C.fill_packet_from_segments(
-		&packet,
-		&packetInfo,
-		(*C.uint16_t)(&segSizes[0]),
-		C.size_t(len(segSizes)),
-	)
+	var rc C.int
+	if bufferAtEnd {
+		rc = C.fill_packet_from_segments_with_tailroom(
+			&packet,
+			&packetInfo,
+			(*C.uint16_t)(&segSizes[0]),
+			C.size_t(len(segSizes)),
+			C.uint16_t(tailroom),
+		)
+	} else {
+		rc = C.fill_packet_from_segments(
+			&packet,
+			&packetInfo,
+			(*C.uint16_t)(&segSizes[0]),
+			C.size_t(len(segSizes)),
+		)
+	}
 	if rc != 0 {
 		return nil, fmt.Errorf("failed to create segmented packet: rc=%d", rc)
 	}

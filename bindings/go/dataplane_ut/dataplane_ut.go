@@ -329,6 +329,13 @@ type RawResult struct {
 	// of Output and Drop, in the same order.
 	OutputDescriptors []PacketDescriptor
 	DropDescriptors   []PacketDescriptor
+	// InputSlack is what the allocation of each input's first segment holds
+	// behind its buffer, in input order: zero when the buffer ends where the
+	// allocation does.
+	//
+	// Exact under AddressSanitizer, which sizes an allocation as asked; the
+	// libc allocator's rounding is reported as slack.
+	InputSlack []uint16
 }
 
 // PacketDescriptor is what the dataplane keeps about a packet beside its
@@ -340,8 +347,10 @@ type PacketDescriptor struct {
 	TransportOffset uint16
 	// RecircRemaining is what is left of the packet's recirculation budget.
 	RecircRemaining uint16
-	// Headroom is the bytes of headers a module can still prepend.
+	// Headroom is the bytes of headers a module can still prepend, and Tailroom
+	// the bytes it can still append to the first segment.
 	Headroom uint16
+	Tailroom uint16
 }
 
 // Harness is a handle to an in-process dataplane harness.
@@ -828,7 +837,7 @@ func (m *Harness) HandlePacketsWithHashes(
 // multi-segment mbuf. The result is returned unparsed so callers can inspect
 // packets that gopacket cannot decode.
 func (m *Harness) HandleSegmentedPackets(packets ...[][]byte) (*RawResult, error) {
-	return m.handleSegmentedPackets(0, 0, nil, packets...)
+	return m.handleSegmentedPackets(0, 0, nil, nil, packets...)
 }
 
 // HandleSegmentedPacketsWithHeadroom runs one pipeline round on worker 0, as
@@ -852,7 +861,36 @@ func (m *Harness) HandleSegmentedPacketsWithHeadroom(
 			len(packets),
 		)
 	}
-	return m.handleSegmentedPackets(0, 0, headroom, packets...)
+	return m.handleSegmentedPackets(0, 0, headroom, nil, packets...)
+}
+
+// HandleSegmentedPacketsWithTailroom runs one pipeline round on worker 0, as
+// HandleSegmentedPackets does, over packets left with less room for appended
+// data.
+//
+// tailroom[i] is the bytes a module can still append to the first segment of
+// packets[i], whose buffer ends there: a write past it is seen by
+// AddressSanitizer. A frame received whole leaves the rest of its buffer behind
+// it, so here a test shows what a module does when the data it appends no
+// longer fits, or that it stays inside what fits. tailroom may be shorter than
+// packets — every packet takes that layout, the entries past len(tailroom)
+// leaving none. Returns an error if len(tailroom) > len(packets).
+func (m *Harness) HandleSegmentedPacketsWithTailroom(
+	tailroom []uint16,
+	packets ...[][]byte,
+) (*RawResult, error) {
+	if len(tailroom) > len(packets) {
+		return nil, fmt.Errorf(
+			"tailroom length %d exceeds packets length %d",
+			len(tailroom),
+			len(packets),
+		)
+	}
+	// An empty list is told apart from the plain entry point's absent one.
+	if tailroom == nil {
+		tailroom = []uint16{}
+	}
+	return m.handleSegmentedPackets(0, 0, nil, tailroom, packets...)
 }
 
 // HandleSegmentedPacketsOnDevice runs one pipeline round on the given worker
@@ -880,7 +918,7 @@ func (m *Harness) HandleSegmentedPacketsOnDevice(
 			m.deviceCount,
 		)
 	}
-	return m.handleSegmentedPackets(worker, deviceID, nil, packets...)
+	return m.handleSegmentedPackets(worker, deviceID, nil, nil, packets...)
 }
 
 // FrameResult holds the whole bytes of every packet a round put out and
@@ -987,12 +1025,16 @@ func freeLostPackets(packets []*dataplane.Packet, lists ...*dataplane.PacketList
 // handleSegmentedPackets is the shared implementation for the
 // HandleSegmentedPackets* variants.
 //
-// It builds the packets, optionally limits their headroom, then runs one
-// pipeline round on the given worker index.
+// It builds the packets, leaves their first segments the room asked and
+// optionally limits their headroom, then runs one pipeline round on the given
+// worker index. An absent tailroom list gives every packet the plain layout,
+// the alignment padding of its first segment behind the buffer; a present one
+// gives each a buffer ending where its allocation does.
 func (m *Harness) handleSegmentedPackets(
 	worker int,
 	deviceID uint16,
 	headroom []uint16,
+	tailrooms []uint16,
 	packets ...[][]byte,
 ) (*RawResult, error) {
 	// The dataplane_ut_run call indexes ut->dp_config->workers[worker] directly.
@@ -1010,12 +1052,31 @@ func (m *Harness) handleSegmentedPackets(
 
 	builtPackets := make([]*dataplane.Packet, 0, len(packets))
 	for idx := range packets {
-		pkt, err := dataplane.NewPacketFromSegments(packets[idx])
+		var pkt *dataplane.Packet
+		var err error
+		if tailrooms == nil {
+			pkt, err = dataplane.NewPacketFromSegments(packets[idx])
+		} else {
+			var tailroom uint16
+			if idx < len(tailrooms) {
+				tailroom = tailrooms[idx]
+			}
+			pkt, err = dataplane.NewPacketFromSegmentsWithTailroom(packets[idx], tailroom)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to build segmented packet at index %d: %w", idx, err)
 		}
 		pinner.Pin(pkt)
 		builtPackets = append(builtPackets, pkt)
+	}
+
+	// The slack is read here alone: only a packet just built from segments
+	// has its mbuf starting an allocation, which no mbuf of the pool does.
+	inputSlack := make([]uint16, len(builtPackets))
+	for idx, pkt := range builtPackets {
+		inputSlack[idx] = uint16(C.dataplane_ut_buffer_slack(
+			(*C.struct_packet)(unsafe.Pointer(pkt)),
+		))
 	}
 
 	packetList := dataplane.NewPacketList(&pinner, builtPackets)
@@ -1084,6 +1145,7 @@ func (m *Harness) handleSegmentedPackets(
 				TransportOffset: uint16(cPacket.transport_header.offset),
 				RecircRemaining: uint16(cPacket.recirc_remaining),
 				Headroom:        uint16(C.dataplane_ut_headroom(cPacket)),
+				Tailroom:        uint16(C.dataplane_ut_tailroom(cPacket)),
 			})
 		}
 		return out
@@ -1094,6 +1156,7 @@ func (m *Harness) handleSegmentedPackets(
 		Drop:              rawBytes(drop),
 		OutputDescriptors: descriptors(output),
 		DropDescriptors:   descriptors(drop),
+		InputSlack:        inputSlack,
 	}, nil
 }
 
