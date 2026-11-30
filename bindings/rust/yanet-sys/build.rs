@@ -149,7 +149,6 @@ fn generate_bindings(flags: &CFlags, shim_dir: &Path, out: &Path) {
         .allowlist_var("MBUF_MAX_SIZE")
         .allowlist_var("RTE_PKTMBUF_HEADROOM")
         .allowlist_var("MEMORY_BLOCK_MAX_ALIGN")
-        .allowlist_var("ASAN_RED_ZONE")
         .allowlist_var("PACKET_TRANSPORT_HEADER_UNAVAILABLE")
         // The mark of an IPv6 classifier's value that is a row of its table.
         .allowlist_var("FILTER_NET6_ROW_MARK")

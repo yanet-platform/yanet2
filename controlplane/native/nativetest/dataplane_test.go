@@ -403,16 +403,6 @@ func Test_Dataplane_Deliver_FailureFailsTest(t *testing.T) {
 	require.True(t, failure.State.Success(), "the helper quit cleanly")
 }
 
-// Test_NewDataplane_RedZoneMismatchFailsTest verifies that a helper whose
-// blocks carry other red zones than this test's fails the test.
-func Test_NewDataplane_RedZoneMismatchFailsTest(t *testing.T) {
-	test := record(t, func(t testing.TB) {
-		nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultRedZone})
-	})
-
-	require.True(t, test.FailedWith(nativetest.ErrRedZoneMismatch))
-}
-
 // Test_Dataplane_Close_NonzeroExitFailsTest verifies that a helper that
 // answers quit and exits nonzero fails the test.
 func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {

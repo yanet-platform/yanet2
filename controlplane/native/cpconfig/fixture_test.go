@@ -391,11 +391,10 @@ func requireLeftAsFound[C configuration](t testing.TB, before shared, memory *pu
 	require.Equal(t, before.Roots, after.Roots, "the published generation's worker roots")
 	require.Equal(t, before.ZoneFree, after.ZoneFree, "the zone's free bytes")
 	require.Equal(t, before.AgentFree, after.AgentFree, "the agents' free bytes once the configurations are freed")
-	// A free short by more than a red zone, within the same pool, leaves
-	// the block's tail addressable, so every run unaddressable before must
-	// stay inside one after. More may be unaddressable after: a block taken before this
-	// process marked the zone starts addressable whole, and a later request
-	// that reuses it poisons up to its own size when freed.
+	// A freed block is unaddressable whole, so every run unaddressable
+	// before must stay inside one after. More may be unaddressable after:
+	// a block taken before this process marked the zone starts addressable
+	// whole and is poisoned whole when freed.
 	for _, run := range before.Marks {
 		require.True(t, slices.ContainsFunc(after.Marks, func(kept helperproto.Range) bool {
 			return kept.Offset <= run.Offset && run.Offset+run.Size <= kept.Offset+kept.Size
@@ -446,15 +445,6 @@ func copyRequests(gen *layout.CpConfigGen) []uintptr {
 			uintptr(registry.Capacity)*shm.PtrSize,
 			uintptr(registry.Capacity)*4*unsafe.Sizeof(layout.HashIndexEntry{}),
 		)
-	}
-	return requests
-}
-
-// requestsFor returns the requests whose kept blocks are of the sizes.
-func requestsFor(blocks []uintptr) []uintptr {
-	requests := make([]uintptr, len(blocks))
-	for idx, size := range blocks {
-		requests[idx] = nativetest.BlockRequest(size)
 	}
 	return requests
 }

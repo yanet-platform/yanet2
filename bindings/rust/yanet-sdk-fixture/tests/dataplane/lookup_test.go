@@ -84,7 +84,7 @@ type lookupBed struct {
 //
 // A property builds and frees a configuration per case, and the allocator
 // never merges the blocks it splits, so a smaller agent runs out of large
-// blocks over the cases, sooner with the red zones of a sanitizer build.
+// blocks over the cases.
 func newLookupBed(t *testing.T) *lookupBed {
 	t.Helper()
 

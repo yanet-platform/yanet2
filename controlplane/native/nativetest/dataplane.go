@@ -26,7 +26,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -105,9 +104,6 @@ var (
 	// ErrRefused marks a request the helper answered with an error; the
 	// error carries the helper's text.
 	ErrRefused = errors.New("dataplane helper refused the request")
-	// ErrRedZoneMismatch marks a helper whose blocks carry other red zones
-	// than this process's.
-	ErrRedZoneMismatch = errors.New("dataplane helper red zone differs")
 )
 
 // HelperError is a failure of the helper process: what broke, how the
@@ -201,8 +197,8 @@ func (m *output) String() string {
 // and maps its storage; both go when the test ends.
 //
 // The helper is the build directory's, found from the module root, or the
-// one the environment names. A helper that is missing, does not start or
-// lays its blocks out with other red zones than this test fails the test.
+// one the environment names. A helper that is missing or does not start
+// fails the test.
 func NewDataplane(t testing.TB, config Config) *Dataplane {
 	t.Helper()
 	path, err := helperPath()
@@ -251,7 +247,7 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	}
 	t.Cleanup(m.close)
 
-	ready, err := m.exchange("start", helperproto.Options{
+	_, err = m.exchange("start", helperproto.Options{
 		Workers:     config.Workers,
 		CPMemory:    config.CPMemory,
 		DPMemory:    config.DPMemory,
@@ -265,12 +261,6 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 		// A helper that refused to start exits; its end and its log
 		// tell why.
 		t.Fatalf("%v", m.record(m.ended(errors.Join(err, m.waitExit()))))
-	}
-	if uintptr(ready.RedZone) != shmalloc.RedZone {
-		t.Fatalf("%v", fmt.Errorf(
-			"%w: the helper's is %d bytes and this test's %d; build both with AddressSanitizer or both without",
-			ErrRedZoneMismatch, ready.RedZone, shmalloc.RedZone,
-		))
 	}
 	memory, err := unix.Mmap(int(file.Fd()), 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
@@ -492,8 +482,8 @@ func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error
 // AddressSanitizer holds unaddressable; other builds hold none.
 //
 // The helper is sent them before each delivery and round, so the
-// dataplane's reads of this process's red zones and free blocks are
-// reported.
+// dataplane's reads of this process's free blocks and of the bytes of its
+// blocks past their requests are reported.
 func (m *Dataplane) Marks() []helperproto.Range {
 	if !sanitized {
 		return nil

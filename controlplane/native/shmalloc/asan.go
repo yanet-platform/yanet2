@@ -7,10 +7,6 @@ import "C"
 
 import "unsafe"
 
-// RedZone is the guard an AddressSanitizer build puts on both sides of
-// every block (ASAN_RED_ZONE, MEMORY_BLOCK_MAX_ALIGN).
-const RedZone = 64
-
 // poison marks memory unaddressable to AddressSanitizer, as the C
 // allocator marks free blocks and the link words it is not touching.
 func poison(address unsafe.Pointer, size uintptr) {

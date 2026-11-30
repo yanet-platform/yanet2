@@ -59,7 +59,6 @@ enum native_layout_allocator {
 		MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN,
 	native_layout_memory_block_allocator_max_size =
 		MEMORY_BLOCK_ALLOCATOR_MAX_SIZE,
-	native_layout_asan_red_zone = ASAN_RED_ZONE,
 };
 
 // The values module configurations hold as their dataplane reads them.

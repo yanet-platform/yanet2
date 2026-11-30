@@ -77,24 +77,24 @@ func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 	require.True(t, test.Failed())
 }
 
-// Test_NewDataplane_KeepsRedZonesOfZoneBlocks verifies that a block this
+// Test_NewDataplane_PoisonsTailsOfZoneBlocks verifies that a block this
 // process takes from the control-plane zone's allocator after mapping the
-// storage is addressable while its red zones are not.
-func Test_NewDataplane_KeepsRedZonesOfZoneBlocks(t *testing.T) {
+// storage is addressable up to its request and not past it.
+func Test_NewDataplane_PoisonsTailsOfZoneBlocks(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
 	context := &dataplane.Instance().Cp.MemoryContext
 	block := shmalloc.ContextAlloc(context, 100)
 	require.NotNil(t, block)
 	t.Cleanup(func() { shmalloc.ContextFree(context, block, 100) })
 
-	require.False(t, nativetest.Unaddressable(block), "the block")
-	require.True(t, nativetest.Unaddressable(unsafe.Add(block, -1)), "the leading red zone")
-	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)), "the trailing red zone")
+	require.False(t, nativetest.Unaddressable(block), "the block's first byte")
+	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)), "the block's last byte")
+	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)), "the tail past the request")
 }
 
 // Test_Dataplane_Deliver_ReadPastGenerationFailsTest verifies that the
 // dataplane reading past the end of a generation this process allocated
-// halts the helper with a sanitizer report: the red zones of this
+// halts the helper with a sanitizer report: the poisoned tails of this
 // process's blocks reach the helper.
 func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 	var roundErr error

@@ -48,15 +48,6 @@ struct bench_config {
 #define DEFAULT_MIN_POOL (0u)
 #define DEFAULT_MAX_POOL (13u)
 
-/* Compute request size that maps to a pool index.
-   Follow tests' convention: req = block_size - 2*ASAN_RED_ZONE (or 1) */
-static inline size_t
-pool_req_size(struct block_allocator *ba, size_t pool_idx) {
-	size_t block_size = block_allocator_pool_size(ba, pool_idx);
-	size_t rz2 = (size_t)ASAN_RED_ZONE * 2;
-	return (block_size > rz2) ? (block_size - rz2) : 1;
-}
-
 static void
 print_help(const char *argv0) {
 	fprintf(stderr,
@@ -222,7 +213,7 @@ main(int argc, char **argv) {
 		for (size_t attempt = 0;
 		     pool_idx + 1 > 0 && attempt < MEMORY_BLOCK_ALLOCATOR_EXP;
 		     ++attempt) {
-			req = pool_req_size(&ba, pool_idx);
+			req = block_allocator_pool_size(&ba, pool_idx);
 			p = memory_balloc(&mctx, req);
 			if (p != NULL) {
 				break;
@@ -275,7 +266,7 @@ main(int argc, char **argv) {
 		for (size_t attempt = 0;
 		     pool_idx + 1 > 0 && attempt < MEMORY_BLOCK_ALLOCATOR_EXP;
 		     ++attempt) {
-			req = pool_req_size(&ba, pool_idx);
+			req = block_allocator_pool_size(&ba, pool_idx);
 			p = memory_balloc(&mctx, req);
 			if (p != NULL) {
 				break;

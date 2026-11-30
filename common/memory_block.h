@@ -13,16 +13,6 @@
 
 #define MEMORY_BLOCK_MAX_ALIGN 64
 
-#ifdef HAVE_ASAN
-#define ASAN_RED_ZONE MEMORY_BLOCK_MAX_ALIGN
-#else
-#define ASAN_RED_ZONE 0
-#endif
-
-static_assert(
-	ASAN_RED_ZONE == 0 || ASAN_RED_ZONE >= 8, "invalid red zone size"
-);
-
 #define MEMORY_BLOCK_ALLOCATOR_MIN_BITS 3
 #define MEMORY_BLOCK_ALLOCATOR_MAX_BITS                                        \
 	(MEMORY_BLOCK_ALLOCATOR_MIN_BITS + MEMORY_BLOCK_ALLOCATOR_EXP - 1)
@@ -33,10 +23,7 @@ static_assert(
 // restrict allocator block alignment to the huge page size.
 #define MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN (1 << 21)
 #define MEMORY_BLOCK_ALLOCATOR_MIN_SIZE (1 << MEMORY_BLOCK_ALLOCATOR_MIN_BITS)
-#define MEMORY_BLOCK_ALLOCATOR_MAX_SIZE_INTERNAL                               \
-	(1 << MEMORY_BLOCK_ALLOCATOR_MAX_BITS)
-#define MEMORY_BLOCK_ALLOCATOR_MAX_SIZE                                        \
-	(MEMORY_BLOCK_ALLOCATOR_MAX_SIZE_INTERNAL - ASAN_RED_ZONE * 2)
+#define MEMORY_BLOCK_ALLOCATOR_MAX_SIZE (1 << MEMORY_BLOCK_ALLOCATOR_MAX_BITS)
 
 struct block_allocator_pool {
 	uint64_t allocate;
@@ -173,8 +160,6 @@ block_allocator_balloc(struct block_allocator *allocator, size_t size) {
 		return NULL;
 	}
 
-	size += 2 * ASAN_RED_ZONE;
-
 	size_t pool_index = block_allocator_pool_index(allocator, size);
 	struct block_allocator_pool *pool = allocator->pools + pool_index;
 
@@ -192,13 +177,11 @@ block_allocator_balloc(struct block_allocator *allocator, size_t size) {
 	}
 
 	void *memory = block_allocator_pool_get(allocator, pool);
-	asan_unpoison_memory_region(
-		memory + ASAN_RED_ZONE, size - 2 * ASAN_RED_ZONE
-	);
+	asan_unpoison_memory_region(memory, size);
 
 	spinlock_unlock(&allocator->lock);
 
-	return memory + ASAN_RED_ZONE;
+	return memory;
 }
 
 static inline void
@@ -218,7 +201,9 @@ block_allocator_bfree_internal(
 	++pool->free;
 	allocator->not_empty_mask |= 1 << pool_index;
 
-	asan_poison_memory_region(block, size);
+	asan_poison_memory_region(
+		block, block_allocator_pool_size(allocator, pool_index)
+	);
 }
 
 static inline void
@@ -228,9 +213,6 @@ block_allocator_bfree(
 	if (!size) {
 		return;
 	}
-
-	size += 2 * ASAN_RED_ZONE;
-	block -= ASAN_RED_ZONE;
 
 	spinlock_lock(&allocator->lock);
 	block_allocator_bfree_internal(allocator, block, size);
@@ -253,10 +235,9 @@ block_allocator_put_arena(
 		// If alignment is greater than or equal to
 		// MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN, then we can allocate blocks
 		// with their maximum size
-		size_t block_size =
-			align < MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN
-				? align
-				: MEMORY_BLOCK_ALLOCATOR_MAX_SIZE_INTERNAL;
+		size_t block_size = align < MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN
+					    ? align
+					    : MEMORY_BLOCK_ALLOCATOR_MAX_SIZE;
 		/*
 		 * FIXME:
 		 * The loop bellow could be replaced with some bit magic but
@@ -266,8 +247,8 @@ block_allocator_put_arena(
 			block_size >>= 1;
 		}
 
-		if (block_size > MEMORY_BLOCK_ALLOCATOR_MAX_SIZE_INTERNAL) {
-			block_size = MEMORY_BLOCK_ALLOCATOR_MAX_SIZE_INTERNAL;
+		if (block_size > MEMORY_BLOCK_ALLOCATOR_MAX_SIZE) {
+			block_size = MEMORY_BLOCK_ALLOCATOR_MAX_SIZE;
 		}
 
 		block_allocator_bfree_internal(

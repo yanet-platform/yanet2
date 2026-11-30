@@ -284,9 +284,7 @@ test_init_allocation_failure(size_t arena_size) {
 		       array.size == 0;
 	bool detached = mctx.first_child == NULL;
 	size_t free_after = block_allocator_free_size(&ba);
-	size_t pointer_pool = block_allocator_pool_index(
-		&ba, sizeof(void *) + 2 * ASAN_RED_ZONE
-	);
+	size_t pointer_pool = block_allocator_pool_index(&ba, sizeof(void *));
 	uint64_t metadata_allocations = ba.pools[pointer_pool].allocate;
 	big_array_fini(&array);
 	memory_context_fini(&mctx);

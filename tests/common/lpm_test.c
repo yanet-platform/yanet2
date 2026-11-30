@@ -291,14 +291,10 @@ live_bytes(const struct lpm *tree) {
  * verifies that the chunk directory grows past many power-of-two chunk
  * counts with every key kept, amortised O(1) offsets copied per chunk, and
  * a free that returns every block.
- *
- * At 39 chunks the directory holds 64 entries. A directory freed at the
- * chunk count instead, 312 bytes, falls into a smaller allocator pool than
- * its 512 bytes under the sanitizer red zones, so the free check sees it.
  */
 static int
 run_directory_growth_test(void) {
-	// Twice the chunks for the sanitizer red zones, twice for headroom.
+	// Four times the chunks, for headroom.
 	size_t arena_size = 4 * GROWTH_CHUNKS * CHUNK_BYTES;
 	void *arena = malloc(arena_size);
 	if (arena == NULL) {

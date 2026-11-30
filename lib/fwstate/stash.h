@@ -165,9 +165,9 @@ fwstate_stash_alloc_size(size_t size) {
 // return NULL.
 //
 // The block allocator aligns every block to its power-of-two size, up to
-// the huge page, and red zones keep that 64-byte alignment, so rounding the
-// size to the cache line is enough and no slack is taken: a buffer at the
-// 1 MiB maximum stays in the 1 MiB size class.
+// the huge page, so rounding the size to the cache line is enough and no
+// slack is taken: a buffer at the 1 MiB maximum stays in the 1 MiB size
+// class.
 static inline void *
 fwstate_stash_zalloc(struct memory_context *ctx, size_t size) {
 	size = fwstate_stash_alloc_size(size);

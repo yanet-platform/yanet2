@@ -218,7 +218,7 @@ struct cp_allocator_pool_info {
 
 // A lock-consistent copy of free capacity, including empty size classes.
 //
-// Block sizes include sanitizer red zones, not just usable payload bytes.
+// Block sizes include allocator rounding, not just usable payload bytes.
 struct cp_allocator_info {
 	uint64_t free_bytes;
 	uint64_t largest_free_block_bytes;

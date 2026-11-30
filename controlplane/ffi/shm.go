@@ -478,8 +478,8 @@ func allocatorStats(stats *C.struct_cp_allocator_info) AllocatorStats {
 
 // AllocatorStats is a consistent free-capacity snapshot of one allocator.
 //
-// Sizes include allocator rounding and sanitizer red zones, so the largest
-// free block is not necessarily the maximum user payload.
+// Sizes include allocator rounding, so the largest free block is not
+// necessarily the maximum user payload.
 type AllocatorStats struct {
 	FreeBytes             uint64
 	LargestFreeBlockBytes uint64

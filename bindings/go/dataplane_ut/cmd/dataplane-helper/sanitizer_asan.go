@@ -48,7 +48,8 @@ func readPast(storage []byte, offset uint64) error {
 
 // poison makes the control-plane zone, from the offset on, addressable but
 // for the runs the client's sanitizer holds unaddressable: its free blocks
-// and red zones. A run past the storage panics.
+// and the tails of its blocks past their requests. A run past the storage
+// panics.
 func poison(storage []byte, from uint64, runs []helperproto.Range) {
 	zone := storage[from:]
 	C.__asan_unpoison_memory_region(unsafe.Pointer(&zone[0]), C.size_t(len(zone)))

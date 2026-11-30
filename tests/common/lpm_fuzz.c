@@ -121,8 +121,7 @@ bounds_match(
 
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { // NOLINT
-	// A chunk takes a block with red zones in a sanitized build, so the
-	// arena is sized in blocks to hold the same chunks in every build.
+	// The arena is sized in the blocks its chunks take.
 	//
 	// Aligned to its size, the arena splits into the same blocks, and an
 	// input runs out of memory at the same page on every run.
@@ -132,9 +131,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { // NOLINT
 		chunk_block = block_allocator_pool_size(
 			NULL,
 			block_allocator_pool_index(
-				NULL,
-				sizeof(struct lpm_page) * LPM_CHUNK_SIZE +
-					2 * ASAN_RED_ZONE
+				NULL, sizeof(struct lpm_page) * LPM_CHUNK_SIZE
 			)
 		);
 		size_t arena_size = FUZZ_ARENA_CHUNKS * chunk_block;

@@ -2,9 +2,9 @@
 // tests and the dataplane test helper.
 //
 // Both ends speak encoding/gob over the helper's input and output: the
-// client sends the options, the helper replies ready with its red zone, and
-// then the client sends one request at a time and reads its reply. Both
-// sides import this package, so it needs no cgo.
+// client sends the options, the helper replies ready, and then the client
+// sends one request at a time and reads its reply. Both sides import this
+// package, so it needs no cgo.
 package helperproto
 
 // StorageFD is the helper's descriptor of the storage.
@@ -82,8 +82,6 @@ type Range struct {
 type Reply struct {
 	// Err is the text of a refusal, empty when the helper did as asked.
 	Err string
-	// RedZone is the red zone of the helper's blocks, in the ready reply.
-	RedZone uint32
 	// Output and Drop are the frames a round or a stage put out and
 	// dropped.
 	Output [][]byte
@@ -104,9 +102,8 @@ type PrepareCall struct {
 // Fault is a failure the client's own tests make the helper show on
 // purpose.
 //
-// The exit status strikes at quit, the red zone at ready and the read past
-// the generation at the first delivery; every other fault strikes at the
-// first request but quit.
+// The exit status strikes at quit and the read past the generation at the
+// first delivery; every other fault strikes at the first request but quit.
 type Fault string
 
 const (
@@ -127,8 +124,6 @@ const (
 	FaultLeak Fault = "leak"
 	// FaultSanitizer reads unaddressable memory in C.
 	FaultSanitizer Fault = "sanitizer"
-	// FaultRedZone replies ready with a red zone it does not use.
-	FaultRedZone Fault = "red-zone"
 	// FaultReadPastGeneration reads the byte past the generation of its
 	// first delivery.
 	FaultReadPastGeneration Fault = "read-past-generation"
