@@ -36,14 +36,27 @@ fn check_repr(input: &DeriveInput) -> syn::Result<Vec<LitInt>> {
     }
 }
 
-/// The struct's generics with every type parameter bound by `ShmLayout`.
+/// Implementation generics with inherited and layout bounds in one where
+/// clause.
 ///
 /// Shared memory holds only `'static` data, so a lifetime is refused.
 fn bind_generics(generics: &Generics, p: &TokenStream) -> syn::Result<Generics> {
     let mut bound = generics.clone();
-    for param in &mut bound.params {
+    let Generics { params, where_clause, .. } = &mut bound;
+    for param in params {
         match param {
-            GenericParam::Type(ty) => ty.bounds.push(syn::parse_quote!(#p::ShmLayout)),
+            GenericParam::Type(ty) => {
+                let ident = &ty.ident;
+                let mut bounds = core::mem::take(&mut ty.bounds);
+                bounds.push(syn::parse_quote!(#p::ShmLayout));
+                where_clause
+                    .get_or_insert_with(|| syn::WhereClause {
+                        where_token: Default::default(),
+                        predicates: Default::default(),
+                    })
+                    .predicates
+                    .push(syn::parse_quote!(#ident: #bounds));
+            }
             GenericParam::Const(_) => {}
             GenericParam::Lifetime(lifetime) => {
                 return Err(syn::Error::new(
@@ -84,7 +97,15 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let generic = !input.generics.params.is_empty();
     let type_params: Vec<_> = input.generics.type_params().map(|param| &param.ident).collect();
-    let generics = bind_generics(&input.generics, &p)?;
+    let mut generics = bind_generics(&input.generics, &p)?;
+    if generic {
+        for field in &fields.named {
+            let ty = &field.ty;
+            generics.make_where_clause().predicates.push(syn::parse_quote_spanned! {
+                ty.span()=> #ty: #p::ShmLayout
+            });
+        }
+    }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let ty = quote!(#name #ty_generics);
 
@@ -135,8 +156,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
         const _: () = {
             fn __field_is_shm_layout<T: #p::ShmLayout>() {}
-            // Generic over the struct's own parameters, so each field is
-            // `ShmLayout` for every argument the bounds admit.
+            // Field requirements constrain the implementation's arguments.
             fn __fields #impl_generics () #where_clause {
                 #(#bounds)*
             }
