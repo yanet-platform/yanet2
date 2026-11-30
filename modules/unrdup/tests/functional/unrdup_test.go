@@ -23,7 +23,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
@@ -197,12 +196,11 @@ func wirePipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) 
 		Functions: []string{configName},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   deviceName,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 func catchAllRules() []forwardshm.ForwardRule {

@@ -50,7 +50,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -893,20 +893,19 @@ func wireACLTopoPipeline(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent
 	for _, deviceIdx := range datasetTopoACLDevices {
 		aclInput[deviceIdx] = true
 	}
-	devices := make([]ffi.DeviceConfig, 0, len(datasetTopoDevices))
+	devices := make([]cpconfig.DeviceConfig, 0, len(datasetTopoDevices))
 	for idx, name := range datasetTopoDevices {
 		input := "dummy-in"
 		if aclInput[uint16(idx)] {
 			input = configName
 		}
-		devices = append(devices, ffi.DeviceConfig{
+		devices = append(devices, cpconfig.DeviceConfig{
 			Name:   name,
-			Input:  []ffi.DevicePipelineConfig{{Name: input, Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy-out", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy-out", Weight: 1}},
 		})
 	}
-	_, err = cplain.UpdateDevices(agent, devices)
-	require.NoError(tb, err)
+	h.UpdatePlainDevices(tb, agent, devices...)
 }
 
 // BenchmarkACLDatasetTopo replays the dataset traffic through the

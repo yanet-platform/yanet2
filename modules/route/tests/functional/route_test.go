@@ -22,7 +22,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -116,9 +117,10 @@ func setupRouteHarnessWithLimit(
 // from then on.
 func wirePipeline(
 	tb testing.TB,
+	harness *dataplaneut.Harness,
 	agent *ffi.Agent,
 	deviceName, configName string,
-) []*cplain.DeviceConfig {
+) []*layout.CpDevice {
 	tb.Helper()
 
 	require.NoError(tb, agent.UpdateFunction(ffi.FunctionConfig{
@@ -140,13 +142,11 @@ func wirePipeline(
 	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	devices, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	return harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{
 		Name:   deviceName,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(tb, err)
-	return devices
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // toFIBEntries converts test-domain FIB entries to their wire form.
@@ -310,7 +310,7 @@ func TestRoute_IPv4_Forward(t *testing.T) {
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 	})
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -369,7 +369,7 @@ func TestRoute_IPv6_Forward(t *testing.T) {
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 	})
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -425,7 +425,7 @@ func TestRoute_TTL_Drop(t *testing.T) {
 			applyFIB(t, backend, "test", []FIBEntry{
 				{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 			})
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, h, agent, "port0", "test")
 
 			result, err := h.HandlePackets(pkt)
 			require.NoError(t, err)
@@ -481,7 +481,7 @@ func TestRoute_HopLimit_Drop(t *testing.T) {
 			applyFIB(t, backend, "test", []FIBEntry{
 				{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 			})
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, h, agent, "port0", "test")
 
 			result, err := h.HandlePackets(pkt)
 			require.NoError(t, err)
@@ -516,7 +516,7 @@ func TestRoute_NoMatch_Drop(t *testing.T) {
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 	})
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -533,7 +533,7 @@ func TestRoute_NonIP_Drop(t *testing.T) {
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 	})
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -638,19 +638,18 @@ func TestRoute_ECMP_HashSelection(t *testing.T) {
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy1",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{
-		{
+	h.UpdatePlainDevices(t, agent,
+		cpconfig.DeviceConfig{
 			Name:   "port0",
-			Input:  []ffi.DevicePipelineConfig{{Name: "test", Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy0", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy0", Weight: 1}},
 		},
-		{
+		cpconfig.DeviceConfig{
 			Name:   "port1",
-			Input:  []ffi.DevicePipelineConfig{{Name: "test", Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy1", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy1", Weight: 1}},
 		},
-	})
-	require.NoError(t, err)
+	)
 
 	// Build four identical packets and inject explicit hashes: two packets
 	// with a lower-half hash must hit hop0 and two with an upper-half hash
@@ -697,7 +696,7 @@ func TestRoute_Counters(t *testing.T) {
 		applyFIB(t, backend, "test", []FIBEntry{
 			{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 		})
-		wirePipeline(t, agent, "port0", "test")
+		wirePipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -772,7 +771,7 @@ func TestRoute_Counters(t *testing.T) {
 		applyFIB(t, backend, "test", []FIBEntry{
 			{Prefix: prefix, Nexthops: []FIBNexthop{routeNextHop}},
 		})
-		wirePipeline(t, agent, "port0", "test")
+		wirePipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -858,7 +857,7 @@ func TestRoute_DeviceTranslation_Drop(t *testing.T) {
 	// The "phantom" device referenced by the nexthop has no matching
 	// cp_device, so its mc_index slot remains at the sentinel (-1) after
 	// the link step.
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -895,12 +894,11 @@ func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
 		Name:      "feeder",
 		Functions: []string{"loop"},
 	}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "loop", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "loop", Weight: 1}},
+	})
 
 	packet := buildRouteIPv4Packet(t, "10.0.0.5", 64)
 	packetSize := uint64(len(packet.Data()))
@@ -1096,7 +1094,7 @@ func TestRoute_PerOutcomeCounters(t *testing.T) {
 
 			h, agent, backend := setupRouteHarness(t, "port0")
 			applyFIB(t, backend, "test", fib)
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, h, agent, "port0", "test")
 
 			result, err := h.HandlePackets(pkt)
 			require.NoError(t, err)
@@ -1142,7 +1140,7 @@ func TestRoute_NexthopCounter(t *testing.T) {
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{countedHop}},
 	})
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	pkt := buildRouteIPv4Packet(t, "10.0.0.5", 64)
 	pktSize := uint64(len(pkt.Data()))
@@ -1338,7 +1336,7 @@ func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 		Counter: "nexthop_surviving",
 	}
 
-	_, agent, backend := setupRouteHarness(t, "port0")
+	h, agent, backend := setupRouteHarness(t, "port0")
 	service := route.NewRouteService(backend)
 
 	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
@@ -1351,7 +1349,7 @@ func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	all, err := service.Metrics()
 	require.NoError(t, err)
@@ -1450,6 +1448,7 @@ func nexthopCounterNames(fib []FIBEntry) []string {
 // nexthop-counter option.
 func applyRouteForwardArm(
 	t *testing.T,
+	harness *dataplaneut.Harness,
 	service *route.RouteService,
 	agent *ffi.Agent,
 	fib []FIBEntry,
@@ -1462,7 +1461,7 @@ func applyRouteForwardArm(
 	})
 	require.NoError(t, err)
 
-	wirePipeline(t, agent, "port0", "arms")
+	wirePipeline(t, harness, agent, "port0", "arms")
 }
 
 // requireCounterModesDistinct guards the table this test derives its own
@@ -1514,7 +1513,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 				t.Run(mode.name, func(t *testing.T) {
 					h, agent, backend := setupRouteHarness(t, "port0")
 					service := route.NewRouteService(backend, mode.serviceOptions()...)
-					applyRouteForwardArm(t, service, agent, fib)
+					applyRouteForwardArm(t, h, service, agent, fib)
 
 					packets := buildRouteForwardPackets(t)
 					result, err := h.HandlePackets(packets...)

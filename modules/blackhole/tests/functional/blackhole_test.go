@@ -13,7 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/blackhole/bindings/go/cblackhole"
 )
 
@@ -66,6 +66,7 @@ func setupBlackholeHarness(
 // topology so packets injected on deviceName pass through the blackhole module.
 func wirePipeline(
 	t *testing.T,
+	harness *dataplaneut.Harness,
 	agent *ffi.Agent,
 	deviceName, configName string,
 ) {
@@ -90,19 +91,18 @@ func wirePipeline(
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   deviceName,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // TestBlackhole_DropsAllPackets verifies that the blackhole module drops every
 // injected packet regardless of its content.
 func TestBlackhole_DropsAllPackets(t *testing.T) {
 	h, agent, _ := setupBlackholeHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),

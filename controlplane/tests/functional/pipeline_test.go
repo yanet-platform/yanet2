@@ -36,7 +36,8 @@ const (
 // an ACL backend building and publishing natively through it.
 type testAgent struct {
 	*ffi.Agent
-	ACL acl.Backend
+	ACL     acl.Backend
+	Harness *dataplaneut.Harness
 }
 
 // newAgent starts a single-worker harness with the acl module and the plain
@@ -60,8 +61,9 @@ func newAgent(t *testing.T, name string) *testAgent {
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
 	return &testAgent{
-		Agent: agent,
-		ACL:   acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t))),
+		Agent:   agent,
+		ACL:     acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t))),
+		Harness: h,
 	}
 }
 
@@ -125,12 +127,11 @@ func attach(t *testing.T, agent *testAgent, input string) {
 	t.Helper()
 
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "egress"}))
-	_, err := cplain.UpdateDevices(agent.Agent, []ffi.DeviceConfig{{
+	agent.Harness.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: input, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "egress", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "egress", Weight: 1}},
+	})
 }
 
 // detach moves port0 input to a second empty pipeline, so no device runs

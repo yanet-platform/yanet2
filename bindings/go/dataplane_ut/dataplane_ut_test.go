@@ -21,7 +21,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -898,18 +897,17 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 
 	// Port 0 has no output pipeline: the rule never targets it, so an
 	// unmatched packet has nowhere to go but drop.
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{
-		{
+	h.UpdatePlainDevices(t, agent,
+		cpconfig.DeviceConfig{
 			Name:  "port0",
-			Input: []ffi.DevicePipelineConfig{{Name: "demux", Weight: 1}},
+			Input: []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
 		},
-		{
+		cpconfig.DeviceConfig{
 			Name:   "port1",
-			Input:  []ffi.DevicePipelineConfig{{Name: "demux", Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy_out", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_out", Weight: 1}},
 		},
-	})
-	require.NoError(t, err)
+	)
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),

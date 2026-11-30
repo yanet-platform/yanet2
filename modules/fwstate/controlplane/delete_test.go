@@ -14,7 +14,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
@@ -155,7 +154,7 @@ func TestFWStateDeleteKeepsSameNamedACLConfig(t *testing.T) {
 func TestFWStateDeleteReferencedConfigRefused(t *testing.T) {
 	const configName = "fwstate-referenced"
 
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-referenced")
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-referenced")
 	maps := newFWStateTestMaps(t, agent, configName, 1024)
 	service := fwstate.NewFWStateService(agent)
 	_, err := service.UpdateConfig(t.Context(), validDeleteTestUpdateRequest(
@@ -177,11 +176,10 @@ func TestFWStateDeleteReferencedConfigRefused(t *testing.T) {
 		Name:      "pipeline0",
 		Functions: []string{"function0"},
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:  "port0",
-		Input: []ffi.DevicePipelineConfig{{Name: "pipeline0", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input: []cpconfig.DevicePipelineConfig{{Name: "pipeline0", Weight: 1}},
+	})
 
 	_, err = service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{Name: configName})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))

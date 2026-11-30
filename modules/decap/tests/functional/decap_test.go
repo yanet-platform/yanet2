@@ -22,7 +22,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -128,12 +127,11 @@ func wireDecapPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, c
 		Functions: []string{configName},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // prefixSets splits a flat prefix list into its family sets.
@@ -829,12 +827,11 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 		Functions: []string{"nested"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "nested-dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "nested", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "nested-dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "nested", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "nested-dummy", Weight: 1}},
+	})
 
 	pkt := nestedIPv4Packet(t, 5)
 	expected := nestedIPv4Packet(t, 0)
@@ -934,12 +931,11 @@ func Test_Decap_NestedIPIPStopsAtTotalLimit(t *testing.T) {
 				Functions: []string{"nested"},
 			}))
 			require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-			_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+			h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 				Name:   "port0",
-				Input:  []ffi.DevicePipelineConfig{{Name: "nested", Weight: 1}},
-				Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-			}})
-			require.NoError(t, err)
+				Input:  []cpconfig.DevicePipelineConfig{{Name: "nested", Weight: 1}},
+				Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+			})
 
 			packet := nestedIPv4Packet(t, int(limit)+2)
 			result, err := h.HandlePackets(packet)
@@ -1008,12 +1004,11 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 		Functions: []string{"miss"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "miss", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "miss", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	packet := nestedIPv4Packet(t, 1)
 	result, err := h.HandlePackets(packet)

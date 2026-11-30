@@ -19,7 +19,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
@@ -218,23 +217,22 @@ func wireMirrorPipeline(
 	}
 
 	// Wire the primary ingress device with the mirror-module pipeline.
-	primaryCfg := ffi.DeviceConfig{
+	primaryCfg := cpconfig.DeviceConfig{
 		Name:   primaryDevice,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 	}
 
-	allDevices := []ffi.DeviceConfig{primaryCfg}
+	allDevices := []cpconfig.DeviceConfig{primaryCfg}
 	for _, dev := range extraDevices {
-		allDevices = append(allDevices, ffi.DeviceConfig{
+		allDevices = append(allDevices, cpconfig.DeviceConfig{
 			Name:   dev,
-			Input:  []ffi.DevicePipelineConfig{{Name: "sink_in_" + dev, Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy_extra_out_" + dev, Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "sink_in_" + dev, Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_extra_out_" + dev, Weight: 1}},
 		})
 	}
 
-	_, err = cplain.UpdateDevices(agent, allDevices)
-	require.NoError(t, err)
+	h.UpdatePlainDevices(t, agent, allDevices...)
 }
 
 // mirEtherLayers returns shared Ethernet, IPv4, IPv6, and ICMPv4 layer
@@ -695,12 +693,11 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 		Name:      "feeder",
 		Functions: []string{"loop"},
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "loop", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "loop", Weight: 1}},
+	})
 
 	require.Zero(t, h.OutstandingMbufs())
 	result, err := h.HandlePackets(packet)
