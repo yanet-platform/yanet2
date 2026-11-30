@@ -27,7 +27,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
@@ -251,12 +250,11 @@ func wireACLPipeline(
 	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{
 		Name:   device,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(tb, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // aclCounterPath returns the CounterPath for an ACL module in the test topology.
@@ -485,12 +483,11 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 			{config: "b", denies: !denyA},
 		}
 		for _, tc := range cases {
-			_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+			h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 				Name:   "port0",
-				Input:  []ffi.DevicePipelineConfig{{Name: tc.config, Weight: 1}},
-				Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-			}})
-			require.NoError(t, err)
+				Input:  []cpconfig.DevicePipelineConfig{{Name: tc.config, Weight: 1}},
+				Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+			})
 
 			before := verdictCounters(tc.config)
 			result, err := h.HandlePackets(pkt)

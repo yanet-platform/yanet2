@@ -1,6 +1,8 @@
 package vlan
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -9,10 +11,12 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
@@ -25,21 +29,10 @@ import (
 // freeing that handle destroys it once it is dangling, so the arena must
 // settle after the first supersede instead of decreasing indefinitely.
 func TestUpdateDevice_DrainsUnusedDevices(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "vlan")
+	owner := attachAgent(t, dataplane, "vlan")
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	service := NewDeviceVlanService(NewBackend(agent))
+	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 	request := &vlanpb.UpdateDeviceVlanRequest{
 		Name:   "d0",
 		Device: &commonpb.Device{},
@@ -48,12 +41,12 @@ func TestUpdateDevice_DrainsUnusedDevices(t *testing.T) {
 
 	const updateCount = 32
 
-	var previousFreeBytes uint64
+	var previousFreeBytes uintptr
 	for idx := range updateCount {
 		_, err := service.UpdateDevice(t.Context(), request)
 		require.NoError(t, err)
 
-		freeBytes := freeBytesForAgent(t, shm, "vlan")
+		freeBytes := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 		// The first supersede is measured before anything was freed
 		// against it; every later update destroys its superseded
 		// predecessor, so free bytes must hold steady from there on.
@@ -75,21 +68,10 @@ func TestUpdateDevice_DrainsUnusedDevices(t *testing.T) {
 // Test_DeviceVlanService_ShowDevice_UnknownName verifies that ShowDevice
 // reports NotFound for a name absent from the dataplane device registry.
 func Test_DeviceVlanService_ShowDevice_UnknownName(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "vlan")
+	owner := attachAgent(t, dataplane, "vlan")
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	service := NewDeviceVlanService(NewBackend(agent))
+	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
 	resp, err := service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "absent"})
 
@@ -103,26 +85,18 @@ func Test_DeviceVlanService_ShowDevice_UnknownName(t *testing.T) {
 // The device is republished with a different vlan id and binding set
 // between two reads, so the second read must report the replacement.
 func Test_DeviceVlanService_ShowDevice_ReportsVlanAndBindings(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "vlan")
+	owner := attachAgent(t, dataplane, "vlan")
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	require.NoError(t, cpconfig.UpdatePipelines(
+		dataplane.Instance(),
+		[]cpconfig.PipelineConfig{{Name: "p-in"}, {Name: "p-out"}},
+		cpconfig.WithDelivery(dataplane.Deliver),
+	))
 
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "p-in"}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "p-out"}))
+	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	service := NewDeviceVlanService(NewBackend(agent))
-
-	_, err = service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
+	_, err := service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
 		Name: "d0",
 		Device: &commonpb.Device{
 			Input:  []*commonpb.DevicePipeline{{Name: "p-in", Weight: 3}},
@@ -159,34 +133,21 @@ func Test_DeviceVlanService_ShowDevice_ReportsVlanAndBindings(t *testing.T) {
 
 // Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes verifies that
 // ShowDevice reports NotFound for a name registered by a device of a
-// different type, exercising the C reader's type filter.
+// different type, exercising the registry type filter.
 func Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"plain", "vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "plain", "vlan")
 
-	shm := harness.SharedMemory()
+	plainAgent := attachAgent(t, dataplane, "plain")
 
-	plainAgent, err := shm.AgentAttach("plain", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = plainAgent.CleanUp() })
-
-	_, err = plain.NewDevicePlainService(plain.NewBackend(plainAgent)).UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
+	_, err := plain.NewDevicePlainService(plain.NewBackend(plainAgent, cpconfig.WithDelivery(dataplane.Deliver))).UpdateDevice(t.Context(), &plainpb.UpdateDevicePlainRequest{
 		Name:   "p0",
 		Device: &commonpb.Device{},
 	})
 	require.NoError(t, err)
 
-	vlanAgent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = vlanAgent.CleanUp() })
+	vlanAgent := attachAgent(t, dataplane, "vlan")
 
-	service := NewDeviceVlanService(NewBackend(vlanAgent))
+	service := NewDeviceVlanService(NewBackend(vlanAgent, cpconfig.WithDelivery(dataplane.Deliver)))
 
 	resp, err := service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: "p0"})
 
@@ -194,20 +155,23 @@ func Test_DeviceVlanService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
-// freeBytesForAgent returns the free byte count reported for the named
-// agent's first instance.
-func freeBytesForAgent(t *testing.T, shm *ffi.SharedMemory, name string) uint64 {
+// newDataplane starts a one-worker dataplane with the topology devices
+// that loads the device types.
+func newDataplane(t *testing.T, devices []string, deviceTypes ...string) *nativetest.Dataplane {
 	t.Helper()
+	return nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		Devices:     devices,
+		DeviceTypes: deviceTypes,
+	})
+}
 
-	for _, agentInfo := range shm.DPConfig(0).Agents() {
-		if agentInfo.Name == name {
-			require.NotEmpty(t, agentInfo.Instances)
-			return agentInfo.Instances[0].FreeBytes
-		}
-	}
-
-	t.Fatalf("agent %q not found in dataplane config", name)
-	return 0
+// attachAgent attaches a 2 MB agent of the name to the dataplane.
+func attachAgent(t *testing.T, dataplane *nativetest.Dataplane, name string) *agent.Agent {
+	t.Helper()
+	owner, err := agent.Attach(dataplane.Instance(), name, uint64(datasize.MB*2))
+	require.NoError(t, err)
+	return owner
 }
 
 // TestDeleteDevice_ReleasesPublishedDevice verifies that deleting a
@@ -215,22 +179,11 @@ func freeBytesForAgent(t *testing.T, shm *ffi.SharedMemory, name string) uint64 
 // entry, so the handle is reclaimed rather than left for a later update
 // under the same name.
 func TestDeleteDevice_ReleasesPublishedDevice(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "vlan")
+	owner := attachAgent(t, dataplane, "vlan")
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	service := NewDeviceVlanService(NewBackend(agent))
-	_, err = service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
+	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+	_, err := service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
 		Name:   "v0",
 		Device: &commonpb.Device{},
 		Vlan:   100,
@@ -250,23 +203,80 @@ func TestDeleteDevice_ReleasesPublishedDevice(t *testing.T) {
 // TestDeleteDevice_MissingDevice verifies that deleting a name neither the
 // service nor the dataplane holds reports not found.
 func TestDeleteDevice_MissingDevice(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"vlan"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	dataplane := newDataplane(t, nil, "vlan")
+	owner := attachAgent(t, dataplane, "vlan")
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vlan", 0, datasize.MB*2)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
 
-	service := NewDeviceVlanService(NewBackend(agent))
-
-	err = service.DeleteDevice("absent")
+	err := service.DeleteDevice("absent")
 
 	require.ErrorIs(t, err, configstore.ErrNotFound)
+}
+
+// Test_DeviceVlanService_UpdateDevice_ReportsRefusalStatuses verifies
+// that an update the real backend refuses reports the status of the
+// refusal's kind and publishes nothing.
+//
+// An over-long name and a weight past the bound report an invalid
+// argument, a pipeline no generation holds a failed precondition and
+// exhausted agent memory exhausted resources.
+func Test_DeviceVlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
+	many := make([]*commonpb.DevicePipeline, 4096)
+	for idx := range many {
+		many[idx] = &commonpb.DevicePipeline{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
+	}
+
+	cases := []struct {
+		name        string
+		agentMemory datasize.ByteSize
+		device      string
+		pipelines   []*commonpb.DevicePipeline
+		code        codes.Code
+	}{
+		{
+			name:        "over-long name",
+			agentMemory: 2 * datasize.MB,
+			device:      strings.Repeat("d", 128),
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "weight past the bound",
+			agentMemory: 2 * datasize.MB,
+			device:      "d0",
+			pipelines:   []*commonpb.DevicePipeline{{Name: "p0", Weight: 65536}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "missing pipeline",
+			agentMemory: 2 * datasize.MB,
+			device:      "d0",
+			pipelines:   []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}},
+			code:        codes.FailedPrecondition,
+		},
+		{
+			name:        "agent memory exhausted",
+			agentMemory: 64 * datasize.KB,
+			device:      "d0",
+			pipelines:   many,
+			code:        codes.ResourceExhausted,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := newDataplane(t, nil, "vlan")
+			owner, err := agent.Attach(dataplane.Instance(), "vlan", uint64(tc.agentMemory))
+			require.NoError(t, err)
+			service := NewDeviceVlanService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+
+			_, err = service.UpdateDevice(t.Context(), &vlanpb.UpdateDeviceVlanRequest{
+				Name:   tc.device,
+				Device: &commonpb.Device{Input: tc.pipelines},
+				Vlan:   100,
+			})
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			_, err = service.ShowDevice(t.Context(), &vlanpb.ShowDeviceVlanRequest{Name: tc.device})
+			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
+		})
+	}
 }

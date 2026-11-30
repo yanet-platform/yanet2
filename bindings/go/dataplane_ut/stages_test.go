@@ -3,6 +3,7 @@ package dataplaneut_test
 import (
 	"math"
 	"net"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -20,9 +21,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
-	"github.com/yanet-platform/yanet2/devices/vlan/bindings/go/cvlan"
+	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
 )
 
 // newStageHarness publishes a wire output entry on two real workers.
@@ -41,8 +42,7 @@ func newStageHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "wire"}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "wire-out"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0", Input: []ffi.DevicePipelineConfig{{Name: "wire", Weight: 1}}, Output: []ffi.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}}})
-	require.NoError(t, err)
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "wire", Weight: 1}}, Output: []cpconfig.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}})
 	return harness, agent
 }
 
@@ -146,8 +146,7 @@ func Test_HarnessStages_RedirectMatchesOrdinaryRound(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{Name: "redirect", Chains: []ffi.FunctionChainConfig{{Weight: 1, Chain: ffi.ChainConfig{Name: "redirect", Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "redirect"}}}}}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "redirect", Functions: []string{"redirect"}}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0", Input: []ffi.DevicePipelineConfig{{Name: "redirect", Weight: 1}}, Output: []ffi.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}}})
-	require.NoError(t, err)
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "redirect", Weight: 1}}, Output: []cpconfig.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}})
 	packet := stagePacket(t)
 	ordinary, err := harness.HandlePackets(packet)
 	require.NoError(t, err)
@@ -172,12 +171,12 @@ func Test_HarnessStages_LogicalDeviceBeyondPhysicalTopology(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{Name: "logical-route", Chains: []ffi.FunctionChainConfig{{Weight: 1, Chain: ffi.ChainConfig{Name: "logical-route", Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "logical-route"}}}}}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "logical-route", Functions: []string{"logical-route"}}))
-	logical, err := cvlan.NewDeviceConfig(agent, "logical", []cvlan.Pipeline{{Name: "logical-route", Weight: 1}}, []cvlan.Pipeline{{Name: "wire-out", Weight: 1}}, 42)
+	owner := harness.NativeAgent(t, agent)
+	logical, err := vlanshm.NewDevice(owner, cpconfig.DeviceConfig{Name: "logical", Input: []cpconfig.DevicePipelineConfig{{Name: "logical-route", Weight: 1}}, Output: []cpconfig.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}}, 42)
 	require.NoError(t, err)
-	require.NoError(t, agent.UpdateDevices([]ffi.ShmDeviceConfig{logical.AsFFIDevice()}))
-	device, found := harness.SharedMemory().DPConfig(0).Device("vlan", "logical")
-	require.True(t, found)
-	require.GreaterOrEqual(t, device.Index, uint32(1))
+	require.NoError(t, cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{logical}, cpconfig.WithDelivery(harness.NativeDelivery(t))))
+	device := publishedDevice(t, harness, "vlan", "logical")
+	require.GreaterOrEqual(t, device.Index, uint64(1))
 	require.NoError(t, harness.BeginRound(0))
 	packet := stagePacket(t)
 	result, err := harness.RunStage(dataplaneut.Stage{DeviceID: uint16(device.Index)}, packet.Data())
@@ -185,6 +184,22 @@ func Test_HarnessStages_LogicalDeviceBeyondPhysicalTopology(t *testing.T) {
 	require.Equal(t, [][]byte{packet.Data()}, result.Output)
 	require.Empty(t, result.Drop)
 	require.Zero(t, harness.OutstandingMbufs())
+}
+
+// publishedDevice returns the device of the type and name the harness's
+// dataplane publishes now, failing the test when there is none.
+func publishedDevice(t *testing.T, harness *dataplaneut.Harness, deviceType, name string) zone.Device {
+	t.Helper()
+
+	gen, err := harness.NativeInstance(t).Pin()
+	require.NoError(t, err)
+	defer gen.Release()
+	devices := gen.Devices()
+	idx := slices.IndexFunc(devices, func(device zone.Device) bool {
+		return device.Type == deviceType && device.Name == name
+	})
+	require.GreaterOrEqual(t, idx, 0, "%s device %q is not published", deviceType, name)
+	return devices[idx]
 }
 
 // The worklist states and the never deadline of a device entry, as the

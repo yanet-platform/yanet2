@@ -594,8 +594,16 @@ func extendDeviceTable(table []string, entries []*routepb.FIBEntry) ([]string, b
 //   - grpc_code:    gRPC status code string (grpc_server_handled_total only)
 func (m *RouteService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
 	result := m.collectConfigMetrics()
-	result = append(result, m.collectDataplaneMetrics(tags)...)
-	result = append(result, m.collectNexthopMetrics(tags)...)
+	dataplane, err := m.collectDataplaneMetrics(tags)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, dataplane...)
+	nexthops, err := m.collectNexthopMetrics(tags)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, nexthops...)
 	if m.metrics != nil {
 		result = append(result, m.metrics.Collect()...)
 	}

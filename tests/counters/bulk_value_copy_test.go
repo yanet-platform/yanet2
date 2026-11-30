@@ -11,7 +11,7 @@ import (
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 )
 
 // Memory sizes and topology for the allocation-count regression harness.
@@ -57,17 +57,16 @@ func bulkCopyHarness(t *testing.T, workerCount uint64) *ffi.DPConfig {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	input := make([]ffi.DevicePipelineConfig, bulkCopyPipelineCount)
+	input := make([]cpconfig.DevicePipelineConfig, bulkCopyPipelineCount)
 	for idx := range bulkCopyPipelineCount {
 		name := fmt.Sprintf("bulk-copy-pipeline-%d", idx)
 		require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: name}))
-		input[idx] = ffi.DevicePipelineConfig{Name: name, Weight: 1}
+		input[idx] = cpconfig.DevicePipelineConfig{Name: name, Weight: 1}
 	}
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:  "port0",
 		Input: input,
-	}})
-	require.NoError(t, err)
+	})
 
 	return h.SharedMemory().DPConfig(0)
 }

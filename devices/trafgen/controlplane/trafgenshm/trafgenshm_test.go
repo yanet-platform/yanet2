@@ -4,6 +4,7 @@ package trafgenshm_test
 
 import (
 	"strings"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -115,6 +116,34 @@ func Test_NewDevice_RefusesInvalidInput(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 		})
 	}
+}
+
+// Test_NewDevice_RefusesFramesPastOffsetRange verifies that frames whose
+// lengths sum past what a 32-bit frame offset addresses are refused as
+// invalid before anything is allocated, though the lengths match the
+// frame bytes and no frame is too long.
+//
+// The frame bytes are an untouched anonymous mapping: the refusal comes
+// before anything reads them.
+func Test_NewDevice_RefusesFramesPastOffsetRange(t *testing.T) {
+	const size = 1<<32 + 1
+	data, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Munmap(data) })
+	// 65537 frames of 65535 bytes end exactly at the last offset byte;
+	// two more bytes run past it.
+	lengths := make([]uint32, 0, 65538)
+	for range 65537 {
+		lengths = append(lengths, 65535)
+	}
+	lengths = append(lengths, 2)
+	owner := newOwner(2, "trafgen")
+	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
+
+	_, err = trafgenshm.NewDevice(owner, generator, trafgenshm.Frames{Data: data, Lengths: lengths}, 1000)
+
+	require.ErrorIs(t, err, trafgenshm.ErrInvalidDevice)
+	require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator))
 }
 
 // Test_NewDevice_RefusesUnknownDeviceType verifies that a device for a

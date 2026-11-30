@@ -143,17 +143,3 @@ func Test_ModuleConfig_Free_FailureKeepsHandle(t *testing.T) {
 	require.NotErrorIs(t, err, ffi.ErrStillReferenced)
 	require.NotNil(t, handle.AsRawPtr())
 }
-
-// Test_ShmDeviceConfig_Free_RefusedKeepsHandle verifies that a device
-// handle follows the same refusal contract as a module handle.
-func Test_ShmDeviceConfig_Free_RefusedKeepsHandle(t *testing.T) {
-	handle := ffi.NewShmDeviceConfig(fakeObject())
-	outcome := &freeOutcome{rc: -1, errno: syscall.EAGAIN}
-
-	require.ErrorIs(t, handle.Free(outcome.free), ffi.ErrStillReferenced)
-	require.NotNil(t, handle.AsRawPtr())
-
-	outcome.rc, outcome.errno = 0, nil
-	require.NoError(t, handle.Free(outcome.free))
-	require.Nil(t, handle.AsRawPtr())
-}

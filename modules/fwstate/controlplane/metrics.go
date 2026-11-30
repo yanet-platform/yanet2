@@ -108,7 +108,17 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 		return []*commonpb.Metric{}, nil
 	}
 
-	positions := dpConfig.AllModulePositions(moduleType)
+	// The positions come from one pinned generation.
+	instance, err := m.agent.NativeInstance()
+	if err != nil {
+		return nil, err
+	}
+	gen, err := instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer gen.Release()
+	positions := gen.ModulePositions(moduleType)
 
 	names, read := metrics.Query(tags,
 		metrics.WithStructuralCounters(fwstateStructuralCounters),

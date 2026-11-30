@@ -237,28 +237,44 @@ func buildServices(
 			Name:       "plain device",
 			Configured: devicesCfg.Plain.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return plain.NewDevicePlainDevice(devicesCfg.Plain.Unwrap(), plain.WithLog(log))
+				return plain.NewDevicePlainDevice(
+					devicesCfg.Plain.Unwrap(),
+					plain.WithLog(log),
+					plain.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "vlan device",
 			Configured: devicesCfg.Vlan.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return vlan.NewDeviceVlanDevice(devicesCfg.Vlan.Unwrap(), vlan.WithLog(log))
+				return vlan.NewDeviceVlanDevice(
+					devicesCfg.Vlan.Unwrap(),
+					vlan.WithLog(log),
+					vlan.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "trafgen device",
 			Configured: devicesCfg.Trafgen.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return trafgen.NewTrafgenDevice(devicesCfg.Trafgen.Unwrap(), trafgen.WithLog(log))
+				return trafgen.NewTrafgenDevice(
+					devicesCfg.Trafgen.Unwrap(),
+					trafgen.WithLog(log),
+					trafgen.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "vxlan device",
 			Configured: devicesCfg.Vxlan.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return vxlan.NewDeviceVxlanDevice(devicesCfg.Vxlan.Unwrap(), vxlan.WithLog(log))
+				return vxlan.NewDeviceVxlanDevice(
+					devicesCfg.Vxlan.Unwrap(),
+					vxlan.WithLog(log),
+					vxlan.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 	}

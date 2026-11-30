@@ -2,6 +2,7 @@ package vxlan_test
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -11,12 +12,16 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
 )
 
 // newTunnelRequest builds a valid UpdateDevice request for the given name.
@@ -36,25 +41,32 @@ func newTunnelRequest(name string) *vxlanpb.UpdateDeviceVxlanRequest {
 	}
 }
 
-// attachVxlanAgent builds a harness-backed agent for service-level tests.
-func attachVxlanAgent(t *testing.T) (*ffi.SharedMemory, *ffi.Agent) {
+// newVxlanBackend returns the real backend over a 2 MB vxlan agent, with
+// the agent, attached to a one-worker dataplane that loads the plain and
+// vxlan devices.
+func newVxlanBackend(t *testing.T) (*agent.Agent, vxlan.Backend) {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		DevicesToLoad: []string{"plain", "vxlan"},
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DeviceTypes: []string{"plain", "vxlan"},
 	})
+	owner, err := agent.Attach(dataplane.Instance(), "vxlan", uint64(datasize.MB*2))
 	require.NoError(t, err)
-	t.Cleanup(harness.Free)
 
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("vxlan", 0, datasize.MB*2)
+	return owner, vxlan.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver))
+}
+
+// published reports whether the generation the dataplane publishes now
+// holds a vxlan device of the name.
+func published(t *testing.T, owner *agent.Agent, name string) bool {
+	t.Helper()
+
+	gen, err := owner.Instance.Pin()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	defer gen.Release()
 
-	return shm, agent
+	return gen.LookupDevice("vxlan", name) != nil
 }
 
 // TestUpdateDevice_DrainsSupersededDevices verifies that repeated
@@ -64,19 +76,19 @@ func attachVxlanAgent(t *testing.T) (*ffi.SharedMemory, *ffi.Agent) {
 // freeing that handle destroys it once it is dangling, so the arena must
 // settle after the first supersede instead of decreasing indefinitely.
 func TestUpdateDevice_DrainsSupersededDevices(t *testing.T) {
-	shm, agent := attachVxlanAgent(t)
+	owner, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 	request := newTunnelRequest("d0")
 
 	const updateCount = 32
 
-	var previousFreeBytes uint64
+	var previousFreeBytes uintptr
 	for idx := range updateCount {
 		_, err := service.UpdateDevice(t.Context(), request)
 		require.NoError(t, err)
 
-		freeBytes := freeBytesForAgent(t, shm, "vxlan")
+		freeBytes := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 		// The first supersede is measured before anything was freed
 		// against it; every later update destroys its superseded
 		// predecessor, so free bytes must hold steady from there on.
@@ -98,7 +110,7 @@ func TestUpdateDevice_DrainsSupersededDevices(t *testing.T) {
 // TestUpdateDevice_InvalidArguments verifies that malformed tunnel fields are
 // rejected before any shared-memory call.
 //
-// The service holds a nil backend, so a request that reached the FFI layer
+// The service holds a nil backend, so a request that reached the backend
 // would panic instead of failing a validation assertion.
 func TestUpdateDevice_InvalidArguments(t *testing.T) {
 	service := vxlan.NewDeviceVxlanService(nil)
@@ -163,9 +175,9 @@ func TestUpdateDevice_InvalidArguments(t *testing.T) {
 // C device configuration can carry without truncation is accepted and
 // served back, while the pb validation rejects one byte more.
 func TestUpdateDevice_NameLengthBoundary(t *testing.T) {
-	_, agent := attachVxlanAgent(t)
+	_, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 
 	longest := strings.Repeat("d", commonpb.MaxDeviceNameLen-1)
 	request := newTunnelRequest(longest)
@@ -193,9 +205,9 @@ func TestUpdateDevice_NameLengthBoundary(t *testing.T) {
 // publish interleaved generations or free a device still referenced by a
 // live generation.
 func TestUpdateDevice_ConcurrentUpdates(t *testing.T) {
-	_, agent := attachVxlanAgent(t)
+	_, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 
 	const goroutineCount = 4
 	const updateCount = 8
@@ -218,22 +230,6 @@ func TestUpdateDevice_ConcurrentUpdates(t *testing.T) {
 	require.NoError(t, group.Wait())
 }
 
-// freeBytesForAgent returns the free byte count reported for the named
-// agent's first instance.
-func freeBytesForAgent(t *testing.T, shm *ffi.SharedMemory, name string) uint64 {
-	t.Helper()
-
-	for _, agentInfo := range shm.DPConfig(0).Agents() {
-		if agentInfo.Name == name {
-			require.NotEmpty(t, agentInfo.Instances)
-			return agentInfo.Instances[0].FreeBytes
-		}
-	}
-
-	t.Fatalf("agent %q not found in dataplane config", name)
-	return 0
-}
-
 // TestGetDevice_UnknownName verifies that a GetDevice for a name nothing
 // was published under reports not found.
 func TestGetDevice_UnknownName(t *testing.T) {
@@ -254,9 +250,9 @@ func TestGetDevice_UnknownName(t *testing.T) {
 // cannot carry pipeline bindings; the mutation step below still verifies the
 // cached Device is a snapshot, not an alias of the request.
 func TestGetDevice_RoundTrip(t *testing.T) {
-	_, agent := attachVxlanAgent(t)
+	_, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 
 	request := newTunnelRequest("d0")
 	_, err := service.UpdateDevice(t.Context(), request)
@@ -284,9 +280,9 @@ func TestGetDevice_RoundTrip(t *testing.T) {
 // TestGetDevice_ReflectsLatestUpdate verifies that a second UpdateDevice
 // fully replaces what GetDevice serves.
 func TestGetDevice_ReflectsLatestUpdate(t *testing.T) {
-	_, agent := attachVxlanAgent(t)
+	_, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 
 	first := newTunnelRequest("d0")
 	first.Vni = 100
@@ -329,9 +325,9 @@ func TestGetDevice_ReflectsLatestUpdate(t *testing.T) {
 // UpdateDevice on the same name always serves one published generation
 // whole, never a torn mix of two.
 func TestGetDevice_ConcurrentWithUpdates(t *testing.T) {
-	_, agent := attachVxlanAgent(t)
+	_, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 
 	first := newTunnelRequest("d0")
 	first.Vni = 100
@@ -393,22 +389,109 @@ func TestGetDevice_ConcurrentWithUpdates(t *testing.T) {
 // entry, so a read of the name reports not found rather than serving the
 // retired configuration.
 func TestDeleteDevice_ReleasesPublishedDevice(t *testing.T) {
-	shm, agent := attachVxlanAgent(t)
+	owner, backend := newVxlanBackend(t)
 
-	service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	service := vxlan.NewDeviceVxlanService(backend)
 	_, err := service.UpdateDevice(t.Context(), newTunnelRequest("t0"))
 	require.NoError(t, err)
 	_, err = service.GetDevice(t.Context(), &vxlanpb.GetDeviceVxlanRequest{Name: "t0"})
 	require.NoError(t, err)
-	_, ok := shm.DPConfig(0).Device("vxlan", "t0")
-	require.True(t, ok)
+	require.True(t, published(t, owner, "t0"))
 
 	require.NoError(t, service.DeleteDevice("t0"))
 
-	_, ok = shm.DPConfig(0).Device("vxlan", "t0")
-	require.False(t, ok)
+	require.False(t, published(t, owner, "t0"))
 	_, err = service.GetDevice(t.Context(), &vxlanpb.GetDeviceVxlanRequest{Name: "t0"})
 	require.Equal(t, codes.NotFound, status.Code(err))
 	err = service.DeleteDevice("t0")
 	require.ErrorIs(t, err, configstore.ErrNotFound)
+}
+
+// Test_DeviceVxlanService_UpdateDevice_ReportsRefusalStatuses verifies
+// that an update the real backend refuses reports the status of the
+// refusal's kind and publishes nothing.
+//
+// An over-long name and a weight past the bound report an invalid
+// argument, a pipeline no generation holds a failed precondition and
+// exhausted agent memory exhausted resources.
+func Test_DeviceVxlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
+	many := make([]*commonpb.DevicePipeline, 4096)
+	for idx := range many {
+		many[idx] = &commonpb.DevicePipeline{Name: fmt.Sprintf("pipeline-%d", idx), Weight: 1}
+	}
+
+	cases := []struct {
+		name        string
+		agentMemory datasize.ByteSize
+		device      string
+		pipelines   []*commonpb.DevicePipeline
+		code        codes.Code
+	}{
+		{
+			name:        "over-long name",
+			agentMemory: 2 * datasize.MB,
+			device:      strings.Repeat("t", 128),
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "weight past the bound",
+			agentMemory: 2 * datasize.MB,
+			device:      "t0",
+			pipelines:   []*commonpb.DevicePipeline{{Name: "p0", Weight: 65536}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "missing pipeline",
+			agentMemory: 2 * datasize.MB,
+			device:      "t0",
+			pipelines:   []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}},
+			code:        codes.FailedPrecondition,
+		},
+		{
+			name:        "agent memory exhausted",
+			agentMemory: 64 * datasize.KB,
+			device:      "t0",
+			pipelines:   many,
+			code:        codes.ResourceExhausted,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				CPMemory:    uint64(datasize.MB * 32),
+				DeviceTypes: []string{"vxlan"},
+			})
+			owner, err := agent.Attach(dataplane.Instance(), "vxlan", uint64(tc.agentMemory))
+			require.NoError(t, err)
+			service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+			request := newTunnelRequest(tc.device)
+			request.Device = &commonpb.Device{Input: tc.pipelines}
+
+			_, err = service.UpdateDevice(t.Context(), request)
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			require.False(t, published(t, owner, tc.device), "a refused update publishes nothing")
+		})
+	}
+}
+
+// Test_Backend_Update_ReportsRefusedSettingsAsInvalid verifies that tunnel
+// settings the real backend refuses report an invalid argument and
+// publish nothing.
+//
+// The service checks the settings itself, so only a direct update reaches
+// the backend's refusal.
+func Test_Backend_Update_ReportsRefusedSettingsAsInvalid(t *testing.T) {
+	owner, backend := newVxlanBackend(t)
+	settings := vxlanshm.Settings{
+		VNI:     1 << 24,
+		DstPort: 4789,
+		SrcIP:   netip.MustParseAddr("10.0.0.1"),
+		DstIP:   netip.MustParseAddr("10.0.0.2"),
+	}
+
+	_, err := backend.Update("t0", vxlan.DeviceState{Settings: settings})
+
+	require.Equal(t, codes.InvalidArgument, status.Code(crud.PublishError("t0", err)), "error: %v", err)
+	require.False(t, published(t, owner, "t0"))
 }

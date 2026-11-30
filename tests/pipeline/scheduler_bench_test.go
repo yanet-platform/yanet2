@@ -25,7 +25,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -113,6 +112,7 @@ func setupHarness(
 // non-empty: its first element is the egress target.
 func wireRedirect(
 	b *testing.B,
+	harness *dataplaneut.Harness,
 	agent *ffi.Agent,
 	backend forward.Backend,
 	primary string,
@@ -160,20 +160,19 @@ func wireRedirect(
 		}))
 	}
 
-	devices := []ffi.DeviceConfig{{
+	devices := []cpconfig.DeviceConfig{{
 		Name:   primary,
-		Input:  []ffi.DevicePipelineConfig{{Name: name, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 	}}
 	for _, dev := range extra {
-		devices = append(devices, ffi.DeviceConfig{
+		devices = append(devices, cpconfig.DeviceConfig{
 			Name:   dev,
-			Input:  []ffi.DevicePipelineConfig{{Name: "dummy_in_" + dev, Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy_out_" + dev, Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "dummy_in_" + dev, Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_out_" + dev, Weight: 1}},
 		})
 	}
-	_, err = cplain.UpdateDevices(agent, devices)
-	require.NoError(b, err)
+	harness.UpdatePlainDevices(b, agent, devices...)
 }
 
 func buildBench(
@@ -184,7 +183,7 @@ func buildBench(
 
 	ports := benchPorts(deviceCount)
 	h, agent, backend := setupHarness(b, ports)
-	wireRedirect(b, agent, backend, ports[0], ports[1:])
+	wireRedirect(b, h, agent, backend, ports[0], ports[1:])
 
 	pkts := make([]gopacket.Packet, batch)
 	for idx := range batch {

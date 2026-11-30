@@ -5,8 +5,6 @@ package ffi
 //#include "api/agent.h"
 //#include "api/config.h"
 //#include "lib/controlplane/config/defines.h"
-//#include "devices/plain/api/controlplane.h"
-//#include "devices/vlan/api/controlplane.h"
 //
 //#define _GNU_SOURCE
 //#include "api/agent.h"
@@ -22,6 +20,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // ModuleConfig is a Go wrapper around a C cp_module pointer, representing a
@@ -78,56 +77,6 @@ func (m *ModuleConfig) Free(
 	}
 
 	return fmt.Errorf("failed to free module config: %w", freeFailure(cErr, errno))
-}
-
-// ShmDeviceConfig is a Go wrapper around a C cp_device pointer, representing
-// a device's shared memory configuration.
-//
-// Device packages (plain, vlan) create their own typed wrappers embedding
-// ShmDeviceConfig.
-type ShmDeviceConfig struct {
-	ptr *C.struct_cp_device
-}
-
-// NewShmDeviceConfig wraps a raw C pointer into a ShmDeviceConfig.
-//
-// The pointer must originate from a device-specific C constructor (e.g.
-// cp_device_plain_new).
-// The caller is responsible for ensuring the pointer's validity and lifetime.
-func NewShmDeviceConfig(ptr unsafe.Pointer) ShmDeviceConfig {
-	return ShmDeviceConfig{
-		ptr: (*C.struct_cp_device)(ptr),
-	}
-}
-
-// AsRawPtr returns the underlying C pointer as unsafe.Pointer for passing
-// across CGo package boundaries.
-func (m ShmDeviceConfig) AsRawPtr() unsafe.Pointer {
-	return unsafe.Pointer(m.ptr)
-}
-
-// Free destroys the device config through the typed free the device
-// supplies and forgets the pointer once it is gone.
-//
-// The refusal contract is the one of a module config's free.
-func (m *ShmDeviceConfig) Free(
-	free func(ptr unsafe.Pointer) (rc int, cErr unsafe.Pointer, errno error),
-) error {
-	if m.ptr == nil {
-		return nil
-	}
-
-	rc, cErr, errno := free(unsafe.Pointer(m.ptr))
-	if rc == 0 {
-		m.ptr = nil
-		return nil
-	}
-	if errors.Is(errno, syscall.EAGAIN) {
-		cerrors.Free(cErr)
-		return ErrStillReferenced
-	}
-
-	return fmt.Errorf("failed to free device config: %w", freeFailure(cErr, errno))
 }
 
 // freeFailure reads the C error of a failed free, falling back to the
@@ -193,6 +142,26 @@ func ValidateDeviceName(name string) error {
 type Agent struct {
 	name string
 	ptr  *C.struct_agent
+	// shm is the mapping the agent was attached through, serving the
+	// dataplane instance of the index.
+	shm         *SharedMemory
+	instanceIdx uint32
+}
+
+// NativeInstance returns the native view of the dataplane instance the
+// agent serves, read through the mapping it was attached through, for
+// the native control plane to pin generations of.
+//
+// The view stays valid while that mapping is attached.
+func (m *Agent) NativeInstance() (*zone.Instance, error) {
+	storage, err := m.shm.Storage()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the storage of agent %q: %w", m.name, err)
+	}
+	if int(m.instanceIdx) >= len(storage.Instances) {
+		return nil, fmt.Errorf("agent %q serves instance %d, the storage holds %d", m.name, m.instanceIdx, len(storage.Instances))
+	}
+	return storage.Instances[m.instanceIdx], nil
 }
 
 // BlockAllocatorFreeSize returns the total free memory in the agent's block
@@ -327,41 +296,6 @@ func (m *Agent) UpdatePipeline(pipelineConfig PipelineConfig) error {
 	return nil
 }
 
-// TODO: (*Agent).UpdateVlanDevices
-
-// UpdateDevices attaches the given pipelines to the given device IDs.
-func (m *Agent) UpdateDevices(devices []ShmDeviceConfig) error {
-	if len(devices) == 0 {
-		return nil
-	}
-
-	configs := make([]*C.struct_cp_device, len(devices))
-	for i, device := range devices {
-		if device.ptr == nil {
-			return fmt.Errorf("device config at index %d is nil", i)
-		}
-		configs[i] = (*C.struct_cp_device)(device.AsRawPtr())
-	}
-
-	var cErr *C.yanet_error
-	rc := C.agent_update_devices(
-		(*C.struct_agent)(m.AsRawPtr()),
-		C.size_t(len(devices)),
-		&configs[0],
-		&cErr,
-	)
-	if rc != 0 {
-		return cerrors.FromC(unsafe.Pointer(cErr))
-	}
-
-	return nil
-}
-
-type DevicePipeline struct {
-	Name   string
-	Weight uint64
-}
-
 func (m *Agent) DeleteFunction(name string) error {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
@@ -383,19 +317,6 @@ func (m *Agent) DeletePipeline(name string) error {
 	rc := C.agent_delete_pipeline(m.ptr, cName, &cErr)
 	if rc != 0 {
 		return fmt.Errorf("failed to delete pipeline %q: %w", name, cerrors.FromC(unsafe.Pointer(cErr)))
-	}
-
-	return nil
-}
-
-func (m *Agent) DeleteDevice(name string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	var cErr *C.yanet_error
-	rc := C.agent_delete_device(m.ptr, cName, &cErr)
-	if rc != 0 {
-		return fmt.Errorf("failed to delete device %q: %w", name, cerrors.FromC(unsafe.Pointer(cErr)))
 	}
 
 	return nil

@@ -12,8 +12,8 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 )
 
 // Test_Function_UpdateAndDelete_Concurrent verifies that overlapping update
@@ -146,15 +146,10 @@ func Test_Function_DirectUpdate_RejectsOverBoundWeight(t *testing.T) {
 		Functions: []string{"f"},
 	}))
 
-	device, err := cplain.NewDeviceConfig(
-		agent,
-		"d0",
-		[]cplain.Pipeline{{Name: "p0", Weight: 1}},
-		nil,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = device.Free() })
-	require.NoError(t, agent.UpdateDevices([]ffi.ShmDeviceConfig{device.AsFFIDevice()}))
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+		Name:  "d0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "p0", Weight: 1}},
+	})
 
 	for _, tc := range []struct {
 		name     string

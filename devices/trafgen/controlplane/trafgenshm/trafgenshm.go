@@ -42,11 +42,11 @@ type Frames struct {
 //
 // A name its field cannot hold whole, a pipeline weighing past the bound,
 // lengths that do not sum to the frame bytes, more frames than the device
-// counts and a frame longer than the dataplane replays are refused before
-// anything is allocated. Once the header is prepared, a failure destroys
-// what the build took, the block included, and unlinks the device's
-// memory context; an exhausted agent fails with the allocator's
-// out-of-memory error.
+// counts, a frame longer than the dataplane replays and frames past the
+// range an offset addresses are refused before anything is allocated.
+// Once the header is prepared, a failure destroys what the build took,
+// the block included, and unlinks the device's memory context; an
+// exhausted agent fails with the allocator's out-of-memory error.
 func NewDevice(owner *agent.Agent, config cpconfig.DeviceConfig, frames Frames, ratePps uint64) (_ *layout.CpDevice, err error) {
 	if err := cpconfig.CheckDevice(deviceType, config); err != nil {
 		return nil, err
@@ -108,6 +108,9 @@ func FreeDevice(device *layout.CpDevice) error {
 }
 
 // checkFrames refuses frames the device cannot replay.
+//
+// Every frame must end within the range a frame offset can address: a
+// length sum past 32 bits wraps the offset of every later frame.
 func checkFrames(frames Frames) error {
 	if uint64(len(frames.Lengths)) > math.MaxUint32 {
 		return fmt.Errorf("%w: %d frames, at most %d", ErrInvalidDevice, len(frames.Lengths), uint64(math.MaxUint32))
@@ -118,6 +121,9 @@ func checkFrames(frames Frames) error {
 			return fmt.Errorf("%w: frame %d is %d bytes, past %d", ErrInvalidDevice, idx, length, maxFrameLength)
 		}
 		total += uint64(length)
+		if total > math.MaxUint32 {
+			return fmt.Errorf("%w: frame %d ends past the 32-bit offset range", ErrInvalidDevice, idx)
+		}
 	}
 	if total != uint64(len(frames.Data)) {
 		return fmt.Errorf("%w: frame lengths sum to %d bytes, the frames hold %d", ErrInvalidDevice, total, len(frames.Data))

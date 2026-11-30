@@ -34,17 +34,6 @@ type PipelineConfig struct {
 	Functions []string
 }
 
-type DevicePipelineConfig struct {
-	Name   string
-	Weight uint64
-}
-
-type DeviceConfig struct {
-	Name   string
-	Input  []DevicePipelineConfig
-	Output []DevicePipelineConfig
-}
-
 type functionConfig struct {
 	ptr *C.struct_cp_function_config
 }
@@ -52,10 +41,6 @@ type functionConfig struct {
 // TODO: docs
 type pipelineConfig struct {
 	ptr *C.struct_cp_pipeline_config
-}
-
-type deviceConfig struct {
-	ptr *C.struct_cp_device_config
 }
 
 // TODO: docs

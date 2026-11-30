@@ -3,6 +3,7 @@ package ffi
 //#cgo CFLAGS: -I../../
 //#include "api/agent.h"
 //#include "api/counter.h"
+//#include "lib/controlplane/agent/agent.h"
 import "C"
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // SharedMemory represents a handle to YANET shared memory segment.
@@ -87,6 +89,16 @@ func (m *SharedMemory) AsRawPtr() unsafe.Pointer {
 	return unsafe.Pointer(m.ptr)
 }
 
+// Storage returns the native view of the mapped storage, for the native
+// control plane to read through this mapping.
+//
+// The view borrows the mapping: it stays valid until Detach, and closing
+// it unmaps nothing. A storage whose instances are not all ready yet is
+// refused with the native reader's not-ready error.
+func (m *SharedMemory) Storage() (*zone.Storage, error) {
+	return zone.FromMemory(unsafe.Slice((*byte)(m.ptr.base), m.ptr.size))
+}
+
 // DPConfig gets configuration of the dataplane instance from shared memory.
 func (m *SharedMemory) DPConfig(instanceIdx uint32) *DPConfig {
 	ptr := C.yanet_shm_dp_config(m.ptr, C.uint32_t(instanceIdx))
@@ -132,7 +144,7 @@ func (m *SharedMemory) AgentAttach(
 		return nil, fmt.Errorf("failed to attach agent %q: %w", name, cerrors.FromC(unsafe.Pointer(cErr)))
 	}
 
-	return &Agent{name: name, ptr: ptr}, nil
+	return &Agent{name: name, ptr: ptr, shm: m, instanceIdx: instanceIdx}, nil
 }
 
 // ErrAgentNotFound reports that no agent is attached under the requested
@@ -651,17 +663,6 @@ func (m *DPConfig) Devices() []DeviceInfo {
 	}
 
 	return out
-}
-
-// Device returns the device of the given type and name from the dataplane
-// registry, or false when none matches.
-func (m *DPConfig) Device(deviceType, name string) (DeviceInfo, bool) {
-	for _, device := range m.Devices() {
-		if device.Type == deviceType && device.Name == name {
-			return device, true
-		}
-	}
-	return DeviceInfo{}, false
 }
 
 type ModuleReference struct {

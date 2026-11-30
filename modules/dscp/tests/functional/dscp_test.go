@@ -28,7 +28,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
@@ -170,14 +169,13 @@ func wireDSCPPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Age
 		Functions: []string{"mark"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "output"}))
-	devices, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	devices := harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "input", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "output", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
 	for _, device := range devices {
-		t.Cleanup(func() { _ = device.Free() })
+		t.Cleanup(func() { _ = cpconfig.FreePlainDevice(device) })
 	}
 }
 

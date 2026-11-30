@@ -2,6 +2,8 @@
 package trafgen
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -9,10 +11,9 @@ import (
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 )
 
-const (
-	agentName  = "trafgen"
-	deviceName = "trafgen"
-)
+// deviceType identifies the trafgen device to the shared-memory agent,
+// which attaches under the same name.
+const deviceType = "trafgen"
 
 // Option configures the TrafgenDevice constructor.
 type Option = modulebase.Option
@@ -20,6 +21,12 @@ type Option = modulebase.Option
 // WithLog sets the logger for the trafgen device.
 func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
+}
+
+// WithReadyDeadline bounds the trafgen device's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
 }
 
 // TrafgenDevice is the control-plane component of the traffic generator device.
@@ -32,12 +39,12 @@ type TrafgenDevice struct {
 
 // NewTrafgenDevice creates a new TrafgenDevice.
 func NewTrafgenDevice(cfg *Config, options ...Option) (*TrafgenDevice, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, deviceType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	service := NewTrafgenService(NewBackend(base.Agent()))
+	service := NewTrafgenService(NewBackend(base.NativeAgent()))
 	base.AddService(trafgenpb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		trafgenpb.RegisterTrafgenServiceServer(server, service)
 	})
@@ -47,7 +54,7 @@ func NewTrafgenDevice(cfg *Config, options ...Option) (*TrafgenDevice, error) {
 
 // DeviceType returns the registry type of the devices this module owns.
 func (m *TrafgenDevice) DeviceType() string {
-	return deviceName
+	return deviceType
 }
 
 // Dataplane returns the shared-memory path and instance this module's

@@ -99,7 +99,7 @@ func runRouteForwardBench(b *testing.B, shape routeForwardShape, mode routeForwa
 	require.NoError(b, err)
 
 	// Route config must exist before the pipeline resolves chain references.
-	wirePipeline(b, agent, "port0", "bench")
+	wirePipeline(b, h, agent, "port0", "bench")
 
 	packets := buildRouteForwardPackets(b)
 	h.Bench(b, packets, dataplaneut.WithPayloadReset())

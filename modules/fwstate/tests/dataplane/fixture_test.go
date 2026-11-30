@@ -16,7 +16,7 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	modulefwstate "github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
 	objectfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 )
@@ -116,9 +116,9 @@ func (m *fwstateFixture) Publish() {
 	m.Published = true
 	require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: "empty"}))
 	require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: "empty-out"}))
-	devices := make([]ffi.DeviceConfig, 3)
+	devices := make([]cpconfig.DeviceConfig, 3)
 	for idx := range devices {
-		devices[idx] = ffi.DeviceConfig{Name: fmt.Sprintf("port%d", idx), Input: []ffi.DevicePipelineConfig{{Name: "empty", Weight: 1}}}
+		devices[idx] = cpconfig.DeviceConfig{Name: fmt.Sprintf("port%d", idx), Input: []cpconfig.DevicePipelineConfig{{Name: "empty", Weight: 1}}}
 	}
 	for _, config := range m.Configs {
 		module, err := modulefwstate.NewModuleConfig(m.Agent, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
@@ -138,16 +138,15 @@ func (m *fwstateFixture) Publish() {
 		)
 		require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: config.Name, Functions: []string{config.Name}}))
 		for _, device := range config.Devices {
-			devices[device].Output = []ffi.DevicePipelineConfig{{Name: config.Name, Weight: 1}}
+			devices[device].Output = []cpconfig.DevicePipelineConfig{{Name: config.Name, Weight: 1}}
 		}
 	}
 	for idx := range devices {
 		if len(devices[idx].Output) == 0 {
-			devices[idx].Output = []ffi.DevicePipelineConfig{{Name: "empty-out", Weight: 1}}
+			devices[idx].Output = []cpconfig.DevicePipelineConfig{{Name: "empty-out", Weight: 1}}
 		}
 	}
-	_, err := cplain.UpdateDevices(m.Agent, devices)
-	require.NoError(m.Testing, err)
+	m.Harness.UpdatePlainDevices(m.Testing, m.Agent, devices...)
 }
 
 // Worker identifies an actual worker owned by this fixture.

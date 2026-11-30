@@ -307,6 +307,26 @@ dangling_devices_test = executable(
 
 test('dangling_devices', dangling_devices_test, suite: ['lib'])
 
+device_update_test = executable(
+  'device_update_test',
+  ['device_update_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_logging_dep,
+    lib_errors_dep,
+    lib_dev_plain_api_dep,
+    lib_dev_vlan_api_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
+    lib_dev_plain_dp_dep,
+    lib_dev_vlan_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('device_update', device_update_test, suite: ['lib'])
+
 dangling_objects_test = executable(
   'dangling_objects_test',
   ['dangling_objects_test.c'],

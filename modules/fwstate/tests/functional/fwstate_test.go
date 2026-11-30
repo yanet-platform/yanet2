@@ -16,10 +16,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
+	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 )
 
@@ -194,12 +194,11 @@ func wireFWSPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, nam
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: name, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // buildSyncPacketLayers returns the gopacket layers for a fwstate sync packet:
@@ -366,4 +365,39 @@ func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
 	})
 	_, err = cfwstate.NewModuleConfig(agent, "zero-port", &syncConfig, "", "")
 	require.ErrorContains(t, err, "listeners[1]: port must be nonzero")
+}
+
+// Test_FWStateService_Metrics_LabelsCountersByPosition verifies that the
+// fwstate metrics read a configuration's counters at the place the live
+// topology runs it: the device, pipeline, function and chain the packet
+// went through.
+func Test_FWStateService_Metrics_LabelsCountersByPosition(t *testing.T) {
+	externalSrc := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
+	h, agent := setupFWStateHarness(t)
+	configureFWState(t, agent, "test")
+	wireFWSPipeline(t, h, agent, "test")
+	pkt := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, buildSyncFrame(externalSrc, syncMulticastAddr))...)
+	_, err := h.HandlePackets(pkt)
+	require.NoError(t, err)
+
+	metrics, err := fwstate.NewFWStateService(agent).Metrics()
+	require.NoError(t, err)
+
+	position := map[string]string{
+		"config":   "test",
+		"device":   "port0",
+		"pipeline": "test",
+		"function": "test",
+		"chain":    "test_chain",
+	}
+	require.NotEmpty(t, metrics)
+	for _, metric := range metrics {
+		labels := map[string]string{}
+		for _, label := range metric.GetLabels() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		for name, value := range position {
+			require.Equal(t, value, labels[name], "label %q of %s", name, metric.GetName())
+		}
+	}
 }

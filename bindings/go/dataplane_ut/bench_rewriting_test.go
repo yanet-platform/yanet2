@@ -19,7 +19,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -101,11 +100,10 @@ func newRewritingHarness(
 		Name:      "bench",
 		Functions: []string{"bench"},
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:  "port0",
-		Input: []ffi.DevicePipelineConfig{{Name: "bench", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input: []cpconfig.DevicePipelineConfig{{Name: "bench", Weight: 1}},
+	})
 	return harness
 }
 

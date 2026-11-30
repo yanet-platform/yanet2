@@ -1,56 +1,95 @@
 package vxlan
 
 import (
+	"fmt"
+
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/devices/vxlan/bindings/go/cvxlan"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
 )
 
-// backend is the real Backend implementation backed by shared memory.
+// deviceType identifies the vxlan device to the shared-memory agent.
+const deviceType = "vxlan"
+
+// backend is the real Backend implementation backed by shared memory,
+// which it builds and publishes without cgo.
 type backend struct {
-	agent *ffi.Agent
+	agent   *agent.Agent
+	options []cpconfig.UpdateOption
 }
 
-// NewBackend creates a Backend that operates on real shared memory.
-func NewBackend(agent *ffi.Agent) Backend {
+// NewBackend creates a backend that operates on real shared memory
+// through the agent.
+//
+// The update options reach every publication and delete; a dataplane
+// whose workers take their contexts themselves needs none.
+func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	return &backend{
-		agent: agent,
+		agent:   owner,
+		options: options,
 	}
 }
 
 func (m *backend) Update(name string, payload DeviceState) (crud.Handle, error) {
-	device, err := cvxlan.NewDeviceConfig(
-		m.agent,
-		name,
-		toBindingPipelines(payload.Input),
-		toBindingPipelines(payload.Output),
-		payload.Settings,
-	)
+	device, err := vxlanshm.NewDevice(m.agent, cpconfig.DeviceConfig{
+		Name:   name,
+		Input:  devicePipelines(payload.Input),
+		Output: devicePipelines(payload.Output),
+	}, payload.Settings)
 	if err != nil {
+		return nil, fmt.Errorf("failed to create device config: %w", crud.NativeError(err, vxlanshm.ErrInvalidDevice))
+	}
+	handle := &deviceHandle{device: device}
+
+	err = cpconfig.UpdateDevices(m.agent.Instance, []*layout.CpDevice{device}, m.options...)
+	if err != nil {
+		err = fmt.Errorf("failed to publish device config: %w", crud.NativeError(err))
+		if freeErr := handle.Free(); freeErr != nil {
+			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
+		}
 		return nil, err
 	}
 
-	if err := crud.PublishDevice(m.agent, device); err != nil {
-		return nil, err
-	}
-
-	return device, nil
+	return handle, nil
 }
 
 func (m *backend) Delete(name string) error {
-	return m.agent.DeleteDevice(name)
+	if err := cpconfig.DeleteDevice(m.agent.Instance, name, m.options...); err != nil {
+		return fmt.Errorf("failed to delete device %q: %w", name, crud.NativeError(err))
+	}
+	return nil
 }
 
-// toBindingPipelines converts service pipeline assignments into the binding
-// representation consumed by the C API.
-func toBindingPipelines(pipelines []commonpb.Pipeline) []cvxlan.Pipeline {
-	out := make([]cvxlan.Pipeline, 0, len(pipelines))
-	for idx := range pipelines {
-		out = append(out, cvxlan.Pipeline{
-			Name:   pipelines[idx].Name,
-			Weight: pipelines[idx].Weight,
-		})
+// devicePipelines converts service pipeline assignments into the pipelines
+// a device entry runs.
+func devicePipelines(pipelines []commonpb.Pipeline) []cpconfig.DevicePipelineConfig {
+	out := make([]cpconfig.DevicePipelineConfig, 0, len(pipelines))
+	for _, pipeline := range pipelines {
+		out = append(out, cpconfig.DevicePipelineConfig{Name: pipeline.Name, Weight: pipeline.Weight})
 	}
 	return out
+}
+
+// deviceHandle owns a vxlan device the backend built until its free
+// succeeds.
+type deviceHandle struct {
+	device *layout.CpDevice
+}
+
+// Free frees the device once no generation holds it.
+//
+// A refused free reports the device as still referenced and leaves the
+// handle usable for a retry. Repeated calls after a success do nothing.
+func (m *deviceHandle) Free() error {
+	if m.device == nil {
+		return nil
+	}
+	if err := vxlanshm.FreeDevice(m.device); err != nil {
+		return fmt.Errorf("failed to free device config: %w", crud.NativeError(err))
+	}
+	m.device = nil
+	return nil
 }

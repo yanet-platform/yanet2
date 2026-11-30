@@ -19,7 +19,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -685,16 +685,15 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "shared", Functions: []string{"shared"}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	var devices []ffi.DeviceConfig
+	var devices []cpconfig.DeviceConfig
 	for _, name := range []string{"port0", "port1"} {
-		devices = append(devices, ffi.DeviceConfig{
+		devices = append(devices, cpconfig.DeviceConfig{
 			Name:   name,
-			Input:  []ffi.DevicePipelineConfig{{Name: "shared", Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "shared", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 		})
 	}
-	_, err = cplain.UpdateDevices(agent, devices)
-	require.NoError(t, err)
+	h.UpdatePlainDevices(t, agent, devices...)
 	h.SetCurrentTime(time.Unix(1, 0))
 
 	packet := syncStatePacket(t)
@@ -789,12 +788,11 @@ func wireACLFWStateSyncPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: aclName, Functions: []string{aclName}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: aclName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: aclName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // wireACLForwardFWStatePipeline chains ACL, a forwarding module standing in
@@ -833,12 +831,11 @@ func wireACLForwardFWStatePipeline(t *testing.T, h *dataplaneut.Harness, agent *
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: aclName, Functions: []string{aclName}}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: aclName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: aclName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // parseSyncPacket decodes the wire headers and copies the synchronization
