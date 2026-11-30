@@ -1385,11 +1385,19 @@ mod tests {
         (read(false), read(true))
     }
 
-    /// Verifies that a trailing zero-sized field is left out of the view, so
-    /// Go gives it Rust's size.
+    /// A trailing `PhantomData` carries no value or alignment requirement of
+    /// its type argument. Omitting it keeps Go from adding trailing padding.
     #[test]
     fn test_generate_leaves_out_zero_sized_fields() {
-        let (view, _) = generated("yanet-layout-test-empty", &[&TRAILING_EMPTY], &[]);
+        #[derive(ShmLayout)]
+        #[repr(C)]
+        struct Marked {
+            number: u32,
+            empty: core::marker::PhantomData<Wide>,
+        }
+
+        let (view, _) = generated("yanet-layout-test-empty", &[Marked::LAYOUT], &[]);
+
         assert!(view.contains("Number uint32"), "{view}");
         assert!(!view.contains("Empty"), "{view}");
     }

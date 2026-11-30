@@ -12,6 +12,7 @@
 //! it, so the build checks the one this crate relies on.
 
 use core::{
+    marker::PhantomData,
     mem::{align_of, transmute},
     net::{Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64},
@@ -76,6 +77,10 @@ plain_leaf! {
 // SAFETY: the unit type has no bytes, so it has no invalid pattern, no
 // padding and no drop, and is aligned to 1.
 unsafe impl ShmLayout for () {}
+
+// SAFETY: PhantomData has size zero and alignment one for every T. It holds
+// no value of T, accepts the empty bit pattern and never runs T's destructor.
+unsafe impl<T> ShmLayout for PhantomData<T> where T: ?Sized + 'static {}
 
 // The build proves the layout of an address that the leaves below rely on.
 //
