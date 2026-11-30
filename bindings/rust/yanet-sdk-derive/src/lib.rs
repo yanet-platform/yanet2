@@ -37,9 +37,9 @@ use syn::{DeriveInput, parse_macro_input};
 /// }
 /// ```
 ///
-/// A struct may take type and const parameters, but no lifetime: each type
-/// parameter is bound by `ShmLayout`, and every field must be `ShmLayout` for
-/// every argument the bounds admit.
+/// A struct may take type and const parameters, but no lifetime. The generated
+/// implementation requires `ShmLayout` for every type parameter and field.
+/// Field requirements constrain the implementation, not the struct declaration.
 ///
 /// The layout description of the struct, which the Go views are generated
 /// from, gives its path, its size, its alignment and each field's offset as
@@ -313,8 +313,8 @@ mod doctests {
     /// ```
     struct GenericBoolArgumentRefused;
 
-    /// A field that needs more of a parameter than `ShmLayout`, as a mutex
-    /// needs `Copy`, is refused unless the struct bounds the parameter.
+    /// A field type whose declaration itself requires bounds, such as `Mutex`,
+    /// still requires the containing struct to satisfy those bounds.
     ///
     /// ```compile_fail,E0277
     /// use yanet_sdk::{Mutex, ShmLayout};
@@ -339,6 +339,61 @@ mod doctests {
     /// }
     /// ```
     struct GenericFieldBoundAccepted;
+
+    /// Worker fields constrain the layout implementation without restricting
+    /// the generic declaration, including through another derived container.
+    ///
+    /// ```
+    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config<T> {
+    ///     slots: PerWorkerSlice<T>,
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Root<T> {
+    ///     config: Config<T>,
+    /// }
+    ///
+    /// fn declaration<T>() {
+    ///     let _: Option<Root<T>> = None;
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {
+    ///     let _ = T::LAYOUT;
+    /// }
+    ///
+    /// declaration::<bool>();
+    /// is_layout::<Config<u64>>();
+    /// is_layout::<Root<u64>>();
+    /// ```
+    struct GenericWorkerFieldsAccepted;
+
+    /// Worker fields must still reject a shared-memory value that is not
+    /// `Copy` when its containing type is used as shared-memory data.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Value {
+    ///     word: u64,
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config<T> {
+    ///     slots: PerWorkerSlice<T>,
+    /// }
+    ///
+    /// fn is_layout<T: ShmLayout>() {}
+    /// is_layout::<Config<Value>>();
+    /// ```
+    struct GenericWorkerNonCopyRefused;
 
     /// A const parameter is accepted.
     ///
