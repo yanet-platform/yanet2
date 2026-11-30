@@ -27,7 +27,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
-#define FRAMES_TEST_MEMORY_LIMIT (4u * 1024u * 1024u)
+#define FRAMES_TEST_MEMORY_LIMIT (1u * 1024u * 1024u)
 
 // Builds a trafgen device of the name with no pipelines, or NULL when the
 // build fails.
