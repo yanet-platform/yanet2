@@ -23,7 +23,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/bindings/go/cblackhole"
@@ -93,7 +92,8 @@ func setupVxlanHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent, *vxlan.D
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	return harness, agent, vxlan.NewDeviceVxlanService(vxlan.NewBackend(agent))
+	backend := vxlan.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return harness, agent, vxlan.NewDeviceVxlanService(backend)
 }
 
 // createTunnel installs the "tun0" device through the control-plane service.
@@ -256,15 +256,14 @@ func wireVxlanPipelines(t *testing.T, harness *dataplaneut.Harness, agent *ffi.A
 }
 
 // wirePortInput binds port0's input to the given pipeline.
-func wirePortInput(t *testing.T, agent *ffi.Agent, pipeline string) {
+func wirePortInput(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent, pipeline string) {
 	t.Helper()
 
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: pipeline, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "port-dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: pipeline, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "port-dummy", Weight: 1}},
+	})
 }
 
 // wireUnderlayPipeline installs the "tun-underlay" pipeline for the tunnel's
@@ -512,7 +511,7 @@ func TestVxlan_Decap(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	expected := innerFrame(t)
 	ip4, udp, vxlanHeader := outerLayers()
@@ -530,7 +529,7 @@ func TestVxlan_Encap(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
-	wirePortInput(t, agent, "vxlan-out")
+	wirePortInput(t, harness, agent, "vxlan-out")
 
 	inner := innerFrame(t)
 
@@ -643,7 +642,7 @@ func TestVxlan_InputDropsMalformedFrames(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 
@@ -835,7 +834,7 @@ func TestVxlan_DecapOuterIpOptions(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 
@@ -859,7 +858,7 @@ func TestVxlan_DecapTrimsTrailingPadding(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 	frame := append(rawVxlanFrame(20, 0, inner.Data()), bytes.Repeat([]byte{0xAB}, 20)...)
@@ -884,7 +883,7 @@ func TestVxlan_DecapDropsInnerBeyondUdpDatagram(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireL2SinkPipeline(t, harness, agent)
 	createTunnelWithPipelines(t, service, "tun-l2", "tun-dummy")
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	// The IPv4 envelope (rawVxlanFrame's total_length) covers the whole
 	// frame including the complete Ethernet+ARP payload, while the UDP
@@ -906,7 +905,7 @@ func TestVxlan_DecapTrimsToUdpDatagramEnd(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 	const paddingLen = 16
@@ -938,7 +937,7 @@ func TestVxlan_DecapNonIpInner(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireL2SinkPipeline(t, harness, agent)
 	createTunnelWithPipelines(t, service, "tun-l2", "tun-dummy")
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	expected := arpInnerFrame(t)
 	ip4, udp, vxlanHeader := outerLayers()
@@ -959,7 +958,7 @@ func TestVxlan_DecapMultiSegment(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 	frame := rawVxlanFrame(20, 0, inner.Data())
@@ -987,7 +986,7 @@ func TestVxlan_DecapDropsNonResidentInnerHeader(t *testing.T) {
 	harness, agent, service := setupVxlanHarness(t)
 	wireVxlanPipelines(t, harness, agent)
 	createTunnel(t, service)
-	wirePortInput(t, agent, "vxlan-in")
+	wirePortInput(t, harness, agent, "vxlan-in")
 
 	inner := innerFrame(t)
 	frame := rawVxlanFrame(20, 0, inner.Data())
@@ -1065,7 +1064,7 @@ func TestVxlan_EncapSourcePortDeterministic(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
-	wirePortInput(t, agent, "vxlan-out")
+	wirePortInput(t, harness, agent, "vxlan-out")
 
 	inner := fixedInnerFrame(t)
 	ip4Layer := inner.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
@@ -1109,7 +1108,7 @@ func TestVxlan_EncapJumboBoundary(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
-	wirePortInput(t, agent, "vxlan-out")
+	wirePortInput(t, harness, agent, "vxlan-out")
 
 	// The largest inner frame that still fits: 36 outer bytes (IPv4 + UDP +
 	// VXLAN) on top of it reach exactly the 16-bit total length maximum.
@@ -1223,7 +1222,7 @@ func TestVxlan_EncapRebasesParseMetadata(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireUnderlayPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-underlay")
-	wirePortInput(t, agent, "vxlan-out")
+	wirePortInput(t, harness, agent, "vxlan-out")
 
 	inner := innerIPv6Frame(t)
 
@@ -1274,7 +1273,7 @@ func TestVxlan_EncapResetsVlanMetadata(t *testing.T) {
 	wireVxlanPipelines(t, harness, agent)
 	wireUntaggedPipeline(t, harness, agent)
 	createTunnelWithOutput(t, service, "tun-untagged")
-	wirePortInput(t, agent, "vxlan-out")
+	wirePortInput(t, harness, agent, "vxlan-out")
 
 	inner := vlanInnerFrame(t)
 

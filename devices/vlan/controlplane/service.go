@@ -2,14 +2,13 @@ package vlan
 
 import (
 	"context"
-	"errors"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
 
@@ -28,11 +27,9 @@ type Backend interface {
 	Update(name string, payload DevicePipelines) (crud.Handle, error)
 	// Delete removes the named device from the dataplane registry.
 	Delete(name string) error
-	// Device returns the live registry entry of the named device.
-	Device(name string) (ffi.DeviceInfo, bool)
-	// LookupVlan returns the vlan id of the live vlan device with the
-	// given name.
-	LookupVlan(name string) (uint16, error)
+	// Device returns the named device the dataplane publishes now with
+	// its vlan id, both from one generation, and whether there is one.
+	Device(name string) (zone.Device, uint16, bool, error)
 }
 
 // DeviceVlanService implements the DeviceVlan gRPC service.
@@ -78,28 +75,20 @@ func (m *DeviceVlanService) DeleteDevice(name string) error {
 }
 
 // ShowDevice returns the pipeline bindings and vlan id of the vlan device
-// with the given name, read from the dataplane's live device registry
-// rather than this service's in-memory state.
+// with the given name, read from one generation of the dataplane's live
+// device registry rather than this service's in-memory state.
 func (m *DeviceVlanService) ShowDevice(
 	ctx context.Context,
 	request *vlanpb.ShowDeviceVlanRequest,
 ) (*vlanpb.ShowDeviceVlanResponse, error) {
 	name := request.GetName()
-	vlan, err := m.backend.LookupVlan(name)
+	device, vlan, ok, err := m.backend.Device(name)
 	if err != nil {
-		if errors.Is(err, ffi.ErrNotFound) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Errorf(codes.Internal, "failed to read vlan device '%s': %v", name, err)
 	}
-
-	// The bindings come from a second registry read, so a device deleted
-	// in between reports not found and one replaced in between pairs the
-	// id above with the replacement's bindings.
-	info, ok := m.backend.Device(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "vlan device '%s' not found", name)
 	}
 
-	return &vlanpb.ShowDeviceVlanResponse{Device: crud.DeviceProto(info), Vlan: uint32(vlan)}, nil
+	return &vlanpb.ShowDeviceVlanResponse{Device: crud.DeviceProto(device), Vlan: uint32(vlan)}, nil
 }

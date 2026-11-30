@@ -3,26 +3,19 @@ package builtin
 import (
 	"context"
 	"errors"
-	"sync"
+	"fmt"
 
-	"github.com/c2h5oh/datasize"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
-
-const deviceAgentName = "device"
-
-// A registry delete the Device service runs itself attaches a fresh
-// agent whose 1MB covers the delete's temporary allocations.
-//
-// The arena persists until a later attach under the same name reclaims
-// it.
-const deviceAgentMemory = datasize.MB
 
 // DeviceOwner is the in-process control plane of one device kind, keeping
 // a handle for every device it has published.
@@ -50,43 +43,43 @@ type DeviceOwner interface {
 type Device struct {
 	ynpb.UnimplementedDeviceServiceServer
 
-	// mu serializes the attach-through-delete lifetime: a concurrent
-	// attach under the same agent name reclaims the agent still in use.
-	mu sync.Mutex
-
-	instanceID uint32
-	shm        *ffi.SharedMemory
+	instance *zone.Instance
+	// options reach every delete the service runs itself.
+	options []cpconfig.UpdateOption
 
 	// owners maps a registry device type to the control plane that
 	// publishes devices of the type.
 	owners map[string]DeviceOwner
 }
 
-// NewDevice creates a new Device service.
+// NewDevice creates a new Device service over the dataplane instance of
+// the shared memory at the path.
 //
 // Every registered owner reclaims the handles of its devices as they are
 // deleted; a device whose type has no owner is removed from the registry
 // alone. An owner serving another dataplane than the one named here is
-// not registered: its devices are not this service's to delete.
+// not registered: its devices are not this service's to delete. The
+// update options reach the deletes the service runs itself; a dataplane
+// whose workers take their contexts themselves needs none.
 func NewDevice(
-	instanceID uint32,
-	shm *ffi.SharedMemory,
+	instance *zone.Instance,
 	memoryPath string,
-	owners ...DeviceOwner,
+	owners []DeviceOwner,
+	options ...cpconfig.UpdateOption,
 ) *Device {
 	ownersByType := map[string]DeviceOwner{}
 	for _, owner := range owners {
 		ownerPath, ownerInstance := owner.Dataplane()
-		if ownerPath != memoryPath || ownerInstance != instanceID {
+		if ownerPath != memoryPath || int(ownerInstance) != instance.Index {
 			continue
 		}
 		ownersByType[owner.DeviceType()] = owner
 	}
 
 	return &Device{
-		instanceID: instanceID,
-		shm:        shm,
-		owners:     ownersByType,
+		instance: instance,
+		options:  options,
+		owners:   ownersByType,
 	}
 }
 
@@ -106,20 +99,23 @@ func (m *Device) RegisterService(server *grpc.Server) {
 	ynpb.RegisterDeviceServiceServer(server, m)
 }
 
-// List returns all configured devices with their registry indices.
+// List returns all configured devices with their registry indices, read
+// from one generation.
 func (m *Device) List(
 	ctx context.Context,
 	request *ynpb.ListDevicesRequest,
 ) (*ynpb.ListDevicesResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	devices := dpConfig.Devices()
+	devices, err := m.devices()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 
 	ids := make([]*ynpb.DeviceId, len(devices))
 	for idx, device := range devices {
 		ids[idx] = &ynpb.DeviceId{
 			Type:  device.Type,
 			Name:  device.Name,
-			Index: device.Index,
+			Index: uint32(device.Index),
 		}
 	}
 
@@ -127,7 +123,8 @@ func (m *Device) List(
 }
 
 // Delete removes a device by name. A predefined topology device is
-// refused and an absent name is reported as not found.
+// refused, a name too long for a device as an invalid argument, and an
+// absent name is reported as not found.
 //
 // A device whose type has a registered owner is deleted through it, so
 // the owner's handle for the name is released with the registry entry.
@@ -138,10 +135,12 @@ func (m *Device) Delete(
 	request *ynpb.DeleteDeviceRequest,
 ) (*ynpb.DeleteDeviceResponse, error) {
 	name := request.GetName()
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
-	if owner, ok := m.ownerOf(name); ok {
+	owner, ok, err := m.ownerOf(name)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if ok {
 		switch err := owner.DeleteDevice(name); {
 		case err == nil:
 			return &ynpb.DeleteDeviceResponse{}, nil
@@ -153,42 +152,52 @@ func (m *Device) Delete(
 		}
 	}
 
-	agent, err := m.shm.AgentAttach(deviceAgentName, m.instanceID, deviceAgentMemory)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer agent.Close()
-
-	if err := agent.DeleteDevice(name); err != nil {
-		return nil, deleteError(err)
+	if err := cpconfig.DeleteDevice(m.instance, name, m.options...); err != nil {
+		return nil, deleteError(crud.NativeError(fmt.Errorf("failed to delete device %q: %w", name, err)))
 	}
 
 	return &ynpb.DeleteDeviceResponse{}, nil
 }
 
+// devices returns the devices the dataplane publishes now.
+func (m *Device) devices() ([]zone.Device, error) {
+	gen, err := m.instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer gen.Release()
+	return gen.Devices(), nil
+}
+
 // ownerOf returns the registered owner of the named device's type, when
 // the device is in the registry and its type has a registered owner.
-func (m *Device) ownerOf(name string) (DeviceOwner, bool) {
-	for _, device := range m.shm.DPConfig(m.instanceID).Devices() {
+func (m *Device) ownerOf(name string) (DeviceOwner, bool, error) {
+	devices, err := m.devices()
+	if err != nil {
+		return nil, false, err
+	}
+	for _, device := range devices {
 		if device.Name != name {
 			continue
 		}
 		owner, ok := m.owners[device.Type]
-		return owner, ok
+		return owner, ok, nil
 	}
 
-	return nil, false
+	return nil, false, nil
 }
 
 // deleteError turns a dataplane device delete failure into its gRPC
 // status.
 func deleteError(err error) error {
 	switch {
-	case errors.Is(err, ffi.ErrNotFound):
+	case errors.Is(err, cerrors.NotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, ffi.ErrFailedPrecondition):
+	case errors.Is(err, cerrors.FailedPrecondition):
 		// A predefined topology device cannot be deleted.
 		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, cerrors.InvalidArgument):
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	return status.Error(codes.Internal, err.Error())

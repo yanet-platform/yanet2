@@ -8,7 +8,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 )
 
@@ -26,8 +26,9 @@ type Backend interface {
 	Update(name string, payload DevicePipelines) (crud.Handle, error)
 	// Delete removes the named device from the dataplane registry.
 	Delete(name string) error
-	// Device returns the live registry entry of the named device.
-	Device(name string) (ffi.DeviceInfo, bool)
+	// Device returns the named device the dataplane publishes now, and
+	// whether there is one.
+	Device(name string) (zone.Device, bool, error)
 }
 
 // DevicePlainService implements the DevicePlain gRPC service.
@@ -79,10 +80,13 @@ func (m *DevicePlainService) ShowDevice(
 	request *plainpb.ShowDevicePlainRequest,
 ) (*plainpb.ShowDevicePlainResponse, error) {
 	name := request.GetName()
-	info, ok := m.backend.Device(name)
+	device, ok, err := m.backend.Device(name)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to read plain device '%s': %v", name, err)
+	}
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "plain device '%s' not found", name)
 	}
 
-	return &plainpb.ShowDevicePlainResponse{Device: crud.DeviceProto(info)}, nil
+	return &plainpb.ShowDevicePlainResponse{Device: crud.DeviceProto(device)}, nil
 }
