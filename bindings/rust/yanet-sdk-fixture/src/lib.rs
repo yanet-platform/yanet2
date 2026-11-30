@@ -427,7 +427,7 @@ fn route_indexes<'id>(cx: &Cx<'id, Fib>, fib: &'id RouteFib, frame: &[u8]) -> Op
 /// [`Stash`] keeps, and a count under a lock, which [`Stash`] and the control
 /// plane both add to while the object is published.
 #[derive(ShmLayout)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct StateConfig {
     pub seed: u64,
     pub slots: ShmSlice<AtomicU64>,
