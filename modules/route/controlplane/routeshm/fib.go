@@ -55,15 +55,17 @@ type Entry struct {
 // NewFIB builds a route table object in the agent's memory.
 //
 // The object name is checked, and a nil iterator refused as an invalid
-// table, before anything is allocated; the one walk then checks each
-// entry in its turn: a bad range or a device empty or absent from the
-// device table given by index is an invalid table, a counter name a field
-// cannot hold whole an invalid name, more than MaxRoutes distinct hardware
-// routes too many nexthops, an exhausted agent the allocator's
-// out-of-memory error. Any failure frees all the build took. The table
-// holds the entries yielded, so an iterator that cannot convert one yields
-// it with an invalid range rather than stopping; it may convert each in
-// place, reusing its nexthops, as no entry is kept past its turn.
+// table, before anything is allocated; the one walk then checks each entry
+// in its turn: a bad range or a device empty or absent from the device
+// table given by index is an invalid table, a counter name a field cannot
+// hold whole an invalid name, more than MaxRoutes distinct hardware routes
+// too many nexthops, an exhausted agent the allocator's out-of-memory
+// error. A hardware route counts under the counter of the first nexthop
+// naming it; the counters of its later nexthops are neither checked nor
+// used. Any failure frees all the build took. The table holds the entries
+// yielded, so an iterator that cannot convert one yields it with an
+// invalid range rather than stopping; it may convert each in place,
+// reusing its nexthops, as no entry is kept past its turn.
 func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[Entry]) (_ *layout.CpObject, err error) {
 	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
 		return nil, err
