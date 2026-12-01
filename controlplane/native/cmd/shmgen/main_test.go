@@ -834,9 +834,10 @@ func Test_Shmgen_PinsNoExternalPointerTarget(t *testing.T) {
 	require.NotContains(t, string(test), "FixtureTarget")
 }
 
-// runHolderTest generates the views of the external fixture's header into
-// one package and those of its holder, compiled with flags, into another
-// that takes that view, then runs the generated test of the holder.
+// runHolderTest generates the views of the external fixture's structures
+// into one package and those of their holders, compiled with flags, into
+// another that takes those views, then builds and runs the generated test
+// of the holders.
 //
 // An overlay places both packages inside the module without writing to it,
 // so the test binary runs outside their missing directories.
@@ -848,11 +849,13 @@ func runHolderTest(t *testing.T, flags []string) (string, error) {
 
 	shared := fixtureOptions(t, buildFixture(t, "extern.c"))
 	shared.TestOutput = ""
-	require.NoError(t, run(shared, []string{"fixture_header"}))
-	holder := externalOptions(t, buildFixtureWithFlags(t, flags, "extern.c"), "fixture_header")
+	require.NoError(t, run(shared, []string{"fixture_header", "fixture_varied"}))
+	holder := externalOptions(t, buildFixtureWithFlags(t, flags, "extern.c"), "fixture_header", "fixture_varied")
 	holder.ImportPath = module + "holder"
-	holder.Externs["fixture_header"] = module + "layout"
-	require.NoError(t, run(holder, []string{"fixture_holder"}))
+	for name := range holder.Externs {
+		holder.Externs[name] = module + "layout"
+	}
+	require.NoError(t, run(holder, []string{"fixture_holder", "fixture_varied_holder"}))
 
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
 		filepath.Join(root, "layout", "layout.go"):      shared.Output,
@@ -867,7 +870,9 @@ func runHolderTest(t *testing.T, flags []string) (string, error) {
 	output, err := exec.Command(
 		"go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module+"holder",
 	).CombinedOutput()
-	require.NoError(t, err, string(output))
+	if err != nil {
+		return string(output), err
+	}
 
 	test := exec.Command(binary, "-test.v")
 	test.Dir = directory
@@ -875,11 +880,12 @@ func runHolderTest(t *testing.T, flags []string) (string, error) {
 	return string(output), err
 }
 
-// Test_Shmgen_ExternalViewFailsOnSwappedFields verifies that the generated
-// test of a package passes against the view another package generated
-// from the same definition, and fails on the fields of one size that the
-// binary of the package swapped in its definition.
-func Test_Shmgen_ExternalViewFailsOnSwappedFields(t *testing.T) {
+// Test_Shmgen_ExternalViewFailsOnChangedFields verifies that the generated
+// test of a package passes against the views another package generated
+// from the same definitions, fails on the fields of one size that the
+// binary of the package swapped in its definition, and does not build on
+// the field and the enumeration it gave another type of the same size.
+func Test_Shmgen_ExternalViewFailsOnChangedFields(t *testing.T) {
 	t.Run("same definition", func(t *testing.T) {
 		output, err := runHolderTest(t, nil)
 		require.NoError(t, err, output)
@@ -892,6 +898,78 @@ func Test_Shmgen_ExternalViewFailsOnSwappedFields(t *testing.T) {
 		}
 		require.NotContains(t, output, "--- FAIL: Test_Layout_MatchesDWARF/layout.FixtureHeader_size")
 	})
+	t.Run("signed field", func(t *testing.T) {
+		output, err := runHolderTest(t, []string{"-DFIXTURE_SIGNED"})
+		require.Error(t, err, output)
+		require.Contains(t, output, "layout.FixtureHeader{}.Mask")
+		require.Contains(t, output, "(*layout.FixtureKind)(nil)")
+		require.NotContains(t, output, "layout.FixtureHeader{}.Flags")
+	})
+}
+
+// Test_Shmgen_PinsExternalFieldTypes verifies that the generated test pins
+// the Go type of every field of an external view, packed fields, flexible
+// arrays and enumerations included, and of no pointer or array of them,
+// whose type the other package's flags choose.
+func Test_Shmgen_PinsExternalFieldTypes(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_varied", "fixture_linked")
+
+	require.NoError(t, run(options, []string{"fixture_varied_holder", "fixture_link_holder"}))
+
+	test, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	cases := []struct {
+		name    string
+		pattern string
+		present bool
+	}{
+		{"array", `\b_ \[2\]uint16\s+= layout\.FixtureVaried\{\}\.Pairs\n`, true},
+		{"atomic", `\b_ uint32\s+= layout\.FixtureVaried\{\}\.Counter\n`, true},
+		{"view", `\b_ layout\.FixtureRecord\s+= layout\.FixtureVaried\{\}\.Record\n`, true},
+		{"flexible array", `\b_ func\(\*layout\.FixtureVaried, int\) \[\]uint64\s+= \(\*layout\.FixtureVaried\)\.Values\n`, true},
+		{"packed", `\b_ \[4\]byte\s+= layout\.FixtureRecord\{\}\.Word\n`, true},
+		{"enumeration field", `\b_ layout\.FixtureKind\s+= layout\.FixtureVaried\{\}\.Kind\n`, true},
+		{"enumeration", `\b_\s+= \(\*uint32\)\(\(\*layout\.FixtureKind\)\(nil\)\)\n`, true},
+		{"scalar", `\b_ uint32\s+= layout\.FixtureLinked\{\}\.Value\n`, true},
+		{"no pointer", `= layout\.FixtureLinked\{\}\.Target\n`, false},
+		{"no array of pointers", `= layout\.FixtureLinked\{\}\.Targets\n`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.present {
+				require.Regexp(t, tc.pattern, string(test))
+			} else {
+				require.NotRegexp(t, tc.pattern, string(test))
+			}
+		})
+	}
+}
+
+// Test_Shmgen_ReachesNestedExternalOfSamePackage verifies that an external
+// structure that only another external view of the same package holds
+// counts as reached and is pinned once through that package.
+func Test_Shmgen_ReachesNestedExternalOfSamePackage(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_header", "fixture_member")
+
+	require.NoError(t, run(options, []string{"fixture_holder"}))
+
+	test, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(test), `{"layout.FixtureMember.Word offset"`))
+	require.Regexp(t, `\b_ layout\.FixtureMember\s+= layout\.FixtureHeader\{\}\.Member\n`, string(test))
+}
+
+// Test_Shmgen_RequiresTestForExternals verifies that external views without
+// the test that pins them fail generation before anything is written.
+func Test_Shmgen_RequiresTestForExternals(t *testing.T) {
+	options := externalOptions(t, buildFixture(t, "extern.c"), "fixture_header")
+	options.TestOutput = ""
+
+	err := run(options, []string{"fixture_holder"})
+	require.ErrorIs(t, err, errExternalUntested)
+	require.NoFileExists(t, options.Output)
 }
 
 // Test_Shmgen_FailsOnBadExternals verifies that generation fails before
@@ -910,7 +988,7 @@ func Test_Shmgen_FailsOnBadExternals(t *testing.T) {
 		{"absent", []string{"extern.c"}, []string{"fixture_header", "fixture_absent"}, "", "fixture_holder", errExternalUndefined},
 		{"disagreeing", []string{"extern.c", "extern_disagree.c"}, []string{"fixture_header"}, "", "fixture_holder", errDisagree},
 		{"root", []string{"extern.c"}, []string{"fixture_header"}, "", "fixture_header", errExternalRoot},
-		{"unreached", []string{"extern.c"}, []string{"fixture_header", "fixture_member"}, "", "fixture_holder", errExternalUnreached},
+		{"unreached", []string{"extern.c"}, []string{"fixture_header", "fixture_target"}, "", "fixture_holder", errExternalUnreached},
 		{"package named as the generated one", []string{"extern.c"}, []string{"fixture_header"}, "example.com/holder", "fixture_holder", errExternalPackage},
 	}
 	for _, tc := range cases {

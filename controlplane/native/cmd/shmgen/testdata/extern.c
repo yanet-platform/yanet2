@@ -9,12 +9,16 @@ struct fixture_member {
 };
 
 // FIXTURE_SWAPPED swaps two fields of one size: the size and alignment
-// stay, the offsets of both change.
+// stay, the offsets of both change. FIXTURE_SIGNED makes one signed: the
+// layout stays, its type changes.
 struct fixture_header {
 	struct fixture_member member;
 #ifdef FIXTURE_SWAPPED
 	uint32_t mask;
 	uint32_t flags;
+#elif defined(FIXTURE_SIGNED)
+	uint32_t flags;
+	int32_t mask;
 #else
 	uint32_t flags;
 	uint32_t mask;
@@ -46,14 +50,43 @@ struct fixture_target {
 	uint64_t word;
 };
 
-// An external structure that holds a pointer.
+// An external structure that holds a pointer and an array of them.
 struct fixture_linked {
 	uint32_t value;
 	struct fixture_target *target;
+	struct fixture_target *targets[2];
 };
 
 struct fixture_link_holder {
 	struct fixture_linked linked;
+};
+
+// An external structure with a packed field.
+struct __attribute__((packed)) fixture_record {
+	uint8_t tag;
+	uint32_t word;
+};
+
+// FIXTURE_SIGNED makes the enumeration signed at the same size.
+enum fixture_kind {
+#ifdef FIXTURE_SIGNED
+	FIXTURE_KIND_NONE = -1,
+#endif
+	FIXTURE_KIND_FIRST = 1,
+};
+
+// An external structure with an array, an atomic, a structure held by
+// value, an enumeration and a flexible array.
+struct fixture_varied {
+	uint16_t pairs[2];
+	_Atomic uint32_t counter;
+	struct fixture_record record;
+	enum fixture_kind kind;
+	uint64_t values[];
+};
+
+struct fixture_varied_holder {
+	struct fixture_varied *varied;
 };
 
 int
