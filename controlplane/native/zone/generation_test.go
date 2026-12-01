@@ -490,7 +490,7 @@ func publishRaceDevice(owner *agent.Agent, deliver cpconfig.UpdateOption, name s
 // crash, a sanitizer report or a walk finding no race device.
 func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(256 * datasize.MB),
+		CPMemory:    uint64(64 * datasize.MB),
 		Workers:     2,
 		Devices:     []string{"port0"},
 		DeviceTypes: []string{"plain"},
@@ -498,7 +498,7 @@ func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
 	// Replaced devices stay in the agent's memory, which holds every one.
-	owner, err := agent.Attach(instance, "pin-race", uint64(32*datasize.MB))
+	owner, err := agent.Attach(instance, "pin-race", uint64(16*datasize.MB))
 	require.NoError(t, err)
 	var pipelines []cpconfig.PipelineConfig
 	for idx := range pinRacePipelines {
