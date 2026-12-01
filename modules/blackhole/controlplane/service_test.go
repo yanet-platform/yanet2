@@ -8,8 +8,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 )
 
@@ -28,7 +28,7 @@ func (m *mockBackend) Update(name string, payload struct{}) (crud.Handle, error)
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
 func newTestService(t *testing.T) *BlackholeService {

@@ -27,9 +27,6 @@ cgo_packages += {
   'controlplane/ffi': {
     'libraries': [lib_agent_cp, lib_agent_counters],
   },
-  'modules/blackhole/bindings/go/cblackhole': {
-    'libraries': [lib_blackhole_cp],
-  },
   'modules/fwstate/bindings/go/cfwstate': {
     'libraries': [lib_fwstate_cp, lib_fwstate_objects],
   },

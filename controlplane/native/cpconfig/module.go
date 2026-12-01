@@ -16,7 +16,8 @@ import (
 )
 
 // NewBlackhole builds a blackhole module configuration in the agent's
-// memory: a module header and nothing else, as the C blackhole api does.
+// memory: a module header and nothing else, since the blackhole dataplane
+// reads no configuration of its own.
 func NewBlackhole(owner *agent.Agent, name string) (*layout.CpModule, error) {
 	if err := CheckModuleNames("blackhole", name); err != nil {
 		return nil, err
@@ -34,7 +35,8 @@ func NewBlackhole(owner *agent.Agent, name string) (*layout.CpModule, error) {
 }
 
 // FreeBlackhole frees a blackhole module configuration no generation
-// holds, as blackhole_module_config_free does.
+// holds, as the C module frees do: cp_module_try_destroy, cp_module_fini,
+// the block's free and agent_destroy_released.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later

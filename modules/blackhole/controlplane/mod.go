@@ -2,6 +2,8 @@
 package blackhole
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -22,6 +24,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the blackhole module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // BlackholeModule is a controlplane component for blackhole module.
 type BlackholeModule struct {
 	*modulebase.Base
@@ -29,12 +37,12 @@ type BlackholeModule struct {
 
 // NewBlackholeModule creates a new BlackholeModule.
 func NewBlackholeModule(cfg *Config, options ...Option) (*BlackholeModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	blackholeService := NewBlackholeService(NewBackend(base.Agent()))
+	blackholeService := NewBlackholeService(NewBackend(base.NativeAgent()))
 	base.AddService(blackholepb.BlackholeService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		blackholepb.RegisterBlackholeServiceServer(server, blackholeService)
 	})
