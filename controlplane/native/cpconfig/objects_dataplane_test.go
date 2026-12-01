@@ -462,6 +462,61 @@ func Test_DeleteObject_RefusesAbsentOrLinkedObject(t *testing.T) {
 	}
 }
 
+// Test_DeleteObjects_RemovesEveryObjectInOneGeneration verifies that
+// deleting several published objects at once publishes one generation,
+// which holds none of them and whose workers hold none, and drops the
+// owner's loaded count by each.
+func Test_DeleteObjects_RemovesEveryObjectInOneGeneration(t *testing.T) {
+	memory := newRichFixture(t)
+	state := publishObject(t, memory, "state")
+	extra := publishObject(t, memory, "extra")
+	loaded := atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount)
+	gen := memory.Instance().Cp.CpConfigGen.Get().Gen
+
+	require.NoError(t, cpconfig.DeleteObjects(memory.Instance(), "ring", []string{"state", "extra"}, memory.deliver()))
+
+	require.Equal(t, gen+1, memory.Instance().Cp.CpConfigGen.Get().Gen, "one generation")
+	require.Nil(t, publishedObject(memory, "state"))
+	require.Nil(t, publishedObject(memory, "extra"))
+	require.Equal(t, loaded-2, atomic.LoadUint64(&memory.owner.Agent.LoadedEntityCount))
+	for _, held := range workerObjects(memory) {
+		require.NotContains(t, held, state)
+		require.NotContains(t, held, extra)
+		require.Contains(t, held, publishedObject(memory, "events"))
+	}
+}
+
+// Test_DeleteObjects_RefusesTheWholeDeleteForOneObject verifies that a
+// delete naming one object the published generation does not hold, one a
+// published module links, or one twice, deletes none of the objects,
+// publishing nothing and taking nothing.
+func Test_DeleteObjects_RefusesTheWholeDeleteForOneObject(t *testing.T) {
+	cases := []struct {
+		name string
+		// objects are the names of the objects the delete names, the first
+		// one published.
+		objects []string
+		want    error
+	}{
+		{"an object not published", []string{"state", "absent"}, cpconfig.ErrNotFound},
+		{"an object a published module links", []string{"state", "events"}, cpconfig.ErrObjectLinked},
+		{"an object named twice", []string{"state", "state"}, cpconfig.ErrRepeated},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newRichFixture(t)
+			publishObject(t, memory, "state")
+			before := sharedState(memory)
+
+			err := cpconfig.DeleteObjects(memory.Instance(), "ring", tc.objects, memory.deliver())
+
+			require.ErrorIs(t, err, tc.want)
+			requireLeftAsFound[*layout.CpObject](t, before, memory)
+			require.NotNil(t, publishedObject(memory, "state"))
+		})
+	}
+}
+
 // Test_DeleteObject_FreeRepublishAndDeleteAgain verifies that an object
 // deleted, freed, published again under its name and deleted again
 // leaves nothing behind.

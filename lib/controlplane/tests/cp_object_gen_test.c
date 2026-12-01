@@ -1383,6 +1383,233 @@ new_object_test(void) {
 	return object;
 }
 
+// Publishes a fresh object of the test type under the name given, NULL on
+// failure.
+static struct cp_object *
+publish_test_object(struct agent *agent, const char *name) {
+	yanet_error *err = NULL;
+	struct cp_object *object = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	if (object == NULL) {
+		return NULL;
+	}
+	if (cp_object_init(object, agent, "test", name, &err)) {
+		yanet_error_free(err);
+		memory_bfree(&agent->memory_context, object, sizeof(*object));
+		return NULL;
+	}
+	struct cp_object *objects[] = {object};
+	if (agent_update_objects(agent, 1, objects, &err)) {
+		yanet_error_free(err);
+		cp_object_fini(object);
+		memory_bfree(&agent->memory_context, object, sizeof(*object));
+		return NULL;
+	}
+	return object;
+}
+
+// Verifies that deleting several published objects at once installs one
+// generation, which holds none of them and keeps the others, and drops
+// the owner's loaded count by each.
+static int
+run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-batch",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
+
+	struct cp_object *first = publish_test_object(agent, "batch-first");
+	struct cp_object *second = publish_test_object(agent, "batch-second");
+	struct cp_object *kept = publish_test_object(agent, "batch-kept");
+	TEST_ASSERT(
+		first != NULL && second != NULL && kept != NULL,
+		"publishing the objects failed"
+	);
+	uint64_t gen = cp_config_current_gen(cp_config)->gen;
+
+	const char *const names[] = {"batch-first", "batch-second"};
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 2, names, &err
+		),
+		"delete_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_config_gen *current = cp_config_current_gen(cp_config);
+	TEST_ASSERT_EQUAL(
+		(long)current->gen,
+		(long)(gen + 1),
+		"the delete must install one generation"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-first"),
+		"the first deleted object must be gone"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-second"),
+		"the second deleted object must be gone"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-kept"),
+		"the object not named must stay"
+	);
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		1,
+		"loaded_entity_count must drop by each deleted object"
+	);
+
+	TEST_ASSERT_SUCCESS(
+		agent_delete_object(agent, "test", "batch-kept", &err),
+		"delete_object(batch-kept) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct cp_object *objects[] = {first, second, kept};
+	for (size_t idx = 0; idx < 3; ++idx) {
+		cp_object_fini(objects[idx]);
+		memory_bfree(
+			&agent->memory_context,
+			objects[idx],
+			sizeof(*objects[idx])
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		(long)block_allocator_free_size(&agent->block_allocator),
+		(long)baseline,
+		"the agent's arena must return to its baseline"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a delete naming one object the published generation does
+// not hold, one a published module links, or one twice, deletes none of
+// the objects and installs no generation, and that one naming no object
+// installs none either.
+static int
+run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-batch-refused",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(agent, "refused-kept"),
+		"publishing the kept object failed"
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(agent, "refused-linked"),
+		"publishing the linked object failed"
+	);
+	struct cp_module *module =
+		bare_module_new(agent, "decap", "decap-delete-batch", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			module, "test", "refused-linked", &link_idx, &err
+		),
+		"cp_module_link_object failed"
+	);
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const absent[] = {"refused-kept", "refused-absent"};
+	const char *const linked[] = {"refused-kept", "refused-linked"};
+	const char *const repeated[] = {"refused-kept", "refused-kept"};
+	struct {
+		const char *name;
+		const char *const *names;
+		enum yanet_error_kind kind;
+	} cases[] = {
+		{"an object not published", absent, YANET_ERROR_NOT_FOUND},
+		{"an object a module links", linked, YANET_ERROR_BUSY},
+		{"an object named twice",
+		 repeated,
+		 YANET_ERROR_FAILED_PRECONDITION},
+	};
+	for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+		uint64_t gen = cp_config_current_gen(cp_config)->gen;
+		TEST_ASSERT(
+			cp_config_delete_objects(
+				dp_config,
+				cp_config,
+				"test",
+				2,
+				cases[idx].names,
+				&err
+			) != 0,
+			"%s: the delete must be refused",
+			cases[idx].name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)yanet_error_kind(err),
+			(long)cases[idx].kind,
+			"%s: the refusal's kind",
+			cases[idx].name
+		);
+		yanet_error_free(err);
+		err = NULL;
+		struct cp_config_gen *current =
+			cp_config_current_gen(cp_config);
+		TEST_ASSERT_EQUAL(
+			(long)current->gen,
+			(long)gen,
+			"%s: no generation is installed",
+			cases[idx].name
+		);
+		TEST_ASSERT_NOT_NULL(
+			cp_config_gen_lookup_object(
+				current, "test", "refused-kept"
+			),
+			"%s: the published object must stay",
+			cases[idx].name
+		);
+	}
+
+	uint64_t gen = cp_config_current_gen(cp_config)->gen;
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 0, NULL, &err
+		),
+		"a delete of no objects must succeed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)cp_config_current_gen(cp_config)->gen,
+		(long)gen,
+		"a delete of no objects installs no generation"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -1460,6 +1687,12 @@ main(void) {
 		res = run_delete_predefined_device_under_longer_name_refused_test(
 			shm
 		);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_in_one_generation_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_refused_whole_test(shm);
 	}
 
 	dataplane_ut_free(ut);

@@ -22,9 +22,9 @@ var (
 	// ErrSupersededOwner marks a configuration whose agent a later attach
 	// of the same name superseded; C refuses it as a failed precondition.
 	ErrSupersededOwner = errors.New("owned by a superseded agent")
-	// ErrRepeated marks an update that names one configuration twice; C
-	// refuses it as a failed precondition.
-	ErrRepeated = errors.New("appears more than once in one update")
+	// ErrRepeated marks an update or a delete that names one configuration
+	// twice; C refuses it as a failed precondition.
+	ErrRepeated = errors.New("appears more than once")
 	// ErrMissingObject marks a module linking an object the generation
 	// does not publish; C refuses it as a failed precondition.
 	ErrMissingObject = errors.New("linked object not found")
