@@ -219,7 +219,11 @@ func buildServices(
 			Name:       "blackhole module",
 			Configured: modulesCfg.Blackhole.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return blackhole.NewBlackholeModule(modulesCfg.Blackhole.Unwrap(), blackhole.WithLog(log))
+				return blackhole.NewBlackholeModule(
+					modulesCfg.Blackhole.Unwrap(),
+					blackhole.WithLog(log),
+					blackhole.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

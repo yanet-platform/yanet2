@@ -23,9 +23,9 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
-	"github.com/yanet-platform/yanet2/modules/blackhole/bindings/go/cblackhole"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -298,10 +298,7 @@ func wireUnderlayPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = underlayHandle.Free() })
 
-	blackholeConfig, err := cblackhole.NewModuleConfig(agent, "underlay-sink")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = blackholeConfig.Free() })
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{blackholeConfig.AsFFIModule()}))
+	publishBlackhole(t, harness, agent, "underlay-sink")
 
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
 		Name: "tun-underlay-func",
@@ -320,6 +317,22 @@ func wireUnderlayPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi
 		Name:      "tun-underlay",
 		Functions: []string{"tun-underlay-func"},
 	}))
+}
+
+// publishBlackhole publishes a blackhole module configuration of the name
+// natively through the agent.
+func publishBlackhole(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent, name string) {
+	t.Helper()
+
+	owner := harness.NativeAgent(t, agent)
+	module, err := cpconfig.NewBlackhole(owner, name)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cpconfig.FreeBlackhole(module) })
+	require.NoError(t, cpconfig.UpdateModules(
+		owner.Instance,
+		[]*layout.CpModule{module},
+		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+	))
 }
 
 // wireUntaggedPipeline installs the "tun-untagged" pipeline for the tunnel's
@@ -344,10 +357,7 @@ func wireUntaggedPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = untaggedHandle.Free() })
 
-	blackholeConfig, err := cblackhole.NewModuleConfig(agent, "untagged-sink")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = blackholeConfig.Free() })
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{blackholeConfig.AsFFIModule()}))
+	publishBlackhole(t, harness, agent, "untagged-sink")
 
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
 		Name: "tun-untagged-func",
