@@ -18,8 +18,9 @@
 // A structure named as external is one another package already has a view
 // of: fields of its type take that view, named after the last element of
 // the package's import path, and what only it reaches gets no view here.
-// The generated test pins the size and alignment of that view against the
-// binary's definition.
+// The generated test pins that view, and each view of that package it
+// holds, field by field against the binary's definition, as it pins its
+// own views.
 //
 // Usage:
 //
@@ -450,8 +451,12 @@ type generator struct {
 	externs map[string]string
 	// packages names the packages of external views by import path.
 	packages map[string]string
-	// self is the name the generated test gives the generated package.
+	// self is the name the generated test gives the package of the views
+	// generated.
 	self string
+	// owner is the import path of the other package whose views an
+	// external generator generates, empty for the generated package.
+	owner string
 	// reached holds the external structures a view field took.
 	reached map[string]bool
 }
@@ -801,13 +806,31 @@ func (m *generator) checkKeys() error {
 	return nil
 }
 
-// addExterns pins the size and alignment of each external view against
-// the binary's one definition of its structure.
+// addExterns pins the layout of each external view, and of each view of
+// that package it holds, against the binary's one definition of its
+// structure.
 //
-// The view's fields are the other package's to pin; a view that agrees in
-// size and alignment keeps every field that holds it where C put it.
+// The other package names its views and their fields as views here are
+// named, so the test reaches every field by name and pins it as it pins
+// the fields of its own views. A structure of a third package such a view
+// holds must be named as external too, and a flexible array of it the
+// other package names local must be named local here.
 func (m *generator) addExterns() error {
+	for _, path := range slices.Sorted(maps.Keys(m.packages)) {
+		if err := m.addExternalViews(path, m.externalGenerator(path)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addExternalViews pins the external views of the package of that import
+// path with the checks of the generator of that package's views.
+func (m *generator) addExternalViews(path string, other *generator) error {
 	for _, name := range sortedKeys(m.externs) {
+		if m.externs[name] != path {
+			continue
+		}
 		typ, err := m.definition(name)
 		if err != nil {
 			return fmt.Errorf("external %w", err)
@@ -816,12 +839,54 @@ func (m *generator) addExterns() error {
 			return fmt.Errorf("%w: struct %s", errExternalUndefined, name)
 		}
 		view := m.external(name)
-		m.checks = append(m.checks,
-			check{Name: view + " size", Expression: "unsafe.Sizeof(" + view + "{})", Want: typ.ByteSize},
-			check{Name: view + " align", Expression: "unsafe.Alignof(" + view + "{})", Want: m.goAlign(typ)},
-		)
+		m.checks = append(m.checks, check{
+			Name: view + " align", Expression: "unsafe.Alignof(" + view + "{})", Want: m.goAlign(typ),
+		})
+		other.named(typ, camel(name))
 	}
+	if err := other.drain(); err != nil {
+		return fmt.Errorf("external views of %s: %w", path, err)
+	}
+	m.checks = append(m.checks, other.checks...)
 	return nil
+}
+
+// externalGenerator returns a generator of the views of the package of
+// that import path, whose checks address them through that package.
+//
+// It shares what the binary and the flags hold, the local and relative
+// keys it matches and the external structures it reaches included; the
+// views and checks it generates are its own. It follows no pointer: the
+// other package's own flags decide whether it holds a view of the target.
+func (m *generator) externalGenerator(path string) *generator {
+	return &generator{
+		data:        m.data,
+		definitions: m.definitions,
+		names:       map[dwarf.Type]string{},
+		views:       map[string]*view{},
+		constants:   map[string]string{},
+		enums:       m.enums,
+		signedEnums: m.signedEnums,
+		atomics:     m.atomics,
+		namedTypes:  map[string]dwarf.Type{},
+		locals:      m.locals,
+		relatives:   m.relatives,
+		matched:     m.matched,
+		externs:     m.externs,
+		packages:    m.packages,
+		self:        m.packages[path],
+		owner:       path,
+		reached:     m.reached,
+	}
+}
+
+// checkName names a check of a view after the package that declares it
+// when that is another one.
+func (m *generator) checkName(name string) string {
+	if m.owner == "" {
+		return name
+	}
+	return m.self + "." + name
 }
 
 // external returns the qualified view of an external structure.
@@ -1015,7 +1080,7 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 		if typ.StructName == "" {
 			return m.named(typ, context)
 		}
-		if _, ok := m.externs[typ.StructName]; ok {
+		if path, ok := m.externs[typ.StructName]; ok && path != m.owner {
 			m.reached[typ.StructName] = true
 			return m.external(typ.StructName)
 		}
@@ -1064,6 +1129,9 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 		case *dwarf.VoidType, nil:
 			return "shm.Ptr[byte]"
 		default:
+			if m.owner != "" {
+				return "shm.Ptr[byte]"
+			}
 			return "shm.Ptr[" + m.goType(typ.Type, context+"Target") + "]"
 		}
 	case *dwarf.ArrayType:
@@ -1292,7 +1360,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 		fmt.Fprintf(&body, "type %s struct {\n\traw [%d]byte\n}\n", name, typ.ByteSize)
 		m.views[name] = &view{Source: body.String()}
 		m.checks = append(m.checks, check{
-			Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
+			Name: m.checkName(name) + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
 		})
 		return nil
 	}
@@ -1387,7 +1455,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 			// The buffer holds the view and that element, so the address
 			// check stays inside one allocation.
 			m.checks = append(m.checks, check{
-				Name: name + "." + accessor + " address",
+				Name: m.checkName(name) + "." + accessor + " address",
 				Expression: fmt.Sprintf("func() uintptr {\n"+
 					"\tvar probe *%[3]s.%[1]s\n"+
 					"\tbuffer := make([]uint64, (unsafe.Sizeof(%[3]s.%[1]s{})+unsafe.Sizeof(probe.%[2]s(0)[0]))/8+1)\n"+
@@ -1427,7 +1495,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 			fmt.Fprintf(&body, "\t%s %s%s\n", fieldName, goType, comment)
 		}
 		m.checks = append(m.checks, check{
-			Name:       name + "." + fieldName + " offset",
+			Name:       m.checkName(name) + "." + fieldName + " offset",
 			Expression: fmt.Sprintf("unsafe.Offsetof(%s.%s{}.%s)", m.self, name, fieldName),
 			Want:       offset,
 		})
@@ -1447,7 +1515,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 
 	m.views[name] = &view{Source: body.String()}
 	m.checks = append(m.checks, check{
-		Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
+		Name: m.checkName(name) + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
 	})
 	return nil
 }

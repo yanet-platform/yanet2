@@ -8,9 +8,17 @@ struct fixture_member {
 	uint64_t word;
 };
 
+// FIXTURE_SWAPPED swaps two fields of one size: the size and alignment
+// stay, the offsets of both change.
 struct fixture_header {
 	struct fixture_member member;
+#ifdef FIXTURE_SWAPPED
+	uint32_t mask;
 	uint32_t flags;
+#else
+	uint32_t flags;
+	uint32_t mask;
+#endif
 };
 
 struct fixture_item {
@@ -31,6 +39,21 @@ struct fixture_holder {
 struct __attribute__((packed)) fixture_packed_holder {
 	uint8_t tag;
 	struct fixture_header header;
+};
+
+// A structure only a pointer of an external one reaches.
+struct fixture_target {
+	uint64_t word;
+};
+
+// An external structure that holds a pointer.
+struct fixture_linked {
+	uint32_t value;
+	struct fixture_target *target;
+};
+
+struct fixture_link_holder {
+	struct fixture_linked linked;
 };
 
 int

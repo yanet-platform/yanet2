@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/dwarf"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -752,9 +753,10 @@ func Test_Shmgen_KeepsExternalImportOfPackedField(t *testing.T) {
 }
 
 // Test_Shmgen_PinsExternalViews verifies that the generated test pins the
-// size and alignment of an external view against the binary's definition,
-// and names the generated package after itself when the external package
-// takes the name it gives it otherwise.
+// size, alignment and field offsets of an external view, and of the views
+// of that package it reaches, against the binary's definition, and names
+// the generated package after itself when the external package takes the
+// name it gives it otherwise.
 func Test_Shmgen_PinsExternalViews(t *testing.T) {
 	binary := buildFixture(t, "extern.c")
 	options := externalOptions(t, binary, "fixture_header")
@@ -769,6 +771,10 @@ func Test_Shmgen_PinsExternalViews(t *testing.T) {
 	}{
 		{"size", `\{"layout\.FixtureHeader size", unsafe\.Sizeof\(layout\.FixtureHeader\{\}\), 16\}`},
 		{"alignment", `\{"layout\.FixtureHeader align", unsafe\.Alignof\(layout\.FixtureHeader\{\}\), 8\}`},
+		{"field", `\{"layout\.FixtureHeader\.Flags offset", unsafe\.Offsetof\(layout\.FixtureHeader\{\}\.Flags\), 8\}`},
+		{"field of one size", `\{"layout\.FixtureHeader\.Mask offset", unsafe\.Offsetof\(layout\.FixtureHeader\{\}\.Mask\), 12\}`},
+		{"reached view", `\{"layout\.FixtureMember\.Word offset", unsafe\.Offsetof\(layout\.FixtureMember\{\}\.Word\), 0\}`},
+		{"reached view size", `\{"layout\.FixtureMember size", unsafe\.Sizeof\(layout\.FixtureMember\{\}\), 8\}`},
 		{"external package import", `\blayout "example.com/shared/layout"\n`},
 		{"generated package import", `\bholder "example.com/holder"\n`},
 		{"generated view", `unsafe\.Offsetof\(holder\.FixtureHolder\{\}\.Items\), 48\}`},
@@ -778,6 +784,114 @@ func Test_Shmgen_PinsExternalViews(t *testing.T) {
 			require.Regexp(t, tc.want, string(test))
 		})
 	}
+}
+
+// Test_Shmgen_PinsExternalViewsOfThirdPackage verifies that a structure
+// an external view holds, named as external to a third package, is pinned
+// through that package and counts as reached.
+func Test_Shmgen_PinsExternalViewsOfThirdPackage(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_header", "fixture_member")
+	options.Externs["fixture_member"] = "example.com/third/member"
+
+	require.NoError(t, run(options, []string{"fixture_holder"}))
+
+	test, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	cases := []struct {
+		name    string
+		pattern string
+		present bool
+	}{
+		{"holding view", `\{"layout\.FixtureHeader\.Member offset", unsafe\.Offsetof\(layout\.FixtureHeader\{\}\.Member\), 0\}`, true},
+		{"third package view", `\{"member\.FixtureMember\.Word offset", unsafe\.Offsetof\(member\.FixtureMember\{\}\.Word\), 0\}`, true},
+		{"third package import", `\bmember "example.com/third/member"\n`, true},
+		{"no view of the holding package", `\blayout\.FixtureMember\b`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.present {
+				require.Regexp(t, tc.pattern, string(test))
+			} else {
+				require.NotRegexp(t, tc.pattern, string(test))
+			}
+		})
+	}
+}
+
+// Test_Shmgen_PinsNoExternalPointerTarget verifies that the generated test
+// pins the pointer of an external view but no view of its target, which
+// the other package's own flags may leave without one.
+func Test_Shmgen_PinsNoExternalPointerTarget(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_linked")
+
+	require.NoError(t, run(options, []string{"fixture_link_holder"}))
+
+	test, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	require.Regexp(t, `\{"layout\.FixtureLinked\.Target offset", unsafe\.Offsetof\(layout\.FixtureLinked\{\}\.Target\), 8\}`, string(test))
+	require.NotContains(t, string(test), "FixtureTarget")
+}
+
+// runHolderTest generates the views of the external fixture's header into
+// one package and those of its holder, compiled with flags, into another
+// that takes that view, then runs the generated test of the holder.
+//
+// An overlay places both packages inside the module without writing to it,
+// so the test binary runs outside their missing directories.
+func runHolderTest(t *testing.T, flags []string) (string, error) {
+	t.Helper()
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/"
+	root, err := filepath.Abs(filepath.Join("testdata", "compiled"))
+	require.NoError(t, err)
+
+	shared := fixtureOptions(t, buildFixture(t, "extern.c"))
+	shared.TestOutput = ""
+	require.NoError(t, run(shared, []string{"fixture_header"}))
+	holder := externalOptions(t, buildFixtureWithFlags(t, flags, "extern.c"), "fixture_header")
+	holder.ImportPath = module + "holder"
+	holder.Externs["fixture_header"] = module + "layout"
+	require.NoError(t, run(holder, []string{"fixture_holder"}))
+
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
+		filepath.Join(root, "layout", "layout.go"):      shared.Output,
+		filepath.Join(root, "holder", "holder.go"):      holder.Output,
+		filepath.Join(root, "holder", "holder_test.go"): holder.TestOutput,
+	}})
+	require.NoError(t, err)
+	directory := t.TempDir()
+	overlayPath := filepath.Join(directory, "overlay.json")
+	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o644))
+	binary := filepath.Join(directory, "holder.test")
+	output, err := exec.Command(
+		"go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module+"holder",
+	).CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	test := exec.Command(binary, "-test.v")
+	test.Dir = directory
+	output, err = test.CombinedOutput()
+	return string(output), err
+}
+
+// Test_Shmgen_ExternalViewFailsOnSwappedFields verifies that the generated
+// test of a package passes against the view another package generated
+// from the same definition, and fails on the fields of one size that the
+// binary of the package swapped in its definition.
+func Test_Shmgen_ExternalViewFailsOnSwappedFields(t *testing.T) {
+	t.Run("same definition", func(t *testing.T) {
+		output, err := runHolderTest(t, nil)
+		require.NoError(t, err, output)
+	})
+	t.Run("swapped fields", func(t *testing.T) {
+		output, err := runHolderTest(t, []string{"-DFIXTURE_SWAPPED"})
+		require.Error(t, err, output)
+		for _, field := range []string{"Flags", "Mask"} {
+			require.Contains(t, output, "--- FAIL: Test_Layout_MatchesDWARF/layout.FixtureHeader."+field+"_offset")
+		}
+		require.NotContains(t, output, "--- FAIL: Test_Layout_MatchesDWARF/layout.FixtureHeader_size")
+	})
 }
 
 // Test_Shmgen_FailsOnBadExternals verifies that generation fails before
