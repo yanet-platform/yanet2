@@ -105,6 +105,8 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'route_mpls_module_config',
     'route_mpls_target',
     'route_mpls_nexthop',
+    'route_module_config',
+    'route_fib_object',
     'unrdup_module_config',
     'cp_device_vlan',
     'cp_device_vxlan',
@@ -112,9 +114,9 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'trafgen_worker_state',
   ]
   # The enumerations of c/types.c that carry the values a native attach
-  # expects, the block allocator's geometry and the module configurations'
-  # values.
-  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules']
+  # expects, the block allocator's geometry, the module configurations'
+  # values and the id of no counter.
+  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_counters']
   native_layout_dir = meson.current_source_dir()
 
   # Always stale: shmgen's own sources and the generated files are outside

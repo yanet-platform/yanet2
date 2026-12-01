@@ -164,7 +164,7 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 // picks the names exactly: the counter-name patterns of the cgo reader's
 // query are not supported. Counters keep the storage's order.
 func (m *Generation) ModuleCounters(position ModulePosition, names []string) ([]Counter, error) {
-	groups, err := m.Counters([]CounterTag{
+	return m.pickCounters([]CounterTag{
 		{Key: "device", Value: position.Device},
 		{Key: "pipeline", Value: position.Pipeline},
 		{Key: "function", Value: position.Function},
@@ -172,7 +172,35 @@ func (m *Generation) ModuleCounters(position ModulePosition, names []string) ([]
 		{Key: "module_type", Value: position.ModuleType},
 		{Key: "module_name", Value: position.ModuleName},
 		{Key: "kind", Value: "module"},
-	})
+	}, names)
+}
+
+// ModuleObjectLinkCounters returns the counters of the names asked, every
+// counter for no names, that a module position's link to an object of a
+// type and name counts, as the cgo agent's object link counter reader
+// does.
+//
+// The read selects the storage the link spawned from the object's link
+// counter registry by the position's and the object's tags and picks the
+// names exactly. Counters keep the storage's order.
+func (m *Generation) ModuleObjectLinkCounters(position ModulePosition, objectType, objectName string, names []string) ([]Counter, error) {
+	return m.pickCounters([]CounterTag{
+		{Key: "device", Value: position.Device},
+		{Key: "pipeline", Value: position.Pipeline},
+		{Key: "function", Value: position.Function},
+		{Key: "chain", Value: position.Chain},
+		{Key: "module_type", Value: position.ModuleType},
+		{Key: "module_name", Value: position.ModuleName},
+		{Key: "object_type", Value: objectType},
+		{Key: "object_name", Value: objectName},
+		{Key: "kind", Value: "module_object_link"},
+	}, names)
+}
+
+// pickCounters returns the counters of the names asked, every counter for
+// no names, of the storages the tags select, in their order.
+func (m *Generation) pickCounters(tags []CounterTag, names []string) ([]Counter, error) {
+	groups, err := m.Counters(tags)
 	if err != nil {
 		return nil, err
 	}

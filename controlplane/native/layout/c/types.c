@@ -31,6 +31,7 @@
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
 #include "modules/route-mpls/dataplane/config.h"
+#include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
 
 // The versions a native attach expects, which become typed Go constants.
@@ -93,6 +94,12 @@ enum native_layout_modules {
 	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
 	native_layout_unrdup_proto_tcp_bit = UNRDUP_PROTO_TCP_BIT,
 	native_layout_unrdup_proto_udp_bit = UNRDUP_PROTO_UDP_BIT,
+};
+
+// The counter id of an entry that counts nothing, as a route table stores it
+// for an uncounted nexthop.
+enum native_layout_counters {
+	native_layout_counter_invalid = COUNTER_INVALID,
 };
 
 int

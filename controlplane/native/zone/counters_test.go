@@ -403,6 +403,84 @@ func Test_Generation_ModuleCountersReadsPositionByName(t *testing.T) {
 	}
 }
 
+// publishLinkCounting publishes ring objects of the names, each counting
+// its counters in the registry module links spawn theirs from, and the
+// module "first" linking every one of them in that order.
+func publishLinkCounting(t *testing.T, memory *published, objects map[string][]string, order ...string) {
+	t.Helper()
+	var published []*layout.CpObject
+	for _, name := range order {
+		object := (*layout.CpObject)(shmalloc.ContextAlloc(&memory.Owner.Agent.MemoryContext, unsafe.Sizeof(layout.CpObject{})))
+		require.NotNil(t, object)
+		require.NoError(t, cpconfig.InitObject(object, memory.Owner, "ring", name))
+		for _, counter := range objects[name] {
+			_, err := cpconfig.RegisterCounter(&object.LinkCounterRegistry, counter, 2)
+			require.NoError(t, err)
+		}
+		published = append(published, object)
+	}
+	require.NoError(t, cpconfig.UpdateObjects(memory.Instance, published, memory.Deliver()))
+	module, err := cpconfig.NewBlackhole(memory.Owner, "first")
+	require.NoError(t, err)
+	for _, name := range order {
+		_, err := cpconfig.LinkObject(module, "ring", name)
+		require.NoError(t, err)
+	}
+	require.NoError(t, cpconfig.UpdateModules(memory.Instance, []*layout.CpModule{module}, memory.Deliver()))
+}
+
+// Test_Generation_ModuleObjectLinkCountersReadsLinkByObject verifies that
+// the object link counter reader returns the counters of the names asked
+// that a position's link to the named object counts.
+//
+// The counters keep the storage's order. No names read every counter of
+// the link; an object the module does not link, or a position no module
+// runs at, reads nothing.
+func Test_Generation_ModuleObjectLinkCountersReadsLinkByObject(t *testing.T) {
+	memory := newPublished(t)
+	publishLinkCounting(t, memory, map[string][]string{
+		"events": {"hits", "misses"},
+		"audit":  {"seen"},
+	}, "events", "audit")
+	pinned, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	t.Cleanup(pinned.Release)
+	position := zone.ModulePosition{
+		Device:     "port0",
+		Pipeline:   "drop",
+		Function:   "drop",
+		Chain:      "drop_chain",
+		ModuleType: "blackhole",
+		ModuleName: "first",
+	}
+	unplaced := position
+	unplaced.ModuleName = "second"
+	zero := [][]uint64{{0, 0}, {0, 0}}
+	hits := zone.Counter{Name: "hits", Values: zero}
+	misses := zone.Counter{Name: "misses", Values: zero}
+
+	cases := []struct {
+		name     string
+		position zone.ModulePosition
+		object   string
+		names    []string
+		want     []zone.Counter
+	}{
+		{"every counter for no names", position, "events", nil, []zone.Counter{hits, misses}},
+		{"named counters in storage order", position, "events", []string{"misses", "missing", "hits"}, []zone.Counter{hits, misses}},
+		{"the counters of another linked object", position, "audit", nil, []zone.Counter{{Name: "seen", Values: zero}}},
+		{"an object the module does not link", position, "missing", nil, nil},
+		{"a module the position does not run", unplaced, "events", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := pinned.ModuleObjectLinkCounters(tc.position, "ring", tc.object, tc.names)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // echoFrame returns the frame of an echo request blackhole first drops.
 func echoFrame(t *testing.T) []byte {
 	t.Helper()
