@@ -426,7 +426,7 @@ test-asan-only:
 	export CGO_LDFLAGS="-fsanitize=address,undefined"; \
 	export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1}"; \
 	export CC="$(ASAN_CC)" CXX="$(ASAN_CXX)"; \
-	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(scripts/asan-go-packages.sh $(GO_FIXTURE_TAGS) | grep -v '^github.com/yanet-platform/yanet2/tests/functional/main'))
+	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(scripts/asan-go-packages.sh $(GO_FIXTURE_TAGS)))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-tsan:
