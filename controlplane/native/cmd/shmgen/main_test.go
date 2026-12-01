@@ -673,3 +673,183 @@ func Test_Shmgen_ImportsUnsafeOnlyForLayoutChecks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(test), `"unsafe"`)
 }
+
+// externalOptions returns the options that generate the views of the
+// external fixture into a package other than the one that declares the
+// external view.
+func externalOptions(t *testing.T, binary string, externs ...string) options {
+	t.Helper()
+	options := fixtureOptions(t, binary)
+	options.PackageName = "holder"
+	options.ImportPath = "example.com/holder"
+	options.Externs = map[string]string{}
+	for _, name := range externs {
+		options.Externs[name] = "example.com/shared/layout"
+	}
+	return options
+}
+
+// Test_Shmgen_RendersExternalViews verifies that a field holding an
+// external structure, by value, through a pointer or inside an anonymous
+// structure, takes the other package's view, and that neither the external
+// structure nor what only it reaches gets a view.
+func Test_Shmgen_RendersExternalViews(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_header")
+
+	require.NoError(t, run(options, []string{"fixture_holder"}))
+
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	cases := []struct {
+		name    string
+		pattern string
+		present bool
+	}{
+		{"by value", `\bHeader\s+layout\.FixtureHeader\n`, true},
+		{"through a pointer", `\bNext\s+shm\.Ptr\[layout\.FixtureHeader\]\n`, true},
+		{"inside an anonymous structure", `\bNested\s+layout\.FixtureHeader\n`, true},
+		{"package import", `\blayout "example.com/shared/layout"\n`, true},
+		{"other structures keep their views", `\btype FixtureItem struct\b`, true},
+		{"no view of the external structure", `\btype FixtureHeader\b`, false},
+		{"no view of its members", `\bFixtureMember\b`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.present {
+				require.Regexp(t, tc.pattern, string(source))
+			} else {
+				require.NotRegexp(t, tc.pattern, string(source))
+			}
+		})
+	}
+}
+
+// Test_Shmgen_KeepsExternalImportOfPackedField verifies that an external
+// structure a packed field holds as raw bytes keeps its package imported
+// and used.
+func Test_Shmgen_KeepsExternalImportOfPackedField(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_header")
+
+	require.NoError(t, run(options, []string{"fixture_packed_holder"}))
+
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"raw bytes", `\bHeader\s+\[16\]byte // packed header layout\.FixtureHeader\n`},
+		{"package import", `\blayout "example.com/shared/layout"\n`},
+		{"use of the import", `\b_ layout\.FixtureHeader\n`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Regexp(t, tc.want, string(source))
+		})
+	}
+}
+
+// Test_Shmgen_PinsExternalViews verifies that the generated test pins the
+// size and alignment of an external view against the binary's definition,
+// and names the generated package after itself when the external package
+// takes the name it gives it otherwise.
+func Test_Shmgen_PinsExternalViews(t *testing.T) {
+	binary := buildFixture(t, "extern.c")
+	options := externalOptions(t, binary, "fixture_header")
+
+	require.NoError(t, run(options, []string{"fixture_holder"}))
+
+	test, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"size", `\{"layout\.FixtureHeader size", unsafe\.Sizeof\(layout\.FixtureHeader\{\}\), 16\}`},
+		{"alignment", `\{"layout\.FixtureHeader align", unsafe\.Alignof\(layout\.FixtureHeader\{\}\), 8\}`},
+		{"external package import", `\blayout "example.com/shared/layout"\n`},
+		{"generated package import", `\bholder "example.com/holder"\n`},
+		{"generated view", `unsafe\.Offsetof\(holder\.FixtureHolder\{\}\.Items\), 48\}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Regexp(t, tc.want, string(test))
+		})
+	}
+}
+
+// Test_Shmgen_FailsOnBadExternals verifies that generation fails before
+// anything is written when an external structure has no single definition
+// in the binary, is named as a root or is reached by no view, or when an
+// external package takes the name of another import.
+func Test_Shmgen_FailsOnBadExternals(t *testing.T) {
+	cases := []struct {
+		name    string
+		sources []string
+		externs []string
+		path    string
+		root    string
+		want    error
+	}{
+		{"absent", []string{"extern.c"}, []string{"fixture_header", "fixture_absent"}, "", "fixture_holder", errExternalUndefined},
+		{"disagreeing", []string{"extern.c", "extern_disagree.c"}, []string{"fixture_header"}, "", "fixture_holder", errDisagree},
+		{"root", []string{"extern.c"}, []string{"fixture_header"}, "", "fixture_header", errExternalRoot},
+		{"unreached", []string{"extern.c"}, []string{"fixture_header", "fixture_member"}, "", "fixture_holder", errExternalUnreached},
+		{"package named as the generated one", []string{"extern.c"}, []string{"fixture_header"}, "example.com/holder", "fixture_holder", errExternalPackage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := externalOptions(t, buildFixture(t, tc.sources...), tc.externs...)
+			if tc.path != "" {
+				for _, name := range tc.externs {
+					options.Externs[name] = tc.path
+				}
+			}
+
+			err := run(options, []string{tc.root})
+			require.ErrorIs(t, err, tc.want)
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+		})
+	}
+}
+
+// Test_Shmgen_ParsesExternFlag verifies that each value of the external
+// flag names one package and its structures, and that a malformed value or
+// a structure named twice is refused.
+func Test_Shmgen_ParsesExternFlag(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []string
+		want   map[string]string
+		err    error
+	}{
+		{"two packages", []string{"example.com/a:one,two", "example.com/b:three"}, map[string]string{
+			"one": "example.com/a", "two": "example.com/a", "three": "example.com/b",
+		}, nil},
+		{"no separator", []string{"example.com/a"}, nil, errExternalPackage},
+		{"no structures", []string{"example.com/a:"}, nil, errExternalPackage},
+		{"no package", []string{":one"}, nil, errExternalPackage},
+		{"empty structure", []string{"example.com/a:one,,two"}, nil, errExternalPackage},
+		{"structure named twice", []string{"example.com/a:one", "example.com/b:one"}, nil, errExternalPackage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			externs := map[string]string{}
+			var err error
+			for _, value := range tc.values {
+				if err = addExterns(externs, value); err != nil {
+					break
+				}
+			}
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, externs)
+		})
+	}
+}
