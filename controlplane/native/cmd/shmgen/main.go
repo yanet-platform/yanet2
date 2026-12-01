@@ -15,6 +15,11 @@
 // unsigned Go constants as wide as their enumeration, so values the headers
 // define come from the same compilation as the views.
 //
+// A structure named as external is one another package already has a view
+// of: fields of its type take that view, named after the last element of
+// the package's import path, and what only it reaches gets no view here.
+// The other package's own test pins that view against its definition.
+//
 // Usage:
 //
 //	shmgen -binary build/controlplane/native/layout/native-layout-types \
@@ -33,6 +38,8 @@ import (
 	"flag"
 	"fmt"
 	"go/format"
+	"go/token"
+	"go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -54,11 +61,18 @@ func main() {
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
 		"comma-separated enums whose enumerators become typed unsigned constants")
+	externs := map[string]string{}
+	flag.Func("extern", "PACKAGE:STRUCT,... structures whose views that package declares; repeatable",
+		func(value string) error {
+			return addExterns(externs, value)
+		},
+	)
 	flag.Parse()
 
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
-			"[-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-constants ENUM,...] [STRUCT...]",
+			"[-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
+			"[-constants ENUM,...] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -70,6 +84,7 @@ func main() {
 		TestOutput:  *testOutput,
 		Locals:      map[string]bool{},
 		Relatives:   map[string]bool{},
+		Externs:     externs,
 	}
 	for local := range strings.SplitSeq(*locals, ",") {
 		if local != "" {
@@ -108,6 +123,67 @@ type options struct {
 	// Constants holds the enumerations whose enumerators become typed
 	// constants.
 	Constants []string
+	// Externs maps each structure another package has a view of to that
+	// package's import path.
+	Externs map[string]string
+}
+
+var (
+	errExternalPackage   = errors.New("external package")
+	errExternalRoot      = errors.New("external structure named as a root")
+	errExternalUnreached = errors.New("external structures no view reaches")
+)
+
+// addExterns records the structures of one PACKAGE:STRUCT,... value.
+func addExterns(externs map[string]string, value string) error {
+	path, names, ok := strings.Cut(value, ":")
+	if !ok || path == "" || names == "" {
+		return fmt.Errorf("%w: %q is no PACKAGE:STRUCT,... list", errExternalPackage, value)
+	}
+	for name := range strings.SplitSeq(names, ",") {
+		if name == "" {
+			return fmt.Errorf("%w: %q names an empty structure", errExternalPackage, value)
+		}
+		if previous, ok := externs[name]; ok {
+			return fmt.Errorf("%w: struct %s is named for %s and %s", errExternalPackage, name, previous, path)
+		}
+		externs[name] = path
+	}
+	return nil
+}
+
+// packageNames names each package of external views after the last
+// element of its import path.
+//
+// The generated file imports them beside its own imports, so no name may
+// repeat another import or the generated package's name, or shadow a
+// predeclared identifier.
+func packageNames(packageName, importPath string, externs map[string]string) (map[string]string, error) {
+	taken := map[string]string{
+		packageName: "the generated package",
+		"shm":       "the shared memory package",
+		"unsafe":    "unsafe",
+	}
+	names := map[string]string{}
+	paths := slices.Sorted(maps.Values(externs))
+	for _, path := range slices.Compact(paths) {
+		if path == importPath {
+			return nil, fmt.Errorf("%w: %s is the generated package", errExternalPackage, path)
+		}
+		name := path[strings.LastIndexByte(path, '/')+1:]
+		if !token.IsIdentifier(name) {
+			return nil, fmt.Errorf("%w: %s ends in no Go name", errExternalPackage, path)
+		}
+		if types.Universe.Lookup(name) != nil {
+			return nil, fmt.Errorf("%w: %s takes the predeclared name %s", errExternalPackage, path, name)
+		}
+		if owner, ok := taken[name]; ok {
+			return nil, fmt.Errorf("%w: %s takes the name %s of %s", errExternalPackage, path, name, owner)
+		}
+		taken[name] = path
+		names[path] = name
+	}
+	return names, nil
 }
 
 func run(options options, roots []string) error {
@@ -140,6 +216,11 @@ func run(options options, roots []string) error {
 	if err != nil {
 		return err
 	}
+	m.externs = options.Externs
+	m.packages, err = packageNames(packageName, importPath, options.Externs)
+	if err != nil {
+		return err
+	}
 	for _, root := range roots {
 		if err := m.addRoot(root); err != nil {
 			return err
@@ -149,6 +230,9 @@ func run(options options, roots []string) error {
 		return err
 	}
 	if err := m.checkKeys(); err != nil {
+		return err
+	}
+	if err := m.checkExterns(); err != nil {
 		return err
 	}
 	for _, constant := range options.Constants {
@@ -354,6 +438,13 @@ type generator struct {
 	// matched holds the local and relative struct.field keys a view
 	// field took.
 	matched map[string]bool
+	// externs maps each structure another package has a view of to that
+	// package's import path.
+	externs map[string]string
+	// packages names the packages of external views by import path.
+	packages map[string]string
+	// reached holds the external structures a view field took.
+	reached map[string]bool
 }
 
 // pending is a type waiting to be generated.
@@ -368,6 +459,7 @@ func newGenerator(data *dwarf.Data, order binary.ByteOrder, locals, relatives ma
 		locals:      locals,
 		relatives:   relatives,
 		matched:     map[string]bool{},
+		reached:     map[string]bool{},
 		definitions: map[string][]dwarf.Offset{},
 		names:       map[dwarf.Type]string{},
 		views:       map[string]*view{},
@@ -700,9 +792,32 @@ func (m *generator) checkKeys() error {
 	return nil
 }
 
+// external returns the qualified view of an external structure.
+func (m *generator) external(name string) string {
+	return m.packages[m.externs[name]] + "." + camel(name)
+}
+
+// checkExterns fails on an external structure no view field took, so a
+// misspelt name does not pass unnoticed.
+func (m *generator) checkExterns() error {
+	var unreached []string
+	for _, name := range sortedKeys(m.externs) {
+		if !m.reached[name] {
+			unreached = append(unreached, name)
+		}
+	}
+	if len(unreached) > 0 {
+		return fmt.Errorf("%w: %s", errExternalUnreached, strings.Join(unreached, ", "))
+	}
+	return nil
+}
+
 // addRoot queues the structure of that tag name, after checking that
 // every definition of it in the binary has one layout.
 func (m *generator) addRoot(name string) error {
+	if _, ok := m.externs[name]; ok {
+		return fmt.Errorf("%w: struct %s", errExternalRoot, name)
+	}
 	typ, err := m.definition(name)
 	if err != nil {
 		return err
@@ -867,6 +982,10 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 	case *dwarf.StructType:
 		if typ.StructName == "" {
 			return m.named(typ, context)
+		}
+		if _, ok := m.externs[typ.StructName]; ok {
+			m.reached[typ.StructName] = true
+			return m.external(typ.StructName)
 		}
 		if existing, ok := m.names[typ]; ok {
 			return existing
@@ -1330,7 +1449,9 @@ func (m *generator) render(packageName, binary, constraint string) ([]byte, erro
 	fmt.Fprintf(&out, "// Code generated by shmgen from the DWARF of %s. DO NOT EDIT.\n\n", binary)
 	fmt.Fprintf(&out, "%s\n\n", constraint)
 	fmt.Fprintf(&out, "package %s\n\n", packageName)
-	out.WriteString("import (\n\t\"unsafe\"\n\n\t\"github.com/yanet-platform/yanet2/controlplane/native/shm\"\n)\n\n")
+	out.WriteString("import (\n\t\"unsafe\"\n\n\t\"github.com/yanet-platform/yanet2/controlplane/native/shm\"\n")
+	out.WriteString(m.externalImports())
+	out.WriteString(")\n\n")
 	if len(m.constants) > 0 {
 		names := sortedKeys(m.constants)
 		out.WriteString("const (\n")
@@ -1356,8 +1477,13 @@ func (m *generator) render(packageName, binary, constraint string) ([]byte, erro
 		out.WriteString(method)
 		out.WriteString("\n")
 	}
-	// Keep the imports used whatever the views hold.
-	out.WriteString("var (\n\t_ shm.Local\n\t_ = unsafe.Pointer(nil)\n)\n")
+	// Keep the imports used whatever the views hold: a packed field keeps
+	// an external view as raw bytes.
+	out.WriteString("var (\n\t_ shm.Local\n\t_ = unsafe.Pointer(nil)\n")
+	for _, name := range sortedKeys(m.externs) {
+		fmt.Fprintf(&out, "\t_ %s\n", m.external(name))
+	}
+	out.WriteString(")\n")
 	return format.Source(out.Bytes())
 }
 
@@ -1403,6 +1529,16 @@ func (m *generator) renderTest(packageName, importPath, binary, constraint strin
 		out.WriteString("\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\trequire.Equal(t, tc.want, tc.got)\n\t\t})\n\t}\n}\n")
 	}
 	return format.Source(out.Bytes())
+}
+
+// externalImports returns the import lines of the packages of external
+// views, each under its name.
+func (m *generator) externalImports() string {
+	var imports strings.Builder
+	for _, path := range slices.Sorted(maps.Keys(m.packages)) {
+		fmt.Fprintf(&imports, "\t%s %q\n", m.packages[path], path)
+	}
+	return imports.String()
 }
 
 func sortedKeys[V any](values map[string]V) []string {
