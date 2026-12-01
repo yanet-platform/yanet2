@@ -8,10 +8,11 @@ YANET_CGO_CPPFLAGS = $$(cat build/yanet_cgo_cppflags)
 # defines their targets (meson option sdk_rust_fixtures).
 GO_FIXTURE_TAGS = $$(grep -qs '^build sdk-rust-fixtures:' build/build.ninja && echo -tags=sdk_rust_fixtures)
 
-# The Go packages the test targets run; when empty, every one, or for the
-# asan suite those scripts/asan-go-packages.sh selects.
+# The Go packages the test targets run.
 #
-# A job that tests part of the tree sets it, and the meson tests are left out.
+# When empty, the plain suite runs every package but the VM suite, and the
+# asan suite the packages whose tests run code using unsafe or cgo. A job
+# that tests part of the tree sets it, and the meson tests are left out.
 GO_TEST_PACKAGES ?=
 
 # Default PREFIX for debian packaging
