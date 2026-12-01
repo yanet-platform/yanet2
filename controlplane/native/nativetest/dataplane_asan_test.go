@@ -3,11 +3,15 @@
 package nativetest_test
 
 import (
+	"cmp"
+	"math/rand/v2"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -90,6 +94,82 @@ func Test_NewDataplane_PoisonsTailsOfZoneBlocks(t *testing.T) {
 	require.False(t, nativetest.Unaddressable(block), "the block's first byte")
 	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)), "the block's last byte")
 	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)), "the tail past the request")
+}
+
+// Test_Dataplane_Marks_MatchSanitizer verifies that the runs the helper is
+// sent are exactly the bytes of the control-plane zone this process's
+// sanitizer holds unaddressable: each run starts and ends where they do,
+// and every sampled byte of the zone lies in a run only if it is one.
+//
+// Blocks of odd sizes, some freed again, leave runs that start inside a
+// shadow granule as well as on its edge.
+func Test_Dataplane_Marks_MatchSanitizer(t *testing.T) {
+	const (
+		dpMemory = uint64(4 * datasize.MB)
+		cpMemory = uint64(8 * datasize.MB)
+	)
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{DPMemory: dpMemory, CPMemory: cpMemory})
+	context := &dataplane.Instance().Cp.MemoryContext
+	random := rand.New(rand.NewPCG(1, 2))
+	type block struct {
+		address unsafe.Pointer
+		size    uintptr
+	}
+	var blocks []block
+	for idx := range 2000 {
+		size := uintptr(random.Uint64N(5000) + 1)
+		address := shmalloc.ContextAlloc(context, size)
+		require.NotNil(t, address)
+		if idx%3 == 0 {
+			shmalloc.ContextFree(context, address, size)
+			continue
+		}
+		blocks = append(blocks, block{address: address, size: size})
+	}
+	t.Cleanup(func() {
+		for _, block := range blocks {
+			shmalloc.ContextFree(context, block.address, block.size)
+		}
+	})
+	cp := unsafe.Pointer(dataplane.Instance().Cp)
+	storage := unsafe.Add(cp, -int(dataplane.Offset(cp)))
+	unaddressable := func(offset uint64) bool {
+		return nativetest.Unaddressable(unsafe.Add(storage, offset))
+	}
+
+	runs := dataplane.Marks()
+
+	require.NotEmpty(t, runs)
+	require.True(t, slices.ContainsFunc(runs, func(run helperproto.Range) bool {
+		return run.Offset%8 != 0
+	}), "a run starts inside a granule")
+	end := dpMemory
+	for _, run := range runs {
+		require.Positive(t, run.Size)
+		require.LessOrEqual(t, run.Offset+run.Size, dpMemory+cpMemory)
+		if run.Offset > dpMemory {
+			require.Greater(t, run.Offset, end, "runs are apart, in order")
+			require.False(t, unaddressable(run.Offset-1), "the byte before the run at %#x", run.Offset)
+		}
+		require.True(t, unaddressable(run.Offset), "the first byte of the run at %#x", run.Offset)
+		require.True(t, unaddressable(run.Offset+run.Size-1), "the last byte of the run at %#x", run.Offset)
+		end = run.Offset + run.Size
+		if end < dpMemory+cpMemory {
+			require.False(t, unaddressable(end), "the byte after the run at %#x", run.Offset)
+		}
+	}
+	for range 100000 {
+		offset := dpMemory + random.Uint64N(cpMemory)
+		// The run that starts last at or before the byte holds it if any
+		// does.
+		next, found := slices.BinarySearchFunc(runs, offset, func(run helperproto.Range, offset uint64) int {
+			return cmp.Compare(run.Offset, offset)
+		})
+		if !found && next > 0 {
+			found = offset < runs[next-1].Offset+runs[next-1].Size
+		}
+		require.Equal(t, unaddressable(offset), found, "the byte at %#x", offset)
+	}
 }
 
 // Test_Dataplane_Deliver_ReadPastGenerationFailsTest verifies that the

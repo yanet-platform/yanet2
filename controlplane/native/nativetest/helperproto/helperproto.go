@@ -7,6 +7,11 @@
 // package, so it needs no cgo.
 package helperproto
 
+import (
+	"encoding/binary"
+	"errors"
+)
+
 // StorageFD is the helper's descriptor of the storage.
 const StorageFD = 3
 
@@ -69,13 +74,55 @@ type Request struct {
 	// Marks are the runs of the control-plane zone the client's sanitizer
 	// holds unaddressable, sent with deliveries, reassignments and rounds
 	// and stages in AddressSanitizer builds.
-	Marks []Range
+	Marks Ranges
 }
 
 // Range is a run of storage bytes from an offset of the storage.
 type Range struct {
 	Offset uint64
 	Size   uint64
+}
+
+// rangeBytes is the size of one packed range: its offset, then its size,
+// each eight bytes little-endian.
+const rangeBytes = 16
+
+// errPackedRanges marks packed ranges that are not a whole count of
+// ranges.
+var errPackedRanges = errors.New("packed ranges are not a whole count of ranges")
+
+// Ranges are runs of storage bytes that travel packed in one byte string.
+//
+// The sanitizer marks of a zone run to thousands of ranges, sent with most
+// requests; packed, they cost each side one copy, quick in sanitizer builds
+// too.
+type Ranges []Range
+
+// MarshalBinary packs the ranges in order.
+func (m Ranges) MarshalBinary() ([]byte, error) {
+	packed := make([]byte, 0, rangeBytes*len(m))
+	for _, run := range m {
+		packed = binary.LittleEndian.AppendUint64(packed, run.Offset)
+		packed = binary.LittleEndian.AppendUint64(packed, run.Size)
+	}
+	return packed, nil
+}
+
+// UnmarshalBinary unpacks ranges MarshalBinary packed.
+func (m *Ranges) UnmarshalBinary(packed []byte) error {
+	if len(packed)%rangeBytes != 0 {
+		return errPackedRanges
+	}
+	ranges := make(Ranges, len(packed)/rangeBytes)
+	for idx := range ranges {
+		run := packed[rangeBytes*idx:]
+		ranges[idx] = Range{
+			Offset: binary.LittleEndian.Uint64(run),
+			Size:   binary.LittleEndian.Uint64(run[8:]),
+		}
+	}
+	*m = ranges
+	return nil
 }
 
 // Reply is the helper's answer to the options or a request.

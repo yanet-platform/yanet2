@@ -164,6 +164,9 @@ type Dataplane struct {
 	storage *zone.Storage
 	// abandoned keeps the storage mapped past the end of the test.
 	abandoned atomic.Bool
+	// marks is the count of runs the last scan of the sanitizer's marks
+	// found, which the next scan makes room for.
+	marks atomic.Int64
 
 	// mu orders the requests, one at a time.
 	mu sync.Mutex
@@ -488,7 +491,9 @@ func (m *Dataplane) Marks() []helperproto.Range {
 	if !sanitized {
 		return nil
 	}
-	return unaddressableRuns(m.memory, m.cpStart)
+	runs := unaddressableRuns(m.memory, m.cpStart, int(m.marks.Load()))
+	m.marks.Store(int64(len(runs)))
+	return runs
 }
 
 // SetTime sets the time the next rounds run at and publishes it on every
