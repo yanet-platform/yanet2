@@ -177,8 +177,7 @@ func (m *Generation) ModuleCounters(position ModulePosition, names []string) ([]
 
 // ModuleObjectLinkCounters returns the counters of the names asked, every
 // counter for no names, that a module position's link to an object of a
-// type and name counts, as the cgo agent's object link counter reader
-// does.
+// type and name counts.
 //
 // The read selects the storage the link spawned from the object's link
 // counter registry by the position's and the object's tags and picks the

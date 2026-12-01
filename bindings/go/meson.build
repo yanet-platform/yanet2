@@ -37,9 +37,6 @@ cgo_packages += {
     'libraries': [lib_pdump_cp],
     'archives': [lib_rte_bpf, lib_pcap_static],
   },
-  'modules/route/bindings/go/croute': {
-    'libraries': [lib_route_cp],
-  },
   'objects/fwstate/bindings/go/cfwstate': {
     'libraries': [lib_fwstate_objects],
   },
