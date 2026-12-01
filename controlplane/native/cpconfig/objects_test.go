@@ -76,3 +76,25 @@ func Test_DeleteObject_RefusesNameItsFieldCannotHold(t *testing.T) {
 		})
 	}
 }
+
+// Test_DeleteObjects_RefusesBeforeTouchingTheInstance verifies that a
+// delete naming an object its field cannot hold, after a valid one, or one
+// object twice, is refused before the instance is touched, and that one
+// naming no object publishes nothing.
+//
+// The instance has no zones, so taking its lock would fault.
+func Test_DeleteObjects_RefusesBeforeTouchingTheInstance(t *testing.T) {
+	for _, tc := range invalidObjectIdentities() {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cpconfig.DeleteObjects(&zone.Instance{}, tc.entityType, []string{"state", tc.entityName})
+			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+		})
+	}
+	t.Run("an object named twice", func(t *testing.T) {
+		err := cpconfig.DeleteObjects(&zone.Instance{}, "ring", []string{"state", "state"})
+		require.ErrorIs(t, err, cpconfig.ErrRepeated)
+	})
+	t.Run("no objects", func(t *testing.T) {
+		require.NoError(t, cpconfig.DeleteObjects(&zone.Instance{}, "ring", nil))
+	})
+}

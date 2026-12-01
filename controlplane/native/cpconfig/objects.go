@@ -198,15 +198,40 @@ func (m *build) upsertObject(object *layout.CpObject) error {
 // object the published generation does not hold is refused as not found,
 // and one a published module links as linked, before anything is built.
 func DeleteObject(instance *zone.Instance, objectType, name string, options ...UpdateOption) error {
-	if err := CheckObjectNames(objectType, name); err != nil {
-		return err
+	return DeleteObjects(instance, objectType, []string{name}, options...)
+}
+
+// DeleteObjects publishes one generation without the objects of a type and
+// the names given, as cp_config_delete_objects does.
+//
+// It returns once every worker runs the generation, and publishes nothing
+// for no names. A type or name its field cannot hold whole, and a name
+// given twice, are refused before the instance is touched. An object the
+// published generation does not hold is refused as not found, and one a
+// published module links as linked, before anything is built. A refusal
+// deletes none of the objects.
+func DeleteObjects(instance *zone.Instance, objectType string, names []string, options ...UpdateOption) error {
+	if len(names) == 0 {
+		return nil
+	}
+	deleted := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if err := CheckObjectNames(objectType, name); err != nil {
+			return err
+		}
+		if _, ok := deleted[name]; ok {
+			return fmt.Errorf("delete object %s:%s: %w", objectType, name, ErrRepeated)
+		}
+		deleted[name] = struct{}{}
 	}
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
-			if _, found := registry.LookupObjectIndex(&old.ObjectRegistry, objectType, name); !found {
-				return fmt.Errorf("object %s:%s: %w", objectType, name, ErrNotFound)
+			for _, name := range names {
+				if _, found := registry.LookupObjectIndex(&old.ObjectRegistry, objectType, name); !found {
+					return fmt.Errorf("object %s:%s: %w", objectType, name, ErrNotFound)
+				}
 			}
-			if module := linkingModule(old, objectType, name); module != nil {
+			if module, name := linkingModule(old, objectType, deleted); module != nil {
 				return fmt.Errorf(
 					"object %s:%s: %w: module %s:%s",
 					objectType, name, ErrObjectLinked, shm.String(module.Type[:]), shm.String(module.Name[:]),
@@ -215,28 +240,33 @@ func DeleteObject(instance *zone.Instance, objectType, name string, options ...U
 			return nil
 		},
 		Put: func(m *build) error {
-			if !registry.ReplaceEntity(
-				&m.gen.ObjectRegistry.EntityRegistry, objectHash, registry.ObjectKeyHash(objectType, name),
-				registry.ObjectMatch(objectType, name), nil,
-			) {
-				return fmt.Errorf("delete object %s:%s from registry", objectType, name)
+			for _, name := range names {
+				if !registry.ReplaceEntity(
+					&m.gen.ObjectRegistry.EntityRegistry, objectHash, registry.ObjectKeyHash(objectType, name),
+					registry.ObjectMatch(objectType, name), nil,
+				) {
+					return fmt.Errorf("delete object %s:%s from registry", objectType, name)
+				}
 			}
 			return nil
 		},
 	})
 }
 
-// linkingModule returns the first module of the generation that links
-// the object of a type and name, or nil.
-func linkingModule(gen *layout.CpConfigGen, objectType, name string) *layout.CpModule {
+// linkingModule returns the first module of the generation that links an
+// object of a type and one of the names given, and that name, or nil.
+func linkingModule(gen *layout.CpConfigGen, objectType string, names map[string]struct{}) (*layout.CpModule, string) {
 	for _, item := range registry.Items(&gen.ModuleRegistry.EntityRegistry.Registry) {
 		module := registry.Container[layout.CpModule](item, 0)
 		links := registry.Slice(module.Objects.Get(), module.ObjectCount)
 		for idx := range links {
-			if shm.Equal(links[idx].Type[:], objectType) && shm.Equal(links[idx].Name[:], name) {
-				return module
+			if !shm.Equal(links[idx].Type[:], objectType) {
+				continue
+			}
+			if _, ok := names[string(shm.Bytes(links[idx].Name[:]))]; ok {
+				return module, shm.String(links[idx].Name[:])
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
