@@ -73,6 +73,17 @@ modules:
   l3b:
     instance_id: 0
     memory_requirements: 8MB
+  forward:
+    instance_id: 0
+    memory_requirements: 8MB
+  route:
+    instance_id: 0
+    memory_requirements: 8MB
+
+devices:
+  plain:
+    instance_id: 0
+    memory_requirements: 8MB
 `
 	require.NoError(t, guest.StartYANETWithL3BGuestAuthority(
 		framework.DataplaneConfig(framework.DataplaneOptions{
@@ -80,6 +91,11 @@ modules:
 		}),
 		controlplane,
 	))
+	// The raw preyanet snapshot has no data-path wiring: devices, forward0 and
+	// the FIB route only exist in the baseline snapshot. Without this the packet
+	// enters no pipeline and the capture times out.
+	_, err := guest.ExecuteCommands(guest.CommonConfigCommands()...)
+	require.NoError(t, err)
 	logOutput, err := guest.ExecuteCommand(
 		"cat " + guest.Paths.LogDir + "/yanet-controlplane.log",
 	)
