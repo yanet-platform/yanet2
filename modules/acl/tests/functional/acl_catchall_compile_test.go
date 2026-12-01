@@ -1,9 +1,7 @@
 package acl_test
 
 import (
-	"bytes"
 	"fmt"
-	"os"
 	"slices"
 	"testing"
 
@@ -83,20 +81,6 @@ func catchAllRuleset() []aclshm.ACLRule {
 	return rules
 }
 
-// catchAllSanitizedRuntime reports whether the address sanitizer
-// runtime is loaded into this process, which the shared memory block
-// allocator compensates with per allocation red zones.
-//
-// A -asan build always carries it, and clang links it into the binary;
-// otherwise the gcc runtime shows up as a mapped library.
-func catchAllSanitizedRuntime() bool {
-	if asanBuild {
-		return true
-	}
-	maps, err := os.ReadFile("/proc/self/maps")
-	return err == nil && bytes.Contains(maps, []byte("libasan"))
-}
-
 // Test_ACLModuleConfig_PortCatchAllsStayBounded verifies that full-range
 // port catch-alls splitting the network core compile within a small agent.
 //
@@ -108,10 +92,6 @@ func Test_ACLModuleConfig_PortCatchAllsStayBounded(t *testing.T) {
 		aclCPSize,
 		catchAllAgent,
 	)
-
-	if catchAllSanitizedRuntime() {
-		t.Skip("the sanitizer pads every shared memory allocation with red zones; the budget is pinned by the unsanitized runs")
-	}
 
 	handle, err := backend.NewModule("catchall", catchAllRuleset(), "", "")
 	require.NoError(t, err)

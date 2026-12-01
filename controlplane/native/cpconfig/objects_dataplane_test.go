@@ -255,7 +255,7 @@ func Test_UpdateObjects_ExhaustedZoneFreesUpdate(t *testing.T) {
 	for _, budget := range budgets {
 		t.Run(budget.name, func(t *testing.T) {
 			memory := newRichFixture(t)
-			nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requestsFor(budget.blocks)...)
+			nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, budget.blocks...)
 			before := sharedState(memory)
 			object := newObject(t, memory, memory.owner.Agent, "events", grownCounters...)
 

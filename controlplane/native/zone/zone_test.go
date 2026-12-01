@@ -206,9 +206,8 @@ func Test_Instance_AgentsReportsAttachmentMemory(t *testing.T) {
 	memory := newPublished(t)
 	fresh, err := agent.Attach(memory.Instance, "fresh", uint64(agentLimit))
 	require.NoError(t, err)
-	// The red zones fit the block, so it takes exactly one 4 KiB block.
 	const used = 4096
-	require.NotNil(t, shmalloc.ContextAlloc(&fresh.Agent.MemoryContext, used-2*shmalloc.RedZone))
+	require.NotNil(t, shmalloc.ContextAlloc(&fresh.Agent.MemoryContext, used))
 
 	require.Equal(t, []zone.AgentInstance{{
 		Pid:         int32(os.Getpid()),

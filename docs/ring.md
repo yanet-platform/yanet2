@@ -52,12 +52,6 @@ its own.
   configured size. There is no shared pool.
 - Capacity must be a power of two. The smallest value is the 8-byte record
   frame. The largest is the block allocator's maximum block size, 64 MiB.
-  Under ASan that maximum is 64 MiB minus two red zones, so the largest
-  accepted capacity is 32 MiB. The red-zone padding also moves each
-  allocation into the next size class. So in practice an ASan build
-  already fails with an out-of-memory error above about 16 MiB. The exact
-  point depends on how much free space is left in the owning agent's
-  arena.
 - Capacity is set at `create` and never changes. To get a different
   capacity, create a new ring.
 - The number of per-worker buffers is not a `create` argument and is not

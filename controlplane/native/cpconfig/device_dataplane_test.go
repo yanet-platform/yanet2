@@ -186,7 +186,7 @@ func Test_UpdateDevices_ExhaustedZoneFreesUpdate(t *testing.T) {
 	for _, budget := range exhaustionBudgets {
 		t.Run(budget.name, func(t *testing.T) {
 			memory := newPublishedFixture(t)
-			nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requestsFor(budget.blocks)...)
+			nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, budget.blocks...)
 			before := sharedState(memory)
 			device := newPlainDevice(t, memory.owner, "port0", 40)
 

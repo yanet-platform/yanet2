@@ -24,16 +24,10 @@ const (
 	heldValues = 1
 )
 
-// The lines of a slot or a region of a per-worker field, as the SDK lays
-// them out: each starts on a line of its own, and its block takes the
-// most that line may lie past the block's start.
-const (
-	slotLine = 128
-	// lineSlack is that most: none where the allocator aligns a block of
-	// whole lines to a line, the red zone where a sanitizer build shifts
-	// it.
-	lineSlack = shmalloc.RedZone
-)
+// slotLine is the line a slot or a region of a per-worker field starts
+// on, as the SDK lays them out; the allocator aligns a block of whole
+// lines to a line.
+const slotLine = 128
 
 // NewStateObject builds a state object named name of count slots in the
 // agent's memory: slot n holds seed + n, wrapping, and each worker's slot,
@@ -118,24 +112,16 @@ func slotStride[T any]() uint64 {
 }
 
 // slotBlock returns the bytes of the block of the slots of that many
-// workers: the slots and the slack.
+// workers.
 func slotBlock[T any](workers uint64) uintptr {
-	return uintptr(workers*slotStride[T]() + lineSlack)
+	return uintptr(workers * slotStride[T]())
 }
 
 // regionBlock returns the bytes of a worker's region block of count
-// values, none for no values: the values in whole lines and the slack.
+// values: the values in whole lines.
 func regionBlock[T any](count uint64) uintptr {
 	values := count * uint64(unsafe.Sizeof(*new(T)))
-	if values == 0 {
-		return 0
-	}
-	return uintptr((values+slotLine-1)/slotLine*slotLine + lineSlack)
-}
-
-// firstLine returns the first line at or past the start of a block.
-func firstLine(block unsafe.Pointer) unsafe.Pointer {
-	return unsafe.Add(block, (slotLine-uintptr(block)%slotLine)%slotLine)
+	return uintptr((values + slotLine - 1) / slotLine * slotLine)
 }
 
 // newSlots writes a per-worker field of one slot per worker, each holding
@@ -154,9 +140,8 @@ func newSlots[T any](context *layout.MemoryContext, field *PerWorker[T], workers
 	}
 	field.Slots.Set((*T)(block))
 	field.Workers = workers
-	first := firstLine(block)
 	for worker := range workers {
-		*(*T)(unsafe.Add(first, worker*slotStride[T]())) = init
+		*(*T)(unsafe.Add(block, worker*slotStride[T]())) = init
 	}
 	return nil
 }
@@ -187,7 +172,7 @@ func newRegions[T any](context *layout.MemoryContext, field *PerWorkerSlice[T], 
 			return shmalloc.ErrNoMemory
 		}
 		table[worker] = int64(uintptr(block) - uintptr(unsafe.Pointer(&table[worker])))
-		values := unsafe.Slice((*T)(firstLine(block)), count)
+		values := unsafe.Slice((*T)(block), count)
 		for idx := range values {
 			values[idx] = init
 		}

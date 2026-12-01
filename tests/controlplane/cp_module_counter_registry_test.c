@@ -102,8 +102,7 @@ module_fini(
 static size_t
 allocated_block_size(struct block_allocator *allocator, size_t size) {
 	return block_allocator_pool_size(
-		allocator,
-		block_allocator_pool_index(allocator, size + 2 * ASAN_RED_ZONE)
+		allocator, block_allocator_pool_index(allocator, size)
 	);
 }
 

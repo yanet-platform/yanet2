@@ -5,10 +5,10 @@
 //
 // The client creates the storage, sizes it and passes its descriptor, and
 // sends the options; the helper lays the harness out in the storage,
-// replies ready with its red zone and then answers one request at a time
-// from its input until quit or the end of the input. It runs the harness
-// and writes no configuration, so once it is ready the client is the only
-// allocator of the control-plane zone.
+// replies ready and then answers one request at a time from its input
+// until quit or the end of the input. It runs the harness and writes no
+// configuration, so once it is ready the client is the only allocator of
+// the control-plane zone.
 // A panic aborts it with every stack on its error output.
 package main
 
@@ -72,11 +72,7 @@ func run() int {
 		return 1
 	}
 	m.decoder, m.encoder = decoder, encoder
-	redZone := uint32(dataplaneut.RedZone)
-	if options.Fault == helperproto.FaultRedZone {
-		redZone += 64
-	}
-	if err := encoder.Encode(&helperproto.Reply{RedZone: redZone}); err != nil {
+	if err := encoder.Encode(&helperproto.Reply{}); err != nil {
 		report("reply: %v", err)
 		if err := m.close(); err != nil {
 			report("%v", err)
@@ -241,7 +237,7 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 func (m *helper) inject() error {
 	fault := m.fault
 	switch fault {
-	case helperproto.FaultNone, helperproto.FaultExit, helperproto.FaultRedZone, helperproto.FaultReadPastGeneration:
+	case helperproto.FaultNone, helperproto.FaultExit, helperproto.FaultReadPastGeneration:
 		return nil
 	}
 	m.fault = helperproto.FaultNone

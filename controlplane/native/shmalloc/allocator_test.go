@@ -94,13 +94,12 @@ func (m *region) arena() unsafe.Pointer {
 }
 
 // Test_Constants_MatchC verifies that the native allocator uses the pool
-// count, smallest block, arena alignment, red zone and largest block the
+// count, smallest block, arena alignment and largest block the
 // C headers define for the build the views were generated from.
 func Test_Constants_MatchC(t *testing.T) {
 	require.Equal(t, int(layout.MemoryBlockAllocatorExp), shmalloc.PoolCount)
 	require.Equal(t, int(layout.MemoryBlockAllocatorMinBits), shmalloc.MinBits)
 	require.Equal(t, uintptr(layout.MemoryBlockAllocatorMaxAlign), uintptr(shmalloc.MaxAlign))
-	require.Equal(t, uintptr(layout.AsanRedZone), uintptr(shmalloc.RedZone))
 	require.Equal(t, uintptr(layout.MemoryBlockAllocatorMaxSize), uintptr(shmalloc.MaxSize))
 }
 
@@ -162,7 +161,7 @@ func Test_Alloc_RefusesLeavingAllocatorAlone(t *testing.T) {
 // unmaps it when the test ends.
 func newLargestBlockAllocator(t *testing.T) *layout.BlockAllocator {
 	t.Helper()
-	largest := uintptr(shmalloc.MaxSize + 2*shmalloc.RedZone)
+	largest := uintptr(shmalloc.MaxSize)
 	mapping, err := syscall.Mmap(-1, 0, int(largest+2*shmalloc.MaxAlign),
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
 	)
@@ -180,32 +179,26 @@ func newLargestBlockAllocator(t *testing.T) *layout.BlockAllocator {
 }
 
 // Test_Alloc_TakesSmallestPool verifies that a request takes exactly the
-// smallest block that holds it with its red zones, at both edges of every
-// pool from the smallest block to the largest, and that freeing it gives
-// the block back.
+// smallest block that holds it, at both edges of every pool from the
+// smallest block to the largest, and that freeing it gives the block back.
 func Test_Alloc_TakesSmallestPool(t *testing.T) {
-	// The rule of block_allocator_balloc in common/memory_block.h: the
-	// request grows by both red zones, then block_allocator_pool_index
-	// picks the smallest power of two that holds it, no less than the
-	// smallest block.
+	// The rule of block_allocator_balloc in common/memory_block.h:
+	// block_allocator_pool_index picks the smallest power of two that
+	// holds the request, no less than the smallest block.
 	blockFor := func(size uintptr) uintptr {
 		block := uintptr(1) << shmalloc.MinBits
-		for block < size+2*shmalloc.RedZone {
+		for block < size {
 			block <<= 1
 		}
 		return block
 	}
 	// Every pool's largest request and one byte more, which needs the
-	// next pool; requests too small for any pool's edge start at 1.
+	// next pool, after the smallest request.
 	sizes := []uintptr{1}
-	for block := uintptr(1) << shmalloc.MinBits; block <= shmalloc.MaxSize+2*shmalloc.RedZone; block <<= 1 {
-		if block <= 2*shmalloc.RedZone {
-			continue
-		}
-		fit := block - 2*shmalloc.RedZone
-		sizes = append(sizes, fit)
-		if fit < shmalloc.MaxSize {
-			sizes = append(sizes, fit+1)
+	for block := uintptr(1) << shmalloc.MinBits; block <= shmalloc.MaxSize; block <<= 1 {
+		sizes = append(sizes, block)
+		if block < shmalloc.MaxSize {
+			sizes = append(sizes, block+1)
 		}
 	}
 	for _, size := range sizes {

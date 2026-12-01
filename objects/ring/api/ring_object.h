@@ -182,9 +182,9 @@ ring_object_exists(struct agent *agent, const char *name);
 
 // Allocate an array of equal-size entries with an aligned start.
 //
-// It rounds each entry size up to the alignment. Under ASan, a red zone can
-// shift any alignment above 64 bytes. So it allocates alignment - 1 extra
-// bytes and rounds the start up itself. On success the whole block is
+// It rounds each entry size up to the alignment. It allocates alignment - 1
+// extra bytes and rounds the start up itself, so the result does not rely on
+// the alignment of the allocator block. On success the whole block is
 // zeroed, and the raw pointer and size outputs hold what the free needs.
 // On failure it returns NULL and does not touch the raw outputs. Errno is
 // EOVERFLOW when a size computation overflows, or ENOMEM when the

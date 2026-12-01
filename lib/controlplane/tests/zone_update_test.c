@@ -34,11 +34,6 @@
 // registry upsert within it.
 #define ZONE_UPDATE_TEST_BUDGET_BLOCK (1u << 14)
 
-// The smallest block a request can take: a red zone on each side of a
-// sanitized allocation leaves the pools below unreachable.
-#define ZONE_UPDATE_TEST_MIN_BLOCK                                             \
-	(ASAN_RED_ZONE ? 4 * ASAN_RED_ZONE : MEMORY_BLOCK_ALLOCATOR_MIN_SIZE)
-
 // The allocations a scenario holds so that the zone has no room left.
 struct zone_hog {
 	struct memory_context *memory_context;
@@ -48,7 +43,7 @@ struct zone_hog {
 	size_t capacity;
 };
 
-// Take one allocator block of the given internal size from the zone.
+// Take one allocator block of the given size from the zone.
 //
 // Returns 0 with the block held, or -1 when the zone has no block of that
 // size left or the host cannot record another one.
@@ -70,13 +65,12 @@ zone_hog_take(struct zone_hog *hog, size_t block_size) {
 		hog->capacity = capacity;
 	}
 
-	size_t size = block_size - 2 * ASAN_RED_ZONE;
-	void *block = memory_balloc(hog->memory_context, size);
+	void *block = memory_balloc(hog->memory_context, block_size);
 	if (block == NULL) {
 		return -1;
 	}
 	hog->blocks[hog->count] = block;
-	hog->sizes[hog->count] = size;
+	hog->sizes[hog->count] = block_size;
 	++hog->count;
 	return 0;
 }
@@ -93,12 +87,12 @@ zone_hog_put_last(struct zone_hog *hog) {
 	);
 }
 
-// Leaves the zone no free block of the given internal size or below, so any
+// Leaves the zone no free block of the given size or below, so any
 // request that small fails until a block is given back.
 static void
 zone_hog_drain(struct zone_hog *hog, size_t top_block_size) {
 	for (size_t block_size = top_block_size;
-	     block_size >= ZONE_UPDATE_TEST_MIN_BLOCK;
+	     block_size >= MEMORY_BLOCK_ALLOCATOR_MIN_SIZE;
 	     block_size >>= 1) {
 		while (zone_hog_take(hog, block_size) == 0) {
 		}
@@ -124,9 +118,9 @@ zone_hog_release(struct zone_hog *hog) {
 // one smallest block, so the budget counts it.
 static void
 zone_hog_carve(struct zone_hog *hog, size_t budget) {
-	size_t keep = budget - ZONE_UPDATE_TEST_MIN_BLOCK;
+	size_t keep = budget - MEMORY_BLOCK_ALLOCATOR_MIN_SIZE;
 	for (size_t block_size = ZONE_UPDATE_TEST_BUDGET_BLOCK / 2;
-	     block_size >= ZONE_UPDATE_TEST_MIN_BLOCK;
+	     block_size >= MEMORY_BLOCK_ALLOCATOR_MIN_SIZE;
 	     block_size >>= 1) {
 		if (zone_hog_take(hog, block_size) == 0 &&
 		    (keep & block_size)) {
@@ -175,9 +169,9 @@ run_update_sweep(
 	zone_hog_drain(&hog, ZONE_UPDATE_TEST_BUDGET_BLOCK / 2);
 
 	int result = TEST_FAILED;
-	for (size_t budget = ZONE_UPDATE_TEST_MIN_BLOCK;
+	for (size_t budget = MEMORY_BLOCK_ALLOCATOR_MIN_SIZE;
 	     budget <= ZONE_UPDATE_TEST_BUDGET_BLOCK;
-	     budget += ZONE_UPDATE_TEST_MIN_BLOCK) {
+	     budget += MEMORY_BLOCK_ALLOCATOR_MIN_SIZE) {
 		if (budgets.count == 0) {
 			LOG(ERROR, "the zone ran out of budget blocks");
 			goto out;

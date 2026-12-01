@@ -40,8 +40,8 @@ if sdk_rust_fixtures.enabled()
   }
 
   # An ASan C build instruments the Rust code too, so the plugins' reads of
-  # shared memory are checked against the red zones and the freed blocks the
-  # instrumented C allocator poisons.
+  # shared memory are checked against the freed blocks and the tails past
+  # requests the instrumented C allocator poisons.
   #
   # That needs a nightly toolchain, which the environment names with
   # RUSTUP_TOOLCHAIN.

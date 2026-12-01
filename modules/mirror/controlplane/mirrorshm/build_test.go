@@ -225,10 +225,7 @@ func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 		}
 		grown := false
 		for pool := range shmalloc.PoolCount {
-			request := nativetest.BlockRequest(uintptr(1) << (shmalloc.MinBits + pool))
-			if request == 0 {
-				continue
-			}
+			request := uintptr(1) << (shmalloc.MinBits + pool)
 			if further, _ := attempt(append(slices.Clone(kept), request)); further > made {
 				kept = append(kept, request)
 				grown = true

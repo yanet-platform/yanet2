@@ -26,8 +26,7 @@ const (
 	// memory.
 	bodySize = 512
 	// restartingMemory is the memory limit of every attach of the agent
-	// "restarting", small enough for the zone to hold several of them in
-	// sanitizer builds.
+	// "restarting", small enough for the zone to hold several of them.
 	restartingMemory = 2 * datasize.MB
 )
 

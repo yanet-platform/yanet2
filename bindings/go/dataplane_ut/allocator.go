@@ -10,8 +10,8 @@ package dataplaneut
 // Takes one block of the size from the agent's allocator, counts the bytes of
 // its payload that differ from fill, and returns the block.
 //
-// The first word of the payload is skipped: without ASan it is the word the
-// allocator linked the free block through. Returns -1 when no block serves.
+// The first word of the payload is skipped: it is the word the allocator
+// linked the free block through. Returns -1 when no block serves.
 static int64_t
 dataplane_ut_alloc_probe_fill(struct agent *agent, uint64_t size, uint8_t fill) {
 	struct block_allocator *allocator = &agent->block_allocator;
@@ -129,7 +129,7 @@ import (
 )
 
 // AllocatorPools is the number of block sizes of an agent's allocator: pool p
-// holds blocks of 8 << p bytes, the allocator's red zones included.
+// holds blocks of 8 << p bytes.
 const AllocatorPools = int(C.MEMORY_BLOCK_ALLOCATOR_EXP)
 
 // AllocatorPoolSize returns the size in bytes of the blocks of pool p.
@@ -142,14 +142,12 @@ func AllocatorPoolSize(pool int) uint64 {
 
 // AllocatorPoolOf returns the pool a request of size bytes is served from.
 //
-// The red zones an ASan build adds on each side count toward the size. A
-// request the allocator refuses, empty or larger than its largest request,
+// A request the allocator refuses, empty or larger than its largest request,
 // returns AllocatorPools.
 func AllocatorPoolOf(size uint64) int {
 	if size == 0 || size > uint64(C.MEMORY_BLOCK_ALLOCATOR_MAX_SIZE) {
 		return AllocatorPools
 	}
-	size += 2 * uint64(C.ASAN_RED_ZONE)
 	for pool := range AllocatorPools {
 		if size <= AllocatorPoolSize(pool) {
 			return pool

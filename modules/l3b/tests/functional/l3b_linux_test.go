@@ -380,7 +380,7 @@ func Test_L3bModuleConfig_UpdateProtectsLinkedServiceLookup(t *testing.T) {
 // builds retain lookup provenance while another agent replaces and frees services.
 func Test_L3bModuleConfig_UpdateDuringOtherAgentPublication(t *testing.T) {
 	harness, updatingAgent := setupL3bHarness(t, "port0", "test")
-	// Leave control-plane capacity for sanitizer red zones and metadata.
+	// Leave control-plane capacity for metadata.
 	publishingAgent, err := harness.SharedMemory().AgentAttach("l3b-publisher", 0, l3bMemSize/2)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = publishingAgent.CleanUp() })

@@ -79,8 +79,8 @@ message InstanceInfo {
 
 // AllocatorInfo is a lock-consistent snapshot of free capacity.
 //
-// Block sizes include allocator rounding and sanitizer red zones. Separate
-// allocators are sampled independently, not at one global instant.
+// Block sizes include allocator rounding. Separate allocators are sampled
+// independently, not at one global instant.
 message AllocatorInfo {
   uint64 free_bytes = 1;
   uint64 largest_free_block_bytes = 2;

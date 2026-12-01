@@ -639,10 +639,7 @@ func sweepAllocations(t *testing.T, owner *agent.Agent, build func(*agent.Agent)
 		require.ErrorIs(t, err, shmalloc.ErrNoMemory, "given %d blocks", len(kept))
 		next := uintptr(0)
 		for pool := range shmalloc.PoolCount {
-			size := nativetest.BlockRequest(uintptr(1) << (shmalloc.MinBits + pool))
-			if size == 0 {
-				continue
-			}
+			size := uintptr(1) << (shmalloc.MinBits + pool)
 			if more, _ := keptBuild(t, owner, build, append(kept, size)); more > taken {
 				next = size
 				break

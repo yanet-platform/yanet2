@@ -123,8 +123,8 @@ pub mod __private {
 
     /// Fails const evaluation when a module cannot be exported: its name does
     /// not fit the C module type field, or its prepared value cannot live in
-    /// the dataplane's buffer, which the dataplane never drops and the block
-    /// allocator aligns to at most `MAX_ALIGN`; a zero-sized one must have a
+    /// the dataplane's buffer, which the dataplane never drops and which admits
+    /// types aligned to at most `MAX_ALIGN`; a zero-sized one must have a
     /// value.
     pub const fn check_module<M: crate::dp::Module>() {
         const {
@@ -138,7 +138,7 @@ pub mod __private {
             );
             assert!(
                 align_of::<M::Prepared<'static>>() <= yanet_shm::shm::MAX_ALIGN,
-                "Module::Prepared is aligned beyond what the block allocator guarantees"
+                "Module::Prepared is aligned beyond MAX_ALIGN"
             );
             // A zero-sized value is never written, so the runtime lends one
             // it never made: the type must have a value. `Option` of a type
@@ -169,7 +169,7 @@ pub mod __private {
             );
             assert!(
                 align_of::<O::Prepared<'static>>() <= yanet_shm::shm::MAX_ALIGN,
-                "Object::Prepared is aligned beyond what the block allocator guarantees"
+                "Object::Prepared is aligned beyond MAX_ALIGN"
             );
             // A zero-sized value is never written, so the runtime lends one
             // it never made: the type must have a value. `Option` of a type

@@ -61,11 +61,6 @@ func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 
 	// Zeroing the worker count fails the execution-context build
 	// deterministically, in the exact phase this test targets.
-	//
-	// A byte-target arena starve instead lands in a different phase under a
-	// sanitizer build, where every allocation carries red zones: the arena
-	// runs out earlier, during the candidate generation's registry copy,
-	// before the module is ever upserted into it.
 	originalWorkerCount := zeroWorkerCount(agent.AsRawPtr())
 
 	err = agent.UpdateModules([]ffi.ModuleConfig{ffi.NewModuleConfig(unsafe.Pointer(mod))})

@@ -100,7 +100,8 @@ func Unpoison(memory []byte) {
 
 // markFreeBlocks marks the free blocks of the control-plane zone's
 // allocator unaddressable in this process's shadow, so the blocks this
-// process takes from them keep their red zones.
+// process takes from them keep their tails past the request
+// unaddressable.
 //
 // It runs right after mapping, before any agent attaches: from then on
 // this process is the zone's only allocator and its shadow holds every

@@ -322,7 +322,7 @@ func Test_UpdateModules_ExhaustedZoneFreesUpdate(t *testing.T) {
 					if kind.carried {
 						publishCarried(t, memory)
 					}
-					nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requestsFor(budget.blocks)...)
+					nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, budget.blocks...)
 					before := sharedState(memory)
 					module := kind.module(t, memory)
 
@@ -781,7 +781,7 @@ func Test_UpdateModules_AgentMemoryFailureFreesCopy(t *testing.T) {
 			publishCarried(t, memory)
 			before := sharedState(memory)
 			module := newBlackhole(t, memory, "carried")
-			restore := nativetest.LeaveOnly(t, &memory.owner.Agent.BlockAllocator, requestsFor(budget.blocks)...)
+			restore := nativetest.LeaveOnly(t, &memory.owner.Agent.BlockAllocator, budget.blocks...)
 
 			err := updateModules(t, memory, module)
 			restore()

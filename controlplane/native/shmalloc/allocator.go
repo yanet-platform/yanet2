@@ -26,13 +26,11 @@
 // of memory contexts sharing it, which is spliced under it as C does.
 // Context counters are updated with atomic adds, as C updates them.
 //
-// Red zones follow the Go build, as they follow the C build: under -asan
-// every block carries the AddressSanitizer build's guard on both sides,
-// and free blocks and link words are poisoned and unpoisoned where C does
-// it, through the sanitizer's interface, the one use of cgo here. Only
-// the sides of one process agree by construction: nothing in shared
-// memory records the red zone, so a Go process sharing an allocator with
-// a separate C process must be built with the same sanitizer setting.
+// Under -asan, free blocks, the bytes of a block past its request and
+// link words are poisoned and unpoisoned where C does it, through the
+// sanitizer's interface, the one use of cgo here. Poisoning lives in each
+// process's shadow memory, not in shared memory, so blocks are laid out
+// the same in every build.
 package shmalloc
 
 import (
@@ -66,13 +64,12 @@ const MinBits = 3
 const MaxAlign = 1 << 21
 
 const (
-	minSize         = 1 << MinBits
-	maxBits         = MinBits + PoolCount - 1
-	maxSizeInternal = 1 << maxBits
+	minSize = 1 << MinBits
+	maxBits = MinBits + PoolCount - 1
 )
 
 // MaxSize is the largest block Alloc serves.
-const MaxSize = maxSizeInternal - 2*RedZone
+const MaxSize = 1 << maxBits
 
 // Init resets an allocator to hold no blocks.
 func Init(allocator *layout.BlockAllocator) {
@@ -169,7 +166,6 @@ func AllocLocked(allocator *layout.BlockAllocator, size uintptr) unsafe.Pointer 
 	if size == 0 || size > MaxSize {
 		return nil
 	}
-	size += 2 * RedZone
 	pool := poolIndex(size)
 	mask := allocator.NotEmptyMask >> pool
 	if mask == 0 {
@@ -180,8 +176,8 @@ func AllocLocked(allocator *layout.BlockAllocator, size uintptr) unsafe.Pointer 
 		borrow(allocator, parent)
 	}
 	memory := take(allocator, pool)
-	unpoison(unsafe.Add(memory, RedZone), size-2*RedZone)
-	return unsafe.Add(memory, RedZone)
+	unpoison(memory, size)
+	return memory
 }
 
 // put adds a block to the head of its pool's free list and poisons it
@@ -194,7 +190,7 @@ func put(allocator *layout.BlockAllocator, block unsafe.Pointer, size uintptr) {
 	entry.FreeList.Set((*byte)(block))
 	entry.Free++
 	allocator.NotEmptyMask |= 1 << pool
-	poison(block, size)
+	poison(block, poolSize(pool))
 }
 
 // Free returns a block Alloc gave; size must be the size it was asked
@@ -213,7 +209,7 @@ func FreeLocked(allocator *layout.BlockAllocator, block unsafe.Pointer, size uin
 	if size == 0 {
 		return
 	}
-	put(allocator, unsafe.Add(block, -RedZone), size+2*RedZone)
+	put(allocator, block, size)
 }
 
 // PutArena gives the allocator size bytes at arena, cut into the largest
@@ -233,12 +229,12 @@ func PutArena(allocator *layout.BlockAllocator, arena unsafe.Pointer, size uintp
 		align := uintptr(1) << bits.TrailingZeros64(uint64(position))
 		blockSize := align
 		if align >= MaxAlign {
-			blockSize = maxSizeInternal
+			blockSize = MaxSize
 		}
 		for position+blockSize > end {
 			blockSize >>= 1
 		}
-		blockSize = min(blockSize, maxSizeInternal)
+		blockSize = min(blockSize, MaxSize)
 		put(allocator, unsafe.Add(arena, position-start), blockSize)
 		position += blockSize
 	}

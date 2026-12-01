@@ -44,8 +44,7 @@ import (
 // Memory sizes for the dispatch regression harness.
 //
 // They are generous because a single test compiles two ACL modules in one
-// agent arena, and the ACL filter compilation must still fit under sanitizer
-// (ASan redzone) builds.
+// agent arena.
 const (
 	dispatchCPSize  = 256 * datasize.MB
 	dispatchDPSize  = 16 * datasize.MB

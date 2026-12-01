@@ -307,10 +307,6 @@ func EnableLog(level string) {
 	C.log_enable_name(name)
 }
 
-// RedZone is the guard AddressSanitizer builds of the harness put on both
-// sides of every block they allocate, zero in other builds.
-const RedZone = C.ASAN_RED_ZONE
-
 // Result of one pipeline round.
 type Result struct {
 	Output []*framework.PacketInfo

@@ -726,11 +726,6 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 // TestMirrorConfigMemoryLeak verifies the block allocator returns memory once a
 // superseded mirror config generation is reclaimed.
 //
-// THE MAGIC: 8 rules make sizeof(mirror_target)*8 = 192 and
-// sizeof(mirror_target*)*8 = 64 land in different block-allocator pools even
-// under ASAN red zones; fewer rules round both into the same pool and hide a
-// leak in either array from BlockAllocatorFreeSize.
-//
 // A published configuration's free is refused and parked; the next
 // round's publish retires the previous generation and the test's retry of
 // the parked free destroys that round's configuration. Each round below

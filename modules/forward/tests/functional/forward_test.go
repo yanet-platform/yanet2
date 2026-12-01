@@ -1175,11 +1175,6 @@ func TestForward_MinAction(t *testing.T) {
 // TestForwardConfigMemoryLeak verifies the block allocator returns memory once
 // a superseded forward config generation is reclaimed.
 //
-// THE MAGIC: 8 rules make sizeof(forward_target)*8 = 192 and
-// sizeof(forward_target*)*8 = 64 land in different block-allocator pools even
-// under ASAN red zones; fewer rules round both into the same pool and hide a
-// leak in either array from BlockAllocatorFreeSize.
-//
 // A published configuration's free is refused and parked; the next
 // round's publish retires the previous generation and the test's retry of
 // the parked free destroys that round's configuration. Each round below
