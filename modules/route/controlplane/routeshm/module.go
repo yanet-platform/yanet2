@@ -63,9 +63,8 @@ func moduleCounterIDs(config *layout.RouteModuleConfig) []*uint64 {
 	}
 }
 
-// NewModule builds a route module in the agent's memory, as
-// route_module_config_new and the device links after it do, and returns
-// it with its device table by index.
+// NewModule builds a route module in the agent's memory and returns it
+// with its device table by index.
 //
 // The module links the route table object of its own name and registers
 // the module counters, then links the devices in order; an empty name is
@@ -147,8 +146,7 @@ func sliceOf[T any](first *T, count uint64) []T {
 	return unsafe.Slice(first, count)
 }
 
-// FreeModule frees a route module no generation holds, as
-// route_module_config_free does.
+// FreeModule frees a route module no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -169,8 +167,7 @@ func moduleOf(module *layout.CpModule) *layout.RouteModuleConfig {
 	return (*layout.RouteModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 }
 
-// destroyModule frees a route module's header and its block, as
-// route_module_config_destroy does.
+// destroyModule frees a route module's header and its block.
 func destroyModule(config *layout.RouteModuleConfig) {
 	owner := config.CpModule.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.CpModule)

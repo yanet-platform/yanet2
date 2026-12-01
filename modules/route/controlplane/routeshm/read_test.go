@@ -141,7 +141,7 @@ func Test_Entries_WalksMaximalRanges(t *testing.T) {
 }
 
 // Test_Entries_OutOfRangeReadsEmpty verifies that what a table names past
-// the module's or its own tables reads empty, as C renders it.
+// the module's or its own tables reads empty.
 //
 // A device past the module's device table reads no name; a counter past
 // the link counter registry reads no name; a member naming no route reads

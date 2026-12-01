@@ -57,9 +57,10 @@ func Test_NewModule_RefusesBeforeAllocating(t *testing.T) {
 	}
 }
 
-// Test_NewModule_RegistersCountersInOrder verifies that the module counts
-// in the route counters, registered after the counters every module has,
-// in C's order, each of packets and bytes, under the ids its fields hold.
+// Test_NewModule_RegistersCountersInOrder verifies that the module's
+// route counters follow every module's in a fixed order.
+//
+// Each counts packets and bytes, under the id its field holds.
 func Test_NewModule_RegistersCountersInOrder(t *testing.T) {
 	config, _ := newModule(t, newOwner(4*datasize.MB))
 	ids := []uint64{

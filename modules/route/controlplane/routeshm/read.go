@@ -47,8 +47,8 @@ func ReadPublished(instance *zone.Instance, name string) (Published, error) {
 	}, nil
 }
 
-// Entries reads the published table of the name, as route_snapshot_open
-// and the walk of its table read it, from one pinned generation.
+// Entries reads the published table of the name from one pinned
+// generation.
 //
 // The ranges come IPv4 first, each a maximal run of keys mapped to one
 // route list, with the list's nexthops: their MAC addresses, the name of
@@ -177,8 +177,7 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 }
 
 // Ranges calls visit with every range of the IPv4 tree, then of the IPv6
-// one, with its address family and route list, as route_fib_iter_next
-// walks them.
+// one, with its address family and route list.
 func (m *tableReader) Ranges(visit func(family uint8, from, to []byte, list uint32)) {
 	lpm.Ranges(&m.fib.LpmV4, 4, func(from, to []byte, list uint32) {
 		visit(AddressFamilyIPv4, from, to, list)
@@ -188,12 +187,10 @@ func (m *tableReader) Ranges(visit func(family uint8, from, to []byte, list uint
 	})
 }
 
-// Members returns the routes of a route list, as route_fib_resolve_route
-// resolves them: nil for a member that names no route, and none for a
-// list the table does not hold.
+// Members returns the routes of a route list: nil for a member that
+// names no route, and none for a list the table does not hold.
 //
-// A member past the route indexes also reads nil, where C would read past
-// the array.
+// A member past the route indexes also reads nil.
 func (m *tableReader) Members(list uint32) []*layout.Route {
 	if uint64(list) >= uint64(len(m.lists)) {
 		return nil
@@ -212,8 +209,7 @@ func (m *tableReader) Members(list uint32) []*layout.Route {
 }
 
 // CounterName returns the name of a per-nexthop counter, empty for no
-// counter or one past the link counter registry, as
-// route_fib_object_counter_name does.
+// counter or one past the link counter registry.
 func (m *tableReader) CounterName(id uint64) string {
 	if id == layout.CounterInvalid || id >= uint64(len(m.counters)) {
 		return ""

@@ -186,15 +186,15 @@ func Test_NewFIB_MapsEveryEntryOfALargeTable(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-// Test_NewFIB_WritesRoutesAndListsAsC verifies that the table holds its
-// hardware routes and route lists as C's appends write them.
+// Test_NewFIB_WritesRoutesAndListsInEntryOrder verifies that the table
+// holds its hardware routes and route lists in entry order.
 //
 // Routes come in the order the entries first name them, each with the
 // index of its device in the table given and its counter, an equal name
 // sharing one and none for an empty name; a set of routes named again in
 // another order reuses its list, a member named twice counts once,
 // members ascending, and an entry without nexthops adds nothing.
-func Test_NewFIB_WritesRoutesAndListsAsC(t *testing.T) {
+func Test_NewFIB_WritesRoutesAndListsInEntryOrder(t *testing.T) {
 	first, second := hop(0x0a, "port0", "nexthop_a"), hop(0x0b, "port1", "")
 	object := newTable(t, newOwner(4*datasize.MB),
 		prefixEntry("10.0.0.0/8", second, first),
@@ -255,7 +255,7 @@ func contextNames(context *layout.MemoryContext) []string {
 
 // Test_NewFIB_NamesMemoryContexts verifies that the object's memory sits
 // under the agent's in a context of the object's name, and its trees' in
-// contexts named as C names them.
+// contexts named after their address family.
 func Test_NewFIB_NamesMemoryContexts(t *testing.T) {
 	owner := newOwner(4 * datasize.MB)
 	object := newTable(t, owner, prefixEntry("10.0.0.0/8", hop(1, "port0", "")))

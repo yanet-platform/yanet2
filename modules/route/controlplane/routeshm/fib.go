@@ -52,8 +52,7 @@ type Entry struct {
 	Nexthops []Nexthop
 }
 
-// NewFIB builds a route table object in the agent's memory, as
-// route_fib_object_new and the appends after it do.
+// NewFIB builds a route table object in the agent's memory.
 //
 // The object name is checked, and a nil iterator refused as an invalid
 // table, before anything is allocated; the one walk then checks each
@@ -99,7 +98,7 @@ func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[
 }
 
 // fillTable initialises an object's prefix trees and walks the entries
-// once, making C's appends and inserts in C's order.
+// once, appending routes and lists and mapping ranges in entry order.
 //
 // A new hardware route registers its counter and is appended, a new set
 // of routes is appended as a list of its members in ascending order, and
@@ -193,7 +192,7 @@ func checkRange(start, end netip.Addr) error {
 }
 
 // addRoute resolves a nexthop's device, registers its counter, if it has
-// one, and appends its route, as route_fib_object_add_route does.
+// one, and appends its route.
 //
 // The counter registers first, so a failed append leaves at most a
 // counter name nothing references.
@@ -226,7 +225,7 @@ func addRoute(object *layout.RouteFibObject, deviceIndex map[string]uint64, next
 }
 
 // addList appends the indexes of a set of routes one by one in ascending
-// order, then the list of them, as route_fib_add_route_list does.
+// order, then the list of them.
 //
 // The table names each grown array at once, so a later failure leaves no
 // moved block behind.
@@ -255,8 +254,7 @@ func addList(object *layout.RouteFibObject, members *bitset.TinyBitset) error {
 	return nil
 }
 
-// FreeFIB frees a route table object no generation holds, as
-// route_fib_object_free does.
+// FreeFIB frees a route table object no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -279,7 +277,7 @@ func fibObjectOf(object *layout.CpObject) *layout.RouteFibObject {
 
 // destroyFIB frees a route table object's routes, route lists and route
 // indexes at the capacity they grew to, its IPv6 and IPv4 trees, its
-// header and its block, as route_fib_object_destroy does.
+// header and its block.
 //
 // Every free is safe on a part left zeroed, so an object whose build
 // failed part way takes the same walk.
