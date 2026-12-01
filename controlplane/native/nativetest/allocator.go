@@ -41,15 +41,14 @@ func LeaveOnly(t testing.TB, allocator *layout.BlockAllocator, sizes ...uintptr)
 	}
 }
 
-// freeLists is what an allocator's free lists hold: the first block of
-// each pool, its count of free blocks and the mask of non-empty pools.
 type freeLists struct {
 	Heads [shmalloc.PoolCount]*byte
 	Free  [shmalloc.PoolCount]uint64
 	Mask  uint32
 }
 
-// detach empties the free lists of an allocator and returns them.
+// detach leaves the detached blocks untouched, so under AddressSanitizer
+// they stay as unaddressable as the free lists left them.
 func detach(allocator *layout.BlockAllocator) freeLists {
 	shmalloc.Lock(allocator)
 	defer shmalloc.Unlock(allocator)

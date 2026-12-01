@@ -56,9 +56,6 @@ func newArenaAllocator(t *testing.T) *layout.BlockAllocator {
 	return allocator
 }
 
-// freeState is what an allocator's free lists hold: each pool's blocks in
-// list order and its counts of free blocks and splits, and the mask of
-// non-empty pools.
 type freeState struct {
 	blocks [shmalloc.PoolCount][]unsafe.Pointer
 	free   [shmalloc.PoolCount]uint64
@@ -101,14 +98,13 @@ func freeStateOf(t *testing.T, allocator *layout.BlockAllocator) freeState {
 // a request of its size, and refuses every request once they are taken.
 func Test_LeaveOnly_KeepsOnlyRequestedBlocks(t *testing.T) {
 	cases := []struct {
-		name  string
-		sizes []uintptr
-		// free is the bytes the kept blocks hold.
-		free uintptr
+		name      string
+		sizes     []uintptr
+		freeBytes uintptr
 	}{
 		{name: "nothing kept"},
-		{name: "blocks of several pools", sizes: []uintptr{8, 100, 4096}, free: 8 + 128 + 4096},
-		{name: "two blocks of one pool", sizes: []uintptr{64, 64}, free: 2 * 64},
+		{name: "blocks of several pools", sizes: []uintptr{8, 100, 4096}, freeBytes: 8 + 128 + 4096},
+		{name: "two blocks of one pool", sizes: []uintptr{64, 64}, freeBytes: 2 * 64},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,7 +112,7 @@ func Test_LeaveOnly_KeepsOnlyRequestedBlocks(t *testing.T) {
 			restore := nativetest.LeaveOnly(t, allocator, tc.sizes...)
 			defer restore()
 
-			require.Equal(t, tc.free, shmalloc.FreeSize(allocator), "the free bytes")
+			require.Equal(t, tc.freeBytes, shmalloc.FreeSize(allocator), "the free bytes")
 			for _, size := range tc.sizes {
 				require.NotNil(t, shmalloc.Alloc(allocator, size), "a request of %d bytes", size)
 			}
@@ -131,29 +127,27 @@ func Test_LeaveOnly_KeepsOnlyRequestedBlocks(t *testing.T) {
 // freed in reverse and split no block.
 func Test_LeaveOnly_RestoreBringsBackFreeLists(t *testing.T) {
 	cases := []struct {
-		name  string
-		sizes []uintptr
-		// use takes the kept blocks and frees them in reverse.
-		use bool
-		// held are the sizes allocated before and freed while detached.
-		held []uintptr
+		name                string
+		sizes               []uintptr
+		takeKeptAndFreeBack bool
+		freedWhileDetached  []uintptr
 	}{
 		{name: "nothing kept"},
 		{name: "kept blocks left unused", sizes: []uintptr{8, 100, 64, 64}},
-		{name: "kept blocks taken and freed", sizes: []uintptr{8, 100, 64, 64}, use: true},
-		{name: "blocks taken before freed while detached", held: []uintptr{16, 4096, 16}},
+		{name: "kept blocks taken and freed", sizes: []uintptr{8, 100, 64, 64}, takeKeptAndFreeBack: true},
+		{name: "blocks taken before freed while detached", freedWhileDetached: []uintptr{16, 4096, 16}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			allocator := newArenaAllocator(t)
 			before := freeStateOf(t, allocator)
 			var held []unsafe.Pointer
-			for _, size := range tc.held {
+			for _, size := range tc.freedWhileDetached {
 				held = append(held, shmalloc.Alloc(allocator, size))
 			}
 
 			restore := nativetest.LeaveOnly(t, allocator, tc.sizes...)
-			if tc.use {
+			if tc.takeKeptAndFreeBack {
 				var blocks []unsafe.Pointer
 				for _, size := range tc.sizes {
 					blocks = append(blocks, shmalloc.Alloc(allocator, size))
@@ -163,7 +157,7 @@ func Test_LeaveOnly_RestoreBringsBackFreeLists(t *testing.T) {
 				}
 			}
 			for idx, block := range slices.Backward(held) {
-				shmalloc.Free(allocator, block, tc.held[idx])
+				shmalloc.Free(allocator, block, tc.freedWhileDetached[idx])
 			}
 			restore()
 
