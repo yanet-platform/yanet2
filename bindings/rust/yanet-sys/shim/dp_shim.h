@@ -1,16 +1,16 @@
 // Dataplane helpers over the C the Rust handler runtime builds on.
 //
-// The shim holds the construction of the plugin descriptors the loaders
-// free, the packet redirect of a module to a device entry, the headroom
-// growth of a frame, the packet parser and the packet encapsulation
-// routines, whose sources the build compiles in. It is compiled into each
-// module plugin with hidden visibility, so the routing logic (recirculation
-// budget, device entry scheduling, pending counters), the parser and the
-// encapsulation stay the C code every C module runs, and a plugin exports and
-// imports none of it: the symbols are hidden, so a call resolves inside the
-// plugin at load time. A Rust call site still reaches the function through a
-// plugin-local global offset table slot, one extra load per call, because
-// stable rustc emits a non-relaxable GOT-relative reference.
+// The shim holds the construction of the plugin descriptors the loaders free,
+// the packet redirect of a module to a device entry, the deadline arm of the
+// executing device entry, the headroom growth of a frame, the packet parser and
+// the packet encapsulation routines, whose sources the build compiles in. It is
+// compiled into each module plugin with hidden visibility, so the routing logic
+// (recirculation budget, device entry scheduling, pending counters), the parser
+// and the encapsulation stay the C code every C module runs, and a plugin
+// exports and imports none of it: the symbols are hidden, so a call resolves
+// inside the plugin at load time. A Rust call site still reaches the function
+// through a plugin-local global offset table slot, one extra load per call,
+// because stable rustc emits a non-relaxable GOT-relative reference.
 #pragma once
 
 #include <stddef.h>
@@ -108,6 +108,16 @@ yanet_sys_dp_redirect(
 	int to_input,
 	struct packet *packet
 );
+
+// device_entry_ectx_arm (lib/dataplane/pipeline/schedule.h) on the device
+// entry executing the module: lowers its deadline to deadline_ns.
+//
+// The entry's deadline and the generation's earliest one only decrease, so
+// a later deadline leaves an earlier one in place, and a deadline at or
+// before the round's time leaves the entry due for the next sweep. Outside
+// a handler invocation no entry executes, and the call does nothing.
+YANET_SYS_HIDDEN void
+yanet_sys_dp_arm(struct module_ectx *module_ectx, uint64_t deadline_ns);
 
 // packet_headroom_prepend (lib/dataplane/packet/data.h): grows the first
 // segment of the mbuf at the front; NULL, mbuf unchanged, when out of room.
