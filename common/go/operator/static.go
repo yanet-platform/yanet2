@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -58,8 +62,27 @@ type StaticConfig struct {
 	Reconcile ReconcileConfig
 }
 
+// StaticCleanupStep declares a literal unary cleanup request.
+//
+// Accepting absent objects requires an audited absence contract and a gateway
+// that distinguishes unregistered services in its error trailers.
+type StaticCleanupStep struct {
+	Name          string
+	Method        string
+	Request       proto.Message
+	Descriptors   *protoregistry.Files
+	AllowNotFound bool
+}
+
+// StaticCleanupConfig declares an ordered cleanup plan with one total budget.
+type StaticCleanupConfig struct {
+	Timeout time.Duration
+	Steps   []StaticCleanupStep
+}
+
 type staticOptions struct {
-	Reload *staticReloadOptions
+	Reload  *staticReloadOptions
+	Cleanup *StaticCleanupConfig
 	// Log is the logger the operator and its parts share.
 	Log *zap.Logger
 }
@@ -95,8 +118,22 @@ func WithStaticReload(interval time.Duration, load func() ([]StaticTarget, error
 	}
 }
 
+// WithStaticCleanup opts into withdrawal after local work has stopped.
+//
+// The caller must exclusively administer the named remote objects, including
+// matching pre-existing objects. Publication errors do not suppress cleanup.
+// Requests are frozen at construction; ordinary graceful restarts also withdraw.
+func WithStaticCleanup(config StaticCleanupConfig) StaticOption {
+	return func(o *staticOptions) {
+		o.Cleanup = &config
+	}
+}
+
 // NewStaticModuleOperator builds an operator that pushes targets to every
 // gateway on each reconcile pass and reports readiness and metrics under name.
+//
+// With cleanup enabled, runs are single-use and local close is idempotent;
+// cancel and join the run before closing its outbound connections.
 func NewStaticModuleOperator(
 	name string,
 	cfg StaticConfig,
@@ -122,6 +159,11 @@ func NewStaticModuleOperator(
 	if err != nil {
 		return nil, err
 	}
+	cleanup, err := prepareStaticCleanup(opts.Cleanup)
+	if err != nil {
+		return nil, err
+	}
+	clients := make([]*staticGatewayActuator, 0, len(cfg.Gateways))
 
 	tracker := readiness.NewTracker(
 		staticScopes(cfg),
@@ -138,15 +180,17 @@ func NewStaticModuleOperator(
 			}
 			return nil, err
 		}
+		client := &staticGatewayActuator{
+			name:      gw.Name,
+			conn:      conn,
+			functions: ynpb.NewFunctionServiceClient(conn),
+			log:       gatewayLog,
+		}
+		clients = append(clients, client)
 		gateways = append(gateways, Target[[]StaticTarget]{
-			Name: gw.Name,
-			Actuator: &staticGatewayActuator{
-				name:      gw.Name,
-				conn:      conn,
-				functions: ynpb.NewFunctionServiceClient(conn),
-				log:       gatewayLog,
-			},
-			Scope: staticScope(gw.Name),
+			Name:     gw.Name,
+			Actuator: client,
+			Scope:    staticScope(gw.Name),
 		})
 	}
 
@@ -179,9 +223,7 @@ func NewStaticModuleOperator(
 		})
 	}
 
-	return NewOperator(
-		gateways,
-		desired,
+	coreOptions := []Option{
 		WithGRPCServer(cfg.Server),
 		WithReadiness(name, tracker),
 		WithMetrics(MetricsConfig{
@@ -193,6 +235,16 @@ func NewStaticModuleOperator(
 		WithLog(log),
 		WithReconcile(cfg.Reconcile),
 		WithWorkers(workers...),
+	}
+	if cleanup != nil {
+		executor := &staticCleanup{gateways: clients, cleanup: cleanup, log: log}
+		coreOptions = append(coreOptions, WithFinalizer(cleanup.Timeout, executor.Run))
+	}
+
+	return NewOperator(
+		gateways,
+		desired,
+		coreOptions...,
 	), nil
 }
 
@@ -234,6 +286,45 @@ func staticTargets(targets []StaticTarget) ([]StaticTarget, error) {
 		out = append(out, target)
 	}
 	return out, nil
+}
+
+type preparedCleanupStep struct {
+	Name          string
+	Method        resolvedMethod
+	Request       proto.Message
+	AllowNotFound bool
+}
+
+type preparedStaticCleanup struct {
+	Timeout time.Duration
+	Steps   []preparedCleanupStep
+}
+
+func prepareStaticCleanup(config *StaticCleanupConfig) (*preparedStaticCleanup, error) {
+	if config == nil {
+		return nil, nil
+	}
+	if config.Timeout <= 0 || len(config.Steps) == 0 {
+		return nil, errors.New("cleanup requires a positive timeout and at least one step")
+	}
+
+	prepared := &preparedStaticCleanup{Timeout: config.Timeout}
+	names := map[string]bool{}
+	for _, step := range config.Steps {
+		if step.Name == "" || names[step.Name] {
+			return nil, fmt.Errorf("cleanup step name %q is empty or duplicated", step.Name)
+		}
+		names[step.Name] = true
+		method, err := resolveMethod(step.Method, step.Request, step.Descriptors)
+		if err != nil {
+			return nil, fmt.Errorf("cleanup step %q: %w", step.Name, err)
+		}
+		prepared.Steps = append(prepared.Steps, preparedCleanupStep{
+			Name: step.Name, Method: method, Request: proto.Clone(step.Request),
+			AllowNotFound: step.AllowNotFound,
+		})
+	}
+	return prepared, nil
 }
 
 // staticScopes gives every gateway a readiness scope refreshed at the
@@ -404,6 +495,57 @@ func (m *staticGatewayActuator) Apply(ctx context.Context, targets []StaticTarge
 
 func (m *staticGatewayActuator) Close() error {
 	return m.conn.Close()
+}
+
+func (m *staticGatewayActuator) Cleanup(ctx context.Context, step preparedCleanupStep) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var trailers metadata.MD
+	err := m.conn.Invoke(
+		ctx, step.Method.Full, step.Request,
+		step.Method.Reply.New().Interface(), grpc.Trailer(&trailers),
+	)
+	if status.Code(err) == codes.NotFound && step.AllowNotFound {
+		if slices.Contains(trailers.Get("x-yanet-error-reason"), "service-unregistered") {
+			return err
+		}
+		return nil
+	}
+	return err
+}
+
+func (m *staticGatewayActuator) Name() string {
+	return m.name
+}
+
+// executes the static withdrawal policy within the supplied finalization budget
+type staticCleanup struct {
+	gateways []*staticGatewayActuator
+	cleanup  *preparedStaticCleanup
+	log      *zap.Logger
+}
+
+func (m *staticCleanup) Run(ctx context.Context) error {
+	completed := 0
+	for _, gateway := range m.gateways {
+		for _, step := range m.cleanup.Steps {
+			if err := gateway.Cleanup(ctx, step); err != nil {
+				return fmt.Errorf(
+					"incomplete cleanup after %d completed steps: gateway %q step %q method %q: %w",
+					completed, gateway.Name(), step.Name, step.Method.Full, err,
+				)
+			}
+			completed++
+			m.log.Info("completed cleanup step",
+				zap.String("gateway", gateway.Name()),
+				zap.String("step", step.Name),
+				zap.String("method", step.Method.Full),
+			)
+		}
+	}
+	return nil
 }
 
 // readinessService is the gateway's readiness contract, served by an

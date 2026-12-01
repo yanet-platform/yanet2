@@ -164,6 +164,79 @@ func pipelineTarget(function string) operator.StaticTarget {
 	}
 }
 
+// Test_StaticModuleOperator_CleanupStopsOnError verifies that cleanup after a
+// startup failure stops at the first RPC error, before later steps or gateways.
+//
+// The occupied local endpoint prevents ordinary publication from starting.
+func Test_StaticModuleOperator_CleanupStopsOnError(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	listener, err := net.Listen("tcp", "[::1]:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	config := staticConfig(endpoint, listener.Addr().String())
+	config.Gateways = append(config.Gateways, operator.GatewayConfig{
+		Name: "gw1", Endpoint: xcfg.MustNonEmptyString(endpoint),
+	})
+	first := pipelineTarget("unused").Request.(*ynpb.UpdatePipelineRequest)
+	first.Pipeline.Id.Name = "cleanup-first"
+	last := pipelineTarget("unused").Request.(*ynpb.UpdatePipelineRequest)
+	last.Pipeline.Id.Name = "never"
+	instance, err := operator.NewStaticModuleOperator("test", config,
+		[]operator.StaticTarget{pipelineTarget("ordinary")},
+		operator.WithStaticCleanup(operator.StaticCleanupConfig{
+			Timeout: time.Second,
+			Steps: []operator.StaticCleanupStep{
+				{Name: "first", Method: ynpb.PipelineService_Update_FullMethodName, Request: first},
+				{Name: "missing", Method: ynpb.FunctionService_Get_FullMethodName,
+					Request: &ynpb.GetFunctionRequest{Id: &commonpb.FunctionId{Name: "missing"}}},
+				{Name: "last", Method: ynpb.PipelineService_Update_FullMethodName, Request: last},
+			},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, instance.Close()) })
+
+	err = instance.Run(t.Context())
+
+	require.Equal(t, codes.NotFound, status.Code(err))
+	pipelines, _ := gateway.snapshot()
+	require.Len(t, pipelines, 1)
+	require.True(t, proto.Equal(first, pipelines[0]))
+}
+
+// Test_StaticModuleOperator_CleanupFreezesRequest verifies that cleanup after a
+// startup failure sends the original payload despite later caller mutation.
+//
+// The occupied local endpoint prevents ordinary publication from starting.
+func Test_StaticModuleOperator_CleanupFreezesRequest(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	listener, err := net.Listen("tcp", "[::1]:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	config := staticConfig(endpoint, listener.Addr().String())
+	request := pipelineTarget("unused").Request.(*ynpb.UpdatePipelineRequest)
+	request.Pipeline.Id.Name = "original"
+	expected := proto.Clone(request)
+	instance, err := operator.NewStaticModuleOperator("test", config,
+		[]operator.StaticTarget{pipelineTarget("ordinary")},
+		operator.WithStaticCleanup(operator.StaticCleanupConfig{
+			Timeout: time.Second,
+			Steps: []operator.StaticCleanupStep{{
+				Name: "cleanup", Method: ynpb.PipelineService_Update_FullMethodName, Request: request,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, instance.Close()) })
+	request.Pipeline.Id.Name = "changed"
+
+	require.Error(t, instance.Run(t.Context()))
+
+	pipelines, _ := gateway.snapshot()
+	require.Len(t, pipelines, 1)
+	require.True(t, proto.Equal(expected, pipelines[0]))
+}
+
 // Test_NewStaticModuleOperator_RejectsInvalidTargets verifies that every
 // target defect is refused at construction, before any gateway is dialled.
 func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {

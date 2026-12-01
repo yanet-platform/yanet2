@@ -41,6 +41,8 @@ type Config struct {
 	Configs []ModuleConfig `yaml:"configs"`
 	// Functions are the gateway functions published after the configs.
 	Functions []FunctionConfig `yaml:"functions"`
+	// Shutdown opts into ordered remote withdrawal on graceful exit.
+	Shutdown *ShutdownConfig `yaml:"shutdown"`
 }
 
 // Default resets the config to built-in defaults.
@@ -62,6 +64,11 @@ func (m *Config) DebugConfig() *debugserver.Config {
 
 // Validate checks that the config is structurally sound.
 func (m *Config) Validate() error {
+	if m.Shutdown != nil {
+		if err := m.Shutdown.Validate(); err != nil {
+			return fmt.Errorf("shutdown: %w", err)
+		}
+	}
 	if m.PollInterval < 0 {
 		return errors.New("poll_interval must not be negative")
 	}
@@ -101,6 +108,40 @@ func (m *Config) Validate() error {
 		functionNames[name] = struct{}{}
 	}
 
+	return nil
+}
+
+// ShutdownConfig declares cleanup request files and one positive timeout.
+type ShutdownConfig struct {
+	Timeout time.Duration  `yaml:"timeout"`
+	Steps   []ShutdownStep `yaml:"steps"`
+}
+
+// ShutdownStep names a literal unary request, without injecting its label.
+type ShutdownStep struct {
+	Name          string `yaml:"name"`
+	Method        string `yaml:"method"`
+	File          string `yaml:"file"`
+	Descriptors   string `yaml:"descriptors"`
+	AllowNotFound bool   `yaml:"allow_not_found"`
+}
+
+// Validate checks that withdrawal has an explicit budget and named requests.
+func (m *ShutdownConfig) Validate() error {
+	if m.Timeout <= 0 || len(m.Steps) == 0 {
+		return errors.New("a positive timeout and at least one step are required")
+	}
+
+	names := map[string]bool{}
+	for idx, step := range m.Steps {
+		if step.Name == "" || step.Method == "" || step.File == "" {
+			return fmt.Errorf("steps[%d]: name, method and file are required", idx)
+		}
+		if names[step.Name] {
+			return fmt.Errorf("steps[%d]: duplicate step name %q", idx, step.Name)
+		}
+		names[step.Name] = true
+	}
 	return nil
 }
 

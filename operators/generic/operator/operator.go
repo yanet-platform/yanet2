@@ -7,13 +7,16 @@ import (
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
 )
 
 // NewOperator builds an instance publishing module configs before functions.
 //
-// Files are loaded at construction and polled when an interval is configured.
+// Only ordinary payloads are polled; cleanup inputs are frozen at construction.
+// With shutdown enabled, runs are single-use and local close is idempotent;
+// cancel and join the run before closing.
 func NewOperator(cfg *Config, options ...Option) (operator.Runnable, error) {
 	opts := newOptions()
 	for _, o := range options {
@@ -32,6 +35,13 @@ func NewOperator(cfg *Config, options ...Option) (operator.Runnable, error) {
 		return nil, err
 	}
 	staticOptions := []operator.StaticOption{operator.WithStaticLog(opts.Log)}
+	if cfg.Shutdown != nil {
+		cleanup, err := prepareShutdown(cfg.Shutdown)
+		if err != nil {
+			return nil, err
+		}
+		staticOptions = append(staticOptions, operator.WithStaticCleanup(cleanup))
+	}
 	if cfg.PollInterval > 0 {
 		staticOptions = append(staticOptions, operator.WithStaticReload(cfg.PollInterval, source.Reload))
 	}
@@ -83,4 +93,31 @@ func configNameField(descriptor protoreflect.MessageDescriptor) (protoreflect.Fi
 		return found, true
 	}
 	return nil, false
+}
+
+func prepareShutdown(config *ShutdownConfig) (operator.StaticCleanupConfig, error) {
+	if err := config.Validate(); err != nil {
+		return operator.StaticCleanupConfig{}, err
+	}
+
+	plan := operator.StaticCleanupConfig{Timeout: config.Timeout}
+	for _, step := range config.Steps {
+		var files *protoregistry.Files
+		if step.Descriptors != "" {
+			loaded, err := operator.LoadDescriptorSet(step.Descriptors)
+			if err != nil {
+				return plan, fmt.Errorf("shutdown step %q: %w", step.Name, err)
+			}
+			files = loaded
+		}
+		request, err := LoadRequest(step.Method, step.File, files)
+		if err != nil {
+			return plan, fmt.Errorf("shutdown step %q: %w", step.Name, err)
+		}
+		plan.Steps = append(plan.Steps, operator.StaticCleanupStep{
+			Name: step.Name, Method: step.Method, Request: request,
+			Descriptors: files, AllowNotFound: step.AllowNotFound,
+		})
+	}
+	return plan, nil
 }
