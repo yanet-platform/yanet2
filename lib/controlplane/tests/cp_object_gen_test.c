@@ -16,12 +16,12 @@
 #include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/object/object.h"
 
 #include "lib/counters/counters.h"
 
 #include "devices/plain/api/controlplane.h"
-#include "modules/decap/api/controlplane.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -840,8 +840,8 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 
 	// Create the decap module and link the object to it before install.
 	struct cp_module *module =
-		decap_module_config_new(agent, "decap0", &err);
-	TEST_ASSERT_NOT_NULL(module, "decap_module_config_new failed");
+		bare_module_new(agent, "decap", "decap0", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -975,8 +975,8 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	// Create the decap module linking to an object that was never
 	// installed.
 	struct cp_module *module =
-		decap_module_config_new(agent, "decap-missing", &err);
-	TEST_ASSERT_NOT_NULL(module, "decap_module_config_new failed");
+		bare_module_new(agent, "decap", "decap-missing", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -1055,8 +1055,8 @@ test_delete_overlong_linked_object_refused(struct yanet_shm *shm) {
 	);
 
 	struct cp_module *module =
-		decap_module_config_new(agent, "decap-overlong", &err);
-	TEST_ASSERT_NOT_NULL(module, "decap_module_config_new failed");
+		bare_module_new(agent, "decap", "decap-overlong", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(module, "test", name, &link_idx, &err),
@@ -1129,10 +1129,10 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 	// Publish the tree bottom up; every level names the one below it by
 	// its overlong name.
 	struct cp_module *module =
-		decap_module_config_new(agent, module_name, &err);
+		bare_module_new(agent, "decap", module_name, &err);
 	TEST_ASSERT_NOT_NULL(
 		module,
-		"decap_module_config_new failed: %s",
+		"building the decap module failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *modules[] = {module};
@@ -1246,7 +1246,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(module, &err),
+		bare_module_free(module, &err),
 		"freeing the deleted module failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
