@@ -20,6 +20,6 @@ func markFreeBlocks(*layout.CpConfig, []byte) error {
 }
 
 // unaddressableRuns finds nothing without AddressSanitizer.
-func unaddressableRuns([]byte, uint64) []helperproto.Range {
+func unaddressableRuns([]byte, uint64, int) []helperproto.Range {
 	return nil
 }

@@ -3,6 +3,10 @@
 package nativetest
 
 /*
+// The scan runs before most requests to the helper and walks the shadow of
+// the whole zone; the asan suite's CGO_CFLAGS replace the optimisation cgo
+// adds by default, so it is asked for here.
+#cgo CFLAGS: -O2
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,13 +29,22 @@ nativetest_unaddressable_runs(
 	size_t start = 0;
 	for (size_t idx = 0; idx < granules;) {
 		// Eight granules all addressable, or all not, keep the state.
-		if (((uintptr_t)(shadow + idx) & 7) == 0 && idx + 8 <= granules) {
-			uint64_t word = *(const uint64_t *)(shadow + idx);
-			if ((!open && word == 0) ||
-			    (open && (word & 0x8080808080808080ull) ==
-					     0x8080808080808080ull)) {
-				idx += 8;
-				continue;
+		if (((uintptr_t)(shadow + idx) & 7) == 0) {
+			if (!open) {
+				while (idx + 8 <= granules &&
+				       *(const uint64_t *)(shadow + idx) == 0) {
+					idx += 8;
+				}
+			} else {
+				while (idx + 8 <= granules &&
+				       (*(const uint64_t *)(shadow + idx) &
+					0x8080808080808080ull) ==
+					       0x8080808080808080ull) {
+					idx += 8;
+				}
+			}
+			if (idx == granules) {
+				break;
 			}
 		}
 		int8_t value = shadow[idx];
@@ -139,10 +152,12 @@ func markFreeBlocks(cp *layout.CpConfig, memory []byte) error {
 
 // unaddressableRuns returns the runs of the storage from the offset on
 // that this process's shadow holds unaddressable, as storage offsets.
-func unaddressableRuns(memory []byte, from uint64) []helperproto.Range {
+//
+// Room for the expected count of runs spares a scan that only counts
+// them; a few more absorb the marks a publication adds.
+func unaddressableRuns(memory []byte, from uint64, expected int) []helperproto.Range {
 	zone := memory[from:]
-	// The first scan only counts the runs; the next makes room for them.
-	var runs []C.uint64_t
+	runs := make([]C.uint64_t, 2*(expected+expected/8+64))
 	for {
 		count := int(C.nativetest_unaddressable_runs(
 			C.uintptr_t(uintptr(unsafe.Pointer(&zone[0]))),
