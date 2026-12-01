@@ -27,4 +27,6 @@ if yanet_go_binaries and native_layout_enabled
     depends: go_proto_targets + cgo_test_deps,
   )
   native_test_deps += native_dataplane_helper
+  # The client's own tests load the harness loader test's plugin.
+  native_test_deps += loader_probe_plugin
 endif

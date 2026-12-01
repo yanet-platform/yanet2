@@ -86,6 +86,12 @@ type Config struct {
 	Modules     []string
 	DeviceTypes []string
 	ObjectTypes []string
+	// PluginDir is the directory scanned for plugins providing any of
+	// those types.
+	//
+	// Empty loads only the helper's built-in types. A relative path starts
+	// at the test's working directory.
+	PluginDir string
 	// ReplyTimeout bounds the wait for each reply of the helper; zero
 	// means 10 s. A helper that does not answer in time is killed.
 	ReplyTimeout time.Duration
@@ -258,6 +264,7 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 		Modules:     config.Modules,
 		DeviceTypes: config.DeviceTypes,
 		ObjectTypes: config.ObjectTypes,
+		PluginDir:   config.PluginDir,
 		Fault:       config.Fault,
 	})
 	if err != nil {

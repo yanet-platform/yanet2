@@ -27,7 +27,10 @@ type Options struct {
 	Modules     []string
 	DeviceTypes []string
 	ObjectTypes []string
-	Fault       Fault
+	// PluginDir is the directory scanned for plugins providing any of
+	// those types; empty loads only the helper's built-in types.
+	PluginDir string
+	Fault     Fault
 }
 
 // Op is a request the helper answers.
