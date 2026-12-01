@@ -1,6 +1,8 @@
 package route
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -25,6 +27,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the route module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // RouteModule is the slim route-module shim that owns shared memory and
 // exposes the routepb.RouteService gRPC surface.
 //
@@ -39,7 +47,7 @@ type RouteModule struct {
 
 // NewRouteModule creates a new RouteModule.
 func NewRouteModule(cfg *Config, options ...Option) (*RouteModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +61,7 @@ func NewRouteModule(cfg *Config, options ...Option) (*RouteModule, error) {
 		serviceOptions = append(serviceOptions, WithNexthopCountersDisabled())
 	}
 
-	service := NewRouteService(NewBackend(base.Agent()), serviceOptions...)
+	service := NewRouteService(NewBackend(base.NativeAgent()), serviceOptions...)
 	metricsService := NewMetricsService(service)
 
 	base.AddService(routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {

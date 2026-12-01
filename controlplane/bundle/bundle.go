@@ -114,7 +114,11 @@ func buildServices(
 			Name:       "route module",
 			Configured: modulesCfg.Route.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return route.NewRouteModule(modulesCfg.Route.Unwrap(), route.WithLog(log))
+				return route.NewRouteModule(
+					modulesCfg.Route.Unwrap(),
+					route.WithLog(log),
+					route.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

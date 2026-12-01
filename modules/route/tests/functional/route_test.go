@@ -14,6 +14,9 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
@@ -22,8 +25,12 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -104,7 +111,7 @@ func setupRouteHarnessWithLimit(
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := route.NewBackend(agent)
+	backend := route.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
 	return h, agent, backend
 }
 
@@ -199,7 +206,7 @@ func applyFIB(
 	pbEntries := toFIBEntries(tb, entries)
 
 	published, err := backend.Published(name)
-	if err != nil && !errors.Is(err, ffi.ErrNotFound) {
+	if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 		require.NoError(tb, err)
 	}
 	modulePublished := err == nil
@@ -262,7 +269,7 @@ func extendTestDeviceTable(table []string, entries []*routepb.FIBEntry) ([]strin
 func freeTolerant(tb testing.TB, free func() error) {
 	tb.Helper()
 
-	if err := free(); err != nil && !errors.Is(err, ffi.ErrStillReferenced) {
+	if err := free(); err != nil && !errors.Is(err, cpconfig.ErrStillReferenced) {
 		require.NoError(tb, err)
 	}
 }
@@ -608,7 +615,7 @@ func TestRoute_ECMP_HashSelection(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := route.NewBackend(agent)
+	backend := route.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{hop0, hop1}},
@@ -918,8 +925,8 @@ func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
 	require.Equal(t, []uint64{5, 5 * packetSize}, deviceCounters["output_rx"])
 }
 
-// routeCounterNames lists every per-outcome counter registered by the route
-// module in modules/route/api/controlplane.c.
+// routeCounterNames lists every per-outcome counter every route module
+// registers.
 //
 // TestRoute_PerOutcomeCounters asserts the target counter for each outcome
 // moved by exactly one packet while every sibling stayed at zero.
@@ -1123,7 +1130,7 @@ func TestRoute_PerOutcomeCounters(t *testing.T) {
 }
 
 // TestRoute_NexthopCounter verifies that a nexthop carrying an explicit
-// counter name reaches the real C counter registry: a matching packet
+// counter name reaches the shared-memory counter registry: a matching packet
 // increments the named counter by exactly one packet and its own byte
 // length.
 func TestRoute_NexthopCounter(t *testing.T) {
@@ -1154,11 +1161,11 @@ func TestRoute_NexthopCounter(t *testing.T) {
 		Device: "port0", Pipeline: "test", Function: "test",
 		Chain: "test_chain", ModuleType: "route", ModuleName: "test",
 	}
-	requireNexthopCounter(t, agent, path, counterName, 1, pktSize)
+	requireNexthopCounter(t, h.NativeAgent(t, agent).Instance, path, counterName, 1, pktSize)
 
 	// Close the round trip: ShowFIB's DumpFIB path must resolve the same
-	// name back out of the real C counter registry, not just accept it on
-	// write.
+	// name back out of the shared-memory counter registry, not just accept it
+	// on write.
 	fib, err := backend.DumpFIB("test")
 	require.NoError(t, err)
 	require.Len(t, fib, 1)
@@ -1230,8 +1237,8 @@ func TestRoute_ECMPDistinctSourceMACRemainsSeparate(t *testing.T) {
 func Test_NewModule_RejectsOverlongDeviceName(t *testing.T) {
 	_, _, backend := setupRouteHarness(t, "port0")
 
-	_, _, err := backend.NewModule("cfg", []string{strings.Repeat("p", ffi.MaxDeviceNameLen)})
-	require.ErrorContains(t, err, "exceeds the")
+	_, _, err := backend.NewModule("cfg", []string{strings.Repeat("p", len(layout.CpModuleDevice{}.Name))})
+	require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 }
 
 // Test_UpdateFIB_MoreThan1024DistinctNexthops verifies that a FIB with more
@@ -1370,25 +1377,21 @@ const nexthopCounterPrefix = "nexthop_"
 const fibObjectType = "route_fib"
 
 // nexthopCounters reads the route module's per-nexthop counters at the
-// given path off its link to the "route_fib" object of the same name,
-// optionally filtered by name.
+// given path off its link to the "route_fib" object of the same name, from
+// the current generation, optionally filtered by name.
 //
-// An error is treated as no counters, mirroring backend.NexthopCounters:
-// the disabled counter arm never registers a link counter registry at
-// all, so the query legitimately has nothing to report.
-func nexthopCounters(tb testing.TB, agent *ffi.Agent, path dataplaneut.CounterPath, names []string) []ffi.CounterInfo {
+// A table that counts no nexthop links no counters, so the read has
+// nothing to report.
+func nexthopCounters(tb testing.TB, instance *zone.Instance, path dataplaneut.CounterPath, names []string) []zone.Counter {
 	tb.Helper()
 
-	infos, err := agent.DPConfig().ModuleObjectLinkCounters(
-		path.Device, path.Pipeline, path.Function, path.Chain,
-		path.ModuleType, path.ModuleName,
-		fibObjectType, path.ModuleName,
-		names,
-	)
-	if err != nil {
-		return nil
-	}
-	return infos
+	generation, err := instance.Pin()
+	require.NoError(tb, err)
+	defer generation.Release()
+
+	counters, err := generation.ModuleObjectLinkCounters(zone.ModulePosition(path), fibObjectType, path.ModuleName, names)
+	require.NoError(tb, err)
+	return counters
 }
 
 // requireNexthopCounter asserts that the named per-nexthop counter at the
@@ -1397,14 +1400,14 @@ func nexthopCounters(tb testing.TB, agent *ffi.Agent, path dataplaneut.CounterPa
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
 func requireNexthopCounter(
 	tb testing.TB,
-	agent *ffi.Agent,
+	instance *zone.Instance,
 	path dataplaneut.CounterPath,
 	counterName string,
 	wantPackets, wantBytes uint64,
 ) {
 	tb.Helper()
 
-	counters := nexthopCounters(tb, agent, path, []string{counterName})
+	counters := nexthopCounters(tb, instance, path, []string{counterName})
 
 	byName := map[string][]uint64{}
 	for _, c := range counters {
@@ -1525,7 +1528,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 						// Unfiltered on purpose: a filtered query would only
 						// prove the *expected* names are absent, not that no
 						// per-nexthop counter exists under any name.
-						for _, counter := range nexthopCounters(t, agent, path, nil) {
+						for _, counter := range nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, nil) {
 							require.False(t, strings.HasPrefix(counter.Name, nexthopCounterPrefix),
 								"disabled arm must register no per-nexthop counter, found %q", counter.Name)
 						}
@@ -1536,7 +1539,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 					// query above: asserts the unfiltered result is a
 					// superset of names, so a nil sentinel that degraded to a
 					// filter excluding per-nexthop counters fails here.
-					unfiltered := nexthopCounters(t, agent, path, nil)
+					unfiltered := nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, nil)
 					unfilteredNames := make(map[string]bool, len(unfiltered))
 					for _, counter := range unfiltered {
 						unfilteredNames[counter.Name] = true
@@ -1546,7 +1549,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 							"unfiltered query must include per-nexthop counter %q", name)
 					}
 
-					counters := nexthopCounters(t, agent, path, names)
+					counters := nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, names)
 
 					var wantBytes uint64
 					for _, packet := range packets {
@@ -1575,4 +1578,283 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requireForwardedVia verifies that the harness forwards an IPv4 packet to
+// the destination through the nexthop of the destination MAC.
+func requireForwardedVia(t *testing.T, h *dataplaneut.Harness, dstIP string, dstMAC net.HardwareAddr) {
+	t.Helper()
+
+	result, err := h.HandlePackets(buildRouteIPv4Packet(t, dstIP, 64))
+	require.NoError(t, err)
+	require.Empty(t, result.Drop, "a packet to %s must not drop", dstIP)
+	require.Len(t, result.Output, 1, "a packet to %s must be forwarded", dstIP)
+	eth := xpacket.ParseEtherPacket(result.Output[0].RawData).Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+	require.Equal(t, dstMAC, eth.DstMAC, "the nexthop a packet to %s leaves through", dstIP)
+}
+
+// attachRouteService attaches a native agent of the name to the harness's
+// instance and returns a route service publishing through it to the
+// harness's workers.
+//
+// A second attach under one name supersedes the first, as a restarted
+// control plane does.
+func attachRouteService(t *testing.T, h *dataplaneut.Harness, instance *zone.Instance, name string) (*route.RouteService, *nativeagent.Agent) {
+	t.Helper()
+
+	owner, err := nativeagent.Attach(instance, name, uint64(routeMemSize))
+	require.NoError(t, err)
+	return route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(h.NativeDelivery(t)))), owner
+}
+
+// Test_RouteService_UpdateFIB_ReportsRefusalStatuses verifies that an
+// update the real backend refuses reports the status of the refusal's
+// kind and leaves the published table forwarding.
+//
+// An over-long counter name and more distinct nexthops than a table
+// indexes are invalid arguments; exhausted agent memory is a resource
+// exhausted. Each refused update gives the agent back every byte.
+func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
+	tooMany := make([]FIBEntry, 0, bitset.MaxBits+1)
+	for idx := range bitset.MaxBits + 1 {
+		tooMany = append(tooMany, FIBEntry{
+			Prefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 1, byte(idx >> 8), byte(idx)}), 32),
+			Nexthops: []FIBNexthop{{
+				DstMAC: net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, byte(idx >> 8), byte(idx)},
+				SrcMAC: routeNextHop.SrcMAC,
+				Device: "port0",
+			}},
+		})
+	}
+	overlong := routeNextHop
+	overlong.Counter = nexthopCounterPrefix + strings.Repeat("c", len(layout.Counter{}.Name))
+
+	cases := []struct {
+		name    string
+		entries []FIBEntry
+		exhaust bool
+		code    codes.Code
+	}{
+		{
+			name:    "over-long counter name",
+			entries: []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{overlong}}},
+			code:    codes.InvalidArgument,
+		},
+		{
+			name:    "more distinct nexthops than a table indexes",
+			entries: tooMany,
+			code:    codes.InvalidArgument,
+		},
+		{
+			name:    "agent memory exhausted",
+			entries: []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}},
+			exhaust: true,
+			code:    codes.ResourceExhausted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, backend := setupRouteHarness(t, "port0")
+			service := route.NewRouteService(backend)
+			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+				ModuleName: "test",
+				Entries:    toFIBEntries(t, []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}),
+			})
+			require.NoError(t, err)
+			wirePipeline(t, h, agent, "port0", "test")
+			allocator := &h.NativeAgent(t, agent).Agent.BlockAllocator
+			free := shmalloc.FreeSize(allocator)
+
+			restore := func() {}
+			if tc.exhaust {
+				restore = nativetest.LeaveOnly(t, allocator)
+			}
+			_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+				ModuleName: "test",
+				Entries:    toFIBEntries(t, tc.entries),
+			})
+			restore()
+
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+			requireForwardedVia(t, h, "10.0.0.5", routeNextHop.DstMAC)
+		})
+	}
+}
+
+// Test_RouteService_DeleteConfig_RefusedWhileChained verifies that a
+// config a chain runs refuses deletion as a failed precondition and keeps
+// forwarding, and that once no chain runs it, it is deleted.
+func Test_RouteService_DeleteConfig_RefusedWhileChained(t *testing.T) {
+	h, agent, backend := setupRouteHarness(t, "port0")
+	service := route.NewRouteService(backend)
+	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+		ModuleName: "test",
+		Entries:    toFIBEntries(t, []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}),
+	})
+	require.NoError(t, err)
+	wirePipeline(t, h, agent, "port0", "test")
+	remove := &routepb.DeleteConfigRequest{Name: "test"}
+	show := &routepb.ShowFIBRequest{Name: "test"}
+
+	_, err = service.DeleteConfig(t.Context(), remove)
+
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	_, err = service.ShowFIB(t.Context(), show)
+	require.NoError(t, err, "the refused delete keeps the config")
+	requireForwardedVia(t, h, "10.0.0.5", routeNextHop.DstMAC)
+
+	unwireRouteInput(t, h, agent, "port0", "test")
+	_, err = service.DeleteConfig(t.Context(), remove)
+	require.NoError(t, err, "delete once unchained")
+	_, err = service.ShowFIB(t.Context(), show)
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
+// Test_RouteService_ShowFIB_ReadsMaximalRanges verifies that the service
+// shows a published table as maximal runs of one nexthop set, IPv4 first,
+// and measures its gauges by the same walk.
+//
+// Adjacent prefixes of one set merge across the tree's pages, a nested
+// more-specific prefix splits its covering one in three, and an address
+// no prefix maps parts runs of one set.
+func Test_RouteService_ShowFIB_ReadsMaximalRanges(t *testing.T) {
+	hopA := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0a")), SrcMAC: routeNextHop.SrcMAC, Device: "port0"}
+	hopB := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0b")), SrcMAC: routeNextHop.SrcMAC, Device: "port0"}
+	_, _, backend := setupRouteHarness(t, "port0")
+	service := route.NewRouteService(backend)
+	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+		ModuleName: "test",
+		Entries: toFIBEntries(t, []FIBEntry{
+			{Prefix: netip.MustParsePrefix("2001:db8::/64"), Nexthops: []FIBNexthop{hopB}},
+			{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{hopA}},
+			{Prefix: netip.MustParsePrefix("10.0.1.0/24"), Nexthops: []FIBNexthop{hopA}},
+			{Prefix: netip.MustParsePrefix("10.1.0.0/16"), Nexthops: []FIBNexthop{hopA}},
+			{Prefix: netip.MustParsePrefix("10.1.5.0/24"), Nexthops: []FIBNexthop{hopB}},
+		}),
+	})
+	require.NoError(t, err)
+
+	response, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+
+	require.NoError(t, err)
+	var ranges []string
+	for _, entry := range response.GetEntries() {
+		start, end, err := entry.GetRange().ToRange()
+		require.NoError(t, err)
+		var hops []string
+		for _, nexthop := range entry.GetNexthops() {
+			mac := nexthop.GetDstMac().EUI48()
+			hops = append(hops, net.HardwareAddr(mac[:]).String())
+		}
+		ranges = append(ranges, start.String()+"-"+end.String()+" "+strings.Join(hops, ","))
+	}
+	require.Equal(t, []string{
+		"10.0.0.0-10.0.1.255 de:ad:be:ef:00:0a",
+		"10.1.0.0-10.1.4.255 de:ad:be:ef:00:0a",
+		"10.1.5.0-10.1.5.255 de:ad:be:ef:00:0b",
+		"10.1.6.0-10.1.255.255 de:ad:be:ef:00:0a",
+		"2001:db8::-2001:db8::ffff:ffff:ffff:ffff de:ad:be:ef:00:0b",
+	}, ranges)
+	all, err := service.Metrics()
+	require.NoError(t, err)
+	v4 := requireGauge(t, all, "route_fib_entries", "v4")
+	v6 := requireGauge(t, all, "route_fib_entries", "v6")
+	require.Equal(t, []float64{4, 1}, []float64{v4, v6}, "the ranges counted per family")
+}
+
+// requireGauge returns the value of the one gauge of the name and family.
+func requireGauge(t *testing.T, all []*commonpb.Metric, name, family string) float64 {
+	t.Helper()
+
+	var values []float64
+	for _, metric := range all {
+		if metric.GetName() != name {
+			continue
+		}
+		for _, label := range metric.GetLabels() {
+			if label.GetName() == "family" && label.GetValue() == family {
+				values = append(values, metric.GetGauge())
+			}
+		}
+	}
+	require.Len(t, values, 1, "gauges %s of family %s", name, family)
+	return values[0]
+}
+
+// Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent verifies
+// that a control plane restarted under the same agent name serves and
+// updates what the earlier one published, and that the earlier agent is
+// reclaimed once nothing of it is published.
+//
+// The restarted service shows the earlier table; the superseded one can
+// no longer publish. An update naming known devices publishes a table
+// alone under the earlier module, one naming a new device publishes a
+// module of its own, and a config only the earlier process published is
+// deleted.
+func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T) {
+	hopA := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0a")), SrcMAC: routeNextHop.SrcMAC, Device: "port0"}
+	hopB := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0b")), SrcMAC: routeNextHop.SrcMAC, Device: "port0"}
+	hopC := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0c")), SrcMAC: routeNextHop.SrcMAC, Device: "port1"}
+	prefix := netip.MustParsePrefix("10.0.0.0/24")
+	update := func(service *route.RouteService, name string, entries ...FIBEntry) error {
+		_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: name, Entries: toFIBEntries(t, entries)})
+		return err
+	}
+	h, agent, _ := setupRouteHarness(t, "port0")
+	instance := h.NativeAgent(t, agent).Instance
+	publishedModule := func() *layout.CpModule {
+		generation, err := instance.Pin()
+		require.NoError(t, err)
+		defer generation.Release()
+		return generation.LookupModule("route", "test")
+	}
+	superseded := func() int {
+		for _, entry := range instance.Agents() {
+			if entry.Name == "route" {
+				return entry.Superseded
+			}
+		}
+		t.Fatal("no route agent is attached")
+		return 0
+	}
+
+	earlier, _ := attachRouteService(t, h, instance, "route")
+	require.NoError(t, update(earlier, "test", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopA}}))
+	require.NoError(t, update(earlier, "other", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopA}}))
+	wirePipeline(t, h, agent, "port0", "test")
+	earlierModule := publishedModule()
+	shown, err := earlier.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+	require.NoError(t, err)
+
+	restarted, owner := attachRouteService(t, h, instance, "route")
+	require.Equal(t, 1, superseded(), "the restart supersedes the earlier agent")
+
+	restartedShown, err := restarted.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+	require.NoError(t, err)
+	require.Empty(t, cmp.Diff(shown, restartedShown, protocmp.Transform()), "the restarted service shows the earlier table")
+	err = update(earlier, "test", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopB}})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "the superseded service publishes nothing: %v", err)
+	requireForwardedVia(t, h, "10.0.0.5", hopA.DstMAC)
+
+	require.NoError(t, update(restarted, "test", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopB}}))
+	require.Same(t, earlierModule, publishedModule(), "a table naming known devices goes out alone")
+	requireForwardedVia(t, h, "10.0.0.5", hopB.DstMAC)
+
+	require.NoError(t, update(restarted, "test",
+		FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopB}},
+		FIBEntry{Prefix: netip.MustParsePrefix("10.0.1.0/24"), Nexthops: []FIBNexthop{hopC}},
+	))
+	grown := publishedModule()
+	require.NotSame(t, earlierModule, grown, "a table naming a new device goes out with a module of its own")
+	require.Same(t, owner.Agent, grown.Entity.Agent.Get(), "the restarted agent owns the grown module")
+	requireForwardedVia(t, h, "10.0.0.5", hopB.DstMAC)
+
+	_, err = restarted.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "other"})
+	require.NoError(t, err, "delete a config only the earlier process published")
+	_, err = restarted.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "other"})
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+
+	require.Zero(t, superseded(), "the earlier agent is reclaimed")
 }

@@ -106,18 +106,19 @@ func stressUpdateRequest(tb testing.TB, version stressVersion) *routepb.UpdateFI
 	}
 }
 
-// unwireRouteInput clears the device's pipeline bindings, then deletes
-// the stress and dummy pipelines and the stress function, leaving the
-// route config unreferenced by any live chain so DeleteConfig can delete
-// it, a module a chain still names refuses to delete. Returns the device
-// handles the caller owns from then on.
-func unwireRouteInput(tb testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent, deviceName string) []*layout.CpDevice {
+// unwireRouteInput undoes wirePipeline: it clears the device's pipeline
+// bindings, then deletes the config's and the dummy pipelines and the
+// config's function, leaving the route config unreferenced by any live
+// chain so DeleteConfig can delete it, a module a chain still names
+// refuses to delete. Returns the device handles the caller owns from then
+// on.
+func unwireRouteInput(tb testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent, deviceName, configName string) []*layout.CpDevice {
 	tb.Helper()
 
 	devices := harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{Name: deviceName})
-	require.NoError(tb, agent.DeletePipeline(stressConfigName))
+	require.NoError(tb, agent.DeletePipeline(configName))
 	require.NoError(tb, agent.DeletePipeline("dummy"))
-	require.NoError(tb, agent.DeleteFunction(stressConfigName))
+	require.NoError(tb, agent.DeleteFunction(configName))
 	return devices
 }
 
@@ -167,7 +168,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	_, err := service.UpdateFIB(ctx, stressUpdateRequest(t, versions[0]))
 	require.NoError(t, err)
 	devices = append(devices, wirePipeline(t, h, agent, "port0", stressConfigName)...)
-	devices = append(devices, unwireRouteInput(t, h, agent, "port0")...)
+	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
 	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
 	require.NoError(t, err)
 	service.ReclaimDeferred()
@@ -307,7 +308,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.Positive(t, wholeReads.Load(), "no ShowFIB read came back whole, the torn-read check ran on nothing")
 	require.Positive(t, forwarded.Load(), "no packet was forwarded during the run")
 
-	devices = append(devices, unwireRouteInput(t, h, agent, "port0")...)
+	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
 
 	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
 	if err != nil {
