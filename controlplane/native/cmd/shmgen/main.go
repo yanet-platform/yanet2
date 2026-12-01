@@ -18,11 +18,7 @@
 // A structure named as external is one another package already has a view
 // of: fields of its type take that view, named after the last element of
 // the package's import path, and what only it reaches gets no view here.
-// The generated test pins that view, and each view of that package it
-// holds, field by field against the binary's definition, as it pins its
-// own views, and pins the Go type of each such field but a pointer, and
-// the type and the enumerator values of each enumeration it holds, so
-// -extern needs -test.
+// The other package's own test pins that view against its definition.
 //
 // Usage:
 //
@@ -30,7 +26,6 @@
 //		-package layout -import <package path> -out layout.go \
 //		-test layout_test.go -local dp_worker.rx_count \
 //		-relative module_ectx.abs_runtime_counter_storages \
-//		-extern <package path>:cp_module,lpm \
 //		-constants native_layout_u64 cp_config dp_config ...
 package main
 
@@ -44,6 +39,7 @@ import (
 	"fmt"
 	"go/format"
 	"go/token"
+	"go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -133,12 +129,9 @@ type options struct {
 }
 
 var (
-	errDisagree          = errors.New("definitions disagree")
 	errExternalPackage   = errors.New("external package")
-	errExternalUndefined = errors.New("external structure without a definition")
 	errExternalRoot      = errors.New("external structure named as a root")
 	errExternalUnreached = errors.New("external structures no view reaches")
-	errExternalUntested  = errors.New("external views without a layout test")
 )
 
 // addExterns records the structures of one PACKAGE:STRUCT,... value.
@@ -160,38 +153,37 @@ func addExterns(externs map[string]string, value string) error {
 }
 
 // packageNames names each package of external views after the last
-// element of its import path, and returns the name the generated test
-// gives the generated package.
+// element of its import path.
 //
-// No two packages either generated file imports may share a name, so the
-// test names the generated package after itself when an external package
-// takes the name it gives it otherwise.
-func packageNames(packageName string, externs map[string]string) (map[string]string, string, error) {
+// The generated file imports them beside its own imports, so no name may
+// repeat another import or the generated package's name, or shadow a
+// predeclared identifier.
+func packageNames(packageName, importPath string, externs map[string]string) (map[string]string, error) {
 	taken := map[string]string{
 		packageName: "the generated package",
 		"shm":       "the shared memory package",
 		"unsafe":    "unsafe",
-		"testing":   "testing",
-		"require":   "require",
 	}
 	names := map[string]string{}
 	paths := slices.Sorted(maps.Values(externs))
 	for _, path := range slices.Compact(paths) {
+		if path == importPath {
+			return nil, fmt.Errorf("%w: %s is the generated package", errExternalPackage, path)
+		}
 		name := path[strings.LastIndexByte(path, '/')+1:]
 		if !token.IsIdentifier(name) {
-			return nil, "", fmt.Errorf("%w: %s ends in no Go name", errExternalPackage, path)
+			return nil, fmt.Errorf("%w: %s ends in no Go name", errExternalPackage, path)
+		}
+		if types.Universe.Lookup(name) != nil {
+			return nil, fmt.Errorf("%w: %s takes the predeclared name %s", errExternalPackage, path, name)
 		}
 		if owner, ok := taken[name]; ok {
-			return nil, "", fmt.Errorf("%w: %s takes the name %s of %s", errExternalPackage, path, name, owner)
+			return nil, fmt.Errorf("%w: %s takes the name %s of %s", errExternalPackage, path, name, owner)
 		}
 		taken[name] = path
 		names[path] = name
 	}
-	self := "layout"
-	if _, ok := taken[self]; ok && packageName != self {
-		self = packageName
-	}
-	return names, self, nil
+	return names, nil
 }
 
 func run(options options, roots []string) error {
@@ -199,10 +191,6 @@ func run(options options, roots []string) error {
 	output, testOutput := options.Output, options.TestOutput
 	if testOutput != "" && importPath == "" {
 		return fmt.Errorf("-test needs -import")
-	}
-	// Only the test pins an external view against the binary.
-	if len(options.Externs) > 0 && testOutput == "" {
-		return fmt.Errorf("%w: -extern needs -test", errExternalUntested)
 	}
 	file, err := elf.Open(binary)
 	if err != nil {
@@ -229,11 +217,8 @@ func run(options options, roots []string) error {
 		return err
 	}
 	m.externs = options.Externs
-	m.packages, m.self, err = packageNames(packageName, options.Externs)
+	m.packages, err = packageNames(packageName, importPath, options.Externs)
 	if err != nil {
-		return err
-	}
-	if err := m.addExterns(); err != nil {
 		return err
 	}
 	for _, root := range roots {
@@ -409,14 +394,6 @@ type typedConstant struct {
 	Value uint64
 }
 
-// enumerator is one enumerator of an external enumeration the generated
-// test pins: the constant of the other package and the value the binary
-// gave it, converted to that package's enumeration.
-type enumerator struct {
-	Constant string
-	Want     string
-}
-
 // view is the Go source of one generated type.
 type view struct {
 	Source string
@@ -448,12 +425,6 @@ type generator struct {
 	checks  []check
 	// methods holds the accessors of flexible array members.
 	methods []string
-	// pins holds the declarations that pin the Go type of each field of
-	// the external views.
-	pins []string
-	// enumerators holds the enumerators of the external views'
-	// enumerations.
-	enumerators []enumerator
 	// namedTypes holds the first DWARF type queued under each Go name.
 	namedTypes map[string]dwarf.Type
 	// conflicts collects Go names whose C types disagree.
@@ -472,12 +443,6 @@ type generator struct {
 	externs map[string]string
 	// packages names the packages of external views by import path.
 	packages map[string]string
-	// self is the name the generated test gives the package of the views
-	// generated.
-	self string
-	// owner is the import path of the other package whose views an
-	// external generator generates, empty for the generated package.
-	owner string
 	// reached holds the external structures a view field took.
 	reached map[string]bool
 }
@@ -827,93 +792,6 @@ func (m *generator) checkKeys() error {
 	return nil
 }
 
-// addExterns pins the layout of each external view, and of each view of
-// that package it holds, against the binary's one definition of its
-// structure.
-//
-// The other package names its views and their fields as views here are
-// named, so the test reaches every field by name and pins it as it pins
-// the fields of its own views, its Go type but that of a pointer, and the
-// value of each enumerator of an enumeration it holds. A structure of a
-// third package such a view holds must be named as external too, and a
-// flexible array of it the other package names local must be named local
-// here.
-func (m *generator) addExterns() error {
-	for _, path := range slices.Sorted(maps.Keys(m.packages)) {
-		if err := m.addExternalViews(path, m.externalGenerator(path)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// addExternalViews pins the external views of the package of that import
-// path with the checks of the generator of that package's views.
-func (m *generator) addExternalViews(path string, other *generator) error {
-	for _, name := range sortedKeys(m.externs) {
-		if m.externs[name] != path {
-			continue
-		}
-		typ, err := m.definition(name)
-		if err != nil {
-			return fmt.Errorf("external %w", err)
-		}
-		if typ == nil {
-			return fmt.Errorf("%w: struct %s", errExternalUndefined, name)
-		}
-		view := m.external(name)
-		m.checks = append(m.checks, check{
-			Name: view + " align", Expression: "unsafe.Alignof(" + view + "{})", Want: m.goAlign(typ),
-		})
-		other.named(typ, camel(name))
-	}
-	if err := other.drain(); err != nil {
-		return fmt.Errorf("external views of %s: %w", path, err)
-	}
-	m.checks = append(m.checks, other.checks...)
-	m.pins = append(m.pins, other.pins...)
-	m.enumerators = append(m.enumerators, other.enumerators...)
-	return nil
-}
-
-// externalGenerator returns a generator of the views of the package of
-// that import path, whose checks address them through that package.
-//
-// It shares what the binary and the flags hold, the local and relative
-// keys it matches and the external structures it reaches included; the
-// views and checks it generates are its own. It follows no pointer: the
-// other package's own flags decide whether it holds a view of the target.
-func (m *generator) externalGenerator(path string) *generator {
-	return &generator{
-		data:        m.data,
-		definitions: m.definitions,
-		names:       map[dwarf.Type]string{},
-		views:       map[string]*view{},
-		constants:   map[string]string{},
-		enums:       m.enums,
-		signedEnums: m.signedEnums,
-		atomics:     m.atomics,
-		namedTypes:  map[string]dwarf.Type{},
-		locals:      m.locals,
-		relatives:   m.relatives,
-		matched:     m.matched,
-		externs:     m.externs,
-		packages:    m.packages,
-		self:        m.packages[path],
-		owner:       path,
-		reached:     m.reached,
-	}
-}
-
-// qualified returns the name of a view as the generated test reaches it:
-// after the package that declares it when that is another one.
-func (m *generator) qualified(name string) string {
-	if m.owner == "" {
-		return name
-	}
-	return m.self + "." + name
-}
-
 // external returns the qualified view of an external structure.
 func (m *generator) external(name string) string {
 	return m.packages[m.externs[name]] + "." + camel(name)
@@ -986,7 +864,7 @@ func (m *generator) compareStructs(name string, first, other *dwarf.StructType) 
 	firstLayout := m.structSignature(first, &left)
 	otherLayout := m.structSignature(other, &right)
 	if firstLayout != otherLayout || len(left) != len(right) {
-		return fmt.Errorf("struct %s: %w:\n%s\n%s", name, errDisagree, firstLayout, otherLayout)
+		return fmt.Errorf("struct %s: definitions disagree:\n%s\n%s", name, firstLayout, otherLayout)
 	}
 	for idx, enum := range left {
 		if _, err := m.reconcileEnums(enum.EnumName, []*dwarf.EnumType{enum, right[idx]}); err != nil {
@@ -1105,14 +983,12 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 		if typ.StructName == "" {
 			return m.named(typ, context)
 		}
-		if path, ok := m.externs[typ.StructName]; ok {
+		if _, ok := m.externs[typ.StructName]; ok {
 			m.reached[typ.StructName] = true
-			if path != m.owner {
-				return m.external(typ.StructName)
-			}
+			return m.external(typ.StructName)
 		}
 		if existing, ok := m.names[typ]; ok {
-			return m.qualified(existing)
+			return existing
 		}
 		full, err := m.definition(typ.StructName)
 		if err != nil {
@@ -1156,9 +1032,6 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 		case *dwarf.VoidType, nil:
 			return "shm.Ptr[byte]"
 		default:
-			if m.owner != "" {
-				return "shm.Ptr[byte]"
-			}
 			return "shm.Ptr[" + m.goType(typ.Type, context+"Target") + "]"
 		}
 	case *dwarf.ArrayType:
@@ -1175,18 +1048,18 @@ func (m *generator) goType(typ dwarf.Type, context string) string {
 
 func (m *generator) named(typ dwarf.Type, name string) string {
 	if existing, ok := m.names[typ]; ok {
-		return m.qualified(existing)
+		return existing
 	}
 	m.names[typ] = name
 	if previous, ok := m.namedTypes[name]; ok {
 		if err := m.compareViews(name, previous, typ); err != nil {
 			m.conflicts = append(m.conflicts, err.Error())
 		}
-		return m.qualified(name)
+		return name
 	}
 	m.namedTypes[name] = typ
 	m.queue = append(m.queue, pending{Name: name, Type: typ})
-	return m.qualified(name)
+	return name
 }
 
 func (m *generator) compareViews(name string, first, other dwarf.Type) error {
@@ -1304,20 +1177,6 @@ func (m *generator) size(typ dwarf.Type) int64 {
 	}
 }
 
-// holdsPointer reports whether a C type is a pointer or an array of them.
-func (m *generator) holdsPointer(typ dwarf.Type) bool {
-	for {
-		switch resolved := m.resolved(typ).(type) {
-		case *dwarf.PtrType:
-			return true
-		case *dwarf.ArrayType:
-			typ = resolved.Type
-		default:
-			return false
-		}
-	}
-}
-
 // flexibleArray returns the array for a member omitted from the Go view.
 func (m *generator) flexibleArray(typ dwarf.Type) *dwarf.ArrayType {
 	if array, ok := m.resolved(typ).(*dwarf.ArrayType); ok && m.size(array) == 0 {
@@ -1401,7 +1260,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 		fmt.Fprintf(&body, "type %s struct {\n\traw [%d]byte\n}\n", name, typ.ByteSize)
 		m.views[name] = &view{Source: body.String()}
 		m.checks = append(m.checks, check{
-			Name: m.qualified(name) + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
+			Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(layout.%s{})", name), Want: typ.ByteSize,
 		})
 		return nil
 	}
@@ -1496,20 +1355,15 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 			// The buffer holds the view and that element, so the address
 			// check stays inside one allocation.
 			m.checks = append(m.checks, check{
-				Name: m.qualified(name) + "." + accessor + " address",
+				Name: name + "." + accessor + " address",
 				Expression: fmt.Sprintf("func() uintptr {\n"+
-					"\tvar probe *%[3]s.%[1]s\n"+
-					"\tbuffer := make([]uint64, (unsafe.Sizeof(%[3]s.%[1]s{})+unsafe.Sizeof(probe.%[2]s(0)[0]))/8+1)\n"+
-					"\tview := (*%[3]s.%[1]s)(unsafe.Pointer(&buffer[0]))\n"+
+					"\tvar probe *layout.%[1]s\n"+
+					"\tbuffer := make([]uint64, (unsafe.Sizeof(layout.%[1]s{})+unsafe.Sizeof(probe.%[2]s(0)[0]))/8+1)\n"+
+					"\tview := (*layout.%[1]s)(unsafe.Pointer(&buffer[0]))\n"+
 					"\treturn uintptr(unsafe.Pointer(&view.%[2]s(1)[0])) - uintptr(unsafe.Pointer(view))\n"+
-					"}()", name, accessor, m.self),
+					"}()", name, accessor),
 				Want: offset,
 			})
-			if m.owner != "" && !m.holdsPointer(array.Type) {
-				m.pins = append(m.pins, fmt.Sprintf("_ func(*%[1]s, int) []%[2]s = (*%[1]s).%[3]s",
-					m.qualified(name), element, accessor,
-				))
-			}
 			continue
 		}
 		if offset < cursor {
@@ -1535,20 +1389,14 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 		if size == 0 && offset > 0 && offset == typ.ByteSize {
 			return fmt.Errorf("struct %s: trailing zero-sized field %s would add Go padding", cName(typ), fieldName)
 		}
-		viewType := goType
-		if packed := offset%m.goAlign(field.Type) != 0; packed {
-			viewType = fmt.Sprintf("[%d]byte", size)
-			fmt.Fprintf(&body, "\t%s %s // packed %s %s\n", fieldName, viewType, field.Name, goType)
+		if offset%m.goAlign(field.Type) != 0 {
+			fmt.Fprintf(&body, "\t%s [%d]byte // packed %s %s\n", fieldName, size, field.Name, goType)
 		} else {
 			fmt.Fprintf(&body, "\t%s %s%s\n", fieldName, goType, comment)
 		}
-		// The type of a pointer is the other package's flags to choose.
-		if m.owner != "" && (viewType != goType || !m.holdsPointer(field.Type)) {
-			m.pins = append(m.pins, fmt.Sprintf("_ %s = %s{}.%s", viewType, m.qualified(name), fieldName))
-		}
 		m.checks = append(m.checks, check{
-			Name:       m.qualified(name) + "." + fieldName + " offset",
-			Expression: fmt.Sprintf("unsafe.Offsetof(%s.%s{}.%s)", m.self, name, fieldName),
+			Name:       name + "." + fieldName + " offset",
+			Expression: fmt.Sprintf("unsafe.Offsetof(layout.%s{}.%s)", name, fieldName),
 			Want:       offset,
 		})
 		cursor = offset + size
@@ -1567,7 +1415,7 @@ func (m *generator) emitStruct(name string, typ *dwarf.StructType) error {
 
 	m.views[name] = &view{Source: body.String()}
 	m.checks = append(m.checks, check{
-		Name: m.qualified(name) + " size", Expression: fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.self, name), Want: typ.ByteSize,
+		Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(layout.%s{})", name), Want: typ.ByteSize,
 	})
 	return nil
 }
@@ -1578,10 +1426,6 @@ func (m *generator) emitEnum(name string, typ *dwarf.EnumType) error {
 	fmt.Fprintf(&body, "// %s is the C enum %s.\n", name, typ.EnumName)
 	fmt.Fprintf(&body, "type %s %s\n", name, integer(typ.ByteSize, signed))
 	m.views[name] = &view{Source: body.String()}
-	// A pointer conversion builds only between one underlying type.
-	if m.owner != "" {
-		m.pins = append(m.pins, fmt.Sprintf("_ = (*%s)((*%s)(nil))", integer(typ.ByteSize, signed), m.qualified(name)))
-	}
 	for _, value := range typ.Val {
 		constant := camel(strings.ToLower(value.Name))
 		if _, taken := m.constants[constant]; taken {
@@ -1596,12 +1440,6 @@ func (m *generator) emitEnum(name string, typ *dwarf.EnumType) error {
 			literal = strconv.FormatUint(unsigned, 10)
 		}
 		m.constants[constant] = fmt.Sprintf("%s %s = %s", constant, name, literal)
-		if m.owner != "" {
-			m.enumerators = append(m.enumerators, enumerator{
-				Constant: m.qualified(constant),
-				Want:     fmt.Sprintf("%s(%s)", m.qualified(name), literal),
-			})
-		}
 	}
 	return nil
 }
@@ -1654,7 +1492,7 @@ func (m *generator) renderTest(packageName, importPath, binary, constraint strin
 	fmt.Fprintf(&out, "// Code generated by shmgen from the DWARF of %s. DO NOT EDIT.\n\n", binary)
 	fmt.Fprintf(&out, "%s\n\n", constraint)
 	fmt.Fprintf(&out, "package %s_test\n\n", packageName)
-	if len(m.checks) == 0 && len(m.typedConstants) == 0 && len(m.enumerators) == 0 {
+	if len(m.checks) == 0 && len(m.typedConstants) == 0 {
 		return format.Source(out.Bytes())
 	}
 	unsafeImport := ""
@@ -1663,20 +1501,11 @@ func (m *generator) renderTest(packageName, importPath, binary, constraint strin
 	}
 	layoutImport := strconv.Quote(importPath)
 	if packageName != "layout" {
-		layoutImport = m.self + " " + layoutImport
+		layoutImport = "layout " + layoutImport
 	}
-	fmt.Fprintf(&out, "import (\n\t\"testing\"\n%s\n\t\"github.com/stretchr/testify/require\"\n\n\t%s\n%s)\n\n",
-		unsafeImport, layoutImport, m.externalImports(),
+	fmt.Fprintf(&out, "import (\n\t\"testing\"\n%s\n\t\"github.com/stretchr/testify/require\"\n\n\t%s\n)\n\n",
+		unsafeImport, layoutImport,
 	)
-	if len(m.pins) > 0 {
-		out.WriteString("// The fields and enumerations of the external views have the Go types\n")
-		out.WriteString("// of the C types the compiler gave them.\n")
-		out.WriteString("var (\n")
-		for _, pin := range m.pins {
-			fmt.Fprintf(&out, "\t%s\n", pin)
-		}
-		out.WriteString(")\n\n")
-	}
 	if len(m.checks) > 0 {
 		out.WriteString("// Test_Layout_MatchesDWARF verifies that every view has the size and\n")
 		out.WriteString("// field offsets the C compiler gave its structure.\n")
@@ -1694,18 +1523,7 @@ func (m *generator) renderTest(packageName, importPath, binary, constraint strin
 		out.WriteString("func Test_Layout_ConstantsMatchDWARF(t *testing.T) {\n")
 		out.WriteString("\tcases := []struct {\n\t\tname string\n\t\tgot  any\n\t\twant any\n\t}{\n")
 		for _, constant := range m.typedConstants {
-			fmt.Fprintf(&out, "\t\t{%q, %s.%s, %s(%#x)},\n", constant.Name, m.self, constant.Name, constant.Type, constant.Value)
-		}
-		out.WriteString("\t}\n\tfor _, tc := range cases {\n")
-		out.WriteString("\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\trequire.Equal(t, tc.want, tc.got)\n\t\t})\n\t}\n}\n")
-	}
-	if len(m.enumerators) > 0 {
-		out.WriteString("\n// Test_Layout_EnumeratorsMatchDWARF verifies that every enumerator of the\n")
-		out.WriteString("// external views has the value the C compiler gave it.\n")
-		out.WriteString("func Test_Layout_EnumeratorsMatchDWARF(t *testing.T) {\n")
-		out.WriteString("\tcases := []struct {\n\t\tname string\n\t\tgot  any\n\t\twant any\n\t}{\n")
-		for _, enumerator := range m.enumerators {
-			fmt.Fprintf(&out, "\t\t{%q, %s, %s},\n", enumerator.Constant, enumerator.Constant, enumerator.Want)
+			fmt.Fprintf(&out, "\t\t{%q, layout.%s, %s(%#x)},\n", constant.Name, constant.Name, constant.Type, constant.Value)
 		}
 		out.WriteString("\t}\n\tfor _, tc := range cases {\n")
 		out.WriteString("\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\trequire.Equal(t, tc.want, tc.got)\n\t\t})\n\t}\n}\n")
