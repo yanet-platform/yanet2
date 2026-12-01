@@ -8,9 +8,11 @@ YANET_CGO_CPPFLAGS = $$(cat build/yanet_cgo_cppflags)
 # defines their targets (meson option sdk_rust_fixtures).
 GO_FIXTURE_TAGS = $$(grep -qs '^build sdk-rust-fixtures:' build/build.ninja && echo -tags=sdk_rust_fixtures)
 
-# The Go packages the test targets run, every one when empty.
+# The Go packages the test targets run.
 #
-# A job that tests part of the tree sets it, and the meson tests are left out.
+# When empty, the plain suite runs every package but the VM suite, and the
+# asan suite the packages whose tests run code using unsafe or cgo. A job
+# that tests part of the tree sets it, and the meson tests are left out.
 GO_TEST_PACKAGES ?=
 
 # Default PREFIX for debian packaging
@@ -407,9 +409,10 @@ setup-asan-clang:
 
 # Set a default sanitizer policy while preserving inherited Go flags and tags.
 #
-# -asan instruments the Go side too, so a Go access through unsafe past a C
-# allocation, or into a block the C allocator freed, aborts the test. It also
-# turns on the leak check at exit, so C memory a test never frees fails it.
+# -asan instruments the Go side too, so an access through unsafe or C past a
+# Go or C allocation, or into freed memory, aborts the test. It also turns on
+# the leak check at exit, so C memory a test never frees fails it. Only the
+# tests that run code using unsafe or cgo can hit that, so only those run.
 test-asan-only:
 	@if [ ! -d "build" ]; then \
 		$(MAKE) setup-asan-clang; \
@@ -425,7 +428,7 @@ test-asan-only:
 	export CGO_LDFLAGS="-fsanitize=address,undefined"; \
 	export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1}"; \
 	export CC="$(ASAN_CC)" CXX="$(ASAN_CXX)"; \
-	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(go list $(GO_FIXTURE_TAGS) ./... | grep -v '^github.com/yanet-platform/yanet2/tests/functional/main'))
+	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(scripts/asan-go-packages.sh $(GO_FIXTURE_TAGS)))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-tsan:
