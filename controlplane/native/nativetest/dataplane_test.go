@@ -441,6 +441,26 @@ func Test_NewDataplane_UnknownModuleFailsTestWithLog(t *testing.T) {
 	require.Contains(t, failure.Stderr, "no-such-module")
 }
 
+// loaderPluginDir holds the plugin of the harness's loader test in the
+// meson build, relative to this package's directory, where the tests run.
+const loaderPluginDir = "../../../build/lib/dataplane_ut/tests/loader_plugin"
+
+// Test_NewDataplane_LoadsPluginObjectType verifies that the helper loads a
+// type only a plugin of the plugin directory provides, with the prepared
+// size the plugin's constructor declares.
+func Test_NewDataplane_LoadsPluginObjectType(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		ObjectTypes: []string{"loader_probe"},
+		PluginDir:   loaderPluginDir,
+	})
+
+	require.Contains(
+		t,
+		dataplane.Instance().DataplaneObjects(),
+		zone.DataplaneObject{Name: "loader_probe", PreparedSize: 24},
+	)
+}
+
 // Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is
 // not built fails the test naming the build target.
 func Test_NewDataplane_MissingHelperFailsTest(t *testing.T) {

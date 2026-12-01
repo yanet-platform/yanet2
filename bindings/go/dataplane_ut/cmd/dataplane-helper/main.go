@@ -122,6 +122,7 @@ func open(options *helperproto.Options) (*helper, error) {
 		Modules:       options.Modules,
 		DevicesToLoad: options.DeviceTypes,
 		ObjectsToLoad: options.ObjectTypes,
+		PluginDir:     options.PluginDir,
 		Storage:       storage,
 	})
 	if err != nil {
