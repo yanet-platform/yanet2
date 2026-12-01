@@ -100,6 +100,9 @@ func NewGatewayRegRunner(
 }
 
 // Run heartbeats the given service set to every configured gateway.
+//
+// It joins started heartbeats before returning, including on connection setup
+// failure, which retains the original setup error.
 func (m *GatewayRegRunner) Run(ctx context.Context) error {
 	if len(m.gateways) == 0 {
 		m.log.Warn("no gateways configured for operator registration",
@@ -107,6 +110,9 @@ func (m *GatewayRegRunner) Run(ctx context.Context) error {
 		)
 		return nil
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	wg, ctx := errgroup.WithContext(ctx)
 	for _, cfg := range m.gateways {
@@ -117,6 +123,8 @@ func (m *GatewayRegRunner) Run(ctx context.Context) error {
 
 		conn, err := DialGatewayWith(cfg, m.dialOptions, xgrpc.WithCertificateStoreLog(log))
 		if err != nil {
+			cancel()
+			_ = wg.Wait()
 			return err
 		}
 

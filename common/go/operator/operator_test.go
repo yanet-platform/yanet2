@@ -19,6 +19,124 @@ import (
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 )
 
+// Test_Operator_FinalizerAfterCanceledWork verifies that cancelled work finishes
+// before finalization receives a live context with an independent deadline.
+func Test_Operator_FinalizerAfterCanceledWork(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	finalizing := make(chan struct{})
+	done := make(chan struct{})
+	var joined, called bool
+	var finalizerErr, runErr error
+	var remaining time.Duration
+	var bounded bool
+	instance := operator.NewOperator[int](nil, operator.NewLatest[int](),
+		operator.WithWorkers(func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			defer close(stopped)
+			return ctx.Err()
+		},
+		),
+		operator.WithFinalizer(time.Second, func(ctx context.Context) error {
+			close(finalizing)
+			called = true
+			select {
+			case <-stopped:
+				joined = true
+			default:
+			}
+			finalizerErr = ctx.Err()
+			deadline, ok := ctx.Deadline()
+			bounded = ok
+			remaining = time.Until(deadline)
+			return nil
+		},
+		),
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("run did not join during cleanup")
+			return
+		}
+		require.NoError(t, instance.Close())
+	},
+	)
+
+	go func() {
+		runErr = instance.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("run stopped before the worker started")
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start")
+	}
+
+	cancel()
+
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not acknowledge cancellation")
+	}
+	select {
+	case <-finalizing:
+		t.Fatal("finalization started while the cancelled worker was held")
+	case <-done:
+		t.Fatal("run returned while the cancelled worker was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not join after releasing the worker")
+	}
+
+	require.ErrorIs(t, runErr, context.Canceled)
+	require.True(t, called)
+	require.True(t, joined, "finalization started before the worker returned")
+	require.NoError(t, finalizerErr)
+	require.True(t, bounded)
+	require.Positive(t, remaining)
+	require.LessOrEqual(t, remaining, time.Second)
+}
+
+// Test_Operator_FinalizerJoinsErrors verifies that startup and finalization
+// failures both remain reachable in the returned error.
+func Test_Operator_FinalizerJoinsErrors(t *testing.T) {
+	startupErr := errors.New("startup failed")
+	finalizerErr := errors.New("finalization failed")
+	instance := operator.NewOperator[int](nil, operator.NewLatest[int](),
+		operator.WithPreRun(func(ctx context.Context) error { return startupErr }),
+		operator.WithFinalizer(time.Second, func(ctx context.Context) error { return finalizerErr }),
+	)
+	t.Cleanup(func() { require.NoError(t, instance.Close()) })
+
+	err := instance.Run(t.Context())
+
+	require.ErrorIs(t, err, startupErr)
+	require.ErrorIs(t, err, finalizerErr)
+}
+
 // probeResult is what an apply cut off by the shutdown read from the
 // operator's own readiness service.
 type probeResult struct {
