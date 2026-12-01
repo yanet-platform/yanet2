@@ -27,18 +27,12 @@ cgo_packages += {
   'controlplane/ffi': {
     'libraries': [lib_agent_cp, lib_agent_counters],
   },
-  'modules/fwstate/bindings/go/cfwstate': {
-    'libraries': [lib_fwstate_cp, lib_fwstate_objects],
-  },
   'modules/l3b/bindings/go/cl3b': {
     'libraries': [lib_l3b_cp, lib_statemap],
   },
   'modules/pdump/bindings/go/cpdump': {
     'libraries': [lib_pdump_cp],
     'archives': [lib_rte_bpf, lib_pcap_static],
-  },
-  'objects/fwstate/bindings/go/cfwstate': {
-    'libraries': [lib_fwstate_objects],
   },
   'objects/l3b/bindings/go/cl3bobject': {
     'libraries': [lib_l3b_objects, lib_l3state],
@@ -91,17 +85,8 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'modules/acl/tests/functional/fwtable': {
-    'libraries': [lib_fwstate_objects],
-  },
   'modules/decap/tests/functional': {
     'libraries': [lib_config_cp],
-  },
-  'modules/fwstate/tests/functional': {
-    'libraries': [lib_counters],
-  },
-  'modules/fwstate/tests/dataplane/probe': {
-    'libraries': [lib_statemap],
   },
   'modules/l3b/internal/testutils': {
     'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp, lib_filter_compiler],

@@ -173,6 +173,37 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 	}
 }
 
+// Test_UpdateObjects_RepublishingObjectIsBarrier verifies that publishing
+// the object the generation holds again, as the fwstate map service does
+// between unlinking a map's layers and freeing them, publishes a new
+// generation every worker runs.
+//
+// The object stays published and held by every worker, its counters and
+// those of the module links to it keep their counts, and its free is still
+// refused.
+func Test_UpdateObjects_RepublishingObjectIsBarrier(t *testing.T) {
+	memory := newRichFixture(t)
+	object := publishedObject(memory, "events")
+	countAll(memory)
+	objectTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "object"}}
+	linkTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "module_object_link"}}
+	hits := counterTotal(t, memory, "hits", objectTags...)
+	linkHits := counterTotal(t, memory, "hits", linkTags...)
+	before := memory.Instance().Cp.CpConfigGen.Get().Gen
+
+	require.NoError(t, updateObjects(t, memory, object))
+
+	require.Greater(t, memory.Instance().Cp.CpConfigGen.Get().Gen, before)
+	require.Same(t, object, publishedObject(memory, "events"))
+	for _, held := range workerObjects(memory) {
+		require.Contains(t, held, object)
+	}
+	require.NotZero(t, hits)
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags...))
+	require.ErrorIs(t, cpconfig.TryDestroyObject(object), cpconfig.ErrStillReferenced)
+}
+
 // Test_UpdateObjects_ReplacingLastObjectReclaimsSupersededAgent verifies
 // that replacing the last published object of a superseded agent reclaims
 // that agent in the same update.

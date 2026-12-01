@@ -11,6 +11,7 @@ package fwstatemap
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -20,12 +21,16 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
 const (
@@ -52,29 +57,30 @@ func ClampBatchSize(n uint32) uint32 {
 	return n
 }
 
-// mapStats is the bindings-level stats shape carried across CGo.
-type mapStats = cfwstate.MapStats
+// mapStats is the stats shape a map reports.
+type mapStats = fwstatemapshm.Stats
 
 // MapLayerReclaimer parks and releases a fwtable's stale layers around
 // the generation barrier.
 //
-// [cfwstate.MapObjectConfig] satisfies this interface; the seam lets unit
-// tests record reclamation calls without a live shared-memory handle.
+// [fwstatemapshm.Map] satisfies this interface; the seam lets unit tests
+// record reclamation calls without a live shared-memory handle.
 type MapLayerReclaimer interface {
-	UnlinkStaleLayers(now uint64) error
-	FreeStaleLayers() error
+	UnlinkStaleLayers(now uint64)
+	FreeStaleLayers()
 }
 
-// Compile-time assertion that [cfwstate.MapObjectConfig] satisfies
+// Compile-time assertion that [fwstatemapshm.Map] satisfies
 // [MapLayerReclaimer].
-var _ MapLayerReclaimer = (*cfwstate.MapObjectConfig)(nil)
+var _ MapLayerReclaimer = (*fwstatemapshm.Map)(nil)
 
 // MapOption configures an FWStateMapService.
 type MapOption func(*mapOptions)
 
 type mapOptions struct {
-	Metrics grpcmetrics.Factory
-	Log     *zap.Logger
+	Metrics       grpcmetrics.Factory
+	UpdateOptions []cpconfig.UpdateOption
+	Log           *zap.Logger
 }
 
 func newMapOptions() *mapOptions {
@@ -87,6 +93,15 @@ func newMapOptions() *mapOptions {
 func WithLog(log *zap.Logger) MapOption {
 	return func(o *mapOptions) {
 		o.Log = log
+	}
+}
+
+// WithUpdateOptions passes the options to every publication and delete of
+// a map; a dataplane whose workers take their contexts themselves needs
+// none.
+func WithUpdateOptions(options ...cpconfig.UpdateOption) MapOption {
+	return func(o *mapOptions) {
+		o.UpdateOptions = options
 	}
 }
 
@@ -135,14 +150,14 @@ func MapLabeler(fullMethod string, req any) metrics.Labels {
 // memory.
 type FWStateMap struct {
 	name   string
-	config *cfwstate.MapObjectConfig
+	config *fwstatemapshm.Map
 }
 
 // Name returns the map name.
 func (m *FWStateMap) Name() string { return m.name }
 
 // Config returns the underlying map object config handle.
-func (m *FWStateMap) Config() *cfwstate.MapObjectConfig { return m.config }
+func (m *FWStateMap) Config() *fwstatemapshm.Map { return m.config }
 
 // FWStateMapService implements the gRPC service for standalone named
 // fwstate-map management.
@@ -156,8 +171,9 @@ type FWStateMapService struct {
 	// This service is their owner and nothing else remembers them: it
 	// retries them before every create, delete and layer insert, after a
 	// successful delete and on every stale-layer sweep.
-	deferred []*cfwstate.MapObjectConfig
-	agent    *ffi.Agent
+	deferred []*fwstatemapshm.Map
+	agent    *agent.Agent
+	options  []cpconfig.UpdateOption
 	maps     map[string]*FWStateMap
 	metrics  *grpcmetrics.ServerMetrics
 
@@ -165,16 +181,16 @@ type FWStateMapService struct {
 	// for every worker to observe it, acting as the RCU grace period that
 	// must elapse between unlinking stale layers and freeing their memory.
 	//
-	// Defaults to republishing the map object via Publish
-	// (agent_update_objects → cp_config_gen_install → dp_config_wait_for_gen);
-	// tests override it to record barrier calls without a live agent.
-	barrier func(cfwstate.MapObjectConfig) error
+	// Defaults to republishing the published map object, which installs a
+	// generation and waits for every worker to run it; tests override it
+	// to record barrier calls without a live agent.
+	barrier func(*fwstatemapshm.Map) error
 	log     *zap.Logger
 }
 
 // NewFWStateMapService creates a new FWStateMapService.
 func NewFWStateMapService(
-	agent *ffi.Agent,
+	owner *agent.Agent,
 	options ...MapOption,
 ) *FWStateMapService {
 	opts := newMapOptions()
@@ -183,9 +199,10 @@ func NewFWStateMapService(
 	}
 
 	m := &FWStateMapService{
-		agent: agent,
-		maps:  map[string]*FWStateMap{},
-		log:   opts.Log,
+		agent:   owner,
+		options: opts.UpdateOptions,
+		maps:    map[string]*FWStateMap{},
+		log:     opts.Log,
 	}
 	m.barrier = m.publishGeneration
 
@@ -198,8 +215,12 @@ func NewFWStateMapService(
 
 // publishGeneration upserts the map object into a new config generation
 // and blocks until every dataplane worker has advanced to it.
-func (m *FWStateMapService) publishGeneration(mapCP cfwstate.MapObjectConfig) error {
-	return mapCP.Publish(m.agent)
+func (m *FWStateMapService) publishGeneration(fwMap *fwstatemapshm.Map) error {
+	err := cpconfig.UpdateObjects(m.agent.Instance, []*layout.CpObject{fwMap.Object()}, m.options...)
+	if err != nil {
+		return fmt.Errorf("publish fwstate-map %q: %w", fwMap.Name(), crud.NativeError(err))
+	}
+	return nil
 }
 
 // UnaryServerInterceptor returns the service's gRPC metrics interceptor,
@@ -238,13 +259,13 @@ func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 	result := make([]*commonpb.Metric, 0, len(m.maps)*8)
 	for name, fwMap := range m.maps {
 		af := "ipv4"
-		if fwMap.Config().Kind() == cfwstate.KindV6 {
+		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
 			af = "ipv6"
 		}
 		result = append(
 			result,
 			mapStatsGauges(
-				name, af, now, haveNow, fwMap.Config().GetStats(),
+				name, af, now, haveNow, fwMap.Config().Stats(),
 			)...,
 		)
 	}
@@ -337,36 +358,26 @@ func (m *FWStateMapService) CreateMap(
 		return nil, status.Errorf(codes.AlreadyExists, "fwstate-map %q already exists", name)
 	}
 
-	mapConfig, err := cfwstate.NewMapObjectConfig(m.agent, name, kind)
-	if err != nil {
-		m.log.Error("failed to create fwstate-map config",
-			zap.String("map", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to create fwstate-map config: %v", err)
-	}
-
-	if err := mapConfig.CreateMap(cfwstate.MapConfig{
+	mapConfig, err := fwstatemapshm.NewMap(m.agent, name, kind, fwstatemapshm.Config{
 		IndexSize:        req.GetIndexSize(),
 		ExtraBucketCount: req.GetExtraBucketCount(),
 		WorkerCount:      workerCount,
 		StashSize:        req.GetStashSize(),
-	}); err != nil {
-		if err := mapConfig.Free(); err != nil {
-			m.log.Error("failed to free unpublished fwstate-map",
-				zap.String("map", name), zap.Error(err))
-		}
-		m.log.Error("failed to create fwstate-map table",
+	})
+	if err != nil {
+		m.log.Error("failed to create fwstate-map",
 			zap.String("map", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to create fwstate-map table: %v", err)
+		return nil, mapStatus(err, "failed to create fwstate-map")
 	}
 
-	if err := mapConfig.Publish(m.agent); err != nil {
+	if err := m.publishGeneration(mapConfig); err != nil {
 		if err := mapConfig.Free(); err != nil {
 			m.log.Error("failed to free unpublished fwstate-map",
 				zap.String("map", name), zap.Error(err))
 		}
 		m.log.Error("failed to publish fwstate-map",
 			zap.String("map", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to publish fwstate-map: %v", err)
+		return nil, mapStatus(err, "failed to publish fwstate-map")
 	}
 
 	m.maps[name] = &FWStateMap{name: name, config: mapConfig}
@@ -402,12 +413,12 @@ func (m *FWStateMapService) DeleteMap(
 		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", name)
 	}
 
-	if err := cfwstate.DeleteMapObject(
-		m.agent, fwMap.Config().Kind().ObjectType(), name,
+	if err := cpconfig.DeleteObject(
+		m.agent.Instance, fwMap.Config().Kind().ObjectType(), name, m.options...,
 	); err != nil {
 		// The object deletion refuses while a published module links the
 		// object: a precondition failure, the linking module goes first.
-		if errors.Is(err, ffi.ErrBusy) {
+		if errors.Is(err, cpconfig.ErrObjectLinked) {
 			m.log.Warn("fwstate-map deletion refused while a published module links it",
 				zap.String("map", name),
 				zap.Error(err),
@@ -426,7 +437,7 @@ func (m *FWStateMapService) DeleteMap(
 	// The delete retired the generation holding the published object;
 	// retry the deferred ones, then retire this one.
 	m.reclaimDeferred()
-	if err := fwMap.Config().Free(); errors.Is(err, ffi.ErrStillReferenced) {
+	if err := fwMap.Config().Free(); errors.Is(err, cpconfig.ErrStillReferenced) {
 		m.deferred = append(m.deferred, fwMap.Config())
 	}
 	delete(m.maps, name)
@@ -450,7 +461,7 @@ func (m *FWStateMapService) ListMaps(
 	}
 	for name, fwMap := range m.maps {
 		response.Maps = append(response.Maps, name)
-		if fwMap.Config().Kind() == cfwstate.KindV6 {
+		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
 			response.Kinds[name] = fwstatemappb.Kind_V6
 		} else {
 			response.Kinds[name] = fwstatemappb.Kind_V4
@@ -476,7 +487,7 @@ func (m *FWStateMapService) GetMapStats(
 	}
 
 	return &fwstatemappb.GetMapStatsResponse{
-		Stats: MapStatsToProto(fwMap.Config().GetStats()),
+		Stats: MapStatsToProto(fwMap.Config().Stats()),
 	}, nil
 }
 
@@ -518,12 +529,11 @@ func (m *FWStateMapService) InsertLayer(
 	); err != nil {
 		m.log.Error("failed to insert fwstate-map layer",
 			zap.String("map", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to insert layer: %v", err)
+		return nil, mapStatus(err, "failed to insert layer")
 	}
 
-	mapCP := *fwMap.Config()
 	if now, ok := m.dataplaneTime(); ok {
-		m.ReclaimStaleLayers(fwMap.Config(), mapCP, now)
+		m.ReclaimStaleLayers(fwMap.Config(), fwMap.Config(), now)
 	} else {
 		m.log.Warn("skipped stale-layer reclamation without a dataplane time",
 			zap.String("map", name),
@@ -567,9 +577,9 @@ func (m *FWStateMapService) ListEntries(
 		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", mapName)
 	}
 
-	mapCfg := *fwMap.Config()
+	mapCfg := fwMap.Config()
 
-	var entries []cfwstate.CursorEntry
+	var entries []fwstatemapshm.CursorEntry
 	var newIndex int64
 	var hasMore bool
 	var err error
@@ -589,7 +599,7 @@ func (m *FWStateMapService) ListEntries(
 	}
 
 	if err == nil && backward && newIndex == 0 {
-		var tail []cfwstate.CursorEntry
+		var tail []fwstatemapshm.CursorEntry
 		tail, newIndex, hasMore, err = mapCfg.ReadBackward(
 			req.GetLayerIndex(),
 			0, req.GetIncludeExpired(),
@@ -611,7 +621,7 @@ func (m *FWStateMapService) ListEntries(
 	m.mu.Unlock()
 
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "cursor read failed: %v", err)
+		return nil, mapStatus(err, "cursor read failed")
 	}
 
 	pbEntries := make([]*fwstatemappb.FwStateEntry, 0, len(entries))
@@ -653,37 +663,25 @@ func (m *FWStateMapService) ListEntries(
 // matching the domain the dataplane stamps layer deadlines in.
 func (m *FWStateMapService) ReclaimStaleLayers(
 	reclaimer MapLayerReclaimer,
-	mapCP cfwstate.MapObjectConfig,
+	fwMap *fwstatemapshm.Map,
 	now uint64,
 ) {
-	if err := m.barrier(mapCP); err != nil {
+	if err := m.barrier(fwMap); err != nil {
 		m.log.Error(
 			"generation barrier failed before stale-layer unlink; layers left on the active chain",
 			zap.Error(err),
 		)
 		return
 	}
-	if err := reclaimer.UnlinkStaleLayers(now); err != nil {
-		m.log.Error(
-			"failed to unlink stale layers; layers left on the active chain",
-			zap.Error(err),
-		)
-		return
-	}
-	if err := m.barrier(mapCP); err != nil {
+	reclaimer.UnlinkStaleLayers(now)
+	if err := m.barrier(fwMap); err != nil {
 		m.log.Error(
 			"generation barrier failed after layer unlink; parked layers retained for a later round",
 			zap.Error(err),
 		)
 		return
 	}
-	if err := reclaimer.FreeStaleLayers(); err != nil {
-		m.log.Error(
-			"failed to free unlinked stale layers",
-			zap.Error(err),
-		)
-		return
-	}
+	reclaimer.FreeStaleLayers()
 }
 
 // DefaultStaleLayerSweepInterval is the default period between stale-layer
@@ -740,7 +738,7 @@ func (m *FWStateMapService) sweepNamedMap(name string, now uint64) {
 		return
 	}
 
-	m.SweepMap(name, fwMap.Config(), *fwMap.Config(), now)
+	m.SweepMap(name, fwMap.Config(), fwMap.Config(), now)
 }
 
 // StaleLayerSource is one map a sweep can consider: what it holds, and
@@ -752,9 +750,9 @@ type StaleLayerSource interface {
 	StaleLayerCount() uint32
 }
 
-// Compile-time assertion that [cfwstate.MapObjectConfig] satisfies
+// Compile-time assertion that [fwstatemapshm.Map] satisfies
 // [StaleLayerSource].
-var _ StaleLayerSource = (*cfwstate.MapObjectConfig)(nil)
+var _ StaleLayerSource = (*fwstatemapshm.Map)(nil)
 
 // SweepMap reclaims one map, or declines to.
 //
@@ -764,7 +762,7 @@ var _ StaleLayerSource = (*cfwstate.MapObjectConfig)(nil)
 func (m *FWStateMapService) SweepMap(
 	name string,
 	source StaleLayerSource,
-	mapCP cfwstate.MapObjectConfig,
+	fwMap *fwstatemapshm.Map,
 	now uint64,
 ) {
 	if !source.HasReclaimable(now) {
@@ -772,7 +770,7 @@ func (m *FWStateMapService) SweepMap(
 	}
 
 	before := source.StaleLayerCount()
-	m.ReclaimStaleLayers(source, mapCP, now)
+	m.ReclaimStaleLayers(source, fwMap, now)
 
 	m.log.Debug("swept stale fwstate-map layers",
 		zap.String("map", name),
@@ -830,14 +828,14 @@ func (m *FWStateMapService) dataplaneTime() (uint64, bool) {
 		return 0, false
 	}
 
-	return m.agent.DPConfig().CurrentTime()
+	return m.agent.Instance.CurrentTime()
 }
 
 func (m *FWStateMapService) dpWorkerCountOf() func() uint32 {
 	if m.agent == nil {
 		return nil
 	}
-	return func() uint32 { return m.agent.DPConfig().WorkerCount() }
+	return func() uint32 { return uint32(m.agent.Instance.Dp.WorkerCount) }
 }
 
 // ResolveCreateWorkerCount settles the per-worker sizing for CreateMap and InsertLayer, deriving a zero count from the dataplane's worker count and rejecting an explicit mismatch.
@@ -863,7 +861,7 @@ func ResolveCreateWorkerCount(
 	return uint16(workerCount), nil
 }
 
-// MapStatsToProto converts bindings-level map stats into the proto form.
+// MapStatsToProto converts a map's stats into the proto form.
 //
 // The values here describe the active head layer only (one layer is
 // walked for them; only the layer count spans the chain), so the note
@@ -884,13 +882,30 @@ func MapStatsToProto(stats mapStats) *fwstatemappb.MapStats {
 	}
 }
 
-// kindFromProto converts a validated proto Kind to the cfwstate.Kind used
-// by the C API.
-func kindFromProto(kind fwstatemappb.Kind) cfwstate.Kind {
+// kindFromProto converts a validated proto Kind to the map's family.
+func kindFromProto(kind fwstatemappb.Kind) fwstatemapshm.Kind {
 	if kind == fwstatemappb.Kind_V6 {
-		return cfwstate.KindV6
+		return fwstatemapshm.KindV6
 	}
-	return cfwstate.KindV4
+	return fwstatemapshm.KindV4
+}
+
+// mapStatus returns the status a failed map operation reports: a map the
+// request asks for wrongly reports InvalidArgument, an exhausted agent
+// ResourceExhausted, a publication the dataplane refuses in its current
+// state FailedPrecondition and anything else Internal.
+func mapStatus(err error, message string) error {
+	err = crud.NativeError(err, fwstatemapshm.ErrInvalidMap)
+	code := codes.Internal
+	switch {
+	case errors.Is(err, cerrors.InvalidArgument):
+		code = codes.InvalidArgument
+	case errors.Is(err, cerrors.ResourceExhausted):
+		code = codes.ResourceExhausted
+	case errors.Is(err, cerrors.FailedPrecondition):
+		code = codes.FailedPrecondition
+	}
+	return status.Errorf(code, "%s: %v", message, err)
 }
 
 // NewFWStateMapServiceForTest creates an FWStateMapService without a live
@@ -901,7 +916,7 @@ func kindFromProto(kind fwstatemappb.Kind) cfwstate.Kind {
 // reclamation. A logger is supplied via the options pattern (WithLog); it
 // defaults to a no-op logger when omitted.
 func NewFWStateMapServiceForTest(
-	barrier func(cfwstate.MapObjectConfig) error,
+	barrier func(*fwstatemapshm.Map) error,
 	options ...MapOption,
 ) *FWStateMapService {
 	opts := newMapOptions()
@@ -935,7 +950,7 @@ func (m *FWStateMapService) ReclaimDeferred() {
 func (m *FWStateMapService) reclaimDeferred() {
 	kept := m.deferred[:0]
 	for _, config := range m.deferred {
-		if err := config.Free(); errors.Is(err, ffi.ErrStillReferenced) {
+		if err := config.Free(); errors.Is(err, cpconfig.ErrStillReferenced) {
 			kept = append(kept, config)
 		}
 	}

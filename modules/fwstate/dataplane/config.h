@@ -218,7 +218,7 @@ struct fwstate_module_config {
 	uint64_t worker_count;
 	struct fwstate_stash_position *positions;
 
-	// Module-level counters, registered by fwstate_module_config_new.
+	// Module-level counters, registered when the config is built.
 	// Each counter_id is resolved per-worker via counter_get_address().
 	// size=2 counters hold [packets, bytes]; size=1 counters hold
 	// [packets].

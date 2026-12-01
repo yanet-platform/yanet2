@@ -2,12 +2,16 @@ package fwstate_test
 
 import (
 	"math"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
 // mapChainAgentRootMemoryNode returns the named agent's own root
@@ -45,20 +49,14 @@ func mapChainAgentRootMemoryNode(t *testing.T, shm *ffi.SharedMemory, name strin
 // itself, in the same order the production update path does.
 func newMapChainConfig(
 	t *testing.T,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	name, fw4MapName, fw6MapName string,
-) *cfwstate.ModuleConfig {
+) *layout.CpModule {
 	t.Helper()
 
 	syncConfig := fwstateTestSyncConfig()
-	modCfg, err := cfwstate.NewModuleConfig(
-		agent, name, &syncConfig, fw4MapName, fw6MapName,
-	)
-	require.NoError(t, err)
-
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{modCfg.AsFFIModule()}))
-
-	return modCfg
+	return publishFWStateModule(t, h, agent, name, &syncConfig, fw4MapName, fw6MapName)
 }
 
 // TestFWStateUpdate_SecondUpdateKeepsLiveMaps pins the map-chain ownership
@@ -77,23 +75,19 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	shm := h.SharedMemory()
 	const agentName = "fwstate-test"
 
-	mapV4, mapV6 := newPublishedFWStateMaps(t, agent, "maps", 1024)
+	mapV4, mapV6 := newPublishedFWStateMaps(t, h, agent, "maps", 1024)
 
-	v1 := newMapChainConfig(t, agent, "fw0", mapV4.Name(), mapV6.Name())
+	v1 := newMapChainConfig(t, h, agent, "fw0", mapV4.Name(), mapV6.Name())
 
-	// Insert directly into the map object's live layer rather than driving a
-	// real sync packet.
-	//
-	// This package never runs a worker round, and a second publish after one
-	// has run would otherwise block forever waiting for a round nothing here
-	// drives.
-	srcAddr := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
-	dstAddr := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02}
-	require.NoError(t, insertFWStateIPv6Entry(
-		mapV6.ResolveMap(0), 1, srcAddr, dstAddr, 1234, 80,
-	))
+	// The state arrives as an external sync frame fw0 receives in one
+	// harness round.
+	wireFWSPipeline(t, h, agent, "fw0")
+	srcAddr := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
+	dstAddr := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02}
+	_, err := h.HandlePackets(xpacket.LayersToPacket(t, buildSyncPacketLayers(srcAddr, buildSyncFrame(srcAddr, dstAddr))...))
+	require.NoError(t, err)
 
-	statsBefore := mapV6.GetStats()
+	statsBefore := mapV6.Stats()
 	require.Equal(
 		t, uint64(1), statsBefore.TotalElements,
 		"one state entry must be live before the second update",
@@ -104,19 +98,15 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	require.Len(t, entriesBefore, 1)
 	keyBefore := entriesBefore[0].Key
 
-	syncConfig := fwstateTestSyncConfig()
-	v2, err := cfwstate.NewModuleConfig(
-		agent, "fw0", &syncConfig, mapV4.Name(), mapV6.Name(),
-	)
-	require.NoError(t, err)
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{v2.AsFFIModule()}))
+	v2 := newMapChainConfig(t, h, agent, "fw0", mapV4.Name(), mapV6.Name())
 
 	afterPublish := mapChainAgentRootMemoryNode(t, shm, agentName)
 
 	// Construct a module of this type on an unrelated name and free it
 	// right away. It was never published, so it is dangling: the free
 	// must destroy exactly this one config and nothing else.
-	other, err := cfwstate.NewModuleConfig(agent, "fw1", nil, "", "")
+	native := h.NativeAgent(t, agent)
+	other, err := fwstateshm.NewModule(native, "fw1", nil, "", "")
 	require.NoError(t, err)
 
 	afterUnrelatedCreate := mapChainAgentRootMemoryNode(t, shm, agentName)
@@ -125,7 +115,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 		"creating the unrelated config must not destroy anything by itself",
 	)
 
-	other.Free()
+	require.NoError(t, fwstateshm.FreeModule(other))
 
 	afterUnrelatedFree := mapChainAgentRootMemoryNode(t, shm, agentName)
 	require.Equalf(
@@ -136,8 +126,8 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	// v1 lost its last generation reference when v2 was published, so it
 	// is dangling here too: its owner's free destroys it, and the map
 	// objects it was linked to stay untouched.
-	v1.Free()
-	t.Cleanup(func() { _ = v2.Free() })
+	require.NoError(t, fwstateshm.FreeModule(v1))
+	t.Cleanup(func() { _ = fwstateshm.FreeModule(v2) })
 
 	afterV1Free := mapChainAgentRootMemoryNode(t, shm, agentName)
 	require.Equalf(
@@ -148,9 +138,9 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	// One more construction of this type must find nothing left to
 	// destroy: each earlier config was already destroyed by its own
 	// owner, and the linked map objects were never theirs to destroy.
-	other2, err := cfwstate.NewModuleConfig(agent, "fw2", nil, "", "")
+	other2, err := fwstateshm.NewModule(native, "fw2", nil, "", "")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = other2.Free() })
+	t.Cleanup(func() { _ = fwstateshm.FreeModule(other2) })
 
 	afterDrain := mapChainAgentRootMemoryNode(t, shm, agentName)
 	require.Equalf(
@@ -159,7 +149,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 			"was already destroyed by its own owner",
 	)
 
-	statsAfter := mapV6.GetStats()
+	statsAfter := mapV6.Stats()
 	require.Equalf(
 		t, statsBefore.TotalElements, statsAfter.TotalElements,
 		"the entry inserted before the second update must still be live "+

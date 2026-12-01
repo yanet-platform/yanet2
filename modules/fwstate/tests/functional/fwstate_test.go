@@ -16,11 +16,12 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
-	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
 // Memory sizes for the fwstate functional harness.
@@ -64,16 +65,16 @@ func setupFWStateHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 }
 
 // fwstateTestSyncConfig enables synchronization with production timeouts.
-func fwstateTestSyncConfig() cfwstate.SyncConfig {
-	return cfwstate.SyncConfig{
-		Endpoints: []cfwstate.SyncEndpoint{{
+func fwstateTestSyncConfig() fwstateshm.SyncConfig {
+	return fwstateshm.SyncConfig{
+		Endpoints: []fwstateshm.SyncEndpoint{{
 			SrcAddr: [16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
 			DstAddr: [16]byte{
 				0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
 			},
 			Port: syncPort,
 		}},
-		Listeners: []cfwstate.SyncListenEndpoint{{
+		Listeners: []fwstateshm.SyncListenEndpoint{{
 			DstAddr: [16]byte{
 				0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
 			},
@@ -93,46 +94,58 @@ func fwstateTestSyncConfig() cfwstate.SyncConfig {
 // both so fwstate module configs can link the names.
 func newPublishedFWStateMaps(
 	t *testing.T,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	name string,
 	indexSize uint32,
-) (v4, v6 *objfwstate.MapObjectConfig) {
+) (v4, v6 *fwstatemapshm.Map) {
 	t.Helper()
 
-	newMap := func(kind objfwstate.Kind) *objfwstate.MapObjectConfig {
+	native := h.NativeAgent(t, agent)
+	newMap := func(kind fwstatemapshm.Kind) *fwstatemapshm.Map {
 		t.Helper()
 
 		objectName := name + "-" + kind.String()
-		mapObject, err := objfwstate.NewMapObjectConfig(agent, objectName, kind)
+		mapObject, err := fwstatemapshm.NewMap(native, objectName, kind, fwstatemapshm.Config{IndexSize: indexSize, ExtraBucketCount: 64, WorkerCount: 1})
 		require.NoError(t, err)
-		require.NoError(t, mapObject.CreateMap(objfwstate.MapConfig{IndexSize: indexSize, ExtraBucketCount: 64, WorkerCount: 1}))
-		require.NoError(t, mapObject.Publish(agent))
+		require.NoError(t, cpconfig.UpdateObjects(native.Instance, []*layout.CpObject{mapObject.Object()}, cpconfig.WithDelivery(h.NativeDelivery(t))))
 		t.Cleanup(func() { _ = mapObject.Free() })
 		return mapObject
 	}
 
-	return newMap(objfwstate.KindV4), newMap(objfwstate.KindV6)
+	return newMap(fwstatemapshm.KindV4), newMap(fwstatemapshm.KindV6)
+}
+
+// publishFWStateModule builds a fwstate module config of the sync settings
+// linked to the named maps and publishes it through the harness's
+// workers.
+func publishFWStateModule(
+	t *testing.T,
+	h *dataplaneut.Harness,
+	agent *ffi.Agent,
+	name string,
+	syncConfig *fwstateshm.SyncConfig,
+	fw4MapName, fw6MapName string,
+) *layout.CpModule {
+	t.Helper()
+
+	native := h.NativeAgent(t, agent)
+	module, err := fwstateshm.NewModule(native, name, syncConfig, fw4MapName, fw6MapName)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(native.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(h.NativeDelivery(t))))
+	return module
 }
 
 // configureFWState creates and publishes a fwstate module config linked,
 // by name, to freshly published 1024-entry maps.
-func configureFWState(t *testing.T, agent *ffi.Agent, name string) {
+func configureFWState(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string) {
 	t.Helper()
 
-	mapV4, mapV6 := newPublishedFWStateMaps(t, agent, name, 1024)
+	mapV4, mapV6 := newPublishedFWStateMaps(t, h, agent, name, 1024)
 
 	syncConfig := fwstateTestSyncConfig()
-	modCfg, err := cfwstate.NewModuleConfig(
-		agent,
-		name,
-		&syncConfig,
-		mapV4.Name(),
-		mapV6.Name(),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = modCfg.Free() })
-
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{modCfg.AsFFIModule()}))
+	module := publishFWStateModule(t, h, agent, name, &syncConfig, mapV4.Name(), mapV6.Name())
+	t.Cleanup(func() { _ = fwstateshm.FreeModule(module) })
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
@@ -312,7 +325,7 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 		// A fully contiguous, well-formed sync packet from an external source
 		// must be consumed by fwstate: it is processed and dropped (not forwarded).
 		h, agent := setupFWStateHarness(t)
-		configureFWState(t, agent, "test")
+		configureFWState(t, h, agent, "test")
 		wireFWSPipeline(t, h, agent, "test")
 
 		pkt := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, syncFrame)...)
@@ -330,7 +343,7 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 		// claimed_payload (56) > bytes resident in segment 0 (0 past the headers),
 		// so the packet is passed to output. Pre-fix, fwstate walks off segment 0.
 		h, agent := setupFWStateHarness(t)
-		configureFWState(t, agent, "test")
+		configureFWState(t, h, agent, "test")
 		wireFWSPipeline(t, h, agent, "test")
 
 		seg0 := buildSyncHeaderBytes(externalSrc, uint16(len(syncFrame)))
@@ -349,22 +362,23 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 // constructor refuses a zero port: a disabled entry is an absent entry
 // under the list contract, so nothing downstream needs to skip one.
 func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
-	_, agent := setupFWStateHarness(t)
+	h, agent := setupFWStateHarness(t)
+	native := h.NativeAgent(t, agent)
 
 	syncConfig := fwstateTestSyncConfig()
-	syncConfig.Endpoints = append(syncConfig.Endpoints, cfwstate.SyncEndpoint{
+	syncConfig.Endpoints = append(syncConfig.Endpoints, fwstateshm.SyncEndpoint{
 		SrcAddr: syncConfig.Endpoints[0].SrcAddr,
 		DstAddr: syncConfig.Endpoints[0].DstAddr,
 	})
-	_, err := cfwstate.NewModuleConfig(agent, "zero-port", &syncConfig, "", "")
-	require.ErrorContains(t, err, "endpoints[1]: port must be nonzero")
+	_, err := fwstateshm.NewModule(native, "zero-port", &syncConfig, "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
 
 	syncConfig = fwstateTestSyncConfig()
-	syncConfig.Listeners = append(syncConfig.Listeners, cfwstate.SyncListenEndpoint{
+	syncConfig.Listeners = append(syncConfig.Listeners, fwstateshm.SyncListenEndpoint{
 		DstAddr: [16]byte{0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
 	})
-	_, err = cfwstate.NewModuleConfig(agent, "zero-port", &syncConfig, "", "")
-	require.ErrorContains(t, err, "listeners[1]: port must be nonzero")
+	_, err = fwstateshm.NewModule(native, "zero-port", &syncConfig, "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
 }
 
 // Test_FWStateService_Metrics_LabelsCountersByPosition verifies that the
@@ -374,13 +388,13 @@ func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
 func Test_FWStateService_Metrics_LabelsCountersByPosition(t *testing.T) {
 	externalSrc := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}
 	h, agent := setupFWStateHarness(t)
-	configureFWState(t, agent, "test")
+	configureFWState(t, h, agent, "test")
 	wireFWSPipeline(t, h, agent, "test")
 	pkt := xpacket.LayersToPacket(t, buildSyncPacketLayers(externalSrc, buildSyncFrame(externalSrc, syncMulticastAddr))...)
 	_, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
 
-	metrics, err := fwstate.NewFWStateService(agent).Metrics()
+	metrics, err := fwstate.NewFWStateService(fwstate.NewBackend(h.NativeAgent(t, agent))).Metrics()
 	require.NoError(t, err)
 
 	position := map[string]string{
