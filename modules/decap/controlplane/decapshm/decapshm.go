@@ -1,8 +1,8 @@
 //go:build linux && (amd64 || arm64)
 
 // Package decapshm builds decap module configurations in shared memory
-// without cgo, as the C decap api does: a module header and two prefix
-// trees the dataplane matches the outer destination address against.
+// without cgo: a module header and two prefix trees the dataplane matches
+// the outer destination address against.
 package decapshm
 
 import (
@@ -63,8 +63,8 @@ func NewConfig(owner *agent.Agent, name string, prefixes []netip.Prefix) (*layou
 }
 
 // AddPrefix maps the addresses of a prefix to decapsulation in a decap
-// configuration no generation publishes yet, as the C decap api's prefix
-// adds do for the prefix's family.
+// configuration no generation publishes yet, in the tree of the prefix's
+// family.
 //
 // A prefix naming no network is refused before the configuration is
 // touched. An exhausted agent fails with the allocator's out-of-memory
@@ -77,8 +77,7 @@ func AddPrefix(module *layout.CpModule, prefix netip.Prefix) error {
 	return addPrefix(configOf(module), prefix)
 }
 
-// FreeConfig frees a decap configuration no generation holds, as
-// decap_module_config_free does.
+// FreeConfig frees a decap configuration no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -100,7 +99,7 @@ func configOf(module *layout.CpModule) *layout.DecapModuleConfig {
 }
 
 // newConfig allocates a decap configuration with empty prefix trees in
-// the agent's memory, as decap_module_config_new does.
+// the agent's memory.
 //
 // A header that cannot be prepared returns the block; trees that cannot
 // be prepared finalise the header and return the block.
@@ -123,7 +122,7 @@ func newConfig(owner *agent.Agent, name string) (*layout.DecapModuleConfig, erro
 }
 
 // destroy frees a decap configuration's prefix trees, its header and its
-// block, as decap_module_config_destroy does.
+// block.
 func destroy(config *layout.DecapModuleConfig) {
 	finiData(config)
 	owner := config.CpModule.Entity.Agent.Get()
@@ -132,7 +131,7 @@ func destroy(config *layout.DecapModuleConfig) {
 }
 
 // initData prepares the two empty prefix trees under the module's memory
-// context, as decap_module_config_data_init does.
+// context.
 //
 // The first tree is freed when the second fails.
 func initData(config *layout.DecapModuleConfig, context *layout.MemoryContext) error {
@@ -146,15 +145,14 @@ func initData(config *layout.DecapModuleConfig, context *layout.MemoryContext) e
 	return nil
 }
 
-// finiData frees both prefix trees, as decap_module_config_data_fini
-// does.
+// finiData frees both prefix trees.
 func finiData(config *layout.DecapModuleConfig) {
 	lpm.Free(&config.Prefixes4)
 	lpm.Free(&config.Prefixes6)
 }
 
 // addPrefix maps the addresses of a valid prefix to decapsulation in the
-// tree of its family, as the C decap api's prefix adds do.
+// tree of its family.
 //
 // The range starts at the prefix's address as written, host bits
 // included, and ends at the last address of its network.

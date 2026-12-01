@@ -13,15 +13,13 @@
 #include "api/agent.h"
 
 #include "common/memory.h"
-#include "common/memory_address.h"
 #include "common/memory_block.h"
 #include "common/test_assert.h"
 
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_module.h"
 #include "lib/controlplane/config/zone.h"
-
-#include "modules/decap/api/controlplane.h"
+#include "lib/controlplane/tests/bare_module.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -32,50 +30,6 @@
 #include <stdio.h>
 
 #define DANGLING_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
-
-// Builds a bare module of a loaded type in the agent's memory: the module
-// header alone, as a typed builder starts its configuration.
-//
-// It stands in for the configuration of a second module type; a header
-// that cannot be prepared returns the block.
-static struct cp_module *
-bare_module_new(
-	struct agent *agent,
-	const char *type,
-	const char *name,
-	yanet_error **err
-) {
-	struct cp_module *module = (struct cp_module *)memory_balloc(
-		&agent->memory_context, sizeof(struct cp_module)
-	);
-	if (module == NULL) {
-		yanet_error_add(err, "failed to allocate module");
-		return NULL;
-	}
-	if (cp_module_init(module, agent, type, name, err)) {
-		memory_bfree(
-			&agent->memory_context, module, sizeof(struct cp_module)
-		);
-		return NULL;
-	}
-	return module;
-}
-
-// Frees a bare module once it dangles, as a typed owner's free does.
-//
-// Returns -1 with errno EAGAIN while a live generation still references
-// the module.
-static int
-bare_module_free(struct cp_module *module, yanet_error **err) {
-	if (cp_module_try_destroy(module, err)) {
-		return -1;
-	}
-	struct agent *owner = ADDR_OF(&module->entity.agent);
-	cp_module_fini(module);
-	memory_bfree(&owner->memory_context, module, sizeof(struct cp_module));
-	agent_destroy_released(owner);
-	return 0;
-}
 
 // A never-registered module is dangling from birth: the owner's free must
 // destroy it on the spot and return its memory to the arena.
@@ -94,8 +48,8 @@ test_unregistered_free_destroys(struct yanet_shm *shm) {
 
 	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
 	TEST_ASSERT(
 		block_allocator_free_size(&agent->block_allocator) < baseline,
 		"constructing the module must consume arena memory"
@@ -103,7 +57,7 @@ test_unregistered_free_destroys(struct yanet_shm *shm) {
 
 	yanet_error *free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"freeing a never-registered module must destroy it"
 	);
 	TEST_ASSERT_EQUAL(
@@ -130,8 +84,8 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
 
 	// Simulate a live generation holding decap0: a registry reference,
 	// exactly like an install would take.
@@ -149,8 +103,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		decap_module_config_free(decap0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_module_free(decap0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced module must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
@@ -164,7 +117,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	cp_module_registry_fini(&reg);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"freeing a dangling module after its last generation retired "
 		"must destroy it"
 	);
@@ -178,7 +131,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// Two module types share one agent — as decap and a bare dscp module do
+// Two module types share one agent — as bare decap and dscp modules do
 // here, and as acl and fwstate do in production. After the shared generation
 // retires, each type's owner destroys its own module without any knowledge of
 // the other type, and each destruction returns only that module's memory.
@@ -191,8 +144,8 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
 	struct cp_module *dscp0 = bare_module_new(agent, "dscp", "s0", &err);
 	TEST_ASSERT_NOT_NULL(dscp0, "building the dscp module failed");
 
@@ -215,8 +168,7 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	// Both frees are refused while the generation holds the modules.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		decap_module_config_free(decap0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_module_free(decap0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced decap must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
@@ -244,7 +196,7 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	// nothing the dscp owner did may touch it.
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"decap's owner must still be able to destroy its module"
 	);
 
