@@ -2,8 +2,11 @@
 
 use core::{
     cell::UnsafeCell,
+    fmt,
+    marker::PhantomData,
     mem::offset_of,
     ops::{Deref, DerefMut},
+    ptr::NonNull,
     sync::atomic::AtomicU32,
 };
 
@@ -95,10 +98,9 @@ where
     #[inline]
     fn guard<'a>(&'a self, lock: SpinlockGuard<'a>) -> MutexGuard<'a, T> {
         MutexGuard {
-            // SAFETY: every caller holds this mutex's lock, and the payload
-            // is private. The exclusive borrow ends before the guard unlocks.
-            value: unsafe { &mut *self.value.get() },
+            value: NonNull::from(&self.value).cast(),
             _lock: lock,
+            _payload: PhantomData,
         }
     }
 }
@@ -174,16 +176,48 @@ where
 /// shared::<Mutex<Local>>();
 /// shared::<MutexGuard<'_, Local>>();
 /// ```
-#[derive(Debug)]
 #[must_use = "dropping the guard releases the mutex at once"]
 pub struct MutexGuard<'a, T>
 where
     T: Copy + ShmLayout,
 {
-    // The mutable reference also bounds sharing of the guard by whether the
-    // payload may be shared, independently of whether its mutex may be shared.
-    value: &'a mut T,
+    // The locked mutex's payload, live and the guard's own while it holds
+    // the lock.
+    value: NonNull<T>,
     _lock: SpinlockGuard<'a>,
+    // Borrows the payload for the guard's life, as a mutable reference.
+    _payload: PhantomData<&'a mut T>,
+}
+
+// SAFETY: the guard holds the payload exclusively, as a mutable reference
+// does, so it moves between threads as one: when the payload and the lock
+// guard may.
+unsafe impl<'a, T> Send for MutexGuard<'a, T>
+where
+    T: Copy + ShmLayout + Send,
+    SpinlockGuard<'a>: Send,
+{
+}
+
+// SAFETY: a shared guard only lends shared references to the payload, so it
+// is shared as a mutable reference is: when the payload and the lock guard
+// may be.
+unsafe impl<'a, T> Sync for MutexGuard<'a, T>
+where
+    T: Copy + ShmLayout + Sync,
+    SpinlockGuard<'a>: Sync,
+{
+}
+
+impl<T> fmt::Debug for MutexGuard<'_, T>
+where
+    T: Copy + ShmLayout + fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        f.debug_struct("MutexGuard")
+            .field("value", &**self)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Deref for MutexGuard<'_, T>
@@ -194,7 +228,9 @@ where
 
     #[inline]
     fn deref(&self) -> &T {
-        self.value
+        // SAFETY: the guard borrows the mutex for its life and holds its
+        // lock, so the payload is live and the guard's own while borrowed.
+        unsafe { self.value.as_ref() }
     }
 }
 
@@ -204,7 +240,9 @@ where
 {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        self.value
+        // SAFETY: the guard borrows the mutex for its life and holds its
+        // lock, so the payload is live and the guard's own while borrowed.
+        unsafe { self.value.as_mut() }
     }
 }
 
@@ -287,5 +325,39 @@ mod tests {
         share::<Mutex<Local>>();
         send::<MutexGuard<'_, Local>>();
         share::<MutexGuard<'_, u32>>();
+    }
+
+    /// Verifies that a guard moved into a call that drops it lets another
+    /// thread lock the mutex and reach the payload before the call returns.
+    #[test]
+    fn test_mutex_guard_dropped_inside_a_call_lends_the_payload_on() {
+        extern crate std;
+
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        // Unlocks the mutex by dropping the guard, then stays in the call
+        // until another thread has locked and unlocked it.
+        fn add_and_wait(mut guard: MutexGuard<'_, u64>, dropped: &AtomicBool, relocked: &AtomicBool) {
+            *guard += 1;
+            drop(guard);
+            dropped.store(true, Ordering::Release);
+            while !relocked.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        }
+
+        let mutex = Mutex::new(0_u64);
+        let (dropped, relocked) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| add_and_wait(mutex.lock(), &dropped, &relocked));
+            scope.spawn(|| {
+                while !dropped.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                *mutex.lock() += 1;
+                relocked.store(true, Ordering::Release);
+            });
+        });
+        assert_eq!(2, *mutex.lock());
     }
 }
