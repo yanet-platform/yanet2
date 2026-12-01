@@ -8,9 +8,9 @@ struct fixture_member {
 	uint64_t word;
 };
 
-// FIXTURE_SWAPPED swaps two fields of one size: the size and alignment
-// stay, the offsets of both change. FIXTURE_SIGNED makes one signed: the
-// layout stays, its type changes.
+// One variant build swaps two fields of one size: the size and alignment
+// stay, the offsets of both change. Another makes one signed: the layout
+// stays, its type changes.
 struct fixture_header {
 	struct fixture_member member;
 #ifdef FIXTURE_SWAPPED
@@ -67,12 +67,18 @@ struct __attribute__((packed)) fixture_record {
 	uint32_t word;
 };
 
-// FIXTURE_SIGNED makes the enumeration signed at the same size.
+// The variant build of a signed field makes the enumeration signed at the
+// same size; another gives an enumerator another value at the same size
+// and sign.
 enum fixture_kind {
 #ifdef FIXTURE_SIGNED
 	FIXTURE_KIND_NONE = -1,
 #endif
+#ifdef FIXTURE_RENUMBERED
+	FIXTURE_KIND_FIRST = 2,
+#else
 	FIXTURE_KIND_FIRST = 1,
+#endif
 };
 
 // An external structure with an array, an atomic, a structure held by

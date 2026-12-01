@@ -883,8 +883,9 @@ func runHolderTest(t *testing.T, flags []string) (string, error) {
 // Test_Shmgen_ExternalViewFailsOnChangedFields verifies that the generated
 // test of a package passes against the views another package generated
 // from the same definitions, fails on the fields of one size that the
-// binary of the package swapped in its definition, and does not build on
-// the field and the enumeration it gave another type of the same size.
+// binary of the package swapped in its definition and on the enumerator it
+// gave another value, and does not build on the field and the enumeration
+// it gave another type of the same size.
 func Test_Shmgen_ExternalViewFailsOnChangedFields(t *testing.T) {
 	t.Run("same definition", func(t *testing.T) {
 		output, err := runHolderTest(t, nil)
@@ -905,12 +906,18 @@ func Test_Shmgen_ExternalViewFailsOnChangedFields(t *testing.T) {
 		require.Contains(t, output, "(*layout.FixtureKind)(nil)")
 		require.NotContains(t, output, "layout.FixtureHeader{}.Flags")
 	})
+	t.Run("renumbered enumerator", func(t *testing.T) {
+		output, err := runHolderTest(t, []string{"-DFIXTURE_RENUMBERED"})
+		require.Error(t, err, output)
+		require.Contains(t, output, "--- FAIL: Test_Layout_EnumeratorsMatchDWARF/layout.FixtureKindFirst")
+	})
 }
 
 // Test_Shmgen_PinsExternalFieldTypes verifies that the generated test pins
 // the Go type of every field of an external view, packed fields, flexible
 // arrays and enumerations included, and of no pointer or array of them,
-// whose type the other package's flags choose.
+// whose type the other package's flags choose, and the value of each
+// enumerator of an enumeration it holds.
 func Test_Shmgen_PinsExternalFieldTypes(t *testing.T) {
 	binary := buildFixture(t, "extern.c")
 	options := externalOptions(t, binary, "fixture_varied", "fixture_linked")
@@ -931,6 +938,7 @@ func Test_Shmgen_PinsExternalFieldTypes(t *testing.T) {
 		{"packed", `\b_ \[4\]byte\s+= layout\.FixtureRecord\{\}\.Word\n`, true},
 		{"enumeration field", `\b_ layout\.FixtureKind\s+= layout\.FixtureVaried\{\}\.Kind\n`, true},
 		{"enumeration", `\b_\s+= \(\*uint32\)\(\(\*layout\.FixtureKind\)\(nil\)\)\n`, true},
+		{"enumerator", `\{"layout\.FixtureKindFirst", layout\.FixtureKindFirst, layout\.FixtureKind\(1\)\},\n`, true},
 		{"scalar", `\b_ uint32\s+= layout\.FixtureLinked\{\}\.Value\n`, true},
 		{"no pointer", `= layout\.FixtureLinked\{\}\.Target\n`, false},
 		{"no array of pointers", `= layout\.FixtureLinked\{\}\.Targets\n`, false},
