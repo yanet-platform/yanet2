@@ -4,6 +4,7 @@ package routeshm_test
 
 import (
 	"fmt"
+	"iter"
 	"net/netip"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -36,15 +38,16 @@ func distinctRoutes(count int) []routeshm.Entry {
 }
 
 // Test_NewFIB_RefusesBeforeAllocating verifies that an object name the
-// build cannot take is refused before anything is allocated.
+// build cannot take, or no entries iterator, is refused before anything
+// is allocated.
 //
 // The owner has no agent, so any allocation from it would fault.
 func Test_NewFIB_RefusesBeforeAllocating(t *testing.T) {
-	entries := []routeshm.Entry{prefixEntry("10.0.0.0/8", hop(1, "port0", ""))}
+	entries := slices.Values([]routeshm.Entry{prefixEntry("10.0.0.0/8", hop(1, "port0", ""))})
 	cases := []struct {
 		name    string
 		object  string
-		entries []routeshm.Entry
+		entries iter.Seq[routeshm.Entry]
 		want    error
 	}{
 		{
@@ -54,6 +57,7 @@ func Test_NewFIB_RefusesBeforeAllocating(t *testing.T) {
 			want:    cpconfig.ErrInvalidName,
 		},
 		{name: "object name with a NUL byte", object: "route\x000", entries: entries, want: cpconfig.ErrInvalidName},
+		{name: "no entries iterator", object: "route0", want: routeshm.ErrInvalidTable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,7 +126,7 @@ func Test_NewFIB_RefusedTableGivesBackEveryByte(t *testing.T) {
 			owner := newOwner(16 * datasize.MB)
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-			object, err := routeshm.NewFIB(owner, "route0", tableDevices, append(exhaustingEntries(), tc.entry))
+			object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(append(exhaustingEntries(), tc.entry)))
 
 			require.ErrorIs(t, err, tc.want)
 			require.Nil(t, object)
@@ -138,7 +142,7 @@ func Test_NewFIB_RefusesRoutesPastTheLimit(t *testing.T) {
 	owner := newOwner(16 * datasize.MB)
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-	object, err := routeshm.NewFIB(owner, "route0", tableDevices, distinctRoutes(routeshm.MaxRoutes+1))
+	object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(distinctRoutes(routeshm.MaxRoutes+1)))
 
 	require.ErrorIs(t, err, routeshm.ErrTooManyNexthops)
 	require.Nil(t, object)
@@ -151,6 +155,35 @@ func Test_NewFIB_TakesRoutesUpToTheLimit(t *testing.T) {
 	object := newTable(t, newOwner(16*datasize.MB), distinctRoutes(routeshm.MaxRoutes)...)
 
 	require.EqualValues(t, routeshm.MaxRoutes, object.Fib.RouteCount)
+}
+
+// Test_NewFIB_MapsEveryEntryOfALargeTable verifies that every entry of a
+// streamed table of many entries maps its range to its own list.
+//
+// The entries are host routes two addresses apart over two alternating
+// nexthop sets, one late entry without nexthops, so each of the others is
+// a range of its own and the walk spans many tree pages.
+func Test_NewFIB_MapsEveryEntryOfALargeTable(t *testing.T) {
+	const count = 1<<16 + 3
+	sets := [][]routeshm.Nexthop{{hop(1, "port0", "")}, {hop(2, "port1", ""), hop(3, "port0", "")}}
+	entries := make([]routeshm.Entry, count)
+	for idx := range count {
+		address := netip.AddrFrom4([4]byte{10, byte(idx >> 15), byte(idx >> 7), byte(idx << 1)})
+		entries[idx] = routeshm.Entry{Start: address, End: address, Nexthops: sets[idx%2]}
+	}
+	entries[1<<16].Nexthops = nil
+	object := newTable(t, newOwner(64*datasize.MB), entries...)
+
+	var want, got []uint32
+	for idx := range count {
+		if idx != 1<<16 {
+			want = append(want, uint32(idx%2))
+		}
+	}
+	lpm.Ranges(&object.Fib.LpmV4, 4, func(_, _ []byte, list uint32) {
+		got = append(got, list)
+	})
+	require.Equal(t, want, got)
 }
 
 // Test_NewFIB_WritesRoutesAndListsAsC verifies that the table holds its
@@ -255,7 +288,7 @@ func Test_NewFIB_ExhaustedAgentFreesEverything(t *testing.T) {
 	entries := exhaustingEntries()
 
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
-		object, err := routeshm.NewFIB(owner, "route0", tableDevices, entries)
+		object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries))
 		if err == nil {
 			err = routeshm.FreeFIB(object)
 		}
@@ -294,7 +327,7 @@ func Test_NewFIB_ExhaustedTreeFreesEverything(t *testing.T) {
 			defer restore()
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-			_, err := routeshm.NewFIB(owner, "route0", tableDevices, nil)
+			_, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values([]routeshm.Entry(nil)))
 
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireAgentAsFound(t, owner, free)
@@ -322,7 +355,7 @@ func Test_FreeFIB_GivesAgentBackEveryByte(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := newOwner(16 * datasize.MB)
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-			object, err := routeshm.NewFIB(owner, "route0", tableDevices, tc.entries)
+			object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(tc.entries))
 			require.NoError(t, err)
 
 			require.NoError(t, routeshm.FreeFIB(object))
@@ -339,7 +372,7 @@ func Test_FreeFIB_RefusedWhilePublishedThenFreed(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
-	object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, exhaustingEntries())
+	object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(exhaustingEntries()))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	generation, err := instance.Pin()
@@ -400,7 +433,7 @@ func Benchmark_NewFIB(b *testing.B) {
 	entries := fullTableShape(1000, 63, 250, 31)
 	owner := newOwner(64 * datasize.MB)
 	for b.Loop() {
-		object, err := routeshm.NewFIB(owner, "route0", tableDevices, entries)
+		object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries))
 		require.NoError(b, err)
 		b.StopTimer()
 		require.NoError(b, routeshm.FreeFIB(object))
@@ -422,7 +455,7 @@ func Benchmark_UpdateObjects(b *testing.B) {
 	var published *layout.CpObject
 	for b.Loop() {
 		b.StopTimer()
-		object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, entries)
+		object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(entries))
 		require.NoError(b, err)
 		b.StartTimer()
 		require.NoError(b, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))

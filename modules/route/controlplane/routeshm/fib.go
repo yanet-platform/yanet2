@@ -5,6 +5,7 @@ package routeshm
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"net/netip"
 	"unsafe"
 
@@ -54,16 +55,22 @@ type Entry struct {
 // NewFIB builds a route table object in the agent's memory, as
 // route_fib_object_new and the appends after it do.
 //
-// The object name is checked before anything is allocated. The entries are then built in one
-// walk, each checked in its turn: a bad range or a device empty or absent
-// from the device table given by index is an invalid table, a counter
-// name a field cannot hold whole an invalid name, more than MaxRoutes
-// distinct hardware routes too many nexthops, and an exhausted agent
-// fails with the allocator's out-of-memory error. Any failure frees all
-// the build took.
-func NewFIB(owner *agent.Agent, name string, devices []string, entries []Entry) (_ *layout.CpObject, err error) {
+// The object name is checked, and a nil iterator refused as an invalid
+// table, before anything is allocated; the one walk then checks each
+// entry in its turn: a bad range or a device empty or absent from the
+// device table given by index is an invalid table, a counter name a field
+// cannot hold whole an invalid name, more than MaxRoutes distinct hardware
+// routes too many nexthops, an exhausted agent the allocator's
+// out-of-memory error. Any failure frees all the build took. The table
+// holds the entries yielded, so an iterator that cannot convert one yields
+// it with an invalid range rather than stopping; it may convert each in
+// place, reusing its nexthops, as no entry is kept past its turn.
+func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[Entry]) (_ *layout.CpObject, err error) {
 	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
 		return nil, err
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("route table %q: %w: no entries given", name, ErrInvalidTable)
 	}
 
 	context := &owner.Agent.MemoryContext
@@ -99,7 +106,7 @@ func NewFIB(owner *agent.Agent, name string, devices []string, entries []Entry) 
 // the range maps to its list over earlier ones; an entry without nexthops
 // maps nothing. Routes and lists are numbered in the order the entries
 // first name them. A failure leaves what it built for the destroy.
-func fillTable(object *layout.RouteFibObject, devices []string, entries []Entry) error {
+func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq[Entry]) error {
 	context := &object.CpObject.Entity.MemoryContext
 	fib := &object.Fib
 	if err := lpm.Init(&fib.LpmV4, context, "lpm_v4"); err != nil {
@@ -116,8 +123,9 @@ func fillTable(object *layout.RouteFibObject, devices []string, entries []Entry)
 	routeIndex := map[hwroute.HardwareRoute]uint32{}
 	listIndex := map[bitset.TinyBitset]uint32{}
 	var fromKey, toKey [16]byte
-	for idx := range entries {
-		entry := &entries[idx]
+	idx := -1
+	for entry := range entries {
+		idx++
 		if err := checkRange(entry.Start, entry.End); err != nil {
 			return fmt.Errorf("entry %d: %w", idx, err)
 		}

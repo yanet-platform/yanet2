@@ -5,6 +5,7 @@ package routeshm_test
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -49,7 +50,7 @@ func Test_ReadPublished_ReadsModuleAndTable(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	dataplane.publish(t, "route0", []string{"port2", "port1"})
-	object, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, nil)
+	object, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, slices.Values([]routeshm.Entry(nil)))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 
@@ -151,11 +152,11 @@ func Test_Entries_OutOfRangeReadsEmpty(t *testing.T) {
 	instance := dataplane.Instance()
 	module, _, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port1"})
 	require.NoError(t, err)
-	object, err := routeshm.NewFIB(dataplane.owner, "route0", []string{"", "port1", "port2"}, []routeshm.Entry{
+	object, err := routeshm.NewFIB(dataplane.owner, "route0", []string{"", "port1", "port2"}, slices.Values([]routeshm.Entry{
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port1", "nexthop_a")),
 		prefixEntry("10.0.1.0/24", hop(0x0b, "port2", "nexthop_b")),
 		prefixEntry("10.0.2.0/24", hop(0x0c, "port1", "nexthop_c"), hop(0x0a, "port1", "")),
-	})
+	}))
 	require.NoError(t, err)
 	fib := &fibObjectOf(object).Fib
 	routes := sliceOf(fib.Routes.Get(), fib.RouteCount)

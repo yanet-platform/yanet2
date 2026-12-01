@@ -4,6 +4,7 @@ package routeshm_test
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -103,7 +104,7 @@ var tableDevices = []string{"", "port0", "port1"}
 // entries over the device table of the tests, freed when the test ends.
 func newTable(t *testing.T, owner *agent.Agent, entries ...routeshm.Entry) *layout.RouteFibObject {
 	t.Helper()
-	object, err := routeshm.NewFIB(owner, "route0", tableDevices, entries)
+	object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, routeshm.FreeFIB(object)) })
 	return fibObjectOf(object)
@@ -167,7 +168,7 @@ func (m *routeDataplane) publish(t *testing.T, name string, devices []string, en
 	instance := m.Instance()
 	module, table, err := routeshm.NewModule(m.owner, name, devices)
 	require.NoError(t, err)
-	object, err := routeshm.NewFIB(m.owner, name, table, entries)
+	object, err := routeshm.NewFIB(m.owner, name, table, slices.Values(entries))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, m.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, m.deliver()))
