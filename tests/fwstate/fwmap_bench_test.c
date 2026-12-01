@@ -34,7 +34,7 @@ benchmark_performance(void *arena) {
 		.worker_count = 1,
 		.hash_fn_id = FWMAP_HASH_FNV1A,
 		.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT,
-		.rand_fn_id = FWMAP_RAND_DEFAULT,
+		.rand_fn_id = FWMAP_RAND_LCG,
 		.index_size = index_size,
 		// The benchmark fills all index_size keys, but the map has only
 		// index_size / FWMAP_BUCKET_ENTRIES primary buckets, so the

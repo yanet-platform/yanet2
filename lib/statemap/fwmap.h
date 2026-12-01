@@ -28,7 +28,7 @@ typedef enum {
 	FWMAP_UNINITIALIZED = 0,
 	FWMAP_HASH_FNV1A,
 	FWMAP_KEY_EQUAL_DEFAULT,
-	FWMAP_RAND_DEFAULT,
+	FWMAP_RAND_LCG,
 	FWMAP_RAND_SECURE,
 	FWMAP_COPY_KEY_DEFAULT,
 	FWMAP_UPDATE_VALUE_DEFAULT,
@@ -67,7 +67,10 @@ typedef bool (*fwmap_key_equal_fn_t)(
 
 // Random number generator for hash seed randomization.
 // Prevents hash collision attacks and ensures different distributions.
-typedef uint64_t (*fwmap_rand_fn_t)(void);
+//
+// Stores the value and returns 0, or returns -1 with errno set when no value
+// can be produced.
+typedef int (*fwmap_rand_fn_t)(uint64_t *value);
 
 // Copy/merge function types for custom key/value handling.
 //
@@ -227,20 +230,37 @@ fwmap_hash_fnv1a(const void *key, size_t key_size, uint32_t seed) {
 // contention.
 static uint64_t fwmap_rand_lcg_state = 1;
 
-// Simple LCG for testing and general use.
-static inline uint64_t
-fwmap_rand_default(void) {
+// Repeatable LCG for tests and benchmarks.
+//
+// Every process starts it from the same state, so the seeds it hands out are
+// predictable; tables facing untrusted traffic take the secure source.
+static inline int
+fwmap_rand_lcg(uint64_t *value) {
 	fwmap_rand_lcg_state = fwmap_rand_lcg_state * 1103515245 + 12345;
-	return fwmap_rand_lcg_state;
+	*value = fwmap_rand_lcg_state;
+	return 0;
 }
 
 // Secure random using system entropy.
-static inline uint64_t
-fwmap_rand_secure(void) {
+//
+// A read interrupted by a signal is retried; any other failure or a short
+// read fails rather than hand out an undefined seed.
+static inline int
+fwmap_rand_secure(uint64_t *value) {
 	uint32_t seed;
-	int ret = getrandom(&seed, sizeof(seed), 0);
-	(void)ret;
-	return seed;
+	ssize_t ret;
+	do {
+		ret = getrandom(&seed, sizeof(seed), 0);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		return -1;
+	}
+	if ((size_t)ret != sizeof(seed)) {
+		errno = EIO;
+		return -1;
+	}
+	*value = seed;
+	return 0;
 }
 
 // Default key comparison function using memcmp.
@@ -308,7 +328,7 @@ fwmap_config_set_defaults(fwmap_config_t *config) {
 		config->key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
 	}
 	if (config->rand_fn_id == FWMAP_UNINITIALIZED) {
-		config->rand_fn_id = FWMAP_RAND_DEFAULT;
+		config->rand_fn_id = FWMAP_RAND_SECURE;
 	}
 	if (config->copy_key_fn_id == FWMAP_UNINITIALIZED) {
 		config->copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT;
@@ -728,8 +748,18 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 		return NULL;
 	}
 
-	fwmap_rand_fn_t rand_fn =
-		(fwmap_rand_fn_t)fwmap_func_registry[config.rand_fn_id];
+	// The seed is drawn before any allocation, so a failed draw leaves
+	// nothing to release.
+	uint32_t hash_seed = config.hash_seed;
+	if (hash_seed == 0) {
+		fwmap_rand_fn_t rand_fn =
+			(fwmap_rand_fn_t)fwmap_func_registry[config.rand_fn_id];
+		uint64_t value;
+		if (rand_fn(&value) != 0) {
+			return NULL;
+		}
+		hash_seed = (uint32_t)value;
+	}
 
 	size_t map_size =
 		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * config.worker_count;
@@ -749,8 +779,7 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 
 	map->key_size = config.key_size;
 	map->value_size = config.value_size;
-	map->hash_seed =
-		config.hash_seed ? config.hash_seed : (uint32_t)rand_fn();
+	map->hash_seed = hash_seed;
 	map->worker_count = config.worker_count;
 
 	map->hash_fn_id = config.hash_fn_id;

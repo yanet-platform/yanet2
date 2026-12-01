@@ -206,7 +206,7 @@ test_multithreaded_benchmark(void *mt_arena) {
 		.worker_count = NUM_THREADS,
 		.hash_fn_id = FWMAP_HASH_FNV1A,
 		.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT,
-		.rand_fn_id = FWMAP_RAND_DEFAULT,
+		.rand_fn_id = FWMAP_RAND_LCG,
 		.copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT,
 		.update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT,
 		.index_size = index_size,
