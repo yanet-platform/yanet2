@@ -3,9 +3,18 @@ package testutils
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include "objects/l3b/api/l3b_catalogue.h"
+#include "objects/l3b/api/l3b_launch_roster.h"
 #include "objects/l3b/api/l3b_instance_profile.h"
 #include "objects/l3b/api/l3b_name.h"
 #include "modules/l3b/internal/authority/guest_catalogue.h"
+
+static int l3b_snapshot_catalogue(int fd, uint64_t *location, uint64_t *phase) {
+        struct l3b_instance_authority snapshot;
+        if (pread(fd, &snapshot, sizeof(snapshot), sizeof(struct l3b_layout_header)) != sizeof(snapshot)) return -1;
+        *location = snapshot.catalogue.location;
+        *phase = snapshot.mutation.phase;
+        return 0;
+}
 
 struct l3b_unsealed_fixture_profile {
 	struct l3b_instance_profile profile;
@@ -53,6 +62,220 @@ static const struct l3b_instance_capacity l3b_fixture_capacity = {
 struct l3b_fixture_digest {
 	uint8_t bytes[L3B_LAYOUT_DIGEST_BYTES];
 };
+
+struct l3b_reopen_fixture_values {
+	uint64_t control_participant;
+	uint64_t dataplane_participant;
+	uint64_t retained_location;
+	uint64_t retained_identity;
+	uint64_t retained_operation;
+	uint64_t second_retained_location;
+	uint64_t second_retained_identity;
+	uint64_t second_retained_operation;
+	uint64_t roster_location;
+	uint64_t roster_identity;
+	uint64_t roster_operation;
+	uint64_t retained_owner;
+	uint64_t second_retained_owner;
+	uint64_t roster_owner;
+	uint64_t retained_block_claim;
+	uint64_t second_retained_block_claim;
+	uint64_t roster_block_claim;
+};
+
+static bool l3b_reopen_fixture_profile(
+	struct l3b_instance_profile *profile,
+	struct l3b_layout_extent blocks[14],
+	struct l3b_fixture_digest digest
+) {
+	if (!l3b_instance_profile_make(profile, 7, digest.bytes,
+		(struct l3b_instance_capacity){
+			.participants = 2, .guards = 1, .blocks = 14,
+			.payload_bytes = 14 * 64, .claims_per_participant = 14,
+		})) {
+		return false;
+	}
+	uint64_t offset = profile->layout.pools.offset;
+	for (size_t index = 0; index < 14; ++index) {
+		blocks[index] = (struct l3b_layout_extent){offset, 64};
+		offset += 64;
+	}
+	return true;
+}
+
+static bool l3b_reopen_fixture_snapshot(
+	int fd,
+	struct l3b_fixture_digest digest,
+	struct l3b_reopen_fixture_values *values
+) {
+	struct l3b_instance_profile profile;
+	struct l3b_layout_extent blocks[14];
+	if (!l3b_reopen_fixture_profile(&profile, blocks, digest)) {
+		return false;
+	}
+	const struct l3b_layout_header *layout =
+		l3b_backing_map(fd, profile.mapping_bytes);
+	if (layout == MAP_FAILED) {
+		return false;
+	}
+	const uint32_t phase = __atomic_load_n(&layout->phase, __ATOMIC_SEQ_CST);
+	if (phase != L3B_LAYOUT_READY && phase != L3B_LAYOUT_CLOSED) {
+		munmap((void *)layout, profile.mapping_bytes);
+		return false;
+	}
+	// Validate the immutable header without reopening the mapped instance.
+	struct l3b_layout_header header = *layout;
+	header.phase = L3B_LAYOUT_READY;
+	if (l3b_layout_attach(&header, profile.mapping_bytes, &profile.layout) == NULL) {
+		munmap((void *)layout, profile.mapping_bytes);
+		return false;
+	}
+	struct l3b_instance_view view = l3b_instance_view(layout, profile.participants);
+	if (view.layout == NULL || view.authority->slot_count != profile.participants) {
+		munmap((void *)layout, profile.mapping_bytes);
+		return false;
+	}
+	const struct l3b_pool_view pool = l3b_instance_profile_attach_pool(view.layout, &profile, blocks);
+	const uint64_t second_retained_token = l3b_instance_claim_location(&profile, 0, 5);
+	const uint64_t retained_token = l3b_instance_claim_location(&profile, 0, 6);
+	const uint64_t roster_token = l3b_instance_claim_location(&profile, 1, 7);
+	const struct l3b_pool_claim *second_retained = l3b_pool_claim_record(pool, second_retained_token);
+	const struct l3b_pool_claim *retained = l3b_pool_claim_record(pool, retained_token);
+	const struct l3b_pool_claim *roster = l3b_pool_claim_record(pool, roster_token);
+	const bool valid = pool.blocks != NULL && second_retained != NULL && retained != NULL && roster != NULL;
+	if (valid) {
+		*values = (struct l3b_reopen_fixture_values){
+			.control_participant = view.slots[0].incarnation,
+			.dataplane_participant = view.slots[1].incarnation,
+			.retained_location = retained->allocation.location,
+			.retained_identity = retained->allocation.identity,
+			.retained_operation = retained->operation,
+			.second_retained_location = second_retained->allocation.location,
+			.second_retained_identity = second_retained->allocation.identity,
+			.second_retained_operation = second_retained->operation,
+			.roster_location = roster->allocation.location,
+			.roster_identity = roster->allocation.identity,
+			.roster_operation = roster->operation,
+			.retained_owner = retained->participant,
+			.second_retained_owner = second_retained->participant,
+			.roster_owner = roster->participant,
+			.retained_block_claim = pool.blocks[6].claim,
+			.second_retained_block_claim = pool.blocks[5].claim,
+			.roster_block_claim = pool.blocks[7].claim,
+		};
+	}
+	munmap((void *)view.layout, profile.mapping_bytes);
+	return valid;
+}
+
+static bool l3b_reopen_fixture_seed(
+	int fd,
+	struct l3b_fixture_digest digest,
+	struct l3b_reopen_fixture_values *values
+) {
+	struct l3b_instance_profile profile;
+	struct l3b_layout_extent blocks[14];
+	if (!l3b_reopen_fixture_profile(&profile, blocks, digest)) {
+		return false;
+	}
+	struct l3b_instance_view view = l3b_instance_attach_profiled(fd, &profile, blocks);
+	if (view.layout == NULL) {
+		return false;
+	}
+	if (view.slots[0].incarnation == 0 || view.slots[1].incarnation == 0) {
+		munmap((void *)view.layout, profile.mapping_bytes);
+		return false;
+	}
+	const struct l3b_pool_view pool = l3b_instance_profile_attach_pool(view.layout, &profile, blocks);
+	const uint64_t second_retained_token = l3b_instance_claim_location(&profile, 0, 5);
+	const uint64_t retained_token = l3b_instance_claim_location(&profile, 0, 6);
+	const uint64_t roster_token = l3b_instance_claim_location(&profile, 1, 7);
+	struct l3b_pool_claim *second_retained = (void *)l3b_pool_claim_record(pool, second_retained_token);
+	struct l3b_pool_claim *retained = (void *)l3b_pool_claim_record(pool, retained_token);
+	struct l3b_pool_claim *roster = (void *)l3b_pool_claim_record(pool, roster_token);
+	const uint64_t identities = l3b_allocation_reserve_ids(&view.authority->identity_high_water, 3);
+	struct l3b_allocation_header *second_retained_payload = l3b_layout_resolve(view.layout,
+		L3B_LAYOUT_POOLS, blocks[5].offset, sizeof(*second_retained_payload),
+		_Alignof(struct l3b_allocation_header));
+	struct l3b_allocation_header *retained_payload = l3b_layout_resolve(view.layout,
+		L3B_LAYOUT_POOLS, blocks[6].offset, sizeof(*retained_payload),
+		_Alignof(struct l3b_allocation_header));
+	struct l3b_allocation_header *roster_payload = l3b_layout_resolve(view.layout,
+		L3B_LAYOUT_POOLS, blocks[7].offset, sizeof(*roster_payload),
+		_Alignof(struct l3b_allocation_header));
+	const bool valid = pool.blocks != NULL && second_retained != NULL && retained != NULL && roster != NULL &&
+		identities != 0 && second_retained_payload != NULL && retained_payload != NULL && roster_payload != NULL;
+	if (valid) {
+		*second_retained = (struct l3b_pool_claim){
+			{blocks[5].offset, identities}, view.slots[0].incarnation, 51,
+		};
+		*retained = (struct l3b_pool_claim){
+			{blocks[6].offset, identities + 1}, view.slots[0].incarnation, 61,
+		};
+		*roster = (struct l3b_pool_claim){
+			{blocks[7].offset, identities + 2}, view.slots[1].incarnation, 71,
+		};
+		second_retained_payload->identity = identities;
+		retained_payload->identity = identities + 1;
+		roster_payload->identity = identities + 2;
+		pool.blocks[5].claim = second_retained_token;
+		pool.blocks[6].claim = retained_token;
+		pool.blocks[7].claim = roster_token;
+	}
+	munmap((void *)view.layout, profile.mapping_bytes);
+	return valid && l3b_reopen_fixture_snapshot(fd, digest, values);
+}
+
+static bool l3b_reopen_fixture_force_partial_roster_cleanup(
+	int fd, struct l3b_fixture_digest digest
+) {
+	struct l3b_instance_profile profile;
+	struct l3b_layout_extent blocks[14];
+	if (!l3b_reopen_fixture_profile(&profile, blocks, digest)) {
+		return false;
+	}
+	struct l3b_instance_view view = l3b_instance_attach_profiled(fd, &profile, blocks);
+	if (view.layout == NULL) {
+		return false;
+	}
+	const struct l3b_pool_view pool = l3b_instance_profile_attach_pool(view.layout, &profile, blocks);
+	const uint64_t token = l3b_instance_claim_location(&profile, 1, 7);
+	struct l3b_pool_claim *record = (void *)l3b_pool_claim_record(pool, token);
+	const bool valid = pool.blocks != NULL && record != NULL &&
+		pool.blocks[7].claim == token && record->operation != 0;
+	if (valid) {
+		pool.blocks[7].claim = 0;
+		record->allocation.location = 0;
+		record->allocation.identity = 0;
+		record->participant = 0;
+	}
+	munmap((void *)view.layout, profile.mapping_bytes);
+	return valid;
+}
+
+static bool fixture_counter_roster(int fd, struct l3b_fixture_digest digest, uint64_t policy_bytes, uint64_t counter_bytes, uint64_t *offset, uint64_t *counter) {
+	uint64_t sizes[] = {128, policy_bytes, 304, 304, 80, 176, 2048, 512, 304, 176, counter_bytes, 128, 256, 256};
+	struct l3b_instance_profile profile;
+	uint64_t total = 0;
+	for (size_t i = 0; i < 14; ++i) total += sizes[i];
+	if (!l3b_instance_profile_make(&profile, 19, digest.bytes, (struct l3b_instance_capacity){.participants=2,.guards=4,.blocks=14,.payload_bytes=total,.claims_per_participant=14})) return false;
+	struct l3b_layout_extent blocks[14];
+	uint64_t pos = profile.layout.pools.offset;
+	for (size_t i = 0; i < 14; ++i) { blocks[i]=(struct l3b_layout_extent){pos,sizes[i]}; pos+=sizes[i]; }
+        struct l3b_instance_view v = l3b_instance_attach_profiled(fd,&profile,blocks);
+        if (!v.layout) return false;
+        struct l3b_pool_view pool=l3b_instance_profile_attach_pool(v.layout,&profile,blocks);
+        uint64_t token=l3b_instance_claim_location(&profile,1,0);
+        struct l3b_pool_claim *claim=(void*)l3b_pool_claim_record(pool,token);
+        struct l3b_launch_roster *r=(void*)((char*)v.layout+blocks[7].offset);
+        if (!claim || !pool.blocks || v.slots[0].incarnation!=2 || v.slots[1].incarnation!=1) { munmap((void*)v.layout,profile.mapping_bytes); return false; }
+        v.authority->identity_high_water=20;
+        *claim=(struct l3b_pool_claim){{blocks[7].offset,3},1,4};pool.blocks[7].claim=token;
+        r->allocation.identity=3; r->dp_incarnation=1; r->expected_count=2; r->format=L3B_ROSTER_FORMAT;
+        r->entries[0]=(struct l3b_worker_launch){5,6};r->entries[1]=(struct l3b_worker_launch){7,8};
+	*offset=blocks[7].offset+offsetof(struct l3b_launch_roster,ready_count);*counter=blocks[10].offset;
+        return munmap((void*)v.layout,profile.mapping_bytes)==0;
+}
 
 static struct l3b_instance_owner l3b_unsealed_fixture_create(struct l3b_fixture_digest digest, size_t *bytes) {
 	struct l3b_unsealed_fixture_profile fixture;
@@ -1341,6 +1564,7 @@ import "C"
 
 import (
 	"errors"
+	"io"
 	"os"
 	"unsafe"
 
@@ -1415,6 +1639,74 @@ func (m *UnsealedCatalogue) Close() error {
 type RetainedInstance struct {
 	owner C.struct_l3b_instance_owner
 	File  *os.File
+}
+
+// ReopenFixtureValues exposes exact claim and participant state from the fixture.
+type ReopenFixtureValues struct {
+	ControlParticipant uint64
+	DataParticipant    uint64
+	RetainedLocation   uint64
+	RetainedIdentity   uint64
+	RetainedOperation  uint64
+	SecondLocation     uint64
+	SecondIdentity     uint64
+	SecondOperation    uint64
+	RosterLocation     uint64
+	RosterIdentity     uint64
+	RosterOperation    uint64
+	RetainedOwner      uint64
+	SecondOwner        uint64
+	RosterOwner        uint64
+	RetainedBlockClaim uint64
+	SecondBlockClaim   uint64
+	RosterBlockClaim   uint64
+}
+
+func reopenFixtureValues(values C.struct_l3b_reopen_fixture_values) ReopenFixtureValues {
+	return ReopenFixtureValues{
+		ControlParticipant: uint64(values.control_participant),
+		DataParticipant:    uint64(values.dataplane_participant),
+		RetainedLocation:   uint64(values.retained_location),
+		RetainedIdentity:   uint64(values.retained_identity),
+		RetainedOperation:  uint64(values.retained_operation),
+		SecondLocation:     uint64(values.second_retained_location),
+		SecondIdentity:     uint64(values.second_retained_identity),
+		SecondOperation:    uint64(values.second_retained_operation),
+		RosterLocation:     uint64(values.roster_location),
+		RosterIdentity:     uint64(values.roster_identity),
+		RosterOperation:    uint64(values.roster_operation),
+		RetainedOwner:      uint64(values.retained_owner),
+		SecondOwner:        uint64(values.second_retained_owner),
+		RosterOwner:        uint64(values.roster_owner),
+		RetainedBlockClaim: uint64(values.retained_block_claim),
+		SecondBlockClaim:   uint64(values.second_retained_block_claim),
+		RosterBlockClaim:   uint64(values.roster_block_claim),
+	}
+}
+
+// SeedReopenClaims installs exact retained and roster claims in an owner fixture.
+func SeedReopenClaims(file *os.File) (ReopenFixtureValues, bool) {
+	var values C.struct_l3b_reopen_fixture_values
+	if file == nil || !C.l3b_reopen_fixture_seed(C.int(file.Fd()), fixtureBootstrapDigest(), &values) {
+		return ReopenFixtureValues{}, false
+	}
+	return reopenFixtureValues(values), true
+}
+
+// SnapshotReopenClaims returns every seeded claim field without changing it.
+func SnapshotReopenClaims(file *os.File) (ReopenFixtureValues, bool) {
+	var values C.struct_l3b_reopen_fixture_values
+	if file == nil || !C.l3b_reopen_fixture_snapshot(C.int(file.Fd()), fixtureBootstrapDigest(), &values) {
+		return ReopenFixtureValues{}, false
+	}
+	return reopenFixtureValues(values), true
+}
+
+// ForcePartialRosterCleanup leaves only the operation commit marker installed.
+func ForcePartialRosterCleanup(file *os.File) bool {
+	return file != nil && bool(C.l3b_reopen_fixture_force_partial_roster_cleanup(
+		C.int(file.Fd()), fixtureBootstrapDigest(),
+	))
 }
 
 // NewRetainedInstance creates a fixture instance with two assigned slots.
@@ -1493,4 +1785,20 @@ func UnsealedCatalogueFailure(sealing bool) uint32 {
 		cut = C.L3B_CUT_SEALING
 	}
 	return uint32(C.l3b_instance_test_catalogue(fixtureBootstrapDigest(), cut))
+}
+
+// CatalogueSnapshot reads the catalogue location and mutation phase from a quiescent fixture.
+func CatalogueSnapshot(file *os.File) (uint64, uint64, error) {
+	var location, phase C.uint64_t
+	if C.l3b_snapshot_catalogue(C.int(file.Fd()), &location, &phase) != 0 {
+		return 0, 0, io.ErrUnexpectedEOF
+	}
+	return uint64(location), uint64(phase), nil
+}
+
+// PrepareCounterRoster installs two worker rows without marking the roster ready.
+func PrepareCounterRoster(file *os.File, policyBytes, counterBytes uint64) (readyOffset, descriptorOffset int64, ok bool) {
+	var ready, descriptor C.uint64_t
+	ok = bool(C.fixture_counter_roster(C.int(file.Fd()), fixtureBootstrapDigest(), C.uint64_t(policyBytes), C.uint64_t(counterBytes), &ready, &descriptor))
+	return int64(ready), int64(descriptor), ok
 }

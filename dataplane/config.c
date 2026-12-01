@@ -180,7 +180,8 @@ is_virtual_port(const char *port_name) {
 }
 
 int
-dataplane_device_config_has_roles(const struct dataplane_device_config *device
+dataplane_device_config_has_roles(
+	const struct dataplane_device_config *device
 ) {
 	for (uint32_t idx = 0; idx < device->queue_count; ++idx) {
 		const struct dataplane_queue_role *role =
@@ -726,6 +727,101 @@ enum state {
 	state_objects,
 };
 
+static void
+store_be16(uint8_t *output, uint16_t value) {
+	output[0] = value >> 8;
+	output[1] = value;
+}
+
+static void
+store_be32(uint8_t *output, uint32_t value) {
+	output[0] = value >> 24;
+	output[1] = value >> 16;
+	output[2] = value >> 8;
+	output[3] = value;
+}
+
+int
+dataplane_config_encode_worker_assignment_manifest_prefix(
+	const struct dataplane_config *config,
+	uint8_t **prefix,
+	uint32_t *prefix_bytes
+) {
+	if (config == NULL || prefix == NULL || prefix_bytes == NULL ||
+	    config->worker_count == 0 || config->worker_count > UINT32_MAX) {
+		return -1;
+	}
+
+	uint64_t assignment_count = 0;
+	for (uint64_t worker_index = 0; worker_index < config->worker_count;
+	     ++worker_index) {
+		const struct dataplane_worker_config *worker =
+			config->workers + worker_index;
+		if (worker->assignment_count == 0 ||
+		    worker->assignments == NULL ||
+		    assignment_count > UINT32_MAX - worker->assignment_count) {
+			return -1;
+		}
+		assignment_count += worker->assignment_count;
+	}
+
+	const uint64_t bytes =
+		DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_HEADER_BYTES +
+		config->worker_count *
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_WORKER_BYTES +
+		assignment_count *
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_ENTRY_BYTES;
+	if (bytes > DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_MAX_BYTES -
+			    DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_DIGEST_BYTES ||
+	    bytes > SIZE_MAX) {
+		return -1;
+	}
+
+	uint8_t *encoded = calloc(1, (size_t)bytes);
+	if (encoded == NULL) {
+		return -1;
+	}
+	memcpy(encoded,
+	       DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG,
+	       DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG_BYTES);
+	store_be32(
+		encoded + 8,
+		(uint32_t)bytes +
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_DIGEST_BYTES
+	);
+	store_be32(encoded + 12, (uint32_t)config->worker_count);
+	store_be32(encoded + 16, (uint32_t)assignment_count);
+
+	uint8_t *cursor =
+		encoded + DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_HEADER_BYTES;
+	for (uint32_t worker_index = 0;
+	     worker_index < (uint32_t)config->worker_count;
+	     ++worker_index) {
+		const struct dataplane_worker_config *worker =
+			config->workers + worker_index;
+		store_be32(cursor, worker_index);
+		store_be16(cursor + 4, worker->core_id);
+		store_be16(cursor + 6, worker->instance_id);
+		store_be32(cursor + 8, worker->assignment_count);
+		cursor += DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_WORKER_BYTES;
+		for (uint32_t assignment_index = 0;
+		     assignment_index < worker->assignment_count;
+		     ++assignment_index) {
+			const struct dataplane_assignment_config *assignment =
+				worker->assignments + assignment_index;
+			store_be32(cursor, assignment->device_id);
+			store_be32(cursor + 4, assignment->queue_id);
+			cursor[8] = assignment->weight;
+			cursor +=
+				DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_ENTRY_BYTES;
+		}
+	}
+
+	*prefix = encoded;
+	*prefix_bytes = (uint32_t)bytes;
+	return 0;
+}
+
 int
 dataplane_config_init(FILE *file, struct dataplane_config **config) {
 	enum state state = state_empty;
@@ -739,9 +835,9 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 
 	yaml_parser_set_input_file(&parser, file);
 
-	struct dataplane_config *dataplane =
-		(struct dataplane_config *)malloc(sizeof(struct dataplane_config
-		));
+	struct dataplane_config *dataplane = (struct dataplane_config *)malloc(
+		sizeof(struct dataplane_config)
+	);
 	if (dataplane == NULL) {
 		goto err_alloc_config;
 	}
@@ -1521,7 +1617,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 
 				void *mem = realloc(
 					dataplane->instances,
-					sizeof(struct dataplane_instance_config
+					sizeof(
+						struct dataplane_instance_config
 					) * dataplane->instance_count
 				);
 				if (mem == NULL) {
@@ -1607,8 +1704,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					device->workers,
 					sizeof(struct
-					       dataplane_device_worker_config
-					) * device->worker_count
+					       dataplane_device_worker_config) *
+						device->worker_count
 				);
 				if (mem == NULL) {
 					goto error;
@@ -1618,8 +1715,9 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 						 *)mem;
 				device_worker = device->workers +
 						device->worker_count - 1;
-				memset(device_worker, 0, sizeof(*device_worker)
-				);
+				memset(device_worker,
+				       0,
+				       sizeof(*device_worker));
 				device_worker->role.rss = 1;
 
 				state = state_device_worker;
@@ -1651,8 +1749,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					worker->assignments,
 					sizeof(struct
-					       dataplane_assignment_config
-					) * (worker->assignment_count + 1)
+					       dataplane_assignment_config) *
+						(worker->assignment_count + 1)
 				);
 				if (mem == NULL) {
 					goto error;
@@ -1676,8 +1774,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					dataplane->connections,
 					sizeof(struct
-					       dataplane_connection_config
-					) * dataplane->connection_count
+					       dataplane_connection_config) *
+						dataplane->connection_count
 				);
 				if (mem == NULL) {
 					goto error;

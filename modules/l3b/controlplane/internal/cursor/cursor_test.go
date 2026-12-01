@@ -29,18 +29,25 @@ func Test_Codec_RoundTrip_PreservesToken(t *testing.T) {
 	codec := newCodec(t)
 	scope := []byte("vs-incarnation\x00\x01")
 
-	encoded, err := codec.Encode(cursor.Token{
-		Purpose:  cursor.PurposeSessionTraversal,
-		Scope:    scope,
-		Position: 1 << 40,
-	})
-	require.NoError(t, err)
+	for _, purpose := range []cursor.Purpose{
+		cursor.PurposeNameMembership,
+		cursor.PurposeConfigurationExport,
+		cursor.PurposeSessionTraversal,
+		cursor.PurposeStatusPage,
+	} {
+		encoded, err := codec.Encode(cursor.Token{
+			Purpose:  purpose,
+			Scope:    scope,
+			Position: 1 << 40,
+		})
+		require.NoError(t, err)
 
-	decoded, err := codec.Decode(encoded, cursor.PurposeSessionTraversal)
-	require.NoError(t, err)
-	require.Equal(t, cursor.PurposeSessionTraversal, decoded.Purpose)
-	require.Equal(t, scope, decoded.Scope)
-	require.Equal(t, uint64(1<<40), decoded.Position)
+		decoded, err := codec.Decode(encoded, purpose)
+		require.NoError(t, err)
+		require.Equal(t, purpose, decoded.Purpose)
+		require.Equal(t, scope, decoded.Scope)
+		require.Equal(t, uint64(1<<40), decoded.Position)
+	}
 }
 
 // Test_Codec_Decode_EmptyStartsListing verifies that an empty continuation is
@@ -52,6 +59,13 @@ func Test_Codec_Decode_EmptyStartsListing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cursor.PurposeNameMembership, decoded.Purpose)
 	require.Equal(t, uint64(0), decoded.Position)
+}
+
+// Test_Codec_Decode_EmptyUnknownPurposeIsRejected verifies that an empty
+// continuation cannot introduce a purpose outside the published domain.
+func Test_Codec_Decode_EmptyUnknownPurposeIsRejected(t *testing.T) {
+	_, err := newCodec(t).Decode(nil, cursor.Purpose(255))
+	require.ErrorIs(t, err, cursor.ErrPurpose)
 }
 
 // Test_Codec_Decode_TamperedByteIsMalformed verifies that any changed byte
@@ -148,6 +162,13 @@ func Test_Codec_Encode_OverBudgetIsRejected(t *testing.T) {
 	require.ErrorContains(t, err, "budget")
 }
 
+// Test_Codec_Encode_UnknownPurposeIsRejected verifies that the signer cannot
+// issue a token for a purpose outside the published domain.
+func Test_Codec_Encode_UnknownPurposeIsRejected(t *testing.T) {
+	_, err := newCodec(t).Encode(cursor.Token{Purpose: cursor.Purpose(255)})
+	require.ErrorIs(t, err, cursor.ErrPurpose)
+}
+
 // Test_NewCodec_ShortSecretIsRejected verifies the instance secret bound.
 func Test_NewCodec_ShortSecretIsRejected(t *testing.T) {
 	_, err := cursor.NewCodec([]byte("short"))
@@ -191,6 +212,21 @@ func Test_Codec_Decode_UnknownVersionIsMalformed(t *testing.T) {
 	_, err := newCodec(t).Decode(token, cursor.PurposeStatusPage)
 	require.ErrorIs(t, err, cursor.ErrMalformed)
 	require.NotErrorIs(t, err, cursor.ErrPurpose)
+}
+
+// Test_Codec_Decode_SignedUnknownPurposeIsRejected verifies that a valid
+// signature cannot admit an undeclared purpose from the token body.
+func Test_Codec_Decode_SignedUnknownPurposeIsRejected(t *testing.T) {
+	body := make([]byte, 12)
+	body[0] = 1
+	body[1] = 255
+
+	mac := hmac.New(sha256.New, testSecret)
+	mac.Write(body)
+	token := append(body, mac.Sum(nil)...)
+
+	_, err := newCodec(t).Decode(token, cursor.PurposeStatusPage)
+	require.ErrorIs(t, err, cursor.ErrPurpose)
 }
 
 // Test_Codec_Decode_OversizedIsMalformed verifies that a token above the

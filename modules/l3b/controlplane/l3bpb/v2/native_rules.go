@@ -47,8 +47,8 @@ func validateServiceRule(rule *aclpb.Rule) error {
 		return errors.New("an all-network-empty rule must be unconditional")
 	}
 	for idx, interval := range rule.GetProtoRanges() {
-		if interval.GetFrom() > interval.GetTo() || interval.GetTo() > maxPort {
-			return fmt.Errorf("proto_ranges[%d] is not an ordered 0..65535 interval", idx)
+		if interval.GetFrom() > interval.GetTo() || interval.GetTo() > 255 {
+			return fmt.Errorf("proto_ranges[%d] is not an ordered 0..255 interval", idx)
 		}
 	}
 	for _, ranges := range []struct {
@@ -81,9 +81,12 @@ func validateServiceRule(rule *aclpb.Rule) error {
 				return errors.New("IPv6 network requires addr and mask")
 			}
 			mask := network.GetMask()
-			if bits.LeadingZeros64(^mask.GetHi()) != bits.OnesCount64(mask.GetHi()) ||
-				bits.LeadingZeros64(^mask.GetLo()) != bits.OnesCount64(mask.GetLo()) {
-				return errors.New("IPv6 mask must be a contiguous prefix in each half")
+			hi := mask.GetHi()
+			lo := mask.GetLo()
+			if bits.LeadingZeros64(^hi) != bits.OnesCount64(hi) ||
+				(hi != ^uint64(0) && lo != 0) ||
+				(hi == ^uint64(0) && bits.LeadingZeros64(^lo) != bits.OnesCount64(lo)) {
+				return errors.New("IPv6 mask must be a contiguous 128-bit prefix")
 			}
 		}
 	}

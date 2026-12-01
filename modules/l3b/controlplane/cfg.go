@@ -13,15 +13,47 @@ import (
 type Config struct {
 	ffi.AttachConfig `yaml:",inline"`
 
-	Endpoint xcfg.NonEmptyString `yaml:"endpoint"`
-	Policy   *PolicyConfig       `yaml:"policy,omitempty"`
+	Endpoint  xcfg.NonEmptyString  `yaml:"endpoint"`
+	Policy    *PolicyConfig        `yaml:"policy,omitempty"`
+	Publisher *PublisherAssignment `yaml:"publisher,omitempty"`
+}
+
+// PublisherAssignment is the director's independent expectation, not evidence
+// that a backing exists or that its layout can hold a particular inventory.
+type PublisherAssignment struct {
+	PrepareFront        *FrontPreparation     `yaml:"prepare_front,omitempty"`
+	InitializeCatalogue bool                  `yaml:"initialize_catalogue,omitempty"`
+	Profile             PublisherProfile      `yaml:"profile"`
+	Slot                xcfg.Required[uint32] `yaml:"slot"`
+	Epoch               uint64                `yaml:"epoch"`
+}
+
+// FrontPreparation reserves private storage only; it creates no live Service or VS.
+type FrontPreparation struct {
+	Service    string `yaml:"service"`
+	VS         string `yaml:"vs"`
+	PolicyJSON string `yaml:"policy_json"`
+	Slots      uint32 `yaml:"slots"`
 }
 
 // PolicyConfig holds restart-scoped control-plane policy. Null and omitted
 // values select defaults; an explicitly configured zero is not a default.
 type PolicyConfig struct {
-	CreatePermitLifetimeMS *PolicyMillis `yaml:"create_permit_lifetime_ms,omitempty"`
 	WLCRecomputeIntervalMS *PolicyMillis `yaml:"wlc_recompute_interval_ms,omitempty"`
+}
+
+// UnmarshalYAML refuses an override of the fixed create permit lifetime.
+func (m *PolicyConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.MappingNode {
+		for idx := 0; idx < len(node.Content); idx += 2 {
+			key := node.Content[idx]
+			if key.Value == "create_permit_lifetime_ms" {
+				return &xcfg.LineError{Line: key.Line, Err: fmt.Errorf("create_permit_lifetime_ms is fixed and cannot be configured")}
+			}
+		}
+	}
+	type policyFields PolicyConfig
+	return node.Decode((*policyFields)(m))
 }
 
 // PolicyMillis is a uint32 YAML integer, without implicit float conversion.
@@ -44,27 +76,18 @@ func (m *PolicyConfig) Validate() error {
 	if m == nil {
 		return nil
 	}
-	if m.CreatePermitLifetimeMS != nil && *m.CreatePermitLifetimeMS == 0 {
-		return fmt.Errorf("create_permit_lifetime_ms must be positive")
-	}
 	if m.WLCRecomputeIntervalMS != nil && (*m.WLCRecomputeIntervalMS < 10 || *m.WLCRecomputeIntervalMS > 20) {
 		return fmt.Errorf("wlc_recompute_interval_ms must be between 10 and 20")
 	}
 	return nil
 }
 
-// Milliseconds returns the issuance and recomputation settings for a validated policy.
-func (m *PolicyConfig) Milliseconds() (createPermitLifetime, wlcRecomputeInterval uint32) {
-	createPermitLifetime, wlcRecomputeInterval = 300000, 20
-	if m != nil {
-		if m.CreatePermitLifetimeMS != nil {
-			createPermitLifetime = uint32(*m.CreatePermitLifetimeMS)
-		}
-		if m.WLCRecomputeIntervalMS != nil {
-			wlcRecomputeInterval = uint32(*m.WLCRecomputeIntervalMS)
-		}
+// WLCRecomputeIntervalMilliseconds returns the validated recomputation policy.
+func (m *PolicyConfig) WLCRecomputeIntervalMilliseconds() uint32 {
+	if m != nil && m.WLCRecomputeIntervalMS != nil {
+		return uint32(*m.WLCRecomputeIntervalMS)
 	}
-	return createPermitLifetime, wlcRecomputeInterval
+	return 20
 }
 
 func DefaultConfig() *Config {

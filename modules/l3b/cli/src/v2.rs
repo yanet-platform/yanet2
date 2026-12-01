@@ -5,7 +5,7 @@
 //! on a running gateway. They exist so the cutover has a client that is already
 //! written, parsed and tested against the final wire messages.
 
-use core::net::IpAddr;
+use core::{cmp::Ordering, net::IpAddr};
 
 use base64::{
     Engine,
@@ -64,7 +64,7 @@ pub enum VsSurface {
     Update(UpdateVirtualServiceCmd),
     /// Delete a virtual service.
     Delete(TokenNameCmd),
-    /// Page through the virtual services of one parent.
+    /// Page through the virtual services, optionally of one parent.
     List(ListVirtualServicesCmd),
     /// Page through the accepted export of a virtual service.
     Get(ReadCmd),
@@ -655,6 +655,68 @@ pub struct WeightTargetDocument {
     pub weight: u32,
 }
 
+/// Builds the inventory request of one virtual service page.
+///
+/// The parent filter is optional (O05); when it is present, its name and
+/// incarnation select one parent together.
+pub(crate) fn list_virtual_services_request(
+    cmd: &ListVirtualServicesCmd,
+) -> Result<pb::ListVirtualServicesRequest, String> {
+    Ok(pb::ListVirtualServicesRequest {
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+        parent: parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref())?,
+    })
+}
+
+/// Builds the service inventory request of one page.
+pub(crate) fn list_services_request(cmd: &ListCmd) -> Result<pb::ListServicesRequest, String> {
+    Ok(pb::ListServicesRequest {
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+    })
+}
+
+/// Builds the module-config inventory request of one page.
+pub(crate) fn list_module_configs_request(cmd: &ListCmd) -> Result<pb::ListModuleConfigsRequest, String> {
+    Ok(pb::ListModuleConfigsRequest {
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+    })
+}
+
+/// Builds the status request of one virtual service.
+///
+/// A pin is a request identity, so it obeys the same 1..256 domain as the
+/// response identities: an empty value would select an identity no page can
+/// carry.
+pub(crate) fn virtual_service_status_request(
+    cmd: &VirtualServiceStatusCmd,
+) -> Result<pb::GetVirtualServiceStatusRequest, String> {
+    request_name("name", &cmd.name)?;
+    Ok(pb::GetVirtualServiceStatusRequest {
+        name: cmd.name.clone(),
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+        incarnation: cmd
+            .incarnation
+            .as_deref()
+            .map(|incarnation| request_identity("incarnation", incarnation))
+            .transpose()?,
+    })
+}
+
+/// Decodes one request identity: a value the caller pins must be 1..256 bytes,
+/// because no page can carry an empty or oversized identity.
+pub(crate) fn request_identity(name: &str, value: &str) -> Result<Vec<u8>, String> {
+    let decoded = decode_bytes(name, value)?;
+    match decoded.len() {
+        0 => Err(format!("--{name} must not be empty")),
+        length if length > 256 => Err(format!("--{name} must be at most 256 bytes, not {length}")),
+        _ => Ok(decoded),
+    }
+}
+
 /// Builds the optional parent filter of the virtual service inventory.
 ///
 /// O05 makes the filter optional, but the name and the incarnation select one
@@ -663,10 +725,16 @@ pub struct WeightTargetDocument {
 pub(crate) fn parent_filter(name: Option<&str>, incarnation: Option<&str>) -> Result<Option<pb::ObjectRef>, String> {
     match (name, incarnation) {
         (None, None) => Ok(None),
-        (Some(name), Some(incarnation)) => Ok(Some(pb::ObjectRef {
-            name: name.to_owned(),
-            incarnation: decode_bytes("parent_incarnation", incarnation)?,
-        })),
+        (Some(name), Some(incarnation)) => {
+            // O05 makes the pair one identity, so the name half is held to F01
+            // as well: an empty or oversized name selects nothing the server
+            // could answer.
+            name_identity(name, "parent filter")?;
+            Ok(Some(pb::ObjectRef {
+                name: name.to_owned(),
+                incarnation: request_identity("parent-incarnation", incarnation)?,
+            }))
+        }
         (Some(_), None) => Err("--parent needs --parent-incarnation".to_owned()),
         (None, Some(_)) => Err("--parent-incarnation needs --parent".to_owned()),
     }
@@ -991,8 +1059,16 @@ pub struct AcceptedReal {
     pub real: Option<pb::RealRef>,
     #[prost(uint32, tag = "2")]
     pub configured_weight: u32,
-    #[prost(bool, tag = "3")]
-    pub admin_enabled: bool,
+    /// Presence separates "not recorded" from a recorded `false`.
+    ///
+    /// F06 makes the administrative state mandatory knowledge in the accepted
+    /// configuration, so an export that omits it does not mean the real was
+    /// disabled. Declaring the field without presence would also make the
+    /// disabled body non-canonical: the re-encode in `finish` drops a plain
+    /// `false`, so an export that spells it out would be refused as bytes the
+    /// client cannot reproduce.
+    #[prost(bool, optional, tag = "3")]
+    pub admin_enabled: Option<bool>,
 }
 
 /// The version 1 payload of a module configuration snapshot.
@@ -1028,8 +1104,9 @@ pub struct SnapshotChain {
 
 /// Upper bound on the pages of one chain.
 ///
-/// Offsets must advance by at least one byte, so a well-formed chain is
-/// bounded by its total; this cap bounds a chain whose total is absurd.
+/// This cap is independent of the byte cap below: a conforming export of four
+/// megabytes paged in fewer than 64 bytes per page would exceed it. It bounds
+/// the page count itself, not just an absurd declared total.
 const MAX_SNAPSHOT_PAGES: u32 = 65_536;
 
 /// Upper bound on the assembled export.
@@ -1071,12 +1148,12 @@ impl SnapshotChain {
     /// Checks one page, keeps its bytes and reports whether more are due.
     pub fn push(&mut self, page: pb::SnapshotPage) -> Result<bool, String> {
         let accepted = page.accepted.ok_or("a snapshot page has no accepted identity")?;
-        if accepted.incarnation.is_empty() {
-            return Err("a snapshot page carries an empty accepted incarnation".to_owned());
-        }
-        if accepted.token.is_empty() {
-            return Err("a snapshot page carries an empty accepted token".to_owned());
-        }
+        // F28 gives a returned incarnation and token 1..256 bytes each, and F30
+        // requires both on every page. Each field is checked on its own, before
+        // any byte is kept, so neither a first page nor a continuation can
+        // assemble a document from an identity no response may carry.
+        page_identity("accepted incarnation", &accepted.incarnation, "snapshot")?;
+        page_identity("accepted token", &accepted.token, "snapshot")?;
 
         match self.accepted.as_ref() {
             None => {
@@ -1195,7 +1272,9 @@ struct RealState {
     port: Option<u32>,
     incarnation: String,
     configured_weight: u32,
-    admin_enabled: bool,
+    /// `None` is "the export did not record it", which JSON reports as null and
+    /// the human line as `-`; it is never the same fact as `false`.
+    admin_enabled: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -1237,6 +1316,85 @@ pub(crate) fn address_text(bytes: &[u8]) -> String {
         return IpAddr::from(address).to_string();
     }
     encode_bytes(bytes)
+}
+
+/// One accepted real state's identity: what the format orders by.
+type RealIdentity<'a> = (&'a [u8], Option<u32>, &'a [u8]);
+
+/// Renders an identity the way the refusals below name it.
+///
+/// The incarnation is part of the identity the check compares, so it is part of
+/// the text: without it two elements that differ only by incarnation would be
+/// named identically and the refusal would say one identity was listed after
+/// itself.
+fn identity_text(identity: RealIdentity<'_>) -> String {
+    let port = identity.1.map_or_else(String::new, |port| format!(":{port}"));
+    format!(
+        "{}{port} incarnation={}",
+        address_text(identity.0),
+        encode_bytes(identity.2)
+    )
+}
+
+/// Compares two identities in the order the format fixes.
+///
+/// Address by length and then by bytes, an absent port before a present one and
+/// present ports by value, the incarnation by length and then by bytes. The
+/// publisher applies the same order, so a body either matches it or is refused.
+fn compare_identities(left: RealIdentity<'_>, right: RealIdentity<'_>) -> Ordering {
+    left.0
+        .len()
+        .cmp(&right.0.len())
+        .then_with(|| left.0.cmp(right.0))
+        .then_with(|| match (left.1, right.1) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(left), Some(right)) => left.cmp(&right),
+        })
+        .then_with(|| left.2.len().cmp(&right.2.len()))
+        .then_with(|| left.2.cmp(right.2))
+}
+
+/// Exported real states must have unique identities in the fixed order.
+///
+/// Validation preserves the accepted snapshot and finishes before stdout.
+/// The first failing adjacent comparison determines the diagnostic: equal
+/// identities are duplicates; a descending pair violates the order.
+fn check_real_state(real_state: &[AcceptedReal]) -> Result<(), String> {
+    let mut previous: Option<RealIdentity<'_>> = None;
+    for state in real_state {
+        let reference = state
+            .real
+            .as_ref()
+            .ok_or("an accepted real state has no real reference")?;
+        let key = reference.key.as_ref().ok_or("an accepted real state has no real key")?;
+        let current: RealIdentity<'_> = (
+            key.destination_address.as_slice(),
+            key.port,
+            reference.incarnation.as_slice(),
+        );
+        if let Some(previous) = previous {
+            match compare_identities(previous, current) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    return Err(format!(
+                        "the accepted export carries two real states for {}; the snapshot is not unambiguous",
+                        identity_text(current)
+                    ));
+                }
+                Ordering::Greater => {
+                    return Err(format!(
+                        "the accepted export lists {} after {}; the real state is not in the fixed order",
+                        identity_text(current),
+                        identity_text(previous)
+                    ));
+                }
+            }
+        }
+        previous = Some(current);
+    }
+    Ok(())
 }
 
 /// Reads a 4- or 16-byte address of an accepted export.
@@ -1294,10 +1452,15 @@ impl VirtualServiceDocument {
     pub fn from_message(vs: pb::VirtualService) -> Result<Self, String> {
         let key = vs.key.ok_or("the accepted virtual service has no key")?;
         let parent = vs.parent.ok_or("the accepted virtual service has no parent")?;
-        let reals = vs.reals.ok_or("the accepted virtual service has no reals")?;
-        let timeouts = vs
-            .session_timeouts
-            .ok_or("the accepted virtual service has no session timeouts")?;
+        // F18: an absent container means every child absent, exactly like `{}`,
+        // so a service with no reals reads back as an empty list.
+        let reals = vs.reals.unwrap_or_default();
+        let timeouts = vs.session_timeouts.unwrap_or_default();
+        // The export re-emits a write document, so a value the writer could
+        // never send must not read back: the identities a status page checks
+        // are the same ones here (F28).
+        name_identity(&parent.name, "accepted parent")?;
+        export_identity("parent incarnation", &parent.incarnation)?;
 
         Ok(Self {
             key: VirtualServiceKeyDocument {
@@ -1314,6 +1477,10 @@ impl VirtualServiceDocument {
                 .into_iter()
                 .map(|real| {
                     let key = real.key.ok_or("an accepted real has no key")?;
+                    address_identity(&key.destination_address, "an accepted real", "address")?;
+                    if key.port.is_some_and(|port| port > u16::MAX.into()) {
+                        return Err("an accepted real carries a port outside 0..65535".to_owned());
+                    }
                     Ok(RealDocument {
                         destination: ip_address("real.destination_address", &key.destination_address)?,
                         port: key.port,
@@ -1410,6 +1577,20 @@ impl ServiceDocument {
     }
 }
 
+/// Checks one returned identity of an accepted export.
+///
+/// F28 gives a returned identity 1..256 bytes; an empty or over-long value is a
+/// page defect, not a document this client re-emits.
+fn export_identity(field: &str, value: &[u8]) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("the accepted export carries an empty {field}"));
+    }
+    if value.len() > 256 {
+        return Err(format!("the accepted export carries a {}-byte {field}", value.len()));
+    }
+    Ok(())
+}
+
 /// The accepted identity of an assembled chain.
 fn accepted_identity(chain: &SnapshotChain) -> Result<AcceptedIdentity, String> {
     let accepted = chain.accepted().ok_or("the snapshot reported no accepted identity")?;
@@ -1440,9 +1621,12 @@ fn render_vs(name: &str, accepted: &AcceptedIdentity, yaml: &str, actual_slots: 
     println!("# actual_slots: {actual_slots}");
     for real in real_state {
         let port = real.port.map(|port| format!(":{port}")).unwrap_or_default();
+        let admin_enabled = real
+            .admin_enabled
+            .map_or_else(|| "-".to_owned(), |enabled| enabled.to_string());
         println!(
-            "# real {}{} incarnation={} configured_weight={} admin_enabled={}",
-            real.destination, port, real.incarnation, real.configured_weight, real.admin_enabled
+            "# real {}{} incarnation={} configured_weight={} admin_enabled={admin_enabled}",
+            real.destination, port, real.incarnation, real.configured_weight
         );
     }
 }
@@ -1471,7 +1655,9 @@ pub(crate) fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Pa
     // an observation such as `actual_slots`, or a misspelt name — is an error,
     // not something to drop, because dropping it would accept a document that
     // means something other than what was written.
-    document::parse::<T>(&content, true).map(|(document, _)| document)
+    document::parse::<T>(&content, true)
+        .map(|(document, _)| document)
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// Client of the v2 service.
@@ -1584,12 +1770,10 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             output::success(action, format_args!("Deleted virtual service {}.", cmd.name));
         }
         Operation::ListVirtualServices(cmd) => {
-            let request = pb::ListVirtualServicesRequest {
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-                parent: parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref())
-                    .map_err(|err| service.invalid(action, err))?,
-            };
+            let request = list_virtual_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
+            // The hint repeats the filter the request carries, so it is read
+            // from the request rather than derived from the flags again.
+            let parent = request.parent.clone();
             log::trace!("list virtual services request: {request:?}");
             let response = service
                 .service
@@ -1598,7 +1782,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            inventory(response.page).map_err(|err| service.invalid(action, err))?;
+            inventory(response.page, parent.as_ref()).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetVirtualService(cmd) => {
             let mut chain = SnapshotChain::new();
@@ -1625,6 +1809,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             let export: VsExport = chain
                 .finish("the virtual service export")
                 .map_err(|err| service.invalid(action, err))?;
+            check_real_state(&export.real_state).map_err(|err| service.invalid(action, err))?;
             let vs = export
                 .vs
                 .ok_or_else(|| service.invalid(action, "the export carries no virtual service".to_owned()))?;
@@ -1632,6 +1817,9 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 return Err(service.invalid(action, format!("the export names {}, not {}", vs.name, cmd.name)));
             }
             let document = VirtualServiceDocument::from_message(vs).map_err(|err| service.invalid(action, err))?;
+            // `real_state` is map-like, so one real identity has one element.
+            // The order and the absence of duplicates are checked above, before
+            // any part of the descriptor is rendered.
             let real_state = export
                 .real_state
                 .iter()
@@ -1669,18 +1857,8 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             );
         }
         Operation::GetVirtualServiceStatus(cmd) => {
-            let incarnation = cmd
-                .incarnation
-                .as_deref()
-                .map(|incarnation| decode_bytes("incarnation", incarnation))
-                .transpose()
-                .map_err(|err| service.invalid(action, err))?;
-            let request = pb::GetVirtualServiceStatusRequest {
-                name: cmd.name.clone(),
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-                incarnation: incarnation.clone(),
-            };
+            let request = virtual_service_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
+            let incarnation = request.incarnation.clone();
             log::trace!("get virtual service status request: {request:?}");
             let response = service
                 .service
@@ -1710,11 +1888,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             accepted(action, response.accepted);
         }
         Operation::ListSessions(cmd) => {
-            let request = pb::ListSessionsRequest {
-                name: cmd.name.clone(),
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-            };
+            let request = sessions_request(&cmd).map_err(|err| service.invalid(action, err))?;
             log::trace!("list sessions request: {request:?}");
             let response = service
                 .service
@@ -1784,10 +1958,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             output::success(action, format_args!("Deleted module configuration {}.", cmd.name));
         }
         Operation::ListModuleConfigs(cmd) => {
-            let request = pb::ListModuleConfigsRequest {
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-            };
+            let request = list_module_configs_request(&cmd).map_err(|err| service.invalid(action, err))?;
             log::trace!("list module configs request: {request:?}");
             let response = service
                 .service
@@ -1796,7 +1967,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            inventory(response.page).map_err(|err| service.invalid(action, err))?;
+            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetModuleConfig(cmd) => {
             let mut chain = SnapshotChain::new();
@@ -1844,11 +2015,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             );
         }
         Operation::GetModuleConfigStatus(cmd) => {
-            let request = pb::GetModuleConfigStatusRequest {
-                name: cmd.name.clone(),
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-            };
+            let request = module_config_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
             log::trace!("get module config status request: {request:?}");
             let response = service
                 .service
@@ -1970,10 +2137,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             output::success(action, format_args!("Deleted service {}.", cmd.name));
         }
         Operation::ListServices(cmd) => {
-            let request = pb::ListServicesRequest {
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-            };
+            let request = list_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
             log::trace!("list services request: {request:?}");
             let response = service
                 .service
@@ -1982,7 +2146,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
-            inventory(response.page).map_err(|err| service.invalid(action, err))?;
+            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetService(cmd) => {
             let mut chain = SnapshotChain::new();
@@ -2030,11 +2194,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             );
         }
         Operation::GetServiceStatus(cmd) => {
-            let request = pb::GetServiceStatusRequest {
-                name: cmd.name.clone(),
-                cursor: cursor(&cmd.cursor).map_err(|err| service.invalid(action, err))?,
-                limit: cmd.limit,
-            };
+            let request = service_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
             log::trace!("get service status request: {request:?}");
             let response = service
                 .service
@@ -2051,9 +2211,17 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
 }
 
 /// Decodes an optional continuation; an absent flag starts the listing.
-fn cursor(value: &Option<String>) -> Result<Vec<u8>, String> {
+pub(crate) fn cursor(value: &Option<String>) -> Result<Vec<u8>, String> {
     match value {
-        Some(value) => decode_bytes("cursor", value),
+        Some(value) => {
+            let cursor = decode_bytes("cursor", value)?;
+            // A scripted variable that was never set decodes to nothing; taking
+            // that as "start" would silently re-read the first page forever.
+            if cursor.is_empty() {
+                return Err("the cursor is empty; omit the flag to start from the first page".to_owned());
+            }
+            Ok(cursor)
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -2073,41 +2241,155 @@ fn accepted(action: &'static str, accepted: Option<pb::AcceptedVersion>) {
 }
 
 #[derive(serde::Serialize)]
-struct InventoryRow<'a> {
-    name: &'a str,
-    incarnation: String,
+pub(crate) struct InventoryRow<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) incarnation: String,
 }
 
-fn inventory(page: Option<pb::InventoryPage>) -> Result<(), String> {
+/// Prints the continuation instruction for a truncated page.
+///
+/// Unlike the empty-result notes, the rows of this page are already on stdout
+/// and the instruction is the only channel carrying the next cursor.
+/// `output::empty` drops it for a serializing backend and for a non-terminal
+/// stdout, which would leave `--format json` and a scripted reader with no way
+/// to ask for page two, so the note is written directly to stderr.
+fn continuation_hint(hint: &str) {
+    eprintln!("    hint: {}", output::dim(hint));
+}
+
+pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::ObjectRef>) -> Result<(), String> {
     let Some(page) = page else {
-        output::empty(format_args!("no page returned"));
-        return Ok(());
+        return Err("the object inventory response carries no page".to_owned());
     };
     let continuation = continuation(page.complete, &page.next_cursor, "object")?;
+    // Every member is checked before the first row is written, so a page with
+    // one unusable identity is refused instead of half-shown.
+    let members = inventory_rows(&page)?;
     let mut rows = output::rows(
         || println!("NAME\tINCARNATION"),
         |row: &InventoryRow| println!("{}\t{}", row.name, row.incarnation),
     );
-    for member in &page.members {
-        rows.push(&InventoryRow {
-            name: &member.name,
-            incarnation: encode_bytes(&member.incarnation),
-        });
+    for row in &members {
+        rows.push(row);
     }
     rows.finish(format_args!("no objects"));
     if let Some(cursor) = continuation {
-        output::empty(format_args!("{}", list_hint("object", &cursor)));
+        continuation_hint(&inventory_hint(&cursor, parent));
     }
     Ok(())
 }
 
+/// Builds the session-page request, holding its name to F01 first.
+pub(crate) fn sessions_request(cmd: &SessionsCmd) -> Result<pb::ListSessionsRequest, String> {
+    request_name("name", &cmd.name)?;
+    Ok(pb::ListSessionsRequest {
+        name: cmd.name.clone(),
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+    })
+}
+
+/// Builds the publication-status request of a module configuration, holding its
+/// name to F01 first.
+pub(crate) fn module_config_status_request(
+    cmd: &ModuleConfigStatusCmd,
+) -> Result<pb::GetModuleConfigStatusRequest, String> {
+    request_name("name", &cmd.name)?;
+    Ok(pb::GetModuleConfigStatusRequest {
+        name: cmd.name.clone(),
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+    })
+}
+
+/// Builds the publication-status request of a service, holding its name to F01
+/// first.
+pub(crate) fn service_status_request(cmd: &ServiceStatusCmd) -> Result<pb::GetServiceStatusRequest, String> {
+    request_name("name", &cmd.name)?;
+    Ok(pb::GetServiceStatusRequest {
+        name: cmd.name.clone(),
+        cursor: cursor(&cmd.cursor)?,
+        limit: cmd.limit,
+    })
+}
+
+/// Checks a name the request puts on the wire.
+///
+/// The server holds a request name to the same F01 domain, so an unusable one
+/// is refused here as invalid input rather than answered as a page about an
+/// object that never existed. A name with a space or a newline also never
+/// reaches a hint line.
+pub(crate) fn request_name(flag: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("--{flag} must not be empty"));
+    }
+    if value.len() > 255 {
+        return Err(format!("--{flag} must be at most 255 bytes, not {}", value.len()));
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("--{flag} must be within [A-Za-z0-9_.-]"));
+    }
+    Ok(())
+}
+
+/// Checks one F01 name: 1..255 ASCII bytes of `[A-Za-z0-9_.-]`.
+///
+/// A name is an exact identifier, so a control byte, a space or a non-ASCII
+/// character is a malformed response rather than something to print; a control
+/// byte would otherwise forge a table row or a `key=value` line.
+pub(crate) fn name_identity(name: &str, what: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("the {what} carries an empty name"));
+    }
+    if name.len() > 255 {
+        return Err(format!("the {what} carries a {}-byte name", name.len()));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("the {what} carries a name outside [A-Za-z0-9_.-]"));
+    }
+    Ok(())
+}
+
+/// Builds the rows of an inventory page, refusing a page whose members do not
+/// carry the identities F01 and F41 require.
+///
+/// It runs as a pre-pass: the caller prints only after every member passed, so
+/// an unusable identity cannot reach the table as a blank column.
+pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRow<'_>>, String> {
+    page.members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let position = index + 1;
+            name_identity(&member.name, &format!("inventory page at position {position}"))?;
+            page_identity(
+                &format!("object {position} incarnation"),
+                &member.incarnation,
+                "inventory",
+            )?;
+            Ok(InventoryRow {
+                name: &member.name,
+                incarnation: encode_bytes(&member.incarnation),
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result<(), String> {
     let Some(page) = page else {
-        output::empty(format_args!("no page returned"));
-        return Ok(());
+        return Err("the session response carries no page".to_owned());
     };
     session_page_identity(&page, requested)?;
     let continuation = continuation(page.complete, &page.next_cursor, "session")?;
+    // Every record is checked before the first row is written, so a page with
+    // one unusable record is refused instead of half-shown.
+    let records = session_rows(&page)?;
     let clock = session_clock(&page);
     let mut rows = output::rows(
         || {
@@ -2119,14 +2401,22 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
         },
         |row: &SessionRow| println!("{}", session_row_text(row)),
     );
-    for record in &page.records {
-        rows.push(&session_row(record));
+    for row in &records {
+        rows.push(row);
     }
     rows.finish(format_args!("no sessions; {clock}"));
     if let Some(cursor) = continuation {
-        output::empty(format_args!("{}", list_hint("session", &cursor)));
+        continuation_hint(&session_hint(&cursor, requested));
     }
     Ok(())
+}
+
+/// Composes the continuation hint of a session page.
+///
+/// The service name is required by the rerun as much as the cursor is, so the
+/// hint names both.
+pub(crate) fn session_hint(cursor: &str, requested: &str) -> String {
+    format!("{} --name={requested}", list_hint("session", cursor))
 }
 
 /// Checks that a page can be continued as it claims and returns its canonical
@@ -2146,15 +2436,15 @@ pub(crate) fn continuation(complete: bool, next_cursor: &[u8], page: &str) -> Re
 ///
 /// It runs before anything is printed, so a page for another object is refused
 /// rather than rendered as the answer to this request.
-pub(crate) fn page_object(
-    reference: Option<&pb::ObjectRef>,
+pub(crate) fn page_object<'a>(
+    reference: Option<&'a pb::ObjectRef>,
     requested: &str,
     requested_incarnation: Option<&[u8]>,
     page: &str,
-) -> Result<(), String> {
+) -> Result<&'a pb::ObjectRef, String> {
     let reference = reference.ok_or_else(|| format!("the {page} page carries no object identity"))?;
     if reference.name != requested {
-        return Err(format!("the {page} page names {}, not {requested}", reference.name));
+        return Err(format!("the {page} page names another object than {requested}"));
     }
     page_identity("object incarnation", &reference.incarnation, page)?;
     if let Some(requested) = requested_incarnation
@@ -2164,7 +2454,7 @@ pub(crate) fn page_object(
             "the {page} page carries another incarnation than the one requested"
         ));
     }
-    Ok(())
+    Ok(reference)
 }
 
 /// Checks one opaque response identity against the contract's 1..256 domain.
@@ -2176,7 +2466,10 @@ fn page_identity(name: &str, value: &[u8], page: &str) -> Result<(), String> {
         return Err(format!("the {page} page carries an empty {name}"));
     }
     if value.len() > 256 {
-        return Err(format!("the {page} page carries a {name} of {} bytes", value.len()));
+        return Err(format!(
+            "the {page} page carries an over-long {name} of {} bytes",
+            value.len()
+        ));
     }
     Ok(())
 }
@@ -2190,19 +2483,179 @@ pub(crate) fn session_page_identity(page: &pb::SessionPage, requested: &str) -> 
     Ok(())
 }
 
+/// Composes the continuation hint of the inventory.
+///
+/// A filtered page continues under the same parent, so the hint repeats the
+/// exact filter: a bare rerun would silently become unfiltered, and the
+/// incarnation is an opaque value the operator does not keep by hand. Values
+/// are glued with `=`, because F01 allows a name that starts with `-` and the
+/// space form would then be read as a flag.
+pub(crate) fn inventory_hint(cursor: &str, parent: Option<&pb::ObjectRef>) -> String {
+    let filter = parent.map_or_else(String::new, |parent| {
+        format!(
+            " --parent={} --parent-incarnation={}",
+            parent.name,
+            encode_bytes(&parent.incarnation)
+        )
+    });
+    format!("{}{filter}", list_hint("object", cursor))
+}
+
 /// Composes the continuation hint of a list page.
 pub(crate) fn list_hint(what: &str, cursor: &str) -> String {
-    format!("more {what}s available: rerun with --cursor {cursor}")
+    format!("more {what}s available: rerun with --cursor={cursor}")
 }
 
 /// Returns the continuation hint of a status page, refusing a page that cannot
 /// be continued as it claims.
-pub(crate) fn status_continuation(end: Option<&pb::PageEnd>) -> Result<Option<String>, String> {
-    let Some(end) = end else {
-        return Ok(None);
+///
+/// The page end is required. A page that does not state whether it is complete
+/// is neither complete nor continuable, so the CLI refuses it instead of
+/// choosing one of the two.
+pub(crate) fn status_continuation(
+    end: &pb::PageEnd,
+    name: &str,
+    incarnation: Option<&[u8]>,
+) -> Result<Option<String>, String> {
+    Ok(continuation(end.complete, &end.next_cursor, "status")?.map(|cursor| status_hint(&cursor, name, incarnation)))
+}
+
+/// Tells whether the page reports pending cleanup of the pinned incarnation.
+///
+/// All three signals together, and no one of them alone:
+/// - the request pinned an incarnation, and `page_object` has already compared
+///   the page's own incarnation with it; a pin identifies the object, not the
+///   fact that it is gone;
+/// - the cleanup observation is `AVAILABLE`, so the group can be read at all;
+/// - the phase is a pending-cleanup phase. `UNSPECIFIED` states no work, and an
+///   `AVAILABLE` group with an unstated phase still admits a live page, so it
+///   cannot carry the absent token of a deleted incarnation.
+///
+/// The same predicate answers both questions the page raises: an empty accepted
+/// token is allowed only here, and only here is the page about an incarnation
+/// with no live runtime, so its slot counts are wire defaults. The phase only
+/// selects this rule; it is not a reading of the caller's context.
+pub(crate) fn retained_cleanup(page: &pb::VsStatusPage, requested_incarnation: Option<&[u8]>) -> bool {
+    if requested_incarnation.is_none() {
+        return false;
+    }
+    page.vs_state
+        .as_ref()
+        .and_then(|state| state.cleanup.as_ref())
+        .is_some_and(|cleanup| {
+            // The naming function is the one list of pending phases: the
+            // predicate and the rendered line cannot drift apart.
+            cleanup.availability == pb::Availability::Available as i32 && cleanup_phase_name(cleanup.phase).is_some()
+        })
+}
+
+/// Renders the runtime observation of a status page.
+///
+/// Section 6 forbids fabricating zeros. A page that carries no runtime state
+/// observed nothing; an empty readiness list observed no component, because the
+/// wire has no way to say "zero components"; and a page that is the pending
+/// cleanup of a pinned incarnation reports retained work rather than a live
+/// runtime, so its slot counts are wire defaults rather than observations. What
+/// a page does report stays as it is, zero included.
+pub(crate) fn runtime_text(state: Option<&pb::VsRuntime>, retained: bool) -> String {
+    let Some(state) = state else {
+        return "readiness=- front_slots=- back_slots=-".to_owned();
     };
-    Ok(continuation(end.complete, &end.next_cursor, "status")?
-        .map(|cursor| format!("more available: rerun with --cursor {cursor}")))
+    // A pinned page that reports pending cleanup carries no live runtime: every
+    // slot count and every readiness group it carries is a wire default, not an
+    // observation. The pin is part of the signal, so an unpinned page keeps its
+    // numbers even when its cleanup group names a pending phase; a page that
+    // also carries a token is not exempt, and the token itself is checked by
+    // the caller.
+    if retained {
+        return "readiness=- front_slots=- back_slots=-".to_owned();
+    }
+    let readiness = if state.readiness.is_empty() {
+        "-".to_owned()
+    } else {
+        state.readiness.len().to_string()
+    };
+    let front = state.front_slots.to_string();
+    let back = state
+        .back_slots
+        .map_or_else(|| "-".to_owned(), |slots| slots.to_string());
+    format!("readiness={readiness} front_slots={front} back_slots={back}")
+}
+
+/// Renders one observed policy publication.
+///
+/// The field has no presence on the wire, so an empty value reports that no
+/// observation was made. It is never replaced with the accepted token: the two
+/// answer different questions.
+pub(crate) fn publication_text(publication: &[u8]) -> String {
+    if publication.is_empty() {
+        "-".to_owned()
+    } else {
+        encode_bytes(publication)
+    }
+}
+
+/// Renders the cleanup observation of a status page.
+///
+/// The cleanup group is an observation like the readiness groups: its
+/// availability is printed either way, but its phase and typed value only when
+/// the group is available. An unavailable group reports no phase, no retained
+/// size and no provenance, so the wire defaults are not printed as if they were
+/// observed. The phase is printed whether or not the request pinned an
+/// incarnation: it describes the group, not the caller's context.
+/// `retained_bytes` is optional on the wire, so an explicit zero and an absent
+/// value say different things; provenance uses the same opaque-bytes form as
+/// every other byte field.
+pub(crate) fn cleanup_text(state: Option<&pb::VsRuntime>) -> String {
+    let Some(cleanup) = state.and_then(|state| state.cleanup.as_ref()) else {
+        return "cleanup=- cleanup_phase=- retained_bytes=- provenance=-".to_owned();
+    };
+    let availability = availability_name(cleanup.availability);
+    if cleanup.availability != pb::Availability::Available as i32 {
+        return format!("cleanup={availability} cleanup_phase=- retained_bytes=- provenance=-");
+    }
+    let retained = cleanup
+        .retained_bytes
+        .map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
+    format!(
+        "cleanup={availability} cleanup_phase={} retained_bytes={retained} provenance={}",
+        cleanup_phase_name(cleanup.phase).unwrap_or("-"),
+        encode_bytes(&cleanup.provenance)
+    )
+}
+
+/// Names one pending cleanup phase. Section 6 requires the surface to tell the
+/// three waits apart; an unnamed or unknown phase is not one of them, so it has
+/// no name to print.
+fn cleanup_phase_name(phase: i32) -> Option<&'static str> {
+    match pb::CleanupPhase::try_from(phase) {
+        Ok(pb::CleanupPhase::Expiry) => Some("expiry"),
+        Ok(pb::CleanupPhase::ReaderSafety) => Some("reader-safety"),
+        Ok(pb::CleanupPhase::Reclamation) => Some("reclamation"),
+        _ => None,
+    }
+}
+
+fn availability_name(availability: i32) -> &'static str {
+    match pb::Availability::try_from(availability) {
+        Ok(pb::Availability::Available) => "available",
+        Ok(pb::Availability::Unavailable) => "unavailable",
+        Ok(pb::Availability::NotApplicable) => "not-applicable",
+        _ => "unspecified",
+    }
+}
+
+/// Composes the continuation hint of a status page.
+///
+/// The rerun has to name the object, and it has to keep a pinned incarnation:
+/// without the pin the same command answers about the current incarnation,
+/// which is not the page the operator was reading. Values are glued with `=`,
+/// because F01 allows a name that starts with `-`.
+pub(crate) fn status_hint(cursor: &str, name: &str, incarnation: Option<&[u8]>) -> String {
+    let pin = incarnation.map_or_else(String::new, |incarnation| {
+        format!(" --incarnation={}", encode_bytes(incarnation))
+    });
+    format!("more available: rerun with --cursor={cursor} --name={name}{pin}")
 }
 
 /// Renders a session port, keeping a portless session apart from port zero.
@@ -2231,6 +2684,95 @@ pub(crate) fn session_clock(page: &pb::SessionPage) -> String {
         page.now_ms,
         encode_bytes(&page.clock_domain)
     )
+}
+
+/// Builds the rows of a session page, refusing a page whose records do not
+/// carry the identities F33 requires.
+///
+/// It runs as a pre-pass: the caller prints only after every record passed, so
+/// a page with one bad record produces no rows at all.
+pub(crate) fn session_rows(page: &pb::SessionPage) -> Result<Vec<SessionRow>, String> {
+    page.records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            session_record_identity(record, index + 1)?;
+            Ok(session_row(record))
+        })
+        .collect()
+}
+
+/// Checks one record against the finite types F33 requires: the flow key and
+/// its 4- or 16-byte addresses, the stored real key and incarnation, the layer
+/// identity and the layer role.
+///
+/// Nothing here is reconstructed from a current lookup or defaulted: a record
+/// that lacks any of it is an invalid response, not a row with blanks.
+pub(crate) fn session_record_identity(record: &pb::SessionRecord, number: usize) -> Result<(), String> {
+    let key = record
+        .key
+        .as_ref()
+        .ok_or_else(|| format!("record {number} carries no flow key"))?;
+    match pb::Transport::try_from(key.protocol) {
+        Ok(pb::Transport::Tcp) | Ok(pb::Transport::Udp) => {}
+        _ => return Err(format!("record {number} carries no TCP or UDP transport")),
+    }
+    address_identity(&key.client, &format!("record {number}"), "client address")?;
+    address_identity(&key.vip, &format!("record {number}"), "virtual address")?;
+    if key.client.len() != key.vip.len() {
+        return Err(format!("record {number} mixes address families"));
+    }
+    if key.client_port.is_some() != key.vip_port.is_some() {
+        return Err(format!("record {number} carries one transport port without the other"));
+    }
+    // F02/F03: a port is a 16-bit value, so a wider one is a malformed record
+    // rather than a port the dataplane could have seen.
+    for port in [key.client_port, key.vip_port].into_iter().flatten() {
+        if port > u16::MAX.into() {
+            return Err(format!("record {number} carries a port outside 0..65535"));
+        }
+    }
+
+    let real = record
+        .real
+        .as_ref()
+        .ok_or_else(|| format!("record {number} carries no real"))?;
+    let real_key = real
+        .key
+        .as_ref()
+        .ok_or_else(|| format!("record {number} carries no real key"))?;
+    // The real is the outer destination, so its family is independent of the
+    // inner flow: an IPv6 real behind an IPv4 VIP is a supported configuration.
+    address_identity(
+        &real_key.destination_address,
+        &format!("record {number}"),
+        "real address",
+    )?;
+    if real_key.port.is_some_and(|port| port > u16::MAX.into()) {
+        return Err(format!("record {number} carries a real port outside 0..65535"));
+    }
+    page_identity(
+        &format!("record {number} real incarnation"),
+        &real.incarnation,
+        "session",
+    )?;
+
+    page_identity(&format!("record {number} layer identity"), &record.layer_id, "session")?;
+    match pb::LayerRole::try_from(record.layer_role) {
+        Ok(pb::LayerRole::Front) | Ok(pb::LayerRole::Back) => Ok(()),
+        _ => Err(format!("record {number} carries no front or back layer role")),
+    }
+}
+
+/// Checks an address width, naming the thing it belongs to.
+///
+/// `subject` is the operator-facing noun phrase ("record 2", "real group 1"),
+/// so a session row and a status-page group do not borrow each other's words.
+fn address_identity(value: &[u8], subject: &str, name: &str) -> Result<(), String> {
+    match value.len() {
+        4 | 16 => Ok(()),
+        length => Err(format!("{subject} carries a {length}-byte {name}")),
+    }
 }
 
 pub(crate) fn session_row(record: &pb::SessionRecord) -> SessionRow {
@@ -2277,34 +2819,98 @@ pub(crate) fn virtual_service_status(
     requested_incarnation: Option<&[u8]>,
 ) -> Result<(), String> {
     let Some(page) = page else {
-        output::empty(format_args!("no page returned"));
-        return Ok(());
+        return Err("the virtual service status response carries no page".to_owned());
     };
-    page_object(
+    let object = page_object(
         page.vs.as_ref(),
         requested,
         requested_incarnation,
         "virtual service status",
     )?;
-    let continuation = status_continuation(page.end.as_ref())?;
+    // A retained-cleanup page has no accepted configuration left, so its token
+    // may be empty; every other page must carry a valid one, and a token that
+    // is present is checked even here. An empty token without an established
+    // deleted context is refused before any output: the response cannot tell a
+    // deleted virtual service from a live one whose token is missing.
+    let retained = retained_cleanup(&page, requested_incarnation);
+    if page.accepted_token.is_empty() {
+        if !retained {
+            return Err(if requested_incarnation.is_some() {
+                "the page context is not established: a deleted virtual service and a live one \
+                 whose token is missing read the same"
+                    .to_owned()
+            } else {
+                "the virtual service status page carries an empty accepted token".to_owned()
+            });
+        }
+    } else {
+        page_identity("accepted token", &page.accepted_token, "virtual service status")?;
+    }
+    // F40 and O16: every virtual service has exactly one immutable parent, and
+    // a status page identifies the parent incarnation separately from the VS
+    // context. That holds for a retained-cleanup page too, where the publisher
+    // takes the historical pair from the cleanup anchor rather than looking the
+    // parent up by its current name. So an absent parent is as invalid as an
+    // unnamed one, on every page.
+    let parent = page
+        .parent
+        .as_ref()
+        .ok_or("the virtual service status page carries no parent")?;
+    name_identity(&parent.name, "virtual service status page parent")?;
+    page_identity("parent incarnation", &parent.incarnation, "virtual service status")?;
+    // O16 requires the page to distinguish the three contexts it reports: the
+    // VS incarnation and the parent incarnation are taken from the page that
+    // passed the checks above, never from the request or a later lookup, so a
+    // retained page still names the deleted incarnation and its historical
+    // parent. The observed policy publication is a page-level observation and
+    // has no presence on the wire, so an empty value is reported as absent
+    // rather than replaced with another identity from the same line.
+    //
+    // O16: each returned real group carries its full key and incarnation. The
+    // list may be empty, but a group that is present must be whole.
+    for (index, real) in page.reals.iter().enumerate() {
+        let number = index + 1;
+        let reference = real
+            .real
+            .as_ref()
+            .ok_or_else(|| format!("real group {number} carries no identity"))?;
+        let key = reference
+            .key
+            .as_ref()
+            .ok_or_else(|| format!("real group {number} carries no key"))?;
+        address_identity(&key.destination_address, &format!("real group {number}"), "address")?;
+        if key.port.is_some_and(|port| port > u16::MAX.into()) {
+            return Err(format!("real group {number} carries a port outside 0..65535"));
+        }
+        page_identity(
+            &format!("real group {number} incarnation"),
+            &reference.incarnation,
+            "virtual service status",
+        )?;
+    }
+    let end = page
+        .end
+        .as_ref()
+        .ok_or("the virtual service status page carries no page end")?;
+    let continuation = status_continuation(end, requested, requested_incarnation)?;
     output::success(
         action,
         format_args!(
-            "accepted_token={} parent={} reals={} readiness={} front_slots={} back_slots={} complete={}",
+            "accepted_token={} vs_incarnation={} parent={} parent_incarnation={} \
+             observed_policy_publication={} reals={} {} {} complete={}",
             encode_bytes(&page.accepted_token),
-            page.parent
-                .as_ref()
-                .map(|parent| parent.name.as_str())
-                .unwrap_or_default(),
+            encode_bytes(&object.incarnation),
+            parent.name,
+            encode_bytes(&parent.incarnation),
+            publication_text(&page.observed_policy_publication),
             page.reals.len(),
-            page.vs_state.as_ref().map(|state| state.readiness.len()).unwrap_or(0),
-            page.vs_state.as_ref().map(|state| state.front_slots).unwrap_or(0),
-            page.vs_state.as_ref().and_then(|state| state.back_slots).unwrap_or(0),
-            page.end.as_ref().map(|end| end.complete).unwrap_or(false),
+            runtime_text(page.vs_state.as_ref(), retained),
+            cleanup_text(page.vs_state.as_ref()),
+            end.complete,
         ),
     );
     if let Some(hint) = continuation {
-        output::empty(format_args!("{hint}"));
+        continuation_hint(&hint);
     }
     Ok(())
 }
@@ -2315,29 +2921,38 @@ pub(crate) fn publication_status(
     requested: &str,
 ) -> Result<(), String> {
     let Some(page) = page else {
-        output::empty(format_args!("no page returned"));
-        return Ok(());
+        return Err("the publication status response carries no page".to_owned());
     };
-    page_object(page.object.as_ref(), requested, None, "publication status")?;
-    let continuation = status_continuation(page.end.as_ref())?;
+    let object = page_object(page.object.as_ref(), requested, None, "publication status")?;
+    page_identity("accepted token", &page.accepted_token, "publication status")?;
+    // O17 returns the target publication separately from the adoption state, so
+    // every publication page names one, including a NOT_APPLICABLE page whose
+    // cohort is empty. The contract states no width for a publication identity,
+    // so only its presence is checked: an invented bound would refuse a valid
+    // page.
+    if page.target_publication.is_empty() {
+        return Err("the publication status page carries no target publication".to_owned());
+    }
+    let end = page
+        .end
+        .as_ref()
+        .ok_or("the publication status page carries no page end")?;
+    let continuation = status_continuation(end, requested, None)?;
     output::success(
         action,
         format_args!(
             "object={} accepted_token={} target_publication={} adoption={} workers={} groups={} complete={}",
-            page.object
-                .as_ref()
-                .map(|object| object.name.as_str())
-                .unwrap_or_default(),
+            object.name,
             encode_bytes(&page.accepted_token),
             encode_bytes(&page.target_publication),
             adoption_name(page.adoption),
             page.workers.len(),
             page.groups.len(),
-            page.end.as_ref().map(|end| end.complete).unwrap_or(false),
+            end.complete,
         ),
     );
     if let Some(hint) = continuation {
-        output::empty(format_args!("{hint}"));
+        continuation_hint(&hint);
     }
     Ok(())
 }

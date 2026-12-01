@@ -658,9 +658,10 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
+          go run ./lab/scenarios/fixtures/generate.go -check
           trap 'go run ./cmd/yanet-lab down || true' EXIT
           go run ./cmd/yanet-lab up
-          for scenario in forward-route decap nat64; do
+          for scenario in forward-route decap nat64 l3b-options; do
             go run ./cmd/yanet-lab reset
             go run ./cmd/yanet-lab scenario run "$scenario"
           done

@@ -545,26 +545,19 @@ acl_handle_packets(
 				for (uint64_t action_idx = 0;
 				     action_idx < target->action_count;
 				     ++action_idx) {
-					switch (target->actions[action_idx]) {
-					case ACTION_ALLOW: {
-						allow = true;
-						goto apply;
-					}
-					case ACTION_DENY: {
-						goto apply;
-					}
-					case ACTION_COUNT: {
-						uint64_t *counters = counter_handle_get_value(
+					uint64_t *counters=NULL;
+					if (target->actions[action_idx]==ACTION_COUNT) {
+						counters = counter_handle_get_value(
 							ADDR_OF_NONNULL(
 								prepared->rules_handles +
 								target->counter_id
 							)
 						);
-						counters[0] += 1;
-						counters[1] += pkt_len;
-
-						break;
 					}
+					int verdict=acl_run_stateless(target,&action_idx,counters,pkt_len);
+					if (verdict>=0) {allow=verdict==ACTION_ALLOW;goto apply;}
+					if (action_idx==target->action_count) break;
+					switch (target->actions[action_idx]) {
 					case ACTION_CREATE_STATE: {
 						// A non-initial fragment has
 						// no transport header to

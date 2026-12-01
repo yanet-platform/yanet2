@@ -1,4 +1,5 @@
 #include "assert.h"
+#include "assignment_manifest.h"
 #include "config.h"
 #include "lib/dataplane/packet/packet.h"
 
@@ -6,6 +7,8 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "yanet_build_config.h" // MBUF_MAX_SIZE
 
@@ -711,6 +714,65 @@ test_worker_forms_equivalent(void) {
 	dataplane_config_free(flat_config);
 }
 
+// Verifies that effective nested assignments have one exact v1 manifest.
+static void
+test_worker_assignment_manifest_prefix(void) {
+	const char yaml[] = "dataplane:\n"
+			    "  devices:\n"
+			    "    - port_name: eth0\n"
+			    "      workers:\n"
+			    "        - core_id: 3\n"
+			    "          instance_id: 1\n"
+			    "        - core_id: 4\n";
+	const uint8_t expected[] = {
+		76, 51, 66, 87, 68, 65, 49, 0, 0, 0, 0, 104,
+		0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 1,
+		0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+		0, 0, 0, 1, 0, 4, 0, 0, 0, 0, 0, 1,
+		0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0,
+	};
+	struct dataplane_config *config = NULL;
+	assert(parse_yaml(yaml, &config) == 0);
+	uint8_t *prefix = NULL;
+	uint32_t prefix_bytes = 0;
+	assert(dataplane_config_encode_worker_assignment_manifest_prefix(
+		       config, &prefix, &prefix_bytes
+	       ) == 0);
+	assert(prefix_bytes == sizeof(expected));
+	assert(memcmp(prefix, expected, sizeof(expected)) == 0);
+	static const uint8_t expected_digest[32] = {
+		0xd3, 0xe1, 0x63, 0x90,
+		0xea, 0x2c, 0x7b, 0xae,
+		0xf9, 0x56, 0x7e, 0x8c,
+		0xf1, 0xcd, 0x29, 0x6d,
+		0xdc, 0x0f, 0x68, 0x71,
+		0xba, 0x99, 0x4a, 0x38,
+		0xe3, 0x95, 0xce, 0xb7,
+		0x00, 0xcb, 0x63, 0x90,
+	};
+	const int descriptor = memfd_create(
+		"dataplane-assignment-manifest", MFD_ALLOW_SEALING
+	);
+	assert(descriptor >= 0);
+	assert(write(descriptor, prefix, prefix_bytes) ==
+	       (ssize_t)prefix_bytes);
+	assert(write(descriptor, expected_digest, sizeof(expected_digest)) ==
+	       (ssize_t)sizeof(expected_digest));
+	assert(fcntl(descriptor,
+		     F_ADD_SEALS,
+		     F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE |
+			     F_SEAL_SEAL) == 0);
+	uint8_t digest[32];
+	assert(dataplane_worker_assignment_manifest_match(
+		       config, descriptor, digest
+	       ) == 0);
+	assert(memcmp(digest, expected_digest, sizeof(digest)) == 0);
+	assert(close(descriptor) == 0);
+	free(prefix);
+	dataplane_config_free(config);
+}
+
 // Verifies that a device may declare its queues through exactly one shape.
 static void
 test_queue_declarations_rejected(void) {
@@ -1070,6 +1132,7 @@ main(int argc, char **argv) {
 	test_queues_list_form();
 	test_assignment_weights();
 	test_worker_forms_equivalent();
+	test_worker_assignment_manifest_prefix();
 	test_queue_declarations_rejected();
 	test_assignments_rejected();
 

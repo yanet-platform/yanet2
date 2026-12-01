@@ -27,6 +27,7 @@ tabled = { workspace = true, features = ["derive"] }
 ync-build.workspace = true
 
 [dev-dependencies]
+http-body = "1"
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "time"] }

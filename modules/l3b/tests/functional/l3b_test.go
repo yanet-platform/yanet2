@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,12 +216,16 @@ func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
 	require.Len(t, result.Output, packetCount, "non-TCP/UDP packets must be forwarded")
 }
 
-// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
-// or unsupported packet headers drop before classification, while exhausted
-// source routes, EOL padding, and atomic fragments remain admissible.
-func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
-	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+// l3bAdmissionCase is one row of the admission table.
+type l3bAdmissionCase struct {
+	name  string
+	frame []byte
+	drop  bool
+}
+
+// l3bAdmissionCases builds the admission table: the IPv4 option cases of
+// every option type and the IPv6 extension cases.
+func l3bAdmissionCases() []l3bAdmissionCase {
 	ipv4Echo := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
 	ipv6Echo := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
 	fragment := func(flags uint16) l3bIPv6Extension {
@@ -234,13 +240,48 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 	optionsHeader := make([]byte, 8)
 	repeatedHBH := make([]byte, 8)
 	ah := make([]byte, 12)
-	cases := []struct {
-		name  string
-		frame []byte
-		drop  bool
-	}{
+	return []l3bAdmissionCase{
 		{"remaining-LSRR", withIPv4Options(ipv4Echo, []byte{131, 7, 4, 1, 2, 3, 4, 0}), true},
+		{"remaining-LSRR-len11-ptr4", withIPv4Options(ipv4Echo, []byte{131, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
+		{"remaining-LSRR-len11-ptr8", withIPv4Options(ipv4Echo, []byte{131, 11, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
+		{"remaining-SSRR-len11-ptr4", withIPv4Options(ipv4Echo, []byte{137, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
+		{"remaining-SSRR-len11-ptr8", withIPv4Options(ipv4Echo, []byte{137, 11, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
 		{"malformed-visited-SSRR", withIPv4Options(ipv4Echo, []byte{137, 7, 5, 1, 2, 3, 4, 0}), true},
+		{"malformed-pointer-3", withIPv4Options(ipv4Echo, []byte{131, 11, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
+		{"misaligned-pointer-5-len11", withIPv4Options(ipv4Echo, []byte{131, 11, 5, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
+		{"short-option-len4-pointer-5", withIPv4Options(ipv4Echo, []byte{131, 4, 5, 0, 1, 1, 1, 0}), true},
+		{"option-length-overhang", withIPv4Options(ipv4Echo, []byte{131, 20, 4, 1, 2, 3, 4, 0}), true},
+		{"exhausted-LSRR-len11-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
+		{"record-route-control", withIPv4Options(ipv4Echo, []byte{7, 7, 4, 0, 0, 0, 0, 0}), false},
+		{"timestamp-control", withIPv4Options(ipv4Echo, []byte{68, 4, 0, 0, 1, 1, 1, 0}), false},
+		// The Record Route and Internet Timestamp cases stay opaque: the
+		// contract leaves their handling unchanged, so only the general
+		// option framing applies to them. The per-type minimum length of
+		// these two types is not enforced (an open decision item).
+		//
+		// The set covers both geometries and the length boundaries of each
+		// type, and the option areas are the same bytes the lab fixtures
+		// carry. A trailing byte drops the packet because the scanner
+		// finds no length octet left to read, which holds while the stray
+		// octet is neither an end-of-list nor a no-op octet.
+		{"record-route-len3-control", withIPv4Options(ipv4Echo, []byte{7, 3, 4, 0}), false},
+		{"record-route-len11-control", withIPv4Options(ipv4Echo, []byte{7, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
+		{"record-route-len39-control", withIPv4Options(ipv4Echo, []byte{7, 39, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 0}), false},
+		{"record-route-len2-control", withIPv4Options(ipv4Echo, []byte{7, 2, 0, 0}), false},
+		{"record-route-len10-control", withIPv4Options(ipv4Echo, []byte{7, 10, 4, 1, 2, 3, 4, 5, 6, 7, 0, 0}), false},
+		{"record-route-ptr3-control", withIPv4Options(ipv4Echo, []byte{7, 11, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
+		{"record-route-len1-malformed", withIPv4Options(ipv4Echo, []byte{7, 1, 0, 0, 0, 0, 0, 0}), true},
+		{"record-route-overhang", withIPv4Options(ipv4Echo, []byte{7, 9, 4, 1, 2, 3, 4, 0}), true},
+		{"record-route-trailing-byte", withIPv4Options(ipv4Echo, []byte{7, 3, 4, 7}), true},
+		{"timestamp-len8-control", withIPv4Options(ipv4Echo, []byte{68, 8, 5, 0, 1, 2, 3, 4, 0, 0, 0, 0}), false},
+		{"timestamp-len12-control", withIPv4Options(ipv4Echo, []byte{68, 12, 5, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0}), false},
+		{"timestamp-len3-control", withIPv4Options(ipv4Echo, []byte{68, 3, 5, 0}), false},
+		{"timestamp-len2-control", withIPv4Options(ipv4Echo, []byte{68, 2, 0, 0}), false},
+		{"timestamp-ptr4-control", withIPv4Options(ipv4Echo, []byte{68, 8, 4, 0, 1, 2, 3, 4, 0, 0, 0, 0}), false},
+		{"timestamp-len40-control", withIPv4Options(ipv4Echo, []byte{68, 40, 5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}), false},
+		{"timestamp-len1-malformed", withIPv4Options(ipv4Echo, []byte{68, 1, 0, 0, 0, 0, 0, 0}), true},
+		{"timestamp-overhang", withIPv4Options(ipv4Echo, []byte{68, 9, 5, 0, 1, 2, 3, 4}), true},
+		{"timestamp-trailing-byte", withIPv4Options(ipv4Echo, []byte{68, 3, 5, 68}), true},
 		{"malformed-option-length", withIPv4Options(ipv4Echo, []byte{130, 1, 0, 0, 0, 0, 0, 0}), true},
 		{"exhausted-route-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 7, 12, 1, 2, 3, 4, 0}), false},
 		{"EOL-stops-at-padding", withIPv4Options(ipv4Echo, []byte{0, 131, 0, 0, 4, 255, 255, 255}), false},
@@ -258,7 +299,15 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 		{"IPv6-eight-extensions", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(8), 58), false},
 		{"IPv6-ninth-extension", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(9), 58), true},
 	}
-	for _, tc := range cases {
+}
+
+// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
+// or unsupported packet headers drop before classification, while exhausted
+// source routes, EOL padding, and atomic fragments remain admissible.
+func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, agent, "port0", "test")
+	for _, tc := range l3bAdmissionCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			result, err := harness.HandleSegmentedPackets([][]byte{tc.frame})
 			require.NoError(t, err)
@@ -271,6 +320,107 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// l3bLabScene is the lab scene that carries the option vectors of the
+// functional admission table.
+const l3bLabScene = "../../../../lab/scenarios/l3b-options"
+
+// Test_L3b_OptionVectorsMatchTheLabFixtures verifies that the unit table and
+// the lab scene carry the same vectors: every fixture of the two option types
+// has a row and every row a fixture, their option areas are byte-identical,
+// and their verdicts agree. A vector whose bytes or verdict drift in one of
+// them would otherwise be judged by two different rules.
+func Test_L3b_OptionVectorsMatchTheLabFixtures(t *testing.T) {
+	rows := map[string]l3bAdmissionCase{}
+	for _, tc := range l3bAdmissionCases() {
+		// The name of a row is the name of the scene vector, with the
+		// suffix of its kind appended: "-control" for a vector that
+		// transits, "-malformed" for a malformed one. The suffix is
+		// dropped when it is there, and the vector name is what remains
+		// either way.
+		name := strings.TrimSuffix(strings.TrimSuffix(tc.name, "-control"), "-malformed")
+		if !strings.HasPrefix(name, "record-route") && !strings.HasPrefix(name, "timestamp") {
+			continue
+		}
+		_, duplicate := rows[name]
+		require.False(t, duplicate, "two rows of the admission table share the vector name %s", name)
+		rows[name] = tc
+	}
+	// The cross-check compares nothing when the rows of the two option types
+	// lose their names, and a comparison of nothing passes.
+	require.NotEmpty(t, rows, "the admission table has no option vector row")
+
+	// Every vector of the scene has a row in the table, and every row has a
+	// fixture: a vector that loses one of the two would otherwise keep its
+	// verdict in one half only.
+	fixtures, err := filepath.Glob(filepath.Join(l3bLabScene, "*.pcap"))
+	require.NoError(t, err)
+	seen := map[string]bool{}
+	for _, fixture := range fixtures {
+		base := filepath.Base(fixture)
+		if strings.HasPrefix(base, "expected-") {
+			continue
+		}
+		name := strings.TrimSuffix(base, ".pcap")
+		if !strings.HasPrefix(name, "record-route") && !strings.HasPrefix(name, "timestamp") {
+			continue
+		}
+		tc, ok := rows[name]
+		require.True(t, ok, "the %s vector has no row in the admission table", name)
+		seen[name] = true
+
+		file, err := os.Open(fixture)
+		require.NoError(t, err, "the lab fixture of the %s vector", name)
+		reader, err := pcapgo.NewReader(file)
+		require.NoError(t, err)
+		data, _, err := reader.ReadPacketData()
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+		tableArea, err := ipv4OptionArea(tc.frame)
+		require.NoError(t, err, "the option area of the %s row", name)
+		fixtureArea, err := ipv4OptionArea(data)
+		require.NoError(t, err, "the option area of the %s fixture", name)
+		require.Equal(
+			t,
+			tableArea,
+			fixtureArea,
+			"the %s vector differs between the unit table and the lab fixture",
+			name,
+		)
+
+		// The verdict agrees with the scene: a transit vector has an
+		// expected egress, a drop vector has none.
+		_, err = os.Stat(filepath.Join(l3bLabScene, "expected-"+name+".pcap"))
+		require.Equal(
+			t,
+			tc.drop,
+			os.IsNotExist(err),
+			"the %s vector disagrees with the scene on the verdict",
+			name,
+		)
+	}
+	for name := range rows {
+		require.True(t, seen[name], "the %s row has no lab fixture", name)
+	}
+}
+
+// ipv4OptionArea returns the option area of an IPv4 frame. A frame that
+// carries no readable IPv4 header, or no option area at all, is an error:
+// the caller compares option vectors, and two broken halves would compare
+// equal.
+func ipv4OptionArea(frame []byte) ([]byte, error) {
+	if len(frame) < ethHeaderLen+20 {
+		return nil, fmt.Errorf("the frame is shorter than an IPv4 header")
+	}
+	headerLength := int(frame[ethHeaderLen]&0x0f) * 4
+	if headerLength < 20 || len(frame) < ethHeaderLen+headerLength {
+		return nil, fmt.Errorf("the IPv4 header length %d does not fit the frame", headerLength)
+	}
+	if headerLength == 20 {
+		return nil, fmt.Errorf("the frame carries no IPv4 option area")
+	}
+	return frame[ethHeaderLen+20 : ethHeaderLen+headerLength], nil
 }
 
 // Test_L3b_PacketAdmission_Checksum verifies that otherwise identical complete
@@ -2570,6 +2720,19 @@ func sealClassifyICMP(frame []byte, offset int, protocol byte) {
 func withIPv4Options(frame, options []byte) []byte {
 	ipOffset := ethHeaderLen
 	headerLength := 20 + len(options)
+	if len(options)%4 != 0 {
+		// The IHL field counts four-byte units, so an option area that
+		// is not a multiple of four would make the declared header
+		// length disagree with the bytes on the wire, and the frame
+		// would be judged for an unrelated reason.
+		panic(fmt.Sprintf("withIPv4Options: the option area must be a multiple of four bytes, got %d", len(options)))
+	}
+	if len(options) > 40 {
+		// The IHL field holds four bits, so the IPv4 header carries at
+		// most forty option bytes; a longer area would overflow into
+		// the version nibble.
+		panic(fmt.Sprintf("withIPv4Options: the option area exceeds the IPv4 maximum of 40 bytes, got %d", len(options)))
+	}
 	updated := make([]byte, len(frame)+len(options))
 	copy(updated[:ipOffset+20], frame[:ipOffset+20])
 	copy(updated[ipOffset+20:], options)
@@ -2715,6 +2878,7 @@ func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
 			valid := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, tc.protocol, 2, nil)
 			ip := valid[ethHeaderLen:transport]
 			binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
+			valid = append(valid, make([]byte, 4)...)
 			invalid := bytes.Clone(valid)
 			tc.change(invalid)
 			result, err := harness.HandleSegmentedPackets([][]byte{valid}, [][]byte{invalid})

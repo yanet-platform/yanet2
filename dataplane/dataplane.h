@@ -42,6 +42,7 @@ struct dataplane {
 	// or more device-queue assignments.
 	struct dataplane_worker *workers;
 	uint32_t worker_count;
+	uint64_t *l3b_launch_closed;
 
 	struct plugin_registry plugins;
 };

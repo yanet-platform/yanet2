@@ -2,6 +2,7 @@ package functional
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,118 @@ import (
 
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
+
+// Test_L3BLegacy_NoRuntimeForwardsToReal verifies that the production binary
+// without a policy runtime sends a matched v1 SYN to its configured real.
+func Test_L3BLegacy_NoRuntimeForwardsToReal(t *testing.T) {
+	withBootedVM(t, func(guest *framework.TestFramework) {
+		const servicePath = "/tmp/l3b-legacy-service.yaml"
+		const modulePath = "/tmp/l3b-legacy-module.yaml"
+		require.NoError(t, guest.WriteGuestFile(servicePath, `real_servers:
+  - destination_address: 203.0.113.20
+    source_network: 192.0.2.0/24
+source_filter_rules:
+  - net4s: [198.51.100.10/32]
+    net6s: []
+    port_ranges: [{from: 0, to: 65535}]
+`))
+		require.NoError(t, guest.WriteGuestFile(modulePath, `destination_filter_rules:
+  - net4s: [198.51.100.20/32]
+    net6s: []
+    proto_ranges: [{proto: tcp}]
+    service: legacy
+`))
+		l3b := guest.Paths.CLI("yanet-cli-l3b")
+		output, err := guest.ExecuteCommands(
+			l3b+" create-service --name=legacy --file="+servicePath,
+			l3b+" update-real-server-state --name=legacy --index=0 --enabled",
+			l3b+" update-module-config --name=legacy --file="+modulePath,
+			guest.Paths.CLI("yanet-cli-function")+" update --name=test --chains chain2:1=l3b:legacy,forward:forward0,route:route0",
+		)
+		require.NoError(t, err, "%v", output)
+
+		packet := framework.CreateTCPIPv4Packet(
+			net.ParseIP("198.51.100.10"), net.ParseIP("198.51.100.20"),
+			nil, &framework.TCPPacketOpts{SYN: true, Window: 1024},
+		)
+		_, forwarded, err := guest.SendPacketAndParse(0, 0, packet, time.Second)
+		require.NoError(t, err)
+		require.NotNil(t, forwarded)
+		require.Equal(t, "203.0.113.20", forwarded.DstIP.String())
+		require.Equal(t, "ip4in4", forwarded.TunnelType)
+		require.NotNil(t, forwarded.InnerPacket)
+		require.Equal(t, "198.51.100.20", forwarded.InnerPacket.DstIP.String())
+	})
+}
+
+// Test_L3BGuestAuthority_AbsentPolicyContinuesLegacyPath verifies that the
+// bootstrap-only authority environment preserves the legacy v1 packet path.
+func Test_L3BGuestAuthority_AbsentPolicyContinuesLegacyPath(t *testing.T) {
+	base := globalPool.Acquire()
+	t.Cleanup(func() { globalPool.Release(base) })
+	guest := base.ForTest(t)
+	require.NoError(t, guest.RestoreClean("preyanet"))
+	const controlplane = `
+gateway:
+  instance_id: 0
+  server:
+    endpoint: "0.0.0.0:8080"
+  auth:
+    mode: disabled
+modules:
+  l3b:
+    instance_id: 0
+    memory_requirements: 8MB
+`
+	require.NoError(t, guest.StartYANETWithL3BGuestAuthority(
+		framework.DataplaneConfig(framework.DataplaneOptions{
+			PacketRecircLimit: testPacketRecircLimit,
+		}),
+		controlplane,
+	))
+	logOutput, err := guest.ExecuteCommand(
+		"cat " + guest.Paths.LogDir + "/yanet-controlplane.log",
+	)
+	require.NoError(t, err, "%s", logOutput)
+	require.Contains(t, logOutput, "published empty l3b guest catalogue")
+	require.Contains(t, logOutput, "dataplane read empty l3b guest catalogue")
+	const servicePath = "/tmp/l3b-runtime-absent-service.yaml"
+	const modulePath = "/tmp/l3b-runtime-absent-module.yaml"
+	require.NoError(t, guest.WriteGuestFile(servicePath, `real_servers:
+  - destination_address: 203.0.113.20
+    source_network: 192.0.2.0/24
+source_filter_rules:
+  - net4s: [198.51.100.10/32]
+    net6s: []
+    port_ranges: [{from: 0, to: 65535}]
+`))
+	require.NoError(t, guest.WriteGuestFile(modulePath, `destination_filter_rules:
+  - net4s: [198.51.100.20/32]
+    net6s: []
+    proto_ranges: [{proto: tcp}]
+    service: legacy
+`))
+	l3b := guest.Paths.CLI("yanet-cli-l3b")
+	output, err := guest.ExecuteCommands(
+		l3b+" create-service --name=legacy --file="+servicePath,
+		l3b+" update-real-server-state --name=legacy --index=0 --enabled",
+		l3b+" update-module-config --name=legacy --file="+modulePath,
+		guest.Paths.CLI("yanet-cli-function")+" update --name=test --chains chain2:1=l3b:legacy,forward:forward0,route:route0",
+	)
+	require.NoError(t, err, "%v", output)
+
+	packet := framework.CreateTCPIPv4Packet(
+		net.ParseIP("198.51.100.10"),
+		net.ParseIP("198.51.100.20"),
+		nil,
+		&framework.TCPPacketOpts{SYN: true, Window: 1024},
+	)
+	_, forwarded, err := guest.SendPacketAndParse(0, 0, packet, time.Second)
+	require.NoError(t, err)
+	require.NotNil(t, forwarded)
+	require.Equal(t, "203.0.113.20", forwarded.DstIP.String())
+	require.Equal(t, "ip4in4", forwarded.TunnelType)
+}
 
 // Test_L3BGuestAuthority_StartsLegacyService verifies that the guest-owned
 // attachments complete and the director serves the legacy l3b read path.

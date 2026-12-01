@@ -13,6 +13,14 @@ struct l3b_pool_claim {
 	uint64_t operation;
 };
 
+struct l3b_epoch_claim_expectation {
+	size_t cell;
+	size_t block;
+	struct l3b_allocation_ref allocation;
+	uint64_t operation;
+	bool terminal;
+};
+
 struct l3b_pool_view {
 	const struct l3b_layout_header *layout;
 	struct l3b_pool_block *blocks;

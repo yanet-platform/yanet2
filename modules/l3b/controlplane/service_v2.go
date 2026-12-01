@@ -54,6 +54,9 @@ func (m *ServiceV2) ServicesNames() []string {
 	return []string{l3bpb.L3BService_ServiceDesc.ServiceName}
 }
 
+// HandlerValidatesRequests reports that recovery ordering owns validation.
+func (m *ServiceV2) HandlerValidatesRequests() bool { return true }
+
 // healthIdentity resolves the caller of a health call.
 //
 // The assignment and stream authority binds to a verified certificate

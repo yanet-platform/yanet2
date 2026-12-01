@@ -66,6 +66,7 @@ var CLIBinaryNames = []string{
 	"yanet-cli-device-plain", "yanet-cli-device-vlan",
 	"yanet-cli-decap", "yanet-cli-forward",
 	"yanet-cli-common", "yanet-cli-dscp", "yanet-cli-counters",
+	"yanet-cli-l3b",
 	"yanet-cli-pdump", "yanet-cli-inspect",
 }
 

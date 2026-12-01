@@ -826,8 +826,9 @@ dataplane_init(
 
 		for (uint64_t i = 0; i < config->module_count; ++i) {
 			bool is_default = false;
-			for (size_t j = 0; j < sizeof(default_modules
-					       ) / sizeof(default_modules[0]);
+			for (size_t j = 0;
+			     j < sizeof(default_modules) /
+					 sizeof(default_modules[0]);
 			     ++j) {
 				if (strcmp(config->module_names[i],
 					   default_modules[j]) == 0) {
@@ -941,8 +942,9 @@ dataplane_init(
 		if (strncmp(device->port_name,
 			    "virtio_user_",
 			    strlen("virtio_user_")) &&
-		    strncmp(device->port_name, "net_ring_", strlen("net_ring_")
-		    )) {
+		    strncmp(device->port_name,
+			    "net_ring_",
+			    strlen("net_ring_"))) {
 			pci_port_names[pci_port_count++] = device->port_name;
 		}
 	}
@@ -1272,12 +1274,22 @@ stat_thread(void *arg) {
 	return NULL;
 }
 
+static void
+dataplane_l3b_launch_close(struct dataplane *dataplane) {
+	if (dataplane->l3b_launch_closed != NULL) {
+		__atomic_store_n(
+			dataplane->l3b_launch_closed, 1, __ATOMIC_RELEASE
+		);
+	}
+}
+
 int
 dataplane_start(struct dataplane *dataplane) {
 	for (size_t dev_idx = 0; dev_idx < dataplane->device_count; ++dev_idx) {
 		if (dataplane_device_start(
 			    dataplane, dataplane->devices + dev_idx
 		    )) {
+			dataplane_l3b_launch_close(dataplane);
 			return -1;
 		}
 	}
@@ -1288,9 +1300,11 @@ dataplane_start(struct dataplane *dataplane) {
 	for (uint32_t wrk_idx = 0; wrk_idx < dataplane->worker_count;
 	     ++wrk_idx) {
 		if (dataplane_worker_start(dataplane->workers + wrk_idx)) {
+			dataplane_l3b_launch_close(dataplane);
 			return -1;
 		}
 	}
+	dataplane_l3b_launch_close(dataplane);
 
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
@@ -1323,12 +1337,13 @@ dataplane_stop(struct dataplane *dataplane) {
 		dataplane_worker_stop(dataplane->workers + wrk_idx);
 	}
 
-	// The workers are joined above while the assigners still run:
-	// this call parks the process (the worker loops never return on
-	// their own), and a join only ends once the worker's loop has
-	// ended, so the assigners must keep publishing generations for
-	// as long as workers acknowledge them. The assigners are stopped
-	// only after every worker loop has ended.
+	// Keep config assigners alive until every worker has joined.
+	//
+	// A runtime-bound worker returns after authority closure, and partial
+	// startup cleanup requests a local stop. Until either event, the
+	// ordinary non-runtime join remains intentionally blocking. Assigners
+	// keep publishing generations while any worker can still acknowledge
+	// them.
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
 	     ++instance_idx) {

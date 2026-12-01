@@ -19,8 +19,13 @@
 
 #include "lib/l3state/lookup.h"
 
+#include "objects/l3b/api/l3b_policy_slot.h"
 #include "objects/l3b/api/l3b_session_table_object.h"
 #include "objects/l3b/api/l3b_virtual_service_object.h"
+
+#include "modules/l3b/dataplane/policy.h"
+#include "modules/l3b/dataplane/policy_match.h"
+#include "modules/l3b/internal/authority/policy_reader.h"
 
 #include "common/network.h"
 #include "lib/dataplane/packet/data.h"
@@ -580,6 +585,19 @@ l3b_module_ectx_service_counters(
 	return ADDR_OF(&object_ectx->counter_storage);
 }
 
+static inline struct l3b_policy_read_slot *
+l3b_module_ectx_policy_slot(
+	struct module_ectx *module_ectx, uint64_t link_idx
+) {
+	struct module_object_link_ectx *link =
+		object_link_get_address(module_ectx, link_idx);
+	if (link == NULL) {
+		return NULL;
+	}
+	struct object_ectx *object_ectx = ADDR_OF(&link->object_ectx);
+	return object_ectx == NULL ? NULL : object_ectx->abs_object_prepared;
+}
+
 /*
  * Add one packet to a [packets, bytes] service counter.
  */
@@ -1080,6 +1098,91 @@ l3b_schedule_value(
 
 	return packet->hash & virtual_service->scheduler_hash_mask &
 	       virtual_service->scheduler_index_mask;
+}
+
+static inline bool
+l3b_policy_allows(struct l3b_policy_read_slot *slot, struct packet *packet) {
+	if (slot != NULL && slot->state == L3B_POLICY_SLOT_ABSENT) {
+		return true;
+	}
+	if (slot == NULL || slot->state != L3B_POLICY_SLOT_BOUND ||
+	    slot->pool.blocks == NULL) {
+		return false;
+	}
+	const struct l3b_pool_block *vs_block =
+		l3b_pool_find_block(slot->pool, slot->vs.location);
+	if (vs_block == NULL || l3b_handle_acquire_referenced(
+					slot->pool,
+					slot->guards[0],
+					vs_block - slot->pool.blocks,
+					slot->vs,
+					L3B_CATALOGUE_VIRTUAL_SERVICE
+				) == NULL) {
+		return false;
+	}
+	struct l3b_root_guard *guards[] = {
+		slot->guards[1],
+		slot->guards[2],
+		slot->guards[3],
+		slot->guards[4],
+		slot->guards[5],
+	};
+	struct l3b_current_policy_read read = l3b_current_policy_acquire(
+		slot->pool, slot->guards[0], slot->vs, guards
+	);
+	bool allowed = read.policy.state == L3B_POLICY_ABSENT;
+	if (read.policy.state == L3B_POLICY_ABSENT) {
+		__atomic_store_n(
+			slot->adoption_receipt,
+			read.vs->candidate_token,
+			__ATOMIC_RELEASE
+		);
+	}
+	if (read.policy.state == L3B_POLICY_PRESENT) {
+		struct l3b_counter_view view;
+		if (l3b_prepared_vs_counter_view(
+			    slot->pool,
+			    read.vs,
+			    guards[4],
+			    slot->worker,
+			    &view,
+			    &read.counter
+		    )) {
+			read.counter_pin = guards[4];
+			__atomic_store_n(
+				slot->adoption_receipt,
+				read.vs->candidate_token,
+				__ATOMIC_RELEASE
+			);
+			uint32_t hit;
+			const struct acl_target *target =
+				l3b_acl_policy_match_hit(
+					read.policy.record,
+					read.policy.extent,
+					packet,
+					&hit
+				);
+			if (target == NULL) {
+				view.values[0] += 1;
+			} else {
+				allowed = l3b_policy_apply(
+					target,
+					hit,
+					packet,
+					&view,
+					read.counter->bindings,
+					read.counter->binding_count,
+					l3b_native_policy_tags(
+						read.policy.record
+					),
+					read.counter->binding_count
+				);
+			}
+		}
+	}
+	l3b_current_policy_release(&read);
+	l3b_root_guard_release(slot->guards[0]);
+	return allowed;
 }
 
 /*

@@ -1,0 +1,286 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: l3b-options-v2v9
+description: IPv4 LSRR/SSRR source-route and Record Route/Internet Timestamp option acceptance vectors against the agreed l3b -> forward lab route, with per-variant matched-path recording and positive controls.
+steps:
+  - name: configure-l3b
+    argv: [/tmp/yanet/cli/yanet-cli-l3b, update-module-config, --name, l3b_lab]
+  - name: attach-samepath
+    argv:
+      - /tmp/yanet/cli/yanet-cli-function
+      - update
+      - --name=fn:lab
+      - --chains
+      - default:1=l3b:l3b_lab,forward:forward0
+probes:
+  # Positive control without an option: the plain echo must transit l3b
+  # and forward and egress byte-exact (hop-adjusted).
+  - name: plain-echo-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: plain-echo.pcap
+    expect:
+      pcap: expected-plain-echo.pcap
+  # Non-drop controls: exhausted source route, Record Route, and Timestamp
+  # options stay opaque; the packets egress unchanged modulo the hop.
+  - name: exhausted-ptr12-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: exhausted-ptr12.pcap
+    expect:
+      pcap: expected-exhausted-ptr12.pcap
+  - name: record-route-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route.pcap
+    expect:
+      pcap: expected-record-route.pcap
+  - name: timestamp-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp.pcap
+    expect:
+      pcap: expected-timestamp.pcap
+  # Record Route and Internet Timestamp geometries and length boundaries: the
+  # pointer-only Record Route (length 3), the two-slot Record Route (length
+  # 11), the longest Record Route an option area can carry (length 39), the
+  # timestamp with one 32-bit entry (length 8), the timestamp with one
+  # address and one 32-bit entry (length 12), the timestamp without the
+  # overflow/flag octet (length 3), the longest timestamp (length 40), and
+  # both options at the general option-format minimum (length 2). All stay
+  # opaque and transit.
+  - name: record-route-len3-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len3.pcap
+    expect:
+      pcap: expected-record-route-len3.pcap
+  - name: record-route-len11-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len11.pcap
+    expect:
+      pcap: expected-record-route-len11.pcap
+  - name: record-route-len39-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len39.pcap
+    expect:
+      pcap: expected-record-route-len39.pcap
+  - name: record-route-len2-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len2.pcap
+    expect:
+      pcap: expected-record-route-len2.pcap
+  # The per-type rules of a Record Route are not checked: a length of ten
+  # is above the minimum but is not 3+4n, and a pointer of three is below
+  # the RFC 791 minimum of four.
+  - name: record-route-len10-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len10.pcap
+    expect:
+      pcap: expected-record-route-len10.pcap
+  - name: record-route-ptr3-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-ptr3.pcap
+    expect:
+      pcap: expected-record-route-ptr3.pcap
+  - name: timestamp-len8-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len8.pcap
+    expect:
+      pcap: expected-timestamp-len8.pcap
+  - name: timestamp-len12-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len12.pcap
+    expect:
+      pcap: expected-timestamp-len12.pcap
+  - name: timestamp-len3-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len3.pcap
+    expect:
+      pcap: expected-timestamp-len3.pcap
+  - name: timestamp-len2-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len2.pcap
+    expect:
+      pcap: expected-timestamp-len2.pcap
+  # The pointer of an Internet Timestamp is not checked: a pointer of four
+  # is below the RFC 791 minimum of five.
+  - name: timestamp-ptr4-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-ptr4.pcap
+    expect:
+      pcap: expected-timestamp-ptr4.pcap
+  - name: timestamp-len40-transits
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len40.pcap
+    expect:
+      pcap: expected-timestamp-len40.pcap
+  # Remaining-route vectors (LSRR/SSRR, option length 11, pointers 4 and
+  # 8): counted drop at l3b admission before dispatch; no egress.
+  - name: lsrr-len11-ptr4-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: lsrr-len11-ptr4.pcap
+    expect:
+      drop: true
+  - name: lsrr-len11-ptr8-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: lsrr-len11-ptr8.pcap
+    expect:
+      drop: true
+  - name: ssrr-len11-ptr4-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: ssrr-len11-ptr4.pcap
+    expect:
+      drop: true
+  - name: ssrr-len11-ptr8-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: ssrr-len11-ptr8.pcap
+    expect:
+      drop: true
+  # Malformed source-route vectors: pointer below the route area,
+  # misaligned pointer, route length not a multiple of four, and a length
+  # overhanging the option area. Same admission drop, no egress.
+  - name: pointer-3-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: pointer-3.pcap
+    expect:
+      drop: true
+  - name: misaligned-ptr5-len11-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: misaligned-ptr5-len11.pcap
+    expect:
+      drop: true
+  - name: short-len4-ptr5-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: short-len4-ptr5.pcap
+    expect:
+      drop: true
+  - name: option-len-overhang-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: option-len-overhang.pcap
+    expect:
+      drop: true
+  # Record Route and Internet Timestamp length boundaries: a declared length
+  # below the general option-format minimum, and a declared length one byte
+  # past the option area, are malformed for every option type.
+  - name: record-route-len1-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-len1.pcap
+    expect:
+      drop: true
+  - name: record-route-overhang-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-overhang.pcap
+    expect:
+      drop: true
+  # The option area ends in the middle of an option: the option itself ends
+  # one octet before the area does and a stray type octet follows it, so the
+  # scanner has no length octet left to read.
+  - name: record-route-trailing-byte-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: record-route-trailing-byte.pcap
+    expect:
+      drop: true
+  - name: timestamp-len1-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-len1.pcap
+    expect:
+      drop: true
+  - name: timestamp-overhang-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-overhang.pcap
+    expect:
+      drop: true
+  # The option area ends in the middle of an option: the option itself ends
+  # one octet before the area does and a stray type octet follows it, so the
+  # scanner has no length octet left to read.
+  - name: timestamp-trailing-byte-drops
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: timestamp-trailing-byte.pcap
+    expect:
+      drop: true

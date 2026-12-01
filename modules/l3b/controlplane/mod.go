@@ -2,6 +2,8 @@
 package l3b
 
 import (
+	"errors"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -34,6 +36,7 @@ type L3BModule struct {
 	cfg        *Config
 	attachment *ffi.Attachment
 	l3bService *L3BService
+	publisher  *publisherRuntime
 }
 
 func NewL3BModule(cfg *Config, options ...Option) (*L3BModule, error) {
@@ -65,14 +68,26 @@ func (m *L3BModule) Endpoint() string {
 }
 
 func (m *L3BModule) ServicesNames() []string {
+	if m.l3bService == nil {
+		return nil
+	}
 	return []string{l3bpb.L3BService_ServiceDesc.ServiceName}
 }
 
 func (m *L3BModule) RegisterService(server *grpc.Server) {
+	if m.l3bService == nil {
+		return
+	}
 	l3bpb.RegisterL3BServiceServer(server, m.l3bService)
 }
 
 // Close closes the module.
 func (m *L3BModule) Close() error {
+	if m.attachment == nil {
+		return m.publisher.Close()
+	}
+	if m.publisher != nil {
+		return errors.Join(m.publisher.Close(), m.attachment.Close())
+	}
 	return m.attachment.Close()
 }

@@ -1,0 +1,67 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: unrdup-a7-samepath
+description: Verify A7 disposition on a chain where unrdup and l3b share one ingress path, with positive transit controls and per-module counter deltas.
+files:
+  - source: unrdup-lab.yaml
+    destination: /tmp/yanet/config/unrdup-lab.yaml
+steps:
+  - name: configure-unrdup
+    argv: [/tmp/yanet/cli/yanet-cli-unrdup, update, --name, unrdup_lab, /tmp/yanet/config/unrdup-lab.yaml]
+  - name: configure-l3b
+    argv: [/tmp/yanet/cli/yanet-cli-l3b, update-module-config, --name, l3b_lab]
+  - name: attach-samepath
+    argv:
+      - /tmp/yanet/cli/yanet-cli-function
+      - update
+      - --name=fn:lab
+      - --chains
+      - default:1=unrdup:unrdup_lab,l3b:l3b_lab,forward:forward0
+  - name: inspect-unrdup
+    argv: [/tmp/yanet/cli/yanet-cli-unrdup, show, --name, unrdup_lab]
+  - name: inspect-l3b
+    argv: [/tmp/yanet/cli/yanet-cli-l3b, list-module-configs]
+probes:
+  - name: mismatched-carrier-drops-before-l3b
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: mismatch.pcap
+    expect:
+      drop: true
+  # The matching carrier makes unrdup emit its peer clone (IP-in-IP,
+  # IPPROTO_IPV4). l3b's tested admission policy drops an IPv4 packet whose
+  # protocol is not TCP/UDP/ICMP (see Test_L3b_Admission cases,
+  # "IPv4-unsupported-protocol"), so on this shared path the clone stops at
+  # l3b with a counted drop instead of egressing. Clone delivery to peer
+  # egress is proven on the unrdup -> forward path (scenario unrdup-a7);
+  # passing it through l3b needs an owner decision on either side.
+  - name: matching-carrier-clone-stops-at-l3b-admission
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: matching.pcap
+    expect:
+      drop: true
+  # Both modules enforce the same remaining-route admission; the first
+  # hop wins, so the LSRR echo is consumed by unrdup's outer-header
+  # options validation (unrdup_malformed +1) and never reaches l3b. l3b's
+  # own LSRR admission is pinned by its dataplane_ut cases.
+  - name: lsrr-echo-drops-at-first-admission
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: lsrr-echo.pcap
+    expect:
+      drop: true
+  - name: plain-echo-transits-unrdup-and-l3b-unchanged
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: plain-echo.pcap
+    expect:
+      pcap: expected-plain-echo.pcap

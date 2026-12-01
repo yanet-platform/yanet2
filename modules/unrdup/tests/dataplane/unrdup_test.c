@@ -1265,6 +1265,16 @@ test_tunneled_non_error_passes(void) {
 		clone->transport_header.offset + sizeof(struct rte_ipv4_hdr)
 	);
 	inner_icmp->icmp_type = ICMP_ECHO;
+	const struct rte_ipv4_hdr *inner_ip = rte_pktmbuf_mtod_offset(
+		clone->mbuf,
+		const struct rte_ipv4_hdr *,
+		clone->transport_header.offset
+	);
+	inner_icmp->icmp_cksum = 0;
+	inner_icmp->icmp_cksum = ~rte_raw_cksum(
+		inner_icmp,
+		rte_be_to_cpu_16(inner_ip->total_length) - sizeof(*inner_ip)
+	);
 
 	struct packet_front peer_front;
 	run_module(clone, &peer_front);

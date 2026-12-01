@@ -95,6 +95,59 @@ func stagePacket(t *testing.T) gopacket.Packet {
 	return xpacket.LayersToPacket(t, &layers.Ethernet{SrcMAC: net.HardwareAddr{0, 1, 2, 3, 4, 5}, DstMAC: net.HardwareAddr{0, 1, 2, 3, 4, 6}, EthernetType: layers.EthernetTypeIPv4}, &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4, SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(10, 0, 0, 2)}, &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)})
 }
 
+// Test_HarnessStages_FullFramesCapturesSegmentedOutput verifies that the
+// FullFrames capture returns the complete frame when the emitted packet
+// spans several mbuf segments, while the default capture keeps exposing
+// only the head segment.
+func Test_HarnessStages_FullFramesCapturesSegmentedOutput(t *testing.T) {
+	harness, agent := newStageHarness(t)
+	_, err := forward.NewBackend(agent).Update("redirect", forward.RuleSet{Compiled: []cforward.ForwardRule{{Target: "port0", Mode: cforward.ModeOut, Counter: "forwarded"}}})
+	require.NoError(t, err)
+	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{Name: "redirect", Chains: []ffi.FunctionChainConfig{{Weight: 1, Chain: ffi.ChainConfig{Name: "redirect", Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "redirect"}}}}}}))
+	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "redirect", Functions: []string{"redirect"}}))
+	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0", Input: []ffi.DevicePipelineConfig{{Name: "redirect", Weight: 1}}, Output: []ffi.DevicePipelineConfig{{Name: "wire-out", Weight: 1}}}})
+	require.NoError(t, err)
+
+	payload := make([]byte, 30000)
+	for idx := range payload {
+		payload[idx] = byte(idx)
+	}
+	buf := gopacket.NewSerializeBuffer()
+	require.NoError(t, gopacket.SerializeLayers(
+		buf,
+		gopacket.SerializeOptions{FixLengths: true},
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0, 1, 2, 3, 4, 5},
+			DstMAC:       net.HardwareAddr{0, 1, 2, 3, 4, 6},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		&layers.IPv4{
+			Version:  4,
+			TTL:      64,
+			Protocol: layers.IPProtocolICMPv4,
+			SrcIP:    net.IPv4(10, 0, 0, 1),
+			DstIP:    net.IPv4(10, 0, 0, 2),
+		},
+		&layers.ICMPv4{
+			TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0),
+		},
+		gopacket.Payload(payload),
+	))
+	frame := buf.Bytes()
+	// Each segment must fit one mempool buffer; the total must exceed it.
+	segments := [][]byte{frame[:10000], frame[10000:20000], frame[20000:]}
+
+	full, err := harness.HandleSegmentedPacketsFullFrames(segments)
+	require.NoError(t, err)
+	require.Len(t, full.Output, 1)
+	require.Equal(t, frame, full.Output[0])
+
+	head, err := harness.HandleSegmentedPackets(segments)
+	require.NoError(t, err)
+	require.Len(t, head.Output, 1)
+	require.Equal(t, frame[:10000], head.Output[0])
+}
+
 // Test_HarnessStages_InvalidPacketsLeaveRoundUsable verifies that failed raw
 // construction frees all preceding inputs without consuming the opened round.
 func Test_HarnessStages_InvalidPacketsLeaveRoundUsable(t *testing.T) {

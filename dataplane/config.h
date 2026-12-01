@@ -177,6 +177,23 @@ struct dataplane_config {
 	char object_names[DATAPLANE_MAX_OBJECTS][DATAPLANE_OBJECT_NAME_LEN];
 };
 
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG "L3BWDA1\0"
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG_BYTES 8
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_HEADER_BYTES 24
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_WORKER_BYTES 12
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_ENTRY_BYTES 12
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_DIGEST_BYTES 32
+#define DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_MAX_BYTES (64u * 1024u * 1024u)
+
+// Encodes the effective worker assignments in their canonical wire order.
+// The caller owns the returned manifest prefix and releases it with free().
+int
+dataplane_config_encode_worker_assignment_manifest_prefix(
+	const struct dataplane_config *config,
+	uint8_t **prefix,
+	uint32_t *prefix_bytes
+);
+
 int
 dataplane_config_init(FILE *file, struct dataplane_config **config);
 

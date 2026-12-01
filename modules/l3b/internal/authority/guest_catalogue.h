@@ -3,15 +3,18 @@
 #include "objects/l3b/api/l3b_catalogue.h"
 #include "objects/l3b/api/l3b_guest_profile.h"
 #include "objects/l3b/api/l3b_instance_profile.h"
+#include "objects/l3b/api/l3b_launch_roster.h"
 
 /* Publish only once in a fresh, discard-on-failure bootstrap instance. */
 static inline bool
-l3b_guest_catalogue_publish(
+l3b_initial_catalogue_publish(
 	const struct l3b_instance_view *view,
 	struct l3b_enrollment_slot *held,
 	const struct l3b_instance_profile *profile,
 	const struct l3b_layout_extent *blocks,
-	uint64_t incarnation
+	uint64_t incarnation,
+	uint64_t epoch,
+	struct l3b_allocation_ref *published
 ) {
 	const size_t slot = L3B_GUEST_CONTROLPLANE_SLOT;
 	if (view->layout == NULL || slot >= view->slot_count ||
@@ -19,8 +22,8 @@ l3b_guest_catalogue_publish(
 	    __atomic_load_n(&held->incarnation, __ATOMIC_SEQ_CST) !=
 		    incarnation ||
 	    __atomic_load_n(&held->held_epoch, __ATOMIC_SEQ_CST) !=
-		    L3B_GUEST_EPOCH ||
-	    l3b_gate_open_epoch(&view->authority->gate) != L3B_GUEST_EPOCH ||
+		    epoch || epoch == 0 ||
+	    l3b_gate_open_epoch(&view->authority->gate) != epoch ||
 	    __atomic_load_n(
 		    &view->authority->catalogue.location, __ATOMIC_SEQ_CST
 	    ) != 0 ||
@@ -60,7 +63,7 @@ l3b_guest_catalogue_publish(
 	}
 	const struct l3b_instance_claim_attempt attempt = {
 		.slot = slot,
-		.epoch = L3B_GUEST_EPOCH,
+		.epoch = epoch,
 		.incarnation = incarnation,
 		.operation = identity + 1,
 		.allocation = {block.offset, identity},
@@ -95,5 +98,26 @@ l3b_guest_catalogue_publish(
 		readback->descriptor.predecessor.location == 0 &&
 		readback->descriptor.predecessor.identity == 0;
 	l3b_root_guard_release(guard);
+	if (empty && published != NULL) *published = read.ref;
 	return empty;
+}
+
+static inline bool
+l3b_guest_catalogue_publish(const struct l3b_instance_view *view,
+    struct l3b_enrollment_slot *held, const struct l3b_instance_profile *profile,
+    const struct l3b_layout_extent *blocks, uint64_t incarnation) {
+	return l3b_initial_catalogue_publish(view, held, profile, blocks, incarnation, L3B_GUEST_EPOCH, NULL);
+}
+
+static inline bool
+l3b_publish_single_participant(const struct l3b_instance_view *view,
+    const struct l3b_instance_profile *profile, const struct l3b_layout_extent *blocks,
+    uint32_t slot, uint64_t epoch, uint64_t incarnation, struct l3b_allocation_ref *published) {
+	if ((view->slot_count != 1 && view->slot_count != 2) || slot != 0) return false;
+	struct l3b_enrollment_slot *held = l3b_instance_enter(view, slot, epoch, incarnation);
+	if (held == NULL) return false;
+	struct l3b_roster_ref roster;
+	bool ok = (view->slot_count==1 || l3b_read_launch_roster(view,profile,blocks,&roster)) && l3b_initial_catalogue_publish(view, held, profile, blocks, incarnation, epoch, published);
+	l3b_enrollment_leave(held);
+	return ok;
 }

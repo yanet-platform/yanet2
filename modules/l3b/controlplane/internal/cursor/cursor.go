@@ -105,8 +105,8 @@ func NewCodec(secret []byte) (*Codec, error) {
 
 // Encode returns the signed token for the continuation.
 func (m *Codec) Encode(token Token) ([]byte, error) {
-	if token.Purpose == 0 {
-		return nil, errors.New("purpose is required")
+	if !token.Purpose.Valid() {
+		return nil, ErrPurpose
 	}
 	if len(token.Scope) > 0xffff {
 		return nil, errors.New("scope is too long")
@@ -133,6 +133,9 @@ func (m *Codec) Encode(token Token) ([]byte, error) {
 // The returned scope is the one the token was issued for; whether it is still
 // current is the publisher's decision.
 func (m *Codec) Decode(raw []byte, purpose Purpose) (Token, error) {
+	if !purpose.Valid() {
+		return Token{}, ErrPurpose
+	}
 	if len(raw) == 0 {
 		return Token{Purpose: purpose}, nil
 	}
@@ -167,10 +170,22 @@ func (m *Codec) Decode(raw []byte, purpose Purpose) (Token, error) {
 		Scope:    body[4 : 4+scopeLength],
 		Position: binary.BigEndian.Uint64(body[4+scopeLength:]),
 	}
-	if token.Purpose != purpose {
+	if !token.Purpose.Valid() || token.Purpose != purpose {
 		return Token{}, ErrPurpose
 	}
 	return token, nil
+}
+
+func (m Purpose) Valid() bool {
+	switch m {
+	case PurposeNameMembership,
+		PurposeConfigurationExport,
+		PurposeSessionTraversal,
+		PurposeStatusPage:
+		return true
+	default:
+		return false
+	}
 }
 
 // sign returns the encoded body followed by its tag.

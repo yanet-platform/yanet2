@@ -16,6 +16,7 @@
 struct dataplane;
 struct dataplane_instance;
 
+struct l3b_domain_gate;
 struct dp_worker;
 
 struct worker_read_ctx {
@@ -79,6 +80,12 @@ struct worker_write_ctx {
 };
 
 struct dataplane_worker {
+	uint64_t l3b_worker_incarnation, l3b_journal_incarnation;
+	uint64_t *l3b_drain_receipt;
+	uint64_t *l3b_launch_state;
+	const struct l3b_domain_gate *l3b_gate;
+	uint64_t l3b_epoch;
+	bool stop_requested;
 	struct dataplane *dataplane;
 	// TODO: use it to attach worker to the local NUMA
 	struct dataplane_instance *instance;
@@ -124,6 +131,9 @@ dataplane_worker_init(
 
 int
 dataplane_worker_start(struct dataplane_worker *worker);
+
+void
+dataplane_worker_request_stop(struct dataplane_worker *worker);
 
 void
 dataplane_worker_stop(struct dataplane_worker *worker);

@@ -408,7 +408,7 @@ func Test_Unrdup_ClonesDeclaredExtent(t *testing.T) {
 	harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
 	frame := icmpError(t, net.IP(vip.AsSlice()), servicePort).Data()
 	// Exceed the default 16 KiB clone buffer without relying on input splits.
-	result, err := harness.HandleSegmentedPackets([][]byte{
+	result, err := harness.HandleSegmentedPacketsFullFrames([][]byte{
 		frame, make([]byte, 12000), make([]byte, 12000), make([]byte, 12000),
 	})
 	require.NoError(t, err)
@@ -429,6 +429,40 @@ func Test_Unrdup_LooksUpSegmentedQuote(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Output, 1)
 	require.Equal(t, frame[etherHeaderLen:], result.Output[0][etherHeaderLen+20:])
+}
+
+// Test_Unrdup_PreDecapDisposition verifies that a corrupted inner ICMP
+// message is rejected while a valid unrelated tunnel reaches the sink intact.
+func Test_Unrdup_PreDecapDisposition(t *testing.T) {
+	harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
+	inner := icmpError(t, net.IP(vip.AsSlice()), servicePort)
+	valid := encapsulateIPv4(t, inner, "203.0.113.2").Data()
+	invalid := append([]byte(nil), valid...)
+	invalid[etherHeaderLen+20+20+2] ^= 1
+	echo := append([]byte(nil), inner.Data()...)
+	echo[etherHeaderLen+20] = byte(layers.ICMPv4TypeEchoRequest)
+	sealCarrierIPv4(echo)
+	transit := encapsulateIPv4(t, packetFromBytes(echo), "203.0.113.2").Data()
+	inputs := [][][]byte{{valid}, {invalid}, {transit}}
+	wantDrop := [][]byte{invalid}
+	for _, kind := range []byte{layers.ICMPv4TypeSourceQuench, layers.ICMPv4TypeRedirect} {
+		frame := append([]byte(nil), inner.Data()...)
+		frame[etherHeaderLen+20] = kind
+		sealCarrierIPv4(frame)
+		tunnel := encapsulateIPv4(t, packetFromBytes(frame), "203.0.113.2").Data()
+		inputs = append(inputs, [][]byte{tunnel})
+		wantDrop = append(wantDrop, tunnel)
+	}
+	result, err := harness.HandleSegmentedPackets(inputs...)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{valid, transit}, result.Output)
+	require.Equal(t, wantDrop, result.Drop)
+	counters := harness.SharedMemory().DPConfig(0).ModuleCounters(
+		deviceName, configName, configName, configName+"_chain", "unrdup",
+		configName, []string{"unrdup_malformed"},
+	)
+	require.Len(t, counters, 1)
+	require.Equal(t, [][]uint64{{uint64(len(wantDrop))}}, counters[0].Values)
 }
 
 func TestUnrdup_TunnelsToEveryPeer(t *testing.T) {
@@ -513,6 +547,99 @@ func TestUnrdup_A7RequiresCarrierDestinationToMatchQuoteSource(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "a mismatched carrier must not fan out")
 	require.Len(t, result.Drop, 1, "the mismatched error is consumed")
+}
+
+// TestUnrdup_RejectsLiveRemainingRouteOnOuterHeader verifies that an
+// IPv4 option with an unvisited route on the packet's own header is
+// rejected before any lookup, mirroring the quoted-route opacity: a
+// remaining route is inert in a quote but not on a live packet. Both
+// source-route option types reject.
+func TestUnrdup_RejectsLiveRemainingRouteOnOuterHeader(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		option layers.IPv4Option
+	}{
+		{
+			"lsrr",
+			layers.IPv4Option{
+				OptionType: 131, OptionLength: 7,
+				OptionData: []byte{4, 1, 2, 3, 4},
+			},
+		},
+		{
+			"ssrr",
+			layers.IPv4Option{
+				OptionType: 137, OptionLength: 7,
+				OptionData: []byte{4, 1, 2, 3, 4},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
+			eth := &layers.Ethernet{
+				SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
+				DstMAC:       xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
+				EthernetType: layers.EthernetTypeIPv4,
+			}
+			ip := &layers.IPv4{
+				Version: 4, TTL: 64,
+				Protocol: layers.IPProtocolICMPv4,
+				SrcIP:    router, DstIP: vip.AsSlice(),
+				Options: []layers.IPv4Option{
+					test.option,
+					{OptionType: 0, OptionLength: 1},
+				},
+			}
+			icmp := &layers.ICMPv4{
+				TypeCode: layers.CreateICMPv4TypeCode(
+					layers.ICMPv4TypeEchoRequest, 0,
+				),
+			}
+
+			result, err := harness.HandlePackets(
+				xpacket.LayersToPacket(t, eth, ip, icmp, gopacket.Payload("x")),
+			)
+			require.NoError(t, err)
+			require.Empty(t, result.Output)
+			require.Len(t, result.Drop, 1)
+		})
+	}
+}
+
+// TestUnrdup_ExhaustedSourceRouteTransitsOnOuterHeader verifies the
+// non-drop control: an exhausted source route (pointer past the option
+// length) on the live header stays opaque and the packet transits.
+func TestUnrdup_ExhaustedSourceRouteTransitsOnOuterHeader(t *testing.T) {
+	harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
+	eth := &layers.Ethernet{
+		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
+		DstMAC:       xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := &layers.IPv4{
+		Version: 4, TTL: 64,
+		Protocol: layers.IPProtocolICMPv4,
+		SrcIP:    router, DstIP: vip.AsSlice(),
+		Options: []layers.IPv4Option{
+			{
+				OptionType: 131, OptionLength: 7,
+				OptionData: []byte{12, 1, 2, 3, 4},
+			},
+			{OptionType: 0, OptionLength: 1},
+		},
+	}
+	icmp := &layers.ICMPv4{
+		TypeCode: layers.CreateICMPv4TypeCode(
+			layers.ICMPv4TypeEchoRequest, 0,
+		),
+	}
+
+	result, err := harness.HandlePackets(
+		xpacket.LayersToPacket(t, eth, ip, icmp, gopacket.Payload("x")),
+	)
+	require.NoError(t, err)
+	require.Empty(t, result.Drop)
+	require.Len(t, result.Output, 1)
 }
 
 func TestUnrdup_ValidatesIPv4QuoteBeforeFanout(t *testing.T) {
@@ -615,7 +742,9 @@ func TestUnrdup_RejectsUnsupportedICMPTypesBeforeFanout(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		typeID byte
-	}{{"source_quench", 4}, {"redirect", 5}, {"echo", 8}} {
+	}{
+		{"source_quench", 4}, {"redirect", 5}, {"timestamp", 13},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
 			packet := icmpError(t, net.IP(vip.AsSlice()), servicePort)
@@ -626,6 +755,57 @@ func TestUnrdup_RejectsUnsupportedICMPTypesBeforeFanout(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, result.Output)
 			require.Len(t, result.Drop, 1)
+		})
+	}
+}
+
+// TestUnrdup_EchoTransitsBeforeFanout verifies that Echo requests and
+// replies are not rejected as unsupported ICMP: the pinned contract
+// reserves addressed Echo for reply roles, and unrelated Echo must keep
+// its ordinary transit.
+func TestUnrdup_EchoTransitsBeforeFanout(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		typeID byte
+	}{
+		{"echo_request", 8}, {"echo_reply", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
+			packet := icmpError(t, net.IP(vip.AsSlice()), servicePort)
+			raw := append([]byte(nil), packet.Data()...)
+			raw[etherHeaderLen+20] = test.typeID
+			sealCarrierIPv4(raw)
+			result, err := harness.HandlePackets(packetFromBytes(raw))
+			require.NoError(t, err)
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, 1)
+		})
+	}
+}
+
+// TestUnrdup_Echo6TransitsBeforeFanout pins the IPv6 half of the Echo
+// transit exemption: an outer ICMPv6 echo request or reply with a valid
+// checksum must not be rejected as unsupported ICMP.
+func TestUnrdup_Echo6TransitsBeforeFanout(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		typeID byte
+	}{
+		{"echo_request", 128}, {"echo_reply", 129},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := setupHarness(t, bothSources(), []netip.Addr{peerV6})
+			raw := append(
+				[]byte(nil),
+				icmp6ErrorWithQuote(netip.MustParseAddr("2001:db8::1")).Data()...,
+			)
+			raw[etherHeaderLen+40] = test.typeID
+			sealCarrierIPv6(raw)
+			result, err := harness.HandlePackets(packetFromBytes(raw))
+			require.NoError(t, err)
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, 1)
 		})
 	}
 }

@@ -25,6 +25,12 @@ type options struct {
 	Log              *zap.Logger
 	LogLevel         *zap.AtomicLevel
 	LogLevelObserver func(zapcore.Level)
+	BundleOptions    []bundle.Option
+}
+
+// WithBundleOption configures a built-in module's launch inputs.
+func WithBundleOption(option bundle.Option) DirectorOption {
+	return func(o *options) { o.BundleOptions = append(o.BundleOptions, option) }
 }
 
 func newOptions() *options {
@@ -133,7 +139,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 		zap.Uint32("instance_id", cfg.Gateway.InstanceID.Unwrap()),
 	)
 
-	bundle, err := bundle.NewBundle(cfg.Modules, cfg.Devices, bundle.WithLog(log))
+	bundle, err := bundle.NewBundle(cfg.Modules, cfg.Devices, append(opts.BundleOptions, bundle.WithLog(log))...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize bundle: %w", err)
 	}

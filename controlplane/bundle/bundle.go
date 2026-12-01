@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"go.uber.org/zap"
 
@@ -48,14 +49,33 @@ type serviceFactory struct {
 // It instantiates each module/device from config and exposes them uniformly
 // as a slice of gateway.Service.
 type Bundle struct {
-	services []gateway.Service
+	services                    []gateway.Service
+	publisherAssignmentManifest *l3b.PublisherAssignmentManifest
 }
 
 // Option configures the NewBundle constructor.
 type Option func(*bundleOptions)
 
 type bundleOptions struct {
-	Log *zap.Logger
+	Publisher *publisherBacking
+	Log       *zap.Logger
+}
+
+type publisherBacking struct {
+	File        *os.File
+	Incarnation uint64
+	Manifest    *l3b.PublisherAssignmentManifest
+}
+
+// WithL3BPublisher lends the launch descriptor to NewBundle for construction only.
+func WithL3BPublisher(file *os.File, incarnation uint64, manifest *l3b.PublisherAssignmentManifest) Option {
+	return func(o *bundleOptions) {
+		o.Publisher = &publisherBacking{
+			File:        file,
+			Incarnation: incarnation,
+			Manifest:    manifest,
+		}
+	}
 }
 
 func newBundleOptions() *bundleOptions {
@@ -82,19 +102,31 @@ func NewBundle(
 		o(opts)
 	}
 
-	services, err := buildServices(modulesCfg, devicesCfg, opts.Log)
+	services, err := buildServices(modulesCfg, devicesCfg, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Bundle{services: services}, nil
+	var publisherAssignmentManifest *l3b.PublisherAssignmentManifest
+	if opts.Publisher != nil {
+		publisherAssignmentManifest = opts.Publisher.Manifest
+	}
+	return &Bundle{
+		services:                    services,
+		publisherAssignmentManifest: publisherAssignmentManifest,
+	}, nil
 }
 
 func buildServices(
 	modulesCfg ModulesConfig,
 	devicesCfg DevicesConfig,
-	log *zap.Logger,
+	opts *bundleOptions,
 ) ([]gateway.Service, error) {
+	log := opts.Log
+	cfg := modulesCfg.L3B.Unwrap()
+	if (cfg != nil && cfg.Publisher != nil) != (opts.Publisher != nil) {
+		return nil, errors.New("l3b publisher requires both a configured assignment and a launch backing")
+	}
 	factories := []serviceFactory{
 		{
 			Name:       "route module",
@@ -170,7 +202,26 @@ func buildServices(
 			Name:       "l3b module",
 			Configured: modulesCfg.L3B.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return l3b.NewL3BModule(modulesCfg.L3B.Unwrap(), l3b.WithLog(log))
+				if p := cfg.Publisher; p != nil {
+					if err := p.Slot.Validate(); err != nil {
+						return nil, fmt.Errorf("publisher slot: %w", err)
+					}
+					module, err := l3b.NewL3BModuleWithPublisher(cfg, opts.Publisher.File, p.Profile, p.Slot.Unwrap(), p.Epoch, opts.Publisher.Incarnation, l3b.WithLog(log))
+					if err != nil {
+						return nil, err
+					}
+					header, err := module.ReadPublisherCatalogue(nil)
+					switch {
+					case errors.Is(err, l3b.ErrCatalogueUnpublished):
+						log.Info("l3b publisher catalogue root is unpublished", zap.Uint64("instance", p.Profile.Instance), zap.Uint32("slot", p.Slot.Unwrap()), zap.Uint64("incarnation", opts.Publisher.Incarnation))
+					case err != nil:
+						return nil, errors.Join(err, module.Close())
+					default:
+						log.Info("read l3b publisher catalogue header", zap.Uint64("offset", header.Location), zap.Uint64("identity", header.Identity), zap.Uint32("entries", header.Count))
+					}
+					return module, nil
+				}
+				return l3b.NewL3BModule(cfg, l3b.WithLog(log))
 			},
 		},
 		{

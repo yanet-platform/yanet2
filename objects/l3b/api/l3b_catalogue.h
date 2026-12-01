@@ -8,6 +8,7 @@
 #define L3B_CATALOGUE_TAG UINT32_C(0x4c334243)
 #define L3B_CATALOGUE_SERVICE 1u
 #define L3B_CATALOGUE_VIRTUAL_SERVICE 2u
+#define L3B_CATALOGUE_MODULE_CONFIG 3u
 #define L3B_HANDLE_TAG UINT32_C(0x4c334248)
 #define L3B_HANDLE_DESCRIPTOR_TAG UINT32_C(0x4c334244)
 
@@ -415,11 +416,12 @@ l3b_catalogue_initial_pair_matches(
  * before entry. Success is the acceptance CAS, not settlement or release.
  */
 static inline bool
-l3b_catalogue_publish_first_pair(
+l3b_catalogue_stage_first_pair(
 	const struct l3b_instance_view *view,
 	struct l3b_pool_view pool,
 	const struct l3b_catalogue_first_pair *write,
-	struct l3b_root_guard *const guards[static 4]
+	struct l3b_root_guard *const guards[static 4],
+	bool publish
 ) {
 	if (view == NULL || write == NULL || pool.layout != view->layout ||
 	    write->member_revision == 0 ||
@@ -518,17 +520,27 @@ l3b_catalogue_publish_first_pair(
 		   l3b_catalogue_mutation_enrolled(
 			   view, write->slot, write->epoch, write->owner
 		   ) &&
-		   l3b_root_intent_try_publish(
-			   pool,
-			   &authority->catalogue,
-			   guards[3],
-			   &mutation->intent,
-			   write->owner,
-			   write->catalogue_token
-		   );
+		   (!publish || l3b_root_intent_try_publish(
+					pool,
+					&authority->catalogue,
+					guards[3],
+					&mutation->intent,
+					write->owner,
+					write->catalogue_token
+				));
 release_predecessor:
 	l3b_root_guard_release(guards[0]);
 	return accepted;
+}
+
+static inline bool
+l3b_catalogue_publish_first_pair(
+	const struct l3b_instance_view *view,
+	struct l3b_pool_view pool,
+	const struct l3b_catalogue_first_pair *write,
+	struct l3b_root_guard *const guards[static 4]
+) {
+	return l3b_catalogue_stage_first_pair(view, pool, write, guards, true);
 }
 
 static inline bool
@@ -657,9 +669,11 @@ l3b_catalogue_first_pair_claims_match(
 	struct l3b_layout_extent owner_cells,
 	uint64_t owner,
 	uint64_t operation,
-	const struct l3b_allocation_ref refs[static 5]
+	const struct l3b_allocation_ref refs[static 5],
+	const struct l3b_allocation_ref *dependencies,
+	size_t dependency_count
 ) {
-	if (owner_cells.bytes == 0) {
+	if (owner_cells.bytes == 0 || dependency_count > 16) {
 		return false;
 	}
 	unsigned seen = 0;
@@ -693,11 +707,76 @@ l3b_catalogue_first_pair_claims_match(
 			}
 		}
 		if (j == 5) {
-			return false;
+			if (!dependencies) {
+				return false;
+			}
+			for (; j < 5 + dependency_count; ++j) {
+				if (dependencies[j - 5].location ==
+					    claim->allocation.location &&
+				    dependencies[j - 5].identity ==
+					    claim->allocation.identity) {
+					break;
+				}
+			}
+			if (j == 5 + dependency_count) {
+				return false;
+			}
 		}
 		seen |= 1u << j;
 	}
-	return seen == ((1u << 5) - 1);
+	return seen == ((1u << (5 + dependency_count)) - 1);
+}
+
+static inline bool
+l3b_catalogue_pair_descriptors_match(
+	struct l3b_pool_view pool,
+	struct l3b_root_guard *const guards[static 2],
+	const struct l3b_allocation_ref handles[static 2],
+	const struct l3b_allocation_ref descriptors[static 2],
+	uint64_t owner,
+	uint64_t operation
+) {
+	for (size_t index = 0; index < 2; ++index) {
+		const struct l3b_handle *handle = l3b_handle_acquire_referenced(
+			pool,
+			guards[0],
+			index + 2,
+			handles[index],
+			index ? L3B_CATALOGUE_VIRTUAL_SERVICE
+			      : L3B_CATALOGUE_SERVICE
+		);
+		if (handle == NULL) {
+			return false;
+		}
+		const struct l3b_descriptor_read descriptor =
+			l3b_handle_acquire_descriptor(
+				pool, guards[0], handles[index], guards[1]
+			);
+		bool complete = descriptor.result == L3B_ROOT_ACQUIRED &&
+				!memcmp(&descriptor.ref,
+					descriptors + index,
+					sizeof(descriptor.ref)) &&
+				descriptor.header->operation == operation;
+		if (descriptor.result == L3B_ROOT_ACQUIRED) {
+			const struct l3b_pool_claim *claim =
+				l3b_pool_claim_record(
+					pool,
+					__atomic_load_n(
+						&descriptor.block->claim,
+						__ATOMIC_SEQ_CST
+					)
+				);
+			complete = complete && claim != NULL &&
+				   claim->participant == owner &&
+				   claim->operation == operation;
+			l3b_root_guard_release(guards[1]);
+		}
+		l3b_root_guard_release(guards[0]);
+		if (!complete) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* Retire the initial empty catalogue without reopening admission.
@@ -709,11 +788,14 @@ l3b_catalogue_first_pair_claims_match(
  * accepted pair's initial descriptors before recording terminal retirement.
  */
 static inline bool
-l3b_catalogue_retire_empty_closed(
+l3b_catalogue_retire_empty_dependencies_closed(
 	const struct l3b_instance_view *view,
 	uint64_t epoch,
 	struct l3b_pool_view pool,
-	struct l3b_root_guard *const guards[static 3]
+	struct l3b_root_guard *const guards[static 3],
+	const struct l3b_allocation_ref *dependencies,
+	size_t dependency_count,
+	const struct l3b_allocation_ref *expected_descriptors
 ) {
 	struct l3b_root_guard *guard = guards[0];
 	if (!l3b_catalogue_is_drained(view, epoch, pool, guard)) {
@@ -794,20 +876,34 @@ l3b_catalogue_retire_empty_closed(
 		l3b_catalogue_entry_at(current.catalogue, 0);
 	const struct l3b_catalogue_entry *vs =
 		l3b_catalogue_entry_at(current.catalogue, 1);
-	struct l3b_allocation_ref descriptors[2];
+	struct l3b_allocation_ref descriptors[2] = {0};
+	if (expected_descriptors != NULL) {
+		memcpy(descriptors, expected_descriptors, sizeof(descriptors));
+	}
 	const bool complete =
 		accepted && current.catalogue->count == 2 && service != NULL &&
 		service->kind == L3B_CATALOGUE_SERVICE && vs != NULL &&
 		vs->kind == L3B_CATALOGUE_VIRTUAL_SERVICE &&
-		l3b_catalogue_initial_pair_matches(
-			pool,
-			guards + 1,
-			service->handle,
-			vs->handle,
-			owner,
-			intent->operation,
-			descriptors
-		) &&
+		(expected_descriptors != NULL
+			 ? l3b_catalogue_pair_descriptors_match(
+				   pool,
+				   guards + 1,
+				   (struct l3b_allocation_ref[]){
+					   service->handle, vs->handle
+				   },
+				   expected_descriptors,
+				   owner,
+				   intent->operation
+			   )
+			 : l3b_catalogue_initial_pair_matches(
+				   pool,
+				   guards + 1,
+				   service->handle,
+				   vs->handle,
+				   owner,
+				   intent->operation,
+				   descriptors
+			   )) &&
 		l3b_catalogue_first_pair_claims_match(
 			pool,
 			l3b_catalogue_owner_cells(view, pool, owner),
@@ -819,7 +915,9 @@ l3b_catalogue_retire_empty_closed(
 				vs->handle,
 				descriptors[0],
 				descriptors[1]
-			}
+			},
+			dependencies,
+			dependency_count
 		);
 	l3b_root_guard_release(guard);
 	if (!complete || (phase == L3B_CATALOGUE_RETIRED && live_token != 0)) {
@@ -845,6 +943,18 @@ l3b_catalogue_retire_empty_closed(
 		&mutation->phase, L3B_CATALOGUE_RETIRED, __ATOMIC_SEQ_CST
 	);
 	return true;
+}
+
+static inline bool
+l3b_catalogue_retire_empty_closed(
+	const struct l3b_instance_view *v,
+	uint64_t epoch,
+	struct l3b_pool_view pool,
+	struct l3b_root_guard *const guards[static 3]
+) {
+	return l3b_catalogue_retire_empty_dependencies_closed(
+		v, epoch, pool, guards, NULL, 0, NULL
+	);
 }
 
 /* Discard reservations of an unaccepted first publication.

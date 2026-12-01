@@ -165,9 +165,19 @@ unrdup_is_icmp4_error(uint8_t type) {
 }
 
 static int
+unrdup_is_icmp4_echo(uint8_t type) {
+	return type == ICMP_ECHO || type == ICMP_ECHOREPLY;
+}
+
+static int
 unrdup_is_icmp6_error(uint8_t type) {
 	return type == ICMP6_DST_UNREACH || type == ICMP6_PACKET_TOO_BIG ||
 	       type == ICMP6_TIME_EXCEEDED || type == ICMP6_PARAM_PROB;
+}
+
+static int
+unrdup_is_icmp6_echo(uint8_t type) {
+	return type == ICMP6_ECHO_REQUEST || type == ICMP6_ECHO_REPLY;
 }
 
 static int
@@ -364,8 +374,14 @@ unrdup_skip_ipv6_ext(
 	return 0;
 }
 
-static int
-unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
+enum unrdup_tunnel_disposition {
+	UNRDUP_TUNNEL_TRANSIT,
+	UNRDUP_TUNNEL_ICMP_ERROR,
+	UNRDUP_TUNNEL_MALFORMED_ICMP,
+};
+
+static enum unrdup_tunnel_disposition
+unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint32_t offset = packet->transport_header.offset;
 
@@ -373,23 +389,23 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 		struct rte_ipv4_hdr storage;
 		if (offset > outer_end ||
 		    sizeof(storage) > outer_end - offset) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 		const struct rte_ipv4_hdr *inner = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (inner == NULL) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 		if ((inner->version_ihl >> 4) != 4 ||
-		    (inner->version_ihl & 0x0f) < 5 ||
 		    inner->next_proto_id != IPPROTO_ICMP) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 
 		uint32_t header_len = rte_ipv4_hdr_len(inner);
 		uint32_t total_len = rte_be_to_cpu_16(inner->total_length);
-		if (total_len < header_len || total_len > outer_end - offset ||
+		if (header_len < sizeof(*inner) || total_len < header_len ||
+		    total_len > outer_end - offset ||
 		    (rte_be_to_cpu_16(inner->fragment_offset) &
 		     (RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)) != 0 ||
 		    unrdup_validate_ipv4_options(
@@ -398,41 +414,49 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 			    header_len - sizeof(*inner),
 			    0
 		    )) {
-			return 0;
+			return UNRDUP_TUNNEL_MALFORMED_ICMP;
 		}
 
 		uint32_t icmp_offset = offset + header_len;
 		if (!yanet_icmp4_checksum_valid(
 			    mbuf, offset, icmp_offset, offset + total_len
 		    )) {
-			return 0;
+			return UNRDUP_TUNNEL_MALFORMED_ICMP;
 		}
 
 		struct yanet_icmp_hdr icmp_storage;
 		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
 			mbuf, icmp_offset, sizeof(icmp_storage), &icmp_storage
 		);
-		return icmp != NULL && unrdup_is_icmp4_error(icmp->icmp_type);
+		if (icmp == NULL || icmp->icmp_type == ICMP_SOURCE_QUENCH ||
+		    icmp->icmp_type == ICMP_REDIRECT) {
+			return UNRDUP_TUNNEL_MALFORMED_ICMP;
+		}
+		return unrdup_is_icmp4_error(icmp->icmp_type)
+			       ? UNRDUP_TUNNEL_ICMP_ERROR
+			       : UNRDUP_TUNNEL_TRANSIT;
 	}
 
 	if (packet->transport_header.type == IPPROTO_IPV6) {
 		struct rte_ipv6_hdr storage;
 		if (offset > outer_end ||
 		    sizeof(storage) > outer_end - offset) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 		const struct rte_ipv6_hdr *inner = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (inner == NULL) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 		if ((rte_be_to_cpu_32(inner->vtc_flow) >> 28) != 6) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 		uint32_t payload_len = rte_be_to_cpu_16(inner->payload_len);
 		if (payload_len > outer_end - offset - sizeof(*inner)) {
-			return 0;
+			return inner->proto == IPPROTO_ICMPV6
+				       ? UNRDUP_TUNNEL_MALFORMED_ICMP
+				       : UNRDUP_TUNNEL_TRANSIT;
 		}
 
 		uint8_t proto = inner->proto;
@@ -442,17 +466,17 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 		if (unrdup_skip_ipv6_ext(
 			    mbuf, inner_end, &proto, &icmp_offset, NULL
 		    )) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 
 		if (proto != IPPROTO_ICMPV6) {
-			return 0;
+			return UNRDUP_TUNNEL_TRANSIT;
 		}
 
 		if (!yanet_icmp6_checksum_valid(
 			    mbuf, inner, icmp_offset, inner_end
 		    )) {
-			return 0;
+			return UNRDUP_TUNNEL_MALFORMED_ICMP;
 		}
 
 		struct yanet_icmp6_hdr icmp_storage;
@@ -460,10 +484,15 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 			mbuf, icmp_offset, sizeof(icmp_storage), &icmp_storage
 		);
 
-		return icmp != NULL && unrdup_is_icmp6_error(icmp->icmp6_type);
+		if (icmp == NULL) {
+			return UNRDUP_TUNNEL_MALFORMED_ICMP;
+		}
+		return unrdup_is_icmp6_error(icmp->icmp6_type)
+			       ? UNRDUP_TUNNEL_ICMP_ERROR
+			       : UNRDUP_TUNNEL_TRANSIT;
 	}
 
-	return 0;
+	return UNRDUP_TUNNEL_TRANSIT;
 }
 
 /*
@@ -496,8 +525,13 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
-		return icmp == NULL ? -1
-				    : !unrdup_is_icmp4_error(icmp->icmp_type);
+		// Echo stays transit: the pinned contract reserves addressed
+		// Echo for reply roles, not for a malformed drop. Only types
+		// that are neither errors nor Echo are unsupported here.
+		return icmp == NULL
+			       ? -1
+			       : !unrdup_is_icmp4_error(icmp->icmp_type) &&
+					 !unrdup_is_icmp4_echo(icmp->icmp_type);
 	}
 
 	if (packet->network_header.type ==
@@ -521,8 +555,12 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 		const struct yanet_icmp6_hdr *icmp = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
-		return icmp == NULL ? -1
-				    : !unrdup_is_icmp6_error(icmp->icmp6_type);
+		// Echo stays transit for the same reason as IPv4.
+		return icmp == NULL
+			       ? -1
+			       : !unrdup_is_icmp6_error(
+					 icmp->icmp6_type
+				 ) && !unrdup_is_icmp6_echo(icmp->icmp6_type);
 	}
 
 	return 0;
@@ -1125,7 +1163,16 @@ unrdup_handle_packets(
 		// clones once a read-only ownership interface is available.
 		//
 		// Run ahead of decap so a clone arrives here still tunnelled.
-		if (unrdup_is_tunneled_icmp_error(packet, outer_end)) {
+		enum unrdup_tunnel_disposition tunnel =
+			unrdup_tunneled_icmp_disposition(packet, outer_end);
+		if (tunnel == UNRDUP_TUNNEL_MALFORMED_ICMP) {
+			unrdup_count_event(
+				counter_storage, config->malformed_counter_id
+			);
+			packet_front_drop(packet_front, packet);
+			continue;
+		}
+		if (tunnel == UNRDUP_TUNNEL_ICMP_ERROR) {
 			unrdup_count_packet(
 				counter_storage,
 				config->tunneled_received_counter_id,

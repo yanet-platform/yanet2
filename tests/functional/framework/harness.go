@@ -64,7 +64,10 @@ type DataplaneOptions struct {
 // opts.
 func DataplaneConfig(opts DataplaneOptions) string {
 	plugins := ""
-	cpMemory := "160 MiB"
+	// The cp_memory value includes the default modules' and devices'
+	// control-plane agents; the l3b agent claims another 64 MiB on top of
+	// the default set.
+	cpMemory := "240 MiB"
 	packetRecircLimit := ""
 	if opts.PacketRecircLimit != 0 {
 		packetRecircLimit = fmt.Sprintf(
@@ -79,7 +82,7 @@ func DataplaneConfig(opts DataplaneOptions) string {
 				plugins += "    - " + module + "\n"
 			}
 		}
-		cpMemory = "192 MiB"
+		cpMemory = "256 MiB"
 	}
 	if len(opts.Objects) > 0 {
 		plugins += "  objects:\n"
@@ -88,17 +91,16 @@ func DataplaneConfig(opts DataplaneOptions) string {
 		}
 	}
 
-	// The cp_memory value includes the default modules' control-plane agents.
-	//
-	// The plugin-loading configuration keeps another 32 MiB of headroom for a
-	// standalone module control plane's agent and the gateway's ephemeral agents.
+	// The plugin-loading configuration fills the rest of the hugepage pool
+	// (dpdk 64 + dp 64 + cp 256 = 384 MiB) to leave room for a standalone
+	// module control plane's agent and the gateway's ephemeral agents.
 	return `
 dataplane:
   storage: /dev/hugepages/yanet
-  dpdk_memory: 128
+  dpdk_memory: 64
   loglevel: trace
 ` + packetRecircLimit + plugins + `  instances:
-    - dp_memory: 96 MiB
+    - dp_memory: 64 MiB
       cp_memory: ` + cpMemory + `
       numa_id: 0
   devices:
@@ -183,6 +185,9 @@ modules:
   unrdup:
     instance_id: 0
     memory_requirements: 32MB
+  l3b:
+    instance_id: 0
+    memory_requirements: 64MB
 
 devices:
   plain:

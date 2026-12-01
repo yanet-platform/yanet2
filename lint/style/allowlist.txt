@@ -156,3 +156,9 @@ zapmsg:operators/route/internal/rib/rib.go:RIB.CleanupTask:Info:RIB: cleanup tas
 zapmsg:operators/route/internal/rib/rib.go:RIB.CleanupTask:Info:RIB: cleanup task timeout reached, starting cleanup:1  # legacy: lowercase the first letter of the log message
 zapmsg:operators/route/internal/rib/rib.go:RIB.RemoveUnicastRoute:Info:RIB: removed unicast route:1  # legacy: lowercase the first letter of the log message
 zapmsg:operators/route/internal/rib/rib.go:RIB.RemoveUnicastRoute:Warn:RIB: route not found for removal:1  # legacy: lowercase the first letter of the log message
+testpkg:modules/l3b/internal/authority/dual_front_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state
+testpkg:modules/l3b/internal/authority/fenced_move_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state
+testpkg:modules/l3b/internal/authority/fenced_pair_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state
+testpkg:modules/l3b/internal/authority/local_probe_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state
+testpkg:modules/l3b/internal/authority/owner_clock_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state
+testpkg:modules/l3b/internal/authority/prepared_pair_linux_test.go:authority:1  # white-box: fabricates shared-memory state that the public API cannot reach by design; the test proves the fail-closed rejection of that state

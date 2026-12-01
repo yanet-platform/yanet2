@@ -18,6 +18,7 @@ lib_dependencies = [
 ]
 
 lib_sources = files(
+  'assignment_manifest.c',
   'config.c',
   'dataplane.c',
   'device.c',

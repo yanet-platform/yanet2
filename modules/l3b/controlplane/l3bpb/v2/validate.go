@@ -10,12 +10,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxNameLength is the F01 name domain: 1..255 ASCII bytes.
-const maxNameLength = 255
+// maxNameLength is the F01 name domain: 1..79 ASCII bytes.
+const maxNameLength = 79
 
-// maxIdentityLength bounds tokens, incarnations, policy bytes and other
-// opaque identities at the published 256-byte width.
+// maxIdentityLength bounds create permits, policy bytes and other opaque
+// identities at the published 256-byte width.
 const maxIdentityLength = 256
+
+// incarnationLength is the canonical wire width of an incarnation.
+const incarnationLength = 8
+
+// mutationTokenLength is the canonical wire width of a mutation token.
+const mutationTokenLength = 16
 
 // maxMetadataLength bounds an operator metadata string in decoded bytes.
 const maxMetadataLength = 256
@@ -87,13 +93,52 @@ func validateIdentity(field string, value []byte) error {
 	return nil
 }
 
-// validateOptionalIdentity checks an identity that may be omitted but must be
-// non-empty and within the published bound when present.
-func validateOptionalIdentity(field string, value []byte) error {
+// validateIncarnation checks a wire incarnation: canonical 8-byte big-endian
+// nonzero uint64.
+func validateIncarnation(field string, value []byte) error {
+	if len(value) == 0 {
+		return errors.New(field + " is required")
+	}
+	if len(value) != incarnationLength {
+		return fmt.Errorf(
+			"%s must be %d bytes, got %d",
+			field, incarnationLength, len(value),
+		)
+	}
+	if binary.BigEndian.Uint64(value) == 0 {
+		return fmt.Errorf("%s must be nonzero", field)
+	}
+	return nil
+}
+
+// validateOptionalIncarnation checks an incarnation that may be omitted but
+// must be canonical when present.
+func validateOptionalIncarnation(field string, value []byte) error {
 	if value == nil {
 		return nil
 	}
-	return validateIdentity(field, value)
+	return validateIncarnation(field, value)
+}
+
+// validateMutationToken checks a canonical mutation token: nonzero management
+// epoch followed by nonzero record identity, each 8-byte big-endian.
+func validateMutationToken(field string, value []byte) error {
+	if len(value) == 0 {
+		return errors.New(field + " is required")
+	}
+	if len(value) != mutationTokenLength {
+		return fmt.Errorf(
+			"%s must be %d bytes, got %d",
+			field, mutationTokenLength, len(value),
+		)
+	}
+	if binary.BigEndian.Uint64(value[:8]) == 0 {
+		return fmt.Errorf("%s epoch must be nonzero", field)
+	}
+	if binary.BigEndian.Uint64(value[8:]) == 0 {
+		return fmt.Errorf("%s record identity must be nonzero", field)
+	}
+	return nil
 }
 
 // validateMetadata checks an optional operator metadata string.
@@ -280,7 +325,7 @@ func (m *ObjectRef) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	return validateIdentity("incarnation", m.GetIncarnation())
+	return validateIncarnation("incarnation", m.GetIncarnation())
 }
 
 // Validate checks the accepted version fields.
@@ -288,10 +333,10 @@ func (m *AcceptedVersion) Validate() error {
 	if err := validateUnknown("accepted_version", m); err != nil {
 		return err
 	}
-	if err := validateIdentity("incarnation", m.GetIncarnation()); err != nil {
+	if err := validateIncarnation("incarnation", m.GetIncarnation()); err != nil {
 		return err
 	}
-	return validateIdentity("token", m.GetToken())
+	return validateMutationToken("token", m.GetToken())
 }
 
 // Validate checks the virtual service key.
@@ -337,7 +382,7 @@ func (m *RealRef) Validate() error {
 	if err := m.GetKey().Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
-	return validateIdentity("incarnation", m.GetIncarnation())
+	return validateIncarnation("incarnation", m.GetIncarnation())
 }
 
 // Validate checks the IPv6 source template.
@@ -783,7 +828,7 @@ func (m *UpdateVirtualServiceRequest) Validate() error {
 	if m.GetVs().MaxSessionSlots == nil {
 		return errors.New("vs: max_session_slots is required on update")
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the delete request and its expected token.
@@ -794,7 +839,7 @@ func (m *DeleteVirtualServiceRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the parent filter and paging bounds.
@@ -838,7 +883,7 @@ func (m *UpdateModuleConfigRequest) Validate() error {
 	if err := m.GetConfig().Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the listing cursor and limit.
@@ -877,7 +922,7 @@ func (m *UpdateRealServerStateRequest) Validate() error {
 		}
 		keys[identity] = true
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the weight change request and its targets.
@@ -905,7 +950,7 @@ func (m *UpdateRealServerWeightRequest) Validate() error {
 		}
 		keys[identity] = true
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the object name and the page cursor.
@@ -952,7 +997,7 @@ func (m *ResizeVirtualServiceSessionsRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
+	if err := validateMutationToken("expected_token", m.GetExpectedToken()); err != nil {
 		return err
 	}
 	if m.NewSlots == nil {
@@ -969,7 +1014,7 @@ func (m *DeleteModuleConfigRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the status query and its cursor.
@@ -983,7 +1028,7 @@ func (m *GetVirtualServiceStatusRequest) Validate() error {
 	if err := validateCursor(m.GetCursor()); err != nil {
 		return err
 	}
-	if err := validateOptionalIdentity("incarnation", m.Incarnation); err != nil {
+	if err := validateOptionalIncarnation("incarnation", m.Incarnation); err != nil {
 		return err
 	}
 	return validatePageLimit(m.GetLimit())
@@ -1034,7 +1079,7 @@ func (m *UpdateServiceRequest) Validate() error {
 	if err := m.GetPolicy().Validate(); err != nil {
 		return fmt.Errorf("policy: %w", err)
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the delete request and its expected token.
@@ -1045,7 +1090,7 @@ func (m *DeleteServiceRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateMutationToken("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the listing cursor and limit.
@@ -1129,6 +1174,15 @@ func (m *CheckerEvidence) Validate() error {
 	}
 	if err := validateIdentity("probe_id", m.GetProbeId()); err != nil {
 		return err
+	}
+	if m.Success == nil {
+		return errors.New("success is required")
+	}
+	if m.GetProbeStartedMs() == 0 {
+		return errors.New("probe_started_ms must be nonzero")
+	}
+	if m.GetProbeCompletedMs() == 0 {
+		return errors.New("probe_completed_ms must be nonzero")
 	}
 	if m.GetProbeCompletedMs() < m.GetProbeStartedMs() {
 		return errors.New("probe_completed_ms precedes probe_started_ms")

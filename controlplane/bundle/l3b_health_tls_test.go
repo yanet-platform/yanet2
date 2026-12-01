@@ -3,6 +3,7 @@ package bundle_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -224,19 +225,23 @@ func healthContext() *l3bpb.HealthContext {
 
 // evidence is one well-formed checker record.
 func evidence() *l3bpb.CheckerEvidence {
+	success := true
 	return &l3bpb.CheckerEvidence{
 		Vs: &l3bpb.ObjectRef{
 			Name:        "vs-a",
-			Incarnation: []byte{1},
+			Incarnation: binary.BigEndian.AppendUint64(nil, 1),
 		},
 		Real: &l3bpb.RealRef{
 			Key: &l3bpb.RealKey{
 				DestinationAddress: []byte{10, 0, 0, 1},
 			},
-			Incarnation: []byte{2},
+			Incarnation: binary.BigEndian.AppendUint64(nil, 2),
 		},
-		CheckerId: []byte{3},
-		ProbeId:   []byte{4},
+		CheckerId:        []byte{3},
+		ProbeId:          []byte{4},
+		ProbeStartedMs:   1,
+		ProbeCompletedMs: 1,
+		Success:          &success,
 	}
 }
 
