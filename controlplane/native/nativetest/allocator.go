@@ -13,13 +13,17 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// LeaveOnly takes every free block of the allocator but one block for
-// each of the request sizes, and returns the function giving them back.
+// LeaveOnly sets aside every free block of the allocator but one block
+// for each of the request sizes, and returns the function bringing them
+// back.
 //
 // A size is what a caller asks the allocator for; a later request no kept
 // block serves fails. The kept blocks are taken first, so each one sits in
-// the pool its size selects; the pools are then emptied from the largest
-// down, so no larger block is left to split.
+// the pool its size selects; the free lists are then detached whole, so
+// no larger block is left to split and the cost does not grow with the
+// free blocks. Detached blocks stay free and, under AddressSanitizer,
+// unaddressable. The returned function puts the blocks free at that
+// moment in front of the detached lists, each list in its order.
 func LeaveOnly(t testing.TB, allocator *layout.BlockAllocator, sizes ...uintptr) func() {
 	t.Helper()
 	var kept []unsafe.Pointer
@@ -28,24 +32,65 @@ func LeaveOnly(t testing.TB, allocator *layout.BlockAllocator, sizes ...uintptr)
 		require.NotNil(t, block)
 		kept = append(kept, block)
 	}
+	detached := detach(allocator)
+	for idx, block := range slices.Backward(kept) {
+		shmalloc.Free(allocator, block, sizes[idx])
+	}
+	return func() {
+		attach(allocator, detached)
+	}
+}
+
+type freeLists struct {
+	Heads [shmalloc.PoolCount]*byte
+	Free  [shmalloc.PoolCount]uint64
+	Mask  uint32
+}
+
+// detach leaves the detached blocks untouched, so under AddressSanitizer
+// they stay as unaddressable as the free lists left them.
+func detach(allocator *layout.BlockAllocator) freeLists {
+	shmalloc.Lock(allocator)
+	defer shmalloc.Unlock(allocator)
+	var lists freeLists
+	for pool := range allocator.Pools {
+		entry := &allocator.Pools[pool]
+		lists.Heads[pool] = entry.FreeList.Get()
+		lists.Free[pool] = entry.Free
+		entry.FreeList.Set(nil)
+		entry.Free = 0
+	}
+	lists.Mask = allocator.NotEmptyMask
+	allocator.NotEmptyMask = 0
+	return lists
+}
+
+// attach gives an allocator back the free lists detach took, behind the
+// blocks its lists hold now.
+//
+// The blocks now free are taken from the largest pool down, so none is
+// split, and freed back in reverse once the detached lists are in place.
+func attach(allocator *layout.BlockAllocator, lists freeLists) {
 	type taken struct {
 		Block unsafe.Pointer
 		Size  uintptr
 	}
+	shmalloc.Lock(allocator)
+	defer shmalloc.Unlock(allocator)
 	var blocks []taken
 	for pool := shmalloc.PoolCount - 1; pool >= 0; pool-- {
 		size := uintptr(1) << (shmalloc.MinBits + pool)
-		for block := shmalloc.Alloc(allocator, size); block != nil; block = shmalloc.Alloc(allocator, size) {
+		for block := shmalloc.AllocLocked(allocator, size); block != nil; block = shmalloc.AllocLocked(allocator, size) {
 			blocks = append(blocks, taken{Block: block, Size: size})
 		}
 	}
-	for idx, block := range kept {
-		shmalloc.Free(allocator, block, sizes[idx])
+	for pool := range allocator.Pools {
+		allocator.Pools[pool].FreeList.Set(lists.Heads[pool])
+		allocator.Pools[pool].Free = lists.Free[pool]
 	}
-	return func() {
-		for _, block := range blocks {
-			shmalloc.Free(allocator, block.Block, block.Size)
-		}
+	allocator.NotEmptyMask = lists.Mask
+	for _, block := range slices.Backward(blocks) {
+		shmalloc.FreeLocked(allocator, block.Block, block.Size)
 	}
 }
 
