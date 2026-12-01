@@ -76,7 +76,7 @@ map_init_common_config(
 	config->worker_count = worker_count;
 	config->index_size = index_size;
 	config->extra_bucket_count = extra_bucket_count;
-	config->rand_fn_id = FWMAP_RAND_DEFAULT;
+	config->rand_fn_id = FWMAP_RAND_SECURE;
 }
 
 static void

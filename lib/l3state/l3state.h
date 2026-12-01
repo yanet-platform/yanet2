@@ -86,7 +86,7 @@ l3s_config(
 	config->key_size = sizeof(struct l3s_key);
 	config->value_size = sizeof(struct l3s_value);
 	config->hash_fn_id = FWMAP_HASH_FNV1A;
-	config->rand_fn_id = FWMAP_RAND_DEFAULT;
+	config->rand_fn_id = FWMAP_RAND_SECURE;
 	config->copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT;
 	config->update_value_fn_id = FWMAP_UPDATE_VALUE_DEFAULT;
 	config->promote_value_fn_id = FWMAP_PROMOTE_VALUE_KEEP_OLD;

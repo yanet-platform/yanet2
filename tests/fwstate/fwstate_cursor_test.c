@@ -63,7 +63,7 @@ test_env_create(void *arena, const char *name) {
 	cfg.worker_count = 1;
 	cfg.hash_fn_id = FWMAP_HASH_FNV1A;
 	cfg.key_equal_fn_id = FWMAP_KEY_EQUAL_FW4;
-	cfg.rand_fn_id = FWMAP_RAND_DEFAULT;
+	cfg.rand_fn_id = FWMAP_RAND_LCG;
 	cfg.copy_key_fn_id = FWMAP_COPY_KEY_FW4;
 	cfg.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
 	cfg.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;

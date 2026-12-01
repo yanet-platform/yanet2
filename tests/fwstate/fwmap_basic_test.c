@@ -41,7 +41,7 @@ setup_test_config(
 	cfg->worker_count = 1;
 	cfg->hash_fn_id = FWMAP_HASH_FNV1A;
 	cfg->key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
-	cfg->rand_fn_id = FWMAP_RAND_DEFAULT;
+	cfg->rand_fn_id = FWMAP_RAND_LCG;
 	cfg->index_size = idx_size;
 	cfg->extra_bucket_count = extra_buckets;
 }
@@ -190,6 +190,48 @@ collision_hash(const void *key, size_t key_size, uint32_t seed) {
 	(void)key_size;
 	(void)seed;
 	return 0x12345678ULL;
+}
+
+/*
+ * Random source that never produces a value, as on a kernel without
+ * getrandom.
+ */
+static int
+failing_rand(uint64_t *value) {
+	(void)value;
+	errno = ENOSYS;
+	return -1;
+}
+
+/*
+ * Verifies that a failed random read fails the layer build with the reader's
+ * errno before any memory is taken.
+ */
+static void
+test_rand_failure(void *arena) {
+	printf("\n--- Random Failure Test ---\n");
+	struct memory_context *ctx =
+		init_context_from_arena(arena, ARENA_SIZE, "rand_failure");
+
+	fwmap_config_t cfg;
+	setup_test_config(&cfg, 128, 8);
+	cfg.rand_fn_id = FWMAP_RAND_SECURE;
+
+	void *original_rand = fwmap_func_registry[FWMAP_RAND_SECURE];
+	fwmap_func_registry[FWMAP_RAND_SECURE] = (void *)failing_rand;
+
+	errno = 0;
+	fwmap_t *map = fwmap_new(&cfg, ctx);
+	int saved_errno = errno;
+
+	fwmap_func_registry[FWMAP_RAND_SECURE] = original_rand;
+
+	assert(map == NULL);
+	assert(saved_errno == ENOSYS);
+	assert(ctx->balloc_count == 0);
+
+	memory_context_fini(ctx);
+	printf("  Random failure test passed\n");
 }
 
 /*
@@ -371,7 +413,7 @@ test_capacity_limits(void *arena) {
 	cfg.worker_count = 1;
 	cfg.hash_fn_id = FWMAP_HASH_FNV1A;
 	cfg.key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
-	cfg.rand_fn_id = FWMAP_RAND_DEFAULT;
+	cfg.rand_fn_id = FWMAP_RAND_LCG;
 	cfg.index_size = 40000;
 	cfg.extra_bucket_count =
 		4000; /* Extra buckets for collision handling */
@@ -521,6 +563,7 @@ main(void) {
 	test_lifecycle(arena);
 	test_bulk_operations(arena);
 	test_collision_chains(arena);
+	test_rand_failure(arena);
 	test_ttl_expiration(arena);
 	test_entry_access(arena);
 	test_capacity_limits(arena);

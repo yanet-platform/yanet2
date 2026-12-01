@@ -32,7 +32,7 @@ typedef struct fwtable {
 // The previous head becomes the first stale layer.  Works on an empty
 // table (head == NULL) to install the very first layer.
 //
-// Returns 0 on success or -1 on allocation failure.
+// Returns 0 on success or -1 with errno set when the layer cannot be built.
 static inline int
 fwtable_insert_layer_cp(
 	fwtable_t *table,
