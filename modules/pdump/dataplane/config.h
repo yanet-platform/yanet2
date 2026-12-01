@@ -27,8 +27,8 @@ struct pdump_module_config {
 	uint32_t filter_ins_count;
 	enum pdump_mode mode;
 	uint32_t snaplen;
+	// Shared capture budget; NULL while the rate is unlimited.
 	struct token_bucket *rate_bucket;
-	void *rate_bucket_raw;
 	// Counts refused matches and packets skipped without filter evaluation.
 	uint64_t rate_skipped_counter_id;
 

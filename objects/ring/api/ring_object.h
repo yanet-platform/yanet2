@@ -14,7 +14,6 @@
 
 struct agent;
 struct cp_object;
-struct memory_context;
 
 // A named ring object in shared memory, of type "ring".
 //
@@ -38,13 +37,6 @@ struct ring_object {
 	// It is the same for every worker and is fixed at creation.
 	uint32_t publish_batch;
 
-	// Raw allocation of the metadata array and its size in bytes.
-	//
-	// The free needs both values. The array start is rounded up to a cache
-	// line, so the aligned array pointer below is not the pointer that was
-	// allocated.
-	void *workers_raw;
-	uint64_t workers_raw_size;
 	struct ring_worker *workers;
 };
 
@@ -179,22 +171,3 @@ ring_object_worker_view(
 // published yet.
 bool
 ring_object_exists(struct agent *agent, const char *name);
-
-// Allocate an array of equal-size entries with an aligned start.
-//
-// It rounds each entry size up to the alignment. It allocates alignment - 1
-// extra bytes and rounds the start up itself, so the result does not rely on
-// the alignment of the allocator block. On success the whole block is
-// zeroed, and the raw pointer and size outputs hold what the free needs.
-// On failure it returns NULL and does not touch the raw outputs. Errno is
-// EOVERFLOW when a size computation overflows, or ENOMEM when the
-// allocation fails.
-void *
-ring_object_align_alloc(
-	struct memory_context *ctx,
-	uint64_t stride,
-	uint64_t count,
-	uint64_t alignment,
-	void **raw,
-	uint64_t *raw_size
-);

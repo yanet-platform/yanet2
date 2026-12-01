@@ -294,8 +294,8 @@ live_bytes(const struct lpm *tree) {
  */
 static int
 run_directory_growth_test(void) {
-	// Four times the chunks, for headroom.
-	size_t arena_size = 4 * GROWTH_CHUNKS * CHUNK_BYTES;
+	// Twice the chunks, for headroom.
+	size_t arena_size = 2 * GROWTH_CHUNKS * CHUNK_BYTES;
 	void *arena = malloc(arena_size);
 	if (arena == NULL) {
 		return -1;

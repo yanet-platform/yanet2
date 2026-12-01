@@ -15,10 +15,6 @@
 
 #include "lib/fuzzing/fuzzing.h"
 
-// Mirror module filter compilation needs more memory than the default 1 MB
-// arena.
-#define MIRROR_EXTRA_ARENA_SIZE (16 << 20)
-
 // The fuzzed configuration holds one rule per classifier: l2, IPv4 and
 // IPv6.
 #define MIRROR_FUZZ_RULE_COUNT 3
@@ -476,15 +472,6 @@ fuzz_setup(yanet_error **err) {
 	    ) != 0) {
 		return EXIT_FAILURE;
 	}
-
-	// Add extra memory arena for filter compilation.
-	void *arena = malloc(MIRROR_EXTRA_ARENA_SIZE);
-	if (arena == NULL) {
-		return EXIT_FAILURE;
-	}
-	block_allocator_put_arena(
-		&fuzz_params.ba, arena, MIRROR_EXTRA_ARENA_SIZE
-	);
 
 	// Create a minimal "dp_worker" for counter access and packet cloning.
 	fuzz_params.worker =
