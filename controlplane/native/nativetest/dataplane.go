@@ -87,8 +87,10 @@ type Config struct {
 	DeviceTypes []string
 	ObjectTypes []string
 	// PluginDir is the directory scanned for plugins providing any of
-	// those types; empty loads only the helper's built-in types. A
-	// relative path starts at the test's working directory.
+	// those types.
+	//
+	// Empty loads only the helper's built-in types. A relative path starts
+	// at the test's working directory.
 	PluginDir string
 	// ReplyTimeout bounds the wait for each reply of the helper; zero
 	// means 10 s. A helper that does not answer in time is killed.

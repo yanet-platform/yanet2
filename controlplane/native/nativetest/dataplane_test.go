@@ -446,8 +446,7 @@ func Test_NewDataplane_UnknownModuleFailsTestWithLog(t *testing.T) {
 const loaderPluginDir = "../../../build/lib/dataplane_ut/tests/loader_plugin"
 
 // Test_NewDataplane_LoadsPluginObjectType verifies that the helper loads a
-// type only a plugin of the plugin directory provides, with the prepared
-// size the plugin's constructor declares.
+// type only a plugin provides, at the prepared size its constructor declares.
 func Test_NewDataplane_LoadsPluginObjectType(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		ObjectTypes: []string{"loader_probe"},
