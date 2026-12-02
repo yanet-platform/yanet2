@@ -44,6 +44,16 @@
 //!   the registry's index, and an object context with the counter storage it
 //!   spawns from the object's registry; it builds no context it cannot give
 //!   them (`lib/controlplane/config/econtext.c`).
+//! - **per-worker**: every per-worker field holds a slot or region for each of
+//!   the dataplane's workers, as its producer sizes it from the owner's worker
+//!   count, and a prepare step's worker is one of them. C runs the commit pass
+//!   only over the dataplane's workers, on each worker's context of the
+//!   generation (`dp_config_assign_worker_ectxs`,
+//!   `lib/dataplane/config/zone.c`), so a module's context is one of its
+//!   generation's worker contexts. An object's context records the worker of
+//!   the worker context C builds it for, one per worker of the dataplane
+//!   (`object_ectx_create` and `config_gen_ectxs_create`,
+//!   `lib/controlplane/config/econtext.c`).
 //! - **frozen**: configuration bytes are frozen after publish and
 //!   execution-context bytes once the context is released to its worker; C
 //!   writes only `Opaque` bytes and atomics of configurations. Shared mutex

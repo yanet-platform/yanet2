@@ -256,7 +256,7 @@ pub struct Stamp<'p> {
     held: CounterRef<'p>,
     parity: CounterRef<'p, [Traffic; 2]>,
     stamp: u64,
-    seen: Option<WorkerSlot<'p, u64>>,
+    seen: WorkerSlot<'p, u64>,
     tagged_held: CounterRef<'p>,
     by_id: TaggedCountersRef<'p, Traffic>,
 }
@@ -267,12 +267,12 @@ pub struct Stamp<'p> {
 /// parity, at the index of the parity of its first byte, through the handle
 /// made at commit, unless it is empty; counts it in place in the worker's slot
 /// of packets seen, through the handle made at commit, and adds the new count
-/// to the running counter, unless the commit found no worker. Counts a packet
-/// and its bytes in the tagged counter of the parity of its first byte, by
-/// value, unless it is empty, and adds 3 to the held tagged counter through its
-/// handle. Counts a packet and its bytes in the counter whose id is its first
-/// byte modulo 4, through the handle made at commit, unless it is empty; an id
-/// past the counters registered counts nowhere.
+/// to the running counter. Counts a packet and its bytes in the tagged counter
+/// of the parity of its first byte, by value, unless it is empty, and adds 3 to
+/// the held tagged counter through its handle. Counts a packet and its bytes in
+/// the counter whose id is its first byte modulo 4, through the handle made at
+/// commit, unless it is empty; an id past the counters registered counts
+/// nowhere.
 /// Passes the packets when the stamp is 14 and drops them otherwise.
 pub struct Tally;
 
@@ -304,12 +304,10 @@ impl Module for Tally {
             held.add(2);
             tagged_held.add(3);
             config.traffic.add(cx, Traffic::packet(packet.data().len() as u64));
-            if let Some(seen) = &prepared.seen {
-                let count = seen.get_mut(cx);
-                *count += 1;
-                let count = *count;
-                config.running.add(cx, count);
-            }
+            let count = prepared.seen.get_mut(cx);
+            *count += 1;
+            let count = *count;
+            config.running.add(cx, count);
             if pass { Verdict::Pass } else { Verdict::Drop }
         });
     }
@@ -461,8 +459,8 @@ impl Object for State {
 /// worker's slot and region and the worker's values of its counter.
 pub struct StatePrepared<'p> {
     pub seed: u64,
-    pub worker: Option<WorkerSlot<'p, u64>>,
-    pub region: Option<WorkerSlice<'p, u64>>,
+    pub worker: WorkerSlot<'p, u64>,
+    pub region: WorkerSlice<'p, u64>,
     pub held: CounterRef<'p, Gauge>,
 }
 
@@ -481,11 +479,10 @@ pub struct StashConfig {
 /// an empty packet or an object without slots changes nothing. Counts each
 /// packet in the object's slot of the worker and adds the new count to the
 /// seen counter, and adds one to every value of the object's region of the
-/// worker and their sum to the filled counter, each unless the object's commit
-/// made no handle. Holds a packet of an even first byte in the object's
-/// counter of the worker, kept as a gauge, and lets one go for a packet of an
-/// odd first byte while the worker holds any. Adds one per packet to the
-/// object's locked count, taking its lock for each.
+/// worker and their sum to the filled counter. Holds a packet of an even first
+/// byte in the object's counter of the worker, kept as a gauge, and lets one go
+/// for a packet of an odd first byte while the worker holds any. Adds one per
+/// packet to the object's locked count, taking its lock for each.
 pub struct Stash;
 
 impl Module for Stash {
@@ -511,19 +508,16 @@ impl Module for Stash {
             if let Some(slot) = slot {
                 slot.fetch_add(seed, Ordering::Relaxed);
             }
-            if let Some(worker) = &prepared.worker {
-                let count = worker.get_mut(cx);
-                *count += 1;
-                let count = *count;
-                seen.add(cx, count);
-            }
-            if let Some(region) = prepared.region {
-                region
-                    .get_mut(cx)
-                    .iter_mut()
-                    .for_each(|value| *value = value.wrapping_add(1));
-                filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
-            }
+            let count = prepared.worker.get_mut(cx);
+            *count += 1;
+            let count = *count;
+            seen.add(cx, count);
+            let region = prepared.region;
+            region
+                .get_mut(cx)
+                .iter_mut()
+                .for_each(|value| *value = value.wrapping_add(1));
+            filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
             match packet.data().first() {
                 Some(byte) if byte % 2 == 0 => held.add(1),
                 Some(..) if held.get() != 0 => held.sub(1),

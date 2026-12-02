@@ -804,19 +804,25 @@ impl<'c, M: Module> CommitCx<'c, M> {
         self.config
     }
 
-    /// Index of the worker whose context is being committed, `None` when the
-    /// context is not among its generation's worker contexts.
+    /// Index of the worker whose context is being committed.
     ///
     /// C does not tell a module's commit its worker; the generation keeps one
     /// context per worker at the worker's index, so the index is where the
-    /// module's context appears, as C modules find it.
+    /// module's context appears, as C modules find it. C commits only its
+    /// generation's worker contexts (attach: per-worker), so the context is
+    /// one of them.
     #[inline(always)]
-    fn worker(&self) -> Option<u64> {
+    fn worker(&self) -> u64 {
         // SAFETY: the context is the one being committed, frozen with its
         // absolute fields derived, and its generation's contexts with it
         // (constructor contract, attach: call, frozen).
         let idx = unsafe { bindings::yanet_sys_dp_module_worker_idx(self.ectx.as_ptr()) };
-        (idx != bindings::YANET_SYS_DP_WORKER_IDX_NONE).then_some(idx)
+        debug_assert_ne!(
+            bindings::YANET_SYS_DP_WORKER_IDX_NONE,
+            idx,
+            "a module context committed outside its generation's workers"
+        );
+        idx
     }
 }
 
@@ -859,7 +865,8 @@ impl<'c, O: Object> ObjectCommitCx<'c, O> {
     }
 
     /// Index of the worker whose context is being committed, which C records
-    /// in the object's context when it builds it.
+    /// in the object's context when it builds it, one of the dataplane's
+    /// workers (attach: per-worker).
     #[inline(always)]
     fn worker(&self) -> u64 {
         self.ectx.worker()
@@ -941,21 +948,21 @@ mod sealed {
     /// What a prepare context holds for the slot and region handles, out of
     /// the public surface.
     pub trait Prepare {
-        /// The worker of the context being committed, if known.
-        fn prepare_worker(&self) -> Option<u64>;
+        /// The worker of the context being committed.
+        fn prepare_worker(&self) -> u64;
     }
 
     impl<M: Module> Prepare for super::CommitCx<'_, M> {
         #[inline(always)]
-        fn prepare_worker(&self) -> Option<u64> {
+        fn prepare_worker(&self) -> u64 {
             self.worker()
         }
     }
 
     impl<O: Object> Prepare for super::ObjectCommitCx<'_, O> {
         #[inline(always)]
-        fn prepare_worker(&self) -> Option<u64> {
-            Some(self.worker())
+        fn prepare_worker(&self) -> u64 {
+            self.worker()
         }
     }
 }
