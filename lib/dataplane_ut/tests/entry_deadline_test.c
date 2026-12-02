@@ -376,15 +376,38 @@ entry_deadline_test(void) {
 		"the sweep must recompute the cache when every deadline fired"
 	);
 
-	// The sweep itself is pinned in isolation, where the force-poll
-	// cannot mask a broken predicate: a full round runs every entry
-	// anyway, so the arm-due stage drives only the sweep's movement and
-	// leaves the dispatch to a later round.
-	device_entry_ectx_arm(context, input_entry, now + 3000);
+	// Idle rounds with no packets and no armed deadline must skip the
+	// entry.
+	unsigned calls = deadline_probe_observed.calls;
+	for (unsigned round = 0; round < 3; ++round) {
+		dataplane_ut_run(ut, 0, NULL, &round_input, &result);
+		dataplane_ut_round_result_free(&result);
+	}
+	TEST_ASSERT_EQUAL(
+		(long)deadline_probe_observed.calls,
+		(long)calls,
+		"idle rounds must not invoke an unarmed entry"
+	);
 
-	// Before the deadline the sweep must move nothing and keep the
-	// cache.
+	// A full round before an armed deadline must neither invoke the entry
+	// nor clear its cached earliest deadline.
+	device_entry_ectx_arm(context, input_entry, now + 3000);
 	dataplane_ut_set_time_ns(ut, now + 2500);
+	dataplane_ut_run(ut, 0, NULL, &round_input, &result);
+	dataplane_ut_round_result_free(&result);
+	TEST_ASSERT_EQUAL(
+		(long)deadline_probe_observed.calls,
+		(long)calls,
+		"a future deadline must not invoke an idle entry early"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)context->nearest_deadline_ns,
+		(long)(now + 3000),
+		"a future deadline must keep the cached earliest"
+	);
+
+	// Observe the due-entry sweep in isolation: before the deadline it
+	// moves nothing and keeps the cache.
 	TEST_ASSERT_SUCCESS(dataplane_ut_arm_due(ut, 0), "arm_due failed");
 	TEST_ASSERT_EQUAL(
 		(long)input_entry->schedule_list,
@@ -394,7 +417,7 @@ entry_deadline_test(void) {
 	TEST_ASSERT_EQUAL(
 		(long)context->nearest_deadline_ns,
 		(long)(now + 3000),
-		"a future deadline must keep the cached earliest"
+		"a future deadline sweep must keep the cached earliest"
 	);
 
 	// At exactly the armed deadline the sweep moves exactly the due
@@ -452,13 +475,24 @@ entry_deadline_test(void) {
 		"the queued entry must run exactly once through the stage"
 	);
 
+	TEST_ASSERT_SUCCESS(
+		deadline_test_packet(ut, &input), "test packet build failed"
+	);
+	const uint16_t device_id = 0;
+	dataplane_ut_run(ut, 0, &device_id, &input, &result);
+	dataplane_ut_round_result_free(&result);
+	TEST_ASSERT_EQUAL(
+		(long)deadline_probe_observed.calls,
+		2L,
+		"a packet must wake an idle entry without a deadline"
+	);
+
 	agent_detach(agent);
 	dataplane_ut_free(ut);
 	return TEST_SUCCESS;
 }
 
-// Verifies the trafgen generator re-arms its input entry on every run,
-// so it keeps sourcing traffic once the worker's force-poll is gone.
+// Verifies that the generator re-arms its input entry to keep sourcing traffic.
 static int
 trafgen_rearm_test(void) {
 	const char *devs_to_load[] = {"trafgen"};

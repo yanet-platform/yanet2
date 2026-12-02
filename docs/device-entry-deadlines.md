@@ -4,14 +4,20 @@ Design note for #2813 (idle worker cost grows with the number of virtual
 devices). Related: #1677 (worker budgets as time deadlines), #3492, #3493,
 #3494 (write-stage costs proportional to the configured device count).
 
+Implemented: entries run on packets, at configuration apply, or when their
+deadline is due. The unconditional empty-entry pass is removed. Trafgen
+re-arms its entry; l3b currently has no work on empty input. Firewall state
+consumers must follow the producing ACL in the same chain, as documented
+in `modules/fwstate/README.md`. The remaining write-stage costs are separate.
+
 ## Problem
 
-Every worker round, `worker_pipeline_round()` drains the home list of device
-entries onto the ready list and processes it, so each device's input and
-output entries run unconditionally — cascading through pipelines, functions
+Previously, every worker round drained the home list of device entries onto
+the ready list and processed it, so each device's input and
+output entries ran unconditionally — cascading through pipelines, functions
 and chains into module handlers — even when every packet front is empty.
-The force-poll exists so modules with periodic work (aging, generation)
-are invoked without traffic. With many virtual devices the idle round costs
+The force-poll existed so modules with periodic work (aging, generation)
+were invoked without traffic. With many virtual devices the idle round cost
 O(devices x entries x chains x modules) iterations of pure overhead.
 
 ## Design
@@ -63,15 +69,14 @@ arm time is entirely its own concern.
 
 ### Entry access from a module handler
 
-Today a `module_ectx` exposes the registry device ID but no direction and
-no back-reference to the device entry invoking it, so a module placed in
-an output pipeline — or in both directions of one device — cannot resolve
-which entry to arm: resolving by device alone leaves both the input and
-the output entry as candidates. The design therefore requires the
-execution context to carry a back-reference to the *currently executing*
-device entry (set by the framework around each handler invocation,
-restored afterwards), and the schedule API takes that reference as its
-target. This back-reference is a prerequisite of step 1 in the rollout.
+A `module_ectx` exposes the registry device ID but no direction and no
+entry back-reference on its own, so a module placed in an output pipeline —
+or in both directions of one device — cannot resolve which entry to arm from
+the device alone, which leaves both the input and the output entry as
+candidates. The generation execution context therefore carries a
+back-reference (`current_entry`) to the *currently executing* device entry
+(set by the framework around each handler invocation and restored
+afterwards), and the schedule API takes that reference as its target.
 
 ### Round shape
 
@@ -105,13 +110,12 @@ also serves as a natural "configuration applied" tick.
 
 ## Rollout
 
-1. Introduce the deadline field, the executing-entry back-reference and
-   the three scheduler rules behind the existing force-poll behavior;
-   keep the force-poll as the default.
-2. Convert modules with periodic work to self re-arm (traffic generator,
-   l3b session aging); audit remaining handlers for hidden empty-front
-   work.
-3. Drop the force-poll second pass; the pipeline scheduling stage of an
-   idle round becomes O(1) in the configured device count.
-4. Address the write-stage O(device_count) passes (#3492, #3493, #3494),
-   after which the whole idle round is O(1).
+1. (Done) Introduce the deadline field, the executing-entry back-reference
+   and the three scheduler rules behind the existing force-poll behavior.
+2. (Done) Convert modules with periodic work to self re-arm (traffic
+   generator; l3b currently has no empty-front aging work) and audit
+   remaining handlers for hidden empty-front work.
+3. (Done) Drop the force-poll second pass; the pipeline scheduling stage of
+   an idle round becomes O(1) in the configured device count.
+4. (Remaining) Address the write-stage O(device_count) passes (#3492, #3493,
+   #3494), after which the whole idle round is O(1).
