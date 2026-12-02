@@ -923,12 +923,13 @@ func Test_RouteMPLS_MixedBurst_KeepsOrderAndPerFamilyLookups(t *testing.T) {
 	requireNexthopCounter(t, harness, tunnel6.counter, 1, routed6.size())
 }
 
-// Test_RouteMPLS_EmptyRound verifies that a force-poll round with no packets
-// passes through the handler harmlessly and leaves every counter at zero.
+// Test_RouteMPLS_EmptyRound verifies that an empty-front round with no
+// packets passes through the handler harmlessly and leaves every counter at
+// zero.
 //
-// The worker invokes the handler on every tick even with an empty front;
-// the handler sizes its per-family batches from the front length, so this
-// round pins the zero-length path that #2065 made safe.
+// The first round after configuration apply invokes the handler with an
+// empty front; the handler sizes its per-family batches from the front
+// length, so this round pins the zero-length path that #2065 made safe.
 func Test_RouteMPLS_EmptyRound(t *testing.T) {
 	harness := deployRules(t, []croutempls.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(1)),
