@@ -1,8 +1,5 @@
-cp_dependencies = [
+dp_dependencies = [
   lib_common_dep,
-  lib_config_cp_dep,
-  lib_errors_dep,
-  lib_statemap_dep,
 ]
 
 sources = files(
@@ -12,7 +9,7 @@ sources = files(
 lib_fwstate_objects = static_library(
   'fwstate_objects',
   sources,
-  dependencies: cp_dependencies + [lib_fwstate_registry_dep],
+  dependencies: dp_dependencies,
   install: false,
 )
 
@@ -26,7 +23,7 @@ lib_fwstate_objects_dep = declare_dependency(
     '-Wl,--require-defined=new_object_nat64state_map',
     '-Wl,--export-dynamic-symbol=new_object_nat64state_map',
   ],
-  dependencies: cp_dependencies,
+  dependencies: dp_dependencies,
 )
 
 dataplane_object_deps += lib_fwstate_objects_dep

@@ -185,6 +185,14 @@ keep_refs(void **ptrs) {
 	extern struct object *new_object_ring(void);
 	extern struct object *new_object_route_fib(void);
 
+	// Links the fwstate callback registry, which nothing else names.
+	//
+	// cgo links archives by reference, never whole, so an archive member
+	// is linked only when something names one of its symbols. The
+	// registry's constructor installs the callbacks the fwstate tables
+	// call; without this reference the tables would find none.
+	extern void fwstate_fwmap_registry_ensure(void);
+
 	static void *funcs[] = {
 		new_module_blackhole,
 		new_module_l3b,
@@ -211,6 +219,8 @@ keep_refs(void **ptrs) {
 		new_object_l3b_virtual_service,
 		new_object_ring,
 		new_object_route_fib,
+
+		fwstate_fwmap_registry_ensure,
 	};
 
 	*ptrs = funcs;

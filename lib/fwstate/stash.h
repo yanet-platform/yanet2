@@ -3,9 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <string.h>
-
-#include "common/memory.h"
 #include "common/memory_address.h"
 
 #include "types.h"
@@ -154,39 +151,3 @@ struct fwstate_stash {
 	uint64_t size;
 	struct fwstate_stash_slot *slots;
 };
-
-// Size of a cache-line aligned stash allocation of size bytes.
-static inline size_t
-fwstate_stash_alloc_size(size_t size) {
-	return (size + 63) & ~(size_t)63;
-}
-
-// Allocate size zeroed bytes from ctx at a 64-byte aligned address, or
-// return NULL.
-//
-// The block allocator aligns every block to its power-of-two size, up to
-// the huge page, so rounding the size to the cache line is enough and no
-// slack is taken: a buffer at the 1 MiB maximum stays in the 1 MiB size
-// class.
-static inline void *
-fwstate_stash_zalloc(struct memory_context *ctx, size_t size) {
-	size = fwstate_stash_alloc_size(size);
-	void *block = memory_balloc(ctx, size);
-	if (block == NULL) {
-		return NULL;
-	}
-	if (((uintptr_t)block & 63) != 0) {
-		// The allocator broke its alignment contract; refuse the
-		// block rather than share a cache line.
-		memory_bfree(ctx, block, size);
-		return NULL;
-	}
-	memset(block, 0, size);
-	return block;
-}
-
-// Return a block of size bytes allocated by fwstate_stash_zalloc to ctx.
-static inline void
-fwstate_stash_zfree(struct memory_context *ctx, void *block, size_t size) {
-	memory_bfree(ctx, block, fwstate_stash_alloc_size(size));
-}

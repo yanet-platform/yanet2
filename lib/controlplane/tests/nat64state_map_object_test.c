@@ -1,8 +1,11 @@
 /*
- * Tests for the nat64state map objects: the lan and wan families create
- * real fwtables under their own cp_object, link per worker like the v4/v6
- * families, and write sessions whose identity survives refreshes through
- * the nat64state value ops.
+ * Tests for the nat64state map objects: the lan and wan tables of a map
+ * link per worker like the v4/v6 families, and their sessions keep their
+ * identity across refreshes through the nat64state value ops.
+ *
+ * The map is a stand-in laid out by hand, as the fuzzers lay out theirs:
+ * real tables in the agent's memory and one worker's stash. The test links
+ * the fwstate callback registry itself.
  */
 
 #include "api/agent.h"
@@ -28,6 +31,82 @@
 
 #define NAT64STATE_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
 
+// Records the stand-in map's one worker stashes.
+#define NAT64STATE_TEST_STASH_RECORDS 4
+
+// The stand-in map, its one worker's stash slot and that worker's records.
+static struct fwstate_map_nat64_object test_map;
+static struct fwstate_stash_slot test_slot;
+static struct fwstate_sync_record test_records[NAT64STATE_TEST_STASH_RECORDS]
+	__attribute__((__aligned__(64)));
+
+// Frees every layer of a table to the memory context it was grown from.
+static void
+free_table(fwtable_t *table, struct memory_context *ctx) {
+	fwtable_free_stale(table, ctx);
+
+	fwmap_t *layer = ADDR_OF(&table->head);
+	while (layer != NULL) {
+		fwmap_t *next = (fwmap_t *)ADDR_OF(&layer->next);
+		fwmap_free(layer, ctx);
+		layer = next;
+	}
+	table->head = NULL;
+}
+
+// Frees both tables of the stand-in map to the agent's memory.
+static void
+test_map_free(struct agent *agent) {
+	free_table(&test_map.lan, &agent->memory_context);
+	free_table(&test_map.wan, &agent->memory_context);
+}
+
+// Builds the stand-in map: the first layer of each table in the agent's
+// memory, keyed by the lan and the wan key, and a stash of one worker.
+//
+// Returns 0, or -1 with both tables freed.
+static int
+test_map_build(struct agent *agent) {
+	memset(&test_map, 0, sizeof(test_map));
+
+	fwmap_config_t lan_config = {
+		.key_size = sizeof(struct nat64state_lan_key),
+		.value_size = sizeof(struct nat64state_value),
+		.hash_seed = 0,
+		.worker_count = 1,
+		.hash_fn_id = FWMAP_HASH_NAT64STATE_LAN,
+		.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_LAN,
+		.rand_fn_id = FWMAP_RAND_LCG,
+		.copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT,
+		.update_value_fn_id = FWMAP_UPDATE_VALUE_NAT64STATE,
+		.promote_value_fn_id = FWMAP_PROMOTE_VALUE_NAT64STATE,
+		.index_size = 1024,
+		.extra_bucket_count = 64,
+	};
+	fwmap_config_t wan_config = lan_config;
+	wan_config.key_size = sizeof(struct nat64state_wan_key);
+	wan_config.hash_fn_id = FWMAP_HASH_NAT64STATE_WAN;
+	wan_config.key_equal_fn_id = FWMAP_KEY_EQUAL_NAT64STATE_WAN;
+
+	if (fwtable_insert_layer_cp(
+		    &test_map.lan, &lan_config, &agent->memory_context
+	    ) ||
+	    fwtable_insert_layer_cp(
+		    &test_map.wan, &wan_config, &agent->memory_context
+	    )) {
+		test_map_free(agent);
+		return -1;
+	}
+
+	memset(&test_slot, 0, sizeof(test_slot));
+	memset(test_records, 0, sizeof(test_records));
+	SET_OFFSET_OF(&test_slot.buffer, (void *)test_records);
+	test_map.stash.worker_count = 1;
+	test_map.stash.size = sizeof(test_records);
+	SET_OFFSET_OF(&test_map.stash.slots, &test_slot);
+	return 0;
+}
+
 static struct nat64state_lan_key
 lan_key(uint16_t proto, uint16_t sport, uint16_t dport) {
 	struct nat64state_lan_key key = {0};
@@ -50,9 +129,9 @@ wan_key(uint16_t proto, uint16_t lport, uint16_t rport) {
 	return key;
 }
 
-// The lan object creates a keyed table: an inserted session is found by
-// its lan key, and a refresh through a racing first packet on another
-// worker keeps the allocation the first writer chose.
+// The lan table is keyed: an inserted session is found by its lan key,
+// and a refresh through a racing first packet on another worker keeps the
+// allocation the first writer chose.
 static int
 test_lan_session_identity(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -62,22 +141,10 @@ test_lan_session_identity(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_object *cp =
-		fwstate_map_nat64_object_config_new(agent, "nat0", &err);
-	TEST_ASSERT_NOT_NULL(cp, "fwstate_map_nat64_object_config_new failed");
-
-	struct fwstate_map_nat64_object *obj =
-		container_of(cp, struct fwstate_map_nat64_object, cp_object);
-
-	struct fwstate_map_create_config create = {
-		.index_size = 1024,
-		.extra_bucket_count = 64,
-		.worker_count = 1,
-	};
 	TEST_ASSERT_SUCCESS(
-		fwstate_map_nat64_object_create(obj, &create),
-		"nat64state map create failed"
+		test_map_build(agent), "nat64state map create failed"
 	);
+	struct cp_object *cp = &test_map.cp_object;
 
 	struct fwstate_map_link link;
 	struct fwstate_map_link wan_link;
@@ -187,7 +254,7 @@ test_lan_session_identity(struct yanet_shm *shm) {
 		"a different flow must miss"
 	);
 
-	fwstate_map_nat64_object_config_free(cp, &err);
+	test_map_free(agent);
 	agent_detach(agent);
 	return TEST_SUCCESS;
 }
@@ -203,22 +270,10 @@ test_wan_session(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_object *cp =
-		fwstate_map_nat64_object_config_new(agent, "nat0", &err);
-	TEST_ASSERT_NOT_NULL(cp, "fwstate_map_nat64_object_config_new failed");
-
-	struct fwstate_map_nat64_object *obj =
-		container_of(cp, struct fwstate_map_nat64_object, cp_object);
-
-	struct fwstate_map_create_config create = {
-		.index_size = 1024,
-		.extra_bucket_count = 64,
-		.worker_count = 1,
-	};
 	TEST_ASSERT_SUCCESS(
-		fwstate_map_nat64_object_create(obj, &create),
-		"nat64state map create failed"
+		test_map_build(agent), "nat64state map create failed"
 	);
+	struct cp_object *cp = &test_map.cp_object;
 
 	struct fwstate_map_link unused_link;
 	struct fwstate_map_link link;
@@ -287,7 +342,7 @@ test_wan_session(struct yanet_shm *shm) {
 		"a lan key must not hit the wan table"
 	);
 
-	fwstate_map_nat64_object_config_free(cp, &err);
+	test_map_free(agent);
 	agent_detach(agent);
 	return TEST_SUCCESS;
 }
