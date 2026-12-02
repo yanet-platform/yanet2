@@ -5,6 +5,7 @@ package cpconfig_test
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -110,6 +111,121 @@ func freeObject(t testing.TB, object *layout.CpObject) {
 	cpconfig.DestroyReleased(owner)
 }
 
+// objectTags selects the storage of the ring object of the name.
+func objectTags(name string) []zone.CounterTag {
+	return []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "object"}}
+}
+
+// linkTags selects the storages of the module links to the ring object of
+// the name.
+func linkTags(name string) []zone.CounterTag {
+	return []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "module_object_link"}}
+}
+
+// registeredKinds returns, for each worker of the published generation,
+// the kinds of the storages its counter storage registry holds under the
+// object name.
+func registeredKinds(t testing.TB, memory *publishedFixture, name string) [][]string {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	all := make([][]string, len(roots))
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		items := registry.Slice(storages.Items.Get(), storages.Count)
+		for idx := range items {
+			item := &items[idx]
+			tags := map[string]string{}
+			for _, tag := range item.Tags[:item.TagCount] {
+				tags[shm.String(tag.Key[:])] = shm.String(tag.Value[:])
+			}
+			if tags["object_name"] == name {
+				all[worker] = append(all[worker], tags["kind"])
+			}
+		}
+	}
+	return all
+}
+
+// registrySize is the entry count and capacity of a worker's counter
+// storage registry.
+type registrySize struct {
+	Count    uint64
+	Capacity uint64
+}
+
+// registrySizes returns the size of each worker's counter storage registry
+// in the published generation.
+func registrySizes(t testing.TB, memory *publishedFixture) []registrySize {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	sizes := make([]registrySize, len(roots))
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		sizes[worker] = registrySize{Count: storages.Count, Capacity: storages.Capacity}
+	}
+	return sizes
+}
+
+// publishedGroups returns every counter group the published generation
+// shows.
+func publishedGroups(t testing.TB, memory *publishedFixture) []zone.CounterGroup {
+	t.Helper()
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	groups, err := pinned.Counters(nil)
+	require.NoError(t, err)
+	return groups
+}
+
+// linkStorage returns the storage of the rich fixture's linked module's
+// link to the ring object of the name, in the first worker's context.
+func linkStorage(t *testing.T, memory *publishedFixture, name string) *layout.CounterStorage {
+	t.Helper()
+	linked := linkedModuleContext(t, memory)
+	links := unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)
+	for idx := range links {
+		if shm.String(links[idx].ObjectEctx.Get().CpObject.Get().Name[:]) == name {
+			return links[idx].CounterStorage.Get()
+		}
+	}
+	require.Failf(t, "no link", "the linked module links no object %s", name)
+	return nil
+}
+
+// requireNoPages asserts that a counter storage holds no value pages.
+func requireNoPages(t testing.TB, storage *layout.CounterStorage, msgAndArgs ...any) {
+	t.Helper()
+	require.NotNil(t, storage, msgAndArgs...)
+	for pool := range storage.Pools {
+		require.Zero(t, storage.Pools[pool].BlockCount, msgAndArgs...)
+	}
+}
+
+// objectStorages returns the storage each worker of the published
+// generation holds for the ring object of the name.
+func objectStorages(t testing.TB, memory *publishedFixture, name string) []*layout.CounterStorage {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	index, ok := registry.LookupObjectIndex(&gen.ObjectRegistry, "ring", name)
+	require.True(t, ok, "object %s is published", name)
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	storages := make([]*layout.CounterStorage, len(roots))
+	for worker := range roots {
+		objects := registry.Slice(roots[worker].Get().Objects.Get(), roots[worker].Get().ObjectCount)
+		require.Less(t, int(index), len(objects))
+		object := objects[index].Get()
+		require.NotNil(t, object, "worker %d holds the object", worker)
+		storages[worker] = object.CounterStorage.Get()
+	}
+	return storages
+}
+
 // Test_UpdateObjects_ReplacesObjects verifies that objects built and
 // published from Go replace those of their names in the generation and in
 // every worker's contexts.
@@ -140,10 +256,9 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 				replaced[name] = publishedObject(memory, name)
 				objects = append(objects, newObject(t, memory, memory.owner.Agent, name, grownCounters...))
 			}
-			linkTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "module_object_link"}}
 			var linkHits uint64
 			if replaced["events"] != nil {
-				linkHits = counterTotal(t, memory, "hits", linkTags...)
+				linkHits = counterTotal(t, memory, "hits", linkTags("events")...)
 			}
 
 			require.NoError(t, updateObjects(t, memory, objects...))
@@ -159,18 +274,177 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 					hits = 2
 					freeObject(t, replaced[name])
 				}
-				tags := []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "object"}}
-				require.Equal(t, hits, counterTotal(t, memory, "hits", tags...), "%q continues the hits", name)
+				require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags(name)...), "%q continues the hits", name)
 			}
 			linked := linkedModuleContext(t, memory)
 			link := &unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)[0]
 			require.Same(t, publishedObject(memory, "events"), link.ObjectEctx.Get().CpObject.Get())
 			if replaced["events"] != nil {
 				require.NotZero(t, linkHits)
-				require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags...), "the module's link continues the hits")
+				require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("events")...), "the module's link continues the hits")
 			}
 		})
 	}
+}
+
+// Test_UpdateModules_RegistersStoragesOfCountersOnly verifies that a
+// worker's counter storage registry holds an object's storage only when
+// the object's own registry holds counters, and the storage of a module's
+// link to it only when its link registry does.
+//
+// The workers hold a storage of the object without counters all the same,
+// and the counters of the object with them and of its link are queried.
+func Test_UpdateModules_RegistersStoragesOfCountersOnly(t *testing.T) {
+	memory := newRichFixture(t)
+	own := newObject(t, memory, memory.owner.Agent, "own")
+	_, err := cpconfig.RegisterCounter(&own.CounterRegistry, "hits", 2)
+	require.NoError(t, err)
+	links := newObject(t, memory, memory.owner.Agent, "links")
+	_, err = cpconfig.RegisterCounter(&links.LinkCounterRegistry, "hits", 2)
+	require.NoError(t, err)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain"), own, links))
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain", "own", "links")))
+
+	for worker, kinds := range registeredKinds(t, memory, "plain") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "own") {
+		require.Equal(t, []string{"object"}, kinds, "worker %d", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "links") {
+		require.NotEmpty(t, kinds, "worker %d", worker)
+		require.NotContains(t, kinds, "object", "worker %d", worker)
+	}
+	for worker, storage := range objectStorages(t, memory, "plain") {
+		require.NotNil(t, storage, "worker %d", worker)
+	}
+	countAll(memory)
+	require.NotZero(t, counterTotal(t, memory, "hits", objectTags("events")...))
+	require.NotZero(t, counterTotal(t, memory, "hits", linkTags("events")...))
+}
+
+// Test_UpdateModules_CounterlessObjectsTakeNoRegistryEntries verifies that
+// publishing more objects without counters, each linked by a module, than
+// any worker's counter storage registry has room left for adds no entry and
+// grows no registry.
+//
+// The published generation shows the same counter groups.
+func Test_UpdateModules_CounterlessObjectsTakeNoRegistryEntries(t *testing.T) {
+	memory := newRichFixture(t)
+	before := registrySizes(t, memory)
+	groups := publishedGroups(t, memory)
+	room := uint64(0)
+	for _, size := range before {
+		room = max(room, size.Capacity-size.Count)
+	}
+	names := []string{"events"}
+	var objects []*layout.CpObject
+	for idx := range room + 1 {
+		name := "plain" + strconv.FormatUint(idx, 10)
+		names = append(names, name)
+		objects = append(objects, newObject(t, memory, memory.owner.Agent, name))
+	}
+	require.NoError(t, updateObjects(t, memory, objects...))
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, names...)))
+
+	require.Equal(t, before, registrySizes(t, memory))
+	require.Equal(t, groups, publishedGroups(t, memory))
+}
+
+// Test_UpdateObjects_ReplacementAddingCountersKeepsThem verifies that an
+// object without counters replaced by one with them registers its storage
+// and its link's, whose counts later generations keep.
+func Test_UpdateObjects_ReplacementAddingCountersKeepsThem(t *testing.T) {
+	memory := newRichFixture(t)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain")))
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain")))
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain", "hits")))
+	countAll(memory)
+	hits := counterTotal(t, memory, "hits", objectTags("plain")...)
+	linkHits := counterTotal(t, memory, "hits", linkTags("plain")...)
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain")))
+
+	for worker, kinds := range registeredKinds(t, memory, "plain") {
+		require.Contains(t, kinds, "object", "worker %d", worker)
+		require.Contains(t, kinds, "module_object_link", "worker %d", worker)
+	}
+	require.NotZero(t, hits)
+	require.NotZero(t, linkHits)
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("plain")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("plain")...))
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain", "hits")))
+
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("plain")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("plain")...))
+}
+
+// Test_UpdateObjects_ObjectWhoseCountersLeftDropsItsPages verifies that an
+// object whose counters all left takes no registry entry for its storage
+// or its link's, and its storage no value pages.
+//
+// Counters coming back start from zero and register again.
+func Test_UpdateObjects_ObjectWhoseCountersLeftDropsItsPages(t *testing.T) {
+	memory := newRichFixture(t)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped", "hits")))
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "dropped")))
+	countAll(memory)
+	require.NotZero(t, counterTotal(t, memory, "hits", objectTags("dropped")...))
+
+	// A replacement carries a name it does not register for one generation.
+	for range 2 {
+		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped")))
+	}
+
+	require.Zero(t, publishedObject(memory, "dropped").CounterRegistry.Count)
+	require.Zero(t, publishedObject(memory, "dropped").LinkCounterRegistry.Count)
+	for worker, kinds := range registeredKinds(t, memory, "dropped") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+	for worker, storage := range objectStorages(t, memory, "dropped") {
+		requireNoPages(t, storage, "worker %d", worker)
+	}
+	requireNoPages(t, linkStorage(t, memory, "dropped"), "the link storage")
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped", "hits")))
+
+	for worker, kinds := range registeredKinds(t, memory, "dropped") {
+		require.Contains(t, kinds, "object", "worker %d", worker)
+		require.Contains(t, kinds, "module_object_link", "worker %d", worker)
+	}
+	require.Zero(t, counterTotal(t, memory, "hits", objectTags("dropped")...))
+	require.Zero(t, counterTotal(t, memory, "hits", linkTags("dropped")...))
+}
+
+// Test_UpdateModules_RuntimeStorageWhoseCountersLeftDropsItsPages verifies
+// that a module's runtime counter storage whose counters all left holds no
+// value pages.
+func Test_UpdateModules_RuntimeStorageWhoseCountersLeftDropsItsPages(t *testing.T) {
+	memory := newRichFixture(t)
+
+	// A replacement carries a name it does not register for one generation.
+	for range 2 {
+		module := newBlackhole(t, memory, "linked")
+		_, err := cpconfig.LinkObject(module, "ring", "events")
+		require.NoError(t, err)
+		_, _, err = cpconfig.ModuleCounterRegistry(module, "rules")
+		require.NoError(t, err)
+		for _, device := range []string{"port1", "virt"} {
+			_, err = cpconfig.LinkDevice(module, device)
+			require.NoError(t, err)
+		}
+		require.NoError(t, updateModules(t, memory, module))
+	}
+
+	linked := linkedModuleContext(t, memory)
+	require.Equal(t, uint64(1), linked.RuntimeCounterStorageCount)
+	storage := unsafe.Slice(linked.RuntimeCounterStorages.Get(), 1)[0].Get()
+	require.NotNil(t, storage)
+	require.Zero(t, storage.Registry.Get().Count, "the runtime counters must have left")
+	requireNoPages(t, storage)
 }
 
 // Test_UpdateObjects_RepublishingObjectIsBarrier verifies that publishing
@@ -185,10 +459,8 @@ func Test_UpdateObjects_RepublishingObjectIsBarrier(t *testing.T) {
 	memory := newRichFixture(t)
 	object := publishedObject(memory, "events")
 	countAll(memory)
-	objectTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "object"}}
-	linkTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "module_object_link"}}
-	hits := counterTotal(t, memory, "hits", objectTags...)
-	linkHits := counterTotal(t, memory, "hits", linkTags...)
+	hits := counterTotal(t, memory, "hits", objectTags("events")...)
+	linkHits := counterTotal(t, memory, "hits", linkTags("events")...)
 	before := memory.Instance().Cp.CpConfigGen.Get().Gen
 
 	require.NoError(t, updateObjects(t, memory, object))
@@ -199,8 +471,8 @@ func Test_UpdateObjects_RepublishingObjectIsBarrier(t *testing.T) {
 		require.Contains(t, held, object)
 	}
 	require.NotZero(t, hits)
-	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags...))
-	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags...))
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("events")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("events")...))
 	require.ErrorIs(t, cpconfig.TryDestroyObject(object), cpconfig.ErrStillReferenced)
 }
 
