@@ -69,9 +69,9 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx) {
 // Prepares the round like dataplane_ut_begin_round, then moves entries
 // whose deadline is due at the installed mock time onto the ready list
 // without running anything, so a test observes which entries the
-// deadline predicate dispatches. The not-due entries return to the home
-// list; the round state matches begin_round afterwards, so the same
-// stage-sequence rules apply to a following run_stage.
+// deadline predicate dispatches. Not-due entries stay on the home list;
+// the round state matches dataplane_ut_begin_round afterwards, so the
+// same stage-sequence rules apply to a following dataplane_ut_run_stage.
 int
 dataplane_ut_arm_due(struct dataplane_ut *ut, size_t worker_idx) {
 	if (worker_idx >= ut->dp_config->worker_count) {
@@ -90,14 +90,9 @@ dataplane_ut_arm_due(struct dataplane_ut *ut, size_t worker_idx) {
 				.generation = round.cp_config_gen->gen,
 				.iteration = *worker->iterations,
 			};
-		struct config_gen_ectx *context = round.config_gen_ectx;
-		struct rlist untouched;
-		rlist_init(&untouched);
-		rlist_concat(&untouched, &context->entry_list);
 		worker_pipeline_round_arm_due(
-			context, &untouched, worker->current_time
+			round.config_gen_ectx, worker->current_time
 		);
-		rlist_concat(&context->entry_list, &untouched);
 		result = 0;
 	}
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));

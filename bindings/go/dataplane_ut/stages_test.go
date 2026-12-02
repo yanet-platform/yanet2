@@ -329,9 +329,10 @@ func (m *handlerCalls) Next(t *testing.T, harness *dataplaneut.Harness) []datapl
 // Every entry is armed at zero when the generation applies; every
 // invocation, by packets or not, consumes the armed deadline, and the
 // module running in it observes the executing entry; an arm only ever
-// lowers the entry's deadline and the context's earliest one; the due
-// sweep moves exactly the entries whose deadline arrived onto the ready
-// list without consuming it, and a stage then runs such an entry once.
+// lowers the entry's deadline and the context's earliest one; idle rounds
+// skip unarmed and future-deadline entries, packets wake idle entries,
+// the due sweep moves exactly the entries whose deadline arrived onto the
+// ready list without consuming it, and a stage runs such an entry once.
 func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	harness := newDeadlineHarness(t)
 	setNanos(harness, deadlineNow)
@@ -371,12 +372,26 @@ func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	require.Equal(t, uint64(deadlineNever), context.NearestDeadlineNs, "the sweep recomputes the earliest deadline")
 	calls.Next(t, harness)
 
-	// The sweep alone, before the deadline, moves nothing.
+	// Idle rounds with no packets and no armed deadline skip the entry.
+	for range 3 {
+		_, err = harness.HandleFramesOnDevice(0, 0)
+		require.NoError(t, err)
+	}
+	require.Empty(t, calls.Next(t, harness), "idle rounds must not invoke an unarmed entry")
+
+	// A full round before an armed deadline neither invokes the entry nor
+	// clears the earliest deadline.
 	require.NoError(t, harness.ArmEntry(stage, deadlineNow+3000))
 	setNanos(harness, deadlineNow+2500)
+	_, err = harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	require.Empty(t, calls.Next(t, harness), "a future deadline must not invoke an idle entry early")
+	require.Equal(t, deadlineNow+3000, context.NearestDeadlineNs, "a future deadline stays the earliest")
+
+	// The sweep alone, before the deadline, moves nothing.
 	require.NoError(t, harness.ArmDue(0))
 	require.Equal(t, uint8(scheduleHome), input.ScheduleList, "a future deadline keeps its entry home")
-	require.Equal(t, deadlineNow+3000, context.NearestDeadlineNs, "a future deadline stays the earliest")
+	require.Equal(t, deadlineNow+3000, context.NearestDeadlineNs, "a future deadline sweep keeps the earliest")
 
 	// At the deadline it moves the due entry alone, keeping its deadline.
 	setNanos(harness, deadlineNow+3000)
@@ -392,6 +407,13 @@ func Test_HarnessStages_EntryDeadline(t *testing.T) {
 	require.Equal(t, uint64(deadlineNever), input.DeadlineNs, "the invocation consumes the deadline")
 	ran := calls.Next(t, harness)
 	require.Len(t, ran, 1, "the ready entry runs once")
+	require.Equal(t, harness.Offset(unsafe.Pointer(input)), ran[0].Entry)
+
+	// A packet wakes an idle entry without an armed deadline.
+	_, err = harness.HandleFramesOnDevice(0, 0, deadlineFrame(t))
+	require.NoError(t, err)
+	ran = calls.Next(t, harness)
+	require.Len(t, ran, 1, "a packet wakes an idle entry without a deadline")
 	require.Equal(t, harness.Offset(unsafe.Pointer(input)), ran[0].Entry)
 }
 

@@ -376,6 +376,8 @@ entry_deadline_test(void) {
 		"the sweep must recompute the cache when every deadline fired"
 	);
 
+	// Idle rounds with no packets and no armed deadline must skip the
+	// entry.
 	unsigned calls = deadline_probe_observed.calls;
 	for (unsigned round = 0; round < 3; ++round) {
 		dataplane_ut_run(ut, 0, NULL, &round_input, &result);
@@ -387,11 +389,9 @@ entry_deadline_test(void) {
 		"idle rounds must not invoke an unarmed entry"
 	);
 
-	// Observe the due-entry sweep before dispatch consumes the deadline.
+	// A full round before an armed deadline must neither invoke the entry
+	// nor clear its cached earliest deadline.
 	device_entry_ectx_arm(context, input_entry, now + 3000);
-
-	// Before the deadline the sweep must move nothing and keep the
-	// cache.
 	dataplane_ut_set_time_ns(ut, now + 2500);
 	dataplane_ut_run(ut, 0, NULL, &round_input, &result);
 	dataplane_ut_round_result_free(&result);
@@ -401,6 +401,15 @@ entry_deadline_test(void) {
 		"a future deadline must not invoke an idle entry early"
 	);
 	TEST_ASSERT_EQUAL(
+		(long)context->nearest_deadline_ns,
+		(long)(now + 3000),
+		"a future deadline must keep the cached earliest"
+	);
+
+	// Observe the due-entry sweep in isolation: before the deadline it
+	// moves nothing and keeps the cache.
+	TEST_ASSERT_SUCCESS(dataplane_ut_arm_due(ut, 0), "arm_due failed");
+	TEST_ASSERT_EQUAL(
 		(long)input_entry->schedule_list,
 		(long)device_entry_schedule_home,
 		"a future deadline must not dispatch its entry"
@@ -408,7 +417,7 @@ entry_deadline_test(void) {
 	TEST_ASSERT_EQUAL(
 		(long)context->nearest_deadline_ns,
 		(long)(now + 3000),
-		"a future deadline must keep the cached earliest"
+		"a future deadline sweep must keep the cached earliest"
 	);
 
 	// At exactly the armed deadline the sweep moves exactly the due
