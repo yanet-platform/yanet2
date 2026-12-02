@@ -6,6 +6,7 @@
 // dataplane. The structures reach DPDK through pointers only, which the
 // views keep opaque, so DPDK's own headers take no part in the layouts.
 
+#include "lib/fwstate/types.h"
 #include "common/lpm.h"
 #include "common/value.h"
 #include "devices/trafgen/dataplane/config.h"
@@ -23,16 +24,22 @@
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/module.h"
+#include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
+#include "lib/fwstate/sync.h"
+#include "lib/statemap/fwmap.h"
 #include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
 #include "modules/dscp/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
+#include "modules/fwstate/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
+#include "objects/fwstate/api/fwstate_map_v4_object.h"
+#include "objects/fwstate/api/fwstate_map_v6_object.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -94,6 +101,55 @@ enum native_layout_modules {
 	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
 	native_layout_unrdup_proto_tcp_bit = UNRDUP_PROTO_TCP_BIT,
 	native_layout_unrdup_proto_udp_bit = UNRDUP_PROTO_UDP_BIT,
+};
+
+// The values of the state maps and of fwstate: the ids of the functions a
+// map layer names for the dataplane, which resolves each through its own
+// registry, and a layer bucket's entries; the address families a sync
+// frame names, the stash sizes a map takes, the sync MTUs and timeout a
+// configuration starts from, the largest entry TTL, the index of an absent
+// map link and the packet flag of a local sync emission.
+//
+// A sync record packs its frame and status to 57 bytes, which no Go view
+// can take, so its geometry and statuses come as values instead.
+enum native_layout_state {
+	native_layout_fwmap_uninitialized = FWMAP_UNINITIALIZED,
+	native_layout_fwmap_hash_fnv1a = FWMAP_HASH_FNV1A,
+	native_layout_fwmap_key_equal_default = FWMAP_KEY_EQUAL_DEFAULT,
+	native_layout_fwmap_rand_lcg = FWMAP_RAND_LCG,
+	native_layout_fwmap_rand_secure = FWMAP_RAND_SECURE,
+	native_layout_fwmap_copy_key_default = FWMAP_COPY_KEY_DEFAULT,
+	native_layout_fwmap_update_value_default = FWMAP_UPDATE_VALUE_DEFAULT,
+	native_layout_fwmap_promote_value_default = FWMAP_PROMOTE_VALUE_DEFAULT,
+	native_layout_fwmap_copy_key_fw4 = FWMAP_COPY_KEY_FW4,
+	native_layout_fwmap_copy_key_fw6 = FWMAP_COPY_KEY_FW6,
+	native_layout_fwmap_update_value_fwstate = FWMAP_UPDATE_VALUE_FWSTATE,
+	native_layout_fwmap_promote_value_fwstate = FWMAP_PROMOTE_VALUE_FWSTATE,
+	native_layout_fwmap_key_equal_fw4 = FWMAP_KEY_EQUAL_FW4,
+	native_layout_fwmap_key_equal_fw6 = FWMAP_KEY_EQUAL_FW6,
+	native_layout_fwmap_bucket_entries = FWMAP_BUCKET_ENTRIES,
+	native_layout_fwstate_sync_frame_size =
+		sizeof(struct fw_state_sync_frame),
+	native_layout_fw_state_addr_type_ip4 = FW_STATE_ADDR_TYPE_IP4,
+	native_layout_fw_state_addr_type_ip6 = FW_STATE_ADDR_TYPE_IP6,
+	native_layout_fwstate_sync_record_size =
+		sizeof(struct fwstate_sync_record),
+	native_layout_fwstate_sync_record_status_offset =
+		offsetof(struct fwstate_sync_record, status),
+	native_layout_fwstate_sync_record_pending = FWSTATE_SYNC_RECORD_PENDING,
+	native_layout_fwstate_sync_record_applied = FWSTATE_SYNC_RECORD_APPLIED,
+	native_layout_fwstate_sync_record_suppressed =
+		FWSTATE_SYNC_RECORD_SUPPRESSED,
+	native_layout_fwstate_stash_default_size = FWSTATE_STASH_DEFAULT_SIZE,
+	native_layout_fwstate_stash_min_size = FWSTATE_STASH_MIN_SIZE,
+	native_layout_fwstate_stash_max_size = FWSTATE_STASH_MAX_SIZE,
+	native_layout_fwstate_sync_default_mtu = FWSTATE_SYNC_DEFAULT_MTU,
+	native_layout_fwstate_sync_min_mtu = FWSTATE_SYNC_MIN_MTU,
+	native_layout_fwstate_ttl48_max = FWSTATE_TTL48_MAX,
+	native_layout_fw_state_default_timeout = FW_STATE_DEFAULT_TIMEOUT,
+	native_layout_fwstate_object_link_none = FWSTATE_OBJECT_LINK_NONE,
+	native_layout_packet_flag_fwstate_sync_internal =
+		PACKET_FLAG_FWSTATE_SYNC_INTERNAL,
 };
 
 // The counter id of an entry that counts nothing, as a route table stores it

@@ -20,42 +20,74 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
-	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
+
+// publishFWStateMap builds a fwstate map of the agent and publishes it
+// through the harness's workers, freed when the test ends.
+func publishFWStateMap(
+	t *testing.T,
+	h *dataplaneut.Harness,
+	agent *ffi.Agent,
+	name string,
+	kind fwstatemapshm.Kind,
+	config fwstatemapshm.Config,
+) *fwstatemapshm.Map {
+	t.Helper()
+
+	native := h.NativeAgent(t, agent)
+	fwMap, err := fwstatemapshm.NewMap(native, name, kind, config)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fwMap.Free() })
+	require.NoError(t, cpconfig.UpdateObjects(native.Instance, []*layout.CpObject{fwMap.Object()}, cpconfig.WithDelivery(h.NativeDelivery(t))))
+	return fwMap
+}
+
+// publishFWStateConfig builds a fwstate config of the agent with the sync
+// settings, linking the named maps, and publishes it through the
+// harness's workers, freed when the test ends.
+func publishFWStateConfig(
+	t *testing.T,
+	h *dataplaneut.Harness,
+	agent *ffi.Agent,
+	name string,
+	syncConfig *fwstateshm.SyncConfig,
+	fw4MapName, fw6MapName string,
+) {
+	t.Helper()
+
+	native := h.NativeAgent(t, agent)
+	module, err := fwstateshm.NewModule(native, name, syncConfig, fw4MapName, fw6MapName)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fwstateshm.FreeModule(module) })
+	require.NoError(t, cpconfig.UpdateModules(native.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(h.NativeDelivery(t))))
+}
 
 // publishSyncMaps publishes the state tables and default-capacity stashes
 // required for local sync creation.
 func publishSyncMaps(
-	t *testing.T, agent *ffi.Agent,
-) (*objfwstate.MapObjectConfig, *objfwstate.MapObjectConfig) {
+	t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent,
+) (*fwstatemapshm.Map, *fwstatemapshm.Map) {
 	t.Helper()
-	return publishSyncMapsWithStashSize(t, agent, 0)
+	return publishSyncMapsWithStashSize(t, h, agent, 0)
 }
 
 // publishSyncMapsWithStashSize publishes one v4 and one v6 map whose
 // per-worker stash buffer is stashSize bytes, zero selecting the default.
 func publishSyncMapsWithStashSize(
-	t *testing.T, agent *ffi.Agent, stashSize uint64,
-) (*objfwstate.MapObjectConfig, *objfwstate.MapObjectConfig) {
+	t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, stashSize uint64,
+) (*fwstatemapshm.Map, *fwstatemapshm.Map) {
 	t.Helper()
 
-	map4, err := objfwstate.NewMapObjectConfig(agent, "sync-map4", objfwstate.KindV4)
-	require.NoError(t, err)
-	require.NoError(t, map4.CreateMap(objfwstate.MapConfig{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1, StashSize: stashSize}))
-	require.NoError(t, map4.Publish(agent))
-	t.Cleanup(func() { _ = map4.Free() })
-
-	map6, err := objfwstate.NewMapObjectConfig(agent, "sync-map6", objfwstate.KindV6)
-	require.NoError(t, err)
-	require.NoError(t, map6.CreateMap(objfwstate.MapConfig{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1, StashSize: stashSize}))
-	require.NoError(t, map6.Publish(agent))
-	t.Cleanup(func() { _ = map6.Free() })
-
+	config := fwstatemapshm.Config{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: 1, StashSize: stashSize}
+	map4 := publishFWStateMap(t, h, agent, "sync-map4", fwstatemapshm.KindV4, config)
+	map6 := publishFWStateMap(t, h, agent, "sync-map6", fwstatemapshm.KindV6, config)
 	return map4, map6
 }
 
@@ -140,7 +172,7 @@ func createStateRules() []aclshm.ACLRule {
 // record per packet to the worker's stash slot of its family map.
 func Test_ACL_UpdateRules_StashesSyncRecord(t *testing.T) {
 	h, agent, backend := setupACLFWStateSyncHarness(t)
-	map4, map6 := publishSyncMaps(t, agent)
+	map4, map6 := publishSyncMaps(t, h, agent)
 
 	handle, err := backend.NewModule(
 		"sync-emit", createStateRules(), map4.Name(), map6.Name(),
@@ -159,15 +191,15 @@ func Test_ACL_UpdateRules_StashesSyncRecord(t *testing.T) {
 	require.Equal(t, packet4.Data(), result.Output[0].RawData)
 	require.Equal(t, packet6.Data(), result.Output[1].RawData)
 
-	for _, stash := range []*objfwstate.MapObjectConfig{map4, map6} {
+	for _, stash := range []*fwstatemapshm.Map{map4, map6} {
 		records, err := stash.StashRecords(0)
 		require.NoError(t, err)
 		require.Len(t, records, 1, "map %s", stash.Name())
-		require.Equal(t, objfwstate.StashRecordPending, records[0].Status)
-		require.Len(t, records[0].Frame, objfwstate.SyncFrameSize)
+		require.Equal(t, fwstatemapshm.StashRecordPending, records[0].Status)
+		require.Len(t, records[0].Frame, fwstatemapshm.SyncFrameSize)
 	}
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_sent", 2)
-	requireModuleCounterBytes(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_sent", 2*uint64(objfwstate.SyncFrameSize))
+	requireModuleCounterBytes(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_sent", 2*uint64(fwstatemapshm.SyncFrameSize))
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_overflow", 0)
 }
 
@@ -210,7 +242,7 @@ func Test_ACL_UpdateRules_FullStashCountsOverflow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, agent, backend := setupACLFWStateSyncHarness(t)
 			// A buffer that holds exactly two records.
-			map4, map6 := publishSyncMapsWithStashSize(t, agent, 2*uint64(objfwstate.StashRecordSize))
+			map4, map6 := publishSyncMapsWithStashSize(t, h, agent, 2*uint64(fwstatemapshm.StashRecordSize))
 			stash, other := map4, map6
 			if tc.ipv6 {
 				stash, other = map6, map4
@@ -254,7 +286,7 @@ func Test_ACL_UpdateRules_FullStashCountsOverflow(t *testing.T) {
 // without stashing a sync record, since it carries no transport header.
 func Test_ACL_Fragment_IPv6NonInitialSkipsStateCreation(t *testing.T) {
 	h, agent, backend := setupACLFWStateSyncHarness(t)
-	map4, map6 := publishSyncMaps(t, agent)
+	map4, map6 := publishSyncMaps(t, h, agent)
 
 	handle, err := backend.NewModule(
 		"fragment-state6", createStateRules(), map4.Name(), map6.Name(),
@@ -308,7 +340,7 @@ func Test_ACL_Fragment_ShortNonInitialSkipsStateCreation(t *testing.T) {
 	rule.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}}
 
 	h, agent, backend := setupACLFWStateSyncHarness(t)
-	map4, map6 := publishSyncMaps(t, agent)
+	map4, map6 := publishSyncMaps(t, h, agent)
 
 	handle, err := backend.NewModule(
 		"fragment-state", []aclshm.ACLRule{rule}, map4.Name(), map6.Name(),
@@ -385,30 +417,25 @@ func Test_ACL_FWState_StashedEventEmitsConfiguredDestinations(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			h, agent, backend := setupACLFWStateSyncHarness(t)
-			map4, map6 := publishSyncMaps(t, agent)
+			map4, map6 := publishSyncMaps(t, h, agent)
 
-			syncConfig := cfwstate.DefaultSyncConfig()
+			syncConfig := fwstateshm.DefaultSyncConfig()
 			syncSource := netip.MustParseAddr("2001:db8::1").As16()
 			syncMulticast := netip.MustParseAddr("ff02::1").As16()
 			syncUnicast := netip.MustParseAddr("2001:db8::2").As16()
 			if tc.multicast {
-				syncConfig.Endpoints = append(syncConfig.Endpoints, cfwstate.SyncEndpoint{
+				syncConfig.Endpoints = append(syncConfig.Endpoints, fwstateshm.SyncEndpoint{
 					SrcAddr: syncSource, DstAddr: syncMulticast, Port: 9999,
 				})
 			}
 			if tc.unicast {
-				syncConfig.Endpoints = append(syncConfig.Endpoints, cfwstate.SyncEndpoint{
+				syncConfig.Endpoints = append(syncConfig.Endpoints, fwstateshm.SyncEndpoint{
 					SrcAddr: syncSource, DstAddr: syncUnicast, Port: 10000,
 				})
 			}
 			syncConfig.SyncSuppressTimeout = uint64(time.Minute)
 
-			fwConfig, err := cfwstate.NewModuleConfig(
-				agent, "sync-fwstate", &syncConfig, map4.Name(), map6.Name(),
-			)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = fwConfig.Free() })
-			require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{fwConfig.AsFFIModule()}))
+			publishFWStateConfig(t, h, agent, "sync-fwstate", &syncConfig, map4.Name(), map6.Name())
 
 			rule := allow4Rule(
 				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -471,40 +498,35 @@ func Test_ACL_FWState_StashedEventEmitsConfiguredDestinations(t *testing.T) {
 // while the second passes the first one's emission through.
 func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	h, agent, backend := setupACLFWStateSyncHarness(t)
-	map4, map6 := publishSyncMaps(t, agent)
+	map4, map6 := publishSyncMaps(t, h, agent)
 
 	syncSource := netip.MustParseAddr("2001:db8::1").As16()
 	syncMulticast := netip.MustParseAddr("ff02::1").As16()
 	syncUnicast := netip.MustParseAddr("2001:db8::2").As16()
-	upstreamConfig := cfwstate.DefaultSyncConfig()
-	upstreamConfig.Endpoints = []cfwstate.SyncEndpoint{
+	upstreamConfig := fwstateshm.DefaultSyncConfig()
+	upstreamConfig.Endpoints = []fwstateshm.SyncEndpoint{
 		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 9999},
 	}
 	// The downstream config listens on the same multicast endpoint, so its
 	// claim check matches the upstream packets and only the local-emission
 	// flag keeps it from consuming them as external sync.
 	downstreamConfig := upstreamConfig
-	downstreamConfig.Listeners = []cfwstate.SyncListenEndpoint{
+	downstreamConfig.Listeners = []fwstateshm.SyncListenEndpoint{
 		{DstAddr: syncMulticast, Port: 9999},
 	}
 	downstreamConfig.Endpoints = append(
-		append([]cfwstate.SyncEndpoint{}, upstreamConfig.Endpoints...),
-		cfwstate.SyncEndpoint{SrcAddr: syncSource, DstAddr: syncUnicast, Port: 10000},
+		append([]fwstateshm.SyncEndpoint{}, upstreamConfig.Endpoints...),
+		fwstateshm.SyncEndpoint{SrcAddr: syncSource, DstAddr: syncUnicast, Port: 10000},
 	)
 
 	for _, cfg := range []struct {
 		name   string
-		config cfwstate.SyncConfig
+		config fwstateshm.SyncConfig
 	}{
 		{name: "fwstate-up", config: upstreamConfig},
 		{name: "fwstate-down", config: downstreamConfig},
 	} {
-		fwConfig, err := cfwstate.NewModuleConfig(
-			agent, cfg.name, &cfg.config, map4.Name(), map6.Name(),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = fwConfig.Free() })
-		require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{fwConfig.AsFFIModule()}))
+		publishFWStateConfig(t, h, agent, cfg.name, &cfg.config, map4.Name(), map6.Name())
 	}
 
 	aclConfig, err := backend.NewModule(
@@ -539,7 +561,7 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	var payloads [][]byte
 	for _, output := range result.Output[2:] {
 		_, ip6, udp, payload := parseSyncPacket(t, output.RawData)
-		got = append(got, emitted{ip6.DstIP.String(), uint16(udp.DstPort), len(payload) / objfwstate.SyncFrameSize})
+		got = append(got, emitted{ip6.DstIP.String(), uint16(udp.DstPort), len(payload) / fwstatemapshm.SyncFrameSize})
 		payloads = append(payloads, payload)
 	}
 	require.Equal(t, []emitted{
@@ -565,11 +587,11 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	requireModuleCounterPackets(t, h, upstreamPath, "rx", 0)
 	requireModuleCounterPackets(t, h, downstreamPath, "fwstate_passthrough", 1)
 
-	for _, stash := range []*objfwstate.MapObjectConfig{map4, map6} {
+	for _, stash := range []*fwstatemapshm.Map{map4, map6} {
 		records, err := stash.StashRecords(0)
 		require.NoError(t, err)
 		require.Len(t, records, 1)
-		require.Equal(t, objfwstate.StashRecordApplied, records[0].Status)
+		require.Equal(t, fwstatemapshm.StashRecordApplied, records[0].Status)
 	}
 }
 
@@ -583,22 +605,15 @@ func Test_ACL_FWState_SecondWorkerUsesItsOwnSlotAndCursor(t *testing.T) {
 	const workerCount = 2
 	h, agent, backend := setupACLFWStateSyncHarnessWorkers(t, uint64(workerCount))
 
-	map4, err := objfwstate.NewMapObjectConfig(agent, "sync-map4", objfwstate.KindV4)
-	require.NoError(t, err)
-	require.NoError(t, map4.CreateMap(objfwstate.MapConfig{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: workerCount}))
-	require.NoError(t, map4.Publish(agent))
-	t.Cleanup(func() { _ = map4.Free() })
+	map4 := publishFWStateMap(t, h, agent, "sync-map4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, ExtraBucketCount: 64, WorkerCount: workerCount})
 
-	syncConfig := cfwstate.DefaultSyncConfig()
+	syncConfig := fwstateshm.DefaultSyncConfig()
 	syncSource := netip.MustParseAddr("2001:db8::1").As16()
 	syncMulticast := netip.MustParseAddr("ff02::1").As16()
-	syncConfig.Endpoints = []cfwstate.SyncEndpoint{
+	syncConfig.Endpoints = []fwstateshm.SyncEndpoint{
 		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 9999},
 	}
-	fwConfig, err := cfwstate.NewModuleConfig(agent, "sync-fwstate", &syncConfig, map4.Name(), "")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = fwConfig.Free() })
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{fwConfig.AsFFIModule()}))
+	publishFWStateConfig(t, h, agent, "sync-fwstate", &syncConfig, map4.Name(), "")
 
 	aclConfig, err := backend.NewModule("sync-acl", createStateRules(), map4.Name(), "")
 	require.NoError(t, err)
@@ -616,7 +631,7 @@ func Test_ACL_FWState_SecondWorkerUsesItsOwnSlotAndCursor(t *testing.T) {
 	records, err := map4.StashRecords(1)
 	require.NoError(t, err)
 	require.Len(t, records, 1)
-	require.Equal(t, objfwstate.StashRecordApplied, records[0].Status)
+	require.Equal(t, fwstatemapshm.StashRecordApplied, records[0].Status)
 	require.Equal(t, records[0].Frame, payload)
 	records, err = map4.StashRecords(0)
 	require.NoError(t, err)
@@ -644,18 +659,15 @@ func Test_ACL_FWState_SecondWorkerUsesItsOwnSlotAndCursor(t *testing.T) {
 // record once rather than once per context.
 func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 	h, agent, backend := setupACLFWStateSyncHarnessTopology(t, 1, []string{"port0", "port1"})
-	map4, map6 := publishSyncMaps(t, agent)
+	map4, map6 := publishSyncMaps(t, h, agent)
 
-	syncConfig := cfwstate.DefaultSyncConfig()
+	syncConfig := fwstateshm.DefaultSyncConfig()
 	syncSource := netip.MustParseAddr("2001:db8::1").As16()
 	syncMulticast := netip.MustParseAddr("ff02::1").As16()
-	syncConfig.Endpoints = []cfwstate.SyncEndpoint{
+	syncConfig.Endpoints = []fwstateshm.SyncEndpoint{
 		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 9999},
 	}
-	fwConfig, err := cfwstate.NewModuleConfig(agent, "shared-fwstate", &syncConfig, map4.Name(), map6.Name())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = fwConfig.Free() })
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{fwConfig.AsFFIModule()}))
+	publishFWStateConfig(t, h, agent, "shared-fwstate", &syncConfig, map4.Name(), map6.Name())
 
 	aclConfig, err := backend.NewModule("shared-acl", createStateRules(), map4.Name(), map6.Name())
 	require.NoError(t, err)
@@ -702,7 +714,7 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 	require.Len(t, result.Output, 2, "the original and one emitted sync packet")
 	require.Equal(t, packet.Data(), result.Output[0].RawData)
 	_, _, _, payload := parseSyncPacket(t, result.Output[1].RawData)
-	require.Len(t, payload, objfwstate.SyncFrameSize)
+	require.Len(t, payload, fwstatemapshm.SyncFrameSize)
 
 	var forwarded uint64
 	for _, device := range []string{"port0", "port1"} {

@@ -98,6 +98,17 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'acl_module_config',
     'acl_target',
     'forward_module_config',
+    'fwstate_module_config',
+    'fwstate_map_v4_object',
+    'fwstate_map_v6_object',
+    'fwmap',
+    'fwmap_bucket',
+    'fwmap_counter',
+    'fwstate_stash_slot',
+    'fw4_state_key',
+    'fw6_state_key',
+    'fw_state_value',
+    'fw_state_sync_frame',
     'forward_target',
     'mirror_module_config',
     'mirror_target',
@@ -115,8 +126,8 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
   ]
   # The enumerations of c/types.c that carry the values a native attach
   # expects, the block allocator's geometry, the module configurations'
-  # values and the id of no counter.
-  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_counters']
+  # values, those of the state maps and fwstate and the id of no counter.
+  native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_state', 'native_layout_counters']
   native_layout_dir = meson.current_source_dir()
 
   # Always stale: shmgen's own sources and the generated files are outside

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -16,24 +17,32 @@ import (
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	modulefwstate "github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
-	objectfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm/fwstatemaptest"
 )
 
 const (
-	frameSize        = objectfwstate.SyncFrameSize
-	syncRecordSize   = objectfwstate.StashRecordSize
-	stashDefaultSize = objectfwstate.DefaultStashSize
-	recordApplied    = objectfwstate.StashRecordApplied
-	recordSuppressed = objectfwstate.StashRecordSuppressed
+	frameSize        = fwstatemapshm.SyncFrameSize
+	syncRecordSize   = fwstatemapshm.StashRecordSize
+	stashDefaultSize = fwstatemapshm.DefaultStashSize
+	recordApplied    = fwstatemapshm.StashRecordApplied
+	recordSuppressed = fwstatemapshm.StashRecordSuppressed
+
+	// syncInternalPacketFlag marks a local emission for downstream
+	// pass-through.
+	syncInternalPacketFlag = uint16(1 << layout.PacketFlagFwstateSyncInternal)
 )
 
 type fwstateFixture struct {
 	Testing   *testing.T
 	Harness   *dataplaneut.Harness
 	Agent     *ffi.Agent
-	Maps      [2]*objectfwstate.MapObjectConfig
+	Native    *agent.Agent
+	Maps      [2]*fwstatemapshm.Map
 	Configs   []*testConfig
 	Published bool
 }
@@ -41,7 +50,7 @@ type fwstateFixture struct {
 type testConfig struct {
 	Fixture *fwstateFixture
 	Name    string
-	Sync    modulefwstate.SyncConfig
+	Sync    fwstateshm.SyncConfig
 	Devices []uint16
 }
 
@@ -79,26 +88,24 @@ func newHarnessAgent(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 func newFWStateFixture(t *testing.T, stashSize uint64) *testConfig {
 	t.Helper()
 	harness, agent := newHarnessAgent(t)
-	fixture := &fwstateFixture{Testing: t, Harness: harness, Agent: agent}
-	for idx, kind := range []objectfwstate.Kind{objectfwstate.KindV4, objectfwstate.KindV6} {
-		object, err := objectfwstate.NewMapObjectConfig(agent, "fw-"+kind.String(), kind)
-		require.NoError(t, err)
-		require.NoError(t, object.CreateMap(objectfwstate.MapConfig{
+	native := harness.NativeAgent(t, agent)
+	fixture := &fwstateFixture{Testing: t, Harness: harness, Agent: agent, Native: native}
+	for idx, kind := range []fwstatemapshm.Kind{fwstatemapshm.KindV4, fwstatemapshm.KindV6} {
+		object, err := fwstatemapshm.NewMap(native, "fw-"+kind.String(), kind, fwstatemapshm.Config{
 			IndexSize: 1024, ExtraBucketCount: 64,
 			WorkerCount: 2, StashSize: stashSize,
-		},
-		),
-		)
-		require.NoError(t, object.Publish(agent))
+		})
+		require.NoError(t, err)
+		require.NoError(t, cpconfig.UpdateObjects(native.Instance, []*layout.CpObject{object.Object()}, fixture.deliver()))
 		fixture.Maps[idx] = object
 	}
-	config := &testConfig{Fixture: fixture, Name: "test", Devices: []uint16{0, 1}, Sync: modulefwstate.SyncConfig{
-		Endpoints: []modulefwstate.SyncEndpoint{{
+	config := &testConfig{Fixture: fixture, Name: "test", Devices: []uint16{0, 1}, Sync: fwstateshm.SyncConfig{
+		Endpoints: []fwstateshm.SyncEndpoint{{
 			SrcAddr: netip.MustParseAddr("fd00::1").As16(),
 			DstAddr: netip.MustParseAddr("ff02::1").As16(),
 			Port:    9999,
 		}},
-		Listeners: []modulefwstate.SyncListenEndpoint{{
+		Listeners: []fwstateshm.SyncListenEndpoint{{
 			DstAddr: netip.MustParseAddr("ff02::1").As16(),
 			Port:    9999,
 		}},
@@ -106,6 +113,12 @@ func newFWStateFixture(t *testing.T, stashSize uint64) *testConfig {
 	}}
 	fixture.Configs = append(fixture.Configs, config)
 	return config
+}
+
+// deliver returns the option that hands a publication to the harness's
+// workers.
+func (m *fwstateFixture) deliver() cpconfig.UpdateOption {
+	return cpconfig.WithDelivery(m.Harness.NativeDelivery(m.Testing))
 }
 
 // Publish installs each placement as an output entry using production builders.
@@ -121,9 +134,9 @@ func (m *fwstateFixture) Publish() {
 		devices[idx] = cpconfig.DeviceConfig{Name: fmt.Sprintf("port%d", idx), Input: []cpconfig.DevicePipelineConfig{{Name: "empty", Weight: 1}}}
 	}
 	for _, config := range m.Configs {
-		module, err := modulefwstate.NewModuleConfig(m.Agent, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
+		module, err := fwstateshm.NewModule(m.Native, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
 		require.NoError(m.Testing, err)
-		require.NoError(m.Testing, m.Agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+		require.NoError(m.Testing, cpconfig.UpdateModules(m.Native.Instance, []*layout.CpModule{module}, m.deliver()))
 		require.NoError(m.Testing, m.Agent.UpdateFunction(ffi.FunctionConfig{
 			Name: config.Name,
 			Chains: []ffi.FunctionChainConfig{{
@@ -166,10 +179,10 @@ func stashEvents(config *testConfig, worker workerRef, events ...localEvent) int
 	iteration := workers[worker.Index].Iterations
 	for _, event := range events {
 		idx := 0
-		if event.frame[15] == 6 {
+		if event.frame[unsafe.Offsetof(layout.FwStateSyncFrame{}.AddrType)] == byte(layout.FwStateAddrTypeIp6) {
 			idx = 1
 		}
-		require.NoError(config.Fixture.Testing, config.Fixture.Maps[idx].AppendLocalEvents(uint16(worker.Index), iteration, event.frame))
+		require.NoError(config.Fixture.Testing, fwstatemaptest.AppendLocalEvents(config.Fixture.Maps[idx], uint16(worker.Index), iteration, event.frame))
 	}
 	return len(events)
 }
@@ -187,7 +200,7 @@ func runConfigPlacement(config *testConfig, worker workerRef, context uint16, fl
 	}
 	flags := uint16(0)
 	if flagged {
-		flags = modulefwstate.SyncInternalPacketFlag
+		flags = syncInternalPacketFlag
 	}
 	result, err := config.Fixture.Harness.RunStage(dataplaneut.Stage{
 		Worker: worker.Index, DeviceID: config.Devices[context],
@@ -238,7 +251,7 @@ func ClearSyncDestination(config *testConfig) {
 // SetSyncUnicastListener replaces the listeners with one unicast
 // destination before publication.
 func SetSyncUnicastListener(config *testConfig) {
-	config.Sync.Listeners = []modulefwstate.SyncListenEndpoint{{
+	config.Sync.Listeners = []fwstateshm.SyncListenEndpoint{{
 		DstAddr: netip.MustParseAddr("2001:db8::5").As16(),
 		Port:    9998,
 	}}
@@ -247,14 +260,14 @@ func SetSyncUnicastListener(config *testConfig) {
 // SetSyncManyEndpoints replaces the endpoints with count unicast ones
 // before publication, for exercising lists beyond any former bound.
 func SetSyncManyEndpoints(config *testConfig, count int) {
-	endpoints := make([]modulefwstate.SyncEndpoint, 0, count+1)
-	endpoints = append(endpoints, modulefwstate.SyncEndpoint{
+	endpoints := make([]fwstateshm.SyncEndpoint, 0, count+1)
+	endpoints = append(endpoints, fwstateshm.SyncEndpoint{
 		SrcAddr: netip.MustParseAddr("fd00::1").As16(),
 		DstAddr: netip.MustParseAddr("ff02::1").As16(),
 		Port:    9999,
 	})
 	for idx := range count {
-		endpoints = append(endpoints, modulefwstate.SyncEndpoint{
+		endpoints = append(endpoints, fwstateshm.SyncEndpoint{
 			SrcAddr: netip.MustParseAddr("fd00::1").As16(),
 			DstAddr: netip.MustParseAddr("2001:db8::1").As16(),
 			Port:    uint16(10000 + idx),
@@ -266,7 +279,7 @@ func SetSyncManyEndpoints(config *testConfig, count int) {
 // SetSyncUnicastDestination enables the unicast endpoint in addition to the
 // configured ones before publication.
 func SetSyncUnicastDestination(config *testConfig) {
-	config.Sync.Endpoints = append(config.Sync.Endpoints, modulefwstate.SyncEndpoint{
+	config.Sync.Endpoints = append(config.Sync.Endpoints, fwstateshm.SyncEndpoint{
 		SrcAddr: netip.MustParseAddr("fd00::1").As16(),
 		DstAddr: netip.MustParseAddr("2001:db8::3").As16(),
 		Port:    10000,
@@ -305,7 +318,7 @@ func moduleCounter(config *testConfig, name string) uint64 {
 }
 
 // familyMap selects the actual object owning the requested address family.
-func familyMap(config *testConfig, isIPv6 bool) *objectfwstate.MapObjectConfig {
+func familyMap(config *testConfig, isIPv6 bool) *fwstatemapshm.Map {
 	if isIPv6 {
 		return config.Fixture.Maps[1]
 	}
@@ -313,13 +326,13 @@ func familyMap(config *testConfig, isIPv6 bool) *objectfwstate.MapObjectConfig {
 }
 
 // GetStateValue reads the current entry and actual deadline from its owner.
-func GetStateValue(config *testConfig, protocol layers.IPProtocol, sourcePort, destinationPort uint16, source, destination string) objectfwstate.StateLookup {
+func GetStateValue(config *testConfig, protocol layers.IPProtocol, sourcePort, destinationPort uint16, source, destination string) fwstatemaptest.StateLookup {
 	sourceAddress := netip.MustParseAddr(source)
-	key := objectfwstate.StateKey{
+	key := fwstatemapshm.StateKey{
 		Proto: uint32(protocol), SrcPort: uint32(sourcePort), DstPort: uint32(destinationPort),
 		SrcAddr: sourceAddress.AsSlice(), DstAddr: netip.MustParseAddr(destination).AsSlice(),
 	}
-	return xerror.Unwrap(familyMap(config, sourceAddress.Is6()).LookupState(key))
+	return xerror.Unwrap(fwstatemaptest.LookupState(familyMap(config, sourceAddress.Is6()), key))
 }
 
 // CheckStateExists keeps expired entries visible until their layer is
@@ -342,21 +355,16 @@ func InsertNewLayer(config *testConfig) {
 
 // GetLayerCount counts current layers on both real maps.
 func GetLayerCount(config *testConfig) (uint32, uint32) {
-	return config.Fixture.Maps[0].GetStats().LayerCount, config.Fixture.Maps[1].GetStats().LayerCount
+	return config.Fixture.Maps[0].Stats().LayerCount, config.Fixture.Maps[1].Stats().LayerCount
 }
 
 // TrimStaleLayers retires expired tails while the fixture has no active
 // readers.
-func TrimStaleLayers(config *testConfig, now uint64) error {
+func TrimStaleLayers(config *testConfig, now uint64) {
 	for _, object := range config.Fixture.Maps {
-		if err := object.UnlinkStaleLayers(now); err != nil {
-			return err
-		}
-		if err := object.FreeStaleLayers(); err != nil {
-			return err
-		}
+		object.UnlinkStaleLayers(now)
+		object.FreeStaleLayers()
 	}
-	return nil
 }
 
 // stashSlotCount reads the real worker slot's current record count.
@@ -364,7 +372,7 @@ func stashSlotCount(config *testConfig, isIPv6 bool, worker uint16) int {
 	return len(xerror.Unwrap(familyMap(config, isIPv6).StashRecords(worker)))
 }
 
-// stashRecordStatus reads a copied record through the object's binding.
+// stashRecordStatus reads a copied record of the object.
 func stashRecordStatus(config *testConfig, isIPv6 bool, worker uint16, index int) uint8 {
 	return xerror.Unwrap(familyMap(config, isIPv6).StashRecords(worker))[index].Status
 }

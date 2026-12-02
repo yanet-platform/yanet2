@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // baseLabels is the shared label set used by collectDataplaneMetrics for every
@@ -137,7 +137,7 @@ func TestEmitCounterMetricsKnownCounters(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			counter := ffi.CounterInfo{
+			counter := zone.Counter{
 				Name:   tc.counterName,
 				Values: [][]uint64{{tc.packets, tc.bytes}},
 			}
@@ -206,7 +206,7 @@ func TestEmitCounterMetricsGenericModuleCounters(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			counter := ffi.CounterInfo{
+			counter := zone.Counter{
 				Name:   tc.counterName,
 				Values: [][]uint64{{tc.packets, tc.bytes}},
 			}
@@ -243,7 +243,7 @@ func TestEmitCounterMetricsGenericCounters(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			counter := ffi.CounterInfo{
+			counter := zone.Counter{
 				Name:   tc.counterName,
 				Values: [][]uint64{{tc.packets, tc.bytes}},
 			}
@@ -282,7 +282,7 @@ func TestEmitCounterMetricsZeroSuppression(t *testing.T) {
 
 	for _, name := range cases {
 		t.Run(name, func(t *testing.T) {
-			counter := ffi.CounterInfo{
+			counter := zone.Counter{
 				Name:   name,
 				Values: [][]uint64{{0, 0}, {0, 0}},
 			}
@@ -294,7 +294,7 @@ func TestEmitCounterMetricsZeroSuppression(t *testing.T) {
 // TestEmitCounterMetricsAggregatesWorkers checks that values from multiple
 // workers are summed before being exported.
 func TestEmitCounterMetricsAggregatesWorkers(t *testing.T) {
-	counter := ffi.CounterInfo{
+	counter := zone.Counter{
 		Name: "fwstate_sync",
 		Values: [][]uint64{
 			{10, 100},

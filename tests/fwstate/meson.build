@@ -40,6 +40,18 @@ test('fwtable_locks',
   suite: ['fwstate'],
 )
 
+fwmap_entry_test = executable(
+  'fwmap_entry_test',
+  ['fwmap_entry_test.c'],
+  c_args: yanet_test_c_args,
+  dependencies: fwmap_test_deps,
+)
+test('fwmap_entry',
+  fwmap_entry_test,
+  timeout: 15,
+  suite: ['fwstate'],
+)
+
 fwstate_cursor_test = executable(
   'fwstate_cursor_test',
   ['fwstate_cursor_test.c'],

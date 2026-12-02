@@ -228,6 +228,40 @@ test_ttl_selection(void) {
 	printf("  TTL selection test passed\n");
 }
 
+/* Test 1b: TTL storage                                                    */
+/* ====================================================================== */
+
+// The TTL shares a value's first word with the external flag and the TCP
+// flags: bits 16 to 63, least significant byte first.
+//
+// The native control plane decodes the TTL from these bytes, so they are
+// pinned here, at their producer: a TTL whose bytes all differ with every
+// neighbouring bit set, and the largest TTL.
+static void
+test_last_ttl_storage(void) {
+	printf("\n--- TTL Storage Test ---\n");
+
+	assert(FWSTATE_TTL48_MAX == 0xffffffffffffULL);
+
+	struct fw_state_value value;
+	memset(&value, 0, sizeof(value));
+	value.external = true;
+	value.flags.raw = 0xff;
+	fwstate_value_set_last_ttl(&value, 0xa1b2c3d4e5f6ULL);
+	const uint8_t pattern[8] = {
+		0x01, 0xff, 0xf6, 0xe5, 0xd4, 0xc3, 0xb2, 0xa1
+	};
+	assert(memcmp(&value, pattern, sizeof(pattern)) == 0);
+	assert(value.last_ttl == 0xa1b2c3d4e5f6ULL);
+
+	memset(&value, 0, sizeof(value));
+	fwstate_value_set_last_ttl(&value, FWSTATE_TTL48_MAX);
+	const uint8_t largest[8] = {0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	assert(memcmp(&value, largest, sizeof(largest)) == 0);
+
+	printf("  TTL storage test passed\n");
+}
+
 /* Test 2: Empty map                                                       */
 /* ====================================================================== */
 
@@ -661,6 +695,7 @@ main(void) {
 	printf("%s%sRunning test suite...%s\n", C_BOLD, C_BLUE, C_RESET);
 
 	test_ttl_selection();
+	test_last_ttl_storage();
 	test_empty_map(arena);
 	test_forward_iteration(arena);
 	test_backward_iteration(arena);

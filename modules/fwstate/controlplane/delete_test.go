@@ -9,68 +9,83 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
-	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
 const (
 	deleteTestCPMemory = 64 * datasize.MB
-	deleteTestDPMemory = 4 * datasize.MB
 	deleteTestAgentMem = 16 * datasize.MB
 	fwstateModuleType  = "fwstate"
 )
 
+// testDataplane is a one-worker dataplane the tests publish to through
+// their agent.
+type testDataplane struct {
+	*nativetest.Dataplane
+}
+
+// deliver returns the option that hands a publication to the worker.
+func (m *testDataplane) deliver() cpconfig.UpdateOption {
+	return cpconfig.WithDelivery(m.Deliver)
+}
+
+// newDeleteTestHarness returns a one-worker dataplane loading the modules,
+// the plain device and both map types, and the agent of the name attached
+// to it.
 func newDeleteTestHarness(
 	testingTB testing.TB,
 	modules []string,
 	agentName string,
-) (*dataplaneut.Harness, *ffi.Agent) {
+) (*testDataplane, *agent.Agent) {
 	testingTB.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(deleteTestCPMemory),
-		DPMemory:      uint64(deleteTestDPMemory),
-		WorkerCount:   1,
-		Modules:       modules,
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
+	dataplane := nativetest.NewDataplane(testingTB, nativetest.Config{
+		CPMemory:    uint64(deleteTestCPMemory),
+		Devices:     []string{"port0"},
+		Modules:     modules,
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
+	owner, err := agent.Attach(dataplane.Instance(), agentName, uint64(deleteTestAgentMem))
 	require.NoError(testingTB, err)
-	testingTB.Cleanup(harness.Free)
 
-	agent, err := harness.SharedMemory().AgentAttach(
-		agentName,
-		0,
-		deleteTestAgentMem,
-	)
-	require.NoError(testingTB, err)
-	testingTB.Cleanup(func() { _ = agent.CleanUp() })
-
-	return harness, agent
+	return &testDataplane{Dataplane: dataplane}, owner
 }
 
-func hasCPConfig(configs []ffi.CPConfig, moduleType, moduleName string) bool {
-	for _, config := range configs {
-		if config.Type == moduleType && config.Name == moduleName {
-			return true
-		}
-	}
-	return false
+// newTestService returns a fwstate service publishing through the agent
+// to the dataplane.
+func newTestService(
+	dataplane *testDataplane,
+	owner *agent.Agent,
+	options ...fwstate.Option,
+) *fwstate.FWStateService {
+	return fwstate.NewFWStateService(fwstate.NewBackend(owner, dataplane.deliver()), options...)
+}
+
+// isPublished reports whether the published generation holds the module
+// config of the type and name.
+func isPublished(testingTB testing.TB, owner *agent.Agent, moduleType, moduleName string) bool {
+	testingTB.Helper()
+	generation, err := owner.Instance.Pin()
+	require.NoError(testingTB, err)
+	defer generation.Release()
+	return generation.LookupModule(moduleType, moduleName) != nil
 }
 
 // fwstateTestMaps owns a published pair of fwstate-map objects a module
 // config links by name.
 type fwstateTestMaps struct {
 	name string
-	v4   *objfwstate.MapObjectConfig
-	v6   *objfwstate.MapObjectConfig
+	v4   *fwstatemapshm.Map
+	v6   *fwstatemapshm.Map
 }
 
 func (m fwstateTestMaps) v4Name() string { return m.name + "-v4" }
@@ -80,27 +95,26 @@ func (m fwstateTestMaps) v6Name() string { return m.name + "-v6" }
 // name+"-v4"/name+"-v6" with the given first-layer index size.
 func newFWStateTestMaps(
 	testingTB testing.TB,
-	agent *ffi.Agent,
+	dataplane *testDataplane,
+	owner *agent.Agent,
 	name string,
 	indexSize uint32,
 ) fwstateTestMaps {
 	testingTB.Helper()
 
-	newMap := func(kind objfwstate.Kind) *objfwstate.MapObjectConfig {
+	newMap := func(kind fwstatemapshm.Kind) *fwstatemapshm.Map {
 		testingTB.Helper()
 
-		mapObject, err := objfwstate.NewMapObjectConfig(agent, name+"-"+kind.String(), kind)
+		mapObject, err := fwstatemapshm.NewMap(owner, name+"-"+kind.String(), kind, fwstatemapshm.Config{IndexSize: indexSize, ExtraBucketCount: 64, WorkerCount: 1})
 		require.NoError(testingTB, err)
-		require.NoError(testingTB, mapObject.CreateMap(objfwstate.MapConfig{IndexSize: indexSize, ExtraBucketCount: 64, WorkerCount: 1}))
-		require.NoError(testingTB, mapObject.Publish(agent))
-		testingTB.Cleanup(func() { _ = mapObject.Free() })
+		require.NoError(testingTB, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{mapObject.Object()}, dataplane.deliver()))
 		return mapObject
 	}
 
 	return fwstateTestMaps{
 		name: name,
-		v4:   newMap(objfwstate.KindV4),
-		v6:   newMap(objfwstate.KindV6),
+		v4:   newMap(fwstatemapshm.KindV4),
+		v6:   newMap(fwstatemapshm.KindV6),
 	}
 }
 
@@ -108,13 +122,12 @@ func newFWStateTestMaps(
 // through the agent, freed when the test ends.
 func newACLDeleteTestConfig(
 	testingTB testing.TB,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	owner *agent.Agent,
 	name string,
 ) *layout.CpModule {
 	testingTB.Helper()
 
-	config, err := aclshm.NewConfig(harness.NativeAgent(testingTB, agent), name, nil, "", "")
+	config, err := aclshm.NewConfig(owner, name, nil, "", "")
 	require.NoError(testingTB, err)
 	testingTB.Cleanup(func() { _ = aclshm.FreeConfig(config) })
 
@@ -125,15 +138,15 @@ func TestFWStateDeleteKeepsSameNamedACLConfig(t *testing.T) {
 	const configName = "shared-name"
 
 	harness, agent := newDeleteTestHarness(t, []string{"acl", "fwstate"}, "acl")
-	aclConfig := newACLDeleteTestConfig(t, harness, agent, configName)
+	aclConfig := newACLDeleteTestConfig(t, agent, configName)
 	require.NoError(t, cpconfig.UpdateModules(
-		harness.NativeAgent(t, agent).Instance,
+		agent.Instance,
 		[]*layout.CpModule{aclConfig},
-		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+		harness.deliver(),
 	))
-	maps := newFWStateTestMaps(t, agent, configName, 1024)
+	maps := newFWStateTestMaps(t, harness, agent, configName, 1024)
 
-	service := fwstate.NewFWStateService(agent)
+	service := newTestService(harness, agent)
 	_, err := service.UpdateConfig(t.Context(), validDeleteTestUpdateRequest(
 		configName, maps.v4Name(), maps.v6Name(),
 	))
@@ -144,9 +157,8 @@ func TestFWStateDeleteKeepsSameNamedACLConfig(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	configs := agent.DPConfig().CPConfigs()
-	require.True(t, hasCPConfig(configs, "acl", configName))
-	require.False(t, hasCPConfig(configs, fwstateModuleType, configName))
+	require.True(t, isPublished(t, agent, "acl", configName))
+	require.False(t, isPublished(t, agent, fwstateModuleType, configName))
 }
 
 // TestFWStateDeleteReferencedConfigRefused checks that deleting a config a
@@ -155,35 +167,37 @@ func TestFWStateDeleteReferencedConfigRefused(t *testing.T) {
 	const configName = "fwstate-referenced"
 
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-referenced")
-	maps := newFWStateTestMaps(t, agent, configName, 1024)
-	service := fwstate.NewFWStateService(agent)
+	maps := newFWStateTestMaps(t, harness, agent, configName, 1024)
+	service := newTestService(harness, agent)
 	_, err := service.UpdateConfig(t.Context(), validDeleteTestUpdateRequest(
 		configName, maps.v4Name(), maps.v6Name(),
 	))
 	require.NoError(t, err)
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, cpconfig.UpdateFunctions(agent.Instance, []cpconfig.FunctionConfig{{
 		Name: "function0",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name:    "chain0",
-				Modules: []ffi.ChainModuleConfig{{Type: fwstateModuleType, Name: configName}},
+				Modules: []cpconfig.ChainModuleConfig{{Type: fwstateModuleType, Name: configName}},
 			},
 		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	}}, harness.deliver()))
+	require.NoError(t, cpconfig.UpdatePipelines(agent.Instance, []cpconfig.PipelineConfig{{
 		Name:      "pipeline0",
 		Functions: []string{"function0"},
-	}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	}}, harness.deliver()))
+	device, err := cpconfig.NewPlainDevice(agent, cpconfig.DeviceConfig{
 		Name:  "port0",
 		Input: []cpconfig.DevicePipelineConfig{{Name: "pipeline0", Weight: 1}},
 	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(agent.Instance, []*layout.CpDevice{device}, harness.deliver()))
 
 	_, err = service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{Name: configName})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.True(t, hasCPConfig(agent.DPConfig().CPConfigs(), fwstateModuleType, configName))
+	require.True(t, isPublished(t, agent, fwstateModuleType, configName))
 }
 
 // TestFWStateUpdateUnknownMapNameRejected checks that an update naming a
@@ -193,9 +207,9 @@ func TestFWStateDeleteReferencedConfigRefused(t *testing.T) {
 func TestFWStateUpdateUnknownMapNameRejected(t *testing.T) {
 	const configName = "fwstate-unknown-map"
 
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-unknown-map")
-	maps := newFWStateTestMaps(t, agent, "maps", 1024)
-	service := fwstate.NewFWStateService(agent)
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-unknown-map")
+	maps := newFWStateTestMaps(t, harness, agent, "maps", 1024)
+	service := newTestService(harness, agent)
 
 	request := validDeleteTestUpdateRequest(configName, maps.v4Name(), maps.v6Name())
 	request.MapNameV6 = new("no-such-map")
@@ -212,22 +226,22 @@ func TestFWStateUpdateUnknownMapNameRejected(t *testing.T) {
 func TestDeleteModuleConfigUsesRegisteredType(t *testing.T) {
 	const configName = "fwstate-config"
 
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-agent-instance")
-	maps := newFWStateTestMaps(t, agent, configName, 1024)
-	config, err := fwstate.NewFWStateModuleConfig(
-		agent,
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-agent-instance")
+	maps := newFWStateTestMaps(t, harness, agent, configName, 1024)
+	backend := fwstate.NewBackend(agent, harness.deliver())
+	config, err := backend.NewConfig(
 		configName,
-		nil,
 		validDeleteTestUpdateRequest(configName, maps.v4Name(), maps.v6Name()).SyncConfig,
 		maps.v4Name(),
 		maps.v6Name(),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = config.Free() })
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{config.AsFFIModule()}))
+	_, err = backend.Update(configName, config)
+	require.NoError(t, err)
 
-	require.NoError(t, agent.DeleteModuleConfig(fwstateModuleType, configName))
-	require.False(t, hasCPConfig(agent.DPConfig().CPConfigs(), fwstateModuleType, configName))
+	require.NoError(t, backend.Delete(configName))
+	require.False(t, isPublished(t, agent, fwstateModuleType, configName))
 }
 
 func validDeleteTestUpdateRequest(name, fw4MapName, fw6MapName string) *fwstatepb.UpdateConfigRequest {

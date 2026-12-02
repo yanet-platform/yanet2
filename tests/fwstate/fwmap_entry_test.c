@@ -1,11 +1,26 @@
-#pragma once
+/*
+ * FWMap entry discovery and commit tests.
+ *
+ * Discovery locates a key's slot without changing the map, and commit
+ * reserves or reuses it: each scenario drives both on an otherwise unused
+ * IPv4 state layer, with and without the caller-owned root lock, and pins
+ * the slot chosen, the reservation failures, the counters and the lock.
+ */
 
+#include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "common/memory.h"
 #include "lib/fwstate/types.h"
 #include "lib/statemap/fwmap.h"
+#include "test_utils.h"
+
+#define ARENA_SIZE ((size_t)64 << 20)
 
 enum fwmap_probe_case {
 	FRESH,
@@ -254,4 +269,293 @@ fwmap_probe_entry(
 					      ->packets_forward;
 	}
 	return 0;
+}
+
+// The outcome a scenario must commit to.
+struct fwmap_entry_expected {
+	const char *name;
+	enum fwmap_probe_case scenario;
+	uint32_t index, cursor, extra, next;
+	bool found, empty;
+	uint64_t total, chain, deadline;
+	uint64_t root_deadline[FWMAP_BUCKET_ENTRIES];
+	uint64_t extra_deadline[FWMAP_BUCKET_ENTRIES];
+	uint32_t root_index[FWMAP_BUCKET_ENTRIES];
+	uint32_t extra_index[FWMAP_BUCKET_ENTRIES];
+};
+
+static const struct fwmap_entry_expected fwmap_entry_cases[] = {
+	{"fresh slot",
+	 FRESH,
+	 0,
+	 1,
+	 1,
+	 0,
+	 true,
+	 true,
+	 1,
+	 1,
+	 150,
+	 {150},
+	 {0},
+	 {0},
+	 {0}},
+	{"live match",
+	 MATCH_LIVE,
+	 0,
+	 1,
+	 1,
+	 0,
+	 true,
+	 false,
+	 1,
+	 1,
+	 200,
+	 {150},
+	 {0},
+	 {0},
+	 {0}},
+	{"matching deadline equal to now",
+	 MATCH_EQUAL_DEADLINE,
+	 0,
+	 1,
+	 1,
+	 0,
+	 true,
+	 true,
+	 1,
+	 1,
+	 150,
+	 {150},
+	 {0},
+	 {0},
+	 {0}},
+	{"expired match",
+	 MATCH_EXPIRED,
+	 0,
+	 1,
+	 1,
+	 0,
+	 true,
+	 true,
+	 1,
+	 1,
+	 150,
+	 {150},
+	 {0},
+	 {0},
+	 {0}},
+	{"different key at equal deadline allocates overflow",
+	 REUSE_EQUAL_DEADLINE,
+	 4,
+	 5,
+	 2,
+	 1,
+	 true,
+	 true,
+	 5,
+	 2,
+	 200,
+	 {100, 200, 200, 200},
+	 {150},
+	 {0, 1, 2, 3},
+	 {4}},
+	{"different expired key reuses index",
+	 REUSE_EXPIRED,
+	 0,
+	 4,
+	 1,
+	 0,
+	 true,
+	 true,
+	 4,
+	 1,
+	 200,
+	 {150, 200, 200, 200},
+	 {0},
+	 {0, 1, 2, 3},
+	 {0}},
+	{"zero ttl",
+	 ZERO_TTL,
+	 0,
+	 1,
+	 1,
+	 0,
+	 true,
+	 true,
+	 1,
+	 1,
+	 100,
+	 {100},
+	 {0},
+	 {0},
+	 {0}},
+	{"overflow exhausted",
+	 OVERFLOW_EXHAUSTED,
+	 0,
+	 256,
+	 64,
+	 1,
+	 false,
+	 false,
+	 256,
+	 64,
+	 200,
+	 {200, 200, 200, 200},
+	 {200, 200, 200, 200},
+	 {0, 1, 2, 3},
+	 {4, 5, 6, 7}},
+	{"key exhausted after linking overflow",
+	 KEY_EXHAUSTED_AFTER_LINK,
+	 0,
+	 1024,
+	 2,
+	 1,
+	 false,
+	 false,
+	 4,
+	 1,
+	 200,
+	 {200, 200, 200, 200},
+	 {0},
+	 {0, 1, 2, 3},
+	 {0}},
+	{"live overflow match wins over earlier expired slot",
+	 MATCH_AFTER_EXPIRED,
+	 4,
+	 5,
+	 2,
+	 1,
+	 true,
+	 false,
+	 5,
+	 2,
+	 200,
+	 {99, 200, 200, 200},
+	 {150},
+	 {0, 1, 2, 3},
+	 {4}},
+	{"zero deadline stops discovery before later match",
+	 ZERO_DEADLINE_TERMINATES,
+	 2,
+	 3,
+	 1,
+	 0,
+	 true,
+	 true,
+	 3,
+	 1,
+	 200,
+	 {150, 200},
+	 {0},
+	 {2, 1},
+	 {0}},
+};
+
+// Build the IPv4 state layer every scenario starts from.
+static fwmap_t *
+fwmap_entry_new_map(struct memory_context *ctx) {
+	fwmap_config_t config;
+	memset(&config, 0, sizeof(config));
+	config.key_size = sizeof(struct fw4_state_key);
+	config.value_size = sizeof(struct fw_state_value);
+	config.worker_count = FWMAP_PROBE_WORKERS;
+	config.index_size = FWMAP_PROBE_KEYS;
+	config.extra_bucket_count = FWMAP_PROBE_EXTRA;
+	config.hash_fn_id = FWMAP_HASH_FNV1A;
+	config.key_equal_fn_id = FWMAP_KEY_EQUAL_FW4;
+	config.rand_fn_id = FWMAP_RAND_LCG;
+	config.copy_key_fn_id = FWMAP_COPY_KEY_FW4;
+	config.update_value_fn_id = FWMAP_UPDATE_VALUE_FWSTATE;
+	config.promote_value_fn_id = FWMAP_PROMOTE_VALUE_FWSTATE;
+	return fwmap_new(&config, ctx);
+}
+
+// Run one scenario, with or without the root lock, and check its outcome.
+static void
+run_fwmap_entry_test(
+	void *arena, const struct fwmap_entry_expected *want, bool locked
+) {
+	printf("  %s, locked=%d\n", want->name, locked);
+	struct memory_context *ctx =
+		init_context_from_arena(arena, ARENA_SIZE, "fwmap_entry");
+	fwmap_t *map = fwmap_entry_new_map(ctx);
+	assert(map != NULL);
+	struct fwmap_probe_result *result = malloc(sizeof(*result));
+	assert(result != NULL);
+
+	assert(fwmap_probe_entry(map, want->scenario, locked, result) == 0);
+
+	const struct fwmap_probe_snapshot *before = &result->before;
+	const struct fwmap_probe_snapshot *committed = &result->committed;
+	uint32_t root = result->root_idx;
+	assert(memcmp(before, &result->discovered, sizeof(*before)) == 0);
+	if (want->scenario == OVERFLOW_EXHAUSTED) {
+		assert(memcmp(before, committed, sizeof(*before)) == 0);
+	}
+	assert(memcmp(before->keys, committed->keys, sizeof(before->keys)) == 0
+	);
+	assert(memcmp(before->values, committed->values, sizeof(before->values)
+	       ) == 0);
+	assert(result->result_idx == want->index);
+	assert(result->result_has_key == want->found);
+	assert(result->result_has_value == want->found);
+	assert(result->result_empty == want->empty);
+	assert(committed->key_cursor == want->cursor);
+	assert(committed->extra_free_idx == want->extra);
+	assert(committed->root_next == want->next);
+	assert(committed->total_elements[0] == want->total);
+	assert(committed->total_elements[1] == 0);
+	assert(committed->max_chain[0] == want->chain);
+	assert(committed->max_chain[1] == 0);
+	assert(committed->max_deadline[0] == want->deadline);
+	assert(committed->max_deadline[1] == 0);
+	for (size_t idx = 0; idx < FWMAP_BUCKET_ENTRIES; ++idx) {
+		assert(committed->roots[root].deadline[idx] ==
+		       want->root_deadline[idx]);
+		assert(committed->extra[1].deadline[idx] ==
+		       want->extra_deadline[idx]);
+		assert(committed->roots[root].idx[idx] == want->root_index[idx]
+		);
+		assert(committed->extra[1].idx[idx] == want->extra_index[idx]);
+	}
+	if (want->scenario == MATCH_AFTER_EXPIRED) {
+		assert(memcmp(&before->roots[root],
+			      &committed->roots[root],
+			      sizeof(before->roots[root])) == 0);
+		assert(result->matching_slots == 1);
+	}
+	if (want->found && want->scenario != ZERO_TTL) {
+		assert(result->lookup_idx == (int64_t)want->index);
+		assert(result->lookup_packets == 13);
+	} else {
+		assert(result->lookup_idx == -1);
+	}
+	int lock_value = locked ? 2 : 0;
+	assert(result->lock_is_root == locked);
+	assert(result->lock_before == 0);
+	assert(result->lock_discovered == lock_value);
+	assert(result->lock_committed == lock_value);
+	assert(result->lock_released == 0);
+
+	free(result);
+	fwmap_free(map, ctx);
+	verify_memory_leaks(ctx, want->name);
+}
+
+int
+main(void) {
+	void *arena = allocate_locked_memory(ARENA_SIZE);
+	if (arena == NULL) {
+		return EXIT_FAILURE;
+	}
+	printf("FWMap entry discovery and commit tests\n");
+	size_t count = sizeof(fwmap_entry_cases) / sizeof(fwmap_entry_cases[0]);
+	for (size_t idx = 0; idx < count; ++idx) {
+		run_fwmap_entry_test(arena, &fwmap_entry_cases[idx], false);
+		run_fwmap_entry_test(arena, &fwmap_entry_cases[idx], true);
+	}
+	free_arena(arena, ARENA_SIZE);
+	printf("All fwmap entry tests passed\n");
+	return EXIT_SUCCESS;
 }

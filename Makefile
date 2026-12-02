@@ -295,6 +295,8 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/decap/controlplane/decapshm/... \
 	./modules/dscp/controlplane/... \
 	./modules/forward/controlplane/... \
+	./modules/fwstate/controlplane/... \
+	./objects/fwstate/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/nat64/controlplane/... \
