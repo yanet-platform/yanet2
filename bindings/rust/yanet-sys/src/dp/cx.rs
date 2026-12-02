@@ -200,12 +200,13 @@ impl<T> Clone for CounterRef<'_, T> {
 
 impl<T> Copy for CounterRef<'_, T> {}
 
-// SAFETY: the handle is an address and writes nothing; only the bound views
-// write, and binding needs the call context of the same invariant brand: that
-// of the worker's call whose prepared value holds the handle, or that reads it
-// from the prepared value of an object the module links, which C made for the
-// object's context of the same worker; the context is neither `Send` nor
-// `Sync`, so every write happens on that worker in its call.
+// SAFETY: the handle is an address and writes nothing; only its opened view
+// writes. Only `Cx::split` calls the unsafe `open`, on the worker running the
+// call whose prepared value holds the handle, directly or in the prepared
+// value of a linked object, which C made for the object's context of the same
+// worker. The view is neither `Send` nor `Sync` and lives no longer than the
+// split's borrow of the call context, so every write happens on that worker
+// in its call.
 unsafe impl<T> Send for CounterRef<'_, T> {}
 
 // SAFETY: a counter lends no exclusive memory: its values are cells only the
@@ -393,7 +394,8 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
 /// requires::<BoundCounter<'static, [[Traffic; 3]; 0]>>();
 /// ```
 ///
-/// The invariant call brand cannot be shortened:
+/// The view's lifetime, the split's borrow of the call context, is invariant
+/// and cannot be shortened:
 ///
 /// ```compile_fail
 /// # use yanet_sys::dp::BoundCounter;
@@ -415,7 +417,8 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
 /// ```
 pub struct BoundCounter<'id, T: CounterLayout = u64> {
     cells: &'id T::Storage,
-    // Invariant brand: values of two different contexts never unify, so they cannot be mixed.
+    // Invariant lifetime of the split's borrow of the call context, which the
+    // view does not outlive.
     _brand: PhantomData<fn(&'id ()) -> &'id ()>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
@@ -624,11 +627,11 @@ impl<T> Clone for TaggedCountersRef<'_, T> {
 
 impl<T> Copy for TaggedCountersRef<'_, T> {}
 
-// SAFETY: the handle is an address and a number and writes nothing; only the
-// bound view writes, and binding needs the call context of the same invariant
-// brand, that of the worker's call whose prepared value holds the handle; the
-// context is neither `Send` nor `Sync`, so every write happens on that worker
-// in its call.
+// SAFETY: the handle is an address and a number and writes nothing; only its
+// opened view writes. Only `Cx::split` calls the unsafe `open`, on the worker
+// running the call whose prepared value holds the handle. The view is neither
+// `Send` nor `Sync` and lives no longer than the split's borrow of the call
+// context, so every write happens on that worker in its call.
 unsafe impl<T> Send for TaggedCountersRef<'_, T> {}
 
 // SAFETY: counters lend no exclusive memory: their values are cells only the
@@ -672,7 +675,8 @@ unsafe impl<T> Open for TaggedCountersRef<'_, T> {
 pub struct BoundTaggedCounters<'id, T = u64> {
     table: NonNull<isize>,
     len: u64,
-    // Invariant brand: values of two different contexts never unify, so they cannot be mixed.
+    // Invariant lifetime of the split's borrow of the call context, which the
+    // view does not outlive.
     _brand: PhantomData<fn(&'id ()) -> &'id ()>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
@@ -703,8 +707,9 @@ where
             return;
         }
         // SAFETY: the table is the handle table of the registry's storage for
-        // the generation the call runs, resolved by the bound handle (bound to
-        // the call context of the same brand), with the root's provenance; the
+        // the generation the call runs, which the prepare step resolved into
+        // the handle `Cx::split` opened to this view, which lives no longer
+        // than the split's borrow of the call, with the root's provenance; the
         // id is below the counters the configuration registered, which C keeps
         // first in the registry, each of the layout `T`, so the handle names
         // this worker's aligned values of the counter, as many as the layout's.
@@ -1344,11 +1349,17 @@ impl<O: Object> ObjectLink<O> {
     /// The object's prepared value is one per worker, which every module
     /// context of the worker linking the object reaches, one call at a time.
     /// The handle claims the object's prepared value and every block that
-    /// value lends, and the runtime refuses at commit a module's prepared value
-    /// whose claims overlap: two handles of one object, through one link or
-    /// two naming it, or a handle of a slot or region the object's value
-    /// lends. A zero-sized prepared value lends no memory and claims nothing,
+    /// value lends. A module's prepared value whose claims overlap, two
+    /// handles of one object, through one link or two naming it, or a handle
+    /// of a slot or region the object's value lends, is not committed: the
+    /// commit hook panics inside its `extern "C"` frame, so the dataplane
+    /// aborts. A zero-sized prepared value lends no memory and claims nothing,
     /// so any number of handles of an object without one are accepted.
+    ///
+    /// Two links are never merged. A configuration whose two `ObjectLink`
+    /// fields name one object aborts the dataplane for a module that keeps a
+    /// handle per link, and its prepare step cannot tell: each link has an
+    /// [`index`](Self::index) of its own, whichever object it names.
     #[inline(always)]
     pub fn handle<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> ObjectRef<'p, O> {
         ObjectRef {
@@ -1404,9 +1415,10 @@ unsafe impl<'p, O: Object> Open for ObjectRef<'p, O> {
         // reference into it, as `ObjectLink::prepared` lends it for the step's
         // borrow of its context only. Calls on the worker run one at a time,
         // so the borrows other modules' calls took through their handles have
-        // ended. The commit refused a second handle of the object, or of a
-        // block its value lends, in this prepared value, which the call
-        // borrows mutably for as long as the opened value lives.
+        // ended. The commit found no second handle of the object, or of a
+        // block its value lends, in this prepared value, or it would have
+        // aborted, and the call borrows the value mutably for as long as the
+        // opened value lives.
         unsafe { (&mut *self.prepared.as_ptr()).open() }
     }
 

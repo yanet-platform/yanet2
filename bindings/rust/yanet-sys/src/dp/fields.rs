@@ -486,8 +486,9 @@ const fn line_start<T>(block: usize) -> usize {
 ///
 /// The handler borrows its slot in place for as long as its call borrows the
 /// prepared value, so no reference to a slot outlives the handler call. A
-/// prepared value holds at most one handle of a slot, which the runtime checks
-/// when it commits the value. A prepare step makes each handle for its
+/// prepared value holds at most one handle of a slot among those its claims
+/// report, which every SDK handle and derived view reports: the commit hook
+/// aborts the dataplane on a second. A prepare step makes each handle for its
 /// own worker's slot, so a worker never aliases another's slot. A slot holds
 /// only plain values: a value that owns a block, names a registry entry or
 /// embeds a C object is not `Copy`, so it cannot be a slot.
@@ -656,8 +657,8 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 /// ```
 ///
 /// Two handles of one slot, which a prepare step makes by resolving one field
-/// twice or one object's field through two links, are refused when the
-/// prepared value is committed.
+/// twice or one object's field through two links, make the commit hook panic
+/// inside its `extern "C"` frame, so the dataplane aborts.
 ///
 /// The handle is `Send` for a `Send` value, as the prepared value travels from
 /// the assigner thread to its worker. It has no `Debug`: it holds only an

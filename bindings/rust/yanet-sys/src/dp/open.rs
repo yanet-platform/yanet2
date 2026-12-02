@@ -27,9 +27,11 @@ use crate::dp::{
 /// # Safety
 ///
 /// [`Open::claims`] reports every block of worker memory that
-/// [`Open::open`] lends exclusively, so the runtime can refuse a prepared value
-/// that would lend one block twice; and what `open` returns borrows nothing
-/// beyond the worker memory it reports, its counters and `self`.
+/// [`Open::open`] lends exclusively, the same blocks in the same order on
+/// every call over an unchanged value, so the commit can find a prepared value
+/// that would lend one block twice, on which the commit hook aborts the
+/// dataplane; and what `open` returns borrows nothing beyond the worker memory
+/// it reports, its counters and `self`.
 pub unsafe trait Open {
     /// What the value opens to for a call that borrows it for `'a`.
     type Opened<'a>
@@ -219,12 +221,14 @@ open_tuple!(A, B, C, D);
 open_tuple!(A, B, C, D, E);
 open_tuple!(A, B, C, D, E, F);
 
-/// Refuses a prepared value that lends one block of worker memory twice: two
+/// Finds a prepared value that lends one block of worker memory twice: two
 /// handles of one slot or of overlapping regions, whether one field resolved
 /// twice, two links naming one object or two fields naming one block.
 ///
 /// Runs once per commit, on the assigner thread, over the handles the value
-/// claims, each against every other; blocks of no bytes never overlap.
+/// claims, each against every other; blocks of no bytes never overlap. Each
+/// pair is compared once, by its order of report, which the [`Open`] contract
+/// keeps the same between the two walks.
 pub fn check_claims<T: Open + ?Sized>(value: &T) -> Result<(), ClaimOverlap> {
     let mut overlap = false;
     let mut first = 0;
@@ -244,7 +248,8 @@ pub fn check_claims<T: Open + ?Sized>(value: &T) -> Result<(), ClaimOverlap> {
 }
 
 /// A prepared value two of whose handles lend one block of worker memory,
-/// which the commit refuses.
+/// which the commit does not write: its hook panics, and the dataplane
+/// aborts.
 #[derive(Debug)]
 pub struct ClaimOverlap;
 

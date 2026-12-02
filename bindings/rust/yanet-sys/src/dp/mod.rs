@@ -60,12 +60,13 @@
 //!   payloads change only through a live lock guard. The SDK also allows
 //!   per-worker state: a worker's handler writes its own slot or region,
 //!   through the handle in its prepared value, which only the handler's call
-//!   opens; the runtime refuses at commit a prepared value with two handles of
-//!   one block, so no reference covers the slot or region but the one borrow
-//!   the call takes through that handle. No context reassignment overlaps a
-//!   callback, even an idempotent pass. Prepared output is separately
-//!   allocated, written before publication and never borrowed as an initialized
-//!   value by its own prepare callback.
+//!   opens; a prepared value with two handles of one block makes the commit
+//!   hook panic inside its `extern "C"` frame, aborting the dataplane, so no
+//!   reference covers the slot or region but the one borrow the call takes
+//!   through that handle. No context reassignment overlaps a callback, even an
+//!   idempotent pass. Prepared output is separately allocated, written before
+//!   publication and never borrowed as an initialized value by its own prepare
+//!   callback.
 //! - **publish**: C publishes a generation with a release store, workers load
 //!   it with acquire, and the commit pass (with the prepare step) completes
 //!   before the worker's first handler call of that generation. Besides a

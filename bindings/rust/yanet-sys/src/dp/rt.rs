@@ -53,8 +53,9 @@ unsafe extern "C" fn handle<M: Module>(
 /// The execution-context commit hook the descriptor of `new_module`
 /// registers.
 ///
-/// A refused prepared value panics, which aborts the dataplane, as a broken
-/// configuration does.
+/// A prepared value whose claims overlap panics here, inside an `extern "C"`
+/// frame, which aborts the dataplane. Nothing else does: C logs a broken
+/// configuration and skips it.
 ///
 /// # Safety
 ///
@@ -73,10 +74,10 @@ unsafe extern "C" fn commit_ectx<M: Module>(ectx: *mut bindings::module_ectx, cp
 }
 
 /// The commit of a module context, which the module's commit hook runs:
-/// makes the worker's prepared value, refuses one whose claims overlap, and
-/// writes the rest into the context's buffer.
+/// makes the worker's prepared value, returns the overlap of one whose claims
+/// overlap, and writes any other into the context's buffer.
 ///
-/// The hook aborts on a refusal, which the tests observe here instead.
+/// The hook panics on the overlap, which the tests observe here instead.
 ///
 /// # Safety
 ///
@@ -188,8 +189,8 @@ pub fn module_hooks<M: Module>() -> (bindings::module_handler, bindings::module_
 /// The object execution-context commit hook the descriptor of `new_object`
 /// registers.
 ///
-/// A refused prepared value panics, which aborts the dataplane, as for a
-/// module.
+/// A prepared value whose claims overlap panics here, inside an `extern "C"`
+/// frame, which aborts the dataplane, as for a module.
 ///
 /// # Safety
 ///
@@ -210,10 +211,10 @@ unsafe extern "C" fn commit_object_ectx<O: Object>(
 }
 
 /// The commit of an object context, which the object type's commit hook
-/// runs: makes the worker's prepared value, refuses one whose claims
-/// overlap, and writes the rest into the context's buffer.
+/// runs: makes the worker's prepared value, returns the overlap of one whose
+/// claims overlap, and writes any other into the context's buffer.
 ///
-/// The hook aborts on a refusal, which the tests observe here instead.
+/// The hook panics on the overlap, which the tests observe here instead.
 ///
 /// # Safety
 ///

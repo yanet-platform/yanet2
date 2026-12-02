@@ -473,6 +473,96 @@ fn test_per_worker_handles_of_two_objects_of_one_type_are_accepted() {
     assert_matches!(commit_pairing(false), Ok(()));
 }
 
+/// An object whose prepared value is plain, a reference to its configuration,
+/// which lends no worker memory of its own.
+struct Seed;
+
+impl Object for Seed {
+    const TYPE: &'static str = "seed";
+    type Config = u64;
+    type Prepared<'p> = &'p u64;
+
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config()
+    }
+}
+
+/// Configuration of a module linking two objects of the plain type.
+#[repr(C)]
+struct SeedPair {
+    first: ObjectLink<Seed>,
+    second: ObjectLink<Seed>,
+}
+
+// SAFETY: two link indices, which accept every bit pattern, with no padding
+// and no drop.
+unsafe impl ShmLayout for SeedPair {}
+
+/// Keeps a handle on each plain object it links, and passes every packet.
+struct SeedPairing;
+
+impl Module for SeedPairing {
+    const NAME: &'static str = "seed_pairing";
+    type Config = SeedPair;
+    type Prepared<'p> = (ObjectRef<'p, Seed>, ObjectRef<'p, Seed>);
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        (cx.config().first.handle(cx), cx.config().second.handle(cx))
+    }
+}
+
+/// Lays out an object of the plain type and commits it through its commit
+/// hook; returns its context.
+///
+/// # Safety
+///
+/// Nothing references the arena's blocks the layout allocates.
+unsafe fn seed(arena: &'static BlockArena) -> usize {
+    let root = arena.root();
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let (object, object_ectx, prepared) = (
+        alloc(size_of::<ObjectConfig<u64>>()),
+        alloc(size_of::<bindings::object_ectx>()),
+        alloc(size_of::<<Seed as Object>::Prepared<'static>>()),
+    );
+    let object_context = bindings::object_ectx {
+        abs_cp_object: root.ptr(object),
+        abs_object_prepared: root.ptr(prepared),
+        worker_idx: 1,
+        ..Default::default()
+    };
+    // SAFETY: every write lands in a block just allocated for its value, and
+    // the object's commit entry runs over the context laid out for it.
+    unsafe {
+        write(arena, object + ObjectConfig::<u64>::BODY_OFFSET, 7_u64);
+        write(arena, object_ectx, object_context);
+        commit_object::<Seed>(arena, object_ectx, object);
+    }
+    object_ectx
+}
+
+/// verifies that a commit refuses a module's two handles on one object whose
+/// prepared value lends no worker memory, through two links naming it: the
+/// handles claim the object's prepared value itself.
+#[test]
+fn test_per_worker_handles_of_one_plain_object_through_two_links_are_refused() {
+    // SAFETY: the configuration names links 0 and 1, which the setup lays out
+    // to one object of the plain type; the module redirects no packet.
+    let committed = unsafe {
+        Ectx::<SeedPairing>::try_on_worker(1, &[0, 1], |arena, _, context| {
+            let object = seed(arena);
+            link_to(arena, context, &[object, object]);
+        })
+    }
+    .map(drop);
+
+    assert_matches!(committed, Err(ClaimOverlap));
+}
+
 /// Keeps a handle on its worker's slot of the linked object and one on the
 /// object, whose prepared value holds a handle of the same slot, and passes
 /// every packet.

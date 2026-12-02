@@ -58,8 +58,8 @@
 //! call opens it, with [`Cx::split`], which opens the whole prepared value to
 //! the module's view: a struct of the call's lifetime, `#[derive(Open)]`,
 //! whose `&'cx mut` fields are the worker's memory and whose other fields are
-//! read or copied. The runtime refuses at
-//! commit a prepared value two of whose handles lend one block. The slots live
+//! read or copied. A prepared value two of whose handles lend one block
+//! makes the commit hook panic, which aborts the dataplane. The slots live
 //! as long as the
 //! configuration: one rebuilt on an update starts them again from that value;
 //! an object's slots outlive the modules linking it. State too large for one

@@ -103,8 +103,9 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// counter's handle, `&'cx T` as itself, and `Option`, an array or another
 /// view part by part; a field marked `#[object(O)]` as a handle on the linked
 /// object `O`, whose own view it opens to; any other field as it is, copied
-/// at each call. The view lends each handle's memory once; the runtime refuses
-/// at commit a value two of whose handles lend one block.
+/// at each call. The view lends each handle's memory once: a value two of
+/// whose handles lend one block makes the commit hook panic, which aborts the
+/// dataplane.
 ///
 /// ```
 /// use yanet_sdk::{

@@ -378,10 +378,10 @@ impl Module for WorkerRead {
 
 /// Adds each packet to the traffic through the handle, opened before the
 /// loop.
-struct TrafficBoundBefore;
+struct TrafficOpenedBefore;
 
-impl Module for TrafficBoundBefore {
-    const NAME: &'static str = "traffic_bound_before";
+impl Module for TrafficOpenedBefore {
+    const NAME: &'static str = "traffic_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -398,11 +398,12 @@ impl Module for TrafficBoundBefore {
     }
 }
 
-/// Adds each packet to the traffic through the handle, opened per packet.
-struct TrafficBoundPerPacket;
+/// Adds each packet to the traffic through the handle, opened by a split per
+/// packet.
+struct TrafficSplitPerPacket;
 
-impl Module for TrafficBoundPerPacket {
-    const NAME: &'static str = "traffic_bound_per_packet";
+impl Module for TrafficSplitPerPacket {
+    const NAME: &'static str = "traffic_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -442,10 +443,10 @@ impl Module for TrafficByValue {
 
 /// Adds each packet to the counter of the id its first byte selects through
 /// the handle of the counters by id, opened before the loop.
-struct ByIdBoundBefore;
+struct ByIdOpenedBefore;
 
-impl Module for ByIdBoundBefore {
-    const NAME: &'static str = "by_id_bound_before";
+impl Module for ByIdOpenedBefore {
+    const NAME: &'static str = "by_id_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -464,11 +465,11 @@ impl Module for ByIdBoundBefore {
 }
 
 /// Adds each packet to the counter of the id its first byte selects through
-/// the handle of the counters by id, opened per packet.
-struct ByIdBoundPerPacket;
+/// the handle of the counters by id, opened by a split per packet.
+struct ByIdSplitPerPacket;
 
-impl Module for ByIdBoundPerPacket {
-    const NAME: &'static str = "by_id_bound_per_packet";
+impl Module for ByIdSplitPerPacket {
+    const NAME: &'static str = "by_id_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -485,12 +486,12 @@ impl Module for ByIdBoundPerPacket {
     }
 }
 
-/// Counts each packet in the worker's slot through the handle, opened per
-/// packet.
-struct SlotReadInLoop;
+/// Counts each packet in the worker's slot through the handle, opened by a
+/// split per packet.
+struct SlotSplitPerPacket;
 
-impl Module for SlotReadInLoop {
-    const NAME: &'static str = "slot_read_in_loop";
+impl Module for SlotSplitPerPacket {
+    const NAME: &'static str = "slot_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -508,10 +509,10 @@ impl Module for SlotReadInLoop {
 
 /// Counts each packet in the worker's slot through the handle, opened before
 /// the loop.
-struct SlotCopiedBefore;
+struct SlotOpenedBefore;
 
-impl Module for SlotCopiedBefore {
-    const NAME: &'static str = "slot_copied_before";
+impl Module for SlotOpenedBefore {
+    const NAME: &'static str = "slot_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -530,11 +531,11 @@ impl Module for SlotCopiedBefore {
 }
 
 /// Counts each packet in the value of the worker's region its first byte
-/// selects, through the handle, opened per packet.
-struct RegionReadInLoop;
+/// selects, through the handle, opened by a split per packet.
+struct RegionSplitPerPacket;
 
-impl Module for RegionReadInLoop {
-    const NAME: &'static str = "region_read_in_loop";
+impl Module for RegionSplitPerPacket {
+    const NAME: &'static str = "region_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -556,10 +557,10 @@ impl Module for RegionReadInLoop {
 
 /// Counts each packet in the value of the worker's region its first byte
 /// selects, through the handle, opened before the loop.
-struct RegionCopiedBefore;
+struct RegionOpenedBefore;
 
-impl Module for RegionCopiedBefore {
-    const NAME: &'static str = "region_copied_before";
+impl Module for RegionOpenedBefore {
+    const NAME: &'static str = "region_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
@@ -859,20 +860,20 @@ fn harness(c: &mut Criterion) {
 
 fn counters(c: &mut Criterion) {
     let mut group = per_packet(c, "counter");
-    handler::<TrafficBoundBefore>(&mut group);
-    handler::<TrafficBoundPerPacket>(&mut group);
+    handler::<TrafficOpenedBefore>(&mut group);
+    handler::<TrafficSplitPerPacket>(&mut group);
     handler::<TrafficByValue>(&mut group);
-    handler::<ByIdBoundBefore>(&mut group);
-    handler::<ByIdBoundPerPacket>(&mut group);
+    handler::<ByIdOpenedBefore>(&mut group);
+    handler::<ByIdSplitPerPacket>(&mut group);
     group.finish();
 }
 
 fn per_worker(c: &mut Criterion) {
     let mut group = per_packet(c, "per_worker");
-    handler::<SlotReadInLoop>(&mut group);
-    handler::<SlotCopiedBefore>(&mut group);
-    handler::<RegionReadInLoop>(&mut group);
-    handler::<RegionCopiedBefore>(&mut group);
+    handler::<SlotSplitPerPacket>(&mut group);
+    handler::<SlotOpenedBefore>(&mut group);
+    handler::<RegionSplitPerPacket>(&mut group);
+    handler::<RegionOpenedBefore>(&mut group);
     group.finish();
 }
 

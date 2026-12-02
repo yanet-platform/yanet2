@@ -158,9 +158,10 @@ pub trait Module: Sized + 'static {
     /// It resolves what the handler would otherwise resolve per call, as a C
     /// module's commit handler does, and does not reach a worker's memory:
     /// the handles it makes only hold addresses, which only the call opens.
-    /// The runtime refuses a value with two handles lending one block, as a
-    /// field resolved twice or two links naming one object would make. A
-    /// module without a prepared value returns the unit value.
+    /// A value with two handles lending one block, as a field resolved twice
+    /// or two links naming one object make, is not committed: the commit hook
+    /// panics inside its `extern "C"` frame, so the dataplane aborts. A module
+    /// without a prepared value returns the unit value.
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p>;
 }
 
