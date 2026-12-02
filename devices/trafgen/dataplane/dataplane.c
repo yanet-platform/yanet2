@@ -154,13 +154,10 @@ trafgen_input_handle(
 	state->cursor = cursor;
 	state->credit = credit;
 
-	// The generator drives its own invocations: arm the executing input
-	// entry for the first moment the bucket can afford its next packet,
-	// so it sources fresh traffic with or without the worker's per-tick
-	// force-poll. A bucket that is already full — the pool refused a
-	// burst — arms for now, so the next sweep retries the allocation. A
-	// run without an executing entry — outside any round — has nothing
-	// to arm and stays on the force-poll.
+	// Wake when the bucket can afford its next packet.
+	//
+	// A full bucket after an allocation failure retries on the next round.
+	// Direct invocations outside a worker round have no entry to arm.
 	struct device_entry_ectx *entry =
 		device_ectx_current_entry(device_ectx);
 	if (entry != NULL) {

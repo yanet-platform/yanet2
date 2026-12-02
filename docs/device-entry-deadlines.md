@@ -4,14 +4,20 @@ Design note for #2813 (idle worker cost grows with the number of virtual
 devices). Related: #1677 (worker budgets as time deadlines), #3492, #3493,
 #3494 (write-stage costs proportional to the configured device count).
 
+Implemented: entries run on packets, at configuration apply, or when their
+deadline is due. The unconditional empty-entry pass is removed. Trafgen
+re-arms its entry; l3b currently has no work on empty input. Firewall state
+consumers must follow the producing ACL in the same chain, as documented
+in `modules/fwstate/README.md`. The remaining write-stage costs are separate.
+
 ## Problem
 
-Every worker round, `worker_pipeline_round()` drains the home list of device
-entries onto the ready list and processes it, so each device's input and
-output entries run unconditionally — cascading through pipelines, functions
+Previously, every worker round drained the home list of device entries onto
+the ready list and processed it, so each device's input and
+output entries ran unconditionally — cascading through pipelines, functions
 and chains into module handlers — even when every packet front is empty.
-The force-poll exists so modules with periodic work (aging, generation)
-are invoked without traffic. With many virtual devices the idle round costs
+The force-poll existed so modules with periodic work (aging, generation)
+were invoked without traffic. With many virtual devices the idle round cost
 O(devices x entries x chains x modules) iterations of pure overhead.
 
 ## Design

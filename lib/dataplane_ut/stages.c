@@ -68,8 +68,7 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx) {
 //
 // Prepares the round like dataplane_ut_begin_round, then moves entries
 // whose deadline is due at the installed mock time onto the ready list
-// without running anything: the ordinary round's force-poll cannot mask
-// the sweep's own movement, so a test observes which entries the
+// without running anything, so a test observes which entries the
 // deadline predicate dispatches. The not-due entries return to the home
 // list; the round state matches begin_round afterwards, so the same
 // stage-sequence rules apply to a following run_stage.

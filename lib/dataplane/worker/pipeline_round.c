@@ -145,13 +145,5 @@ worker_pipeline_round(
 		dp_worker, config_gen_ectx, packet_front
 	);
 
-	if (rlist_empty(&untouched)) {
-		return;
-	}
-
-	rlist_concat(&config_gen_ectx->ready_list, &untouched);
-
-	worker_pipeline_round_process_ready(
-		dp_worker, config_gen_ectx, packet_front
-	);
+	rlist_concat(&config_gen_ectx->entry_list, &untouched);
 }
