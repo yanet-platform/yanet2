@@ -292,6 +292,212 @@ test_wan_session(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// Put one TCP session into the lan table at the given client port,
+// created and last refreshed at the given instants, to live for ttl.
+static int
+lan_put(fwtable_t *table,
+	uint16_t port,
+	uint64_t created,
+	uint64_t updated,
+	uint64_t ttl) {
+	struct nat64state_lan_key key = lan_key(IPPROTO_TCP, port, 443);
+	struct nat64state_value value = {0};
+
+	value.created_at = created;
+	value.updated_at = updated;
+	value.last_ttl = ttl;
+	value.port = port + 10000;
+	rwlock_t *lock = NULL;
+	if (fwtable_insert(table, 0, updated, ttl, &key, &value, &lock) < 0) {
+		return -1;
+	}
+	rwlock_write_unlock(lock);
+	return 0;
+}
+
+// The client port of a session the walk returned.
+static uint16_t
+session_port(const struct fwstate_nat64_session *session) {
+	return ((const struct nat64state_lan_key *)session->key)->hdr.src_port;
+}
+
+// A page read from the lan table shows the sessions live at one instant
+// and no other, and ends where the table stood when the walk began.
+//
+// A session expired by the instant is left out, and so is one created
+// after it; a session added while the walk is under way lies beyond the
+// end the first page took. Page by page, the walk resumes after the last
+// session a page returned, and a page asked for nothing reads nothing.
+static int
+test_lan_walk(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	const uint64_t sec = 1000000000ull;
+
+	struct agent *agent = agent_attach(
+		shm, 0, "nat64state-walk", NAT64STATE_TEST_MEMORY_LIMIT, &err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct cp_object *cp =
+		fwstate_map_nat64_object_config_new(agent, "nat0", &err);
+	TEST_ASSERT_NOT_NULL(cp, "fwstate_map_nat64_object_config_new failed");
+	struct fwstate_map_nat64_object *obj =
+		container_of(cp, struct fwstate_map_nat64_object, cp_object);
+	struct fwstate_map_create_config create = {
+		.index_size = 1024,
+		.extra_bucket_count = 64,
+		.worker_count = 1,
+	};
+	TEST_ASSERT_SUCCESS(
+		fwstate_map_nat64_object_create(obj, &create),
+		"nat64state map create failed"
+	);
+	struct fwstate_map_link link;
+	struct fwstate_map_link wan_link;
+	fwstate_map_nat64_object_link(cp, 0, &link, &wan_link);
+	TEST_ASSERT_NOT_NULL(link.table, "worker 0 must link the lan table");
+	fwtable_t *table = link.table;
+
+	struct fwstate_nat64_session out[8];
+	int64_t next = -1;
+
+	// An empty table holds no slot and returns no session.
+	TEST_ASSERT_EQUAL(
+		fwstate_map_nat64_object_lan_slots(cp),
+		0,
+		"a fresh table holds no slot"
+	);
+	TEST_ASSERT_EQUAL(
+		fwstate_map_nat64_object_lan_walk(cp, 0, 0, 0, 8, out, &next),
+		0,
+		"a fresh table returns no session"
+	);
+	TEST_ASSERT_EQUAL(next, 0, "the position of an empty walk stays");
+
+	// Three sessions: one to live thirty seconds from the base instant,
+	// one five minutes, and one created ninety seconds in.
+	const uint64_t base = 100;
+	TEST_ASSERT_SUCCESS(
+		lan_put(table, 5000, base, base, 30 * sec),
+		"the short-lived session must go in"
+	);
+	TEST_ASSERT_SUCCESS(
+		lan_put(table, 5001, base, base, 300 * sec),
+		"the long-lived session must go in"
+	);
+	TEST_ASSERT_SUCCESS(
+		lan_put(table, 5002, base + 90 * sec, base + 90 * sec, 300 * sec
+		),
+		"the session created later must go in"
+	);
+	TEST_ASSERT_EQUAL(
+		fwstate_map_nat64_object_lan_slots(cp),
+		3,
+		"three sessions, three slots"
+	);
+
+	// Sixty seconds on, of the three only the second is live and was
+	// created by then.
+	const uint64_t now = base + 60 * sec;
+	uint32_t found =
+		fwstate_map_nat64_object_lan_walk(cp, 0, 3, now, 8, out, &next);
+	TEST_ASSERT_EQUAL(
+		found,
+		1,
+		"one session is live and dates from before the instant"
+	);
+	TEST_ASSERT_EQUAL(
+		session_port(&out[0]), 5001, "the live session is the second"
+	);
+	TEST_ASSERT_EQUAL(
+		out[0].value->port, 5001 + 10000, "the value is the slot's"
+	);
+	TEST_ASSERT_EQUAL(next, 3, "the walk ends at the table's end");
+
+	// Two sessions more while the walk is under way: a walk that began
+	// with the end at the third slot does not reach them.
+	TEST_ASSERT_SUCCESS(
+		lan_put(table, 5003, base, base, 300 * sec),
+		"the third session must go in"
+	);
+	TEST_ASSERT_SUCCESS(
+		lan_put(table, 5004, base, base, 300 * sec),
+		"the fourth session must go in"
+	);
+	TEST_ASSERT_EQUAL(
+		fwstate_map_nat64_object_lan_slots(cp),
+		5,
+		"five sessions, five slots"
+	);
+	found = fwstate_map_nat64_object_lan_walk(cp, 0, 3, now, 8, out, &next);
+	TEST_ASSERT_EQUAL(
+		found, 1, "a walk ends where the table ended at its start"
+	);
+	TEST_ASSERT_EQUAL(
+		next, 3, "the end of that walk stays at the third slot"
+	);
+	// One that began after they were added reaches them, and still leaves
+	// out the one created after its instant.
+	found = fwstate_map_nat64_object_lan_walk(cp, 0, 5, now, 8, out, &next);
+	TEST_ASSERT_EQUAL(
+		found, 3, "a later walk sees the sessions added meanwhile"
+	);
+	TEST_ASSERT_EQUAL(
+		session_port(&out[0]), 5001, "the first is the live one"
+	);
+	TEST_ASSERT_EQUAL(
+		session_port(&out[1]), 5003, "the second is the third put"
+	);
+	TEST_ASSERT_EQUAL(
+		session_port(&out[2]), 5004, "the third is the fourth put"
+	);
+	TEST_ASSERT_EQUAL(next, 5, "the walk ends at the table's end");
+
+	// A page at a time, each resumes after the last session the page
+	// before returned, and the walk ends on the table's last slot.
+	// The second page skips the slot of the session created after the
+	// instant, so it resumes two slots on.
+	int64_t pos = 0;
+	const uint16_t expected[] = {5001, 5003, 5004};
+	const int64_t resumes[] = {2, 4, 5};
+	for (size_t page = 0; page < 3; ++page) {
+		found = fwstate_map_nat64_object_lan_walk(
+			cp, pos, 5, now, 1, out, &next
+		);
+		TEST_ASSERT_EQUAL(found, 1, "page %zu holds one session", page);
+		TEST_ASSERT_EQUAL(
+			session_port(&out[0]),
+			expected[page],
+			"page %zu holds session %u",
+			page,
+			(unsigned)expected[page]
+		);
+		TEST_ASSERT_EQUAL(
+			next,
+			resumes[page],
+			"page %zu resumes after the session it returned",
+			page
+		);
+		pos = next;
+	}
+	found = fwstate_map_nat64_object_lan_walk(
+		cp, pos, 5, now, 1, out, &next
+	);
+	TEST_ASSERT_EQUAL(found, 0, "nothing follows the last slot");
+	TEST_ASSERT_EQUAL(next, 5, "the position stays at the table's end");
+
+	// A page asked for nothing reads nothing and moves nowhere.
+	found = fwstate_map_nat64_object_lan_walk(cp, 0, 5, now, 0, out, &next);
+	TEST_ASSERT_EQUAL(found, 0, "a page asked for nothing reads nothing");
+	TEST_ASSERT_EQUAL(next, 0, "a page asked for nothing moves nowhere");
+
+	TEST_ASSERT_SUCCESS(
+		fwstate_map_nat64_object_config_free(cp, &err),
+		"fwstate_map_nat64_object_config_free failed"
+	);
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -330,6 +536,9 @@ main(void) {
 	int res = test_lan_session_identity(shm);
 	if (res == TEST_SUCCESS) {
 		res = test_wan_session(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_lan_walk(shm);
 	}
 
 	dataplane_ut_free(ut);

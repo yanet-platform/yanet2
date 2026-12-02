@@ -71,16 +71,50 @@ nat64s_module_config_free(struct cp_module *cp_module, yanet_error **err);
 
 /**
  * Fill a freshly created nat64s module configuration: copy the
- * prefixes, pool, the two session timeouts and MTU limits, and link the
+ * prefixes, pool, the four session timeouts and MTU limits, and link the
  * session map. Zero timeout knobs select their defaults; a NULL or empty
- * name links nothing. An IPv6 MTU limit above NAT64S_MTU_IPV6_MAX is held down
- * to it.
+ * name links nothing. An IPv6 MTU limit above NAT64S_MTU_IPV6_MAX is held
+ * down to it.
  */
 int
 nat64s_module_config_update(
 	struct cp_module *cp_module,
 	const struct nat64s_module_update *update,
 	yanet_error **err
+);
+
+// One session of a page read from a config's session map: the lan
+// entry's key and value, copied out of the table under the configuration
+// lock.
+struct nat64s_session {
+	struct nat64state_lan_key key;
+	struct nat64state_value value;
+};
+
+/**
+ * Read one page of the sessions of a published nat64s config from the map
+ * it links, as the lan walk of the map object reads them: up to count
+ * sessions live at now from slot pos up to limit, and the slot to resume
+ * from in next.
+ *
+ * The page is read under the configuration lock, which every generation
+ * barrier takes as well, so no layer of the map is freed underneath the
+ * read; the entries are copied out before the lock is released. A limit
+ * of zero is replaced by the slot count of the map's active lan layer.
+ * Returns the number of sessions copied, -1 with errno ENOENT when no
+ * config of the name is published and with ENODATA when the config links
+ * no map.
+ */
+int
+nat64s_module_config_sessions(
+	struct agent *agent,
+	const char *config_name,
+	int64_t pos,
+	uint32_t *limit,
+	uint64_t now,
+	uint32_t count,
+	struct nat64s_session *out,
+	int64_t *next
 );
 
 /**
@@ -118,3 +152,10 @@ int
 nat64s_publish_module(
 	struct agent *agent, struct cp_module *cp_module, yanet_error **err
 );
+
+/**
+ * The session timeouts the configuration holds, as its last update set
+ * them: each knob as it was given, zero included.
+ */
+struct nat64state_timeouts
+nat64s_module_config_timeouts(struct cp_module *cp_module);

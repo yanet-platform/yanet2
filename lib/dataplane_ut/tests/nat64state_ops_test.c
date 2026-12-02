@@ -24,38 +24,273 @@ session_value(uint64_t now, uint32_t ip4, uint16_t port) {
 
 static int
 test_entry_ttl(void) {
+	const uint64_t sec = 1000000000ull;
 	const struct nat64state_timeouts set = {
-		.timeout = 90,
+		.udp_timeout = 400,
+		.icmp_timeout = 50,
+		.tcp_transitory = 240,
 		.tcp_established = 7440,
 	};
 	TEST_ASSERT(
-		nat64state_entry_ttl(IPPROTO_TCP, false, &set) ==
-			90ull * 1000000000ull,
-		"a non-established session must age on the general timeout"
+		nat64state_entry_ttl(IPPROTO_UDP, false, false, false, &set) ==
+			400ull * sec,
+		"a UDP session must age on the UDP timeout"
 	);
 	TEST_ASSERT(
-		nat64state_entry_ttl(IPPROTO_UDP, false, &set) ==
-			90ull * 1000000000ull,
-		"a UDP session must age on the general timeout"
+		nat64state_entry_ttl(IPPROTO_ICMP, false, false, false, &set) ==
+			50ull * sec,
+		"an ICMP query session must age on the ICMP timeout"
 	);
 	TEST_ASSERT(
-		nat64state_entry_ttl(IPPROTO_TCP, true, &set) ==
-			7440ull * 1000000000ull,
+		nat64state_entry_ttl(
+			IPPROTO_ICMPV6, false, false, false, &set
+		) == 50ull * sec,
+		"the other ICMP family must age on the ICMP timeout as well"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, false, false, false, &set) ==
+			240ull * sec,
+		"a TCP session the remote has not answered must age on the "
+		"transitory timeout"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, true, false, false, &set) ==
+			7440ull * sec,
 		"an established TCP session must age on the established timeout"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, true, true, false, &set) ==
+			240ull * sec,
+		"a TCP session both ends closed must age on the transitory "
+		"timeout"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, false, true, false, &set) ==
+			240ull * sec,
+		"a closed TCP session ages on the transitory timeout even if "
+		"it never established"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, true, false, true, &set) ==
+			240ull * sec,
+		"a reset must park an established TCP session on the "
+		"transitory "
+		"timeout"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_UDP, false, true, true, &set) ==
+			400ull * sec,
+		"the closing bits and a reset never move a UDP session off its "
+		"own timeout"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_ICMPV6, true, true, true, &set) ==
+			50ull * sec,
+		"the closing bits and a reset never move an echo session off "
+		"its own timeout"
 	);
 
 	const struct nat64state_timeouts zero = {0};
 	TEST_ASSERT(
-		nat64state_entry_ttl(IPPROTO_UDP, false, &zero) ==
-			(uint64_t)NAT64STATE_TIMEOUT_DEFAULT * 1000000000ull,
-		"a zero timeout knob must select the default, not an expired "
+		nat64state_entry_ttl(IPPROTO_UDP, false, false, false, &zero) ==
+			(uint64_t)NAT64STATE_UDP_DEFAULT * sec,
+		"a zero UDP knob must select its default, not an expired "
 		"session"
 	);
 	TEST_ASSERT(
-		nat64state_entry_ttl(IPPROTO_TCP, true, &zero) ==
-			(uint64_t)NAT64STATE_TCP_ESTABLISHED_DEFAULT *
-				1000000000ull,
+		nat64state_entry_ttl(
+			IPPROTO_ICMP, false, false, false, &zero
+		) == (uint64_t)NAT64STATE_ICMP_DEFAULT * sec,
+		"a zero ICMP knob must select its default"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, false, false, false, &zero) ==
+			(uint64_t)NAT64STATE_TCP_TRANSITORY_DEFAULT * sec,
+		"a zero transitory knob must select its default for an "
+		"unanswered session"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, true, true, false, &zero) ==
+			(uint64_t)NAT64STATE_TCP_TRANSITORY_DEFAULT * sec,
+		"a zero transitory knob must select its default for a closed "
+		"session"
+	);
+	TEST_ASSERT(
+		nat64state_entry_ttl(IPPROTO_TCP, true, false, false, &zero) ==
+			(uint64_t)NAT64STATE_TCP_ESTABLISHED_DEFAULT * sec,
 		"a zero established knob must select its default"
+	);
+	return TEST_SUCCESS;
+}
+
+// The closing halves latch independently: a refresh that saw one end
+// close keeps the other end's half as the session stored it.
+static int
+test_refresh_latches_closing_halves(void) {
+	struct nat64state_value first = session_value(100, 0x01020304, 40000);
+	first.tcp_established = true;
+
+	// The lan side closes: the refresh carries lan_closed only.
+	struct nat64state_value lan_fin = session_value(110, 0, 0);
+	lan_fin.tcp_established = true;
+	lan_fin.lan_closed = true;
+	fwmap_update_value_nat64state(&first, &lan_fin, false, sizeof(first));
+	TEST_ASSERT(
+		first.lan_closed && !first.wan_closed,
+		"one end closing must leave the other half open"
+	);
+
+	// The wan side closes later; the refresh knows nothing of the lan
+	// half, which the stored entry must still supply.
+	struct nat64state_value wan_fin = session_value(120, 0, 0);
+	wan_fin.tcp_established = true;
+	wan_fin.wan_closed = true;
+	fwmap_update_value_nat64state(&first, &wan_fin, false, sizeof(first));
+	TEST_ASSERT(
+		first.lan_closed && first.wan_closed,
+		"both closing halves must survive the second refresh"
+	);
+	TEST_ASSERT(
+		first.tcp_established,
+		"establishment must survive refreshes that omit it"
+	);
+	return TEST_SUCCESS;
+}
+
+// Promotion across a layer carries the same latches as an in-layer
+// refresh.
+static int
+test_promotion_latches_closing_halves(void) {
+	struct nat64state_value stale = session_value(100, 0x01020304, 40000);
+	stale.tcp_established = true;
+	stale.lan_closed = true;
+	struct nat64state_value fresh = session_value(300, 0, 0);
+	fresh.wan_closed = true;
+
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &fresh, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.tcp_established,
+		"promotion must keep the established latch from the stale layer"
+	);
+	TEST_ASSERT(
+		promoted.lan_closed && promoted.wan_closed,
+		"promotion must OR the closing halves of both layers"
+	);
+	return TEST_SUCCESS;
+}
+
+// A reset does not latch: the refresh decides it, since its segment is
+// the newest of the session. A reset parks the session, and the next
+// segment that is not a reset ends the parking.
+static int
+test_refresh_decides_reset(void) {
+	struct nat64state_value entry = session_value(100, 0x01020304, 40000);
+	entry.tcp_established = true;
+
+	struct nat64state_value rst = session_value(110, 0, 0);
+	rst.tcp_established = true;
+	rst.reset = true;
+	fwmap_update_value_nat64state(&entry, &rst, false, sizeof(entry));
+	TEST_ASSERT(entry.reset, "a reset must park the stored session");
+
+	struct nat64state_value data = session_value(120, 0, 0);
+	data.tcp_established = true;
+	fwmap_update_value_nat64state(&entry, &data, false, sizeof(entry));
+	TEST_ASSERT(
+		!entry.reset,
+		"a segment that is not a reset must end the parking"
+	);
+	TEST_ASSERT(
+		entry.tcp_established, "the latches must survive the refresh"
+	);
+	return TEST_SUCCESS;
+}
+
+// Promotion across a layer lets the refresh decide a reset as well.
+static int
+test_promotion_decides_reset(void) {
+	struct nat64state_value stale = session_value(100, 0x01020304, 40000);
+	stale.reset = true;
+	struct nat64state_value fresh = session_value(300, 0, 0);
+	fresh.reset = false;
+
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &fresh, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		!promoted.reset,
+		"a refresh that is not a reset must end the parking of the "
+		"stale "
+		"layer"
+	);
+	TEST_ASSERT(
+		promoted.port == 40000,
+		"promotion must keep the stale layer's allocation"
+	);
+
+	fresh.reset = true;
+	fwmap_promote_value_nat64state(
+		&promoted, &fresh, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(promoted.reset, "a reset must park the promoted session");
+	return TEST_SUCCESS;
+}
+
+// A refresh that opens a new connection drops the closing state stored,
+// in an update as in a promotion, and keeps the establishment.
+static int
+test_reopening_drops_the_closes(void) {
+	struct nat64state_value entry = session_value(100, 0x01020304, 40000);
+	entry.tcp_established = true;
+	entry.lan_closed = true;
+	entry.wan_closed = true;
+
+	struct nat64state_value syn = session_value(110, 0, 0);
+	syn.tcp_established = false;
+	syn.reopening = true;
+	fwmap_update_value_nat64state(&entry, &syn, false, sizeof(entry));
+	TEST_ASSERT(!entry.lan_closed, "a reopening must forget the lan half");
+	TEST_ASSERT(!entry.wan_closed, "a reopening must forget the wan half");
+	TEST_ASSERT(
+		entry.tcp_established, "a reopening must keep the establishment"
+	);
+
+	entry.lan_closed = true;
+	entry.wan_closed = true;
+	struct nat64state_value data = session_value(120, 0, 0);
+	data.tcp_established = true;
+	fwmap_update_value_nat64state(&entry, &data, false, sizeof(entry));
+	TEST_ASSERT(
+		entry.lan_closed && entry.wan_closed,
+		"a refresh that opens nothing must keep the closes"
+	);
+
+	struct nat64state_value stale = session_value(100, 0x01020304, 40000);
+	stale.lan_closed = true;
+	stale.wan_closed = true;
+	struct nat64state_value fresh = session_value(300, 0, 0);
+	fresh.reopening = true;
+
+	struct nat64state_value promoted;
+	fwmap_promote_value_nat64state(
+		&promoted, &fresh, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		!promoted.lan_closed && !promoted.wan_closed,
+		"a reopening must forget the closes of the stale layer"
+	);
+
+	fresh.reopening = false;
+	fwmap_promote_value_nat64state(
+		&promoted, &fresh, &stale, sizeof(promoted)
+	);
+	TEST_ASSERT(
+		promoted.lan_closed && promoted.wan_closed,
+		"a promotion that opens nothing must keep the closes"
 	);
 	return TEST_SUCCESS;
 }
@@ -172,10 +407,25 @@ main(void) {
 		res = test_refresh_keeps_identity();
 	}
 	if (res == TEST_SUCCESS) {
+		res = test_refresh_latches_closing_halves();
+	}
+	if (res == TEST_SUCCESS) {
 		res = test_first_write_copies();
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_promotion_keeps_identity();
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_promotion_latches_closing_halves();
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_refresh_decides_reset();
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_promotion_decides_reset();
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_reopening_drops_the_closes();
 	}
 
 	dataplane_ut_free(ut);

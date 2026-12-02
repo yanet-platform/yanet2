@@ -113,11 +113,11 @@ func Test_NewMap_BuildsNat64Layers(t *testing.T) {
 }
 
 // Test_NewMap_DefaultSizingOfANAT64Map_TakesTheDocumentedRoom verifies that
-// a nat64 map of the default sizing takes about 240 MiB of its agent's
+// a nat64 map of the default sizing takes about 272 MiB of its agent's
 // zone, the room the packaged configuration and the upgrade note name for
 // one map.
 func Test_NewMap_DefaultSizingOfANAT64Map_TakesTheDocumentedRoom(t *testing.T) {
-	owner := newOwner(512 * datasize.MB)
+	owner := newOwner(640 * datasize.MB)
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
 	// A zero sizing selects the defaults; the map is freed with the test.
@@ -125,10 +125,10 @@ func Test_NewMap_DefaultSizingOfANAT64Map_TakesTheDocumentedRoom(t *testing.T) {
 
 	used := uint64(free - shmalloc.FreeSize(&owner.Agent.BlockAllocator))
 	t.Logf("a default-sized map takes %s of its agent's zone", datasize.ByteSize(used))
-	// About 240 MiB: its two tables are 216 MiB, and the allocator rounds
+	// About 272 MiB: its two tables are 232 MiB, and the allocator rounds
 	// a map up to its blocks.
-	require.GreaterOrEqual(t, used, uint64(224*datasize.MB))
-	require.Less(t, used, uint64(256*datasize.MB))
+	require.GreaterOrEqual(t, used, uint64(256*datasize.MB))
+	require.Less(t, used, uint64(288*datasize.MB))
 }
 
 // Test_Map_InsertLayer_OfANAT64Map_LandsInBothTables verifies that a layer

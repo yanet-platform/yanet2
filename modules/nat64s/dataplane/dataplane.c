@@ -318,11 +318,26 @@ nat64s_tcp_flags(struct packet *packet) {
 // the simultaneous open RFC 6146 3.5.2.2 counts as established.
 //
 // Nothing else does (RFC 6146 3.5.2.2): a session the remote has not
-// answered ages on the general timeout, whatever else either side sends,
+// answered ages on the transitory timeout, whatever else either side sends,
 // so a half-open session never lives the established lifetime.
 static inline bool
 nat64s_tcp_establishes_wan(struct packet *packet) {
 	return (nat64s_tcp_flags(packet) & RTE_TCP_SYN_FLAG) != 0;
+}
+
+// Whether the packet's sender closes its half of the TCP session: a FIN
+// from either end (RFC 6146 3.5.2.2).
+static inline bool
+nat64s_tcp_closes(struct packet *packet) {
+	return (nat64s_tcp_flags(packet) & RTE_TCP_FIN_FLAG) != 0;
+}
+
+// Whether the packet resets its TCP session: an RST from either end,
+// which parks an established session on the transitory timeout until a
+// segment that is not a reset crosses (RFC 6146 3.5.2.2).
+static inline bool
+nat64s_tcp_resets(struct packet *packet) {
+	return (nat64s_tcp_flags(packet) & RTE_TCP_RST_FLAG) != 0;
 }
 
 // The configured NAT64 prefix a destination embeds under, or NULL when
@@ -1264,28 +1279,84 @@ nat64s_entry_created_at(fwmap_t *layer, int64_t idx) {
 	return stored != NULL ? stored->created_at : 0;
 }
 
-// The session as the packet at hand sees it, with the lifetimes the
-// configuration gives its two states.
+// Whether the entry an insert just stored has its client's half closed.
+static inline bool
+nat64s_entry_lan_closed(fwmap_t *layer, int64_t idx) {
+	const struct nat64state_value *stored =
+		(const struct nat64state_value *)fwmap_get_value(
+			layer, (uint32_t)idx
+		);
+	return stored != NULL && stored->lan_closed;
+}
+
+// Whether the entry an insert just stored has its remote's half closed.
+static inline bool
+nat64s_entry_wan_closed(fwmap_t *layer, int64_t idx) {
+	const struct nat64state_value *stored =
+		(const struct nat64state_value *)fwmap_get_value(
+			layer, (uint32_t)idx
+		);
+	return stored != NULL && stored->wan_closed;
+}
+
+// The session as the packet at hand sees it, on the lifetimes the
+// configuration gives.
 struct nat64s_session_view {
 	uint64_t worker_idx;
 	uint64_t now;
-	// Turned true once an entry is found latched, for the entries
-	// refreshed after it.
+	uint16_t proto;
+	// The timeouts the configuration carries: each entry takes the knob
+	// of its own lifetime from them.
+	const struct nat64state_timeouts *timeouts;
+	// The latched state as the packet sees it: turned on once an entry
+	// is found latched, for the entries refreshed after it.
 	bool established;
-	uint64_t general_ttl;
-	uint64_t established_ttl;
+	bool lan_closed;
+	bool wan_closed;
+	// Whether the packet resets the session. It is the packet's alone: a
+	// reset parks the session, and a segment that is not one ends the
+	// parking of an earlier reset.
+	bool reset;
+	// Whether the packet opens a new connection on the tuple, which
+	// forgets whatever closed the one before: the refresh then carries
+	// no closing state, and the merge drops what the entries stored.
+	bool reopening;
 };
 
-// Insert or refresh one entry of a session on the lifetime its latch
-// calls for.
+static inline uint64_t
+nat64s_view_ttl(const struct nat64s_session_view *view) {
+	return nat64state_entry_ttl(
+		view->proto,
+		view->established,
+		view->lan_closed && view->wan_closed,
+		view->reset,
+		view->timeouts
+	);
+}
+
+static inline void
+nat64s_view_state(
+	struct nat64s_session_view *view, struct nat64state_value *entry
+) {
+	entry->tcp_established = view->established;
+	entry->lan_closed = view->lan_closed;
+	entry->wan_closed = view->wan_closed;
+	entry->reset = view->reset;
+	entry->reopening = view->reopening;
+	entry->last_ttl = nat64s_view_ttl(view);
+}
+
+// Insert or refresh one entry of a session on the lifetime its latched
+// state calls for.
 //
-// A packet of the session's other side can establish the session between
-// this packet's lookup and this insert; the merge then keeps the latch but
-// takes this packet's shorter lifetime. The entry is therefore read back
-// under the insert's lock and, latched while the packet saw the session
-// unestablished, inserted again on the established timeout. The session
-// reads as established from then on, for the entries refreshed after this
-// one. A failed insert releases its bucket's lock and reports false.
+// A packet of the session's other side can establish the session, or
+// close its half of it, between this packet's lookup and this insert; the
+// merge then keeps the latched state but takes this packet's lifetime. The
+// entry is therefore read back under the insert's lock and, latched into
+// a state of another lifetime than the packet saw, inserted again on that
+// lifetime. The session reads in that state from then on, for the entries
+// refreshed after this one. A failed insert releases its bucket's lock and
+// reports false.
 static inline bool
 nat64s_insert_latched(
 	fwtable_t *table,
@@ -1293,10 +1364,8 @@ nat64s_insert_latched(
 	struct nat64state_value *entry,
 	struct nat64s_session_view *view
 ) {
-	uint64_t ttl =
-		view->established ? view->established_ttl : view->general_ttl;
-	entry->tcp_established = view->established;
-	entry->last_ttl = ttl;
+	nat64s_view_state(view, entry);
+	uint64_t ttl = entry->last_ttl;
 	fwmap_t *layer = ATOMIC_ADDR_OF(&table->head);
 	rwlock_t *lock = NULL;
 	int64_t idx = fwtable_insert(
@@ -1306,22 +1375,28 @@ nat64s_insert_latched(
 		nat64s_insert_unlock(lock);
 		return false;
 	}
-	bool latched = ATOMIC_ADDR_OF(&table->head) == layer &&
-		       nat64s_entry_established(layer, idx);
+	bool same_layer = ATOMIC_ADDR_OF(&table->head) == layer;
+	bool established = same_layer && nat64s_entry_established(layer, idx);
+	bool lan_closed = same_layer && nat64s_entry_lan_closed(layer, idx);
+	bool wan_closed = same_layer && nat64s_entry_wan_closed(layer, idx);
 	rwlock_write_unlock(lock);
 
-	if (!latched || view->established) {
+	bool advanced = (established && !view->established) ||
+			(lan_closed && !view->lan_closed) ||
+			(wan_closed && !view->wan_closed);
+	if (!advanced) {
 		return true;
 	}
-	view->established = true;
-	entry->tcp_established = true;
-	entry->last_ttl = view->established_ttl;
+	view->established = view->established || established;
+	view->lan_closed = view->lan_closed || lan_closed;
+	view->wan_closed = view->wan_closed || wan_closed;
+	nat64s_view_state(view, entry);
 	lock = NULL;
 	if (fwtable_insert(
 		    table,
 		    view->worker_idx,
 		    view->now,
-		    view->established_ttl,
+		    entry->last_ttl,
 		    key,
 		    entry,
 		    &lock
@@ -1514,6 +1589,16 @@ nat64s_handle_v6(
 	rwlock_t *lock = NULL;
 	void *found = NULL;
 	bool from_stale = false;
+	// Three states are this segment's alone: it closes its sender's
+	// half with a FIN, a reset parks the session, and a SYN opens a new
+	// connection on the tuple, which forgets whatever closed the one
+	// before. The other end's half is whatever the session already
+	// carries.
+	bool lan_closed = proto == IPPROTO_TCP && nat64s_tcp_closes(packet);
+	bool wan_closed = false;
+	bool reset = proto == IPPROTO_TCP && nat64s_tcp_resets(packet);
+	const bool reopening = proto == IPPROTO_TCP &&
+			       (nat64s_tcp_flags(packet) & RTE_TCP_SYN_FLAG);
 	bool created = fwtable_lookup(
 			       prepared->lan.table,
 			       now,
@@ -1529,9 +1614,16 @@ nat64s_handle_v6(
 		value.port = existing->port;
 		value.created_at = existing->created_at;
 		// Establishment latches, and only the remote's answer latches
-		// it: until then the session ages on the general timeout,
-		// whatever its client sends.
+		// it: until then the session ages on the transitory timeout,
+		// whatever its client sends. The closing halves latch as well,
+		// until a SYN from the client opens a new connection.
 		established = existing->tcp_established;
+		lan_closed = lan_closed || existing->lan_closed;
+		wan_closed = existing->wan_closed;
+		if (reopening) {
+			lan_closed = false;
+			wan_closed = false;
+		}
 		memcpy(value.prefix, existing->prefix, NAT64S_PREFIX_LEN);
 		nat64s_lookup_unlock(lock);
 		if (!nat64s_session_served(config, value.ip4, value.prefix)) {
@@ -1572,17 +1664,28 @@ nat64s_handle_v6(
 	// last packet on every packet of either side.
 	value.updated_at = now;
 	value.tcp_established = established;
-	value.last_ttl =
-		nat64state_entry_ttl(proto, established, &config->timeouts);
+	value.lan_closed = lan_closed;
+	value.wan_closed = wan_closed;
+	value.reset = reset;
+	value.reopening = reopening;
+	value.last_ttl = nat64state_entry_ttl(
+		proto,
+		established,
+		lan_closed && wan_closed,
+		reset,
+		&config->timeouts
+	);
 	uint64_t ttl = (uint64_t)value.last_ttl;
 	struct nat64s_session_view view = {
 		.worker_idx = worker_idx,
 		.now = now,
+		.proto = proto,
+		.timeouts = &config->timeouts,
 		.established = established,
-		.general_ttl =
-			nat64state_entry_ttl(proto, false, &config->timeouts),
-		.established_ttl =
-			nat64state_entry_ttl(proto, true, &config->timeouts),
+		.lan_closed = lan_closed,
+		.wan_closed = wan_closed,
+		.reset = reset,
+		.reopening = reopening,
 	};
 
 	// Both directions are refreshed on every packet: return traffic only
@@ -1641,6 +1744,10 @@ nat64s_handle_v6(
 	wan_value.updated_at = now;
 	wan_value.last_ttl = ttl;
 	wan_value.tcp_established = established;
+	wan_value.lan_closed = lan_closed;
+	wan_value.wan_closed = wan_closed;
+	wan_value.reset = reset;
+	wan_value.reopening = reopening;
 	memcpy(wan_value.prefix, prefix, NAT64S_PREFIX_LEN);
 	wan_value.cli_port = sport;
 	memcpy(wan_value.src6, src6, sizeof(src6));
@@ -1696,6 +1803,10 @@ nat64s_handle_v6(
 		same_layer && nat64s_entry_established(wan_layer, wan_idx);
 	uint64_t stored_created_at =
 		same_layer ? nat64s_entry_created_at(wan_layer, wan_idx) : 0;
+	bool lan_latched =
+		same_layer && nat64s_entry_lan_closed(wan_layer, wan_idx);
+	bool wan_latched =
+		same_layer && nat64s_entry_wan_closed(wan_layer, wan_idx);
 	rwlock_write_unlock(lock);
 	if (!owned) {
 		nat64s_stats_bump(prepared, NAT64S_INSERT_FAILED);
@@ -1710,18 +1821,21 @@ nat64s_handle_v6(
 		value.created_at = stored_created_at;
 	}
 
-	if (latched && !established) {
-		// Established by the session's other side since this packet's
-		// lookup: inserted again on the established timeout.
-		view.established = true;
-		wan_value.tcp_established = true;
-		wan_value.last_ttl = view.established_ttl;
+	if ((latched && !established) || (lan_latched && !lan_closed) ||
+	    (wan_latched && !wan_closed)) {
+		// Established, or half closed, by the session's other side
+		// since this packet's lookup: inserted again on that state's
+		// lifetime.
+		view.established = view.established || latched;
+		view.lan_closed = view.lan_closed || lan_latched;
+		view.wan_closed = view.wan_closed || wan_latched;
+		nat64s_view_state(&view, &wan_value);
 		lock = NULL;
 		if (fwtable_insert(
 			    prepared->wan.table,
 			    worker_idx,
 			    now,
-			    view.established_ttl,
+			    wan_value.last_ttl,
 			    &wan_key,
 			    &wan_value,
 			    &lock
@@ -1826,6 +1940,8 @@ nat64s_handle_v4(
 	const bool senders_own = sender6 != NULL &&
 				 session->cli_port == sender_port &&
 				 memcmp(session->src6, sender6, 16) == 0;
+	bool lan_closed = session->lan_closed;
+	bool wan_closed = session->wan_closed;
 	rte_memcpy(src6, session->src6, sizeof(src6));
 	rte_memcpy(prefix, session->prefix, sizeof(prefix));
 	nat64s_lookup_unlock(lock);
@@ -1834,18 +1950,21 @@ nat64s_handle_v4(
 		return -1;
 	}
 
-	// Establishment latches here too: the remote's SYN answering the
-	// handshake moves the session onto the established timeout.
+	// Three states are decided from this packet, each with its lifetime:
+	// the remote's SYN answering the handshake establishes the session,
+	// the remote's FIN closes the remote's half of it, and a reset parks
+	// an established session on the transitory lifetime.
 	struct nat64s_session_view view = {
 		.worker_idx = worker_idx,
 		.now = now,
+		.proto = proto,
+		.timeouts = &config->timeouts,
 		.established =
 			established ||
 			(!senders_own && nat64s_tcp_establishes_wan(packet)),
-		.general_ttl =
-			nat64state_entry_ttl(proto, false, &config->timeouts),
-		.established_ttl =
-			nat64state_entry_ttl(proto, true, &config->timeouts),
+		.lan_closed = lan_closed,
+		.wan_closed = wan_closed || nat64s_tcp_closes(packet),
+		.reset = proto == IPPROTO_TCP && nat64s_tcp_resets(packet),
 	};
 
 	// The packet translates before anything is refreshed, under the port
@@ -1917,7 +2036,10 @@ nat64s_handle_v4(
 		// fields the merge preserves: a lan entry that already expired
 		// is recreated by this insert into an empty slot, where no
 		// merge runs, and it must come back with its external identity.
-		// That identity is part of the key this path matched.
+		// That identity is part of the key this path matched. The
+		// closing halves go along as well, so a session the lan side
+		// has not seen for a while still ages as a half-closed or a
+		// closed one.
 		struct nat64state_value lan_refresh = {0};
 		lan_refresh.created_at = created_at;
 		lan_refresh.updated_at = now;

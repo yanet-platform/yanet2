@@ -5,8 +5,13 @@ package fwstatemap
 // InsertLayer mutate the in-memory map registry and the shared-memory
 // layer chain atomically, and ListEntries runs its cursor read under it
 // so a concurrent DeleteMap or layer reclamation cannot free the fwtable
-// or a layer mid-read. There are no collaborating services to order
-// against in this standalone objects controlplane.
+// or a layer mid-read.
+//
+// One reader stands outside this lock: the nat64s module's session dump
+// walks a nat64 map's active layer under the configuration lock instead.
+// That read is safe only while reclamation keeps a generation barrier,
+// which takes that lock, between unlinking stale layers and freeing
+// them.
 
 import (
 	"context"
@@ -578,13 +583,13 @@ func (m *FWStateMapService) ListEntries(
 	}
 
 	// The cursor reads firewall state. A nat64 map's entries are sessions
-	// of the instance linking it, which it does not read.
+	// of the instance linking it, shown by that instance's dump.
 	if fwMap.Config().Kind() == fwstatemapshm.KindNAT64 {
 		m.mu.Unlock()
 		return nil, status.Errorf(
 			codes.FailedPrecondition,
 			"fwstate-map %q holds the sessions of a NAT64 instance; "+
-				"its entries are not firewall state",
+				"show them with the nat64s service of the config linking it",
 			mapName,
 		)
 	}

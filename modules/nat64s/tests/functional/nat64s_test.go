@@ -1,8 +1,12 @@
 package nat64s_test
 
 import (
+	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,6 +245,8 @@ type tcpSegment struct {
 	DstPort layers.TCPPort
 	SYN     bool
 	ACK     bool
+	FIN     bool
+	RST     bool
 }
 
 // frame6 builds an Ethernet frame from the client carrying an IPv6 packet
@@ -304,8 +310,88 @@ func tcpSegmentLayer(segment tcpSegment) *layers.TCP {
 		DstPort: segment.DstPort,
 		SYN:     segment.SYN,
 		ACK:     segment.ACK,
+		FIN:     segment.FIN,
+		RST:     segment.RST,
 		Window:  0xffff,
 	}
+}
+
+// udpDatagram carries the UDP fields the scenarios vary.
+type udpDatagram struct {
+	SrcPort layers.UDPPort
+	DstPort layers.UDPPort
+}
+
+// frame6UDP builds an Ethernet frame from the client carrying an IPv6
+// packet with the UDP datagram, its checksum computed over that IPv6
+// header.
+func frame6UDP(t *testing.T, src, dst string, datagram udpDatagram) gopacket.Packet {
+	t.Helper()
+
+	ip := &layers.IPv6{
+		Version:    6,
+		HopLimit:   64,
+		NextHeader: layers.IPProtocolUDP,
+		SrcIP:      net.ParseIP(src),
+		DstIP:      net.ParseIP(dst),
+	}
+	udp := &layers.UDP{
+		SrcPort: datagram.SrcPort,
+		DstPort: datagram.DstPort,
+	}
+	udp.SetNetworkLayerForChecksum(ip)
+
+	return xpacket.LayersToPacket(
+		t,
+		&layers.Ethernet{
+			SrcMAC:       clientHardware,
+			DstMAC:       gatewayHardware,
+			EthernetType: layers.EthernetTypeIPv6,
+		},
+		ip,
+		udp,
+	)
+}
+
+// echoRequest carries the ICMPv6 echo fields the scenarios vary.
+type echoRequest struct {
+	Identifier uint16
+	Sequence   uint16
+}
+
+// frame6Echo builds an Ethernet frame from the client carrying an IPv6
+// packet with the echo request, its checksum computed over that IPv6
+// header.
+func frame6Echo(t *testing.T, src, dst string, echo echoRequest) gopacket.Packet {
+	t.Helper()
+
+	ip := &layers.IPv6{
+		Version:    6,
+		HopLimit:   64,
+		NextHeader: layers.IPProtocolICMPv6,
+		SrcIP:      net.ParseIP(src),
+		DstIP:      net.ParseIP(dst),
+	}
+	icmp := layers.ICMPv6{
+		TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0),
+	}
+	icmp.SetNetworkLayerForChecksum(ip)
+	request := layers.ICMPv6Echo{
+		Identifier: echo.Identifier,
+		SeqNumber:  echo.Sequence,
+	}
+
+	return xpacket.LayersToPacket(
+		t,
+		&layers.Ethernet{
+			SrcMAC:       clientHardware,
+			DstMAC:       gatewayHardware,
+			EthernetType: layers.EthernetTypeIPv6,
+		},
+		ip,
+		&icmp,
+		&request,
+	)
 }
 
 // soleOutput asserts the round emitted exactly one packet and returns it
@@ -370,6 +456,358 @@ func Test_NAT64sService_UpdateConfig_PublishesTranslatingConfig(t *testing.T) {
 	require.True(t, ok, "the remote's reply must keep its TCP segment")
 	require.Equal(t, layers.TCPPort(80), inbound.DstPort)
 	require.Equal(t, layers.TCPPort(443), inbound.SrcPort)
+}
+
+// dumpStream is the server stream of one session dump, as the gateway
+// drives it: the handler's one receive decodes the request it carries.
+type dumpStream struct {
+	nat64spb.NAT64SService_ShowSessionsServer
+
+	ctx     context.Context
+	request *nat64spb.ShowSessionsRequest
+	pages   []*nat64spb.SessionsPage
+}
+
+func (m *dumpStream) Context() context.Context { return m.ctx }
+
+func (m *dumpStream) RecvMsg(message any) error {
+	request, ok := message.(*nat64spb.ShowSessionsRequest)
+	if !ok {
+		return fmt.Errorf("unexpected request type %T", message)
+	}
+	request.Name = m.request.GetName()
+	request.PageSize = m.request.GetPageSize()
+	return nil
+}
+
+func (m *dumpStream) Send(page *nat64spb.SessionsPage) error {
+	m.pages = append(m.pages, page)
+	return nil
+}
+
+// sessionBase is the instant the sessions of the dump scenarios open at;
+// the dump reads them sessionLater after it.
+const (
+	sessionBase  = 1_000_000
+	sessionLater = 5 * time.Second
+)
+
+// dumpHarness is a published config with its pipeline, whose sessions the
+// scenarios create by packets, the dataplane's clock standing at
+// sessionBase.
+type dumpHarness struct {
+	harness *dataplaneut.Harness
+	service *nat64s.NAT64sService
+}
+
+// newDumpHarness publishes the config with every lifetime knob away from
+// its default and from the others, so a session's lifetime names the knob
+// it ages on.
+func newDumpHarness(t *testing.T) dumpHarness {
+	t.Helper()
+	harness, agent, maps, service := setupNAT64sHarness(t)
+	createSessionMap(t, maps, "sessions")
+
+	config := sessionConfig("sessions")
+	config.UdpTimeout = 400
+	config.IcmpTimeout = 50
+	config.TcpTransitoryTimeout = 300
+	config.TcpEstablishedTimeout = 8000
+	_, err := service.UpdateConfig(t.Context(), &nat64spb.UpdateConfigRequest{
+		Name:   "t0",
+		Config: config,
+	})
+	require.NoError(t, err)
+	wireNAT64sPipeline(t, harness, agent, "t0")
+	// The dataplane's clock stands still unless the scenario moves it.
+	harness.SetCurrentTime(time.Unix(0, sessionBase))
+	return dumpHarness{harness: harness, service: service}
+}
+
+// send runs one frame through the pipeline and returns its sole output.
+func (m dumpHarness) send(t *testing.T, frame gopacket.Packet) gopacket.Packet {
+	t.Helper()
+	result, err := m.harness.HandlePackets(frame)
+	require.NoError(t, err)
+	return soleOutput(t, result)
+}
+
+// open sends the client's TCP segment from the given port to the remote.
+func (m dumpHarness) open(t *testing.T, port layers.TCPPort, segment tcpSegment) gopacket.Packet {
+	t.Helper()
+	segment.SrcPort = port
+	segment.DstPort = 443
+	return m.send(t, frame6(t, clientAddress, remoteAddress6, segment))
+}
+
+// answer sends the remote's segment back to the session's external port.
+func (m dumpHarness) answer(t *testing.T, external layers.TCPPort, segment tcpSegment) {
+	t.Helper()
+	segment.SrcPort = 443
+	segment.DstPort = external
+	m.send(t, frame4(t, remoteAddress4, poolAddress, segment))
+}
+
+// dump streams the config's sessions at the current clock, a page of the
+// given size at a time.
+func (m dumpHarness) dump(t *testing.T, pageSize uint32) *dumpStream {
+	t.Helper()
+	request := &nat64spb.ShowSessionsRequest{Name: "t0", PageSize: pageSize}
+	stream := &dumpStream{ctx: t.Context(), request: request}
+	require.NoError(t, m.service.ShowSessions(request, stream))
+	return stream
+}
+
+// Test_NAT64sService_ShowSessions_DumpsTheSessionsOfThePipeline verifies
+// that a dump reads the sessions the dataplane holds for a config, every
+// field of them: the flows, the external identity, the latches and the
+// lifetime each session ages on, which is the knob of its protocol and
+// state among those the config named.
+func Test_NAT64sService_ShowSessions_DumpsTheSessionsOfThePipeline(t *testing.T) {
+	d := newDumpHarness(t)
+
+	// A UDP datagram and an echo request, a TCP session only opened, one
+	// opened and answered, and, on answered sessions, a client's FIN, a
+	// FIN from both ends, and a reset from the remote.
+	d.send(t, frame6UDP(t, clientAddress, remoteAddress6, udpDatagram{
+		SrcPort: 80, DstPort: 53,
+	}))
+	d.send(t, frame6Echo(t, clientAddress, remoteAddress6, echoRequest{
+		Identifier: 81, Sequence: 1,
+	}))
+	d.open(t, 82, tcpSegment{SYN: true})
+	answered := d.open(t, 83, tcpSegment{SYN: true})
+	d.answer(t, answered.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort, tcpSegment{SYN: true, ACK: true})
+	halfClosed := d.open(t, 84, tcpSegment{SYN: true})
+	external := halfClosed.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort
+	d.answer(t, external, tcpSegment{SYN: true, ACK: true})
+	d.open(t, 84, tcpSegment{FIN: true, ACK: true})
+	closing := d.open(t, 85, tcpSegment{SYN: true})
+	external = closing.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort
+	d.answer(t, external, tcpSegment{SYN: true, ACK: true})
+	d.open(t, 85, tcpSegment{FIN: true, ACK: true})
+	d.answer(t, external, tcpSegment{FIN: true, ACK: true})
+	parked := d.open(t, 86, tcpSegment{SYN: true})
+	external = parked.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort
+	d.answer(t, external, tcpSegment{SYN: true, ACK: true})
+	d.answer(t, external, tcpSegment{RST: true})
+
+	d.harness.AdvanceTime(sessionLater)
+	stream := d.dump(t, 1024)
+
+	// One page holds every session; the empty page that ends the stream
+	// is not sent.
+	require.Len(t, stream.pages, 1)
+	page := stream.pages[0]
+	require.Len(t, page.Sessions, 7)
+	now := uint64(sessionBase) + uint64(sessionLater)
+	require.Equal(t, now, page.Now)
+
+	byPort := map[uint32]*nat64spb.Session{}
+	for _, session := range page.Sessions {
+		byPort[session.ClientPort] = session
+	}
+	require.Equal(t, []uint32{80, 81, 82, 83, 84, 85, 86}, sortedPorts(page), "every session must come back")
+
+	established := func(session *nat64spb.Session) {
+		t.Helper()
+		require.Equal(t, uint32(6), session.Proto)
+		require.Equal(t, clientAddress, netip.AddrFrom16([16]byte(session.ClientAddr.Addr)).String())
+		require.Equal(t, remoteAddress6, netip.AddrFrom16([16]byte(session.RemoteAddr.Addr)).String())
+		require.Equal(t, uint32(443), session.RemotePort)
+		require.True(t, session.Established)
+	}
+
+	// A UDP session ages on the UDP knob.
+	udp := byPort[80]
+	require.Equal(t, uint32(17), udp.Proto)
+	require.Equal(t, uint32(53), udp.RemotePort)
+	require.False(t, udp.Established)
+	require.False(t, udp.ClientClosed)
+	require.False(t, udp.RemoteClosed)
+	require.False(t, udp.ResetParked)
+	require.Equal(t, uint64(400)*1000000000, udp.ExpiresAt-udp.UpdatedAt)
+
+	// An echo session on the ICMP knob; its ports are the identifier.
+	echo := byPort[81]
+	require.Equal(t, uint32(1), echo.Proto)
+	require.Equal(t, uint32(81), echo.RemotePort)
+	require.Equal(t, uint64(50)*1000000000, echo.ExpiresAt-echo.UpdatedAt)
+
+	// A session the remote has not answered on the transitory knob.
+	opened := byPort[82]
+	require.False(t, opened.Established)
+	require.False(t, opened.ClientClosed)
+	require.False(t, opened.RemoteClosed)
+	require.False(t, opened.ResetParked)
+	require.Equal(t, uint64(300)*1000000000, opened.ExpiresAt-opened.UpdatedAt)
+
+	// An answered session on the established knob, with its external
+	// identity and its times.
+	session := byPort[83]
+	established(session)
+	require.False(t, session.ClientClosed)
+	require.False(t, session.RemoteClosed)
+	require.False(t, session.ResetParked)
+	require.Equal(t, uint32(poolAddressWire), session.ExternalAddr.Addr)
+	require.Equal(t, uint32(answered.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort), session.ExternalPort)
+	require.Equal(t, uint64(8000)*1000000000, session.ExpiresAt-session.UpdatedAt)
+	require.Equal(t, uint64(sessionBase), session.CreatedAt)
+	require.Equal(t, uint64(sessionBase), session.UpdatedAt)
+	require.Equal(t, uint64(sessionLater), now-session.UpdatedAt)
+
+	// A half-closed session keeps the established lifetime: its open
+	// half may still carry data.
+	half := byPort[84]
+	established(half)
+	require.True(t, half.ClientClosed)
+	require.False(t, half.RemoteClosed)
+	require.False(t, half.ResetParked)
+	require.Equal(t, uint64(8000)*1000000000, half.ExpiresAt-half.UpdatedAt)
+
+	// A session both ends closed, and one a reset parked, age on the
+	// transitory lifetime.
+	closed := byPort[85]
+	require.True(t, closed.Established)
+	require.True(t, closed.ClientClosed)
+	require.True(t, closed.RemoteClosed)
+	require.False(t, closed.ResetParked)
+	require.Equal(t, uint64(300)*1000000000, closed.ExpiresAt-closed.UpdatedAt)
+
+	reset := byPort[86]
+	established(reset)
+	require.False(t, reset.ClientClosed)
+	require.False(t, reset.RemoteClosed)
+	require.True(t, reset.ResetParked)
+	require.Equal(t, uint64(300)*1000000000, reset.ExpiresAt-reset.UpdatedAt)
+}
+
+// Test_NAT64sService_ShowSessions_SkipsTheSessionExpiredByTheInstant
+// verifies that a session whose lifetime ran out by the instant of the
+// dump is not shown, while one that outlived that instant is.
+func Test_NAT64sService_ShowSessions_SkipsTheSessionExpiredByTheInstant(t *testing.T) {
+	d := newDumpHarness(t)
+	d.open(t, 82, tcpSegment{SYN: true})
+	answered := d.open(t, 83, tcpSegment{SYN: true})
+	d.answer(
+		t,
+		answered.Layer(layers.LayerTypeTCP).(*layers.TCP).SrcPort,
+		tcpSegment{SYN: true, ACK: true},
+	)
+
+	// Past the transitory lifetime of the session the remote has not
+	// answered, well short of the established one.
+	d.harness.AdvanceTime(600 * time.Second)
+	stream := d.dump(t, 1024)
+
+	require.Len(t, stream.pages, 1)
+	require.Equal(
+		t,
+		[]uint32{83},
+		sortedPorts(stream.pages[0]),
+		"only the session still live at the instant of the dump must come back",
+	)
+}
+
+// Test_NAT64sService_ShowSessions_ReadsALongPageInOneCall verifies that
+// a page longer than one window of the read comes back whole: the
+// sessions of a config are copied out window by window under one lock,
+// and a page past a window's end crosses into the next.
+func Test_NAT64sService_ShowSessions_ReadsALongPageInOneCall(t *testing.T) {
+	d := newDumpHarness(t)
+
+	// Seventy sessions, six more than a window of the read holds.
+	for port := layers.TCPPort(80); port < 150; port++ {
+		d.open(t, port, tcpSegment{SYN: true})
+	}
+
+	stream := d.dump(t, 1024)
+	require.Len(t, stream.pages, 1)
+	require.Len(t, stream.pages[0].Sessions, 70)
+}
+
+// growingStream is the server stream of a dump whose pages let the
+// dataplane create one more session each, as a busy dataplane would while
+// a dump is walked. After the first page the clock has not moved: the new
+// session was created at the instant of the dump, in a slot beyond where
+// the table ended then. After the second page the clock has moved on: that
+// one was created after the instant.
+type growingStream struct {
+	*dumpStream
+	t     *testing.T
+	d     dumpHarness
+	sends int
+}
+
+func (m *growingStream) Send(page *nat64spb.SessionsPage) error {
+	m.sends++
+	switch m.sends {
+	case 1:
+		m.d.open(m.t, 84, tcpSegment{SYN: true})
+	case 2:
+		m.d.harness.AdvanceTime(10 * time.Second)
+		m.d.open(m.t, 85, tcpSegment{SYN: true})
+	}
+	return m.dumpStream.Send(page)
+}
+
+// Test_NAT64sService_ShowSessions_ShowsTheTableAsItStoodAtItsStart
+// verifies that a dump walks the table as it stood at its first page: it
+// ends where the table ended then, and shows no session created after the
+// instant of that page, however the table grows while it is walked. A page
+// at a time, the cursor carries the walk across the pages.
+func Test_NAT64sService_ShowSessions_ShowsTheTableAsItStoodAtItsStart(t *testing.T) {
+	d := newDumpHarness(t)
+	for port := layers.TCPPort(80); port < 83; port++ {
+		d.open(t, port, tcpSegment{SYN: true})
+	}
+
+	request := &nat64spb.ShowSessionsRequest{Name: "t0", PageSize: 1}
+	stream := &growingStream{
+		dumpStream: &dumpStream{ctx: t.Context(), request: request},
+		t:          t,
+		d:          d,
+	}
+	require.NoError(t, d.service.ShowSessions(request, stream))
+
+	// Three sessions stood at the start: three pages of one, in the
+	// table's order, and nothing of the two created meanwhile.
+	require.Len(
+		t,
+		stream.pages,
+		3,
+		"the dump must end where the table ended at its first page: got pages %s",
+		pagesPorts(stream.pages),
+	)
+	for idx, port := range []uint32{80, 81, 82} {
+		require.Equal(
+			t,
+			[]uint32{port},
+			sortedPorts(stream.pages[idx]),
+			"page %d must hold session %d alone",
+			idx,
+			port,
+		)
+	}
+}
+
+// pagesPorts lists the client ports of each page of a dump, page by page.
+func pagesPorts(pages []*nat64spb.SessionsPage) string {
+	out := make([]string, 0, len(pages))
+	for _, page := range pages {
+		out = append(out, fmt.Sprint(sortedPorts(page)))
+	}
+	return strings.Join(out, " ")
+}
+
+// sortedPorts lists the client ports of a page's sessions, in order.
+func sortedPorts(page *nat64spb.SessionsPage) []uint32 {
+	ports := make([]uint32, 0, len(page.Sessions))
+	for _, session := range page.Sessions {
+		ports = append(ports, session.ClientPort)
+	}
+	slices.Sort(ports)
+	return ports
 }
 
 // Test_NAT64sService_UpdateConfig_MissingMapIsRefused verifies that a

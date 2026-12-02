@@ -32,6 +32,12 @@ breaking:
       - modules/dscp/controlplane/dscppb/v1/dscp.proto
     FIELD_SAME_JSON_NAME:
       - modules/dscp/controlplane/dscppb/v1/dscp.proto
+    # TODO: drop once the per-protocol session timeouts (#3523) reach
+    # their base; the one timeout of every session is deleted, its field
+    # slot reserved by number and name, and each protocol's timeout takes
+    # a slot of its own.
+    FIELD_NO_DELETE:
+      - modules/nat64s/controlplane/nat64spb/v1/nat64s.proto
   ignore:
     # TODO: drop once the fossil removal reaches main; the deprecated
     # acl SyncConfig is deleted with its field slots reserved by number

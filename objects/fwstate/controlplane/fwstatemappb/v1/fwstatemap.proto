@@ -31,7 +31,7 @@ service FWStateMapService {
   // fwstate-map's fwtable via cursor. The request carries the full cursor,
   // so a dump is a plain sequence of calls; a response's index feeds the
   // next request until has_more is false. A nat64 map is refused: its
-  // entries are sessions of the instance linking it, not firewall state.
+  // sessions are read through the nat64s service.
   rpc ListEntries(ListEntriesRequest) returns (ListEntriesResponse);
 }
 

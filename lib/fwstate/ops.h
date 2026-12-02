@@ -257,9 +257,17 @@ fwmap_update_value_nat64state(
 	d->cli_port = old.cli_port;
 	memcpy(d->src6, old.src6, sizeof(d->src6));
 	memcpy(d->prefix, old.prefix, sizeof(d->prefix));
-	// Establishment latches: an establishment seen by any refresh keeps
-	// the session on the established timeout.
+	// Establishment and the closing halves latch: an establishment seen
+	// by any refresh, or a FIN from an end, keeps the session in that
+	// state. A reset is the refresh's alone: its segment is the newest of
+	// the session, so a reset parks it and a segment that is not one
+	// ends the parking.
 	d->tcp_established = d->tcp_established || old.tcp_established;
+	// A refresh that opens a new connection on the tuple drops the closing
+	// state stored: the connection before it is over.
+	bool closes_kept = !d->reopening;
+	d->lan_closed = closes_kept && (d->lan_closed || old.lan_closed);
+	d->wan_closed = closes_kept && (d->wan_closed || old.wan_closed);
 }
 
 // Cross-layer promotion of a nat64state entry from a stale layer into a
@@ -283,5 +291,10 @@ fwmap_promote_value_nat64state(
 	d->cli_port = old_v->cli_port;
 	memcpy(d->src6, old_v->src6, sizeof(d->src6));
 	memcpy(d->prefix, old_v->prefix, sizeof(d->prefix));
+	// The stale layer's latches go along; its reset does not, for the
+	// reason an in-layer refresh gives.
 	d->tcp_established = new_v->tcp_established || old_v->tcp_established;
+	bool closes_kept = !new_v->reopening;
+	d->lan_closed = closes_kept && (new_v->lan_closed || old_v->lan_closed);
+	d->wan_closed = closes_kept && (new_v->wan_closed || old_v->wan_closed);
 }
