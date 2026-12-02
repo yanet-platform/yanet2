@@ -4,6 +4,7 @@ package sdkfixture
 
 import (
 	"fmt"
+	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -39,6 +40,11 @@ func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool
 		return buildTally(config, owner.Instance.Dp.WorkerCount, word, withLanes)
 	}
 	return newModule(owner, tallyType, name, build, destroyTally)
+}
+
+// TallyBody returns the body of a tally configuration.
+func TallyBody(module *layout.CpModule) *TallyConfig {
+	return &(*moduleBlock[TallyConfig])(unsafe.Pointer(module)).Body
 }
 
 // FreeTallyConfig frees a tally configuration no generation holds.

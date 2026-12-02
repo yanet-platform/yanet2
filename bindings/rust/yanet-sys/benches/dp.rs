@@ -7,8 +7,7 @@
 //! moves small handlers by tens of percent: comparisons take medians of
 //! repeated interleaved runs, in the default build and with `--profile plugin`,
 //! which adds the plugins' thin LTO and keeps unwinding. The module-shaped
-//! figures are the stable ones. Without a configuration generation a module's
-//! prepare step finds no worker, so the worker's slot and region come from a
+//! figures are the stable ones. The worker's slot and region come from a
 //! linked object.
 
 extern crate alloc;
@@ -199,8 +198,8 @@ impl Object for State {
 /// What the state object prepares for its context's worker: the handles of
 /// the worker's slot, region and values of the gauge.
 struct StatePrepared<'p> {
-    slot: Option<WorkerSlot<'p, u64>>,
-    region: Option<WorkerSlice<'p, u64>>,
+    slot: WorkerSlot<'p, u64>,
+    region: WorkerSlice<'p, u64>,
     gauge: CounterRef<'p, Gauge>,
 }
 
@@ -213,8 +212,8 @@ struct Handles<'p> {
     held: CounterRef<'p>,
     parity: CounterRef<'p, [Traffic; 2]>,
     stamp: u64,
-    slot: Option<WorkerSlot<'p, u64>>,
-    region: Option<WorkerSlice<'p, u64>>,
+    slot: WorkerSlot<'p, u64>,
+    region: WorkerSlice<'p, u64>,
     tagged_held: CounterRef<'p>,
     by_id: TaggedCountersRef<'p, Traffic>,
 }
@@ -422,9 +421,7 @@ impl Module for SlotReadInLoop {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let prepared = cx.prepared();
         batch.dispatch(|_| {
-            if let Some(slot) = &prepared.slot {
-                *slot.get_mut(cx) += 1;
-            }
+            *prepared.slot.get_mut(cx) += 1;
             Verdict::Pass
         });
     }
@@ -446,9 +443,7 @@ impl Module for SlotCopiedBefore {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let slot = cx.prepared().slot;
         batch.dispatch(|_| {
-            if let Some(slot) = slot {
-                *slot.get_mut(cx) += 1;
-            }
+            *slot.get_mut(cx) += 1;
             Verdict::Pass
         });
     }
@@ -470,11 +465,9 @@ impl Module for RegionReadInLoop {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let prepared = cx.prepared();
         batch.dispatch(|packet| {
-            if let Some(region) = &prepared.region {
-                let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
-                if let Some(value) = region.get_mut(cx).get_mut(idx) {
-                    *value += 1;
-                }
+            let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
+            if let Some(value) = prepared.region.get_mut(cx).get_mut(idx) {
+                *value += 1;
             }
             Verdict::Pass
         });
@@ -497,11 +490,9 @@ impl Module for RegionCopiedBefore {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let region = cx.prepared().region;
         batch.dispatch(|packet| {
-            if let Some(region) = region {
-                let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
-                if let Some(value) = region.get_mut(cx).get_mut(idx) {
-                    *value += 1;
-                }
+            let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
+            if let Some(value) = region.get_mut(cx).get_mut(idx) {
+                *value += 1;
             }
             Verdict::Pass
         });
@@ -557,12 +548,10 @@ impl Module for Tally {
             held.add(2);
             tagged_held.add(3);
             config.traffic.add(cx, Traffic::packet(packet.data().len() as u64));
-            if let Some(slot) = &prepared.slot {
-                let count = slot.get_mut(cx);
-                *count += 1;
-                let count = *count;
-                config.running.add(cx, count);
-            }
+            let count = prepared.slot.get_mut(cx);
+            *count += 1;
+            let count = *count;
+            config.running.add(cx, count);
             if pass { Verdict::Pass } else { Verdict::Drop }
         });
     }
@@ -593,19 +582,16 @@ impl Module for Stash {
         let filled = &cx.config().filled;
         let gauge = linked.gauge.bind(cx);
         batch.dispatch(|packet| {
-            if let Some(slot) = &linked.slot {
-                let count = slot.get_mut(cx);
-                *count += 1;
-                let count = *count;
-                seen.add(cx, count);
-            }
-            if let Some(region) = linked.region {
-                region
-                    .get_mut(cx)
-                    .iter_mut()
-                    .for_each(|value| *value = value.wrapping_add(1));
-                filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
-            }
+            let count = linked.slot.get_mut(cx);
+            *count += 1;
+            let count = *count;
+            seen.add(cx, count);
+            let region = linked.region;
+            region
+                .get_mut(cx)
+                .iter_mut()
+                .for_each(|value| *value = value.wrapping_add(1));
+            filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
             match packet.data().first() {
                 Some(byte) if byte % 2 == 0 => gauge.add(1),
                 Some(..) if gauge.get() != 0 => gauge.sub(1),
@@ -751,13 +737,11 @@ where
     // the counters the setup lays out in the module's storage and in its two
     // tagged registries, and whose link is the one the setup lays out. No
     // module redirects a packet.
-    let mut ectx = unsafe { Ectx::<M>::new(&WORDS, |arena, _, context| lay_out(arena, context)) };
-    ectx.set_worker(WORKER);
+    let mut ectx = unsafe { Ectx::<M>::on_worker(WORKER, &WORDS, |arena, _, context| lay_out(arena, context)) };
     ectx.set_time(1_234_567);
-    let prepared = ectx.prepared();
-    assert!(prepared.slot.is_some(), "the layout gives the worker no slot");
-    assert!(
-        prepared.region.is_some_and(|region| region.len() == LEN),
+    assert_eq!(
+        LEN,
+        ectx.prepared().region.len(),
         "the layout gives the worker no region of all its values"
     );
     ectx

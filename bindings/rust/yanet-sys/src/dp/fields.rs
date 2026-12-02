@@ -549,9 +549,7 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 
     /// A handle on the slot of the prepare context's worker, for its prepared
     /// value: the only way to a slot, which the handler reads and writes
-    /// through it; `None` when a module's context is not among its
-    /// generation's worker contexts, or when the field holds no slot for the
-    /// context's worker.
+    /// through it.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
@@ -559,14 +557,13 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
     ///     type Config = PerWorker<u64>;
-    ///     type Prepared<'p> = Option<WorkerSlot<'p, u64>>;
+    ///     type Prepared<'p> = WorkerSlot<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         if let Some(seen) = cx.prepared() {
-    ///             *seen.get_mut(cx) += 1;
-    ///         }
+    ///         let seen = *cx.prepared();
+    ///         *seen.get_mut(cx) += 1;
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Option<WorkerSlot<'p, u64>> {
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlot<'p, u64> {
     ///         cx.config().handle(cx)
     ///     }
     /// }
@@ -581,27 +578,29 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     /// }
     /// ```
     #[inline(always)]
-    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Option<WorkerSlot<'p, T>> {
-        let worker = cx.prepare_worker()?;
-        Some(WorkerSlot {
-            slot: self.slot_at(cx.graph().root(), worker)?,
+    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerSlot<'p, T> {
+        WorkerSlot {
+            slot: self.slot_at(cx.graph().root(), cx.prepare_worker()),
             _brand: PhantomData,
-        })
+        }
     }
 
-    /// The slot of the worker of the given index, none past the slots.
+    /// The slot of the worker of the given index, one of the dataplane's
+    /// workers.
     #[inline(always)]
-    fn slot_at(&self, root: ShmRoot, worker: u64) -> Option<NonNull<T>> {
-        if worker >= self.workers {
-            return None;
-        }
+    fn slot_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
+        debug_assert!(
+            worker < self.workers,
+            "a per-worker field without a slot for the worker"
+        );
         let field = core::ptr::from_ref(self).addr();
         let first = Self::first_slot(field.wrapping_add_signed(self.slots.offset()));
         let slot = root.ptr::<T>(first.wrapping_add((worker as usize).wrapping_mul(Self::STRIDE)));
         debug_assert!(slot.is_aligned(), "misaligned per-worker slot");
-        // SAFETY: the worker has a slot, which lies in the slot block, not at
-        // address zero.
-        Some(unsafe { NonNull::new_unchecked(slot) })
+        // SAFETY: attach: per-worker. The field holds a slot for every worker
+        // of the dataplane, the prepare step's included, which lies in the
+        // slot block, not at address zero.
+        unsafe { NonNull::new_unchecked(slot) }
     }
 }
 
@@ -624,7 +623,7 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 /// ```compile_fail,E0308
 /// # use yanet_sys::dp::{CommitCx, Module, PerWorker};
 /// fn early<'p, M: Module<Config = PerWorker<u64>>>(cx: &CommitCx<'p, M>) -> u64 {
-///     cx.config().handle(cx).map_or(0, |seen| *seen.get(cx))
+///     *cx.config().handle(cx).get(cx)
 /// }
 /// ```
 ///
@@ -634,9 +633,9 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
 /// fn count<'id, M>(cx: &Cx<'id, M>) -> u64
 /// where
-///     M: Module<Prepared<'id> = Option<WorkerSlot<'id, u64>>>,
+///     M: Module<Prepared<'id> = WorkerSlot<'id, u64>>,
 /// {
-///     cx.prepared().map_or(0, |seen| *seen.get(cx))
+///     *cx.prepared().get(cx)
 /// }
 /// ```
 ///
@@ -710,13 +709,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
     /// fn sum<'id, M>(cx: &Cx<'id, M>) -> u64
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlot<'id, [u64; 96]>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
     /// {
-    ///     cx.prepared().map_or(0, |slot| {
-    ///         let first = slot.get(cx);
-    ///         let second = slot.get(cx);
-    ///         first[0] + second[1]
-    ///     })
+    ///     let slot = cx.prepared();
+    ///     let first = slot.get(cx);
+    ///     let second = slot.get(cx);
+    ///     first[0] + second[1]
     /// }
     /// ```
     ///
@@ -726,13 +724,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
     /// fn poke<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlot<'id, [u64; 96]>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
     /// {
-    ///     if let Some(slot) = cx.prepared() {
-    ///         let values = slot.get(cx);
-    ///         let other = slot.get_mut(cx);
-    ///         other[0] = values[1];
-    ///     }
+    ///     let slot = *cx.prepared();
+    ///     let values = slot.get(cx);
+    ///     let other = slot.get_mut(cx);
+    ///     other[0] = values[1];
     /// }
     /// ```
     ///
@@ -742,13 +739,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlot};
     /// fn count<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = Option<WorkerSlot<'id, u64>>>,
+    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlot<'id, u64>>,
     /// {
-    ///     if let Some(slot) = cx.prepared() {
-    ///         let seen = *slot.get(cx);
-    ///         cx.config().add(cx, seen);
-    ///         *slot.get_mut(cx) = 0;
-    ///     }
+    ///     let slot = *cx.prepared();
+    ///     let seen = *slot.get(cx);
+    ///     cx.config().add(cx, seen);
+    ///     *slot.get_mut(cx) = 0;
     /// }
     /// ```
     ///
@@ -786,13 +782,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
     /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlot<'id, [u64; 96]>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
     /// {
-    ///     if let Some(slot) = cx.prepared() {
-    ///         let values = slot.get_mut(cx);
-    ///         let other = slot.get(cx);
-    ///         values[0] = other[1];
-    ///     }
+    ///     let slot = *cx.prepared();
+    ///     let values = slot.get_mut(cx);
+    ///     let other = slot.get(cx);
+    ///     values[0] = other[1];
     /// }
     /// ```
     ///
@@ -802,14 +797,13 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
     /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlot<'id, [u64; 96]>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
     /// {
-    ///     if let Some(slot) = cx.prepared() {
-    ///         let copy = *slot;
-    ///         let first = slot.get_mut(cx);
-    ///         let second = copy.get_mut(cx);
-    ///         first[0] = second[1];
-    ///     }
+    ///     let slot = *cx.prepared();
+    ///     let copy = slot;
+    ///     let first = slot.get_mut(cx);
+    ///     let second = copy.get_mut(cx);
+    ///     first[0] = second[1];
     /// }
     /// ```
     ///
@@ -829,13 +823,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
     /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlot};
     /// fn count<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = Option<WorkerSlot<'id, [u64; 96]>>>,
+    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
     /// {
-    ///     if let Some(slot) = cx.prepared() {
-    ///         let values = slot.get_mut(cx);
-    ///         values[0] += 1;
-    ///         cx.config().add(cx, 1);
-    ///     }
+    ///     let slot = *cx.prepared();
+    ///     let values = slot.get_mut(cx);
+    ///     values[0] += 1;
+    ///     cx.config().add(cx, 1);
     /// }
     /// ```
     #[inline(always)]
@@ -950,9 +943,7 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 
     /// A handle on the region of the prepare context's worker, for its
     /// prepared value: the only way to a region, which the handler borrows
-    /// through it; `None` when a module's context is not among its
-    /// generation's worker contexts, or when the field holds no region for the
-    /// context's worker.
+    /// through it.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorkerSlice, Verdict, WorkerSlice};
@@ -960,23 +951,19 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
     ///     type Config = PerWorkerSlice<u64>;
-    ///     type Prepared<'p> = Option<WorkerSlice<'p, u64>>;
+    ///     type Prepared<'p> = WorkerSlice<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
     ///         let table = *cx.prepared();
     ///         batch.dispatch(|packet| {
-    ///             if let Some(table) = table {
-    ///                 let buckets = table.get_mut(cx);
-    ///                 let hash = usize::from(packet.data()[0]);
-    ///                 if let Some(bucket) =
-    ///                     hash.checked_rem(buckets.len()).map(|idx| &mut buckets[idx])
-    ///                 {
-    ///                     *bucket += 1;
-    ///                 }
+    ///             let buckets = table.get_mut(cx);
+    ///             let hash = usize::from(packet.data()[0]);
+    ///             if let Some(bucket) = hash.checked_rem(buckets.len()).map(|idx| &mut buckets[idx]) {
+    ///                 *bucket += 1;
     ///             }
     ///             Verdict::Pass
     ///         });
     ///     }
-    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Option<WorkerSlice<'p, u64>> {
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlice<'p, u64> {
     ///         cx.config().handle(cx)
     ///     }
     /// }
@@ -991,37 +978,38 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     /// }
     /// ```
     #[inline(always)]
-    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Option<WorkerSlice<'p, T>> {
-        let worker = cx.prepare_worker()?;
-        Some(WorkerSlice {
-            region: self.region_at(cx.graph().root(), worker)?,
+    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerSlice<'p, T> {
+        WorkerSlice {
+            region: self.region_at(cx.graph().root(), cx.prepare_worker()),
             len: self.len(),
             _brand: PhantomData,
-        })
+        }
     }
 
-    /// The first value of the region of the worker of the given index, none
-    /// past the regions, and dangling when the field holds no table.
+    /// The first value of the region of the worker of the given index, one
+    /// of the dataplane's workers, dangling when the field holds no table.
     #[inline(always)]
-    fn region_at(&self, root: ShmRoot, worker: u64) -> Option<NonNull<T>> {
-        if worker >= self.workers {
-            return None;
-        }
+    fn region_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
+        debug_assert!(
+            worker < self.workers,
+            "a per-worker field without a region for the worker"
+        );
         if self.regions.offset() == 0 {
-            return Some(NonNull::dangling());
+            return NonNull::dangling();
         }
         let field = core::ptr::from_ref(self).addr();
         let entry = field
             .wrapping_add_signed(self.regions.offset())
             .wrapping_add((worker as usize).wrapping_mul(size_of::<isize>()));
-        // SAFETY: the table holds an offset per worker, written whole by the
-        // build, aligned, and frozen with the configuration (attach: frozen),
-        // and the worker is one of them.
+        // SAFETY: attach: per-worker, frozen. The table holds an offset per
+        // worker of the dataplane, the prepare step's included, written whole
+        // by the build, aligned, and frozen with the configuration.
         let offset = unsafe { root.ptr::<isize>(entry).read() };
         let region = root.ptr::<T>(Self::first_element(entry.wrapping_add_signed(offset)));
         debug_assert!(region.is_aligned(), "misaligned per-worker region");
-        // SAFETY: a region lies in its block, not at address zero.
-        Some(unsafe { NonNull::new_unchecked(region) })
+        // SAFETY: attach: per-worker. The worker's region lies in its block,
+        // not at address zero.
+        unsafe { NonNull::new_unchecked(region) }
     }
 }
 
@@ -1037,9 +1025,7 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 /// ```compile_fail,E0308
 /// # use yanet_sys::dp::{CommitCx, Module, PerWorkerSlice};
 /// fn early<'p, M: Module<Config = PerWorkerSlice<u64>>>(cx: &CommitCx<'p, M>) {
-///     if let Some(table) = cx.config().handle(cx) {
-///         table.get_mut(cx)[0] = 1;
-///     }
+///     cx.config().handle(cx).get_mut(cx)[0] = 1;
 /// }
 /// ```
 ///
@@ -1133,13 +1119,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlice};
     /// fn count<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = Option<WorkerSlice<'id, u64>>>,
+    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlice<'id, u64>>,
     /// {
-    ///     if let Some(table) = cx.prepared() {
-    ///         let first = table.get(cx);
-    ///         let again = table.get(cx);
-    ///         cx.config().add(cx, first[0] + again[1]);
-    ///     }
+    ///     let table = cx.prepared();
+    ///     let first = table.get(cx);
+    ///     let again = table.get(cx);
+    ///     cx.config().add(cx, first[0] + again[1]);
     /// }
     /// ```
     ///
@@ -1149,13 +1134,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
     /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlice<'id, u64>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
     /// {
-    ///     if let Some(table) = cx.prepared() {
-    ///         let values = table.get(cx);
-    ///         let changed = table.get_mut(cx);
-    ///         changed[0] = values[1];
-    ///     }
+    ///     let table = *cx.prepared();
+    ///     let values = table.get(cx);
+    ///     let changed = table.get_mut(cx);
+    ///     changed[0] = values[1];
     /// }
     /// ```
     ///
@@ -1196,13 +1180,12 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
     /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlice<'id, u64>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
     /// {
-    ///     if let Some(table) = cx.prepared() {
-    ///         let changed = table.get_mut(cx);
-    ///         let values = table.get(cx);
-    ///         changed[0] = values[1];
-    ///     }
+    ///     let table = *cx.prepared();
+    ///     let changed = table.get_mut(cx);
+    ///     let values = table.get(cx);
+    ///     changed[0] = values[1];
     /// }
     /// ```
     ///
@@ -1212,14 +1195,13 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
     /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Prepared<'id> = Option<WorkerSlice<'id, u64>>>,
+    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
     /// {
-    ///     if let Some(table) = cx.prepared() {
-    ///         let copy = *table;
-    ///         let first = table.get_mut(cx);
-    ///         let second = copy.get_mut(cx);
-    ///         first[0] = second[1];
-    ///     }
+    ///     let table = *cx.prepared();
+    ///     let copy = table;
+    ///     let first = table.get_mut(cx);
+    ///     let second = copy.get_mut(cx);
+    ///     first[0] = second[1];
     /// }
     /// ```
     ///
@@ -1239,14 +1221,13 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlice};
     /// fn count<'id, M>(cx: &mut Cx<'id, M>)
     /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = Option<WorkerSlice<'id, u64>>>,
+    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlice<'id, u64>>,
     /// {
-    ///     if let Some(table) = cx.prepared() {
-    ///         let seen = table.get(cx)[1];
-    ///         let values = table.get_mut(cx);
-    ///         values[0] += seen;
-    ///         cx.config().add(cx, table.get(cx)[0]);
-    ///     }
+    ///     let table = *cx.prepared();
+    ///     let seen = table.get(cx)[1];
+    ///     let values = table.get_mut(cx);
+    ///     values[0] += seen;
+    ///     cx.config().add(cx, table.get(cx)[0]);
     /// }
     /// ```
     #[inline(always)]

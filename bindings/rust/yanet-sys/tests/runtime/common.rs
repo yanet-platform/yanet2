@@ -50,6 +50,81 @@ pub unsafe fn commit_object<O: Object>(arena: &'static BlockArena, object_ectx: 
     }
 }
 
+/// Bytes from the start of a generation to its count of worker contexts, as
+/// C lays out a generation: its number and two addresses before the count.
+const GEN_ECTX_COUNT: usize = 3 * size_of::<u64>();
+
+/// Bytes from the start of a generation to its table of worker contexts,
+/// right after the count.
+const GEN_ECTXS: usize = GEN_ECTX_COUNT + size_of::<u64>();
+
+/// Lays out a generation of a context per worker up to the given one, as C
+/// builds one, and returns the given worker's context, so the dataplane
+/// shim's lookup finds that worker for a module context of it.
+///
+/// Every reference is a self-relative offset, as C stores it; a generation
+/// context names its generation from its first word, and the table holds an
+/// entry per worker, at the worker's index.
+fn lay_out_generation(arena: &'static BlockArena, worker: u64) -> usize {
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let count = worker + 1;
+    let header = alloc(GEN_ECTXS + size_of::<isize>());
+    let table = alloc(count as usize * size_of::<isize>());
+    let contexts: Vec<usize> = (0..count)
+        .map(|_| alloc(size_of::<bindings::config_gen_ectx>()))
+        .collect();
+    // SAFETY: every write lands in a block just allocated for its words.
+    unsafe {
+        for (idx, context) in contexts.iter().enumerate() {
+            let entry = table + idx * size_of::<isize>();
+            write(arena, entry, *context as isize - entry as isize);
+            write(arena, *context, header as isize - *context as isize);
+        }
+        write(arena, header + GEN_ECTX_COUNT, count);
+        write(
+            arena,
+            header + GEN_ECTXS,
+            table as isize - (header + GEN_ECTXS) as isize,
+        );
+    }
+    contexts[worker as usize]
+}
+
+/// The address a self-relative offset at the given address names, null for
+/// a zero offset, as C resolves one.
+///
+/// # Safety
+///
+/// The address holds an offset, aligned and initialized.
+#[cfg(miri)]
+unsafe fn addr_of<T>(field: *const isize) -> *const T {
+    // SAFETY: the caller states that the address holds an offset.
+    let offset = unsafe { field.read() };
+    if offset == 0 {
+        return core::ptr::null();
+    }
+    field.wrapping_byte_offset(offset).cast()
+}
+
+/// The shim's lookup of a module context's worker, which Miri cannot run as
+/// C: the index of the context's generation context among its generation's
+/// worker contexts, as the shim searches them.
+#[cfg(miri)]
+#[unsafe(no_mangle)]
+extern "C" fn yanet_sys_dp_module_worker_idx(context: *mut bindings::module_ectx) -> u64 {
+    // SAFETY: the harness lays out every module context of a generation it
+    // builds, whose words this reads as C does.
+    unsafe {
+        let own = (*context).abs_config_gen_ectx.cast_const();
+        let generation = addr_of::<u8>(own.cast());
+        let count = generation.add(GEN_ECTX_COUNT).cast::<u64>().read();
+        let table = addr_of::<isize>(generation.add(GEN_ECTXS).cast());
+        (0..count)
+            .find(|&idx| addr_of::<bindings::config_gen_ectx>(table.add(idx as usize)) == own)
+            .unwrap_or(bindings::YANET_SYS_DP_WORKER_IDX_NONE)
+    }
+}
+
 /// Fake dataplane state for calling a module's handler.
 pub struct Ectx<M> {
     pub arena: &'static BlockArena,
@@ -64,18 +139,36 @@ pub struct Ectx<M> {
 
 impl<M: Module> Ectx<M> {
     /// Committed context of a module whose configuration starts with the
-    /// words, on worker 0; `setup` fills the context before the commit, with
-    /// the counter storage and the device targets the module reads, and may
-    /// write blocks the body, at the address it is given, points to.
+    /// words, on worker 0, as [`Self::on_worker`] makes it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::on_worker`].
+    pub unsafe fn new(
+        config: &[u64],
+        setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
+    ) -> Self {
+        // SAFETY: the caller's contract is the one of the worker's commit.
+        unsafe { Self::on_worker(0, config, setup) }
+    }
+
+    /// Committed context of a module whose configuration starts with the
+    /// words, in a generation of a context per worker up to the given one,
+    /// as that worker's, which the calls run on; `setup` fills the context
+    /// before the commit, with the counter storage and the device targets the
+    /// module reads, and may write blocks the body, at the address it is
+    /// given, points to.
     ///
     /// # Safety
     ///
     /// The words, laid out from the start of the configuration body, must
     /// form a valid `M::Config`, with zeros valid for the rest of it, and the
     /// counter ids in it must be below the number of slots `setup` provides.
+    /// Every per-worker field in it must hold a slot or region for the worker.
     /// The handler must not redirect a packet: the targets have no routing
     /// state.
-    pub unsafe fn new(
+    pub unsafe fn on_worker(
+        worker: u64,
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
     ) -> Self {
@@ -102,6 +195,7 @@ impl<M: Module> Ectx<M> {
         };
         let mut context = bindings::module_ectx {
             abs_cp_module: root.ptr(cp_module),
+            abs_config_gen_ectx: root.ptr(lay_out_generation(arena, worker)),
             ..Default::default()
         };
         if size_of::<M::Prepared<'static>>() != 0 {
@@ -118,7 +212,7 @@ impl<M: Module> Ectx<M> {
         Self {
             arena,
             ectx,
-            worker: Default::default(),
+            worker: bindings::dp_worker { idx: worker, ..Default::default() },
             handler,
             _module: PhantomData,
         }
@@ -134,11 +228,6 @@ impl<M: Module> Ectx<M> {
             let context = &*root.ptr::<bindings::module_ectx>(self.ectx);
             &*root.ptr::<M::Prepared<'static>>(context.abs_module_prepared.addr())
         }
-    }
-
-    /// Runs the following calls on the worker of the given index.
-    pub fn set_worker(&mut self, idx: u64) {
-        self.worker.idx = idx;
     }
 
     /// Sets the round time before the next synchronous callback.

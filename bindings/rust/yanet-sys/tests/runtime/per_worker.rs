@@ -37,15 +37,16 @@ struct Config<T = u64> {
 // pattern, with no padding and no drop.
 unsafe impl<T: Copy + ShmLayout> ShmLayout for Config<T> {}
 
-/// The committed context of a module of a counting configuration over a slot
-/// block of [`WORKERS`] zeroed slots, and the block's address.
-fn seen<T: Copy + ShmLayout, M: Module<Config = Config<T>>>() -> (Ectx<M>, usize) {
+/// The context of a module of a counting configuration over a slot block of
+/// [`WORKERS`] zeroed slots, committed on the given worker, and the block's
+/// address.
+fn seen<T: Copy + ShmLayout, M: Module<Config = Config<T>>>(worker: u64) -> (Ectx<M>, usize) {
     let mut slots = 0;
     // SAFETY: the words are a null per-worker field the setup points at the
-    // slot block before the commit; the module counts no counter and
-    // redirects no packet.
+    // slot block of every worker before the commit; the module counts no
+    // counter and redirects no packet.
     let ectx = unsafe {
-        Ectx::<M>::new(&[0, WORKERS as u64], |arena, body, _| {
+        Ectx::<M>::on_worker(worker, &[0, WORKERS as u64], |arena, body, _| {
             let size = PerWorker::<T>::block_size(WORKERS).expect("block size");
             slots = arena.alloc(size).as_ptr().addr();
             write(arena, body, slots as isize - body as isize);
@@ -66,45 +67,24 @@ fn slots<T: Copy + ShmLayout, M: Module>(ectx: &Ectx<M>, block: usize) -> [T; WO
     })
 }
 
-#[cfg(miri)]
-thread_local! {
-    /// The worker the shim's lookup reports for a module context under Miri,
-    /// none by default.
-    ///
-    /// Per thread: a test sets it on its own thread, where its commit runs,
-    /// so tests running on other threads keep their own.
-    static PREPARE_WORKER: Cell<u64> = const { Cell::new(bindings::YANET_SYS_DP_WORKER_IDX_NONE) };
-}
-
-/// The shim's lookup of a module context's worker, which Miri cannot run as
-/// C: reports the worker the test chose, none unless it chose one.
-#[cfg(miri)]
-#[unsafe(no_mangle)]
-extern "C" fn yanet_sys_dp_module_worker_idx(_: *mut bindings::module_ectx) -> u64 {
-    PREPARE_WORKER.with(Cell::get)
-}
-
 /// Counts the packets of its worker through the handle its prepare step made,
-/// when it made one, and passes them: one of an even first byte in place, in
-/// the low half, and the others by a copy read out and written back, in the
-/// high half.
+/// and passes them: one of an even first byte in place, in the low half, and
+/// the others by a copy read out and written back, in the high half.
 struct Held;
 
 impl Module for Held {
     const NAME: &'static str = "held";
     type Config = Config;
-    type Prepared<'p> = Option<WorkerSlot<'p, u64>>;
+    type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = cx.prepared();
+        let seen = *cx.prepared();
         batch.dispatch(|packet| {
-            match seen {
-                Some(seen) if packet.data()[0] % 2 == 0 => *seen.get_mut(cx) += 1,
-                Some(seen) => {
-                    let count = *seen.get(cx);
-                    *seen.get_mut(cx) = count + ODD;
-                }
-                None => {}
+            if packet.data()[0] % 2 == 0 {
+                *seen.get_mut(cx) += 1;
+            } else {
+                let count = *seen.get(cx);
+                *seen.get_mut(cx) = count + ODD;
             }
             Verdict::Pass
         });
@@ -118,47 +98,15 @@ impl Module for Held {
 /// verifies that a module's prepare step finds its worker and makes the
 /// handle of that worker's slot, in which the handler finds what its earlier
 /// calls left, and that no other slot changes.
-#[cfg(miri)]
 #[test]
 fn test_per_worker_handle_of_a_module_carries_over_between_calls_of_its_worker() {
-    PREPARE_WORKER.with(|worker| worker.set(1));
-    let (mut ectx, block) = seen::<u64, Held>();
-    ectx.set_worker(1);
+    let (mut ectx, block) = seen::<u64, Held>(1);
 
     ectx.run(&mut numbered(2));
     ectx.run(&mut numbered(3));
 
-    assert!(ectx.prepared().is_some());
     // First bytes 0, 1, then 0, 1, 2: three even and two odd.
     assert_eq!([0, 3 + 2 * ODD, 0], slots::<u64, _>(&ectx, block));
-}
-
-/// verifies that a module's prepare step whose context is not among its
-/// generation's worker contexts, here one of no generation, makes no handle.
-#[test]
-fn test_per_worker_handle_of_a_module_without_a_worker_is_none() {
-    let (mut ectx, block) = seen::<u64, Held>();
-
-    ectx.run(&mut numbered(3));
-
-    assert!(ectx.prepared().is_none());
-    assert_eq!([0, 0, 0], slots::<u64, _>(&ectx, block));
-}
-
-/// verifies that a module's prepare step on a worker past the slots of its
-/// field, laid out for fewer workers than the one running, makes no handle,
-/// and that no slot changes.
-#[cfg(miri)]
-#[test]
-fn test_per_worker_handle_of_a_worker_past_the_slots_is_none() {
-    PREPARE_WORKER.with(|worker| worker.set(WORKERS as u64));
-    let (mut ectx, block) = seen::<u64, Held>();
-    ectx.set_worker(WORKERS as u64);
-
-    ectx.run(&mut numbered(3));
-
-    assert!(ectx.prepared().is_none());
-    assert_eq!([0, 0, 0], slots::<u64, _>(&ectx, block));
 }
 
 /// Counts the packets of its worker in place, in the value of its worker's
@@ -171,15 +119,13 @@ struct InPlace;
 impl Module for InPlace {
     const NAME: &'static str = "in_place";
     type Config = Config<[u64; VALUES]>;
-    type Prepared<'p> = Option<WorkerSlot<'p, [u64; VALUES]>>;
+    type Prepared<'p> = WorkerSlot<'p, [u64; VALUES]>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = cx.prepared();
+        let seen = *cx.prepared();
         batch.dispatch(|packet| {
             let byte = usize::from(packet.data()[0]);
-            if let Some(seen) = seen {
-                seen.get_mut(cx)[byte] += 1;
-            }
+            seen.get_mut(cx)[byte] += 1;
             Verdict::Pass
         });
     }
@@ -194,9 +140,7 @@ impl Module for InPlace {
 #[cfg(miri)]
 #[test]
 fn test_per_worker_get_mut_changes_a_slot_in_place_across_calls() {
-    PREPARE_WORKER.with(|worker| worker.set(1));
-    let (mut ectx, block) = seen::<[u64; VALUES], InPlace>();
-    ectx.set_worker(1);
+    let (mut ectx, block) = seen::<[u64; VALUES], InPlace>(1);
 
     ectx.run(&mut numbered(2));
     ectx.run(&mut numbered(3));
@@ -219,18 +163,16 @@ struct Mixed;
 impl Module for Mixed {
     const NAME: &'static str = "mixed";
     type Config = Config<[u64; VALUES]>;
-    type Prepared<'p> = Option<WorkerSlot<'p, [u64; VALUES]>>;
+    type Prepared<'p> = WorkerSlot<'p, [u64; VALUES]>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = cx.prepared();
+        let seen = *cx.prepared();
         batch.dispatch(|_| {
-            if let Some(seen) = seen {
-                seen.get_mut(cx)[0] += 1;
-                let first = seen.get(cx)[0];
-                seen.get_mut(cx)[1] = first * 10;
-                let second = seen.get(cx)[1];
-                seen.get_mut(cx)[2] = second + 1;
-            }
+            seen.get_mut(cx)[0] += 1;
+            let first = seen.get(cx)[0];
+            seen.get_mut(cx)[1] = first * 10;
+            let second = seen.get(cx)[1];
+            seen.get_mut(cx)[2] = second + 1;
             Verdict::Pass
         });
     }
@@ -243,9 +185,7 @@ impl Module for Mixed {
 #[cfg(miri)]
 #[test]
 fn test_per_worker_get_mut_and_get_see_the_same_value() {
-    PREPARE_WORKER.with(|worker| worker.set(0));
-    let (mut ectx, block) = seen::<[u64; VALUES], Mixed>();
-    ectx.set_worker(0);
+    let (mut ectx, block) = seen::<[u64; VALUES], Mixed>(0);
 
     ectx.run(&mut numbered(3));
 
@@ -264,7 +204,7 @@ struct Budgets;
 impl Object for Budgets {
     const TYPE: &'static str = "budgets";
     type Config = PerWorker<u64>;
-    type Prepared<'p> = Option<WorkerSlot<'p, u64>>;
+    type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
         cx.config().handle(cx)
@@ -281,11 +221,9 @@ impl Module for Linked {
     type Prepared<'p> = ();
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = cx.config().prepared(cx);
+        let seen = *cx.config().prepared(cx);
         batch.dispatch(|_| {
-            if let Some(seen) = seen {
-                *seen.get_mut(cx) += 1;
-            }
+            *seen.get_mut(cx) += 1;
             Verdict::Pass
         });
     }
@@ -307,7 +245,7 @@ unsafe fn link_budgets(arena: &'static BlockArena, context: &mut bindings::modul
         alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size")),
         alloc(size_of::<ObjectConfig<PerWorker<u64>>>()),
         alloc(size_of::<bindings::object_ectx>()),
-        alloc(size_of::<Option<WorkerSlot<'static, u64>>>()),
+        alloc(size_of::<WorkerSlot<'static, u64>>()),
         alloc(size_of::<bindings::module_object_link_ectx>()),
     );
     let body = object + ObjectConfig::<PerWorker<u64>>::BODY_OFFSET;
@@ -342,8 +280,8 @@ fn test_per_worker_handle_of_an_object_is_read_through_a_link() {
     let block = Cell::new(0);
     // SAFETY: the configuration names link 0, which the setup lays out; the
     // module redirects no packet.
-    let mut ectx = unsafe { Ectx::<Linked>::new(&[0], |arena, _, context| block.set(link_budgets(arena, context, 1))) };
-    ectx.set_worker(1);
+    let mut ectx =
+        unsafe { Ectx::<Linked>::on_worker(1, &[0], |arena, _, context| block.set(link_budgets(arena, context, 1))) };
 
     ectx.run(&mut numbered(2));
     ectx.run(&mut numbered(1));
@@ -352,22 +290,18 @@ fn test_per_worker_handle_of_an_object_is_read_through_a_link() {
 }
 
 /// Counts the packets of its worker through the handle its prepare step made
-/// on the linked object's slots, when it made one, and passes them.
-#[cfg(miri)]
+/// on the linked object's slots, and passes them.
 struct LinkHeld;
 
-#[cfg(miri)]
 impl Module for LinkHeld {
     const NAME: &'static str = "link_held";
     type Config = ObjectLink<Budgets>;
-    type Prepared<'p> = Option<WorkerSlot<'p, u64>>;
+    type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = cx.prepared();
+        let seen = *cx.prepared();
         batch.dispatch(|_| {
-            if let Some(seen) = seen {
-                *seen.get_mut(cx) += 1;
-            }
+            *seen.get_mut(cx) += 1;
             Verdict::Pass
         });
     }
@@ -379,15 +313,12 @@ impl Module for LinkHeld {
 
 /// verifies that a module's prepare step makes a handle on its worker's slot
 /// of a linked object, which the handler counts through.
-#[cfg(miri)]
 #[test]
 fn test_per_worker_handle_of_a_module_on_a_linked_object_counts_in_its_workers_slot() {
-    PREPARE_WORKER.with(|worker| worker.set(2));
     let block = Cell::new(0);
-    // SAFETY: as above.
+    // SAFETY: as above, and the object holds a slot for every worker.
     let mut ectx =
-        unsafe { Ectx::<LinkHeld>::new(&[0], |arena, _, context| block.set(link_budgets(arena, context, 2))) };
-    ectx.set_worker(2);
+        unsafe { Ectx::<LinkHeld>::on_worker(2, &[0], |arena, _, context| block.set(link_budgets(arena, context, 2))) };
 
     ectx.run(&mut numbered(2));
 
@@ -451,21 +382,16 @@ fn regions<M: Module>(ectx: &Ectx<M>, blocks: [usize; WORKERS], len: usize) -> [
 /// last, and keeps in the last one more than the sum of those values it read
 /// before the count, through the handle its prepare step made, and passes the
 /// packets.
-#[cfg(miri)]
 struct Spread;
 
-#[cfg(miri)]
 impl Module for Spread {
     const NAME: &'static str = "spread";
     type Config = Regions;
-    type Prepared<'p> = Option<WorkerSlice<'p, u64>>;
+    type Prepared<'p> = WorkerSlice<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let table = *cx.prepared();
         batch.dispatch(|packet| {
-            let Some(table) = table else {
-                return Verdict::Pass;
-            };
             let Some(last) = table.len().checked_sub(1) else {
                 return Verdict::Pass;
             };
@@ -487,15 +413,14 @@ impl Module for Spread {
 /// verifies that a handler changing its worker's region in place finds what
 /// its earlier call left there, shared and mutably, and that no other region
 /// changes.
-#[cfg(miri)]
 #[test]
 fn test_per_worker_slice_get_mut_changes_a_region_in_place_across_calls() {
-    PREPARE_WORKER.with(|worker| worker.set(1));
     let mut blocks = [0; WORKERS];
-    // SAFETY: the setup lays out the field the configuration starts with; the
-    // module counts no counter and redirects no packet.
-    let mut ectx = unsafe { Ectx::<Spread>::new(&[], |arena, body, _| blocks = lay_out_regions(arena, body, LEN)) };
-    ectx.set_worker(1);
+    // SAFETY: the setup lays out the field the configuration starts with, a
+    // region for every worker; the module counts no counter and redirects no
+    // packet.
+    let mut ectx =
+        unsafe { Ectx::<Spread>::on_worker(1, &[], |arena, body, _| blocks = lay_out_regions(arena, body, LEN)) };
 
     ectx.run(&mut numbered(7));
     ectx.run(&mut numbered(3));
@@ -509,37 +434,15 @@ fn test_per_worker_slice_get_mut_changes_a_region_in_place_across_calls() {
 
 /// verifies that a field of no values makes the handle of an empty region,
 /// which the handler borrows without touching memory.
-#[cfg(miri)]
 #[test]
 fn test_per_worker_slice_handle_of_no_values_borrows_an_empty_region() {
-    PREPARE_WORKER.with(|worker| worker.set(2));
     // SAFETY: the words are a field of no table, three workers and no values;
     // the module counts no counter and redirects no packet.
-    let mut ectx = unsafe { Ectx::<Spread>::new(&[0, WORKERS as u64, 0], |_, _, _| {}) };
-    ectx.set_worker(2);
+    let mut ectx = unsafe { Ectx::<Spread>::on_worker(2, &[0, WORKERS as u64, 0], |_, _, _| {}) };
 
     ectx.run(&mut numbered(3));
 
-    assert_eq!(Some(0), ectx.prepared().map(|table| table.len()));
-}
-
-/// verifies that a module's prepare step on a worker past the regions of its
-/// field, laid out for fewer workers than the one running, makes no handle,
-/// and that no region changes.
-#[cfg(miri)]
-#[test]
-fn test_per_worker_slice_handle_of_a_worker_past_the_regions_is_none() {
-    PREPARE_WORKER.with(|worker| worker.set(WORKERS as u64));
-    let mut blocks = [0; WORKERS];
-    // SAFETY: the setup lays out the field the configuration starts with; the
-    // module counts no counter and redirects no packet.
-    let mut ectx = unsafe { Ectx::<Spread>::new(&[], |arena, body, _| blocks = lay_out_regions(arena, body, LEN)) };
-    ectx.set_worker(WORKERS as u64);
-
-    ectx.run(&mut numbered(7));
-
-    assert!(ectx.prepared().is_none());
-    assert_eq!([vec![0; LEN], vec![0; LEN], vec![0; LEN]], regions(&ectx, blocks, LEN));
+    assert_eq!(0, ectx.prepared().len());
 }
 
 /// An object with a region per worker, which prepares the handle of its
@@ -549,7 +452,7 @@ struct Flows;
 impl Object for Flows {
     const TYPE: &'static str = "flows";
     type Config = Regions;
-    type Prepared<'p> = Option<WorkerSlice<'p, u64>>;
+    type Prepared<'p> = WorkerSlice<'p, u64>;
 
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
         cx.config().table.handle(cx)
@@ -568,9 +471,7 @@ impl Module for LinkedFlows {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let table = *cx.config().prepared(cx);
         batch.dispatch(|_| {
-            if let Some(table) = table {
-                table.get_mut(cx)[0] += 1;
-            }
+            table.get_mut(cx)[0] += 1;
             Verdict::Pass
         });
     }
@@ -587,13 +488,13 @@ fn test_per_worker_slice_handle_of_an_object_is_read_through_a_link() {
     // SAFETY: the configuration names link 0, which the setup lays out; the
     // module redirects no packet.
     let mut ectx = unsafe {
-        Ectx::<LinkedFlows>::new(&[0], |arena, _, context| {
+        Ectx::<LinkedFlows>::on_worker(1, &[0], |arena, _, context| {
             let root = arena.root();
             let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
             let (object, object_ectx, prepared, links) = (
                 alloc(size_of::<ObjectConfig<Regions>>()),
                 alloc(size_of::<bindings::object_ectx>()),
-                alloc(size_of::<Option<WorkerSlice<'static, u64>>>()),
+                alloc(size_of::<WorkerSlice<'static, u64>>()),
                 alloc(size_of::<bindings::module_object_link_ectx>()),
             );
             blocks.set(lay_out_regions(
@@ -618,7 +519,6 @@ fn test_per_worker_slice_handle_of_an_object_is_read_through_a_link() {
             context.abs_object_links = root.ptr(links);
         })
     };
-    ectx.set_worker(1);
 
     ectx.run(&mut numbered(2));
     ectx.run(&mut numbered(1));
