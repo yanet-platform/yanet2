@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -16,25 +17,20 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// pausedStderr holds the first read until the test releases it.
+// pausedStderr holds reads until the test releases them.
 type pausedStderr struct {
 	io.ReadCloser
-	started chan struct{}
-	release chan struct{}
+	release <-chan struct{}
 }
 
-// Read lets the child exit while its diagnostics remain unread.
+// Read leaves the child's diagnostics unread until the barrier opens.
 func (m *pausedStderr) Read(buffer []byte) (int, error) {
-	if m.started != nil {
-		close(m.started)
-		m.started = nil
-		<-m.release
-	}
+	<-m.release
 	return m.ReadCloser.Read(buffer)
 }
 
 // Test_QEMUManager_SuperviseProcess_PreservesFinalStderr verifies that process
-// completion waits for the full diagnostic tail even when its reader is slow.
+// completion waits for the full diagnostic tail even when its reader is paused.
 func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -44,56 +40,82 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 	}{
 		{name: "normal exit", script: "printf 'first diagnostic\\nlast diagnostic' >&2", wantStatus: "exit code 0"},
 		{name: "startup error", script: "printf 'first diagnostic\\nlast diagnostic' >&2; exit 17", wantStatus: "exit code 17"},
-		{name: "forced stop", script: "printf 'first diagnostic\\nlast diagnostic' >&2; exec sleep 60", forceStop: true, wantStatus: "killed by signal 9"},
+		{name: "forced stop", script: "printf 'first diagnostic\\nlast diagnostic' >&2; printf r; read ignored", forceStop: true, wantStatus: "killed by signal 9"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			core, observed := observer.New(zap.DebugLevel)
 			manager := &QEMUManager{
-				WorkDir:     t.TempDir(),
-				Command:     exec.CommandContext(t.Context(), "sh", "-c", tc.script),
-				processExit: make(chan struct{}),
-				forceStop:   true,
-				log:         zap.New(core).Sugar(),
+				WorkDir:   t.TempDir(),
+				Command:   exec.CommandContext(t.Context(), "sh", "-c", tc.script),
+				forceStop: true,
+				log:       zap.New(core).Sugar(),
 			}
 			stderr, err := manager.Command.StderrPipe()
 			require.NoError(t, err)
 			logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
 			logWriter, err := os.Create(logPath)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = logWriter.Close() })
+
+			var written io.ReadCloser
+			if tc.forceStop {
+				input, err := manager.Command.StdinPipe()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = input.Close() })
+				written, err = manager.Command.StdoutPipe()
+				require.NoError(t, err)
+			}
 			require.NoError(t, manager.Command.Start())
 			t.Cleanup(func() { _ = manager.Command.Process.Kill() })
-
-			started := make(chan struct{})
-			release := make(chan struct{})
-			reader := &pausedStderr{ReadCloser: stderr, started: started, release: release}
-			go manager.superviseProcess(manager.Command, reader, logWriter, manager.processExit)
-			<-started
-			select {
-			case <-manager.processExit:
-				close(release)
-				t.Fatal("process completion was published before stderr was read")
-			case <-time.After(100 * time.Millisecond):
-			}
-			close(release)
-
 			if tc.forceStop {
-				require.Eventually(t, func() bool {
-					return observed.FilterMessage("QEMU stderr: first diagnostic").Len() == 1
-				}, time.Second, time.Millisecond)
-				require.NoError(t, manager.Stop())
-			} else {
-				err := manager.WaitForReady(time.Second)
-				require.ErrorContains(t, err, tc.wantStatus)
-				require.ErrorContains(t, err, "first diagnostic")
-				require.ErrorContains(t, err, "last diagnostic")
+				// The child acknowledges the write before it can be killed.
+				_, err := io.ReadFull(written, make([]byte, 1))
+				require.NoError(t, err)
 			}
-			require.Contains(t, manager.processExitMsg, tc.wantStatus)
-			require.Equal(t, 1, observed.FilterMessage("QEMU stderr: first diagnostic").Len())
-			require.Equal(t, 1, observed.FilterMessage("QEMU stderr: last diagnostic").Len())
-			require.Zero(t, observed.FilterLevelExact(zap.ErrorLevel).Len())
-			_, err = logWriter.WriteString("after completion")
-			require.ErrorIs(t, err, os.ErrClosed)
+
+			synctest.Test(t, func(t *testing.T) {
+				manager.processExit = make(chan struct{})
+				release := make(chan struct{})
+				reader := &pausedStderr{ReadCloser: stderr, release: release}
+				go manager.superviseProcess(manager.Command, reader, logWriter, manager.processExit)
+				var stopError error
+				if tc.forceStop {
+					// Terminate before waiting: the external child must not
+					// depend on the bubble advancing to its next action.
+					go func() { stopError = manager.Stop() }()
+				}
+				synctest.Wait()
+				prematureExit := false
+				select {
+				case <-manager.processExit:
+					prematureExit = true
+				default:
+				}
+				close(release)
+				synctest.Wait()
+				require.False(t, prematureExit, "process completion was published before stderr was read")
+				select {
+				case <-manager.processExit:
+				default:
+					t.Fatal("process completion was not published after stderr was read")
+				}
+
+				if tc.forceStop {
+					require.NoError(t, stopError)
+				} else {
+					err := manager.WaitForReady(time.Second)
+					require.ErrorContains(t, err, tc.wantStatus)
+					require.ErrorContains(t, err, "first diagnostic")
+					require.ErrorContains(t, err, "last diagnostic")
+				}
+				require.Contains(t, manager.processExitMsg, tc.wantStatus)
+				require.Equal(t, 1, observed.FilterMessage("QEMU stderr: first diagnostic").Len())
+				require.Equal(t, 1, observed.FilterMessage("QEMU stderr: last diagnostic").Len())
+				require.Zero(t, observed.FilterLevelExact(zap.ErrorLevel).Len())
+				_, err = logWriter.WriteString("after completion")
+				require.ErrorIs(t, err, os.ErrClosed)
+			})
 		})
 	}
 }
