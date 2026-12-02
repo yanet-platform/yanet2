@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod open;
 mod shm_layout;
 
 use proc_macro::TokenStream;
@@ -91,6 +92,105 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Derives `Open` for a module's or an object's prepared value, or a part of
+/// one: the handler's call opens it with `Cx::split`.
+///
+/// Generates `<Name>Opened`, the struct's fields in its order, with the
+/// struct's parameters after the lifetime of the call's borrow: a field marked
+/// `#[rw]` as its type opens, a slot handle to `&mut T` and a counter handle to
+/// its bound view, every other field as a shared reference. The opened value
+/// lends each `#[rw]` field's memory once: a value two of whose handles lend
+/// one block aborts the dataplane at commit.
+///
+/// ```
+/// use yanet_sdk::{
+///     Batch, CommitCx, Counter, CounterRef, Cx, Module, Open, PerWorker, Verdict, WorkerSlot,
+/// };
+///
+/// #[derive(yanet_sdk::ShmLayout)]
+/// #[repr(C)]
+/// pub struct Config {
+///     pub limit: u64,
+///     pub seen: PerWorker<u64>,
+///     pub hits: Counter,
+/// }
+///
+/// #[derive(Open)]
+/// pub struct Ready<'p> {
+///     limit: u64,
+///     #[rw]
+///     seen: WorkerSlot<'p, u64>,
+///     #[rw]
+///     hits: CounterRef<'p>,
+/// }
+///
+/// pub struct Mine;
+///
+/// impl Module for Mine {
+///     const NAME: &'static str = "mine";
+///     type Config = Config;
+///     type Prepared<'p> = Ready<'p>;
+///
+///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+///         let (_, ReadyOpened { limit, seen, hits }, _) = cx.split();
+///         batch.dispatch(|_| {
+///             hits.add(1);
+///             if *seen < *limit {
+///                 *seen += 1;
+///                 Verdict::Pass
+///             } else {
+///                 Verdict::Drop
+///             }
+///         });
+///     }
+///
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Ready<'p> {
+///         let config = cx.config();
+///         Ready {
+///             limit: config.limit,
+///             seen: config.seen.handle(cx),
+///             hits: config.hits.resolve(cx),
+///         }
+///     }
+/// }
+/// ```
+///
+/// A domain type of the module's own, generic or not, opens the same way and
+/// takes its methods on its opened form:
+///
+/// ```
+/// use yanet_sdk::{Open, ShmLayout, WorkerSlice, WorkerSlot};
+///
+/// #[derive(Open)]
+/// pub struct Slab<'p, T: Copy + ShmLayout> {
+///     #[rw]
+///     free: WorkerSlot<'p, u32>,
+///     #[rw]
+///     items: WorkerSlice<'p, T>,
+/// }
+///
+/// impl<T: Copy + ShmLayout> SlabOpened<'_, '_, T> {
+///     pub fn take(&mut self) -> Option<&mut T> {
+///         let item = self.items.get_mut(*self.free as usize)?;
+///         *self.free += 1;
+///         Some(item)
+///     }
+/// }
+///
+/// #[derive(Open)]
+/// pub struct Ready<'p> {
+///     #[rw]
+///     sessions: Slab<'p, u64>,
+/// }
+/// ```
+#[proc_macro_derive(Open, attributes(rw))]
+pub fn derive_open(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    open::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Doc tests that pin what the derive refuses, with the compile error each
 /// refusal produces, and the accepted twin of each.
 #[cfg(doctest)]
@@ -120,6 +220,28 @@ mod doctests {
     /// }
     /// ```
     struct U8FlagAccepted;
+
+    /// A `#[rw]` field of a type that does not open, such as an address, is
+    /// refused.
+    ///
+    /// ```compile_fail,E0277
+    /// #[derive(yanet_sdk::Open)]
+    /// struct Ready {
+    ///     #[rw]
+    ///     peer: core::net::Ipv4Addr,
+    /// }
+    /// ```
+    struct RwFieldThatDoesNotOpenRefused;
+
+    /// The same field, shared, is accepted.
+    ///
+    /// ```
+    /// #[derive(yanet_sdk::Open)]
+    /// struct Ready {
+    ///     peer: core::net::Ipv4Addr,
+    /// }
+    /// ```
+    struct SharedFieldAccepted;
 
     /// An enum whose layout only the compiler knows, without `C` in its
     /// representation, is refused.

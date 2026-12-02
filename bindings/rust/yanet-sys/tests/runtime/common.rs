@@ -16,7 +16,7 @@ use yanet_sdk_testing::BlockArena;
 use yanet_sys::{
     bindings,
     dp::{
-        __private::{module_hooks, object_hook},
+        __private::{ClaimOverlap, module_hooks, object_hook, try_commit_module, try_commit_object},
         Module, ModuleConfig, Object,
     },
 };
@@ -48,6 +48,22 @@ pub unsafe fn commit_object<O: Object>(arena: &'static BlockArena, object_ectx: 
         // for the type with its buffer (caller contract).
         unsafe { commit(root.ptr(object_ectx), root.ptr(object)) };
     }
+}
+
+/// Runs the commit an object type's hook runs over the object's context,
+/// returning its refusal of the prepared value instead of aborting.
+///
+/// # Safety
+///
+/// As for [`commit_object`].
+pub unsafe fn try_commit_object_of<O: Object>(
+    arena: &'static BlockArena,
+    object_ectx: usize,
+    object: usize,
+) -> Result<(), ClaimOverlap> {
+    let root = arena.root();
+    // SAFETY: as for the hook (caller contract).
+    unsafe { try_commit_object::<O>(root.ptr(object_ectx), root.ptr(object)) }
 }
 
 /// Bytes from the start of a generation to its count of worker contexts, as
@@ -172,13 +188,55 @@ impl<M: Module> Ectx<M> {
         config: &[u64],
         setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
     ) -> Self {
+        // SAFETY: the caller's contract is the one of the layout.
+        let (ectx, cp_module) = unsafe { Self::lay_out(worker, config, setup) };
+        let root = ectx.arena.root();
+        let (_, commit) = module_hooks::<M>();
+        let commit = commit.expect("a module registers its commit hook");
+        // SAFETY: the context lies in the arena, whose root it is, and its
+        // configuration is a published one of the module (caller contract).
+        unsafe { commit(root.ptr(ectx.ectx), root.ptr(cp_module)) };
+        ectx
+    }
+
+    /// Context of a module laid out as [`Self::on_worker`] lays it out, and
+    /// committed by the commit the module's hook runs, which returns its
+    /// refusal of the prepared value instead of aborting.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::on_worker`].
+    pub unsafe fn try_on_worker(
+        worker: u64,
+        config: &[u64],
+        setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
+    ) -> Result<Self, ClaimOverlap> {
+        // SAFETY: the caller's contract is the one of the layout.
+        let (ectx, cp_module) = unsafe { Self::lay_out(worker, config, setup) };
+        let root = ectx.arena.root();
+        // SAFETY: as for the hook in `on_worker`.
+        unsafe { try_commit_module::<M>(root.ptr(ectx.ectx), root.ptr(cp_module)) }?;
+        Ok(ectx)
+    }
+
+    /// The context of a module, not yet committed, and its configuration's
+    /// address, laid out as [`Self::on_worker`] describes.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::on_worker`].
+    unsafe fn lay_out(
+        worker: u64,
+        config: &[u64],
+        setup: impl FnOnce(&'static BlockArena, usize, &mut bindings::module_ectx),
+    ) -> (Self, usize) {
         const {
             assert!(
                 align_of::<ModuleConfig<M::Config>>() <= 64,
                 "the configuration is aligned beyond a block of the arena"
             )
         };
-        let (handler, commit) = module_hooks::<M>();
+        let (handler, _) = module_hooks::<M>();
         assert!(
             size_of_val(config) <= size_of::<M::Config>(),
             "the words exceed the body"
@@ -205,17 +263,14 @@ impl<M: Module> Ectx<M> {
         let ectx = alloc(size_of::<bindings::module_ectx>());
         // SAFETY: the context block was just allocated.
         unsafe { write(arena, ectx, context) };
-        let commit = commit.expect("a module registers its commit hook");
-        // SAFETY: the context lies in the arena, whose root it is, and its
-        // configuration is a published one of the module (caller contract).
-        unsafe { commit(root.ptr(ectx), root.ptr(cp_module)) };
-        Self {
+        let ectx = Self {
             arena,
             ectx,
             worker: bindings::dp_worker { idx: worker, ..Default::default() },
             handler,
             _module: PhantomData,
-        }
+        };
+        (ectx, cp_module)
     }
 
     /// The prepared value the commit entry wrote into the context's buffer.

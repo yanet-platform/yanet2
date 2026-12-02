@@ -26,8 +26,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use yanet_sdk::{
     Batch, CommitCx, Counter, CounterRef, Cx, Device, Gauge, Lpm4, Lpm6, Module, Mutex, Object, ObjectCommitCx,
-    ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, ShmLayout, ShmSlice, TaggedCounter, TaggedCounters,
-    TaggedCountersRef, Traffic, Verdict, WorkerSlice, WorkerSlot,
+    ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, PerWorkerSlice, ShmLayout, ShmSlice, TaggedCounter,
+    TaggedCounters, TaggedCountersRef, Traffic, Verdict, WorkerSlice, WorkerSlot,
 };
 
 // What the fixture module does with a batch, as values of its mode word. The
@@ -252,12 +252,18 @@ const ODD: usize = 1;
 /// counter by parity, twice the configuration's word, the handle of the
 /// worker's slot of packets seen, the handle of the held tagged counter and
 /// that of the counters picked by id.
+#[derive(Open)]
 pub struct Stamp<'p> {
+    #[rw]
     held: CounterRef<'p>,
+    #[rw]
     parity: CounterRef<'p, [Traffic; 2]>,
     stamp: u64,
+    #[rw]
     seen: WorkerSlot<'p, u64>,
+    #[rw]
     tagged_held: CounterRef<'p>,
+    #[rw]
     by_id: TaggedCountersRef<'p, Traffic>,
 }
 
@@ -282,13 +288,19 @@ impl Module for Tally {
     type Prepared<'p> = Stamp<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let config = cx.config();
-        let prepared = cx.prepared();
-        let held = prepared.held.bind(cx);
-        let parity = prepared.parity.bind(cx);
-        let tagged_held = prepared.tagged_held.bind(cx);
-        let by_id = prepared.by_id.bind(cx);
-        let pass = prepared.stamp == 14;
+        let (
+            config,
+            StampOpened {
+                held,
+                parity,
+                stamp,
+                seen,
+                tagged_held,
+                by_id,
+            },
+            cx,
+        ) = cx.split();
+        let pass = *stamp == 14;
         batch.dispatch(|packet| {
             if let Some(byte) = packet.data().first() {
                 config.by_value[usize::from(byte % 3)].add(cx, 1);
@@ -304,10 +316,8 @@ impl Module for Tally {
             held.add(2);
             tagged_held.add(3);
             config.traffic.add(cx, Traffic::packet(packet.data().len() as u64));
-            let count = prepared.seen.get_mut(cx);
-            *count += 1;
-            let count = *count;
-            config.running.add(cx, count);
+            *seen += 1;
+            config.running.add(cx, *seen);
             if pass { Verdict::Pass } else { Verdict::Drop }
         });
     }
@@ -457,10 +467,14 @@ impl Object for State {
 
 /// What [`State`] prepares for each worker: its seed, the handles of the
 /// worker's slot and region and the worker's values of its counter.
+#[derive(Open)]
 pub struct StatePrepared<'p> {
     pub seed: u64,
+    #[rw]
     pub worker: WorkerSlot<'p, u64>,
+    #[rw]
     pub region: WorkerSlice<'p, u64>,
+    #[rw]
     pub held: CounterRef<'p, Gauge>,
 }
 
@@ -488,17 +502,16 @@ pub struct Stash;
 impl Module for Stash {
     const NAME: &'static str = "stash";
     type Config = StashConfig;
-    type Prepared<'p> = ();
+    type Prepared<'p> = ObjectRef<'p, State>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let state = &cx.config().state;
-        let slots = state.get(cx).slots.as_slice(cx);
-        let locked = &state.get(cx).locked;
-        let prepared = state.prepared(cx);
-        let seed = prepared.seed;
-        let seen = &cx.config().seen;
-        let filled = &cx.config().filled;
-        let held = prepared.held.bind(cx);
+        let (config, StatePreparedOpened { seed, worker, region, held }, cx) = cx.split();
+        let state = config.state.get(cx);
+        let slots = state.slots.as_slice(cx);
+        let locked = &state.locked;
+        let seed = *seed;
+        let seen = &config.seen;
+        let filled = &config.filled;
         batch.dispatch(|packet| {
             let slot = packet
                 .data()
@@ -508,16 +521,10 @@ impl Module for Stash {
             if let Some(slot) = slot {
                 slot.fetch_add(seed, Ordering::Relaxed);
             }
-            let count = prepared.worker.get_mut(cx);
-            *count += 1;
-            let count = *count;
-            seen.add(cx, count);
-            let region = prepared.region;
-            region
-                .get_mut(cx)
-                .iter_mut()
-                .for_each(|value| *value = value.wrapping_add(1));
-            filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
+            *worker += 1;
+            seen.add(cx, *worker);
+            region.iter_mut().for_each(|value| *value = value.wrapping_add(1));
+            filled.add(cx, region.iter().copied().fold(0, u64::wrapping_add));
             match packet.data().first() {
                 Some(byte) if byte % 2 == 0 => held.add(1),
                 Some(..) if held.get() != 0 => held.sub(1),
@@ -529,5 +536,7 @@ impl Module for Stash {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectRef<'p, State> {
+        cx.config().state.handle(cx)
+    }
 }

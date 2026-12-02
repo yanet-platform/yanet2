@@ -16,7 +16,7 @@ use yanet_sys::{
     bindings,
     dp::{
         Batch, CommitCx, CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig, ObjectCounter,
-        ObjectLink, Verdict,
+        ObjectLink, ObjectRef, Verdict,
     },
 };
 
@@ -46,50 +46,57 @@ impl Object for Plain {
     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
 }
 
-/// Adds the object's prepared value to its first slot per packet, and
-/// prepares the number of slots plus the object's prepared value.
+/// Adds the object's prepared value, opened through its handle, to its first
+/// slot per packet, and prepares the number of slots plus the object's
+/// prepared value, read through the link, with the handle.
 struct Linker;
 
 impl Module for Linker {
     const NAME: &'static str = "linker";
     type Config = ObjectLink<Slots>;
-    type Prepared<'p> = u64;
+    type Prepared<'p> = (u64, ObjectRef<'p, Slots>);
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let slots = cx.config().get(cx).as_slice(cx);
-        let step = *cx.config().prepared(cx);
+        let (config, (_, step), cx) = cx.split();
+        let slots = config.get(cx).as_slice(cx);
         batch.dispatch(|_| {
-            slots[0].fetch_add(step, Ordering::Relaxed);
+            slots[0].fetch_add(*step, Ordering::Relaxed);
             Verdict::Pass
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> u64 {
-        cx.config().get(cx).as_slice(cx).len() as u64 + *cx.config().prepared(cx)
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        let link = cx.config();
+        (
+            link.get(cx).as_slice(cx).len() as u64 + *link.prepared(cx),
+            link.handle(cx),
+        )
     }
 }
 
 /// Adds one to the first slot of an object without a prepared value per
-/// packet, reading its unit prepared value, and prepares the number of slots.
+/// packet, opening its unit prepared value, and prepares the number of slots
+/// with the handle.
 struct PlainLinker;
 
 impl Module for PlainLinker {
     const NAME: &'static str = "plain_linker";
     type Config = ObjectLink<Plain>;
-    type Prepared<'p> = u64;
+    type Prepared<'p> = (u64, ObjectRef<'p, Plain>);
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let slots = cx.config().get(cx).as_slice(cx);
-        let () = *cx.config().prepared(cx);
+        let (config, (_, ()), cx) = cx.split();
+        let slots = config.get(cx).as_slice(cx);
         batch.dispatch(|_| {
             slots[0].fetch_add(1, Ordering::Relaxed);
             Verdict::Pass
         });
     }
 
-    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> u64 {
-        let () = *cx.config().prepared(cx);
-        cx.config().get(cx).as_slice(cx).len() as u64
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        let link = cx.config();
+        let () = *link.prepared(cx);
+        (link.get(cx).as_slice(cx).len() as u64, link.handle(cx))
     }
 }
 
@@ -162,7 +169,7 @@ fn test_miri_reach_of_an_object_link() {
 
     // SAFETY: the slot lies in the arena, written by the handler only.
     let first = unsafe { ectx.arena.root().ptr::<u64>(slot.get()).read() };
-    assert_eq!((11, 4), (first, *ectx.prepared()));
+    assert_eq!((11, 4), (first, ectx.prepared().0));
 }
 
 /// verifies that Miri reaches the object of a link whose type has no prepared
@@ -180,7 +187,7 @@ fn test_miri_reach_of_an_object_link_without_a_prepared_value() {
 
     // SAFETY: as above.
     let first = unsafe { ectx.arena.root().ptr::<u64>(slot.get()).read() };
-    assert_eq!((8, 2), (first, *ectx.prepared()));
+    assert_eq!((8, 2), (first, ectx.prepared().0));
 }
 
 /// An object of one gauge of its own, which prepares the worker's handle on
@@ -197,17 +204,18 @@ impl Object for Held {
     }
 }
 
-/// Keeps the linked object's gauge: holds a packet of an even first byte and
-/// lets one go for a packet of an odd first byte while the worker holds any.
+/// Keeps the linked object's gauge, opened through its handle: holds a packet
+/// of an even first byte and lets one go for a packet of an odd first byte
+/// while the worker holds any.
 struct Holder;
 
 impl Module for Holder {
     const NAME: &'static str = "holder";
     type Config = ObjectLink<Held>;
-    type Prepared<'p> = ();
+    type Prepared<'p> = ObjectRef<'p, Held>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let held = cx.config().prepared(cx).bind(cx);
+        let (_, held, _) = cx.split();
         let copied = held;
         let before = held.get();
         copied.sub(1);
@@ -223,7 +231,9 @@ impl Module for Holder {
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectRef<'p, Held> {
+        cx.config().handle(cx)
+    }
 }
 
 /// Lays out an object of [`Held`], its counter of id 0, as the one link of the

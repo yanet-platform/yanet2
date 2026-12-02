@@ -21,16 +21,17 @@ use crate::{
         fields::{Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, TaggedCounter, TaggedCounters},
         module::Module,
         object::Object,
+        open::Open,
     },
 };
 
 /// Context of one handler call on one worker.
 ///
 /// Created only by the runtime, one per call; neither `Send` nor `Sync`.
-/// It gives the configuration, the prepared value, the worker index and the
-/// round time, and resolves counters and devices. References into the
-/// configuration carry the invocation brand, not a borrow of the context, so
-/// they outlive uses of the context itself.
+/// It gives the configuration, the worker index and the round time, resolves
+/// counters and devices, and opens the prepared value with [`Cx::split`].
+/// References into the configuration carry the invocation brand, not a borrow
+/// of the context, so they outlive uses of the context itself.
 ///
 /// A slot of one call's configuration is not resolved through the context of
 /// another call (a lifetime error, which has no code):
@@ -91,7 +92,8 @@ pub struct Cx<'id, M: Module> {
     ectx: &'id ModuleEctx,
     worker: WorkerRef<'id>,
     config: &'id M::Config,
-    prepared: &'id M::Prepared<'id>,
+    // The context's prepared buffer, which only `split` borrows.
+    prepared: NonNull<M::Prepared<'id>>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
 }
@@ -103,8 +105,10 @@ pub struct Cx<'id, M: Module> {
 /// Holds the address of the first value, as a C module holds the pointer
 /// `counter_get_address` returned. `Send`, so a prepared value holding it can
 /// travel from the assigner thread to its worker, but it does not write: the
-/// handler binds it to its context and reads and adds through the bound view,
-/// which stays on the worker. Binding is free: the view is the same address.
+/// handler's call opens it, with [`Cx::split`], to the bound view it reads and
+/// adds through, which stays on the worker. Opening is free: the view is the
+/// same address. Handles of one counter may be several, as counter values are
+/// cells only their worker writes.
 ///
 /// A handle does not outlive the prepare context that made it (a lifetime
 /// error, which has no code):
@@ -197,27 +201,32 @@ impl<T> Clone for CounterRef<'_, T> {
 impl<T> Copy for CounterRef<'_, T> {}
 
 // SAFETY: the handle is an address and writes nothing; only the bound views
-// write, and binding needs the call context of the same invariant brand: that
-// of the worker's call whose prepared value holds the handle, or that reads it
-// from the prepared value of an object the module links, which C made for the
-// object's context of the same worker; the context is neither `Send` nor
-// `Sync`, so every write happens on that worker in its call.
+// write. Every unsafe open descends from a `Cx::split`, on the worker whose
+// prepared value, or linked object's prepared value, holds the handle, and the
+// view it opens lives no longer than the split's borrow of the call context,
+// which is neither `Send` nor `Sync`, so every write happens on that worker in
+// its call.
 unsafe impl<T> Send for CounterRef<'_, T> {}
 
-impl<'id, T> CounterRef<'id, T> {
-    /// The handle bound to the call's context, to add through.
-    ///
-    /// Only the call context binds: the prepare context does not, so a
+// SAFETY: a counter lends no exclusive memory: its values are cells only the
+// call's worker writes, so it claims nothing.
+unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
+    type Opened<'a>
+        = BoundCounter<'a, T>
+    where
+        Self: 'a;
+
+    /// Only the call opens the handle: the prepare step does not, so a
     /// handle never writes on the assigner thread:
     ///
-    /// ```compile_fail,E0308
-    /// # use yanet_sys::dp::{CommitCx, Counter, Module};
+    /// ```compile_fail,E0133
+    /// # use yanet_sys::dp::{CommitCx, Counter, Module, Open};
     /// fn early<'p, M: Module<Config = Counter>>(cx: &CommitCx<'p, M>) {
-    ///     cx.config().resolve(cx).bind(cx).add(1);
+    ///     cx.config().resolve(cx).open().add(1);
     /// }
     /// ```
     ///
-    /// The handler binds the handle of its prepared value:
+    /// The handler opens the handle of its prepared value:
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Counter, CounterRef, Cx, Module, Verdict};
@@ -227,7 +236,7 @@ impl<'id, T> CounterRef<'id, T> {
     ///     type Config = Counter;
     ///     type Prepared<'p> = CounterRef<'p>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         let mut hits = cx.prepared().bind(cx);
+    ///         let (_, mut hits, _) = cx.split();
     ///         hits += 1;
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
@@ -237,13 +246,11 @@ impl<'id, T> CounterRef<'id, T> {
     /// }
     /// ```
     #[inline(always)]
-    pub fn bind<M: Module>(&self, _cx: &Cx<'id, M>) -> BoundCounter<'id, T>
-    where
-        T: CounterLayout,
-    {
+    unsafe fn open<'a>(&'a mut self) -> BoundCounter<'a, T> {
         // SAFETY: TCB counter binding. The prepared pointer retains the mapping
         // provenance and names initialized, aligned values of this worker,
-        // live for the same branded call. All overlapping accesses use cells.
+        // live for the call, which the caller runs on the worker. All
+        // overlapping accesses use cells.
         let cells = unsafe { counter_cells::<T>(self.value.as_ptr()) };
         BoundCounter {
             cells,
@@ -252,6 +259,9 @@ impl<'id, T> CounterRef<'id, T> {
             _layout: PhantomData,
         }
     }
+
+    #[inline(always)]
+    fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
 /// A counter handle bound to the worker's call: reads the worker's values of
@@ -383,7 +393,8 @@ impl<'id, T> CounterRef<'id, T> {
 /// requires::<BoundCounter<'static, [[Traffic; 3]; 0]>>();
 /// ```
 ///
-/// The invariant call brand cannot be shortened:
+/// Its lifetime, the split's borrow of the call it was opened in, is
+/// invariant and cannot be shortened:
 ///
 /// ```compile_fail
 /// # use yanet_sys::dp::BoundCounter;
@@ -395,14 +406,18 @@ impl<'id, T> CounterRef<'id, T> {
 /// A bound view cannot escape a call:
 ///
 /// ```compile_fail
-/// # use yanet_sys::dp::{CounterRef, Cx, Module, BoundCounter};
-/// fn escape<'id, M: Module>(cx: &Cx<'id, M>, handle: CounterRef<'id>) -> BoundCounter<'static> {
-///     handle.bind(cx)
+/// # use yanet_sys::dp::{BoundCounter, CounterRef, Cx, Module};
+/// fn escape<'id, M>(cx: &mut Cx<'id, M>) -> BoundCounter<'id>
+/// where
+///     M: Module<Prepared<'id> = CounterRef<'id>>,
+/// {
+///     cx.split().1
 /// }
 /// ```
 pub struct BoundCounter<'id, T: CounterLayout = u64> {
     cells: &'id T::Storage,
-    // Invariant brand: values of two different contexts never unify, so they cannot be mixed.
+    // Invariant lifetime of the split's borrow of the call: views opened in
+    // two calls never unify, so they cannot be mixed.
     _brand: PhantomData<fn(&'id ()) -> &'id ()>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
@@ -509,7 +524,7 @@ where
     ///     type Config = Counter<[Traffic; 2]>;
     ///     type Prepared<'p> = CounterRef<'p, [Traffic; 2]>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         let sizes = cx.prepared().bind(cx);
+    ///         let (_, sizes, _) = cx.split();
     ///         batch.dispatch(|packet| {
     ///             let len = packet.data().len() as u64;
     ///             let size = if len < 128 {
@@ -543,20 +558,20 @@ where
 /// value: the handle table of the registry's storage and the number of
 /// counters the configuration registered.
 ///
-/// Like a [`CounterRef`], it is `Send` and does not write: the handler binds it
-/// to its context and adds by id through the bound view. Binding is free.
+/// Like a [`CounterRef`], it is `Send` and does not write: the handler's call
+/// opens it to the bound view it adds through by id. Opening is free.
 ///
-/// Only the call context binds: the prepare context does not, so a handle
-/// never writes on the assigner thread:
+/// Only the call opens it: the prepare step does not, so a handle never writes
+/// on the assigner thread:
 ///
-/// ```compile_fail,E0308
-/// # use yanet_sys::dp::{CommitCx, Module, TaggedCounters};
+/// ```compile_fail,E0133
+/// # use yanet_sys::dp::{CommitCx, Module, Open, TaggedCounters};
 /// fn early<'p, M: Module<Config = TaggedCounters>>(cx: &CommitCx<'p, M>) {
-///     cx.config().resolve(cx).bind(cx).add(0, 1);
+///     cx.config().resolve(cx).open().add(0, 1);
 /// }
 /// ```
 ///
-/// The handler binds the handle of its prepared value and adds by id:
+/// The handler opens the handle of its prepared value and adds by id:
 ///
 /// ```
 /// use yanet_sys::dp::{
@@ -568,7 +583,7 @@ where
 ///     type Config = TaggedCounters<Traffic>;
 ///     type Prepared<'p> = TaggedCountersRef<'p, Traffic>;
 ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-///         let counters = cx.prepared().bind(cx);
+///         let (_, counters, _) = cx.split();
 ///         batch.dispatch(|packet| {
 ///             let id = packet.data().first().copied().unwrap_or_default();
 ///             counters.add(u64::from(id), Traffic::packet(packet.data().len() as u64));
@@ -612,19 +627,22 @@ impl<T> Clone for TaggedCountersRef<'_, T> {
 impl<T> Copy for TaggedCountersRef<'_, T> {}
 
 // SAFETY: the handle is an address and a number and writes nothing; only the
-// bound view writes, and binding needs the call context of the same invariant
-// brand, that of the worker's call whose prepared value holds the handle; the
-// context is neither `Send` nor `Sync`, so every write happens on that worker
-// in its call.
+// bound view writes. Every unsafe open descends from a `Cx::split`, on the
+// worker whose prepared value holds the handle, and the view it opens lives
+// no longer than the split's borrow of the call context, which is neither
+// `Send` nor `Sync`, so every write happens on that worker in its call.
 unsafe impl<T> Send for TaggedCountersRef<'_, T> {}
 
-impl<'id, T> TaggedCountersRef<'id, T> {
-    /// The handle bound to the call's context, to add through.
-    #[inline(always)]
-    pub fn bind<M>(&self, _cx: &Cx<'id, M>) -> BoundTaggedCounters<'id, T>
+// SAFETY: counters lend no exclusive memory: their values are cells only the
+// call's worker writes, so the handle claims nothing.
+unsafe impl<T> Open for TaggedCountersRef<'_, T> {
+    type Opened<'a>
+        = BoundTaggedCounters<'a, T>
     where
-        M: Module,
-    {
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn open<'a>(&'a mut self) -> BoundTaggedCounters<'a, T> {
         BoundTaggedCounters {
             table: self.table,
             len: self.len,
@@ -633,6 +651,9 @@ impl<'id, T> TaggedCountersRef<'id, T> {
             _layout: PhantomData,
         }
     }
+
+    #[inline(always)]
+    fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
 /// A [`TaggedCountersRef`] bound to the worker's call: adds to the worker's
@@ -653,7 +674,8 @@ impl<'id, T> TaggedCountersRef<'id, T> {
 pub struct BoundTaggedCounters<'id, T = u64> {
     table: NonNull<isize>,
     len: u64,
-    // Invariant brand: values of two different contexts never unify, so they cannot be mixed.
+    // Invariant lifetime of the split's borrow of the call: views opened in
+    // two calls never unify, so they cannot be mixed.
     _brand: PhantomData<fn(&'id ()) -> &'id ()>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
@@ -684,10 +706,11 @@ where
             return;
         }
         // SAFETY: the table is the handle table of the registry's storage for
-        // the generation the call runs, resolved by the bound handle (bound to
-        // the call context of the same brand), with the root's provenance; the
-        // id is below the counters the configuration registered, which C keeps
-        // first in the registry, each of the layout `T`, so the handle names
+        // the generation the call runs, resolved by the handle the call's split
+        // opened, with the root's provenance, and the view lives no longer
+        // than the split's borrow of the call; the id is below the counters the
+        // configuration registered, which C keeps first in the
+        // registry, each of the layout `T`, so the handle names
         // this worker's aligned values of the counter, as many as the layout's.
         let slot = unsafe { counter_handle_value(self.table.as_ptr(), id) };
         // SAFETY: TCB tagged cells. The resolved values are initialized and
@@ -729,11 +752,88 @@ impl<'id, M: Module> Cx<'id, M> {
         self.config
     }
 
-    /// The worker's prepared value for this placement and generation, as
-    /// the module's prepare step made it.
+    /// Splits the call into the module's configuration, the worker's
+    /// prepared value for this placement and generation opened for the call,
+    /// and the context, which still gives the worker, the time, devices,
+    /// links and relative fields.
+    ///
+    /// The handles in the prepared value open without the context: a slot to
+    /// `&mut T`, a region to `&mut [T]`, a counter to its bound view, a linked
+    /// object to its own opened value, and every other field of a
+    /// `#[derive(Open)]` value to a shared reference.
+    ///
+    /// It costs a load per opened handle, of the address the prepare step
+    /// stored, and for a linked object a dependent load of the object's value
+    /// before those of its handles. A split before the packet loop pays them
+    /// once per call, one inside it per packet unless the compiler hoists
+    /// them.
+    ///
+    /// What it opens lives no longer than the borrow of the context, so a
+    /// second split waits for the first one's last use:
+    ///
+    /// ```compile_fail,E0499
+    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
+    /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
+    /// where
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, u64>>,
+    /// {
+    ///     let (_, first, _) = cx.split();
+    ///     let (_, second, _) = cx.split();
+    ///     *first += *second;
+    /// }
+    /// ```
+    ///
+    /// Once the first is last used, the context splits again:
+    ///
+    /// ```
+    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
+    /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
+    /// where
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, u64>>,
+    /// {
+    ///     let (_, first, _) = cx.split();
+    ///     *first += 1;
+    ///     let (_, second, _) = cx.split();
+    ///     *second += 1;
+    /// }
+    /// ```
+    ///
+    /// An opened slot does not outlive the call:
+    ///
+    /// ```compile_fail
+    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
+    /// fn keep<'id, M>(cx: &mut Cx<'id, M>) -> &'id mut u64
+    /// where
+    ///     M: Module<Prepared<'id> = WorkerSlot<'id, u64>>,
+    /// {
+    ///     cx.split().1
+    /// }
+    /// ```
+    ///
+    /// The context it leaves reads the rest of the call next to the opened
+    /// value:
+    ///
+    /// ```
+    /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlot};
+    /// fn count<'id, M>(cx: &mut Cx<'id, M>)
+    /// where
+    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlot<'id, u64>>,
+    /// {
+    ///     let (config, seen, cx) = cx.split();
+    ///     *seen += 1;
+    ///     config.add(cx, *seen);
+    ///     *seen = cx.now();
+    /// }
+    /// ```
     #[inline(always)]
-    pub fn prepared(&self) -> &'id M::Prepared<'id> {
-        self.prepared
+    pub fn split(&mut self) -> (&'id M::Config, <M::Prepared<'id> as Open>::Opened<'_>, &Self) {
+        // SAFETY: the buffer is this context's prepared value, which its commit
+        // wrote and checked for handles that lend one block twice, frozen
+        // since (attach: publish, frozen) and reached by nothing else: the
+        // context is this call's, on the call's worker, and lends the buffer
+        // only here, for as long as it stays mutably borrowed.
+        let prepared = unsafe { (&mut *self.prepared.as_ptr()).open() };
+        (self.config, prepared, self)
     }
 
     /// Index of the worker running the call.
@@ -916,9 +1016,6 @@ mod sealed {
         fn linked_config<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Config
         where
             Self: Sized;
-        fn linked_prepared<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Prepared<'id>
-        where
-            Self: Sized;
     }
 
     impl<'id, M: Module> Sealed<'id> for super::Cx<'id, M> {
@@ -926,22 +1023,12 @@ mod sealed {
         fn linked_config<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Config {
             self.ectx.linked(self.graph, link).config()
         }
-
-        #[inline(always)]
-        fn linked_prepared<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Prepared<'id> {
-            self.ectx.linked(self.graph, link).prepared()
-        }
     }
 
     impl<'id, M: Module> Sealed<'id> for super::CommitCx<'id, M> {
         #[inline(always)]
         fn linked_config<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Config {
             self.ectx.linked(self.graph, link).config()
-        }
-
-        #[inline(always)]
-        fn linked_prepared<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Prepared<'id> {
-            self.ectx.linked(self.graph, link).prepared()
         }
     }
 
@@ -1172,15 +1259,137 @@ impl<O: Object> ObjectLink<O> {
     }
 
     /// The linked object's prepared value for the context's worker in the
-    /// running generation, as the object's prepare step made it.
+    /// generation being committed, as the object's prepare step made it, for
+    /// the module's prepare step to read.
     ///
     /// The step made it under its own commit brand; it is read here under the
     /// module context's. What it may borrow is the object's memory, which the
-    /// generation the module context runs in holds, so it lives at least as
-    /// long as that context.
+    /// generation the module context runs in holds. The call does not read
+    /// it, it opens the handle [`Self::handle`] makes:
+    ///
+    /// ```compile_fail,E0308
+    /// # use yanet_sys::dp::{Cx, Module, Object, ObjectLink};
+    /// fn late<'id, M: Module<Config = ObjectLink<O>>, O: Object>(cx: &Cx<'id, M>) {
+    ///     let _ = cx.config().prepared(cx);
+    /// }
+    /// ```
+    ///
+    /// A call opens the value it reads to an exclusive borrow, so the
+    /// reference lives only as long as the borrow of the prepare context, and
+    /// a prepared value, which outlives it, cannot keep it:
+    ///
+    /// ```compile_fail
+    /// # use yanet_sys::dp::{CommitCx, Module, Object, ObjectLink};
+    /// fn keep<'p, M, O>(cx: &CommitCx<'p, M>) -> &'p O::Prepared<'p>
+    /// where
+    ///     M: Module<Config = ObjectLink<O>>,
+    ///     O: Object,
+    /// {
+    ///     cx.config().prepared(cx)
+    /// }
+    /// ```
+    ///
+    /// What the step copies out of it, it keeps:
+    ///
+    /// ```
+    /// # use yanet_sys::dp::{CommitCx, Module, Object, ObjectLink};
+    /// fn copy<'p, M, O>(cx: &CommitCx<'p, M>) -> O::Prepared<'p>
+    /// where
+    ///     M: Module<Config = ObjectLink<O>>,
+    ///     O: Object,
+    ///     for<'x> O::Prepared<'x>: Copy,
+    /// {
+    ///     *cx.config().prepared(cx)
+    /// }
+    /// ```
     #[inline(always)]
-    pub fn prepared<'id>(&'id self, cx: &impl ModuleCx<'id>) -> &'id O::Prepared<'id> {
-        cx.linked_prepared(self)
+    pub fn prepared<'a, 'p, M: Module>(&'p self, cx: &'a CommitCx<'p, M>) -> &'a O::Prepared<'p> {
+        cx.ectx.linked(cx.graph, self).prepared()
+    }
+
+    /// A handle on the linked object's prepared value for the context's
+    /// worker, for the module's prepared value: the handler's call opens it to
+    /// the object's opened value, with [`Cx::split`].
+    ///
+    /// The object's prepared value is one per worker, which every module
+    /// context of the worker linking the object reaches, one call at a time.
+    /// A module's prepared value that holds two handles of one object, or
+    /// another handle of a block the object's value lends, aborts the
+    /// dataplane at commit: the commit hook panics on it and cannot unwind
+    /// into C. Two links naming one object share one link index, as the
+    /// control plane links an object once per type and name: a module that
+    /// keeps a handle per link compares their indices and keeps one handle
+    /// when they are equal, or the commit aborts the dataplane. A zero-sized
+    /// prepared value lends no memory, so its handles may repeat.
+    #[inline(always)]
+    pub fn handle<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> ObjectRef<'p, O> {
+        ObjectRef {
+            prepared: cx.ectx.linked(cx.graph, self).prepared_ptr(),
+        }
+    }
+}
+
+/// A module's handle on a linked object's prepared value for the context's
+/// worker, made by [`ObjectLink::handle`] and opened by the handler's call to
+/// the object's opened value.
+///
+/// Like a slot handle, it is the one way to what it opens, so it is neither
+/// `Copy` nor `Clone`:
+///
+/// ```compile_fail,E0382
+/// # use yanet_sys::dp::{Object, ObjectRef};
+/// fn twice<O: Object>(state: ObjectRef<'_, O>) -> [ObjectRef<'_, O>; 2] {
+///     [state, state]
+/// }
+/// ```
+///
+/// Moved once, it is accepted:
+///
+/// ```
+/// # use yanet_sys::dp::{Object, ObjectRef};
+/// fn once<O: Object>(state: ObjectRef<'_, O>) -> [ObjectRef<'_, O>; 1] {
+///     [state]
+/// }
+/// ```
+pub struct ObjectRef<'p, O: Object> {
+    prepared: NonNull<O::Prepared<'p>>,
+}
+
+// SAFETY: the handle is an address and touches nothing by itself; only the
+// call opens it, on the handle's worker, whose object context the address
+// names; the object's prepared value is `Send`.
+unsafe impl<O: Object> Send for ObjectRef<'_, O> {}
+
+// SAFETY: it claims the object's prepared value, which it lends, and every
+// block that value lends.
+unsafe impl<'p, O: Object> Open for ObjectRef<'p, O> {
+    type Opened<'a>
+        = <O::Prepared<'p> as Open>::Opened<'a>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
+        // SAFETY: the object's prepared value of the call's worker, committed
+        // before the module's (attach: call, publish) and frozen since; every
+        // module context of the worker reaches it one call at a time. This
+        // call reaches it through this handle only: the commit found no other
+        // handle of it in the module's prepared value, a prepare step reads it
+        // only for as long as it borrows its context, so no prepared value
+        // keeps a reference into it, and the call borrows the handle mutably
+        // for as long.
+        unsafe { (&mut *self.prepared.as_ptr()).open() }
+    }
+
+    #[inline(always)]
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        claim(self.prepared.addr().get(), size_of::<O::Prepared<'p>>());
+        // SAFETY: the module's prepare step made the handle, and its commit
+        // reads it: the object's value of the generation being committed,
+        // written by the object's commit before the module's and reached by
+        // no worker before the generation is published (attach: call,
+        // publish).
+        unsafe { self.prepared.as_ref() }.claims(claim);
     }
 }
 

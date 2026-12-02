@@ -32,11 +32,11 @@ impl Module for Tally {
     type Prepared<'p> = TaggedCountersRef<'p, Traffic>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let by_id = cx.prepared().bind(cx);
+        let (config, by_id, _) = cx.split();
         batch.dispatch(|packet| {
             let value = Traffic::packet(packet.data().len() as u64);
             by_id.add(0, value);
-            by_id.add(cx.config().by_id.len(), value);
+            by_id.add(config.by_id.len(), value);
             by_id.add(u64::MAX, value);
             Verdict::Pass
         });

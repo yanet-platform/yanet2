@@ -11,9 +11,9 @@ builds, publishes and reads the configurations is the native Go one
 | Crate | Environment | Role |
 |-------|-------------|------|
 | `yanet-shm` | `no_std`, no `alloc` | the provenance root, relative-pointer field types, `Opaque`, `Mutex` with guard-bound access to plain shared state, the slots of an exact-match index and the `HashIndexRef` lookup, `ShmLayout` leaves (the fixed-width integers and their atomics, `isize`, and the IPv4 and IPv6 addresses of `core::net`, whose layout the build checks), the layout description the Go views are generated from |
-| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` handle bound to read and add, which also takes from a gauge and picks a value of `[T; N]` by a constant index, per-worker state (`PerWorker` slots and `PerWorkerSlice` regions, one block per worker, reached only through the `WorkerSlot` and `WorkerSlice` handles a prepare step makes through `PrepareCx` and the handler uses with its `Cx`; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
+| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge and picks a value of `[T; N]` by a constant index, per-worker state (`PerWorker` slots and `PerWorkerSlice` regions, one block per worker, reached only through the `WorkerSlot` and `WorkerSlice` handles a prepare step makes through `PrepareCx` and the handler opens with `Cx::split`; `Open`, what a call opens a prepared value to, with the commit's refusal of a value two of whose handles lend one block; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
 | `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check and the layout description |
-| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker` and `PerWorkerSlice` with their prepared `WorkerSlot` and `WorkerSlice` handles, ...) and the derive |
+| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker` and `PerWorkerSlice` with their prepared `WorkerSlot` and `WorkerSlice` handles, `ObjectRef`, `Open`, ...) and the derives `ShmLayout` and `Open` |
 | `yanet-layout` | `std`, outside the default members | the generator of the Go views of the layouts, and its binary that lists the fixture modules' roots |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
@@ -25,15 +25,16 @@ builds, publishes and reads the configurations is the native Go one
 An object type (`Object`, `export_object!`) is state the control plane builds,
 publishes by name and releases. A module configuration links it by type and
 name in an `ObjectLink` field, which the handler and the prepare step resolve
-to the object's configuration in the running generation and to the object's
-prepared value: `Object::prepare` makes it per worker context, run by the
-object type's commit hook, which `export_object!` registers only for a
-non-zero-sized value. An object's counters of its own are `ObjectCounter`
-fields, which readers find by the object's type and name and C carries over to
-an object of the same type and name that replaces it; only the object's
-prepare step resolves one, into a `CounterRef` its prepared value keeps for
-the handlers of the modules linking it. An object type ships in the plugin of a
-module that lists it,
+to the object's configuration in the running generation. The module's prepare
+step reads the object's prepared value and makes an `ObjectRef` of it, which
+the handler's call opens: `Object::prepare` makes the value per worker
+context, run by the object type's commit hook, which `export_object!`
+registers only for a non-zero-sized value. An object's counters of its own
+are `ObjectCounter` fields, which readers find by the object's type and name
+and C carries over to an object of the same type and name that replaces it;
+only the object's prepare step resolves one, into a `CounterRef` its prepared
+value keeps for the handlers of the modules linking it. An object type ships
+in the plugin of a module that lists it,
 `export_module!(name = .., module = .., objects = [<type> = <path>])`, as a C
 module's plugin carries its object types, or in a plugin of its own through
 `export_object!`: every plugin exports one `yanet_module_abi_version`.
@@ -180,10 +181,11 @@ arm64 come from `make native-layout` in a build directory configured on arm64.
 Counter layouts use typed worker-local `Cell<u64>` storage: one cell for
 `u64` and `Gauge`, packet then byte cells for `Traffic`, and recursive arrays
 in row-major order. Adds and gauge subtraction wrap. Prepared handles retain
-mapping-provenance pointers and only become shared cell views when bound to a
-worker call. Copies and overlapping direct or bound views observe the same
-worker values. Bound views stay call-branded, neither `Send` nor `Sync`, and
-preserve both unwind-safety markers. Multi-value updates are not transactional.
+mapping-provenance pointers and only become shared cell views when a worker
+call opens them. Copies and overlapping direct or bound views observe the same
+worker values. Bound views live no longer than the split's borrow of the
+call, are neither `Send` nor `Sync`, and preserve both unwind-safety markers.
+Multi-value updates are not transactional.
 Zero-length arrays retain word alignment without accessing storage. C counter
 registration rejects zero values, so zero-sized cell-view support does not make
 zero-value counters registerable.
@@ -191,7 +193,7 @@ zero-value counters registerable.
 This changes the sealed, hidden layout API: `CounterLayout::Storage: 'static`
 and safe `add(&Storage, Value)` replace unsafe `add_to(Value, *mut u64)`, and
 `read` now takes `&Storage` rather than a raw pointer. `BoundCounter`, its
-`Copy`/`Clone` impls, and `CounterRef::bind` require `T: CounterLayout`.
+`Copy`/`Clone` impls, and `CounterRef`'s `Open` require `T: CounterLayout`.
 Other configuration and prepared-handle generic domains are unchanged.
 
 ## Graph resolution
