@@ -2,6 +2,7 @@ package guest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -19,6 +20,22 @@ type ServiceManager struct {
 
 func NewServiceManager(runner commandRunner) *ServiceManager {
 	return &ServiceManager{runner: runner}
+}
+
+// WaitBoot waits until systemd has finished its initial job transaction.
+//
+// A responding guest agent can precede network filesystem mounts. Degraded
+// boot is allowed; individual services and mounts have their own checks.
+func (m *ServiceManager) WaitBoot(ctx context.Context) error {
+	result, err := m.runner.Run(ctx, "/usr/bin/systemctl", "is-system-running", "--wait")
+	state := strings.TrimSpace(string(result.Stdout))
+	if err == nil && state == "running" {
+		return nil
+	}
+	if failure, ok := errors.AsType[*ExitError](err); ok && failure.Result.ExitCode == 1 && failure.Result.Signal == 0 && state == "degraded" {
+		return nil
+	}
+	return fmt.Errorf("wait for guest boot (%s): %w", state, errors.Join(err, errors.New("systemd has not completed boot")))
 }
 
 var serviceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)

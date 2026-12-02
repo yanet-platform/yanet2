@@ -1,11 +1,74 @@
 package framework
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+// Test_VMPool_Bootstrap_WaitsForLateMounts verifies that the cached boot image
+// includes completed boot jobs even when the guest agent responds much earlier.
+func Test_VMPool_Bootstrap_WaitsForLateMounts(t *testing.T) {
+	image := os.Getenv("YANET_GUEST_LIFECYCLE_IMAGE")
+	if image == "" {
+		t.Skip("set YANET_GUEST_LIFECYCLE_IMAGE to run the real-VM boot test")
+	}
+	logger := zap.NewNop().Sugar()
+	manager, err := NewQEMUManager("late-mount-setup", image, logger)
+	require.NoError(t, err)
+	manager.ForceStop()
+	t.Cleanup(func() { require.NoError(t, manager.Stop()) })
+	_, err = manager.Start()
+	require.NoError(t, err)
+	require.NoError(t, manager.WaitForReady(time.Minute))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	require.NoError(t, manager.Services().WaitBoot(ctx))
+	cli, err := NewCLIManager(manager)
+	require.NoError(t, err)
+	_, err = cli.ExecuteCommand(`mkdir -p /etc/systemd/system/mnt-target.mount.d
+cat > /etc/systemd/system/late-mount.service <<'EOF'
+[Unit]
+After=qemu-guest-agent.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 10; touch /run/boot-jobs-complete'
+EOF
+cat > /etc/systemd/system/mnt-target.mount.d/delay.conf <<'EOF'
+[Unit]
+Requires=late-mount.service
+After=late-mount.service
+EOF
+sync`)
+	require.NoError(t, err)
+	directory := t.TempDir()
+	delayedImage := filepath.Join(directory, "delayed.qcow2")
+	require.NoError(t, manager.Guest().SaveSnapshot(ctx, func() error {
+		if _, err := manager.SendMonitorCommand("stop"); err != nil {
+			return err
+		}
+		copyError := copyFile(filepath.Join(manager.WorkDir, "overlay.qcow2"), delayedImage)
+		_, resumeError := manager.SendMonitorCommand("cont")
+		return errors.Join(copyError, resumeError)
+	}))
+	require.NoError(t, manager.Stop())
+	pool, err := NewVMPool(1, "late-mount-bootstrap", delayedImage, filepath.Join(directory, "booted.qcow2"), "", "", false, logger)
+	require.NoError(t, err)
+	pool.ForceStop()
+	t.Cleanup(func() { require.NoError(t, pool.Shutdown()) })
+	require.NoError(t, pool.StartAll())
+	framework := pool.Acquire()
+	defer pool.Release(framework)
+	_, err = framework.ExecuteCommand("test -f /run/boot-jobs-complete")
+	require.NoError(t, err, "booted snapshot was captured before initial mount jobs completed")
+}
 
 func TestConfigureTemplateSetsGuestPathsForSelectedSnapshot(t *testing.T) {
 	pool := &VMPool{

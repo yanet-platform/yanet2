@@ -25,7 +25,7 @@ type request struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// agentServer supplies the real framing and one connection per operation.
+// agentServer supplies the real framing over fresh protocol sessions.
 func agentServer(t *testing.T, handle func(request) any, beforeSync ...func()) *guest.Client {
 	t.Helper()
 	return guest.NewClient(agentSocket(t, handle, beforeSync...))

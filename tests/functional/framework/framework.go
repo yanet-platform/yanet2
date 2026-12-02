@@ -1382,13 +1382,13 @@ func (f *TestFramework) Unmount9P() error {
 	}
 	// Unmount the shares in one guest request.
 	var cmd strings.Builder
-	cmd.WriteString("umount")
+	cmd.WriteString("for path in")
 	for _, mp := range guest9PMountPoints {
 		cmd.WriteString(" " + mp)
 	}
-	cmd.WriteString(" 2>/dev/null; true")
-	if _, err := f.ExecuteCommand(cmd.String()); err != nil {
-		f.log.Debugf("batch umount returned error (may be already unmounted): %v", err)
+	cmd.WriteString(`; do if mountpoint -q "$path"; then umount "$path" || exit; fi; done`)
+	if output, err := f.ExecuteCommand(cmd.String()); err != nil {
+		return fmt.Errorf("unmount guest shares: %w: %s", err, output)
 	}
 	f.qemu.Ninepmounted.Store(false)
 	f.log.Debug("All 9P mounts unmounted")

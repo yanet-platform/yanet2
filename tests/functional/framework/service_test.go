@@ -31,6 +31,14 @@ func Test_GuestLifecycle_VM_RestoreAndRestart(t *testing.T) {
 	require.NoError(t, manager.WaitForReady(time.Minute))
 	require.NoError(t, manager.PrepareLocalStorage())
 	require.NoError(t, manager.Mount9P())
+	t.Run("busy share prevents snapshot and remains eligible for unmount", func(t *testing.T) {
+		require.NoError(t, manager.StartGuestService("hold-share", "/bin/sh", "-c", "cd /mnt/target; touch /tmp/share-held; exec sleep 60"))
+		_, err := manager.ExecuteCommand("while ! test -f /tmp/share-held; do sleep 0.01; done")
+		require.NoError(t, err)
+		require.Error(t, manager.SaveSnapshot("busy-share"))
+		require.NoError(t, manager.StopGuestService("hold-share"))
+		require.NoError(t, manager.SaveSnapshot("released-share"))
+	})
 	// Exec succeeds before application readiness fails; preserve that later log.
 	require.NoError(t, manager.StartGuestService("readiness-failure", "/bin/sh", "-c", `while ! test -f /tmp/readiness-fail; do sleep 0.01; done; head -c 20000 /dev/zero | tr '\000' x; printf 'readiness failure marker\n'; exit 7`))
 	_, err = manager.ExecuteCommand(`touch /tmp/readiness-fail; while [ "$(systemctl show yanet-test-readiness-failure.service -p SubState --value)" = running ]; do sleep 0.01; done`)
@@ -72,7 +80,36 @@ func Test_GuestLifecycle_VM_RestoreAndRestart(t *testing.T) {
 	require.NotEqual(t, previousLog, currentLog, "restart must allocate its own log")
 	require.NoError(t, manager.WaitForDatapathReady(10*time.Second))
 	require.NoError(t, manager.StartYANET(framework.DataplaneConfig(framework.DataplaneOptions{}), strings.Replace(framework.DefaultControlplaneConfig(), "0.0.0.0:8080", "127.0.0.1:8081", 1)))
-	// A bad argument must report the real binary's terminal status and own log.
+	t.Run("TLS readiness uses the guest CLI trust configuration", func(t *testing.T) {
+		_, err := manager.ExecuteCommand(`mkdir -p /tmp/readiness-tls /etc/yanet2 && cd /tmp/readiness-tls &&
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=readiness-ca -keyout ca.key -out ca.pem &&
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr &&
+printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > extensions &&
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out server.pem`)
+		require.NoError(t, err)
+		require.NoError(t, manager.WriteGuestFile("/etc/yanet2/cli.yaml", "ca: /tmp/readiness-tls/ca.pem\n"))
+		for _, listener := range []string{
+			`grpc:
+      tls:
+        endpoint: "127.0.0.1:8082"
+        key_pairs:
+          - type: file
+            config:
+              cert_file: /tmp/readiness-tls/server.pem
+              key_file: /tmp/readiness-tls/server.key`,
+			`endpoint: "127.0.0.1:8082"
+    tls:
+      key_pairs:
+        - type: file
+          config:
+            cert_file: /tmp/readiness-tls/server.pem
+            key_file: /tmp/readiness-tls/server.key`,
+		} {
+			config := strings.Replace(framework.DefaultControlplaneConfig(), `endpoint: "0.0.0.0:8080"`, listener, 1)
+			require.NoError(t, manager.StartYANET(framework.DataplaneConfig(framework.DataplaneOptions{}), config))
+		}
+	})
+	// A bad argument must preserve the real binary's terminal status.
 	err = manager.StartGuestService("bad-dataplane", "/tmp/yanet/build/dataplane/yanet-dataplane", "/missing-config")
 	// Successful exec can race immediate exit; inspect the retained state below.
 	if err != nil {

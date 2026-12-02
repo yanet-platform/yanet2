@@ -221,6 +221,12 @@ arguments should be quoted or passed through the manifest `argv` rules instead
 of interpolating untrusted input. Long-lived processes use managed systemd
 services.
 
+For a TLS-only gateway, prepare the guest's `/etc/yanet2/cli.yaml` before
+starting YANET. The readiness CLI uses its normal `ca`, `client_cert` and
+`client_key` settings; server key pairs do not configure client trust or
+identity. A harness can stage this file and the certificates in its `Prepare`
+hook, together with the gateway configuration.
+
 ## Packet APIs
 
 The default topology exposes packet interfaces `0` and `1`. Socket clients are

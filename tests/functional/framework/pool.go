@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -323,6 +324,12 @@ func (p *VMPool) bootstrapTemplate() error {
 		_ = vm0.fw.Stop()
 		return fmt.Errorf("VM0 not ready during bootstrap: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout())
+	err := vm0.manager.Services().WaitBoot(ctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("guest boot before snapshot: %w", err)
+	}
 
 	// Wait for cloud-init to finish before snapshotting. It disables the guest
 	// maintenance writers during image preparation.
@@ -334,11 +341,11 @@ func (p *VMPool) bootstrapTemplate() error {
 	// Unmount 9P so savevm can proceed (QEMU blocks savevm with VirtFS active).
 	vm0.manager.Ninepmounted.Store(true)
 	if err := vm0.fw.Unmount9P(); err != nil {
-		p.log.Warnf("Failed to unmount 9P before snapshot (non-fatal): %v", err)
+		return fmt.Errorf("unmount shares before booted snapshot: %w", err)
 	}
 
 	// Save the booted snapshot before exporting the live overlay.
-	_, err := vm0.manager.SaveBootedOverlay()
+	_, err = vm0.manager.SaveBootedOverlay()
 	if err != nil {
 		_ = vm0.fw.Stop()
 		return fmt.Errorf("failed to save booted snapshot: %w", err)

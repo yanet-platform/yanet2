@@ -1,6 +1,8 @@
 package framework
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/yanet2/tests/functional/framework/guest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
@@ -593,4 +596,86 @@ func Test_QEMUManager_SendMonitorCommand_SnapshotTimeout(t *testing.T) {
 			require.False(t, deadline.After(answered.Add(tc.timeout)), "deadline %v is longer than %v", deadline.Sub(answered), tc.timeout)
 		})
 	}
+}
+
+// delayedMonitor models storage latency while retaining the monitor protocol.
+type delayedMonitor struct {
+	net.Conn
+	Delay time.Duration
+}
+
+func (m delayedMonitor) Write(data []byte) (int, error) {
+	time.Sleep(m.Delay)
+	return m.Conn.Write(data)
+}
+
+// snapshotAgent serves synchronization, freeze and thaw on two connections.
+func snapshotAgent(t *testing.T) string {
+	t.Helper()
+	directory, err := os.MkdirTemp("/tmp", "qga-snapshot-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(directory) })
+	path := filepath.Join(directory, "agent")
+	listener, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	var tasks errgroup.Group
+	t.Cleanup(func() { cancel(); _ = listener.Close(); require.NoError(t, tasks.Wait()) })
+	tasks.Go(func() error {
+		for _, expected := range []string{"guest-fsfreeze-freeze", "guest-fsfreeze-thaw"} {
+			connection, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			err = func() error {
+				defer connection.Close()
+				stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+				defer stop()
+				var delimiter [1]byte
+				if _, err := io.ReadFull(connection, delimiter[:]); err != nil {
+					return err
+				}
+				decoder, encoder := json.NewDecoder(connection), json.NewEncoder(connection)
+				var request struct {
+					Execute   string
+					Arguments struct{ ID uint64 }
+				}
+				if err := decoder.Decode(&request); err != nil {
+					return err
+				}
+				if _, err := connection.Write([]byte{0xff}); err != nil {
+					return err
+				}
+				if err := encoder.Encode(map[string]any{"return": request.Arguments.ID}); err != nil {
+					return err
+				}
+				if err := decoder.Decode(&request); err != nil {
+					return err
+				}
+				if request.Execute != expected {
+					return errors.New("unexpected guest request: " + request.Execute)
+				}
+				return encoder.Encode(map[string]any{"return": 0})
+			}()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return path
+}
+
+// Test_QEMUManager_SaveSnapshot_SlowStoragePreservesSuccess verifies that a
+// save longer than VM readiness retains its success after filesystem cleanup.
+func Test_QEMUManager_SaveSnapshot_SlowStoragePreservesSuccess(t *testing.T) {
+	path := snapshotAgent(t)
+	synctest.Test(t, func(t *testing.T) {
+		manager := &QEMUManager{
+			guest:       guest.NewClient(path),
+			monitorConn: delayedMonitor{Conn: &scriptedMonitor{}, Delay: 3 * time.Minute},
+			log:         zap.NewNop().Sugar(),
+		}
+		require.NoError(t, manager.SaveSnapshot("slow-storage"))
+	})
 }

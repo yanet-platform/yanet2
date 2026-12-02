@@ -161,7 +161,7 @@ const (
 	// clean boot. When a pool VM's overlay contains this snapshot, Start()
 	// restores it instantly via -loadvm instead of waiting ~44s for boot.
 	BootedSnapshotName    = "booted"
-	bootedTemplateVersion = "v5"
+	bootedTemplateVersion = "v6"
 )
 
 // OverlayHasSnapshot returns true if the given qcow2 image contains a
@@ -1120,8 +1120,8 @@ func (m *QEMUManager) WaitForReady(timeout time.Duration) error {
 // thread-safe manner. This method can be called from multiple goroutines
 // without synchronization concerns.
 //
-// VM readiness indicates that the virtual machine has completed its boot
-// process and has responded through the guest-agent channel.
+// VM readiness indicates that the guest-agent channel responds. Initial
+// systemd jobs may still be running.
 //
 // Returns:
 //   - bool: True if the VM is ready for command execution, false otherwise
@@ -1221,7 +1221,7 @@ func (q *QEMUManager) SendMonitorCommand(cmd string) (string, error) {
 // restored later with RestoreSnapshot. This is the key primitive for
 // per-test state isolation.
 func (m *QEMUManager) SaveSnapshot(name string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout())
+	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout()+snapshotMonitorTimeout)
 	defer cancel()
 	return m.guest.SaveSnapshot(ctx, func() error { return m.saveSnapshot(name) })
 }
