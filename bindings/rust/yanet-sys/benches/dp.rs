@@ -1,5 +1,5 @@
 //! The cost per packet of the dataplane's counters and per-worker handles,
-//! each bound or read before the packet loop and inside it.
+//! each opened by a split of the call before the packet loop and inside it.
 //!
 //! A figure is a handler's call over 32 packets through the runtime's entry,
 //! over a context laid out as for the runtime's Miri tests, so it includes
@@ -9,6 +9,12 @@
 //! which adds the plugins' thin LTO and keeps unwinding. The module-shaped
 //! figures are the stable ones. The worker's slot and region come from a
 //! linked object.
+//!
+//! A split opens the whole prepared value: the per-packet figures build every
+//! opened handle of [`Handles`] and copy its plain field at each packet, not
+//! the one handle they use, so they are not comparable with the figures of an
+//! API that binds a single handle per packet. Those opened before the loop
+//! pay the split once per call.
 
 extern crate alloc;
 
@@ -28,9 +34,9 @@ use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
     bindings,
     dp::{
-        Batch, CommitCx, Counter, CounterLayout, CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig,
-        ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, TaggedCounter, TaggedCounters, TaggedCountersRef,
-        Traffic, Verdict, WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx, Gauge, Module,
+        Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, PerWorkerSlice,
+        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, Verdict, WorkerSlice, WorkerSlot,
     },
 };
 
@@ -203,37 +209,112 @@ struct StatePrepared<'p> {
     gauge: CounterRef<'p, Gauge>,
 }
 
+/// [`StatePrepared`] opened for a call.
+struct StateOpened<'a> {
+    slot: &'a mut u64,
+    region: &'a mut [u64],
+    gauge: BoundCounter<'a, Gauge>,
+}
+
+// SAFETY: opens and claims each field, as `#[derive(Open)]` does.
+unsafe impl Open for StatePrepared<'_> {
+    type Opened<'a>
+        = StateOpened<'a>
+    where
+        Self: 'a;
+
+    unsafe fn open<'a>(&'a mut self) -> StateOpened<'a> {
+        let Self { slot, region, gauge } = self;
+        // SAFETY: the caller's contract, for each field.
+        unsafe {
+            StateOpened {
+                slot: slot.open(),
+                region: region.open(),
+                gauge: gauge.open(),
+            }
+        }
+    }
+
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        self.slot.claims(claim);
+        self.region.claims(claim);
+        self.gauge.claims(claim);
+    }
+}
+
 /// What every module here prepares: the handles of the counters it holds and
-/// of the worker's slot and region, and twice the configuration's word.
-///
-/// The handles of the slot and the region are copies of the state object's.
+/// of the state object, whose prepared value holds the worker's slot and
+/// region, and twice the configuration's word.
 struct Handles<'p> {
     traffic: CounterRef<'p, Traffic>,
     held: CounterRef<'p>,
     parity: CounterRef<'p, [Traffic; 2]>,
     stamp: u64,
-    slot: WorkerSlot<'p, u64>,
-    region: WorkerSlice<'p, u64>,
+    state: ObjectRef<'p, State>,
     tagged_held: CounterRef<'p>,
     by_id: TaggedCountersRef<'p, Traffic>,
 }
 
+/// [`Handles`] opened for a call.
+struct HandlesOpened<'a> {
+    traffic: BoundCounter<'a, Traffic>,
+    held: BoundCounter<'a>,
+    parity: BoundCounter<'a, [Traffic; 2]>,
+    stamp: u64,
+    state: StateOpened<'a>,
+    tagged_held: BoundCounter<'a>,
+    by_id: BoundTaggedCounters<'a, Traffic>,
+}
+
+// SAFETY: opens and claims each handle, as `#[derive(Open)]` does.
+unsafe impl<'p> Open for Handles<'p> {
+    type Opened<'a>
+        = HandlesOpened<'a>
+    where
+        Self: 'a;
+
+    unsafe fn open<'a>(&'a mut self) -> HandlesOpened<'a> {
+        let Self {
+            traffic,
+            held,
+            parity,
+            stamp,
+            state,
+            tagged_held,
+            by_id,
+        } = self;
+        // SAFETY: the caller's contract, for each handle.
+        unsafe {
+            HandlesOpened {
+                traffic: traffic.open(),
+                held: held.open(),
+                parity: parity.open(),
+                stamp: *stamp,
+                state: state.open(),
+                tagged_held: tagged_held.open(),
+                by_id: by_id.open(),
+            }
+        }
+    }
+
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        self.state.claims(claim);
+    }
+}
+
 impl<'p> Handles<'p> {
-    /// Resolves the counters and copies the state object's handles of the
-    /// worker's slot and region.
+    /// Resolves the counters and makes the handle of the state object.
     fn new<M>(cx: &CommitCx<'p, M>) -> Self
     where
         M: Module<Config = Config>,
     {
         let config = cx.config();
-        let linked = config.state.prepared(cx);
         Self {
             traffic: config.traffic.resolve(cx),
             held: config.held.resolve(cx),
             parity: config.parity.resolve(cx),
             stamp: config.word * 2,
-            slot: linked.slot,
-            region: linked.region,
+            state: config.state.handle(cx),
             tagged_held: config.tagged_held.resolve(cx),
             by_id: config.by_id.resolve(cx),
         }
@@ -295,16 +376,17 @@ impl Module for WorkerRead {
     }
 }
 
-/// Adds each packet to the traffic through the handle, bound before the loop.
-struct TrafficBoundBefore;
+/// Adds each packet to the traffic through the handle, opened before the
+/// loop.
+struct TrafficOpenedBefore;
 
-impl Module for TrafficBoundBefore {
-    const NAME: &'static str = "traffic_bound_before";
+impl Module for TrafficOpenedBefore {
+    const NAME: &'static str = "traffic_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let traffic = cx.prepared().traffic.bind(cx);
+        let (_, HandlesOpened { traffic, .. }, _) = cx.split();
         batch.dispatch(|packet| {
             traffic.add(Traffic::packet(packet.data().len() as u64));
             Verdict::Pass
@@ -316,20 +398,18 @@ impl Module for TrafficBoundBefore {
     }
 }
 
-/// Adds each packet to the traffic through the handle, bound per packet.
-struct TrafficBoundPerPacket;
+/// Adds each packet to the traffic through the handle, opened by a split per
+/// packet.
+struct TrafficSplitPerPacket;
 
-impl Module for TrafficBoundPerPacket {
-    const NAME: &'static str = "traffic_bound_per_packet";
+impl Module for TrafficSplitPerPacket {
+    const NAME: &'static str = "traffic_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         batch.dispatch(|packet| {
-            cx.prepared()
-                .traffic
-                .bind(cx)
-                .add(Traffic::packet(packet.data().len() as u64));
+            cx.split().1.traffic.add(Traffic::packet(packet.data().len() as u64));
             Verdict::Pass
         });
     }
@@ -362,16 +442,16 @@ impl Module for TrafficByValue {
 }
 
 /// Adds each packet to the counter of the id its first byte selects through
-/// the handle of the counters by id, bound before the loop.
-struct ByIdBoundBefore;
+/// the handle of the counters by id, opened before the loop.
+struct ByIdOpenedBefore;
 
-impl Module for ByIdBoundBefore {
-    const NAME: &'static str = "by_id_bound_before";
+impl Module for ByIdOpenedBefore {
+    const NAME: &'static str = "by_id_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let by_id = cx.prepared().by_id.bind(cx);
+        let (_, HandlesOpened { by_id, .. }, _) = cx.split();
         batch.dispatch(|packet| {
             let id = packet.data().first().map_or(0, |&byte| u64::from(byte) % BY_ID);
             by_id.add(id, Traffic::packet(packet.data().len() as u64));
@@ -385,21 +465,18 @@ impl Module for ByIdBoundBefore {
 }
 
 /// Adds each packet to the counter of the id its first byte selects through
-/// the handle of the counters by id, bound per packet.
-struct ByIdBoundPerPacket;
+/// the handle of the counters by id, opened by a split per packet.
+struct ByIdSplitPerPacket;
 
-impl Module for ByIdBoundPerPacket {
-    const NAME: &'static str = "by_id_bound_per_packet";
+impl Module for ByIdSplitPerPacket {
+    const NAME: &'static str = "by_id_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         batch.dispatch(|packet| {
             let id = packet.data().first().map_or(0, |&byte| u64::from(byte) % BY_ID);
-            cx.prepared()
-                .by_id
-                .bind(cx)
-                .add(id, Traffic::packet(packet.data().len() as u64));
+            cx.split().1.by_id.add(id, Traffic::packet(packet.data().len() as u64));
             Verdict::Pass
         });
     }
@@ -409,19 +486,18 @@ impl Module for ByIdBoundPerPacket {
     }
 }
 
-/// Counts each packet in the worker's slot through the handle, read from the
-/// prepared value per packet.
-struct SlotReadInLoop;
+/// Counts each packet in the worker's slot through the handle, opened by a
+/// split per packet.
+struct SlotSplitPerPacket;
 
-impl Module for SlotReadInLoop {
-    const NAME: &'static str = "slot_read_in_loop";
+impl Module for SlotSplitPerPacket {
+    const NAME: &'static str = "slot_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let prepared = cx.prepared();
         batch.dispatch(|_| {
-            *prepared.slot.get_mut(cx) += 1;
+            *cx.split().1.state.slot += 1;
             Verdict::Pass
         });
     }
@@ -431,19 +507,20 @@ impl Module for SlotReadInLoop {
     }
 }
 
-/// Counts each packet in the worker's slot through the handle, copied before
+/// Counts each packet in the worker's slot through the handle, opened before
 /// the loop.
-struct SlotCopiedBefore;
+struct SlotOpenedBefore;
 
-impl Module for SlotCopiedBefore {
-    const NAME: &'static str = "slot_copied_before";
+impl Module for SlotOpenedBefore {
+    const NAME: &'static str = "slot_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let slot = cx.prepared().slot;
+        let (_, HandlesOpened { state, .. }, _) = cx.split();
+        let slot = state.slot;
         batch.dispatch(|_| {
-            *slot.get_mut(cx) += 1;
+            *slot += 1;
             Verdict::Pass
         });
     }
@@ -454,19 +531,19 @@ impl Module for SlotCopiedBefore {
 }
 
 /// Counts each packet in the value of the worker's region its first byte
-/// selects, through the handle, read from the prepared value per packet.
-struct RegionReadInLoop;
+/// selects, through the handle, opened by a split per packet.
+struct RegionSplitPerPacket;
 
-impl Module for RegionReadInLoop {
-    const NAME: &'static str = "region_read_in_loop";
+impl Module for RegionSplitPerPacket {
+    const NAME: &'static str = "region_split_per_packet";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let prepared = cx.prepared();
         batch.dispatch(|packet| {
+            let region = cx.split().1.state.region;
             let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
-            if let Some(value) = prepared.region.get_mut(cx).get_mut(idx) {
+            if let Some(value) = region.get_mut(idx) {
                 *value += 1;
             }
             Verdict::Pass
@@ -479,19 +556,20 @@ impl Module for RegionReadInLoop {
 }
 
 /// Counts each packet in the value of the worker's region its first byte
-/// selects, through the handle, copied before the loop.
-struct RegionCopiedBefore;
+/// selects, through the handle, opened before the loop.
+struct RegionOpenedBefore;
 
-impl Module for RegionCopiedBefore {
-    const NAME: &'static str = "region_copied_before";
+impl Module for RegionOpenedBefore {
+    const NAME: &'static str = "region_opened_before";
     type Config = Config;
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let region = cx.prepared().region;
+        let (_, HandlesOpened { state, .. }, _) = cx.split();
+        let region = state.region;
         batch.dispatch(|packet| {
             let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % LEN);
-            if let Some(value) = region.get_mut(cx).get_mut(idx) {
+            if let Some(value) = region.get_mut(idx) {
                 *value += 1;
             }
             Verdict::Pass
@@ -526,13 +604,21 @@ impl Module for Tally {
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let config = cx.config();
-        let prepared = cx.prepared();
-        let held = prepared.held.bind(cx);
-        let parity = prepared.parity.bind(cx);
-        let tagged_held = prepared.tagged_held.bind(cx);
-        let by_id = prepared.by_id.bind(cx);
-        let pass = prepared.stamp == 14;
+        let (
+            config,
+            HandlesOpened {
+                held,
+                parity,
+                stamp,
+                state,
+                tagged_held,
+                by_id,
+                ..
+            },
+            cx,
+        ) = cx.split();
+        let slot = state.slot;
+        let pass = stamp == 14;
         batch.dispatch(|packet| {
             if let Some(byte) = packet.data().first() {
                 config.by_value[usize::from(byte % 3)].add(cx, 1);
@@ -548,10 +634,8 @@ impl Module for Tally {
             held.add(2);
             tagged_held.add(3);
             config.traffic.add(cx, Traffic::packet(packet.data().len() as u64));
-            let count = prepared.slot.get_mut(cx);
-            *count += 1;
-            let count = *count;
-            config.running.add(cx, count);
+            *slot += 1;
+            config.running.add(cx, *slot);
             if pass { Verdict::Pass } else { Verdict::Drop }
         });
     }
@@ -577,21 +661,15 @@ impl Module for Stash {
     type Prepared<'p> = Handles<'p>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let linked = cx.config().state.prepared(cx);
-        let seen = &cx.config().seen;
-        let filled = &cx.config().filled;
-        let gauge = linked.gauge.bind(cx);
+        let (config, HandlesOpened { state, .. }, cx) = cx.split();
+        let StateOpened { slot, region, gauge } = state;
+        let seen = &config.seen;
+        let filled = &config.filled;
         batch.dispatch(|packet| {
-            let count = linked.slot.get_mut(cx);
-            *count += 1;
-            let count = *count;
-            seen.add(cx, count);
-            let region = linked.region;
-            region
-                .get_mut(cx)
-                .iter_mut()
-                .for_each(|value| *value = value.wrapping_add(1));
-            filled.add(cx, region.get(cx).iter().copied().fold(0, u64::wrapping_add));
+            *slot += 1;
+            seen.add(cx, *slot);
+            region.iter_mut().for_each(|value| *value = value.wrapping_add(1));
+            filled.add(cx, region.iter().copied().fold(0, u64::wrapping_add));
             match packet.data().first() {
                 Some(byte) if byte % 2 == 0 => gauge.add(1),
                 Some(..) if gauge.get() != 0 => gauge.sub(1),
@@ -691,6 +769,14 @@ fn link_state(arena: &'static BlockArena, context: &mut bindings::module_ectx) {
         commit_object::<State>(arena, object_ectx, object);
         write(arena, links, link);
     }
+    // SAFETY: the object's commit entry wrote its prepared value, which
+    // nothing borrows until a call opens it.
+    let prepared = unsafe { &*root.ptr::<StatePrepared<'static>>(object_prepared) };
+    assert_eq!(
+        LEN,
+        prepared.region.len(),
+        "the layout gives the worker no region of all its values"
+    );
     context.object_link_count = 1;
     context.abs_object_links = root.ptr(links);
 }
@@ -739,11 +825,6 @@ where
     // module redirects a packet.
     let mut ectx = unsafe { Ectx::<M>::on_worker(WORKER, &WORDS, |arena, _, context| lay_out(arena, context)) };
     ectx.set_time(1_234_567);
-    assert_eq!(
-        LEN,
-        ectx.prepared().region.len(),
-        "the layout gives the worker no region of all its values"
-    );
     ectx
 }
 
@@ -779,20 +860,20 @@ fn harness(c: &mut Criterion) {
 
 fn counters(c: &mut Criterion) {
     let mut group = per_packet(c, "counter");
-    handler::<TrafficBoundBefore>(&mut group);
-    handler::<TrafficBoundPerPacket>(&mut group);
+    handler::<TrafficOpenedBefore>(&mut group);
+    handler::<TrafficSplitPerPacket>(&mut group);
     handler::<TrafficByValue>(&mut group);
-    handler::<ByIdBoundBefore>(&mut group);
-    handler::<ByIdBoundPerPacket>(&mut group);
+    handler::<ByIdOpenedBefore>(&mut group);
+    handler::<ByIdSplitPerPacket>(&mut group);
     group.finish();
 }
 
 fn per_worker(c: &mut Criterion) {
     let mut group = per_packet(c, "per_worker");
-    handler::<SlotReadInLoop>(&mut group);
-    handler::<SlotCopiedBefore>(&mut group);
-    handler::<RegionReadInLoop>(&mut group);
-    handler::<RegionCopiedBefore>(&mut group);
+    handler::<SlotSplitPerPacket>(&mut group);
+    handler::<SlotOpenedBefore>(&mut group);
+    handler::<RegionSplitPerPacket>(&mut group);
+    handler::<RegionOpenedBefore>(&mut group);
     group.finish();
 }
 

@@ -65,7 +65,7 @@ pub(super) struct ModuleCall<'id, M: Module> {
     pub front: &'id mut PacketFront,
     pub worker: WorkerRef<'id>,
     pub config: &'id M::Config,
-    pub prepared: &'id M::Prepared<'id>,
+    pub prepared: NonNull<M::Prepared<'id>>,
 }
 
 impl<'id, M: Module> ModuleCall<'id, M> {
@@ -100,15 +100,17 @@ impl<'id, M: Module> ModuleCall<'id, M> {
         // SAFETY: attach: binding, frozen. The opaque header and frozen body
         // belong to M. Derive from the raw root, not the narrow ectx reference.
         let config = unsafe { (*root.ptr::<ModuleConfig<M::Config>>(context.abs_cp_module.addr())).body() };
-        let prepared: *mut M::Prepared<'id> = if size_of::<M::Prepared<'id>>() == 0 {
-            NonNull::dangling().as_ptr()
+        let prepared = if size_of::<M::Prepared<'id>>() == 0 {
+            NonNull::dangling()
         } else {
-            root.ptr(context.abs_module_prepared.addr())
+            let prepared = root.ptr::<M::Prepared<'id>>(context.abs_module_prepared.addr());
+            debug_assert!(prepared.is_aligned(), "misaligned prepared buffer");
+            // SAFETY: attach: call, publish, align. The commit initialized
+            // this worker's buffer, allocated, frozen for the call and
+            // borrowed only by the call's split. A ZST needs only an aligned
+            // address.
+            unsafe { NonNull::new_unchecked(prepared) }
         };
-        debug_assert!(prepared.is_aligned(), "misaligned prepared buffer");
-        // SAFETY: attach: publish, align. The commit initialized this worker's
-        // buffer, frozen for the call. A ZST needs only an aligned address.
-        let prepared = unsafe { &*prepared };
         Self {
             graph,
             ectx,
@@ -461,19 +463,20 @@ impl<'id, O: Object> LinkedObject<'id, O> {
         }
     }
 
+    /// The address of the linked object's prepared value, dangling for a
+    /// zero-sized one.
     #[inline(always)]
-    pub fn prepared(&self) -> &'id O::Prepared<'id> {
-        let prepared = if size_of::<O::Prepared<'id>>() == 0 {
-            NonNull::dangling().as_ptr()
-        } else {
-            let ObjectEctx(ectx) = self.ectx();
-            let raw = ectx.abs_object_prepared;
-            debug_assert!(!raw.is_null(), "no prepared buffer of an object that declares one");
-            self.graph.root().ptr(raw.addr())
-        };
-        // SAFETY: attach: binding, publish, align. The linked object's commit
-        // precedes this module's pass. A ZST needs only an aligned address.
-        unsafe { &*prepared }
+    pub fn prepared_ptr(&self) -> NonNull<O::Prepared<'id>> {
+        if size_of::<O::Prepared<'id>>() == 0 {
+            return NonNull::dangling();
+        }
+        let ObjectEctx(ectx) = self.ectx();
+        let raw = ectx.abs_object_prepared;
+        debug_assert!(!raw.is_null(), "no prepared buffer of an object that declares one");
+        let prepared = self.graph.root().ptr::<O::Prepared<'id>>(raw.addr());
+        // SAFETY: attach: call. C allocates the buffer of an object that
+        // declares a prepared value, not at address zero.
+        unsafe { NonNull::new_unchecked(prepared) }
     }
 }
 

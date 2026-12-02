@@ -75,6 +75,18 @@ yanet_sys_dp_object_new(
 	uint64_t prepared_size
 );
 
+// Logs at the error level, through the dataplane's logger, that the commit
+// of a context of the named module or object type refuses its prepared value,
+// two of whose handles lend one block of worker memory.
+//
+// The kind is a terminated "module" or "object type"; the name needs no
+// terminator. A plugin imports the logger from the dataplane that loads it;
+// a binary without one, such as a test, links and logs nothing.
+YANET_SYS_HIDDEN void
+yanet_sys_dp_log_claim_overlap(
+	const char *kind, const char *name, size_t name_len
+);
+
 // Index of the worker whose execution context holds the module context, for
 // its commit handler, which is not told its worker.
 //

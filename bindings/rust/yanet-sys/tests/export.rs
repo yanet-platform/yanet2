@@ -17,12 +17,12 @@ struct Exported;
 impl Module for Exported {
     const NAME: &'static str = "exported";
     type Config = u64;
-    type Prepared<'p> = u64;
+    type Prepared<'p> = &'p u64;
     fn handle(_: &mut Cx<'_, Self>, batch: &mut Batch<'_>) {
         batch.dispatch(|_| Verdict::Pass);
     }
-    fn prepare(_: &CommitCx<'_, Self>) -> u64 {
-        0
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> &'p u64 {
+        cx.config()
     }
 }
 

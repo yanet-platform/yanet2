@@ -59,12 +59,16 @@
 //!   writes only `Opaque` bytes and atomics of configurations. Shared mutex
 //!   payloads change only through a live lock guard. The SDK also allows
 //!   per-worker state: a worker's handler writes its own slot or region,
-//!   through the handle in its prepared value, and no reference covers the slot
-//!   or region but the shared or exclusive borrows the handler takes through
-//!   that handle, never both kinds at once. No context reassignment overlaps a
-//!   callback, even an idempotent pass. Prepared output is separately
-//!   allocated, written before publication and never borrowed as an initialized
-//!   value by its own prepare callback.
+//!   through the handle in its prepared value, which only the handler's call
+//!   opens. The commit compares the handles of one prepared value with each
+//!   other and refuses a value two of whose handles lend one block, which
+//!   aborts the dataplane, so no two borrows a call takes through its handles
+//!   overlap. That check does not prove that no shared reference the
+//!   configuration or the call's context reaches, such as a shared-memory slice
+//!   or box, covers a slot or region a handle lends. No context reassignment
+//!   overlaps a callback, even an idempotent pass. Prepared output is
+//!   separately allocated, written before publication and never borrowed as an
+//!   initialized value by its own prepare callback.
 //! - **publish**: C publishes a generation with a release store, workers load
 //!   it with acquire, and the commit pass (with the prepare step) completes
 //!   before the worker's first handler call of that generation. Besides a
@@ -107,6 +111,7 @@ pub mod cx;
 pub mod fields;
 pub mod module;
 pub mod object;
+mod open;
 mod rt;
 
 pub use attach::{PhysicalPort, Rss};
@@ -114,7 +119,8 @@ pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
 pub use cx::{
-    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, PrepareCx, TaggedCountersRef,
+    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
+    TaggedCountersRef,
 };
 pub use fields::{
     Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, TaggedCounter,
@@ -122,13 +128,19 @@ pub use fields::{
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
+pub use open::{Open, View};
 
 /// Items the export macros name; not part of the API.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
         bindings,
-        dp::rt::{ABI_VERSION, module_hooks, new_module, new_object, object_hook},
+        dp::{
+            open::ClaimOverlap,
+            rt::{
+                ABI_VERSION, module_hooks, new_module, new_object, object_hook, try_commit_module, try_commit_object,
+            },
+        },
     };
 
     /// Fails const evaluation when a module cannot be exported: its name does
