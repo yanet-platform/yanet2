@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
 // Memory sizes for the ACL functional harness.
@@ -1124,6 +1126,120 @@ func TestACL_IPv6_ICMP(t *testing.T) {
 	require.Empty(t, result.Drop)
 
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "test"), "acl_action_allow", 1)
+}
+
+// newACLEthernetPacket builds an Ethernet frame with computed checksums.
+func newACLEthernetPacket(t *testing.T, builders ...framework.LayerBuilder) gopacket.Packet {
+	t.Helper()
+	packet, err := framework.NewPacket(nil, append([]framework.LayerBuilder{framework.Ether()}, builders...)...)
+	require.NoError(t, err)
+	return packet
+}
+
+// Test_ACL_ICMPTypesPerProtocol verifies that a dual-stack ALLOW before DENY
+// matches each exact or wildcard ICMP type only for its own protocol.
+func Test_ACL_ICMPTypesPerProtocol(t *testing.T) {
+	client4, server4 := "192.0.2.1", "198.51.100.1"
+	datagram := newACLEthernetPacket(
+		t,
+		framework.IPv4(framework.IPSrc(client4), framework.IPDst(server4)),
+		framework.UDP(framework.UDPSport(1024), framework.UDPDport(9000)), framework.Raw([]byte("acl-quoted-datagram")),
+	)
+	unreachable4 := newACLEthernetPacket(
+		t,
+		framework.IPv4(framework.IPSrc(server4), framework.IPDst(client4)),
+		framework.ICMP(framework.ICMPTypeCode(layers.ICMPv4TypeDestinationUnreachable, layers.ICMPv4CodePort)),
+		framework.Raw(datagram.LinkLayer().LayerPayload()),
+	).Data()
+	echo4 := multibatchPacket(t, kindICMP4Allow, 0).Data()
+	ipv6 := framework.IPv6(framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2"), framework.IPv6HopLimit(1))
+	echo6 := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoRequest())
+	reply6 := newACLEthernetPacket(t, ipv6, framework.ICMPv6EchoReply()).Data()
+	router := framework.IPv6(framework.IPv6Src("2001:db8::3"), framework.IPv6Dst("2001:db8::1"))
+	// Time Exceeded carries four reserved bytes followed by the invoking IPv6 packet.
+	timeExceeded6 := newACLEthernetPacket(
+		t, router, framework.ICMPv6TimeExceeded(),
+		framework.Raw(make([]byte, 4)), framework.Raw(echo6.LinkLayer().LayerPayload()),
+	).Data()
+
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+	deny := deny4Rule(any4, any4, nil)
+	deny.Src6s, deny.Dst6s = any6, any6
+	unreachable := filter.ExactSubtype(layers.ICMPv4TypeDestinationUnreachable)
+	echoRequest := filter.ExactSubtype(layers.ICMPv6TypeEchoRequest)
+	for _, tc := range []struct {
+		Name         string
+		ICMP4, ICMP6 filter.Subtype
+		Output, Drop [][]byte
+	}{
+		{
+			Name:   "exact types before deny",
+			ICMP4:  unreachable,
+			ICMP6:  echoRequest,
+			Output: [][]byte{unreachable4, echo6.Data()},
+			Drop:   [][]byte{timeExceeded6, reply6},
+		},
+		{"any ICMPv4 type", filter.AnySubtype(), echoRequest, [][]byte{echo4}, [][]byte{timeExceeded6}},
+		{"any ICMPv6 type", unreachable, filter.AnySubtype(), [][]byte{timeExceeded6}, [][]byte{echo4}},
+	} {
+		t.Run(tc.Name, func(t *testing.T) {
+			allow := deny
+			allow.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionAllow}}
+			allow.ProtoRanges = filter.ProtoRanges{
+				filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), tc.ICMP4),
+				filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), tc.ICMP6),
+			}
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "test", []aclshm.ACLRule{allow, deny})
+			wireACLPipeline(t, harness, agent, "port0", "test")
+			result, err := harness.HandleFramesOnDevice(0, 0, slices.Concat(tc.Output, tc.Drop)...)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.Output, result.Output)
+			require.ElementsMatch(t, tc.Drop, result.Drop)
+			requireModuleCounterPackets(t, harness, aclCounterPath("port0", "test"), "acl_action_deny", uint64(len(tc.Drop)))
+		})
+	}
+}
+
+// Test_ACL_ICMPTypeChecksRequireMatchingIPFamily verifies that an ICMP type
+// rule applies to the matching IP family and other packets use the plain rule.
+func Test_ACL_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
+	any4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	any6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+	allow := allow4Rule(any4, any4, nil)
+	allow.Src6s, allow.Dst6s = any6, any6
+	deny := allow
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	// Either type lookup would select the deny rule for both test types.
+	typeRange := filter.RangeSubtype(layers.ICMPv4TypeEchoRequest, layers.ICMPv6TypeEchoRequest)
+	deny.ProtoRanges = filter.ProtoRanges{
+		filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), typeRange),
+		filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), typeRange),
+	}
+
+	ipv4 := []framework.IPv4Option{framework.IPSrc("192.0.2.1"), framework.IPDst("198.51.100.1")}
+	ipv6 := []framework.IPv6Option{framework.IPv6Src("2001:db8::1"), framework.IPv6Dst("2001:db8::2")}
+	echo4 := newACLEthernetPacket(t, framework.IPv4(ipv4...), framework.ICMP())
+	echo6 := newACLEthernetPacket(t, framework.IPv6(ipv6...), framework.ICMPv6EchoRequest())
+	// Keep the type bytes identical so the verdict depends on the protocol numbers.
+	ipv4WithICMPv6 := newACLEthernetPacket(
+		t, framework.IPv4(append(ipv4, framework.IPProto(layers.IPProtocolICMPv6))...),
+		framework.Raw(echo4.NetworkLayer().LayerPayload()),
+	).Data()
+	ipv6WithICMPv4 := newACLEthernetPacket(
+		t, framework.IPv6(append(ipv6, framework.IPv6NextHeader(layers.IPProtocolICMPv4))...),
+		framework.Raw(echo6.NetworkLayer().LayerPayload()),
+	).Data()
+
+	harness, agent, backend := setupACLHarness(t, []string{"port0"})
+	applyACLRules(t, backend, "test", []aclshm.ACLRule{deny, allow})
+	wireACLPipeline(t, harness, agent, "port0", "test")
+	result, err := harness.HandleFramesOnDevice(0, 0, ipv4WithICMPv6, echo4.Data(), ipv6WithICMPv4, echo6.Data())
+	require.NoError(t, err)
+	require.ElementsMatch(t, [][]byte{ipv4WithICMPv6, ipv6WithICMPv4}, result.Output)
+	require.ElementsMatch(t, [][]byte{echo4.Data(), echo6.Data()}, result.Drop)
+	requireModuleCounterPackets(t, harness, aclCounterPath("port0", "test"), "acl_action_deny", 2)
 }
 
 // TestACL_Overlapping_RulePriority verifies that when multiple rules match a
