@@ -55,13 +55,18 @@
 //! the handler reads and writes for its own worker only, through the
 //! [`WorkerSlot`] handle its prepare step keeps: a [`PrepareCx`], of a module
 //! or an object, makes the handle of its worker's slot, and only the handler's
-//! call uses it. The slots live as long as the
+//! call opens it, with [`Cx::split`], which opens the whole prepared value to
+//! the module's view: a struct of the call's lifetime, `#[derive(Open)]`,
+//! whose `&'cx mut` fields are the worker's memory and whose other fields are
+//! read or copied. The runtime refuses at
+//! commit a prepared value two of whose handles lend one block. The slots live
+//! as long as the
 //! configuration: one rebuilt on an update starts them again from that value;
 //! an object's slots outlive the modules linking it. State too large for one
 //! block of [`PerWorker`] slots, which all workers share, such as a flow
 //! table, is a [`PerWorkerSlice`] field: a region of values per worker, each
 //! its own block, built from one value repeated over a length chosen at build
-//! time, which the handler borrows in place through the [`WorkerSlice`] handle
+//! time, which the handler opens in place through the [`WorkerSlice`] handle
 //! its prepare step keeps.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
@@ -69,13 +74,16 @@
 //! [`ObjectCounter`] fields its prepare step resolves, published by name
 //! before a module links it and released once no generation holds it. A
 //! module configuration links it by type and name in an [`ObjectLink`] field,
-//! which the handler resolves to the object's configuration and to the value
-//! the object's prepare step made for the worker:
+//! which the handler resolves to the object's configuration, and which the
+//! module's prepare step makes an [`ObjectRef`] of, which the call opens to
+//! the value the object's prepare step made for the worker:
 //!
 //! ```
 //! use core::sync::atomic::{AtomicU64, Ordering};
 //!
-//! use yanet_sdk::{Cx, Module, Object, ObjectCommitCx, ObjectLink, ShmLayout, ShmSlice};
+//! use yanet_sdk::{
+//!     Cx, Module, Object, ObjectCommitCx, ObjectLink, ObjectRef, Open, ShmLayout, ShmSlice,
+//! };
 //!
 //! #[derive(ShmLayout)]
 //! #[repr(C)]
@@ -85,13 +93,20 @@
 //!
 //! struct State;
 //!
+//! #[derive(Open)]
+//! struct StateView<'cx> {
+//!     slots: &'cx [AtomicU64],
+//! }
+//!
 //! impl Object for State {
 //!     const TYPE: &'static str = "state";
 //!     type Config = StateConfig;
-//!     type Prepared<'p> = u64;
+//!     type Prepared<'p> = StateViewPrepared<'p>;
 //!
-//!     fn prepare(cx: &ObjectCommitCx<'_, Self>) -> u64 {
-//!         cx.config().slots.as_slice(cx).len() as u64
+//!     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> StateViewPrepared<'p> {
+//!         StateViewPrepared {
+//!             slots: cx.config().slots.as_slice(cx),
+//!         }
 //!     }
 //! }
 //!
@@ -101,10 +116,13 @@
 //!     state: ObjectLink<State>,
 //! }
 //!
-//! fn touch<'id, M: Module<Config = Config>>(cx: &Cx<'id, M>) {
-//!     let link = &cx.config().state;
-//!     if let Some(slot) = link.get(cx).slots.as_slice(cx).first() {
-//!         slot.fetch_add(*link.prepared(cx), Ordering::Relaxed);
+//! fn touch<'id, M>(cx: &mut Cx<'id, M>)
+//! where
+//!     M: Module<Config = Config, Prepared<'id> = ObjectRef<'id, State>>,
+//! {
+//!     let (_, state, _) = cx.split();
+//!     if let Some(slot) = state.slots.first() {
+//!         slot.fetch_add(state.slots.len() as u64, Ordering::Relaxed);
 //!     }
 //! }
 //! ```
@@ -114,7 +132,7 @@
 
 /// Packet header views, the `yanet-packet` crate.
 pub use yanet_packet as packet;
-pub use yanet_sdk_derive::ShmLayout;
+pub use yanet_sdk_derive::{Open, ShmLayout};
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
     layout,
@@ -130,18 +148,19 @@ pub use yanet_sys::{
         lpm::{Lpm4, Lpm6, LpmKey},
     },
     dp::{
-        Batch, BoundCounter, CommitCx, Counter, CounterLayout, CounterRef, Cx, Device, DeviceRef, Gauge, Module,
-        ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, OuterDscp, Packet, PacketMeta,
-        PacketView, ParseError, PerWorker, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
-        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx, Device, DeviceRef,
+        Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, Open,
+        OuterDscp, Packet, PacketMeta, PacketView, ParseError, PerWorker, PerWorkerSlice, PhysicalPort, PrepareCx,
+        ResizeError, Rss, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerSlice,
+        WorkerSlot,
     },
 };
 
 /// Everything a module crate usually imports.
 pub mod prelude {
     pub use crate::{
-        Batch, Counter, CounterRef, Cx, Device, Module, Packet, PerWorker, PerWorkerSlice, PrepareCx, ShmBox,
-        ShmLayout, ShmSlice, Traffic, Verdict, WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker, PerWorkerSlice,
+        PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerSlice, WorkerSlot,
     };
 }
 
@@ -152,6 +171,7 @@ pub mod __private {
         layout::{Field as LayoutField, Kind as LayoutKind, Node as LayoutNode, Variant as LayoutVariant},
         shm::{MAX_ALIGN, ShmLayout},
     };
+    pub use yanet_sys::dp::{ObjectRef, Open, View};
 }
 
 /// Doc tests that pin what a configuration refuses, with the compile error

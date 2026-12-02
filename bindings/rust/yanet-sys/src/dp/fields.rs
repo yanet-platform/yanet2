@@ -5,11 +5,7 @@ use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
 use yanet_shm::{layout::Param, rel::RelPtr, root::ShmRoot, shm::ShmLayout};
 
-use crate::dp::{
-    cx::{Cx, PrepareCx},
-    module::Module,
-    object::Object,
-};
+use crate::dp::{cx::PrepareCx, object::Object, open::Open};
 
 /// Per-worker counter of the module, registered by the control plane as a C
 /// counter of as many values as its layout `T` holds.
@@ -149,7 +145,7 @@ const _: () = assert!(size_of::<TaggedCounters>() == 2 * size_of::<u64>());
 /// linking it, and C carries their values by name over to an object of the
 /// same type and name that replaces this one. Only the object's prepare step
 /// resolves the counter, into a [`CounterRef`] its prepared value keeps: the
-/// handler of a module linking the object binds that handle to add, and to
+/// handler of a module linking the object opens that handle to add, and to
 /// take from a [`Gauge`], but adds to no object's counter by id:
 ///
 /// ```compile_fail,E0599
@@ -303,7 +299,7 @@ impl CounterLayout for Traffic {
 ///     type Config = Counter<Gauge>;
 ///     type Prepared<'p> = CounterRef<'p, Gauge>;
 ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-///         let held = cx.prepared().bind(cx);
+///         let (_, held, _) = cx.split();
 ///         batch.dispatch(|packet| {
 ///             if !packet.data().is_empty() {
 ///                 held.add(1);
@@ -486,11 +482,12 @@ const fn line_start<T>(block: usize) -> usize {
 
 /// One value of `T` per dataplane worker; the control plane builds every slot
 /// from one initial value, a prepare step makes the handle of its worker's slot
-/// with [`Self::handle`], and the handler reads and writes the slot through it.
+/// with [`Self::handle`], and the handler's call opens the handle to the slot.
 ///
-/// The handler borrows its slot in place, shared to read and exclusive to
-/// write, while its call context is borrowed the same way, so no reference to
-/// a slot outlives the handler call. A prepare step makes each handle for its
+/// The handler borrows its slot in place for as long as its call borrows the
+/// prepared value, so no reference to a slot outlives the handler call. A
+/// prepared value holds at most one handle of a slot, which the runtime checks
+/// when it commits the value. A prepare step makes each handle for its
 /// own worker's slot, so a worker never aliases another's slot. A slot holds
 /// only plain values: a value that owns a block, names a registry entry or
 /// embeds a C object is not `Copy`, so it cannot be a slot.
@@ -548,8 +545,7 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     }
 
     /// A handle on the slot of the prepare context's worker, for its prepared
-    /// value: the only way to a slot, which the handler reads and writes
-    /// through it.
+    /// value: the only way to a slot, which the handler's call opens.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
@@ -559,8 +555,8 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     ///     type Config = PerWorker<u64>;
     ///     type Prepared<'p> = WorkerSlot<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         let seen = *cx.prepared();
-    ///         *seen.get_mut(cx) += 1;
+    ///         let (_, seen, _) = cx.split();
+    ///         *seen += 1;
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
     ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlot<'p, u64> {
@@ -605,44 +601,67 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 }
 
 /// The slot of one worker of a [`PerWorker`], made by that worker's prepare
-/// step and kept in its prepared value; the handler borrows the slot through
-/// it with its call context, shared to read and exclusive to write.
+/// step and kept in its prepared value; the handler's call opens it to the
+/// slot itself, `&mut T`, with [`Cx::split`](crate::dp::Cx::split).
 ///
-/// The call context is a branded token of the call and the handle a cell it
-/// owns, as in `GhostCell` or `qcell`: every access to a slot needs the
-/// context, so a shared borrow of the context lends the slot shared and a
-/// mutable one lends it exclusive. A small value is copied out of a shared
-/// borrow.
+/// A prepare step makes and stores the handle but cannot open it, since it
+/// runs while the worker may still run the previous generation, which shares
+/// the slot; only the call opens it:
 ///
-/// Only the handler's call context of the same brand reaches the slot: the
-/// one whose prepared value, or linked object's prepared value, the handle
-/// was read from. A prepare step makes and stores the handle but cannot use
-/// it, since it runs while the worker may still run the previous generation,
-/// which shares the slot:
-///
-/// ```compile_fail,E0308
-/// # use yanet_sys::dp::{CommitCx, Module, PerWorker};
-/// fn early<'p, M: Module<Config = PerWorker<u64>>>(cx: &CommitCx<'p, M>) -> u64 {
-///     *cx.config().handle(cx).get(cx)
+/// ```compile_fail,E0133
+/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorker};
+/// fn early<'p, M: Module<Config = PerWorker<u64>>>(cx: &CommitCx<'p, M>) {
+///     *cx.config().handle(cx).open() += 1;
 /// }
 /// ```
 ///
-/// The handler uses the handle of its prepared value:
+/// The handler opens the handle of its prepared value:
 ///
 /// ```
-/// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-/// fn count<'id, M>(cx: &Cx<'id, M>) -> u64
-/// where
-///     M: Module<Prepared<'id> = WorkerSlot<'id, u64>>,
-/// {
-///     *cx.prepared().get(cx)
+/// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlot};
+/// struct Mine;
+/// impl Module for Mine {
+///     const NAME: &'static str = "mine";
+///     type Config = PerWorker<u64>;
+///     type Prepared<'p> = WorkerSlot<'p, u64>;
+///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+///         let (_, seen, _) = cx.split();
+///         batch.dispatch(|_| {
+///             *seen += 1;
+///             Verdict::Pass
+///         });
+///     }
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerSlot<'p, u64> {
+///         cx.config().handle(cx)
+///     }
 /// }
 /// ```
 ///
-/// Copies and moves are harmless for the same reason, so the handle is `Copy`
-/// and, for a `Send` value, `Send`, as the prepared value travels from the
-/// assigner thread to its worker. It has no `Debug`: it holds only an address,
-/// and its value is read only in the call.
+/// A handle is the one way to its slot, so it is neither `Copy` nor `Clone`:
+///
+/// ```compile_fail,E0382
+/// # use yanet_sys::dp::WorkerSlot;
+/// fn twice(seen: WorkerSlot<'_, u64>) -> [WorkerSlot<'_, u64>; 2] {
+///     [seen, seen]
+/// }
+/// ```
+///
+/// Moved once, it is accepted:
+///
+/// ```
+/// # use yanet_sys::dp::WorkerSlot;
+/// fn once(seen: WorkerSlot<'_, u64>) -> [WorkerSlot<'_, u64>; 1] {
+///     [seen]
+/// }
+/// ```
+///
+/// Two handles of one slot, which a prepare step makes by resolving one field
+/// twice or one object's field through two links, are refused when the
+/// prepared value is committed.
+///
+/// The handle is `Send` for a `Send` value, as the prepared value travels from
+/// the assigner thread to its worker. It has no `Debug`: it holds only an
+/// address, and its value is read only in the call.
 ///
 /// The handle of a value tied to its thread is not `Send`, so that value never
 /// moves to the worker:
@@ -680,168 +699,40 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 /// ```
 pub struct WorkerSlot<'p, T: Copy + ShmLayout> {
     slot: NonNull<T>,
-    // Invariant brand of the context that made or read the handle: only the
-    // call context of the same brand, on the handle's worker, uses it.
+    // Invariant brand of the context that made the handle.
     _brand: PhantomData<fn(&'p ()) -> &'p ()>,
 }
 
-impl<T: Copy + ShmLayout> Clone for WorkerSlot<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T: Copy + ShmLayout> Copy for WorkerSlot<'_, T> {}
-
-// SAFETY: the handle is an address and touches nothing by itself; every read
-// and write takes the call context of the handle's brand, which is neither
-// `Send` nor `Sync` and runs on the handle's worker; the value it reaches is
-// `Send`, as it moves to that worker's thread.
+// SAFETY: the handle is an address and touches nothing by itself; only the
+// call opens it, on the handle's worker; the value it reaches is `Send`, as it
+// moves to that worker's thread.
 unsafe impl<T: Copy + ShmLayout + Send> Send for WorkerSlot<'_, T> {}
 
-impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
-    /// The slot itself, borrowed shared while the call context stays
-    /// borrowed.
-    ///
-    /// Shared borrows of the slot live together:
-    ///
-    /// ```
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn sum<'id, M>(cx: &Cx<'id, M>) -> u64
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
-    /// {
-    ///     let slot = cx.prepared();
-    ///     let first = slot.get(cx);
-    ///     let second = slot.get(cx);
-    ///     first[0] + second[1]
-    /// }
-    /// ```
-    ///
-    /// No exclusive borrow is taken while one lives:
-    ///
-    /// ```compile_fail,E0502
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn poke<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
-    /// {
-    ///     let slot = *cx.prepared();
-    ///     let values = slot.get(cx);
-    ///     let other = slot.get_mut(cx);
-    ///     other[0] = values[1];
-    /// }
-    /// ```
-    ///
-    /// A value copied out does not hold the borrow:
-    ///
-    /// ```
-    /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlot};
-    /// fn count<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlot<'id, u64>>,
-    /// {
-    ///     let slot = *cx.prepared();
-    ///     let seen = *slot.get(cx);
-    ///     cx.config().add(cx, seen);
-    ///     *slot.get_mut(cx) = 0;
-    /// }
-    /// ```
-    ///
-    /// The borrow cannot outlive the borrow of the context:
-    ///
-    /// ```compile_fail,E0621
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn keep<'id, M: Module>(cx: &Cx<'id, M>, slot: WorkerSlot<'id, u64>) -> &'id u64 {
-    ///     slot.get(cx)
-    /// }
-    /// ```
+// SAFETY: it claims its slot, the only memory it lends.
+unsafe impl<T: Copy + ShmLayout> Open for WorkerSlot<'_, T> {
+    type Opened<'a>
+        = &'a mut T
+    where
+        Self: 'a;
+
     #[inline(always)]
-    pub fn get<'a, M: Module>(&self, _cx: &'a Cx<'id, M>) -> &'a T {
-        // SAFETY: a prepare step made the handle for its context's worker, and
-        // it reached this call only through the prepared value of that context
-        // or of the object context it links, under the call's brand, so the
-        // slot is the call's worker's: aligned, written whole by the build, in
-        // a block the configuration or object holds at least as long as the
-        // call's generation (attach: reclaim) and touched by no other thread
-        // (attach: frozen). Nothing writes the slot while the borrow lives:
-        // every write takes the context mutably, which stays shared-borrowed
-        // for as long. The context is the call's own, so the borrow ends
-        // within the call.
-        unsafe { self.slot.as_ref() }
+    unsafe fn open(&mut self) -> &mut T {
+        // SAFETY: a prepare step made the handle for its context's worker, so
+        // the slot is the call's worker's: aligned, written whole by the
+        // build, in a block the configuration or object holds at least as long
+        // as the call's generation (attach: reclaim) and touched by no other
+        // thread (attach: frozen). The borrow is unique while it lives: the
+        // handle is the only one of its slot in the prepared value, which the
+        // commit checked, it is not `Copy`, and the call borrows it mutably for
+        // as long; the call opens only its own context's value, one call at a
+        // time on the worker. The borrow ends within the call, before the
+        // slot's generation can be freed.
+        unsafe { &mut *self.slot.as_ptr() }
     }
 
-    /// The slot itself, borrowed while the call context stays mutably borrowed.
-    ///
-    /// Every access to a slot needs the context, so while the context is
-    /// mutably borrowed the returned reference is the only way to the slot.
-    ///
-    /// While the borrow lives, the context reaches no slot, this one included:
-    ///
-    /// ```compile_fail,E0502
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
-    /// {
-    ///     let slot = *cx.prepared();
-    ///     let values = slot.get_mut(cx);
-    ///     let other = slot.get(cx);
-    ///     values[0] = other[1];
-    /// }
-    /// ```
-    ///
-    /// Nor does it borrow the slot again, through a copy of the handle either:
-    ///
-    /// ```compile_fail,E0499
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
-    /// {
-    ///     let slot = *cx.prepared();
-    ///     let copy = slot;
-    ///     let first = slot.get_mut(cx);
-    ///     let second = copy.get_mut(cx);
-    ///     first[0] = second[1];
-    /// }
-    /// ```
-    ///
-    /// The borrow does not outlive the borrow of the context, so it never
-    /// leaves the call:
-    ///
-    /// ```compile_fail,E0621
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlot};
-    /// fn keep<'id, M: Module>(cx: &mut Cx<'id, M>, slot: WorkerSlot<'id, [u64; 96]>) -> &'id mut [u64; 96] {
-    ///     slot.get_mut(cx)
-    /// }
-    /// ```
-    ///
-    /// Once the borrow is last used, the context is free again:
-    ///
-    /// ```
-    /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlot};
-    /// fn count<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlot<'id, [u64; 96]>>,
-    /// {
-    ///     let slot = *cx.prepared();
-    ///     let values = slot.get_mut(cx);
-    ///     values[0] += 1;
-    ///     cx.config().add(cx, 1);
-    /// }
-    /// ```
     #[inline(always)]
-    pub fn get_mut<'a, M: Module>(&self, _cx: &'a mut Cx<'id, M>) -> &'a mut T {
-        // SAFETY: as for a shared borrow, the slot is the call's worker's,
-        // aligned, holding a value and live for the call. The borrow is unique
-        // while it lives: the context stays mutably borrowed for as long, and
-        // every access to a slot, through this handle or any copy of any
-        // handle, takes that context, so nothing else reaches the slot and no
-        // shared borrow lent earlier is still alive. The context is the call's
-        // own, so the borrow ends within the call, before the slot's
-        // generation can be freed.
-        unsafe { &mut *self.slot.as_ptr() }
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        claim(self.slot.addr().get(), size_of::<T>());
     }
 }
 
@@ -869,7 +760,8 @@ const _: () = {
 /// A region of `len` values of `T` per dataplane worker, each worker's region
 /// a block of its own; the control plane builds every value from one initial
 /// value, a prepare step makes the handle of its worker's region with
-/// [`Self::handle`], and the handler borrows the region in place through it.
+/// [`Self::handle`], and the handler's call opens the handle to the region in
+/// place.
 ///
 /// For state too large for one block of [`PerWorker`] slots, such as a flow
 /// table: a region is bounded by the allocator's largest block, not the
@@ -942,8 +834,8 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     }
 
     /// A handle on the region of the prepare context's worker, for its
-    /// prepared value: the only way to a region, which the handler borrows
-    /// through it.
+    /// prepared value: the only way to a region, which the handler's call
+    /// opens.
     ///
     /// ```
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorkerSlice, Verdict, WorkerSlice};
@@ -953,9 +845,8 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     ///     type Config = PerWorkerSlice<u64>;
     ///     type Prepared<'p> = WorkerSlice<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-    ///         let table = *cx.prepared();
+    ///         let (_, buckets, _) = cx.split();
     ///         batch.dispatch(|packet| {
-    ///             let buckets = table.get_mut(cx);
     ///             let hash = usize::from(packet.data()[0]);
     ///             if let Some(bucket) = hash.checked_rem(buckets.len()).map(|idx| &mut buckets[idx]) {
     ///                 *bucket += 1;
@@ -1014,23 +905,40 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 }
 
 /// The region of one worker of a [`PerWorkerSlice`], made by that worker's
-/// prepare step and kept in its prepared value; the handler borrows the
-/// region through it with its call context, shared or mutably, and changes it
-/// in place. There is no copy of the whole region in or out.
+/// prepare step and kept in its prepared value; the handler's call opens it to
+/// the region itself, `&mut [T]`, with [`Cx::split`](crate::dp::Cx::split), and
+/// changes it in place. There is no copy of the whole region in or out.
 ///
-/// Only the handler's call context of the same brand reaches the region, as
-/// for a [`WorkerSlot`]; a prepare step makes and stores the handle but cannot
-/// use it:
+/// A prepare step makes and stores the handle but cannot open it, as for a
+/// [`WorkerSlot`]:
 ///
-/// ```compile_fail,E0308
-/// # use yanet_sys::dp::{CommitCx, Module, PerWorkerSlice};
+/// ```compile_fail,E0133
+/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorkerSlice};
 /// fn early<'p, M: Module<Config = PerWorkerSlice<u64>>>(cx: &CommitCx<'p, M>) {
-///     cx.config().handle(cx).get_mut(cx)[0] = 1;
+///     cx.config().handle(cx).open()[0] = 1;
 /// }
 /// ```
 ///
-/// The handle is `Copy` and, for `Send` values, `Send`, as the prepared value
-/// travels from the assigner thread to its worker, and not `Sync`:
+/// Neither `Copy` nor `Clone`, as the one way to its region:
+///
+/// ```compile_fail,E0382
+/// # use yanet_sys::dp::WorkerSlice;
+/// fn twice(table: WorkerSlice<'_, u64>) -> [WorkerSlice<'_, u64>; 2] {
+///     [table, table]
+/// }
+/// ```
+///
+/// Moved once, it is accepted:
+///
+/// ```
+/// # use yanet_sys::dp::WorkerSlice;
+/// fn once(table: WorkerSlice<'_, u64>) -> [WorkerSlice<'_, u64>; 1] {
+///     [table]
+/// }
+/// ```
+///
+/// The handle is `Send` for `Send` values, as the prepared value travels from
+/// the assigner thread to its worker, and not `Sync`:
 ///
 /// ```compile_fail,E0277
 /// # use yanet_sys::dp::WorkerSlice;
@@ -1075,26 +983,16 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 pub struct WorkerSlice<'p, T> {
     region: NonNull<T>,
     len: usize,
-    // Invariant brand of the context that made or read the handle: only the
-    // call context of the same brand, on the handle's worker, uses it.
+    // Invariant brand of the context that made the handle.
     _brand: PhantomData<fn(&'p ()) -> &'p ()>,
 }
 
-impl<T: Copy + ShmLayout> Clone for WorkerSlice<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T: Copy + ShmLayout> Copy for WorkerSlice<'_, T> {}
-
 // SAFETY: the handle is an address and a length and touches nothing by
-// itself; every borrow takes the call context of the handle's brand, which is
-// neither `Send` nor `Sync` and runs on the handle's worker; the values it
+// itself; only the call opens it, on the handle's worker; the values it
 // reaches are `Send`, as they move to that worker's thread.
 unsafe impl<T: Copy + ShmLayout + Send> Send for WorkerSlice<'_, T> {}
 
-impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
+impl<T: Copy + ShmLayout> WorkerSlice<'_, T> {
     /// Number of values in the region.
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -1106,138 +1004,33 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
 
-    /// The region, borrowed shared while the call context stays borrowed.
-    ///
-    /// The call context is a branded token of the call and the handle a cell
-    /// it owns, as in `GhostCell` or `qcell`: every write to a region takes the
-    /// context mutably, through [`Self::get_mut`], so a shared borrow through
-    /// a shared context never overlaps a mutable one. Shared borrows of the
-    /// region, and the rest of the context, go together:
-    ///
-    /// ```
-    /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlice};
-    /// fn count<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlice<'id, u64>>,
-    /// {
-    ///     let table = cx.prepared();
-    ///     let first = table.get(cx);
-    ///     let again = table.get(cx);
-    ///     cx.config().add(cx, first[0] + again[1]);
-    /// }
-    /// ```
-    ///
-    /// While the borrow lives, the region is not borrowed mutably:
-    ///
-    /// ```compile_fail,E0502
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
-    /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
-    /// {
-    ///     let table = *cx.prepared();
-    ///     let values = table.get(cx);
-    ///     let changed = table.get_mut(cx);
-    ///     changed[0] = values[1];
-    /// }
-    /// ```
-    ///
-    /// The borrow does not outlive the borrow of the context, so it never
-    /// leaves the call:
-    ///
-    /// ```compile_fail,E0621
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
-    /// fn keep<'id, M: Module>(cx: &Cx<'id, M>, table: WorkerSlice<'id, u64>) -> &'id [u64] {
-    ///     table.get(cx)
-    /// }
-    /// ```
+// SAFETY: it claims its region, the only memory it lends.
+unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
+    type Opened<'a>
+        = &'a mut [T]
+    where
+        Self: 'a;
+
     #[inline(always)]
-    pub fn get<'a, M: Module>(&self, _cx: &'a Cx<'id, M>) -> &'a [T] {
-        // SAFETY: a prepare step made the handle for its context's worker, and
-        // it reached this call only through the prepared value of that context
-        // or of the object context it links, under the call's brand, so the
-        // region is the call's worker's: as many values as the handle's length,
-        // aligned for `T`, written
-        // whole by the build, in a block the configuration or object holds at
-        // least as long as the call's generation (attach: reclaim), and
-        // touched by no other thread (attach: frozen); an empty region is a
-        // dangling, aligned address of no values. Nothing writes it while the
-        // borrow lives: the context stays borrowed for as long, and every
-        // write to a region, through this handle or any copy of any handle,
-        // takes that context mutably. The context is the call's own, so the
-        // borrow ends within the call, before the region's generation can be
-        // freed.
-        unsafe { core::slice::from_raw_parts(self.region.as_ptr(), self.len) }
+    unsafe fn open(&mut self) -> &mut [T] {
+        // SAFETY: a prepare step made the handle for its context's worker, so
+        // the region is the call's worker's: as many values as the handle's
+        // length, aligned for `T`, written whole by the build, in a block the
+        // configuration or object holds at least as long as the call's
+        // generation (attach: reclaim), and touched by no other thread
+        // (attach: frozen); an empty region is a dangling, aligned address of
+        // no values. The borrow is unique while it lives, as for a slot: the
+        // commit found no other handle of the region in the prepared value,
+        // the handle is not `Copy`, and the call borrows it mutably for as
+        // long. The borrow ends within the call.
+        unsafe { core::slice::from_raw_parts_mut(self.region.as_ptr(), self.len) }
     }
 
-    /// The region, borrowed mutably while the call context stays mutably
-    /// borrowed, which changes it in place.
-    ///
-    /// While the borrow lives, the region is not borrowed again, shared:
-    ///
-    /// ```compile_fail,E0502
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
-    /// fn peek<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
-    /// {
-    ///     let table = *cx.prepared();
-    ///     let changed = table.get_mut(cx);
-    ///     let values = table.get(cx);
-    ///     changed[0] = values[1];
-    /// }
-    /// ```
-    ///
-    /// Or mutably, through a copy of the handle either:
-    ///
-    /// ```compile_fail,E0499
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
-    /// fn twice<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Prepared<'id> = WorkerSlice<'id, u64>>,
-    /// {
-    ///     let table = *cx.prepared();
-    ///     let copy = table;
-    ///     let first = table.get_mut(cx);
-    ///     let second = copy.get_mut(cx);
-    ///     first[0] = second[1];
-    /// }
-    /// ```
-    ///
-    /// The borrow does not outlive the borrow of the context, so it never
-    /// leaves the call:
-    ///
-    /// ```compile_fail,E0621
-    /// # use yanet_sys::dp::{Cx, Module, WorkerSlice};
-    /// fn keep<'id, M: Module>(cx: &mut Cx<'id, M>, table: WorkerSlice<'id, u64>) -> &'id mut [u64] {
-    ///     table.get_mut(cx)
-    /// }
-    /// ```
-    ///
-    /// Once a borrow is last used, the context is free again:
-    ///
-    /// ```
-    /// # use yanet_sys::dp::{Counter, Cx, Module, WorkerSlice};
-    /// fn count<'id, M>(cx: &mut Cx<'id, M>)
-    /// where
-    ///     M: Module<Config = Counter, Prepared<'id> = WorkerSlice<'id, u64>>,
-    /// {
-    ///     let table = *cx.prepared();
-    ///     let seen = table.get(cx)[1];
-    ///     let values = table.get_mut(cx);
-    ///     values[0] += seen;
-    ///     cx.config().add(cx, table.get(cx)[0]);
-    /// }
-    /// ```
     #[inline(always)]
-    pub fn get_mut<'a, M: Module>(&self, _cx: &'a mut Cx<'id, M>) -> &'a mut [T] {
-        // SAFETY: as for the shared borrow, the region is the call's worker's
-        // values, live for the call. The borrow is unique while it lives: the
-        // context stays mutably borrowed for as long, and every borrow of a
-        // region, through this handle or any copy of any handle, takes that
-        // context, so nothing else reaches the region.
-        unsafe { core::slice::from_raw_parts_mut(self.region.as_ptr(), self.len) }
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
     }
 }
 

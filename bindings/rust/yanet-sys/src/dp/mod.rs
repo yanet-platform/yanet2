@@ -59,9 +59,10 @@
 //!   writes only `Opaque` bytes and atomics of configurations. Shared mutex
 //!   payloads change only through a live lock guard. The SDK also allows
 //!   per-worker state: a worker's handler writes its own slot or region,
-//!   through the handle in its prepared value, and no reference covers the slot
-//!   or region but the shared or exclusive borrows the handler takes through
-//!   that handle, never both kinds at once. No context reassignment overlaps a
+//!   through the handle in its prepared value, which only the handler's call
+//!   opens; the runtime refuses at commit a prepared value with two handles of
+//!   one block, so no reference covers the slot or region but the one borrow
+//!   the call takes through that handle. No context reassignment overlaps a
 //!   callback, even an idempotent pass. Prepared output is separately
 //!   allocated, written before publication and never borrowed as an initialized
 //!   value by its own prepare callback.
@@ -107,6 +108,7 @@ pub mod cx;
 pub mod fields;
 pub mod module;
 pub mod object;
+mod open;
 mod rt;
 
 pub use attach::{PhysicalPort, Rss};
@@ -114,7 +116,8 @@ pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
 pub use cx::{
-    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, PrepareCx, TaggedCountersRef,
+    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
+    TaggedCountersRef,
 };
 pub use fields::{
     Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, TaggedCounter,
@@ -122,13 +125,19 @@ pub use fields::{
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
+pub use open::{Open, View};
 
 /// Items the export macros name; not part of the API.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
         bindings,
-        dp::rt::{ABI_VERSION, module_hooks, new_module, new_object, object_hook},
+        dp::{
+            open::ClaimOverlap,
+            rt::{
+                ABI_VERSION, module_hooks, new_module, new_object, object_hook, try_commit_module, try_commit_object,
+            },
+        },
     };
 
     /// Fails const evaluation when a module cannot be exported: its name does

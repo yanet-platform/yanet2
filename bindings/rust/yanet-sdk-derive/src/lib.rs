@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod open;
 mod shm_layout;
 
 use proc_macro::TokenStream;
@@ -91,6 +92,108 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Derives `Open` for a view: the struct a module's handler, or an object's
+/// linking modules, work with for one call, with one lifetime, that of the
+/// call.
+///
+/// Generates `<Name>Prepared`, which the prepare step makes and the context
+/// keeps, and what `Cx::split` opens it to. Each field is kept as its type
+/// says: a field naming the call's lifetime by what opens to it, `&'cx mut T`
+/// as the worker's slot, `&'cx mut [T]` as its region, a bound counter as the
+/// counter's handle, `&'cx T` as itself, and `Option`, an array or another
+/// view part by part; a field marked `#[object(O)]` as a handle on the linked
+/// object `O`, whose own view it opens to; any other field as it is, copied
+/// at each call. The view lends each handle's memory once; the runtime refuses
+/// at commit a value two of whose handles lend one block.
+///
+/// ```
+/// use yanet_sdk::{
+///     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Open, PerWorker, ShmLayout, Verdict,
+/// };
+///
+/// #[derive(ShmLayout)]
+/// #[repr(C)]
+/// pub struct Config {
+///     pub limit: u64,
+///     pub seen: PerWorker<u64>,
+///     pub hits: Counter,
+/// }
+///
+/// #[derive(Open)]
+/// pub struct View<'cx> {
+///     limit: u64,
+///     seen: &'cx mut u64,
+///     hits: BoundCounter<'cx>,
+/// }
+///
+/// pub struct Mine;
+///
+/// impl Module for Mine {
+///     const NAME: &'static str = "mine";
+///     type Config = Config;
+///     type Prepared<'p> = ViewPrepared<'p>;
+///
+///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+///         let (_, view, _) = cx.split();
+///         batch.dispatch(|_| {
+///             view.hits.add(1);
+///             if *view.seen < view.limit {
+///                 *view.seen += 1;
+///                 Verdict::Pass
+///             } else {
+///                 Verdict::Drop
+///             }
+///         });
+///     }
+///
+///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+///         let config = cx.config();
+///         ViewPrepared {
+///             limit: config.limit,
+///             seen: config.seen.handle(cx),
+///             hits: config.hits.resolve(cx),
+///         }
+///     }
+/// }
+/// ```
+///
+/// A domain type of the module's own, generic or not, mixing values and
+/// worker state, is a view of its own, nested in another:
+///
+/// ```
+/// use yanet_sdk::{Open, ShmLayout};
+///
+/// #[derive(Open)]
+/// pub struct Slab<'cx, T: Copy + ShmLayout> {
+///     capacity: u32,
+///     free: &'cx mut u32,
+///     items: &'cx mut [T],
+/// }
+///
+/// impl<T: Copy + ShmLayout> Slab<'_, T> {
+///     pub fn take(&mut self) -> Option<&mut T> {
+///         if *self.free >= self.capacity {
+///             return None;
+///         }
+///         let item = self.items.get_mut(*self.free as usize)?;
+///         *self.free += 1;
+///         Some(item)
+///     }
+/// }
+///
+/// #[derive(Open)]
+/// pub struct View<'cx> {
+///     sessions: Slab<'cx, u64>,
+/// }
+/// ```
+#[proc_macro_derive(Open, attributes(object))]
+pub fn derive_open(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    open::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Doc tests that pin what the derive refuses, with the compile error each
 /// refusal produces, and the accepted twin of each.
 #[cfg(doctest)]
@@ -120,6 +223,43 @@ mod doctests {
     /// }
     /// ```
     struct U8FlagAccepted;
+
+    /// A field kept as it is must copy out at each call: a value that does
+    /// not is refused.
+    ///
+    /// ```compile_fail,E0507
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     hits: yanet_sdk::BoundCounter<'cx>,
+    ///     total: core::sync::atomic::AtomicU64,
+    /// }
+    /// ```
+    struct MovedFieldRefused;
+
+    /// A reference to it is accepted, as is a value that copies, and the
+    /// prepared value is `Send`, as a module's is.
+    ///
+    /// ```
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     hits: yanet_sdk::BoundCounter<'cx>,
+    ///     total: &'cx core::sync::atomic::AtomicU64,
+    ///     peer: core::net::Ipv4Addr,
+    /// }
+    /// fn prepared<T: Send>() {}
+    /// prepared::<ViewPrepared<'static>>();
+    /// ```
+    struct ReferenceAndCopyAccepted;
+
+    /// A view without the call's lifetime is refused.
+    ///
+    /// ```compile_fail
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View {
+    ///     limit: u64,
+    /// }
+    /// ```
+    struct ViewWithoutLifetimeRefused;
 
     /// An enum whose layout only the compiler knows, without `C` in its
     /// representation, is refused.

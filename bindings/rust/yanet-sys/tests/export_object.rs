@@ -29,10 +29,10 @@ struct Prepared;
 impl Object for Prepared {
     const TYPE: &'static str = "prepared_state";
     type Config = u64;
-    type Prepared<'p> = [u64; 2];
+    type Prepared<'p> = (&'p u64, &'p u64);
 
-    fn prepare(cx: &ObjectCommitCx<'_, Self>) -> [u64; 2] {
-        [*cx.config(), 0]
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> (&'p u64, &'p u64) {
+        (cx.config(), cx.config())
     }
 }
 
