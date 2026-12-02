@@ -31,13 +31,13 @@ func TestBaselineTemplatePath(t *testing.T) {
 			name:        "default baseline",
 			qemuImage:   "/tmp/yanet-test.qcow2",
 			baselineTag: baselineSnapshotName,
-			want:        "/tmp/yanet-test-baseline-v8.qcow2",
+			want:        "/tmp/yanet-test-baseline-v10.qcow2",
 		},
 		{
 			name:        "custom baseline",
 			qemuImage:   "/tmp/yanet-test.qcow2",
 			baselineTag: "nat64",
-			want:        "/tmp/yanet-test-nat64-v8.qcow2",
+			want:        "/tmp/yanet-test-nat64-v10.qcow2",
 		},
 	}
 
@@ -55,7 +55,7 @@ func TestBaselineTemplatePath(t *testing.T) {
 }
 
 func TestBootedTemplatePath(t *testing.T) {
-	want := "/tmp/yanet-test-booted-v4.qcow2"
+	want := "/tmp/yanet-test-booted-v6.qcow2"
 	if got := BootedImagePath("/tmp/yanet-test.qcow2"); got != want {
 		t.Errorf("BootedImagePath() = %q, want %q", got, want)
 	}
@@ -69,9 +69,9 @@ func TestBootedTemplatePath(t *testing.T) {
 func Test_BaselineTemplatePathFor_SeparatesVMSizes(t *testing.T) {
 	custom := VMSize{CPUs: 4, Memory: "2G"}
 
-	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v8-c4-m2G.qcow2",
+	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v10-c4-m2G.qcow2",
 		baselineTemplatePathFor("/tmp/yanet-test.qcow2", baselineSnapshotName+"-1111111111111111", custom))
-	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v8.qcow2",
+	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v10.qcow2",
 		baselineTemplatePathFor("/tmp/yanet-test.qcow2", baselineSnapshotName+"-1111111111111111", DefaultVMSize()))
 }
 

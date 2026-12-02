@@ -20,7 +20,7 @@ import (
 
 const (
 	baselineSnapshotName    = "baseline"
-	baselineTemplateVersion = "v8"
+	baselineTemplateVersion = "v10"
 )
 
 // baselineTemplatePath returns the versioned overlay path for a baseline
