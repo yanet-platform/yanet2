@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,8 +45,13 @@ const (
 // defaultReplyTimeout bounds the wait for any reply of the helper.
 const defaultReplyTimeout = 10 * time.Second
 
-// helperBuildPath is the helper's place in the module's build directory.
-const helperBuildPath = "build/tests/native/dataplane-helper"
+// The helper's places in the module's build directory: the module's own
+// build of yanet2, and the build of yanet2 as its meson subproject of that
+// name.
+const (
+	helperBuildPath      = "tests/native/dataplane-helper"
+	helperSubprojectPath = "subprojects/yanet2/tests/native/dataplane-helper"
+)
 
 // shadowGranule is the bytes one shadow byte of AddressSanitizer stands
 // for.
@@ -90,7 +96,8 @@ type Config struct {
 	// those types.
 	//
 	// Empty loads only the helper's built-in types. A relative path starts
-	// at the test's working directory.
+	// at the build directory of the module holding the test, as the
+	// helper's own place does.
 	PluginDir string
 	// Assignments holds each worker's device queue, in worker order.
 	//
@@ -211,17 +218,19 @@ func (m *output) String() string {
 // NewDataplane starts a helper running a dataplane of the configuration
 // and maps its storage; both go when the test ends.
 //
-// The helper is the build directory's, found from the module root, or the
-// one the environment names. A helper that is missing or does not start
-// fails the test.
+// The helper is the one the environment names, or else the one in the
+// build directory of the module holding the test: of its own build of
+// yanet2 or, failing that, of yanet2 built as its meson subproject. A
+// helper that is missing or does not start fails the test.
 func NewDataplane(t testing.TB, config Config) *Dataplane {
 	t.Helper()
 	path, err := helperPath()
 	if err != nil {
-		t.Fatalf("find the dataplane helper: %v", err)
+		t.Fatalf("%v", fmt.Errorf("dataplane helper: %w; build it with `meson compile -C build` or `make go-test-prepare`, or name one in %s", err, HelperEnv))
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("%v", fmt.Errorf("dataplane helper: %w; build it with `meson compile -C build` or `make go-test-prepare`", err))
+	pluginDir, err := pluginPath(config.PluginDir)
+	if err != nil {
+		t.Fatalf("find the plugin directory: %v", err)
 	}
 	if config.Workers == 0 {
 		config.Workers = 1
@@ -270,7 +279,7 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 		Modules:     config.Modules,
 		DeviceTypes: config.DeviceTypes,
 		ObjectTypes: config.ObjectTypes,
-		PluginDir:   config.PluginDir,
+		PluginDir:   pluginDir,
 		Assignments: config.Assignments,
 		Fault:       config.Fault,
 	})
@@ -298,23 +307,68 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	return m
 }
 
-// helperPath returns the helper the environment names or the one in the
-// build directory of the module holding the working directory.
+// helperPath returns the helper the environment names or, without one, the
+// first of the helper's places in the build directory of the module holding
+// the working directory that holds it.
+//
+// A named helper that is missing, or a build directory holding none, is an
+// error that matches a missing file.
 func helperPath() (string, error) {
 	if path := os.Getenv(HelperEnv); path != "" {
+		if _, err := os.Stat(path); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
-	dir, err := os.Getwd()
+	build, err := buildDir()
 	if err != nil {
 		return "", err
 	}
+	places := []string{
+		filepath.Join(build, helperBuildPath),
+		filepath.Join(build, helperSubprojectPath),
+	}
+	for _, path := range places {
+		_, err := os.Stat(path)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("neither %s nor %s: %w", places[0], places[1], fs.ErrNotExist)
+}
+
+// pluginPath returns the plugin directory a configuration names, a relative
+// one taken from the build directory of the module holding the working
+// directory.
+func pluginPath(dir string) (string, error) {
+	if dir == "" || filepath.IsAbs(dir) {
+		return dir, nil
+	}
+	build, err := buildDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(build, dir), nil
+}
+
+// buildDir returns the build directory of the module holding the working
+// directory: the one at its root.
+func buildDir() (string, error) {
+	start, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	dir := start
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return filepath.Join(dir, helperBuildPath), nil
+			return filepath.Join(dir, "build"), nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("no module root above the working directory; set %s", HelperEnv)
+			return "", fmt.Errorf("no module root above %s", start)
 		}
 		dir = parent
 	}

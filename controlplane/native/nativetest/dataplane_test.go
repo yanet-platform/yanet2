@@ -441,9 +441,184 @@ func Test_NewDataplane_UnknownModuleFailsTestWithLog(t *testing.T) {
 	require.Contains(t, failure.Stderr, "no-such-module")
 }
 
-// loaderPluginDir holds the plugin of the harness's loader test in the
-// meson build, relative to this package's directory, where the tests run.
-const loaderPluginDir = "../../../build/lib/dataplane_ut/tests/loader_plugin"
+// loaderPluginDir holds the plugin of the harness's loader test, relative
+// to the module's build directory.
+const loaderPluginDir = "lib/dataplane_ut/tests/loader_plugin"
+
+// moduleBuildDir is this module's build directory, relative to this
+// package's directory, where the tests run.
+const moduleBuildDir = "../../../build"
+
+// The helper's places in a module's build directory: of the module's own
+// build of yanet2 and of yanet2 built as its meson subproject.
+const (
+	ownHelperPlace        = "tests/native/dataplane-helper"
+	subprojectHelperPlace = "subprojects/yanet2/tests/native/dataplane-helper"
+)
+
+// helperKind is what a place of a module's build directory holds.
+type helperKind int
+
+const (
+	// noHelper leaves the place empty.
+	noHelper helperKind = iota
+	// workingHelper is the helper this module's tests run.
+	workingHelper
+	// brokenHelper is a file that does not run.
+	brokenHelper
+)
+
+// builtHelper returns the absolute path of the helper this module's tests
+// run: the one the environment names or the one this module's build holds.
+func builtHelper(t *testing.T) string {
+	t.Helper()
+	path := os.Getenv(nativetest.HelperEnv)
+	if path == "" {
+		path = filepath.Join(moduleBuildDir, ownHelperPlace)
+	}
+	path, err := filepath.Abs(path)
+	require.NoError(t, err)
+	return path
+}
+
+// builtLoaderPlugins returns the absolute path of the directory this
+// module's build holds the plugin of the harness's loader test in.
+func builtLoaderPlugins(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join(moduleBuildDir, loaderPluginDir))
+	require.NoError(t, err)
+	return path
+}
+
+// enterModule moves the test into a package of a new module, with no
+// helper named by the environment, and returns the module's build
+// directory, which holds the helpers of the kinds at their places.
+//
+// A working helper is a link to the one this module's tests run, so the
+// paths are taken before the test leaves this package.
+func enterModule(t *testing.T, helpers map[string]helperKind) string {
+	t.Helper()
+	working := builtHelper(t)
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/consumer\n"), 0o644))
+	build := filepath.Join(root, "build")
+	for place, kind := range helpers {
+		path := filepath.Join(build, place)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		switch kind {
+		case workingHelper:
+			require.NoError(t, os.Symlink(working, path))
+		case brokenHelper:
+			require.NoError(t, os.WriteFile(path, nil, 0o755))
+		}
+	}
+	pkg := filepath.Join(root, "modules", "consumer")
+	require.NoError(t, os.MkdirAll(pkg, 0o755))
+	t.Chdir(pkg)
+	t.Setenv(nativetest.HelperEnv, "")
+	return build
+}
+
+// Test_NewDataplane_FindsHelper verifies that the helper the environment
+// names runs first, then the one of the module's own build of yanet2, then
+// the one of yanet2 built as the module's meson subproject.
+func Test_NewDataplane_FindsHelper(t *testing.T) {
+	cases := []struct {
+		name    string
+		named   bool
+		helpers map[string]helperKind
+	}{
+		{
+			name:    "named by the environment over the module's build",
+			named:   true,
+			helpers: map[string]helperKind{ownHelperPlace: brokenHelper},
+		},
+		{
+			name:    "own build",
+			helpers: map[string]helperKind{ownHelperPlace: workingHelper},
+		},
+		{
+			name: "own build over the subproject build",
+			helpers: map[string]helperKind{
+				ownHelperPlace:        workingHelper,
+				subprojectHelperPlace: brokenHelper,
+			},
+		},
+		{
+			name:    "subproject build",
+			helpers: map[string]helperKind{subprojectHelperPlace: workingHelper},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			working := builtHelper(t)
+			enterModule(t, tc.helpers)
+			if tc.named {
+				t.Setenv(nativetest.HelperEnv, working)
+			}
+
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+
+			require.NotNil(t, dataplane.Instance())
+		})
+	}
+}
+
+// Test_NewDataplane_NoHelperInBuildFailsTest verifies that a module whose
+// build directory holds the helper at none of its places fails the test
+// with a missing file, naming each place.
+func Test_NewDataplane_NoHelperInBuildFailsTest(t *testing.T) {
+	build := enterModule(t, nil)
+
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{})
+	})
+
+	require.True(t, test.FailedWith(fs.ErrNotExist))
+	require.Contains(t, test.Failures(), filepath.Join(build, ownHelperPlace))
+	require.Contains(t, test.Failures(), filepath.Join(build, subprojectHelperPlace))
+}
+
+// Test_NewDataplane_ResolvesPluginDir verifies that a relative plugin
+// directory starts at the build directory of the module holding the test,
+// and an absolute one is taken as given.
+func Test_NewDataplane_ResolvesPluginDir(t *testing.T) {
+	cases := []struct {
+		name string
+		// pluginDir returns the directory the test names, given the
+		// absolute directory of the loader plugin.
+		pluginDir func(plugins string) string
+	}{
+		{
+			name:      "relative to the module's build directory",
+			pluginDir: func(string) string { return "plugins" },
+		},
+		{
+			name:      "absolute as given",
+			pluginDir: func(plugins string) string { return plugins },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugins := builtLoaderPlugins(t)
+			build := enterModule(t, map[string]helperKind{ownHelperPlace: workingHelper})
+			require.NoError(t, os.Symlink(plugins, filepath.Join(build, "plugins")))
+
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				ObjectTypes: []string{"loader_probe"},
+				PluginDir:   tc.pluginDir(plugins),
+			})
+
+			require.Contains(
+				t,
+				dataplane.Instance().DataplaneObjects(),
+				zone.DataplaneObject{Name: "loader_probe", PreparedSize: 24},
+			)
+		})
+	}
+}
 
 // Test_NewDataplane_LoadsPluginObjectType verifies that the helper loads a
 // type only a plugin provides, at the prepared size its constructor declares.
