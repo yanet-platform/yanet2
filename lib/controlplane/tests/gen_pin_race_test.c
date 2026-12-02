@@ -17,9 +17,9 @@
 #include "common/memory.h"
 #include "common/memory_address.h"
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/counter_surface.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -57,28 +57,23 @@ static int
 race_publish_device(
 	struct pin_race_state *state, const char *name, yanet_error **err
 ) {
-	struct cp_device_plain_config *cfg = cp_device_plain_config_new(
-		name, PIN_RACE_PIPELINE_COUNT, 0, err
-	);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"device config new failed: %s",
-		*err ? yanet_error_message(*err) : "?"
-	);
-
-	char pipeline[CP_PIPELINE_NAME_LEN];
+	char names[PIN_RACE_PIPELINE_COUNT][CP_PIPELINE_NAME_LEN];
+	struct bare_device_pipeline pipelines[PIN_RACE_PIPELINE_COUNT];
 	for (size_t idx = 0; idx < PIN_RACE_PIPELINE_COUNT; ++idx) {
-		snprintf(pipeline, sizeof(pipeline), "race-pipe-%zu", idx);
-		int rc = cp_device_plain_config_set_input_pipeline(
-			cfg, idx, pipeline, 1
-		);
-		TEST_ASSERT_EQUAL(
-			rc, 0, "set_input_pipeline failed at index %zu", idx
-		);
+		snprintf(names[idx], sizeof(names[idx]), "race-pipe-%zu", idx);
+		pipelines[idx] = (struct bare_device_pipeline){
+			.name = names[idx],
+			.weight = 1,
+		};
 	}
 
-	struct cp_device *dev = cp_device_plain_new(state->agent, cfg, err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+		.input_pipelines = pipelines,
+		.input_count = PIN_RACE_PIPELINE_COUNT,
+	};
+	struct cp_device *dev = bare_device_new(state->agent, &config, err);
 	TEST_ASSERT_NOT_NULL(
 		dev,
 		"device new failed: %s",

@@ -1,6 +1,7 @@
 /*
- * Tests of the C device update API: what the device config setters and the
- * agent's device update refuse, and that a refused update publishes nothing.
+ * Tests of the control plane's device update: what the pipeline setters of a
+ * device configuration and the agent's device update refuse, and that a
+ * refused update publishes nothing.
  *
  * A pipeline weight past the bound is refused by the setter, a weight sum
  * past the bound when the update sizes its contexts, a pipeline the
@@ -14,11 +15,9 @@
 
 #include "common/test_assert.h"
 
-#include "devices/plain/api/controlplane.h"
-#include "devices/vlan/api/controlplane.h"
-
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/defines.h"
+#include "lib/controlplane/tests/bare_device.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -32,33 +31,23 @@
 
 #define DEVICE_UPDATE_TEST_MEMORY_LIMIT (4u * 1024u * 1024u)
 
-// Builds a plain device of the name whose input runs the pipelines with the
-// weights, or NULL when the build fails.
+// Builds a plain device of the name whose input runs the pipelines, or NULL
+// when the build fails.
 static struct cp_device *
 new_plain_device(
 	struct agent *agent,
 	const char *name,
-	uint64_t count,
-	const char *const pipelines[],
-	const uint64_t weights[]
+	const struct bare_device_pipeline *pipelines,
+	uint64_t count
 ) {
 	yanet_error *err = NULL;
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new(name, count, 0, &err);
-	if (cfg == NULL) {
-		yanet_error_free(err);
-		return NULL;
-	}
-	for (uint64_t idx = 0; idx < count; ++idx) {
-		if (cp_device_plain_config_set_input_pipeline(
-			    cfg, idx, pipelines[idx], weights[idx]
-		    ) != 0) {
-			cp_device_plain_config_free(cfg);
-			return NULL;
-		}
-	}
-	struct cp_device *device = cp_device_plain_new(agent, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+		.input_pipelines = pipelines,
+		.input_count = count,
+	};
+	struct cp_device *device = bare_device_new(agent, &config, &err);
 	yanet_error_free(err);
 	return device;
 }
@@ -117,30 +106,32 @@ static int
 run_setter_refuses_weight_past_bound_test(struct yanet_shm *shm) {
 	(void)shm;
 	yanet_error *err = NULL;
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new("bounded", 1, 1, &err);
-	TEST_ASSERT_NOT_NULL(cfg, "cp_device_plain_config_new failed");
+	struct cp_device_config cfg;
+	TEST_ASSERT_SUCCESS(
+		cp_device_config_init(&cfg, "plain", "bounded", 1, 1, &err),
+		"initializing the device config failed"
+	);
 
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_config_set_input_pipeline(
-			cfg, 0, "p0", YANET_MAX_WEIGHT_SUM
+		cp_device_config_set_input_pipeline(
+			&cfg, 0, "p0", YANET_MAX_WEIGHT_SUM
 		),
 		"an input weight at the bound must be accepted"
 	);
 	TEST_ASSERT(
-		cp_device_plain_config_set_input_pipeline(
-			cfg, 0, "p0", (uint64_t)1 << 63
+		cp_device_config_set_input_pipeline(
+			&cfg, 0, "p0", (uint64_t)1 << 63
 		) == -1,
 		"an input weight past the bound must be refused"
 	);
 	TEST_ASSERT(
-		cp_device_plain_config_set_output_pipeline(
-			cfg, 0, "p0", (uint64_t)1 << 63
+		cp_device_config_set_output_pipeline(
+			&cfg, 0, "p0", (uint64_t)1 << 63
 		) == -1,
 		"an output weight past the bound must be refused"
 	);
 
-	cp_device_plain_config_free(cfg);
+	cp_device_config_fini(&cfg);
 	return TEST_SUCCESS;
 }
 
@@ -155,10 +146,12 @@ run_update_refuses_weight_sum_past_bound_test(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	const char *pipelines[] = {"p0", "p1"};
-	const uint64_t weights[] = {40000, 40000};
+	const struct bare_device_pipeline pipelines[] = {
+		{.name = "p0", .weight = 40000},
+		{.name = "p1", .weight = 40000},
+	};
 	struct cp_device *device =
-		new_plain_device(agent, "heavy", 2, pipelines, weights);
+		new_plain_device(agent, "heavy", pipelines, 2);
 	TEST_ASSERT_NOT_NULL(device, "building the heavy device failed");
 	int64_t before = device_count(agent);
 	TEST_ASSERT(before >= 0, "reading the devices failed");
@@ -185,7 +178,7 @@ run_update_refuses_weight_sum_past_bound_test(struct yanet_shm *shm) {
 	);
 
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(device, &err),
+		bare_device_free(device, &err),
 		"the refused device must be dangling"
 	);
 	agent_detach(agent);
@@ -202,10 +195,11 @@ run_update_missing_pipeline_is_failed_precondition_test(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	const char *pipelines[] = {"ghost"};
-	const uint64_t weights[] = {1};
+	const struct bare_device_pipeline pipelines[] = {
+		{.name = "ghost", .weight = 1},
+	};
 	struct cp_device *device =
-		new_plain_device(agent, "01:00.0", 1, pipelines, weights);
+		new_plain_device(agent, "01:00.0", pipelines, 1);
 	TEST_ASSERT_NOT_NULL(device, "building the device failed");
 	int64_t before = device_count(agent);
 	TEST_ASSERT(before >= 0, "reading the devices failed");
@@ -228,7 +222,7 @@ run_update_missing_pipeline_is_failed_precondition_test(struct yanet_shm *shm) {
 	);
 
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(device, &err),
+		bare_device_free(device, &err),
 		"the refused device must be dangling"
 	);
 	agent_detach(agent);
@@ -261,15 +255,14 @@ run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
 		"the topology device must be the plain 01:00.0"
 	);
 
-	struct cp_device *plain =
-		new_plain_device(agent, "01:00.0", 0, NULL, NULL);
+	struct cp_device *plain = new_plain_device(agent, "01:00.0", NULL, 0);
 	TEST_ASSERT_NOT_NULL(plain, "building the plain device failed");
-	struct cp_device_vlan_config *vlan_cfg =
-		cp_device_vlan_config_new("01:00.0", 0, 0, 100, &err);
-	TEST_ASSERT_NOT_NULL(vlan_cfg, "cp_device_vlan_config_new failed");
-	struct cp_device *vlan = cp_device_vlan_new(agent, vlan_cfg, &err);
-	cp_device_vlan_config_free(vlan_cfg);
-	TEST_ASSERT_NOT_NULL(vlan, "cp_device_vlan_new failed");
+	struct bare_device_config vlan_config = {
+		.type = "vlan",
+		.name = "01:00.0",
+	};
+	struct cp_device *vlan = bare_device_new(agent, &vlan_config, &err);
+	TEST_ASSERT_NOT_NULL(vlan, "building the vlan device failed");
 
 	struct cp_device *devices[] = {plain, vlan};
 	TEST_ASSERT(
@@ -289,10 +282,10 @@ run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
 	);
 
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(plain, &err), "the plain device must free"
+		bare_device_free(plain, &err), "the plain device must free"
 	);
 	TEST_ASSERT_SUCCESS(
-		cp_device_vlan_free(vlan, &err), "the vlan device must free"
+		bare_device_free(vlan, &err), "the vlan device must free"
 	);
 	agent_detach(agent);
 	return TEST_SUCCESS;

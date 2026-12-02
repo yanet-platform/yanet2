@@ -4,7 +4,7 @@
  * A device's reference count is the number of registries — live
  * configuration generations — that registered it; construction takes no
  * reference of its own. Only a dangling device may be destroyed, and only
- * by its owner: the free entry point of the device's own subclass. While
+ * by its owner: the free entry point of the device's own type. While
  * a generation still holds the device, the free attempt is answered with
  * EAGAIN and the owner must retry later.
  */
@@ -18,9 +18,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_device.h"
 #include "lib/controlplane/config/zone.h"
-
-#include "devices/plain/api/controlplane.h"
-#include "devices/vlan/api/controlplane.h"
+#include "lib/controlplane/tests/bare_device.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -50,12 +48,12 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-	struct cp_device_plain_config *plain_cfg0 =
-		cp_device_plain_config_new("d0", 0, 0, &err);
-	TEST_ASSERT_NOT_NULL(plain_cfg0, "cp_device_plain_config_new failed");
-	struct cp_device *plain0 = cp_device_plain_new(agent, plain_cfg0, &err);
-	cp_device_plain_config_free(plain_cfg0);
-	TEST_ASSERT_NOT_NULL(plain0, "cp_device_plain_new failed");
+	struct bare_device_config plain_config = {
+		.type = "plain",
+		.name = "d0",
+	};
+	struct cp_device *plain0 = bare_device_new(agent, &plain_config, &err);
+	TEST_ASSERT_NOT_NULL(plain0, "building the plain device failed");
 
 	// Simulate a live generation holding plain0: a registry reference,
 	// exactly like an install would take.
@@ -73,8 +71,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(plain0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_device_free(plain0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced device must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
@@ -88,7 +85,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	cp_device_registry_fini(&reg);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(plain0, &free_err),
+		bare_device_free(plain0, &free_err),
 		"freeing a dangling device after its last generation retired "
 		"must destroy it"
 	);
@@ -102,10 +99,10 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// Two device subclasses share one agent — plain and vlan here, as one
-// control plane can own both in production. After the shared generation
-// retires, each subclass's owner destroys its own device without any
-// knowledge of the other subclass.
+// Two device types share one agent — as bare plain and vlan devices do
+// here, and as one control plane can own both in production. After the
+// shared generation retires, each type's owner destroys its own device
+// without any knowledge of the other type.
 static int
 test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -119,19 +116,18 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_device_plain_config *plain_cfg0 =
-		cp_device_plain_config_new("d0", 0, 0, &err);
-	TEST_ASSERT_NOT_NULL(plain_cfg0, "cp_device_plain_config_new failed");
-	struct cp_device *plain0 = cp_device_plain_new(agent, plain_cfg0, &err);
-	cp_device_plain_config_free(plain_cfg0);
-	TEST_ASSERT_NOT_NULL(plain0, "cp_device_plain_new failed");
-
-	struct cp_device_vlan_config *vlan_cfg0 =
-		cp_device_vlan_config_new("v0", 0, 0, 100, &err);
-	TEST_ASSERT_NOT_NULL(vlan_cfg0, "cp_device_vlan_config_new failed");
-	struct cp_device *vlan0 = cp_device_vlan_new(agent, vlan_cfg0, &err);
-	cp_device_vlan_config_free(vlan_cfg0);
-	TEST_ASSERT_NOT_NULL(vlan0, "cp_device_vlan_new failed");
+	struct bare_device_config plain_config = {
+		.type = "plain",
+		.name = "d0",
+	};
+	struct cp_device *plain0 = bare_device_new(agent, &plain_config, &err);
+	TEST_ASSERT_NOT_NULL(plain0, "building the plain device failed");
+	struct bare_device_config vlan_config = {
+		.type = "vlan",
+		.name = "v0",
+	};
+	struct cp_device *vlan0 = bare_device_new(agent, &vlan_config, &err);
+	TEST_ASSERT_NOT_NULL(vlan0, "building the vlan device failed");
 
 	struct cp_device_registry reg;
 	TEST_ASSERT_SUCCESS(
@@ -152,15 +148,14 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	// Both frees are refused while the generation holds the devices.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(plain0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_device_free(plain0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced plain device must fail with "
 		"EAGAIN"
 	);
 	yanet_error_free(free_err);
 	free_err = NULL;
 	TEST_ASSERT(
-		cp_device_vlan_free(vlan0, &free_err) == -1 && errno == EAGAIN,
+		bare_device_free(vlan0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced vlan device must fail with "
 		"EAGAIN"
 	);
@@ -171,7 +166,7 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	size_t after_vlan = block_allocator_free_size(&agent->block_allocator);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		cp_device_vlan_free(vlan0, &free_err),
+		bare_device_free(vlan0, &free_err),
 		"vlan's owner must destroy its dangling device"
 	);
 	TEST_ASSERT(
@@ -183,7 +178,7 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	// nothing the vlan owner did may touch it.
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(plain0, &free_err),
+		bare_device_free(plain0, &free_err),
 		"plain's owner must still be able to destroy its device"
 	);
 
