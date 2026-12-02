@@ -20,8 +20,8 @@
 #include "lib/fwstate/stash_ectx.h"
 #include "lib/fwstate/sync.h"
 #include "lib/logging/log.h"
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
-#include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v6_object.h"
 
 #include "filter_lookup.h"
 

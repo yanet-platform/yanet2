@@ -18,7 +18,7 @@
 #include "lib/controlplane/config/zone.h"
 #include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/bare_module.h"
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"

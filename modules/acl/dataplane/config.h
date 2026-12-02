@@ -12,7 +12,7 @@
 #include "lib/classify/classifiers/port.h"
 
 #include "lib/controlplane/config/cp_module.h"
-#include "objects/fwstate/api/fwstate_map_object.h"
+#include "objects/fwstate/fwstate_map_object.h"
 
 struct counter_value_handle;
 

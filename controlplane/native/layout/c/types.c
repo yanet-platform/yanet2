@@ -38,8 +38,8 @@
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
-#include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v6_object.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //

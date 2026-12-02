@@ -25,8 +25,8 @@
 #include "lib/fwstate/types.h"
 #include "lib/logging/log.h"
 #include "lib/statemap/fwtable.h"
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
-#include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v6_object.h"
 
 #include "config.h"
 #include "dataplane.h"

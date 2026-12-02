@@ -16,7 +16,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_object.h"
 
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"

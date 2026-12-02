@@ -19,8 +19,8 @@
 #include "lib/statemap/fwtable.h"
 #include "modules/fwstate/dataplane/config.h"
 #include "modules/fwstate/dataplane/dataplane.h"
-#include "objects/fwstate/api/fwstate_map_v4_object.h"
-#include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/fwstate/fwstate_map_v4_object.h"
+#include "objects/fwstate/fwstate_map_v6_object.h"
 
 #include "lib/fuzzing/fuzzing.h"
 

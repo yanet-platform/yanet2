@@ -11,7 +11,7 @@
 #include "lib/controlplane/config/zone.h"
 
 #include "lib/fwstate/types.h"
-#include "objects/fwstate/api/fwstate_map_object.h"
+#include "objects/fwstate/fwstate_map_object.h"
 
 /**
  * FWState synchronization configuration, owned by the module.
