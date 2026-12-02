@@ -114,6 +114,10 @@ func open(options *helperproto.Options) (*helper, error) {
 		return nil, err
 	}
 
+	var workers []dataplaneut.WorkerSpec
+	for _, assignment := range options.Assignments {
+		workers = append(workers, dataplaneut.WorkerSpec{DeviceID: assignment.DeviceID, QueueID: assignment.QueueID})
+	}
 	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
 		CPMemory:      options.CPMemory,
 		DPMemory:      options.DPMemory,
@@ -123,6 +127,7 @@ func open(options *helperproto.Options) (*helper, error) {
 		DevicesToLoad: options.DeviceTypes,
 		ObjectsToLoad: options.ObjectTypes,
 		PluginDir:     options.PluginDir,
+		Workers:       workers,
 		Storage:       storage,
 	})
 	if err != nil {

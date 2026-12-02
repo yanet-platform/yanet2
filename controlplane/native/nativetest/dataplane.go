@@ -92,6 +92,12 @@ type Config struct {
 	// Empty loads only the helper's built-in types. A relative path starts
 	// at the test's working directory.
 	PluginDir string
+	// Assignments holds each worker's device queue, in worker order.
+	//
+	// Empty leaves every worker on device 0 at the queue of its index.
+	// Otherwise it holds one entry per worker, each on one of the devices;
+	// the helper refuses any other.
+	Assignments []helperproto.Assignment
 	// ReplyTimeout bounds the wait for each reply of the helper; zero
 	// means 10 s. A helper that does not answer in time is killed.
 	ReplyTimeout time.Duration
@@ -265,6 +271,7 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 		DeviceTypes: config.DeviceTypes,
 		ObjectTypes: config.ObjectTypes,
 		PluginDir:   config.PluginDir,
+		Assignments: config.Assignments,
 		Fault:       config.Fault,
 	})
 	if err != nil {
