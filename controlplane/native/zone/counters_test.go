@@ -277,8 +277,8 @@ func publishedCounters(frameSize uint64) map[string]zone.CounterGroup {
 // Test_Generation_CountersSelectsByTags verifies that the counter reader
 // reports, for every tag predicate shape, the groups, counters and
 // per-worker values of the published topology, after one frame ran on
-// one worker only, with an object whose counter storages hold no
-// counters.
+// one worker only, with an object without counters, which registers no
+// counter storage.
 func Test_Generation_CountersSelectsByTags(t *testing.T) {
 	memory := newPublished(t)
 	object := (*layout.CpObject)(shmalloc.ContextAlloc(&memory.Owner.Agent.MemoryContext, unsafe.Sizeof(layout.CpObject{})))
@@ -329,7 +329,7 @@ func Test_Generation_CountersSelectsByTags(t *testing.T) {
 		{"a value no storage has", []zone.CounterTag{{Key: "module_name", Value: "missing"}}, nil},
 		{"an empty key absent", []zone.CounterTag{{Key: "", Value: ""}}, every},
 		{"an empty key with a value", []zone.CounterTag{{Key: "", Value: "module"}}, nil},
-		{"object storages without counters", []zone.CounterTag{{Key: "kind", Value: "object"}}, nil},
+		{"an object without counters", []zone.CounterTag{{Key: "kind", Value: "object"}}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,6 +342,41 @@ func Test_Generation_CountersSelectsByTags(t *testing.T) {
 			require.ElementsMatch(t, want, got)
 		})
 	}
+}
+
+// Test_Generation_CountersSkipsStoragesWithoutCounters verifies that a
+// registered counter storage whose registry holds no counters makes no
+// group, as a module's empty runtime registry registers one.
+func Test_Generation_CountersSkipsStoragesWithoutCounters(t *testing.T) {
+	memory := newPublished(t)
+	module, err := cpconfig.NewBlackhole(memory.Owner, "first")
+	require.NoError(t, err)
+	_, _, err = cpconfig.ModuleCounterRegistry(module, "rules")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(memory.Instance, []*layout.CpModule{module}, memory.Deliver()))
+	gen := memory.Instance.Cp.CpConfigGen.Get()
+	registered := 0
+	roots := unsafe.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		items := unsafe.Slice(storages.Items.Get(), storages.Count)
+		for idx := range items {
+			for _, tag := range items[idx].Tags[:items[idx].TagCount] {
+				if shm.String(tag.Key[:]) == "config" && shm.String(tag.Value[:]) == "rules" {
+					registered++
+				}
+			}
+		}
+	}
+	require.NotZero(t, registered, "the empty runtime registry's storages are registered")
+	pinned, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+
+	groups, err := pinned.Counters([]zone.CounterTag{{Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}})
+
+	require.NoError(t, err)
+	require.Empty(t, groups)
 }
 
 // Test_Instance_CurrentTimeReadsWorkersTime verifies that the reader

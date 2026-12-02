@@ -115,9 +115,8 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 		for itemIdx := range items {
 			item := &items[itemIdx]
 			storage := item.Storage.Get()
-			// A storage that holds no counters, as an object without
-			// counters registers, makes no group; nor does one claiming
-			// more tags than it has room for.
+			// A storage that holds no counters makes no group, nor does
+			// one claiming more tags than it has room for.
 			if item.TagCount > uint64(len(item.Tags)) || storage == nil ||
 				storage.Registry.Get() == nil || storage.Registry.Get().Count == 0 {
 				continue

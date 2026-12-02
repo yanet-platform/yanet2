@@ -949,6 +949,267 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// Publishes a test object of the name, counting the link counter of the
+// name when one is given, or returns NULL.
+static struct cp_object *
+publish_linkable_object(
+	struct agent *agent, const char *name, const char *link_counter
+) {
+	yanet_error *err = NULL;
+	struct cp_object *object = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	if (object == NULL ||
+	    cp_object_init(object, agent, "test", name, &err)) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	if (link_counter != NULL &&
+	    counter_registry_register(
+		    &object->link_counter_registry, link_counter, 1, &err
+	    ) == COUNTER_INVALID) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	struct cp_object *objects[] = {object};
+	if (agent_update_objects(agent, 1, objects, &err)) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	return object;
+}
+
+// Installs a decap module of the name linking the test objects of the names,
+// on a chain, function, pipeline and device of the same name, so the workers
+// build its link contexts.
+static int
+install_linking_module(
+	struct agent *agent,
+	const char *name,
+	uint64_t object_count,
+	const char *const object_names[]
+) {
+	yanet_error *err = NULL;
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	struct cp_module *module = bare_module_new(agent, "decap", name, &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	for (uint64_t idx = 0; idx < object_count; ++idx) {
+		uint64_t link_idx;
+		TEST_ASSERT_SUCCESS(
+			cp_module_link_object(
+				module,
+				"test",
+				object_names[idx],
+				&link_idx,
+				&err
+			),
+			"cp_module_link_object failed"
+		);
+	}
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const chain_types[] = {"decap"};
+	const char *const chain_names[] = {name};
+	struct cp_chain_config *chain_cfg =
+		cp_chain_config_create(name, 1, chain_types, chain_names);
+	TEST_ASSERT_NOT_NULL(chain_cfg, "chain_config_create failed");
+	struct cp_function_config *func_cfg =
+		cp_function_config_create(name, 1);
+	TEST_ASSERT_NOT_NULL(func_cfg, "function_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_function_config_set_chain(func_cfg, 0, chain_cfg, 1),
+		"set_chain failed"
+	);
+	struct cp_function_config *func_cfgs[] = {func_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_functions(
+			dp_config, cp_config, 1, func_cfgs, &err
+		),
+		"update_functions failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_function_config_free(func_cfg);
+
+	struct cp_pipeline_config *pipe_cfg =
+		cp_pipeline_config_create(name, 1);
+	TEST_ASSERT_NOT_NULL(pipe_cfg, "pipeline_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_pipeline_config_set_function(pipe_cfg, 0, name),
+		"set_function failed"
+	);
+	struct cp_pipeline_config *pipe_cfgs[] = {pipe_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_pipelines(
+			dp_config, cp_config, 1, pipe_cfgs, &err
+		),
+		"update_pipelines failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_pipeline_config_free(pipe_cfg);
+
+	TEST_ASSERT_SUCCESS(
+		install_device_with_pipeline(
+			agent, dp_config, cp_config, name, name, &err
+		),
+		"update_devices failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	return TEST_SUCCESS;
+}
+
+// Returns how many storages worker 0's counter storage registry holds under
+// the object name, or -1 when the find fails.
+static long
+registered_object_storages(struct agent *agent, const char *object_name) {
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	struct config_gen_ectx *ectx =
+		cp_config_gen_worker_ectx(cp_config_current_gen(cp_config), 0);
+	if (ectx == NULL) {
+		return -1;
+	}
+	struct counter_tag tags[1] = {{.key = "object_name"}};
+	strtcpy(tags[0].value, object_name, sizeof(tags[0].value));
+	struct cp_counter_storage **found =
+		cp_config_counter_storage_registry_find(
+			ADDR_OF(&ectx->counter_storage_registry), tags, 1, NULL
+		);
+	if (found == NULL) {
+		return -1;
+	}
+	long count = 0;
+	while (found[count] != NULL) {
+		++count;
+	}
+	free(found);
+	return count;
+}
+
+// A module linking objects registers an object's storage only when the
+// object's own counter registry holds counters, and a link's only when the
+// object's link counter registry does. An object of no counters keeps its
+// spawned storage.
+static int
+test_module_object_link_registers_counted_storages(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"counted-link-ectx",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "counterless", NULL),
+		"publishing the object without counters failed"
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "link-counted", "lookups"),
+		"publishing the object with link counters failed"
+	);
+	const char *const names[] = {"counterless", "link-counted"};
+	TEST_ASSERT_SUCCESS(
+		install_linking_module(agent, "counted", 2, names),
+		"installing the linking module failed"
+	);
+
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counterless"),
+		0L,
+		"no storage of the object without counters may be registered"
+	);
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "link-counted"),
+		1L,
+		"only the link storage of the object with link counters may be "
+		"registered"
+	);
+	struct cp_config_gen *gen =
+		cp_config_current_gen(ADDR_OF(&agent->cp_config));
+	uint64_t idx;
+	TEST_ASSERT_SUCCESS(
+		cp_config_gen_lookup_object_index(
+			gen, "test", "counterless", &idx
+		),
+		"lookup_object_index(counterless) failed"
+	);
+	struct object_ectx *object_ectx = config_gen_ectx_get_object(
+		cp_config_gen_worker_ectx(gen, 0), idx
+	);
+	TEST_ASSERT_NOT_NULL(
+		object_ectx, "the object without counters must have a context"
+	);
+	TEST_ASSERT_NOT_NULL(
+		ADDR_OF(&object_ectx->counter_storage),
+		"the object without counters must keep its spawned storage"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// A link whose counters all left leaves the counter storage registry.
+static int
+test_module_object_link_counters_left_unregisters(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"left-link-ectx",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "counters-left", "lookups"),
+		"publishing the object with link counters failed"
+	);
+	const char *const names[] = {"counters-left"};
+	TEST_ASSERT_SUCCESS(
+		install_linking_module(agent, "left", 1, names),
+		"installing the linking module failed"
+	);
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counters-left"),
+		1L,
+		"the link with counters must be registered"
+	);
+
+	// A replacement carries a name it does not register for one
+	// generation, so the second one leaves the link counters empty.
+	struct cp_object *replacement = NULL;
+	for (int round = 0; round < 2; ++round) {
+		replacement =
+			publish_linkable_object(agent, "counters-left", NULL);
+		TEST_ASSERT_NOT_NULL(
+			replacement, "publishing the replacement failed"
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		(long)replacement->link_counter_registry.count,
+		0L,
+		"the link counters must have left"
+	);
+
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counters-left"),
+		0L,
+		"the link whose counters left must leave the registry"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 // A module linking an object that is not installed must fail its own
 // update: the declared links are validated against the new generation's
 // object registry before anything is published, so no live generation
@@ -1673,6 +1934,12 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_module_object_link_ectx(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_module_object_link_registers_counted_storages(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_module_object_link_counters_left_unregisters(shm);
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_module_object_link_missing_fails(shm);
