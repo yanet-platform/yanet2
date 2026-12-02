@@ -54,8 +54,9 @@ unsafe extern "C" fn handle<M: Module>(
 /// registers.
 ///
 /// A prepared value whose claims overlap panics here, inside an `extern "C"`
-/// frame, which aborts the dataplane. Nothing else does: C logs a broken
-/// configuration and skips it.
+/// frame, which aborts the dataplane, as a panic in the author's `prepare`
+/// does. Nothing else in the runtime aborts: C logs a broken configuration and
+/// skips it.
 ///
 /// # Safety
 ///

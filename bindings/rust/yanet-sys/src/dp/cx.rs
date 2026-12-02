@@ -201,12 +201,12 @@ impl<T> Clone for CounterRef<'_, T> {
 impl<T> Copy for CounterRef<'_, T> {}
 
 // SAFETY: the handle is an address and writes nothing; only its opened view
-// writes. Only `Cx::split` calls the unsafe `open`, on the worker running the
-// call whose prepared value holds the handle, directly or in the prepared
-// value of a linked object, which C made for the object's context of the same
-// worker. The view is neither `Send` nor `Sync` and lives no longer than the
-// split's borrow of the call context, so every write happens on that worker
-// in its call.
+// writes. Every call of the unsafe `open` descends from a `Cx::split`, on the
+// worker running the call whose prepared value holds the handle, directly or
+// in the prepared value of a linked object, which C made for the object's
+// context of the same worker. The view is neither `Send` nor `Sync` and lives
+// no longer than the split's borrow of the call context, so every write happens
+// on that worker in its call.
 unsafe impl<T> Send for CounterRef<'_, T> {}
 
 // SAFETY: a counter lends no exclusive memory: its values are cells only the
@@ -628,8 +628,9 @@ impl<T> Clone for TaggedCountersRef<'_, T> {
 impl<T> Copy for TaggedCountersRef<'_, T> {}
 
 // SAFETY: the handle is an address and a number and writes nothing; only its
-// opened view writes. Only `Cx::split` calls the unsafe `open`, on the worker
-// running the call whose prepared value holds the handle. The view is neither
+// opened view writes. Every call of the unsafe `open` descends from a
+// `Cx::split`, on the worker running the call whose prepared value holds the
+// handle. The view is neither
 // `Send` nor `Sync` and lives no longer than the split's borrow of the call
 // context, so every write happens on that worker in its call.
 unsafe impl<T> Send for TaggedCountersRef<'_, T> {}
@@ -1356,10 +1357,11 @@ impl<O: Object> ObjectLink<O> {
     /// aborts. A zero-sized prepared value lends no memory and claims nothing,
     /// so any number of handles of an object without one are accepted.
     ///
-    /// Two links are never merged. A configuration whose two `ObjectLink`
-    /// fields name one object aborts the dataplane for a module that keeps a
-    /// handle per link, and its prepare step cannot tell: each link has an
-    /// [`index`](Self::index) of its own, whichever object it names.
+    /// Two `ObjectLink` fields naming one object share one link
+    /// [`index`](Self::index), as the control plane links an object once per
+    /// type and name. A module that keeps a handle per field compares them,
+    /// `first.index() == second.index()`, and keeps one handle, or the commit
+    /// aborts the dataplane.
     #[inline(always)]
     pub fn handle<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> ObjectRef<'p, O> {
         ObjectRef {

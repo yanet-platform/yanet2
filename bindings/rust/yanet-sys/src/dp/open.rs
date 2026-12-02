@@ -27,8 +27,7 @@ use crate::dp::{
 /// # Safety
 ///
 /// [`Open::claims`] reports every block of worker memory that
-/// [`Open::open`] lends exclusively, the same blocks in the same order on
-/// every call over an unchanged value, so the commit can find a prepared value
+/// [`Open::open`] lends exclusively, so the commit can find a prepared value
 /// that would lend one block twice, on which the commit hook aborts the
 /// dataplane; and what `open` returns borrows nothing beyond the worker memory
 /// it reports, its counters and `self`.
@@ -226,9 +225,9 @@ open_tuple!(A, B, C, D, E, F);
 /// twice, two links naming one object or two fields naming one block.
 ///
 /// Runs once per commit, on the assigner thread, over the handles the value
-/// claims, each against every other; blocks of no bytes never overlap. Each
-/// pair is compared once, by its order of report, which the [`Open`] contract
-/// keeps the same between the two walks.
+/// claims: each claim against every claim of a second walk but the one at its
+/// own position, so an overlap is found whatever order the walks report in.
+/// Blocks of no bytes never overlap.
 pub fn check_claims<T: Open + ?Sized>(value: &T) -> Result<(), ClaimOverlap> {
     let mut overlap = false;
     let mut first = 0;
@@ -237,7 +236,7 @@ pub fn check_claims<T: Open + ?Sized>(value: &T) -> Result<(), ClaimOverlap> {
         let mut second = 0;
         value.claims(&mut |other, other_len| {
             let other_end = other.saturating_add(other_len);
-            if second > first && len != 0 && other_len != 0 && start < other_end && other < end {
+            if second != first && len != 0 && other_len != 0 && start < other_end && other < end {
                 overlap = true;
             }
             second += 1;

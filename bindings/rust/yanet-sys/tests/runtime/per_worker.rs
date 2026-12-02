@@ -444,25 +444,32 @@ impl Module for Pairing {
     }
 }
 
-/// The commit of a module's handles on the objects its two links name: one
-/// object twice, or two objects of their own.
+/// The commit of a module's handles on the objects its two link fields name:
+/// one object, through the one link index both fields share, as the control
+/// plane links an object once per type and name, or two objects of their own.
 fn commit_pairing(shared: bool) -> Result<(), ClaimOverlap> {
-    // SAFETY: the configuration names links 0 and 1, which the setup lays out
-    // to objects of the budgets type; the module redirects no packet.
+    let config: &[u64] = if shared { &[0, 0] } else { &[0, 1] };
+    // SAFETY: the configuration names links 0 and, unless shared, 1, which the
+    // setup lays out to objects of the budgets type; the module redirects no
+    // packet.
     unsafe {
-        Ectx::<Pairing>::try_on_worker(1, &[0, 1], |arena, _, context| {
+        Ectx::<Pairing>::try_on_worker(1, config, |arena, _, context| {
             let (first, _) = budgets::<Budgets>(arena, 1);
-            let second = if shared { first } else { budgets::<Budgets>(arena, 1).0 };
-            link_to(arena, context, &[first, second]);
+            if shared {
+                link_to(arena, context, &[first]);
+            } else {
+                let (second, _) = budgets::<Budgets>(arena, 1);
+                link_to(arena, context, &[first, second]);
+            }
         })
     }
     .map(drop)
 }
 
 /// verifies that a commit refuses a module's handles on one object through two
-/// links naming it.
+/// link fields naming it.
 #[test]
-fn test_per_worker_handles_of_one_object_through_two_links_are_refused() {
+fn test_per_worker_handles_of_one_object_through_two_link_fields_are_refused() {
     assert_matches!(commit_pairing(true), Err(ClaimOverlap));
 }
 
@@ -546,16 +553,17 @@ unsafe fn seed(arena: &'static BlockArena) -> usize {
 }
 
 /// verifies that a commit refuses a module's two handles on one object whose
-/// prepared value lends no worker memory, through two links naming it: the
-/// handles claim the object's prepared value itself.
+/// prepared value lends no worker memory, through two link fields naming it:
+/// the handles claim the object's prepared value itself.
 #[test]
-fn test_per_worker_handles_of_one_plain_object_through_two_links_are_refused() {
-    // SAFETY: the configuration names links 0 and 1, which the setup lays out
-    // to one object of the plain type; the module redirects no packet.
+fn test_per_worker_handles_of_one_plain_object_through_two_link_fields_are_refused() {
+    // SAFETY: both link fields name link 0, as the control plane links one
+    // object once, which the setup lays out to an object of the plain type;
+    // the module redirects no packet.
     let committed = unsafe {
-        Ectx::<SeedPairing>::try_on_worker(1, &[0, 1], |arena, _, context| {
+        Ectx::<SeedPairing>::try_on_worker(1, &[0, 0], |arena, _, context| {
             let object = seed(arena);
-            link_to(arena, context, &[object, object]);
+            link_to(arena, context, &[object]);
         })
     }
     .map(drop);
