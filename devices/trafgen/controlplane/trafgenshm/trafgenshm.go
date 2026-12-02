@@ -1,9 +1,8 @@
 //go:build linux && (amd64 || arm64)
 
-// Package trafgenshm builds trafgen devices in shared memory without cgo,
-// as the C trafgen api does: a device header, the frames the device
-// replays on its input, the rate it replays them at and a pacing state
-// per dataplane worker.
+// Package trafgenshm builds trafgen devices in shared memory without cgo:
+// a device header, the frames the device replays on its input, the rate it
+// replays them at and a pacing state per dataplane worker.
 package trafgenshm
 
 import (
@@ -36,9 +35,7 @@ type Frames struct {
 }
 
 // NewDevice builds a trafgen device in the agent's memory whose input
-// replays the frames at the rate, in packets per second over all workers,
-// as cp_device_trafgen_new, cp_device_trafgen_set_frames and
-// cp_device_trafgen_set_rate do together.
+// replays the frames at the rate, in packets per second over all workers.
 //
 // A name its field cannot hold whole, a pipeline weighing past the bound,
 // lengths that do not sum to the frame bytes, more frames than the device
@@ -91,8 +88,7 @@ func NewDevice(owner *agent.Agent, config cpconfig.DeviceConfig, frames Frames, 
 	return &device.CpDevice, nil
 }
 
-// FreeDevice frees a trafgen device no generation holds, as
-// cp_device_trafgen_free does.
+// FreeDevice frees a trafgen device no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -132,7 +128,7 @@ func checkFrames(frames Frames) error {
 }
 
 // setFrames copies the frames into the device's memory with the offset
-// of each, as cp_device_trafgen_set_frames does.
+// of each.
 //
 // No frames or no bytes leave the device without frames. A failure
 // leaves what it took for the destroy.
@@ -172,7 +168,7 @@ func setFrames(device *layout.CpDeviceTrafgen, frames Frames) error {
 }
 
 // destroy frees a trafgen device's worker states and frames, its header
-// and its block, as cp_device_trafgen_destroy does.
+// and its block.
 //
 // Every free is safe on a part left zeroed, so a device whose build
 // failed part way takes the same walk.

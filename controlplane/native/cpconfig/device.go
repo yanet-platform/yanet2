@@ -31,7 +31,7 @@ type DeviceConfig struct {
 }
 
 // NewPlainDevice builds a plain device in the agent's memory: a device
-// header and nothing else, as cp_device_plain_new does.
+// header and nothing else.
 //
 // Names its fields cannot hold whole and pipeline weights past the bound
 // are refused before the agent is touched.
@@ -51,8 +51,7 @@ func NewPlainDevice(owner *agent.Agent, config DeviceConfig) (*layout.CpDevice, 
 	return device, nil
 }
 
-// FreePlainDevice frees a plain device no generation holds, as
-// cp_device_plain_free does.
+// FreePlainDevice frees a plain device no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later

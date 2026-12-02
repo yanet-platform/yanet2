@@ -13,10 +13,10 @@
 
 #include "common/test_assert.h"
 
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/reclaim.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/bare_module.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 
@@ -33,14 +33,11 @@
 
 static struct cp_device *
 new_plain_device(struct agent *agent, const char *name, yanet_error **err) {
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new(name, 0, 0, err);
-	if (cfg == NULL) {
-		return NULL;
-	}
-	struct cp_device *dev = cp_device_plain_new(agent, cfg, err);
-	cp_device_plain_config_free(cfg);
-	return dev;
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+	};
+	return bare_device_new(agent, &config, err);
 }
 
 static int

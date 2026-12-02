@@ -11,9 +11,9 @@
 
 #include "common/test_assert.h"
 
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -40,15 +40,11 @@ install_device(
 	const char *name
 ) {
 	yanet_error *err = NULL;
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new(name, 0, 0, &err);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"device config new failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	struct cp_device *dev = cp_device_plain_new(agent, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, &err);
 	TEST_ASSERT_NOT_NULL(
 		dev,
 		"device new failed: %s",
@@ -67,7 +63,7 @@ install_device(
 	// references, awaiting its owner's next free attempt.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(dev, &free_err) == -1 && errno == EAGAIN,
+		bare_device_free(dev, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced device must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
@@ -221,15 +217,11 @@ run_reinsert_count_test(struct yanet_shm *shm) {
 	struct dp_config *dp_config = agent_dp_config(agent);
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new("dev0", 0, 0, &err);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"device config new failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	struct cp_device *dev = cp_device_plain_new(agent, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = "dev0",
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, &err);
 	TEST_ASSERT_NOT_NULL(dev, "device new failed");
 
 	// First install: the device gains a generation reference (count 0->1).
@@ -263,7 +255,7 @@ run_reinsert_count_test(struct yanet_shm *shm) {
 	// attempt is answered with EAGAIN, as the control plane would see it.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(dev, &free_err) == -1 && errno == EAGAIN,
+		bare_device_free(dev, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced device must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);

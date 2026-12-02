@@ -14,10 +14,10 @@
 #include "api/counter.h"
 
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_pipeline.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
@@ -67,21 +67,17 @@ install_device(
 	const char *input_pipeline
 ) {
 	yanet_error *err = NULL;
-	uint64_t input_count = (input_pipeline != NULL) ? 1 : 0;
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new(name, input_count, 0, &err);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"device config new failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	if (input_pipeline != NULL) {
-		cp_device_plain_config_set_input_pipeline(
-			cfg, 0, input_pipeline, 1
-		);
-	}
-	struct cp_device *dev = cp_device_plain_new(agent, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_pipeline input = {
+		.name = input_pipeline,
+		.weight = 1,
+	};
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+		.input_pipelines = &input,
+		.input_count = (input_pipeline != NULL) ? 1 : 0,
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, &err);
 	TEST_ASSERT_NOT_NULL(
 		dev,
 		"device new failed: %s",
@@ -100,7 +96,7 @@ install_device(
 	// at teardown.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(dev, &free_err) == -1 && errno == EAGAIN,
+		bare_device_free(dev, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced device must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
