@@ -10,8 +10,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxNameLength is the F01 name domain: 1..255 ASCII bytes.
-const maxNameLength = 255
+// maxNameLength is the upper bound of the v2 F01 name domain: 1..79 ASCII bytes.
+const maxNameLength = 79
 
 // maxIdentityLength bounds tokens, incarnations, policy bytes and other
 // opaque identities at the published 256-byte width.
@@ -48,7 +48,12 @@ func validateUnknown(field string, message proto.Message) error {
 	return nil
 }
 
-// validateName checks a writable object name against the F01 domain.
+// ValidateObjectName checks the v2 F01 domain for a direct authority call.
+func ValidateObjectName(name string) error {
+	return validateName("name", name)
+}
+
+// validateName checks an object name against the F01 domain.
 func validateName(field, name string) error {
 	if name == "" {
 		return errors.New(field + " is required")

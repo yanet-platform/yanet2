@@ -16,6 +16,22 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "publisher-v2" {
+		// The mode is recognised by name only: an incomplete command must not
+		// fall through to the v1 route with shifted arguments, and nothing may
+		// be created before the v2 path exists.
+		if len(os.Args) != 6 {
+			fmt.Fprintln(os.Stderr, "usage: l3b-supervisor publisher-v2 DATAPLANE DATAPLANE_CONFIG CONTROLPLANE CONTROLPLANE_CONFIG")
+			os.Exit(2)
+		}
+		// The composition below is prepared and tested, but the mode is not open:
+		// the v2 gateway service is registered by the director, the publish path is
+		// not wired, and a cohort started here would own a backing nothing can
+		// serve. The refusal is explicit so the mode never falls through to v1.
+		fmt.Fprintln(os.Stderr, "l3b-supervisor: publisher-v2 is prepared but not enabled: "+
+			"the v2 service registration and the publish path are still missing")
+		os.Exit(1)
+	}
 	if len(os.Args) != 5 {
 		fmt.Fprintln(os.Stderr, "usage: l3b-supervisor DATAPLANE DATAPLANE_CONFIG CONTROLPLANE CONTROLPLANE_CONFIG")
 		os.Exit(2)

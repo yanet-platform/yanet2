@@ -1,11 +1,13 @@
 package l3bpb_test
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -529,8 +531,8 @@ func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
 	require.ErrorContains(t, evidence.Validate(), "precedes")
 }
 
-// Test_Validate_NameDomain verifies the F01 domain: 1..255 bytes of
-// [A-Za-z0-9_.-], because the v1 79-byte storage bound is not the v2 rule.
+// Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
+// and accept both endpoints of the 1..79 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
 	cases := []struct {
 		name string
@@ -548,9 +550,14 @@ func Test_Validate_NameDomain(t *testing.T) {
 			want: "must match",
 		},
 		{
-			name: "256 bytes is above the domain",
-			vs:   string(makeName(256)),
-			want: "must be at most 255 bytes",
+			name: "non-ASCII is outside the domain",
+			vs:   "café",
+			want: "must match",
+		},
+		{
+			name: "80 bytes is above the domain",
+			vs:   string(makeName(80)),
+			want: "must be at most 79 bytes",
 		},
 	}
 
@@ -562,9 +569,130 @@ func Test_Validate_NameDomain(t *testing.T) {
 		})
 	}
 
-	accepted := validVirtualService()
-	accepted.Name = string(makeName(255))
-	require.NoError(t, accepted.Validate())
+	for _, length := range []int{1, 79} {
+		accepted := validVirtualService()
+		accepted.Name = string(makeName(length))
+		require.NoError(t, accepted.Validate(), "name length %d", length)
+	}
+}
+
+// Test_Validate_RPCNameBoundary verifies F01 at each RPC name field in §12.1.
+func Test_Validate_RPCNameBoundary(t *testing.T) {
+	identity := []byte("id")
+	real := &l3bpb.RealRef{
+		Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,
+	}
+	policy := &l3bpb.PolicyBinding{
+		Source: identity, Key: identity, Revision: identity,
+		Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
+	}
+	type validator interface{ Validate() error }
+	check := func(label, fieldError string, request validator, name *string) {
+		t.Run(label, func(t *testing.T) {
+			for _, length := range []int{1, 79, 80} {
+				t.Run(strconv.Itoa(length), func(t *testing.T) {
+					*name = string(makeName(length))
+					if length == 80 {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most 79 bytes")
+						return
+					}
+					require.NoError(t, request.Validate())
+				})
+			}
+		})
+	}
+	prepare := &l3bpb.PrepareCreateRequest{Kind: l3bpb.Kind_KIND_SERVICE.Enum()}
+	deleteVS := &l3bpb.DeleteVirtualServiceRequest{ExpectedToken: identity}
+	state := &l3bpb.UpdateRealServerStateRequest{
+		Targets: []*l3bpb.SetState{{Real: real, Enabled: proto.Bool(true)}}, ExpectedToken: identity,
+	}
+	weight := &l3bpb.UpdateRealServerWeightRequest{
+		Targets: []*l3bpb.SetWeight{{Real: real, Weight: proto.Uint32(1)}}, ExpectedToken: identity,
+	}
+	getVS := &l3bpb.GetVirtualServiceRequest{}
+	sessions := &l3bpb.ListSessionsRequest{}
+	getConfig := &l3bpb.GetModuleConfigRequest{}
+	resize := &l3bpb.ResizeVirtualServiceSessionsRequest{ExpectedToken: identity, NewSlots: proto.Uint32(16)}
+	deleteConfig := &l3bpb.DeleteModuleConfigRequest{ExpectedToken: identity}
+	statusVS := &l3bpb.GetVirtualServiceStatusRequest{}
+	statusConfig := &l3bpb.GetModuleConfigStatusRequest{}
+	createService := &l3bpb.CreateServiceRequest{Permit: identity, Policy: policy}
+	updateService := &l3bpb.UpdateServiceRequest{ExpectedToken: identity, Policy: policy}
+	deleteService := &l3bpb.DeleteServiceRequest{ExpectedToken: identity}
+	getService := &l3bpb.GetServiceRequest{}
+	statusService := &l3bpb.GetServiceStatusRequest{}
+	for _, tc := range []struct {
+		method  string
+		request validator
+		name    *string
+	}{
+		{"PrepareCreate", prepare, &prepare.Name},
+		{"DeleteVirtualService", deleteVS, &deleteVS.Name},
+		{"UpdateRealServerState", state, &state.Name},
+		{"UpdateRealServerWeight", weight, &weight.Name},
+		{"GetVirtualService", getVS, &getVS.Name},
+		{"ListSessions", sessions, &sessions.Name},
+		{"GetModuleConfig", getConfig, &getConfig.Name},
+		{"ResizeVirtualServiceSessions", resize, &resize.Name},
+		{"DeleteModuleConfig", deleteConfig, &deleteConfig.Name},
+		{"GetVirtualServiceStatus", statusVS, &statusVS.Name},
+		{"GetModuleConfigStatus", statusConfig, &statusConfig.Name},
+		{"CreateService", createService, &createService.Name},
+		{"UpdateService", updateService, &updateService.Name},
+		{"DeleteService", deleteService, &deleteService.Name},
+		{"GetService", getService, &getService.Name},
+		{"GetServiceStatus", statusService, &statusService.Name},
+	} {
+		check(tc.method+"/name", "", tc.request, tc.name)
+	}
+
+	createVS := &l3bpb.CreateVirtualServiceRequest{Vs: validVirtualService(), Permit: identity}
+	updateVS := &l3bpb.UpdateVirtualServiceRequest{Vs: validVirtualService(), ExpectedToken: identity}
+	updateVS.Vs.MaxSessionSlots = proto.Uint32(16)
+	for _, tc := range []struct {
+		method  string
+		request validator
+		service *l3bpb.VirtualService
+	}{
+		{"CreateVirtualService", createVS, createVS.Vs},
+		{"UpdateVirtualService", updateVS, updateVS.Vs},
+	} {
+		check(tc.method+"/vs.name", "vs: ", tc.request, &tc.service.Name)
+		tc.service.Name = "vs"
+		check(tc.method+"/vs.parent.name", "vs: parent: ", tc.request, &tc.service.Parent.Name)
+	}
+
+	config := &l3bpb.ModuleConfig{Bindings: &l3bpb.BindingList{
+		Members: []*l3bpb.ObjectRef{{Name: "vs", Incarnation: identity}},
+	}}
+	for _, tc := range []struct {
+		method  string
+		request validator
+	}{
+		{"CreateModuleConfig", &l3bpb.CreateModuleConfigRequest{Config: config, Permit: identity}},
+		{"UpdateModuleConfig", &l3bpb.UpdateModuleConfigRequest{Config: config, ExpectedToken: identity}},
+	} {
+		config.Bindings.Members[0].Name = "vs"
+		check(tc.method+"/config.name", "config: ", tc.request, &config.Name)
+		config.Name = "module"
+		check(tc.method+"/config.bindings.members[0].name", "config: members[0]: ", tc.request, &config.Bindings.Members[0].Name)
+	}
+
+	list := &l3bpb.ListVirtualServicesRequest{Parent: &l3bpb.ObjectRef{Incarnation: identity}}
+	check("ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
+	context := &l3bpb.HealthContext{
+		AssignmentId: identity, ActivationId: identity, StreamId: identity,
+		ConfigRevision: identity, Seq: 1,
+	}
+	checks := []*l3bpb.CheckerEvidence{{
+		Vs: &l3bpb.ObjectRef{Incarnation: identity}, Real: real, CheckerId: identity, ProbeId: identity,
+	}}
+	check("SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
+		&l3bpb.SubmitHealthViewRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
+	)
+	check("SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
+		&l3bpb.SubmitHealthDeltaRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
+	)
 }
 
 // makeName returns a domain-conforming name of the requested length.

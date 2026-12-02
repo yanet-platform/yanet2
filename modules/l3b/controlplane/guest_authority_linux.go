@@ -14,6 +14,9 @@ import (
 // The director starts with no bootstrap enrollment or mapping. An explicit
 // request fails closed rather than falling back when bootstrap fails.
 func BootstrapGuestAuthority() (bool, error) {
+	if _, v2 := os.LookupEnv(authority.PublisherV2LaunchEnv); v2 {
+		return false, errors.New("l3b guest bootstrap and publisher_v2 launch are mutually exclusive")
+	}
 	value, requested := os.LookupEnv(authority.GuestInstanceEnv)
 	if !requested {
 		return false, nil

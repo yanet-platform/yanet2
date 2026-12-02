@@ -24,10 +24,16 @@ import (
 // This neither transfers ownership nor enrolls the child. Reap any returned
 // process, including on handoff failure.
 func (m *ProcessRoster) StartWithBacking(index int, executable string, arguments []string, stdio [3]*os.File, backing *os.File) (*os.Process, error) {
-	return m.startWithBacking(index, executable, arguments, stdio, backing, nil)
+	return m.startWithBacking(index, executable, arguments, stdio, backing, nil, nil)
 }
 
-func (m *ProcessRoster) startWithBacking(index int, executable string, arguments []string, stdio [3]*os.File, backing *os.File, env []string) (*os.Process, error) {
+// startWithBacking launches one participant with the backing channel on
+// descriptor 3 and the caller's extra descriptors after it.
+//
+// The extra descriptors are inherited in the given order starting at 4, so the
+// argument that names the number and the file that lands there cannot drift: the
+// caller passes both, and this function keeps the order.
+func (m *ProcessRoster) startWithBacking(index int, executable string, arguments []string, stdio [3]*os.File, backing *os.File, env []string, extra []*os.File) (*os.Process, error) {
 	if backing == nil {
 		return nil, errors.New("l3b backing is missing")
 	}
@@ -68,10 +74,17 @@ func (m *ProcessRoster) startWithBacking(index int, executable string, arguments
 		return nil, fmt.Errorf("l3b backing channel: %w", err)
 	}
 	defer unix.Close(channels[0])
+	for _, descriptor := range extra {
+		if descriptor == nil {
+			return nil, errors.New("l3b participant extra descriptor is missing")
+		}
+	}
 	child := os.NewFile(uintptr(channels[1]), "l3b-child-channel")
+	files := []*os.File{stdio[0], stdio[1], stdio[2], child}
+	files = append(files, extra...)
 	process, err := m.start(index, executable, arguments, &os.ProcAttr{
 		Env:   env,
-		Files: []*os.File{stdio[0], stdio[1], stdio[2], child},
+		Files: files,
 	})
 	_ = child.Close()
 	if err != nil {
