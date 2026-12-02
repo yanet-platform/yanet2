@@ -3,6 +3,7 @@ package framework
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yanet-platform/yanet2/tests/functional/framework/guest"
 	"go.uber.org/zap"
 )
 
@@ -37,33 +39,35 @@ import (
 // All operations are thread-safe and support concurrent access patterns
 // required for comprehensive network testing scenarios.
 type QEMUManager struct {
-	Name             string
-	ImagePath        string
-	WorkDir          string
-	Command          *exec.Cmd
-	LogsDir          string
-	ConfigDir        string
-	BuildDir         string
-	TargetDir        string
-	ProjectDir       string
-	SerialPath       string
-	MonitorPath      string
-	SocketPaths      []string
-	isReady          bool
-	readySignal      chan bool
-	Ninepmounted     atomic.Bool
-	monitorConn      net.Conn
-	serialConn       net.Conn
-	serialBuffer     bytes.Buffer
-	serialMutex      sync.Mutex
-	serialLog        atomic.Value
-	log              *zap.SugaredLogger
-	readyMutex       sync.RWMutex
-	instanceID       string
-	sshPort          int
-	enableSSHForward bool
-	forceStop        bool
-	serialReaderDone chan struct{}
+	guest             *guest.Client
+	services          *guest.ServiceManager
+	Name              string
+	ImagePath         string
+	WorkDir           string
+	Command           *exec.Cmd
+	LogsDir           string
+	ConfigDir         string
+	BuildDir          string
+	TargetDir         string
+	ProjectDir        string
+	SerialPath        string
+	MonitorPath       string
+	SocketPaths       []string
+	isReady           bool
+	readySignal       chan bool
+	Ninepmounted      atomic.Bool
+	monitorConn       net.Conn
+	serialConn        net.Conn
+	serialMutex       sync.Mutex
+	serialLog         atomic.Value
+	log               *zap.SugaredLogger
+	readyMutex        sync.RWMutex
+	instanceID        string
+	sshPort           int
+	enableSSHForward  bool
+	forceStop         bool
+	serialReader      sync.WaitGroup
+	processSupervisor sync.WaitGroup
 	// processExit closes after the current process exits and stderr capture
 	// finishes, so readiness failures can include its final diagnostics.
 	// Each launch creates a fresh channel.
@@ -80,15 +84,6 @@ type QEMUManager struct {
 	// When empty, Start() falls back to BootedSnapshotName.
 	TemplateSnapshotName string
 }
-
-const maxSerialBufferSize = 8 << 20
-
-// serialTrimMargin allows the serial buffer to exceed its cap by up to 2 MiB
-// before trimming, so a full-buffer copy happens at most once per 2 MiB of new
-// output rather than on every line once the cap is reached. Marker-aware
-// trimming is a follow-up; for now, the larger buffer reduces the chance of
-// losing an active command's start marker.
-const serialTrimMargin = 2 << 20
 
 // NewQEMUManager creates and initializes a new QEMU manager instance for virtual
 // machine testing. The manager sets up all necessary directories, generates unique
@@ -141,6 +136,7 @@ func newQEMUManager(name string, imagePath string, logger *zap.SugaredLogger, pr
 
 	qemuLog := logger.Named("QEMU")
 	q := &QEMUManager{
+		guest:       guest.NewClient(filepath.Join(workDir, "qga.sock")),
 		Name:        name,
 		ImagePath:   imagePath,
 		WorkDir:     workDir,
@@ -155,6 +151,7 @@ func newQEMUManager(name string, imagePath string, logger *zap.SugaredLogger, pr
 		SerialPath:  filepath.Join(workDir, "serial.sock"),
 		MonitorPath: filepath.Join(workDir, "monitor.sock"),
 	}
+	q.services = guest.NewServiceManager(q.guest)
 	q.serialLog.Store(qemuLog)
 	return q, nil
 }
@@ -164,7 +161,7 @@ const (
 	// clean boot. When a pool VM's overlay contains this snapshot, Start()
 	// restores it instantly via -loadvm instead of waiting ~44s for boot.
 	BootedSnapshotName    = "booted"
-	bootedTemplateVersion = "v4"
+	bootedTemplateVersion = "v5"
 )
 
 // OverlayHasSnapshot returns true if the given qcow2 image contains a
@@ -223,7 +220,6 @@ func (q *QEMUManager) Start() (bool, error) {
 	// Reset readiness and serial state for fresh start.
 	q.isReady = false
 	q.readySignal = make(chan bool, 1)
-	q.serialReaderDone = nil
 
 	// Generate socket paths for Unix stream interface
 	q.log.Debug("Generating socket paths...")
@@ -324,6 +320,11 @@ func (q *QEMUManager) Start() (bool, error) {
 	)
 
 	qemuLogfile := filepath.Join(q.WorkDir, "yanet-test-vm.log")
+	args = append(args,
+		"-device", "virtio-serial-pci",
+		"-chardev", "socket,path="+filepath.Join(q.WorkDir, "qga.sock")+",server=on,wait=off,id=qga",
+		"-device", "virtserialport,chardev=qga,name=org.qemu.guest_agent.0",
+	)
 	// Logging and display options - using unix sockets
 	args = append(args,
 		"-D", qemuLogfile,
@@ -367,7 +368,8 @@ func (q *QEMUManager) Start() (bool, error) {
 		return false, fmt.Errorf("failed to start QEMU: %w", err)
 	}
 
-	go q.superviseProcess(q.Command, stderr, logWriter, exitCh)
+	command := q.Command
+	q.processSupervisor.Go(func() { q.superviseProcess(command, stderr, logWriter, exitCh) })
 
 	// Wait a bit and check if process is still running
 	time.Sleep(1 * time.Second)
@@ -436,6 +438,11 @@ func (q *QEMUManager) Start() (bool, error) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := q.guest.FreshVM(ctx); err != nil {
+		return false, q.stopAfterStartupError(err)
+	}
 	return fromSnapshot, nil
 }
 
@@ -594,9 +601,7 @@ func (q *QEMUManager) Stop() error {
 		}
 		// Wait for the supervisor goroutine to finish so it does not race
 		// with WorkDir cleanup below.
-		if q.processExit != nil {
-			<-q.processExit
-		}
+		q.processSupervisor.Wait()
 	}
 
 	// Cleanup working directory and socket files (unless artifacts should be preserved)
@@ -656,7 +661,7 @@ func (q *QEMUManager) EnableSSHForward() {
 // AttachSerial gives a caller exclusive access to the serial console.
 //
 // The returned release function restores the framework's serial reader and
-// waits for a fresh prompt before another framed command can run.
+// waits for a fresh prompt. Guest-agent commands use a separate channel.
 func (q *QEMUManager) AttachSerial() (net.Conn, func() error, error) {
 	q.stopSerialReader()
 	if err := q.connectToSerial(); err != nil {
@@ -672,8 +677,6 @@ func (q *QEMUManager) AttachSerial() (net.Conn, func() error, error) {
 			q.serialConn = nil
 		}
 		q.serialMutex.Unlock()
-		q.setVMReady(false)
-		q.resetSerialBuffer()
 		var lastErr error
 		for range 3 {
 			q.readySignal = make(chan bool, 1)
@@ -688,7 +691,7 @@ func (q *QEMUManager) AttachSerial() (net.Conn, func() error, error) {
 				_, lastErr = stdin.Write([]byte("\n"))
 			}
 			if lastErr == nil {
-				lastErr = q.WaitForReady(min(VMReadyTimeout(), 20*time.Second))
+				lastErr = q.waitForSerialReady(min(VMReadyTimeout(), 20*time.Second))
 			}
 			if lastErr == nil {
 				return nil
@@ -705,9 +708,7 @@ func (q *QEMUManager) ForceStop() {
 	q.forceStop = true
 }
 
-// AbortSerial stops the serial reader and closes the serial connection,
-// causing in-flight ExecuteCommand calls to fail immediately. The caller
-// must reconnect (via reset/up) before issuing further guest commands.
+// AbortSerial closes the manual console without affecting guest-agent requests.
 func (q *QEMUManager) AbortSerial() {
 	q.stopSerialReader()
 	q.serialMutex.Lock()
@@ -719,12 +720,9 @@ func (q *QEMUManager) AbortSerial() {
 }
 
 // RestartSerial reconnects the serial console and restarts the reader
-// goroutine after an AbortSerial call. Use this to restore command execution
-// capability after an abort.
+// goroutine after an interruption.
 func (q *QEMUManager) RestartSerial() error {
-	q.setVMReady(false)
 	q.readySignal = make(chan bool, 1)
-	q.resetSerialBuffer()
 	if err := q.connectToSerial(); err != nil {
 		return err
 	}
@@ -734,107 +732,10 @@ func (q *QEMUManager) RestartSerial() error {
 	q.startSerialReader()
 	readyTimeout := VMReadyTimeout()
 	readyTimeout = min(readyTimeout, 20*time.Second)
-	if err := q.WaitForReady(readyTimeout); err != nil {
+	if err := q.waitForSerialReady(readyTimeout); err != nil {
 		return fmt.Errorf("wait for ready after serial restart: %w", err)
 	}
 	return nil
-}
-
-// resetSerialBuffer clears the accumulated serial console output buffer.
-func (q *QEMUManager) resetSerialBuffer() {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	q.serialBuffer.Reset()
-}
-
-func (q *QEMUManager) discardSerialThrough(marker string) {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	data := q.serialBuffer.Bytes()
-	scanSize := maxSerialBufferSize/2 + len(marker)
-	if len(data) > scanSize {
-		data = data[len(data)-scanSize:]
-	}
-	if _, after, ok := bytes.CutLast(data, []byte(marker)); ok {
-		remainder := append([]byte(nil), after...)
-		remainder = bytes.TrimPrefix(remainder, []byte{'\n'})
-		q.serialBuffer.Reset()
-		q.serialBuffer.Write(remainder)
-	}
-}
-
-// serialBufferContains reports whether the serial console buffer contains marker.
-func (q *QEMUManager) serialBufferContains(marker string) bool {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	data := q.serialBuffer.Bytes()
-	// Scan the full tail retained after trimming so a still-retained marker
-	// remains visible until it is explicitly discarded.
-	scanSize := maxSerialBufferSize/2 + len(marker)
-	if len(data) > scanSize {
-		data = data[len(data)-scanSize:]
-	}
-	return bytes.Contains(data, []byte(marker))
-}
-
-func (q *QEMUManager) serialBufferContainsCompletionMarker(startMarker, endMarker string) bool {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	data := q.serialBuffer.Bytes()
-	scanSize := maxSerialBufferSize/2 + len(endMarker)
-	if len(data) > scanSize {
-		data = data[len(data)-scanSize:]
-	}
-	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
-		if bytes.Contains(line, []byte(startMarker)) {
-			continue
-		}
-		for rest := line; ; {
-			index := bytes.Index(rest, []byte(endMarker))
-			if index < 0 {
-				break
-			}
-			prefix := rest[:index]
-			if bytes.HasSuffix(prefix, []byte{'='}) {
-				digits := prefix[:len(prefix)-1]
-				separator := bytes.LastIndexByte(digits, '=')
-				if separator < 0 || separator+1 == len(digits) {
-					rest = rest[index+len(endMarker):]
-					continue
-				}
-				valid := true
-				for _, digit := range digits[separator+1:] {
-					if digit < '0' || digit > '9' {
-						valid = false
-						break
-					}
-				}
-				if valid {
-					return true
-				}
-			}
-			rest = rest[index+len(endMarker):]
-		}
-	}
-	return false
-}
-
-func (q *QEMUManager) hasSerialConnection() bool {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	return q.serialConn != nil
-}
-
-// serialBufferSnapshot returns the current contents of the serial console output buffer.
-func (q *QEMUManager) serialBufferSnapshot() string {
-	q.serialMutex.Lock()
-	defer q.serialMutex.Unlock()
-	return q.serialBuffer.String()
-}
-
-// setSerialLogger atomically replaces the logger used by the readSerial goroutine.
-func (q *QEMUManager) setSerialLogger(log *zap.SugaredLogger) {
-	q.serialLog.Store(log)
 }
 
 // getSerialLog returns the current serial logger.
@@ -1095,39 +996,20 @@ func promptAwareSplit(data []byte, atEOF bool) (advance int, token []byte, err e
 // time. Both conn and readySignal are captured at goroutine start so that a
 // reconnect (which replaces q.serialConn and q.readySignal) cannot race with
 // a running goroutine from the previous connection.
-func (q *QEMUManager) readSerial(done chan struct{}) {
+func (q *QEMUManager) readSerial(conn net.Conn, readySig chan bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			q.log.Errorf("readSerial recovered panic: %v", r)
 		}
 	}()
 
-	conn := q.serialConn
-	if conn == nil {
-		q.log.Error("readSerial: serial connection is nil")
-		return
-	}
-	readySig := q.readySignal
-
 	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 0, 1024*1024), maxSerialBufferSize+serialTrimMargin)
+	scanner.Buffer(make([]byte, 0, 1024*1024), 10<<20)
 	scanner.Split(promptAwareSplit)
 	readyOnce := false
 
-	defer close(done)
-
 	for scanner.Scan() {
 		line := scanner.Text()
-
-		q.serialMutex.Lock()
-		q.serialBuffer.WriteString(line + "\n")
-		if q.serialBuffer.Len() > maxSerialBufferSize+serialTrimMargin {
-			data := q.serialBuffer.Bytes()
-			keep := append([]byte(nil), data[len(data)-maxSerialBufferSize/2:]...)
-			q.serialBuffer.Reset()
-			q.serialBuffer.Write(keep)
-		}
-		q.serialMutex.Unlock()
 
 		q.getSerialLog().Debugf("VM output: %s", line)
 
@@ -1141,8 +1023,7 @@ func (q *QEMUManager) readSerial(done chan struct{}) {
 		// Detect readiness exactly once; keep reading after signalling.
 		if !readyOnce && strings.Contains(line, shellPromptMarker) {
 			readyOnce = true
-			q.setVMReady(true)
-			q.log.Debug("VM is ready!")
+			q.log.Debug("Serial console is ready")
 			select {
 			case <-readySig:
 			default:
@@ -1160,10 +1041,6 @@ func (q *QEMUManager) readSerial(done chan struct{}) {
 // the serial connection (which unblocks scanner.Scan) and waits for the
 // goroutine to exit. Must be called before starting a new readSerial.
 func (q *QEMUManager) stopSerialReader() {
-	if q.serialReaderDone == nil {
-		return
-	}
-
 	// Close the connection to unblock scanner.Scan() in the goroutine.
 	q.serialMutex.Lock()
 	if q.serialConn != nil {
@@ -1173,9 +1050,8 @@ func (q *QEMUManager) stopSerialReader() {
 	q.serialMutex.Unlock()
 
 	// Wait for the goroutine to exit.
-	<-q.serialReaderDone
+	q.serialReader.Wait()
 	q.log.Debug("Serial reader stopped")
-	q.serialReaderDone = nil
 }
 
 func (q *QEMUManager) startSerialReader() {
@@ -1185,34 +1061,12 @@ func (q *QEMUManager) startSerialReader() {
 	if conn == nil {
 		return
 	}
-	q.serialReaderDone = make(chan struct{})
-	go q.readSerial(q.serialReaderDone)
+	readySignal := q.readySignal
+	q.serialReader.Go(func() { q.readSerial(conn, readySignal) })
 }
 
-// WaitForReady blocks until the virtual machine becomes ready for command
-// execution or the specified timeout expires. This method provides synchronous
-// waiting for VM readiness with proper timeout handling.
-//
-// The method first checks if the VM is already ready to avoid unnecessary
-// waiting. If not ready, it waits for the readiness signal from the background
-// monitoring goroutine.
-//
-// Parameters:
-//   - timeout: Maximum time to wait for VM readiness
-//
-// Returns:
-//   - error: An error if the timeout expires before VM becomes ready, or nil if ready
-//
-// Example:
-//
-//	if err := manager.WaitForReady(60 * time.Second); err != nil {
-//	    log.Fatalf("VM failed to become ready: %v", err)
-//	}
-func (q *QEMUManager) WaitForReady(timeout time.Duration) error {
-	if q.IsVMReady() {
-		q.log.Debug("VM is already ready")
-		return nil
-	}
+// waitForSerialReady waits for the manual console prompt.
+func (q *QEMUManager) waitForSerialReady(timeout time.Duration) error {
 
 	select {
 	case <-q.readySignal:
@@ -1226,12 +1080,48 @@ func (q *QEMUManager) WaitForReady(timeout time.Duration) error {
 	}
 }
 
+// Guest returns the command channel shared by all wrappers of this VM.
+func (m *QEMUManager) Guest() *guest.Client { return m.guest }
+
+// Services returns the VM's Linux service supervisor.
+func (m *QEMUManager) Services() *guest.ServiceManager { return m.services }
+
+// WaitForReady waits for a synchronized, responsive guest agent.
+func (m *QEMUManager) WaitForReady(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var lastError error
+	for {
+		select {
+		case <-m.processExit:
+			data, _ := os.ReadFile(filepath.Join(m.WorkDir, "qemu-output.log"))
+			return fmt.Errorf("QEMU process exited before VM became ready (%s). stderr: %s", m.processExitMsg, data)
+		default:
+		}
+		if m.guest == nil {
+			return fmt.Errorf("guest agent is not configured")
+		}
+		probe, stop := context.WithTimeout(ctx, time.Second)
+		lastError = m.guest.Ping(probe)
+		stop()
+		if lastError == nil {
+			m.setVMReady(true)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for guest agent: %w: %v", ctx.Err(), lastError)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 // IsVMReady returns the current readiness state of the virtual machine in a
 // thread-safe manner. This method can be called from multiple goroutines
 // without synchronization concerns.
 //
 // VM readiness indicates that the virtual machine has completed its boot
-// process and is ready to accept and execute commands through the serial console.
+// process and has responded through the guest-agent channel.
 //
 // Returns:
 //   - bool: True if the VM is ready for command execution, false otherwise
@@ -1330,7 +1220,13 @@ func (q *QEMUManager) SendMonitorCommand(cmd string) (string, error) {
 // snapshot captures the full VM state (CPU, RAM, devices) and can be
 // restored later with RestoreSnapshot. This is the key primitive for
 // per-test state isolation.
-func (q *QEMUManager) SaveSnapshot(name string) error {
+func (m *QEMUManager) SaveSnapshot(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout())
+	defer cancel()
+	return m.guest.SaveSnapshot(ctx, func() error { return m.saveSnapshot(name) })
+}
+
+func (q *QEMUManager) saveSnapshot(name string) error {
 	q.log.Infof("Saving VM snapshot %q...", name)
 	start := time.Now()
 	resp, err := q.SendMonitorCommand("savevm " + name)
@@ -1346,13 +1242,15 @@ func (q *QEMUManager) SaveSnapshot(name string) error {
 	return nil
 }
 
-// RestoreSnapshot restores the VM to a previously saved snapshot. After
-// restore, the serial console connection is broken (the guest-side state
-// reverts) and must be re-established via ReconnectSerial.
-//
-// The monitor connection itself survives because it is external to the
-// guest state.
-func (q *QEMUManager) RestoreSnapshot(name string) error {
+// RestoreSnapshot excludes guest requests while rolling back the VM state.
+// The next request synchronizes a fresh guest-agent connection.
+func (m *QEMUManager) RestoreSnapshot(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout())
+	defer cancel()
+	return m.guest.Restore(ctx, func() error { m.setVMReady(false); return m.restoreSnapshot(name) })
+}
+
+func (q *QEMUManager) restoreSnapshot(name string) error {
 	q.log.Infof("Restoring VM snapshot %q...", name)
 	start := time.Now()
 	resp, err := q.SendMonitorCommand("loadvm " + name)
@@ -1390,50 +1288,14 @@ func (q *QEMUManager) ReconnectSerial() error {
 
 // RestoreBooted restores the VM to the "booted" snapshot without going through
 // the full framework-level RestoreAndReconnect. It handles the monitor loadvm,
-// serial reconnect, and ready wait at the QEMUManager level.
+// agent synchronization, and ready wait at the QEMUManager level.
 //
 // Callers are responsible for unmounting 9P before calling and remounting after.
 func (q *QEMUManager) RestoreBooted() error {
-	q.log.Infof("Restoring booted snapshot...")
-	start := time.Now()
-
-	// Restore the booted snapshot via monitor.
-	if _, err := q.SendMonitorCommand("loadvm " + BootedSnapshotName); err != nil {
-		return fmt.Errorf("loadvm booted: %w", err)
+	if err := q.RestoreSnapshot(BootedSnapshotName); err != nil {
+		return err
 	}
-	// Resume the VM (loadvm may leave it paused).
-	if _, err := q.SendMonitorCommand("cont"); err != nil {
-		q.log.Debugf("cont after loadvm booted: %v (non-fatal)", err)
-	}
-
-	// Stop the old serial reader goroutine (also closes serialConn).
-	q.stopSerialReader()
-
-	// Reset readiness state and serial buffer for the fresh connection.
-	q.setVMReady(false)
-	q.readySignal = make(chan bool, 1)
-	q.resetSerialBuffer()
-
-	// Open new serial connection.
-	if err := q.connectToSerial(); err != nil {
-		return fmt.Errorf("reconnect serial after booted restore: %w", err)
-	}
-
-	// Poke the console to flush the prompt through the scanner.
-	if stdin := q.GetStdin(); stdin != nil {
-		_, _ = stdin.Write([]byte("\n\n"))
-	}
-
-	// Launch the new reader goroutine.
-	q.startSerialReader()
-
-	// Wait for shell readiness.
-	if err := q.WaitForReady(VMReadyTimeout()); err != nil {
-		return fmt.Errorf("wait for ready after booted restore: %w", err)
-	}
-
-	q.log.Infof("Booted snapshot restored in %v", time.Since(start))
-	return nil
+	return q.WaitForReady(VMReadyTimeout())
 }
 
 // SaveSnapshotOverlay saves the named snapshot to the VM's current overlay

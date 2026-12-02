@@ -329,24 +329,14 @@ func testPdumpRingCapture(t *testing.T, fw *framework.TestFramework) {
 		}
 
 		exitPath := capturePath + ".exit"
-		// The reader starts from a subshell, so it never joins the console
-		// shell's jobs.
-		//
-		// A job of the interactive console prints a completion notice into
-		// the output of whichever later command runs when it ends, which
-		// broke the exit status check below. The closing parenthesis also
-		// keeps "&" off the end of the line, where the ";" the console
-		// appends to every command would make it a syntax error.
-		bgCmd := fmt.Sprintf(
-			"rm -f %s; ( nohup sh -c '%s read --name %s --dump-format pcap --num %d -o %s; echo $? > %s' "+
-				">/dev/null 2>&1 & )",
-			exitPath, framework.CLIPdump, configName, captureCount, capturePath, exitPath,
+		command := fmt.Sprintf(
+			"%s read --name %s --dump-format pcap --num %d -o %s; status=$?; echo $status > %s; exit $status",
+			framework.CLIPdump, configName, captureCount, capturePath, exitPath,
 		)
-		_, err := fw.ExecuteCommand(bgCmd)
-		require.NoError(t, err, "starting the background pdump read failed")
-		t.Cleanup(func() {
-			_, _ = fw.ExecuteCommand(fmt.Sprintf("pkill -f '%s read --name %s'", framework.CLIPdump, configName))
-		})
+		_, err := fw.ExecuteCommand("rm -f " + exitPath)
+		require.NoError(t, err)
+		require.NoError(t, fw.StartGuestService("pdump-reader", "/bin/sh", "-c", command))
+		t.Cleanup(func() { require.NoError(t, fw.StopGuestService("pdump-reader")) })
 
 		pg := NewPacketGenerator()
 		exited := false

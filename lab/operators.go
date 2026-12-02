@@ -291,26 +291,42 @@ func operatorStagingError(command, output string, err error) error {
 }
 
 // StartOperators launches the complete operator-owned lab configuration.
-func StartOperators(fw *framework.TestFramework) error {
+func StartOperators(fw *framework.TestFramework) (startError error) {
+	var started []string
+	defer func() {
+		if startError != nil && len(started) != 0 {
+			startError = fw.GuestServiceFailure("start lab operators", startError, started...)
+		}
+	}()
 	commands := []string{
 		"ip addr replace 203.0.113.14/24 dev kni0",
 		"ip addr replace 2001:db8::14/64 dev kni0",
 		"ip nei replace 203.0.113.1 lladdr 52:54:00:6b:ff:a1 dev kni0",
 		"ip nei replace 2001:db8::1 lladdr 52:54:00:6b:ff:a1 dev kni0",
-		"bash -c 'nohup /tmp/yanet/operators/yanet-route-operator -c /tmp/yanet/config/operators/route.yaml > /tmp/yanet/logs/yanet-route-operator.log 2>&1 &'",
-		"bash -c 'nohup /tmp/yanet/operators/yanet-generic-operator -c /tmp/yanet/config/operators/forward.yaml > /tmp/yanet/logs/yanet-forward-operator.log 2>&1 &'",
-		"bash -c 'nohup /tmp/yanet/operators/yanet-generic-operator -c /tmp/yanet/config/operators/decap.yaml > /tmp/yanet/logs/yanet-decap-operator.log 2>&1 &'",
-		"bash -c 'nohup bird -c /tmp/yanet/config/operators/bird.conf > /tmp/yanet/logs/bird.log 2>&1 &'",
-		"bash -c 'nohup /tmp/yanet/operators/yanet-bird-adapter server -c /tmp/yanet/config/operators/bird-adapter.yaml > /tmp/yanet/logs/yanet-bird-adapter.log 2>&1 &'",
 	}
 	for _, command := range commands {
 		if _, err := fw.ExecuteCommand(command); err != nil {
 			return err
 		}
 	}
+	services := []struct {
+		Name string
+		Argv []string
+	}{
+		{"yanet-route-operator", []string{"/tmp/yanet/operators/yanet-route-operator", "-c", "/tmp/yanet/config/operators/route.yaml"}},
+		{"yanet-forward-operator", []string{"/tmp/yanet/operators/yanet-generic-operator", "-c", "/tmp/yanet/config/operators/forward.yaml"}},
+		{"yanet-decap-operator", []string{"/tmp/yanet/operators/yanet-generic-operator", "-c", "/tmp/yanet/config/operators/decap.yaml"}},
+		{"bird", []string{"/usr/sbin/bird", "-f", "-c", "/tmp/yanet/config/operators/bird.conf"}},
+		{"yanet-bird-adapter", []string{"/tmp/yanet/operators/yanet-bird-adapter", "server", "-c", "/tmp/yanet/config/operators/bird-adapter.yaml"}},
+	}
+	for _, service := range services {
+		if err := fw.StartGuestService(service.Name, service.Argv...); err != nil {
+			return err
+		}
+		started = append(started, service.Name)
+	}
 	if _, err := fw.ExecuteCommandWithTimeout("for n in $(seq 1 60); do test -S /tmp/yanet/bird/master4.sock && test -S /tmp/yanet/bird/master6.sock && break; sleep 1; done; test -S /tmp/yanet/bird/master4.sock && test -S /tmp/yanet/bird/master6.sock", time.Minute); err != nil {
-		output, _ := fw.ExecuteCommand("cat /tmp/yanet/logs/bird.log")
-		return fmt.Errorf("wait for BIRD export sockets: %w\n%s", err, output)
+		return fmt.Errorf("wait for BIRD export sockets: %w", err)
 	}
 	adapterClient := "bash /tmp/yanet/operators/configure-bird.sh"
 	if err := operatorwait.BirdAdapter(func(command string, timeout time.Duration) (string, error) {
@@ -324,9 +340,10 @@ func StartOperators(fw *framework.TestFramework) error {
 	if _, err := fw.ExecuteCommand("/tmp/yanet/cli/yanet-cli-function update --name=fn:lab --chains default:1=forward:forward0"); err != nil {
 		return fmt.Errorf("create lab extension function: %w", err)
 	}
-	if _, err := fw.ExecuteCommand("bash -c 'nohup /tmp/yanet/operators/yanet-pipeline-operator -c /tmp/yanet/config/operators/pipeline.yaml > /tmp/yanet/logs/yanet-pipeline-operator.log 2>&1 &'"); err != nil {
+	if err := fw.StartGuestService("yanet-pipeline-operator", "/tmp/yanet/operators/yanet-pipeline-operator", "-c", "/tmp/yanet/config/operators/pipeline.yaml"); err != nil {
 		return err
 	}
+	started = append(started, "yanet-pipeline-operator")
 	return WaitOperators(fw)
 }
 
