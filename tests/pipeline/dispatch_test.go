@@ -390,8 +390,8 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 // bound input pipelines drops every packet without entering the demux.
 //
 // This is the no-pipeline edge of the zero-weight rule: there is nothing to
-// route to and nothing to force-poll, so the entry must drop and return rather
-// than size a zero-length scheduling array in the demux.
+// route to and nothing to dispatch, so the entry drops and returns rather
+// than sizing a zero-length scheduling array in the demux.
 func TestEmptyPipelineDeviceDropsAllPackets(t *testing.T) {
 	h, agent, _ := setupACLBackend(t, "empty-dev-test")
 

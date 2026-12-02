@@ -26,9 +26,9 @@ device_entry_ectx_count_recirc_drop(
 // entry is linked onto the home list, each device's input entry
 // before its output one, and armed with deadline zero so the whole
 // generation fires once right after it applies. After the first build
-// the lists are permanent state and preparation does nothing: the round
-// itself drains the home list onto its untouched list and works entries
-// back home.
+// the lists are permanent state and preparation does nothing: entries
+// move from the home list to the ready list when scheduled and return
+// home when run.
 static inline void
 config_gen_ectx_schedules_prepare(struct config_gen_ectx *config_gen_ectx) {
 	if (config_gen_ectx->schedules_ready) {
@@ -69,9 +69,8 @@ config_gen_ectx_schedules_prepare(struct config_gen_ectx *config_gen_ectx) {
 // Move an entry that is not queued onto the tail of the ready list.
 //
 // The list-move half of scheduling, shared by the packet path and the
-// due-entry sweep: an entry anywhere but ready — home, or already
-// drained onto the round's untouched list — moves to the tail of
-// ready; an entry already queued stays where it is.
+// due-entry sweep: an entry on the home list moves to the tail of ready;
+// an entry already queued stays where it is.
 static inline void
 device_entry_ectx_move_ready(
 	struct config_gen_ectx *config_gen_ectx,
@@ -90,13 +89,11 @@ device_entry_ectx_move_ready(
 // Schedule a packet onto a device entry's input list, moving the entry
 // onto the round's ready list when needed.
 //
-// An entry anywhere but ready — home, or already drained onto the
-// round's untouched list — moves to the tail of ready so the round
+// An entry on the home list moves to the tail of ready so the round
 // runs it, reproducing the recirculation semantics; an entry already
-// queued stays where it is. Removal needs no list head, so the entry
-// may sit on any of the round's lists. Packets are only scheduled
-// from inside a worker round, whose preparation built the worklists
-// before any of them, so no readiness check is needed here.
+// queued stays where it is. Packets are only scheduled from inside a
+// worker round, whose preparation built the worklists before any of
+// them, so no readiness check is needed here.
 static inline void
 device_entry_ectx_schedule(
 	struct config_gen_ectx *config_gen_ectx,

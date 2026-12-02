@@ -80,13 +80,12 @@ trafgen_emit_frame(
 //
 // The generator drives its own invocations: every run re-arms the executing
 // input entry for the next packet's worth of bucket time, so it sources fresh
-// traffic with or without the worker's per-tick force-poll and without any
-// packet arriving from a NIC. The emitted packets land in packet_front->output
-// and are demultiplexed into the device's configured input pipelines by the
-// pipeline runtime. A per-worker token bucket accrues elapsed_ns * rate_pps and
-// releases one packet per 1e9 * worker_count credit, which divides rate_pps
-// evenly across all workers; an early or late wakeup only shifts the bucket,
-// never the pacing.
+// traffic without any packet arriving from a NIC. Emitted packets land in the
+// front's output list and are demultiplexed into the device's configured input
+// pipelines by the pipeline runtime. A per-worker token bucket accrues elapsed
+// nanoseconds times target rate and releases one packet per second per worker,
+// dividing the rate evenly across all workers; an early or late wakeup only
+// shifts the bucket, never the pacing.
 static void
 trafgen_input_handle(
 	struct dp_worker *dp_worker,
@@ -154,13 +153,10 @@ trafgen_input_handle(
 	state->cursor = cursor;
 	state->credit = credit;
 
-	// The generator drives its own invocations: arm the executing input
-	// entry for the first moment the bucket can afford its next packet,
-	// so it sources fresh traffic with or without the worker's per-tick
-	// force-poll. A bucket that is already full — the pool refused a
-	// burst — arms for now, so the next sweep retries the allocation. A
-	// run without an executing entry — outside any round — has nothing
-	// to arm and stays on the force-poll.
+	// Wake when the bucket can afford its next packet.
+	//
+	// A full bucket after an allocation failure retries on the next round.
+	// Direct invocations outside a worker round have no entry to arm.
 	struct device_entry_ectx *entry =
 		device_ectx_current_entry(device_ectx);
 	if (entry != NULL) {
