@@ -460,6 +460,94 @@ func Test_NewDataplane_LoadsPluginObjectType(t *testing.T) {
 	)
 }
 
+// Test_NewDataplane_AssignsWorkerQueues verifies that each worker polls the
+// device queue assigned to it, and every worker polls device 0 at the queue
+// of its index when none is.
+func Test_NewDataplane_AssignsWorkerQueues(t *testing.T) {
+	cases := []struct {
+		name        string
+		assignments []helperproto.Assignment
+		want        []zone.Assignment
+	}{
+		{
+			name: "default queues on the first device",
+			want: []zone.Assignment{
+				{DeviceID: 0, QueueID: 0, Weight: 1},
+				{DeviceID: 0, QueueID: 1, Weight: 1},
+			},
+		},
+		{
+			name:        "first queue of each worker's own device",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}, {DeviceID: 1, QueueID: 0}},
+			want: []zone.Assignment{
+				{DeviceID: 0, QueueID: 0, Weight: 1},
+				{DeviceID: 1, QueueID: 0, Weight: 1},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				Workers:     2,
+				Devices:     []string{"port0", "port1"},
+				DeviceTypes: []string{"plain"},
+				Assignments: tc.assignments,
+			})
+
+			workers, err := dataplane.Instance().Workers()
+
+			require.NoError(t, err)
+			require.Len(t, workers, len(tc.want))
+			for idx, worker := range workers {
+				require.Equal(t, []zone.Assignment{tc.want[idx]}, worker.Assignments, "worker %d", idx)
+			}
+		})
+	}
+}
+
+// Test_NewDataplane_InvalidAssignmentsFailTest verifies that the helper
+// refuses assignments that do not give each worker one of the devices, and
+// the test fails with its end.
+func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
+	cases := []struct {
+		name        string
+		assignments []helperproto.Assignment
+	}{
+		{
+			name:        "device past the topology",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}, {DeviceID: 2, QueueID: 0}},
+		},
+		{
+			name:        "fewer assignments than workers",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}},
+		},
+		{
+			name: "more assignments than workers",
+			assignments: []helperproto.Assignment{
+				{DeviceID: 0, QueueID: 0},
+				{DeviceID: 1, QueueID: 0},
+				{DeviceID: 1, QueueID: 1},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := record(t, func(t testing.TB) {
+				nativetest.NewDataplane(t, nativetest.Config{
+					Workers:     2,
+					Devices:     []string{"port0", "port1"},
+					DeviceTypes: []string{"plain"},
+					Assignments: tc.assignments,
+				})
+			})
+
+			failure := test.HelperFailure(t)
+			require.ErrorIs(t, failure, nativetest.ErrRefused)
+			require.Equal(t, 1, failure.State.ExitCode())
+		})
+	}
+}
+
 // Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is
 // not built fails the test naming the build target.
 func Test_NewDataplane_MissingHelperFailsTest(t *testing.T) {

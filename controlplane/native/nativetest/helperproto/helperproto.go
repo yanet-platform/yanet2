@@ -30,7 +30,17 @@ type Options struct {
 	// PluginDir is the directory scanned for plugins providing any of
 	// those types; empty loads only the helper's built-in types.
 	PluginDir string
-	Fault     Fault
+	// Assignments holds each worker's device queue, in worker order;
+	// empty leaves every worker on device 0 at the queue of its index.
+	Assignments []Assignment
+	Fault       Fault
+}
+
+// Assignment is the device queue a worker polls.
+type Assignment struct {
+	// DeviceID indexes the dataplane's devices.
+	DeviceID uint16
+	QueueID  uint16
 }
 
 // Op is a request the helper answers.
