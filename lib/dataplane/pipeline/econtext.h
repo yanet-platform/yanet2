@@ -544,19 +544,18 @@ struct config_gen_ectx {
 	// The device-entry home list.
 	//
 	// At rest every entry is linked onto it. The first build links
-	// each device's input entry before its output one; a round that
-	// runs entries leaves them parked in run order instead. A
-	// round drains the list onto its local untouched list and works
-	// entries back home through the ready list, so the home list is
-	// empty while a round runs. Links are raw pointers built only by
-	// the owning worker, which also raises the ready flag on first
-	// build; the control plane leaves these fields zeroed.
+	// each device's input entry before its output one; entries that
+	// run in a round return to the tail, while idle entries stay in
+	// place. Links are raw pointers built only by the owning worker,
+	// which also raises the ready flag on first build; the control
+	// plane leaves these fields zeroed.
 	struct rlist entry_list;
-	// The queue of entries a packet was scheduled onto.
+	// The queue of entries scheduled to run this round.
 	//
-	// Filled by the scheduling path and drained by the round, which
-	// moves each processed entry back to the home list; empty
-	// between rounds. Shares the link contract of the home list.
+	// Filled by packet scheduling and the due-entry sweep, and
+	// drained by the round, which moves each entry back to the home
+	// list before running it; empty between rounds. Shares the link
+	// contract of the home list.
 	struct rlist ready_list;
 	uint8_t schedules_ready;
 
