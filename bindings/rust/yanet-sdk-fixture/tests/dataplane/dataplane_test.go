@@ -19,7 +19,7 @@ import (
 func Test_Fixture_Mode_FatesOfEachPacket(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		mode  sdkfixture.FixtureMode
+		mode  uint64
 		count int
 		want  []fate
 	}{
@@ -468,7 +468,7 @@ func Test_Tally_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *testing.T
 func Test_Fixture_DeviceResolution_ByTheGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		mode   sdkfixture.FixtureMode
+		mode   uint64
 		device string
 		want   fate
 	}{

@@ -14,9 +14,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
-// stashType is the dataplane module a stash configuration configures.
-const stashType = "stash"
-
 // NewStashConfig builds a stash configuration named name in the agent's
 // memory: a link to the state object named state, which a generation must
 // hold when the configuration is published, and the counters seen and
@@ -32,7 +29,7 @@ func NewStashConfig(owner *agent.Agent, name, state string) (*layout.CpModule, e
 	build := func(config *moduleBlock[StashConfig]) error {
 		return buildStash(config, state)
 	}
-	return newModule(owner, stashType, name, build, finiModule[StashConfig])
+	return newModule(owner, StashType, name, build, finiModule[StashConfig])
 }
 
 // FreeStashConfig frees a stash configuration no generation holds.
@@ -113,7 +110,7 @@ func readStash(
 		return err
 	}
 	defer generation.Release()
-	module := generation.LookupModule(stashType, name)
+	module := generation.LookupModule(StashType, name)
 	if module == nil {
 		return fmt.Errorf("stash module %q: %w", name, cpconfig.ErrNotFound)
 	}

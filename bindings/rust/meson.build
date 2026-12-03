@@ -83,7 +83,6 @@ if sdk_rust_fixtures.enabled()
     'yanet_sdk_fixture::hosts::HostsConfig',
     'yanet_sdk_fixture::StashConfig',
     'yanet_sys::dp::object::ObjectConfig<yanet_sdk_fixture::StateConfig>',
-    'yanet_sdk_fixture_layout::FixtureMode',
   ]
   rust_sdk_fixture_layout = custom_target(
     'sdk-fixture-layout',
@@ -94,6 +93,7 @@ if sdk_rust_fixtures.enabled()
       '-language', 'rust',
       '-binary', rust_sdk_fixture_layout_binary,
       '-package', 'sdkfixture',
+      '-constants', 'yanet_sdk_fixture_layout::CONSTANTS',
       '-import', 'github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture',
       '-out', rust_sdk_fixture_layout_dir / 'zz_layout_' + rust_goarch + '.go',
       '-test', rust_sdk_fixture_layout_dir / 'zz_layout_' + rust_goarch + '_test.go',

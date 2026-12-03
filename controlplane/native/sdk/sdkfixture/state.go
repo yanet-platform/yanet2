@@ -15,9 +15,6 @@ import (
 )
 
 const (
-	// StateType is the name of the state object type, as the fixture's
-	// object type registers it; the dataplane finds its plugin by it.
-	StateType = "fixture_state"
 	// stateRegionLen is the count of values of a worker's region of a
 	// state object.
 	stateRegionLen = 2
@@ -86,17 +83,17 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	body.Seed = seed
-	slots, err := newSlice(context, &body.Slots.Ptr, &body.Slots.Len, count)
+	slots, err := newSlice(context, &body.Slots, count)
 	if err != nil {
 		return fmt.Errorf("slots: %w", err)
 	}
 	for idx := range slots {
 		slots[idx].Store(seed + uint64(idx))
 	}
-	if err := newSlots(context, &body.Workers.Slots, &body.Workers.Workers, workers, seed); err != nil {
+	if err := newSlots(context, &body.Workers, workers, seed); err != nil {
 		return fmt.Errorf("worker slots: %w", err)
 	}
-	if err := newRegions(context, &body.Regions.Regions, &body.Regions.Workers, &body.Regions.Len, workers, stateRegionLen, seed); err != nil {
+	if err := newRegions(context, &body.Regions, workers, stateRegionLen, seed); err != nil {
 		return fmt.Errorf("worker regions: %w", err)
 	}
 	id, err := cpconfig.RegisterCounter(&object.Header.CounterRegistry, heldName, heldValues)
@@ -127,15 +124,14 @@ func regionBlock[T any](count uint64) uintptr {
 	return uintptr((values + slotLine - 1) / slotLine * slotLine)
 }
 
-// newSlots writes a per-worker field of one slot per worker, given by its
-// slots and its worker count, each holding init, as the SDK lays one out:
-// one block, its first line the first worker's slot, each next worker's
-// slot a stride further.
+// newSlots writes a per-worker field of one slot per worker, each holding
+// init, as the SDK lays one out: one block, its first line the first
+// worker's slot, each next worker's slot a stride further.
 //
 // A field of no workers holds no block.
-func newSlots[T any](context *layout.MemoryContext, slots *shm.Ptr[T], workerCount *uint64, workers uint64, init T) error {
-	slots.Set(nil)
-	*workerCount = 0
+func newSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T], workers uint64, init T) error {
+	field.Slots.Set(nil)
+	field.Workers = 0
 	if workers == 0 {
 		return nil
 	}
@@ -143,8 +139,8 @@ func newSlots[T any](context *layout.MemoryContext, slots *shm.Ptr[T], workerCou
 	if block == nil {
 		return shmalloc.ErrNoMemory
 	}
-	slots.Set((*T)(block))
-	*workerCount = workers
+	field.Slots.Set((*T)(block))
+	field.Workers = workers
 	for worker := range workers {
 		*(*T)(unsafe.Add(block, worker*slotStride[T]())) = init
 	}
@@ -152,23 +148,16 @@ func newSlots[T any](context *layout.MemoryContext, slots *shm.Ptr[T], workerCou
 }
 
 // newRegions writes a per-worker slice field of count values per worker,
-// given by its region table, its worker count and its length, each value
-// holding init, as the SDK lays one out: a table of each worker's region,
-// as its offset from the table's entry, and the regions, each a block of
-// its own whose values start on its first line.
+// each value holding init, as the SDK lays one out: a table of each
+// worker's region, as its offset from the table's entry, and the regions,
+// each a block of its own whose values start on its first line.
 //
 // A field of no values, or of no workers, holds no table. A failure
 // leaves what it allocated in the field for its free.
-func newRegions[T any](
-	context *layout.MemoryContext,
-	regions *shm.Ptr[int64],
-	workerCount, length *uint64,
-	workers, count uint64,
-	init T,
-) error {
+func newRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T], workers, count uint64, init T) error {
 	region := regionBlock[T](count)
-	regions.Set(nil)
-	*workerCount, *length = workers, 0
+	field.Regions.Set(nil)
+	field.Workers, field.Len = workers, 0
 	if region == 0 || workers == 0 {
 		return nil
 	}
@@ -177,8 +166,8 @@ func newRegions[T any](
 		return shmalloc.ErrNoMemory
 	}
 	clear(table)
-	regions.Set(&table[0])
-	*length = count
+	field.Regions.Set(&table[0])
+	field.Len = count
 	for worker := range table {
 		block := shmalloc.ContextAlloc(context, region)
 		if block == nil {
@@ -198,31 +187,29 @@ func newRegions[T any](
 func destroyState(object *ObjectConfigStateConfig) {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
-	freeSlice(context, &body.Slots.Ptr, body.Slots.Len)
-	freeSlots(context, &body.Workers.Slots, body.Workers.Workers)
-	freeRegions[uint64](context, &body.Regions.Regions, body.Regions.Workers, body.Regions.Len)
+	freeSlice(context, &body.Slots)
+	freeSlots(context, &body.Workers)
+	freeRegions(context, &body.Regions)
 
 	owner := object.Header.Entity.Agent.Get()
 	cpconfig.FiniObject(&object.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
 }
 
-// freeSlots frees the block of a per-worker field's slots, given by its
-// slots and its worker count.
-func freeSlots[T any](context *layout.MemoryContext, slots *shm.Ptr[T], workers uint64) {
-	shmalloc.ContextFree(context, unsafe.Pointer(slots.Get()), slotBlock[T](workers))
+// freeSlots frees the block of a per-worker field's slots.
+func freeSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T]) {
+	shmalloc.ContextFree(context, unsafe.Pointer(field.Slots.Get()), slotBlock[T](field.Workers))
 }
 
-// freeRegions frees each worker's region of a per-worker slice field of
-// values T, given by its region table, its worker count and its length,
-// the last region first, then the table.
-func freeRegions[T any](context *layout.MemoryContext, regions *shm.Ptr[int64], workers, length uint64) {
-	table := regions.Get()
+// freeRegions frees each worker's region of a per-worker slice field, the
+// last region first, then the table.
+func freeRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T]) {
+	table := field.Regions.Get()
 	if table == nil {
 		return
 	}
-	region := regionBlock[T](length)
-	entries := unsafe.Slice(table, workers)
+	region := regionBlock[T](field.Len)
+	entries := unsafe.Slice(table, field.Workers)
 	for worker := len(entries) - 1; worker >= 0; worker-- {
 		if entries[worker] != 0 {
 			shmalloc.ContextFree(context, unsafe.Add(unsafe.Pointer(&entries[worker]), entries[worker]), region)

@@ -157,24 +157,28 @@ compiler, and nothing in the SDK describes a layout.
 A module keeps a layout target: a small executable that retains its roots
 (`yanet-sdk-fixture-layout` for the fixtures). The roots that live in shared
 memory are the fields of one `#[derive(ShmLayout)]` struct, so a root that
-does not live there fails to compile; enums that carry constants, which the
-derive does not check, sit beside that struct in the one retained tuple.
-The build compiles it with the plugins' toolchain, profile, target and
-features, with full debug info for the target's own crate alone, and runs
-shmgen on it:
+does not live there fails to compile; the module's constants are the fields
+of one `static`, retained with the roots. The build compiles it with the
+plugins' toolchain, profile, target and features, with full debug info for
+the target's own crate alone, and runs shmgen on it:
 
 - each view is named by the last segment of its type's path and the names of
-  its generic arguments (`ShmSliceRoute`, `JoinNet4AttrNet4Attr`, `Lpm4`);
+  its generic arguments (`JoinNet4AttrNet4Attr`, `Lpm4`);
   more of the path, then a hash, is added only where two types would take one
   name;
-- `RelPtr<T>` becomes `shm.Ptr[T]`, atomics of 32 and 64 bits `sync/atomic`
-  values; the other SDK field types are plain views of their members;
+- `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmSlice<T>`,
+  `PerWorker<T>` and `PerWorkerSlice<T>` the `shm` package's `Box[T]`,
+  `Slice[T]`, `PerWorker[T]` and `PerWorkerSlice[T]`, so a control plane's
+  helpers over them are generic; atomics of 32 and 64 bits become
+  `sync/atomic` values; the other SDK field types are plain views of their
+  members;
 - the Rust types that mirror C structures (`Lpm`, the classifier attributes
   and tables, `Opaque<cp_object>`) take the C views of
   `controlplane/native/layout` through `-extern`, each pinned to Rust's size
   at compile time;
-- the variants of a fieldless `#[repr(uN)]` enum named as a root become typed
-  Go constants, which is how a module exposes its constants;
+- the fields of the static named through `-constants` become Go constants of
+  their names, integers and `&'static str` alike, which is how a module
+  exposes its type names and constants;
 - a type no view can hold (a narrower atomic, a niche-encoded enum, an
   unsized array) and a root the binary lacks fail generation.
 

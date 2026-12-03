@@ -153,7 +153,7 @@ type fixtureOptions struct {
 	name    string
 	counter string
 	device  string
-	mode    sdkfixture.FixtureMode
+	mode    uint64
 	arg     uint64
 	ranges  []sdkfixture.Range4
 }
@@ -161,7 +161,7 @@ type fixtureOptions struct {
 // fixtureOf returns the options of a fixture configuration named config that
 // behaves as mode says, registers the counter hits and the device port0, and
 // has no ranges.
-func fixtureOf(mode sdkfixture.FixtureMode) fixtureOptions {
+func fixtureOf(mode uint64) fixtureOptions {
 	return fixtureOptions{name: "config", counter: "hits", device: "port0", mode: mode}
 }
 
@@ -381,7 +381,7 @@ func (m *bed) run(worker int, frames ...[]byte) *dataplaneut.RawResult {
 
 // runFixture publishes a fixture of that mode before a forwarding instance
 // and runs the frames through them on worker 0.
-func (m *bed) runFixture(mode sdkfixture.FixtureMode, frames ...[]byte) *dataplaneut.RawResult {
+func (m *bed) runFixture(mode uint64, frames ...[]byte) *dataplaneut.RawResult {
 	m.t.Helper()
 
 	m.serveBeforeForward(m.fixtureInstance(fixtureOf(mode)))

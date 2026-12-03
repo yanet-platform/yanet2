@@ -16,9 +16,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// hostsType is the dataplane module a hosts configuration configures.
-const hostsType = "hosts"
-
 // freeSlot is the position of an index slot that holds no key.
 const freeSlot = math.MaxUint32
 
@@ -50,7 +47,7 @@ func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*layout.CpMo
 	build := func(config *moduleBlock[HostsConfig]) error {
 		return buildHosts(config, hosts)
 	}
-	return newModule(owner, hostsType, name, build, destroyHosts)
+	return newModule(owner, HostsType, name, build, destroyHosts)
 }
 
 // FreeHostsConfig frees a hosts configuration no generation holds.
@@ -84,7 +81,7 @@ func checkHosts(hosts []Host) error {
 func buildHosts(config *moduleBlock[HostsConfig], hosts []Host) error {
 	module := &config.Header
 	body := &config.Body
-	counters, err := newSlice(&module.Entity.MemoryContext, &body.Counters.Ptr, &body.Counters.Len, uint64(len(hosts)))
+	counters, err := newSlice(&module.Entity.MemoryContext, &body.Counters, uint64(len(hosts)))
 	if err != nil {
 		return fmt.Errorf("counters: %w", err)
 	}
@@ -167,6 +164,6 @@ func destroyHosts(config *moduleBlock[HostsConfig]) {
 		shmalloc.FreeArray(&body.Hosts.MemoryContext, unsafe.Slice(slots, body.Hosts.Slots.Len))
 		shmalloc.ContextFini(&body.Hosts.MemoryContext)
 	}
-	freeSlice(&config.Header.Entity.MemoryContext, &body.Counters.Ptr, body.Counters.Len)
+	freeSlice(&config.Header.Entity.MemoryContext, &body.Counters)
 	finiModule(config)
 }

@@ -85,21 +85,20 @@ func finiModule[B any](config *moduleBlock[B]) {
 	shmalloc.FreeNode(&owner.MemoryContext, config, 0)
 }
 
-// newSlice allocates count elements for a slice field, given by its
-// pointer and its length, which own them from then on, and returns them
-// to be written; no elements take no block.
-func newSlice[T any](context *layout.MemoryContext, ptr *shm.Ptr[T], length *uint64, count uint64) ([]T, error) {
+// newSlice allocates count elements for a slice field, which owns them
+// from then on, and returns them to be written; no elements take no
+// block.
+func newSlice[T any](context *layout.MemoryContext, slice *shm.Slice[T], count uint64) ([]T, error) {
 	elements, ok := shmalloc.AllocArray[T](context, count)
 	if !ok {
 		return nil, shmalloc.ErrNoMemory
 	}
-	ptr.Set(unsafe.SliceData(elements))
-	*length = count
+	slice.Ptr.Set(unsafe.SliceData(elements))
+	slice.Len = count
 	return elements, nil
 }
 
-// freeSlice frees the elements a slice field holds, given by its pointer
-// and its length, which own nothing.
-func freeSlice[T any](context *layout.MemoryContext, ptr *shm.Ptr[T], length uint64) {
-	shmalloc.FreeArray(context, unsafe.Slice(ptr.Get(), length))
+// freeSlice frees the elements a slice field holds, which own nothing.
+func freeSlice[T any](context *layout.MemoryContext, slice *shm.Slice[T]) {
+	shmalloc.FreeArray(context, unsafe.Slice(slice.Ptr.Get(), slice.Len))
 }

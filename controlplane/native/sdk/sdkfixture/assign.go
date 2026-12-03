@@ -15,9 +15,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// assignType is the dataplane module an assign configuration configures.
-const assignType = "assign"
-
 // trafficValues is the count of values of a traffic counter: packets and
 // bytes.
 const trafficValues = 2
@@ -62,16 +59,16 @@ type transport = JoinLineAttrPortAttr
 // its left and its right input.
 type joint[L, R any] struct {
 	Table *layout.ValueTable
-	Left  *shm.Ptr[L]
-	Right *shm.Ptr[R]
+	Left  *shm.Box[L]
+	Right *shm.Box[R]
 }
 
 // rulesNode is a family's rules node as its parts: its rule table and the
 // boxes of the joint of the networks and of the transport.
 type rulesNode[J any] struct {
 	Table     *layout.RuleTable
-	Nets      *shm.Ptr[J]
-	Transport *shm.Ptr[transport]
+	Nets      *shm.Box[J]
+	Transport *shm.Box[transport]
 }
 
 // family is a family's classifier as the builds see it: the parts of its
@@ -98,10 +95,10 @@ var (
 	assignV4 = family[layout.ClassifyAttrNet4, RulesJoinNet4AttrNet4AttrJoinLineAttrPortAttr, JoinNet4AttrNet4Attr]{
 		Prefix: "assign v4",
 		Rules: func(node *RulesJoinNet4AttrNet4AttrJoinLineAttrPortAttr) rulesNode[JoinNet4AttrNet4Attr] {
-			return rulesNode[JoinNet4AttrNet4Attr]{Table: &node.Table, Nets: &node.Left.Ptr, Transport: &node.Right.Ptr}
+			return rulesNode[JoinNet4AttrNet4Attr]{Table: &node.Table, Nets: &node.Left, Transport: &node.Right}
 		},
 		Nets: func(node *JoinNet4AttrNet4Attr) joint[layout.ClassifyAttrNet4, layout.ClassifyAttrNet4] {
-			return joint[layout.ClassifyAttrNet4, layout.ClassifyAttrNet4]{Table: &node.Table, Left: &node.Left.Ptr, Right: &node.Right.Ptr}
+			return joint[layout.ClassifyAttrNet4, layout.ClassifyAttrNet4]{Table: &node.Table, Left: &node.Left, Right: &node.Right}
 		},
 		Compile: compileNet4,
 		Free:    classify.FreeNet4,
@@ -109,10 +106,10 @@ var (
 	assignV6 = family[layout.ClassifyAttrNet6, RulesJoinNet6AttrNet6AttrJoinLineAttrPortAttr, JoinNet6AttrNet6Attr]{
 		Prefix: "assign v6",
 		Rules: func(node *RulesJoinNet6AttrNet6AttrJoinLineAttrPortAttr) rulesNode[JoinNet6AttrNet6Attr] {
-			return rulesNode[JoinNet6AttrNet6Attr]{Table: &node.Table, Nets: &node.Left.Ptr, Transport: &node.Right.Ptr}
+			return rulesNode[JoinNet6AttrNet6Attr]{Table: &node.Table, Nets: &node.Left, Transport: &node.Right}
 		},
 		Nets: func(node *JoinNet6AttrNet6Attr) joint[layout.ClassifyAttrNet6, layout.ClassifyAttrNet6] {
-			return joint[layout.ClassifyAttrNet6, layout.ClassifyAttrNet6]{Table: &node.Table, Left: &node.Left.Ptr, Right: &node.Right.Ptr}
+			return joint[layout.ClassifyAttrNet6, layout.ClassifyAttrNet6]{Table: &node.Table, Left: &node.Left, Right: &node.Right}
 		},
 		Compile: compileNet6,
 		Free:    classify.FreeNet6,
@@ -122,7 +119,7 @@ var (
 // transportJoint returns the parts of the joint of the protocol and the
 // port.
 func transportJoint(node *transport) joint[layout.ClassifyAttrLine, layout.ClassifyAttrPort] {
-	return joint[layout.ClassifyAttrLine, layout.ClassifyAttrPort]{Table: &node.Table, Left: &node.Left.Ptr, Right: &node.Right.Ptr}
+	return joint[layout.ClassifyAttrLine, layout.ClassifyAttrPort]{Table: &node.Table, Left: &node.Left, Right: &node.Right}
 }
 
 // NewAssignConfig builds an assign configuration named name in the
@@ -145,7 +142,7 @@ func NewAssignConfig(owner *agent.Agent, name string, rules []AssignRule) (*layo
 	build := func(config *moduleBlock[AssignConfig]) error {
 		return buildAssign(config, rules)
 	}
-	return newModule(owner, assignType, name, build, destroyAssign)
+	return newModule(owner, AssignType, name, build, destroyAssign)
 }
 
 // FreeAssignConfig frees an assign configuration no generation holds.
@@ -183,7 +180,7 @@ func buildAssign(config *moduleBlock[AssignConfig], rules []AssignRule) error {
 	if err := buildClassifiers(context, body, rules); err != nil {
 		return err
 	}
-	actions, err := newSlice(context, &body.Actions.Ptr, &body.Actions.Len, uint64(len(rules)))
+	actions, err := newSlice(context, &body.Actions, uint64(len(rules)))
 	if err != nil {
 		return fmt.Errorf("actions: %w", err)
 	}
@@ -219,13 +216,13 @@ func BuildAssignClassifiers(context *layout.MemoryContext, body *AssignConfig, r
 // buildClassifiers builds the classifiers of IPv4, IPv6 and either family
 // of rules already checked.
 func buildClassifiers(context *layout.MemoryContext, body *AssignConfig, rules []AssignRule) error {
-	if err := buildFamily(context, &body.V4.Ptr, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
+	if err := buildFamily(context, &body.V4, assignV4, rules, membersOf(rules, AssignIPv4)); err != nil {
 		return err
 	}
-	if err := buildFamily(context, &body.V6.Ptr, assignV6, rules, membersOf(rules, AssignIPv6)); err != nil {
+	if err := buildFamily(context, &body.V6, assignV6, rules, membersOf(rules, AssignIPv6)); err != nil {
 		return err
 	}
-	return buildAny(context, &body.Any.Ptr, rules, membersOf(rules, AssignAny))
+	return buildAny(context, &body.Any, rules, membersOf(rules, AssignAny))
 }
 
 // membersOf marks the rules of the family.
@@ -246,7 +243,7 @@ func membersOf(rules []AssignRule, family AssignFamily) []bool {
 // the destination, picked by its side argument.
 func buildFamily[N, R, J any](
 	context *layout.MemoryContext,
-	box *shm.Ptr[R],
+	box *shm.Box[R],
 	shape family[N, R, J],
 	rules []AssignRule,
 	members []bool,
@@ -265,12 +262,12 @@ func buildFamily[N, R, J any](
 		return err
 	}
 	src := func(rule AssignRule) []netip.Prefix { return rule.Src }
-	srcStage, err := shape.Compile(nets.Left.Get(), rules, members, src, context, shape.Prefix+" src")
+	srcStage, err := shape.Compile(nets.Left.Ptr.Get(), rules, members, src, context, shape.Prefix+" src")
 	if err != nil {
 		return err
 	}
 	dst := func(rule AssignRule) []netip.Prefix { return rule.Dst }
-	dstStage, err := shape.Compile(nets.Right.Get(), rules, members, dst, context, shape.Prefix+" dst")
+	dstStage, err := shape.Compile(nets.Right.Ptr.Get(), rules, members, dst, context, shape.Prefix+" dst")
 	if err != nil {
 		return err
 	}
@@ -288,12 +285,12 @@ func buildFamily[N, R, J any](
 // buildAny builds the classifier of the rules of either family into the
 // box: the protocol and the port joined and decoded into the first
 // member rule of every class.
-func buildAny(context *layout.MemoryContext, box *shm.Ptr[DecodeJoinLineAttrPortAttr], rules []AssignRule, members []bool) error {
+func buildAny(context *layout.MemoryContext, box *shm.Box[DecodeJoinLineAttrPortAttr], rules []AssignRule, members []bool) error {
 	node, err := newNode(context, box)
 	if err != nil {
 		return err
 	}
-	input, err := newJoin(context, &node.Input.Ptr, transportJoint)
+	input, err := newJoin(context, &node.Input, transportJoint)
 	if err != nil {
 		return err
 	}
@@ -323,11 +320,11 @@ func buildTransport(
 	if err != nil {
 		return nil, err
 	}
-	if err := line.Commit(node.Left.Get(), context, prefix+" proto"); err != nil {
+	if err := line.Commit(node.Left.Ptr.Get(), context, prefix+" proto"); err != nil {
 		return nil, err
 	}
 	port := classify.CompilePort(ports)
-	if err := port.Commit(node.Right.Get(), context, prefix+" port"); err != nil {
+	if err := port.Commit(node.Right.Ptr.Get(), context, prefix+" port"); err != nil {
 		return nil, err
 	}
 	return line.Stage().Join(port.Stage(), node.Table, context, prefix+" transport")
@@ -389,7 +386,7 @@ func compileNet6(
 
 // newJoin allocates a zeroed joint into the box and zeroed nodes of both
 // its inputs, and returns the joint's parts.
-func newJoin[J, L, R any](context *layout.MemoryContext, box *shm.Ptr[J], parts func(*J) joint[L, R]) (joint[L, R], error) {
+func newJoin[J, L, R any](context *layout.MemoryContext, box *shm.Box[J], parts func(*J) joint[L, R]) (joint[L, R], error) {
 	allocated, err := newNode(context, box)
 	if err != nil {
 		return joint[L, R]{}, err
@@ -406,13 +403,13 @@ func newJoin[J, L, R any](context *layout.MemoryContext, box *shm.Ptr[J], parts 
 
 // newNode allocates a zeroed node from the context into the box, so that
 // a later failure frees it with the box.
-func newNode[T any](context *layout.MemoryContext, box *shm.Ptr[T]) (*T, error) {
+func newNode[T any](context *layout.MemoryContext, box *shm.Box[T]) (*T, error) {
 	node := shmalloc.AllocNode[T](context, 0)
 	if node == nil {
 		return nil, shmalloc.ErrNoMemory
 	}
 	*node = *new(T)
-	box.Set(node)
+	box.Ptr.Set(node)
 	return node, nil
 }
 
@@ -421,18 +418,18 @@ func newNode[T any](context *layout.MemoryContext, box *shm.Ptr[T]) (*T, error) 
 func destroyAssign(config *moduleBlock[AssignConfig]) {
 	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
-	freeFamily(context, &body.V4.Ptr, assignV4)
-	freeFamily(context, &body.V6.Ptr, assignV6)
-	freeBox(context, &body.Any.Ptr, func(node *DecodeJoinLineAttrPortAttr) {
+	freeFamily(context, &body.V4, assignV4)
+	freeFamily(context, &body.V6, assignV6)
+	freeBox(context, &body.Any, func(node *DecodeJoinLineAttrPortAttr) {
 		classify.FreeDecode(&node.Map)
-		freeTransport(context, &node.Input.Ptr)
+		freeTransport(context, &node.Input)
 	})
-	freeSlice(context, &body.Actions.Ptr, body.Actions.Len)
+	freeSlice(context, &body.Actions)
 	finiModule(config)
 }
 
 // freeFamily frees a family's classifier the box holds.
-func freeFamily[N, R, J any](context *layout.MemoryContext, box *shm.Ptr[R], shape family[N, R, J]) {
+func freeFamily[N, R, J any](context *layout.MemoryContext, box *shm.Box[R], shape family[N, R, J]) {
 	freeBox(context, box, func(node *R) {
 		parts := shape.Rules(node)
 		classify.FreeRuleTable(parts.Table)
@@ -445,7 +442,7 @@ func freeFamily[N, R, J any](context *layout.MemoryContext, box *shm.Ptr[R], sha
 
 // freeTransport frees the joint of the protocol and the port the box
 // holds.
-func freeTransport(context *layout.MemoryContext, box *shm.Ptr[transport]) {
+func freeTransport(context *layout.MemoryContext, box *shm.Box[transport]) {
 	freeBox(context, box, func(node *transport) {
 		freeJoin(context, transportJoint(node), classify.FreeLine, classify.FreePort)
 	})
@@ -460,12 +457,12 @@ func freeJoin[L, R any](context *layout.MemoryContext, node joint[L, R], freeLef
 
 // freeBox frees what the node a box holds owns, then the node's block,
 // and empties the box; an empty box is skipped.
-func freeBox[T any](context *layout.MemoryContext, box *shm.Ptr[T], free func(*T)) {
-	node := box.Get()
+func freeBox[T any](context *layout.MemoryContext, box *shm.Box[T], free func(*T)) {
+	node := box.Ptr.Get()
 	if node == nil {
 		return
 	}
 	free(node)
 	shmalloc.FreeNode(context, node, 0)
-	box.Set(nil)
+	box.Ptr.Set(nil)
 }

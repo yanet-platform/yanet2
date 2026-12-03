@@ -11,9 +11,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// tallyType is the dataplane module a tally configuration configures.
-const tallyType = "tally"
-
 // parityValues is the count of values of the counter by parity of a tally
 // configuration: the packets and bytes of an even first byte, then of an
 // odd one.
@@ -39,7 +36,7 @@ func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool
 	build := func(config *moduleBlock[TallyConfig]) error {
 		return buildTally(config, owner.Instance.Dp.WorkerCount, word, withLanes)
 	}
-	return newModule(owner, tallyType, name, build, destroyTally)
+	return newModule(owner, TallyType, name, build, destroyTally)
 }
 
 // TallyBody returns the body of a tally configuration.
@@ -103,7 +100,7 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 	if err := buildLanes(module, &body.ById, withLanes); err != nil {
 		return err
 	}
-	if err := newSlots(&module.Entity.MemoryContext, &body.Seen.Slots, &body.Seen.Workers, workers, 0); err != nil {
+	if err := newSlots(&module.Entity.MemoryContext, &body.Seen, workers, 0); err != nil {
 		return fmt.Errorf("worker slots: %w", err)
 	}
 	return nil
@@ -132,6 +129,6 @@ func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes
 
 // destroyTally frees the slot per worker, then the header and the block.
 func destroyTally(config *moduleBlock[TallyConfig]) {
-	freeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen.Slots, config.Body.Seen.Workers)
+	freeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen)
 	finiModule(config)
 }

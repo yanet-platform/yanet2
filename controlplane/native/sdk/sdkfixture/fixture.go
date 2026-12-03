@@ -10,9 +10,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// fixtureType is the dataplane module a fixture configuration configures.
-const fixtureType = "fixture"
-
 // fixtureWeights is the count of the weights of a fixture configuration,
 // which hold 1, 2 and 3.
 const fixtureWeights = 3
@@ -20,7 +17,7 @@ const fixtureWeights = 3
 // Fixture is what a fixture configuration is built from.
 type Fixture struct {
 	// Mode is what the module does with a batch.
-	Mode FixtureMode
+	Mode uint64
 	// Arg is the argument some modes read.
 	Arg uint64
 	// Counter and Device name the counter and the device the configuration
@@ -45,7 +42,7 @@ func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*layout
 	build := func(config *moduleBlock[Config]) error {
 		return buildFixture(config, fixture)
 	}
-	return newModule(owner, fixtureType, name, build, destroyFixture)
+	return newModule(owner, FixtureType, name, build, destroyFixture)
 }
 
 // FreeFixtureConfig frees a fixture configuration no generation holds.
@@ -63,7 +60,7 @@ func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 	body := &config.Body
 	body.Mode = uint64(fixture.Mode)
 	body.Arg = fixture.Arg
-	weights, err := newSlice(context, &body.Weights.Ptr, &body.Weights.Len, fixtureWeights)
+	weights, err := newSlice(context, &body.Weights, fixtureWeights)
 	if err != nil {
 		return fmt.Errorf("weights: %w", err)
 	}
@@ -89,6 +86,6 @@ func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 func destroyFixture(config *moduleBlock[Config]) {
 	body := &config.Body
 	freeLpm(&body.Routes)
-	freeSlice(&config.Header.Entity.MemoryContext, &body.Weights.Ptr, body.Weights.Len)
+	freeSlice(&config.Header.Entity.MemoryContext, &body.Weights)
 	finiModule(config)
 }

@@ -1,17 +1,22 @@
 //! The layout target of the fixture modules: retains the roots whose Go views
-//! shmgen generates from this executable's DWARF.
+//! shmgen generates from this executable's DWARF, and the constants it
+//! generates beside them.
 //!
-//! The roots stay in one tuple, which optimization keeps whole. The build
-//! uses the plugins' profile and target, with full debug info for this crate
-//! alone, so its DWARF holds the layouts the plugins were compiled with.
-
-#![allow(missing_docs, reason = "the modes are documented on the constants they name")]
+//! The roots stay in one structure, retained with the constants by one
+//! `black_box`, which optimization keeps whole. The build uses the plugins'
+//! profile and target, with full debug info for this crate alone, so its
+//! DWARF holds the layouts the plugins were compiled with.
 
 use core::{hint::black_box, ptr};
 
-use yanet_sdk::{ObjectConfig, ShmLayout};
+use yanet_sdk::{Module, Object, ObjectConfig, ShmLayout};
 use yanet_sdk_fixture::{
-    Config, RouteFib, StashConfig, StateConfig, TallyConfig, assign::AssignConfig, hosts::HostsConfig,
+    Config, FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET,
+    FIXTURE_MODE_FORWARD, FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER,
+    FIXTURE_MODE_RESOLVE, FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture,
+    RouteFib, Stash, StashConfig, State, StateConfig, Tally, TallyConfig,
+    assign::{Assign, AssignConfig},
+    hosts::{Hosts, HostsConfig},
 };
 
 /// The roots that live in shared memory, one field each.
@@ -30,29 +35,55 @@ struct ShmRoots {
     state: ObjectConfig<StateConfig>,
 }
 
-/// The modes of the fixture module, as Go constants.
-///
-/// A constant root: it gets typed Go constants, not a view, and lives in no
-/// shared memory; the configuration holds a mode as a `u64`.
-#[repr(u64)]
-pub enum FixtureMode {
-    Pass = yanet_sdk_fixture::FIXTURE_MODE_PASS,
-    Forget = yanet_sdk_fixture::FIXTURE_MODE_FORGET,
-    Shuffle = yanet_sdk_fixture::FIXTURE_MODE_SHUFFLE,
-    Parity = yanet_sdk_fixture::FIXTURE_MODE_PARITY,
-    Worker = yanet_sdk_fixture::FIXTURE_MODE_WORKER,
-    Forward = yanet_sdk_fixture::FIXTURE_MODE_FORWARD,
-    Resolve = yanet_sdk_fixture::FIXTURE_MODE_RESOLVE,
-    ResolveInput = yanet_sdk_fixture::FIXTURE_MODE_RESOLVE_INPUT,
-    Reenter = yanet_sdk_fixture::FIXTURE_MODE_REENTER,
-    Emit = yanet_sdk_fixture::FIXTURE_MODE_EMIT,
-    Clone = yanet_sdk_fixture::FIXTURE_MODE_CLONE,
-    AllocPrepend = yanet_sdk_fixture::FIXTURE_MODE_ALLOC_PREPEND,
-    Free = yanet_sdk_fixture::FIXTURE_MODE_FREE,
+/// The values the control plane takes as Go constants, one field each.
+#[repr(C)]
+pub struct Constants {
+    fixture_type: &'static str,
+    tally_type: &'static str,
+    fib_type: &'static str,
+    assign_type: &'static str,
+    hosts_type: &'static str,
+    stash_type: &'static str,
+    state_type: &'static str,
+    fixture_mode_pass: u64,
+    fixture_mode_forget: u64,
+    fixture_mode_shuffle: u64,
+    fixture_mode_parity: u64,
+    fixture_mode_worker: u64,
+    fixture_mode_forward: u64,
+    fixture_mode_resolve: u64,
+    fixture_mode_resolve_input: u64,
+    fixture_mode_reenter: u64,
+    fixture_mode_emit: u64,
+    fixture_mode_clone: u64,
+    fixture_mode_alloc_prepend: u64,
+    fixture_mode_free: u64,
 }
 
-type LayoutRoots = (ShmRoots, FixtureMode);
+/// The constants, which shmgen reads from this executable's data.
+pub static CONSTANTS: Constants = Constants {
+    fixture_type: Fixture::NAME,
+    tally_type: Tally::NAME,
+    fib_type: Fib::NAME,
+    assign_type: Assign::NAME,
+    hosts_type: Hosts::NAME,
+    stash_type: Stash::NAME,
+    state_type: State::TYPE,
+    fixture_mode_pass: FIXTURE_MODE_PASS,
+    fixture_mode_forget: FIXTURE_MODE_FORGET,
+    fixture_mode_shuffle: FIXTURE_MODE_SHUFFLE,
+    fixture_mode_parity: FIXTURE_MODE_PARITY,
+    fixture_mode_worker: FIXTURE_MODE_WORKER,
+    fixture_mode_forward: FIXTURE_MODE_FORWARD,
+    fixture_mode_resolve: FIXTURE_MODE_RESOLVE,
+    fixture_mode_resolve_input: FIXTURE_MODE_RESOLVE_INPUT,
+    fixture_mode_reenter: FIXTURE_MODE_REENTER,
+    fixture_mode_emit: FIXTURE_MODE_EMIT,
+    fixture_mode_clone: FIXTURE_MODE_CLONE,
+    fixture_mode_alloc_prepend: FIXTURE_MODE_ALLOC_PREPEND,
+    fixture_mode_free: FIXTURE_MODE_FREE,
+};
 
 fn main() {
-    black_box(ptr::null::<LayoutRoots>());
+    black_box((ptr::null::<ShmRoots>(), &CONSTANTS));
 }

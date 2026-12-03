@@ -10,9 +10,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// fibType is the dataplane module a FIB configuration configures.
-const fibType = "fib"
-
 // fibSource is the byte of the source address every route of a FIB
 // writes.
 const fibSource = 0xee
@@ -68,7 +65,7 @@ func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*layout.CpModule, e
 	build := func(config *moduleBlock[RouteFib]) error {
 		return buildFib(config, fib)
 	}
-	return newModule(owner, fibType, name, build, destroyFib)
+	return newModule(owner, FibType, name, build, destroyFib)
 }
 
 // FreeFibConfig frees a FIB configuration no generation holds.
@@ -93,7 +90,7 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 		}
 		devices = append(devices, index)
 	}
-	routes, err := newSlice(context, &body.Routes.Ptr, &body.Routes.Len, uint64(len(fib.Routes)))
+	routes, err := newSlice(context, &body.Routes, uint64(len(fib.Routes)))
 	if err != nil {
 		return fmt.Errorf("routes: %w", err)
 	}
@@ -109,12 +106,12 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 			Counter: CounterU64{Id: id},
 		}
 	}
-	lists, err := newSlice(context, &body.RouteLists.Ptr, &body.RouteLists.Len, uint64(len(fib.Lists)))
+	lists, err := newSlice(context, &body.RouteLists, uint64(len(fib.Lists)))
 	if err != nil {
 		return fmt.Errorf("route lists: %w", err)
 	}
 	copy(lists, fib.Lists)
-	indexes, err := newSlice(context, &body.RouteIndexes.Ptr, &body.RouteIndexes.Len, uint64(len(fib.Indexes)))
+	indexes, err := newSlice(context, &body.RouteIndexes, uint64(len(fib.Indexes)))
 	if err != nil {
 		return fmt.Errorf("route indexes: %w", err)
 	}
@@ -135,8 +132,8 @@ func destroyFib(config *moduleBlock[RouteFib]) {
 	body := &config.Body
 	freeLpm(&body.LpmV6)
 	freeLpm(&body.LpmV4)
-	freeSlice(context, &body.Routes.Ptr, body.Routes.Len)
-	freeSlice(context, &body.RouteLists.Ptr, body.RouteLists.Len)
-	freeSlice(context, &body.RouteIndexes.Ptr, body.RouteIndexes.Len)
+	freeSlice(context, &body.Routes)
+	freeSlice(context, &body.RouteLists)
+	freeSlice(context, &body.RouteIndexes)
 	finiModule(config)
 }
