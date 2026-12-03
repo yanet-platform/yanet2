@@ -51,13 +51,14 @@ lose roots during optimization. Generation fails if a requested root is
 absent; this must remain a build check when the compiler changes.
 
 Build the layout target with the plugin's Rust toolchain, target, profile,
-features and cfg, enabling full debuginfo and disabling stripping. For a
-Cargo profile named `plugin`, these overrides are:
+features and cfg, with full debuginfo and no stripping for the layout
+crate alone: its DWARF holds every type the roots reach, and its
+dependencies stay the plugin's, so no other crate is rebuilt. For a Cargo
+profile named `plugin`:
 
 ```sh
-CARGO_PROFILE_PLUGIN_DEBUG=2 CARGO_PROFILE_PLUGIN_STRIP=none \
-    cargo build --locked --profile plugin --target aarch64-unknown-linux-gnu \
-    --bin module-layout
+cargo rustc --locked --profile plugin --target aarch64-unknown-linux-gnu \
+    -p module-layout --bin module-layout -- -C debuginfo=2 -C strip=none
 
 shmgen -language rust \
     -binary target/aarch64-unknown-linux-gnu/plugin/module-layout \
@@ -96,17 +97,23 @@ mentions `T` only through a zero-sized marker. Listing the descriptor alone
 does not request a view of `T`. An explicit root tuple can contain the module
 allocation, object allocation, concrete slot enums and aligned bucket types.
 
-The DWARF views preserve the SDK's opaque C headers as opaque storage.
-They do not yet substitute the C-generated header types or expose the derive
-generator's construction helpers. Sizes and body offsets are generated for
-the complete allocations. Existing C-mode `-extern` support is preserved.
+Rust types that mirror C structures (the SDK's `Lpm`, classifier attributes
+and tables, `Opaque<cp_object>` headers) take the C views another package
+declares, through `-extern PACKAGE:RUST_PATH=GoName,...`. A full type name
+(`yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>`) is matched
+before a path without generic arguments (`yanet_sys::common::lpm::Lpm`),
+which stands for every instance. A Rust type takes no Go name from its
+path, so each needs one. The views pin each external view's size to the
+DWARF size at compile time, so a view of another size never builds; Rust
+asserts its mirrors against bindgen on its side. Sizes and body offsets are
+generated for the complete allocations.
 
 ## Out-of-tree example
 
 [testdata/out-of-tree](testdata/out-of-tree) is an independent Cargo
 workspace. Its dependency on `yanet-shm` is a path into this repository;
 an external module points that dependency at its own SDK checkout.
-Neither the example's types nor its generator use a layout derive.
+The example's types derive nothing from the SDK.
 
 From the repository root on an amd64 build host:
 
@@ -126,8 +133,13 @@ shared-memory allocator and publication protocol.
 
 No external module registry is needed in the generator. Roots are fully
 qualified DWARF names, with optional exported Go aliases after `=`.
-Nested types get deterministic names; generic instances are concrete Go
-types, with a hash suffix to distinguish their identities.
+Every other type is named by the last segment of its path and the names
+of its generic arguments: `yanet_shm::rel::ShmSlice<my_module::Route>` is
+`ShmSliceRoute`, `Lpm<4>` is `Lpm4`, `Counter<[Traffic; 2]>` is
+`Counter2Traffic`. Types that would take one name take more segments of
+their paths (`first::Same` and `second::Same` are `FirstSame` and
+`SecondSame`), and a hash of their identity once their whole paths are
+taken, so a name changes only when another type would take it.
 
 ## Rust storage rules
 
@@ -142,9 +154,10 @@ types, with a hash suffix to distinguish their identities.
   including phantom markers, have no Go field; their containing type's
   size and allocation alignment are retained.
 - `UnsafeCell<T>` is transparent after checking its storage. Rust integer
-  atomics of four or eight bytes become `sync/atomic` fields. Subword
-  atomics fail generation because a larger Go atomic would overwrite
-  neighboring storage.
+  atomics of four or eight bytes, in the `core::sync::atomic::Atomic<T>`
+  form the supported toolchains give them, become `sync/atomic` fields.
+  Subword atomics fail generation because a larger Go atomic would overwrite
+  neighboring storage, and so does any other `core::sync::atomic` type.
 - SDK `yanet_shm::rel::RelPtr<T>` becomes `shm.Ptr[T]` after checking its
   representation and resolving its DWARF template argument. Other SDK
   containers are ordinary concrete structures from DWARF. Raw Rust
@@ -152,20 +165,23 @@ types, with a hash suffix to distinguish their identities.
   relative pointers.
 - Fieldless enum roots emit typed Go constants. An enum can also be named
   through `-constants qualified::Enum=Name`. To expose module constants,
-  include a fieldless enum whose discriminants reference the original
-  constants, and retain that enum in the layout tuple.
+  include a fieldless `#[repr(uN)]` enum whose discriminants reference the
+  original constants, and retain that enum in the layout tuple; without a
+  representation a one-value enum has no tag and fails generation. An enum
+  wider than eight bytes fails too, having no Go integer type.
 - Explicit tagged enums expose `Tag`, raw `Payload`, per-variant tag
   constants and `AsVariant` accessors. Set the tag before obtaining the
-  payload view. Accessors return nil for an inactive variant. The caller
-  owns synchronization and publication.
+  payload view. Accessors return nil for an inactive variant. A variant's
+  view spans the whole enum, its tag included, so write its fields: an
+  assignment of a whole variant value also writes the tag's bytes. The
+  caller owns synchronization and publication.
 - Niche/default enum variants are rejected. Rust unions retain raw storage;
   interpreting their active member remains the caller's responsibility.
   Packed fields use the existing raw-byte representation.
 
-This adds a DWARF path; it does not switch existing Rust modules away from
-the derive generator. The generated API is intentionally concrete and is
-not a drop-in replacement for that generator's generic container API.
-Module migration and matching existing names/accessors remain separate
-work. No source-language-independent reader can infer a custom pointer or
-ownership protocol from offsets alone; new SDK representations require
-an explicit, validated mapping.
+The Rust SDK describes no layout of its own: its types are what the
+compiler made of them, and the SDK fixture's views
+(`bindings/rust/yanet-sdk-fixture-layout`) are generated this way. The
+generated API is intentionally concrete. No source-language-independent
+reader can infer a custom pointer or ownership protocol from offsets alone;
+new SDK representations require an explicit, validated mapping.
