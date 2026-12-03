@@ -3,6 +3,7 @@ package l3b
 import (
 	"bytes"
 	"context"
+	"io"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,14 @@ type IdentityResolver func(ctx context.Context) ResolvedIdentity
 // NewServiceV2 returns the v2 service over the typed backend.
 func NewServiceV2(backend BackendV2, identity IdentityResolver) *ServiceV2 {
 	return &ServiceV2{backend: backend, identity: identity}
+}
+
+// Close closes the backend if it implements io.Closer.
+func (m *ServiceV2) Close() error {
+	if closer, ok := m.backend.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // Name returns the gateway name of the service.

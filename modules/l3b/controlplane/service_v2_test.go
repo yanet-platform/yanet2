@@ -2,6 +2,7 @@ package l3b_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,47 @@ func (m *recordingBackend) OpenHealthStream(
 	m.healthCalled = true
 	m.healthIdentity = identity
 	return &l3bpb.OpenHealthStreamResponse{}, nil
+}
+
+// closingBackend records shutdown calls and returns the configured error.
+type closingBackend struct {
+	recordingBackend
+
+	closeCalls int
+	closeError error
+}
+
+func (m *closingBackend) Close() error {
+	m.closeCalls++
+	return m.closeError
+}
+
+// Test_ServiceV2_Close_ForwardsToClosingBackend verifies that service cleanup
+// reaches the same backend that serves requests and returns its result.
+func Test_ServiceV2_Close_ForwardsToClosingBackend(t *testing.T) {
+	closeError := errors.New("backend close failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "backend closes successfully"},
+		{name: "backend close error reaches the caller", err: closeError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &closingBackend{closeError: tc.err}
+			service := l3b.NewServiceV2(backend, nil)
+
+			require.ErrorIs(t, service.Close(), tc.err)
+			require.Equal(t, 1, backend.closeCalls)
+		})
+	}
+}
+
+// Test_ServiceV2_Close_AllowsBackendWithoutCloser verifies that a backend with
+// no resource lifecycle needs no adapter to satisfy service shutdown.
+func Test_ServiceV2_Close_AllowsBackendWithoutCloser(t *testing.T) {
+	service := l3b.NewServiceV2(&recordingBackend{}, nil)
+	require.NoError(t, service.Close())
 }
 
 // staticIdentity returns the same resolved identity for every call.
