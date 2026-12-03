@@ -14,8 +14,8 @@ use crate::{
     counters::counter_handle_value,
     dp::{
         attach::{
-            DeviceTarget, ModuleCall, ModuleCommit, ModuleEctx, ObjectCommit, ObjectEctx, PhysicalPort, WorkerRef,
-            counter_cells,
+            DeviceTarget, ModuleCall, ModuleCommit, ModuleEctx, ObjectCommit, ObjectEctx, ObjectLinks, PhysicalPort,
+            WorkerRef, counter_cells,
         },
         batch::DeviceRef,
         fields::{Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, TaggedCounter, TaggedCounters},
@@ -909,6 +909,13 @@ impl<'c, M: Module> CommitCx<'c, M> {
         self.config
     }
 
+    /// The context's table of the objects it links, for a handle that finds
+    /// a linked object at the call.
+    #[inline(always)]
+    pub(super) fn object_links(&self) -> ObjectLinks {
+        self.ectx.object_links(self.graph)
+    }
+
     /// Index of the worker whose context is being committed.
     ///
     /// C does not tell a module's commit its worker; the generation keeps one
@@ -1362,6 +1369,9 @@ impl<O: Object> ObjectLink<O> {
     /// lends no worker memory. A zero-sized prepared value lends no memory
     /// and claims nothing, so any number of handles of an object without one
     /// are accepted.
+    ///
+    /// The objects a slice of links names are opened by one
+    /// [`ObjectSlice`](crate::dp::ObjectSlice) instead.
     ///
     /// Two `ObjectLink` fields naming one object share one link
     /// [`index`](Self::index), as the control plane links an object once per

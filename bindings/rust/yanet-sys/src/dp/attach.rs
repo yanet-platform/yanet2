@@ -326,7 +326,23 @@ impl ModuleEctx {
 
     #[inline(always)]
     pub fn linked<'id, O: Object>(&'id self, graph: Graph<'id>, link: &'id ObjectLink<O>) -> LinkedObject<'id, O> {
-        LinkedObject { module: self, graph, link }
+        LinkedObject {
+            links: self.object_links(graph),
+            link,
+            _brand: PhantomData,
+        }
+    }
+
+    /// The context's table of object links, with the root's provenance.
+    #[inline(always)]
+    pub fn object_links(&self, graph: Graph<'_>) -> ObjectLinks {
+        let Self(ectx) = self;
+        let root = graph.root();
+        ObjectLinks {
+            root,
+            table: root.ptr(ectx.abs_object_links.addr()),
+            count: ectx.object_link_count,
+        }
     }
 
     #[inline(always)]
@@ -397,6 +413,37 @@ impl ObjectEctx {
         ectx.worker_idx
     }
 
+    /// The body of the object's configuration.
+    ///
+    /// # Safety
+    ///
+    /// The context is that of an object of type `O`, linked by a module
+    /// whose generation stays frozen and unreclaimed for `'a` (attach:
+    /// binding, frozen, reclaim), and the root covers the mapping.
+    #[inline(always)]
+    pub unsafe fn config<'a, O: Object>(&self, root: ShmRoot) -> &'a O::Config {
+        let Self(ectx) = self;
+        // SAFETY: the caller's contract; the config header stays opaque.
+        unsafe { (*root.ptr::<ObjectConfig<O::Config>>(ectx.abs_cp_object.addr())).body() }
+    }
+
+    /// The address of the object's prepared value of `P`.
+    ///
+    /// # Safety
+    ///
+    /// The object's type declares a prepared value of `P`, of some bytes, so
+    /// C allocated its buffer.
+    #[inline(always)]
+    pub unsafe fn prepared<P>(&self, root: ShmRoot) -> NonNull<P> {
+        let Self(ectx) = self;
+        let raw = ectx.abs_object_prepared;
+        debug_assert!(!raw.is_null(), "no prepared buffer of an object that declares one");
+        let prepared = root.ptr::<P>(raw.addr());
+        // SAFETY: attach: call. C allocates the buffer of an object that
+        // declares a prepared value, not at address zero (caller contract).
+        unsafe { NonNull::new_unchecked(prepared) }
+    }
+
     #[inline(always)]
     pub fn counters<'id>(&'id self, graph: Graph<'id>) -> CounterStorage<'id> {
         let Self(ectx) = self;
@@ -424,43 +471,25 @@ impl ObjectEctx {
 }
 
 pub(super) struct LinkedObject<'id, O: Object> {
-    module: &'id ModuleEctx,
-    graph: Graph<'id>,
+    links: ObjectLinks,
     link: &'id ObjectLink<O>,
+    _brand: PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
 impl<'id, O: Object> LinkedObject<'id, O> {
     #[inline(always)]
     fn ectx(&self) -> &'id ObjectEctx {
-        let index = self.link.index() as usize;
-        let ModuleEctx(module) = self.module;
-        debug_assert!(
-            index < module.object_link_count as usize,
-            "C installs only resolvable links"
-        );
-        let links = self
-            .graph
-            .root()
-            .ptr::<bindings::module_object_link_ectx>(module.abs_object_links.addr());
         // SAFETY: attach: binding, frozen. C installs the typed built link
-        // within the table. Keep its check debug-only as on the original path.
-        let link = unsafe { &*links.add(index) };
-        // SAFETY: attach: binding, frozen. C resolved this typed link, and the
-        // object's ectx bytes stay frozen through the module callback.
-        unsafe { &*self.graph.root().ptr::<ObjectEctx>(link.abs_object_ectx.addr()) }
+        // within the table of the context the brand's call or commit
+        // attached, frozen for 'id.
+        unsafe { self.links.object(self.link.index()) }
     }
 
     #[inline(always)]
     pub fn config(&self) -> &'id O::Config {
         // SAFETY: attach: binding, frozen, reclaim. The typed link established
         // O.
-        unsafe {
-            (*self.graph.root().ptr::<ObjectConfig<O::Config>>({
-                let ObjectEctx(ectx) = self.ectx();
-                ectx.abs_cp_object.addr()
-            }))
-            .body()
-        }
+        unsafe { self.ectx().config::<O>(self.links.root) }
     }
 
     /// The address of the linked object's prepared value, dangling for a
@@ -470,13 +499,48 @@ impl<'id, O: Object> LinkedObject<'id, O> {
         if size_of::<O::Prepared<'id>>() == 0 {
             return NonNull::dangling();
         }
-        let ObjectEctx(ectx) = self.ectx();
-        let raw = ectx.abs_object_prepared;
-        debug_assert!(!raw.is_null(), "no prepared buffer of an object that declares one");
-        let prepared = self.graph.root().ptr::<O::Prepared<'id>>(raw.addr());
-        // SAFETY: attach: call. C allocates the buffer of an object that
-        // declares a prepared value, not at address zero.
-        unsafe { NonNull::new_unchecked(prepared) }
+        // SAFETY: a linked object of type O, whose prepared value has some
+        // bytes (attach: binding).
+        unsafe { self.ectx().prepared(self.links.root) }
+    }
+}
+
+/// A module context's table of the objects it links, by link index, with the
+/// provenance of the mapping's root.
+///
+/// Holds addresses only, so a prepared value keeps it to find a linked
+/// object's context when the call needs it.
+#[derive(Clone, Copy)]
+pub(super) struct ObjectLinks {
+    root: ShmRoot,
+    table: *mut bindings::module_object_link_ectx,
+    count: u64,
+}
+
+impl ObjectLinks {
+    /// The context of the object at the link index.
+    ///
+    /// # Safety
+    ///
+    /// The table is that of a module context whose generation stays frozen
+    /// and unreclaimed for `'a` (attach: binding, frozen, reclaim), and the
+    /// index is that of a link its configuration holds, which C installs
+    /// within the table.
+    #[inline(always)]
+    pub unsafe fn object<'a>(self, index: u64) -> &'a ObjectEctx {
+        debug_assert!(index < self.count, "C installs only resolvable links");
+        // SAFETY: the caller's contract; the debug check stays as on C's
+        // path.
+        let link = unsafe { &*self.table.add(index as usize) };
+        // SAFETY: C resolved the link, and the object's context bytes stay
+        // frozen with the module's (caller contract).
+        unsafe { &*self.root.ptr::<ObjectEctx>(link.abs_object_ectx.addr()) }
+    }
+
+    /// The root the table's addresses resolve through.
+    #[inline(always)]
+    pub fn root(self) -> ShmRoot {
+        self.root
     }
 }
 

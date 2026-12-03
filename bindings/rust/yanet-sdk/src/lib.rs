@@ -125,6 +125,11 @@
 //!     }
 //! }
 //! ```
+//!
+//! A slice of entries that each link an object, by an [`ObjectLink`] or a
+//! field [`AsObjectLink`] names, is one [`ObjectSlice`] the prepare step
+//! makes, which the call opens to [`ObjectsMut`]: each object's configuration
+//! and opened value, by index, in turn or in two parts.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -146,11 +151,11 @@ pub use yanet_sys::{
         lpm::{Lpm4, Lpm6, LpmKey},
     },
     dp::{
-        Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx, Device, DeviceRef,
-        Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, Open,
-        OuterDscp, Packet, PacketMeta, PacketView, ParseError, PerWorker, PerWorkerSlice, PhysicalPort, PrepareCx,
-        ResizeError, Rss, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerSlice,
-        WorkerSlot,
+        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx,
+        Device, DeviceRef, Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink,
+        ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView, ParseError, PerWorker,
+        PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter, TaggedCounters, TaggedCountersRef,
+        Traffic, TunnelError, Verdict, WorkerSlice, WorkerSlot,
     },
 };
 

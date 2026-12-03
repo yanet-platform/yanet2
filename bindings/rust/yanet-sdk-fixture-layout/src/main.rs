@@ -17,6 +17,7 @@ use yanet_sdk_fixture::{
     RouteFib, Stash, StashConfig, State, StateConfig, Tally, TallyConfig,
     assign::{Assign, AssignConfig},
     hosts::{Hosts, HostsConfig},
+    sweep::{Sweep, SweepConfig},
 };
 
 /// The roots that live in shared memory, one field each.
@@ -32,6 +33,7 @@ struct ShmRoots {
     assign: AssignConfig,
     hosts: HostsConfig,
     stash: StashConfig,
+    sweep: SweepConfig,
     state: ObjectConfig<StateConfig>,
 }
 
@@ -44,6 +46,7 @@ pub struct Constants {
     assign_type: &'static str,
     hosts_type: &'static str,
     stash_type: &'static str,
+    sweep_type: &'static str,
     state_type: &'static str,
     fixture_mode_pass: u64,
     fixture_mode_forget: u64,
@@ -68,6 +71,7 @@ pub static CONSTANTS: Constants = Constants {
     assign_type: Assign::NAME,
     hosts_type: Hosts::NAME,
     stash_type: Stash::NAME,
+    sweep_type: Sweep::NAME,
     state_type: State::TYPE,
     fixture_mode_pass: FIXTURE_MODE_PASS,
     fixture_mode_forget: FIXTURE_MODE_FORGET,

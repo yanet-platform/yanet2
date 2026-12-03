@@ -94,11 +94,12 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// keeps, and what `Cx::split` opens it to. Each field is kept as its type
 /// says: a field naming the call's lifetime by what opens to it, `&'cx mut T`
 /// as the worker's slot, `&'cx mut [T]` as its region, a bound counter as the
-/// counter's handle, `&'cx T` as itself, and `Option`, an array or another
-/// view part by part; a field marked `#[object(O)]` as a handle on the linked
-/// object `O`, whose own view it opens to, or, for an `Option` of that view,
-/// as an optional handle; any other field as it is, copied at each call. A
-/// view of copied values only names the call's lifetime in a
+/// counter's handle, `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the
+/// objects a slice of links names, `&'cx T` as itself, and `Option`, an array
+/// or another view part by part; a field marked `#[object(O)]` as a handle on
+/// the linked object `O`, whose own view it opens to, or, for an `Option` of
+/// that view, as an optional handle; any other field as it is, copied at each
+/// call. A view of copied values only names the call's lifetime in a
 /// `PhantomData<&'cx ()>` field. The view lends each handle's memory once: a
 /// value two of whose handles lend one block makes the commit hook log it and
 /// panic, which aborts the dataplane.

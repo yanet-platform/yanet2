@@ -111,6 +111,7 @@ pub mod cx;
 pub mod fields;
 pub mod module;
 pub mod object;
+mod object_slice;
 mod open;
 mod rt;
 
@@ -128,6 +129,7 @@ pub use fields::{
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
+pub use object_slice::{AsObjectLink, ObjectSlice, ObjectsMut};
 pub use open::{Open, View};
 
 /// Items the export macros name; not part of the API.
@@ -136,7 +138,7 @@ pub mod __private {
     pub use crate::{
         bindings,
         dp::{
-            open::ClaimOverlap,
+            open::{ClaimOverlap, check_claims_with},
             rt::{
                 ABI_VERSION, module_hooks, new_module, new_object, object_hook, try_commit_module, try_commit_object,
             },

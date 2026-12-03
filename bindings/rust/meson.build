@@ -82,6 +82,7 @@ if sdk_rust_fixtures.enabled()
     'yanet_sdk_fixture::assign::AssignConfig',
     'yanet_sdk_fixture::hosts::HostsConfig',
     'yanet_sdk_fixture::StashConfig',
+    'yanet_sdk_fixture::sweep::SweepConfig',
     'yanet_sys::dp::object::ObjectConfig<yanet_sdk_fixture::StateConfig>',
   ]
   rust_sdk_fixture_layout = custom_target(
