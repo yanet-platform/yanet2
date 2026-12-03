@@ -349,8 +349,8 @@ func (m *rustFrontend) remember(original dwarf.Type, typ storageType) {
 }
 
 // lower returns the storage of a Rust type: external views, atomics,
-// UnsafeCell and the SDK's relative pointer by their paths, the rest by
-// their DWARF.
+// UnsafeCell, the SDK's containers and its relative pointer by their
+// paths, the rest by their DWARF.
 func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	if cached, ok := m.lowered[original]; ok {
 		return cached, nil
@@ -442,6 +442,9 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			atomic := &atomicType{Integer: &integerType{memoryLayout: layout, Signed: signed}}
 			m.remember(typ, atomic)
 			return atomic, nil
+		}
+		if sdk, ok := sdkContainerOf(info.Name); ok {
+			return m.container(typ, info, layout, sdk)
 		}
 		if strings.HasPrefix(info.Name, "yanet_shm::rel::RelPtr<") {
 			var fields []*dwarf.StructField

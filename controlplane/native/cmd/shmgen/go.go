@@ -194,6 +194,9 @@ func (m *goEmitter) expression(typ storageType) (string, error) {
 	case *relativePointer:
 		target, err := m.expression(typ.Target)
 		return "shm.Ptr[" + target + "]", err
+	case *containerType:
+		element, err := m.expression(typ.Element)
+		return "shm." + typ.Name + "[" + element + "]", err
 	case *arrayType:
 		element, err := m.expression(typ.Element)
 		return fmt.Sprintf("[%d]%s", max(typ.Count, 0), element), err
@@ -231,7 +234,7 @@ func goAlignment(typ storageType) int64 {
 		return alignment
 	case *arrayType:
 		return goAlignment(typ.Element)
-	case *integerType, *floatType, *enumType, *atomicType, *localPointer, *relativePointer:
+	case *integerType, *floatType, *enumType, *atomicType, *localPointer, *relativePointer, *containerType:
 		return max(1, min(typ.Layout().Size, 8))
 	default:
 		return 1

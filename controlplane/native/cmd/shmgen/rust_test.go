@@ -334,17 +334,23 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 	require.NoError(t, err, string(output))
 }
 
-// buildRelPtrFixture builds testdata/rust_relptr.rs as the yanet_shm crate,
-// so that its relative pointer has the SDK's path, with the given flags.
-func buildRelPtrFixture(t *testing.T, flags ...string) string {
+// buildSDKFixture builds testdata/rust_relptr.rs as the yanet_shm crate,
+// with the given flags, and links it into testdata/rust_sdk.rs as the
+// yanet_sys crate, so that the SDK's types have their paths.
+func buildSDKFixture(t *testing.T, flags ...string) string {
 	t.Helper()
 	compiler := rustCompiler(t)
-	binary := filepath.Join(t.TempDir(), "relptr")
-	arguments := append(slices.Clone(compiler[1:]), "--edition=2024", "--crate-name", "yanet_shm",
-		"-C", "debuginfo=2", "-C", "panic=abort",
-	)
-	arguments = append(append(arguments, flags...), "testdata/rust_relptr.rs", "-o", binary)
+	directory := t.TempDir()
+	common := []string{"--edition=2024", "-C", "debuginfo=2", "-C", "panic=abort"}
+	arguments := append(append(slices.Clone(compiler[1:]), common...), "--crate-type", "lib", "--crate-name", "yanet_shm")
+	arguments = append(append(arguments, flags...), "testdata/rust_relptr.rs", "--out-dir", directory)
 	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
+	require.NoError(t, err, string(output))
+	binary := filepath.Join(directory, "sdk")
+	arguments = append(append(slices.Clone(compiler[1:]), common...), "--crate-name", "yanet_sys",
+		"--extern", "yanet_shm="+filepath.Join(directory, "libyanet_shm.rlib"), "testdata/rust_sdk.rs", "-o", binary,
+	)
+	output, err = exec.Command(compiler[0], arguments...).CombinedOutput()
 	require.NoError(t, err, string(output))
 	return binary
 }
@@ -353,7 +359,7 @@ func buildRelPtrFixture(t *testing.T, flags ...string) string {
 // becomes a shm.Ptr of its target, to a pointer, to an array and back to
 // its own structure, and that the views build and hold the DWARF layout.
 func Test_Rust_RelativePointers(t *testing.T) {
-	options := fixtureOptions(t, buildRelPtrFixture(t))
+	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
 	require.NoError(t, run(options, []string{"yanet_shm::Holder"}))
 	source, err := os.ReadFile(options.Output)
@@ -369,15 +375,47 @@ func Test_Rust_RelativePointers(t *testing.T) {
 	runRustViewChecks(t, options, "")
 }
 
-// Test_Rust_RejectsRelativePointerOfAnotherRepresentation verifies that a
-// relative pointer whose offset is not a signed word fails generation
-// before anything is written.
-func Test_Rust_RejectsRelativePointerOfAnotherRepresentation(t *testing.T) {
-	options := fixtureOptions(t, buildRelPtrFixture(t, "--cfg", "unsigned_offset"))
+// Test_Rust_SDKContainers verifies that the SDK's containers become the
+// shm package's containers of their elements, including the element a
+// per-worker slice names only in its type, which gets a view of its own.
+func Test_Rust_SDKContainers(t *testing.T) {
+	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
-	require.ErrorIs(t, run(options, []string{"yanet_shm::Holder"}), errUnsupportedStorage)
-	require.NoFileExists(t, options.Output)
-	require.NoFileExists(t, options.TestOutput)
+	require.NoError(t, run(options, []string{"yanet_shm::Holder", "yanet_sys::Workers"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Boxed\s+shm\.Box\[Node\]\n`,
+		`Items\s+shm\.Slice\[uint64\]\n`,
+		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
+		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
+		`type Bucket struct`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+	require.NotContains(t, string(source), "type ShmSlice")
+	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_RejectsSDKStorageOfAnotherRepresentation verifies that a
+// relative pointer whose offset is not a signed word, or a container whose
+// words are not where the shm package keeps them, fails generation before
+// anything is written.
+func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag string
+	}{
+		{"unsigned relative pointer", "unsigned_offset"},
+		{"reordered slice", "reordered_slice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, buildSDKFixture(t, "--cfg", tc.flag))
+			options.Language = "rust"
+			require.ErrorIs(t, run(options, []string{"yanet_shm::Holder"}), errUnsupportedStorage)
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+		})
+	}
 }
 
 // rustExternOptions returns options that generate the views of the

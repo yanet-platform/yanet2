@@ -116,12 +116,11 @@ This target is a build input, not a shipping plugin. Read its ELF directly
 with `-binary`. No execution or C++ compiler is needed for generation.
 SDK modules still need their normal C build for bindgen and the C shim.
 
-List backing-storage types as roots when their descriptors erase the element
-type. For example, `PerWorkerSlice<T>` stores a table of relative offsets and
-mentions `T` only through a zero-sized marker. Listing the descriptor alone
-does not request a view of `T`. The roots struct can hold the module
-allocation, object allocation, concrete slot enums and aligned bucket types
-as fields.
+The SDK's containers carry their element types into Go, so a root's
+`PerWorkerSlice<Bucket>` gives `Bucket` a view even though the field
+stores only a table of offsets. The roots structure can hold the module
+allocation, the object allocations and any other type a control plane
+writes as fields.
 
 Rust types that mirror C structures (the SDK's `Lpm`, classifier attributes
 and tables, `Opaque<cp_object>` headers) take the C views another package
@@ -161,8 +160,8 @@ shared-memory allocator and publication protocol.
 No external module registry is needed in the generator. Roots are fully
 qualified DWARF names, with optional exported Go aliases after `=`.
 Every other type is named by the last segment of its path and the names
-of its generic arguments: `yanet_shm::rel::ShmSlice<my_module::Route>` is
-`ShmSliceRoute`, `Lpm<4>` is `Lpm4`, `Counter<[Traffic; 2]>` is
+of its generic arguments: `yanet_sys::classify::tree::Join<A, B>` is
+`JoinAB`, `Lpm<4>` is `Lpm4`, `Counter<[Traffic; 2]>` is
 `Counter2Traffic`. Types that would take one name take more segments of
 their paths (`first::Same` and `second::Same` are `FirstSame` and
 `SecondSame`), and a hash of their identity once their whole paths are
@@ -187,8 +186,13 @@ arguments, would be taken by another type.
   Subword atomics fail generation because a larger Go atomic would overwrite
   neighboring storage, and so does any other `core::sync::atomic` type.
 - SDK `yanet_shm::rel::RelPtr<T>` becomes `shm.Ptr[T]` after checking its
-  representation and resolving its DWARF template argument. Other SDK
-  containers are ordinary concrete structures from DWARF. Raw Rust
+  representation and resolving its DWARF template argument. The SDK's
+  containers become the `shm` package's generic containers of their
+  element, each once its words are checked against the container's
+  layout: `ShmBox<T>` is `shm.Box[T]`, `ShmSlice<T>` `shm.Slice[T]`,
+  `PerWorker<T>` `shm.PerWorker[T]` and `PerWorkerSlice<T>`
+  `shm.PerWorkerSlice[T]`, the element from the DWARF template argument.
+  Other SDK types are ordinary concrete structures from DWARF. Raw Rust
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.
 - Fieldless enum roots emit typed Go constants. An enum can also be named
@@ -229,6 +233,7 @@ arguments, would be taken by another type.
 The Rust SDK describes no layout of its own: its types are what the
 compiler made of them, and the SDK fixture's views
 (`bindings/rust/yanet-sdk-fixture-layout`) are generated this way. The
-generated API is intentionally concrete. No source-language-independent
+generated views are concrete, apart from the SDK's relative pointer and
+containers, which the `shm` package mirrors. No source-language-independent
 reader can infer a custom pointer or ownership protocol from offsets alone;
 new SDK representations require an explicit, validated mapping.

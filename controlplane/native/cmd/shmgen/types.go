@@ -53,6 +53,15 @@ type relativePointer struct {
 	Target storageType
 }
 
+// containerType is a generic container of the shared-memory package over
+// Element, shm.Name in Go: storage a source library and the package lay
+// out alike.
+type containerType struct {
+	memoryLayout
+	Name    string
+	Element storageType
+}
+
 // arrayType is Count elements of Element.
 type arrayType struct {
 	memoryLayout
@@ -225,6 +234,9 @@ func sameStorage(left, right storageType, visited map[storagePair]bool) bool {
 	case *relativePointer:
 		other, ok := right.(*relativePointer)
 		return ok && sameStorage(left.Target, other.Target, visited)
+	case *containerType:
+		other, ok := right.(*containerType)
+		return ok && left.Name == other.Name && sameStorage(left.Element, other.Element, visited)
 	case *arrayType:
 		other, ok := right.(*arrayType)
 		return ok && left.Count == other.Count && sameStorage(left.Element, other.Element, visited)
