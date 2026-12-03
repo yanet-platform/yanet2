@@ -188,7 +188,7 @@ gate_go() {
 gate_rust() {
 	local toolchain stable
 	toolchain=$(sed -n 's/^ *toolchain: *\(nightly-[0-9-]*\).*/\1/p' .github/workflows/rust-check.yml | head -n 1)
-	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
+	stable=$(sed -n 's/^ *toolchain: *\([0-9][0-9.]*\).*/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
 	step cargo-fmt cargo "+$toolchain" fmt --all -- --check || return 1
 	step clippy env CARGO_BUILD_WARNINGS=deny cargo "+$stable" clippy --workspace --all-targets --locked --keep-going || return 1
 	step cargo-test cargo "+$stable" test --workspace --locked
@@ -209,7 +209,7 @@ gate_sdk() {
 	fi
 	# Match CI's formatter and shared stable compiler.
 	toolchain=$(sed -n 's/^ *toolchain: *\(nightly-[0-9-]*\).*/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
-	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
+	stable=$(sed -n 's/^ *toolchain: *\([0-9][0-9.]*\).*/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
 	if [ -z "$toolchain" ] || [ -z "$stable" ]; then
 		fail sdk "CI names no nightly and stable toolchain to read"
 		return 1
