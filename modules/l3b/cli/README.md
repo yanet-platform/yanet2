@@ -29,13 +29,57 @@ booleans implicitly converted to strings. This does not impose new service-name
 or address restrictions.
 
 Existing optional nulls remain supported: `dscp: null` means no marking, and
-null protocol subtype endpoints select their existing defaults. In contrast,
-`session_timeouts: null` is not a valid structure; omit it or use `{}` for the
-current defaults. Imported native network semantics are unchanged.
+null protocol subtype endpoints select their existing defaults. Imported native
+network semantics are unchanged.
+
+The `v2` write inputs are strict: a field the writable block does not carry is an
+error rather than a warning, because dropping it would accept a document that
+means something else. The `v2 vs create` and `v2 vs update` documents carry a
+`session_timeouts` container, which may be absent, `null` or `{}` — all meaning
+every child stays absent, so the service uses the current defaults; a scalar or a
+list in its place is invalid, and an explicit `0` is a value rather than an
+absence. A `v2 module-config` document has no such field and rejects it. The v1
+commands above are stricter: their `session_timeouts` container may be absent or
+`{}`, but not `null`.
 
 Invalid documents produce an invalid-input failure with their source file and
 location or field path and do not send a mutation RPC. A connection may already
 have been opened before parsing by an operational command.
+
+## Paged v2 Reads
+
+`v2 vs list`, `v2 vs list-sessions`, `v2 vs status`, `v2 service list`,
+`v2 service status`, `v2 module-config list` and `v2 module-config status` are
+paged. A page that does not finish states its continuation in a `hint:` line on
+stderr, naming the flags to rerun with — the cursor and the filter or name the
+request carried; the command itself is the one that was run. The rows themselves
+stay on stdout. The hint is written even when stdout is a pipe or
+`--format json`, so a script can follow the cursor; it is not part of the
+machine-readable payload.
+
+An explicitly empty `--cursor` is refused: omitting the flag starts from the
+first page, while an empty value usually means a script variable was never set,
+and silently re-reading page one would loop.
+
+The v1 `list-sessions` keeps its old behaviour and still reports no cursor when
+stdout is a pipe; only the v2 reads carry the stderr hint.
+
+A status page of a deleted incarnation carries no accepted token, because there
+is no accepted configuration left. The CLI prints such a page only when the
+request pinned the incarnation and the page reports pending cleanup of a known
+phase for it (`AVAILABLE` with `EXPIRY`, `READER_SAFETY` or `RECLAMATION`). An
+unavailable group, or an available group whose phase is unstated or unknown,
+still admits a live service whose token is missing, so the CLI refuses that page
+before writing any page data: under `--format human` stdout stays empty and the
+error goes to stderr, and under `--format json` the failure envelope written to
+stdout holds no part of the page. A page that does carry a token is not refused
+for its cleanup group; when the request pinned it and its cleanup phase is a
+pending one, its runtime is still blanked to `-`, because the page reports
+retained work rather than a live runtime. Without the pin the page describes the
+current incarnation, so its slot counts stay observations. The refusal names the
+pinned case as a page whose context is not established, and the unpinned case as
+a page that carries an empty accepted token. The cleanup phase is never printed
+as an observed value.
 
 ## Strict Configuration CI
 
