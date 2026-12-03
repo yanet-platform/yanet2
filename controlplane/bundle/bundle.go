@@ -44,11 +44,9 @@ type serviceFactory struct {
 
 // Bundle is the standard YANET distribution bundle of built-in modules and
 // devices.
-//
-// It instantiates each module/device from config and exposes them uniformly
-// as a slice of gateway.Service.
 type Bundle struct {
-	services []gateway.Service
+	services     []gateway.Service
+	l3bV2Factory gateway.BuiltinServiceFactory
 }
 
 // Option configures the NewBundle constructor.
@@ -77,6 +75,9 @@ func NewBundle(
 	devicesCfg DevicesConfig,
 	options ...Option,
 ) (*Bundle, error) {
+	if err := modulesCfg.L3B.Unwrap().CheckLegacyAttachment(); err != nil {
+		return nil, err
+	}
 	opts := newBundleOptions()
 	for _, o := range options {
 		o(opts)
@@ -246,4 +247,12 @@ func buildServices(
 // the gateway via gateway.WithService.
 func (m *Bundle) Services() []gateway.Service {
 	return m.services
+}
+
+// GatewayOptions returns registrations for direct builtins owned by Gateway.
+func (m *Bundle) GatewayOptions() []gateway.GatewayOption {
+	if m.l3bV2Factory == nil {
+		return nil
+	}
+	return []gateway.GatewayOption{gateway.WithBuiltinServiceFactory(m.l3bV2Factory)}
 }

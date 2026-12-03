@@ -15,7 +15,22 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
+	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
+
+// Test_Director_PublisherV2RejectsLegacyBeforeAttach verifies that the mode
+// error takes precedence over the absence of a dataplane mapping.
+func Test_Director_PublisherV2RejectsLegacyBeforeAttach(t *testing.T) {
+	config := yncp.DefaultConfig()
+	config.MemoryPath = filepath.Join(t.TempDir(), "missing")
+	module := l3b.DefaultConfig()
+	module.PublisherV2 = &l3b.PublisherV2Assignment{}
+	config.Modules.L3B = xcfg.NewOptional(*module)
+
+	director, err := yncp.NewDirector(config)
+	require.Nil(t, director)
+	require.EqualError(t, err, "publisher_v2 requires a v2 backend; legacy attachment is not allowed")
+}
 
 // newDirectorConfig creates a ready fixture with an ephemeral local endpoint.
 func newDirectorConfig(t *testing.T) *yncp.Config {

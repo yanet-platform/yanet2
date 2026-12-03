@@ -27,6 +27,18 @@ import (
 	l3btestutils "github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
 )
 
+// Test_NewL3BModule_PublisherV2RejectsLegacy verifies that a v2 assignment
+// cannot reach the v1 attachment path.
+func Test_NewL3BModule_PublisherV2RejectsLegacy(t *testing.T) {
+	config := l3b.DefaultConfig()
+	config.InstanceID = xcfg.NewRequired(uint32(0))
+	config.MemoryPath = xcfg.MustNonEmptyString(filepath.Join(t.TempDir(), "missing-shared-memory"))
+	config.PublisherV2 = &l3b.PublisherV2Assignment{}
+	module, err := l3b.NewL3BModule(config)
+	require.Nil(t, module)
+	require.ErrorContains(t, err, "legacy attachment is not allowed")
+}
+
 // Test_NewL3BModule_MissingMemoryFile verifies that attachment failure reports
 // the configured shared-memory path without returning a module.
 func Test_NewL3BModule_MissingMemoryFile(t *testing.T) {

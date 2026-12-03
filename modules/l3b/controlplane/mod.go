@@ -37,6 +37,9 @@ type L3BModule struct {
 }
 
 func NewL3BModule(cfg *Config, options ...Option) (*L3BModule, error) {
+	if err := cfg.CheckLegacyAttachment(); err != nil {
+		return nil, err
+	}
 	opts := newModuleOptions()
 	for _, o := range options {
 		o(opts)

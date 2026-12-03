@@ -80,6 +80,9 @@ type Director struct {
 // NewDirector creates a new YANET controlplane director using specified
 // config.
 func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
+	if err := cfg.Modules.L3B.Unwrap().CheckLegacyAttachment(); err != nil {
+		return nil, err
+	}
 	opts := newOptions()
 	for _, o := range options {
 		o(opts)
@@ -179,6 +182,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 	for _, service := range bundle.Services() {
 		gatewayOptions = append(gatewayOptions, gateway.WithService(service))
 	}
+	gatewayOptions = append(gatewayOptions, bundle.GatewayOptions()...)
 
 	gw, err := gateway.NewGateway(cfg.Gateway, gatewayOptions...)
 	if err != nil {

@@ -62,6 +62,9 @@ func run(cmd Cmd) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	if err := cfg.Modules.L3B.Unwrap().CheckLegacyAttachment(); err != nil {
+		return err
+	}
 
 	log, atomicLevel, err := logging.Init(&cfg.Logging)
 	if err != nil {

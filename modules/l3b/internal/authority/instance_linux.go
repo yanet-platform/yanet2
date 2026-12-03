@@ -3,10 +3,13 @@ package authority
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include "objects/l3b/api/l3b_instance_profile.h"
+#include "objects/l3b/api/l3b_writer.h"
 */
 import "C"
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math"
 	"os"
@@ -58,6 +61,56 @@ func NewInstanceProfile(instance uint64, participants, guards, claimsPerParticip
 		offset += C.uint64_t(size)
 	}
 	return &InstanceProfile{native: native, blocks: blocks}, nil
+}
+
+// PublisherV2ProfileIdentity binds the full profile without reading shared memory.
+//
+// The bootstrap digest covers ABI records, not deployment geometry. The profile
+// digest also covers every ordered block, even when the total size is unchanged.
+func (m *InstanceProfile) PublisherV2ProfileIdentity() (uint64, [sha256.Size]byte, error) {
+	const blocksAndClaims = 14
+	if m == nil || len(m.blocks) != blocksAndClaims || m.native.claims_per_participant != blocksAndClaims {
+		return 0, [sha256.Size]byte{}, errors.New("publisher_v2 requires a 14-block profile with 14 claims per participant")
+	}
+	profile := m.native
+	instance := uint64(profile.layout.instance)
+	input := []byte("yanet-l3b-publisher-v2-profile-v1\x00")
+	for _, value := range profile.layout.digest {
+		input = append(input, byte(value))
+	}
+	for _, value := range [...]uint64{
+		instance, uint64(profile.mapping_bytes), uint64(profile.participants),
+		uint64(profile.block_table), uint64(profile.claim_table),
+		uint64(profile.claims_per_participant),
+	} {
+		input = binary.BigEndian.AppendUint64(input, value)
+	}
+	for _, extent := range [...]C.struct_l3b_layout_extent{
+		profile.layout.authority, profile.layout.roster, profile.layout.pools,
+	} {
+		input = binary.BigEndian.AppendUint64(input, uint64(extent.offset))
+		input = binary.BigEndian.AppendUint64(input, uint64(extent.bytes))
+	}
+	for _, block := range m.blocks {
+		input = binary.BigEndian.AppendUint64(input, uint64(block.offset))
+		input = binary.BigEndian.AppendUint64(input, uint64(block.bytes))
+	}
+	return instance, sha256.Sum256(input), nil
+}
+
+// Block12Bytes reports the length the launch profile assigns to block 12.
+//
+// The profile digest covers every block, but a digest comparison alone cannot
+// tell a caller whether the length it provisioned is the length the profile
+// reserved. The protected handoff compares this value against the canonical
+// block-12 total, so a profile that reserved another size is refused by number,
+// not only by hash.
+func (m *InstanceProfile) Block12Bytes() (uint64, bool) {
+	const block12 = 12
+	if m == nil || len(m.blocks) <= block12 {
+		return 0, false
+	}
+	return uint64(m.blocks[block12].bytes), true
 }
 
 // InstanceOwner retains the backing and exact launch roster in one process.
@@ -201,6 +254,7 @@ type instanceParticipantState struct {
 	slot        *C.struct_l3b_enrollment_slot
 	profile     *InstanceProfile
 	incarnation uint64
+	writer      *C.struct_l3b_writer_domain_v1
 }
 
 // AttachParticipant checks the exact profile without enrolling.
@@ -270,6 +324,10 @@ func (m *InstanceParticipant) Leave() {
 
 func (m *instanceParticipantState) leaveLocked() {
 	if m.slot != nil {
+		if m.writer != nil {
+			C.l3b_writer_close_admission(m.writer)
+			m.writer = nil
+		}
 		C.l3b_enrollment_leave(m.slot)
 		m.slot = nil
 		m.incarnation = 0
