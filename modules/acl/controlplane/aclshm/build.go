@@ -331,14 +331,16 @@ func (m *projection) Set(idx int, member bool) {
 
 // rule is one rule as the classifier attributes read it.
 type rule struct {
-	Devices             []uint32
-	Src4, Dst4          []netip.Prefix
-	Src6, Dst6          []classify.Net6Network
-	IPProto             []classify.LineRange
-	PlainIPProto        []classify.LineRange
-	TCPFlags, ICMPTypes []classify.LineRange
-	SrcPorts, DstPorts  []classify.PortRange
-	Fragment            classify.Fragment
+	Devices            []uint32
+	Src4, Dst4         []netip.Prefix
+	Src6, Dst6         []classify.Net6Network
+	IPProto            []classify.LineRange
+	PlainIPProto       []classify.LineRange
+	TCPFlags           []classify.LineRange
+	ICMPv4Types        []classify.LineRange
+	ICMPv6Types        []classify.LineRange
+	SrcPorts, DstPorts []classify.PortRange
+	Fragment           classify.Fragment
 }
 
 // newRuleset converts the rules, with the indexes of their linked
@@ -371,7 +373,6 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		split := SplitProtoRanges(source.ProtoRanges)
 		converted.IPProto = lineRanges(split.IpProto)
 		converted.TCPFlags = lineRanges(split.TCPFlags)
-		converted.ICMPTypes = lineRanges(split.ICMPTypes)
 		converted.PlainIPProto = encodedRanges(split.Plain)
 		converted.SrcPorts = portRanges(source.SrcPortRanges)
 		converted.DstPorts = portRanges(source.DstPortRanges)
@@ -379,6 +380,16 @@ func newRuleset(rules []ACLRule, devices [][]uint32) *ruleset {
 		restricted := !portSideAny(converted.SrcPorts) || !portSideAny(converted.DstPorts)
 
 		flags := RulePathMembership(source.ProtoRanges, source.SrcPortRanges, source.DstPortRanges, source.Fragment)
+		if flags.ICMP {
+			for _, span := range source.ProtoRanges {
+				if types, ok := subspan(span, ipProtoICMPv4); ok {
+					converted.ICMPv4Types = append(converted.ICMPv4Types, classify.LineRange(types))
+				}
+				if types, ok := subspan(span, ipProtoICMPv6); ok {
+					converted.ICMPv6Types = append(converted.ICMPv6Types, classify.LineRange(types))
+				}
+			}
+		}
 		set.L2.Set(idx, len(converted.Src4) == 0 && len(converted.Dst4) == 0 && len(converted.Src6) == 0 && len(converted.Dst6) == 0)
 		set.Has4.Set(idx, len(converted.Src4) > 0 && len(converted.Dst4) > 0)
 		set.Has6.Set(idx, len(converted.Src6) > 0 && len(converted.Dst6) > 0)
@@ -475,6 +486,23 @@ func (m *ruleset) Lines(members []bool, side func(*rule) []classify.LineRange) [
 		out[idx] = classify.LineRule{Ranges: side(&m.Rules[idx]), Absent: !members[idx]}
 	}
 	return out
+}
+
+// ICMPLines returns the rules for one ICMP protocol. It marks rules without
+// a type range as absent because an empty range list would match every type.
+func (m *ruleset) ICMPLines(protocol uint8) []classify.LineRule {
+	lines := make([]classify.LineRule, len(m.Rules))
+	for idx := range m.Rules {
+		var types []classify.LineRange
+		switch protocol {
+		case ipProtoICMPv4:
+			types = m.Rules[idx].ICMPv4Types
+		case ipProtoICMPv6:
+			types = m.Rules[idx].ICMPv6Types
+		}
+		lines[idx] = classify.LineRule{Ranges: types, Absent: len(types) == 0}
+	}
+	return lines
 }
 
 // Ports returns one side's port rules of a projection.
@@ -673,6 +701,7 @@ type pathTables struct {
 	Ports     *layout.AclClassifierPorts
 	TCP       *layout.AclClassifierTcp
 	ICMP      *layout.AclClassifierIcmp
+	ICMPProto uint8
 	TCPRoot   *layout.RuleTable
 	TCPCount  *uint64
 	UDPRoot   *layout.RuleTable
@@ -690,6 +719,7 @@ func paths4(config *layout.AclModuleConfig) pathTables {
 		Ports:     &config.ClassifierPorts4,
 		TCP:       &config.ClassifierTcp4,
 		ICMP:      &config.ClassifierIcmp4,
+		ICMPProto: ipProtoICMPv4,
 		TCPRoot:   &config.FilterIp4Tcp.RootJoint,
 		TCPCount:  &config.FilterRuleCountIp4Tcp,
 		UDPRoot:   &config.FilterIp4Udp.RootJoint,
@@ -708,6 +738,7 @@ func paths6(config *layout.AclModuleConfig) pathTables {
 		Ports:     &config.ClassifierPorts6,
 		TCP:       &config.ClassifierTcp6,
 		ICMP:      &config.ClassifierIcmp6,
+		ICMPProto: ipProtoICMPv6,
 		TCPRoot:   &config.FilterIp6Tcp.RootJoint,
 		TCPCount:  &config.FilterRuleCountIp6Tcp,
 		UDPRoot:   &config.FilterIp6Udp.RootJoint,
@@ -761,7 +792,7 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, tab
 		return err
 	}
 
-	types, err := classify.CompileLine(set.Lines(set.ICMP.Members, func(item *rule) []classify.LineRange { return item.ICMPTypes }), lineDomain)
+	types, err := classify.CompileLine(set.ICMPLines(tables.ICMPProto), lineDomain)
 	if err != nil {
 		return err
 	}
