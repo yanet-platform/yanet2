@@ -113,6 +113,8 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'mirror_module_config',
     'mirror_target',
     'nat64_module_config',
+    'ring_object',
+    'ring_worker',
     'route_mpls_module_config',
     'route_mpls_target',
     'route_mpls_nexthop',

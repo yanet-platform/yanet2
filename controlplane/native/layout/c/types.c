@@ -40,6 +40,7 @@
 #include "modules/unrdup/dataplane/config.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/ring/api/ring_object.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -74,8 +75,9 @@ enum native_layout_allocator {
 // They are the action codes of an ACL target, the index of an absent fwstate
 // map link, the marking modes and the mark's place in the traffic-class
 // byte of a dscp configuration, the modes of a forward and a mirror target,
-// the types of a route-mpls nexthop and the transport bits of an unrdup
-// endpoint.
+// the types of a route-mpls nexthop, the transport bits of an unrdup
+// endpoint, and the record frame, eviction chunk and publish batch bounds
+// of a ring.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -101,6 +103,11 @@ enum native_layout_modules {
 	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
 	native_layout_unrdup_proto_tcp_bit = UNRDUP_PROTO_TCP_BIT,
 	native_layout_unrdup_proto_udp_bit = UNRDUP_PROTO_UDP_BIT,
+	native_layout_ring_record_frame_size = RING_RECORD_FRAME_SIZE,
+	native_layout_ring_publish_batch_default = RING_PUBLISH_BATCH_DEFAULT,
+	native_layout_ring_publish_batch_max = RING_PUBLISH_BATCH_MAX,
+	native_layout_ring_evict_chunk_max = RING_EVICT_CHUNK_MAX,
+	native_layout_ring_evict_chunk_share = RING_EVICT_CHUNK_SHARE,
 };
 
 // The values of the state maps and of fwstate: the ids of the functions a
