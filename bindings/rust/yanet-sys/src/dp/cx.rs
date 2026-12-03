@@ -748,6 +748,21 @@ impl<'id, M: Module> Cx<'id, M> {
     pub fn now(&self) -> u64 {
         self.worker.now()
     }
+
+    /// Arms the device entry running this call to run again in the first
+    /// round at or after `deadline`, in nanoseconds of [`Cx::now`].
+    ///
+    /// Arming only lowers the entry's deadline: a later deadline leaves an
+    /// earlier one in place, and a deadline already reached makes the entry
+    /// due in the next round. Every run of the entry clears its deadline
+    /// before its handlers execute, whatever caused the run, so a module
+    /// that needs another wakeup arms on every call. A packet, another
+    /// module's deadline or a newly applied configuration can run the entry
+    /// earlier, so any call may be a spurious wakeup.
+    #[inline]
+    pub fn arm(&self, deadline: u64) {
+        self.ectx.arm(deadline);
+    }
 }
 
 impl<'id, M: Module> Resolve<'id> for Cx<'id, M> {
