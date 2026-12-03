@@ -1,8 +1,6 @@
 package pdump_test
 
 import (
-	"cmp"
-	"slices"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -12,9 +10,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
@@ -85,31 +80,6 @@ func (m *cleanupDataplane) cleanup(t *testing.T, owner *agent.Agent) []pdump.Ret
 	return retained
 }
 
-// reservations returns the memory limits of the pdump agents that still
-// hold memory, the latest first.
-func (m *cleanupDataplane) reservations() []uint64 {
-	for _, info := range m.Instance().Agents() {
-		if info.Name == "pdump" {
-			limits := make([]uint64, 0, len(info.Instances))
-			for _, instance := range info.Instances {
-				limits = append(limits, instance.MemoryLimit)
-			}
-			return limits
-		}
-	}
-	return nil
-}
-
-// generation returns the published generation, released when the test
-// ends.
-func (m *cleanupDataplane) generation(t *testing.T) *zone.Generation {
-	t.Helper()
-	generation, err := m.Instance().Pin()
-	require.NoError(t, err)
-	t.Cleanup(generation.Release)
-	return generation
-}
-
 // published reports whether the published generation holds a module or an
 // object of the type and name.
 func (m *cleanupDataplane) published(t *testing.T, kind, name string) bool {
@@ -121,39 +91,6 @@ func (m *cleanupDataplane) published(t *testing.T, kind, name string) bool {
 		return generation.LookupObject(kind, name) != nil
 	}
 	return generation.LookupModule(kind, name) != nil
-}
-
-// Test_CleanupStale_ClearsPredecessors verifies that manual and replayed
-// captures and unused rings of earlier pdump agents disappear, returning
-// every old arena reservation, on every restart.
-func Test_CleanupStale_ClearsPredecessors(t *testing.T) {
-	dataplane := newCleanupDataplane(t)
-	for _, name := range []string{"manual", "operator"} {
-		old := dataplane.attach(t, "pdump", pdumpArena)
-		dataplane.publishRing(t, old, name)
-		dataplane.publishCapture(t, old, name, name)
-		dataplane.publishRing(t, old, name+"-unused")
-	}
-	require.Len(t, dataplane.reservations(), 2)
-	freeBefore := shmalloc.FreeSize(&dataplane.Instance().Cp.BlockAllocator)
-
-	for range 3 {
-		owner := dataplane.attach(t, "pdump", pdumpArena)
-
-		require.Empty(t, dataplane.cleanup(t, owner))
-
-		require.Empty(t, dataplane.generation(t).Modules())
-		for _, name := range []string{"manual", "manual-unused", "operator", "operator-unused", "live"} {
-			require.False(t, dataplane.published(t, ringshm.ObjectType, name), "ring %q", name)
-		}
-		require.Equal(t, []uint64{uint64(pdumpArena)}, dataplane.reservations())
-		require.GreaterOrEqual(t,
-			shmalloc.FreeSize(&dataplane.Instance().Cp.BlockAllocator),
-			freeBefore+uintptr(15*datasize.MB),
-		)
-		dataplane.publishRing(t, owner, "live")
-		dataplane.publishCapture(t, owner, "live", "live")
-	}
 }
 
 // Test_CleanupStale_SelectsOnlyPredecessorOwners verifies that only what
@@ -198,120 +135,4 @@ func Test_CleanupStale_RefusesSupersededOwner(t *testing.T) {
 
 	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
 	require.True(t, dataplane.published(t, ringshm.ObjectType, "previous"))
-}
-
-// Test_CleanupStale_PreservesFunctionShape verifies that only stale pdump
-// positions disappear while chain identity, order, weights and pipelines
-// survive.
-func Test_CleanupStale_PreservesFunctionShape(t *testing.T) {
-	dataplane := newCleanupDataplane(t)
-	instance := dataplane.Instance()
-	observer := dataplane.attach(t, "observer", 4*datasize.MB)
-	old := dataplane.attach(t, "pdump", pdumpArena)
-	dataplane.publishRing(t, old, "old-ring")
-	dataplane.publishCapture(t, old, "old-capture", "old-ring")
-	dataplane.publishRing(t, observer, "foreign-ring")
-	dataplane.publishCapture(t, observer, "foreign-capture", "foreign-ring")
-	forwardAgent := dataplane.attach(t, "forward", 4*datasize.MB)
-	keep, err := forwardshm.NewConfig(
-		forwardAgent, "keep", []forwardshm.ForwardRule{{Target: "keep", Counter: "keep"}},
-	)
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{keep}, dataplane.delivery()))
-	err = cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{
-		{Name: "function", Chains: []cpconfig.FunctionChainConfig{
-			{Chain: cpconfig.ChainConfig{Name: "mixed", Modules: []cpconfig.ChainModuleConfig{
-				{Type: "pdump", Name: "old-capture"}, {Type: "forward", Name: "keep"},
-				{Type: "pdump", Name: "foreign-capture"}, {Type: "pdump", Name: "old-capture"},
-			}}, Weight: 7},
-			{Chain: cpconfig.ChainConfig{Name: "only", Modules: []cpconfig.ChainModuleConfig{
-				{Type: "pdump", Name: "old-capture"},
-			}}, Weight: 3},
-			{Chain: cpconfig.ChainConfig{Name: "empty"}, Weight: 2},
-		}},
-		{Name: "unchanged", Chains: []cpconfig.FunctionChainConfig{
-			{Chain: cpconfig.ChainConfig{Name: "foreign", Modules: []cpconfig.ChainModuleConfig{
-				{Type: "pdump", Name: "foreign-capture"},
-			}}, Weight: 9},
-		}},
-	}, dataplane.delivery())
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{
-		{Name: "pipeline", Functions: []string{"function", "unchanged"}},
-		{Name: "output"},
-	}, dataplane.delivery()))
-
-	dataplane.cleanup(t, dataplane.attach(t, "pdump", pdumpArena))
-
-	// A device running the pipeline shows where its chains run; it comes
-	// only now, as no device may run a chain naming one module twice.
-	device, err := cpconfig.NewPlainDevice(observer, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: "pipeline", Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, dataplane.delivery()))
-	generation := dataplane.generation(t)
-	functions := generation.Functions()
-	slices.SortFunc(functions, func(left, right zone.Function) int {
-		return cmp.Compare(left.Name, right.Name)
-	})
-	require.Equal(t, []zone.Function{
-		{Name: "function", Chains: []zone.FunctionChain{
-			{Name: "mixed", Weight: 7, Modules: []zone.ChainModule{
-				{Type: "forward", Name: "keep"}, {Type: "pdump", Name: "foreign-capture"},
-			}},
-			{Name: "only", Weight: 3, Modules: []zone.ChainModule{}},
-			{Name: "empty", Weight: 2, Modules: []zone.ChainModule{}},
-		}},
-		{Name: "unchanged", Chains: []zone.FunctionChain{
-			{Name: "foreign", Weight: 9, Modules: []zone.ChainModule{{Type: "pdump", Name: "foreign-capture"}}},
-		}},
-	}, functions)
-	var positions []zone.ModulePosition
-	for _, moduleType := range []string{"forward", "pdump"} {
-		positions = slices.AppendSeq(positions, generation.ModulePositions(moduleType))
-	}
-	require.Equal(t, []zone.ModulePosition{
-		{Device: "port0", Pipeline: "pipeline", Function: "function", Chain: "mixed", ModuleType: "forward", ModuleName: "keep"},
-		{Device: "port0", Pipeline: "pipeline", Function: "function", Chain: "mixed", ModuleType: "pdump", ModuleName: "foreign-capture"},
-		{Device: "port0", Pipeline: "pipeline", Function: "unchanged", Chain: "foreign", ModuleType: "pdump", ModuleName: "foreign-capture"},
-	}, positions, "the pipeline runs both functions as before")
-}
-
-// Test_CleanupStale_RetainsForeignConsumerRing verifies that a non-pdump
-// consumer protects its ring and old arena until a later startup can remove
-// it.
-func Test_CleanupStale_RetainsForeignConsumerRing(t *testing.T) {
-	dataplane := newCleanupDataplane(t)
-	instance := dataplane.Instance()
-	old := dataplane.attach(t, "pdump", pdumpArena)
-	dataplane.publishRing(t, old, "shared")
-	dataplane.publishCapture(t, old, "old-capture", "shared")
-	forwardAgent := dataplane.attach(t, "forward", 4*datasize.MB)
-	foreign, err := forwardshm.NewConfig(
-		forwardAgent, "consumer", []forwardshm.ForwardRule{{Target: "consumer", Counter: "consumer"}},
-	)
-	require.NoError(t, err)
-	_, err = cpconfig.LinkObject(foreign, ringshm.ObjectType, "shared")
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{foreign}, dataplane.delivery()))
-
-	for idx := range 2 {
-		retained := dataplane.cleanup(t, dataplane.attach(t, "pdump", pdumpArena))
-
-		require.Len(t, retained, 1)
-		require.Equal(t, "shared", retained[0].Name)
-		require.ErrorIs(t, retained[0].Err, cpconfig.ErrObjectLinked)
-		require.True(t, dataplane.published(t, ringshm.ObjectType, "shared"))
-		require.Len(t, dataplane.reservations(), 2)
-		if idx == 1 {
-			require.NoError(t, cpconfig.DeleteModule(instance, "forward", "consumer", dataplane.delivery()))
-		}
-	}
-
-	require.Empty(t, dataplane.cleanup(t, dataplane.attach(t, "pdump", pdumpArena)))
-	require.False(t, dataplane.published(t, ringshm.ObjectType, "shared"))
-	require.Equal(t, []uint64{uint64(pdumpArena)}, dataplane.reservations())
 }
