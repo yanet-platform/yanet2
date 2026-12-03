@@ -1,23 +1,51 @@
 installation:
   version: 6.11.0
-  installDate: 2026-09-08T16:27:20.689Z
-  lastUpdated: 2026-09-08T16:27:20.689Z
+  installDate: 2026-08-15T21:08:33.643Z
+  lastUpdated: 2026-08-15T21:08:33.643Z
 modules:
   - name: core
     version: 6.11.0
-    installDate: 2026-09-08T16:27:20.449Z
-    lastUpdated: 2026-09-08T16:27:20.688Z
+    installDate: 2026-08-15T21:08:33.405Z
+    lastUpdated: 2026-08-15T21:08:33.640Z
     source: built-in
     npmPackage: null
     repoUrl: null
   - name: bmm
     version: 6.11.0
-    installDate: 2026-09-08T16:27:20.643Z
-    lastUpdated: 2026-09-08T16:27:20.689Z
+    installDate: 2026-08-15T21:08:33.463Z
+    lastUpdated: 2026-08-15T21:08:33.640Z
     source: built-in
     npmPackage: null
     repoUrl: null
+  - name: tea
+    version: v1.23.0
+    installDate: 2026-08-15T21:08:33.591Z
+    lastUpdated: 2026-08-15T21:08:33.641Z
+    source: external
+    npmPackage: bmad-method-test-architecture-enterprise
+    repoUrl: https://github.com/bmad-code-org/bmad-method-test-architecture-enterprise
+    channel: stable
+    sha: 994933dae4a711957e177cd622a66927e163e30b
+  - name: cis
+    version: v0.3.0
+    installDate: 2026-08-15T21:08:33.603Z
+    lastUpdated: 2026-08-15T21:08:33.642Z
+    source: external
+    npmPackage: bmad-creative-intelligence-suite
+    repoUrl: https://github.com/bmad-code-org/bmad-module-creative-intelligence-suite
+    channel: stable
+    sha: 00191c6eb6357f1045472905e971a5df0507f157
+  - name: bmad-loop
+    version: v0.10.0
+    installDate: 2026-08-15T21:08:33.610Z
+    lastUpdated: 2026-08-15T21:08:33.643Z
+    source: external
+    npmPackage: null
+    repoUrl: https://github.com/bmad-code-org/bmad-loop
+    channel: stable
+    sha: 8d33e927d42158e034ba28043d1ce4c9ee237716
 ides:
   - claude-code
   - codex
+  - cursor
   - opencode

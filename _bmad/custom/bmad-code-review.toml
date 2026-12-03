@@ -1,0 +1,15 @@
+# Team override: code-review.
+# yanet2 ведёт два sprint-трекера (Platform и Operator Lab) с пересекающимися номерами stories.
+# sync после review должен обновлять трекер workstream'а, а не только Platform по умолчанию.
+
+
+[workflow]
+
+persistent_facts = [
+  "file:{project-root}/_bmad-output/implementation-artifacts/lab/DELIVERY.md",
+  "A story belongs to Operator Lab when its spec/commit/branch concern the Lab workstream (Lab tracker _bmad-output/implementation-artifacts/lab/sprint-status.yaml); otherwise it is Platform. Only a completed review sets the story to done.",
+]
+
+activation_steps_append = [
+  "When the story under review is an Operator Lab story, update _bmad-output/implementation-artifacts/lab/sprint-status.yaml (bumping last_updated to now); skip the Platform tracker. A passed review moves the Lab story to done in that Lab tracker."
+]

@@ -1,0 +1,15 @@
+# Team override: dvu bmad-sprint-planning.
+# yanet2 ведёт два sprint-трекера (Platform и Operator Lab) с пересекающимися номерами stories.
+# Выбор трекера делает workstream, а не номер story.
+
+
+[workflow]
+
+persistent_facts = [
+  "file:{project-root}/_bmad-output/implementation-artifacts/lab/DELIVERY.md",
+  "Trackers are chosen by workstream. Platform tracker: _bmad-output/implementation-artifacts/sprint-status.yaml. Lab tracker: _bmad-output/implementation-artifacts/lab/sprint-status.yaml (epics: _bmad-output/planning-artifacts/lab/epics.md).",
+]
+
+activation_steps_append = [
+  "Determine the workstream before any status/generate/validate/fix run. Platform workstream targets _bmad-output/implementation-artifacts/sprint-status.yaml with epics in _bmad-output/planning-artifacts/. Operator Lab targets _bmad-output/implementation-artifacts/lab/sprint-status.yaml with the single epic file _bmad-output/planning-artifacts/lab/epics.md (generate/refresh must pass --lab-only). If the user is ambiguous, ask which workstream instead of guessing."
+]

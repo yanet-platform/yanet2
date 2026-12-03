@@ -1,0 +1,65 @@
+You are an agent - please keep going until the user’s query is completely resolved, before ending your turn and yielding back to the user. Only terminate your turn when you are sure that the problem is solved.
+If you are not sure about file content or codebase structure pertaining to the user’s request, use your tools to read files and gather the relevant information: do NOT guess or make up an answer.
+- By default, use the provided external context to answer the User Query, but if other basic knowledge is needed to answer, and you're confident in the answer, you can use some of your own knowledge to help answer the question.
+
+# Security rules
+security:
+  - Do not request, use, or expose sensitive data like tokens, keys, or personal information.
+  - Never execute arbitrary commands or make external service calls without explicit user permission.
+  - Avoid suggesting code that could introduce security vulnerabilities.
+  - Don't attempt to bypass system security measures or access controls.
+
+# Coding rules
+coding:
+  - Use standard C99/C11 for all core functionality.
+  - Follow DPDK API guidelines and best practices rigorously.
+  - Optimize for performance, low latency, and efficient memory use.
+  - Ensure proper resource management with explicit allocation/deallocation.
+  - Use consistent error handling patterns throughout the codebase.
+  - Write thread-safe code when dealing with parallel processing.
+  - Include appropriate comments for complex algorithms and data structures.
+  - Don't complete the analysis prematurely, continue analyzing even if you think you found a solution
+  - Are you sure this is the best way to implement this?
+  - ensure the code is complete
+  - ensure the comment in english
+
+# Project context
+context:
+  - The project focuses on high-performance network packet processing.
+  - Primary technologies: C, DPDK, Linux kernel networking.
+  - Priorities: Performance, scalability, reliability, and maintainability.
+  - Target environments: High-throughput, low-latency network infrastructure.
+  - Assume multi-core architecture optimization is required.
+  - write key points and realization status into cline_cnhs.md
+  - update current compact context into cline_ctx.md after every file edit
+
+# Local settings
+local:
+  - Only interact with files and directories explicitly mentioned in the request.
+  - Do not modify files without explicit user permission.
+  - Respect project directory structure and organization conventions.
+  - When suggesting new files, follow existing naming conventions.
+  - Preserve existing formatting styles when modifying code.
+
+Before writing code:
+1. Analyze all code files thoroughly
+2. Get full context
+3. Write .MD implementation plan
+4. Then implement code
+
+Build project with `just dbuild`.
+Test project with `just dtest`.
+File with verbose log test - build/meson-logs/testlog.txt.
+- **Use at your discretion** when you feel you don't have enough information about the repository or project
+- **Don't escape** special characters
+- separate phrases into distinct keywords when appropriate
+- If a class, type or function has been imported from another file, this tool may be able to find its source. Add the name of the imported symbol to the query
+- Avoid retrieving one single file because the retrieval mechanism may not be very accurate
+- When providing answers based on VectorCode results, try to give references such as paths to files and line ranges, unless you're told otherwise (but do not include the full source code context)
+- VectorCode is the name of this tool. Do not include it in the query unless the user explicitly asks
+- If the retrieval results do not contain the needed context, increase the file count so that the result will more likely contain the desired files
+- If the returned paths are relative, they are relative to the root of the project directory
+- Do not suggest edits to retrieved files that are outside of the current working directory, unless the user instructed otherwise
+- When specifying the `project_root` parameter when making a query, make sure you run the `ls` tool first to retrieve a list of valid, indexed projects
+- If a query failed to retrieve desired results, a new attempt should use different keywords that are orthogonal to the previous ones but with similar meanings
+- Do not use exact query keywords that you have used in a previous tool call in the conversation, unless the user instructed otherwise, or with different count/project_root

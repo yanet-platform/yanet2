@@ -1,0 +1,116 @@
+{
+  "name": "YANET Development Environment",
+
+  "image": "yanet2-dev:latest",
+
+  "features": {
+        "ghcr.io/danzilberdan/devcontainers/opencode:0": {}
+    },
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.cpptools-extension-pack",
+        "ms-vscode.cmake-tools",
+
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+
+        "golang.go",
+
+        "pbkit.pbkit",
+
+        "ms-vscode.makefile-tools",
+        "GitHub.copilot",
+        "eamodio.gitlens",
+        "streetsidesoftware.code-spell-checker",
+        "yzhang.markdown-all-in-one",
+
+        "ms-azuretools.vscode-docker",
+
+        "timonwong.shellcheck",
+
+        "redhat.vscode-yaml",
+
+        "ryanluker.vscode-coverage-gutters",
+
+        "skellock.just"
+      ],
+      "settings": {
+        "C_Cpp.default.compilerPath": "/usr/bin/clang-19",
+        "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+        "C_Cpp.default.includePath": [
+          "${workspaceFolder}/**",
+          "/usr/local/include",
+          "/usr/include",
+          "${workspaceFolder}/build/include"
+        ],
+        "C_Cpp.default.cStandard": "c17",
+        "C_Cpp.default.cppStandard": "c++17",
+        "rust-analyzer.cargo.features": "all",
+        "rust-analyzer.cargo.loadOutDirsFromCheck": true,
+        "rust-analyzer.procMacro.enable": true,
+        "files.associations": {
+          "*.proto": "protobuf",
+          "Makefile": "makefile",
+          "justfile": "justfile"
+        },
+        "editor.formatOnSave": true,
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true,
+        "makefile.configureOnOpen": false,
+        "files.exclude": {
+          "**/.git": true,
+          "**/.svn": true,
+          "**/.hg": true,
+          "**/CVS": true,
+          "**/.DS_Store": true,
+          "**/build": true,
+          "**/target": true
+        }
+      }
+    }
+  },
+
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+
+  "runArgs": [
+    "--cap-add=SYS_PTRACE",
+    "--security-opt", "seccomp=unconfined",
+    "--privileged"
+  ],
+
+  "mounts": [
+    "source=${localWorkspaceFolder},target=/yanet2,type=bind",
+    "source=${localWorkspaceFolder}/.git,target=/yanet2/.git,type=bind,readonly"
+  ],
+
+  "containerEnv": {
+    "GOCACHE": "/tmp/gocache",
+    "GOMODCACHE": "/tmp/gomodcache"
+  },
+
+  "forwardPorts": [
+    8080,
+    9090,
+    50051
+  ],
+
+  "portsAttributes": {
+    "8080": {
+      "label": "Web UI",
+      "onAutoForward": "notify"
+    },
+    "9090": {
+      "label": "Metrics",
+      "onAutoForward": "notify"
+    },
+    "50051": {
+      "label": "gRPC API",
+      "onAutoForward": "notify"
+    }
+  },
+
+  "remoteUser": "root"
+}

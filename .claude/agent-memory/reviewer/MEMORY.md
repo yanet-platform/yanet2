@@ -1,0 +1,5 @@
+- [Shared-image functional Makefile](shared-qemu-image-makefile.md)
+- [Review host tooling](review-host-tooling.md)
+- [Functional shared-image branch](functional-shared-image-branch.md)
+- [Terminal shell access](terminal-shell-access.md)
+- [l3b #2724 checkpoint locators](l3b-2724-checkpoint-locators.md)

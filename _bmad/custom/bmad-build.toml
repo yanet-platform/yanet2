@@ -1,0 +1,16 @@
+# Team override: build.
+# yanet2 ведёт два sprint-трекера (Platform и Operator Lab) с пересекающимися номерами stories.
+# sync-sprint-status должен писать в трекер workstream'а текущей story, а не только в
+# {implementation_artifacts}/sprint-status.yaml (Platform по умолчанию).
+
+
+[workflow]
+
+persistent_facts = [
+  "file:{project-root}/_bmad-output/implementation-artifacts/lab/DELIVERY.md",
+  "A story belongs to Operator Lab when its spec frontmatter or epics belong to the Lab epic file (_bmad-output/planning-artifacts/lab/epics.md) or a matching Lab tracker key exists under _bmad-output/implementation-artifacts/lab/sprint-status.yaml; otherwise it is Platform. Lab sync target is _bmad-output/implementation-artifacts/lab/sprint-status.yaml.",
+]
+
+activation_steps_append = [
+  "When the current story is an Operator Lab story, sync-sprint-status must update _bmad-output/implementation-artifacts/lab/sprint-status.yaml, not the Platform tracker. bmad-build sets the spec frontmatter to done but must leave the sprint story at review; only an independent bmad-code-review moves a story to done."
+]

@@ -1,0 +1,242 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+YANET is a high-performance modular software router built on DPDK that provides exceptional packet processing capabilities. It functions as a router, decapsulator, firewall, L3 load balancer, and NAT device.
+
+### Architecture
+
+- **Control Plane (Go)**: Management API, configuration, routing tables, policy management (located in `controlplane/`, `coordinator/`, `modules/`)
+- **Data Plane (C & DPDK)**: Fast-path packet processing with kernel bypass for high throughput (located in `dataplane/`, `lib/`, `filter/`)
+- **CLI & Web (Rust)**: Command-line interface (`cli/`) and web interface (`web/`)
+
+Control and data planes communicate via shared memory with atomic configuration updates. The Coordinator orchestrates multi-stage initialization with failsafe mechanisms.
+
+## Build System
+
+### Prerequisites
+
+- Go 1.21+
+- Rust 1.84+
+- Protobuf compiler 3.0+
+- Meson 0.61+ and Ninja
+- GCC/Clang
+- Docker (recommended for consistent environment)
+
+### Essential Commands
+
+**IMPORTANT**: Always prefer Docker commands (`just d*`) over native commands for consistent environment and dependencies.
+
+#### Setup and Build
+```bash
+# First-time setup
+just dsetup                # Setup build environment in Docker (debug build)
+just setup                 # Local setup (fallback)
+
+# Build
+just dbuild                # Build all components in Docker
+just build                 # Local build
+
+# Interactive development
+just dshell                # Enter Docker shell for development
+```
+
+#### Testing
+```bash
+# Unit tests (C and Go)
+just dtest                 # Run unit tests in Docker
+just test                  # Run unit tests locally
+
+# Functional tests (QEMU-based integration tests)
+cd tests/functional && make test              # Standard (slower)
+cd tests/functional && make test-run TEST=X   # Run specific test
+
+# Combined testing
+just test-all              # Unit + functional tests
+```
+
+#### Code Quality
+```bash
+# Format C/C++ code (clang-format-19)
+just dbloody file1.c file2.h    # Docker
+just bloody file1.c file2.h     # Local
+
+# Lint C/C++ code (clang-tidy-19)
+just dtidy file1.c file2.h      # Docker
+just tidy file1.c file2.h       # Local
+
+# Go and Rust formatting is automatic (gofmt, rustfmt)
+```
+
+#### Component-Specific Builds
+```bash
+just dcontrolplane    # Build control plane only
+just dcli            # Build CLI only
+just ddeb            # Build Debian packages (unified with CI)
+```
+
+#### Coverage
+```bash
+just dcoverage    # Generate HTML coverage report in Docker
+```
+
+## Code Style Requirements
+
+### Language Requirement
+**All comments and documentation must be in English.**
+
+### C Code Style
+- Use snake_case for functions and variables
+- 80-character line limit
+- Tabs only (no spaces for indentation)
+- Opening braces on new lines for functions, same line for control structures
+- Negative return values for errors
+- Proper cleanup patterns (use goto for cleanup labels)
+- Cache-aligned structures (`__attribute__((aligned(64)))`)
+- NUMA-aware memory allocation
+
+### Go Code Style
+- Use standard Go formatting (gofmt)
+- Structured logging with zap (`logger := zap.S().Named("component")`)
+- Error wrapping with `fmt.Errorf` and `%w`
+- Context cancellation checks in long-running operations
+- Interface-based design for testability
+
+### Rust Code Style
+- Use standard Rust formatting (rustfmt)
+- Result<T, E> pattern consistently
+- Custom error types with `thiserror`
+- Avoid `.unwrap()` in production code
+- Clap for CLI argument parsing
+
+## Testing Strategy
+
+### Test Types
+
+1. **C Unit Tests** (`tests/common/`)
+   - Low-level data structures (LPM tables, hash tables)
+   - Packet processing utilities
+   - Run with: `just dtest`
+
+2. **Go Module Tests** (`modules/*/tests/`)
+   - Control plane logic
+   - API handlers and configuration management
+   - Require full build
+   - Run with: `just dtest`
+
+3. **Functional Tests** (`tests/functional/`)
+   - QEMU-based integration tests
+   - End-to-end packet processing validation
+   - Run with: `cd tests/functional && make test`
+   - Specific test: `cd tests/functional && make test-run TEST=TestName`
+
+### Running Tests
+
+```bash
+# Quick validation during development
+just dtest                              # Unit tests only
+
+# Full validation before commit
+just test-all                          # Unit + functional tests
+
+# Run specific functional test
+cd tests/functional && make test-run TEST=TestNAT64
+```
+
+## Module System
+
+YANET uses a pluggable module architecture:
+
+- **route**: Routing decisions
+- **forward**: L2/L3 forwarding
+- **nat64**: IPv4/IPv6 translation
+- **acl**: Access control lists
+- **balancer**: Load balancing
+- **decap**: Packet decapsulation
+- **dscp**: DSCP marking
+
+Modules are configured via CLI tools and composed into pipelines. Each module has both control plane (Go) and data plane (C) components.
+
+## Key Patterns
+
+### Control Plane ↔ Data Plane Communication
+- Shared memory ring buffers for data exchange
+- Atomic configuration updates using `atomic.Value`
+- Configuration synchronization with validation before swap
+
+### Error Handling
+- **Go**: Use `fmt.Errorf` with `%w` for error wrapping, maintain error context
+- **C**: Return negative values for errors, use goto for cleanup patterns
+- **Rust**: Use `Result<T, E>`, avoid `.unwrap()` in production
+
+### Performance Patterns
+- Huge page allocation for packet buffers
+- NUMA-aware memory allocation (`numa_alloc_onnode`)
+- SIMD processing for batch operations
+- Zero-copy packet processing
+
+### Initialization
+- Multi-stage initialization with rollback capability
+- Health checks with critical/non-critical classification
+- Coordinator orchestrates initialization sequence
+
+## Development Workflow
+
+1. **Setup**: `just dsetup` (first time only)
+2. **Code**: Make changes following language-specific style guides
+3. **Format**: `just dbloody <files>` (C) or automatic (Go/Rust)
+4. **Build**: `just dbuild`
+5. **Test**: `just dtest` for quick validation
+6. **Full Test**: `just test-all` before commit
+7. **Commit**: Ensure all tests pass and code is formatted
+
+## Pre-commit Checklist
+
+- [ ] Code formatted (`just dbloody` for C files)
+- [ ] Linting clean (`just dtidy` for C files)
+- [ ] All unit tests pass (`just dtest`)
+- [ ] Functional tests pass (if modifying core functionality)
+- [ ] No compiler warnings
+- [ ] Documentation updated if needed
+
+## Common Issues and Fixes
+
+### Build Issues
+```bash
+# Clean rebuild
+rm -rf build/
+just dsetup
+
+# Clear Go caches
+just drun "go clean -modcache -cache"
+```
+
+### Functional Test Failures
+```bash
+# Debug with VM inspection
+cd tests/functional && make debug-vm
+```
+
+### Code Quality Issues
+```bash
+# Fix all C formatting in a directory
+just dbloody $(find path/to/dir -name "*.c" -o -name "*.h")
+```
+
+## Contributing
+
+External contributors must adopt the Yandex CLA. See CONTRIBUTING.md for details. Add the following to your pull request:
+```
+I hereby agree to the terms of the CLA available at: https://yandex.ru/legal/cla/?lang=en
+```
+
+## Additional Notes
+
+- **Docker is preferred**: Always use `just d*` commands for consistency
+- **Never skip formatting**: Use `just dbloody` before committing C code
+- **Test before pushing**: Run `just test-all` to catch issues early
+- **Check functional tests**: If modifying packet processing, run functional tests
+- **Structured logging**: Use zap for Go, avoid printf-style logging
+- **Error context**: Always wrap errors with context in Go using `%w`

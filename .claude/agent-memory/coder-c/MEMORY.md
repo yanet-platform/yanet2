@@ -1,0 +1,1 @@
+- [VM images must never be hardlinked across checkouts](qcow2-hardlink-hazard.md)
