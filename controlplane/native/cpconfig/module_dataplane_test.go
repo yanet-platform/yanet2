@@ -117,12 +117,23 @@ func Test_NewBlackhole_FailureFreesEverything(t *testing.T) {
 func Test_FreeBlackhole_GivesAgentBackEveryByte(t *testing.T) {
 	cases := []struct {
 		name string
-		// links is whether the configuration links an object, a device
-		// and a runtime registry.
-		links bool
+		// link links what the configuration holds beyond its header.
+		link func(t *testing.T, module *layout.CpModule)
 	}{
-		{"header only", false},
-		{"linked objects, devices and runtime counters", true},
+		{"header only", func(*testing.T, *layout.CpModule) {}},
+		{"linked objects, devices and runtime counters", func(t *testing.T, module *layout.CpModule) {
+			_, err := cpconfig.LinkObject(module, "ring", "state")
+			require.NoError(t, err)
+			_, err = cpconfig.LinkDevice(module, "port0")
+			require.NoError(t, err)
+			registerRuntimeCounter(t, module)
+		}},
+		{"objects linked together", func(t *testing.T, module *layout.CpModule) {
+			_, err := cpconfig.LinkObject(module, "ring", "state")
+			require.NoError(t, err)
+			_, err = cpconfig.LinkObjects(module, "ring", []string{"events", "state", "extra", "events"})
+			require.NoError(t, err)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,13 +142,7 @@ func Test_FreeBlackhole_GivesAgentBackEveryByte(t *testing.T) {
 			free := shmalloc.FreeSize(&owner.BlockAllocator)
 			children := owner.MemoryContext.FirstChild.Get()
 			module := newBlackhole(t, memory, "r")
-			if tc.links {
-				_, err := cpconfig.LinkObject(module, "ring", "state")
-				require.NoError(t, err)
-				_, err = cpconfig.LinkDevice(module, "port0")
-				require.NoError(t, err)
-				registerRuntimeCounter(t, module)
-			}
+			tc.link(t, module)
 
 			require.NoError(t, cpconfig.FreeBlackhole(module))
 
