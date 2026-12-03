@@ -8,7 +8,6 @@
 package modulebase
 
 import (
-	"io"
 	"time"
 
 	"go.uber.org/zap"
@@ -76,8 +75,7 @@ func (m registeredService) Register(server *grpc.Server) {
 // Services are added from the module constructor alone, before the
 // gateway reads the surface, so nothing guards the list.
 type Base struct {
-	// The constructor attached the module either through cgo or natively.
-	attachment io.Closer
+	attachment *nativeAttachment
 
 	name     string
 	endpoint string
@@ -89,8 +87,8 @@ type Base struct {
 // NewNativeBase attaches to the shared-memory agent under the module's
 // type name without cgo.
 //
-// The module publishes through the native agent, and the cgo agent is
-// nil. The returned base carries a logger scoped to the module.
+// The module publishes through the native agent. The returned base
+// carries a logger scoped to the module.
 func NewNativeBase(cfg agent.AttachConfig, name, endpoint string, options ...Option) (*Base, error) {
 	opts := moduleOptions(name, options)
 	log := opts.Log
@@ -118,14 +116,9 @@ func moduleOptions(name string, options []Option) *options {
 	return opts
 }
 
-// NativeAgent returns the agent a natively attached module publishes
-// through, or nil for a module attached through cgo.
+// NativeAgent returns the agent the module publishes through.
 func (m *Base) NativeAgent() *agent.Agent {
-	native, ok := m.attachment.(*nativeAttachment)
-	if !ok {
-		return nil
-	}
-	return native.Agent
+	return m.attachment.Agent
 }
 
 // Log returns the logger scoped to the module.

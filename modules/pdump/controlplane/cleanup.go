@@ -86,7 +86,7 @@ func CleanupStale(owner *agent.Agent, options ...cpconfig.UpdateOption) ([]Retai
 
 // findStaleTargets copies the names of the pdump configurations and rings
 // a predecessor of the owner published, and the functions of that
-// generation, as pdump_cleanup_targets_new does.
+// generation.
 //
 // It holds the configuration lock, so no update publishes meanwhile, and
 // pins the published generation; the agent lock guards only the check that

@@ -235,7 +235,7 @@ func (m *Ring) Free() error {
 }
 
 // destroy frees a ring object's data areas, its metadata array, its header
-// and its block, as ring_object_fini and ring_object_free do.
+// and its block.
 //
 // Only the data areas taken are freed, so an object whose build failed
 // part way takes the same walk.

@@ -10,8 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// FreeConfig frees a pdump configuration no generation holds, as
-// pdump_module_config_free does.
+// FreeConfig frees a pdump configuration no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later

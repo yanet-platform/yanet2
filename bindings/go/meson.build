@@ -37,9 +37,6 @@ cgo_packages += {
   'objects/l3b/bindings/go/cl3bobject': {
     'libraries': [lib_l3b_objects, lib_l3state],
   },
-  'objects/ring/bindings/go/cring': {
-    'libraries': [lib_ring_objects],
-  },
 }
 
 # Director preparation covers only its production package closure.
@@ -93,9 +90,6 @@ cgo_packages += {
   },
   'modules/l3b/tests/internal/probe': {
     'libraries': [lib_l3b_objects, lib_l3state],
-  },
-  'objects/ring/tests/ringtest': {
-    'libraries': [lib_ringtest_writer, lib_ring_objects],
   },
   'tests/counters': {},
 }

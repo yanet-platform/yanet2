@@ -137,6 +137,37 @@ func Test_NewRing_BuildsWorkerRings(t *testing.T) {
 	}
 }
 
+// Test_Ring_Sources_ReadEachWorkersRing verifies that a ring has one
+// source per worker, each loading that worker's published positions and
+// copying from that worker's data area, wrapping at its end.
+func Test_Ring_Sources_ReadEachWorkersRing(t *testing.T) {
+	owner := newOwner(8*datasize.MB, 3)
+	ring, err := ringshm.NewRing(owner, "sources", 64, ringshm.DefaultPublishBatch)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ring.Free()) })
+	workers := ring.Workers()
+	for idx := range workers {
+		data := unsafe.Slice(workers[idx].Local.Data.Get(), 64)
+		for offset := range data {
+			data[offset] = byte(idx*64 + offset)
+		}
+		workers[idx].Published.WriteIdx = uint64(100 + idx)
+		workers[idx].Published.ReadableIdx = uint64(idx)
+	}
+
+	sources, err := ring.Sources()
+
+	require.NoError(t, err)
+	require.Len(t, sources, len(workers))
+	for idx, source := range sources {
+		write, readable := source.Indices()
+		require.Equal(t, []uint64{uint64(100 + idx), uint64(idx)}, []uint64{write, readable}, "worker %d's positions", idx)
+		copied := make([]byte, 4)
+		source.CopyRange(copied, 62, 4)
+		require.Equal(t, []byte{byte(idx*64 + 62), byte(idx*64 + 63), byte(idx * 64), byte(idx*64 + 1)}, copied, "worker %d's area", idx)
+	}
+}
+
 // Test_NewRing_AcceptsLongestName verifies that the longest name the
 // object's name field holds builds a ring.
 func Test_NewRing_AcceptsLongestName(t *testing.T) {
@@ -209,7 +240,8 @@ func Test_NewRing_ExhaustionFreesEverything(t *testing.T) {
 }
 
 // Test_Ring_Free_LeavesHandleInert verifies that a freed ring gives the
-// agent back every byte, reads as empty and is not freed again.
+// agent back every byte, reads as empty, opens no source or reader and is
+// not freed again.
 func Test_Ring_Free_LeavesHandleInert(t *testing.T) {
 	owner := newOwner(8*datasize.MB, 2)
 	free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
@@ -224,6 +256,10 @@ func Test_Ring_Free_LeavesHandleInert(t *testing.T) {
 	require.Zero(t, ring.Capacity())
 	require.Zero(t, ring.PublishBatch())
 	require.Empty(t, ring.Workers())
+	_, err = ring.Sources()
+	require.Error(t, err, "a freed ring has no sources")
+	_, err = ring.OpenReaders()
+	require.Error(t, err, "a freed ring opens no readers")
 }
 
 // Test_Constants_MatchRingpb verifies that the limits the request
