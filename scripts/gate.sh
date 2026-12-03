@@ -186,11 +186,12 @@ gate_go() {
 }
 
 gate_rust() {
-	local toolchain
+	local toolchain stable
 	toolchain=$(sed -n 's/^ *toolchain: *\(nightly-[0-9-]*\).*/\1/p' .github/workflows/rust-check.yml | head -n 1)
+	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
 	step cargo-fmt cargo "+$toolchain" fmt --all -- --check || return 1
-	step clippy env CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked --keep-going || return 1
-	step cargo-test cargo test --workspace --locked
+	step clippy env CARGO_BUILD_WARNINGS=deny cargo "+$stable" clippy --workspace --all-targets --locked --keep-going || return 1
+	step cargo-test cargo "+$stable" test --workspace --locked
 }
 
 # The Rust SDK workspace (bindings/rust), as rust-sdk.yml checks it on this
@@ -368,7 +369,7 @@ matching '(\.[ch]$|(^|/)meson\.build$|^meson_options\.txt$|^ubsan-ignorelist\.tx
 if [ "$c" = 1 ] || matching '(\.go$|^go\.(mod|sum)$|\.proto$)' >/dev/null; then gate_go; fi
 # The SDK workspace is not a member of the root one; as in CI, only its own
 # layer checks it.
-matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$)' | grep -qv '^bindings/rust/' && gate_rust
+matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$|^\.github/actions/rust-toolchain/)' | grep -qv '^bindings/rust/' && gate_rust
 # The SDK layer runs on the paths rust-sdk.yml lists: the C headers, packet
 # sources and build configuration that feed its bindings and shim, and the
 # workflow itself.
