@@ -1,5 +1,7 @@
 //! The cost per packet of the dataplane's counters and per-worker handles,
-//! each opened by a split of the call before the packet loop and inside it.
+//! each opened by a split of the call before the packet loop and inside it,
+//! and of an object of a slice of links opened by index per packet; and the
+//! cost of the commit's check of a prepared value's claims.
 //!
 //! A figure is a handler's call over 32 packets through the runtime's entry,
 //! over a context laid out as for the runtime's Miri tests, so it includes
@@ -30,13 +32,17 @@ use core::{
 
 use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime};
 use yanet_sdk_testing::BlockArena;
-use yanet_shm::{rel::RelPtr, shm::ShmLayout};
+use yanet_shm::{
+    rel::{RelPtr, ShmSlice},
+    shm::ShmLayout,
+};
 use yanet_sys::{
     bindings,
     dp::{
-        Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx, Gauge, Module,
-        Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, PerWorkerSlice,
-        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, Verdict, WorkerSlice, WorkerSlot,
+        __private::check_claims_with, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout,
+        CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef,
+        ObjectSlice, Open, PerWorker, PerWorkerSlice, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic,
+        Verdict, WorkerSlice, WorkerSlot,
     },
 };
 
@@ -684,6 +690,45 @@ impl Module for Stash {
     }
 }
 
+/// State objects the slice figure links, one per packet of the batch.
+const STATES: usize = BATCH;
+
+/// Configuration of the slice figure: links to the state objects.
+#[repr(C)]
+struct SliceConfig {
+    states: ShmSlice<ObjectLink<State>>,
+}
+
+// SAFETY: a slice field, an offset and a count, which accept every bit
+// pattern, with no padding and no drop.
+unsafe impl ShmLayout for SliceConfig {}
+
+/// Counts each packet in the worker's slot of the state object its first
+/// byte selects, opened by index from a slice of links per packet: the entry,
+/// the link table, the object's context and its prepared value.
+struct GetMutPerPacket;
+
+impl Module for GetMutPerPacket {
+    const NAME: &'static str = "get_mut_per_packet";
+    type Config = SliceConfig;
+    type Prepared<'p> = ObjectSlice<'p, State>;
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let (_, mut states, _) = cx.split();
+        batch.dispatch(|packet| {
+            let idx = packet.data().first().map_or(0, |&byte| usize::from(byte) % STATES);
+            if let Some((_, state)) = states.get_mut(idx) {
+                *state.slot += 1;
+            }
+            Verdict::Pass
+        });
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> ObjectSlice<'p, State> {
+        ObjectSlice::new(&cx.config().states, cx)
+    }
+}
+
 /// Lays out a counter storage of counters of the given numbers of values, and
 /// returns the storage's address.
 ///
@@ -713,8 +758,8 @@ fn storage(arena: &'static BlockArena, sizes: &[usize]) -> usize {
 /// for the worker every call runs on.
 ///
 /// The object has zeroed slots and regions of all workers, and its gauge in a
-/// counter storage of its own.
-fn link_state(arena: &'static BlockArena, context: &mut bindings::module_ectx) {
+/// counter storage of its own. Returns the object's slot block.
+fn link_state(arena: &'static BlockArena, context: &mut bindings::module_ectx) -> usize {
     let root = arena.root();
     let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
     let (slot_block, region_table, object, object_ectx, object_prepared, links) = (
@@ -779,6 +824,37 @@ fn link_state(arena: &'static BlockArena, context: &mut bindings::module_ectx) {
     );
     context.object_link_count = 1;
     context.abs_object_links = root.ptr(links);
+    slot_block
+}
+
+/// Lays out `count` state objects, each as [`link_state`] lays out one, as the
+/// links of the module context, in order, and returns their slot blocks.
+fn link_states(arena: &'static BlockArena, context: &mut bindings::module_ectx, count: usize) -> Vec<usize> {
+    let root = arena.root();
+    let links = arena
+        .alloc(count * size_of::<bindings::module_object_link_ectx>())
+        .as_ptr()
+        .addr();
+    let mut blocks = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut own = bindings::module_ectx::default();
+        blocks.push(link_state(arena, &mut own));
+        // SAFETY: the one link the layout just wrote, and an entry of the
+        // link table just allocated, one per object.
+        unsafe {
+            let link = root
+                .ptr::<bindings::module_object_link_ectx>(own.abs_object_links.addr())
+                .read();
+            write(
+                arena,
+                links + idx * size_of::<bindings::module_object_link_ectx>(),
+                link,
+            );
+        }
+    }
+    context.object_link_count = count as u64;
+    context.abs_object_links = root.ptr(links);
+    blocks
 }
 
 /// Lays out what the configuration names into the module context.
@@ -826,6 +902,27 @@ where
     let mut ectx = unsafe { Ectx::<M>::on_worker(WORKER, &WORDS, |arena, _, context| lay_out(arena, context)) };
     ectx.set_time(1_234_567);
     ectx
+}
+
+/// The committed context of a module over a slice of links to `count` state
+/// objects, called on the worker the objects were committed for, and the
+/// objects' slot blocks.
+fn sliced<M: Module<Config = SliceConfig>>(count: usize) -> (Ectx<M>, Vec<usize>) {
+    let mut blocks = Vec::new();
+    // SAFETY: the setup points the slice at the links of the state objects it
+    // lays out, committed for the worker; the module redirects no packet.
+    let ectx = unsafe {
+        Ectx::<M>::on_worker(WORKER, &[0, 0], |arena, body, context| {
+            let entries = arena.alloc(count * size_of::<u64>()).as_ptr().addr();
+            for idx in 0..count {
+                write(arena, entries + idx * size_of::<u64>(), idx as u64);
+            }
+            // A self-relative slice stores the offset to its elements.
+            write(arena, body, [entries as isize - body as isize, count as isize]);
+            blocks = link_states(arena, context, count);
+        })
+    };
+    (ectx, blocks)
 }
 
 /// Opens a group of figures per packet.
@@ -884,6 +981,90 @@ fn modules(c: &mut Criterion) {
     group.finish();
 }
 
+fn objects(c: &mut Criterion) {
+    let mut group = per_packet(c, "objects");
+    let (mut ectx, blocks) = sliced::<GetMutPerPacket>(STATES);
+    let mut packets = numbered(BATCH);
+    ectx.run(&mut packets);
+    // SAFETY: each slot lies in its object's block, written by a handler
+    // that has returned.
+    let counted = blocks.iter().map(|&block| unsafe {
+        ectx.arena
+            .root()
+            .ptr::<u64>(PerWorker::<u64>::first_slot(block) + WORKER as usize * PerWorker::<u64>::STRIDE)
+            .read()
+    });
+    assert!(
+        counted.into_iter().all(|seen| seen == 1),
+        "a packet of the batch counted in no object or in another's"
+    );
+    group.bench_function(GetMutPerPacket::NAME, |b| {
+        b.iter(|| black_box(&mut ectx).run(&mut packets))
+    });
+    group.finish();
+}
+
+/// Claims of the figures of the check's algorithm over a list of blocks, as
+/// many as a prepared value over 2048 objects of four claims each lends.
+const CLAIMS: usize = 8192;
+
+/// State objects of the figure of the check over a real slice, three claims
+/// each: past the buffer of 512 claims, within the bench's arena.
+const SLICED: usize = 256;
+
+/// A value that claims the blocks, start and size, in their order.
+struct Claims(Vec<(usize, usize)>);
+
+// SAFETY: a bench value opens to nothing and lends nothing it does not
+// report.
+unsafe impl Open for Claims {
+    type Opened<'a> = ();
+
+    unsafe fn open(&mut self) {}
+
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        let Self(blocks) = self;
+        blocks.iter().for_each(|&(start, len)| claim(start, len));
+    }
+}
+
+/// The check's algorithm over a list of [`CLAIMS`] disjoint blocks of 64
+/// bytes in a scattered order, which it walks to the end, with buffers of 512
+/// and 1024 claims; and the commit's check of a slice of [`SLICED`] state
+/// objects, walking each object's prepared value.
+fn commit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("commit");
+    group.throughput(Throughput::Elements(CLAIMS as u64));
+    // An odd step visits every block of the power-of-two count once.
+    let claims = Claims(
+        (0..CLAIMS)
+            .map(|idx| (0x10_0000 + idx * 5003 % CLAIMS * 128, 64))
+            .collect(),
+    );
+    assert!(
+        check_claims_with::<512>(&claims).is_ok() && check_claims_with::<1024>(&claims).is_ok(),
+        "the check refuses disjoint claims"
+    );
+    group.bench_function("check_claims_vec_8192_k512", |b| {
+        b.iter(|| check_claims_with::<512>(black_box(&claims)))
+    });
+    group.bench_function("check_claims_vec_8192_k1024", |b| {
+        b.iter(|| check_claims_with::<1024>(black_box(&claims)))
+    });
+
+    let (ectx, _) = sliced::<GetMutPerPacket>(SLICED);
+    let slice = ectx.prepared();
+    let mut count = 0;
+    slice.claims(&mut |_, _| count += 1);
+    assert_eq!(3 * SLICED, count, "a state object claims other than three blocks");
+    assert!(check_claims_with::<512>(slice).is_ok(), "the check refuses the slice");
+    group.throughput(Throughput::Elements(count as u64));
+    group.bench_function("check_claims_slice_256_states_k512", |b| {
+        b.iter(|| check_claims_with::<512>(black_box(slice)))
+    });
+    group.finish();
+}
+
 /// Rounds of a second of warm-up and three of measurement per figure, with a
 /// change within 2% taken as noise.
 ///
@@ -900,6 +1081,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = harness, counters, per_worker, modules
+    targets = harness, counters, per_worker, modules, objects, commit
 }
 criterion_main!(benches);

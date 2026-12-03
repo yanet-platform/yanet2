@@ -17,6 +17,7 @@ rust_sdk_fixture_plugins = custom_target(
     'libhosts_dp.so',
     'libfixture_state_dp.so',
     'libstash_dp.so',
+    'libsweep_dp.so',
     'libstash_state_plugin.so',
   ],
   command: [

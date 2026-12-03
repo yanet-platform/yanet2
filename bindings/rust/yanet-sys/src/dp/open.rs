@@ -53,9 +53,8 @@ pub unsafe trait Open {
     /// Reports each block of worker memory the value lends exclusively, by
     /// address and size in bytes.
     ///
-    /// Every call reports the same blocks in the same order: the commit
-    /// compares two walks by position, and a walk in another order makes it
-    /// refuse a value that lends no block twice, never accept one that does.
+    /// Every call reports the same blocks, in any order: the commit walks the
+    /// claims of a value that lends many blocks more than once.
     #[doc(hidden)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize));
 }
@@ -148,9 +147,10 @@ unsafe impl<T: ?Sized> Open for &T {
 /// opens to it: what `#[derive(Open)]` stores for a field of a view.
 ///
 /// A worker's slot, `&mut T`, is stored as a [`WorkerSlot`], its region,
-/// `&mut [T]`, as a [`WorkerSlice`], a bound counter as its handle, a shared
-/// reference and `PhantomData` as themselves, and `Option`, arrays and tuples
-/// part by part.
+/// `&mut [T]`, as a [`WorkerSlice`], a bound counter as its handle, the
+/// objects a slice of links names, [`ObjectsMut`](crate::dp::ObjectsMut), as
+/// an [`ObjectSlice`](crate::dp::ObjectSlice), a shared reference and
+/// `PhantomData` as themselves, and `Option`, arrays and tuples part by part.
 pub trait View {
     /// The prepared value that opens to the type.
     type Prepared<'p>: Open
@@ -263,32 +263,135 @@ open_tuple!(A, B, C, D, E, F);
 /// twice, two links naming one object or two fields naming one block.
 ///
 /// Runs once per commit, on the assigner thread, over the handles the value
-/// claims: each claim against every claim of a second walk but the one at its
-/// own position, which [`Open::claims`] keeps the same in every walk. Its cost
-/// is quadratic in the value's handles, not in the elements of the slots and
-/// regions they lend. A walk in another order can only refuse a value, never
-/// miss an overlap: a claim then meets itself at another position. Blocks of
-/// no bytes never overlap.
+/// claims, as [`check_claims_with`] with a buffer of 512 claims, 8 KiB of the
+/// thread's stack: in time `O(C log C)` for `C` claims up to the buffer, and
+/// beyond in a counting walk and `⌈C / 512⌉` passes, each walking every claim.
+/// Blocks of no bytes never overlap. Ends saturate at the end of the address
+/// space, where two blocks of one start are refused; no shared-memory address
+/// reaches it.
 ///
 /// Only the handles of the one value are compared: the check does not prove
 /// that no shared reference the configuration or the call's context reaches
 /// covers a block a handle lends.
-pub fn check_claims<T: Open + ?Sized>(value: &T) -> Result<(), ClaimOverlap> {
-    let mut overlap = false;
-    let mut first = 0;
+pub fn check_claims(value: &(impl Open + ?Sized)) -> Result<(), ClaimOverlap> {
+    check_claims_with::<512>(value)
+}
+
+/// The commit's check of a prepared value's claims, with a buffer of `K`
+/// claims on the stack and no other memory.
+///
+/// Claims that fit the buffer are sorted by address once and compared with
+/// their neighbours. More take passes over the claims, each keeping the `K`
+/// lowest blocks past the previous pass's in a heap, a walk of every claim
+/// per `K` of them. Disjoint blocks of some bytes start at distinct
+/// addresses, so two claims at one address overlap, and a block of a pass
+/// overlaps the previous pass's when it starts before that pass's last block
+/// ends.
+pub fn check_claims_with<const K: usize>(value: &(impl Open + ?Sized)) -> Result<(), ClaimOverlap> {
+    const { assert!(K > 0, "a buffer of no claims") };
+    let mut blocks = [(0, 0); K];
+    let mut count = 0;
     value.claims(&mut |start, len| {
-        let end = start.saturating_add(len);
-        let mut second = 0;
-        value.claims(&mut |other, other_len| {
-            let other_end = other.saturating_add(other_len);
-            if second != first && len != 0 && other_len != 0 && start < other_end && other < end {
-                overlap = true;
-            }
-            second += 1;
-        });
-        first += 1;
+        if len == 0 {
+            return;
+        }
+        if let Some(block) = blocks.get_mut(count) {
+            *block = (start, start.saturating_add(len));
+        }
+        count += 1;
     });
+    if count <= K {
+        return disjoint(&mut blocks[..count]);
+    }
+
+    // The start and end of the last block of the previous pass.
+    let mut last: Option<(usize, usize)> = None;
+    loop {
+        let mut len = 0;
+        let mut overlap = false;
+        let mut more = false;
+        value.claims(&mut |start, size| {
+            if size == 0 || overlap {
+                return;
+            }
+            if let Some((last_start, last_end)) = last {
+                if start <= last_start {
+                    return;
+                }
+                if start < last_end {
+                    overlap = true;
+                    return;
+                }
+            }
+            let block = (start, start.saturating_add(size));
+            if len < K {
+                blocks[len] = block;
+                sift_up(&mut blocks[..=len]);
+                len += 1;
+                return;
+            }
+            more = true;
+            let highest = blocks[0].0;
+            if start > highest {
+                return;
+            }
+            blocks[0] = block;
+            sift_down(&mut blocks);
+            // A second block at the evicted start, the new one or one kept,
+            // which the next pass would skip.
+            overlap = blocks[0].0 == highest;
+        });
+        if overlap {
+            return Err(ClaimOverlap);
+        }
+        disjoint(&mut blocks[..len])?;
+        if !more {
+            return Ok(());
+        }
+        last = Some(blocks[len - 1]);
+    }
+}
+
+/// Sorts the blocks, start and end, by start and refuses two at one start
+/// or one starting before the previous ends.
+fn disjoint(blocks: &mut [(usize, usize)]) -> Result<(), ClaimOverlap> {
+    blocks.sort_unstable_by_key(|&(start, _)| start);
+    let overlap = blocks
+        .windows(2)
+        .any(|pair| pair[1].0 <= pair[0].0 || pair[1].0 < pair[0].1);
     if overlap { Err(ClaimOverlap) } else { Ok(()) }
+}
+
+/// Restores a heap of blocks, highest start first, after one was added last.
+fn sift_up(heap: &mut [(usize, usize)]) {
+    let mut index = heap.len() - 1;
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if heap[parent].0 >= heap[index].0 {
+            return;
+        }
+        heap.swap(parent, index);
+        index = parent;
+    }
+}
+
+/// Restores a heap of blocks, highest start first, after its first was
+/// replaced.
+fn sift_down(heap: &mut [(usize, usize)]) {
+    let mut index = 0;
+    loop {
+        let mut highest = index;
+        for child in [2 * index + 1, 2 * index + 2] {
+            if child < heap.len() && heap[child].0 > heap[highest].0 {
+                highest = child;
+            }
+        }
+        if highest == index {
+            return;
+        }
+        heap.swap(index, highest);
+        index = highest;
+    }
 }
 
 /// A prepared value two of whose handles lend one block of worker memory,
@@ -303,5 +406,124 @@ pub struct ClaimOverlap;
 impl Display for ClaimOverlap {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
         f.write_str("a prepared value lends one block of worker memory twice")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::{vec, vec::Vec};
+    use core::assert_matches;
+
+    use super::{ClaimOverlap, Open, check_claims_with};
+
+    /// A value that claims the blocks, start and size, in their order.
+    struct Claims(Vec<(usize, usize)>);
+
+    // SAFETY: a test value opens to nothing and lends nothing it does not
+    // report.
+    unsafe impl Open for Claims {
+        type Opened<'a> = ();
+
+        unsafe fn open(&mut self) {}
+
+        fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+            let Self(blocks) = self;
+            blocks.iter().for_each(|&(start, len)| claim(start, len));
+        }
+    }
+
+    /// A hundred blocks of 16 bytes, each starting where the previous ends.
+    fn touching() -> Vec<(usize, usize)> {
+        (0..100).map(|idx| (0x1000 + idx * 16, 16)).collect()
+    }
+
+    /// The check of the claims with a buffer of four, which takes 25 passes
+    /// over a hundred claims.
+    fn passes(blocks: Vec<(usize, usize)>) -> Result<(), ClaimOverlap> {
+        check_claims_with::<4>(&Claims(blocks))
+    }
+
+    #[test]
+    fn test_check_claims_with_touching_blocks_past_the_buffer_accepted() {
+        assert_matches!(passes(touching()), Ok(()));
+    }
+
+    #[test]
+    fn test_check_claims_with_first_and_last_claim_overlapping_refused() {
+        let mut blocks = touching();
+        blocks[99] = (0x1000 + 8, 16);
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_last_block_of_a_pass_overlapped_by_the_next_refused() {
+        let mut blocks = touching();
+        // The fifth lowest block, first of the second pass, starts inside the
+        // fourth, the last of the first pass.
+        blocks[4] = (0x1000 + 3 * 16 + 8, 8);
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_duplicate_start_of_the_highest_kept_refused() {
+        let mut blocks = touching();
+        // The fourth lowest start, the highest the first pass keeps, again
+        // after the pass has kept it.
+        blocks.push((0x1000 + 3 * 16, 8));
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_duplicate_start_evicted_at_the_boundary_refused() {
+        // Two blocks at one start fill the heap first, then lower blocks
+        // evict the higher ones until one of the two is evicted while the
+        // other stays the highest kept.
+        let mut blocks = vec![(0x1030, 8), (0x1030, 16), (0x1040, 16), (0x1050, 16)];
+        blocks.extend([(0x1000, 16), (0x1010, 16), (0x1020, 16)]);
+        blocks.extend((0..93).map(|idx| (0x2000 + idx * 16, 16)));
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_duplicate_of_the_last_start_of_a_pass_refused() {
+        let mut blocks = touching();
+        // The fourth lowest start once more, seen before the pass keeps any.
+        blocks.insert(0, (0x1000 + 3 * 16, 16));
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_blocks_of_no_bytes_ignored() {
+        let mut blocks = touching();
+        // Inside and at the start of other blocks, and in the way of the heap.
+        blocks.extend((0..100).map(|idx| (0x1000 + idx * 16 + idx % 16, 0)));
+        blocks.rotate_right(50);
+
+        assert_matches!(passes(blocks), Ok(()));
+    }
+
+    #[test]
+    fn test_check_claims_with_order_and_buffer_change_no_verdict() {
+        let mut overlapping = touching();
+        overlapping[99] = (0x1000 + 8, 16);
+        let mut duplicate = touching();
+        duplicate.push((0x1000 + 50 * 16, 8));
+        for (blocks, verdict) in [(touching(), true), (overlapping, false), (duplicate, false)] {
+            let mut reversed = blocks.clone();
+            reversed.reverse();
+            // Every 37th of the blocks in turn, 37 being prime to their count.
+            let shuffled = (0..blocks.len()).map(|idx| blocks[idx * 37 % blocks.len()]).collect();
+            for order in [blocks.clone(), reversed, shuffled] {
+                assert_eq!(verdict, passes(order.clone()).is_ok());
+                assert_eq!(verdict, check_claims_with::<512>(&Claims(order)).is_ok());
+            }
+        }
     }
 }
