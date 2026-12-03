@@ -53,9 +53,11 @@ fwstate_fwmap_registry_ensure(void) {
 	);
 }
 
-// Binaries linked through meson register at startup; processes that reach
-// fwstate tables only through their creators additionally rely on the
-// ensure() call there.
+// Every binary that links the registry installs the callbacks at startup.
+//
+// A meson link takes the registry whole. A cgo link takes archives by
+// reference, never whole, so a cgo binary links the registry, and runs
+// this constructor, only when it names one of the registry's symbols.
 __attribute__((constructor)) static void
 fwstate_register_fwmap_funcs(void) {
 	fwstate_fwmap_registry_ensure();
