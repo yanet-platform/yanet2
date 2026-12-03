@@ -19,6 +19,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // ObjectType is the registered shared-memory object type for a ring.
@@ -179,12 +181,11 @@ func (m *Object) PublishBatch() uint32 {
 	return uint32(C.ring_object_publish_batch(ptr))
 }
 
-// Sources returns the RecordSource of each worker's ring, indexed by worker.
+// Sources returns the record source of each worker's ring, indexed by
+// worker.
 //
-// Most callers use OpenReaders instead. Sources is for a caller that wraps
-// a real source, for example to run the read protocol against writer state
-// that the caller controls.
-func (m *Object) Sources() ([]RecordSource, error) {
+// Most callers use OpenReaders instead.
+func (m *Object) Sources() ([]ringshm.RecordSource, error) {
 	return SourcesFromRaw(m.AsRawPtr())
 }
 
@@ -192,41 +193,11 @@ func (m *Object) Sources() ([]RecordSource, error) {
 //
 // Another CGo package uses it with a pointer it found in a published
 // generation.
-func SourcesFromRaw(objPtr unsafe.Pointer) ([]RecordSource, error) {
+func SourcesFromRaw(objPtr unsafe.Pointer) ([]ringshm.RecordSource, error) {
 	if objPtr == nil {
 		return nil, errFreed
 	}
-	ptr := (*C.struct_cp_object)(objPtr)
-
-	// The C accessor returns no view after the last worker, so the loop
-	// needs no worker count.
-	//
-	// The count fits in 16 bits, so the loop ends before the index can
-	// wrap. Every address comes from the view, which the C archive fills.
-	// Go never reads a field of the metadata struct itself: the offset of
-	// the published positions depends on the cache line size that the
-	// archive was built with, and this package may be built with another.
-	var sources []RecordSource
-	for idx := uint16(0); ; idx++ {
-		var view C.struct_ring_worker_view
-		if !C.ring_object_worker_view(ptr, C.uint64_t(idx), &view) {
-			break
-		}
-		if view.data == nil {
-			return nil, fmt.Errorf("worker %d has no data area", idx)
-		}
-
-		sources = append(sources, &shmSource{
-			writeIdx:    (*uint64)(unsafe.Pointer(view.write_idx)),
-			readableIdx: (*uint64)(unsafe.Pointer(view.readable_idx)),
-			data:        unsafe.Slice((*byte)(unsafe.Pointer(view.data)), uint32(view.size)),
-			mask:        uint64(view.mask),
-		})
-	}
-	if len(sources) == 0 {
-		return nil, errors.New("ring object has no worker rings")
-	}
-	return sources, nil
+	return ringshm.Sources((*layout.CpObject)(objPtr))
 }
 
 // OpenReaders opens one reader for each worker's ring, indexed by worker.
@@ -235,16 +206,16 @@ func SourcesFromRaw(objPtr unsafe.Pointer) ([]RecordSource, error) {
 // a reader returns carries its worker index. A second call opens another
 // set of readers. Each reader keeps its own read position and does not
 // affect the others.
-func (m *Object) OpenReaders() ([]*Reader, error) {
+func (m *Object) OpenReaders() ([]*ringshm.Reader, error) {
 	sources, err := m.Sources()
 	if err != nil {
 		return nil, err
 	}
 
 	capacity := m.Capacity()
-	readers := make([]*Reader, 0, len(sources))
+	readers := make([]*ringshm.Reader, 0, len(sources))
 	for idx, src := range sources {
-		reader, err := NewReader(uint16(idx), capacity, src)
+		reader, err := ringshm.NewReader(uint16(idx), capacity, src)
 		if err != nil {
 			return nil, err
 		}

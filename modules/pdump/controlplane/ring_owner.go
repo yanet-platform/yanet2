@@ -1,8 +1,8 @@
 package pdump
 
 import (
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // RingHandle identifies one ring from its create to its delete.
@@ -34,7 +34,7 @@ type RingLease interface {
 	Capacity() uint32
 	// Sources returns a record source per worker's ring, indexed by
 	// worker, for a reader to read from.
-	Sources() ([]cring.RecordSource, error)
+	Sources() ([]ringshm.RecordSource, error)
 }
 
 // RingOwner is where the pdump service looks up and pins its rings.
@@ -97,6 +97,6 @@ func (m *ringLease) Capacity() uint32 {
 	return m.lease.Object().Capacity()
 }
 
-func (m *ringLease) Sources() ([]cring.RecordSource, error) {
+func (m *ringLease) Sources() ([]ringshm.RecordSource, error) {
 	return m.lease.Object().Sources()
 }

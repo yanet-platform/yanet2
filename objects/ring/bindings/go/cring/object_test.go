@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // newTestAgent creates a test dataplane with the ring object loaded and
@@ -35,6 +36,19 @@ func newTestAgent(t testing.TB, workerCount uint64) *ffi.Agent {
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
 	return agent
+}
+
+// newRingObject creates and publishes a ring object with the default
+// publish batch, freeing it at test end.
+func newRingObject(t testing.TB, agent *ffi.Agent, name string, capacity uint32) *cring.Object {
+	t.Helper()
+
+	object, err := cring.NewObject(agent, name, capacity, cring.DefaultPublishBatch)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = object.Free() })
+
+	require.NoError(t, object.Publish())
+	return object
 }
 
 // Test_Object_NewObject_ValidatesName verifies that a name C would cut is an
@@ -105,7 +119,7 @@ func Test_Object_Exists_TracksPublishAndDelete(t *testing.T) {
 // publish batch bounds equal the ones the proto package checks on its own.
 func Test_Parity_Constants(t *testing.T) {
 	require.Equal(t, ringpb.MaxRingNameLen, cring.MaxNameLen)
-	require.Equal(t, uint32(ringpb.MinRingCapacity), cring.RecordFrameSize)
+	require.Equal(t, uint32(ringpb.MinRingCapacity), ringshm.RecordFrameSize)
 	require.Equal(t, uint32(ringpb.DefaultPublishBatch), cring.DefaultPublishBatch)
 	require.Equal(t, uint32(ringpb.MaxPublishBatch), cring.MaxPublishBatch)
 }

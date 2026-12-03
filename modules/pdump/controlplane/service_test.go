@@ -24,8 +24,8 @@ import (
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // testRecordMagic mirrors PDUMP_RECORD_MAGIC (modules/pdump/dataplane/record.h).
@@ -66,7 +66,7 @@ func (m *fakeRing) CopyRange(dst []byte, start, size uint64) {
 func (m *fakeRing) writeRecord(t testing.TB, meta, payload []byte) {
 	t.Helper()
 
-	totalLen := uint32(cring.RecordFrameSize) + uint32(len(meta)) + uint32(len(payload))
+	totalLen := uint32(ringshm.RecordFrameSize) + uint32(len(meta)) + uint32(len(payload))
 	aligned := (totalLen + 3) &^ 3
 	require.LessOrEqual(t, uint64(aligned), uint64(len(m.data)), "fakeRing: record larger than the fake's capacity")
 
@@ -122,7 +122,7 @@ type fakeLease struct {
 	ringName string
 	handle   pdump.RingHandle
 	capacity uint32
-	sources  []cring.RecordSource
+	sources  []ringshm.RecordSource
 
 	entry *fakeRingEntry
 	once  sync.Once
@@ -149,14 +149,14 @@ func (m *fakeLease) Release() {
 
 func (m *fakeLease) Capacity() uint32 { return m.capacity }
 
-func (m *fakeLease) Sources() ([]cring.RecordSource, error) {
+func (m *fakeLease) Sources() ([]ringshm.RecordSource, error) {
 	if m.sourcesErr != nil {
 		return nil, m.sourcesErr
 	}
 
 	var remaining atomic.Int32
 	remaining.Store(int32(len(m.sources)))
-	wrapped := make([]cring.RecordSource, len(m.sources))
+	wrapped := make([]ringshm.RecordSource, len(m.sources))
 	for idx, src := range m.sources {
 		wrapped[idx] = &openSignalSource{
 			RecordSource: src,
@@ -183,7 +183,7 @@ func (m *fakeLease) Sources() ([]cring.RecordSource, error) {
 // starting position, so a write issued right after is guaranteed to
 // land after that position, never folded into it.
 type openSignalSource struct {
-	cring.RecordSource
+	ringshm.RecordSource
 	once        sync.Once
 	onFirstRead func()
 }
@@ -275,7 +275,7 @@ func (m *fakeRingOwner) Acquire(name string, handle pdump.RingHandle) (pdump.Rin
 	entry.leases++
 	entry.mu.Unlock()
 
-	sources := make([]cring.RecordSource, len(entry.sources))
+	sources := make([]ringshm.RecordSource, len(entry.sources))
 	for idx, src := range entry.sources {
 		sources[idx] = src
 	}

@@ -10,7 +10,7 @@ import (
 
 	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // readChunkBytes bounds how many bytes a single read pulls from one
@@ -75,14 +75,14 @@ func parseRecordMeta(payload []byte) (meta *pdumppb.RecordMeta, data []byte, ok 
 // accumulate across malformed records until the next delivery.
 func runReaders(
 	ctx context.Context,
-	sources []cring.RecordSource,
+	sources []ringshm.RecordSource,
 	capacity uint32,
 	log *zap.Logger,
 	recordCh chan<- *pdumppb.Record,
 ) error {
-	readers := make([]*cring.Reader, 0, len(sources))
+	readers := make([]*ringshm.Reader, 0, len(sources))
 	for idx, src := range sources {
-		reader, err := cring.NewReaderFromTail(uint16(idx), capacity, src)
+		reader, err := ringshm.NewReaderFromTail(uint16(idx), capacity, src)
 		if err != nil {
 			return err
 		}
@@ -166,7 +166,7 @@ func newWakers(count int) []chan struct{} {
 // slow client must not keep the waker spinning at its fastest rate
 // forever. One timer serves every poll, so a busy capture does not
 // allocate a timer per poll.
-func runWaker(ctx context.Context, readers []*cring.Reader, wakers []chan struct{}) {
+func runWaker(ctx context.Context, readers []*ringshm.Reader, wakers []chan struct{}) {
 	interval := wakerStartInterval
 	timer := time.NewTimer(interval)
 	defer timer.Stop()

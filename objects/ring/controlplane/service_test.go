@@ -24,6 +24,7 @@ import (
 	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 	"github.com/yanet-platform/yanet2/objects/ring/tests/ringtest"
 )
 
@@ -145,7 +146,7 @@ func requireRingUsable(t *testing.T, agent *ffi.Agent, name string, capacity uin
 
 	src, err := writer.Source()
 	require.NoError(t, err)
-	reader, err := cring.NewReader(0, capacity, src)
+	reader, err := ringshm.NewReader(0, capacity, src)
 	require.NoError(t, err)
 	records := reader.Read(1024)
 	require.Len(t, records, 1)

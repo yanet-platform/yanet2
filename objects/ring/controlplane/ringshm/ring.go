@@ -274,3 +274,76 @@ func Exists(instance *zone.Instance, name string) (bool, error) {
 	defer generation.Release()
 	return generation.LookupObject(ObjectType, name) != nil, nil
 }
+
+// errFreed is returned by a read of a ring Free destroyed.
+var errFreed = errors.New("ring object already freed")
+
+// Sources returns the record source of each worker's ring, indexed by
+// worker.
+//
+// Most callers use OpenReaders instead. A freed ring has none.
+func (m *Ring) Sources() ([]RecordSource, error) {
+	if m.object == nil {
+		return nil, errFreed
+	}
+	return Sources(&m.object.CpObject)
+}
+
+// OpenReaders opens one reader for each worker's ring, indexed by worker.
+//
+// Each reader starts at the oldest readable record of its ring and keeps
+// its own read position, so a second call opens readers that do not
+// affect the first ones. Every record a reader returns carries its
+// worker index.
+func (m *Ring) OpenReaders() ([]*Reader, error) {
+	sources, err := m.Sources()
+	if err != nil {
+		return nil, err
+	}
+	readers := make([]*Reader, 0, len(sources))
+	for idx, source := range sources {
+		reader, err := NewReader(uint16(idx), m.object.Capacity, source)
+		if err != nil {
+			return nil, err
+		}
+		readers = append(readers, reader)
+	}
+	return readers, nil
+}
+
+// Sources returns the record source of each worker's ring of a ring
+// object, as a generation publishes it, indexed by worker.
+//
+// A source loads the positions the writer publishes atomically and copies
+// out of the worker's data area through the ring's mask. An object of no
+// workers, or a worker without a data area, is refused.
+func Sources(object *layout.CpObject) ([]RecordSource, error) {
+	if object == nil {
+		return nil, errFreed
+	}
+	array := workers(ringObject(object))
+	if len(array) == 0 {
+		return nil, errors.New("ring object has no worker rings")
+	}
+	sources := make([]RecordSource, 0, len(array))
+	for idx := range array {
+		worker := &array[idx]
+		data := worker.Local.Data.Get()
+		if data == nil {
+			return nil, fmt.Errorf("worker %d has no data area", idx)
+		}
+		sources = append(sources, &shmSource{
+			writeIdx:    &worker.Published.WriteIdx,
+			readableIdx: &worker.Published.ReadableIdx,
+			data:        unsafe.Slice(data, worker.Local.Size),
+			mask:        uint64(worker.Local.Mask),
+		})
+	}
+	return sources, nil
+}
+
+// ringObject returns the ring object an object header opens.
+func ringObject(object *layout.CpObject) *layout.RingObject {
+	offset := unsafe.Offsetof(layout.RingObject{}.CpObject)
+	return (*layout.RingObject)(unsafe.Add(unsafe.Pointer(object), -int(offset)))
+}

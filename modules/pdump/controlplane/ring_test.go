@@ -19,7 +19,7 @@ import (
 
 	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Test_MaxMode_MatchesC verifies that the pure-Go mode bound matches the
@@ -49,7 +49,7 @@ const stubSourceCapacity = 4096
 // never moves: readable marks the oldest position a record was evicted
 // up to, not the newest write, and this stub never evicts. The real
 // framing and wraparound rules are covered in
-// objects/ring/bindings/go/cring.
+// objects/ring/controlplane/ringshm.
 type stubSource struct {
 	data  []byte
 	write atomic.Uint64
@@ -118,7 +118,7 @@ func (m *signalingSource) waitStarted(t *testing.T) {
 // newRecordFrame builds the ring's own 8-byte frame around the given
 // metadata and payload, aligned to 4 bytes like the real writer.
 func newRecordFrame(meta, data []byte, seqno uint32) []byte {
-	totalLen := uint32(cring.RecordFrameSize) + uint32(len(meta)) + uint32(len(data))
+	totalLen := uint32(ringshm.RecordFrameSize) + uint32(len(meta)) + uint32(len(data))
 	aligned := (totalLen + 3) &^ 3
 	buf := make([]byte, aligned)
 	binary.LittleEndian.PutUint32(buf[0:4], totalLen)
@@ -191,7 +191,7 @@ func Test_Ring_ParseRecordMeta_BadMagic(t *testing.T) {
 // metadata, independently of the other worker's.
 func Test_Ring_RunReaders_TagsEachWorker(t *testing.T) {
 	sigs := []*signalingSource{newSignalingSource(), newSignalingSource()}
-	sources := make([]cring.RecordSource, len(sigs))
+	sources := make([]ringshm.RecordSource, len(sigs))
 	for idx, sig := range sigs {
 		sources[idx] = sig
 	}
@@ -230,7 +230,7 @@ func Test_Ring_RunReaders_StartsAtTailSkipsHistory(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	recordCh := make(chan *pdumppb.Record, 4)
 	var group errgroup.Group
-	group.Go(func() error { return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.NewNop(), recordCh) })
+	group.Go(func() error { return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.NewNop(), recordCh) })
 
 	sig.waitStarted(t)
 	sig.push(newRecordFrame(newRecordMeta(1, 0), []byte("after"), 0))
@@ -255,7 +255,7 @@ func Test_Ring_RunReaders_DropsMalformedRecordAndContinues(t *testing.T) {
 	recordCh := make(chan *pdumppb.Record, 4)
 	core, logs := observer.New(zapcore.WarnLevel)
 	var group errgroup.Group
-	group.Go(func() error { return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.New(core), recordCh) })
+	group.Go(func() error { return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.New(core), recordCh) })
 
 	sig.waitStarted(t)
 
@@ -334,7 +334,7 @@ func Test_Ring_RunReaders_ReportsLostRecords(t *testing.T) {
 			recordCh := make(chan *pdumppb.Record, len(tc.frames))
 			var group errgroup.Group
 			group.Go(func() error {
-				return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.NewNop(), recordCh)
+				return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.NewNop(), recordCh)
 			})
 
 			sig.waitStarted(t)
@@ -387,7 +387,7 @@ func Test_Ring_RunReaders_StopsWakerBeforeReturning(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
 	group.Go(func() error {
-		return runReaders(ctx, []cring.RecordSource{src}, 64, zap.NewNop(), make(chan *pdumppb.Record, 1))
+		return runReaders(ctx, []ringshm.RecordSource{src}, 64, zap.NewNop(), make(chan *pdumppb.Record, 1))
 	})
 
 	cancel()
@@ -432,7 +432,7 @@ func (m *pollClock) intervals() ([]time.Duration, []bool) {
 
 // startWaker runs the waker over the readers in the group and returns its
 // wake-up channels.
-func startWaker(ctx context.Context, group *errgroup.Group, readers []*cring.Reader) []chan struct{} {
+func startWaker(ctx context.Context, group *errgroup.Group, readers []*ringshm.Reader) []chan struct{} {
 	wakers := newWakers(len(readers))
 	group.Go(func() error {
 		runWaker(ctx, readers, wakers)
@@ -453,11 +453,11 @@ func Test_Ring_RunWaker_BusyReaderBacksOff(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
 		source.push(newRecordFrame(newRecordMeta(1, 0), nil, 0))
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		startWaker(ctx, &group, []*cring.Reader{reader})
+		startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(20 * wakerMaxInterval)
 		cancel()
 		require.NoError(t, group.Wait())
@@ -480,11 +480,11 @@ func Test_Ring_RunWaker_ResetsToStartIntervalAfterWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		wakers := startWaker(ctx, &group, []*cring.Reader{reader})
+		wakers := startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(5 * wakerMaxInterval)
 		source.push(newRecordFrame(newRecordMeta(1, 0), nil, 0))
 		time.Sleep(2 * wakerMaxInterval)
@@ -507,11 +507,11 @@ func Test_Ring_RunWaker_NotifiesOnlyAfterDataArrives(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		wakers := startWaker(ctx, &group, []*cring.Reader{reader})
+		wakers := startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(5 * wakerMaxInterval)
 		require.Empty(t, wakers[0], "the waker must not notify before any data exists")
 
@@ -533,7 +533,7 @@ type retiredLease struct{}
 func (retiredLease) Handle() RingHandle { return 0 }
 func (retiredLease) Release()           {}
 func (retiredLease) Capacity() uint32   { return 0 }
-func (retiredLease) Sources() ([]cring.RecordSource, error) {
+func (retiredLease) Sources() ([]ringshm.RecordSource, error) {
 	return nil, errors.New("a retired binding must not be read")
 }
 

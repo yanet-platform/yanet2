@@ -13,6 +13,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Writer runs the C writer functions on one worker's ring.
@@ -65,7 +66,7 @@ func (m *Writer) Object() unsafe.Pointer {
 // Source returns the production record source of this writer's worker.
 //
 // So a test reads records the same way a real reader does.
-func (m *Writer) Source() (cring.RecordSource, error) {
+func (m *Writer) Source() (ringshm.RecordSource, error) {
 	sources, err := cring.SourcesFromRaw(m.object)
 	if err != nil {
 		return nil, err

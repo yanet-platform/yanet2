@@ -13,9 +13,9 @@ import (
 	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	"github.com/yanet-platform/yanet2/modules/pdump/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // adapts the real ring service's concrete lease to the capture contract
@@ -38,7 +38,7 @@ type realRingLease struct {
 
 func (m *realRingLease) Capacity() uint32 { return m.Object().Capacity() }
 
-func (m *realRingLease) Sources() ([]cring.RecordSource, error) {
+func (m *realRingLease) Sources() ([]ringshm.RecordSource, error) {
 	return m.Object().Sources()
 }
 
