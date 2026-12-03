@@ -10,7 +10,7 @@ import (
 // nameTypes gives the declarations of each Rust type their Go name.
 //
 // A type takes the last segment of its path followed by the names of its
-// generic arguments: ShmSlice<Route> is ShmSliceRoute, Lpm<4> is Lpm4.
+// generic arguments: Join<A, B> is JoinAB, Lpm<4> is Lpm4.
 // Types that would share a name take more segments of their paths, and a
 // hash of their identity once their whole paths are taken, so a name
 // changes only when it, or the name of one of its arguments, would be

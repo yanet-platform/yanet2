@@ -58,7 +58,7 @@ func FreeFixtureConfig(module *layout.CpModule) error {
 func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
-	body.Mode = uint64(fixture.Mode)
+	body.Mode = fixture.Mode
 	body.Arg = fixture.Arg
 	weights, err := newSlice(context, &body.Weights, fixtureWeights)
 	if err != nil {
