@@ -82,6 +82,12 @@ type ChainModule struct {
 	Name string `json:"name"`
 }
 
+// Pipeline is a published pipeline with its function names in order.
+type Pipeline struct {
+	Name      string   `json:"name"`
+	Functions []string `json:"functions"`
+}
+
 // Device is a device a generation publishes, with the pipelines its input
 // and output entries run, in order.
 type Device struct {
@@ -277,6 +283,32 @@ func (m *Generation) Functions() []Function {
 		functions = append(functions, entry)
 	}
 	return functions
+}
+
+// Pipelines returns the pipelines the generation publishes, in registry
+// order, as cp_config_gen_get_pipeline reads them slot by slot (attach:
+// trust).
+//
+// A pipeline no device runs is reported too, and each one keeps the order
+// of its functions.
+func (m *Generation) Pipelines() []Pipeline {
+	if m.Gen == nil {
+		return nil
+	}
+	var pipelines []Pipeline
+	for _, item := range registry.Items(&m.Gen.PipelineRegistry.Registry) {
+		pipeline := registry.Pipeline(item)
+		functions := pipeline.Functions(int(pipeline.Length))
+		entry := Pipeline{
+			Name:      shm.String(pipeline.Name[:]),
+			Functions: make([]string, 0, len(functions)),
+		}
+		for idx := range functions {
+			entry.Functions = append(entry.Functions, shm.String(functions[idx].Name[:]))
+		}
+		pipelines = append(pipelines, entry)
+	}
+	return pipelines
 }
 
 // Devices returns the devices the generation publishes, in registry

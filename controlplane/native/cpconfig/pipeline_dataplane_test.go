@@ -5,6 +5,7 @@ package cpconfig_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -217,4 +220,118 @@ func Test_UpdatePipelines_DataplaneRunsGoTopology(t *testing.T) {
 	require.Equal(t, received+4, counterTotal(t, memory, "input_rx", deviceTags...))
 	runtimeTags := []zone.CounterTag{{Key: "module_name", Value: "native"}, {Key: "kind", Value: "runtime"}, {Key: "config", Value: "rules"}}
 	require.Zero(t, counterTotal(t, memory, "hits", runtimeTags...), "the runtime registry has a storage")
+}
+
+// Test_DeletePipeline_InvalidNameBeforeInstance verifies that names the shared
+// field cannot represent are refused before touching shared memory.
+func Test_DeletePipeline_InvalidNameBeforeInstance(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"overlong name", strings.Repeat("x", len(layout.CpPipeline{}.Name))},
+		{"embedded NUL", "idle\x00suffix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, cpconfig.DeletePipeline(nil, tc.value), cpconfig.ErrInvalidName)
+		})
+	}
+}
+
+// Test_DeletePipeline_AbsentBeforeAllocation verifies that an absent delete
+// reports not found even when the generation pool has no free blocks.
+func Test_DeletePipeline_AbsentBeforeAllocation(t *testing.T) {
+	memory := newPublishedFixture(t)
+	restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator)
+	defer restore()
+	before := sharedState(memory)
+	err := cpconfig.DeletePipeline(memory.Instance(), "absent", memory.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
+}
+
+// Test_DeletePipeline_LiveRefusalPreservesGraph verifies that deleting a
+// device-reachable pipeline leaves its graph and packet processing intact.
+func Test_DeletePipeline_LiveRefusalPreservesGraph(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	err := cpconfig.DeletePipeline(memory.Instance(), "drop", memory.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrMissingPipeline)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 3)), 3)
+}
+
+// Test_DeletePipeline_PinnedReplacementDeleteRecreate verifies that pinned
+// generations retain their definitions across replacement and deletion.
+//
+// Later readers see recreation, and releasing pins reclaims their memory.
+func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
+	memory := newPublishedFixture(t)
+	original := idlePipeline()
+	require.NoError(t, updatePipelines(t, memory, original))
+	old, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer old.Release()
+	originalSnapshot := old.Pipelines()
+	replacement := cpconfig.PipelineConfig{Name: "idle", Functions: []string{"drop", "absent"}}
+	require.NoError(t, updatePipelines(t, memory, replacement))
+	middle, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer middle.Release()
+	replacementSnapshot := middle.Pipelines()
+	require.NotEqual(t, originalSnapshot, replacementSnapshot)
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver()))
+	current, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	require.Nil(t, registry.LookupPipeline(&current.Gen.PipelineRegistry, "idle"))
+	current.Release()
+	require.Equal(t, originalSnapshot, old.Pipelines())
+	require.Equal(t, replacementSnapshot, middle.Pipelines())
+	require.NoError(t, updatePipelines(t, memory, original))
+	current, err = memory.Instance().Pin()
+	require.NoError(t, err)
+	require.Equal(t, originalSnapshot, current.Pipelines())
+	current.Release()
+	free := shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator)
+	old.Release()
+	middle.Release()
+	require.Greater(t, shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator), free)
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
+// idlePipeline returns a pipeline no device runs, its first function one
+// the generation does not publish.
+func idlePipeline() cpconfig.PipelineConfig {
+	return cpconfig.PipelineConfig{Name: "idle", Functions: []string{"absent", "drop"}}
+}
+
+// newIdlePipelineFixture returns a live topology plus a disconnected entry.
+func newIdlePipelineFixture(t testing.TB) *publishedFixture {
+	t.Helper()
+	memory := newPublishedFixture(t)
+	require.NoError(t, updatePipelines(t, memory, idlePipeline()))
+	return memory
+}
+
+// Test_DeletePipeline_ExhaustedZoneFreesCandidate verifies that exhaustion
+// releases the candidate and retains the published graph and its references.
+//
+// Failures cover the generation copy and both workers' contexts.
+func Test_DeletePipeline_ExhaustedZoneFreesCandidate(t *testing.T) {
+	t.Run("copy allocation failures", func(t *testing.T) {
+		for prefix := range 1 + 2*len(copiedRegistries) {
+			t.Run(fmt.Sprintf("first %d copy allocations", prefix), func(t *testing.T) {
+				memory := newIdlePipelineFixture(t)
+				requests := copyRequests(memory.Instance().Cp.CpConfigGen.Get())
+				restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requests[:prefix]...)
+				defer restore()
+				before := sharedState(memory)
+				err := cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver())
+				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+				requireLeftAsFound[*layout.CpModule](t, before, memory)
+			})
+		}
+	})
+	t.Run("worker context failures", func(t *testing.T) {
+		requireExhaustionLeavesAsFound(t, newIdlePipelineFixture, func(t *testing.T, memory *publishedFixture) error {
+			return cpconfig.DeletePipeline(memory.Instance(), "idle", memory.deliver())
+		}, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+	})
 }

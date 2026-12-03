@@ -12,9 +12,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -453,12 +451,11 @@ func Test_Generation_PinnedReadKeepsReplacedConfigurations(t *testing.T) {
 			},
 			read: func(t *testing.T, generation *zone.Generation) []string {
 				var pair []string
-				for _, name := range snapshotPair {
-					pipeline := registry.LookupPipeline(&generation.Gen.PipelineRegistry, name)
-					require.NotNil(t, pipeline, "pipeline %q", name)
-					functions := pipeline.Functions(int(pipeline.Length))
-					require.Len(t, functions, 1)
-					pair = append(pair, name+":"+shm.String(functions[0].Name[:]))
+				for _, pipeline := range generation.Pipelines() {
+					if pipeline.Name == snapshotPair[0] || pipeline.Name == snapshotPair[1] {
+						require.Len(t, pipeline.Functions, 1)
+						pair = append(pair, pipeline.Name+":"+pipeline.Functions[0])
+					}
 				}
 				return pair
 			},
@@ -492,4 +489,86 @@ func Test_Generation_PinnedReadKeepsReplacedConfigurations(t *testing.T) {
 			}
 		})
 	}
+}
+
+// publishedPipelines copies the current pipeline registry under a pin.
+func publishedPipelines(t *testing.T, instance *zone.Instance) []zone.Pipeline {
+	t.Helper()
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	return generation.Pipelines()
+}
+
+// Test_Generation_Pipelines_RegistryOrderAndIdleEntries verifies that listing
+// preserves registry and function order, including disconnected references.
+//
+// Deleted slots disappear and show their reused positions after recreation.
+func Test_Generation_Pipelines_RegistryOrderAndIdleEntries(t *testing.T) {
+	memory := newPublished(t)
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "gone"},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "gone", Functions: []string{}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance, "gone", memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "recreated", Functions: []string{"other"}},
+	}, memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "recreated", Functions: []string{"other"}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+}
+
+// Test_Generation_Pipelines_CopySurvivesRelease verifies that copied names
+// and function lists stay independent after replacement, deletion and release.
+func Test_Generation_Pipelines_CopySurvivesRelease(t *testing.T) {
+	memory := newPublished(t)
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"old", "drop"}},
+	}, memory.Deliver()))
+	generation, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	copied := generation.Pipelines()
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"new"}},
+	}, memory.Deliver()))
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance, "idle", memory.Deliver()))
+	require.Equal(t, copied, generation.Pipelines())
+	generation.Release()
+	require.Nil(t, generation.Pipelines())
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"old", "drop"}},
+	}, copied)
+	copied[0].Functions[0] = "caller-change"
+	require.Equal(t, "drop", publishedPipelines(t, memory.Instance)[0].Functions[0])
+}
+
+// Test_Generation_Pipelines_EmptyRegistry verifies that empty and absent
+// generations enumerate no pipelines.
+func Test_Generation_Pipelines_EmptyRegistry(t *testing.T) {
+	memory := newGenerationDataplane(t)
+	require.Empty(t, publishedPipelines(t, memory.Instance()))
+	generation := &zone.Generation{}
+	require.Nil(t, generation.Pipelines())
 }
