@@ -550,9 +550,11 @@ func (m *PublisherV2Authority) CreateService(
 // CreateModuleConfig creates one module configuration under its permit.
 //
 // The whole reservation is proved before the first shared change of the
-// journal: the name is absent, the one link names the exact accepted virtual
-// service and its incarnation, and the staged role-5 record carries the export
-// of the request's own configuration. The permit is checked without consuming
+// journal: the request envelope is validated whole, the name is absent, the
+// one link names the exact accepted virtual service and its incarnation, and
+// the candidate's revision is advanced before the stage spends its extent.
+// The staged role-5 record carries the export of the request's own
+// configuration. The permit is checked without consuming
 // it, the stage returns the record and the candidate's reservation from one
 // planner run, the candidate is sealed from that plan, and the manifest, D1 and
 // D2 follow the existing create sequence before the single acceptance CAS.
@@ -573,13 +575,13 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	if epoch == 0 {
 		return accepted, errors.New("publisher_v2 authority has no epoch")
 	}
+	// The whole request envelope is validated before anything is observed:
+	// the direct create runs the same validator the routed create runs, so
+	// unknown outer fields cannot reach the digest and the sealed effect.
+	if err := request.Validate(); err != nil {
+		return accepted, fmt.Errorf("invalid module config create: %w", err)
+	}
 	config := request.GetConfig()
-	if config == nil {
-		return accepted, errors.New("a module config create carries no configuration")
-	}
-	if err := config.Validate(); err != nil {
-		return accepted, fmt.Errorf("invalid module config: %w", err)
-	}
 	name := config.GetName()
 	if err := checkCatalogueName(name); err != nil {
 		return accepted, err
@@ -654,20 +656,11 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	); err != nil {
 		return accepted, ErrPublisherV2PermitRefused
 	}
-	index, err := m.participant.JournalNextIndex(epoch)
-	if err != nil {
-		return accepted, err
-	}
-	operation := index + 1
-	staged, err := m.participant.StageModuleConfig(
-		epoch, index, root.Ref, memberRow.Record, config,
-	)
-	if err != nil {
-		return accepted, err
-	}
-	// Only the module-config revision advances: the composition copies every
-	// other row and revision the predecessor holds, and the new row starts at
-	// the member revision zero a non-service list carries.
+	// The candidate's revision is computed before the stage spends anything:
+	// a predecessor whose module-config revision cannot advance is a
+	// deterministic no-write refusal, not a spent extent the journal has to
+	// retain. Only the module-config revision advances: the composition
+	// copies every other row and revision the predecessor holds.
 	composition, err := authority.AdvanceAcceptedSnapshot(
 		authority.AcceptedSnapshot{
 			Predecessor:            root.Ref,
@@ -683,6 +676,19 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	if err != nil {
 		return accepted, err
 	}
+	index, err := m.participant.JournalNextIndex(epoch)
+	if err != nil {
+		return accepted, err
+	}
+	operation := index + 1
+	staged, err := m.participant.StageModuleConfig(
+		epoch, index, root.Ref, memberRow.Record, config,
+	)
+	if err != nil {
+		return accepted, err
+	}
+	// The new row starts at the member revision zero a non-service list
+	// carries.
 	composition.ModuleConfigs = append(composition.ModuleConfigs,
 		authority.SnapshotRow{Name: name, Record: staged.Record},
 	)

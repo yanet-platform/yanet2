@@ -2988,6 +2988,14 @@ func (m *InstanceParticipant) JournalAcceptMutation(
 
 					return nil
 				}
+				// The sealed request runs the same envelope validator the
+				// direct create ran: unknown outer fields are a refusal here
+				// too, not bytes the digest covers and the effect ignores.
+				if err := request.Validate(); err != nil {
+					violation = ErrJournalRefused
+
+					return nil
+				}
 				members := request.GetConfig().GetBindings().GetMembers()
 				if len(members) != 1 ||
 					len(members[0].GetIncarnation()) != 8 ||

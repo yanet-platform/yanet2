@@ -1037,6 +1037,124 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Test_InstanceParticipant_ReadModuleConfigRefusesRowRecordNameMismatch
+// verifies that the guarded readback binds the row's name to the sealed
+// record's own name.
+//
+// A root whose module-config row is named "aaa" but points to a valid sealed
+// role-5 record named "bbb" can only be published through the generic fixture
+// journal: the module-config effect proof itself would refuse it. The reader
+// must not attest "aaa" from "bbb"'s record — the mismatch is unavailable,
+// never a found attestation and never a clean absence of "aaa".
+func Test_InstanceParticipant_ReadModuleConfigRefusesRowRecordNameMismatch(t *testing.T) {
+	const cpMarker = "l3b-module-readback-cp"
+	const dpMarker = "l3b-module-readback-dp"
+	const done = "l3b module readback mismatch\n"
+	profile, receipts, capacity := moduleEffectLaunch(t)
+	switch os.Args[len(os.Args)-1] {
+	case dpMarker:
+		runPublisherV2DataplaneChild(t, profile)
+		return
+	case cpMarker:
+	default:
+		runPublisherV2Launch(t, profile, cpMarker, dpMarker, done)
+		return
+	}
+	participant, predecessor, _ := preparePublisherV2Controlplane(
+		t, profile, receipts, capacity,
+	)
+	require.NoError(t, participant.ClaimVirtualServiceArena(1))
+	require.NoError(t, participant.ClaimModuleConfigArena(1))
+
+	// One accepted virtual service the link can name, exactly as the effect
+	// fixture installs it.
+	const operation = 100
+	ranges, _, err := participant.PlanObjectAppends(1, 0, operation, predecessor, 0,
+		authority.AcceptedSnapshotBlockA, 1, 1, 0, 8,
+		[]authority.ObjectAppend{{Reference: 0, Block: authority.VirtualServiceBlock, Bytes: authority.VirtualServiceRecordBytes}},
+	)
+	require.NoError(t, err)
+	vsIncarnation, err := participant.ReserveObjectIdentity()
+	require.NoError(t, err)
+	vs, err := participant.AppendVirtualServiceRecord(1, 0, operation, 0,
+		authority.VirtualServiceRecord{
+			Name: "vs", Incarnation: vsIncarnation,
+			Service: authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+			Payload: authority.AllocationRef{Location: 0x7000, Identity: 0x71},
+		}, ranges[0],
+	)
+	require.NoError(t, err)
+	accepted, index, token := prepareAcceptedEntry(t, participant, predecessor, 1, operation,
+		authority.SnapshotRow{Name: "vs", Record: vs},
+	)
+	require.NoError(t, participant.JournalAcceptMutation(1, index, operation, publisherV2TestRequest, token, nil))
+	root, ok := participant.AcceptedSnapshotRoot(1)
+	require.True(t, ok)
+	require.Equal(t, accepted, root)
+	sequence, err := participant.JournalNextIndex(1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), sequence)
+
+	// Stage a record named "bbb" linked to the accepted "vs": the record
+	// itself is a fully valid sealed role-5 record.
+	member := &l3bpb.ObjectRef{
+		Name:        "vs",
+		Incarnation: binary.BigEndian.AppendUint64(nil, vsIncarnation),
+	}
+	config := &l3bpb.ModuleConfig{
+		Name:     "bbb",
+		Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{member}},
+	}
+	staged, err := participant.StageModuleConfig(1, sequence, root, vs, config)
+	require.NoError(t, err)
+	require.Equal(t, uint64(312), staged.RecordBytes)
+
+	// Publish a root whose module-config row is named "aaa" but points to
+	// the sealed "bbb" record, through the generic fixture journal.
+	readOperation := sequence + 1
+	composition := authority.AcceptedSnapshot{
+		Predecessor: root,
+		Services: []authority.SnapshotRow{{
+			Name: "alpha", Record: authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+			MemberRevision: 7,
+		}},
+		VirtualServices:        []authority.SnapshotRow{{Name: "vs", Record: vs}},
+		ServiceRevision:        2,
+		VirtualServiceRevision: 2,
+		ModuleConfigRevision:   2,
+		ModuleConfigs:          []authority.SnapshotRow{{Name: "aaa", Record: staged.Record}},
+	}
+	candidate, err := participant.SealAcceptedSnapshot(1, readOperation, composition,
+		authority.AcceptedSnapshotBlockA,
+		planSnapshotRows(t, participant, readOperation, root, 1, 1, 1))
+	require.NoError(t, err)
+	incarnation, err := authority.ParticipantIncarnation()
+	require.NoError(t, err)
+	mismatchIndex, mismatchToken := prepareFixtureJournalEntry(t, participant, 1,
+		readOperation, incarnation, root, candidate, staged.Record.Identity,
+		[]authority.AllocationRef{staged.Record}, 0)
+	require.NoError(t, participant.JournalAcceptMutation(1, mismatchIndex, readOperation,
+		publisherV2TestRequest, mismatchToken, nil))
+	mismatchRoot, ok := participant.AcceptedSnapshotRoot(1)
+	require.True(t, ok)
+	require.Equal(t, candidate, mismatchRoot)
+
+	// The mismatched read is unavailable, never a found attestation of
+	// "aaa" and never a clean absence.
+	_, found, err := participant.ReadAcceptedModuleConfig(1, "aaa")
+	require.ErrorIs(t, err, authority.ErrJournalUnavailable)
+	require.False(t, found)
+	require.NotErrorIs(t, err, authority.ErrJournalRefused)
+	// The record's own name has no row: a proved absence on the resolved
+	// snapshot.
+	_, found, err = participant.ReadAcceptedModuleConfig(1, "bbb")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	_, err = os.Stdout.WriteString(done)
+	require.NoError(t, err)
+}
+
 // Test_InstanceParticipant_AcceptRefusedClosedAdmission verifies that a closed
 // admission refuses an otherwise complete entry before the compare/exchange: the
 // record is at D1_ADOPTED, its epoch is open, its sealed D2 answers with the token

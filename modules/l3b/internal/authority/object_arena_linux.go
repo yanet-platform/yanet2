@@ -2128,7 +2128,10 @@ enum go_module_config_read_result {
 // The current root is acquired under one guard, the row is selected by name in
 // the module-config segment, and the exact role-5 copy is made under that same
 // guard, so a root another publisher moved cannot split the row from the record
-// it names. Absence is only answered on a resolved snapshot.
+// it names. The sealed record's own name must equal the row's, so a root that
+// binds one name's row to another name's record is unavailable rather than an
+// attestation of the requested name. Absence is only answered on a resolved
+// snapshot.
 static enum go_module_config_read_result
 go_accepted_module_config_read(
 	const struct l3b_instance_view *view,
@@ -2176,6 +2179,14 @@ go_accepted_module_config_read(
 		);
 	if (record == NULL || buffer == NULL ||
 	    record->record.bytes > buffer_capacity) {
+		l3b_root_guard_release(guard);
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	// The sealed record must carry the row's own name: the row selected this
+	// record by reference, and a root that binds one name's row to another
+	// name's record cannot be proved, so the read is unavailable rather than
+	// an attestation of the requested name.
+	if (l3b_accepted_name_compare(&record->name, name) != 0) {
 		l3b_root_guard_release(guard);
 		return GO_MODULE_CONFIG_UNAVAILABLE;
 	}

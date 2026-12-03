@@ -303,9 +303,10 @@ func Test_BootstrapPublisherV2Authority_BindsBlock12(t *testing.T) {
 // physical journal. Within that precondition the producers are the real
 // CreateService, CreateVirtualService and CreateModuleConfig calls.
 //
-// The public preflight negatives run before the positive: a wrong link and a
-// same-name grant of another kind must leave the complete backing untouched,
-// and a valid grant still succeeds afterwards. The readback re-attaches the
+// The direct create preflight negatives run before the positive: a wrong
+// link, unknown outer request fields and a same-name grant of another kind
+// must leave the complete backing untouched, and a valid grant still
+// succeeds afterwards. The readback re-attaches the
 // same backing through the test-only FD5 duplicate after the writer stopped
 // normally, re-enters slot zero of the still-open epoch with the same assigned
 // incarnation, and proves the accepted record from the separate attachment
@@ -377,9 +378,10 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 		require.NoError(t, err)
 		require.NotZero(t, virtual.Incarnation)
 
-		// Public preflight negatives run BEFORE the positive and must leave the
-		// complete backing untouched. Both permits are issued before the
-		// reference image, because a grant itself is a shared write.
+		// Direct create preflight negatives run BEFORE the positive and must
+		// leave the complete backing untouched. Both permits are issued
+		// before the reference image, because a grant itself is a shared
+		// write.
 		modulePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
 			Kind: l3bpb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "cfg",
 		})
@@ -418,6 +420,20 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 		require.ErrorIs(t, err, l3b.ErrPublisherV2PermitRefused)
 		require.True(t, bytes.Equal(before, image()),
 			"a wrong-kind grant must not touch the backing")
+		// Unknown outer request fields are refused before anything is
+		// observed: the direct create validates the whole request envelope,
+		// not only the configuration.
+		envelope, err := proto.Marshal(&l3bpb.CreateModuleConfigRequest{
+			Config: linked, Permit: modulePermit,
+		})
+		require.NoError(t, err)
+		envelope = append(envelope, 0x7a, 0x01, 'x')
+		var carried l3bpb.CreateModuleConfigRequest
+		require.NoError(t, proto.Unmarshal(envelope, &carried))
+		_, err = live.CreateModuleConfig(&carried)
+		require.ErrorContains(t, err, "unknown fields")
+		require.True(t, bytes.Equal(before, image()),
+			"an unknown-field preflight must not touch the backing")
 
 		// A valid grant still succeeds.
 		accepted, err := live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
@@ -473,6 +489,13 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 		// exactly the 312-byte role-5 record the one local slot holds.
 		require.Equal(t, root.ModuleConfigs[0].Record, read.Record)
 		require.Equal(t, root.ModuleConfigs[0].MemberRevision, uint64(0))
+		// The create's own answer and the independent reads agree on the
+		// record identity: the response token's trailing eight bytes are the
+		// identity both the root row and the guarded record read prove.
+		require.Equal(t, binary.BigEndian.Uint64(accepted.GetToken()[8:]),
+			read.Token.Identity)
+		require.Equal(t, binary.BigEndian.Uint64(accepted.GetToken()[8:]),
+			root.ModuleConfigs[0].Record.Identity)
 		expectedExport, err := l3bpb.EncodeModuleConfigExport(linked)
 		require.NoError(t, err)
 		require.Equal(t, expectedExport, read.Export)

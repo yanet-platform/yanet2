@@ -43,10 +43,11 @@ _Static_assert(
 );
 
 /* Checked helpers for the current bytes only: no layout change, no second
- * writer. Every read goes through the exact role-5 resolver, so a size, an
- * operation or an identity that is not the record's own is a refusal rather
- * than a reinterpretation. The publish proof and the accepted read share
- * these, so the two cannot drift. */
+ * writer. The accepted read resolves its records through the exact role-5
+ * resolver, so a size, an operation or an identity that is not the record's
+ * own is a refusal rather than a reinterpretation; staging keeps its own
+ * existing resolution. The publish proof and the accepted read share these
+ * helpers, so the two cannot drift. */
 
 /* The canonical tail geometry of one module-config record.
  *
@@ -71,22 +72,22 @@ l3b_module_config_record_tails_valid(
 	const uint64_t links_offset =
 		(sizeof(*record) + export_bytes + 7) & ~UINT64_C(7);
 	if (record->links_offset != links_offset ||
-	    links_offset > UINT64_MAX - sizeof(struct l3b_module_config_link_v1
-	    ) ||
+	    links_offset >
+		    UINT64_MAX - sizeof(struct l3b_module_config_link_v1) ||
 	    bytes != links_offset + sizeof(struct l3b_module_config_link_v1)) {
 		return false;
 	}
 	const uint8_t *base = (const uint8_t *)record;
 	for (uint64_t index = record->export_offset + export_bytes;
-	     index < links_offset; ++index) {
+	     index < links_offset;
+	     ++index) {
 		if (base[index] != 0) {
 			return false;
 		}
 	}
 	const struct l3b_module_config_link_v1 *link =
 		(const void *)(base + links_offset);
-	if (!l3b_accepted_name_valid(&link->name) ||
-	    link->incarnation == 0 ||
+	if (!l3b_accepted_name_valid(&link->name) || link->incarnation == 0 ||
 	    link->virtual_service.location == 0 ||
 	    link->virtual_service.identity == 0) {
 		return false;
@@ -101,8 +102,7 @@ l3b_module_config_record_tails_valid(
  * word is part of the hashed bytes and the checksum word is cleared, so a
  * reader that recomputes it over the released record gets the same number. */
 static inline bool
-l3b_module_config_record_valid(
-	const struct l3b_module_config_record_v1 *record
+l3b_module_config_record_valid(const struct l3b_module_config_record_v1 *record
 ) {
 	if (record == NULL ||
 	    record->record.format != L3B_MODULE_CONFIG_RECORD_FORMAT ||
@@ -170,21 +170,24 @@ l3b_module_config_record_resolve(
 	const struct l3b_arena_record *record = l3b_arena_record_resolve_exact(
 		view, profile, blocks, ref, &expected
 	);
-	if (record == NULL || !l3b_module_config_record_valid(
-				      (const struct l3b_module_config_record_v1
-				      *)record
-			      )) {
+	if (record == NULL ||
+	    !l3b_module_config_record_valid(
+		    (const struct l3b_module_config_record_v1 *)record
+	    )) {
 		return NULL;
 	}
 
 	return (const struct l3b_module_config_record_v1 *)record;
 }
 
-/* Prove the link names one accepted virtual service at its exact incarnation.
+/* Check the link names one sealed virtual-service record at its exact
+ * incarnation.
  *
  * The virtual-service identity is resolved through the exact arena resolver
  * and checked by l3b_vs_record_valid, so a reference of another kind, another
- * name or another incarnation is a refusal. */
+ * name or another incarnation is a refusal. This proves the record itself,
+ * not its acceptance: membership is what the guarded journal row match in
+ * the accept proof establishes. */
 static inline bool
 l3b_module_config_link_vs_valid(
 	const struct l3b_instance_view *view,
@@ -194,8 +197,7 @@ l3b_module_config_link_vs_valid(
 ) {
 	if (view == NULL || view->layout == NULL || profile == NULL ||
 	    blocks == NULL || link == NULL ||
-	    !l3b_accepted_name_valid(&link->name) ||
-	    link->incarnation == 0 ||
+	    !l3b_accepted_name_valid(&link->name) || link->incarnation == 0 ||
 	    link->virtual_service.location == 0 ||
 	    link->virtual_service.identity == 0) {
 		return false;

@@ -331,3 +331,23 @@ func planSnapshotRows(
 
 	return reserved
 }
+
+// Test_AdvanceAcceptedSnapshot_RefusesExhaustedRevision pins the no-write cut
+// the module-config create makes before staging: a list whose revision cannot
+// advance refuses the candidate, and a change that touches no list advances
+// nothing.
+func Test_AdvanceAcceptedSnapshot_RefusesExhaustedRevision(t *testing.T) {
+	exhausted := authority.AcceptedSnapshot{
+		ServiceRevision:        1,
+		VirtualServiceRevision: 1,
+		ModuleConfigRevision:   ^uint64(0),
+	}
+	_, err := authority.AdvanceAcceptedSnapshot(
+		exhausted, authority.SnapshotChange{ModuleConfigs: 1},
+	)
+	require.ErrorContains(t, err, "accepted snapshot revision cannot advance")
+	_, err = authority.AdvanceAcceptedSnapshot(
+		exhausted, authority.SnapshotChange{},
+	)
+	require.NoError(t, err)
+}
