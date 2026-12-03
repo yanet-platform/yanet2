@@ -114,6 +114,15 @@ mod mirror {
         pub words: [u64; 2],
     }
 }
+#[repr(u128)]
+enum Wide {
+    Low = 1,
+    High = 1 << 100,
+}
+/// A one-value enum of constants without a representation: it has no tag.
+enum Tagless {
+    Only = 7,
+}
 #[repr(C)]
 struct Mirrors {
     narrow: mirror::Table<4>,
@@ -135,6 +144,8 @@ fn main() {
         Reordered,
         RustNames,
         Mirrors,
+        Wide,
+        Tagless,
     )>());
     println!(
         "{} {} {} {} {}",

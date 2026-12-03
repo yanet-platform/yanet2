@@ -8,26 +8,75 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// buildRustFixture retains roots under optimization and thin LTO.
-func buildRustFixture(t *testing.T) string {
-	t.Helper()
+// sharedDirectory holds what the tests build once for all of them; TestMain
+// removes it.
+var sharedDirectory string
+
+func TestMain(m *testing.M) {
+	directory, err := os.MkdirTemp("", "shmgen-test-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	sharedDirectory = directory
+	code := m.Run()
+	os.RemoveAll(directory)
+	os.Exit(code)
+}
+
+// rustCompilerCommand returns the Rust compiler the fixtures are built
+// with, RUSTC or else rustc, as a command and its leading arguments.
+func rustCompilerCommand() ([]string, error) {
 	compiler := strings.Fields(os.Getenv("RUSTC"))
 	if len(compiler) == 0 {
 		compiler = []string{"rustc"}
 	}
 	if _, err := exec.LookPath(compiler[0]); err != nil {
-		t.Skip("Rust compiler is not installed")
+		return nil, fmt.Errorf("the Rust frontend's tests build their fixtures with rustc: %w", err)
 	}
-	binary := filepath.Join(t.TempDir(), "rust-fixture")
-	arguments := append(compiler[1:], "--edition=2024", "--crate-name", "rust_fixture", "-C", "debuginfo=2", "-C", "opt-level=3", "-C", "lto=thin", "-C", "panic=abort", "testdata/rust.rs", "-o", binary)
-	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
-	require.NoError(t, err, string(output))
+	return compiler, nil
+}
+
+// rustCompiler returns the Rust compiler command; a missing compiler fails
+// the test rather than skipping it, so the Rust frontend is never left
+// untested.
+func rustCompiler(t *testing.T) []string {
+	t.Helper()
+	compiler, err := rustCompilerCommand()
+	require.NoError(t, err)
+	return compiler
+}
+
+// rustFixture builds testdata/rust.rs once, with optimization and thin LTO,
+// whose main retains the roots.
+var rustFixture = sync.OnceValues(func() (string, error) {
+	compiler, err := rustCompilerCommand()
+	if err != nil {
+		return "", err
+	}
+	binary := filepath.Join(sharedDirectory, "rust-fixture")
+	arguments := append(compiler[1:], "--edition=2024", "--crate-name", "rust_fixture", "-C", "debuginfo=2",
+		"-C", "opt-level=3", "-C", "lto=thin", "-C", "panic=abort", "testdata/rust.rs", "-o", binary,
+	)
+	if output, err := exec.Command(compiler[0], arguments...).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build testdata/rust.rs: %w\n%s", err, output)
+	}
+	return binary, nil
+})
+
+// buildRustFixture returns the binary of testdata/rust.rs.
+func buildRustFixture(t *testing.T) string {
+	t.Helper()
+	binary, err := rustFixture()
+	require.NoError(t, err)
 	return binary
 }
 
@@ -64,12 +113,17 @@ func Test_Rust_CompilerLayouts(t *testing.T) {
 // fail before either generated output is replaced.
 func Test_Rust_RejectsUnsupportedStorage(t *testing.T) {
 	binary := buildRustFixture(t)
-	for _, tc := range []struct{ name, root, message string }{
-		{"missing root", "rust_fixture::Absent", "no definition"},
-		{"ambiguous short name", "Config", "no definition"},
-		{"subword atomic", "rust_fixture::SmallAtomic", "atomic width 1"},
-		{"niche enum", "rust_fixture::Niche", "variant layout is not supported"},
-		{"invalid alias", "rust_fixture::Config=not-exported", "invalid Go root name"},
+	for _, tc := range []struct {
+		name, root string
+		want       error
+	}{
+		{"missing root", "rust_fixture::Absent", errNoDefinition},
+		{"ambiguous short name", "Config", errNoDefinition},
+		{"subword atomic", "rust_fixture::SmallAtomic", errUnsupportedStorage},
+		{"niche enum", "rust_fixture::Niche", errUnsupportedStorage},
+		{"enum wider than a go integer", "rust_fixture::Wide", errUnsupportedStorage},
+		{"enum without a tag", "rust_fixture::Tagless", errUnsupportedStorage},
+		{"invalid alias", "rust_fixture::Config=not-exported", errInvalidRootName},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := fixtureOptions(t, binary)
@@ -78,7 +132,7 @@ func Test_Rust_RejectsUnsupportedStorage(t *testing.T) {
 			require.NoError(t, os.WriteFile(options.Output, previous, 0o600))
 			require.NoError(t, os.WriteFile(options.TestOutput, previous, 0o600))
 			err := run(options, []string{tc.root})
-			require.ErrorContains(t, err, tc.message)
+			require.ErrorIs(t, err, tc.want)
 			for _, path := range []string{options.Output, options.TestOutput} {
 				contents, err := os.ReadFile(path)
 				require.NoError(t, err)
@@ -145,13 +199,7 @@ func Test_Tagged_ActiveVariantAddresses(t *testing.T) {
 // Test_Rust_RejectsDefinitionDisagreement verifies that equal-sized types
 // agree on alignment, payloads, discriminants and signedness across units.
 func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
-	compiler := strings.Fields(os.Getenv("RUSTC"))
-	if len(compiler) == 0 {
-		compiler = []string{"rustc"}
-	}
-	if _, err := exec.LookPath(compiler[0]); err != nil {
-		t.Skip("Rust compiler is not installed")
-	}
+	compiler := rustCompiler(t)
 	directory := t.TempDir()
 	var objects []string
 	for _, source := range []string{"rust_align_first.rs", "rust_align_second.rs"} {
@@ -172,17 +220,17 @@ func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
 	arguments = append(arguments, objects...)
 	output, err := exec.Command(linker[0], arguments...).CombinedOutput()
 	require.NoError(t, err, string(output))
-	for _, tc := range []struct{ name, root, message string }{
-		{"alignment", "Shared", "disagree on alignment"},
-		{"tagged discriminant", "Tagged", "variant definitions disagree"},
-		{"variant payload", "Payload", "definitions disagree"},
-		{"nested enum", "Holder", "definitions disagree"},
-		{"nested signedness", "SignedHolder", "definitions disagree"},
+	for _, tc := range []struct{ name, root string }{
+		{"alignment", "Shared"},
+		{"tagged discriminant", "Tagged"},
+		{"variant payload", "Payload"},
+		{"nested enum", "Holder"},
+		{"nested signedness", "SignedHolder"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := fixtureOptions(t, binary)
 			options.Language = "rust"
-			require.ErrorContains(t, run(options, []string{"disagree::" + tc.root}), tc.message)
+			require.ErrorIs(t, run(options, []string{"disagree::" + tc.root}), errDefinitionsDisagree)
 			require.NoFileExists(t, options.Output)
 		})
 	}
@@ -241,6 +289,52 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 	command.Dir = directory
 	output, err = command.CombinedOutput()
 	require.NoError(t, err, string(output))
+}
+
+// buildRelPtrFixture builds testdata/rust_relptr.rs as the yanet_shm crate,
+// so that its relative pointer has the SDK's path, with the given flags.
+func buildRelPtrFixture(t *testing.T, flags ...string) string {
+	t.Helper()
+	compiler := rustCompiler(t)
+	binary := filepath.Join(t.TempDir(), "relptr")
+	arguments := append(slices.Clone(compiler[1:]), "--edition=2024", "--crate-name", "yanet_shm",
+		"-C", "debuginfo=2", "-C", "panic=abort",
+	)
+	arguments = append(append(arguments, flags...), "testdata/rust_relptr.rs", "-o", binary)
+	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
+	require.NoError(t, err, string(output))
+	return binary
+}
+
+// Test_Rust_RelativePointers verifies that the SDK's relative pointer
+// becomes a shm.Ptr of its target, to a pointer, to an array and back to
+// its own structure, and that the views build and hold the DWARF layout.
+func Test_Rust_RelativePointers(t *testing.T) {
+	options := fixtureOptions(t, buildRelPtrFixture(t))
+	options.Language = "rust"
+	require.NoError(t, run(options, []string{"yanet_shm::Holder"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Node\s+shm\.Ptr\[Node\]\n`,
+		`Next\s+shm\.Ptr\[Node\]\n`,
+		`Nested\s+shm\.Ptr\[shm\.Ptr\[uint32\]\]\n`,
+		`Words\s+shm\.Ptr\[\[4\]uint16\]\n`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_RejectsRelativePointerOfAnotherRepresentation verifies that a
+// relative pointer whose offset is not a signed word fails generation
+// before anything is written.
+func Test_Rust_RejectsRelativePointerOfAnotherRepresentation(t *testing.T) {
+	options := fixtureOptions(t, buildRelPtrFixture(t, "--cfg", "unsigned_offset"))
+	options.Language = "rust"
+	require.ErrorIs(t, run(options, []string{"yanet_shm::Holder"}), errUnsupportedStorage)
+	require.NoFileExists(t, options.Output)
+	require.NoFileExists(t, options.TestOutput)
 }
 
 // rustExternOptions returns options that generate the views of the

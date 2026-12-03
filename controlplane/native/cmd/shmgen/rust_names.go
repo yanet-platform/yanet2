@@ -54,7 +54,7 @@ func (m *rustNamer) Assign(payloads map[string]bool) error {
 			}
 			collided = true
 			if !m.grow(identities) {
-				return fmt.Errorf("Go name %s names Rust types %s", name, strings.Join(identities, " and "))
+				return fmt.Errorf("%w: %s names Rust types %s", errInvalidRootName, name, strings.Join(identities, " and "))
 			}
 		}
 		if !collided {

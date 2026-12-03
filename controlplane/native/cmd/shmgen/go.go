@@ -234,6 +234,9 @@ func (m *goEmitter) emit(name string, typ storageType) error {
 		m.checks = append(m.checks, check{Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(layout.%s{})", name), Want: typ.Size})
 		return nil
 	case *enumType:
+		if !slices.Contains([]int64{1, 2, 4, 8}, typ.Size) {
+			return fmt.Errorf("enum %s of %d bytes has no Go integer type", typ.Identity, typ.Size)
+		}
 		var body strings.Builder
 		fmt.Fprintf(&body, "// %s is the %s.\ntype %s %s\n", name, typ.Description, name, integer(typ.Size, typ.Signed))
 		m.views[name] = &view{body.String()}

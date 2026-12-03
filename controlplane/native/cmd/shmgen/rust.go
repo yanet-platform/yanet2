@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/dwarf"
+	"errors"
 	"fmt"
 	"go/token"
 	"slices"
@@ -47,7 +48,7 @@ func newRustTypes(data *dwarf.Data) (*rustTypes, error) {
 		}
 		if entry.Tag == 0 {
 			if len(stack) <= 1 {
-				return nil, fmt.Errorf("unbalanced Rust DWARF")
+				return nil, fmt.Errorf("%w: unbalanced Rust DWARF", errMalformedDWARF)
 			}
 			stack = stack[:len(stack)-1]
 			continue
@@ -131,16 +132,33 @@ func atomicStorage(typ dwarf.Type) (dwarf.Type, error) {
 			return typ, nil
 		case *dwarf.StructType:
 			if len(value.Field) != 1 || value.Field[0].ByteOffset != 0 || value.Field[0].Type.Size() != value.ByteSize {
-				return nil, fmt.Errorf("unexpected atomic storage")
+				return nil, fmt.Errorf("%w: unexpected atomic storage", errUnsupportedStorage)
 			}
 			typ = value.Field[0].Type
 		default:
-			return nil, fmt.Errorf("unsupported atomic storage %T", typ)
+			return nil, fmt.Errorf("%w: atomic storage %T", errUnsupportedStorage, typ)
 		}
 	}
-	return nil, fmt.Errorf("atomic storage nesting exceeds limit")
+	return nil, fmt.Errorf("%w: atomic storage nesting exceeds limit", errUnsupportedStorage)
 }
 
+// The refusals of the Rust frontend.
+var (
+	// errNoDefinition marks a root the binary has no definition of.
+	errNoDefinition = errors.New("no definition in the binary")
+	// errDefinitionsDisagree marks a Rust type whose definitions in two
+	// compilation units lay out differently.
+	errDefinitionsDisagree = errors.New("definitions disagree")
+	// errUnsupportedStorage marks a Rust type no Go view can hold as it is.
+	errUnsupportedStorage = errors.New("unsupported storage")
+	// errInvalidRootName marks a Go name a root cannot take.
+	errInvalidRootName = errors.New("invalid Go root name")
+	// errMalformedDWARF marks debug information the frontend cannot read.
+	errMalformedDWARF = errors.New("malformed DWARF")
+)
+
+// rustFrontend lowers the Rust types a binary's DWARF describes to the
+// storage graph.
 type rustFrontend struct {
 	types   *rustTypes
 	externs map[string]externView
@@ -182,17 +200,17 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	for _, root := range append(slices.Clone(roots), constants...) {
 		name, alias, renamed := strings.Cut(root, "=")
 		if renamed && (!token.IsIdentifier(alias) || !token.IsExported(alias)) {
-			return nil, fmt.Errorf("invalid Go root name %q", alias)
+			return nil, fmt.Errorf("%w: %q", errInvalidRootName, alias)
 		}
 		if previous, ok := aliases[name]; ok && previous != alias {
-			return nil, fmt.Errorf("Rust root %s already has Go name %s", name, previous)
+			return nil, fmt.Errorf("%w: Rust root %s already has Go name %s", errInvalidRootName, name, previous)
 		}
 		if renamed {
 			aliases[name] = alias
 		}
 		offsets := m.types.Definitions[name]
 		if len(offsets) == 0 {
-			return nil, fmt.Errorf("Rust type %s: no definition in the binary; retain it in the layout target", name)
+			return nil, fmt.Errorf("%w: Rust type %s; retain it in the layout target", errNoDefinition, name)
 		}
 		original, err := m.types.Read(offsets[0])
 		if err != nil {
@@ -206,7 +224,7 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			return nil, fmt.Errorf("%w: %s", errExternalRoot, name)
 		}
 		if symbol(typ) == nil {
-			return nil, fmt.Errorf("Rust root %s is not a structure or enum", name)
+			return nil, fmt.Errorf("%w: Rust root %s is not a structure or enum", errUnsupportedStorage, name)
 		}
 		graph.Roots = append(graph.Roots, typ)
 	}
@@ -228,10 +246,10 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 					return nil, fmt.Errorf("%s: %w", name, err)
 				}
 				if first.Layout().Alignment != other.Layout().Alignment {
-					return nil, fmt.Errorf("struct %s: definitions disagree on alignment", name)
+					return nil, fmt.Errorf("%w: %s, on alignment", errDefinitionsDisagree, name)
 				}
 				if !sameStorage(first, other, map[storagePair]bool{}) {
-					return nil, fmt.Errorf("%s: variant definitions disagree", name)
+					return nil, fmt.Errorf("%w: %s", errDefinitionsDisagree, name)
 				}
 			}
 		}
@@ -289,12 +307,12 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		return m.lower(typ.Type)
 	case *dwarf.PtrType:
 		if typ.Size() != 8 {
-			return nil, fmt.Errorf("unsupported pointer size %d", typ.Size())
+			return nil, fmt.Errorf("%w: pointer of %d bytes", errUnsupportedStorage, typ.Size())
 		}
 		return &localPointer{layout}, nil
 	case *dwarf.ArrayType:
 		if typ.Count < 0 {
-			return nil, fmt.Errorf("unsized Rust array has no fixed Go view")
+			return nil, fmt.Errorf("%w: unsized Rust array", errUnsupportedStorage)
 		}
 		element, err := m.lower(typ.Type)
 		if err != nil {
@@ -304,13 +322,13 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	case *dwarf.StructType:
 		info := m.types.Metadata[typ]
 		if info == nil {
-			return nil, fmt.Errorf("missing DWARF identity for %s", typ.StructName)
+			return nil, fmt.Errorf("%w: no identity for %s", errMalformedDWARF, typ.StructName)
 		}
 		if typ.Incomplete {
-			return nil, fmt.Errorf("incomplete type %s", info.Name)
+			return nil, fmt.Errorf("%w: incomplete type %s", errMalformedDWARF, info.Name)
 		}
 		if info.Align <= 0 || info.Align&(info.Align-1) != 0 {
-			return nil, fmt.Errorf("missing or invalid alignment for %s", info.Name)
+			return nil, fmt.Errorf("%w: missing or invalid alignment for %s", errMalformedDWARF, info.Name)
 		}
 		layout.Alignment = info.Align
 		if view, key, ok := m.external(info.Name); ok {
@@ -337,7 +355,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		}
 		if strings.HasPrefix(info.Name, "core::cell::UnsafeCell<") {
 			if len(typ.Field) != 1 || typ.Field[0].ByteOffset != 0 || typ.Field[0].Type.Size() != typ.ByteSize {
-				return nil, fmt.Errorf("unexpected UnsafeCell representation")
+				return nil, fmt.Errorf("%w: unexpected UnsafeCell representation", errUnsupportedStorage)
 			}
 			value, err := m.lower(typ.Field[0].Type)
 			if err != nil {
@@ -346,17 +364,23 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			m.remember(typ, value)
 			return value, nil
 		}
-		if strings.HasPrefix(info.Name, "core::sync::atomic::Atomic<") || strings.HasPrefix(info.Name, "core::sync::atomic::AtomicU") || strings.HasPrefix(info.Name, "core::sync::atomic::AtomicI") {
+		// The toolchains the SDK builds with name every atomic Atomic<T>; a
+		// type of another form, as an AtomicBool of an older one, would be
+		// read as plain storage, so it is refused.
+		if strings.HasPrefix(info.Name, "core::sync::atomic::") {
+			if !strings.HasPrefix(info.Name, "core::sync::atomic::Atomic<") {
+				return nil, fmt.Errorf("%w: %s", errUnsupportedStorage, info.Name)
+			}
 			value, err := atomicStorage(typ)
 			if err != nil {
 				return nil, err
 			}
 			width := value.Size()
 			if width != 4 && width != 8 {
-				return nil, fmt.Errorf("atomic width %d has no Go atomic view", width)
+				return nil, fmt.Errorf("%w: atomic of %d bytes has no Go atomic view", errUnsupportedStorage, width)
 			}
 			if typ.ByteSize != width || info.Align < width {
-				return nil, fmt.Errorf("unexpected atomic size or alignment")
+				return nil, fmt.Errorf("%w: unexpected atomic size or alignment", errUnsupportedStorage)
 			}
 			_, signed := value.(*dwarf.IntType)
 			atomic := &atomicType{Integer: &integerType{memoryLayout: layout, Signed: signed}}
@@ -371,10 +395,10 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 				}
 			}
 			if len(info.Arguments) != 1 || typ.ByteSize != 8 || info.Align != 8 || len(fields) != 1 || fields[0].ByteOffset != 0 || fields[0].Type.Size() != 8 {
-				return nil, fmt.Errorf("unexpected SDK relative pointer representation")
+				return nil, fmt.Errorf("%w: unexpected SDK relative pointer representation", errUnsupportedStorage)
 			}
 			if _, signed := fields[0].Type.(*dwarf.IntType); !signed {
-				return nil, fmt.Errorf("unexpected SDK relative pointer storage")
+				return nil, fmt.Errorf("%w: unexpected SDK relative pointer storage", errUnsupportedStorage)
 			}
 			value := &relativePointer{memoryLayout: layout}
 			m.remember(typ, value)
@@ -414,7 +438,12 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	case *dwarf.EnumType:
 		info := m.types.Metadata[typ]
 		if info == nil {
-			return nil, fmt.Errorf("missing DWARF identity for enum %s", typ.EnumName)
+			return nil, fmt.Errorf("%w: no identity for enum %s", errMalformedDWARF, typ.EnumName)
+		}
+		// A Go integer holds at most 8 bytes, and DWARF gives the values of
+		// a wider enum as blocks the reader decodes as zero.
+		if !slices.Contains([]int64{1, 2, 4, 8}, typ.ByteSize) {
+			return nil, fmt.Errorf("%w: Rust enum %s of %d bytes", errUnsupportedStorage, info.Name, typ.ByteSize)
 		}
 		signed := info.Signed
 		if !info.SignedKnown {
@@ -430,7 +459,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	case *dwarf.IntType, *dwarf.UintType, *dwarf.CharType, *dwarf.UcharType, *dwarf.BoolType, *dwarf.FloatType, *dwarf.VoidType:
 		return scalarStorage(typ), nil
 	default:
-		return nil, fmt.Errorf("unsupported Rust DWARF type %T (%s)", typ, typ)
+		return nil, fmt.Errorf("%w: Rust DWARF type %T (%s)", errUnsupportedStorage, typ, typ)
 	}
 }
 
@@ -442,11 +471,11 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 		return err
 	}
 	if part == nil {
-		return fmt.Errorf("missing Rust variant part")
+		return fmt.Errorf("%w: missing Rust variant part", errMalformedDWARF)
 	}
 	discriminator, ok := part.Val(dwarf.AttrDiscr).(dwarf.Offset)
 	if !ok {
-		return fmt.Errorf("Rust enum %s: variant layout is not supported without an explicit tag", info.Name)
+		return fmt.Errorf("%w: Rust enum %s has no explicit tag; an enum of constants needs #[repr(uN)]", errUnsupportedStorage, info.Name)
 	}
 	tagReader := m.types.Data.Reader()
 	tagReader.Seek(discriminator)
@@ -455,12 +484,12 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 		return err
 	}
 	if tagEntry == nil {
-		return fmt.Errorf("missing Rust enum tag")
+		return fmt.Errorf("%w: missing Rust enum tag", errMalformedDWARF)
 	}
 	location, located := tagEntry.Val(dwarf.AttrDataMemberLoc).(int64)
 	offset, typed := tagEntry.Val(dwarf.AttrType).(dwarf.Offset)
 	if !located || location != 0 || !typed {
-		return fmt.Errorf("Rust enum %s: unsupported tag location", info.Name)
+		return fmt.Errorf("%w: Rust enum %s keeps its tag past offset 0", errUnsupportedStorage, info.Name)
 	}
 	original, err := m.types.Read(offset)
 	if err != nil {
@@ -472,7 +501,7 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 	}
 	integer, ok := lowered.(*integerType)
 	if !ok || integer.Size <= 0 || integer.Size > 8 || integer.Size > typ.Size {
-		return fmt.Errorf("Rust enum %s: invalid tag type", info.Name)
+		return fmt.Errorf("%w: Rust enum %s has no integer tag of at most 8 bytes", errUnsupportedStorage, info.Name)
 	}
 	typ.Tag = integer
 	depth := 1
@@ -483,7 +512,7 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 			return err
 		}
 		if entry == nil {
-			return fmt.Errorf("truncated Rust variant part")
+			return fmt.Errorf("%w: truncated Rust variant part", errMalformedDWARF)
 		}
 		if entry.Tag == 0 {
 			depth--
@@ -493,14 +522,14 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 			var exists bool
 			tag, exists = entry.Val(dwarf.AttrDiscrValue).(int64)
 			if !exists {
-				return fmt.Errorf("Rust enum %s: variant layout is not supported for niche/default variants", info.Name)
+				return fmt.Errorf("%w: Rust enum %s has a niche or default variant", errUnsupportedStorage, info.Name)
 			}
 		}
 		if entry.Tag == dwarf.TagMember && depth == 2 {
 			name, _ := entry.Val(dwarf.AttrName).(string)
 			offset, ok := entry.Val(dwarf.AttrType).(dwarf.Offset)
 			if !ok || name == "" {
-				return fmt.Errorf("invalid Rust variant member")
+				return fmt.Errorf("%w: invalid Rust variant member", errMalformedDWARF)
 			}
 			original, err := m.types.Read(offset)
 			if err != nil {
@@ -512,11 +541,11 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 			}
 			body, ok := lowered.(*recordType)
 			if !ok || body.Size != typ.Size {
-				return fmt.Errorf("Rust enum %s: unsupported variant extent", info.Name)
+				return fmt.Errorf("%w: a variant of Rust enum %s does not span the enum", errUnsupportedStorage, info.Name)
 			}
 			for _, field := range body.Fields {
 				if field.Offset < integer.Size {
-					return fmt.Errorf("Rust enum %s: payload overlaps tag", info.Name)
+					return fmt.Errorf("%w: a payload of Rust enum %s overlaps its tag", errUnsupportedStorage, info.Name)
 				}
 			}
 			m.payloads[body.Identity] = true
@@ -527,7 +556,7 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 		}
 	}
 	if len(typ.Variants) == 0 {
-		return fmt.Errorf("Rust enum %s: no variants", info.Name)
+		return fmt.Errorf("%w: Rust enum %s has no variants", errUnsupportedStorage, info.Name)
 	}
 	return nil
 }
