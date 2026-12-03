@@ -19,8 +19,5 @@ serde = { workspace = true, features = ["derive"] }
 tabled.workspace = true
 tonic.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true
-
 [build-dependencies]
 ync-build.workspace = true

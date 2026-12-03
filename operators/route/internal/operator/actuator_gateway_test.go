@@ -34,7 +34,7 @@ func ribPath(prefix, nexthop string, source rib.RouteSourceID) rib.Route {
 	}
 }
 
-// routeSnapshot groups paths under canonical trie keys and native neighbour keys.
+// routeSnapshot groups paths under canonical trie keys and scoped neighbour keys.
 func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapshot {
 	dump := maptrie.NewMapTrie[netip.Prefix, netip.Addr, rib.RoutesList](0)
 	for _, route := range routes {
@@ -43,9 +43,12 @@ func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapsh
 		list.Routes = append(list.Routes, route)
 		dump[prefix.Bits()][prefix] = list
 	}
-	cache := map[netip.Addr]neigh.NeighbourEntry{}
+	cache := map[neigh.Key]neigh.NeighbourEntry{}
+	unique := map[netip.Addr]neigh.Key{}
 	for address, device := range devices {
-		cache[netip.MustParseAddr(address).Unmap()] = neigh.NeighbourEntry{
+		key := neigh.Key{Address: netip.MustParseAddr(address).Unmap(), Device: device}
+		unique[key.Address] = key
+		cache[key] = neigh.NeighbourEntry{
 			HardwareRoute: testHardwareRoute(address, device),
 		}
 	}
@@ -54,6 +57,7 @@ func routeSnapshot(routes []rib.Route, devices map[string]string) op.RouteSnapsh
 			"route0": dump,
 		},
 		Neighbours: rcucache.NewCache(cache).View(),
+		Unique:     unique,
 	}
 }
 
@@ -147,6 +151,7 @@ func Test_GatewayActuator_PreflightGatesWholeUpdate(t *testing.T) {
 			snapshot: op.RouteSnapshot{
 				RIBs:       map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList]{"empty": emptyLists},
 				Neighbours: resolved.Neighbours,
+				Unique:     resolved.Unique,
 			},
 		},
 		{
@@ -177,6 +182,7 @@ func Test_GatewayActuator_PreflightGatesWholeUpdate(t *testing.T) {
 					}, nil).RIBs["route0"],
 				},
 				Neighbours: resolved.Neighbours,
+				Unique:     resolved.Unique,
 			},
 		},
 		{
@@ -210,6 +216,7 @@ func Test_GatewayActuator_PreflightGatesWholeUpdate(t *testing.T) {
 					"route0": resolved.RIBs["route0"], "static-only": staticOnly.RIBs["route0"],
 				},
 				Neighbours: resolved.Neighbours,
+				Unique:     resolved.Unique,
 			},
 		},
 	} {

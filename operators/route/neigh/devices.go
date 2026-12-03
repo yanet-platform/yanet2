@@ -1,10 +1,6 @@
 package neigh
 
-import (
-	"net/netip"
-
-	"github.com/yanet-platform/yanet2/common/go/rcucache"
-)
+import "github.com/yanet-platform/yanet2/common/go/rcucache"
 
 // DeviceScope is an immutable egress-device restriction.
 //
@@ -40,7 +36,7 @@ func (m DeviceScope) filter(view NexthopCacheView) NexthopCacheView {
 	if len(m.devices) == 0 {
 		return view
 	}
-	filtered := map[netip.Addr]NeighbourEntry{}
+	filtered := map[Key]NeighbourEntry{}
 	for address, entry := range view.Iter() {
 		if m.Allows(entry.HardwareRoute.Device) {
 			filtered[address] = entry

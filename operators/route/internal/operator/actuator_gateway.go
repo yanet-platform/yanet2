@@ -140,7 +140,7 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 			continue
 		}
 
-		fib, stats := BuildFIB(snapshot.RIBs[name], snapshot.Neighbours, m.devices)
+		fib, stats := BuildFIB(snapshot.RIBs[name], snapshot, name, m.devices)
 		fib.Name = name
 		m.onFIBBuilt(name, stats)
 		switch {
@@ -193,7 +193,7 @@ func (m *GatewayActuator) validateStaticRoutes(snapshot RouteSnapshot) error {
 			if _, ok := nexthops[nexthop]; !ok {
 				continue
 			}
-			if entry, ok := snapshot.Neighbours.Lookup(nexthop); ok && m.devices.Allows(entry.HardwareRoute.Device) {
+			if entry, ok := lookupNeighbour(snapshot, route, m.module); ok && m.devices.Allows(entry.HardwareRoute.Device) {
 				resolved = true
 				break
 			}
