@@ -9,7 +9,7 @@
 // starts at offset 8 and holds only the fields a reader needs to make
 // sense of the packet bytes that follow it: the captured bytes start at
 // offset 32 from this block's own start, offset 40 from the record's
-// start. It is DPDK-free so a Go cgo preamble can decode it directly.
+// start. It is DPDK-free so a Go reader can decode it directly.
 // Fields keep a fixed width and position; a reader copies the block out
 // before reading it, because a ring record is only 4-byte aligned.
 struct pdump_record_hdr {
@@ -31,35 +31,35 @@ _Static_assert(
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, magic) == 0,
-	"a Go cgo reader decodes magic at a fixed offset"
+	"a Go reader decodes magic at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, packet_len) == 4,
-	"a Go cgo reader decodes packet_len at a fixed offset"
+	"a Go reader decodes packet_len at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, timestamp) == 8,
-	"a Go cgo reader decodes timestamp at a fixed offset"
+	"a Go reader decodes timestamp at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, worker_idx) == 16,
-	"a Go cgo reader decodes worker_idx at a fixed offset"
+	"a Go reader decodes worker_idx at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, pipeline_idx) == 20,
-	"a Go cgo reader decodes pipeline_idx at a fixed offset"
+	"a Go reader decodes pipeline_idx at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, rx_device_id) == 24,
-	"a Go cgo reader decodes rx_device_id at a fixed offset"
+	"a Go reader decodes rx_device_id at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, device_id) == 26,
-	"a Go cgo reader decodes device_id at a fixed offset"
+	"a Go reader decodes device_id at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, queue) == 28,
-	"a Go cgo reader decodes queue at a fixed offset"
+	"a Go reader decodes queue at a fixed offset"
 );
 
 // Magic value identifying a pdump record's metadata block.

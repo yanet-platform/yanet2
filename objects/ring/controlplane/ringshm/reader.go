@@ -1,20 +1,21 @@
-package cring
+//go:build linux && (amd64 || arm64)
 
-//#include "common/ring.h"
-import "C"
+package ringshm
 
 import (
 	"encoding/binary"
 	"fmt"
 	"slices"
 	"sync/atomic"
+
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
 // RecordFrameSize is the size of the frame in front of every record's
 // payload.
 //
 // It is also the smallest record length a ring accepts.
-const RecordFrameSize = uint32(C.RING_RECORD_FRAME_SIZE)
+const RecordFrameSize = uint32(layout.RingRecordFrameSize)
 
 // Record is one payload read from a worker's ring.
 //
@@ -133,14 +134,14 @@ func NewReader(worker uint16, capacity uint32, src RecordSource) (*Reader, error
 // this call reaches it. A caller that wants a fresh stream to see only
 // new traffic, not a ring's history, uses this instead of NewReader.
 func NewReaderFromTail(worker uint16, capacity uint32, src RecordSource) (*Reader, error) {
-	reader, err := NewReader(worker, capacity, src)
+	m, err := NewReader(worker, capacity, src)
 	if err != nil {
 		return nil, err
 	}
 
 	write, _ := src.Indices()
-	reader.readIdx.Store(write)
-	return reader, nil
+	m.readIdx.Store(write)
+	return m, nil
 }
 
 // HasMore reports whether the ring has data this Reader has not read yet.

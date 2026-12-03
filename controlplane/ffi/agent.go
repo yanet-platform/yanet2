@@ -321,29 +321,3 @@ func (m *Agent) DeletePipeline(name string) error {
 
 	return nil
 }
-
-func (m *Agent) DeleteModuleConfig(moduleType, configName string) error {
-	cTypeName := C.CString(moduleType)
-	defer C.free(unsafe.Pointer(cTypeName))
-
-	cConfigName := C.CString(configName)
-	defer C.free(unsafe.Pointer(cConfigName))
-
-	var cErr *C.yanet_error
-	result := C.agent_delete_module(
-		(*C.struct_agent)(m.AsRawPtr()),
-		cTypeName,
-		cConfigName,
-		&cErr,
-	)
-	if result != 0 {
-		return fmt.Errorf(
-			"failed to delete module config type %q name %q: %w",
-			moduleType,
-			configName,
-			cerrors.FromC(unsafe.Pointer(cErr)),
-		)
-	}
-
-	return nil
-}

@@ -3,11 +3,12 @@ package pdump
 import (
 	"fmt"
 
-	"go.uber.org/zap"
-
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 )
 
 // Settings are the capture parameters a module config is built from.
@@ -23,108 +24,95 @@ type Settings struct {
 	RatePPS  uint64
 }
 
-// BackendOption configures the shared-memory backend.
-type BackendOption func(*backendOptions)
-
-type backendOptions struct {
-	Log *zap.Logger
-}
-
-func newBackendOptions() *backendOptions {
-	return &backendOptions{
-		Log: zap.NewNop(),
-	}
-}
-
-// WithBackendLog sets the logger for the shared-memory backend.
-func WithBackendLog(log *zap.Logger) BackendOption {
-	return func(o *backendOptions) {
-		o.Log = log
-	}
-}
-
-// backend is the production Backend implementation backed by shared memory.
+// backend is the production Backend implementation backed by shared memory,
+// which it builds and publishes without cgo but for the filter compiler.
 type backend struct {
-	agent *ffi.Agent
-	log   *zap.Logger
+	agent    *agent.Agent
+	compiler *cbpf.Compiler
+	options  []cpconfig.UpdateOption
 }
 
-// NewBackend creates a backend over the agent's shared memory.
-func NewBackend(agent *ffi.Agent, options ...BackendOption) Backend {
-	opts := newBackendOptions()
-	for _, o := range options {
-		o(opts)
-	}
-
+// NewBackend creates a backend over the agent's shared memory that
+// compiles filters with the compiler.
+//
+// The update options reach every publication and delete; a dataplane
+// whose workers take their contexts themselves needs none.
+func NewBackend(owner *agent.Agent, compiler *cbpf.Compiler, options ...cpconfig.UpdateOption) Backend {
 	return &backend{
-		agent: agent,
-		log:   opts.Log,
+		agent:    owner,
+		compiler: compiler,
+		options:  options,
 	}
 }
 
-// UpdateModule builds a module config from the settings, links its ring by
-// name and publishes it.
+// UpdateModule compiles the filter, builds a module config from the
+// settings, links its ring by name and publishes it.
 //
 // The caller resolves and leases the ring before this call, so
 // this only records the link; it does not check the ring exists or fits a
-// record. On error nothing stays allocated.
+// record. A filter the compiler refuses and settings the build refuses
+// report an invalid argument, an exhausted agent its exhaustion and a rate
+// before any worker published the time the missing time. On error nothing
+// stays allocated.
 func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
-	config, err := cpdump.NewModuleConfig(m.agent, name)
+	snaplen := settings.Snaplen
+	if snaplen == 0 {
+		snaplen = pdumpshm.DefaultSnaplen
+	}
+	program, err := m.compiler.Compile(settings.Filter, snaplen)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create %q module config: %w", name, err)
+		return nil, fmt.Errorf("failed to compile the filter of %q: %w", name, crud.NativeError(err, cbpf.ErrInvalidFilter))
 	}
 
-	if err := crud.PublishModule(m.agent, config, func(config *cpdump.ModuleConfig) error {
-		return m.apply(name, config, settings)
-	}); err != nil {
+	module, err := pdumpshm.NewConfig(m.agent, name, pdumpshm.Config{
+		Program: program,
+		Mode:    settings.Mode,
+		Snaplen: settings.Snaplen,
+		RatePPS: settings.RatePPS,
+		Ring:    settings.RingName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create %q module config: %w", name, crud.NativeError(err, pdumpshm.ErrInvalidConfig))
+	}
+	handle := &shmModule{module: module}
+
+	if err := cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{module}, m.options...); err != nil {
+		err = fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		if freeErr := handle.Free(); freeErr != nil {
+			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
+		}
 		return nil, err
 	}
 
-	return &shmModule{config: config}, nil
+	return handle, nil
 }
 
 // DeleteModule removes the module config from the dataplane.
 //
 // It never touches the ring the config was linked to.
 func (m *backend) DeleteModule(name string) error {
-	return m.agent.DeleteModuleConfig(moduleType, name)
-}
-
-// apply writes the settings into an unpublished module config and links
-// its ring.
-func (m *backend) apply(name string, config *cpdump.ModuleConfig, settings Settings) error {
-	m.log.Debug("set dump mode", zap.String("module", name))
-	if err := config.SetDumpMode(settings.Mode); err != nil {
-		return fmt.Errorf("failed to set dump mode for %s: %w", name, err)
+	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
 	}
-
-	m.log.Debug("set snaplen", zap.String("module", name))
-	if err := config.SetSnapLen(settings.Snaplen); err != nil {
-		return fmt.Errorf("failed to set snaplen for %s: %w", name, err)
-	}
-
-	if err := config.SetRate(settings.RatePPS); err != nil {
-		return fmt.Errorf("failed to set capture rate for %s: %w", name, err)
-	}
-
-	m.log.Debug("set filter", zap.String("module", name))
-	if err := config.SetFilter(settings.Filter); err != nil {
-		return fmt.Errorf("failed to set pdump filter for %s: %w", name, err)
-	}
-
-	m.log.Debug("link ring", zap.String("module", name), zap.String("ring", settings.RingName))
-	if err := config.LinkRing(settings.RingName); err != nil {
-		return fmt.Errorf("failed to link ring for %s: %w", name, err)
-	}
-
 	return nil
 }
 
-// shmModule is a published module config.
+// shmModule owns a published module config until its free succeeds.
 type shmModule struct {
-	config *cpdump.ModuleConfig
+	module *layout.CpModule
 }
 
+// Free frees the config once no generation holds it.
+//
+// A refused free reports the config as still referenced and leaves the
+// handle usable for a retry. Repeated calls after a success do nothing.
 func (m *shmModule) Free() error {
-	return m.config.Free()
+	if m.module == nil {
+		return nil
+	}
+	if err := pdumpshm.FreeConfig(m.module); err != nil {
+		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+	}
+	m.module = nil
+	return nil
 }

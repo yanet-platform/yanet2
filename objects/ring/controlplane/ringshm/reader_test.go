@@ -1,99 +1,171 @@
-package cring_test
+//go:build linux && (amd64 || arm64)
+
+package ringshm_test
 
 import (
 	"encoding/binary"
 	"fmt"
+	"runtime"
+	"slices"
+	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
-	"github.com/yanet-platform/yanet2/objects/ring/tests/ringtest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
-// repeatedFrameSizePayload returns the given number of bytes filled with the
-// record frame size as little-endian words.
+// ringWriter writes records into one ring through the pdump capture,
+// which runs the dataplane's own ring writer.
 //
-// An evicting write with this payload leaves only such words in the ring.
-// If a bug lets stale or torn bytes into a result, they parse as a valid
-// empty record. They do not hit the length range check by chance. So a test
-// can tell a missed recheck from a caught corruption.
-func repeatedFrameSizePayload(n int) []byte {
-	payload := make([]byte, n)
-	for idx := 0; idx+4 <= n; idx += 4 {
-		binary.LittleEndian.PutUint32(payload[idx:idx+4], cring.RecordFrameSize)
-	}
-	return payload
+// It links the capture again whenever a record needs another snapshot
+// length.
+type ringWriter struct {
+	capture *pdumptest.Capture
+	ring    string
+	snaplen uint32
 }
 
-// newRingObject creates and publishes a ring object with the default
-// publish batch, freeing it at test end.
-func newRingObject(t testing.TB, agent *ffi.Agent, name string, capacity uint32) *cring.Object {
+// newRing starts a capture dataplane of the workers and returns its
+// published ring of the capacity and the default publish batch, with a
+// writer into it.
+func newRing(t testing.TB, workers int, name string, capacity uint32) (*ringshm.Ring, *ringWriter) {
 	t.Helper()
+	capture := pdumptest.NewCapture(t, nativetest.Config{Workers: workers})
+	ring := capture.NewRing(name, capacity, ringshm.DefaultPublishBatch)
+	return ring, &ringWriter{capture: capture, ring: name}
+}
 
-	object, err := cring.NewObject(agent, name, capacity, cring.DefaultPublishBatch)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = object.Free() })
+// write writes a record of the total length, at least the record overhead
+// and a captured byte, into the worker's ring, and returns its captured
+// bytes, which all hold the fill.
+//
+// The writer publishes the record at once, as a round's end publishes
+// what it wrote.
+func (m *ringWriter) write(t testing.TB, worker int, length uint32, fill byte) []byte {
+	t.Helper()
+	captured := length - pdumptest.RecordOverhead
+	if captured != m.snaplen {
+		m.capture.Link(m.ring, captured)
+		m.snaplen = captured
+	}
+	frame := pdumptest.Frame(t, max(int(captured), pdumptest.MinFrameSize), fill)
+	m.capture.Write(worker, frame)
+	return frame[:captured]
+}
 
-	require.NoError(t, object.Publish())
-	return object
+// writeWords writes a record like write, whose captured bytes behind the
+// frame's Ethernet header all hold the record frame size as little-endian
+// words.
+//
+// If an evicting write with these bytes lets stale or torn bytes into a
+// result, they parse as a valid empty record, not as a corrupt length. So a
+// test can tell a missed recheck from a caught corruption.
+func (m *ringWriter) writeWords(t testing.TB, worker int, length uint32) []byte {
+	t.Helper()
+	captured := length - pdumptest.RecordOverhead
+	if captured != m.snaplen {
+		m.capture.Link(m.ring, captured)
+		m.snaplen = captured
+	}
+	frame := pdumptest.Frame(t, max(int(captured), pdumptest.MinFrameSize), 0)
+	for idx := ethernetHeaderSize; idx+4 <= len(frame); idx += 4 {
+		binary.LittleEndian.PutUint32(frame[idx:], ringshm.RecordFrameSize)
+	}
+	m.capture.Write(worker, frame)
+	return frame[:captured]
+}
+
+// ethernetHeaderSize is where an Ethernet frame's payload starts, rounded
+// up to the record alignment.
+const ethernetHeaderSize = 16
+
+// requirePackets fails unless the records carry the captured bytes, in
+// order.
+func requirePackets(t *testing.T, records []ringshm.Record, packets ...[]byte) {
+	t.Helper()
+	require.Len(t, records, len(packets))
+	for idx, record := range records {
+		require.Equal(t, packets[idx], pdumptest.Packet(t, record.Bytes), "record %d", idx)
+	}
+}
+
+// corrupt overwrites the length in the frame of the record at a logical
+// position of the worker's ring, as a writer gone wrong would leave it.
+func corrupt(ring *ringshm.Ring, worker int, position uint64, length uint32) {
+	local := &ring.Workers()[worker].Local
+	data := local.Data.Get()
+	binary.LittleEndian.PutUint32(unsafe.Slice(data, local.Size)[position&uint64(local.Mask):], length)
+}
+
+// withhold moves the worker's published write position back to a record
+// boundary, as if the writer had committed the records past it without
+// publishing them, and returns the function publishing them again.
+func withhold(ring *ringshm.Ring, worker int, position uint64) func() {
+	metadata := &ring.Workers()[worker]
+	atomic.StoreUint64(&metadata.Published.WriteIdx, position)
+	return func() {
+		atomic.StoreUint64(&metadata.Published.WriteIdx, metadata.Local.WriteIdx)
+	}
 }
 
 // source returns the real record source of one worker's ring.
-func source(t testing.TB, object *cring.Object, workerIdx uint16) cring.RecordSource {
+func source(t testing.TB, ring *ringshm.Ring, workerIdx uint16) ringshm.RecordSource {
 	t.Helper()
 
-	sources, err := object.Sources()
+	sources, err := ring.Sources()
 	require.NoError(t, err)
 	require.Less(t, int(workerIdx), len(sources))
 	return sources[workerIdx]
 }
 
 // openReader opens a fresh reader over one worker's ring.
-func openReader(t testing.TB, object *cring.Object, workerIdx uint16) *cring.Reader {
+func openReader(t testing.TB, ring *ringshm.Ring, workerIdx uint16) *ringshm.Reader {
 	t.Helper()
 
-	readers, err := object.OpenReaders()
+	readers, err := ring.OpenReaders()
 	require.NoError(t, err)
 	require.Less(t, int(workerIdx), len(readers))
 	return readers[workerIdx]
 }
 
-// newWriter returns the raw C writer of one worker.
-//
-// A test uses it to write records the same way the dataplane does.
-func newWriter(t testing.TB, object *cring.Object, workerIdx uint16) *ringtest.Writer {
-	t.Helper()
-
-	writer, err := ringtest.NewWriter(object.AsRawPtr(), workerIdx)
-	require.NoError(t, err)
-	return writer
-}
-
 // Test_Reader_Read_RoundTripAcrossPhysicalWrap verifies that a record that
-// crosses the ring's physical end is read back unchanged.
+// crosses the ring's physical end is read back unchanged, whether its
+// payload or its frame crosses it.
+//
+// The third record evicts the first; the reader starts at the second.
 func Test_Reader_Read_RoundTripAcrossPhysicalWrap(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "wrap", 32)
-	writer := newWriter(t, object, 0)
+	cases := []struct {
+		name    string
+		lengths []uint32
+	}{
+		// The third record's frame and metadata end at the physical end of
+		// the 128-byte ring, at 128, and its captured bytes wrap.
+		{name: "payload crosses the end", lengths: []uint32{44, 44, 44}},
+		// The third record starts at 124, so its frame wraps.
+		{name: "frame crosses the end", lengths: []uint32{80, 44, 44}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, writer := newRing(t, 1, "wrap", 128)
+			var packets [][]byte
+			for idx, length := range tc.lengths {
+				packets = append(packets, writer.write(t, 0, length, byte(idx+1)))
+			}
 
-	// The frame ends just before the physical end, and the payload crosses
-	// it: bytes [28,32) then [0,4).
-	writer.SetIndices(20, 20)
+			reader := openReader(t, ring, 0)
 
-	payload := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	seqno, err := writer.WriteRecord(payload)
-	require.NoError(t, err)
-	require.Equal(t, uint32(0), seqno)
-
-	reader := openReader(t, object, 0)
-
-	records := reader.Read(1024)
-	require.Len(t, records, 1)
-	require.Equal(t, uint16(0), records[0].Worker)
-	require.Equal(t, uint32(0), records[0].Seqno)
-	require.Equal(t, payload, records[0].Bytes)
+			records := reader.Read(1024)
+			requirePackets(t, records, packets[1:]...)
+			require.Equal(t, uint16(0), records[1].Worker)
+			require.Equal(t, uint32(2), records[1].Seqno)
+		})
+	}
 }
 
 // Test_Reader_Read_RoundTripAcrossWorkers verifies that the object keeps its
@@ -103,25 +175,22 @@ func Test_Reader_Read_RoundTripAcrossPhysicalWrap(t *testing.T) {
 func Test_Reader_Read_RoundTripAcrossWorkers(t *testing.T) {
 	const workerCount = 3
 
-	agent := newTestAgent(t, workerCount)
-	object := newRingObject(t, agent, "workers", 64)
-	require.Equal(t, uint32(64), object.Capacity())
+	ring, writer := newRing(t, workerCount, "workers", 64)
+	require.Equal(t, uint32(64), ring.Capacity())
 
+	packets := make([][]byte, workerCount)
 	for workerIdx := range workerCount {
-		writer := newWriter(t, object, uint16(workerIdx))
-		_, err := writer.WriteRecord([]byte{byte(workerIdx), byte(workerIdx)})
-		require.NoError(t, err)
+		packets[workerIdx] = writer.write(t, workerIdx, 44, byte(workerIdx+1))
 	}
 
-	readers, err := object.OpenReaders()
+	readers, err := ring.OpenReaders()
 	require.NoError(t, err)
 	require.Len(t, readers, workerCount)
 
 	for workerIdx, reader := range readers {
 		records := reader.Read(1024)
-		require.Len(t, records, 1)
+		requirePackets(t, records, packets[workerIdx])
 		require.Equal(t, uint16(workerIdx), records[0].Worker)
-		require.Equal(t, []byte{byte(workerIdx), byte(workerIdx)}, records[0].Bytes)
 	}
 }
 
@@ -130,34 +199,22 @@ func Test_Reader_Read_RoundTripAcrossWorkers(t *testing.T) {
 //
 // So a later read never parses payload bytes as a frame.
 func Test_Reader_Read_CorruptFrameResyncsToWriteBoundary(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "corrupt-frame", 64)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "corrupt-frame", 256)
 
-	// The first payload is two frame-size words.
-	//
-	// A reader at a wrong offset would parse them as valid empty records
-	// and not fail the length check. The record starts the empty ring, at
-	// offset 0.
-	_, err := writer.WriteRecord(repeatedFrameSizePayload(8))
-	require.NoError(t, err)
-	writer.CorruptTotalLen(0, 0xffffffff)
+	// The first record starts the empty ring, at offset 0.
+	writer.write(t, 0, 44, 'A')
+	corrupt(ring, 0, 0, 0xffffffff)
+	writer.write(t, 0, 44, 'B')
 
-	_, err = writer.WriteRecord([]byte("BBBBBBBB"))
-	require.NoError(t, err)
-
-	reader := openReader(t, object, 0)
+	reader := openReader(t, ring, 0)
 
 	// A small read stops inside the first payload, far before the write
 	// position. So the read position could end in the middle of a record.
 	require.Empty(t, reader.Read(12))
 
-	_, err = writer.WriteRecord([]byte("CCCCCCCC"))
-	require.NoError(t, err)
+	packet := writer.write(t, 0, 44, 'C')
 
-	records := reader.Read(1024)
-	require.Len(t, records, 1)
-	require.Equal(t, []byte("CCCCCCCC"), records[0].Bytes)
+	requirePackets(t, reader.Read(1024), packet)
 }
 
 // Test_Reader_Read_CorruptFrameReturnsEarlierRecords verifies that a read
@@ -167,25 +224,18 @@ func Test_Reader_Read_CorruptFrameResyncsToWriteBoundary(t *testing.T) {
 func Test_Reader_Read_CorruptFrameReturnsEarlierRecords(t *testing.T) {
 	for _, totalLen := range []uint32{0xffffffff, 4, 0} {
 		t.Run(fmt.Sprintf("length=%d", totalLen), func(t *testing.T) {
-			agent := newTestAgent(t, 1)
-			object := newRingObject(t, agent, "corrupt-after-good", 128)
-			writer := newWriter(t, object, 0)
+			ring, writer := newRing(t, 1, "corrupt-after-good", 256)
 
-			// "good-one" makes a 16-byte record, so the next one starts
-			// at offset 16.
-			_, err := writer.WriteRecord([]byte("good-one"))
-			require.NoError(t, err)
-			_, err = writer.WriteRecord([]byte("bad-frame"))
-			require.NoError(t, err)
-			writer.CorruptTotalLen(16, totalLen)
-			_, err = writer.WriteRecord([]byte("dropped"))
-			require.NoError(t, err)
+			// Each record takes 44 bytes, so the second one starts at
+			// offset 44.
+			good := writer.write(t, 0, 44, 'G')
+			writer.write(t, 0, 44, 'B')
+			corrupt(ring, 0, 44, totalLen)
+			writer.write(t, 0, 44, 'D')
 
-			reader := openReader(t, object, 0)
+			reader := openReader(t, ring, 0)
 
-			records := reader.Read(1024)
-			require.Len(t, records, 1)
-			require.Equal(t, []byte("good-one"), records[0].Bytes)
+			requirePackets(t, reader.Read(1024), good)
 		})
 	}
 }
@@ -195,70 +245,52 @@ func Test_Reader_Read_CorruptFrameReturnsEarlierRecords(t *testing.T) {
 //
 // Each reader has its own read position.
 func Test_Reader_Read_TwoIndependentReadersSeeSameStream(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "two-readers", 128)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "two-readers", 256)
 
-	_, err := writer.WriteRecord([]byte("record-a"))
-	require.NoError(t, err)
+	first := writer.write(t, 0, 44, 'a')
 
-	readerOne := openReader(t, object, 0)
-	readerTwo := openReader(t, object, 0)
+	readerOne := openReader(t, ring, 0)
+	readerTwo := openReader(t, ring, 0)
 
-	recordsOne := readerOne.Read(1024)
-	require.Len(t, recordsOne, 1)
-	require.Equal(t, []byte("record-a"), recordsOne[0].Bytes)
+	requirePackets(t, readerOne.Read(1024), first)
 
 	// The second reader has its own position, so it still sees the record
 	// the first reader already read.
-	recordsTwo := readerTwo.Read(1024)
-	require.Len(t, recordsTwo, 1)
-	require.Equal(t, []byte("record-a"), recordsTwo[0].Bytes)
+	requirePackets(t, readerTwo.Read(1024), first)
 
-	_, err = writer.WriteRecord([]byte("record-b"))
-	require.NoError(t, err)
+	second := writer.write(t, 0, 44, 'b')
 
-	recordsOne = readerOne.Read(1024)
-	require.Len(t, recordsOne, 1)
-	require.Equal(t, []byte("record-b"), recordsOne[0].Bytes)
-
-	recordsTwo = readerTwo.Read(1024)
-	require.Len(t, recordsTwo, 1)
-	require.Equal(t, []byte("record-b"), recordsTwo[0].Bytes)
+	requirePackets(t, readerOne.Read(1024), second)
+	requirePackets(t, readerTwo.Read(1024), second)
 }
 
 // Test_Reader_Read_SeesNothingUntilPublish verifies that readers do not see
 // committed records until the writer publishes them.
 //
 // It also checks that sequence numbers stay consecutive across
-// publications.
+// publications. A round publishes what it wrote when it ends, so the
+// records of the first round are held back by moving the published write
+// position back to where the round started.
 func Test_Reader_Read_SeesNothingUntilPublish(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "publish", 256)
-	writer := newWriter(t, object, 0)
-	reader := openReader(t, object, 0)
+	ring, writer := newRing(t, 1, "publish", 256)
+	reader := openReader(t, ring, 0)
 
-	first, err := writer.CommitRecord([]byte("one"))
-	require.NoError(t, err)
-	_, err = writer.CommitRecord([]byte("two"))
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 1)
+	writer.write(t, 0, 44, 2)
+	publish := withhold(ring, 0, 0)
 	require.False(t, reader.HasMore(), "a committed batch must stay invisible")
 	require.Empty(t, reader.Read(1024))
 
-	writer.Publish()
+	publish()
 	records := reader.Read(1024)
 	require.Len(t, records, 2)
-	require.Equal(t, first, records[0].Seqno)
+	first := records[0].Seqno
 	require.Equal(t, first+1, records[1].Seqno)
 
-	_, err = writer.CommitRecord([]byte("three"))
-	require.NoError(t, err)
-	require.Empty(t, reader.Read(1024))
-	writer.Publish()
+	three := writer.write(t, 0, 44, 3)
 	records = reader.Read(1024)
-	require.Len(t, records, 1)
+	requirePackets(t, records, three)
 	require.Equal(t, first+2, records[0].Seqno, "sequence numbers must continue across publications")
-	require.Equal(t, []byte("three"), records[0].Bytes)
 }
 
 // hookedSource wraps a real RecordSource and runs test actions at chosen
@@ -268,7 +300,7 @@ func Test_Reader_Read_SeesNothingUntilPublish(t *testing.T) {
 // across all reads, so a test can target the recheck of any read. The copy
 // hook runs before the first copy only.
 type hookedSource struct {
-	real      cring.RecordSource
+	real      ringshm.RecordSource
 	onIndices func(call int)
 	onCopy    func()
 	calls     int
@@ -320,40 +352,32 @@ func Test_Reader_Read_DeterministicOverwrite(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent := newTestAgent(t, 1)
-			object := newRingObject(t, agent, "overwrite", 64)
-			writer := newWriter(t, object, 0)
+			ring, writer := newRing(t, 1, "overwrite", 128)
 
-			_, err := writer.WriteRecord([]byte("stale"))
-			require.NoError(t, err)
-
-			real := source(t, object, 0)
+			writer.write(t, 0, 44, 's')
 
 			evict := func() {
-				// The write is big enough to evict the "stale" record. The
-				// readable position moves past everything this read saw.
+				// The 88-byte write does not fit beside the 44-byte stale
+				// record in the 128-byte ring, so it evicts it, and its
+				// captured bytes wrap over the stale record's frame.
 				//
-				// The payload is all frame-size words. So torn or stale bytes
-				// never fail the length check. Only the recheck can reject
-				// them, and that is what this test checks.
-				_, evictErr := writer.WriteRecord(repeatedFrameSizePayload(48))
-				require.NoError(t, evictErr)
+				// They are frame-size words, so torn bytes never fail the
+				// length check. Only the recheck can reject them, and that is
+				// what this test checks.
+				writer.writeWords(t, 0, 88)
 			}
 
-			hooked := &hookedSource{real: real}
+			hooked := &hookedSource{real: source(t, ring, 0)}
 			tc.arm(hooked, evict)
 
-			reader, err := cring.NewReader(0, object.Capacity(), hooked)
+			reader, err := ringshm.NewReader(0, ring.Capacity(), hooked)
 			require.NoError(t, err)
 			records := reader.Read(1024)
 			require.Empty(t, records, "an invalidated record must never be returned")
 
-			_, err = writer.WriteRecord([]byte("fresh"))
-			require.NoError(t, err)
+			fresh := writer.write(t, 0, 44, 'f')
 
-			records = reader.Read(1024)
-			require.Len(t, records, 1)
-			require.Equal(t, []byte("fresh"), records[0].Bytes)
+			requirePackets(t, reader.Read(1024), fresh)
 		})
 	}
 }
@@ -361,56 +385,40 @@ func Test_Reader_Read_DeterministicOverwrite(t *testing.T) {
 // Test_Reader_Read_PartialPrefixDropKeepsSurvivingRecord verifies that
 // evicting the older of two buffered records keeps the younger one intact.
 func Test_Reader_Read_PartialPrefixDropKeepsSurvivingRecord(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "partial-drop", 128)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "partial-drop", 256)
 
-	_, err := writer.WriteRecord([]byte("AAAAAAAA")) // stale: occupies [0,16)
-	require.NoError(t, err)
-	_, err = writer.WriteRecord([]byte("survive-me!!")) // occupies [16,36)
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 's')             // stale: occupies [0,44)
+	survivor := writer.write(t, 0, 48, 'v') // occupies [44,92)
 
-	real := source(t, object, 0)
-
-	hooked := &hookedSource{real: real}
+	hooked := &hookedSource{real: source(t, ring, 0)}
 	hooked.onIndices = func(call int) {
 		// Load 2 is the recheck of the read below.
 		if call != 2 {
 			return
 		}
-		// 96 bytes do not fit in the 92 free bytes, so the write evicts
+		// 168 bytes do not fit in the 164 free bytes, so the write evicts
 		// exactly the stale record.
 		//
-		// The new bytes do not overwrite the surviving record, and the
-		// reader does not drop it.
-		_, evictErr := writer.WriteRecord(repeatedFrameSizePayload(88))
-		require.NoError(t, evictErr)
+		// The new bytes overwrite only the stale record's start, not the
+		// surviving record, and the reader does not drop it.
+		writer.writeWords(t, 0, 168)
 	}
 
-	reader, err := cring.NewReader(0, object.Capacity(), hooked)
+	reader, err := ringshm.NewReader(0, ring.Capacity(), hooked)
 	require.NoError(t, err)
 	records := reader.Read(1024)
-	require.Len(t, records, 1, "only the invalidated prefix must be dropped")
-	require.Equal(t, []byte("survive-me!!"), records[0].Bytes)
+	requirePackets(t, records, survivor)
 }
 
 // Test_Reader_Read_InvalidatesCarriedPartialRecord verifies that the recheck
 // also drops the bytes of a record partly buffered by an earlier read.
 func Test_Reader_Read_InvalidatesCarriedPartialRecord(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "carried-partial", 64)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "carried-partial", 128)
 
-	// A 24-byte record of frame-size words.
-	//
-	// If the reader kept the rest of it at a wrong offset, it would still
-	// parse as a valid record and not fail the length check.
-	_, err := writer.WriteRecord(repeatedFrameSizePayload(16))
-	require.NoError(t, err)
+	writer.write(t, 0, 60, 's')
 
-	real := source(t, object, 0)
-
-	hooked := &hookedSource{real: real}
+	var evictor []byte
+	hooked := &hookedSource{real: source(t, ring, 0)}
 	hooked.onIndices = func(call int) {
 		// Load 4 is the recheck of the second read.
 		//
@@ -419,58 +427,47 @@ func Test_Reader_Read_InvalidatesCarriedPartialRecord(t *testing.T) {
 		if call != 4 {
 			return
 		}
-		// 48 bytes do not fit in the 40 free bytes while the 24-byte
+		// 72 bytes do not fit in the 68 free bytes while the 60-byte
 		// record is still in the ring. So the write evicts that record.
-		_, evictErr := writer.WriteRecord(repeatedFrameSizePayload(40))
-		require.NoError(t, evictErr)
+		evictor = writer.writeWords(t, 0, 72)
 	}
 
-	reader, err := cring.NewReader(0, object.Capacity(), hooked)
+	reader, err := ringshm.NewReader(0, ring.Capacity(), hooked)
 	require.NoError(t, err)
 
-	// The read copies only the frame and the first payload word, 12 of
-	// the 24 bytes. The reader keeps them for the next call.
+	// The read copies only the frame and the first metadata word, 12 of
+	// the 60 bytes. The reader keeps them for the next call.
 	require.Empty(t, reader.Read(12))
 
 	records := reader.Read(1024)
 	require.Empty(t, records, "the carried prefix plus the newly copied bytes must both be dropped")
 
-	_, err = writer.WriteRecord([]byte("fresh"))
-	require.NoError(t, err)
+	fresh := writer.write(t, 0, 44, 'f')
 
 	// The evicting write committed a real record after the dropped one.
-	// It comes before "fresh". Only the partly read record must be gone.
-	records = reader.Read(1024)
-	require.Len(t, records, 2)
-	require.Equal(t, repeatedFrameSizePayload(40), records[0].Bytes)
-	require.Equal(t, []byte("fresh"), records[1].Bytes)
+	// It comes before the fresh one. Only the partly read record must be
+	// gone.
+	requirePackets(t, reader.Read(1024), evictor, fresh)
 }
 
 // Test_Reader_Read_DropExceedsBufferDiscardsEverything verifies that an
 // eviction past the copied bytes clears the reader's whole buffer.
 func Test_Reader_Read_DropExceedsBufferDiscardsEverything(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "exceeds-buffer", 64)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "exceeds-buffer", 128)
 
-	_, err := writer.WriteRecord([]byte("AAAAAAAA")) // occupies [0,16)
-	require.NoError(t, err)
-	_, err = writer.WriteRecord([]byte("BBBBBBBB")) // occupies [16,32)
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 'a') // occupies [0,44)
+	writer.write(t, 0, 44, 'b') // occupies [44,88)
 
-	real := source(t, object, 0)
-
-	hooked := &hookedSource{real: real}
+	hooked := &hookedSource{real: source(t, ring, 0)}
 	hooked.onCopy = func() {
-		// 40 bytes do not fit in the 32 free bytes, so the write evicts
+		// 44 bytes do not fit in the 40 free bytes, so the write evicts
 		// exactly the first record.
 		//
 		// The readable position moves past the 10 copied bytes.
-		_, evictErr := writer.WriteRecord(repeatedFrameSizePayload(32))
-		require.NoError(t, evictErr)
+		writer.write(t, 0, 44, 'e')
 	}
 
-	reader, err := cring.NewReader(0, object.Capacity(), hooked)
+	reader, err := ringshm.NewReader(0, ring.Capacity(), hooked)
 	require.NoError(t, err)
 	records := reader.Read(10)
 	require.Empty(t, records, "a drop past the copied range must clear the whole buffer, not slice past it")
@@ -480,83 +477,67 @@ func Test_Reader_Read_DropExceedsBufferDiscardsEverything(t *testing.T) {
 // that records come back in order with consecutive sequence numbers, and
 // that an append to one payload never overwrites the next payload.
 func Test_Reader_Read_RecordBytesAppendDoesNotCorruptLaterRecords(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "bytes-append", 128)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "bytes-append", 256)
 
-	first, err := writer.WriteRecord([]byte("first"))
-	require.NoError(t, err)
-	second, err := writer.WriteRecord([]byte("second"))
-	require.NoError(t, err)
-	require.Equal(t, first+1, second)
+	first := writer.write(t, 0, 44, 'f')
+	second := writer.write(t, 0, 48, 's')
 
-	reader := openReader(t, object, 0)
+	reader := openReader(t, ring, 0)
 
 	records := reader.Read(1024)
-	require.Len(t, records, 2)
-	require.Equal(t, first, records[0].Seqno)
-	require.Equal(t, second, records[1].Seqno)
+	requirePackets(t, records, first, second)
+	require.Equal(t, records[0].Seqno+1, records[1].Seqno)
 	for _, rec := range records {
 		require.Equal(t, len(rec.Bytes), cap(rec.Bytes), "a payload must have no spare capacity")
 	}
+	secondPayload := slices.Clone(records[1].Bytes)
 
 	// Both payloads share one block. This append would fit in the space of
 	// the second payload if the first one had spare capacity, so it would
-	// overwrite "second" in place.
+	// overwrite the second payload in place.
 	_ = append(records[0].Bytes, []byte("XXXXXX")...)
 
-	require.Equal(t, []byte("first"), records[0].Bytes)
-	require.Equal(t, []byte("second"), records[1].Bytes)
+	require.Equal(t, first, pdumptest.Packet(t, records[0].Bytes))
+	require.Equal(t, secondPayload, records[1].Bytes)
 }
 
 // Test_Reader_Read_EvictionBetweenReadsDropsCarriedPartial verifies that an
 // eviction between two reads drops the partly read record.
 func Test_Reader_Read_EvictionBetweenReadsDropsCarriedPartial(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "evict-between", 64)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "evict-between", 128)
 
-	// A 24-byte record of frame-size words. Stale bytes would parse as
-	// valid records and not fail the length check.
-	_, err := writer.WriteRecord(repeatedFrameSizePayload(16))
-	require.NoError(t, err)
+	writer.write(t, 0, 60, 's')
 
-	reader := openReader(t, object, 0)
+	reader := openReader(t, ring, 0)
 	require.Empty(t, reader.Read(12), "a partial record must stay buffered")
 
-	// 48 bytes do not fit in the 40 free bytes. So this write evicts the
+	// 72 bytes do not fit in the 68 free bytes. So this write evicts the
 	// partly read record before the next read.
-	payload := repeatedFrameSizePayload(40)
-	seqno, err := writer.WriteRecord(payload)
-	require.NoError(t, err)
+	packet := writer.write(t, 0, 72, 'e')
 
 	records := reader.Read(1024)
 	require.Len(t, records, 1, "only the record written after the eviction may be returned")
-	require.Equal(t, seqno, records[0].Seqno)
-	require.Equal(t, payload, records[0].Bytes)
+	require.Equal(t, uint32(1), records[0].Seqno)
+	requirePackets(t, records, packet)
 }
 
 // Test_Reader_Read_ConsecutiveRecordsReportNoLoss verifies that records read
 // without any eviction, whole or carried over between reads, all report no
 // lost records.
 func Test_Reader_Read_ConsecutiveRecordsReportNoLoss(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "no-loss", 256)
-	writer := newWriter(t, object, 0)
-	reader := openReader(t, object, 0)
+	ring, writer := newRing(t, 1, "no-loss", 256)
+	reader := openReader(t, ring, 0)
 
-	var records []cring.Record
-	for _, payload := range []string{"one", "two", "three"} {
-		_, err := writer.WriteRecord([]byte(payload))
-		require.NoError(t, err)
+	var records []ringshm.Record
+	for fill := range byte(3) {
+		writer.write(t, 0, 44, fill)
 	}
 	// Small reads split records across calls.
 	for reader.HasMore() {
 		records = append(records, reader.Read(6)...)
 	}
-	for _, payload := range []string{"four", "five"} {
-		_, err := writer.WriteRecord([]byte(payload))
-		require.NoError(t, err)
+	for fill := range byte(2) {
+		writer.write(t, 0, 44, fill)
 	}
 	records = append(records, reader.Read(1024)...)
 
@@ -570,23 +551,19 @@ func Test_Reader_Read_ConsecutiveRecordsReportNoLoss(t *testing.T) {
 // reader returns reports no loss, even when the writer numbered records
 // before it that the reader never saw.
 func Test_Reader_Read_FirstRecordReportsNoLoss(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "first-record", 256)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "first-record", 256)
 
 	for range 3 {
-		_, err := writer.WriteRecord([]byte("history"))
-		require.NoError(t, err)
+		writer.write(t, 0, 44, 'h')
 	}
-	reader, err := cring.NewReaderFromTail(0, object.Capacity(), source(t, object, 0))
+	reader, err := ringshm.NewReaderFromTail(0, ring.Capacity(), source(t, ring, 0))
 	require.NoError(t, err)
 
-	seqno, err := writer.WriteRecord([]byte("first"))
-	require.NoError(t, err)
-	require.Equal(t, uint32(3), seqno)
+	writer.write(t, 0, 44, 'f')
 
 	records := reader.Read(1024)
 	require.Len(t, records, 1)
+	require.Equal(t, uint32(3), records[0].Seqno)
 	require.Zero(t, records[0].Lost)
 }
 
@@ -597,21 +574,17 @@ func Test_Reader_Read_FirstRecordReportsNoLoss(t *testing.T) {
 // Every record written after the last read is either returned or counted
 // as lost, never both, and at least one is lost.
 func Test_Reader_Read_OverwriteCountsEvictedRecords(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "overwrite-loss", 64)
-	writer := newWriter(t, object, 0)
-	reader := openReader(t, object, 0)
+	ring, writer := newRing(t, 1, "overwrite-loss", 128)
+	reader := openReader(t, ring, 0)
 
-	_, err := writer.WriteRecord([]byte("AAAAAAAA"))
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 'a')
 	require.Len(t, reader.Read(1024), 1)
 
-	// Each record takes 16 bytes, so the 64-byte ring holds at most four
+	// Each record takes 44 bytes, so the 128-byte ring holds at most two
 	// of the six written here.
 	const written = 6
 	for range written {
-		_, err = writer.WriteRecord([]byte("BBBBBBBB"))
-		require.NoError(t, err)
+		writer.write(t, 0, 44, 'b')
 	}
 
 	records := reader.Read(1024)
@@ -627,70 +600,73 @@ func Test_Reader_Read_OverwriteCountsEvictedRecords(t *testing.T) {
 // records a corrupt frame makes the reader skip are counted on the next
 // returned record.
 func Test_Reader_Read_CorruptFrameCountsSkippedRecords(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "corrupt-loss", 128)
-	writer := newWriter(t, object, 0)
-	reader := openReader(t, object, 0)
+	ring, writer := newRing(t, 1, "corrupt-loss", 256)
+	reader := openReader(t, ring, 0)
 
-	// "good-one" makes a 16-byte record, so the next one starts at
-	// offset 16.
-	_, err := writer.WriteRecord([]byte("good-one"))
-	require.NoError(t, err)
+	// Each record takes 44 bytes, so the second one starts at offset 44.
+	writer.write(t, 0, 44, 'g')
 	require.Len(t, reader.Read(1024), 1)
 
-	_, err = writer.WriteRecord([]byte("bad-frame"))
-	require.NoError(t, err)
-	writer.CorruptTotalLen(16, 0xffffffff)
-	_, err = writer.WriteRecord([]byte("skipped"))
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 'b')
+	corrupt(ring, 0, 44, 0xffffffff)
+	writer.write(t, 0, 44, 's')
 	require.Empty(t, reader.Read(1024))
 
-	_, err = writer.WriteRecord([]byte("after"))
-	require.NoError(t, err)
+	after := writer.write(t, 0, 44, 'a')
 
 	records := reader.Read(1024)
-	require.Len(t, records, 1)
-	require.Equal(t, []byte("after"), records[0].Bytes)
+	requirePackets(t, records, after)
 	require.Equal(t, uint32(2), records[0].Lost, "the corrupt record and the one behind it are lost")
+}
+
+// mallocs returns the heap allocations the function made, counted as the
+// testing package counts them: on one processor, from the runtime's
+// statistics.
+func mallocs(fn func()) uint64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.Mallocs - before.Mallocs
 }
 
 // Test_Reader_Read_SteadyStateAllocatesOnlyReturnedRecords verifies that a
 // read after warm-up allocates only for the records it returns.
+//
+// Each cycle writes one 64-byte record, then reads it in four 16-byte
+// reads, and only the last one completes it. The writes go through the
+// dataplane helper, so only the reads are counted.
 func Test_Reader_Read_SteadyStateAllocatesOnlyReturnedRecords(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "allocs", 4096)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "allocs", 4096)
 
-	reader := openReader(t, object, 0)
+	reader := openReader(t, ring, 0)
 
-	// 56 payload bytes make a 64-byte record. Four reads of 16 bytes get
-	// it, and only the last one completes it.
-	payload := make([]byte, 56)
-	cycle := func() int {
-		_, _ = writer.WriteRecord(payload)
+	reads := func() int {
 		returned := 0
 		for range 4 {
 			returned += len(reader.Read(16))
 		}
 		return returned
 	}
-	require.Equal(t, 1, cycle(), "warm-up must return the record")
+	writer.write(t, 0, 64, 'w')
+	require.Equal(t, 1, reads(), "warm-up must return the record")
 
+	const cycles = 100
 	returned := 0
-	allocs := testing.AllocsPerRun(100, func() {
-		returned += cycle()
-	})
-	require.Equal(t, 101, returned, "every cycle must return exactly one record")
+	var allocs uint64
+	for range cycles {
+		writer.write(t, 0, 64, 'w')
+		allocs += mallocs(func() { returned += reads() })
+	}
+	require.Equal(t, cycles, returned, "every cycle must return exactly one record")
 	// The call that completes the record allocates one record slice and
 	// one payload block.
-	require.LessOrEqual(t, allocs, 2.0)
+	require.LessOrEqual(t, float64(allocs)/cycles, 2.0)
 
-	_, err := writer.WriteRecord(payload)
-	require.NoError(t, err)
+	writer.write(t, 0, 64, 'w')
 	partialReturned := 0
-	partial := testing.AllocsPerRun(1, func() {
-		partialReturned += len(reader.Read(8))
-	})
+	partial := mallocs(func() { partialReturned += len(reader.Read(8)) })
 	require.Zero(t, partialReturned, "a partial read must not return a record")
 	require.Zero(t, partial, "a call completing no record must not allocate")
 }
@@ -698,10 +674,10 @@ func Test_Reader_Read_SteadyStateAllocatesOnlyReturnedRecords(t *testing.T) {
 // Test_Reader_NewReader_RejectsCapacityBelowFrame verifies that a reader is
 // refused when the capacity cannot hold even one record frame.
 func Test_Reader_NewReader_RejectsCapacityBelowFrame(t *testing.T) {
-	_, err := cring.NewReader(0, cring.RecordFrameSize-1, nil)
+	_, err := ringshm.NewReader(0, ringshm.RecordFrameSize-1, nil)
 	require.Error(t, err)
 
-	_, err = cring.NewReader(0, cring.RecordFrameSize, nil)
+	_, err = ringshm.NewReader(0, ringshm.RecordFrameSize, nil)
 	require.NoError(t, err)
 }
 
@@ -710,34 +686,64 @@ func Test_Reader_NewReader_RejectsCapacityBelowFrame(t *testing.T) {
 // does see one committed after, while NewReader keeps seeing the whole
 // history.
 func Test_Reader_NewReaderFromTail_SkipsRecordsWrittenBeforeIt(t *testing.T) {
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "from-tail", 64)
-	writer := newWriter(t, object, 0)
+	ring, writer := newRing(t, 1, "from-tail", 128)
 
-	before := []byte("before")
-	_, err := writer.WriteRecord(before)
-	require.NoError(t, err)
+	writer.write(t, 0, 44, 'b')
 
-	src := source(t, object, 0)
-	tailReader, err := cring.NewReaderFromTail(0, object.Capacity(), src)
+	src := source(t, ring, 0)
+	tailReader, err := ringshm.NewReaderFromTail(0, ring.Capacity(), src)
 	require.NoError(t, err)
-	fromStartReader, err := cring.NewReader(0, object.Capacity(), src)
+	fromStartReader, err := ringshm.NewReader(0, ring.Capacity(), src)
 	require.NoError(t, err)
 
 	require.Empty(t, tailReader.Read(1024), "a tail reader must not see a record written before it")
 	require.Len(t, fromStartReader.Read(1024), 1, "NewReader must still see the ring's history")
 
-	after := []byte("after")
-	_, err = writer.WriteRecord(after)
-	require.NoError(t, err)
+	after := writer.write(t, 0, 44, 'a')
 
-	records := tailReader.Read(1024)
-	require.Len(t, records, 1)
-	require.Equal(t, after, records[0].Bytes)
+	requirePackets(t, tailReader.Read(1024), after)
+}
+
+// stressFrames is how many frames each round of the stress writer captures.
+const stressFrames = 32
+
+// stressFrame returns the stress writer's frame of the id: its size and
+// the bytes behind its header follow from the id, which the frame carries
+// first.
+func stressFrame(t testing.TB, id uint32) []byte {
+	frame := pdumptest.Frame(t, pdumptest.MinFrameSize+int(id%241), 0)
+	binary.LittleEndian.PutUint32(frame[14:], id)
+	for idx := 18; idx < len(frame); idx++ {
+		frame[idx] = byte(id*7 + uint32(idx))
+	}
+	return frame
+}
+
+// stressRecordValid reports whether a record's payload is a whole stress
+// frame, captured whole, as stressFrame builds it.
+func stressRecordValid(payload []byte) bool {
+	if len(payload) < int(pdumpshm.RecordHdrSize)+18 || binary.LittleEndian.Uint32(payload) != pdumpshm.RecordMagic {
+		return false
+	}
+	packet := payload[pdumpshm.RecordHdrSize:]
+	if binary.LittleEndian.Uint32(payload[4:8]) != uint32(len(packet)) {
+		return false
+	}
+	id := binary.LittleEndian.Uint32(packet[14:])
+	if len(packet) != pdumptest.MinFrameSize+int(id%241) {
+		return false
+	}
+	for idx := 18; idx < len(packet); idx++ {
+		if packet[idx] != byte(id*7+uint32(idx)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Test_Reader_Stress_ConcurrentWriterNeverTears verifies that the reader
-// never returns a torn record while the C writer overwrites at full speed.
+// never returns a torn record while the dataplane's writer overwrites the
+// ring in another process.
 //
 // The ring is small, so it stays full and the writer evicts all the time.
 // Every record from the first one returned on is either returned or
@@ -747,28 +753,42 @@ func Test_Reader_Stress_ConcurrentWriterNeverTears(t *testing.T) {
 		t.Skip("the concurrent stress is skipped in short mode")
 	}
 	const (
-		records  = 1 << 22
+		rounds   = 8192
 		capacity = 4096
 	)
 
-	agent := newTestAgent(t, 1)
-	object := newRingObject(t, agent, "stress", capacity)
-	writer := newWriter(t, object, 0)
-	reader := openReader(t, object, 0)
+	ring, writer := newRing(t, 1, "stress", capacity)
+	writer.capture.Link("stress", pdumpshm.DefaultSnaplen)
+	reader := openReader(t, ring, 0)
+	batches := make([][][]byte, rounds)
+	for round := range batches {
+		for idx := range stressFrames {
+			batches[round] = append(batches[round], stressFrame(t, uint32(round*stressFrames+idx)))
+		}
+	}
 
-	stress, err := writer.StartStress(records)
-	require.NoError(t, err)
+	var done atomic.Bool
+	var group errgroup.Group
+	group.Go(func() error {
+		defer done.Store(true)
+		for _, frames := range batches {
+			if _, err := writer.capture.Round(0, 0, frames...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 
 	var returned, torn, lost uint64
 	var firstSeqno uint32
-	check := func(records []cring.Record) {
+	check := func(records []ringshm.Record) {
 		for _, rec := range records {
 			if returned == 0 {
 				firstSeqno = rec.Seqno
 			}
 			returned++
 			lost += uint64(rec.Lost)
-			if !ringtest.StressRecordValid(rec.Seqno, rec.Bytes) {
+			if !stressRecordValid(rec.Bytes) {
 				torn++
 				if torn <= 10 {
 					t.Logf("torn record: seqno=%d len=%d", rec.Seqno, len(rec.Bytes))
@@ -777,17 +797,17 @@ func Test_Reader_Stress_ConcurrentWriterNeverTears(t *testing.T) {
 		}
 	}
 	for {
-		done := stress.Done()
+		finished := done.Load()
 		check(reader.Read(capacity))
-		if done && !reader.HasMore() {
+		if finished && !reader.HasMore() {
 			break
 		}
 	}
-	written := stress.Written()
-	stress.Wait()
+	require.NoError(t, group.Wait())
+	written := uint64(ring.Workers()[0].Local.NextSeqno)
 
 	t.Logf("written=%d returned=%d lost=%d torn=%d", written, returned, lost, torn)
-	require.Equal(t, uint64(records), written, "the writer must commit every record")
+	require.Equal(t, uint64(rounds*stressFrames), written, "the writer must commit every record")
 	require.NotZero(t, returned, "the reader must keep up with some records")
 	require.Zero(t, torn, "no torn record may ever be returned")
 	require.Equal(t, written-uint64(firstSeqno), returned+lost,
@@ -803,6 +823,10 @@ const benchReadBudget = 512 << 10
 // benchRingCapacity is the ring size in the benchmarks, pdump's minimum.
 const benchRingCapacity = 1 << 20
 
+// benchRoundFrames is how many frames one round of a pass captures, well
+// within the helper's packet buffers.
+const benchRoundFrames = 256
+
 // benchRecordSizes are the record lengths in the benchmarks, frame
 // included.
 var benchRecordSizes = []uint32{64, 1500}
@@ -813,10 +837,10 @@ type readerBenchStats struct {
 	bytes   uint64
 }
 
-func (m *readerBenchStats) add(records []cring.Record) {
+func (m *readerBenchStats) add(records []ringshm.Record) {
 	m.records += uint64(len(records))
 	for _, rec := range records {
-		m.bytes += uint64(cring.RecordFrameSize) + uint64(len(rec.Bytes))
+		m.bytes += uint64(ringshm.RecordFrameSize) + uint64(len(rec.Bytes))
 	}
 }
 
@@ -843,21 +867,20 @@ func (m *readerBenchStats) report(b *testing.B) {
 func Benchmark_Reader_Read_Prefilled(b *testing.B) {
 	for _, size := range benchRecordSizes {
 		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
-			agent := newTestAgent(b, 1)
-			object := newRingObject(b, agent, "bench", benchRingCapacity)
-			writer := newWriter(b, object, 0)
-			reader := openReader(b, object, 0)
+			ring, writer := newRing(b, 1, "bench", benchRingCapacity)
+			reader := openReader(b, ring, 0)
 
-			payload := make([]byte, size-cring.RecordFrameSize)
+			captured := size - pdumptest.RecordOverhead
+			writer.capture.Link("bench", captured)
+			frame := pdumptest.Frame(b, max(int(captured), pdumptest.MinFrameSize), 'b')
 			perPass := benchRingCapacity / ((size + 3) &^ 3)
+			frames := slices.Repeat([][]byte{frame}, benchRoundFrames)
 
 			var stats readerBenchStats
 			for b.Loop() {
 				b.StopTimer()
-				for range perPass {
-					if _, err := writer.WriteRecord(payload); err != nil {
-						b.Fatal(err)
-					}
+				for written := uint32(0); written < perPass; written += benchRoundFrames {
+					writer.capture.Write(0, frames[:min(benchRoundFrames, perPass-written)]...)
 				}
 				b.StartTimer()
 
@@ -905,11 +928,11 @@ func (m *memSource) CopyRange(dst []byte, start, size uint64) {
 func emptyRecords(seqnos ...uint32) *memSource {
 	src := &memSource{data: make([]byte, 64)}
 	for idx, seqno := range seqnos {
-		offset := idx * int(cring.RecordFrameSize)
-		binary.LittleEndian.PutUint32(src.data[offset:], cring.RecordFrameSize)
+		offset := idx * int(ringshm.RecordFrameSize)
+		binary.LittleEndian.PutUint32(src.data[offset:], ringshm.RecordFrameSize)
 		binary.LittleEndian.PutUint32(src.data[offset+4:], seqno)
 	}
-	src.write = uint64(len(seqnos)) * uint64(cring.RecordFrameSize)
+	src.write = uint64(len(seqnos)) * uint64(ringshm.RecordFrameSize)
 	return src
 }
 
@@ -935,7 +958,7 @@ func Test_Reader_Read_LostAcrossSeqnoWrap(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			reader, err := cring.NewReader(0, 64, emptyRecords(tc.seqnos...))
+			reader, err := ringshm.NewReader(0, 64, emptyRecords(tc.seqnos...))
 			require.NoError(t, err)
 
 			records := reader.Read(1024)
@@ -962,7 +985,7 @@ func fuzzFrames(capacity, offset uint32, lengths ...uint32) []byte {
 		for idx, b := range frame {
 			ring[(offset+uint32(idx))&(capacity-1)] = b
 		}
-		offset += (max(length, cring.RecordFrameSize) + 3) &^ 3
+		offset += (max(length, ringshm.RecordFrameSize) + 3) &^ 3
 	}
 	return ring
 }
@@ -1005,7 +1028,7 @@ func Fuzz_Reader_Read(f *testing.F) {
 		capacity := uint32(8) << (capShift % 10)
 		src := &memSource{data: make([]byte, capacity)}
 		copy(src.data, ring)
-		reader, err := cring.NewReader(worker, capacity, src)
+		reader, err := ringshm.NewReader(worker, capacity, src)
 		require.NoError(t, err)
 
 		// The step cap bounds the run; each read is linear in its budget.
@@ -1030,9 +1053,9 @@ func Fuzz_Reader_Read(f *testing.F) {
 			}
 			for _, rec := range records {
 				require.Equal(t, uint16(worker), rec.Worker)
-				require.LessOrEqual(t, uint64(len(rec.Bytes))+uint64(cring.RecordFrameSize), uint64(capacity))
+				require.LessOrEqual(t, uint64(len(rec.Bytes))+uint64(ringshm.RecordFrameSize), uint64(capacity))
 				require.Equal(t, len(rec.Bytes), cap(rec.Bytes))
-				returned += uint64(len(rec.Bytes)) + uint64(cring.RecordFrameSize)
+				returned += uint64(len(rec.Bytes)) + uint64(ringshm.RecordFrameSize)
 			}
 			require.LessOrEqual(t, returned, copied, "records claim more bytes than were copied")
 		}

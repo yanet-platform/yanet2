@@ -1,4 +1,12 @@
-pdump_dataplane_inc = include_directories('../dataplane')
+# The capture filter compiler: libpcap's compiler, DPDK's converter from
+# classic BPF and DPDK's verifier, over stand-ins of the EAL parts they
+# call, for the control plane's cgo package.
+
+# DPDK builds its converter only when it finds the system's libpcap, and
+# swaps in a stub that refuses every filter otherwise.
+if not libdpdk.get_variable('dpdk_conf').has('RTE_HAS_LIBPCAP')
+  error('pdump\'s filter compiler needs DPDK\'s converter: install the libpcap headers (libpcap-dev) and set up the build again')
+endif
 
 # Static libpcap from subprojects/libpcap submodule (built via Meson's CMake module).
 cmake = import('cmake')
@@ -26,25 +34,9 @@ libpcap_project = cmake.subproject('libpcap', options: pcap_opts)
 libpcap_dep = libpcap_project.dependency('pcap_static')
 lib_pcap_static = libpcap_project.target('pcap_static')
 
-cp_dependencies = [
-  lib_common_dep,
-  lib_errors_dep,
-  lib_config_cp_dep,
-  lib_agent_cp_dep,
-  lib_counters_dep,
-  libdpdk_inc_dep,
-  libpcap_dep,
-]
-api_sources = files('controlplane.c', 'cleanup.c')
-
-lib_pdump_cp = static_library(
-  'pdump_cp',
-  api_sources,
-  dependencies: cp_dependencies,
-  include_directories: pdump_dataplane_inc,
+lib_pdump_bpf = static_library(
+  'pdump_bpf',
+  files('compile.c'),
+  dependencies: [libdpdk_inc_dep, libpcap_dep],
   install: false,
-)
-lib_pdump_cp_dep = declare_dependency(
-  link_with: lib_pdump_cp,
-  dependencies: cp_dependencies,
 )

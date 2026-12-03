@@ -17,7 +17,6 @@ struct ebpf_insn;
 struct pdump_module_config {
 	struct cp_module cp_module;
 
-	char *filter;
 	// The compiled filter: eBPF instructions in DPDK's encoding.
 	//
 	// The dataplane wraps them in its own interpreter descriptor per
