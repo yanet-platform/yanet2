@@ -191,11 +191,17 @@ impl<'p, O: Object, E: AsObjectLink<O>> ObjectSlice<'p, O, E> {
     #[inline]
     pub fn new<M: Module>(entries: &'p ShmSlice<E>, cx: &CommitCx<'p, M>) -> Self {
         let entries = entries.as_slice(cx);
-        let link = entries.first().map_or(0, link_offset);
-        assert!(
-            entries.iter().all(|entry| link_offset(entry) == link),
-            "entries hold their object links at different places"
-        );
+        let link = match entries.split_first() {
+            Some((first, rest)) => {
+                let link = link_offset(first);
+                assert!(
+                    rest.iter().all(|entry| link_offset(entry) == link),
+                    "entries hold their object links at different places"
+                );
+                link
+            }
+            None => 0,
+        };
         Self {
             entries,
             link,
@@ -301,10 +307,15 @@ unsafe impl<'p, O: Object, E: AsObjectLink<O>> Open for ObjectSlice<'p, O, E> {
 /// commit proved that no two of the objects' values, nor any block they lend,
 /// overlap.
 ///
-/// The configuration it gives lives for the view: a call that takes the
-/// configuration with the call's lifetime, such as an object's
-/// [`ObjectLink::get`] or a counter's add, reads the entry from the module's
-/// configuration instead.
+/// The object's configuration it gives lives for the view, not for the
+/// call's invocation: its plain fields are read in place, but a relative
+/// field resolves only through a configuration of the invocation's lifetime,
+/// as [`ShmSlice::as_slice`] or [`ShmBox::get`](yanet_shm::rel::ShmBox::get)
+/// takes it. That configuration, like anything else that takes a module's
+/// entry with the invocation's lifetime, such as a counter's add, comes from
+/// the entry itself, read from the module's slice with
+/// [`ShmSlice::as_slice`]: the entry's [`ObjectLink::get`] gives the object's
+/// configuration of that lifetime.
 ///
 /// The opened value of one object is given once at a time:
 ///
@@ -367,7 +378,10 @@ impl<'cx, O: Object, E: AsObjectLink<O>> ObjectsMut<'cx, O, E> {
     /// The configuration and the opened prepared value of each object, in
     /// the entries' order, all alive at once.
     #[inline]
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&'cx O::Config, <O::Prepared<'cx> as Open>::Opened<'_>)> {
+    pub fn iter_mut(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = (&'cx O::Config, <O::Prepared<'cx> as Open>::Opened<'_>)> + DoubleEndedIterator
+    {
         let Self { entries, link, links, .. } = *self;
         // SAFETY: each entry of the view once, under its mutable borrow; the
         // commit found the slice's claims, every object's prepared value and

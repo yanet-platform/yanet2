@@ -264,8 +264,8 @@ open_tuple!(A, B, C, D, E, F);
 ///
 /// Runs once per commit, on the assigner thread, over the handles the value
 /// claims, as [`check_claims_with`] with a buffer of 512 claims, 8 KiB of the
-/// thread's stack: in time `O(C log C)` for `C` claims up to the buffer, and
-/// beyond in a counting walk and `⌈C / 512⌉` passes, each walking every claim.
+/// thread's stack: in one walk and time `O(C log C)` for `C` claims up to the
+/// buffer, and beyond in `⌈C / 512⌉` passes, each walking every claim.
 /// Blocks of no bytes never overlap. Ends saturate at the end of the address
 /// space, where two blocks of one start are refused; no shared-memory address
 /// reaches it.
@@ -280,30 +280,16 @@ pub fn check_claims(value: &(impl Open + ?Sized)) -> Result<(), ClaimOverlap> {
 /// The commit's check of a prepared value's claims, with a buffer of `K`
 /// claims on the stack and no other memory.
 ///
-/// Claims that fit the buffer are sorted by address once and compared with
-/// their neighbours. More take passes over the claims, each keeping the `K`
-/// lowest blocks past the previous pass's in a heap, a walk of every claim
-/// per `K` of them. Disjoint blocks of some bytes start at distinct
-/// addresses, so two claims at one address overlap, and a block of a pass
-/// overlaps the previous pass's when it starts before that pass's last block
-/// ends.
+/// A pass walks every claim and keeps the blocks past the previous pass's in
+/// the buffer, then sorts them by address and compares each with its
+/// neighbour. Claims that fit the buffer take one pass. More take a pass per
+/// `K` of them: once the buffer fills, it becomes a heap that keeps the `K`
+/// lowest blocks. Disjoint blocks of some bytes start at distinct addresses,
+/// so two claims at one address overlap, and a block of a pass overlaps the
+/// previous pass's when it starts before that pass's last block ends.
 pub fn check_claims_with<const K: usize>(value: &(impl Open + ?Sized)) -> Result<(), ClaimOverlap> {
     const { assert!(K > 0, "a buffer of no claims") };
     let mut blocks = [(0, 0); K];
-    let mut count = 0;
-    value.claims(&mut |start, len| {
-        if len == 0 {
-            return;
-        }
-        if let Some(block) = blocks.get_mut(count) {
-            *block = (start, start.saturating_add(len));
-        }
-        count += 1;
-    });
-    if count <= K {
-        return disjoint(&mut blocks[..count]);
-    }
-
     // The start and end of the last block of the previous pass.
     let mut last: Option<(usize, usize)> = None;
     loop {
@@ -326,17 +312,23 @@ pub fn check_claims_with<const K: usize>(value: &(impl Open + ?Sized)) -> Result
             let block = (start, start.saturating_add(size));
             if len < K {
                 blocks[len] = block;
-                sift_up(&mut blocks[..=len]);
                 len += 1;
                 return;
             }
-            more = true;
+            if !more {
+                // The buffer is full: from here on it keeps the lowest
+                // blocks, the highest start first.
+                more = true;
+                for index in (0..K / 2).rev() {
+                    sift_down(&mut blocks, index);
+                }
+            }
             let highest = blocks[0].0;
             if start > highest {
                 return;
             }
             blocks[0] = block;
-            sift_down(&mut blocks);
+            sift_down(&mut blocks, 0);
             // A second block at the evicted start, the new one or one kept,
             // which the next pass would skip.
             overlap = blocks[0].0 == highest;
@@ -362,23 +354,9 @@ fn disjoint(blocks: &mut [(usize, usize)]) -> Result<(), ClaimOverlap> {
     if overlap { Err(ClaimOverlap) } else { Ok(()) }
 }
 
-/// Restores a heap of blocks, highest start first, after one was added last.
-fn sift_up(heap: &mut [(usize, usize)]) {
-    let mut index = heap.len() - 1;
-    while index > 0 {
-        let parent = (index - 1) / 2;
-        if heap[parent].0 >= heap[index].0 {
-            return;
-        }
-        heap.swap(parent, index);
-        index = parent;
-    }
-}
-
-/// Restores a heap of blocks, highest start first, after its first was
-/// replaced.
-fn sift_down(heap: &mut [(usize, usize)]) {
-    let mut index = 0;
+/// Restores a heap of blocks, highest start first, below the block at the
+/// index, whose children are heaps.
+fn sift_down(heap: &mut [(usize, usize)], mut index: usize) {
     loop {
         let mut highest = index;
         for child in [2 * index + 1, 2 * index + 2] {
@@ -495,6 +473,41 @@ mod tests {
         let mut blocks = touching();
         // The fourth lowest start once more, seen before the pass keeps any.
         blocks.insert(0, (0x1000 + 3 * 16, 16));
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_lowest_block_first_past_the_buffer_accepted() {
+        let mut blocks = touching()[1..5].to_vec();
+        blocks.push(touching()[0]);
+
+        assert_matches!(passes(blocks), Ok(()));
+    }
+
+    #[test]
+    fn test_check_claims_with_first_claim_past_the_buffer_on_the_highest_refused() {
+        let mut blocks = touching()[..4].to_vec();
+        // Inside the fourth block, the highest of the full buffer.
+        blocks.push((0x1000 + 3 * 16 + 8, 4));
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_duplicate_starts_of_the_buffer_evicted_refused() {
+        // The two highest of the full buffer start at one address, and a
+        // lower block evicts one of them.
+        let blocks = vec![(0x1030, 8), (0x1000, 16), (0x1030, 16), (0x1010, 16), (0x1020, 16)];
+
+        assert_matches!(passes(blocks), Err(ClaimOverlap));
+    }
+
+    #[test]
+    fn test_check_claims_with_duplicate_starts_of_the_buffer_kept_refused() {
+        // The two lowest of the full buffer start at one address, and the
+        // heap keeps both past a lower block evicting the highest.
+        let blocks = vec![(0x1000, 8), (0x1000, 16), (0x1020, 16), (0x1030, 16), (0x1010, 16)];
 
         assert_matches!(passes(blocks), Err(ClaimOverlap));
     }
