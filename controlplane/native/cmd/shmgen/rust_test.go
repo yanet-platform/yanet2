@@ -157,6 +157,49 @@ func Test_Rust_EnumValues(t *testing.T) {
 	require.Regexp(t, `UnsignedHigh\s+Unsigned\s+= 9223372036854775809`, string(source))
 }
 
+// Test_Rust_StaticConstants verifies that the fields of a static named as
+// constants become typed constants of their names and values, strings
+// read through their relocated pointers.
+func Test_Rust_StaticConstants(t *testing.T) {
+	options := fixtureOptions(t, buildRustFixture(t))
+	options.Language = "rust"
+	options.Constants = []string{"rust_fixture::CONSTANTS"}
+	require.NoError(t, run(options, nil))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`Name\s+string\s+= "fixture"`,
+		`Empty\s+string\s+= ""`,
+		`Small\s+uint8\s+= 0x7\s+// 7\n`,
+		`Wide\s+uint64\s+= 0xffffffffffffffff`,
+		`Negative\s+int32\s+= -5\n`,
+		`Index\s+uint64\s+= 0x2a\s+// 42\n`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_RejectsStaticConstants verifies that a static whose fields no
+// Go constant holds, or one given a Go name, fails generation.
+func Test_Rust_RejectsStaticConstants(t *testing.T) {
+	for _, tc := range []struct {
+		name, constants string
+		want            error
+	}{
+		{"field of no constant type", "rust_fixture::FLAGS", errUnsupportedStorage},
+		{"static given a go name", "rust_fixture::CONSTANTS=Constants", errInvalidRootName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, buildRustFixture(t))
+			options.Language = "rust"
+			options.Constants = []string{tc.constants}
+			require.ErrorIs(t, run(options, nil), tc.want)
+			require.NoFileExists(t, options.Output)
+		})
+	}
+}
+
 // Test_Rust_TaggedEnum verifies that payload variants use compiler offsets
 // and accessors refuse the inactive alternative.
 func Test_Rust_TaggedEnum(t *testing.T) {

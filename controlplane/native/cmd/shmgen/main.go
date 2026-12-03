@@ -13,7 +13,8 @@
 //
 // The enumerators of the enumerations named as constants become typed
 // unsigned Go constants as wide as their enumeration, so values the headers
-// define come from the same compilation as the views.
+// define come from the same compilation as the views. A Rust static named
+// as constants gives one constant per field of its structure.
 //
 // A structure named as external is one another package already has a view
 // of: fields of its type take that view, named after the last element of
@@ -62,7 +63,7 @@ func main() {
 	relatives := flag.String("relative", "",
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
-		"comma-separated enums whose enumerators become typed unsigned constants")
+		"comma-separated enums whose enumerators become typed constants, or Rust statics whose fields do")
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
@@ -125,7 +126,7 @@ type options struct {
 	// relative while their elements stay absolute.
 	Relatives map[string]bool
 	// Constants holds the enumerations whose enumerators become typed
-	// constants.
+	// constants, and the Rust statics whose fields do.
 	Constants []string
 	// Externs maps each type another package has a view of to that view.
 	Externs map[string]externView
@@ -272,7 +273,7 @@ func run(options options, roots []string) error {
 	case "", "c":
 		input, err = newCFrontend(data, file.ByteOrder, options)
 	case "rust":
-		input, err = newRustFrontend(data, options)
+		input, err = newRustFrontend(file, data, options)
 	default:
 		return fmt.Errorf("unsupported language %q", options.Language)
 	}

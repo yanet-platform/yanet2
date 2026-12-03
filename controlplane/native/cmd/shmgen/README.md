@@ -37,8 +37,8 @@ A module owns a small executable that retains its configuration roots:
 
 ```rust
 use core::{hint::black_box, ptr};
-use my_module::{Config, Mailbox, Mode, Runtime};
-use yanet_sdk::ShmLayout;
+use my_module::{Config, Mailbox, MyModule, NO_SLOT, Runtime};
+use yanet_sdk::{Module, ShmLayout};
 
 #[derive(ShmLayout)]
 #[repr(C)]
@@ -48,18 +48,27 @@ struct ShmRoots {
     mailbox: Mailbox,
 }
 
-type LayoutRoots = (ShmRoots, Mode);
+#[repr(C)]
+pub struct Constants {
+    module_type: &'static str,
+    no_slot: u32,
+}
+
+pub static CONSTANTS: Constants = Constants {
+    module_type: <MyModule as Module>::NAME,
+    no_slot: NO_SLOT,
+};
 
 fn main() {
-    black_box(ptr::null::<LayoutRoots>());
+    black_box((ptr::null::<ShmRoots>(), &CONSTANTS));
 }
 ```
 
-Keep the roots in **one tuple**. Separate identical generic functions can
-lose roots during optimization. The roots that live in shared memory are
-the fields of one `ShmLayout` struct: DWARF records no trait, so the
-derive is what refuses a type that never lives in shared memory before it
-gets a view. Enums that only carry constants (`Mode`) sit beside it.
+Keep the roots in **one structure**, retained by one `black_box` with the
+constants. Separate identical generic functions can lose roots during
+optimization. The roots that live in shared memory are the fields of one
+`ShmLayout` structure: DWARF records no trait, so the derive is what
+refuses a type that never lives in shared memory before it gets a view.
 Generation fails if a requested root is absent; this must remain a build
 check when the compiler changes.
 
@@ -78,8 +87,9 @@ shmgen -language rust \
     -package view -import example.com/module/controlplane/internal/view \
     -out controlplane/internal/view/layout_arm64.go \
     -test controlplane/internal/view/layout_arm64_test.go \
+    -constants module_layout::CONSTANTS \
     my_module::Config=Config my_module::Runtime=Runtime \
-    my_module::Mailbox=Mailbox my_module::Mode=Mode
+    my_module::Mailbox=Mailbox
 ```
 
 The generator runs on the build host and does not execute the target ELF.
@@ -96,7 +106,8 @@ The layout plugin can use the normal module export macro and this anchor:
 
 ```rust
 #[unsafe(no_mangle)]
-pub extern "C" fn module_layout_roots() -> *const LayoutRoots {
+pub extern "C" fn module_layout_roots() -> *const ShmRoots {
+    core::hint::black_box(&CONSTANTS);
     core::hint::black_box(core::ptr::null())
 }
 ```
@@ -181,11 +192,30 @@ arguments, would be taken by another type.
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.
 - Fieldless enum roots emit typed Go constants. An enum can also be named
-  through `-constants qualified::Enum=Name`. To expose module constants,
-  include a fieldless `#[repr(uN)]` enum whose discriminants reference the
-  original constants, and retain that enum in the layout tuple; without a
-  representation a one-value enum has no tag and fails generation. An enum
-  wider than eight bytes fails too, having no Go integer type.
+  through `-constants qualified::Enum=Name`; without a representation a
+  one-value enum has no tag and fails generation, and an enum wider than
+  eight bytes fails too, having no Go integer type.
+- A module's constants come from one static of a `#[repr(C)]` structure in
+  the layout target, named through `-constants qualified::STATIC`. Each
+  field becomes a Go constant of its name: an integer of its width and
+  signedness, or a `&'static str` as a `string`. shmgen reads the values
+  from the binary's data, following the relocation of each string's
+  pointer, and refuses a field of another type:
+
+  ```rust
+  #[repr(C)]
+  pub struct Constants {
+      module_type: &'static str,
+      no_slot: u32,
+  }
+
+  pub static CONSTANTS: Constants = Constants {
+      module_type: <MyModule as Module>::NAME,
+      no_slot: NO_SLOT,
+  };
+  ```
+
+  Retain the static with the roots, as the layout target above does.
 - Explicit tagged enums expose `Tag`, raw `Payload`, per-variant tag
   constants and `AsVariant` accessors. Set the tag before obtaining the
   payload view. Accessors return nil for an inactive variant. A variant's

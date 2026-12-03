@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/dwarf"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"go/token"
@@ -22,12 +23,14 @@ type rustType struct {
 
 // rustTypes indexes the Rust types of a binary's DWARF by their qualified
 // names, with what debug/dwarf's types omit: alignment, template arguments
-// and variant parts.
+// and variant parts. It indexes the statics by their qualified names too.
 type rustTypes struct {
 	Data        *dwarf.Data
 	entries     map[dwarf.Offset]*rustType
 	Definitions map[string][]dwarf.Offset
 	Metadata    map[dwarf.Type]*rustType
+	// Statics holds the entries of the statics that have an address.
+	Statics map[string][]dwarf.Offset
 }
 
 // newRustTypes walks the DWARF once, tracking the namespaces and the type
@@ -35,11 +38,13 @@ type rustTypes struct {
 func newRustTypes(data *dwarf.Data) (*rustTypes, error) {
 	m := &rustTypes{
 		Data: data, entries: map[dwarf.Offset]*rustType{},
-		Definitions: map[string][]dwarf.Offset{}, Metadata: map[dwarf.Type]*rustType{},
+		Definitions: map[string][]dwarf.Offset{}, Metadata: map[dwarf.Type]*rustType{}, Statics: map[string][]dwarf.Offset{},
 	}
 	type scope struct {
 		Namespace string
 		Owner     dwarf.Offset
+		// Function is set inside a function, whose variables are locals.
+		Function bool
 	}
 	stack := []scope{{}}
 	reader := data.Reader()
@@ -88,6 +93,16 @@ func newRustTypes(data *dwarf.Data) (*rustTypes, error) {
 			}
 			next.Owner = entry.Offset
 			next.Namespace = full
+		case dwarf.TagSubprogram, dwarf.TagInlinedSubroutine, dwarf.TagLexDwarfBlock:
+			next.Function = true
+		case dwarf.TagVariable:
+			if _, located := entry.Val(dwarf.AttrLocation).([]byte); located && name != "" && !parent.Function {
+				full := name
+				if parent.Namespace != "" {
+					full = parent.Namespace + "::" + name
+				}
+				m.Statics[full] = append(m.Statics[full], entry.Offset)
+			}
 		case dwarf.TagTemplateTypeParameter:
 			if info := m.entries[parent.Owner]; info != nil {
 				if target, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
@@ -164,7 +179,9 @@ var (
 // rustFrontend lowers the Rust types a binary's DWARF describes to the
 // storage graph.
 type rustFrontend struct {
-	types   *rustTypes
+	types *rustTypes
+	// image reads the statics whose fields are constants.
+	image   *elfImage
 	externs map[string]externView
 	lowered map[dwarf.Type]storageType
 	reached map[string]storageType
@@ -181,7 +198,7 @@ type rustFrontend struct {
 // newRustFrontend indexes the binary's Rust types. Rust takes no -local or
 // -relative: its types say what a pointer is, and an external view needs
 // a Go name, as a Rust path makes none.
-func newRustFrontend(data *dwarf.Data, options options) (*rustFrontend, error) {
+func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFrontend, error) {
 	if len(options.Locals)+len(options.Relatives) != 0 {
 		return nil, fmt.Errorf("Rust storage semantics come from types; -local and -relative are C frontend options")
 	}
@@ -195,18 +212,43 @@ func newRustFrontend(data *dwarf.Data, options options) (*rustFrontend, error) {
 		return nil, err
 	}
 	types.Prepare()
+	image, err := newElfImage(file)
+	if err != nil {
+		return nil, err
+	}
 	return &rustFrontend{
-		types: types, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
+		types: types, image: image, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
 		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
 	}, nil
 }
 
 // Load lowers the roots, checks that every definition of each type they
 // reach agrees across compilation units, and names the views.
+//
+// A name of -constants is either a fieldless enum, lowered as a root
+// whose values become typed constants, or a static, whose fields become
+// constants of their own names.
 func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
+	var enums []string
+	for _, name := range constants {
+		path, _, renamed := strings.Cut(name, "=")
+		offsets, ok := m.types.Statics[path]
+		if !ok {
+			enums = append(enums, name)
+			continue
+		}
+		if renamed {
+			return nil, fmt.Errorf("%w: the constants of static %s take the names of its fields", errInvalidRootName, path)
+		}
+		values, err := m.staticConstants(path, offsets[0])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		graph.Constants = append(graph.Constants, values...)
+	}
 	aliases := map[string]string{}
-	for _, root := range append(slices.Clone(roots), constants...) {
+	for _, root := range append(slices.Clone(roots), enums...) {
 		name, alias, renamed := strings.Cut(root, "=")
 		if renamed && (!token.IsIdentifier(alias) || !token.IsExported(alias)) {
 			return nil, fmt.Errorf("%w: %q", errInvalidRootName, alias)

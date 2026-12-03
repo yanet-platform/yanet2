@@ -138,11 +138,15 @@ type taggedType struct {
 	Variants []variant
 }
 
-// constant is a value the source defines, generated as a typed constant.
+// constant is a value the source defines, generated as a typed constant:
+// an integer of its integer type, or a string.
 type constant struct {
-	Name  string
+	Name string
+	// Type is the integer type of Value; nil for a string, whose value is
+	// Text.
 	Type  *integerType
 	Value uint64
+	Text  string
 }
 
 // typeGraph is what a frontend gives the emitter: the roots and the

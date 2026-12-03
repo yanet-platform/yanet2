@@ -130,7 +130,33 @@ struct Mirrors {
     count: u32,
 }
 
+/// The values a control plane takes as constants, one field each.
+#[repr(C)]
+pub struct Constants {
+    name: &'static str,
+    empty: &'static str,
+    small: u8,
+    wide: u64,
+    negative: i32,
+    index: usize,
+}
+pub static CONSTANTS: Constants = Constants {
+    name: "fixture",
+    empty: "",
+    small: 7,
+    wide: u64::MAX,
+    negative: -5,
+    index: 42,
+};
+/// A static with a field no Go constant holds.
+#[repr(C)]
+pub struct Flags {
+    enabled: bool,
+}
+pub static FLAGS: Flags = Flags { enabled: true };
+
 fn main() {
+    core::hint::black_box((&CONSTANTS, &FLAGS));
     core::hint::black_box(Pair { first: 7u16, second: 9u64 }.first(1u8));
     core::hint::black_box(core::ptr::null::<(
         Config,

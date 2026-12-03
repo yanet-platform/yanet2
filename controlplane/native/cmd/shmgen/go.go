@@ -21,10 +21,25 @@ type check struct {
 	Want             int64
 }
 
-// typedConstant is one value generated as a typed constant.
+// typedConstant is one value generated as a typed constant, its value as
+// a Go literal with an optional trailing comment.
 type typedConstant struct {
-	Name, Type string
-	Value      uint64
+	Name, Type, Value, Comment string
+}
+
+// newTypedConstant renders a constant: an unsigned integer in hexadecimal
+// with its decimal value beside, a signed one by its sign-extended value,
+// a string quoted.
+func newTypedConstant(value constant) typedConstant {
+	if value.Type == nil {
+		return typedConstant{Name: value.Name, Type: "string", Value: strconv.Quote(value.Text)}
+	}
+	typ := integer(value.Type.Size, value.Type.Signed)
+	if !value.Type.Signed {
+		return typedConstant{Name: value.Name, Type: typ, Value: fmt.Sprintf("%#x", value.Value), Comment: fmt.Sprintf(" // %d", value.Value)}
+	}
+	shift := 64 - 8*value.Type.Size
+	return typedConstant{Name: value.Name, Type: typ, Value: strconv.FormatInt(int64(value.Value<<shift)>>shift, 10)}
 }
 
 // view is the Go source of one generated type.
@@ -70,7 +85,7 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 			return nil, fmt.Errorf("%w: constant %s, which another generated constant takes", errNameTaken, value.Name)
 		}
 		m.constantNames[value.Name] = true
-		m.typedConstants = append(m.typedConstants, typedConstant{Name: value.Name, Type: integer(value.Type.Size, value.Type.Signed), Value: value.Value})
+		m.typedConstants = append(m.typedConstants, newTypedConstant(value))
 	}
 	for len(m.queue) > 0 {
 		typ := m.queue[0]
@@ -477,10 +492,10 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 		out.WriteString(")\n\n")
 	}
 	if len(m.typedConstants) > 0 {
-		out.WriteString("// Values the headers define, from the same compilation as the views.\n")
+		out.WriteString("// Values the source defines, from the same compilation as the views.\n")
 		out.WriteString("const (\n")
 		for _, constant := range m.typedConstants {
-			fmt.Fprintf(&out, "\t%s %s = %#x // %d\n", constant.Name, constant.Type, constant.Value, constant.Value)
+			fmt.Fprintf(&out, "\t%s %s = %s%s\n", constant.Name, constant.Type, constant.Value, constant.Comment)
 		}
 		out.WriteString(")\n\n")
 	}
@@ -552,11 +567,11 @@ func (m *goEmitter) renderTest(packageName, importPath, binary, constraint strin
 	}
 	if len(m.typedConstants) > 0 {
 		out.WriteString("\n// Test_Layout_ConstantsMatchDWARF verifies that every constant has the\n")
-		out.WriteString("// type and the value its enumerator has in the DWARF.\n")
+		out.WriteString("// type and the value the DWARF gives it.\n")
 		out.WriteString("func Test_Layout_ConstantsMatchDWARF(t *testing.T) {\n")
 		out.WriteString("\tcases := []struct {\n\t\tname string\n\t\tgot  any\n\t\twant any\n\t}{\n")
 		for _, constant := range m.typedConstants {
-			fmt.Fprintf(&out, "\t\t{%q, layout.%s, %s(%#x)},\n", constant.Name, constant.Name, constant.Type, constant.Value)
+			fmt.Fprintf(&out, "\t\t{%q, layout.%s, %s(%s)},\n", constant.Name, constant.Name, constant.Type, constant.Value)
 		}
 		out.WriteString("\t}\n\tfor _, tc := range cases {\n")
 		out.WriteString("\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\trequire.Equal(t, tc.want, tc.got)\n\t\t})\n\t}\n}\n")
