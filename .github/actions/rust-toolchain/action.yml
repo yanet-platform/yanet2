@@ -1,0 +1,19 @@
+name: Stable Rust toolchain
+description: Install the stable compiler shared by CLI, SDK and packaging jobs.
+
+inputs:
+  components:
+    description: Additional Rust components to install.
+    default: ""
+  targets:
+    description: Additional target triples to install.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      with:
+        toolchain: 1.100.0
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}

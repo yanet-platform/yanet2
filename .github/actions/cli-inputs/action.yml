@@ -33,7 +33,7 @@ runs:
         done
         # shellcheck disable=SC2086
         hash=$(git ls-files -s --error-unmatch -- Cargo.toml Cargo.lock .cargo Makefile \
-          .github/workflows/build.yml .github/actions/protoc .github/actions/cli-inputs \
+          .github/workflows/build.yml .github/actions/protoc .github/actions/cli-inputs .github/actions/rust-toolchain \
           ':(glob)**/*.proto' modules/pdump/dataplane/mode.h $members |
           sha256sum | cut -c1-40)
         echo "hash=$hash" >>"$GITHUB_OUTPUT"
