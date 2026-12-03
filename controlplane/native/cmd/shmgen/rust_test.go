@@ -204,6 +204,34 @@ func Test_Rust_StaticConstants(t *testing.T) {
 	}
 }
 
+// Test_Rust_StaticConstantAliases verifies that typedef chains preserve
+// constant values and their signedness.
+func Test_Rust_StaticConstantAliases(t *testing.T) {
+	file, err := elf.Open(buildRustFixture(t))
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := file.DWARF()
+	require.NoError(t, err)
+	frontend, err := newRustFrontend(file, data, options{})
+	require.NoError(t, err)
+	want, err := frontend.Load(nil, []string{"rust_fixture::CONSTANTS"})
+	require.NoError(t, err)
+	types, err := newRustTypes(data)
+	require.NoError(t, err)
+	offsets := types.Definitions["rust_fixture::Constants"]
+	require.NotEmpty(t, offsets)
+	for _, offset := range offsets {
+		original, err := types.Read(offset)
+		require.NoError(t, err)
+		for _, field := range original.(*dwarf.StructType).Field {
+			field.Type = &dwarf.TypedefType{Type: &dwarf.TypedefType{Type: field.Type}}
+		}
+	}
+	got, err := frontend.Load(nil, []string{"rust_fixture::CONSTANTS"})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // Test_Rust_StaticConstantsBesideThreadLocals verifies that the fixture's
 // constants lie in the addresses of its thread-local template, whose
 // zeroed part has no bytes in the image, so that the constants test reads

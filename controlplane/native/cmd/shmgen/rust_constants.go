@@ -147,7 +147,7 @@ func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]cons
 		}
 		value := constant{Name: camel(field.Name)}
 		at := address + uint64(field.ByteOffset)
-		switch fieldType := field.Type.(type) {
+		switch fieldType := unalias(field.Type).(type) {
 		case *dwarf.IntType, *dwarf.UintType:
 			_, signed := fieldType.(*dwarf.IntType)
 			value.Type = &integerType{Size: fieldType.Size(), Signed: signed}

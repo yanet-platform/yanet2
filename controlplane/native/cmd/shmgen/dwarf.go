@@ -5,6 +5,17 @@ import (
 	"slices"
 )
 
+// unalias follows DWARF typedefs to their underlying type.
+func unalias(typ dwarf.Type) dwarf.Type {
+	for {
+		alias, ok := typ.(*dwarf.TypedefType)
+		if !ok {
+			return typ
+		}
+		typ = alias.Type
+	}
+}
+
 // scalarStorage keeps unsupported arithmetic representations opaque.
 func scalarStorage(typ dwarf.Type) storageType {
 	layout := memoryLayout{Size: typ.Size()}
