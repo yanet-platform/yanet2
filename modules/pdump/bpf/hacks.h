@@ -1,11 +1,17 @@
 #pragma once
 
+#include <rte_debug.h>
+#include <rte_errno.h>
+#include <rte_log.h>
+#include <rte_malloc.h>
 #include <rte_mbuf.h>
 #include <stdio.h>
 
-#include "cgo_exports.h"
-
-__thread uintptr_t callback_handle = 0;
+// Hand one log line to the compile running on this thread.
+//
+// The caller keeps the line; the callee copies what it keeps.
+static void
+pdump_bpf_log_line(uint32_t level, const char *msg);
 
 // HACK: Fix undefined reference to unused functions and variables
 
@@ -43,8 +49,11 @@ rte_log_register_type_and_pick_level(const char *name, uint32_t level_def) {
 
 // HACK: Provide custom implementations for EAL-guarded external functions
 
+// The converter's result comes from the C heap, so free releases it. The
+// alignment DPDK's callers ask for is at most the C heap's.
 void *
-rte_zmalloc(size_t size) {
+rte_zmalloc(const char *type, size_t size, unsigned align) {
+	(void)type, (void)align;
 	return calloc(1, size);
 }
 
@@ -60,10 +69,7 @@ rte_log(uint32_t level, uint32_t logtype, const char *format, ...) {
 	ret = vasprintf(&msg, format, ap);
 	va_end(ap);
 	if (ret > 0) {
-		if (level <= RTE_LOG_NOTICE && callback_handle != 0) {
-			goErrorCallback(callback_handle, msg);
-		}
-		pdumpGoControlplaneLog(level, msg);
+		pdump_bpf_log_line(level, msg);
 	}
 	free(msg);
 	return ret;

@@ -19,10 +19,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Handle identifies one ring from its create to its delete.
@@ -47,7 +49,7 @@ var ErrHandleGone = errors.New("ring handle no longer exists")
 // handle the lease was taken for.
 type Lease struct {
 	handle  Handle
-	object  *cring.Object
+	object  *ringshm.Ring
 	once    sync.Once
 	release func()
 }
@@ -62,7 +64,7 @@ func (m *Lease) Handle() Handle {
 // It is valid while the lease is held. A consumer that holds the lease
 // past Release must not keep using the value Object returned: the ring
 // may be freed as soon as no lease pins it any more.
-func (m *Lease) Object() *cring.Object {
+func (m *Lease) Object() *ringshm.Ring {
 	return m.object
 }
 
@@ -81,19 +83,30 @@ func (m *Lease) Release() {
 type ringEntry struct {
 	Handle Handle
 	Name   string
-	Object *cring.Object
+	Object *ringshm.Ring
 }
 
 // Option configures a RingService.
 type Option func(*options)
 
 type options struct {
-	Log *zap.Logger
+	UpdateOptions []cpconfig.UpdateOption
+	Log           *zap.Logger
 }
 
 func newOptions() *options {
 	return &options{
 		Log: zap.NewNop(),
+	}
+}
+
+// WithUpdateOptions passes the options to every publication and delete of
+// a ring.
+//
+// A dataplane whose workers take their contexts themselves needs none.
+func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
+	return func(o *options) {
+		o.UpdateOptions = updates
 	}
 }
 
@@ -112,9 +125,10 @@ func WithLog(log *zap.Logger) Option {
 type RingService struct {
 	ringpb.UnimplementedRingServiceServer
 
-	mu    sync.Mutex
-	agent *ffi.Agent
-	rings map[string]*ringEntry
+	mu      sync.Mutex
+	agent   *agent.Agent
+	options []cpconfig.UpdateOption
+	rings   map[string]*ringEntry
 	// leases counts the active leases of each handle.
 	//
 	// It holds only positive counts. A missing key means zero. Each lease
@@ -133,18 +147,20 @@ type RingService struct {
 	log      *zap.Logger
 }
 
-// NewRingService creates a new RingService.
-func NewRingService(agent *ffi.Agent, opts ...Option) *RingService {
+// NewRingService creates a new RingService that builds and publishes its
+// rings through the agent.
+func NewRingService(owner *agent.Agent, opts ...Option) *RingService {
 	o := newOptions()
 	for _, opt := range opts {
 		opt(o)
 	}
 
 	return &RingService{
-		agent:  agent,
-		rings:  map[string]*ringEntry{},
-		leases: map[Handle]int{},
-		log:    o.Log,
+		agent:   owner,
+		options: o.UpdateOptions,
+		rings:   map[string]*ringEntry{},
+		leases:  map[Handle]int{},
+		log:     o.Log,
 	}
 }
 
@@ -182,26 +198,34 @@ func (m *RingService) CreateRing(
 		}
 		return &ringpb.CreateRingResponse{}, nil
 	}
-	if !req.GetAllowExisting() && cring.Exists(m.agent, name) {
-		return nil, status.Errorf(codes.AlreadyExists, "ring %q already exists", name)
+	if !req.GetAllowExisting() {
+		exists, err := ringshm.Exists(m.agent.Instance, name)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to look up ring %q: %v", name, err)
+		}
+		if exists {
+			return nil, status.Errorf(codes.AlreadyExists, "ring %q already exists", name)
+		}
 	}
 
 	capacity := uint32(req.GetCapacity())
-	object, err := cring.NewObject(m.agent, name, capacity, publishBatch)
+	object, err := ringshm.NewRing(m.agent, name, capacity, publishBatch)
 	if err != nil {
-		if errors.Is(err, cerrors.InvalidArgument) {
-			return nil, status.Errorf(codes.InvalidArgument, "failed to create ring %q: %v", name, err)
+		if !errors.Is(err, ringshm.ErrInvalidRing) && !errors.Is(err, cpconfig.ErrInvalidName) {
+			m.log.Error("failed to create ring object", zap.String("ring", name), zap.Error(err))
 		}
-		m.log.Error("failed to create ring object", zap.String("ring", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to create ring %q: %v", name, err)
+		return nil, crud.PublishError(name, crud.NativeError(
+			fmt.Errorf("failed to create ring %q: %w", name, err), ringshm.ErrInvalidRing,
+		))
 	}
 
-	if err := object.Publish(); err != nil {
+	err = cpconfig.UpdateObjects(m.agent.Instance, []*layout.CpObject{object.Object()}, m.options...)
+	if err != nil {
 		if err := object.Free(); err != nil {
 			m.log.Error("failed to free unpublished ring", zap.String("ring", name), zap.Error(err))
 		}
 		m.log.Error("failed to publish ring", zap.String("ring", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to publish ring %q: %v", name, err)
+		return nil, crud.PublishError(name, crud.NativeError(fmt.Errorf("failed to publish ring %q: %w", name, err)))
 	}
 
 	m.nextHandle++
@@ -294,9 +318,9 @@ func (m *RingService) DeleteRing(
 		)
 	}
 
-	if err := cring.DeleteObject(m.agent, name); err != nil {
+	if err := cpconfig.DeleteObject(m.agent.Instance, ringshm.ObjectType, name, m.options...); err != nil {
 		switch {
-		case errors.Is(err, ffi.ErrBusy):
+		case errors.Is(err, cpconfig.ErrObjectLinked):
 			m.log.Warn("ring deletion refused while linked",
 				zap.String("ring", name), zap.Error(err))
 			return nil, status.Errorf(
@@ -304,7 +328,7 @@ func (m *RingService) DeleteRing(
 				"ring %q is linked by a published module config; update or delete the linking module first: %v",
 				name, err,
 			)
-		case errors.Is(err, ffi.ErrNotFound) || !cring.Exists(m.agent, name):
+		case errors.Is(err, cpconfig.ErrNotFound) || m.absent(name):
 			// The dataplane has nothing left to unpublish.
 			//
 			// Drop the entry below. Nothing else would ever remove it
@@ -330,6 +354,13 @@ func (m *RingService) DeleteRing(
 
 	m.log.Info("deleted ring", zap.String("ring", name))
 	return &ringpb.DeleteRingResponse{}, nil
+}
+
+// absent reports whether the published generation holds no ring of the
+// name; a failed lookup reports the ring present.
+func (m *RingService) absent(name string) bool {
+	exists, err := ringshm.Exists(m.agent.Instance, name)
+	return err == nil && !exists
 }
 
 // LookupHandle returns the handle registered under a name.
@@ -386,7 +417,7 @@ func (m *RingService) Acquire(name string, handle Handle) (*Lease, error) {
 // lock.
 func (m *RingService) freeOrDefer(entry *ringEntry) {
 	if err := entry.Object.Free(); err != nil {
-		if errors.Is(err, ffi.ErrStillReferenced) {
+		if errors.Is(err, cpconfig.ErrStillReferenced) {
 			m.deferred = append(m.deferred, entry)
 			return
 		}
@@ -413,7 +444,7 @@ func (m *RingService) reclaimDeferred() {
 	kept := m.deferred[:0]
 	for _, entry := range m.deferred {
 		if err := entry.Object.Free(); err != nil {
-			if errors.Is(err, ffi.ErrStillReferenced) {
+			if errors.Is(err, cpconfig.ErrStillReferenced) {
 				kept = append(kept, entry)
 			} else {
 				m.log.Error("failed to free deferred ring", zap.String("ring", entry.Name), zap.Error(err))

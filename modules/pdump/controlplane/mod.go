@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )
@@ -20,6 +21,12 @@ type Option = modulebase.Option
 // WithLog sets the logger for the pdump module.
 func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
+}
+
+// WithReadyDeadline bounds the pdump module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
 }
 
 // PdumpModule is a control-plane component of a packet dump module.
@@ -38,17 +45,13 @@ type PdumpModule struct {
 // The previous control plane must have stopped and startup must be the exclusive
 // writer of the target names. Completed removals are not rolled back on error.
 func NewPdumpModule(cfg *Config, options ...Option) (*PdumpModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
+	owner := base.NativeAgent()
 
-	// The C library's log callback writes to the bindings package's
-	// logger, so it must be set before any C call that can log.
-	cpdump.SetLogger(base.Log())
-	cpdump.SetDebugEBPF(cfg.DebugEBPF)
-
-	retained, err := cleanupStale(base.Agent())
+	retained, err := CleanupStale(owner)
 	for _, ring := range retained {
 		base.Log().Warn("retained stale ring with published consumers",
 			zap.String("ring", ring.Name), zap.Error(ring.Err),
@@ -61,10 +64,11 @@ func NewPdumpModule(cfg *Config, options ...Option) (*PdumpModule, error) {
 		)
 	}
 
-	ringService := ring.NewRingService(base.Agent(), ring.WithLog(base.Log()))
+	ringService := ring.NewRingService(owner, ring.WithLog(base.Log()))
+	compiler := cbpf.NewCompiler(cbpf.WithLog(base.Log()), cbpf.WithDebugEBPF(cfg.DebugEBPF))
 
 	service := NewPdumpService(
-		NewBackend(base.Agent(), WithBackendLog(base.Log())),
+		NewBackend(owner, compiler),
 		newRingOwner(ringService),
 		WithPdumpServiceLog(base.Log()),
 	)

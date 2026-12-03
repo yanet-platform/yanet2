@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -17,21 +18,55 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Test_MaxMode_MatchesC verifies that the pure-Go mode bound matches the
 // dataplane bitmap bound.
 func Test_MaxMode_MatchesC(t *testing.T) {
-	require.Equal(t, uint32(pdumppb.MaxMode), cpdump.MaxMode)
+	require.Equal(t, uint32(pdumppb.MaxMode), pdumpshm.MaxMode)
 }
 
-// Test_MaxRatePPS_MatchesC verifies that request validation and the C setter
-// reject rates above the same maximum.
+// Test_MaxRatePPS_MatchesC verifies that request validation and the
+// configuration build reject rates above the same maximum.
 func Test_MaxRatePPS_MatchesC(t *testing.T) {
-	require.Equal(t, uint64(pdumppb.MaxRatePPS), cpdump.MaxRatePPS)
+	require.Equal(t, uint64(pdumppb.MaxRatePPS), pdumpshm.MaxRatePPS)
+}
+
+// Test_Ring_ParseRecordMeta_ReadsHeaderFields verifies that the parser's
+// fixed offsets are those of the record header's fields, read from a
+// header laid out as the dataplane writes it.
+func Test_Ring_ParseRecordMeta_ReadsHeaderFields(t *testing.T) {
+	header := layout.PdumpRecordHdr{
+		Magic:       pdumpshm.RecordMagic,
+		PacketLen:   1501,
+		Timestamp:   1_700_000_000_123_456_789,
+		WorkerIdx:   7,
+		PipelineIdx: 11,
+		RxDeviceId:  13,
+		DeviceId:    17,
+		Queue:       2,
+	}
+	payload := append(slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&header)), unsafe.Sizeof(header))), 0xaa)
+
+	meta, data, ok := parseRecordMeta(payload)
+
+	require.True(t, ok)
+	require.Equal(t, &pdumppb.RecordMeta{
+		PacketLen:   1501,
+		Timestamp:   1_700_000_000_123_456_789,
+		WorkerIdx:   7,
+		PipelineIdx: 11,
+		RxDeviceId:  13,
+		TxDeviceId:  17,
+		DeviceId:    17,
+		Queue:       2,
+		DataSize:    1,
+	}, meta)
+	require.Equal(t, []byte{0xaa}, data)
 }
 
 // stubSourceCapacity comfortably fits every test's small, non-wrapping
@@ -131,8 +166,8 @@ func newRecordFrame(meta, data []byte, seqno uint32) []byte {
 // newRecordMeta builds the 32-byte pdump metadata block
 // (modules/pdump/dataplane/record.h) with a valid magic.
 func newRecordMeta(packetLen, workerIdx uint32) []byte {
-	buf := make([]byte, cpdump.RecordHdrSize)
-	binary.LittleEndian.PutUint32(buf[0:4], cpdump.RecordMagic)
+	buf := make([]byte, pdumpshm.RecordHdrSize)
+	binary.LittleEndian.PutUint32(buf[0:4], pdumpshm.RecordMagic)
 	binary.LittleEndian.PutUint32(buf[4:8], packetLen)
 	binary.LittleEndian.PutUint32(buf[16:20], workerIdx)
 	return buf
@@ -171,7 +206,7 @@ func Test_Ring_ParseRecordMeta_ValidRecord(t *testing.T) {
 // Test_Ring_ParseRecordMeta_ShortRecord verifies that a payload shorter
 // than the metadata block is dropped rather than read out of bounds.
 func Test_Ring_ParseRecordMeta_ShortRecord(t *testing.T) {
-	_, _, ok := parseRecordMeta(make([]byte, cpdump.RecordHdrSize-1))
+	_, _, ok := parseRecordMeta(make([]byte, pdumpshm.RecordHdrSize-1))
 	require.False(t, ok)
 }
 

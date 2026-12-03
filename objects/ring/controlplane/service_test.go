@@ -15,53 +15,43 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
-	"github.com/yanet-platform/yanet2/objects/ring/tests/ringtest"
 )
 
-// ringFixture is a ring service on a fresh single-worker harness.
+// ringFixture is a ring service on a fresh single-worker dataplane, with
+// pdump's capture to write records into its rings.
 //
 // Tests reach it through a real gRPC server that runs the validate
 // interceptor.
 type ringFixture struct {
 	service *ring.RingService
 	client  ringpb.RingServiceClient
-	harness *dataplaneut.Harness
-	agent   *ffi.Agent
-	shm     *ffi.SharedMemory
+	capture *pdumptest.Capture
+	owner   *agent.Agent
 }
 
-// newRingFixture builds a fixture with the ring object and any extra
+// newRingFixture builds a fixture with the ring object, pdump and any extra
 // modules loaded.
 //
 // Everything is torn down when the test ends.
 func newRingFixture(t *testing.T, extraModules ...string) *ringFixture {
 	t.Helper()
 
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Modules:       extraModules,
-		ObjectsToLoad: []string{"ring"},
-	})
+	capture := pdumptest.NewCapture(t, nativetest.Config{Modules: extraModules})
+	owner, err := agent.Attach(capture.Instance(), "ring-service-test", uint64(16*datasize.MB))
 	require.NoError(t, err)
-	t.Cleanup(h.Free)
 
-	agent, err := h.SharedMemory().AgentAttach("ring-service-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	service := ring.NewRingService(agent, ring.WithLog(zap.NewNop()))
+	service := ring.NewRingService(owner, ring.WithLog(zap.NewNop()), ring.WithUpdateOptions(capture.Delivery()))
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -81,9 +71,8 @@ func newRingFixture(t *testing.T, extraModules ...string) *ringFixture {
 	return &ringFixture{
 		service: service,
 		client:  ringpb.NewRingServiceClient(conn),
-		harness: h,
-		agent:   agent,
-		shm:     h.SharedMemory(),
+		capture: capture,
+		owner:   owner,
 	}
 }
 
@@ -131,27 +120,86 @@ func (m *ringFixture) list(t *testing.T) []string {
 	return rings
 }
 
-// requireRingUsable checks that a record written to the named ring of the
-// given capacity reads back intact.
+// free returns the free bytes of the service's agent.
+func (m *ringFixture) free() uintptr {
+	return shmalloc.FreeSize(&m.owner.Agent.BlockAllocator)
+}
+
+// exists reports whether the published generation holds the ring.
+func (m *ringFixture) exists(t *testing.T, name string) bool {
+	t.Helper()
+	exists, err := ringshm.Exists(m.owner.Instance, name)
+	require.NoError(t, err)
+	return exists
+}
+
+// published returns the ring object the published generation holds under
+// the name, or nil.
+func (m *ringFixture) published(t *testing.T, name string) *layout.CpObject {
+	t.Helper()
+	generation, err := m.owner.Instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	return generation.LookupObject(ringshm.ObjectType, name)
+}
+
+// hold pins the published generation, so the rings it holds stay
+// referenced until the returned function releases it.
+func (m *ringFixture) hold(t *testing.T) func() {
+	t.Helper()
+	generation, err := m.owner.Instance.Pin()
+	require.NoError(t, err)
+	return generation.Release
+}
+
+// publishExternal builds a ring of the name on the service's agent and
+// publishes it past the service, deleting and freeing it when the test
+// ends unless the service replaced it.
+func (m *ringFixture) publishExternal(t *testing.T, name string, capacity uint32) *ringshm.Ring {
+	t.Helper()
+	external, err := ringshm.NewRing(m.owner, name, capacity, ringshm.DefaultPublishBatch)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateObjects(m.owner.Instance, []*layout.CpObject{external.Object()}, m.capture.Delivery()))
+	t.Cleanup(func() {
+		if m.published(t, name) == external.Object() {
+			require.NoError(t, cpconfig.DeleteObject(m.owner.Instance, ringshm.ObjectType, name, m.capture.Delivery()))
+		}
+		require.NoError(t, external.Free())
+	})
+	return external
+}
+
+// write captures one frame of the fill into the named ring through pdump
+// and returns the bytes its record carries.
 //
-// It assumes nothing was written to the ring before.
-func requireRingUsable(t *testing.T, agent *ffi.Agent, name string, capacity uint32) {
+// The capture keeps linking the ring until it is unlinked.
+func (m *ringFixture) write(t *testing.T, name string, fill byte) []byte {
+	t.Helper()
+	m.capture.Link(name, 16)
+	frame := pdumptest.Frame(t, pdumptest.MinFrameSize, fill)
+	m.capture.Write(0, frame)
+	return frame[:16]
+}
+
+// requireRingUsable checks that a record captured into the named ring of
+// the given capacity reads back intact.
+//
+// It assumes nothing was written to the ring before, and leaves the ring
+// linked by no capture.
+func requireRingUsable(t *testing.T, f *ringFixture, name string, capacity uint32) {
 	t.Helper()
 
-	writer, err := ringtest.NewPublishedWriter(agent, name, 0)
-	require.NoError(t, err)
-	payload := []byte("still-usable")
-	seqno, err := writer.WriteRecord(payload)
-	require.NoError(t, err)
+	packet := f.write(t, name, 'u')
+	f.capture.Unlink()
 
-	src, err := writer.Source()
+	sources, err := ringshm.Sources(f.published(t, name))
 	require.NoError(t, err)
-	reader, err := ringshm.NewReader(0, capacity, src)
+	reader, err := ringshm.NewReader(0, capacity, sources[0])
 	require.NoError(t, err)
 	records := reader.Read(1024)
 	require.Len(t, records, 1)
-	require.Equal(t, seqno, records[0].Seqno)
-	require.Equal(t, payload, records[0].Bytes)
+	require.Equal(t, uint32(0), records[0].Seqno)
+	require.Equal(t, packet, pdumptest.Packet(t, records[0].Bytes))
 }
 
 // Test_RingService_CreateRing_ShowAndListSortedByName checks list and show.
@@ -200,23 +248,19 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 	// Created with no publish batch, so the list shows the default 8.
 	f.create(t, "dup", 64)
 
-	external, err := cring.NewObject(f.agent, "taken", 64, cring.DefaultPublishBatch)
-	require.NoError(t, err)
-	require.NoError(t, external.Publish())
-	t.Cleanup(func() {
-		_ = cring.DeleteObject(f.agent, "taken")
-		_ = external.Free()
-	})
+	external := f.publishExternal(t, "taken", 64)
 
 	cases := []struct {
 		name     string
 		ringName string
 		capacity uint64
+		exhaust  bool
 		code     codes.Code
 	}{
 		// A valid request, but larger than the allocator's largest block in
 		// any build.
 		{name: "above allocator maximum", ringName: "too-big", capacity: 1 << 27, code: codes.InvalidArgument},
+		{name: "exhausted agent", ringName: "starved", capacity: 64, exhaust: true, code: codes.ResourceExhausted},
 		{name: "registered name", ringName: "dup", capacity: 128, code: codes.AlreadyExists},
 		{name: "registered name with matching parameters", ringName: "dup", capacity: 64, code: codes.AlreadyExists},
 		{name: "externally published name", ringName: "taken", capacity: 128, code: codes.AlreadyExists},
@@ -224,6 +268,10 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.exhaust {
+				restore := nativetest.LeaveOnly(t, &f.owner.Agent.BlockAllocator)
+				defer restore()
+			}
 			_, err := f.service.CreateRing(t.Context(), &ringpb.CreateRingRequest{
 				Name:     tc.ringName,
 				Capacity: tc.capacity,
@@ -233,38 +281,50 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 		})
 	}
 
-	writer, err := ringtest.NewPublishedWriter(f.agent, "taken", 0)
-	require.NoError(t, err)
-	require.Equal(t, external.AsRawPtr(), writer.Object(), "the externally published ring must not be replaced")
+	require.Equal(t, external.Object(), f.published(t, "taken"), "the externally published ring must not be replaced")
+}
+
+// Test_RingService_CreateRing_WorkerCountRefusalIsInternal verifies that a
+// create on a dataplane of more workers than a ring holds fails as Internal
+// and registers nothing.
+//
+// The count is set in the dataplane's view while its workers are idle, and
+// restored before the test goes on.
+func Test_RingService_CreateRing_WorkerCountRefusalIsInternal(t *testing.T) {
+	f := newRingFixture(t)
+	dp := f.owner.Instance.Dp
+	workers := dp.WorkerCount
+	dp.WorkerCount = 1<<16 - 1
+
+	_, err := f.service.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "wide", Capacity: 64})
+	dp.WorkerCount = workers
+
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Empty(t, f.list(t))
 }
 
 // Test_RingService_CreateRing_PublishFailureReleasesObject checks a create
 // whose publish finds no controlplane memory.
 //
-// The create returns Internal and registers nothing. The ring's memory goes
-// back to the agent arena.
+// The create returns ResourceExhausted and registers nothing. The ring's
+// memory goes back to the agent arena.
 func Test_RingService_CreateRing_PublishFailureReleasesObject(t *testing.T) {
 	f := newRingFixture(t)
 
-	// Use up the controlplane pool, largest blocks first.
+	// Set aside every free block of the controlplane pool.
 	//
 	// Then a publish finds no block for its new generation. The service's
 	// own arena stays intact.
-	filler, err := f.shm.AgentAttach("ring-cp-filler", 0, datasize.B)
-	require.NoError(t, err)
-	for size := 64 * datasize.MB; size > 0; {
-		if filler.Extend(size) != nil {
-			size /= 2
-		}
-	}
-	baseline := f.agent.BlockAllocatorFreeSize()
+	restore := nativetest.LeaveOnly(t, &f.owner.Instance.Cp.BlockAllocator)
+	defer restore()
+	baseline := f.free()
 
-	_, err = f.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "unpublished", Capacity: 64})
-	require.Equal(t, codes.Internal, status.Code(err))
+	_, err := f.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "unpublished", Capacity: 64})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.ErrorContains(t, err, "failed to publish ring")
 	require.Empty(t, f.list(t))
-	require.False(t, cring.Exists(f.agent, "unpublished"))
-	require.Equal(t, baseline, f.agent.BlockAllocatorFreeSize())
+	require.False(t, f.exists(t, "unpublished"))
+	require.Equal(t, baseline, f.free())
 }
 
 // Test_RingService_DeleteRing_PinnedRingStaysUsable checks delete of a held
@@ -293,19 +353,21 @@ func Test_RingService_DeleteRing_PinnedRingStaysUsable(t *testing.T) {
 		{
 			name: "module link",
 			pin: func(t *testing.T, f *ringFixture, name string) func() {
-				owner := f.harness.NativeAgent(t, f.agent)
 				config, err := forwardshm.NewConfig(
-					owner, "ring-linker", []forwardshm.ForwardRule{{Target: "ring-linker", Counter: "ring-linker"}},
+					f.owner, "ring-linker", []forwardshm.ForwardRule{{Target: "ring-linker", Counter: "ring-linker"}},
 				)
 				require.NoError(t, err)
-				_, err = cpconfig.LinkObject(config, cring.ObjectType, name)
+				_, err = cpconfig.LinkObject(config, ringshm.ObjectType, name)
 				require.NoError(t, err)
 				require.NoError(t, cpconfig.UpdateModules(
-					owner.Instance,
+					f.owner.Instance,
 					[]*layout.CpModule{config},
-					cpconfig.WithDelivery(f.harness.NativeDelivery(t)),
+					f.capture.Delivery(),
 				))
-				return func() { require.NoError(t, f.agent.DeleteModuleConfig("forward", "ring-linker")) }
+				return func() {
+					require.NoError(t, cpconfig.DeleteModule(f.owner.Instance, "forward", "ring-linker", f.capture.Delivery()))
+					require.NoError(t, forwardshm.FreeConfig(config))
+				}
 			},
 		},
 	}
@@ -318,11 +380,11 @@ func Test_RingService_DeleteRing_PinnedRingStaysUsable(t *testing.T) {
 
 			require.Equal(t, codes.FailedPrecondition, status.Code(f.delete(t, "pinned")))
 			require.Equal(t, []string{"pinned/64/8"}, f.list(t))
-			requireRingUsable(t, f.agent, "pinned", 64)
+			requireRingUsable(t, f, "pinned", 64)
 
 			unpin()
 			require.NoError(t, f.delete(t, "pinned"))
-			require.False(t, cring.Exists(f.agent, "pinned"))
+			require.False(t, f.exists(t, "pinned"))
 		})
 	}
 }
@@ -333,14 +395,14 @@ func Test_RingService_DeleteRing_PinnedRingStaysUsable(t *testing.T) {
 // The delete still removes the ring from the registry and frees it.
 func Test_RingService_DeleteRing_AlreadyUnpublishedDropsEntry(t *testing.T) {
 	f := newRingFixture(t)
-	baseline := f.agent.BlockAllocatorFreeSize()
+	baseline := f.free()
 
 	f.create(t, "vanished", 64)
-	require.NoError(t, cring.DeleteObject(f.agent, "vanished"))
+	require.NoError(t, cpconfig.DeleteObject(f.owner.Instance, ringshm.ObjectType, "vanished", f.capture.Delivery()))
 
 	require.NoError(t, f.delete(t, "vanished"))
 	require.Empty(t, f.list(t))
-	require.Equal(t, baseline, f.agent.BlockAllocatorFreeSize())
+	require.Equal(t, baseline, f.free())
 }
 
 // Test_RingService_DeleteRing_RefusedFreeRetried checks a delete whose free
@@ -353,34 +415,33 @@ func Test_RingService_DeleteRing_AlreadyUnpublishedDropsEntry(t *testing.T) {
 // it.
 func Test_RingService_DeleteRing_RefusedFreeRetried(t *testing.T) {
 	f := newRingFixture(t)
-	baseline := f.agent.BlockAllocatorFreeSize()
+	baseline := f.free()
 
 	f.create(t, "deferred", 64)
 	oldHandle, ok := f.service.LookupHandle("deferred")
 	require.True(t, ok)
-	ref, err := ringtest.Hold(f.agent, "deferred")
-	require.NoError(t, err)
+	release := f.hold(t)
 
 	require.NoError(t, f.delete(t, "deferred"))
 	require.Empty(t, f.list(t))
-	require.Less(t, f.agent.BlockAllocatorFreeSize(), baseline, "a referenced ring must stay allocated")
+	require.Less(t, f.free(), baseline, "a referenced ring must stay allocated")
 
 	f.create(t, "deferred", 64)
 	newHandle, ok := f.service.LookupHandle("deferred")
 	require.True(t, ok)
 	require.NotEqual(t, oldHandle, newHandle)
-	_, err = f.service.Acquire("deferred", oldHandle)
+	_, err := f.service.Acquire("deferred", oldHandle)
 	require.ErrorIs(t, err, ring.ErrHandleGone, "the old handle must not admit a lease against the recreated ring")
 	require.NoError(t, f.delete(t, "deferred"))
 
 	f.create(t, "other", 64)
-	ref.Release()
-	beforeRead := f.agent.BlockAllocatorFreeSize()
+	release()
+	beforeRead := f.free()
 	f.list(t)
-	require.Equal(t, beforeRead, f.agent.BlockAllocatorFreeSize(), "a read must not retry deferred frees")
+	require.Equal(t, beforeRead, f.free(), "a read must not retry deferred frees")
 
 	require.NoError(t, f.delete(t, "other"))
-	require.Equal(t, baseline, f.agent.BlockAllocatorFreeSize())
+	require.Equal(t, baseline, f.free())
 }
 
 // Test_RingService_CreateRing_ReclaimsDeferredBeforeAllocating verifies
@@ -392,15 +453,13 @@ func Test_RingService_CreateRing_ReclaimsDeferredBeforeAllocating(t *testing.T) 
 	f := newRingFixture(t)
 
 	f.create(t, "deferred", 64)
-	ref, err := ringtest.Hold(f.agent, "deferred")
-	require.NoError(t, err)
+	release := f.hold(t)
 	require.NoError(t, f.delete(t, "deferred"))
-	ref.Release()
+	release()
 
 	// Only the deferred ring's memory is left for the next create.
-	hold, err := dataplaneut.HoldAllocator(f.agent)
-	require.NoError(t, err)
-	defer hold.Release()
+	restore := nativetest.LeaveOnly(t, &f.owner.Agent.BlockAllocator)
+	defer restore()
 
 	f.create(t, "next", 64)
 }
@@ -421,31 +480,23 @@ func Test_RingService_CreateRing_AllowExistingReclaimsDeferred(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRingFixture(t)
 			if tc.unmanaged {
-				external, err := cring.NewObject(fixture.agent, "target", 64, cring.DefaultPublishBatch)
-				require.NoError(t, err)
-				require.NoError(t, external.Publish())
-				t.Cleanup(func() {
-					_ = cring.DeleteObject(fixture.agent, "target")
-					_ = external.Free()
-				})
+				fixture.publishExternal(t, "target", 64)
 			} else {
 				fixture.create(t, "target", 64)
 			}
-			baseline := fixture.agent.BlockAllocatorFreeSize()
+			baseline := fixture.free()
 
 			fixture.create(t, "deferred", 64)
-			reference, err := ringtest.Hold(fixture.agent, "deferred")
-			require.NoError(t, err)
-			t.Cleanup(reference.Release)
+			release := fixture.hold(t)
 			require.NoError(t, fixture.delete(t, "deferred"))
-			require.Less(t, fixture.agent.BlockAllocatorFreeSize(), baseline)
-			reference.Release()
+			require.Less(t, fixture.free(), baseline)
+			release()
 
-			_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
 				Name: "target", Capacity: tc.capacity, AllowExisting: !tc.unmanaged,
 			})
 			require.Equal(t, tc.code, status.Code(err))
-			require.Equal(t, baseline, fixture.agent.BlockAllocatorFreeSize())
+			require.Equal(t, baseline, fixture.free())
 		})
 	}
 }
@@ -527,7 +578,7 @@ func Test_RingService_CreateRing_AllowExistingCreatesAbsent(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"ensured/128/16"}, fixture.list(t))
-	requireRingUsable(t, fixture.agent, "ensured", 128)
+	requireRingUsable(t, fixture, "ensured", 128)
 }
 
 // Test_RingService_CreateRing_AllowExistingMatchPreservesState verifies that
@@ -542,19 +593,17 @@ func Test_RingService_CreateRing_AllowExistingMatchPreservesState(t *testing.T) 
 			lease, err := fixture.service.Acquire("stable", handle)
 			require.NoError(t, err)
 			defer lease.Release()
-			writer, err := ringtest.NewPublishedWriter(fixture.agent, "stable", 0)
-			require.NoError(t, err)
 			readers, err := lease.Object().OpenReaders()
 			require.NoError(t, err)
-			_, err = writer.WriteRecord([]byte("consumed"))
-			require.NoError(t, err)
+			fixture.write(t, "stable", 'c')
 			require.Len(t, readers[0].Read(1024), 1)
-			sequence, err := writer.WriteRecord([]byte("pending"))
+			sequence := lease.Object().Workers()[0].Local.NextSeqno
+			pending := fixture.write(t, "stable", 'p')
+			sources, err := lease.Object().Sources()
 			require.NoError(t, err)
-			source, err := writer.Source()
-			require.NoError(t, err)
+			source := sources[0]
 			write, readable := source.Indices()
-			baseline := fixture.agent.BlockAllocatorFreeSize()
+			baseline := fixture.free()
 
 			batches := []uint32{batch, batch}
 			if batch == 0 {
@@ -570,17 +619,16 @@ func Test_RingService_CreateRing_AllowExistingMatchPreservesState(t *testing.T) 
 			currentHandle, ok := fixture.service.LookupHandle("stable")
 			require.True(t, ok)
 			require.Equal(t, handle, currentHandle)
-			require.Equal(t, baseline, fixture.agent.BlockAllocatorFreeSize())
-			published, err := ringtest.NewPublishedWriter(fixture.agent, "stable", 0)
-			require.NoError(t, err)
-			require.Equal(t, lease.Object().AsRawPtr(), published.Object())
+			require.Equal(t, baseline, fixture.free())
+			require.Equal(t, lease.Object().Object(), fixture.published(t, "stable"))
 			currentWrite, currentReadable := source.Indices()
 			require.Equal(t, write, currentWrite)
 			require.Equal(t, readable, currentReadable)
 			records := readers[0].Read(1024)
 			require.Len(t, records, 1)
 			require.Equal(t, sequence, records[0].Seqno)
-			require.Equal(t, []byte("pending"), records[0].Bytes)
+			require.Equal(t, pending, pdumptest.Packet(t, records[0].Bytes))
+			fixture.capture.Unlink()
 			require.Equal(t, codes.FailedPrecondition, status.Code(fixture.delete(t, "stable")))
 			lease.Release()
 			require.NoError(t, fixture.delete(t, "stable"))
@@ -607,11 +655,8 @@ func Test_RingService_CreateRing_AllowExistingConflictPreservesRing(t *testing.T
 			lease, err := fixture.service.Acquire("conflict", handle)
 			require.NoError(t, err)
 			defer lease.Release()
-			writer, err := ringtest.NewPublishedWriter(fixture.agent, "conflict", 0)
-			require.NoError(t, err)
-			_, err = writer.WriteRecord([]byte("preserved"))
-			require.NoError(t, err)
-			baseline := fixture.agent.BlockAllocatorFreeSize()
+			preserved := fixture.write(t, "conflict", 'p')
+			baseline := fixture.free()
 
 			_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
 				Name: "conflict", Capacity: tc.capacity, PublishBatch: tc.batch, AllowExisting: true,
@@ -622,15 +667,13 @@ func Test_RingService_CreateRing_AllowExistingConflictPreservesRing(t *testing.T
 			currentHandle, ok := fixture.service.LookupHandle("conflict")
 			require.True(t, ok)
 			require.Equal(t, handle, currentHandle)
-			require.Equal(t, baseline, fixture.agent.BlockAllocatorFreeSize())
-			published, err := ringtest.NewPublishedWriter(fixture.agent, "conflict", 0)
-			require.NoError(t, err)
-			require.Equal(t, lease.Object().AsRawPtr(), published.Object())
+			require.Equal(t, baseline, fixture.free())
+			require.Equal(t, lease.Object().Object(), fixture.published(t, "conflict"))
 			readers, err := lease.Object().OpenReaders()
 			require.NoError(t, err)
 			records := readers[0].Read(1024)
 			require.Len(t, records, 1)
-			require.Equal(t, []byte("preserved"), records[0].Bytes)
+			require.Equal(t, preserved, pdumptest.Packet(t, records[0].Bytes))
 		})
 	}
 }
@@ -639,18 +682,10 @@ func Test_RingService_CreateRing_AllowExistingConflictPreservesRing(t *testing.T
 // replay registers a fresh empty ring instead of preserving external records.
 func Test_RingService_CreateRing_AllowExistingUnmanagedRingReplaced(t *testing.T) {
 	fixture := newRingFixture(t)
-	external, err := cring.NewObject(fixture.agent, "external", 128, cring.DefaultPublishBatch)
-	require.NoError(t, err)
-	require.NoError(t, external.Publish())
-	t.Cleanup(func() {
-		_ = external.Free()
-	})
-	oldWriter, err := ringtest.NewPublishedWriter(fixture.agent, "external", 0)
-	require.NoError(t, err)
-	_, err = oldWriter.WriteRecord([]byte("old-record"))
-	require.NoError(t, err)
+	external := fixture.publishExternal(t, "external", 128)
+	fixture.write(t, "external", 'o')
 
-	_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "external", Capacity: 128, AllowExisting: true})
+	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "external", Capacity: 128, AllowExisting: true})
 	require.NoError(t, err)
 	require.Equal(t, []string{"external/128/8"}, fixture.list(t))
 	handle, ok := fixture.service.LookupHandle("external")
@@ -658,14 +693,12 @@ func Test_RingService_CreateRing_AllowExistingUnmanagedRingReplaced(t *testing.T
 	lease, err := fixture.service.Acquire("external", handle)
 	require.NoError(t, err)
 	defer lease.Release()
-	writer, err := ringtest.NewPublishedWriter(fixture.agent, "external", 0)
-	require.NoError(t, err)
-	require.NotEqual(t, external.AsRawPtr(), writer.Object())
-	require.Equal(t, lease.Object().AsRawPtr(), writer.Object())
+	require.NotEqual(t, external.Object(), fixture.published(t, "external"))
+	require.Equal(t, lease.Object().Object(), fixture.published(t, "external"))
 	readers, err := lease.Object().OpenReaders()
 	require.NoError(t, err)
 	require.Empty(t, readers[0].Read(1024))
-	requireRingUsable(t, fixture.agent, "external", 128)
+	requireRingUsable(t, fixture, "external", 128)
 }
 
 // Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing verifies
@@ -681,39 +714,27 @@ func Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing(t *tes
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRingFixture(t)
-			external, err := cring.NewObject(fixture.agent, "external", 128, cring.DefaultPublishBatch)
-			require.NoError(t, err)
-			require.NoError(t, external.Publish())
-			t.Cleanup(func() {
-				_ = cring.DeleteObject(fixture.agent, "external")
-				_ = external.Free()
-			})
+			external := fixture.publishExternal(t, "external", 128)
+			restore := func() {}
 			if tc.exhaustPool {
-				filler, err := fixture.shm.AgentAttach("replacement-cp-filler", 0, datasize.B)
-				require.NoError(t, err)
-				for size := 64 * datasize.MB; size > 0; {
-					if filler.Extend(size) != nil {
-						size /= 2
-					}
-				}
+				restore = nativetest.LeaveOnly(t, &fixture.owner.Instance.Cp.BlockAllocator)
 			}
-			baseline := fixture.agent.BlockAllocatorFreeSize()
+			baseline := fixture.free()
 
-			_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
 				Name: "external", Capacity: tc.capacity, AllowExisting: true,
 			})
-			require.Equal(t, codes.Internal, status.Code(err))
+			restore()
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
 			if tc.exhaustPool {
 				require.ErrorContains(t, err, "failed to publish ring")
 			} else {
 				require.ErrorContains(t, err, "failed to create ring")
 			}
 			require.Empty(t, fixture.list(t))
-			require.Equal(t, baseline, fixture.agent.BlockAllocatorFreeSize())
-			writer, err := ringtest.NewPublishedWriter(fixture.agent, "external", 0)
-			require.NoError(t, err)
-			require.Equal(t, external.AsRawPtr(), writer.Object())
-			requireRingUsable(t, fixture.agent, "external", 128)
+			require.Equal(t, baseline, fixture.free())
+			require.Equal(t, external.Object(), fixture.published(t, "external"))
+			requireRingUsable(t, fixture, "external", 128)
 		})
 	}
 }
@@ -748,7 +769,7 @@ func Test_RingService_CreateRing_AllowExistingConcurrentShareHandle(t *testing.T
 		require.Equal(t, handles[0], handle)
 	}
 	require.Equal(t, []string{"concurrent/128/8"}, fixture.list(t))
-	requireRingUsable(t, fixture.agent, "concurrent", 128)
+	requireRingUsable(t, fixture, "concurrent", 128)
 }
 
 // Test_RingService_CreateRing_AllowExistingMatchNeedsNoPublication verifies that
@@ -756,21 +777,16 @@ func Test_RingService_CreateRing_AllowExistingConcurrentShareHandle(t *testing.T
 func Test_RingService_CreateRing_AllowExistingMatchNeedsNoPublication(t *testing.T) {
 	fixture := newRingFixture(t)
 	fixture.create(t, "stable", 128)
-	filler, err := fixture.shm.AgentAttach("ensure-cp-filler", 0, datasize.B)
-	require.NoError(t, err)
-	for size := 64 * datasize.MB; size > 0; {
-		if filler.Extend(size) != nil {
-			size /= 2
-		}
-	}
-	baseline := fixture.agent.BlockAllocatorFreeSize()
+	restore := nativetest.LeaveOnly(t, &fixture.owner.Instance.Cp.BlockAllocator)
+	defer restore()
+	baseline := fixture.free()
 
-	_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "stable", Capacity: 128, AllowExisting: true})
+	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "stable", Capacity: 128, AllowExisting: true})
 	require.NoError(t, err)
-	require.Equal(t, baseline, fixture.agent.BlockAllocatorFreeSize())
+	require.Equal(t, baseline, fixture.free())
 
 	_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "absent", Capacity: 128, AllowExisting: true})
-	require.Equal(t, codes.Internal, status.Code(err))
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.ErrorContains(t, err, "failed to publish ring")
 }
 
@@ -792,5 +808,5 @@ func Test_RingService_CreateRing_AllowExistingRecreatesDeletedName(t *testing.T)
 	_, err = fixture.service.Acquire("recreated", oldHandle)
 	require.ErrorIs(t, err, ring.ErrHandleGone)
 	require.Equal(t, []string{"recreated/256/16"}, fixture.list(t))
-	requireRingUsable(t, fixture.agent, "recreated", 256)
+	requireRingUsable(t, fixture, "recreated", 256)
 }

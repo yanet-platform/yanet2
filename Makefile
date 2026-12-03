@@ -297,7 +297,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
-	./objects/ring/controlplane/ringshm/... \
+	./objects/ring/controlplane/... \
 	./modules/pdump/controlplane/pdumpshm/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \

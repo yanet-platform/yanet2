@@ -40,8 +40,7 @@ type RingLease interface {
 // RingOwner is where the pdump service looks up and pins its rings.
 //
 // Production resolves rings in the ring service hosted in this agent. A
-// test fakes it with in-memory record sources, since pdump's C library
-// stubs DPDK and cannot link the real ring object's CGo harness.
+// test may fake it with in-memory record sources.
 type RingOwner interface {
 	// LookupHandle returns the handle registered under a name.
 	LookupHandle(name string) (RingHandle, bool)

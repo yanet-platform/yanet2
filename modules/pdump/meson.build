@@ -1,7 +1,7 @@
 subdir('dataplane')
 
 if not dataplane_only
-  subdir('api')
+  subdir('bpf')
   subdir('controlplane')
   subdir('tests')
 endif

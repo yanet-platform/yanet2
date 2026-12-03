@@ -1,18 +1,22 @@
 package pdump_test
 
 import (
-	"syscall"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
-	"github.com/yanet-platform/yanet2/modules/pdump/internal/testutils"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
@@ -42,39 +46,80 @@ func (m *realRingLease) Sources() ([]ringshm.RecordSource, error) {
 	return m.Object().Sources()
 }
 
+// backendFixture is a real backend and ring service over a one-worker
+// dataplane, with a published capture ring.
+type backendFixture struct {
+	dataplane *nativetest.Dataplane
+	owner     *agent.Agent
+	backend   pdump.Backend
+	rings     pdump.RingOwner
+}
+
 // newTestBackend returns a real one-worker backend with a published capture ring.
-func newTestBackend(t *testing.T) (pdump.Backend, *ffi.Agent, pdump.RingOwner) {
+func newTestBackend(t *testing.T) *backendFixture {
 	t.Helper()
-	storage := ffitest.NewStorage(t, ffitest.StorageTypes{
-		Modules: []string{"pdump"},
-		Objects: []string{"ring"},
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Modules:     []string{pdumpshm.ModuleType},
+		ObjectTypes: []string{ringshm.ObjectType},
 	})
-	memory, err := ffi.AttachSharedMemory(storage)
+	owner, err := agent.Attach(dataplane.Instance(), "pdump-backend-test", uint64(16*datasize.MB))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
-	require.NoError(t, testutils.PrepareWorker(memory))
-	t.Cleanup(func() { testutils.FreeWorker(memory) })
-	agent, err := memory.AgentAttach("pdump-backend-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
-	ringService := ring.NewRingService(agent)
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	ringService := ring.NewRingService(owner, ring.WithUpdateOptions(delivery))
 	_, err = ringService.CreateRing(t.Context(), &ringpb.CreateRingRequest{
 		Name:     "capture-ring",
-		Capacity: uint64(cpdump.MinRingCapacity),
+		Capacity: uint64(pdumpshm.MinRingCapacity),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_, err := ringService.DeleteRing(t.Context(), &ringpb.DeleteRingRequest{Name: "capture-ring"})
 		require.NoError(t, err)
 	})
-	return pdump.NewBackend(agent), agent, &realRingOwner{RingService: ringService}
+	return &backendFixture{
+		dataplane: dataplane,
+		owner:     owner,
+		backend:   pdump.NewBackend(owner, cbpf.NewCompiler(), delivery),
+		rings:     &realRingOwner{RingService: ringService},
+	}
+}
+
+// setWorkerTime publishes the time the workers run at, zero for none.
+func (m *backendFixture) setWorkerTime(t *testing.T, nanoseconds uint64) {
+	t.Helper()
+	require.NoError(t, m.dataplane.SetTime(time.Unix(0, int64(nanoseconds))))
+}
+
+// rateSnapshot is the capture rate's token bucket a published pdump
+// configuration holds, zero for none.
+type rateSnapshot struct {
+	Cost      uint64
+	Cap       uint64
+	EDT       uint64
+	HasBucket bool
+}
+
+// readRate reads the capture rate of the published pdump configuration of
+// the name through a pinned generation.
+func (m *backendFixture) readRate(t *testing.T, name string) rateSnapshot {
+	t.Helper()
+	generation, err := m.dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	module := generation.LookupModule(pdumpshm.ModuleType, name)
+	require.NotNil(t, module, "pdump configuration %q is not published", name)
+	bucket := (*layout.PdumpModuleConfig)(unsafe.Pointer(module)).RateBucket.Get()
+	if bucket == nil {
+		return rateSnapshot{}
+	}
+	return rateSnapshot{Cost: bucket.Cost, Cap: bucket.Cap, EDT: atomic.LoadUint64(&bucket.Edt), HasBucket: true}
 }
 
 // Test_Backend_UpdateModule_PublishesCaptureRate verifies that production
 // publication anchors credit to worker time, rejects missing time without
 // replacement, and permits an unlimited replacement before clock readiness.
 func Test_Backend_UpdateModule_PublishesCaptureRate(t *testing.T) {
-	backend, agent, _ := newTestBackend(t)
+	fixture := newTestBackend(t)
+	backend := fixture.backend
 	modules := []pdump.Module{}
 	t.Cleanup(func() {
 		if len(modules) != 0 {
@@ -92,31 +137,26 @@ func Test_Backend_UpdateModule_PublishesCaptureRate(t *testing.T) {
 		RingName: "capture-ring",
 		RatePPS:  32001,
 	}
-	testutils.SetWorkerTime(agent, timestamp)
+	fixture.setWorkerTime(t, timestamp)
 	module, err := backend.UpdateModule("capture", settings)
 	require.NoError(t, err, "positive rate publishes with worker time")
 	modules = append(modules, module)
-	published, err := testutils.ReadRate(agent, "capture")
-	require.NoError(t, err, "positive rate has a published snapshot")
-	require.Equal(t, testutils.RateSnapshot{
+	published := fixture.readRate(t, "capture")
+	require.Equal(t, rateSnapshot{
 		Cost: 31250, Cap: 1_031_250, EDT: timestamp, HasBucket: true,
 	}, published,
 		"fresh credit is anchored exactly to published worker time",
 	)
 
-	testutils.SetWorkerTime(agent, 0)
+	fixture.setWorkerTime(t, 0)
 	module, err = backend.UpdateModule("capture", settings)
-	require.ErrorIs(t, err, syscall.EAGAIN, "missing worker time rejects a positive replacement")
+	require.ErrorIs(t, err, pdumpshm.ErrNoTime, "missing worker time rejects a positive replacement")
 	require.Nil(t, module, "failed replacement returns no module handle")
-	snapshot, err := testutils.ReadRate(agent, "capture")
-	require.NoError(t, err, "failed replacement leaves the prior config published")
-	require.Equal(t, published, snapshot, "failed replacement preserves the published snapshot")
+	require.Equal(t, published, fixture.readRate(t, "capture"), "failed replacement preserves the published snapshot")
 
 	settings.RatePPS = 0
 	module, err = backend.UpdateModule("capture", settings)
 	require.NoError(t, err, "zero rate succeeds without worker time")
 	modules = append(modules, module)
-	snapshot, err = testutils.ReadRate(agent, "capture")
-	require.NoError(t, err, "zero rate replacement is published")
-	require.Equal(t, testutils.RateSnapshot{}, snapshot, "zero rate is unlimited without a bucket")
+	require.Equal(t, rateSnapshot{}, fixture.readRate(t, "capture"), "zero rate is unlimited without a bucket")
 }
