@@ -58,6 +58,8 @@ type Config struct {
 	// A gateway absent from the map or mapped to an empty list owns every
 	// device and receives the full FIB unfiltered.
 	GatewayDevices map[string][]string `yaml:"gateway_devices"`
+	// DiscoverySources maps RIB names to namespace-local neighbour sources.
+	DiscoverySources map[string]string `yaml:"discovery_sources"`
 }
 
 // ReadinessConfig controls readiness and BIRD forwarding requirements.

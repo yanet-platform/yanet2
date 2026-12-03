@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"maps"
 	"net"
 	"net/netip"
 	"testing"
@@ -91,7 +92,7 @@ func Test_BuildFIB_PerGatewayDeviceFilter(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.NewDeviceScope(tc.devices))
+			fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.NewDeviceScope(tc.devices))
 			require.Len(t, fib.Entries, 1)
 			require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), fib.Entries[0].Prefix)
 			require.Equal(t, []neigh.HardwareRoute{tc.wantRoute}, fib.Entries[0].Nexthops)
@@ -123,7 +124,7 @@ func Test_BuildFIB_DeviceFilterStarvesPrefix(t *testing.T) {
 		},
 	}
 
-	fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.NewDeviceScope([]string{"eth2"}))
+	fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.NewDeviceScope([]string{"eth2"}))
 	require.Empty(t, fib.Entries)
 	require.Zero(t, stats.NeighbourNotFound)
 	require.Equal(t, 1, stats.DeviceExcludedRoutes)
@@ -162,7 +163,7 @@ func Test_BuildFIB_FallsBackToLiveRouteWhenBestUnresolvable(t *testing.T) {
 		},
 	}
 
-	fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.DeviceScope{})
+	fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.DeviceScope{})
 
 	require.Len(t, fib.Entries, 1)
 	require.Len(t, fib.Entries[0].Nexthops, 1)
@@ -208,7 +209,7 @@ func Test_BuildFIB_MultiSourceWithDeviceFilter(t *testing.T) {
 		},
 	}
 
-	fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.NewDeviceScope([]string{"eth1"}))
+	fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.NewDeviceScope([]string{"eth1"}))
 
 	require.Len(t, fib.Entries, 1)
 	require.ElementsMatch(t, []neigh.HardwareRoute{
@@ -268,7 +269,7 @@ func Test_BuildFIB_MultiPrefix(t *testing.T) {
 		},
 	}
 
-	fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.NewDeviceScope([]string{"eth1"}))
+	fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.NewDeviceScope([]string{"eth1"}))
 
 	require.ElementsMatch(t, []FIBEntry{
 		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []neigh.HardwareRoute{first, second}},
@@ -328,7 +329,7 @@ func Test_BuildFIB_MixedEligibility(t *testing.T) {
 	dump := maptrie.NewMapTrie[netip.Prefix, netip.Addr, rib.RoutesList](1)
 	dump[prefix.Bits()][prefix] = list
 
-	fib, stats := BuildFIB(dump, cache.View(), neigh.NewDeviceScope([]string{"eth1"}))
+	fib, stats := BuildFIB(dump, neighbourSnapshot(t, maps.Collect(cache.View().Iter())), "", neigh.NewDeviceScope([]string{"eth1"}))
 
 	require.Len(t, fib.Entries, 1)
 	require.Equal(t, prefix, fib.Entries[0].Prefix)
@@ -352,7 +353,7 @@ func Test_BuildFIB_MissingNeighbourCountsRouteRecords(t *testing.T) {
 			{NextHop: netip.MustParseAddr("192.0.2.1"), SourceID: rib.RouteSourceBird, GlobalID: 2},
 		},
 	}
-	fib, stats := BuildFIB(dump, cache.View(), neigh.NewDeviceScope([]string{"eth1"}))
+	fib, stats := BuildFIB(dump, neighbourSnapshot(t, maps.Collect(cache.View().Iter())), "", neigh.NewDeviceScope([]string{"eth1"}))
 	require.Empty(t, fib.Entries)
 	require.Equal(t, 2, stats.NeighbourNotFound)
 	require.Equal(t, 2, stats.BirdRoutes)
@@ -390,7 +391,7 @@ func Test_BuildFIB_DedupsNexthops(t *testing.T) {
 		},
 	}
 
-	fib, stats := BuildFIB(ribDump, rcucache.NewCache(cache).View(), neigh.DeviceScope{})
+	fib, stats := BuildFIB(ribDump, neighbourSnapshot(t, cache), "", neigh.DeviceScope{})
 
 	require.Len(t, fib.Entries, 1)
 	require.Zero(t, stats.BirdRoutes)
@@ -414,4 +415,19 @@ func Test_BuildFIB_DedupsNexthops(t *testing.T) {
 		},
 	}
 	require.ElementsMatch(t, expected, fib.Entries[0].Nexthops)
+}
+
+// neighbourSnapshot builds the desired-state projections for IP-only fixtures.
+func neighbourSnapshot(t *testing.T, entries map[netip.Addr]neigh.NeighbourEntry) RouteSnapshot {
+	t.Helper()
+	neighbours := map[neigh.Key]neigh.NeighbourEntry{}
+	unique := map[netip.Addr]neigh.Key{}
+	for address, entry := range entries {
+		key, err := neigh.NewKey(address, entry.HardwareRoute.Device)
+		require.NoError(t, err)
+		entry.NextHop = key.Address
+		neighbours[key] = entry
+		unique[key.Address] = key
+	}
+	return RouteSnapshot{Neighbours: rcucache.NewCache(neighbours).View(), Unique: unique}
 }

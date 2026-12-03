@@ -2892,7 +2892,6 @@ dependencies = [
  "netip",
  "prost",
  "serde",
- "serde_json",
  "tabled",
  "tonic",
  "yanet-cli",
