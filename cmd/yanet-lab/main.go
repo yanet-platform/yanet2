@@ -38,6 +38,12 @@ const labBusyError = "lab is busy"
 
 var errLabBusy = errors.New(labBusyError)
 
+// kvmAvailable permits the hosted runtime to reject missing KVM deterministically.
+
+// Local runs retain the TCG fallback; the Kubernetes image opts into the
+// stricter direct-QEMU contract through YANET_LAB_REQUIRE_KVM.
+var kvmAvailable = framework.KVMAvailable
+
 const (
 	statusReady    = "READY"
 	statusNotReady = "NOT_READY"
@@ -1256,6 +1262,9 @@ func (m *application) printValue(value any) error {
 }
 
 func (m *application) serve() (err error) {
+	if os.Getenv("YANET_LAB_REQUIRE_KVM") == "1" && !kvmAvailable() {
+		return errors.New("KVM is required: /dev/kvm is not accessible")
+	}
 	root, err := projectRoot()
 	if err != nil {
 		return err

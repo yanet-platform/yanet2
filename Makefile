@@ -133,6 +133,7 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	test-asan-only \
 	test-tsan \
 	test-functional \
+	lab-image \
 	bench \
 	fuzz \
 	cli \
@@ -369,6 +370,19 @@ test-tsan:
 test-functional:
 	@echo "Running functional tests..."
 	cd tests/functional && $(MAKE) test
+
+LAB_IMAGE ?= yanet2-lab:spike
+
+# Build the bounded Kubernetes runtime spike image. This target is explicit so
+# the hosted experiment never becomes part of the normal platform build.
+lab-image:
+	@test -d build || { echo "ERROR: build/ is missing; build the Lab artifacts first"; exit 1; }
+	@test -d target/release || { echo "ERROR: target/release/ is missing; build the Lab CLIs first"; exit 1; }
+	@test -f subprojects/dpdk/usertools/dpdk-devbind.py || { echo "ERROR: DPDK submodule is not initialized"; exit 1; }
+	@test -f tests/functional/yanet-test.qcow2 || { echo "ERROR: tests/functional/yanet-test.qcow2 is missing; prepare the QEMU image first"; exit 1; }
+	@command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found"; exit 1; }
+	YANET_QEMU_IMAGE=tests/functional/yanet-test.qcow2 go run ./cmd/yanet-lab doctor --json >/dev/null || { echo "ERROR: Lab doctor checks failed"; exit 1; }
+	docker build --platform linux/amd64 -f deploy/lab.Dockerfile -t "$(LAB_IMAGE)" .
 
 # Run Go benchmarks without running unit tests.
 # A/B recipe: save baseline and candidate runs to files and compare with benchstat.

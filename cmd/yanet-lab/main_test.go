@@ -286,6 +286,23 @@ func TestCollectDoctorReportChecksRequiredToolsSeparately(t *testing.T) {
 	require.Contains(t, kvm.Reason, "TCG fallback")
 }
 
+// Test_Serve_RejectsTCGFallbackWhenKVMIsRequired verifies that hosted startup
+// fails before creating runtime state when /dev/kvm is unavailable.
+func Test_Serve_RejectsTCGFallbackWhenKVMIsRequired(t *testing.T) {
+	saved := kvmAvailable
+	t.Cleanup(func() { kvmAvailable = saved })
+	kvmAvailable = func() bool { return false }
+	t.Setenv("YANET_LAB_REQUIRE_KVM", "1")
+
+	app := newApplication()
+	app.session = "kvm-required"
+	app.json = true
+	cmd := app.serveCommand()
+	err := cmd.RunE(cmd, nil)
+
+	require.EqualError(t, err, "KVM is required: /dev/kvm is not accessible")
+}
+
 func TestCollectDoctorReportReportsImageAndArtifactFailures(t *testing.T) {
 	root := prepareDoctorFiles(t)
 	image := filepath.Join(root, "yanet-test.qcow2")

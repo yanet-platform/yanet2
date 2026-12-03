@@ -17,6 +17,8 @@ const birdArchiveURL = "https://github.com/yanet-platform/bird/releases/download
 
 const birdArchiveSHA256 = "b9af7890d3a5a9ae2db5780861412d42de96b9e69f9d047631eb81f0d48582a2"
 
+const birdArchiveGuestPath = "/mnt/yanet2/bird.tar.gz"
+
 var operatorCLIs = []string{
 	"yanet-cli-ready",
 	"yanet-cli-operator-route",
@@ -275,7 +277,7 @@ func PrepareOperators(fw *framework.TestFramework) error {
 			return err
 		}
 	}
-	installBird := fmt.Sprintf("python3 -c \"import hashlib,sys,urllib.request; u='%s'; p='/tmp/yanet/bird/bird.tar.gz'; urllib.request.urlretrieve(u,p); h=hashlib.sha256(open(p,'rb').read()).hexdigest(); print(h); sys.exit(h != '%s')\" && tar -xzf /tmp/yanet/bird/bird.tar.gz -C /tmp/yanet/bird && dpkg -i /tmp/yanet/bird/ubuntu-24.04/yanet-bird2_%s/yanet-bird2_%s_amd64.deb && { systemctl stop bird bird6 2>/dev/null || true; pkill bird 2>/dev/null || true; }", birdArchiveURL, birdArchiveSHA256, birdVersion, birdVersion)
+	installBird := fmt.Sprintf("if test -r %s; then cp %s /tmp/yanet/bird/bird.tar.gz; else python3 -c \"import hashlib,sys,urllib.request; u='%s'; p='/tmp/yanet/bird/bird.tar.gz'; urllib.request.urlretrieve(u,p); h=hashlib.sha256(open(p,'rb').read()).hexdigest(); print(h); sys.exit(h != '%s')\"; fi && printf '%s  /tmp/yanet/bird/bird.tar.gz\\n' | sha256sum -c - && tar -xzf /tmp/yanet/bird/bird.tar.gz -C /tmp/yanet/bird && dpkg -i /tmp/yanet/bird/ubuntu-24.04/yanet-bird2_%s/yanet-bird2_%s_amd64.deb && { systemctl stop bird bird6 2>/dev/null || true; pkill bird 2>/dev/null || true; }", birdArchiveGuestPath, birdArchiveGuestPath, birdArchiveURL, birdArchiveSHA256, birdArchiveSHA256, birdVersion, birdVersion)
 	if output, err := fw.ExecuteCommandWithTimeout(installBird, 3*time.Minute); err != nil {
 		return fmt.Errorf("install pinned BIRD %s: %w\n%s", birdVersion, err, output)
 	}

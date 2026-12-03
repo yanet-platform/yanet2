@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: yanet2-lab
+  labels:
+    app.kubernetes.io/name: yanet2-lab
+    app.kubernetes.io/component: lab-spike
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Always
+  nodeSelector:
+    kubernetes.io/arch: amd64
+    kubernetes.io/os: linux
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    fsGroup: 10000
+    fsGroupChangePolicy: OnRootMismatch
+    # Replace 108 with the numeric group recorded by cluster preflight before
+    # applying the manifest. fsGroup does not grant /dev/kvm access.
+    supplementalGroups:
+      - 108
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: lab
+      image: yanet2-lab:spike
+      imagePullPolicy: Never
+      workingDir: /opt/yanet2
+      startupProbe:
+        exec:
+          command: ["/bin/sh", "-ec", "test -r /dev/kvm && test -w /dev/kvm"]
+        periodSeconds: 5
+        timeoutSeconds: 2
+        failureThreshold: 12
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: "4"
+          memory: 4Gi
+          ephemeral-storage: 8Gi
+          devices.kubevirt.io/kvm: "1"
+        limits:
+          cpu: "4"
+          memory: 4Gi
+          ephemeral-storage: 8Gi
+          devices.kubevirt.io/kvm: "1"
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: 8Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: yanet2-lab-default-deny
+  labels:
+    app.kubernetes.io/name: yanet2-lab
+    app.kubernetes.io/component: lab-spike
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: yanet2-lab
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
