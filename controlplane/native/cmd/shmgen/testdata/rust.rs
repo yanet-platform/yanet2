@@ -106,6 +106,21 @@ struct RustNames {
     opaque: OpaqueUnion,
 }
 
+mod mirror {
+    /// A type another package has a view of, as Rust mirrors of C structs
+    /// are.
+    #[repr(C)]
+    pub struct Table<const K: usize> {
+        pub words: [u64; 2],
+    }
+}
+#[repr(C)]
+struct Mirrors {
+    narrow: mirror::Table<4>,
+    wide: mirror::Table<16>,
+    count: u32,
+}
+
 fn main() {
     core::hint::black_box(Pair { first: 7u16, second: 9u64 }.first(1u8));
     core::hint::black_box(core::ptr::null::<(
@@ -119,6 +134,7 @@ fn main() {
         Niche,
         Reordered,
         RustNames,
+        Mirrors,
     )>());
     println!(
         "{} {} {} {} {}",

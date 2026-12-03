@@ -60,6 +60,10 @@ type externalType struct {
 	memoryLayout
 	typeSymbol
 	Package string
+	// Pinned asks for a compile-time check that the view has the size of
+	// the type it stands for, which comes from another source than the
+	// view.
+	Pinned bool
 }
 
 type storageField struct {

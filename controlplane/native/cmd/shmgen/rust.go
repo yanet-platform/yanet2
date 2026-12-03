@@ -1,13 +1,11 @@
 package main
 
 import (
-	"crypto/sha256"
 	"debug/dwarf"
 	"fmt"
 	"go/token"
 	"slices"
 	"strings"
-	"unicode"
 )
 
 // rustType records information that debug/dwarf's type abstraction omits.
@@ -103,38 +101,6 @@ func newRustTypes(data *dwarf.Data) (*rustTypes, error) {
 	return m, nil
 }
 
-// rustIdentifier gives each monomorphization a stable name independent of DIE order.
-func rustIdentifier(name string) string {
-	var builder strings.Builder
-	upper := true
-	for _, letter := range name {
-		if !unicode.IsLetter(letter) && !unicode.IsDigit(letter) {
-			upper = true
-			continue
-		}
-		if upper {
-			letter = unicode.ToUpper(letter)
-			upper = false
-		}
-		builder.WriteRune(letter)
-	}
-	value := builder.String()
-	if value == "" {
-		value = "Anonymous"
-	}
-	if value[0] >= '0' && value[0] <= '9' {
-		value = "X" + value
-	}
-	if strings.ContainsAny(name, "<[(") || len(value) > 100 {
-		digest := sha256.Sum256([]byte(name))
-		if len(value) > 80 {
-			value = string([]rune(value)[:min(len([]rune(value)), 80)])
-		}
-		value += fmt.Sprintf("_%x", digest[:6])
-	}
-	return value
-}
-
 // Read associates a decoded type with its full Rust identity.
 func (m *rustTypes) Read(offset dwarf.Offset) (dwarf.Type, error) {
 	typ, err := m.Data.Type(offset)
@@ -177,20 +143,37 @@ func atomicStorage(typ dwarf.Type) (dwarf.Type, error) {
 
 type rustFrontend struct {
 	types   *rustTypes
+	externs map[string]externView
 	lowered map[dwarf.Type]storageType
 	reached map[string]storageType
+	// symbols holds every named declaration of each Rust type, one per
+	// definition lowered, so that all of them take one Go name.
+	symbols map[string][]*typeSymbol
+	// payloads holds the payload types of tagged enums, which the emitter
+	// names after their enum.
+	payloads map[string]bool
+	// externals holds the -extern keys a lowered type matched.
+	externals map[string]bool
 }
 
 func newRustFrontend(data *dwarf.Data, options options) (*rustFrontend, error) {
-	if len(options.Locals)+len(options.Relatives)+len(options.Externs) != 0 {
-		return nil, fmt.Errorf("Rust storage semantics come from types; -local, -relative and -extern are C frontend options")
+	if len(options.Locals)+len(options.Relatives) != 0 {
+		return nil, fmt.Errorf("Rust storage semantics come from types; -local and -relative are C frontend options")
+	}
+	for _, name := range sortedKeys(options.Externs) {
+		if options.Externs[name].Name == "" {
+			return nil, fmt.Errorf("%w: Rust type %s needs a Go name, as TYPE=NAME", errExternalPackage, name)
+		}
 	}
 	types, err := newRustTypes(data)
 	if err != nil {
 		return nil, err
 	}
 	types.Prepare()
-	return &rustFrontend{types: types, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{}}, nil
+	return &rustFrontend{
+		types: types, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
+		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
+	}, nil
 }
 
 func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
@@ -201,13 +184,12 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		if renamed && (!token.IsIdentifier(alias) || !token.IsExported(alias)) {
 			return nil, fmt.Errorf("invalid Go root name %q", alias)
 		}
-		if !renamed {
-			alias = rustIdentifier(name)
-		}
 		if previous, ok := aliases[name]; ok && previous != alias {
 			return nil, fmt.Errorf("Rust root %s already has Go name %s", name, previous)
 		}
-		aliases[name] = alias
+		if renamed {
+			aliases[name] = alias
+		}
 		offsets := m.types.Definitions[name]
 		if len(offsets) == 0 {
 			return nil, fmt.Errorf("Rust type %s: no definition in the binary; retain it in the layout target", name)
@@ -220,11 +202,12 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		label := symbol(typ)
-		if label == nil {
+		if _, ok := typ.(*externalType); ok {
+			return nil, fmt.Errorf("%w: %s", errExternalRoot, name)
+		}
+		if symbol(typ) == nil {
 			return nil, fmt.Errorf("Rust root %s is not a structure or enum", name)
 		}
-		label.Name = alias
 		graph.Roots = append(graph.Roots, typ)
 	}
 	checked := map[string]bool{}
@@ -253,7 +236,36 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			}
 		}
 	}
+	var unreached []string
+	for _, key := range sortedKeys(m.externs) {
+		if !m.externals[key] {
+			unreached = append(unreached, key)
+		}
+	}
+	if len(unreached) > 0 {
+		return nil, fmt.Errorf("%w: %s", errExternalUnreached, strings.Join(unreached, ", "))
+	}
+	if err := m.nameTypes(aliases); err != nil {
+		return nil, err
+	}
 	return graph, nil
+}
+
+// external finds the view another package declares of a Rust type: the
+// one named by its full name, else the one named by its path without
+// generic arguments, which then stands for every instance.
+func (m *rustFrontend) external(name string) (externView, string, bool) {
+	if view, ok := m.externs[name]; ok {
+		return view, name, true
+	}
+	base, _, _ := strings.Cut(name, "<")
+	view, ok := m.externs[base]
+	return view, base, ok
+}
+
+// track records a named declaration of a Rust type for nameTypes.
+func (m *rustFrontend) track(label *typeSymbol) {
+	m.symbols[label.Identity] = append(m.symbols[label.Identity], label)
 }
 
 func (m *rustFrontend) remember(original dwarf.Type, typ storageType) {
@@ -301,9 +313,16 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			return nil, fmt.Errorf("missing or invalid alignment for %s", info.Name)
 		}
 		layout.Alignment = info.Align
-		label := typeSymbol{Identity: info.Name, Name: camel(rustIdentifier(info.Name)), Description: "Rust " + typ.Kind + " " + rustIdentifier(info.Name)}
+		if view, key, ok := m.external(info.Name); ok {
+			m.externals[key] = true
+			value := &externalType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: info.Name, Name: view.Name}, Package: view.Package, Pinned: true}
+			m.lowered[typ] = value
+			return value, nil
+		}
+		label := typeSymbol{Identity: info.Name, Description: "Rust " + typ.Kind + " " + info.Name}
 		if info.Variant {
 			value := &taggedType{memoryLayout: layout, typeSymbol: label}
+			m.track(value.Symbol())
 			m.remember(typ, value)
 			if err := m.variants(value, info); err != nil {
 				return nil, err
@@ -312,6 +331,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		}
 		if typ.Kind == "union" {
 			value := &opaqueType{memoryLayout: layout, typeSymbol: label}
+			m.track(value.Symbol())
 			m.remember(typ, value)
 			return value, nil
 		}
@@ -369,6 +389,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			return value, nil
 		}
 		value := &recordType{memoryLayout: layout, typeSymbol: label}
+		m.track(value.Symbol())
 		m.remember(typ, value)
 		for _, field := range typ.Field {
 			if field.Type.Size() == 0 {
@@ -399,10 +420,11 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		if !info.SignedKnown {
 			signed = slices.ContainsFunc(typ.Val, func(value *dwarf.EnumValue) bool { return value.Val < 0 })
 		}
-		value := &enumType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: info.Name, Name: camel(rustIdentifier(info.Name)), Description: "Rust enum " + rustIdentifier(info.Name)}, Signed: signed, Scoped: true}
+		value := &enumType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: info.Name, Description: "Rust enum " + info.Name}, Signed: signed, Scoped: true}
 		for _, entry := range typ.Val {
 			value.Values = append(value.Values, enumValue{Name: camel(entry.Name), Value: entry.Val})
 		}
+		m.track(value.Symbol())
 		m.remember(typ, value)
 		return value, nil
 	case *dwarf.IntType, *dwarf.UintType, *dwarf.CharType, *dwarf.UcharType, *dwarf.BoolType, *dwarf.FloatType, *dwarf.VoidType:
@@ -497,6 +519,7 @@ func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 					return fmt.Errorf("Rust enum %s: payload overlaps tag", info.Name)
 				}
 			}
+			m.payloads[body.Identity] = true
 			typ.Variants = append(typ.Variants, variant{Name: camel(name), Tag: tag, Body: body})
 		}
 		if entry.Children {

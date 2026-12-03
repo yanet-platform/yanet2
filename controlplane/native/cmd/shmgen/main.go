@@ -61,8 +61,8 @@ func main() {
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
 		"comma-separated enums whose enumerators become typed unsigned constants")
-	externs := map[string]string{}
-	flag.Func("extern", "PACKAGE:STRUCT,... structures whose views that package declares; repeatable",
+	externs := map[string]externView{}
+	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
 			return addExterns(externs, value)
 		},
@@ -125,9 +125,16 @@ type options struct {
 	// Constants holds the enumerations whose enumerators become typed
 	// constants.
 	Constants []string
-	// Externs maps each structure another package has a view of to that
-	// package's import path.
-	Externs map[string]string
+	// Externs maps each type another package has a view of to that view.
+	Externs map[string]externView
+}
+
+// externView is the view another package declares of a type.
+type externView struct {
+	// Package is the import path of the package.
+	Package string
+	// Name is the Go name of the view; empty takes the C structure's name.
+	Name string
 }
 
 var (
@@ -136,22 +143,55 @@ var (
 	errExternalUnreached = errors.New("external structures no view reaches")
 )
 
-// addExterns records the structures of one PACKAGE:STRUCT,... value.
-func addExterns(externs map[string]string, value string) error {
+// addExterns records the types of one PACKAGE:TYPE[=NAME],... value.
+//
+// The list splits at commas outside angle brackets, so a Rust type may
+// carry generic arguments.
+func addExterns(externs map[string]externView, value string) error {
 	path, names, ok := strings.Cut(value, ":")
 	if !ok || path == "" || names == "" {
-		return fmt.Errorf("%w: %q is no PACKAGE:STRUCT,... list", errExternalPackage, value)
+		return fmt.Errorf("%w: %q is no PACKAGE:TYPE,... list", errExternalPackage, value)
 	}
-	for name := range strings.SplitSeq(names, ",") {
+	for _, entry := range splitTopLevel(names) {
+		name, goName, renamed := strings.Cut(entry, "=")
 		if name == "" {
-			return fmt.Errorf("%w: %q names an empty structure", errExternalPackage, value)
+			return fmt.Errorf("%w: %q names an empty type", errExternalPackage, value)
+		}
+		if renamed && (!token.IsIdentifier(goName) || !token.IsExported(goName)) {
+			return fmt.Errorf("%w: %q is no exported Go name", errExternalPackage, goName)
 		}
 		if previous, ok := externs[name]; ok {
-			return fmt.Errorf("%w: struct %s is named for %s and %s", errExternalPackage, name, previous, path)
+			return fmt.Errorf("%w: type %s is named for %s and %s", errExternalPackage, name, previous.Package, path)
 		}
-		externs[name] = path
+		externs[name] = externView{Package: path, Name: goName}
 	}
 	return nil
+}
+
+// splitTopLevel splits a comma-separated list at the commas outside
+// brackets, as Rust writes generic arguments, arrays and tuples.
+func splitTopLevel(list string) []string {
+	var parts []string
+	depth, start := 0, 0
+	for idx, letter := range list {
+		switch letter {
+		case '<', '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case '>':
+			// The arrow of a function type closes nothing.
+			if idx == 0 || list[idx-1] != '-' {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, list[start:idx])
+				start = idx + 1
+			}
+		}
+	}
+	return append(parts, list[start:])
 }
 
 // packageNames names each package of external views after the last

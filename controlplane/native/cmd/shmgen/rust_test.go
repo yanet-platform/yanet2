@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/json"
 	"fmt"
@@ -51,7 +52,7 @@ func Test_Rust_CompilerLayouts(t *testing.T) {
 	for field, offset := range map[string]int{"Counter": counter, "Cell": cell, "Pointer": pointer} {
 		require.Contains(t, string(checks), fmt.Sprintf("unsafe.Offsetof(layout.Config{}.%s), %d", field, offset))
 	}
-	for _, pattern := range []string{`Counter\s+atomic.Uint64`, `Cell\s+uint32`, `Pointer\s+shm.Local`, `Values\s+\[2\]atomic.Uint32`, `type RustFixtureFirstSame struct`, `type RustFixtureSecondSame struct`} {
+	for _, pattern := range []string{`Counter\s+atomic.Uint64`, `Cell\s+uint32`, `Pointer\s+shm.Local`, `Values\s+\[2\]atomic.Uint32`, `type FirstSame struct`, `type SecondSame struct`, `Pair\s+PairU16U64\n`, `Other\s+PairU64U16\n`} {
 		require.Regexp(t, pattern, string(source))
 	}
 	require.NotContains(t, string(source), "PhantomData")
@@ -240,4 +241,154 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 	command.Dir = directory
 	output, err = command.CombinedOutput()
 	require.NoError(t, err, string(output))
+}
+
+// rustExternOptions returns options that generate the views of the
+// fixture's mirrors into package holder, with the given types viewed by
+// package mirrors.
+func rustExternOptions(t *testing.T, binary string, externs map[string]string) options {
+	t.Helper()
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/"
+	options := fixtureOptions(t, binary)
+	options.Language = "rust"
+	options.PackageName = "holder"
+	options.ImportPath = module + "holder"
+	options.Externs = map[string]externView{}
+	for name, goName := range externs {
+		options.Externs[name] = externView{Package: module + "mirrors", Name: goName}
+	}
+	return options
+}
+
+// Test_Rust_ExternalViews verifies that a Rust type named as external takes
+// the view another package declares, by its full name before its path,
+// and that the views build only against a view of the type's size.
+func Test_Rust_ExternalViews(t *testing.T) {
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/"
+	root, err := filepath.Abs(filepath.Join("testdata", "compiled"))
+	require.NoError(t, err)
+	options := rustExternOptions(t, buildRustFixture(t), map[string]string{
+		"rust_fixture::mirror::Table<4>": "Narrow",
+		"rust_fixture::mirror::Table":    "Table",
+	})
+	require.NoError(t, run(options, []string{"rust_fixture::Mirrors"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	require.Regexp(t, `Narrow\s+mirrors\.Narrow\n`, string(source))
+	require.Regexp(t, `Wide\s+mirrors\.Table\n`, string(source))
+	require.NotContains(t, string(source), "type Table")
+
+	cases := []struct {
+		name   string
+		mirror string
+		builds bool
+	}{
+		{"views of the types' size", "type Narrow struct{ Words [2]uint64 }\ntype Table struct{ Words [2]uint64 }\n", true},
+		{"view of another size", "type Narrow struct{ Words [2]uint64 }\ntype Table struct{ Words [3]uint64 }\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			mirrorPath := filepath.Join(directory, "mirrors.go")
+			require.NoError(t, os.WriteFile(mirrorPath, []byte("package mirrors\n"+tc.mirror), 0o600))
+			overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
+				filepath.Join(root, "mirrors", "mirrors.go"):    mirrorPath,
+				filepath.Join(root, "holder", "holder.go"):      options.Output,
+				filepath.Join(root, "holder", "holder_test.go"): options.TestOutput,
+			}})
+			require.NoError(t, err)
+			overlayPath := filepath.Join(directory, "overlay.json")
+			require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
+			output, err := exec.Command(
+				"go", "test", "-c", "-vet=off", "-overlay", overlayPath,
+				"-o", filepath.Join(directory, "holder.test"), module+"holder",
+			).CombinedOutput()
+			if tc.builds {
+				require.NoError(t, err, string(output))
+			} else {
+				require.Error(t, err, string(output))
+			}
+		})
+	}
+}
+
+// Test_Rust_FailsOnBadExternals verifies that generation fails before
+// anything is written when an external Rust type is a root, is reached by
+// no view or has no Go name.
+func Test_Rust_FailsOnBadExternals(t *testing.T) {
+	cases := []struct {
+		name    string
+		externs map[string]string
+		root    string
+		want    error
+	}{
+		{"root", map[string]string{"rust_fixture::mirror::Table<4>": "Table"}, "rust_fixture::mirror::Table<4>", errExternalRoot},
+		{"unreached", map[string]string{"rust_fixture::mirror::Table": "Table", "rust_fixture::Pair": "Pair"}, "rust_fixture::Mirrors", errExternalUnreached},
+		{"no go name", map[string]string{"rust_fixture::mirror::Table": ""}, "rust_fixture::Mirrors", errExternalPackage},
+	}
+	binary := buildRustFixture(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := rustExternOptions(t, binary, tc.externs)
+
+			err := run(options, []string{tc.root})
+			require.ErrorIs(t, err, tc.want)
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+		})
+	}
+}
+
+// Test_RustFrontend_NameTypes verifies that a Rust type takes the last
+// segment of its path and the names of its arguments, more of its path
+// only where another type would take its name, a hash only once its whole
+// path is taken, and that a root's command-line name is kept.
+func Test_RustFrontend_NameTypes(t *testing.T) {
+	cases := []struct {
+		name       string
+		identities []string
+		fixed      map[string]string
+		want       map[string]string
+	}{
+		{"last segment and arguments", []string{"a::Route", "s::ShmSlice<a::Route>", "s::Counter<[t::Traffic; 2]>", "l::Lpm<4>"}, nil, map[string]string{
+			"a::Route":                    "Route",
+			"s::ShmSlice<a::Route>":       "ShmSliceRoute",
+			"s::Counter<[t::Traffic; 2]>": "Counter2Traffic",
+			"l::Lpm<4>":                   "Lpm4",
+		}},
+		{"collision takes more of the path", []string{"a::x::Same", "b::x::Same", "s::Box<a::x::Same>"}, nil, map[string]string{
+			"a::x::Same":         "AXSame",
+			"b::x::Same":         "BXSame",
+			"s::Box<a::x::Same>": "BoxAXSame",
+		}},
+		{"whole path taken", []string{"x::ab", "x::Ab"}, nil, map[string]string{
+			"x::ab": "XAb" + hashSuffix("x::ab"),
+			"x::Ab": "XAb" + hashSuffix("x::Ab"),
+		}},
+		{"root name kept", []string{"a::Root", "b::Same"}, map[string]string{"a::Root": "Same"}, map[string]string{
+			"a::Root": "Same",
+			"b::Same": "BSame",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frontend := &rustFrontend{symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}}
+			for _, identity := range tc.identities {
+				frontend.track(&typeSymbol{Identity: identity})
+			}
+			require.NoError(t, frontend.nameTypes(tc.fixed))
+			got := map[string]string{}
+			for identity, labels := range frontend.symbols {
+				got[identity] = labels[0].Name
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// hashSuffix returns the hash nameTypes appends to a name whose whole path
+// another type takes.
+func hashSuffix(identity string) string {
+	digest := sha256.Sum256([]byte(identity))
+	return fmt.Sprintf("%x", digest[:4])
 }

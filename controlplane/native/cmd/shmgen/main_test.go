@@ -684,9 +684,9 @@ func externalOptions(t *testing.T, binary string, externs ...string) options {
 	options := fixtureOptions(t, binary)
 	options.PackageName = "holder"
 	options.ImportPath = "example.com/holder"
-	options.Externs = map[string]string{}
+	options.Externs = map[string]externView{}
 	for _, name := range externs {
-		options.Externs[name] = "example.com/shared/layout"
+		options.Externs[name] = externView{Package: "example.com/shared/layout"}
 	}
 	return options
 }
@@ -770,7 +770,7 @@ func Test_Shmgen_ExternalViewsBuild(t *testing.T) {
 	require.NoError(t, run(shared, []string{"fixture_header"}))
 	holder := externalOptions(t, binary, "fixture_header")
 	holder.ImportPath = module + "holder"
-	holder.Externs["fixture_header"] = module + "layout"
+	holder.Externs["fixture_header"] = externView{Package: module + "layout"}
 	require.NoError(t, run(holder, []string{"fixture_holder"}))
 
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
@@ -867,21 +867,28 @@ func Test_Shmgen_ParsesExternFlag(t *testing.T) {
 	cases := []struct {
 		name   string
 		values []string
-		want   map[string]string
+		want   map[string]externView
 		err    error
 	}{
-		{"two packages", []string{"example.com/a:one,two", "example.com/b:three"}, map[string]string{
-			"one": "example.com/a", "two": "example.com/a", "three": "example.com/b",
+		{"two packages", []string{"example.com/a:one,two", "example.com/b:three"}, map[string]externView{
+			"one":   {Package: "example.com/a"},
+			"two":   {Package: "example.com/a"},
+			"three": {Package: "example.com/b"},
+		}, nil},
+		{"go names and generic arguments", []string{"example.com/a:pkg::Pair<pkg::A, pkg::B>=Pair,pkg::One=One"}, map[string]externView{
+			"pkg::Pair<pkg::A, pkg::B>": {Package: "example.com/a", Name: "Pair"},
+			"pkg::One":                  {Package: "example.com/a", Name: "One"},
 		}, nil},
 		{"no separator", []string{"example.com/a"}, nil, errExternalPackage},
 		{"no structures", []string{"example.com/a:"}, nil, errExternalPackage},
 		{"no package", []string{":one"}, nil, errExternalPackage},
 		{"empty structure", []string{"example.com/a:one,,two"}, nil, errExternalPackage},
 		{"structure named twice", []string{"example.com/a:one", "example.com/b:one"}, nil, errExternalPackage},
+		{"unexported go name", []string{"example.com/a:pkg::One=one"}, nil, errExternalPackage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			externs := map[string]string{}
+			externs := map[string]externView{}
 			var err error
 			for _, value := range tc.values {
 				if err = addExterns(externs, value); err != nil {

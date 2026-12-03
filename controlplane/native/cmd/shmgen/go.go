@@ -33,14 +33,18 @@ type goEmitter struct {
 	methods        []string
 	checks         []check
 	externals      map[string]*externalType
-	packages       map[string]string
-	usesAtomic     bool
+	// pins holds the external views whose sizes the views check, by
+	// view and size.
+	pins       map[string]*externalType
+	packages   map[string]string
+	usesAtomic bool
 }
 
 func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter, error) {
 	m := &goEmitter{
 		graph: graph, names: map[storageType]string{}, identities: map[string]string{}, declarations: map[string]storageType{},
 		views: map[string]*view{}, constants: map[string]string{}, constantNames: map[string]bool{}, externals: map[string]*externalType{},
+		pins: map[string]*externalType{},
 	}
 	for _, root := range graph.Roots {
 		if _, err := m.named(root, ""); err != nil {
@@ -159,6 +163,9 @@ func (m *goEmitter) expression(typ storageType) (string, error) {
 		return fmt.Sprintf("[%d]%s", max(typ.Count, 0), element), err
 	case *externalType:
 		m.externals[typ.Package+":"+typ.Name] = typ
+		if typ.Pinned {
+			m.pins[fmt.Sprintf("%s:%s:%d", typ.Package, typ.Name, typ.Size)] = typ
+		}
 		return typ.Package[strings.LastIndexByte(typ.Package, '/')+1:] + "." + typ.Name, nil
 	case *recordType, *enumType, *opaqueType, *taggedType:
 		return m.named(typ, "")
@@ -430,6 +437,17 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 		fmt.Fprintf(&out, "\t_ %s.%s\n", m.packages[external.Package], external.Name)
 	}
 	out.WriteString(")\n")
+	if len(m.pins) > 0 {
+		// An array length out of range fails the build, so a view of
+		// another size than the type it stands for never compiles.
+		out.WriteString("\n// The views of other packages have the sizes of the types they stand for.\nvar (\n")
+		for _, key := range sortedKeys(m.pins) {
+			external := m.pins[key]
+			view := fmt.Sprintf("unsafe.Sizeof(%s.%s{})", m.packages[external.Package], external.Name)
+			fmt.Fprintf(&out, "\t_ [%s - %d]struct{}\n\t_ [%d - %s]struct{}\n", view, external.Size, external.Size, view)
+		}
+		out.WriteString(")\n")
+	}
 	if m.usesAtomic {
 		out.WriteString("\nvar _ atomic.Uint64\n")
 	}

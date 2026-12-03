@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"debug/dwarf"
 	"encoding/binary"
 	"fmt"
@@ -16,7 +17,7 @@ type cFrontend struct {
 	atomics                    map[dwarf.Type]dwarf.Type
 	conflicts                  []string
 	locals, relatives, matched map[string]bool
-	externs                    map[string]string
+	externs                    map[string]externView
 	reached                    map[string]bool
 	lowered                    map[dwarf.Type]storageType
 	declarations               map[string]dwarf.Type
@@ -594,9 +595,9 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 	layout := memoryLayout{Size: m.size(typ)}
 	switch typ := typ.(type) {
 	case *dwarf.StructType:
-		if path, ok := m.externs[typ.StructName]; ok {
+		if view, ok := m.externs[typ.StructName]; ok {
 			m.reached[typ.StructName] = true
-			return &externalType{memoryLayout: memoryLayout{Size: typ.ByteSize, Alignment: m.goAlign(typ)}, typeSymbol: typeSymbol{Identity: typ.StructName, Name: camel(typ.StructName)}, Package: path}, nil
+			return &externalType{memoryLayout: memoryLayout{Size: typ.ByteSize, Alignment: m.goAlign(typ)}, typeSymbol: typeSymbol{Identity: typ.StructName, Name: cmp.Or(view.Name, camel(typ.StructName))}, Package: view.Package}, nil
 		}
 		if typ.StructName != "" {
 			full, err := m.definition(typ.StructName)
