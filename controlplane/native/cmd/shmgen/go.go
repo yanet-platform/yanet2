@@ -245,7 +245,7 @@ func goAlignment(typ storageType) int64 {
 // as two Go declarations of one name would not compile.
 func (m *goEmitter) addConstant(name, value string) error {
 	if m.constantNames[name] {
-		return fmt.Errorf("%w: constant %s, which another generated constant takes", errNameTaken, name)
+		return fmt.Errorf("%w: constant %s of a view (its Size or Align, a tag or a value), which a constant of the source or of another view takes", errNameTaken, name)
 	}
 	m.constantNames[name] = true
 	m.constants[name] = value
