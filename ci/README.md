@@ -46,6 +46,8 @@ An image published from `main` is tagged with the full SHA of the commit it was 
 
 `LLVM_VERSION` in `ci/Dockerfile` names the one LLVM the image carries, from the LLVM archive at apt.llvm.org, which `ci/llvm-snapshot.gpg.key` verifies (fingerprint `6084 F3CF 814B 57C1 CF12 EFD5 15CF 4D18 AF4F 7421`). The archive builds snapshots of the release branch, so every image build takes its newest one; the digest pin keeps a job on one build. The unversioned `clang`, `clang++` and `llvm-symbolizer` point at it, but bindgen in `rust-sdk.yml` and `rust-miri.yml` names its versioned paths, as does `bindings/rust/README.md`, so the pull request that pins an LLVM bump updates them too.
 
+The stable Rust jobs explicitly install Rust 1.100.1, including jobs in the image, so they use the pinned compiler before an image refresh is published and adopted. Miri, formatting and Rust ASan jobs keep their own nightly pins.
+
 Rust and the protobuf generators must match what the jobs on the hosted runner install (the Rust toolchain steps, `.github/actions/protoc-plugins`) for as long as both kinds of jobs exist.
 
 The jobs in the image do not run under act: act runs JavaScript actions inside the job container, and the image carries no Node.js.

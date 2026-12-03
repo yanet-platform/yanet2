@@ -4,10 +4,9 @@ name: Rust SDK dataplane tests
 # harness, natively. rust-sdk-ut-asan.yml runs them under AddressSanitizer and
 # shares the setup steps below; change both files together.
 #
-# They are separate from build.yml, which excludes bindings/rust and installs no
-# Rust toolchain, while the meson build of these tests runs cargo. A change to
-# what the plugins and the tests are built from or link re-runs the job. It
-# writes its ccache and cargo caches from main only, since a cache
+# The fixture jobs enable the Rust plugins that the regular build excludes.
+# A change to what the plugins and tests are built from or link re-runs the
+# job. It writes its ccache and cargo caches from main only, since a cache
 # written on a pull-request ref is readable only from that pull request. The
 # Go build cache has profiles of its own, since the cgo package of the
 # fixtures is not in build.yml's.
@@ -133,7 +132,9 @@ jobs:
         with:
           profile: rust-sdk-release
 
-      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       - name: Configure meson
         run: meson setup build -Dsdk_rust_fixtures=enabled

@@ -209,7 +209,7 @@ gate_sdk() {
 	# The toolchains rust-sdk.yml pins: the nightly of its formatter and the
 	# stable of every other job, which a newer local one would not match.
 	toolchain=$(sed -n 's/^ *toolchain: *\(nightly-[0-9-]*\).*/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
-	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
+	stable=$(sed -n 's/^ *toolchain: *\([0-9][0-9.]*\)$/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
 	if [ -z "$toolchain" ] || [ -z "$stable" ]; then
 		fail sdk "rust-sdk.yml names no nightly and stable toolchain to read"
 		return 1

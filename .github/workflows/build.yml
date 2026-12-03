@@ -124,6 +124,11 @@ jobs:
           persist-credentials: false
           submodules: true
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         name: ccache
         with:
@@ -168,6 +173,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         name: ccache
@@ -239,7 +249,9 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.built.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       # A cache written on a pull-request ref is readable only from that
       # same pull request, so only main writes this one.
@@ -278,6 +290,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         name: ccache
@@ -322,6 +339,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       # The release test job compiles the whole tree and is the one that saves
       # this cache.
@@ -400,7 +422,9 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.binaries.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       # A cache written on a pull-request ref is readable only from that
       # same pull request, so only main writes this one.
@@ -459,6 +483,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
 
       # The artifacts job compiles part of this tree and restores this cache.
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
