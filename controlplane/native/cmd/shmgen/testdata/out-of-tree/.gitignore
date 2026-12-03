@@ -1,0 +1,3 @@
+/target/
+/view/layout*.go
+/view/facts-*.json

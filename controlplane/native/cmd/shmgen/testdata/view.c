@@ -21,6 +21,14 @@ struct fixture_high_bits {
 	unsigned high : 2;
 };
 
+struct fixture_anonymous_union {
+	uint64_t leading;
+	union {
+		uint64_t scalar;
+		uint32_t pair[2];
+	};
+};
+
 int
 main(void) {
 	return 0;

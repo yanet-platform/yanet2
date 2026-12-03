@@ -1,0 +1,243 @@
+package main
+
+import (
+	"debug/elf"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// buildRustFixture retains roots under optimization and thin LTO.
+func buildRustFixture(t *testing.T) string {
+	t.Helper()
+	compiler := strings.Fields(os.Getenv("RUSTC"))
+	if len(compiler) == 0 {
+		compiler = []string{"rustc"}
+	}
+	if _, err := exec.LookPath(compiler[0]); err != nil {
+		t.Skip("Rust compiler is not installed")
+	}
+	binary := filepath.Join(t.TempDir(), "rust-fixture")
+	arguments := append(compiler[1:], "--edition=2024", "--crate-name", "rust_fixture", "-C", "debuginfo=2", "-C", "opt-level=3", "-C", "lto=thin", "-C", "panic=abort", "testdata/rust.rs", "-o", binary)
+	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
+	require.NoError(t, err, string(output))
+	return binary
+}
+
+// Test_Rust_CompilerLayouts verifies that private members, atomics and
+// generic instances retain the compiler's offsets and separate identities.
+func Test_Rust_CompilerLayouts(t *testing.T) {
+	binary := buildRustFixture(t)
+	options := fixtureOptions(t, binary)
+	options.Language = "rust"
+	require.NoError(t, run(options, []string{"rust_fixture::Config=Config", "rust_fixture::AtomicArray=AtomicArray", "rust_fixture::Reordered=Reordered", "rust_fixture::RustNames=RustNames"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	checks, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	output, err := exec.Command(binary).Output()
+	require.NoError(t, err)
+	var size, alignment, counter, cell, pointer int
+	_, err = fmt.Sscan(string(output), &size, &alignment, &counter, &cell, &pointer)
+	require.NoError(t, err)
+	require.Regexp(t, fmt.Sprintf(`ConfigSize\s+= %d\b`, size), string(source))
+	require.Regexp(t, fmt.Sprintf(`ConfigAlign\s+= %d\b`, alignment), string(source))
+	for field, offset := range map[string]int{"Counter": counter, "Cell": cell, "Pointer": pointer} {
+		require.Contains(t, string(checks), fmt.Sprintf("unsafe.Offsetof(layout.Config{}.%s), %d", field, offset))
+	}
+	for _, pattern := range []string{`Counter\s+atomic.Uint64`, `Cell\s+uint32`, `Pointer\s+shm.Local`, `Values\s+\[2\]atomic.Uint32`, `type RustFixtureFirstSame struct`, `type RustFixtureSecondSame struct`} {
+		require.Regexp(t, pattern, string(source))
+	}
+	require.NotContains(t, string(source), "PhantomData")
+	require.NotContains(t, string(source), "Marker ")
+	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_RejectsUnsupportedStorage verifies that unsupported layouts
+// fail before either generated output is replaced.
+func Test_Rust_RejectsUnsupportedStorage(t *testing.T) {
+	binary := buildRustFixture(t)
+	for _, tc := range []struct{ name, root, message string }{
+		{"missing root", "rust_fixture::Absent", "no definition"},
+		{"ambiguous short name", "Config", "no definition"},
+		{"subword atomic", "rust_fixture::SmallAtomic", "atomic width 1"},
+		{"niche enum", "rust_fixture::Niche", "variant layout is not supported"},
+		{"invalid alias", "rust_fixture::Config=not-exported", "invalid Go root name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, binary)
+			options.Language = "rust"
+			previous := []byte("previous generated file\n")
+			require.NoError(t, os.WriteFile(options.Output, previous, 0o600))
+			require.NoError(t, os.WriteFile(options.TestOutput, previous, 0o600))
+			err := run(options, []string{tc.root})
+			require.ErrorContains(t, err, tc.message)
+			for _, path := range []string{options.Output, options.TestOutput} {
+				contents, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, previous, contents)
+			}
+		})
+	}
+}
+
+// Test_Rust_EnumValues verifies that enum roots retain signed and full-width
+// unsigned discriminants from DWARF.
+func Test_Rust_EnumValues(t *testing.T) {
+	options := fixtureOptions(t, buildRustFixture(t))
+	options.Language = "rust"
+	options.Constants = []string{"rust_fixture::Unsigned=Unsigned"}
+	require.NoError(t, run(options, []string{"rust_fixture::Signed=Signed"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	require.Contains(t, string(source), "type Signed int8")
+	require.Regexp(t, `SignedNegative\s+Signed\s+= -3`, string(source))
+	require.Contains(t, string(source), "type Unsigned uint64")
+	require.Regexp(t, `UnsignedHigh\s+Unsigned\s+= 9223372036854775809`, string(source))
+}
+
+// Test_Rust_TaggedEnum verifies that payload variants use compiler offsets
+// and accessors refuse the inactive alternative.
+func Test_Rust_TaggedEnum(t *testing.T) {
+	options := fixtureOptions(t, buildRustFixture(t))
+	options.Language = "rust"
+	require.NoError(t, run(options, []string{"rust_fixture::Tagged=Tagged", "rust_fixture::TaggedSigned=TaggedSigned"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	require.Contains(t, string(source), "func (m *Tagged) AsValue() *TaggedValue")
+	require.Contains(t, string(source), "m.Tag != TaggedValueTag")
+	require.Regexp(t, `TaggedSignedNegativeTag\s+= -3`, string(source))
+	require.Regexp(t, `TaggedValueTag\s+= 1`, string(source))
+	checks, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	require.Contains(t, string(checks), "unsafe.Offsetof(layout.TaggedValue{}.X0), 4")
+	runRustViewChecks(t, options, `
+func Test_Tagged_ActiveVariantAddresses(t *testing.T) {
+    var tagged layout.Tagged
+    tagged.Tag = layout.TaggedValueTag
+    if unsafe.Pointer(tagged.AsValue()) != unsafe.Pointer(&tagged) || tagged.AsEmpty() != nil {
+        t.Fatal("active tagged view must begin at the enum address")
+    }
+    tagged.Tag = 255
+    if tagged.AsValue() != nil || tagged.AsEmpty() != nil {
+        t.Fatal("unknown tag must not expose a variant")
+    }
+    var signed layout.TaggedSigned
+    signed.Tag = layout.TaggedSignedNegativeTag
+    if unsafe.Pointer(signed.AsNegative()) != unsafe.Pointer(&signed) || signed.AsPositive() != nil {
+        t.Fatal("negative tag must select the variant at the enum address")
+    }
+    signed.Tag = 0
+    if signed.AsNegative() != nil || signed.AsPositive() != nil {
+        t.Fatal("unknown signed tag must not expose a variant")
+    }
+}
+`)
+}
+
+// Test_Rust_RejectsDefinitionDisagreement verifies that equal-sized types
+// agree on alignment, payloads, discriminants and signedness across units.
+func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
+	compiler := strings.Fields(os.Getenv("RUSTC"))
+	if len(compiler) == 0 {
+		compiler = []string{"rustc"}
+	}
+	if _, err := exec.LookPath(compiler[0]); err != nil {
+		t.Skip("Rust compiler is not installed")
+	}
+	directory := t.TempDir()
+	var objects []string
+	for _, source := range []string{"rust_align_first.rs", "rust_align_second.rs"} {
+		object := filepath.Join(directory, source+".o")
+		arguments := append(append([]string{}, compiler[1:]...), "--edition=2024", "--crate-name", "disagree", "--crate-type", "lib", "--emit=obj", "-g", "-C", "panic=abort", "-C", "metadata="+source, filepath.Join("testdata", source), "-o", object)
+		output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
+		require.NoError(t, err, string(output))
+		objects = append(objects, object)
+	}
+	main := filepath.Join(directory, "main.c")
+	require.NoError(t, os.WriteFile(main, []byte("void first(void); void second(void); int main(void) { first(); second(); return 0; }\n"), 0o600))
+	binary := filepath.Join(directory, "fixture")
+	linker := strings.Fields(os.Getenv("CC"))
+	if len(linker) == 0 {
+		linker = []string{"cc"}
+	}
+	arguments := append(append([]string{}, linker[1:]...), main, "-o", binary)
+	arguments = append(arguments, objects...)
+	output, err := exec.Command(linker[0], arguments...).CombinedOutput()
+	require.NoError(t, err, string(output))
+	for _, tc := range []struct{ name, root, message string }{
+		{"alignment", "Shared", "disagree on alignment"},
+		{"tagged discriminant", "Tagged", "variant definitions disagree"},
+		{"variant payload", "Payload", "definitions disagree"},
+		{"nested enum", "Holder", "definitions disagree"},
+		{"nested signedness", "SignedHolder", "definitions disagree"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, binary)
+			options.Language = "rust"
+			require.ErrorContains(t, run(options, []string{"disagree::" + tc.root}), tc.message)
+			require.NoFileExists(t, options.Output)
+		})
+	}
+}
+
+// Test_Rust_GenericMethods verifies that method parameters do not become
+// template arguments of their enclosing storage type.
+func Test_Rust_GenericMethods(t *testing.T) {
+	file, err := elf.Open(buildRustFixture(t))
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := file.DWARF()
+	require.NoError(t, err)
+	types, err := newRustTypes(data)
+	require.NoError(t, err)
+	definitions := types.Definitions["rust_fixture::Pair<u16, u64>"]
+	require.NotEmpty(t, definitions)
+	for _, offset := range definitions {
+		typ, err := types.Read(offset)
+		require.NoError(t, err)
+		require.Len(t, types.Metadata[typ].Arguments, 2)
+	}
+}
+
+// runRustViewChecks compiles the generated views and executes their assertions.
+func runRustViewChecks(t *testing.T, options options, behavior string) {
+	t.Helper()
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust"
+	root, err := filepath.Abs(filepath.Join("testdata", "compiled", "rust"))
+	require.NoError(t, err)
+	checks, err := os.ReadFile(options.TestOutput)
+	require.NoError(t, err)
+	// The test import is redirected with the view to the overlay package.
+	checks = []byte(strings.ReplaceAll(string(checks), options.ImportPath, module))
+	directory := t.TempDir()
+	testPath := filepath.Join(directory, "layout_test.go")
+	require.NoError(t, os.WriteFile(testPath, checks, 0o600))
+	replacements := map[string]string{
+		filepath.Join(root, "layout.go"):      options.Output,
+		filepath.Join(root, "layout_test.go"): testPath,
+	}
+	if behavior != "" {
+		behaviorPath := filepath.Join(directory, "behavior_test.go")
+		source := fmt.Sprintf("package %s_test\nimport (\"testing\"; \"unsafe\"; layout %q)\n%s", options.PackageName, module, behavior)
+		require.NoError(t, os.WriteFile(behaviorPath, []byte(source), 0o600))
+		replacements[filepath.Join(root, "behavior_test.go")] = behaviorPath
+	}
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": replacements})
+	require.NoError(t, err)
+	overlayPath := filepath.Join(directory, "overlay.json")
+	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
+	binary := filepath.Join(directory, "layout.test")
+	output, err := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module).CombinedOutput()
+	require.NoError(t, err, string(output))
+	command := exec.Command(binary, "-test.v")
+	command.Dir = directory
+	output, err = command.CombinedOutput()
+	require.NoError(t, err, string(output))
+}

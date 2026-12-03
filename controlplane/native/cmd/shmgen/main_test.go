@@ -581,7 +581,7 @@ func Test_Shmgen_ChecksForwardEnumSignedness(t *testing.T) {
 			if tc.known {
 				signs[forward] = false
 			}
-			m := generator{enums: map[string][]*dwarf.EnumType{"state": {forward, complete}}, signedEnums: signs}
+			m := cFrontend{enums: map[string][]*dwarf.EnumType{"state": {forward, complete}}, signedEnums: signs}
 
 			got, err := m.enumDefinition("state")
 			if tc.known {
@@ -614,7 +614,7 @@ func Test_Shmgen_UsesRecordedEnumSignedness(t *testing.T) {
 			explicit := *legacy
 			entries := []*dwarf.EnumType{legacy, &explicit}
 			for range 2 {
-				m := generator{signedEnums: map[*dwarf.EnumType]bool{&explicit: tc.signed}}
+				m := cFrontend{signedEnums: map[*dwarf.EnumType]bool{&explicit: tc.signed}}
 				_, err := m.reconcileEnums("", entries)
 				require.NoError(t, err)
 				require.Equal(t, tc.signed, m.enumSigned(legacy))
@@ -896,4 +896,48 @@ func Test_Shmgen_ParsesExternFlag(t *testing.T) {
 			require.Equal(t, tc.want, externs)
 		})
 	}
+}
+
+// Test_Shmgen_QualifiedTypedefs verifies that qualified fields retain their
+// typedef views and enum constants.
+func Test_Shmgen_QualifiedTypedefs(t *testing.T) {
+	options := fixtureOptions(t, buildFixture(t, "qualified.c"))
+	require.NoError(t, run(options, []string{"qualified_root"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`\bChoice\s+Color\b`, `\bStatus\s+Color\b`, `\bData\s+Item\b`,
+		`\bNestedChoice\s+Color\b`, `\bNestedData\s+Item\b`,
+		`\bColorRed\s+Color\s*=\s*1\b`, `\bColorBlue\s+Color\s*=\s*2\b`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+}
+
+// Test_Shmgen_ReconcilesTypedefSources verifies that equal storage does not
+// hide disagreement between anonymous typedef declarations.
+func Test_Shmgen_ReconcilesTypedefSources(t *testing.T) {
+	for _, qualifier := range []string{"", "const", "volatile", "_Atomic"} {
+		t.Run("qualifier="+qualifier, func(t *testing.T) {
+			binary := buildFixtureWithFlags(t, []string{"-DFIELD_QUALIFIER=" + qualifier}, "typedef_first.c", "typedef_second.c")
+			options := fixtureOptions(t, binary)
+			err := run(options, []string{"first", "second"})
+			if qualifier == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "struct Item: definitions disagree")
+				require.NoFileExists(t, options.Output)
+			}
+		})
+	}
+}
+
+// Test_Shmgen_AnonymousUnion verifies that an unnamed union receives its
+// own view instead of colliding with the containing structure.
+func Test_Shmgen_AnonymousUnion(t *testing.T) {
+	options := fixtureOptions(t, buildFixture(t, "view.c"))
+	require.NoError(t, run(options, []string{"fixture_anonymous_union"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	require.Regexp(t, `Anonymous8\s+FixtureAnonymousUnionAnonymous8`, string(source))
 }

@@ -1,0 +1,65 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+)
+
+func sortedKeys[V any](values map[string]V) []string {
+	return slices.Sorted(maps.Keys(values))
+}
+
+func unique(used map[string]bool, name string) string {
+	candidate := name
+	for idx := 2; used[candidate]; idx++ {
+		candidate = fmt.Sprintf("%s%d", name, idx)
+	}
+	used[candidate] = true
+	return candidate
+}
+
+func camel(name string) string {
+	var builder strings.Builder
+	for part := range strings.SplitSeq(name, "_") {
+		if part == "" {
+			continue
+		}
+		builder.WriteString(strings.ToUpper(part[:1]) + part[1:])
+	}
+	result := builder.String()
+	if result != "" && result[0] >= '0' && result[0] <= '9' {
+		result = "X" + result
+	}
+	return result
+}
+
+func unsignedValue(value, size int64) (uint64, error) {
+	bits := uint(size * 8)
+	unsigned := uint64(value)
+	if bits >= 64 {
+		return unsigned, nil
+	}
+	if high := unsigned >> bits; high != 0 && high != 1<<(64-bits)-1 {
+		return 0, fmt.Errorf("value %d does not fit %d bytes", value, size)
+	}
+	return unsigned & (1<<bits - 1), nil
+}
+
+func enumeratorStem(enumName, enumerator string) string {
+	prefix := enumName + "_"
+	shared := 0
+	for shared < len(prefix) && shared < len(enumerator) && prefix[shared] == enumerator[shared] {
+		shared++
+	}
+	return enumerator[strings.LastIndexByte(enumerator[:shared], '_')+1:]
+}
+
+func integer(size int64, signed bool) string {
+	name := fmt.Sprintf("int%d", size*8)
+	if !signed {
+		name = "u" + name
+	}
+	return name
+}

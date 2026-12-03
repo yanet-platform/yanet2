@@ -1,0 +1,17 @@
+[package]
+name = "layout-example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[dependencies]
+yanet-shm = { path = "../../../../../../bindings/rust/yanet-shm" }
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+debug = 2
+strip = false
