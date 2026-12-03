@@ -80,6 +80,38 @@ func UpdateFunctions(instance *zone.Instance, functions []FunctionConfig, option
 	})
 }
 
+// DeleteFunction publishes a generation without the named function.
+//
+// Names too long for the shared field or containing a NUL are refused
+// before touching the instance.
+// An absent name is refused under the configuration lock before allocating
+// the copy. A function still reached by a device fails the contexts' build;
+// the prior generation remains published. Success waits for every worker
+// to acknowledge the new generation, without a timeout.
+func DeleteFunction(instance *zone.Instance, name string, options ...UpdateOption) error {
+	if err := checkNames("function", nameField{"name", name, len(layout.CpFunction{}.Name)}); err != nil {
+		return err
+	}
+	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			if registry.LookupFunction(&old.FunctionRegistry, name) == nil {
+				return fmt.Errorf("function %q: %w", name, ErrNotFound)
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			key := registry.FieldKey(name, len(layout.CpFunction{}.Name))
+			if !registry.Replace(
+				&m.gen.FunctionRegistry.Registry, functionHash, registry.HashName(key),
+				registry.FunctionMatch(key), nil, teardown.FreeFunctionItem,
+			) {
+				return fmt.Errorf("failed to delete function %q from registry", name)
+			}
+			return nil
+		},
+	})
+}
+
 // checkFunction refuses a function whose names its fields cannot hold
 // whole or whose chain weighs past the bound, as C's function
 // configuration refuses the weight.

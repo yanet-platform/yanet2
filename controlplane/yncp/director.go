@@ -184,10 +184,10 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			builtin.NewInspect(cfg.Gateway.InstanceID.Unwrap(), shm, instance),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewPipeline(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithPipelineLog(log)),
+			builtin.NewPipeline(instance, builtin.WithPipelineLog(log)),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewFunction(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithFunctionLog(log)),
+			builtin.NewFunction(instance, builtin.WithFunctionLog(log)),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewCounters(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithCountersLog(log)),

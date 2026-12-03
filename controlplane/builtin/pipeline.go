@@ -3,48 +3,33 @@ package builtin
 import (
 	"context"
 	"errors"
-	"sync"
 
-	"github.com/c2h5oh/datasize"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
-
-const pipelineAgentName = "pipeline"
-
-// A token reservation: attaching refuses a zero size, and an arena that can
-// hand back no block at all is reported as fully occupied.
-//
-// An update or a delete clones the touched generation from the global
-// configuration pool, so no call ever allocates from the agent's own arena.
-// The arena outlives its call — detaching releases nothing — and is
-// reclaimed only when the next attach under the same name supersedes it.
-const pipelineAgentMemory = 4 * datasize.KB
 
 // Pipeline is an in-process gRPC service for managing pipelines.
 type Pipeline struct {
 	ynpb.UnimplementedPipelineServiceServer
 
-	// One attach-through-mutation lifetime at a time under the fixed agent
-	// name, because a concurrent attach reclaims the agent still in use.
-	mu sync.Mutex
-
-	instanceID uint32
-	shm        *ffi.SharedMemory
-	log        *zap.Logger
+	instance *zone.Instance
+	updates  []cpconfig.UpdateOption
+	log      *zap.Logger
 }
 
 // PipelineOption configures the Pipeline constructor.
 type PipelineOption func(*pipelineOptions)
 
 type pipelineOptions struct {
-	Log *zap.Logger
+	Deliver cpconfig.Deliver
+	Log     *zap.Logger
 }
 
 func newPipelineOptions() *pipelineOptions {
@@ -60,17 +45,25 @@ func WithPipelineLog(log *zap.Logger) PipelineOption {
 	}
 }
 
+// WithPipelineDelivery supplies worker delivery for an externally driven
+// dataplane.
+func WithPipelineDelivery(deliver cpconfig.Deliver) PipelineOption {
+	return func(options *pipelineOptions) {
+		options.Deliver = deliver
+	}
+}
+
 // NewPipeline creates a new Pipeline service.
-func NewPipeline(instanceID uint32, shm *ffi.SharedMemory, options ...PipelineOption) *Pipeline {
+func NewPipeline(instance *zone.Instance, options ...PipelineOption) *Pipeline {
 	opts := newPipelineOptions()
 	for _, o := range options {
 		o(opts)
 	}
 
 	return &Pipeline{
-		instanceID: instanceID,
-		shm:        shm,
-		log:        opts.Log,
+		instance: instance,
+		updates:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
+		log:      opts.Log,
 	}
 }
 
@@ -95,9 +88,12 @@ func (m *Pipeline) List(
 	ctx context.Context,
 	request *ynpb.ListPipelinesRequest,
 ) (*ynpb.ListPipelinesResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
-	pipelines := dpConfig.Pipelines()
+	generation, err := m.instance.Pin()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	pipelines := generation.Pipelines()
+	generation.Release()
 
 	response := &ynpb.ListPipelinesResponse{
 		Ids: make([]*commonpb.PipelineId, len(pipelines)),
@@ -117,9 +113,12 @@ func (m *Pipeline) Get(
 	request *ynpb.GetPipelineRequest,
 ) (*ynpb.GetPipelineResponse, error) {
 	reqId := request.GetId()
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
-	pipelines := dpConfig.Pipelines()
+	generation, err := m.instance.Pin()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	pipelines := generation.Pipelines()
+	generation.Release()
 	for _, pipeline := range pipelines {
 		if reqId.Name == pipeline.Name {
 			respFunctions := make([]*commonpb.FunctionId, len(pipeline.Functions))
@@ -152,7 +151,7 @@ func (m *Pipeline) Update(
 ) (*ynpb.UpdatePipelineResponse, error) {
 	reqPipeline := request.GetPipeline()
 	pipelineID := reqPipeline.GetId()
-	pipeline := ffi.PipelineConfig{
+	pipeline := cpconfig.PipelineConfig{
 		Name:      pipelineID.Name,
 		Functions: make([]string, len(reqPipeline.Functions)),
 	}
@@ -161,17 +160,12 @@ func (m *Pipeline) Update(
 		pipeline.Functions[idx] = reqFunctionId.Name
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	agent, err := m.shm.AgentAttach(pipelineAgentName, m.instanceID, pipelineAgentMemory)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer agent.Close()
-
-	if err := agent.UpdatePipeline(pipeline); err != nil {
-		if errors.Is(err, ffi.ErrFailedPrecondition) {
+	if err := cpconfig.UpdatePipelines(m.instance, []cpconfig.PipelineConfig{pipeline}, m.updates...); err != nil {
+		if errors.Is(err, cpconfig.ErrRepeated) ||
+			errors.Is(err, cpconfig.ErrMissingModule) ||
+			errors.Is(err, cpconfig.ErrMissingFunction) ||
+			errors.Is(err, cpconfig.ErrMissingPipeline) ||
+			errors.Is(err, cpconfig.ErrMissingObject) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		return nil, status.Error(codes.Internal, err.Error())
@@ -188,20 +182,15 @@ func (m *Pipeline) Delete(
 	reqId := request.GetId()
 	pipelineName := reqId.Name
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	agent, err := m.shm.AgentAttach(pipelineAgentName, m.instanceID, pipelineAgentMemory)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer agent.Close()
-
-	if err := agent.DeletePipeline(pipelineName); err != nil {
+	if err := cpconfig.DeletePipeline(m.instance, pipelineName, m.updates...); err != nil {
 		switch {
-		case errors.Is(err, ffi.ErrNotFound):
+		case errors.Is(err, cpconfig.ErrNotFound):
 			return nil, status.Error(codes.NotFound, err.Error())
-		case errors.Is(err, ffi.ErrFailedPrecondition):
+		case errors.Is(err, cpconfig.ErrRepeated) ||
+			errors.Is(err, cpconfig.ErrMissingModule) ||
+			errors.Is(err, cpconfig.ErrMissingFunction) ||
+			errors.Is(err, cpconfig.ErrMissingPipeline) ||
+			errors.Is(err, cpconfig.ErrMissingObject):
 			// The live configuration still runs the pipeline.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}

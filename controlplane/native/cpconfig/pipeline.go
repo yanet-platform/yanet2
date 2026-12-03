@@ -59,6 +59,38 @@ func UpdatePipelines(instance *zone.Instance, pipelines []PipelineConfig, option
 	})
 }
 
+// DeletePipeline publishes a generation without the named pipeline.
+//
+// Names too long for the shared field or containing a NUL are refused
+// before touching the instance.
+// An absent name is refused under the configuration lock before allocating
+// the copy. A pipeline still reached by a device fails the contexts' build;
+// the prior generation remains published. Success waits for every worker
+// to acknowledge the new generation, without a timeout.
+func DeletePipeline(instance *zone.Instance, name string, options ...UpdateOption) error {
+	if err := checkNames("pipeline", nameField{"name", name, len(layout.CpPipeline{}.Name)}); err != nil {
+		return err
+	}
+	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			if registry.LookupPipeline(&old.PipelineRegistry, name) == nil {
+				return fmt.Errorf("pipeline %q: %w", name, ErrNotFound)
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			key := registry.FieldKey(name, len(layout.CpPipeline{}.Name))
+			if !registry.Replace(
+				&m.gen.PipelineRegistry.Registry, pipelineHash, registry.HashName(key),
+				registry.PipelineMatch(key), nil, teardown.FreePipelineItem,
+			) {
+				return fmt.Errorf("failed to delete pipeline %q from registry", name)
+			}
+			return nil
+		},
+	})
+}
+
 // checkPipeline refuses a pipeline whose names its fields cannot hold
 // whole.
 func checkPipeline(pipeline PipelineConfig) error {
