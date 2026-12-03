@@ -55,7 +55,7 @@ func TestBaselineTemplatePath(t *testing.T) {
 }
 
 func TestBootedTemplatePath(t *testing.T) {
-	want := "/tmp/yanet-test-booted-v4.qcow2"
+	want := "/tmp/yanet-test-booted-v5.qcow2"
 	if got := BootedImagePath("/tmp/yanet-test.qcow2"); got != want {
 		t.Errorf("BootedImagePath() = %q, want %q", got, want)
 	}

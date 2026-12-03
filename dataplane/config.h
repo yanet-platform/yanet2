@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -182,6 +183,43 @@ dataplane_config_init(FILE *file, struct dataplane_config **config);
 
 void
 dataplane_config_free(struct dataplane_config *config);
+
+/* The canonical worker-assignment manifest, Design 3.1.
+ *
+ * The prefix is what this file encodes: the tag, the header and the effective
+ * rows with their assignments. The supervisor computes the SHA-256 trailer over
+ * these bytes and appends it; the encoder never produces the trailer. */
+#define L3B_WORKER_ASSIGNMENT_TAG_BYTES 8u
+#define L3B_WORKER_ASSIGNMENT_HEADER_BYTES 16u
+#define L3B_WORKER_ASSIGNMENT_ROW_BYTES 12u
+#define L3B_WORKER_ASSIGNMENT_ENTRY_BYTES 12u
+#define L3B_WORKER_ASSIGNMENT_TRAILER_BYTES 32u
+#define L3B_WORKER_ASSIGNMENT_PREFIX_BYTES                                     \
+	(L3B_WORKER_ASSIGNMENT_TAG_BYTES + L3B_WORKER_ASSIGNMENT_HEADER_BYTES)
+
+// The total bytes the manifest of this configuration occupies, trailer
+// included.
+//
+// It is checked arithmetic: a composition whose counts or total do not fit the
+// encoded 32-bit widths is refused instead of truncating.
+bool
+dataplane_config_manifest_bytes(
+	const struct dataplane_config *config, uint32_t *total_bytes
+);
+
+// Write the manifest prefix (tag, header and rows) of one configuration.
+//
+// This is the sole row derivation in C, from the config the ordinary
+// dataplane_config_init already built: the effective worker array and each
+// worker's effective assignments, in their declared order. It writes exactly
+// dataplane_config_manifest_bytes minus the trailer and nothing else, so a
+// reader compares the same bytes the supervisor sealed.
+//
+// The function is pure: no EAL, no mapping and no authority.
+int
+dataplane_config_write_manifest(
+	FILE *out, const struct dataplane_config *config
+);
 
 // Whether a device declares any queue role other than the default: a queue
 // out of the RSS table or a steered class.

@@ -64,7 +64,7 @@ type DataplaneOptions struct {
 // opts.
 func DataplaneConfig(opts DataplaneOptions) string {
 	plugins := ""
-	cpMemory := "256 MiB"
+	cpMemory := "448 MiB"
 	packetRecircLimit := ""
 	if opts.PacketRecircLimit != 0 {
 		packetRecircLimit = fmt.Sprintf(
@@ -79,7 +79,7 @@ func DataplaneConfig(opts DataplaneOptions) string {
 				plugins += "    - " + module + "\n"
 			}
 		}
-		cpMemory = "288 MiB"
+		cpMemory = "480 MiB"
 	}
 	if len(opts.Objects) > 0 {
 		plugins += "  objects:\n"
@@ -89,9 +89,9 @@ func DataplaneConfig(opts DataplaneOptions) string {
 	}
 
 	// The cp_memory value fits a control-plane restart beside a running
-	// dataplane: 256 MiB by default.
+	// dataplane: 448 MiB by default.
 	//
-	// The default modules and devices attach about 114 MiB of agents. An
+	// The default modules and devices attach at most 216 MiB of agents. An
 	// agent whose configuration a generation still holds keeps its arena
 	// until the configuration is republished, so a restarted control plane
 	// attaches its agents beside the old ones; the pool holds both sets
@@ -187,6 +187,12 @@ modules:
   blackhole:
     instance_id: 0
     memory_requirements: 8MB
+  unrdup:
+    instance_id: 0
+    memory_requirements: 32MB
+  l3b:
+    instance_id: 0
+    memory_requirements: 64MB
 
 devices:
   plain:

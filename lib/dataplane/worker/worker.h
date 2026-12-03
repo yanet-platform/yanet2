@@ -16,5 +16,14 @@ worker_clone_packet(
 	uint16_t packet_recirc_limit
 );
 
+// Deep-copy exactly the requested frame prefix with the same credit split.
+struct packet *
+worker_clone_packet_prefix(
+	struct dp_worker *dp_worker,
+	struct packet *packet,
+	uint16_t packet_recirc_limit,
+	uint32_t length
+);
+
 void
 worker_packet_free(struct packet *packet);

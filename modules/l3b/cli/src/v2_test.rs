@@ -1,0 +1,1452 @@
+//! Wire-shape tests of the v2 command surface.
+//!
+//! They pin the request the CLI builds from a document, so a change to a field
+//! name or an enum mapping fails here instead of at the first real call.
+
+use prost::Message;
+
+use super::v2::{
+    AcceptedReal, EncapsulationDocument, ModuleConfigDocument, SchedulerDocument, ServiceDocument, ServiceExport,
+    SnapshotChain, StateTargetsDocument, Surface, TransportDocument, V2Cmd, VirtualServiceDocument, VsExport,
+    VsSurface, WeightTargetsDocument, address_text, comment_text, continuation, decode_bytes, encode_bytes, list_hint,
+    page_object, parent_filter, port_text, publication_status, read_document, session_clock, session_page_identity,
+    session_row, session_row_text, sessions, status_continuation, virtual_service_status,
+};
+use crate::{document, l3bpb_v2 as pb};
+
+/// Minimal accepted virtual service document.
+const SERVICE: &str = "\
+key:
+  vip: 192.0.2.10
+  protocol: tcp
+  port: 80
+parent:
+  name: parent
+  incarnation: Cgs=
+reals:
+  - destination: 10.0.0.1
+    port: 8080
+    initial_weight: 100
+    metadata: first
+session_timeouts:
+  tcp: 60000
+scheduler: wlc
+encapsulation: ipip
+metadata: fixture
+max_session_slots: 65536
+";
+
+#[test]
+fn test_service_document_maps_the_writable_block() {
+    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(SERVICE, false).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let message = parsed.into_message("vs-a").unwrap();
+
+    assert_eq!(message.name, "vs-a");
+    let key = message.key.unwrap();
+    assert_eq!(key.vip, vec![192, 0, 2, 10]);
+    assert_eq!(key.protocol, Some(1));
+    assert_eq!(key.port, Some(80));
+    assert_eq!(message.parent.unwrap().incarnation, vec![0x0a, 0x0b]);
+
+    let reals = message.reals.unwrap().members;
+    assert_eq!(reals.len(), 1);
+    assert_eq!(reals[0].key.as_ref().unwrap().destination_address, vec![10, 0, 0, 1]);
+    assert_eq!(reals[0].key.as_ref().unwrap().port, Some(8080));
+    assert_eq!(reals[0].initial_weight, Some(100));
+    assert_eq!(reals[0].metadata.as_deref(), Some("first"));
+
+    let timeouts = message.session_timeouts.unwrap();
+    assert_eq!(timeouts.tcp, Some(60000));
+    assert_eq!(timeouts.udp, None);
+    assert_eq!(message.scheduler, Some(3));
+    assert_eq!(message.encapsulation, Some(1));
+    assert_eq!(message.max_session_slots, Some(65536));
+}
+
+#[test]
+fn test_service_document_keeps_absent_optionals_absent() {
+    let minimal = "\
+key:
+  vip: 2001:db8::1
+parent: {name: parent, incarnation: Cg==}
+session_timeouts: {}
+";
+    let (parsed, _) = document::parse::<VirtualServiceDocument>(minimal, false).unwrap();
+    let message = parsed.into_message("vs-b").unwrap();
+
+    assert_eq!(message.key.unwrap().vip.len(), 16);
+    assert_eq!(message.scheduler, None);
+    assert_eq!(message.encapsulation, None);
+    assert_eq!(message.source_base_ipv4, None);
+    assert_eq!(message.max_session_slots, None);
+    assert_eq!(message.reals.unwrap().members.len(), 0);
+}
+
+#[test]
+fn test_service_document_rejects_unknown_field_in_strict_mode() {
+    let extended = format!("{SERVICE}future: VALUE");
+    let error = document::parse::<VirtualServiceDocument>(&extended, true).unwrap_err();
+    assert!(error.contains("future"), "{error}");
+}
+
+#[test]
+fn test_module_document_maps_bindings() {
+    let document = "\
+bindings:
+  - name: vs-a
+    incarnation: Cgs=
+  - name: vs-b
+    incarnation: DA==
+metadata: fixture
+";
+    let (parsed, _) = document::parse::<ModuleConfigDocument>(document, false).unwrap();
+    let message = parsed.into_message("module-a").unwrap();
+
+    assert_eq!(message.name, "module-a");
+    let members = message.bindings.unwrap().members;
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1].incarnation, vec![0x0c]);
+    assert_eq!(message.metadata.as_deref(), Some("fixture"));
+}
+
+#[test]
+fn test_service_policy_selects_one_branch() {
+    let (deny, _) =
+        document::parse::<ServiceDocument>("source: AP8=\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false).unwrap();
+    let policy = deny.into_message().unwrap();
+    assert_eq!(policy.source, vec![0x00, 0xff]);
+    assert_eq!(policy.key, vec![0x0a]);
+    assert_eq!(policy.revision, vec![0x02]);
+    assert!(matches!(
+        policy.policy,
+        Some(crate::l3bpb_v2::policy_binding::Policy::DenyAll(()))
+    ));
+
+    let (rules, _) = document::parse::<ServiceDocument>("source: AA==\nkey: Cg==\nrevision: Ag==\n", false).unwrap();
+    let error = rules.into_message().unwrap_err();
+    assert!(error.contains("deny_all"), "{error}");
+
+    let (malformed, _) =
+        document::parse::<ServiceDocument>("source: zzzzz\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false)
+            .unwrap();
+    let error = malformed.into_message().unwrap_err();
+    assert!(error.contains("source must be base64 encoded"), "{error}");
+}
+
+#[test]
+fn test_target_documents_map_real_references() {
+    let state = "\
+targets:
+  - real: {destination: 10.0.0.1, port: 8080, incarnation: Cg==}
+    enabled: false
+";
+    let (parsed, _) = document::parse::<StateTargetsDocument>(state, false).unwrap();
+    let target = &parsed.targets[0];
+    assert!(!target.enabled);
+    assert_eq!(target.real.destination.to_string(), "10.0.0.1");
+    assert_eq!(target.real.port, Some(8080));
+    assert_eq!(
+        encode_bytes(&decode_bytes("incarnation", &target.real.incarnation).unwrap()),
+        "Cg=="
+    );
+
+    let weight = "\
+targets:
+  - real: {destination: 10.0.0.1, incarnation: Cw==}
+    weight: 0
+";
+    let (parsed, _) = document::parse::<WeightTargetsDocument>(weight, false).unwrap();
+    assert_eq!(parsed.targets[0].weight, 0);
+    assert_eq!(parsed.targets[0].real.port, None);
+}
+
+#[test]
+fn test_base64_helpers_accept_the_protojson_variants() {
+    assert_eq!(encode_bytes(&[0x00, 0xff]), "AP8=");
+    assert_eq!(decode_bytes("token", "AP8=").unwrap(), vec![0x00, 0xff]);
+    assert_eq!(decode_bytes("token", "AP8").unwrap(), vec![0x00, 0xff]);
+    assert_eq!(decode_bytes("token", "-_8=").unwrap(), vec![0xfb, 0xff]);
+    assert_eq!(decode_bytes("token", "").unwrap(), Vec::<u8>::new());
+
+    assert!(decode_bytes("token", "!").unwrap_err().contains("base64"));
+    assert!(decode_bytes("token", "A").unwrap_err().contains("base64"));
+}
+
+#[test]
+fn test_document_enums_use_lowercase_names() {
+    assert!(matches!(
+        serde_yaml::from_str::<TransportDocument>("udp").unwrap(),
+        TransportDocument::Udp
+    ));
+    assert!(matches!(
+        serde_yaml::from_str::<SchedulerDocument>("hash").unwrap(),
+        SchedulerDocument::Hash
+    ));
+    assert!(matches!(
+        serde_yaml::from_str::<EncapsulationDocument>("gre").unwrap(),
+        EncapsulationDocument::Gre
+    ));
+    assert!(serde_yaml::from_str::<TransportDocument>("sctp").is_err());
+}
+
+/// Writable block that exercises every field of the accepted export.
+const FULL_SERVICE: &str = "\
+key:
+  vip: 2001:db8::1
+  protocol: udp
+  port: 53
+parent:
+  name: parent
+  incarnation: Cgs=
+reals:
+  - destination: 10.0.0.1
+    port: 8080
+    initial_weight: 100
+    metadata: first
+  - destination: 2001:db8::2
+session_timeouts:
+  tcp: 1
+  tcp_established: 2
+  tcp_syn: 3
+  tcp_time_wait: 4
+  udp: 5
+  other: 6
+scheduler: wlc
+ops: true
+wlc_power: 7
+source_base_ipv4: 192.0.2.1
+source_base_ipv6: 2001:db8::3
+source_override_ipv4: 192.0.2.2
+source_template_ipv6:
+  address: 2001:db8::4
+  prefix_length: 64
+encapsulation: gre
+metadata: fixture
+max_session_slots: 65536
+";
+
+/// The accepted identity every page of a fixture chain reports.
+fn accepted() -> pb::AcceptedVersion {
+    pb::AcceptedVersion {
+        incarnation: vec![1, 2, 3],
+        token: vec![4, 5],
+    }
+}
+
+fn page(
+    accepted: &pb::AcceptedVersion,
+    total: u64,
+    offset: u64,
+    chunk: &[u8],
+    complete: bool,
+    next_cursor: &[u8],
+) -> pb::SnapshotPage {
+    pb::SnapshotPage {
+        accepted: Some(accepted.clone()),
+        encoding_version: 1,
+        total_bytes: total,
+        offset,
+        chunk: chunk.to_vec(),
+        complete,
+        next_cursor: next_cursor.to_vec(),
+    }
+}
+
+/// One page of a fixture export, cut in half.
+fn vs_export() -> VsExport {
+    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    VsExport {
+        vs: Some(parsed.into_message("vs-a").unwrap()),
+        actual_slots: 65536,
+        real_state: vec![AcceptedReal {
+            real: Some(pb::RealRef {
+                key: Some(pb::RealKey {
+                    destination_address: vec![10, 0, 0, 1],
+                    port: Some(8080),
+                }),
+                incarnation: vec![0x0a],
+            }),
+            configured_weight: 100,
+            admin_enabled: true,
+        }],
+    }
+}
+
+/// A chain that already accepted its first page of bytes.
+fn started(bytes: &[u8]) -> (SnapshotChain, pb::AcceptedVersion) {
+    let identity = accepted();
+    let cut = bytes.len() / 2;
+    let mut chain = SnapshotChain::new();
+    assert!(
+        chain
+            .push(page(&identity, bytes.len() as u64, 0, &bytes[..cut], false, &[0x01]))
+            .unwrap()
+    );
+    (chain, identity)
+}
+
+#[test]
+fn test_snapshot_chain_assembles_two_pages() {
+    let export = vs_export();
+    let bytes = export.encode_to_vec();
+    let (mut chain, identity) = started(&bytes);
+    let cut = bytes.len() / 2;
+
+    assert_eq!(chain.next_cursor(), &[0x01]);
+    assert!(
+        !chain
+            .push(page(
+                &identity,
+                bytes.len() as u64,
+                cut as u64,
+                &bytes[cut..],
+                true,
+                &[],
+            ))
+            .unwrap()
+    );
+
+    assert_eq!(chain.finish::<VsExport>("export").unwrap(), export);
+    assert_eq!(chain.accepted().unwrap().token, identity.token);
+}
+
+#[test]
+fn test_snapshot_chain_refuses_a_broken_chain() {
+    let export = vs_export();
+    let bytes = export.encode_to_vec();
+    let cut = bytes.len() / 2;
+    let total = bytes.len() as u64;
+
+    type ChainCase = (&'static str, Box<dyn Fn(&mut pb::SnapshotPage)>, &'static str);
+    let cases: &[ChainCase] = &[
+        (
+            "noncontiguous offset",
+            Box::new(move |page| page.offset = cut as u64 + 1),
+            "expected",
+        ),
+        (
+            "another token",
+            Box::new(|page| {
+                page.accepted.as_mut().unwrap().token = vec![9];
+            }),
+            "identity changed",
+        ),
+        (
+            "another incarnation",
+            Box::new(|page| {
+                page.accepted.as_mut().unwrap().incarnation = vec![9];
+            }),
+            "identity changed",
+        ),
+        (
+            "an empty accepted incarnation",
+            Box::new(|page| {
+                page.accepted.as_mut().unwrap().incarnation = Vec::new();
+            }),
+            "empty accepted incarnation",
+        ),
+        (
+            "an empty accepted token",
+            Box::new(|page| {
+                page.accepted.as_mut().unwrap().token = Vec::new();
+            }),
+            "empty accepted token",
+        ),
+        ("another version", Box::new(|page| page.encoding_version = 2), "version"),
+        (
+            "another total",
+            Box::new(move |page| page.total_bytes = total + 1),
+            "total changed",
+        ),
+        (
+            "complete with a continuation",
+            Box::new(|page| {
+                page.complete = true;
+                page.next_cursor = vec![0x02];
+            }),
+            "continuation",
+        ),
+        (
+            "incomplete without a continuation",
+            Box::new(|page| {
+                page.complete = false;
+                page.chunk.truncate(1);
+                page.next_cursor = Vec::new();
+            }),
+            "no continuation",
+        ),
+        (
+            "chunk past the declared total",
+            Box::new(move |page| {
+                let length = page.chunk.len() + 1;
+                page.chunk = vec![0x2a; length];
+            }),
+            "past the declared",
+        ),
+        (
+            "incomplete at the declared total",
+            Box::new(|page| {
+                page.complete = false;
+                page.next_cursor = vec![0x02];
+            }),
+            "without completing",
+        ),
+        (
+            "incomplete without progress",
+            Box::new(|page| {
+                page.complete = false;
+                page.chunk = Vec::new();
+                page.next_cursor = vec![0x02];
+            }),
+            "no progress",
+        ),
+    ];
+
+    for (name, mutate, want) in cases {
+        let (mut chain, identity) = started(&bytes);
+        let mut second = page(&identity, total, cut as u64, &bytes[cut..], true, &[]);
+        mutate(&mut second);
+        let error = match chain.push(second) {
+            Ok(_) => panic!("{name}: accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains(want), "{name}: {error}");
+    }
+}
+
+#[test]
+fn test_snapshot_chain_refuses_an_unsupported_export_budget() {
+    let identity = accepted();
+    let mut chain = SnapshotChain::new();
+    let error = chain
+        .push(page(&identity, (4 << 20) + 1, 0, &[], false, &[0x01]))
+        .unwrap_err();
+    assert!(error.contains("above"), "{error}");
+}
+
+#[test]
+fn test_snapshot_chain_bounds_the_page_count() {
+    let identity = accepted();
+    let total = 4u64 << 20;
+    let mut chain = SnapshotChain::new();
+    let mut error = None;
+
+    for offset in 0..70_000u64 {
+        let complete = offset == total;
+        match chain.push(page(
+            &identity,
+            total,
+            offset,
+            &[0x2a],
+            complete,
+            if complete { &[] } else { &[0x01] },
+        )) {
+            Ok(_) => {}
+            Err(reason) => {
+                error = Some(reason);
+                break;
+            }
+        }
+    }
+
+    assert!(error.unwrap().contains("pages"));
+}
+
+#[test]
+fn test_snapshot_chain_refuses_a_noncanonical_payload() {
+    let policy = pb::PolicyBinding {
+        source: vec![1],
+        key: vec![2],
+        revision: vec![3],
+        policy: Some(pb::policy_binding::Policy::DenyAll(())),
+    };
+    let out_of_order = [
+        ServiceExport {
+            name: String::new(),
+            policy: Some(policy),
+        }
+        .encode_to_vec(),
+        ServiceExport { name: "svc".to_owned(), policy: None }.encode_to_vec(),
+    ]
+    .concat();
+
+    let identity = accepted();
+    let mut chain = SnapshotChain::new();
+    assert!(
+        !chain
+            .push(page(&identity, out_of_order.len() as u64, 0, &out_of_order, true, &[],))
+            .unwrap()
+    );
+    let error = chain.finish::<ServiceExport>("export").unwrap_err();
+    assert!(error.contains("canonically"), "{error}");
+
+    let mut unknown = ServiceExport { name: "svc".to_owned(), policy: None }.encode_to_vec();
+    unknown.extend_from_slice(&[0x50, 0x00]);
+
+    // A duplicated field decodes last-wins and re-encodes once.
+    let duplicated = [
+        ServiceExport { name: "a".to_owned(), policy: None }.encode_to_vec(),
+        ServiceExport { name: "b".to_owned(), policy: None }.encode_to_vec(),
+    ]
+    .concat();
+
+    // The length prefix of the three-byte name is not minimal: 0x83 0x00.
+    let mut nonminimal = vec![0x0a, 0x83, 0x00];
+    nonminimal.extend_from_slice(b"svc");
+
+    for (name, bytes) in [
+        ("unknown field", unknown),
+        ("duplicated field", duplicated),
+        ("non-minimal varint", nonminimal),
+    ] {
+        let mut chain = SnapshotChain::new();
+        assert!(
+            !chain
+                .push(page(&identity, bytes.len() as u64, 0, &bytes, true, &[]))
+                .unwrap()
+        );
+        let error = chain.finish::<ServiceExport>("export").unwrap_err();
+        assert!(error.contains("canonically"), "{name}: {error}");
+    }
+}
+
+#[test]
+fn test_comment_text_keeps_one_line() {
+    assert_eq!(comment_text("a\nb\rc"), "a b c");
+    assert_eq!(comment_text("plain"), "plain");
+}
+
+#[test]
+fn test_virtual_service_descriptor_round_trips_through_update_input() {
+    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    let message = parsed.into_message("vs-a").unwrap();
+
+    let rebuilt = VirtualServiceDocument::from_message(message.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    assert!(yaml.contains("incarnation: Cgs="), "{yaml}");
+    assert_eq!(rebuilt.into_message("vs-a").unwrap(), message);
+
+    let (strict, warnings) = document::parse::<VirtualServiceDocument>(&yaml, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(strict.into_message("vs-a").unwrap(), message);
+}
+
+#[test]
+fn test_module_config_descriptor_round_trips_through_update_input() {
+    const DOCUMENT: &str = "\
+bindings:
+  - name: a
+    incarnation: Cg==
+  - name: b
+    incarnation: Cw==
+metadata: fixture
+";
+    let (parsed, _) = document::parse::<ModuleConfigDocument>(DOCUMENT, false).unwrap();
+    let message = parsed.into_message("cfg").unwrap();
+
+    let rebuilt = ModuleConfigDocument::from_message(message.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    assert_eq!(rebuilt.into_message("cfg").unwrap(), message);
+
+    let (strict, _) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
+    assert_eq!(strict.into_message("cfg").unwrap(), message);
+}
+
+#[test]
+fn test_service_descriptor_round_trips_empty_policy() {
+    let (parsed, _) =
+        document::parse::<ServiceDocument>("source: AP8=\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false).unwrap();
+    let policy = parsed.into_message().unwrap();
+
+    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    assert_eq!(rebuilt.into_message().unwrap(), policy);
+
+    let (strict, _) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
+    assert_eq!(strict.into_message().unwrap(), policy);
+
+    let rules = pb::PolicyBinding {
+        source: Vec::new(),
+        key: Vec::new(),
+        revision: Vec::new(),
+        policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules::default())),
+    };
+    let error = ServiceDocument::from_message(rules).unwrap_err();
+    assert!(error.contains("rules"), "{error}");
+}
+
+#[test]
+fn test_virtual_service_from_message_refuses_unknown_enum_values() {
+    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
+    let mut message = parsed.into_message("vs-a").unwrap();
+    message.scheduler = Some(99);
+    let error = VirtualServiceDocument::from_message(message).unwrap_err();
+    assert!(error.contains("scheduler"), "{error}");
+}
+
+#[test]
+fn test_address_text_renders_host_addresses_as_text() {
+    assert_eq!(address_text(&[10, 0, 0, 1]), "10.0.0.1");
+    assert_eq!(
+        address_text(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        "2001:db8::1"
+    );
+    // A value that is not a host address keeps its bytes visible.
+    assert_eq!(address_text(&[1, 2, 3]), "AQID");
+}
+
+#[test]
+fn test_v2_surface_groups_operations_under_their_object() {
+    use clap::Parser;
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["v2", "prepare-create", "virtual-service", "vs-a"], "prepare-create"),
+        (
+            &[
+                "v2", "vs", "create", "--name", "vs-a", "--file", "f.yaml", "--permit", "AA==",
+            ],
+            "create-virtual-service",
+        ),
+        (&["v2", "vs", "get", "--name", "vs-a"], "get-virtual-service"),
+        (&["v2", "vs", "status", "--name", "vs-a"], "get-virtual-service-status"),
+        (
+            &[
+                "v2",
+                "vs",
+                "set-real-state",
+                "--name",
+                "vs-a",
+                "--expected-token",
+                "AA==",
+                "--file",
+                "f.yaml",
+            ],
+            "update-real-server-state",
+        ),
+        (
+            &[
+                "v2",
+                "vs",
+                "set-real-weight",
+                "--name",
+                "vs-a",
+                "--expected-token",
+                "AA==",
+                "--file",
+                "f.yaml",
+            ],
+            "update-real-server-weight",
+        ),
+        (
+            &[
+                "v2",
+                "vs",
+                "resize-sessions",
+                "--name",
+                "vs-a",
+                "--expected-token",
+                "AA==",
+                "--new-slots",
+                "128",
+            ],
+            "resize-virtual-service-sessions",
+        ),
+        (&["v2", "vs", "list-sessions", "--name", "vs-a"], "list-sessions"),
+        (&["v2", "service", "get", "--name", "svc"], "get-service"),
+        (&["v2", "service", "status", "--name", "svc"], "get-service-status"),
+        (&["v2", "module-config", "list"], "list-module-configs"),
+        (&["v2", "module-config", "get", "--name", "cfg"], "get-module-config"),
+        (
+            &["v2", "module-config", "status", "--name", "cfg"],
+            "get-module-config-status",
+        ),
+    ];
+
+    for (argv, want) in cases {
+        let parsed = V2Cmd::try_parse_from(*argv).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+        assert_eq!(parsed.command.action_name(), *want, "{argv:?}");
+    }
+
+    let refused: &[&[&str]] = &[
+        &["v2", "get-virtual-service", "--name", "vs-a"],
+        &["v2", "list-sessions", "--name", "vs-a"],
+        &["v2", "prepare-create", "--kind", "virtual-service", "--name", "vs-a"],
+    ];
+    for argv in refused {
+        assert!(V2Cmd::try_parse_from(*argv).is_err(), "{argv:?} was accepted");
+    }
+}
+
+#[test]
+fn test_write_input_rejects_a_read_only_field() {
+    use std::io::Write;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(file, "{FULL_SERVICE}actual_slots: 65536").unwrap();
+
+    let error = read_document::<VirtualServiceDocument>(file.path()).unwrap_err();
+    assert!(error.contains("unknown field actual_slots"), "{error}");
+
+    let mut valid = tempfile::NamedTempFile::new().unwrap();
+    valid.write_all(FULL_SERVICE.as_bytes()).unwrap();
+    assert!(read_document::<VirtualServiceDocument>(valid.path()).is_ok());
+}
+
+/// A service document with both policy branches exercised: an IPv4 host rule
+/// with a counter and a port interval, and an IPv6 catch-all pass rule.
+const SERVICE_RULES: &str = "\
+source: AP8=
+key: Cg==
+revision: Ag==
+rules:
+  - counter: web
+    actions:
+      - kind: ACTION_KIND_COUNT
+      - kind: ACTION_KIND_PASS
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    proto_ranges: [{from: 6, to: 6}]
+    dst_port_ranges: [{from: 80, to: 80}]
+  - counter: v6-any
+    actions: [{}]
+    sources6: ['2001:db8::/32']
+    destinations6: ['::/0']
+";
+
+#[test]
+fn test_service_rules_round_trip_without_loss() {
+    let (parsed, _) = document::parse::<ServiceDocument>(SERVICE_RULES, true).unwrap();
+    let policy = parsed.into_message().unwrap();
+
+    let rules = match policy.policy.as_ref() {
+        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
+        other => panic!("not a rules policy: {other:?}"),
+    };
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].counter, "web");
+    assert_eq!(rules[0].actions.len(), 2);
+    // Native networks keep their masked form and family.
+    assert_eq!(rules[0].sources4[0].to_string(), "10.0.0.0/8");
+    assert_eq!(rules[1].sources6[0].to_string(), "2001:db8::/32");
+    assert_eq!(rules[1].actions.len(), 1);
+    assert_eq!(rules[1].actions[0].kind, 0);
+
+    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(strict.into_message().unwrap(), policy);
+}
+
+#[test]
+fn test_service_rules_reject_content_outside_the_subset() {
+    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("an empty list", "rules: []", "rules must not be empty"),
+        (
+            "a missing counter",
+            "rules:\n  - actions: [{}]",
+            "counter must be 1..127 bytes without NUL",
+        ),
+        (
+            "a repeated counter",
+            "rules:\n  - counter: a\n    actions: [{}]\n  - counter: a\n    actions: [{}]",
+            "repeats an earlier rule",
+        ),
+        (
+            "an unsupported action",
+            "rules:\n  - counter: a\n    actions: [{kind: ACTION_KIND_LOG}]",
+            "is not part of a service policy",
+        ),
+        (
+            "an unsupported action by number",
+            "rules:\n  - counter: a\n    actions: [{kind: 4}]",
+            "is not part of a service policy",
+        ),
+        (
+            "a device set",
+            "rules:\n  - counter: a\n    actions: [{}]\n    devices: [{name: eth0}]",
+            "devices is not part of a service policy",
+        ),
+        (
+            "a vlan range",
+            "rules:\n  - counter: a\n    actions: [{}]\n    vlan_ranges: [{from: 1, to: 2}]",
+            "vlan_ranges is not part of a service policy",
+        ),
+        (
+            "one family side",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]",
+            "sources4 and destinations4 are either both empty or both stated",
+        ),
+        (
+            "restrictions without networks",
+            "rules:\n  - counter: a\n    actions: [{}]\n    proto_ranges: [{from: 6, to: 6}]",
+            "a rule without networks cannot carry",
+        ),
+        (
+            "an unknown fragment kind",
+            "rules:\n  - counter: a\n    actions: [{}]\n    fragment: {kind: 9}",
+            "fragment kind 9 is not Any, None or Frag",
+        ),
+        (
+            "a reversed port interval",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    dst_port_ranges: [{from: 90, to: 80}]",
+            "dst_port_ranges[0] is not an ordered 0..65535 interval",
+        ),
+        (
+            "a port range above the domain",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    src_port_ranges: [{from: 1, to: 70000}]",
+            "src_port_ranges[0] is not an ordered 0..65535 interval",
+        ),
+        (
+            "a reversed protocol interval",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    proto_ranges: [{from: 17, to: 6}]",
+            "proto_ranges[0] is not an ordered 0..65535 interval",
+        ),
+        (
+            "port restrictions without networks",
+            "rules:\n  - counter: a\n    actions: [{}]\n    dst_port_ranges: [{from: 80, to: 80}]",
+            "a rule without networks cannot carry",
+        ),
+        (
+            "fragment restrictions without networks",
+            "rules:\n  - counter: a\n    actions: [{}]\n    fragment: {kind: 1}",
+            "a rule without networks cannot carry",
+        ),
+        (
+            "one IPv6 family side",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources6: ['2001:db8::/32']",
+            "sources6 and destinations6 are either both empty or both stated",
+        ),
+        (
+            "a non-contiguous IPv4 mask",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.1.2.3/255.0.255.0]\n    destinations4: [0.0.0.0/0]",
+            "an IPv4 mask is not a contiguous prefix",
+        ),
+        (
+            "a holey IPv6 mask",
+            "rules:\n  - counter: a\n    actions: [{}]\n    sources6: ['2001:db8::/ffff:0:ffff::']\n    destinations6: ['::/0']",
+            "an IPv6 mask is not a bi-contiguous prefix",
+        ),
+        (
+            "nine actions",
+            "rules:\n  - counter: a\n    actions: [{}, {}, {}, {}, {}, {}, {}, {}, {}]",
+            "at most 8 actions",
+        ),
+        (
+            "both policy branches",
+            "deny_all: true\nrules: [{counter: a, actions: [{}]}]",
+            "selects one branch",
+        ),
+        ("deny_all false", "deny_all: false", "false is not a policy choice"),
+    ];
+
+    for (name, body, want) in cases {
+        let text = format!("{head}{body}\n");
+        let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let error = parsed.into_message().unwrap_err();
+        assert!(error.contains(want), "{name}: {error}");
+    }
+}
+
+#[test]
+fn test_service_rules_counter_bounds() {
+    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
+    let counter = |length: usize| {
+        format!(
+            "{head}rules:\n  - counter: {}\n    actions: [{{}}]\n",
+            "a".repeat(length)
+        )
+    };
+
+    let (parsed, _) = document::parse::<ServiceDocument>(&counter(127), true).unwrap();
+    assert!(parsed.into_message().is_ok());
+
+    let (parsed, _) = document::parse::<ServiceDocument>(&counter(128), true).unwrap();
+    let error = parsed.into_message().unwrap_err();
+    assert!(error.contains("counter must be 1..127 bytes without NUL"), "{error}");
+
+    // A NUL inside the counter is rejected even though the length fits.
+    let text = format!("{head}rules:\n  - counter: \"a\\0b\"\n    actions: [{{}}]\n");
+    let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap();
+    let error = parsed.into_message().unwrap_err();
+    assert!(error.contains("counter must be 1..127 bytes without NUL"), "{error}");
+}
+
+#[test]
+fn test_service_rules_accept_their_whole_subset() {
+    // The accept side, where over-strictness would be as wrong as
+    // over-acceptance: null lists, `actions: [{kind: null}]`, an explicit
+    // Any fragment, a bi-contiguous IPv6 mask that is not a global prefix,
+    // and a complete family with a constrained port side.
+    let text = "\
+source: AA==
+key: Cg==
+revision: Ag==
+rules:
+  - counter: a
+    actions: null
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    dst_port_ranges: [{from: 80, to: 80}]
+    fragment: {kind: 0}
+  - counter: b
+    actions: [{kind: null}]
+    sources6: ['2001:db8::/ffff:ffff:0:0:ffff:ffff:0:0']
+    destinations6: ['::/0']
+";
+    let (parsed, _) = document::parse::<ServiceDocument>(text, true).unwrap();
+    let policy = parsed.into_message().unwrap();
+    let rules = match policy.policy.as_ref() {
+        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
+        other => panic!("not a rules policy: {other:?}"),
+    };
+    assert!(rules[0].actions.is_empty());
+    assert_eq!(rules[0].fragment.as_ref().map(|fragment| fragment.kind), Some(0));
+    assert_eq!(rules[1].actions[0].kind, 0);
+
+    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(strict.into_message().unwrap(), policy);
+}
+
+#[test]
+fn test_service_rules_accept_explicit_null_everywhere() {
+    // Section 14 normalizes absent, null and `[]` alike for every list and for
+    // `fragment`, and reads a null range endpoint as 0. The strict parser is
+    // the production input path, so this is the writer's real entry.
+    let text = "\
+source: AA==
+key: Cg==
+revision: Ag==
+rules:
+  - counter: lists
+    actions: null
+    devices: null
+    vlan_ranges: null
+    sources4: null
+    sources6: null
+    destinations4: null
+    destinations6: null
+    proto_ranges: null
+    src_port_ranges: null
+    dst_port_ranges: null
+    fragment: null
+  - counter: endpoints
+    actions: [{kind: null}]
+    sources4: [10.0.0.0/8]
+    destinations4: [0.0.0.0/0]
+    proto_ranges: [{from: null, to: null}]
+    dst_port_ranges: [{from: null, to: null}]
+    fragment: {kind: null}
+";
+    let (parsed, warnings) = document::parse::<ServiceDocument>(text, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let policy = parsed.into_message().unwrap();
+    let rules = match policy.policy.as_ref() {
+        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
+        other => panic!("not a rules policy: {other:?}"),
+    };
+
+    let lists = &rules[0];
+    assert!(lists.actions.is_empty());
+    assert!(lists.devices.is_empty());
+    assert!(lists.vlan_ranges.is_empty());
+    assert!(lists.sources4.is_empty() && lists.destinations4.is_empty());
+    assert!(lists.sources6.is_empty() && lists.destinations6.is_empty());
+    assert!(lists.proto_ranges.is_empty());
+    assert!(lists.src_port_ranges.is_empty() && lists.dst_port_ranges.is_empty());
+    assert!(lists.fragment.is_none());
+
+    let endpoints = &rules[1];
+    assert_eq!(endpoints.actions[0].kind, 0);
+    assert_eq!(endpoints.proto_ranges[0].from, 0);
+    assert_eq!(endpoints.proto_ranges[0].to, 0);
+    assert_eq!(endpoints.dst_port_ranges[0].from, 0);
+    assert_eq!(endpoints.dst_port_ranges[0].to, 0);
+    assert_eq!(endpoints.fragment.as_ref().map(|fragment| fragment.kind), Some(0));
+
+    // A null list is empty on the wire, so the export drops it and re-reading
+    // restores the same message rather than a different one.
+    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
+    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
+    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(strict.into_message().unwrap(), policy);
+}
+
+#[test]
+fn test_service_rules_reject_a_null_counter() {
+    // Section 14: a missing, null or empty counter rejects. Only the null
+    // literal is new here; the name stays expressible when quoted.
+    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
+    for body in [
+        "counter: null",
+        "counter: Null",
+        "counter: NULL",
+        "counter: ~",
+        "counter:",
+    ] {
+        let text = format!("{head}rules:\n  - {body}\n    actions: [{{}}]\n");
+        let error = document::parse::<ServiceDocument>(&text, true).unwrap_err();
+        assert!(error.contains("a required string must not be null"), "{body}: {error}");
+    }
+
+    let text = format!("{head}rules:\n  - counter: \"null\"\n    actions: [{{}}]\n");
+    let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap();
+    let policy = parsed.into_message().unwrap();
+    let rules = match policy.policy.as_ref() {
+        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
+        other => panic!("not a rules policy: {other:?}"),
+    };
+    assert_eq!(rules[0].counter, "null");
+}
+
+#[test]
+fn test_service_identities_reject_a_null_literal() {
+    // Section 14 rejects a null identity. Quoted, `null` stays the name it is,
+    // and its base64 is a real identity rather than a decoding accident.
+    for field in ["source", "key", "revision"] {
+        let mut lines = Vec::new();
+        for name in ["source", "key", "revision"] {
+            lines.push(if name == field {
+                format!("{name}: null")
+            } else {
+                format!("{name}: AA==")
+            });
+        }
+        lines.push("deny_all: true".to_owned());
+        let document = lines.join("\n") + "\n";
+        let error = document::parse::<ServiceDocument>(&document, true).unwrap_err();
+        assert!(error.contains("a required string must not be null"), "{field}: {error}");
+    }
+
+    let text = "source: \"null\"\nkey: \"null\"\nrevision: \"null\"\ndeny_all: true\n";
+    let (parsed, warnings) = document::parse::<ServiceDocument>(text, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let policy = parsed.into_message().unwrap();
+    let quoted = vec![0x9e, 0xe9, 0x65];
+    assert_eq!(policy.source, quoted);
+    assert_eq!(policy.key, quoted);
+    assert_eq!(policy.revision, quoted);
+}
+
+#[test]
+fn test_pagination_refuses_an_unusable_continuation() {
+    assert_eq!(continuation(true, b"", "session"), Ok(None));
+
+    let error = continuation(true, b"cursor", "session").unwrap_err();
+    assert!(error.contains("complete session page still carries"), "{error}");
+    let error = continuation(false, b"", "object").unwrap_err();
+    assert!(error.contains("incomplete object page has no continuation"), "{error}");
+
+    // The hint keeps the wording of each list and the canonical cursor.
+    assert_eq!(
+        list_hint("session", "bmV4dA=="),
+        "more sessions available: rerun with --cursor bmV4dA=="
+    );
+    assert_eq!(
+        list_hint("object", "bmV4dA=="),
+        "more objects available: rerun with --cursor bmV4dA=="
+    );
+
+    // The cursor is handed over canonically encoded, never empty.
+    assert_eq!(
+        continuation(false, b"next", "session").unwrap(),
+        Some("bmV4dA==".to_owned())
+    );
+    assert_eq!(
+        continuation(false, b"next", "object").unwrap(),
+        Some("bmV4dA==".to_owned())
+    );
+
+    let hint = status_continuation(Some(&pb::PageEnd {
+        complete: false,
+        next_cursor: vec![0x01, 0x02],
+    }))
+    .unwrap()
+    .expect("an incomplete status page continues");
+    assert_eq!(hint, "more available: rerun with --cursor AQI=");
+
+    let error = status_continuation(Some(&pb::PageEnd {
+        complete: true,
+        next_cursor: vec![0x01, 0x02],
+    }))
+    .unwrap_err();
+    assert!(error.contains("complete status page still carries"), "{error}");
+    let error = status_continuation(Some(&pb::PageEnd {
+        complete: false,
+        next_cursor: Vec::new(),
+    }))
+    .unwrap_err();
+    assert!(error.contains("incomplete status page has no continuation"), "{error}");
+    // A status page without a page end makes no continuation claim.
+    assert_eq!(status_continuation(None), Ok(None));
+}
+
+#[test]
+fn test_references_reject_a_null_identity() {
+    // Section 16/F40/O09: a required name and incarnation reject null, and the
+    // quoted name stays the literal it is.
+    for parent in [
+        "parent:\n  name: null\n  incarnation: AA==",
+        "parent:\n  name: p\n  incarnation: null",
+    ] {
+        let text = format!("key:\n  vip: 10.0.0.1\n{parent}\nsession_timeouts: {{}}\n");
+        let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+        assert!(
+            error.contains("a required string must not be null"),
+            "{parent}: {error}"
+        );
+    }
+
+    let targets = "targets:\n  - real:\n      destination: 10.0.0.1\n      incarnation: null\n    enabled: true\n";
+    let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
+    assert!(error.contains("a required string must not be null"), "{error}");
+
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"null\"\n  incarnation: AA==\nsession_timeouts: {}\n";
+    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(parsed.parent.name, "null");
+    assert_eq!(parsed.parent.incarnation, "AA==");
+}
+
+#[test]
+fn test_service_rules_reject_an_empty_network() {
+    // A network without address or mask is not a wildcard, and the contract
+    // requires both nested messages.
+    let text = "\
+source: AA==
+key: Cg==
+revision: Ag==
+rules:
+  - counter: a
+    actions: [{}]
+    sources4: [{}]
+    destinations4: [0.0.0.0/0]
+";
+    // The compact native grammar is a string, so an empty map never reaches
+    // the mask checks: it is refused while the document is decoded.
+    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
+    assert!(error.contains("sources4[0]"), "{error}");
+}
+
+#[test]
+fn test_service_export_refuses_a_network_it_cannot_render() {
+    // A rule accepted elsewhere may carry a network without a mask; the
+    // shared adapter would render it as the literal `invalid`, so the export
+    // refuses instead of emitting a document this CLI cannot read back.
+    let rule = crate::aclpb_v1::Rule {
+        counter: "a".to_owned(),
+        actions: vec![crate::aclpb_v1::Action { kind: 0 }],
+        sources4: vec![commonpb::pb::IPv4Network {
+            addr: Some(commonpb::pb::IPv4Address { addr: 0x0a00_0001 }),
+            mask: None,
+        }],
+        destinations4: vec![commonpb::pb::IPv4Network {
+            addr: Some(commonpb::pb::IPv4Address { addr: 0 }),
+            mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
+        }],
+        ..Default::default()
+    };
+    let policy = pb::PolicyBinding {
+        source: vec![0x01],
+        key: vec![0x02],
+        revision: vec![0x03],
+        policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules { rules: vec![rule] })),
+    };
+
+    let error = ServiceDocument::from_message(policy).unwrap_err();
+    assert!(error.contains("cannot be rendered and read back"), "{error}");
+
+    // The same refusal for an address-less network and for IPv6.
+    let zero4 = || commonpb::pb::IPv4Network {
+        addr: Some(commonpb::pb::IPv4Address { addr: 0 }),
+        mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
+    };
+    let zero6 = || commonpb::pb::IPv6Network {
+        addr: Some(commonpb::pb::IPv6Address { hi: 0, lo: 0 }),
+        mask: Some(commonpb::pb::IPv6Address { hi: 0, lo: 0 }),
+    };
+    let cases = [
+        crate::aclpb_v1::Rule {
+            counter: "a".to_owned(),
+            actions: vec![crate::aclpb_v1::Action { kind: 0 }],
+            sources4: vec![commonpb::pb::IPv4Network {
+                addr: None,
+                mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
+            }],
+            destinations4: vec![zero4()],
+            ..Default::default()
+        },
+        crate::aclpb_v1::Rule {
+            counter: "a".to_owned(),
+            actions: vec![crate::aclpb_v1::Action { kind: 0 }],
+            sources6: vec![commonpb::pb::IPv6Network {
+                addr: Some(commonpb::pb::IPv6Address { hi: 0, lo: 1 }),
+                mask: None,
+            }],
+            destinations6: vec![zero6()],
+            ..Default::default()
+        },
+    ];
+    for rule in cases {
+        let policy = pb::PolicyBinding {
+            source: vec![0x01],
+            key: vec![0x02],
+            revision: vec![0x03],
+            policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules { rules: vec![rule] })),
+        };
+        let error = ServiceDocument::from_message(policy).unwrap_err();
+        assert!(error.contains("cannot be rendered and read back"), "{error}");
+    }
+}
+
+#[test]
+fn test_service_rules_reject_unknown_rule_keys() {
+    let text = "source: AA==\nkey: Cg==\nrevision: Ag==\n\
+rules:\n  - counter: a\n    actions: [{}]\n    fwtable_name_v4: state\n";
+    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
+    assert!(error.contains("unknown field"), "{error}");
+
+    // A textual key rejects even when its value is null.
+    let text = "source: AA==\nkey: Cg==\nrevision: Ag==\n\nrules:\n  - counter: a\n    actions: [{}]\n    fwtable_name_v4: null\n";
+    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
+    assert!(error.contains("unknown field"), "{error}");
+}
+
+#[test]
+fn test_sessions_keep_absent_ports_apart_from_zero() {
+    let record = |client_port: Option<u32>, vip_port: Option<u32>| pb::SessionRecord {
+        key: Some(pb::SessionKey {
+            protocol: pb::Transport::Tcp as i32,
+            client: vec![10, 0, 0, 1],
+            vip: vec![10, 0, 0, 2],
+            client_port,
+            vip_port,
+        }),
+        expires_at_ms: 7,
+        ..Default::default()
+    };
+
+    let portless = session_row(&record(None, None));
+    assert_eq!(portless.client_port, None);
+    assert_eq!(portless.vip_port, None);
+    assert_eq!(port_text(portless.client_port), "-");
+
+    // A present zero is a port, not the absence of one.
+    let zero = session_row(&record(Some(0), Some(0)));
+    assert_eq!(zero.client_port, Some(0));
+    assert_eq!(port_text(zero.client_port), "0");
+
+    let specific = session_row(&record(Some(1234), Some(80)));
+    assert_eq!(port_text(specific.client_port), "1234");
+    assert_eq!(port_text(specific.vip_port), "80");
+
+    // The rendered row keeps that distinction in its column order.
+    assert_eq!(session_row_text(&portless), "tcp\t10.0.0.1\t-\t10.0.0.2\t-\t\t7");
+    assert_eq!(session_row_text(&zero), "tcp\t10.0.0.1\t0\t10.0.0.2\t0\t\t7");
+    assert_eq!(session_row_text(&specific), "tcp\t10.0.0.1\t1234\t10.0.0.2\t80\t\t7");
+
+    // The serialized rows keep the same distinction: absent is null.
+    let json = serde_json::to_value(&portless).unwrap();
+    assert!(json["client_port"].is_null(), "{json}");
+    assert!(json["vip_port"].is_null(), "{json}");
+    let json = serde_json::to_value(&zero).unwrap();
+    assert_eq!(json["client_port"], 0);
+    assert_eq!(json["vip_port"], 0);
+}
+
+#[test]
+fn test_sessions_report_the_page_clock() {
+    let page = pb::SessionPage {
+        now_ms: 1_234_567_890,
+        clock_domain: vec![0xde, 0xad],
+        ..Default::default()
+    };
+    assert_eq!(session_clock(&page), "now_ms=1234567890 clock_domain=3q0=");
+
+    // An empty domain is still canonical base64, not a missing field.
+    let page = pb::SessionPage { now_ms: 0, ..Default::default() };
+    assert_eq!(session_clock(&page), "now_ms=0 clock_domain=");
+}
+
+#[test]
+fn test_parent_filter_is_optional_but_whole() {
+    // O05: the filter is optional, but one parent is selected by the name and
+    // the incarnation together.
+    assert_eq!(parent_filter(None, None), Ok(None));
+
+    let filter = parent_filter(Some("parent"), Some("Cg==")).unwrap().unwrap();
+    assert_eq!(filter.name, "parent");
+    assert_eq!(filter.incarnation, vec![0x0a]);
+
+    let error = parent_filter(Some("parent"), None).unwrap_err();
+    assert_eq!(error, "--parent needs --parent-incarnation");
+    let error = parent_filter(None, Some("Cg==")).unwrap_err();
+    assert_eq!(error, "--parent-incarnation needs --parent");
+
+    let error = parent_filter(Some("parent"), Some("not base64")).unwrap_err();
+    assert!(error.contains("parent_incarnation"), "{error}");
+}
+
+#[test]
+fn test_list_virtual_services_parses_without_a_filter() {
+    use clap::Parser;
+
+    let cmd = V2Cmd::try_parse_from(["v2", "vs", "list"]).unwrap();
+    match cmd.command {
+        Surface::Vs(VsSurface::List(list)) => {
+            assert!(list.parent.is_none());
+            assert!(list.parent_incarnation.is_none());
+        }
+        other => panic!("not a list: {other:?}"),
+    }
+
+    // Each flag requires the other, and clap names the missing one.
+    let error = V2Cmd::try_parse_from(["v2", "vs", "list", "--parent", "p"]).unwrap_err();
+    assert!(error.to_string().contains("--parent-incarnation"), "{error}");
+    let error = V2Cmd::try_parse_from(["v2", "vs", "list", "--parent-incarnation", "Cg=="]).unwrap_err();
+    assert!(
+        error.to_string().contains("--parent <PARENT>"),
+        "the reverse direction names the plain flag: {error}"
+    );
+}
+
+#[test]
+fn test_timeouts_container_absent_null_or_empty_means_defaults() {
+    // F18: absent, null and `{}` all mean every child absent, and an explicit
+    // zero is a value rather than an absence.
+    let head = "key:\n  vip: 10.0.0.1\nparent: {name: parent, incarnation: Cg==}\n";
+    for body in ["", "session_timeouts: null\n", "session_timeouts: {}\n"] {
+        let text = format!("{head}{body}");
+        let (parsed, warnings) =
+            document::parse::<VirtualServiceDocument>(&text, true).unwrap_or_else(|err| panic!("{body:?}: {err}"));
+        assert!(warnings.is_empty(), "{body:?}: {warnings:?}");
+        let message = parsed.into_message("vs").unwrap();
+        let timeouts = message
+            .session_timeouts
+            .expect("the request still carries the container");
+        for (name, child) in [
+            ("tcp", timeouts.tcp),
+            ("tcp_established", timeouts.tcp_established),
+            ("tcp_syn", timeouts.tcp_syn),
+            ("tcp_time_wait", timeouts.tcp_time_wait),
+            ("udp", timeouts.udp),
+            ("other", timeouts.other),
+        ] {
+            assert_eq!(child, None, "{body:?}: {name}");
+        }
+    }
+
+    let text = format!("{head}session_timeouts:\n  tcp: 0\n  udp: 60000\n");
+    let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
+    let timeouts = parsed.into_message("vs").unwrap().session_timeouts.unwrap();
+    assert_eq!(timeouts.tcp, Some(0));
+    assert_eq!(timeouts.udp, Some(60000));
+
+    for body in ["session_timeouts: 5\n", "session_timeouts: [1, 2]\n"] {
+        let text = format!("{head}{body}");
+        assert!(
+            document::parse::<VirtualServiceDocument>(&text, true).is_err(),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn test_page_identity_is_checked_before_rendering() {
+    let vs = pb::ObjectRef {
+        name: "vs0".to_owned(),
+        incarnation: vec![1],
+    };
+    assert_eq!(page_object(Some(&vs), "vs0", None, "session"), Ok(()));
+    assert_eq!(page_object(Some(&vs), "vs0", Some(&[1]), "session"), Ok(()));
+
+    let error = page_object(Some(&vs), "vs1", None, "session").unwrap_err();
+    assert!(error.contains("names vs0, not vs1"), "{error}");
+    let error = page_object(None, "vs0", None, "session").unwrap_err();
+    assert!(error.contains("no object identity"), "{error}");
+    let empty = pb::ObjectRef {
+        name: "vs0".to_owned(),
+        incarnation: Vec::new(),
+    };
+    let error = page_object(Some(&empty), "vs0", None, "session").unwrap_err();
+    assert!(error.contains("empty object incarnation"), "{error}");
+
+    // The status request can pin an incarnation, so a page for another one is
+    // not the answer.
+    let error = page_object(Some(&vs), "vs0", Some(&[2]), "virtual service status").unwrap_err();
+    assert!(error.contains("another incarnation"), "{error}");
+
+    // Response identities use the contract's 1..256 opaque-byte domain.
+    let oversized = pb::ObjectRef {
+        name: "vs0".to_owned(),
+        incarnation: vec![7; 257],
+    };
+    let error = page_object(Some(&oversized), "vs0", None, "session").unwrap_err();
+    assert!(error.contains("257 bytes"), "{error}");
+
+    let page = pb::SessionPage {
+        vs: Some(vs),
+        chain_id: vec![2],
+        clock_domain: vec![3],
+        ..Default::default()
+    };
+    assert_eq!(session_page_identity(&page, "vs0"), Ok(()));
+
+    let no_chain = pb::SessionPage { chain_id: Vec::new(), ..page.clone() };
+    let error = session_page_identity(&no_chain, "vs0").unwrap_err();
+    assert!(error.contains("empty chain identity"), "{error}");
+    let long_chain = pb::SessionPage {
+        chain_id: vec![7; 257],
+        ..page.clone()
+    };
+    let error = session_page_identity(&long_chain, "vs0").unwrap_err();
+    assert!(error.contains("257 bytes"), "{error}");
+    let no_clock = pb::SessionPage { clock_domain: Vec::new(), ..page };
+    let error = session_page_identity(&no_clock, "vs0").unwrap_err();
+    assert!(error.contains("empty clock domain"), "{error}");
+}
+
+#[test]
+fn test_renderers_refuse_a_page_for_another_object() {
+    // The identity gate runs before the renderer writes anything, so a page
+    // naming another object is refused instead of shown as the answer. Only
+    // the refusing path is asserted here: the accepting path writes through
+    // `output`, and a unit test cannot assert what that backend renders.
+    let reference = pb::ObjectRef {
+        name: "vs0".to_owned(),
+        incarnation: vec![1],
+    };
+    let page = pb::SessionPage {
+        vs: Some(reference.clone()),
+        chain_id: vec![2],
+        clock_domain: vec![3],
+        complete: true,
+        ..Default::default()
+    };
+    let error = sessions(Some(page), "vs1").unwrap_err();
+    assert!(error.contains("names vs0, not vs1"), "{error}");
+
+    let status = pb::VsStatusPage {
+        vs: Some(reference.clone()),
+        ..Default::default()
+    };
+    let error = virtual_service_status("get-virtual-service-status", Some(status.clone()), "vs1", None).unwrap_err();
+    assert!(error.contains("names vs0, not vs1"), "{error}");
+    // The renderer passes the pinned incarnation through to the gate.
+    let error = virtual_service_status("get-virtual-service-status", Some(status), "vs0", Some(&[9])).unwrap_err();
+    assert!(error.contains("another incarnation"), "{error}");
+
+    let publication = pb::PublicationStatusPage {
+        object: Some(reference),
+        ..Default::default()
+    };
+    let error = publication_status("get-service-status", Some(publication), "svc1").unwrap_err();
+    assert!(error.contains("names vs0, not svc1"), "{error}");
+}

@@ -724,27 +724,18 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	require.Equal(t, "10.0.0.1", info.InnerPacket.DstIP.String(),
 		"the original inner flow must ride the fresh tunnel")
 
-	// 005: the outer destination is not whitelisted — no decap, and the
-	// still-encapsulated packet is not service traffic: forwarded as is.
+	// 005: the outer destination is not whitelisted, so the unsupported
+	// IP-in-IP packet is dropped without decapsulation.
 	result = send(tunneled(t,
 		"123.234.128.10", "100.100.20.200",
 		"1.1.0.1", "10.0.0.1", 12381))
-	require.Len(t, result.Output, 1)
-	require.Empty(t, result.Drop)
-	info, err = framework.NewPacketParser().ParsePacket(result.Output[0].RawData)
-	require.NoError(t, err)
-	require.Equal(t, "100.100.20.200", info.DstIP.String(),
-		"a non-whitelisted outer pair must pass through untouched")
-	require.Equal(t, "10.0.0.1", info.InnerPacket.DstIP.String(),
-		"the untouched tunnel keeps its inner flow")
+	require.Empty(t, result.Output)
+	require.Len(t, result.Drop, 1)
 
-	// 003: neither endpoint whitelisted — same pass-through, and the
-	// non-TCP-in-tunnel outer never reaches the balancer.
+	// 003: neither endpoint is whitelisted; unsupported IP-in-IP traffic drops.
 	result = send(tunneled(t,
 		"123.234.0.15", "1.210.198.60",
 		"1.1.0.1", "10.0.0.1", 12382))
-	require.Len(t, result.Output, 1)
-	info, err = framework.NewPacketParser().ParsePacket(result.Output[0].RawData)
-	require.NoError(t, err)
-	require.Equal(t, "1.210.198.60", info.DstIP.String())
+	require.Empty(t, result.Output)
+	require.Len(t, result.Drop, 1)
 }

@@ -34,6 +34,7 @@ cgo_packages += {
     'libraries': [lib_pdump_cp],
     'archives': [lib_rte_bpf, lib_pcap_static],
   },
+  'modules/l3b/internal/authority': {},
   'objects/l3b/bindings/go/cl3bobject': {
     'libraries': [lib_l3b_objects, lib_l3state],
   },
