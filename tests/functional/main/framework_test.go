@@ -127,6 +127,17 @@ func TestFramework(t *testing.T) {
 	})
 }
 
+// Test_Framework_QEMUPidfdCapturedOnBootedVM verifies the public VM lifecycle
+// holds the kernel process handle: a booted VM was launched through the pidfd
+// handover, so every later signal reaches the forked identity and never a
+// reused numeric PID.
+func Test_Framework_QEMUPidfdCapturedOnBootedVM(t *testing.T) {
+	t.Parallel()
+	withBootedVM(t, func(fw *framework.TestFramework) {
+		require.True(t, fw.QEMUPidfdCaptured())
+	})
+}
+
 // Test_CommonConfigCommands_ReconcilesKniMACBeforeNeighbours verifies that a
 // mismatched kernel MAC is repaired without losing neighbours or restarting.
 func Test_CommonConfigCommands_ReconcilesKniMACBeforeNeighbours(t *testing.T) {

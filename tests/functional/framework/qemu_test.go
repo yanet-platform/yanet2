@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sys/unix"
 )
 
 // pausedStderr holds reads until the test releases them.
@@ -51,6 +52,9 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				forceStop: true,
 				log:       zap.New(core).Sugar(),
 			}
+			// The stop path signals through the launch handle, so this
+			// manager must be armed exactly like a real QEMU launch.
+			manager.armPidfdAtLaunch(manager.Command)
 			stderr, err := manager.Command.StderrPipe()
 			require.NoError(t, err)
 			logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
@@ -538,6 +542,90 @@ func Test_QEMUManager_StopAfterStartupError_RestoresForceStop(t *testing.T) {
 		require.ErrorIs(t, err, startErr)
 		require.Equal(t, forceStop, manager.forceStop)
 	}
+}
+
+// Test_QEMUManager_PidfdLifecycle verifies the owner-safe process handle on a
+// real child: the kernel hands the pidfd over at fork, the poll reports no
+// exit while the child lives and an exit after the signalled death, and the
+// handle releases exactly once.
+func Test_QEMUManager_PidfdLifecycle(t *testing.T) {
+	manager := &QEMUManager{
+		Command: exec.CommandContext(t.Context(), "sleep", "300"),
+		log:     zap.NewNop().Sugar(),
+	}
+	manager.armPidfdAtLaunch(manager.Command)
+	require.NoError(t, manager.Command.Start())
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		_, _ = manager.Command.Process.Wait()
+	})
+
+	require.True(t, manager.pidfdCaptured(), "the launch must hold the kernel handle")
+	exited, err := manager.pidfdExited()
+	require.NoError(t, err)
+	require.False(t, exited, "a live child must not report an exit")
+
+	require.NoError(t, manager.signalPidfd(unix.SIGKILL))
+	waitErr := manager.Command.Wait()
+	require.Contains(
+		t,
+		classifyProcessExit(manager.Command, waitErr),
+		"killed by signal 9",
+		"the signal must reach exactly the forked identity",
+	)
+	exited, err = manager.pidfdExited()
+	require.NoError(t, err)
+	require.True(t, exited, "the signalled child must report an exit")
+
+	manager.releasePidfd()
+	require.False(t, manager.pidfdCaptured(), "the handle must release exactly once")
+}
+
+// Test_QEMUManager_StopSignalsThroughPidfd verifies the stop path on a real
+// child: the kill goes through the launch handle, the supervisor's terminal
+// wait classifies the signal death, and Stop releases the handle afterwards.
+func Test_QEMUManager_StopSignalsThroughPidfd(t *testing.T) {
+	manager := &QEMUManager{
+		WorkDir:   t.TempDir(),
+		Command:   exec.CommandContext(t.Context(), "sleep", "300"),
+		forceStop: true,
+		log:       zap.NewNop().Sugar(),
+	}
+	stderr, err := manager.Command.StderrPipe()
+	require.NoError(t, err)
+	logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
+	logWriter, err := os.Create(logPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = logWriter.Close() })
+
+	manager.armPidfdAtLaunch(manager.Command)
+	require.NoError(t, manager.Command.Start())
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		_, _ = manager.Command.Process.Wait()
+	})
+
+	manager.processExit = make(chan struct{})
+	go manager.superviseProcess(manager.Command, stderr, logWriter, manager.processExit)
+
+	require.NoError(t, manager.Stop())
+	require.Contains(t, manager.processExitMsg, "killed by signal 9")
+	require.False(t, manager.pidfdCaptured(), "Stop must release the launch handle after the terminal wait")
+}
+
+// Test_QEMUManager_PidfdRequiresHandle verifies the fail-closed rule at unit
+// level: without the kernel handle there is no signal path and no exit
+// verdict, only errors, never a numeric-PID fallback.
+func Test_QEMUManager_PidfdRequiresHandle(t *testing.T) {
+	// A zero-value manager holds no handle: the same construction shape a
+	// table test uses must fail closed, not signal fd 0.
+	manager := &QEMUManager{log: zap.NewNop().Sugar()}
+	require.False(t, manager.pidfdCaptured())
+	require.Error(t, manager.signalPidfd(unix.SIGKILL))
+	_, err := manager.pidfdExited()
+	require.Error(t, err)
+	manager.releasePidfd()
+	require.False(t, manager.pidfdCaptured())
 }
 
 // Test_OverlayDriveArgs_SkipsHostFlushes verifies that the scratch overlay

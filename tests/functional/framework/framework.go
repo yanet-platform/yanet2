@@ -913,6 +913,13 @@ func (f *TestFramework) SSHPort() int {
 	return f.qemu.SSHPort()
 }
 
+// QEMUPidfdCaptured reports whether the current QEMU launch holds the kernel
+// process handle it captured at fork. Public-path tests use it to prove the
+// handle exists while the VM runs; Stop releases it after the terminal wait.
+func (f *TestFramework) QEMUPidfdCaptured() bool {
+	return f.qemu != nil && f.qemu.pidfdCaptured()
+}
+
 // AttachSerial gives a caller exclusive access to the guest serial console.
 func (f *TestFramework) AttachSerial() (net.Conn, func() error, error) {
 	return f.qemu.AttachSerial()
