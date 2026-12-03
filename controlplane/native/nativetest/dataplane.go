@@ -609,6 +609,19 @@ func (m *Dataplane) Offset(address unsafe.Pointer) uint64 {
 	return uint64(offset)
 }
 
+// ProbeClassifier reads a trusted completed classifier without worker execution.
+func (m *Dataplane) ProbeClassifier(probe helperproto.ClassifierProbe) (uint32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reply, err := m.exchangeLocked("classifier", &helperproto.Request{
+		Op: helperproto.OpClassifier, Classifier: probe, Marks: m.Marks(),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return reply.Rule, nil
+}
+
 // Reassign runs the helper harness's Reassign.
 func (m *Dataplane) Reassign() error {
 	m.mu.Lock()

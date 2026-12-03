@@ -233,6 +233,10 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	case helperproto.OpReassign:
 		poison(m.storage, m.cpStart, request.Marks)
 		return &helperproto.Reply{}, m.harness.Reassign()
+	case helperproto.OpClassifier:
+		poison(m.storage, m.cpStart, request.Marks)
+		rule, err := m.harness.ProbeClassifier(request.Classifier)
+		return &helperproto.Reply{Rule: rule}, err
 	default:
 		return nil, fmt.Errorf("unknown request %d", request.Op)
 	}

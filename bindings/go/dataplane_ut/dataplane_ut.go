@@ -546,6 +546,26 @@ func (m *Harness) Deliver(offset uint64) error {
 	return nil
 }
 
+// ProbeClassifier reads a completed trusted graph within the harness storage.
+func (m *Harness) ProbeClassifier(probe helperproto.ClassifierProbe) (uint32, error) {
+	request := C.struct_dataplane_ut_classifier_probe{
+		offset: C.uint64_t(probe.Extent.Offset), size: C.uint64_t(probe.Extent.Size),
+		left: C.uint64_t(probe.Left), right: C.uint64_t(probe.Right),
+		table: C.uint64_t(probe.Table), kind: C.uint32_t(probe.Kind),
+		device: C.uint32_t(probe.Device),
+	}
+	for idx := range probe.Source {
+		request.source[idx] = C.uint8_t(probe.Source[idx])
+		request.destination[idx] = C.uint8_t(probe.Destination[idx])
+	}
+	var rule C.uint32_t
+	if C.dataplane_ut_probe_classifier(unsafe.Pointer(unsafe.SliceData(m.storage())),
+		C.uint64_t(m.storageSize), &request, &rule) != 0 {
+		return 0, fmt.Errorf("%w: classifier roots or dimensions", ErrInvalidArgument)
+	}
+	return uint32(rule), nil
+}
+
 // holdRoundLock takes the harness round lock.
 //
 // Test support mirroring a round in flight: a concurrent install must

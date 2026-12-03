@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket/layers"
@@ -27,12 +28,42 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // faultTimeout is the reply timeout of the tests of a helper that never
 // answers, long enough for the helper to start under a sanitizer.
 const faultTimeout = time.Second
+
+// Test_Dataplane_ClassifierRefusesRoots verifies refusal before nested lookup.
+func Test_Dataplane_ClassifierRefusesRoots(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	owner, err := agent.Attach(dataplane.Instance(), "classifier", 8<<20)
+	require.NoError(t, err)
+	memory, ok := shmalloc.AllocArray[byte](&owner.Agent.MemoryContext, 4096)
+	require.True(t, ok)
+	clear(memory)
+	offset := dataplane.Offset(unsafe.Pointer(unsafe.SliceData(memory)))
+	for _, tc := range []struct {
+		name  string
+		probe helperproto.ClassifierProbe
+	}{
+		{name: "unknown kind", probe: helperproto.ClassifierProbe{Kind: 99}},
+		{name: "overflow extent", probe: helperproto.ClassifierProbe{Extent: helperproto.Range{Offset: ^uint64(0), Size: 1}}},
+		{name: "oversize extent", probe: helperproto.ClassifierProbe{Extent: helperproto.Range{Size: ^uint64(0)}}},
+		{name: "missing roots", probe: helperproto.ClassifierProbe{Kind: 4}},
+		{name: "unaligned roots", probe: helperproto.ClassifierProbe{Kind: 6, Extent: helperproto.Range{Size: 4096}, Left: 1, Right: 1, Table: 1}},
+		{name: "zero dimensions", probe: helperproto.ClassifierProbe{Kind: 4, Extent: helperproto.Range{Offset: offset, Size: 4096}, Left: offset, Right: offset, Table: offset}},
+		{name: "zero device dimension", probe: helperproto.ClassifierProbe{Extent: helperproto.Range{Offset: offset, Size: 4096}, Left: offset, Table: offset}},
+		{name: "root exceeds extent", probe: helperproto.ClassifierProbe{Kind: 4, Extent: helperproto.Range{Offset: offset, Size: 4096}, Left: offset, Right: offset, Table: offset + 4096}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := dataplane.ProbeClassifier(tc.probe)
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+		})
+	}
+}
 
 // recorder is a test the client fails in place of the real one, so a test
 // can check that a failure reaches it.

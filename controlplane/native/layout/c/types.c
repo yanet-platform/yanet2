@@ -40,6 +40,7 @@
 #include "modules/unrdup/dataplane/config.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "modules/l3b/internal/retainedpolicy/fixture_layout.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //

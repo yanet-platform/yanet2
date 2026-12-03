@@ -9,6 +9,27 @@ struct rte_mbuf;
 struct yanet_shm;
 struct dataplane_ut;
 
+// Only root spans are checked; nested pointers require a trusted frozen graph.
+struct dataplane_ut_classifier_probe {
+	uint64_t offset;
+	uint64_t size;
+	uint64_t left;
+	uint64_t right;
+	uint64_t table;
+	uint32_t kind;
+	uint32_t device;
+	uint8_t source[16];
+	uint8_t destination[16];
+};
+
+int
+dataplane_ut_probe_classifier(
+	const void *storage,
+	uint64_t storage_size,
+	const struct dataplane_ut_classifier_probe *probe,
+	uint32_t *rule
+);
+
 // One worker's device and queue assignment, mirroring the per-worker rx/tx
 // port binding the real dataplane sets up before entering its poll loop.
 struct dataplane_ut_worker_spec {

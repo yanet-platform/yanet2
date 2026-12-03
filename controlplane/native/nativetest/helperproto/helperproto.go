@@ -64,11 +64,14 @@ const (
 	// OpStage runs one device entry of a worker on frames, after a round
 	// that polls no entry.
 	OpStage
+	// OpClassifier reads a completed trusted classifier graph.
+	OpClassifier
 )
 
 // Request is a request of the client.
 type Request struct {
-	Op Op
+	Op         Op
+	Classifier ClassifierProbe
 	// Offset is the storage offset of the generation a delivery hands
 	// over.
 	Offset uint64
@@ -86,7 +89,7 @@ type Request struct {
 	Record       bool
 	// Marks are the runs of the control-plane zone the client's sanitizer
 	// holds unaddressable, sent with deliveries, reassignments and rounds
-	// and stages in AddressSanitizer builds.
+	// and stages and classifier requests in AddressSanitizer builds.
 	Marks Ranges
 }
 
@@ -140,6 +143,7 @@ func (m *Ranges) UnmarshalBinary(packed []byte) error {
 
 // Reply is the helper's answer to the options or a request.
 type Reply struct {
+	Rule uint32
 	// Err is the text of a refusal, empty when the helper did as asked.
 	Err string
 	// Output and Drop are the frames a round or a stage put out and
@@ -148,6 +152,20 @@ type Reply struct {
 	Drop   [][]byte
 	// Calls are the prepare probe's recorded calls.
 	Calls []PrepareCall
+}
+
+// ClassifierProbe locates generic classifier roots within one frozen extent.
+//
+// Nested graph pointers must originate from a completed trusted builder.
+type ClassifierProbe struct {
+	Extent      Range
+	Kind        uint32
+	Left        uint64
+	Right       uint64
+	Table       uint64
+	Device      uint32
+	Source      [16]byte
+	Destination [16]byte
 }
 
 // PrepareCall is one call of the prepare probe's recording hook: the

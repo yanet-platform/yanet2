@@ -36,6 +36,143 @@
 #include "lib/utils/packet.h"
 
 #include "dataplane_ut.inc.h"
+#include "lib/classify/classifiers/device.h"
+#include "lib/classify/classifiers/net4.h"
+#include "lib/classify/classifiers/net6.h"
+#include "lib/classify/rule_table.h"
+
+// Root validation does not make arbitrary nested graphs safe to parse.
+static void *
+classifier_root(
+	const void *storage,
+	const struct dataplane_ut_classifier_probe *probe,
+	uint64_t offset,
+	size_t size,
+	size_t alignment
+) {
+	if (offset < probe->offset || size > probe->size ||
+	    offset - probe->offset > probe->size - size ||
+	    ((uintptr_t)storage + offset) % alignment != 0) {
+		return NULL;
+	}
+	return (uint8_t *)storage + offset;
+}
+
+int
+dataplane_ut_probe_classifier(
+	const void *storage,
+	uint64_t storage_size,
+	const struct dataplane_ut_classifier_probe *probe,
+	uint32_t *rule
+) {
+	if (probe->offset > storage_size ||
+	    probe->size > storage_size - probe->offset) {
+		return -1;
+	}
+	if (probe->kind == 0) {
+		struct classify_attr_device *device = classifier_root(
+			storage,
+			probe,
+			probe->left,
+			sizeof(*device),
+			_Alignof(struct classify_attr_device)
+		);
+		struct vline *decode = classifier_root(
+			storage,
+			probe,
+			probe->table,
+			sizeof(*decode),
+			_Alignof(struct vline)
+		);
+		if (device == NULL || decode == NULL ||
+		    device->line.size == 0 ||
+		    probe->device >= device->line.size || decode->size == 0 ||
+		    device->line.values == NULL || decode->values == NULL) {
+			return -1;
+		}
+		uint32_t value = vline_get(&device->line, probe->device);
+		if (value >= decode->size) {
+			return -1;
+		}
+		*rule = vline_get(decode, value);
+		return 0;
+	}
+	if (probe->kind != 4 && probe->kind != 6) {
+		return -1;
+	}
+	struct rule_table *table = classifier_root(
+		storage,
+		probe,
+		probe->table,
+		sizeof(*table),
+		_Alignof(struct rule_table)
+	);
+	if (table == NULL || table->v_dim == 0 || table->h_dim == 0 ||
+	    table->class_count == 0 || table->class_count > table->v_dim ||
+	    table->class_map.size != table->v_dim || table->rows == NULL ||
+	    table->class_map.values == NULL) {
+		return -1;
+	}
+	uint32_t left, right;
+	if (probe->kind == 4) {
+		struct classify_attr_net4 *source = classifier_root(
+			storage,
+			probe,
+			probe->left,
+			sizeof(*source),
+			_Alignof(struct classify_attr_net4)
+		);
+		struct classify_attr_net4 *destination = classifier_root(
+			storage,
+			probe,
+			probe->right,
+			sizeof(*destination),
+			_Alignof(struct classify_attr_net4)
+		);
+		if (source == NULL || destination == NULL ||
+		    source->lpm.page_count == 0 || source->lpm.pages == NULL ||
+		    destination->lpm.page_count == 0 ||
+		    destination->lpm.pages == NULL) {
+			return -1;
+		}
+		uint32_t address;
+		memcpy(&address, probe->source, sizeof(address));
+		classify_net4_lookup(source, &address, &left, 1);
+		memcpy(&address, probe->destination, sizeof(address));
+		classify_net4_lookup(destination, &address, &right, 1);
+	} else {
+		struct classify_attr_net6 *source = classifier_root(
+			storage,
+			probe,
+			probe->left,
+			sizeof(*source),
+			_Alignof(struct classify_attr_net6)
+		);
+		struct classify_attr_net6 *destination = classifier_root(
+			storage,
+			probe,
+			probe->right,
+			sizeof(*destination),
+			_Alignof(struct classify_attr_net6)
+		);
+		if (source == NULL || destination == NULL ||
+		    source->hi.page_count == 0 || source->hi.pages == NULL ||
+		    destination->hi.page_count == 0 ||
+		    destination->hi.pages == NULL) {
+			return -1;
+		}
+		classify_net6_lookup(source, probe->source, &left, 1);
+		classify_net6_lookup(
+			destination, probe->destination, &right, 1
+		);
+	}
+	if (left >= table->v_dim || right >= table->h_dim ||
+	    vline_get(&table->class_map, left) >= table->class_count) {
+		return -1;
+	}
+	*rule = rule_table_get(table, left, right);
+	return 0;
+}
 
 // A call a probe's hook logged, and the dataplane it came from.
 struct dataplane_ut_probe_entry {
@@ -873,8 +1010,9 @@ dataplane_ut_run(
 		while ((packet = packet_list_pop(input)) != NULL) {
 			packet_list_add(&result->drop, packet);
 		}
-		pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config
-		));
+		pthread_mutex_unlock(
+			dp_config_external_round_lock(ut->dp_config)
+		);
 		return;
 	}
 
