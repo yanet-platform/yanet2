@@ -374,11 +374,8 @@ main(void) {
 	size_t total = sizeof(tests) / sizeof(tests[0]);
 	size_t failed = 0;
 	for (size_t i = 0; i < total; i++) {
-		LOG(INFO,
-		    "[%zu/%zu] running %s...",
-		    i + 1,
-		    total,
-		    tests[i].name);
+		LOG(INFO, "[%zu/%zu] running %s...", i + 1, total, tests[i].name
+		);
 		if (tests[i].fn() != TEST_SUCCESS) {
 			LOG(ERROR, "%s FAILED", tests[i].name);
 			failed++;

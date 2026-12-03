@@ -87,9 +87,8 @@ l3b_prepared_vs_counter_view(
 	    counter->allocation.identity != descriptor->counters.identity ||
 	    counter->format != L3B_COUNTER_EXTENT_FORMAT ||
 	    !counter->accumulation_id ||
-	    memcmp(&counter->vs,
-		   &descriptor->base.handle,
-		   sizeof(counter->vs)) ||
+	    memcmp(&counter->vs, &descriptor->base.handle, sizeof(counter->vs)
+	    ) ||
 	    memcmp(&counter->policy,
 		   &descriptor->policy,
 		   sizeof(counter->policy)) ||
@@ -239,9 +238,8 @@ l3b_policy_acquire(
 		l3b_root_guard_release(policy_guard);
 		return unknown;
 	}
-	return (struct l3b_policy_read){
-		L3B_POLICY_PRESENT, p, storage.bytes, policy_guard
-	};
+	return (struct l3b_policy_read
+	){L3B_POLICY_PRESENT, p, storage.bytes, policy_guard};
 }
 
 static inline void

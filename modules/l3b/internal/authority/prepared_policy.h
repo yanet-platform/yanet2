@@ -64,9 +64,8 @@ compile_empty_policy(
 		}
 		// The classifier is embedded at a fixed offset within this
 		// exact retained allocation.
-		*out = (struct empty_policy_program){
-			binding, ACTION_DENY, 1 + 2 * a->rule_count
-		};
+		*out = (struct empty_policy_program
+		){binding, ACTION_DENY, 1 + 2 * a->rule_count};
 		return true;
 	}
 	if (extent < sizeof(*p) || p->tag != UINT32_C(0x50544c31) ||

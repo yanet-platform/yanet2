@@ -36,9 +36,8 @@ l3b_session_timeouts_defaults(void) {
 #include "objects/l3b/api/l3b_policy_slot.h"
 
 extern bool
-l3b_dataplane_prepare_policy_slot(
-	uint64_t, const char *, struct l3b_policy_read_slot *
-) __attribute__((weak));
+l3b_dataplane_prepare_policy_slot(uint64_t, const char *, struct l3b_policy_read_slot *)
+	__attribute__((weak));
 
 /*
  * Source attributes borrow their networks and ranges from service rules.

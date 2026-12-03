@@ -317,15 +317,13 @@ l3b_pool_release_epoch_roster(const struct l3b_pool_roster_release *release) {
 		    record_operation != release->operation) {
 			return false;
 		}
-	} else if (
-		(record_location != release->allocation.location &&
-		 record_location != 0) ||
-		(record_identity != release->allocation.identity &&
-		 record_identity != 0) ||
-		(record_participant != release->old_dp_participant &&
-		 record_participant != 0) ||
-		record_operation != release->operation
-	) {
+	} else if ((record_location != release->allocation.location &&
+		    record_location != 0) ||
+		   (record_identity != release->allocation.identity &&
+		    record_identity != 0) ||
+		   (record_participant != release->old_dp_participant &&
+		    record_participant != 0) ||
+		   record_operation != release->operation) {
 		return false;
 	}
 	uint64_t expected_claim = installed;

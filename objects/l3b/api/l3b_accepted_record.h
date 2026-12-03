@@ -604,13 +604,11 @@ l3b_accepted_virtual_service_payload_valid(
 	}
 	if (payload->real_state_count == 0) {
 		record_end = export_aligned;
-	} else if (
-		payload->real_state_offset != export_aligned ||
-		!l3b_accepted_u32_add(
-			payload->real_state_offset, states_bytes, &states_end
-		) ||
-		!l3b_accepted_u32_align(states_end, &record_end)
-	) {
+	} else if (payload->real_state_offset != export_aligned ||
+		   !l3b_accepted_u32_add(
+			   payload->real_state_offset, states_bytes, &states_end
+		   ) ||
+		   !l3b_accepted_u32_align(states_end, &record_end)) {
 		return false;
 	}
 	if (payload->record.bytes != record_end ||
@@ -715,13 +713,11 @@ l3b_accepted_module_config_valid(
 	}
 	if (config->link_count == 0) {
 		record_end = export_aligned;
-	} else if (
-		config->links_offset != export_aligned ||
-		!l3b_accepted_u32_add(
-			config->links_offset, links_bytes, &links_end
-		) ||
-		!l3b_accepted_u32_align(links_end, &record_end)
-	) {
+	} else if (config->links_offset != export_aligned ||
+		   !l3b_accepted_u32_add(
+			   config->links_offset, links_bytes, &links_end
+		   ) ||
+		   !l3b_accepted_u32_align(links_end, &record_end)) {
 		return false;
 	}
 	if (config->record.bytes != record_end ||

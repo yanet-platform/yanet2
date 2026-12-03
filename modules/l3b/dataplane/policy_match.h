@@ -51,10 +51,8 @@ l3b_acl_policy_match_hit(
 	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 		v6 = false;
 		header_len = sizeof(struct rte_ipv4_hdr);
-	} else if (
-		packet->network_header.type ==
-		rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)
-	) {
+	} else if (packet->network_header.type ==
+		   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 		v6 = true;
 		header_len = sizeof(struct rte_ipv6_hdr);
 	} else {

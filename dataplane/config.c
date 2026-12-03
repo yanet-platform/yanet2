@@ -180,8 +180,7 @@ is_virtual_port(const char *port_name) {
 }
 
 int
-dataplane_device_config_has_roles(
-	const struct dataplane_device_config *device
+dataplane_device_config_has_roles(const struct dataplane_device_config *device
 ) {
 	for (uint32_t idx = 0; idx < device->queue_count; ++idx) {
 		const struct dataplane_queue_role *role =
@@ -835,9 +834,9 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 
 	yaml_parser_set_input_file(&parser, file);
 
-	struct dataplane_config *dataplane = (struct dataplane_config *)malloc(
-		sizeof(struct dataplane_config)
-	);
+	struct dataplane_config *dataplane =
+		(struct dataplane_config *)malloc(sizeof(struct dataplane_config
+		));
 	if (dataplane == NULL) {
 		goto err_alloc_config;
 	}
@@ -1617,8 +1616,7 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 
 				void *mem = realloc(
 					dataplane->instances,
-					sizeof(
-						struct dataplane_instance_config
+					sizeof(struct dataplane_instance_config
 					) * dataplane->instance_count
 				);
 				if (mem == NULL) {
@@ -1704,8 +1702,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					device->workers,
 					sizeof(struct
-					       dataplane_device_worker_config) *
-						device->worker_count
+					       dataplane_device_worker_config
+					) * device->worker_count
 				);
 				if (mem == NULL) {
 					goto error;
@@ -1715,9 +1713,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 						 *)mem;
 				device_worker = device->workers +
 						device->worker_count - 1;
-				memset(device_worker,
-				       0,
-				       sizeof(*device_worker));
+				memset(device_worker, 0, sizeof(*device_worker)
+				);
 				device_worker->role.rss = 1;
 
 				state = state_device_worker;
@@ -1749,8 +1746,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					worker->assignments,
 					sizeof(struct
-					       dataplane_assignment_config) *
-						(worker->assignment_count + 1)
+					       dataplane_assignment_config
+					) * (worker->assignment_count + 1)
 				);
 				if (mem == NULL) {
 					goto error;
@@ -1774,8 +1771,8 @@ dataplane_config_init(FILE *file, struct dataplane_config **config) {
 				void *mem = realloc(
 					dataplane->connections,
 					sizeof(struct
-					       dataplane_connection_config) *
-						dataplane->connection_count
+					       dataplane_connection_config
+					) * dataplane->connection_count
 				);
 				if (mem == NULL) {
 					goto error;
