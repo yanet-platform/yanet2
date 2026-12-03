@@ -216,15 +216,6 @@ func (m *PublisherV2Authority) PrepareCreate(
 // absent from the accepted snapshot, the F30 service export is built by the one
 // codec that owns that format, the record's exact length is computed from that
 // export, and the plan proves the room, the cell and the chain before any cell is
-// published. The permit is checked, the record appended, the candidate
-// sealed, the manifest and both receipts sealed, D1 adopted, and the single
-// acceptance CAS publishes the new root.
-// CreateService creates one service under its permit.
-//
-// The whole reservation is proved before the first shared change: the name is
-// absent from the accepted snapshot, the F30 service export is built by the one
-// codec that owns that format, the record's exact length is computed from that
-// export, and the plan proves the room, the cell and the chain before any cell is
 // published. The permit is checked without consuming it, the record and the
 // candidate are sealed, the manifest and the receipts follow, D1 is adopted, and
 // the acceptance publishes the new root; a later grant of the same name is refused
@@ -554,6 +545,285 @@ func (m *PublisherV2Authority) CreateService(
 	m.advancePairInterval(permitPair{Name: name, Kind: authority.PermitKindService})
 
 	return accepted, nil
+}
+
+// CreateModuleConfig creates one module configuration under its permit.
+//
+// The whole reservation is proved before the first shared change of the
+// journal: the name is absent, the one link names the exact accepted virtual
+// service and its incarnation, and the staged role-5 record carries the export
+// of the request's own configuration. The permit is checked without consuming
+// it, the stage returns the record and the candidate's reservation from one
+// planner run, the candidate is sealed from that plan, and the manifest, D1 and
+// D2 follow the existing create sequence before the single acceptance CAS.
+// The accepted incarnation is read back from the sealed role-5 record itself.
+func (m *PublisherV2Authority) CreateModuleConfig(
+	request *l3bpb.CreateModuleConfigRequest,
+) (l3bpb.AcceptedVersion, error) {
+	var accepted l3bpb.AcceptedVersion
+	if m == nil {
+		return accepted, errPublisherV2Detached
+	}
+	m.mutation.Lock()
+	defer m.mutation.Unlock()
+	if m.backend == nil || m.participant == nil {
+		return accepted, errPublisherV2Detached
+	}
+	epoch := m.backend.Epoch()
+	if epoch == 0 {
+		return accepted, errors.New("publisher_v2 authority has no epoch")
+	}
+	config := request.GetConfig()
+	if config == nil {
+		return accepted, errors.New("a module config create carries no configuration")
+	}
+	if err := config.Validate(); err != nil {
+		return accepted, fmt.Errorf("invalid module config: %w", err)
+	}
+	name := config.GetName()
+	if err := checkCatalogueName(name); err != nil {
+		return accepted, err
+	}
+	// The local profile holds exactly one binding whose incarnation is one
+	// eight-byte nonzero identity, so a create of another shape is refused
+	// before anything is observed.
+	members := config.GetBindings().GetMembers()
+	if len(members) != 1 {
+		return accepted, errors.New("the module config create carries one binding")
+	}
+	member := members[0]
+	if err := checkCatalogueName(member.GetName()); err != nil {
+		return accepted, err
+	}
+	if len(member.GetIncarnation()) != 8 ||
+		binary.BigEndian.Uint64(member.GetIncarnation()) == 0 {
+		return accepted, errors.New(
+			"a module config binding names no virtual service incarnation",
+		)
+	}
+	permit := request.GetPermit()
+	if len(permit) != authority.PermitTokenBytes {
+		return accepted, fmt.Errorf(
+			"permit must be exactly %d bytes, got %d",
+			authority.PermitTokenBytes, len(permit),
+		)
+	}
+	normalized, err := canonicalRequestBytes(request)
+	if err != nil {
+		return accepted, err
+	}
+
+	root, err := m.participant.ResolveAcceptedSnapshotRoot(epoch)
+	if err != nil {
+		return accepted, err
+	}
+	if _, exists := findSnapshotRow(root.ModuleConfigs, name); exists {
+		return accepted, ErrPublisherV2AlreadyExists
+	}
+	// The linked virtual service is the row the accepted snapshot holds and the
+	// object the request named: the row gives the exact reference, and the
+	// sealed record gives the stable incarnation the request carries.
+	memberRow, ok := findSnapshotRow(root.VirtualServices, member.GetName())
+	if !ok {
+		return accepted, fmt.Errorf(
+			"virtual service %q is not in the accepted snapshot", member.GetName(),
+		)
+	}
+	memberRecord, err := m.participant.ResolveVirtualServiceRecord(memberRow.Record)
+	if err != nil {
+		return accepted, err
+	}
+	if memberRecord.Incarnation != binary.BigEndian.Uint64(member.GetIncarnation()) {
+		return accepted, errors.New(
+			"virtual service is not at the incarnation the request named",
+		)
+	}
+	// Admission is proved first and spends nothing: a create that cannot be
+	// admitted must not move the journal, the identities or the stage.
+	observation, ok := m.takePermit(permit, name, authority.PermitKindModuleConfig)
+	if !ok {
+		return accepted, ErrPublisherV2PermitRefused
+	}
+	now, err := authority.MonotonicMilliseconds()
+	if err != nil {
+		return accepted, err
+	}
+	if err := m.participant.CheckPermit(
+		epoch, m.instance, authority.PermitKindModuleConfig, name, permit,
+		observation.AbsenceStart, observation.AbsenceEnd, now,
+	); err != nil {
+		return accepted, ErrPublisherV2PermitRefused
+	}
+	index, err := m.participant.JournalNextIndex(epoch)
+	if err != nil {
+		return accepted, err
+	}
+	operation := index + 1
+	staged, err := m.participant.StageModuleConfig(
+		epoch, index, root.Ref, memberRow.Record, config,
+	)
+	if err != nil {
+		return accepted, err
+	}
+	// Only the module-config revision advances: the composition copies every
+	// other row and revision the predecessor holds, and the new row starts at
+	// the member revision zero a non-service list carries.
+	composition, err := authority.AdvanceAcceptedSnapshot(
+		authority.AcceptedSnapshot{
+			Predecessor:            root.Ref,
+			Services:               root.Services,
+			VirtualServices:        root.VirtualServices,
+			ModuleConfigs:          root.ModuleConfigs,
+			ServiceRevision:        root.ServiceRevision,
+			VirtualServiceRevision: root.VirtualServiceRevision,
+			ModuleConfigRevision:   root.ModuleConfigRevision,
+		},
+		authority.SnapshotChange{ModuleConfigs: 1},
+	)
+	if err != nil {
+		return accepted, err
+	}
+	composition.ModuleConfigs = append(composition.ModuleConfigs,
+		authority.SnapshotRow{Name: name, Record: staged.Record},
+	)
+	sort.Slice(composition.ModuleConfigs, func(first, second int) bool {
+		return composition.ModuleConfigs[first].Name <
+			composition.ModuleConfigs[second].Name
+	})
+	// The candidate is sealed into the range the stage's own planner run
+	// reserved, so no second reservation is published.
+	candidate, err := m.participant.SealAcceptedSnapshot(
+		epoch, operation, composition, authority.AcceptedSnapshotBlockA,
+		staged.SnapshotPlan,
+	)
+	if err != nil {
+		return accepted, err
+	}
+	reserved := []authority.AllocationRef{staged.Record}
+	dependency := []authority.AllocationRef{memberRow.Record}
+	requestKind := authority.PublisherV2RequestKindCreateModuleConfig
+	if err := m.participant.JournalAppendAt(epoch, index, authority.JournalRequest{
+		Operation:   operation,
+		Publisher:   m.incarnation,
+		Epoch:       epoch,
+		RequestKind: requestKind,
+		Target:      staged.Record.Identity,
+		Predecessor: root.Ref,
+		Candidate:   candidate,
+		Reserved:    reserved,
+		Dependency:  dependency,
+	}); err != nil {
+		return accepted, err
+	}
+	cell, err := m.participant.ClaimManifestCell(epoch, index, operation)
+	if err != nil {
+		return accepted, err
+	}
+	d1, err := m.participant.ClaimReceiptCell(epoch, index, operation, authority.ReceiptD1)
+	if err != nil {
+		return accepted, err
+	}
+	d2, err := m.participant.ClaimReceiptCell(epoch, index, operation, authority.ReceiptD2)
+	if err != nil {
+		return accepted, err
+	}
+	cohort, err := m.participant.WorkingCohort(epoch)
+	if err != nil {
+		return accepted, err
+	}
+	manifest := authority.OperationManifest{
+		Operation:     operation,
+		Epoch:         epoch,
+		Publisher:     m.incarnation,
+		RequestKind:   requestKind,
+		Target:        staged.Record.Identity,
+		Predecessor:   root.Ref,
+		Candidate:     candidate,
+		Cohort:        cohort,
+		RequestDigest: authority.RequestDigest(normalized),
+		Reserved:      reserved,
+		Dependency:    dependency,
+	}
+	payload, err := authority.EncodeOperationManifest(manifest)
+	if err != nil {
+		return accepted, err
+	}
+	if err := m.participant.SealOperationManifest(
+		epoch, index, operation, cell, manifest,
+	); err != nil {
+		return accepted, err
+	}
+	if err := m.participant.SealD1Receipt(
+		epoch, index, operation, d1, cohort, candidate,
+		authority.OperationManifestDigest(payload),
+		uint32(len(reserved)), uint32(staged.RecordBytes),
+	); err != nil {
+		return accepted, err
+	}
+	if err := m.participant.JournalAdoptD1(epoch, index, operation,
+		authority.D1Adoption{Receipt: d1, Cohort: cohort, Index: index},
+	); err != nil {
+		return accepted, err
+	}
+
+	accepted = l3bpb.AcceptedVersion{
+		Token: moduleConfigToken(epoch, staged.Record.Identity),
+	}
+	if err := m.participant.SealD2Receipt(
+		epoch, index, operation, d2,
+		authority.MutationToken{Epoch: epoch, Identity: staged.Record.Identity},
+	); err != nil {
+		return l3bpb.AcceptedVersion{}, err
+	}
+	// The grant is checked inside the acceptance itself: the protection that
+	// resolves the manifest, compares the cohort, proves the exact module-config
+	// effect and runs the CAS decides the expiry at that instant.
+	admission := authority.PermitAdmission{
+		Instance:     m.instance,
+		Kind:         uint64(authority.PermitKindModuleConfig),
+		Name:         name,
+		Token:        permit,
+		AbsenceStart: observation.AbsenceStart,
+		AbsenceEnd:   observation.AbsenceEnd,
+	}
+	if err := m.participant.JournalAcceptMutation(
+		epoch, index, operation, normalized,
+		authority.MutationToken{Epoch: epoch, Identity: staged.Record.Identity},
+		&admission,
+	); err != nil {
+		return l3bpb.AcceptedVersion{}, err
+	}
+	// The proven acceptance is what makes the earlier interval of this pair
+	// stale, and only of this pair.
+	m.advancePairInterval(permitPair{Name: name, Kind: authority.PermitKindModuleConfig})
+	// The incarnation is the sealed role-5 record's own, read back through the
+	// protected reader: not the allocation identity, not the token and not the
+	// value D2 carries. A read that cannot be proved after the CAS is an
+	// unavailability without a retry, never a known refusal.
+	read, found, err := m.participant.ReadAcceptedModuleConfig(epoch, name)
+	if err != nil {
+		return l3bpb.AcceptedVersion{}, fmt.Errorf(
+			"the accepted module config cannot be read back: %w",
+			errors.Join(authority.ErrJournalUnavailable, err),
+		)
+	}
+	if !found {
+		return l3bpb.AcceptedVersion{}, fmt.Errorf(
+			"the accepted module config is not in the root: %w",
+			authority.ErrJournalUnavailable,
+		)
+	}
+	accepted.Incarnation = binary.BigEndian.AppendUint64(nil, read.Incarnation)
+
+	return accepted, nil
+}
+
+// moduleConfigToken encodes the accepted context of one module config: the
+// epoch and the record identity, eight bytes each, big-endian.
+func moduleConfigToken(epoch, identity uint64) []byte {
+	token := binary.BigEndian.AppendUint64(nil, epoch)
+
+	return binary.BigEndian.AppendUint64(token, identity)
 }
 
 // CreateVirtualService creates the first version of one virtual service under

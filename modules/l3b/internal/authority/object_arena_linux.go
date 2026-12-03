@@ -1715,6 +1715,19 @@ enum go_module_stage_result {
 	GO_MODULE_STAGE_UNSETTLED,
 };
 
+// The staged result: the record, its exact length and the reservation the same
+// plan run already computed for the candidate. Nothing here is derived a
+// second time; the values are the ones the single planner run produced.
+struct go_module_config_staged {
+	struct l3b_allocation_ref record;
+	uint64_t record_bytes;
+	uint64_t snapshot_start;
+	uint64_t snapshot_end;
+	uint32_t services;
+	uint32_t virtual_services;
+	uint32_t module_configs;
+};
+
 // Stage the record and bind its head without publishing a candidate root.
 static enum go_module_stage_result
 go_module_config_stage(
@@ -1724,7 +1737,7 @@ go_module_config_stage(
 	const struct l3b_block11_capacity *capacity,
 	uint64_t epoch, uint64_t incarnation, const struct go_module_stage *stage,
 	const uint8_t *export, uint32_t export_bytes,
-	struct l3b_allocation_ref *ref
+	struct go_module_config_staged *staged
 ) {
 	const uint64_t operation = stage->index + 1;
 	const struct l3b_allocation_ref predecessor = stage->predecessor;
@@ -1843,9 +1856,17 @@ go_module_config_stage(
 	record->checksum = l3b_object_checksum_sealed((const uint8_t *)record, bytes,
 		offsetof(struct l3b_module_config_record_v1, checksum), offsetof(struct l3b_arena_record, state));
 	__atomic_store_n(&record->record.state, L3B_OBJECT_SEALED, __ATOMIC_RELEASE);
-	*ref = (struct l3b_allocation_ref){blocks[L3B_MODULE_CONFIG_BLOCK].offset + cursor, identity + 1};
+	*staged = (struct go_module_config_staged){
+		.record = {blocks[L3B_MODULE_CONFIG_BLOCK].offset + cursor, identity + 1},
+		.record_bytes = bytes,
+		.snapshot_start = snapshot_start,
+		.snapshot_end = snapshot_end,
+		.services = root->service_count,
+		.virtual_services = root->virtual_service_count,
+		.module_configs = root->module_config_count + 1,
+	};
 	// The completed append points to the sealed head/owner pair before bind.
-	if (!l3b_intent_complete(intent, ref->location, ref->identity) ||
+	if (!l3b_intent_complete(intent, staged->record.location, staged->record.identity) ||
 	    !l3b_target_head_bind(writer, (struct l3b_writer_domain_v1 *)domain,
 		    head_index, record->incarnation)) {
 		return GO_MODULE_STAGE_UNSETTLED;
@@ -2086,6 +2107,96 @@ go_accepted_service_policy_read(
 	return go_object_gate_open(view, epoch) ? result : GO_SERVICE_POLICY_UNAVAILABLE;
 }
 
+struct go_accepted_module_config {
+	struct l3b_module_config_link_v1 link;
+	struct l3b_allocation_ref record;
+	struct l3b_allocation_ref target_head;
+	uint64_t incarnation;
+	uint64_t record_bytes;
+	uint64_t export_offset;
+	uint64_t export_bytes;
+};
+
+enum go_module_config_read_result {
+	GO_MODULE_CONFIG_UNAVAILABLE,
+	GO_MODULE_CONFIG_ABSENT,
+	GO_MODULE_CONFIG_FOUND,
+};
+
+// Read one accepted ModuleConfig by name on the enrolled guarded boundary.
+//
+// The current root is acquired under one guard, the row is selected by name in
+// the module-config segment, and the exact role-5 copy is made under that same
+// guard, so a root another publisher moved cannot split the row from the record
+// it names. Absence is only answered on a resolved snapshot.
+static enum go_module_config_read_result
+go_accepted_module_config_read(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	uint64_t epoch, uint64_t incarnation,
+	const struct l3b_accepted_name *name,
+	uint8_t *buffer, uint64_t buffer_capacity,
+	struct go_accepted_module_config *out
+) {
+	if (!l3b_accepted_name_valid(name) ||
+	    !go_object_slot_held(view, 0, epoch, incarnation) ||
+	    !go_object_gate_open(view, epoch)) {
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	size_t count = 0;
+	struct l3b_root_guard *guard = (void *)l3b_layout_guards(view->layout, &count);
+	if (guard == NULL || count == 0) {
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	const struct l3b_accepted_snapshot_read read = l3b_accepted_snapshot_acquire_once(
+		view, profile, blocks, guard
+	);
+	if (read.result != L3B_ROOT_ACQUIRED) {
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	const struct l3b_accepted_snapshot_row *row = NULL;
+	switch (l3b_mutation_row_named(
+		read.snapshot, L3B_SNAPSHOT_MODULE_CONFIG, name, &row
+	)) {
+	case L3B_ROW_FOUND:
+		break;
+	case L3B_ROW_ABSENT:
+		l3b_root_guard_release(guard);
+		return go_object_gate_open(view, epoch) ?
+			GO_MODULE_CONFIG_ABSENT :
+			GO_MODULE_CONFIG_UNAVAILABLE;
+	default:
+		l3b_root_guard_release(guard);
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	const struct l3b_module_config_record_v1 *record =
+		l3b_module_config_record_resolve(
+			view, profile, blocks, row->record
+		);
+	if (record == NULL || buffer == NULL ||
+	    record->record.bytes > buffer_capacity) {
+		l3b_root_guard_release(guard);
+		return GO_MODULE_CONFIG_UNAVAILABLE;
+	}
+	memcpy(buffer, record, record->record.bytes);
+	*out = (struct go_accepted_module_config){
+		.link = *(const struct l3b_module_config_link_v1
+				  *)((const uint8_t *)record +
+				     record->links_offset),
+		.record = row->record,
+		.target_head = record->target_head,
+		.incarnation = record->incarnation,
+		.record_bytes = record->record.bytes,
+		.export_offset = record->export_offset,
+		.export_bytes = record->export_bytes,
+	};
+	l3b_root_guard_release(guard);
+	return go_object_gate_open(view, epoch) ?
+		GO_MODULE_CONFIG_FOUND :
+		GO_MODULE_CONFIG_UNAVAILABLE;
+}
+
 // Prove one reference names a sealed record of this layout.
 //
 // The reference is resolved through the pool that owns its location, so a number
@@ -2317,23 +2428,34 @@ func (m *InstanceParticipant) ClaimModuleConfigArena(epoch uint64) error {
 		C.L3B_MODULE_CONFIG_BLOCK, C.L3B_MODULE_CONFIG_ARENA_FORMAT)
 }
 
+// StagedModuleConfig is the result of one local role-5 staging.
+//
+// The record, its exact length and the candidate's reservation come from the
+// single planner run the stage already made, so the seal that follows reserves
+// nothing a second time and reconstructs no reservation.
+type StagedModuleConfig struct {
+	Record       AllocationRef
+	RecordBytes  uint64
+	SnapshotPlan SnapshotAppendPlan
+}
+
 // StageModuleConfig reserves and seals a local record with an inactive head.
 //
 // This does not accept the operation or publish an execution target. An
 // unsettled result leaves the backing intact and must not be retried.
 func (m *InstanceParticipant) StageModuleConfig(
 	epoch, index uint64, predecessor, version AllocationRef, config *l3bpb.ModuleConfig,
-) (AllocationRef, error) {
+) (StagedModuleConfig, error) {
 	if config == nil || index == ^uint64(0) {
-		return AllocationRef{}, ErrJournalRefused
+		return StagedModuleConfig{}, ErrJournalRefused
 	}
 	if err := config.Validate(); err != nil {
-		return AllocationRef{}, err
+		return StagedModuleConfig{}, err
 	}
 	// shortcut: one binding until the local profile can reserve a larger record.
 	members := config.GetBindings().GetMembers()
 	if len(members) != 1 || len(members[0].GetIncarnation()) != 8 {
-		return AllocationRef{}, ErrJournalRefused
+		return StagedModuleConfig{}, ErrJournalRefused
 	}
 	var stage C.struct_go_module_stage
 	for _, field := range []struct {
@@ -2341,7 +2463,7 @@ func (m *InstanceParticipant) StageModuleConfig(
 		native *C.struct_l3b_accepted_name
 	}{{config.GetName(), &stage.name}, {members[0].GetName(), &stage.link.name}} {
 		if len(field.name) == 0 || len(field.name) > len(field.native.bytes) {
-			return AllocationRef{}, ErrJournalRefused
+			return StagedModuleConfig{}, ErrJournalRefused
 		}
 		field.native.length = C.uint8_t(len(field.name))
 		for idx := range len(field.name) {
@@ -2354,15 +2476,16 @@ func (m *InstanceParticipant) StageModuleConfig(
 	stage.index = C.uint64_t(index)
 	export, err := l3bpb.EncodeModuleConfigExport(config)
 	if err != nil {
-		return AllocationRef{}, err
+		return StagedModuleConfig{}, err
 	}
 	if len(export) == 0 || uint64(len(export)) > uint64(^uint32(0)) {
-		return AllocationRef{}, ErrJournalRefused
+		return StagedModuleConfig{}, ErrJournalRefused
 	}
-	var ref C.struct_l3b_allocation_ref
+	var staged C.struct_go_module_config_staged
+	var ownerIncarnation uint64
 	var pins runtime.Pinner
 	pins.Pin(&stage)
-	pins.Pin(&ref)
+	pins.Pin(&staged)
 	pins.Pin(&export[0])
 	defer pins.Unpin()
 	var result C.enum_go_module_stage_result
@@ -2370,21 +2493,35 @@ func (m *InstanceParticipant) StageModuleConfig(
 		profile *C.struct_l3b_instance_profile, blocks *C.struct_l3b_layout_extent,
 		capacity *C.struct_l3b_block11_capacity, incarnation C.uint64_t,
 	) bool {
+		ownerIncarnation = uint64(incarnation)
 		result = C.go_module_config_stage(view, profile, blocks, capacity,
 			C.uint64_t(epoch), incarnation, &stage, (*C.uint8_t)(unsafe.Pointer(&export[0])),
-			C.uint32_t(len(export)), &ref,
+			C.uint32_t(len(export)), &staged,
 		)
 		return true
 	}) {
-		return AllocationRef{}, ErrJournalRefused
+		return StagedModuleConfig{}, ErrJournalRefused
 	}
 	if result == C.GO_MODULE_STAGE_UNSETTLED {
-		return AllocationRef{}, ErrModuleStageUnsettled
+		return StagedModuleConfig{}, ErrModuleStageUnsettled
 	}
 	if result != C.GO_MODULE_STAGE_DONE {
-		return AllocationRef{}, ErrJournalRefused
+		return StagedModuleConfig{}, ErrJournalRefused
 	}
-	return allocationRef(ref), nil
+	return StagedModuleConfig{
+		Record:      allocationRef(staged.record),
+		RecordBytes: uint64(staged.record_bytes),
+		SnapshotPlan: SnapshotAppendPlan{
+			owner: m, incarnation: ownerIncarnation,
+			epoch: epoch, sequence: index, operation: index + 1,
+			block: AcceptedSnapshotBlockA, predecessor: predecessor,
+			counts: [3]int{
+				int(staged.services), int(staged.virtual_services),
+				int(staged.module_configs),
+			},
+			start: uint64(staged.snapshot_start), end: uint64(staged.snapshot_end),
+		},
+	}, nil
 }
 
 // ErrModuleStageUnsettled means staging cannot prove that it left no writes.
@@ -3235,9 +3372,110 @@ func (m *InstanceParticipant) ReadAcceptedServicePolicy(epoch uint64, name strin
 	}, true, nil
 }
 
+// AcceptedModuleConfigLink is the one binding an accepted record carries.
+type AcceptedModuleConfigLink struct {
+	Name           string
+	Incarnation    uint64
+	VirtualService AllocationRef
+}
+
+// AcceptedModuleConfig is the proved content of one accepted ModuleConfig.
+//
+// The incarnation is the record's own, the token context is the row's record
+// identity, and the link, the head reference and the export bytes are copies
+// of the sealed role-5 record.
+type AcceptedModuleConfig struct {
+	Incarnation uint64
+	Token       MutationToken
+	Record      AllocationRef
+	TargetHead  AllocationRef
+	Link        AcceptedModuleConfigLink
+	RecordBytes uint64
+	Export      []byte
+}
+
+// ReadAcceptedModuleConfig proves the native role-5 record of one accepted
+// ModuleConfig.
+//
+// A false found result without an error means the sealed inventory lacks the name.
+func (m *InstanceParticipant) ReadAcceptedModuleConfig(
+	epoch uint64, name string,
+) (AcceptedModuleConfig, bool, error) {
+	var nativeName C.struct_l3b_accepted_name
+	if len(name) == 0 || len(name) > len(nativeName.bytes) {
+		return AcceptedModuleConfig{}, false, ErrJournalRefused
+	}
+	nativeName.length = C.uint8_t(len(name))
+	for idx := range len(name) {
+		nativeName.bytes[idx] = C.uint8_t(name[idx])
+	}
+	var result C.struct_go_accepted_module_config
+	var status C.enum_go_module_config_read_result
+	var pins runtime.Pinner
+	pins.Pin(&nativeName)
+	pins.Pin(&result)
+	defer pins.Unpin()
+	var raw []byte
+	if !m.withSnapshotMapping(func(
+		view *C.struct_l3b_instance_view, profile *C.struct_l3b_instance_profile,
+		blocks *C.struct_l3b_layout_extent, incarnation C.uint64_t,
+	) bool {
+		// The buffer is the provisioned role-5 extent, so a record larger
+		// than the block it lives in is refused rather than truncated.
+		capacityBytes := uint64(C.go_object_block_bytes(
+			blocks, C.L3B_MODULE_CONFIG_BLOCK,
+		))
+		if capacityBytes == 0 {
+			return false
+		}
+		buffer := make([]byte, int(capacityBytes))
+		var inner runtime.Pinner
+		inner.Pin(&buffer[0])
+		defer inner.Unpin()
+		status = C.go_accepted_module_config_read(view, profile, blocks,
+			C.uint64_t(epoch), incarnation, &nativeName,
+			(*C.uint8_t)(unsafe.Pointer(&buffer[0])), C.uint64_t(len(buffer)),
+			&result,
+		)
+		if status == C.GO_MODULE_CONFIG_FOUND {
+			raw = buffer[:int(result.record_bytes)]
+		}
+
+		return true
+	}) || status == C.GO_MODULE_CONFIG_UNAVAILABLE {
+		return AcceptedModuleConfig{}, false, ErrJournalRefused
+	}
+	if status == C.GO_MODULE_CONFIG_ABSENT {
+		return AcceptedModuleConfig{}, false, nil
+	}
+	if status != C.GO_MODULE_CONFIG_FOUND || raw == nil {
+		return AcceptedModuleConfig{}, false, ErrJournalRefused
+	}
+	linkName := make([]byte, int(result.link.name.length))
+	for idx := range linkName {
+		linkName[idx] = byte(result.link.name.bytes[idx])
+	}
+	export := append(
+		[]byte(nil),
+		raw[int(result.export_offset):int(result.export_offset)+int(result.export_bytes)]...,
+	)
+	return AcceptedModuleConfig{
+		Incarnation: uint64(result.incarnation),
+		Token:       MutationToken{Epoch: epoch, Identity: uint64(result.record.identity)},
+		Record:      allocationRef(result.record),
+		TargetHead:  allocationRef(result.target_head),
+		Link: AcceptedModuleConfigLink{
+			Name:           string(linkName),
+			Incarnation:    uint64(result.link.incarnation),
+			VirtualService: allocationRef(result.link.virtual_service),
+		},
+		RecordBytes: uint64(result.record_bytes),
+		Export:      export,
+	}, true, nil
+}
+
 // ResolveServiceRecord reads one sealed service record by its exact reference.
-func (m *InstanceParticipant) ResolveServiceRecord(
-	ref AllocationRef,
+func (m *InstanceParticipant) ResolveServiceRecord(ref AllocationRef,
 ) (ServiceRecord, error) {
 	var record ServiceRecord
 	var bytes C.uint64_t
