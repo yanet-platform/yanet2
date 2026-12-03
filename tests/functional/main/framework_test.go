@@ -128,9 +128,9 @@ func TestFramework(t *testing.T) {
 }
 
 // Test_Framework_QEMUPidfdCapturedOnBootedVM verifies the public VM lifecycle
-// holds the kernel process handle: a booted VM was launched through the pidfd
-// handover, so every later signal reaches the forked identity and never a
-// reused numeric PID.
+// holds the kernel process handle after a full boot: the launch handed the
+// pidfd over at fork. Handle presence is what this test proves; the signal
+// routing is covered at unit level by Test_QEMUManager_PidfdLifecycle.
 func Test_Framework_QEMUPidfdCapturedOnBootedVM(t *testing.T) {
 	t.Parallel()
 	withBootedVM(t, func(fw *framework.TestFramework) {

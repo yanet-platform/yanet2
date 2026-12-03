@@ -382,8 +382,12 @@ func (q *QEMUManager) Start() (bool, error) {
 
 	// A kernel that cannot hand the pidfd over leaves this launch without an
 	// owner-safe signal path: fail closed instead of falling back to the
-	// numeric PID. The cleanup kill goes to the direct child handle Start
-	// returned, before any PID reuse could detach that identity.
+	// numeric PID. The kill below is the single documented cleanup exception
+	// to the handle-only signal rule: the child is this launch's direct,
+	// un-reaped child, so the kernel cannot have recycled its numeric PID
+	// yet, and the supervisor's terminal wait below reaps it. A failed kill
+	// is tolerable, because the child may have died on its own and the
+	// launch is failing either way.
 	if !q.pidfdCaptured() {
 		_ = q.Command.Process.Kill()
 		<-exitCh
@@ -413,11 +417,7 @@ func (q *QEMUManager) Start() (bool, error) {
 	if exited {
 		logContent, _ := os.ReadFile(logFile)
 		logContentQ, _ := os.ReadFile(qemuLogfile)
-		reason := q.processExitMsg
-		if reason == "" {
-			reason = "pidfd reports the process exited"
-		}
-		return false, fmt.Errorf("QEMU exited early (%s). Log content: %s; QEMU log content: %s", reason, string(logContent), string(logContentQ))
+		return false, fmt.Errorf("QEMU exited early (%s). Log content: %s; QEMU log content: %s", q.exitReason(exitCh), string(logContent), string(logContentQ))
 	}
 
 	q.log.Debugf("QEMU process started with PID: %d", q.Command.Process.Pid)
@@ -916,11 +916,22 @@ func (q *QEMUManager) signalPidfd(sig unix.Signal) error {
 	return unix.PidfdSendSignal(*q.pidfd, sig, nil, 0)
 }
 
+// pidfdPollVerdict classifies one poll result from the launch handle.
+// POLLERR and POLLNVAL mean the observation itself failed, so they surface
+// as errors and never as a verdict that the process is alive or dead.
+// POLLIN and POLLHUP are the only exit proofs: a pidfd is never readable
+// while the process lives, and it keeps reporting readiness after the
+// terminal wait reaps the process.
+func pidfdPollVerdict(count int, revents int16) (bool, error) {
+	if revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+		return false, errors.New("polling the launch pidfd failed")
+	}
+	return count == 1 && revents&(unix.POLLIN|unix.POLLHUP) != 0, nil
+}
+
 // pidfdExited reports whether the kernel marked the process exited. A live
 // process reports no event; a poll failure is an error, never a verdict that
-// the process is alive or dead. Any terminal readiness (POLLIN, POLLHUP or
-// POLLERR) counts: a pidfd is never readable while the process lives, and it
-// keeps reporting readiness after the terminal wait reaps the process.
+// the process is alive or dead.
 func (q *QEMUManager) pidfdExited() (bool, error) {
 	if !q.pidfdCaptured() {
 		return false, errors.New("no launch pidfd to poll")
@@ -935,11 +946,26 @@ func (q *QEMUManager) pidfdExited() (bool, error) {
 			return false, err
 		}
 		// Revents is written into the slice element, not a copy kept outside.
-		if fds[0].Revents&unix.POLLNVAL != 0 {
-			return false, errors.New("polling a pidfd that is not open")
-		}
-		return count == 1 && fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0, nil
+		return pidfdPollVerdict(count, fds[0].Revents)
 	}
+}
+
+// exitReason returns the supervisor's classified exit reason once its
+// publication is observable, and a generic kernel observation otherwise.
+// processExitMsg is written by the supervisor goroutine, so it is safe to
+// read only after a receive from exitCh: the supervisor writes the field
+// before closing the channel, and the receive establishes publication. The
+// kernel can report the exit while the supervisor still drains stderr, and
+// polling the handle synchronizes the kernel, not Go memory.
+func (q *QEMUManager) exitReason(exitCh <-chan struct{}) string {
+	select {
+	case <-exitCh:
+		if q.processExitMsg != "" {
+			return q.processExitMsg
+		}
+	default:
+	}
+	return "pidfd reports the process exited"
 }
 
 // releasePidfd closes the launch handle after the terminal wait reaped the

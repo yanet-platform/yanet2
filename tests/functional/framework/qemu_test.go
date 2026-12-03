@@ -53,8 +53,13 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				log:       zap.New(core).Sugar(),
 			}
 			// The stop path signals through the launch handle, so this
-			// manager must be armed exactly like a real QEMU launch.
+			// manager must be armed exactly like a real QEMU launch. The
+			// handle belongs to the test, not to Go's internal process
+			// state, so release it even in the cases that never call Stop;
+			// releasePidfd is idempotent, so the forced-stop overlap is
+			// safe.
 			manager.armPidfdAtLaunch(manager.Command)
+			t.Cleanup(func() { manager.releasePidfd() })
 			stderr, err := manager.Command.StderrPipe()
 			require.NoError(t, err)
 			logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
@@ -582,8 +587,11 @@ func Test_QEMUManager_PidfdLifecycle(t *testing.T) {
 }
 
 // Test_QEMUManager_StopSignalsThroughPidfd verifies the stop path on a real
-// child: the kill goes through the launch handle, the supervisor's terminal
-// wait classifies the signal death, and Stop releases the handle afterwards.
+// child: the supervisor's terminal wait classifies the signal death, and
+// Stop releases the launch handle only after that wait. The routing proof
+// itself lives in Test_QEMUManager_PidfdLifecycle, which signals through
+// the handle directly; this test cannot discriminate the handle path from
+// a direct-child kill, because both reach the same un-reaped fork identity.
 func Test_QEMUManager_StopSignalsThroughPidfd(t *testing.T) {
 	manager := &QEMUManager{
 		WorkDir:   t.TempDir(),
@@ -626,6 +634,63 @@ func Test_QEMUManager_PidfdRequiresHandle(t *testing.T) {
 	require.Error(t, err)
 	manager.releasePidfd()
 	require.False(t, manager.pidfdCaptured())
+}
+
+// Test_QEMUManager_ExitReasonWaitsForPublication verifies the publication
+// boundary of the early-exit reason: the kernel can report the exit while
+// the supervisor is still writing the diagnostic, so the reason stays
+// generic until the exit channel is closed, and then adopts the published
+// classification.
+func Test_QEMUManager_ExitReasonWaitsForPublication(t *testing.T) {
+	manager := &QEMUManager{log: zap.NewNop().Sugar()}
+	exitCh := make(chan struct{})
+
+	// The supervisor is mid-publication: the field is written, the channel
+	// is not closed yet. The reason must not observe the field.
+	manager.processExitMsg = "in-flight classification"
+	require.Equal(t, "pidfd reports the process exited", manager.exitReason(exitCh))
+
+	close(exitCh)
+	require.Equal(t, "in-flight classification", manager.exitReason(exitCh))
+
+	manager.processExitMsg = ""
+	require.Equal(t, "pidfd reports the process exited", manager.exitReason(exitCh))
+}
+
+// Test_PidfdPollVerdict_ClassifiesMasks verifies the poll classification
+// contract: only POLLIN and POLLHUP prove an exit, and any POLLERR or
+// POLLNVAL is an observation error, never proof of death.
+func Test_PidfdPollVerdict_ClassifiesMasks(t *testing.T) {
+	cases := []struct {
+		name    string
+		count   int
+		revents int16
+		exited  bool
+		err     bool
+	}{
+		{name: "no events", count: 0, revents: 0},
+		{name: "readable", count: 1, revents: int16(unix.POLLIN), exited: true},
+		{name: "hung up", count: 1, revents: int16(unix.POLLHUP), exited: true},
+		{name: "reaped", count: 1, revents: int16(unix.POLLIN | unix.POLLHUP), exited: true},
+		{name: "error", count: 1, revents: int16(unix.POLLERR), err: true},
+		{name: "error beside readable", count: 1, revents: int16(unix.POLLIN | unix.POLLERR), err: true},
+		{name: "error beside hangup", count: 1, revents: int16(unix.POLLHUP | unix.POLLERR), err: true},
+		{name: "invalid descriptor", count: 1, revents: int16(unix.POLLNVAL), err: true},
+		{name: "invalid beside readable", count: 1, revents: int16(unix.POLLIN | unix.POLLNVAL), err: true},
+		{name: "error and invalid", count: 1, revents: int16(unix.POLLERR | unix.POLLNVAL), err: true},
+		{name: "readable without poll count", count: 0, revents: int16(unix.POLLIN)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exited, err := pidfdPollVerdict(tc.count, tc.revents)
+			if tc.err {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.exited, exited)
+		})
+	}
 }
 
 // Test_OverlayDriveArgs_SkipsHostFlushes verifies that the scratch overlay
