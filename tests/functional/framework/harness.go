@@ -48,7 +48,7 @@ type DataplaneOptions struct {
 // tests, optionally requesting runtime module plugins via opts.
 func DataplaneConfig(opts DataplaneOptions) string {
 	plugins := ""
-	cpMemory := "128 MiB"
+	cpMemory := "192 MiB"
 	packetRecircLimit := ""
 	if opts.PacketRecircLimit != 0 {
 		packetRecircLimit = fmt.Sprintf(
@@ -63,15 +63,13 @@ func DataplaneConfig(opts DataplaneOptions) string {
 				plugins += "    - " + module + "\n"
 			}
 		}
-		cpMemory = "160 MiB"
+		cpMemory = "224 MiB"
 	}
 
-	// The cp_memory value defaults to 128 MiB, matching the built-in main pool.
+	// Reserve the L3B agent's 64 MiB without reducing existing headroom.
 	//
-	// The plugin-loading configuration bumps it to 160 MiB to carry headroom
-	// for a standalone module control plane's agent, alongside the ephemeral
-	// per-update agents the gateway's builtin function and pipeline services
-	// attach.
+	// Plugin loading retains another 32 MiB for a standalone control plane
+	// alongside the gateway's ephemeral function and pipeline update agents.
 	return `
 dataplane:
   storage: /dev/hugepages/yanet
@@ -160,6 +158,9 @@ modules:
   blackhole:
     instance_id: 0
     memory_requirements: 8MB
+  l3b:
+    instance_id: 0
+    memory_requirements: 64MB
 
 devices:
   plain:

@@ -64,6 +64,7 @@ var CLIBinaryNames = []string{
 	"yanet-cli-decap", "yanet-cli-forward",
 	"yanet-cli-common", "yanet-cli-dscp", "yanet-cli-counters",
 	"yanet-cli-pdump", "yanet-cli-inspect",
+	"yanet-cli-l3b",
 }
 
 // GuestPaths holds all guest-side filesystem paths used by the framework.

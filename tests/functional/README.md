@@ -33,6 +33,106 @@ make -C tests/functional test
 `make -C tests/functional check-deps` checks the host tools. The test target
 runs `go test -count=1 -v ./main/...` after preparing the image.
 
+## Staged L3B Smoke
+
+`Test_L3B_StagedCLIEncapsulatesTCP` exercises the staged L3B CLI through the real
+Gateway, then checks the resulting packet on the VM packet socket. It creates a
+fresh service with one enabled IPv4 real, inspects structured JSON, installs the
+module configuration, and activates a function/pipeline with a forwarding sink.
+It does not configure the service through Go bindings or mutate published real
+state. TCP from `10.0.0.1` to VIP `192.168.1.1` must produce exactly one IPIP
+packet with outer source `192.0.2.1`, outer destination `172.16.0.10`, and a
+byte-identical inner IP packet.
+
+Use a dedicated Linux x86_64 checkout/container with its own real `build/`,
+`target/`, Go caches, and VM images. Check available disk space before building.
+Do not reuse another task's build or historical snapshot as candidate evidence.
+The prepared guest reserves 256 2-MiB hugepages (512 MiB). The default dataplane
+needs 96 MiB dataplane memory, 192 MiB control-plane memory, and 128 MiB DPDK
+memory; plugin mode raises control-plane memory to 224 MiB. This preserves the
+existing headroom while adding the 64 MiB L3B agent. A custom `YANET_QEMU_IMAGE`
+must provide the same hugepage capacity. Reprepare an owned image after changing
+cloud-init; an old image with 192 hugepages is insufficient.
+
+Run from that checkout's root, with bounded build parallelism:
+
+```bash
+git submodule update --init
+meson setup build
+GOMAXPROCS=2 meson compile -C build -j2
+MAKEFLAGS=-j2 CARGO_BUILD_JOBS=2 GOMAXPROCS=2 make all
+go test -count=1 ./tests/functional/framework ./lab/...
+make -C tests/functional check-deps
+make -C tests/functional prepare-vm
+YANET_VM_POOL_SIZE=1 go test -count=1 -v ./tests/functional/main -run '^Test_L3B_StagedCLIEncapsulatesTCP$'
+YANET_VM_POOL_SIZE=1 go test -count=1 -v ./tests/functional/main/...
+```
+
+Save each command, its complete output, and exit status, including failures.
+When piping output through `tee`, enable `set -o pipefail` in Bash so a failed
+test cannot appear successful. Record the host/container identity, architecture,
+image digest, QEMU acceleration (KVM or TCG), toolchain versions, and any
+`YANET_*` overrides. `check-deps` checks VM host tools, not all build dependencies.
+
+### Candidate Identity
+
+Record the full revision rather than a short hash. An uncommitted candidate is
+the base revision plus its tracked diff and the contents of every new source
+file, not the base revision alone. Before building, retain the output of:
+
+```bash
+git rev-parse HEAD
+git status --short
+git diff --binary HEAD
+git ls-files --others --exclude-standard
+git submodule status --recursive
+```
+
+Save the diff as an evidence artifact and calculate its SHA256, together with
+the SHA256 of every listed new source file. Preserve those files with the run.
+After building, record artifact identities before running the smoke:
+
+```bash
+sha256sum build/dataplane/yanet-dataplane build/controlplane/yanet-controlplane
+sha256sum target/release/yanet-cli*
+sha256sum tests/functional/yanet-test.qcow2
+```
+
+For plugin runs, also hash the loaded
+`build/modules/*/dataplane/*_dp_plugin.so` files. Retain the
+smoke's provenance output alongside this manifest and its packet assertion
+result. The harness stages executables, including `yanet-cli-l3b`, into guest
+tmpfs and invokes them using `fw.Paths.CLI`; an ambient guest installation is
+not a substitute. Snapshot fingerprints use file size and modification time,
+not content hashes, so they do not replace this SHA256 manifest. Record image
+hashes before boot, since running a VM can change its disk image.
+
+### Negative Controls
+
+Run each control in a separate disposable copy of the candidate environment,
+with private writable artifacts and no shared cached baseline. Retain the exact
+control diff or file operation, command, full log, and nonzero exit status.
+Use the same anchored smoke command above for each control:
+
+| Control | Change in the disposable copy | Required result |
+|---------|-------------------------------|-----------------|
+| Missing executable | Move `target/release/yanet-cli-l3b` out of the staging directory before harness setup; do not rebuild it. | Staging or executable verification fails, not a skip or fallback to an installed CLI. |
+| Missing registration | Remove only the `modules.l3b` entry from `DefaultControlplaneConfig` in `tests/functional/framework/harness.go`. | The CLI operation through Gateway fails because the L3B service is absent; no direct binding fallback. |
+| Wrong packet expectation | In `tests/functional/main/l3b_test.go`, change only the expected outer destination from `172.16.0.10` to `172.16.0.11`, leaving the configured real unchanged. | Packet comparison fails after successful CLI setup. |
+
+A nonzero exit is necessary but not sufficient: an unrelated build, boot, or
+tool failure does not validate a packet negative control. Confirm the intended
+failure point in its log. Leave the original candidate untouched and rerun the
+positive smoke and full main suite there after the controls. Never delete a
+shared cache or restore files belonging to another task to reset a control.
+
+Missing binaries, missing registration, invalid CLI JSON, packet timeouts,
+unexpected extra packets, or byte mismatches are failures, not reasons to skip.
+Separate environment/setup failures from packet-contract failures in the run
+report. A passing smoke proves only this fresh-service CLI-to-packet path. It
+does not establish replacement ownership safety (C2 #2622), counter-allocation
+rejection safety (C3 #2624), or qualification/deployment readiness.
+
 ## Minimal Test Package
 
 Use one `Harness` for the package. `SetupHarness` owns preparation and starts
