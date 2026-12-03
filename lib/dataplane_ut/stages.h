@@ -38,7 +38,7 @@ dataplane_ut_arm_entry(
 // Execute one published device entry and all redirects it schedules.
 //
 // The round must have been opened against the current generation and must
-// not have been advanced by ordinary round execution. Input is always
+// not have been advanced since, by a round or a module run. Input is always
 // drained, including on validation failure, and the result owns all packets.
 int
 dataplane_ut_run_stage(

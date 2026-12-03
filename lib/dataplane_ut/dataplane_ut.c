@@ -88,13 +88,10 @@ dataplane_ut_prepare_record(
 	});
 }
 
-// Logs a call of the packet handler with the entry executing it, and
-// passes the packets on.
+// Logs a call of the packet handler with the entry executing it.
 static void
-dataplane_ut_handler_record(
-	struct dp_worker *dp_worker,
-	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
+dataplane_ut_handler_log(
+	struct dp_worker *dp_worker, struct module_ectx *module_ectx
 ) {
 	(void)dp_worker;
 	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
@@ -103,7 +100,28 @@ dataplane_ut_handler_record(
 		.module_ectx = module_ectx,
 		.entry = module_ectx_current_entry(module_ectx),
 	});
+}
+
+// The probe handler that passes the packets on.
+static void
+dataplane_ut_handler_record(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	dataplane_ut_handler_log(dp_worker, module_ectx);
 	packet_front_pass(packet_front);
+}
+
+// The probe handler that leaves the packets where they are.
+static void
+dataplane_ut_handler_stall(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	(void)packet_front;
+	dataplane_ut_handler_log(dp_worker, module_ectx);
 }
 
 // Drops the logged calls of a harness's dataplane, so a later harness
@@ -766,6 +784,19 @@ dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module) {
 	return 0;
 }
 
+int
+dataplane_ut_module_handler_stall_probe(
+	struct dataplane_ut *ut, const char *module
+) {
+	uint64_t idx;
+	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
+		return -1;
+	}
+	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
+	dp_modules[idx].handler = dataplane_ut_handler_stall;
+	return 0;
+}
+
 // The offset of an address in the harness storage, zero for none.
 static uint64_t
 dataplane_ut_offset(struct dataplane_ut *ut, const void *address) {
@@ -922,6 +953,188 @@ dataplane_ut_run(
 	}
 
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
+}
+
+// The context of a published module in a worker's context and the entry
+// carrying it.
+//
+// The first hit wins: devices in their order, each one's entries with the
+// input before the output, then the pipelines, functions and chains as
+// they are laid out.
+static struct module_ectx *
+config_gen_ectx_find_module(
+	struct config_gen_ectx *generation,
+	const struct cp_module *cp_module,
+	struct device_entry_ectx **found_in
+) {
+	if (cp_module == NULL) {
+		return NULL;
+	}
+	for (uint64_t device_idx = 0; device_idx < generation->device_count;
+	     ++device_idx) {
+		struct device_ectx *device =
+			config_gen_ectx_get_device(generation, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct device_entry_ectx *entries[] = {
+			device->abs_input_pipelines,
+			device->abs_output_pipelines,
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct device_entry_ectx *entry = entries[entry_idx];
+			if (entry == NULL) {
+				continue;
+			}
+			for (uint64_t pipeline_idx = 0;
+			     pipeline_idx < entry->pipeline_count;
+			     ++pipeline_idx) {
+				const struct pipeline_ectx *pipeline =
+					entry->abs_pipelines[pipeline_idx];
+				for (uint64_t function_idx = 0;
+				     function_idx < pipeline->length;
+				     ++function_idx) {
+					const struct function_ectx *function =
+						pipeline->functions
+							[function_idx];
+					for (uint64_t chain_idx = 0;
+					     chain_idx < function->chain_count;
+					     ++chain_idx) {
+						const struct chain_ectx *chain =
+							function->abs_chains
+								[chain_idx];
+						for (uint64_t module_idx = 0;
+						     module_idx < chain->length;
+						     ++module_idx) {
+							struct module_ectx *module =
+								chain->modules
+									[module_idx];
+							if (module->abs_cp_module ==
+							    cp_module) {
+								*found_in =
+									entry;
+								return module;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+// Move every packet waiting on a device entry of the generation to the
+// given list, leaving each emptied entry holding nothing.
+//
+// The routing that queued the entry also tallied the packets on its
+// schedule, and neither may outlive the call: the next round would run
+// the entry over nothing. An entry whose deadline has arrived stays
+// queued, as a sweep would queue it again.
+static void
+config_gen_ectx_take_scheduled(
+	struct config_gen_ectx *generation,
+	uint64_t current_time,
+	struct packet_list *list
+) {
+	for (uint64_t device_idx = 0; device_idx < generation->device_count;
+	     ++device_idx) {
+		struct device_ectx *device =
+			config_gen_ectx_get_device(generation, device_idx);
+		if (device == NULL) {
+			continue;
+		}
+		struct device_entry_ectx *entries[] = {
+			device->abs_input_pipelines,
+			device->abs_output_pipelines,
+		};
+		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
+			struct device_entry_ectx *entry = entries[entry_idx];
+			if (entry == NULL ||
+			    packet_list_first(&entry->schedule.input) == NULL) {
+				continue;
+			}
+			packet_list_concat(list, &entry->schedule.input);
+			packet_front_init(&entry->schedule);
+			if (entry->schedule_list ==
+				    device_entry_schedule_ready &&
+			    entry->deadline_ns > current_time) {
+				rlist_remove(&entry->schedule_node);
+				rlist_add(
+					&generation->entry_list,
+					&entry->schedule_node
+				);
+				entry->schedule_list =
+					device_entry_schedule_home;
+			}
+		}
+	}
+}
+
+int
+dataplane_ut_run_module(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const struct cp_module *cp_module,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
+	packet_list_init(&result->output);
+	packet_list_init(&result->drop);
+	if (worker_idx >= ut->dp_config->worker_count) {
+		packet_list_concat(&result->drop, input);
+		return -EINVAL;
+	}
+	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
+	struct dp_worker *dp_worker = ADDR_OF(&workers[worker_idx]);
+
+	// Held across the call, as a round holds it: the context the module
+	// was looked up in cannot be retired underneath the handler.
+	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
+	// One reading of the time, for the round and for the drain below.
+	uint64_t current_time = ut->mock_time_ns;
+	struct worker_round round =
+		worker_round_prepare(dp_worker, current_time);
+	struct device_entry_ectx *entry = NULL;
+	struct module_ectx *module_ectx =
+		round.config_gen_ectx == NULL
+			? NULL
+			: config_gen_ectx_find_module(
+				  round.config_gen_ectx, cp_module, &entry
+			  );
+	if (module_ectx == NULL) {
+		packet_list_concat(&result->drop, input);
+		pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config
+		));
+		return -ENOENT;
+	}
+
+	// The handler runs on a front of its own and exactly once: what it
+	// leaves unconsumed counts as refused and is returned among the drops.
+	struct packet_front front;
+	packet_front_init(&front);
+	struct packet *packet;
+	while ((packet = packet_list_pop(input)) != NULL) {
+		packet_front_input(&front, packet);
+	}
+	// The handler sees the entry carrying it, as a chain's call lets it.
+	struct device_entry_ectx *previous_entry =
+		round.config_gen_ectx->current_entry;
+	round.config_gen_ectx->current_entry = entry;
+	module_ectx->handler(dp_worker, module_ectx, &front);
+	round.config_gen_ectx->current_entry = previous_entry;
+	packet_list_concat(&result->output, &front.output);
+	packet_list_concat(&result->drop, &front.drop);
+	packet_list_concat(&result->drop, &front.input);
+
+	// No entry runs after the handler to carry a packet it routed on, so
+	// the round returns every one of them and leaves no entry waiting.
+	config_gen_ectx_take_scheduled(
+		round.config_gen_ectx, current_time, &result->output
+	);
+
+	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
+	return 0;
 }
 
 // Saved per-packet state used by dataplane_ut_run_rounds.
