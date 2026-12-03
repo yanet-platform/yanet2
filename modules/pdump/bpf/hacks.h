@@ -17,9 +17,9 @@ pdump_bpf_log_line(uint32_t level, const char *msg);
 
 __thread int per_lcore__rte_errno = 0;
 
-// __rte_pktmbuf_read is used for JIT compilation
-// which, in our case, SHOULD happen on the dataplane side.
-// So the controlplane function pointer is meaningless.
+// __rte_pktmbuf_read is referenced only by the JIT the verifier's load
+// builds. The control plane drops that JIT and the dataplane interprets
+// the program, so nothing calls this stand-in.
 const void *
 __rte_pktmbuf_read( // NOLINT(readability-identifier-naming)
 	const struct rte_mbuf *m,

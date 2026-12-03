@@ -281,7 +281,8 @@ var errFreed = errors.New("ring object already freed")
 // Sources returns the record source of each worker's ring, indexed by
 // worker.
 //
-// Most callers use OpenReaders instead. A freed ring has none.
+// Pdump's capture streams open their readers over these sources, from the
+// write position. A freed ring has none.
 func (m *Ring) Sources() ([]RecordSource, error) {
 	if m.object == nil {
 		return nil, errFreed

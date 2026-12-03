@@ -17,8 +17,9 @@ struct pdump_bpf_log_line {
 	char *message;
 };
 
-// What a compile leaves: the program on success, and the lines it logged
-// and the reason, its error and notice lines joined, either way.
+// What a compile leaves: the program on success, and either way the lines
+// it logged and the reason, every line at notice level or more severe,
+// warnings included, joined.
 struct pdump_bpf_result {
 	// One word per instruction, in DPDK's eBPF encoding.
 	uint64_t *ins;

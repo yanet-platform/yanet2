@@ -353,8 +353,8 @@ The web dialog's blank rate omits the field, whereas an explicit zero
 disables limiting.
 
 Nonzero rates initialize fresh credit from published dataplane time. If no
-worker has published time yet, the update fails with a retryable `EAGAIN`
-and leaves the previous config intact. Retry after workers publish time;
+worker has published time yet, the update fails with the retryable status
+`Unavailable` and leaves the previous config intact. Retry after workers publish time;
 setting zero does not require worker time.
 
 Each config has one best-effort budget shared by all workers, independent

@@ -54,8 +54,8 @@ pdump_bpf_log_line(uint32_t level, const char *msg) {
 	if (result == NULL) {
 		return;
 	}
-	// The reason holds what the converter and the verifier report as a
-	// failure, as the control plane's callers read it.
+	// The reason joins every line at notice level or more severe, warnings
+	// included: the converter's, the verifier's and the compiler's own.
 	if (level <= RTE_LOG_NOTICE) {
 		pdump_bpf_add_reason(result, msg);
 	}
