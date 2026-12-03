@@ -20,7 +20,7 @@ The native jobs of `.github/workflows/build.yml` and `.github/workflows/go-race.
 grep -rl 'yanet2-ci@sha256:' .github/workflows | xargs sed -i 's/<old digest>/<new digest>/'
 ```
 
-The `CI image pins agree` check fails a pull request, and a push to `main`, whose workflows reference the image by anything but one digest.
+The `CI image pins agree` check verifies one digest everywhere and runs its Rust compiler on amd64 and arm64. Its version must match the stable Rust setup steps. After publishing an image, update its digest and the stable toolchain pins together; a stale image fails this check before the full build finishes.
 
 The Go build cache of these jobs is keyed on the image's package set, so a rebuild that leaves the packages unchanged keeps it.
 
@@ -45,8 +45,6 @@ An image published from `main` is tagged with the full SHA of the commit it was 
 `ci/go-version` names the Go that every Go setup step of the workflows installs, and the image build fails when the image carries a different one. A Go bump therefore changes `ci/go-version` and `ci/Dockerfile` (version and checksums) in the same pull request; until the follow-up pin lands, the jobs in the image still run the previous Go. A manual release rerun that builds an older tag takes the file from the workflow's own commit, since the tag may predate it.
 
 `LLVM_VERSION` in `ci/Dockerfile` names the one LLVM the image carries, from the LLVM archive at apt.llvm.org, which `ci/llvm-snapshot.gpg.key` verifies (fingerprint `6084 F3CF 814B 57C1 CF12 EFD5 15CF 4D18 AF4F 7421`). The archive builds snapshots of the release branch, so every image build takes its newest one; the digest pin keeps a job on one build. The unversioned `clang`, `clang++` and `llvm-symbolizer` point at it, but bindgen in `rust-sdk.yml` and `rust-miri.yml` names its versioned paths, as does `bindings/rust/README.md`, so the pull request that pins an LLVM bump updates them too.
-
-The stable Rust jobs explicitly install Rust 1.100.1, including jobs in the image, so they use the pinned compiler before an image refresh is published and adopted. Miri, formatting and Rust ASan jobs keep their own nightly pins.
 
 Rust and the protobuf generators must match what the jobs on the hosted runner install (the Rust toolchain steps, `.github/actions/protoc-plugins`) for as long as both kinds of jobs exist.
 
