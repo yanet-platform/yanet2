@@ -141,7 +141,9 @@ an external module points that dependency at its own SDK checkout.
 The example's types derive nothing from the SDK, so its layout target
 retains its roots in a plain tuple, without the `ShmLayout` check.
 
-From the repository root on an amd64 build host:
+shmgen's tests check it on the build host's architecture
+(`Test_Rust_OutOfTreeExample`), which CI runs on amd64 and arm64. To check
+both architectures from an amd64 host, from the repository root:
 
 ```sh
 sh controlplane/native/cmd/shmgen/testdata/out-of-tree/check.sh amd64

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -460,6 +461,55 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 			require.NoFileExists(t, options.TestOutput)
 		})
 	}
+}
+
+// Test_Rust_OutOfTreeExample verifies that the out-of-tree example's views
+// match the sizes and offsets its own binary computes on the host.
+//
+// The example is a module workspace outside this repository that uses the
+// real yanet-shm; its test also builds a graph in place.
+func Test_Rust_OutOfTreeExample(t *testing.T) {
+	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/out-of-tree/view"
+	_, err := exec.LookPath("cargo")
+	require.NoError(t, err, "the out-of-tree example builds with cargo")
+	example, err := filepath.Abs(filepath.Join("testdata", "out-of-tree"))
+	require.NoError(t, err)
+	directory := t.TempDir()
+	output, err := exec.Command("cargo", "build", "--locked", "--release", "--manifest-path",
+		filepath.Join(example, "Cargo.toml"), "--target-dir", directory,
+	).CombinedOutput()
+	require.NoError(t, err, string(output))
+	binary := filepath.Join(directory, "release", "layout-example")
+
+	options := options{
+		Language: "rust", Binary: binary, PackageName: "view", ImportPath: module,
+		Output: filepath.Join(directory, "layout.go"), TestOutput: filepath.Join(directory, "layout_test.go"),
+	}
+	require.NoError(t, run(options, []string{
+		"layout_example::Config=Config", "layout_example::Route=Route",
+		"layout_example::Action=Action", "layout_example::Limits=Limits",
+	}))
+	facts, err := exec.Command(binary, "--facts").Output()
+	require.NoError(t, err)
+	factsPath := filepath.Join(directory, "facts.json")
+	require.NoError(t, os.WriteFile(factsPath, facts, 0o600))
+
+	// The overlay takes the names check.sh writes, so that views it left
+	// for this architecture give way to these.
+	view := filepath.Join(example, "view")
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
+		filepath.Join(view, "layout_"+runtime.GOARCH+".go"):      options.Output,
+		filepath.Join(view, "layout_"+runtime.GOARCH+"_test.go"): options.TestOutput,
+	}})
+	require.NoError(t, err)
+	overlayPath := filepath.Join(directory, "overlay.json")
+	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
+	command := exec.Command("go", "test", "-count=1", "-vet=off", "-v", "-overlay", overlayPath, module)
+	command.Env = append(os.Environ(), "CGO_ENABLED=0", "RUST_LAYOUT_FACTS="+factsPath)
+	output, err = command.CombinedOutput()
+	require.NoError(t, err, string(output))
+	// The facts test skips without its facts; it must have run.
+	require.Contains(t, string(output), "--- PASS: Test_Config_RustCompilerFacts")
 }
 
 // rustExternOptions returns options that generate the views of the
