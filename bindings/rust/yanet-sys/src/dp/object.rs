@@ -5,7 +5,10 @@ use core::mem::{align_of, size_of};
 
 use yanet_shm::{opaque::Opaque, shm::ShmLayout};
 
-use crate::{bindings, dp::cx::ObjectCommitCx};
+use crate::{
+    bindings,
+    dp::{cx::ObjectCommitCx, open::Open},
+};
 
 /// A shared object written in Rust: named state that outlives the module
 /// configurations linking it, as C's `cp_object`.
@@ -36,8 +39,10 @@ pub trait Object: Sized + 'static {
     /// Each worker context of the object has a prepared value of its own,
     /// which the prepare step makes from the configuration and the context's
     /// worker, so it may hold a handle on that worker's per-worker slot. A
-    /// module linking the object reads, through the link, the prepared value
-    /// of the object context of its own worker.
+    /// module linking the object reads it in its prepare step through the
+    /// link, and opens it in its call through the handle
+    /// [`ObjectLink::handle`](crate::dp::ObjectLink::handle) makes, the
+    /// prepared value of the object context of its own worker.
     ///
     /// The same rules as a module's prepared value: made on the assigner
     /// thread and read on the worker, so it is `Send`; it needs no drop and
@@ -48,6 +53,11 @@ pub trait Object: Sized + 'static {
     /// use yanet_sys::dp::{Object, ObjectCommitCx};
     /// #[repr(align(128))]
     /// struct Wide(u64);
+    /// # unsafe impl yanet_sys::dp::Open for Wide {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Object for Mine {
     ///     const TYPE: &'static str = "mine";
@@ -65,6 +75,11 @@ pub trait Object: Sized + 'static {
     /// ```compile_fail,E0080
     /// use yanet_sys::dp::{Object, ObjectCommitCx};
     /// enum Never {}
+    /// # unsafe impl yanet_sys::dp::Open for Never {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Object for Mine {
     ///     const TYPE: &'static str = "mine";
@@ -83,6 +98,11 @@ pub trait Object: Sized + 'static {
     /// use yanet_sys::dp::{Object, ObjectCommitCx};
     /// #[repr(align(64))]
     /// struct Line(u64);
+    /// # unsafe impl yanet_sys::dp::Open for Line {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Object for Mine {
     ///     const TYPE: &'static str = "mine";
@@ -94,7 +114,7 @@ pub trait Object: Sized + 'static {
     /// }
     /// yanet_sys::export_object!(name = mine, object = Mine);
     /// ```
-    type Prepared<'p>: Send;
+    type Prepared<'p>: Open + Send;
 
     /// Makes the prepared value from the configuration and the context's
     /// worker.

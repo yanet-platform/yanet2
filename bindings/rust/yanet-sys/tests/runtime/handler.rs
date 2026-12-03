@@ -52,21 +52,14 @@ impl Module for Reach {
         CounterRef<'p>,
         CounterRef<'p, Traffic>,
         CounterRef<'p, Traffic>,
+        CounterRef<'p, Traffic>,
         TaggedCountersRef<'p, Traffic>,
         CounterRef<'p, [[Traffic; 2]; 2]>,
     );
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let config = cx.config();
-        let (mut held, mut held_pair, mut held_tagged, by_id, pairs) = (
-            cx.prepared().0.bind(cx),
-            cx.prepared().1.bind(cx),
-            cx.prepared().2.bind(cx),
-            cx.prepared().3.bind(cx),
-            cx.prepared().4.bind(cx),
-        );
+        let (config, (mut held, mut held_pair, rebound_pair, mut held_tagged, by_id, pairs), cx) = cx.split();
         let copied_pair = held_pair;
-        let rebound_pair = cx.prepared().1.bind(cx);
         let copied_pairs = pairs;
         let present = config.device.resolve(cx).is_some();
         let _ = (cx.worker(), cx.now());
@@ -141,6 +134,7 @@ impl Module for Reach {
         let config = cx.config();
         (
             config.counter.resolve(cx),
+            config.pair.resolve(cx),
             config.pair.resolve(cx),
             config.tagged.resolve(cx),
             config.by_id.resolve(cx),

@@ -14,3 +14,8 @@ yanet-packet = { path = "../yanet-packet" }
 yanet-sdk-derive = { path = "../yanet-sdk-derive" }
 yanet-shm = { path = "../yanet-shm" }
 yanet-sys = { path = "../yanet-sys" }
+
+# A module on the prepared-value API, built as a library: it has no entry point.
+[[example]]
+name = "limiter"
+crate-type = ["rlib"]

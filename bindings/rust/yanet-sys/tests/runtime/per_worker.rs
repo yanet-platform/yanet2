@@ -1,21 +1,23 @@
-//! Miri reach of per-worker state: a handler reads and writes its worker's
-//! slot or region, borrowed shared or exclusive, through the handle a
-//! module's or an object's prepare step made, across calls and next to other
-//! workers' slots and regions.
+//! Miri reach of per-worker state: a handler opens its worker's slot or region
+//! through the handle a module's or an object's prepare step made, across
+//! calls and next to other workers' slots and regions, and a commit refuses a
+//! prepared value whose handles lend one block twice. The handles are held
+//! by hand-written prepared values and by those `#[derive(Open)]` generates.
 
-use core::cell::Cell;
+use core::{assert_matches, cell::Cell, mem::offset_of};
 
+use yanet_sdk::Open;
 use yanet_sdk_testing::BlockArena;
-use yanet_shm::shm::ShmLayout;
+use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
     bindings,
     dp::{
-        Batch, CommitCx, Cx, Module, Object, ObjectCommitCx, ObjectConfig, ObjectLink, PerWorker, PerWorkerSlice,
-        Verdict, WorkerSlice, WorkerSlot,
+        __private::ClaimOverlap, Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx,
+        ObjectConfig, ObjectLink, ObjectRef, PerWorker, PerWorkerSlice, Verdict, WorkerSlice, WorkerSlot,
     },
 };
 
-use crate::common::{Ectx, commit_object, numbered, write};
+use crate::common::{Ectx, commit_object, numbered, try_commit_object_of, write};
 
 /// Workers the slots are laid out for.
 const WORKERS: usize = 3;
@@ -78,13 +80,13 @@ impl Module for Held {
     type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = *cx.prepared();
+        let (_, seen, _) = cx.split();
         batch.dispatch(|packet| {
             if packet.data()[0] % 2 == 0 {
-                *seen.get_mut(cx) += 1;
+                *seen += 1;
             } else {
-                let count = *seen.get(cx);
-                *seen.get_mut(cx) = count + ODD;
+                let count = *seen;
+                *seen = count + ODD;
             }
             Verdict::Pass
         });
@@ -122,10 +124,9 @@ impl Module for InPlace {
     type Prepared<'p> = WorkerSlot<'p, [u64; VALUES]>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = *cx.prepared();
+        let (_, seen, _) = cx.split();
         batch.dispatch(|packet| {
-            let byte = usize::from(packet.data()[0]);
-            seen.get_mut(cx)[byte] += 1;
+            seen[usize::from(packet.data()[0])] += 1;
             Verdict::Pass
         });
     }
@@ -135,11 +136,11 @@ impl Module for InPlace {
     }
 }
 
-/// verifies that a handler changing its worker's array slot in place finds
-/// what its earlier call left there, and that no other slot changes.
+/// verifies that a handler changing its worker's opened array slot in place
+/// finds what its earlier call left there, and that no other slot changes.
 #[cfg(miri)]
 #[test]
-fn test_per_worker_get_mut_changes_a_slot_in_place_across_calls() {
+fn test_per_worker_opened_slot_changes_in_place_across_calls() {
     let (mut ectx, block) = seen::<[u64; VALUES], InPlace>(1);
 
     ectx.run(&mut numbered(2));
@@ -153,9 +154,9 @@ fn test_per_worker_get_mut_changes_a_slot_in_place_across_calls() {
     );
 }
 
-/// Per packet, counts in the first value of its worker's array slot through an
-/// exclusive borrow, sets the second to ten times the first as a shared borrow
-/// reads it, and the third to one more than the second, then passes it.
+/// Per packet, counts in the first value of its worker's opened array slot,
+/// sets the second to ten times the first as it reads it back, and the third
+/// to one more than the second, then passes it.
 #[cfg(miri)]
 struct Mixed;
 
@@ -166,13 +167,13 @@ impl Module for Mixed {
     type Prepared<'p> = WorkerSlot<'p, [u64; VALUES]>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = *cx.prepared();
+        let (_, seen, _) = cx.split();
         batch.dispatch(|_| {
-            seen.get_mut(cx)[0] += 1;
-            let first = seen.get(cx)[0];
-            seen.get_mut(cx)[1] = first * 10;
-            let second = seen.get(cx)[1];
-            seen.get_mut(cx)[2] = second + 1;
+            seen[0] += 1;
+            let first = seen[0];
+            seen[1] = first * 10;
+            let second = seen[1];
+            seen[2] = second + 1;
             Verdict::Pass
         });
     }
@@ -182,9 +183,11 @@ impl Module for Mixed {
     }
 }
 
+/// verifies that a handler reads back from its opened slot what it wrote
+/// there.
 #[cfg(miri)]
 #[test]
-fn test_per_worker_get_mut_and_get_see_the_same_value() {
+fn test_per_worker_opened_slot_reads_back_what_it_wrote() {
     let (mut ectx, block) = seen::<[u64; VALUES], Mixed>(0);
 
     ectx.run(&mut numbered(3));
@@ -212,23 +215,107 @@ impl Object for Budgets {
 }
 
 /// Counts the packets of its worker through the handle the linked object
-/// prepared, and passes them.
+/// prepared, opened through the module's handle on the object, and passes
+/// them.
 struct Linked;
 
 impl Module for Linked {
     const NAME: &'static str = "linked";
     type Config = ObjectLink<Budgets>;
-    type Prepared<'p> = ();
+    type Prepared<'p> = ObjectRef<'p, Budgets>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = *cx.config().prepared(cx);
+        let (_, seen, _) = cx.split();
         batch.dispatch(|_| {
-            *seen.get_mut(cx) += 1;
+            *seen += 1;
             Verdict::Pass
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config().handle(cx)
+    }
+}
+
+/// Lays out an object of type `O` of per-worker budgets and commits it for the
+/// given worker through its commit hook; returns its context and its slot
+/// block.
+///
+/// # Safety
+///
+/// Nothing references the arena's blocks the layout allocates.
+unsafe fn budgets<O: Object<Config = PerWorker<u64>>>(arena: &'static BlockArena, worker: u64) -> (usize, usize) {
+    // SAFETY: the object is laid out in blocks just allocated (caller
+    // contract), and its commit entry runs over the context laid out for it.
+    unsafe {
+        let (object_ectx, object, slots) = lay_out_budgets::<O>(arena, worker);
+        commit_object::<O>(arena, object_ectx, object);
+        (object_ectx, slots)
+    }
+}
+
+/// Lays out an object of type `O` of per-worker budgets for the given worker,
+/// not yet committed; returns its context, its configuration and its slot
+/// block.
+///
+/// # Safety
+///
+/// Nothing references the arena's blocks the layout allocates.
+unsafe fn lay_out_budgets<O: Object<Config = PerWorker<u64>>>(
+    arena: &'static BlockArena,
+    worker: u64,
+) -> (usize, usize, usize) {
+    let root = arena.root();
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let (slots, object, object_ectx, prepared) = (
+        alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size")),
+        alloc(size_of::<ObjectConfig<PerWorker<u64>>>()),
+        alloc(size_of::<bindings::object_ectx>()),
+        alloc(size_of::<O::Prepared<'static>>()),
+    );
+    let body = object + ObjectConfig::<PerWorker<u64>>::BODY_OFFSET;
+    let object_context = bindings::object_ectx {
+        abs_cp_object: root.ptr(object),
+        abs_object_prepared: root.ptr(prepared),
+        worker_idx: worker,
+        ..Default::default()
+    };
+    // SAFETY: every write lands in a block just allocated for its value.
+    unsafe {
+        write(arena, body, [slots as isize - body as isize, WORKERS as isize]);
+        write(arena, object_ectx, object_context);
+    }
+    (object_ectx, object, slots)
+}
+
+/// Links the module context to the object contexts, in order.
+///
+/// # Safety
+///
+/// Each object context lies in the arena, committed, of the type the module's
+/// configuration names at its link index.
+unsafe fn link_to(arena: &'static BlockArena, context: &mut bindings::module_ectx, objects: &[usize]) {
+    let root = arena.root();
+    let links = arena
+        .alloc(objects.len() * size_of::<bindings::module_object_link_ectx>())
+        .as_ptr()
+        .addr();
+    for (idx, object_ectx) in objects.iter().enumerate() {
+        let link = bindings::module_object_link_ectx {
+            abs_object_ectx: root.ptr(*object_ectx),
+            ..Default::default()
+        };
+        // SAFETY: the link table was just allocated with an entry per object.
+        unsafe {
+            write(
+                arena,
+                links + idx * size_of::<bindings::module_object_link_ectx>(),
+                link,
+            )
+        };
+    }
+    context.object_link_count = objects.len() as u64;
+    context.abs_object_links = root.ptr(links);
 }
 
 /// Lays out an object of per-worker budgets, committed for the given worker,
@@ -239,44 +326,20 @@ impl Module for Linked {
 /// The context is the one of a module whose configuration names link 0 of
 /// the budgets type.
 unsafe fn link_budgets(arena: &'static BlockArena, context: &mut bindings::module_ectx, worker: u64) -> usize {
-    let root = arena.root();
-    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
-    let (slots, object, object_ectx, prepared, links) = (
-        alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size")),
-        alloc(size_of::<ObjectConfig<PerWorker<u64>>>()),
-        alloc(size_of::<bindings::object_ectx>()),
-        alloc(size_of::<WorkerSlot<'static, u64>>()),
-        alloc(size_of::<bindings::module_object_link_ectx>()),
-    );
-    let body = object + ObjectConfig::<PerWorker<u64>>::BODY_OFFSET;
-    let object_context = bindings::object_ectx {
-        abs_cp_object: root.ptr(object),
-        abs_object_prepared: root.ptr(prepared),
-        worker_idx: worker,
-        ..Default::default()
-    };
-    let link = bindings::module_object_link_ectx {
-        abs_object_ectx: root.ptr(object_ectx),
-        ..Default::default()
-    };
-    // SAFETY: every write lands in a block just allocated for its value, and
-    // the object's commit entry runs over the context laid out for it.
+    // SAFETY: the object is laid out in blocks just allocated, and linked as
+    // the configuration names it (caller contract).
     unsafe {
-        write(arena, body, [slots as isize - body as isize, WORKERS as isize]);
-        write(arena, object_ectx, object_context);
-        commit_object::<Budgets>(arena, object_ectx, object);
-        write(arena, links, link);
+        let (object_ectx, slots) = budgets::<Budgets>(arena, worker);
+        link_to(arena, context, &[object_ectx]);
+        slots
     }
-    context.object_link_count = 1;
-    context.abs_object_links = root.ptr(links);
-    slots
 }
 
 /// verifies that an object's prepare step makes the handle of the worker its
 /// context records, and that a module linking the object counts in that slot
-/// through the object's prepared value.
+/// through its handle on the object.
 #[test]
-fn test_per_worker_handle_of_an_object_is_read_through_a_link() {
+fn test_per_worker_handle_of_an_object_is_opened_through_a_link_handle() {
     let block = Cell::new(0);
     // SAFETY: the configuration names link 0, which the setup lays out; the
     // module redirects no packet.
@@ -299,9 +362,9 @@ impl Module for LinkHeld {
     type Prepared<'p> = WorkerSlot<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let seen = *cx.prepared();
+        let (_, seen, _) = cx.split();
         batch.dispatch(|_| {
-            *seen.get_mut(cx) += 1;
+            *seen += 1;
             Verdict::Pass
         });
     }
@@ -323,6 +386,227 @@ fn test_per_worker_handle_of_a_module_on_a_linked_object_counts_in_its_workers_s
     ectx.run(&mut numbered(2));
 
     assert_eq!([0, 0, 2], slots::<u64, _>(&ectx, block.get()));
+}
+
+/// An object whose prepare step resolves its one per-worker field twice and
+/// keeps both handles.
+struct Twice;
+
+impl Object for Twice {
+    const TYPE: &'static str = "twice";
+    type Config = PerWorker<u64>;
+    type Prepared<'p> = (WorkerSlot<'p, u64>, WorkerSlot<'p, u64>);
+
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
+        (cx.config().handle(cx), cx.config().handle(cx))
+    }
+}
+
+/// verifies that a commit refuses a prepared value holding two handles of one
+/// slot, made by resolving one field twice.
+#[test]
+fn test_per_worker_handles_of_one_field_resolved_twice_are_refused() {
+    let arena = BlockArena::new();
+
+    // SAFETY: the object is laid out in blocks just allocated, and its commit
+    // runs over the context laid out for it.
+    let committed = unsafe {
+        let (object_ectx, object, _) = lay_out_budgets::<Twice>(arena, 1);
+        try_commit_object_of::<Twice>(arena, object_ectx, object)
+    };
+
+    assert_matches!(committed, Err(ClaimOverlap));
+}
+
+/// Configuration of a module linking two objects of per-worker budgets.
+#[repr(C)]
+struct Pair {
+    first: ObjectLink<Budgets>,
+    second: ObjectLink<Budgets>,
+}
+
+// SAFETY: two link indices, which accept every bit pattern, with no padding
+// and no drop.
+unsafe impl ShmLayout for Pair {}
+
+/// Keeps a handle on each object it links, and passes every packet.
+struct Pairing;
+
+impl Module for Pairing {
+    const NAME: &'static str = "pairing";
+    type Config = Pair;
+    type Prepared<'p> = (ObjectRef<'p, Budgets>, ObjectRef<'p, Budgets>);
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        (cx.config().first.handle(cx), cx.config().second.handle(cx))
+    }
+}
+
+/// The commit of a module's handles on the objects its two link fields name:
+/// one object, through the one link index both fields share, as the control
+/// plane links an object once per type and name, or two objects of their own.
+fn commit_pairing(shared: bool) -> Result<(), ClaimOverlap> {
+    let config: &[u64] = if shared { &[0, 0] } else { &[0, 1] };
+    // SAFETY: the configuration names links 0 and, unless shared, 1, which the
+    // setup lays out to objects of the budgets type; the module redirects no
+    // packet.
+    unsafe {
+        Ectx::<Pairing>::try_on_worker(1, config, |arena, _, context| {
+            let (first, _) = budgets::<Budgets>(arena, 1);
+            if shared {
+                link_to(arena, context, &[first]);
+            } else {
+                let (second, _) = budgets::<Budgets>(arena, 1);
+                link_to(arena, context, &[first, second]);
+            }
+        })
+    }
+    .map(drop)
+}
+
+/// verifies that a commit refuses a module's handles on one object through two
+/// link fields naming it.
+#[test]
+fn test_per_worker_handles_of_one_object_through_two_link_fields_are_refused() {
+    assert_matches!(commit_pairing(true), Err(ClaimOverlap));
+}
+
+/// verifies that a commit accepts a module's handles on two objects of one
+/// type, one through each link.
+#[test]
+fn test_per_worker_handles_of_two_objects_of_one_type_are_accepted() {
+    assert_matches!(commit_pairing(false), Ok(()));
+}
+
+/// An object whose prepared value is plain, a reference to its configuration,
+/// which lends no worker memory of its own.
+struct Seed;
+
+impl Object for Seed {
+    const TYPE: &'static str = "seed";
+    type Config = u64;
+    type Prepared<'p> = &'p u64;
+
+    fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config()
+    }
+}
+
+/// Configuration of a module linking two objects of the plain type.
+#[repr(C)]
+struct SeedPair {
+    first: ObjectLink<Seed>,
+    second: ObjectLink<Seed>,
+}
+
+// SAFETY: two link indices, which accept every bit pattern, with no padding
+// and no drop.
+unsafe impl ShmLayout for SeedPair {}
+
+/// Keeps a handle on each plain object it links, and passes every packet.
+struct SeedPairing;
+
+impl Module for SeedPairing {
+    const NAME: &'static str = "seed_pairing";
+    type Config = SeedPair;
+    type Prepared<'p> = (ObjectRef<'p, Seed>, ObjectRef<'p, Seed>);
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        (cx.config().first.handle(cx), cx.config().second.handle(cx))
+    }
+}
+
+/// Lays out an object of the plain type and commits it through its commit
+/// hook; returns its context.
+///
+/// # Safety
+///
+/// Nothing references the arena's blocks the layout allocates.
+unsafe fn seed(arena: &'static BlockArena) -> usize {
+    let root = arena.root();
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let (object, object_ectx, prepared) = (
+        alloc(size_of::<ObjectConfig<u64>>()),
+        alloc(size_of::<bindings::object_ectx>()),
+        alloc(size_of::<<Seed as Object>::Prepared<'static>>()),
+    );
+    let object_context = bindings::object_ectx {
+        abs_cp_object: root.ptr(object),
+        abs_object_prepared: root.ptr(prepared),
+        worker_idx: 1,
+        ..Default::default()
+    };
+    // SAFETY: every write lands in a block just allocated for its value, and
+    // the object's commit entry runs over the context laid out for it.
+    unsafe {
+        write(arena, object + ObjectConfig::<u64>::BODY_OFFSET, 7_u64);
+        write(arena, object_ectx, object_context);
+        commit_object::<Seed>(arena, object_ectx, object);
+    }
+    object_ectx
+}
+
+/// verifies that a commit refuses a module's two handles on one object whose
+/// prepared value lends no worker memory, through two link fields naming it:
+/// the handles claim the object's prepared value itself.
+#[test]
+fn test_per_worker_handles_of_one_plain_object_through_two_link_fields_are_refused() {
+    // SAFETY: both link fields name link 0, as the control plane links one
+    // object once, which the setup lays out to an object of the plain type;
+    // the module redirects no packet.
+    let committed = unsafe {
+        Ectx::<SeedPairing>::try_on_worker(1, &[0, 0], |arena, _, context| {
+            let object = seed(arena);
+            link_to(arena, context, &[object]);
+        })
+    }
+    .map(drop);
+
+    assert_matches!(committed, Err(ClaimOverlap));
+}
+
+/// Keeps a handle on its worker's slot of the linked object and one on the
+/// object, whose prepared value holds a handle of the same slot, and passes
+/// every packet.
+struct Overlap;
+
+impl Module for Overlap {
+    const NAME: &'static str = "overlap";
+    type Config = ObjectLink<Budgets>;
+    type Prepared<'p> = (WorkerSlot<'p, u64>, ObjectRef<'p, Budgets>);
+
+    fn handle<'id>(_: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        batch.dispatch(|_| Verdict::Pass);
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        (cx.config().get(cx).handle(cx), cx.config().handle(cx))
+    }
+}
+
+/// verifies that a commit refuses a module's handle on a linked object's slot
+/// next to its handle on the object, whose prepared value lends the same
+/// slot.
+#[test]
+fn test_per_worker_handle_overlapping_a_linked_objects_handle_is_refused() {
+    // SAFETY: the configuration names link 0, which the setup lays out; the
+    // module redirects no packet.
+    let committed = unsafe {
+        Ectx::<Overlap>::try_on_worker(1, &[0], |arena, _, context| {
+            link_budgets(arena, context, 1);
+        })
+    }
+    .map(drop);
+
+    assert_matches!(committed, Err(ClaimOverlap));
 }
 
 /// Values in a worker's region.
@@ -390,14 +674,13 @@ impl Module for Spread {
     type Prepared<'p> = WorkerSlice<'p, u64>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let table = *cx.prepared();
+        let (_, values, _) = cx.split();
         batch.dispatch(|packet| {
-            let Some(last) = table.len().checked_sub(1) else {
+            let Some(last) = values.len().checked_sub(1) else {
                 return Verdict::Pass;
             };
             if let Some(idx) = usize::from(packet.data()[0]).checked_rem(last) {
-                let before: u64 = table.get(cx)[..last].iter().sum();
-                let values = table.get_mut(cx);
+                let before: u64 = values[..last].iter().sum();
                 values[idx] += 1;
                 values[last] = before + 1;
             }
@@ -410,11 +693,10 @@ impl Module for Spread {
     }
 }
 
-/// verifies that a handler changing its worker's region in place finds what
-/// its earlier call left there, shared and mutably, and that no other region
-/// changes.
+/// verifies that a handler changing its worker's opened region in place finds
+/// what its earlier call left there, and that no other region changes.
 #[test]
-fn test_per_worker_slice_get_mut_changes_a_region_in_place_across_calls() {
+fn test_per_worker_slice_opened_region_changes_in_place_across_calls() {
     let mut blocks = [0; WORKERS];
     // SAFETY: the setup lays out the field the configuration starts with, a
     // region for every worker; the module counts no counter and redirects no
@@ -433,9 +715,9 @@ fn test_per_worker_slice_get_mut_changes_a_region_in_place_across_calls() {
 }
 
 /// verifies that a field of no values makes the handle of an empty region,
-/// which the handler borrows without touching memory.
+/// which the handler opens without touching memory.
 #[test]
-fn test_per_worker_slice_handle_of_no_values_borrows_an_empty_region() {
+fn test_per_worker_slice_handle_of_no_values_opens_an_empty_region() {
     // SAFETY: the words are a field of no table, three workers and no values;
     // the module counts no counter and redirects no packet.
     let mut ectx = unsafe { Ectx::<Spread>::on_worker(2, &[0, WORKERS as u64, 0], |_, _, _| {}) };
@@ -460,30 +742,33 @@ impl Object for Flows {
 }
 
 /// Counts each packet of its worker in the first value of the region the
-/// linked object prepared, and passes them.
+/// linked object prepared, opened through the module's handle on the object,
+/// and passes them.
 struct LinkedFlows;
 
 impl Module for LinkedFlows {
     const NAME: &'static str = "linked_flows";
     type Config = ObjectLink<Flows>;
-    type Prepared<'p> = ();
+    type Prepared<'p> = ObjectRef<'p, Flows>;
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let table = *cx.config().prepared(cx);
+        let (_, values, _) = cx.split();
         batch.dispatch(|_| {
-            table.get_mut(cx)[0] += 1;
+            values[0] += 1;
             Verdict::Pass
         });
     }
 
-    fn prepare(_: &CommitCx<'_, Self>) {}
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        cx.config().handle(cx)
+    }
 }
 
 /// verifies that an object's prepare step makes the handle of the region of
 /// the worker its context records, and that a module linking the object
-/// counts in that region through the object's prepared value.
+/// counts in that region through its handle on the object.
 #[test]
-fn test_per_worker_slice_handle_of_an_object_is_read_through_a_link() {
+fn test_per_worker_slice_handle_of_an_object_is_opened_through_a_link_handle() {
     let blocks = Cell::new([0; WORKERS]);
     // SAFETY: the configuration names link 0, which the setup lays out; the
     // module redirects no packet.
@@ -526,4 +811,256 @@ fn test_per_worker_slice_handle_of_an_object_is_read_through_a_link() {
     let mut counted = vec![0; LEN];
     counted[0] = 3;
     assert_eq!([vec![0; LEN], counted, vec![0; LEN]], regions(&ectx, blocks.get(), LEN));
+}
+
+/// Configuration of a tracking module: a counter, a slot and a region per
+/// worker, and links to the object it counts in and to the one it drains.
+#[repr(C)]
+struct Tracked {
+    hits: Counter,
+    seen: PerWorker<u64>,
+    table: PerWorkerSlice<u64>,
+    active: ObjectLink<Budgets>,
+    draining: ObjectLink<Budgets>,
+}
+
+// SAFETY: a counter id, a per-worker field, a per-worker slice field and two
+// link indices, words which accept every bit pattern, with no padding and no
+// drop.
+unsafe impl ShmLayout for Tracked {}
+
+/// A worker's own state of the tracking module, a view nested in its view.
+#[derive(Open)]
+struct Own<'cx> {
+    seen: &'cx mut u64,
+    values: &'cx mut [u64],
+}
+
+/// The view of the tracking module: a copied step, its counter, its own
+/// state, and the slot of each object it links, the drained one only when
+/// its link names another object.
+#[derive(Open)]
+struct Tracking<'cx> {
+    step: u64,
+    hits: BoundCounter<'cx>,
+    own: Own<'cx>,
+    #[object(Budgets)]
+    active: &'cx mut u64,
+    #[object(Budgets)]
+    draining: Option<&'cx mut u64>,
+}
+
+/// Per packet, counts in its counter, adds the step to its slot and one to
+/// the first value of its region, one to the active object's slot and ten to
+/// the drained one's, and passes it.
+struct Tracker;
+
+impl Module for Tracker {
+    const NAME: &'static str = "tracker";
+    type Config = Tracked;
+    type Prepared<'p> = TrackingPrepared<'p>;
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let (_, mut view, _) = cx.split();
+        batch.dispatch(|_| {
+            view.hits.add(1);
+            *view.own.seen += view.step;
+            view.own.values[0] += 1;
+            *view.active += 1;
+            if let Some(draining) = view.draining.as_deref_mut() {
+                *draining += 10;
+            }
+            Verdict::Pass
+        });
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> TrackingPrepared<'p> {
+        let config = cx.config();
+        let distinct = config.draining.index() != config.active.index();
+        TrackingPrepared {
+            step: 2,
+            hits: config.hits.resolve(cx),
+            own: OwnPrepared {
+                seen: config.seen.handle(cx),
+                values: config.table.handle(cx),
+            },
+            active: config.active.handle(cx),
+            draining: distinct.then(|| config.draining.handle(cx)),
+        }
+    }
+}
+
+/// The blocks a tracking module counts in: its counter's value, its slot
+/// block and region blocks, and the slot block of each object it links.
+#[derive(Clone, Copy, Default)]
+struct TrackedBlocks {
+    hits: usize,
+    seen: usize,
+    table: [usize; WORKERS],
+    objects: [usize; 2],
+}
+
+/// Lays out counter slot 0 of a module context, its value a zeroed word, and
+/// returns the word.
+///
+/// # Safety
+///
+/// Nothing references the arena's blocks the layout allocates.
+unsafe fn lay_out_counter(arena: &'static BlockArena, context: &mut bindings::module_ectx) -> usize {
+    let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
+    let (storage, table, word) = (
+        alloc(size_of::<bindings::counter_storage>()),
+        alloc(size_of::<RelPtr<u64>>()),
+        alloc(size_of::<u64>()),
+    );
+    let handles = storage + offset_of!(bindings::counter_storage, counter_value_handles);
+    // SAFETY: every write lands in a block just allocated for its offset.
+    unsafe {
+        write(arena, table, word as isize - table as isize);
+        write(arena, handles, table as isize - handles as isize);
+    }
+    context.abs_counter_storage = arena.root().ptr(storage);
+    word
+}
+
+/// Lays out a module context over a tracking configuration whose two links
+/// name one object or two, for worker 1, through `commit`, which commits the
+/// context, and returns what it returns and the context's blocks.
+fn lay_out_tracked<R>(
+    shared: bool,
+    commit: impl FnOnce(&[u64], &dyn Fn(&'static BlockArena, usize, &mut bindings::module_ectx)) -> R,
+) -> (R, TrackedBlocks) {
+    let blocks = Cell::new(TrackedBlocks::default());
+    let config: &[u64] = &[0, 0, WORKERS as u64, 0, 0, 0, 0, if shared { 0 } else { 1 }];
+    let committed = commit(config, &|arena, body, context| {
+        let seen = arena
+            .alloc(PerWorker::<u64>::block_size(WORKERS).expect("block size"))
+            .as_ptr()
+            .addr();
+        let field = body + offset_of!(Tracked, seen);
+        // SAFETY: the setup writes the fields of the body it is given and
+        // lays out blocks just allocated; each object is committed and linked
+        // at the index the configuration names.
+        unsafe {
+            write(arena, field, seen as isize - field as isize);
+            let table = lay_out_regions(arena, body + offset_of!(Tracked, table), LEN);
+            let hits = lay_out_counter(arena, context);
+            let (active, active_slots) = budgets::<Budgets>(arena, 1);
+            let objects = if shared {
+                link_to(arena, context, &[active]);
+                [active_slots, active_slots]
+            } else {
+                let (draining, draining_slots) = budgets::<Budgets>(arena, 1);
+                link_to(arena, context, &[active, draining]);
+                [active_slots, draining_slots]
+            };
+            blocks.set(TrackedBlocks { hits, seen, table, objects });
+        }
+    });
+    (committed, blocks.get())
+}
+
+/// The committed context of a tracking module whose two links name one
+/// object or two, and its blocks.
+fn tracked(shared: bool) -> (Ectx<Tracker>, TrackedBlocks) {
+    lay_out_tracked(shared, |config, setup| {
+        // SAFETY: the words are the counter id 0 and the links the setup lays
+        // out, and the setup points the per-worker fields at blocks of every
+        // worker; the module redirects no packet.
+        unsafe { Ectx::<Tracker>::on_worker(1, config, setup) }
+    })
+}
+
+/// verifies that a handler opens the derived view of its prepared value to
+/// its counter, its nested view's slot and region and each linked object's
+/// slot, counting in its worker's of each.
+#[test]
+fn test_derived_view_opens_its_counter_slot_region_and_linked_objects() {
+    let (mut ectx, blocks) = tracked(false);
+
+    ectx.run(&mut numbered(3));
+
+    // SAFETY: the counter's value lies in its block, written by a handler
+    // that has returned.
+    let hits = unsafe { ectx.arena.root().ptr::<u64>(blocks.hits).read() };
+    assert_eq!(3, hits);
+    assert_eq!([0, 6, 0], slots::<u64, _>(&ectx, blocks.seen));
+    assert_eq!(
+        [vec![0; LEN], vec![3, 0, 0, 0, 0], vec![0; LEN]],
+        regions(&ectx, blocks.table, LEN)
+    );
+    assert_eq!([0, 3, 0], slots::<u64, _>(&ectx, blocks.objects[0]));
+    assert_eq!([0, 30, 0], slots::<u64, _>(&ectx, blocks.objects[1]));
+}
+
+/// verifies that a module whose two links name one object, keeping the
+/// second handle only for a link of its own, commits and counts in the
+/// object once per packet.
+#[test]
+fn test_derived_view_of_two_links_naming_one_object_keeps_one_handle() {
+    let (mut ectx, blocks) = tracked(true);
+
+    ectx.run(&mut numbered(2));
+
+    assert_eq!([0, 2, 0], slots::<u64, _>(&ectx, blocks.objects[0]));
+}
+
+/// The view of a module keeping a handle on each object its two links name.
+#[derive(Open)]
+struct Both<'cx> {
+    #[object(Budgets)]
+    active: &'cx mut u64,
+    #[object(Budgets)]
+    draining: &'cx mut u64,
+}
+
+/// Keeps a handle on each object it links, whichever they are, counts each
+/// packet in both objects' slots, and passes it.
+struct BothKept;
+
+impl Module for BothKept {
+    const NAME: &'static str = "both_kept";
+    type Config = Tracked;
+    type Prepared<'p> = BothPrepared<'p>;
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let (_, view, _) = cx.split();
+        batch.dispatch(|_| {
+            *view.active += 1;
+            *view.draining += 1;
+            Verdict::Pass
+        });
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> BothPrepared<'p> {
+        let config = cx.config();
+        BothPrepared {
+            active: config.active.handle(cx),
+            draining: config.draining.handle(cx),
+        }
+    }
+}
+
+/// verifies that a commit refuses a derived view's two handles on one object,
+/// through two links naming it.
+#[test]
+fn test_derived_view_of_two_handles_on_one_object_is_refused() {
+    let (committed, _) = lay_out_tracked(true, |config, setup| {
+        // SAFETY: as for the tracking module.
+        unsafe { Ectx::<BothKept>::try_on_worker(1, config, setup) }.map(drop)
+    });
+
+    assert_matches!(committed, Err(ClaimOverlap));
+}
+
+/// verifies that a commit accepts a derived view's handles on two objects of
+/// one type, one through each link.
+#[test]
+fn test_derived_view_of_handles_on_two_objects_of_one_type_is_accepted() {
+    let (committed, _) = lay_out_tracked(false, |config, setup| {
+        // SAFETY: as for the tracking module.
+        unsafe { Ectx::<BothKept>::try_on_worker(1, config, setup) }.map(drop)
+    });
+
+    assert_matches!(committed, Ok(()));
 }
