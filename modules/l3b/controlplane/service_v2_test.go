@@ -85,7 +85,7 @@ func Test_ServiceV2_ListSessions_DelegatesRequestUnchanged(t *testing.T) {
 // sessionPage returns a complete empty page with a valid readback context.
 func sessionPage() *l3bpb.SessionPage {
 	return &l3bpb.SessionPage{
-		Vs:          &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte("vs-incarnation")},
+		Vs:          &l3bpb.ObjectRef{Name: "vs-1", Incarnation: []byte{0, 0, 0, 0, 0, 0, 0, 1}},
 		ChainId:     []byte("chain"),
 		ClockDomain: []byte("clock"),
 		Complete:    true,
@@ -102,7 +102,7 @@ func sessionRecord() *l3bpb.SessionRecord {
 		},
 		Real: &l3bpb.RealRef{
 			Key:         &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 3}},
-			Incarnation: []byte("real"),
+			Incarnation: []byte{0, 0, 0, 0, 0, 0, 0, 2},
 		},
 		ExpiresAtMs: 1,
 		LayerId:     []byte("front"),

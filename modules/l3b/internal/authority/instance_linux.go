@@ -7,6 +7,8 @@ package authority
 import "C"
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math"
 	"os"
@@ -60,6 +62,83 @@ func NewInstanceProfile(instance uint64, participants, guards, claimsPerParticip
 	return &InstanceProfile{native: native, blocks: blocks}, nil
 }
 
+// PublisherV2ProfileIdentity binds the full profile without reading shared memory.
+//
+// The bootstrap digest covers ABI records, not deployment geometry. The profile
+// digest also covers every ordered block, even when the total size is unchanged.
+func (m *InstanceProfile) PublisherV2ProfileIdentity() (uint64, [sha256.Size]byte, error) {
+	const blocksAndClaims = 14
+	if m == nil || len(m.blocks) != blocksAndClaims || m.native.claims_per_participant != blocksAndClaims {
+		return 0, [sha256.Size]byte{}, errors.New("publisher_v2 requires a 14-block profile with 14 claims per participant")
+	}
+	profile := m.native
+	instance := uint64(profile.layout.instance)
+	input := []byte("yanet-l3b-publisher-v2-profile-v1\x00")
+	for _, value := range profile.layout.digest {
+		input = append(input, byte(value))
+	}
+	for _, value := range [...]uint64{
+		instance, uint64(profile.mapping_bytes), uint64(profile.participants),
+		uint64(profile.block_table), uint64(profile.claim_table),
+		uint64(profile.claims_per_participant),
+	} {
+		input = binary.BigEndian.AppendUint64(input, value)
+	}
+	for _, extent := range [...]C.struct_l3b_layout_extent{
+		profile.layout.authority, profile.layout.roster, profile.layout.pools,
+	} {
+		input = binary.BigEndian.AppendUint64(input, uint64(extent.offset))
+		input = binary.BigEndian.AppendUint64(input, uint64(extent.bytes))
+	}
+	for _, block := range m.blocks {
+		input = binary.BigEndian.AppendUint64(input, uint64(block.offset))
+		input = binary.BigEndian.AppendUint64(input, uint64(block.bytes))
+	}
+	return instance, sha256.Sum256(input), nil
+}
+
+// BlockExtent returns the exact provisioned location and length of one block.
+//
+// It reads the locally constructed profile, never a value from the mapping, so a
+// caller can address a block by the profile it was launched with instead of
+// scanning the block data.
+func (m *InstanceProfile) BlockExtent(index uint) (uint64, uint64, bool) {
+	if m == nil || int(index) >= len(m.blocks) {
+		return 0, 0, false
+	}
+	return uint64(m.blocks[index].offset), uint64(m.blocks[index].bytes), true
+}
+
+// Block12Bytes reports the length the launch profile assigns to block 12.
+//
+// The profile digest covers every block, but a digest comparison alone cannot
+// tell a caller whether the length it provisioned is the length the profile
+// reserved. The protected handoff compares this value against the canonical
+// block-12 total, so a profile that reserved another size is refused by number,
+// not only by hash.
+func (m *InstanceProfile) Block12Bytes() (uint64, bool) {
+	const block12 = 12
+	if m == nil || len(m.blocks) <= block12 {
+		return 0, false
+	}
+	return uint64(m.blocks[block12].bytes), true
+}
+
+// Block11Bytes reports the length the launch profile assigns to block 11.
+//
+// Symmetric with Block12Bytes: the profile digest covers every block, but a
+// digest alone cannot tell a caller whether the length it provisioned matches the
+// canonical receipts layout. The caller compares this value against
+// Block11Bytes(capacity), so a profile that reserved another size is refused by
+// number.
+func (m *InstanceProfile) Block11Bytes() (uint64, bool) {
+	const block11 = 11
+	if m == nil || len(m.blocks) <= block11 {
+		return 0, false
+	}
+	return uint64(m.blocks[block11].bytes), true
+}
+
 // InstanceOwner retains the backing and exact launch roster in one process.
 //
 // The supervisor serializes its calls and reaps every returned process.
@@ -73,7 +152,15 @@ type instanceOwnerState struct {
 	file         *os.File
 	roster       *ProcessRoster
 	incarnations []C.uint64_t
+	readyOffset  uint64
+	readyExtent  uint64
+	profile      *InstanceProfile
 	closing      bool
+	// fencedEpoch records the epoch whose fenced close succeeded. The closed
+	// recovery branch reads the mapping only for that epoch, so the pidfd exit
+	// proof that FinishFencedClose requires is part of the path, not of a
+	// comment.
+	fencedEpoch uint64
 }
 
 // NewInstanceOwner creates a fresh backing; it does not acquire an old one.
@@ -89,12 +176,21 @@ func NewInstanceOwner(profile *InstanceProfile) (*InstanceOwner, error) {
 	if native.fd < 0 {
 		return nil, errors.New("create l3b backing")
 	}
+	readyOffset := uint64(0)
+	readyExtent := uint64(0)
+	if offset, extent, ok := profile.BlockExtent(PublisherV2ReadyBlock); ok {
+		readyOffset = offset
+		readyExtent = extent
+	}
 	return &InstanceOwner{state: &instanceOwnerState{
 		native:       native,
 		bytes:        profile.native.mapping_bytes,
 		file:         os.NewFile(uintptr(native.fd), "l3b-instance"),
 		roster:       NewProcessRoster(int(profile.native.participants)),
 		incarnations: make([]C.uint64_t, int(profile.native.participants)),
+		readyOffset:  readyOffset,
+		readyExtent:  readyExtent,
+		profile:      profile,
 	}}, nil
 }
 
@@ -104,6 +200,16 @@ func NewInstanceOwner(profile *InstanceProfile) (*InstanceOwner, error) {
 // assignment is not reused if launch or handoff fails.
 // Reap any returned process, even on a failed descriptor handoff.
 func (m *InstanceOwner) StartParticipant(slot int, executable string, arguments []string, stdio [3]*os.File) (*os.Process, error) {
+	return m.StartParticipantWithFiles(slot, executable, arguments, stdio, nil)
+}
+
+// StartParticipantWithFiles launches a participant with extra inherited
+// descriptors after the backing channel.
+//
+// They land on descriptors 4, 5, ... in the given order, so a caller can hand a
+// sealed snapshot, a manifest and an acknowledgement pipe to one child and name
+// the same numbers in its arguments.
+func (m *InstanceOwner) StartParticipantWithFiles(slot int, executable string, arguments []string, stdio [3]*os.File, extra []*os.File) (*os.Process, error) {
 	if m.state == nil || m.state.file == nil || m.state.closing || slot < 0 {
 		return nil, errors.New("l3b instance owner is not admitting participants")
 	}
@@ -125,7 +231,7 @@ func (m *InstanceOwner) StartParticipant(slot int, executable string, arguments 
 		}
 	}
 	childEnv = append(childEnv, prefix+strconv.FormatUint(incarnation, 10))
-	return m.state.roster.startWithBacking(slot, executable, arguments, stdio, m.state.file, childEnv)
+	return m.state.roster.startWithBacking(slot, executable, arguments, stdio, m.state.file, childEnv, extra)
 }
 
 // ParticipantIncarnation reads the launch assignment without looking at the mapping.
@@ -171,8 +277,12 @@ func (m *InstanceOwner) FinishFencedClose(epoch uint64) bool {
 	var pins runtime.Pinner
 	pins.Pin(&native)
 	defer pins.Unpin()
-	return bool(C.l3b_instance_finish_fenced_close(&native, C.uint64_t(epoch),
-		&state.incarnations[0], C.size_t(len(state.incarnations))))
+	if !bool(C.l3b_instance_finish_fenced_close(&native, C.uint64_t(epoch),
+		&state.incarnations[0], C.size_t(len(state.incarnations)))) {
+		return false
+	}
+	state.fencedEpoch = epoch
+	return true
 }
 
 // Close releases local owner resources; use it only when discarding the instance.
@@ -196,11 +306,18 @@ type InstanceParticipant struct {
 }
 
 type instanceParticipantState struct {
-	mutex       sync.Mutex
-	view        C.struct_l3b_instance_view
-	slot        *C.struct_l3b_enrollment_slot
-	profile     *InstanceProfile
-	incarnation uint64
+	mutex sync.Mutex
+	view  C.struct_l3b_instance_view
+	slot  *C.struct_l3b_enrollment_slot
+	// slotIndex is the assigned slot's number. The enrollment pointer alone does
+	// not say which slot it is, and the writer-domain claim is addressed by slot.
+	slotIndex    uint32
+	profile      *InstanceProfile
+	incarnation  uint64
+	readyOffset  uint64
+	readyExtent  uint64
+	mappingBytes uint64
+	block11      Block11Capacity
 }
 
 // AttachParticipant checks the exact profile without enrolling.
@@ -227,9 +344,18 @@ func AttachParticipant(file *os.File, profile *InstanceProfile) (*InstancePartic
 	if view.layout == nil {
 		return nil, errors.New("l3b instance attachment refused")
 	}
+	readyOffset := uint64(0)
+	readyExtent := uint64(0)
+	if offset, extent, ok := profile.BlockExtent(PublisherV2ReadyBlock); ok {
+		readyOffset = offset
+		readyExtent = extent
+	}
 	return &InstanceParticipant{state: &instanceParticipantState{
-		view:    view,
-		profile: profile,
+		view:         view,
+		profile:      profile,
+		readyOffset:  readyOffset,
+		readyExtent:  readyExtent,
+		mappingBytes: uint64(profile.native.mapping_bytes),
 	}}, nil
 }
 
@@ -253,6 +379,7 @@ func (m *InstanceParticipant) Enter(slot uint32, epoch, incarnation uint64) erro
 	if state.slot == nil {
 		return errors.New("l3b instance enrollment refused")
 	}
+	state.slotIndex = slot
 	state.incarnation = incarnation
 	return nil
 }
@@ -272,6 +399,7 @@ func (m *instanceParticipantState) leaveLocked() {
 	if m.slot != nil {
 		C.l3b_enrollment_leave(m.slot)
 		m.slot = nil
+		m.slotIndex = 0
 		m.incarnation = 0
 	}
 }

@@ -89,6 +89,22 @@ l3b_gate_close(struct l3b_domain_gate *gate, uint64_t epoch) {
 }
 
 /*
+ * The exact-epoch closure carrier.
+ *
+ * Admission is closed for this epoch once the state word holds it with the
+ * closed bit. A participant may still hold its enrolment at that moment - that
+ * is the normal state after a crash - so this answers only whether closure
+ * happened, not whether the roster has drained.
+ */
+static inline bool
+l3b_gate_closed(const struct l3b_domain_gate *gate, uint64_t epoch) {
+	return gate != NULL && epoch != 0 &&
+	       (epoch & L3B_GATE_CLOSED_BIT) == 0 &&
+	       __atomic_load_n(&gate->state, __ATOMIC_SEQ_CST) ==
+		       (epoch | L3B_GATE_CLOSED_BIT);
+}
+
+/*
  * Check that no admitted effects remain after closing the exact epoch.
  *
  * The caller holds the domain's closure right and supplies its complete,

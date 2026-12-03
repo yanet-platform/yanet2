@@ -1,4 +1,5 @@
 #include "assert.h"
+#include "assignment_manifest.h"
 #include "config.h"
 #include "lib/dataplane/packet/packet.h"
 
@@ -1047,6 +1048,69 @@ test_valid_config(void) {
 	fclose(f);
 }
 
+// The manifest prefix is derived from the effective worker array by the one
+// encoder, and a sealed manifest is proved against that same encoder: the same
+// worker count with other assignments is refused on the live path, not only by its
+// digest.
+static void
+test_manifest_encoder_and_seal(void) {
+	FILE *f = fopen(CONFIG_PATH, "r");
+	assert(f != NULL);
+	struct dataplane_config *config = NULL;
+	assert(dataplane_config_init(f, &config) == 0);
+
+	uint32_t total = 0;
+	assert(dataplane_config_manifest_bytes(config, &total));
+	const uint32_t workers = (uint32_t)config->worker_count;
+	assert(workers == 2);
+	// An eight-byte tag, four header words, two 12-byte rows, two 12-byte
+	// assignments and the 32-byte trailer.
+	assert(total == 24 + workers * 12 + 2 * 12 + 32);
+
+	char *encoded = NULL;
+	size_t encoded_length = 0;
+	FILE *stream = open_memstream(&encoded, &encoded_length);
+	assert(stream != NULL);
+	assert(dataplane_config_write_manifest(stream, config) == 0);
+	assert(fclose(stream) == 0);
+	const uint32_t prefix_bytes = total - L3B_WORKER_ASSIGNMENT_TRAILER_BYTES;
+	assert(encoded_length == prefix_bytes);
+
+	static const uint8_t tag[8] = {'L', '3', 'B', 'W', 'D', 'A', '1', 0};
+	assert(memcmp(encoded, tag, sizeof(tag)) == 0);
+	assert(((const uint8_t *)encoded)[8] == 0 && ((const uint8_t *)encoded)[9] == 0 &&
+	       ((const uint8_t *)encoded)[10] == 0 &&
+	       ((const uint8_t *)encoded)[11] == (uint8_t)total);
+	assert(((const uint8_t *)encoded)[15] == (uint8_t)workers);
+
+	uint8_t *manifest = malloc(total);
+	assert(manifest != NULL);
+	memcpy(manifest, encoded, prefix_bytes);
+	sha256_digest(manifest, prefix_bytes, manifest + prefix_bytes);
+	uint8_t digest[SHA256_BYTES];
+	assert(l3b_assignment_manifest_verify(config, manifest, total, digest));
+	assert(memcmp(digest, manifest + prefix_bytes, SHA256_BYTES) == 0);
+
+	// The same worker count with another assignment is not this manifest: the
+	// encoder sees the difference and the prefix comparison refuses it before the
+	// trailer is even read.
+	assert(config->workers[1].assignment_count == 1);
+	config->workers[1].assignments[0].device_id ^= 1;
+	assert(!l3b_assignment_manifest_verify(config, manifest, total, digest));
+	config->workers[1].assignments[0].device_id ^= 1;
+
+	// A tampered trailer is a refusal too, and a truncated one is not a manifest.
+	manifest[prefix_bytes] ^= 0xff;
+	assert(!l3b_assignment_manifest_verify(config, manifest, total, digest));
+	manifest[prefix_bytes] ^= 0xff;
+	assert(!l3b_assignment_manifest_verify(config, manifest, total - 1, digest));
+
+	free(manifest);
+	free(encoded);
+	dataplane_config_free(config);
+	fclose(f);
+}
+
 int
 main(int argc, char **argv) {
 	(void)argc;
@@ -1072,6 +1136,7 @@ main(int argc, char **argv) {
 	test_worker_forms_equivalent();
 	test_queue_declarations_rejected();
 	test_assignments_rejected();
+	test_manifest_encoder_and_seal();
 
 	return 0;
 }

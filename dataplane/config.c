@@ -1826,3 +1826,137 @@ dataplane_config_free(struct dataplane_config *config) {
 	free(config->connections);
 	free(config);
 }
+
+/* The assignment count and the manifest total of one configuration. */
+static bool
+manifest_row_bytes(
+	const struct dataplane_config *config, uint64_t *assignments,
+	uint64_t *total
+) {
+	uint64_t assignment_count = 0;
+	for (uint64_t worker = 0; worker < config->worker_count; ++worker) {
+		const struct dataplane_worker_config *entry =
+			config->workers + worker;
+		if (entry->assignment_count != 0 && entry->assignments == NULL) {
+			return false;
+		}
+		if (assignment_count >
+		    UINT64_MAX - (uint64_t)entry->assignment_count) {
+			return false;
+		}
+		assignment_count += entry->assignment_count;
+	}
+	if (config->worker_count > UINT32_MAX ||
+	    assignment_count > UINT32_MAX) {
+		return false;
+	}
+	const uint64_t rows =
+		config->worker_count * (uint64_t)L3B_WORKER_ASSIGNMENT_ROW_BYTES;
+	const uint64_t entries = assignment_count *
+				 (uint64_t)L3B_WORKER_ASSIGNMENT_ENTRY_BYTES;
+	const uint64_t prefix = (uint64_t)L3B_WORKER_ASSIGNMENT_PREFIX_BYTES;
+	if (rows > UINT64_MAX - prefix ||
+	    entries > UINT64_MAX - prefix - rows) {
+		return false;
+	}
+	*assignments = assignment_count;
+	*total = prefix + rows + entries +
+		 (uint64_t)L3B_WORKER_ASSIGNMENT_TRAILER_BYTES;
+	if (*total > UINT32_MAX) {
+		return false;
+	}
+
+	return true;
+}
+
+bool
+dataplane_config_manifest_bytes(
+	const struct dataplane_config *config, uint32_t *total_bytes
+) {
+	if (config == NULL || total_bytes == NULL || config->worker_count == 0) {
+		return false;
+	}
+	uint64_t assignments = 0;
+	uint64_t total = 0;
+	if (!manifest_row_bytes(config, &assignments, &total)) {
+		return false;
+	}
+	*total_bytes = (uint32_t)total;
+
+	return true;
+}
+
+static bool
+manifest_put_be32(FILE *out, uint32_t value) {
+	uint8_t bytes[4] = {
+		(uint8_t)(value >> 24),
+		(uint8_t)(value >> 16),
+		(uint8_t)(value >> 8),
+		(uint8_t)value,
+	};
+
+	return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+}
+
+static bool
+manifest_put_be16(FILE *out, uint16_t value) {
+	uint8_t bytes[2] = {(uint8_t)(value >> 8), (uint8_t)value};
+
+	return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+}
+
+int
+dataplane_config_write_manifest(
+	FILE *out, const struct dataplane_config *config
+) {
+	uint32_t total = 0;
+	if (out == NULL || !dataplane_config_manifest_bytes(config, &total)) {
+		return -1;
+	}
+	uint64_t assignments = 0;
+	uint64_t expected = 0;
+	if (!manifest_row_bytes(config, &assignments, &expected) ||
+	    expected != total) {
+		return -1;
+	}
+	// The tag is exactly eight bytes and names the format: there is no separate
+	// version field.
+	static const uint8_t tag[L3B_WORKER_ASSIGNMENT_TAG_BYTES] = {
+		'L', '3', 'B', 'W', 'D', 'A', '1', 0,
+	};
+	if (fwrite(tag, 1, sizeof(tag), out) != sizeof(tag) ||
+	    !manifest_put_be32(out, total) ||
+	    !manifest_put_be32(out, (uint32_t)config->worker_count) ||
+	    !manifest_put_be32(out, (uint32_t)assignments) ||
+	    !manifest_put_be32(out, 0)) {
+		return -1;
+	}
+	// Every row is 12 bytes and is followed immediately by its assignments, with
+	// no padding between records.
+	for (uint64_t worker = 0; worker < config->worker_count; ++worker) {
+		const struct dataplane_worker_config *entry =
+			config->workers + worker;
+		if (!manifest_put_be32(out, (uint32_t)worker) ||
+		    !manifest_put_be16(out, entry->core_id) ||
+		    !manifest_put_be16(out, entry->instance_id) ||
+		    !manifest_put_be32(out, entry->assignment_count)) {
+			return -1;
+		}
+		for (uint64_t index = 0; index < entry->assignment_count;
+		     ++index) {
+			const struct dataplane_assignment_config *assignment =
+				entry->assignments + index;
+			const uint8_t tail[4] = {
+				assignment->weight, 0, 0, 0,
+			};
+			if (!manifest_put_be32(out, assignment->device_id) ||
+			    !manifest_put_be32(out, assignment->queue_id) ||
+			    fwrite(tail, 1, sizeof(tail), out) !=
+				    sizeof(tail)) {
+				return -1;
+			}
+		}
+	}
+
+	return fflush(out) == 0 ? 0 : -1;
+}
