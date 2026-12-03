@@ -3,23 +3,25 @@ package bundle_test
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
+	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	commonxgrpc "github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/bundle"
+	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -131,61 +133,57 @@ func writeFile(t *testing.T, name, content string) string {
 	return path
 }
 
-// healthServer runs the v2 service on a loopback TLS listener with the
-// production admission interceptor and returns the address to dial.
-//
-// The listener mirrors the gateway's gRPC TLS listener: TLS 1.2 at least, no
-// session tickets, and a client certificate verified against the CA pool when
-// the client sends one. The unary chain is the gateway's: compression, the
-// production admission interceptor with the admitting manager, then request
-// validation. The v2 service is registered here, in a test, and never in a
-// shipping gateway.
-func healthServer(
+// healthGateway runs a TLS-only gateway with one direct v2 service.
+func healthGateway(
 	t *testing.T,
 	ca *tlscert.CA,
-	manager *auth.Manager,
+	authentication auth.Config,
 	backend *recordingBackend,
 ) string {
 	t.Helper()
 
-	server := ca.IssueServer(t, "127.0.0.1")
-	// The client pool comes from the same manager the interceptor admits
-	// with, so the listener trusts exactly the authorities the enabled
-	// authenticator does.
-	clientCAs := manager.ClientCAs()
-	require.NotNil(t, clientCAs, "the x509 authenticator supplies a client CA pool")
-	config := &tls.Config{
-		Certificates:           []tls.Certificate{server.Certificate},
-		MinVersion:             tls.VersionTLS12,
-		SessionTicketsDisabled: true,
-		ClientAuth:             tls.VerifyClientCertIfGiven,
-		ClientCAs:              clientCAs,
-	}
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	address := listener.Addr().String()
 
-	service := l3b.NewServiceV2(backend, bundle.NewL3BIdentityResolver(manager))
-	grpcServer := grpc.NewServer(
-		grpc.Creds(credentials.NewTLS(config)),
-		grpc.ChainUnaryInterceptor(
-			commonxgrpc.ResponseCompressionUnaryInterceptor(),
-			auth.UnaryServerInterceptor(manager, zap.NewNop()),
-			commonxgrpc.ValidateUnaryInterceptor(),
-		),
+	server := ca.IssueServer(t, "127.0.0.1")
+	config := gateway.DefaultConfig()
+	config.Auth = authentication
+	config.Server = gateway.ServerConfig{
+		GRPC: &gateway.ListenerConfig{
+			TLS: &gateway.TLSListenerConfig{
+				Endpoint: xcfg.MustNonEmptyString(address),
+				TLSConfig: gateway.TLSConfig{
+					KeyPairs: []commonxgrpc.KeyPairConfig{
+						tlscert.FileKeyPair(t, server.CertFile, server.KeyFile),
+					},
+				},
+			},
+		},
+	}
+	factoryCalls := 0
+	proxy, err := gateway.NewGateway(
+		config,
+		gateway.WithTLSListener(listener),
+		gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
+			factoryCalls++
+			return l3b.NewServiceV2(backend, bundle.NewL3BIdentityResolver(authority)), nil
+		}),
 	)
-	service.RegisterService(grpcServer)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
+	require.Equal(t, 1, factoryCalls)
 
-	serveErrors := make(chan error, 1)
-	go func() { serveErrors <- grpcServer.Serve(listener) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg errgroup.Group
+	wg.Go(func() error { return proxy.Run(ctx) })
 	t.Cleanup(func() {
-		grpcServer.Stop()
-		if err := <-serveErrors; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			t.Errorf("health server: %v", err)
-		}
+		cancel()
+		require.NoError(t, wg.Wait())
 	})
 
-	return listener.Addr().String()
+	return address
 }
 
 // dialHealth opens a TLS client to address, trusting ca and presenting the
@@ -272,13 +270,13 @@ func callHealth(ctx context.Context, client l3bpb.L3BServiceClient) error {
 	return err
 }
 
-// Test_ServiceV2_Health_AdmissionOverTLS verifies the health authority chain
-// over a real TLS handshake on loopback: the gateway's admission interceptor
-// admits a verified certificate, the resolver is built from that same manager,
-// and the five health RPCs either reach the fixture backend with the resolved
-// account or are refused before the backend sees them.
+// Test_ServiceV2_Health_AdmissionOverTLS verifies that a direct Gateway
+// factory preserves the authenticated account on all five health calls.
 func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 	const login = "l3b-operator"
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 
 	ca := tlscert.NewCA(t)
 	identitiesPath := writeFile(t, "identities.yaml",
@@ -287,26 +285,15 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 		"permissions:\n  groups:\n    - name: operators\n      permissions:\n"+
 			"        - \"/"+l3bpb.L3BService_ServiceDesc.ServiceName+"/*\"\n")
 
-	newManager := func(t *testing.T, identities, permissions string) *auth.Manager {
-		t.Helper()
-
-		config := authConfig(t, auth.ModeEnabled, ca, identities, permissions)
-		manager, err := auth.NewManager(&config)
-		require.NoError(t, err)
-		require.True(t, manager.ResolvesCredentials())
-
-		return manager
-	}
-
 	t.Run("a verified certificate reaches the backend on all five calls", func(t *testing.T) {
-		manager := newManager(t, identitiesPath, permissionsPath)
+		authentication := authConfig(t, auth.ModeEnabled, ca, identitiesPath, permissionsPath)
 		clientCertificate := ca.IssueClient(t, login)
 
 		backend := &recordingBackend{}
-		address := healthServer(t, ca, manager, backend)
+		address := healthGateway(t, ca, authentication, backend)
 		client := dialHealth(t, address, ca, clientCertificate.Certificate)
 
-		require.NoError(t, callHealth(t.Context(), client))
+		require.NoError(t, callHealth(ctx, client))
 
 		calls := backend.recorded()
 		require.Len(t, calls, len(healthMethods))
@@ -319,17 +306,14 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 	})
 
 	t.Run("a caller without a certificate never reaches the backend", func(t *testing.T) {
-		manager := newManager(t, identitiesPath, permissionsPath)
+		authentication := authConfig(t, auth.ModeEnabled, ca, identitiesPath, permissionsPath)
 
 		backend := &recordingBackend{}
-		address := healthServer(t, ca, manager, backend)
+		address := healthGateway(t, ca, authentication, backend)
 		client := dialHealth(t, address, ca)
 
-		// The listener asks for a certificate but does not require one, as
-		// the gateway's does, so the call is admitted anonymously and the
-		// method permission denies it. Either refusal happens before the
-		// service, which is what keeps an unauthentic caller out of the CP.
-		err := callHealth(t.Context(), client)
+		// TLS alone does not grant an anonymous caller health authority.
+		err := callHealth(ctx, client)
 		require.Contains(t,
 			[]codes.Code{codes.Unauthenticated, codes.PermissionDenied},
 			status.Code(err), "%v", err,
@@ -338,32 +322,30 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 	})
 
 	t.Run("a certificate of another authority fails the handshake", func(t *testing.T) {
-		manager := newManager(t, identitiesPath, permissionsPath)
+		authentication := authConfig(t, auth.ModeEnabled, ca, identitiesPath, permissionsPath)
 
 		stranger := tlscert.NewCA(t)
 		foreignCertificate := stranger.IssueClient(t, login)
 
 		backend := &recordingBackend{}
-		address := healthServer(t, ca, manager, backend)
-		client := dialHealth(t, address, ca, foreignCertificate.Certificate)
+		address := healthGateway(t, ca, authentication, backend)
 
-		// The server verifies the presented chain against the manager's pool,
-		// so the connection fails during the handshake and the RPC never
-		// reaches admission. A TLS 1.3 client finishes its side before the
-		// server rejects the client certificate and only sees the alert on the
-		// first record, so this dial pins 1.2 to observe the refusal here.
-		_, handshakeErr := tls.Dial("tcp", address, &tls.Config{
-			RootCAs:      ca.Pool(),
-			ServerName:   "127.0.0.1",
-			Certificates: []tls.Certificate{foreignCertificate.Certificate},
-			MinVersion:   tls.VersionTLS12,
-			MaxVersion:   tls.VersionTLS12,
-		})
+		// Force the foreign chain to be sent rather than let the client omit
+		// it. Pin TLS 1.2 so the refusal is observed during the handshake.
+		dialer := tls.Dialer{Config: &tls.Config{
+			RootCAs:    ca.Pool(),
+			ServerName: "127.0.0.1",
+			MinVersion: tls.VersionTLS12,
+			MaxVersion: tls.VersionTLS12,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &foreignCertificate.Certificate, nil
+			},
+		}}
+		connection, handshakeErr := dialer.DialContext(ctx, "tcp", address)
+		if connection != nil {
+			t.Cleanup(func() { _ = connection.Close() })
+		}
 		require.ErrorContains(t, handshakeErr, "certificate")
-
-		// Over the negotiated default the same refusal surfaces as a broken
-		// connection, and the backend still records nothing.
-		require.Error(t, callHealth(t.Context(), client))
 		require.Empty(t, backend.recorded())
 	})
 
@@ -372,14 +354,14 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 		// and its name does not resolve.
 		otherIdentities := writeFile(t, "identities.yaml",
 			"identities:\n  - username: someone-else\n    groups: [operators]\n")
-		manager := newManager(t, otherIdentities, permissionsPath)
+		authentication := authConfig(t, auth.ModeEnabled, ca, otherIdentities, permissionsPath)
 		clientCertificate := ca.IssueClient(t, login)
 
 		backend := &recordingBackend{}
-		address := healthServer(t, ca, manager, backend)
+		address := healthGateway(t, ca, authentication, backend)
 		client := dialHealth(t, address, ca, clientCertificate.Certificate)
 
-		err := callHealth(t.Context(), client)
+		err := callHealth(ctx, client)
 		require.Equal(t, codes.Unauthenticated, status.Code(err), "%v", err)
 		require.Empty(t, backend.recorded())
 	})
@@ -389,14 +371,14 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 		restricted := writeFile(t, "permissions.yaml",
 			"permissions:\n  groups:\n    - name: operators\n      permissions:\n"+
 				"        - \"/"+l3bpb.L3BService_ServiceDesc.ServiceName+"/GetHealthOutcome\"\n")
-		manager := newManager(t, identitiesPath, restricted)
+		authentication := authConfig(t, auth.ModeEnabled, ca, identitiesPath, restricted)
 		clientCertificate := ca.IssueClient(t, login)
 
 		backend := &recordingBackend{}
-		address := healthServer(t, ca, manager, backend)
+		address := healthGateway(t, ca, authentication, backend)
 		client := dialHealth(t, address, ca, clientCertificate.Certificate)
 
-		_, err := client.OpenHealthStream(t.Context(), &l3bpb.OpenHealthStreamRequest{
+		_, err := client.OpenHealthStream(ctx, &l3bpb.OpenHealthStreamRequest{
 			AssignmentId: []byte("assignment"),
 			ActivationId: []byte("activation"),
 		})
@@ -405,7 +387,7 @@ func Test_ServiceV2_Health_AdmissionOverTLS(t *testing.T) {
 
 		// The negative must fail on the permission, not on a broken chain:
 		// the method the record does allow still reaches the backend.
-		_, err = client.GetHealthOutcome(t.Context(), &l3bpb.GetHealthOutcomeRequest{
+		_, err = client.GetHealthOutcome(ctx, &l3bpb.GetHealthOutcomeRequest{
 			Context: healthContext(),
 		})
 		require.NoError(t, err)

@@ -6,10 +6,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/controlplane/bundle"
 	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
@@ -30,6 +32,19 @@ func newDirectorConfig(t *testing.T) *yncp.Config {
 	module.MemoryPath = xcfg.MustNonEmptyString(config.MemoryPath)
 	config.Modules.Decap = xcfg.NewOptional(*module)
 	return config
+}
+
+// Test_NewDirector_PublisherV2RefusesBeforeBundle verifies that a v2 selection
+// reaches the startup guard rather than the later bundle error wrapper.
+func Test_NewDirector_PublisherV2RefusesBeforeBundle(t *testing.T) {
+	config := newDirectorConfig(t)
+	require.NoError(t, yaml.Unmarshal([]byte("l3b:\n  instance_id: 0\n  publisher_v2: {}\n"), &config.Modules))
+	director, err := yncp.NewDirector(config)
+	if director != nil {
+		t.Cleanup(func() { require.NoError(t, director.Close()) })
+	}
+	require.Nil(t, director)
+	require.Equal(t, bundle.ErrPublisherV2BackendRequired, err)
 }
 
 // Test_Director_BundleConstructorErrorReleasesSharedMemory verifies that a

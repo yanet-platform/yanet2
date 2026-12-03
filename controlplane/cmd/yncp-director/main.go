@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/logging/clog"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xcmd"
+	"github.com/yanet-platform/yanet2/controlplane/bundle"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
@@ -60,6 +61,9 @@ func run(cmd Cmd) error {
 	// still loads on an older one during a rolling cluster upgrade.
 	cfg, err := xcfg.LoadConfig[yncp.Config](cmd.ConfigPath, xcfg.WithEnv())
 	if err != nil {
+		if errors.Is(err, bundle.ErrPublisherV2BackendRequired) {
+			return bundle.ErrPublisherV2BackendRequired
+		}
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 

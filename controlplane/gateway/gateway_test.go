@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,8 +45,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/internal/auth"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/sshcert"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
 // kindProbeService is a test Service with no endpoint and no gRPC services
@@ -60,13 +63,27 @@ func (m *kindProbeService) Endpoint() string               { return "" }
 func (m *kindProbeService) ServicesNames() []string        { return m.svcNames }
 func (m *kindProbeService) RegisterService(_ *grpc.Server) {}
 
-// TestNewGateway_DeclaredKindsWired verifies that WithBuiltinService records
-// BackendKindBuiltin and WithService records BackendKindInProcess.
+type closableKindProbeService struct {
+	*kindProbeService
+	closed  atomic.Bool
+	onClose func() error
+}
+
+func (m *closableKindProbeService) Close() error {
+	m.closed.Store(true)
+	if m.onClose != nil {
+		return m.onClose()
+	}
+	return nil
+}
+
+// Test_NewGateway_DeclaredKindsWired verifies that each hosting option reports
+// its expected backend kind.
 //
 // The kind follows the registration option alone: both probes report an
 // empty endpoint, and the framework one shares the gateway's server while
 // the module one gets an in-memory server of its own.
-func TestNewGateway_DeclaredKindsWired(t *testing.T) {
+func Test_NewGateway_DeclaredKindsWired(t *testing.T) {
 	t.Parallel()
 
 	builtinSvc := &kindProbeService{
@@ -77,11 +94,18 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 		name:     "inproc-module",
 		svcNames: []string{"test.InProcessService"},
 	}
+	factorySvc := &kindProbeService{
+		name:     "factory-framework",
+		svcNames: []string{"test.FactoryService"},
+	}
 
 	cfg := gateway.DefaultConfig()
 	listener := NewTestListener(t)
 	gw, err := gateway.NewGateway(cfg, gateway.WithListener(listener),
 		gateway.WithBuiltinService(builtinSvc),
+		gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
+			return factorySvc, nil
+		}),
 		gateway.WithService(inprocSvc),
 	)
 	require.NoError(t, err)
@@ -116,21 +140,108 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 		}
 
 		_, builtinSeen := kinds["test.BuiltinService"]
+		_, factorySeen := kinds["test.FactoryService"]
 		_, inprocSeen := kinds["test.InProcessService"]
-		return builtinSeen && inprocSeen
-	}, 5*time.Second, 50*time.Millisecond, "gateway did not register both probes")
+		return builtinSeen && factorySeen && inprocSeen
+	}, 5*time.Second, 50*time.Millisecond, "gateway did not register all probes")
 
 	// Framework services registered with WithBuiltinService must be built-in.
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
 	require.NotContains(t, kinds, "controlplane.ynpb.v1.Auth", "stale Auth identity must be absent")
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds["test.BuiltinService"], "WithBuiltinService must yield built-in kind")
+	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds["test.FactoryService"], "WithBuiltinServiceFactory must yield built-in kind")
 
 	// Module/device services registered with WithService must be in-process.
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_IN_PROCESS, kinds["test.InProcessService"], "WithService must yield in-process kind")
 
 	cancel()
 	require.NoError(t, group.Wait())
+}
+
+// Test_NewGateway_FactoryServiceUsesAuthAuthorityAndCloses verifies that a
+// deferred builtin sees non-resolving modes and is closed with the gateway.
+func Test_NewGateway_FactoryServiceUsesAuthAuthorityAndCloses(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []auth.Mode{auth.ModeDisabled, auth.ModeAudit} {
+		t.Run(string(mode), func(t *testing.T) {
+			config := gateway.DefaultConfig()
+			config.Auth.Mode = mode
+			service := &closableKindProbeService{kindProbeService: &kindProbeService{
+				name:     "factory-builtin",
+				svcNames: []string{"test.FactoryBuiltin"},
+			}}
+			factoryCalled := false
+			gatewayInstance, err := gateway.NewGateway(
+				config,
+				gateway.WithListener(NewTestListener(t)),
+				gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
+					factoryCalled = true
+					require.IsType(t, (*auth.Manager)(nil), authority)
+					require.False(t, authority.ResolvesCredentials())
+					return service, nil
+				}),
+			)
+			require.NoError(t, err)
+			require.True(t, factoryCalled)
+			require.NoError(t, gatewayInstance.Close())
+			require.True(t, service.closed.Load())
+		})
+	}
+}
+
+// Test_Gateway_FactoryCloseOrder verifies that factory products unwind in
+// dependency order, even when one product fails to close.
+func Test_Gateway_FactoryCloseOrder(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name             string
+		failConstruction bool
+	}{
+		{name: "later factory fails", failConstruction: true},
+		{name: "gateway closes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var closed []string
+			constructionError := errors.New("factory failed")
+			closeError := errors.New("close failed")
+			factory := func(name string, closeResult error) gateway.GatewayOption {
+				return gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
+					return &closableKindProbeService{
+						kindProbeService: &kindProbeService{name: name},
+						onClose: func() error {
+							closed = append(closed, name)
+							return closeResult
+						},
+					}, nil
+				})
+			}
+			options := []gateway.GatewayOption{
+				gateway.WithListener(NewTestListener(t)),
+				factory("first", nil),
+				factory("second", closeError),
+			}
+			if tc.failConstruction {
+				options = append(options, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
+					return nil, constructionError
+				}))
+			}
+			gatewayInstance, err := gateway.NewGateway(gateway.DefaultConfig(), options...)
+			if tc.failConstruction {
+				require.Nil(t, gatewayInstance)
+				require.ErrorIs(t, err, constructionError)
+				require.ErrorContains(t, err, "construct builtin service 2")
+			} else {
+				require.NoError(t, err)
+				require.Empty(t, closed)
+				err = gatewayInstance.Close()
+			}
+			require.ErrorIs(t, err, closeError)
+			require.Equal(t, []string{"second", "first"}, closed)
+		})
+	}
 }
 
 // newFreeAddress returns a loopback address that was free when checked, for
@@ -1526,7 +1637,7 @@ func hasService(services []*ynpb.RegisteredBackend, name string) bool {
 //
 // It exercises the gateway's own validate interceptor chain.
 type validateProbeGatewayService struct {
-	probe *recordingValidateProbeServer
+	probe validateProbeServer
 }
 
 func (m *validateProbeGatewayService) Name() string     { return "validate-probe-builtin" }
@@ -1540,13 +1651,41 @@ func (m *validateProbeGatewayService) RegisterService(server *grpc.Server) {
 	server.RegisterService(&validateProbeServiceDesc, m.probe)
 }
 
+type handlerValidatedProbeGatewayService struct {
+	*validateProbeGatewayService
+}
+
+func (m *handlerValidatedProbeGatewayService) HandlerValidatesRequests() bool { return true }
+
+type recoveryValidateProbeServer struct {
+	recordingValidateProbeServer
+	recovered atomic.Bool
+}
+
+func (m *recoveryValidateProbeServer) Unary(ctx context.Context, request *validateProbeRequest) (*emptypb.Empty, error) {
+	m.unaryCalled.Store(true)
+	if !m.recovered.Load() {
+		return nil, status.Error(codes.Unavailable, "recovery pending")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return &emptypb.Empty{}, nil
+}
+
+type declarationOnlyValidatedService struct {
+	kindProbeService
+}
+
+func (m *declarationOnlyValidatedService) HandlerValidatesRequests() bool { return true }
+
 // startValidateProbeGateway starts a gateway hosting the probe service
 // through the given registration option, returning a client connection.
-func startValidateProbeGateway(t *testing.T, serviceOption gateway.GatewayOption) *grpc.ClientConn {
+func startValidateProbeGateway(t *testing.T, options ...gateway.GatewayOption) *grpc.ClientConn {
 	t.Helper()
 
 	listener := NewTestListener(t)
-	gw, err := gateway.NewGateway(gateway.DefaultConfig(), gateway.WithListener(listener), serviceOption)
+	gw, err := gateway.NewGateway(gateway.DefaultConfig(), append(options, gateway.WithListener(listener))...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = gw.Close() })
 
@@ -1582,13 +1721,189 @@ func Test_Gateway_RejectsInvalidProbeUnary(t *testing.T) {
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 }
 
+// Test_Gateway_FactoryBuiltinChecksRecoveryBeforeValidation verifies that an
+// authorized invalid request reaches the marked handler's recovery gate first.
+func Test_Gateway_FactoryBuiltinChecksRecoveryBeforeValidation(t *testing.T) {
+	t.Parallel()
+
+	probe := &recoveryValidateProbeServer{}
+	service := &handlerValidatedProbeGatewayService{
+		validateProbeGatewayService: &validateProbeGatewayService{probe: probe},
+	}
+	ca := tlscert.NewCA(t)
+	config := gateway.DefaultConfig()
+	config.Auth = newX509AuthConfig(t, ca)
+	factory := gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
+		require.True(t, authority.ResolvesCredentials())
+		return service, nil
+	})
+	address := startX509Gateway(t, ca, config, factory)
+	conn := dialGateway(t, address, credentials.NewTLS(&tls.Config{RootCAs: ca.Pool(), MinVersion: tls.VersionTLS12}))
+	method := "/" + validateProbeServiceName + "/Unary"
+	request := &wrapperspb.StringValue{}
+
+	err := conn.Invoke(t.Context(), method, request, &emptypb.Empty{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.False(t, probe.unaryCalled.Load())
+
+	token := "basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-yanet-authentication", token)
+	err = conn.Invoke(ctx, method, request, &emptypb.Empty{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.True(t, probe.unaryCalled.Load())
+
+	probe.recovered.Store(true)
+	probe.unaryCalled.Store(false)
+	err = conn.Invoke(ctx, method, request, &emptypb.Empty{})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.True(t, probe.unaryCalled.Load())
+
+	metrics, err := ynpb.NewMetricsServiceClient(conn).GetMetrics(ctx, &commonpb.GetMetricsRequest{})
+	require.NoError(t, err)
+	wantLabels := map[string]string{
+		"grpc_type":    "unary",
+		"grpc_service": validateProbeServiceName,
+		"grpc_method":  "Unary",
+		"grpc_code":    codes.Unavailable.String(),
+	}
+	require.True(t, slices.ContainsFunc(metrics.GetMetrics(), func(metric *commonpb.Metric) bool {
+		if metric.GetName() != "grpc_server_handled_total" || len(metric.GetLabels()) != len(wantLabels) {
+			return false
+		}
+		for _, label := range metric.GetLabels() {
+			if wantLabels[label.GetName()] != label.GetValue() {
+				return false
+			}
+		}
+		return metric.GetCounter() == 1
+	}), "missing handled counter for the factory builtin's recovery refusal")
+}
+
+type recoveryHTTPProbe struct {
+	kindProbeService
+	l3bpb.UnimplementedL3BServiceServer
+	recovered atomic.Bool
+	calls     atomic.Int32
+}
+
+func (m *recoveryHTTPProbe) RegisterService(server *grpc.Server) {
+	l3bpb.RegisterL3BServiceServer(server, m)
+}
+
+func (m *recoveryHTTPProbe) HandlerValidatesRequests() bool { return true }
+
+func (m *recoveryHTTPProbe) PrepareCreate(
+	ctx context.Context,
+	request *l3bpb.PrepareCreateRequest,
+) (*l3bpb.PrepareCreateResponse, error) {
+	m.calls.Add(1)
+	if !m.recovered.Load() {
+		return nil, status.Error(codes.Unavailable, "recovery pending")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return &l3bpb.PrepareCreateResponse{}, nil
+}
+
+// Test_Gateway_HTTPProxy_PreservesRecoveryBeforeValidation verifies that HTTP
+// admits the caller before the factory service checks recovery and the request.
+func Test_Gateway_HTTPProxy_PreservesRecoveryBeforeValidation(t *testing.T) {
+	t.Parallel()
+
+	probe := &recoveryHTTPProbe{kindProbeService: kindProbeService{
+		name:     "l3b-http-recovery-probe",
+		svcNames: []string{l3bpb.L3BService_ServiceDesc.ServiceName},
+	}}
+	ca := tlscert.NewCA(t)
+	server := ca.IssueServer(t, "127.0.0.1")
+	httpsListener := NewTestListener(t)
+	config := gateway.DefaultConfig()
+	config.Auth = newX509AuthConfig(t, ca)
+	config.Server.HTTP = &gateway.ListenerConfig{
+		TLS: newTLSListenerConfig(t, httpsListener.Addr().String(), server.CertFile, server.KeyFile),
+	}
+	runGateway(t, config,
+		gateway.WithListener(NewTestListener(t)),
+		gateway.WithHTTPSListener(httpsListener),
+		gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
+			require.True(t, authority.ResolvesCredentials())
+			return probe, nil
+		}),
+	)
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    ca.Pool(),
+			MinVersion: tls.VersionTLS12,
+		},
+		ForceAttemptHTTP2: true,
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	url := "https://" + httpsListener.Addr().String() + "/api" + l3bpb.L3BService_PrepareCreate_FullMethodName
+	token := "basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
+	validRequest := fmt.Sprintf(`{"kind":%d,"name":"edge"}`, l3bpb.Kind_KIND_VIRTUAL_SERVICE)
+	for _, tc := range []struct {
+		name          string
+		token         string
+		body          string
+		recovered     bool
+		status        int
+		expectedCalls int32
+	}{
+		{name: "anonymous request never enters handler", body: `{}`, status: http.StatusForbidden},
+		{name: "recovery pending takes precedence", token: token, body: `{}`, status: http.StatusServiceUnavailable, expectedCalls: 1},
+		{name: "invalid request after recovery enters handler", token: token, body: `{}`, recovered: true, status: http.StatusBadRequest, expectedCalls: 2},
+		{name: "valid request after recovery succeeds", token: token, body: validRequest, recovered: true, status: http.StatusOK, expectedCalls: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe.recovered.Store(tc.recovered)
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			request.Header.Set("Content-Type", "application/json")
+			if tc.token != "" {
+				request.Header.Set("X-Yanet-Authentication", tc.token)
+			}
+			response, err := client.Do(request)
+			require.NoError(t, err)
+			defer func() { _ = response.Body.Close() }()
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.status, response.StatusCode, "%s", body)
+			require.Equal(t, tc.expectedCalls, probe.calls.Load())
+		})
+	}
+}
+
+// Test_Gateway_ValidationMarkerNeedsDirectRegistration verifies that a name
+// declaration cannot change the validation policy of another builtin.
+func Test_Gateway_ValidationMarkerNeedsDirectRegistration(t *testing.T) {
+	t.Parallel()
+
+	probe := &recordingValidateProbeServer{}
+	declaration := &declarationOnlyValidatedService{kindProbeService: kindProbeService{
+		name:     "declaration-only",
+		svcNames: []string{validateProbeServiceName},
+	}}
+	conn := startValidateProbeGateway(t,
+		gateway.WithBuiltinService(declaration),
+		gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}),
+	)
+	err := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.False(t, probe.unaryCalled.Load())
+}
+
 // Test_Gateway_RejectsInvalidProbeStream verifies that an invalid streamed
-// request to a builtin service never reaches the handler.
+// request never reaches the handler, even for a builtin owning unary validation.
 func Test_Gateway_RejectsInvalidProbeStream(t *testing.T) {
 	t.Parallel()
 
 	probe := &recordingValidateProbeServer{}
-	conn := startValidateProbeGateway(t, gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}))
+	conn := startValidateProbeGateway(t, gateway.WithBuiltinService(&handlerValidatedProbeGatewayService{
+		validateProbeGatewayService: &validateProbeGatewayService{probe: probe},
+	}))
 
 	stream, err := conn.NewStream(t.Context(), &grpc.StreamDesc{StreamName: "Stream", ServerStreams: true}, "/"+validateProbeServiceName+"/Stream")
 	require.NoError(t, err)

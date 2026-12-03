@@ -55,6 +55,30 @@ func Test_Decode_L3BPresence(t *testing.T) {
 	require.Equal(t, l3b.DefaultConfig().MemoryRequirements, config.L3B.Unwrap().MemoryRequirements)
 }
 
+// Test_Decode_PublisherV2RequiresBackend verifies that the version selector
+// wins over legacy-only requirements without enabling strict decoding.
+func Test_Decode_PublisherV2RequiresBackend(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "empty v2 assignment without legacy instance",
+			input: "l3b:\n  publisher_v2: {}\n",
+		},
+		{
+			name:  "v2 assignment inherited through merge",
+			input: "launch: &launch {publisher_v2: {}}\nl3b:\n  <<: *launch\n  instance_id: 0\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var config bundle.ModulesConfig
+			require.ErrorIs(t, xcfg.Decode([]byte(tc.input), &config), bundle.ErrPublisherV2BackendRequired)
+		})
+	}
+}
+
 func Test_Decode_UnrdupKeepsDefaults(t *testing.T) {
 	var cfg bundle.ModulesConfig
 	err := xcfg.Decode([]byte(`

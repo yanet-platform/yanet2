@@ -1,6 +1,10 @@
 package bundle
 
 import (
+	"errors"
+
+	"gopkg.in/yaml.v3"
+
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
@@ -49,6 +53,38 @@ type ModulesConfig struct {
 	Blackhole xcfg.Optional[blackhole.Config] `yaml:"blackhole"`
 	// Unrdup is the configuration for the unrdup module.
 	Unrdup xcfg.Optional[unrdup.Config] `yaml:"unrdup"`
+
+	publisherV2Requested bool
+}
+
+// UnmarshalYAML preserves the explicit v2 selection even when the module
+// config has no schema for it. Ignoring that key would start a legacy writer.
+func (m *ModulesConfig) UnmarshalYAML(node *yaml.Node) error {
+	var launch struct {
+		L3B struct {
+			PublisherV2 yaml.Node `yaml:"publisher_v2"`
+		} `yaml:"l3b"`
+	}
+	if err := node.Decode(&launch); err != nil {
+		return err
+	}
+	type modulesConfig ModulesConfig
+	if err := node.Decode((*modulesConfig)(m)); err != nil {
+		return err
+	}
+	m.publisherV2Requested = launch.L3B.PublisherV2.Kind != 0
+	return nil
+}
+
+// ErrPublisherV2BackendRequired prevents fallback to the legacy writer.
+var ErrPublisherV2BackendRequired = errors.New("publisher_v2 requires a v2 backend; legacy attachment is not allowed")
+
+// Validate rejects a v2 selection before any legacy attachment.
+func (m *ModulesConfig) Validate() error {
+	if m.publisherV2Requested {
+		return ErrPublisherV2BackendRequired
+	}
+	return nil
 }
 
 // DevicesConfig describes built-in devices in the standard YANET bundle.
