@@ -37,9 +37,18 @@ A module owns a small executable that retains its configuration roots:
 
 ```rust
 use core::{hint::black_box, ptr};
-use my_module::{Config, Runtime, Mailbox};
+use my_module::{Config, Mailbox, Mode, Runtime};
+use yanet_sdk::ShmLayout;
 
-type LayoutRoots = (Config, Runtime, Mailbox);
+#[derive(ShmLayout)]
+#[repr(C)]
+struct ShmRoots {
+    config: Config,
+    runtime: Runtime,
+    mailbox: Mailbox,
+}
+
+type LayoutRoots = (ShmRoots, Mode);
 
 fn main() {
     black_box(ptr::null::<LayoutRoots>());
@@ -47,8 +56,12 @@ fn main() {
 ```
 
 Keep the roots in **one tuple**. Separate identical generic functions can
-lose roots during optimization. Generation fails if a requested root is
-absent; this must remain a build check when the compiler changes.
+lose roots during optimization. The roots that live in shared memory are
+the fields of one `ShmLayout` struct: DWARF records no trait, so the
+derive is what refuses a type that never lives in shared memory before it
+gets a view. Enums that only carry constants (`Mode`) sit beside it.
+Generation fails if a requested root is absent; this must remain a build
+check when the compiler changes.
 
 Build the layout target with the plugin's Rust toolchain, target, profile,
 features and cfg, with full debuginfo and no stripping for the layout
@@ -65,13 +78,14 @@ shmgen -language rust \
     -package view -import example.com/module/controlplane/internal/view \
     -out controlplane/internal/view/layout_arm64.go \
     -test controlplane/internal/view/layout_arm64_test.go \
-    my_module::Config=Config my_module::Runtime=Runtime my_module::Mailbox=Mailbox
+    my_module::Config=Config my_module::Runtime=Runtime \
+    my_module::Mailbox=Mailbox my_module::Mode=Mode
 ```
 
 The generator runs on the build host and does not execute the target ELF.
 The shipping plugin needs no new exports, runtime calls or debuginfo.
 The layout target imports the real types, including their private fields;
-it does not call `ShmLayout` or reproduce their member lists.
+it reproduces none of their member lists.
 
 ## Plugin-only features
 
@@ -94,8 +108,9 @@ SDK modules still need their normal C build for bindgen and the C shim.
 List backing-storage types as roots when their descriptors erase the element
 type. For example, `PerWorkerSlice<T>` stores a table of relative offsets and
 mentions `T` only through a zero-sized marker. Listing the descriptor alone
-does not request a view of `T`. An explicit root tuple can contain the module
-allocation, object allocation, concrete slot enums and aligned bucket types.
+does not request a view of `T`. The roots struct can hold the module
+allocation, object allocation, concrete slot enums and aligned bucket types
+as fields.
 
 Rust types that mirror C structures (the SDK's `Lpm`, classifier attributes
 and tables, `Opaque<cp_object>` headers) take the C views another package
@@ -113,7 +128,8 @@ generated for the complete allocations.
 [testdata/out-of-tree](testdata/out-of-tree) is an independent Cargo
 workspace. Its dependency on `yanet-shm` is a path into this repository;
 an external module points that dependency at its own SDK checkout.
-The example's types derive nothing from the SDK.
+The example's types derive nothing from the SDK, so its layout target
+retains its roots in a plain tuple, without the `ShmLayout` check.
 
 From the repository root on an amd64 build host:
 

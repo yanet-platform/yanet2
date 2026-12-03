@@ -155,9 +155,13 @@ module's types, as it does for the C structures: sizes, field offsets
 compiler, and nothing in the SDK describes a layout.
 
 A module keeps a layout target: a small executable that retains its roots
-in one tuple (`yanet-sdk-fixture-layout` for the fixtures). The build compiles
-it with the plugins' toolchain, profile, target and features, with full debug
-info for the target's own crate alone, and runs shmgen on it:
+(`yanet-sdk-fixture-layout` for the fixtures). The roots that live in shared
+memory are the fields of one `#[derive(ShmLayout)]` struct, so a root that
+does not live there fails to compile; enums that carry constants, which the
+derive does not check, sit beside that struct in the one retained tuple.
+The build compiles it with the plugins' toolchain, profile, target and
+features, with full debug info for the target's own crate alone, and runs
+shmgen on it:
 
 - each view is named by the last segment of its type's path and the names of
   its generic arguments (`ShmSliceRoute`, `JoinNet4AttrNet4Attr`, `Lpm4`);

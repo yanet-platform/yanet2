@@ -9,12 +9,31 @@
 
 use core::{hint::black_box, ptr};
 
-use yanet_sdk::ObjectConfig;
+use yanet_sdk::{ObjectConfig, ShmLayout};
 use yanet_sdk_fixture::{
     Config, RouteFib, StashConfig, StateConfig, TallyConfig, assign::AssignConfig, hosts::HostsConfig,
 };
 
+/// The roots that live in shared memory, one field each.
+///
+/// The derive refuses a field whose type is not a shared-memory type, so no
+/// view is generated for a type that never lives there.
+#[derive(ShmLayout)]
+#[repr(C)]
+struct ShmRoots {
+    config: Config,
+    tally: TallyConfig,
+    route_fib: RouteFib,
+    assign: AssignConfig,
+    hosts: HostsConfig,
+    stash: StashConfig,
+    state: ObjectConfig<StateConfig>,
+}
+
 /// The modes of the fixture module, as Go constants.
+///
+/// A constant root: it gets typed Go constants, not a view, and lives in no
+/// shared memory; the configuration holds a mode as a `u64`.
 #[repr(u64)]
 pub enum FixtureMode {
     Pass = yanet_sdk_fixture::FIXTURE_MODE_PASS,
@@ -32,16 +51,7 @@ pub enum FixtureMode {
     Free = yanet_sdk_fixture::FIXTURE_MODE_FREE,
 }
 
-type LayoutRoots = (
-    Config,
-    TallyConfig,
-    RouteFib,
-    AssignConfig,
-    HostsConfig,
-    StashConfig,
-    ObjectConfig<StateConfig>,
-    FixtureMode,
-);
+type LayoutRoots = (ShmRoots, FixtureMode);
 
 fn main() {
     black_box(ptr::null::<LayoutRoots>());
