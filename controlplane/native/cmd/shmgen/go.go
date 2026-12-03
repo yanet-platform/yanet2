@@ -327,11 +327,7 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 		if field.Offset < cursor {
 			return fmt.Errorf("struct %s: field %s at %d overlaps the previous one ending at %d", name, field.Name, field.Offset, cursor)
 		}
-		fieldName := camel(field.Name)
-		if fieldName == "" {
-			fieldName = fmt.Sprintf("Anonymous%d", field.Offset)
-		}
-		fieldName = unique(used, fieldName)
+		fieldName := unique(used, viewFieldName(field.Name, field.Offset))
 		expression, err := m.expression(field.Type)
 		if err != nil {
 			return err

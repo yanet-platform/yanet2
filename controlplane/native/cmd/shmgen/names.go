@@ -20,6 +20,22 @@ func unique(used map[string]bool, name string) string {
 	return candidate
 }
 
+// viewFieldName returns the Go name of a structure's field before it is
+// made unique among the structure's fields: its name in Go case, and for
+// an unnamed member its offset.
+//
+// The emitter names the fields of a view by it, and a frontend names the
+// views of unnamed member types after the same fields, so both use it.
+func viewFieldName(name string, offset int64) string {
+	if field := camel(name); field != "" {
+		return field
+	}
+	return fmt.Sprintf("Anonymous%d", offset)
+}
+
+// camel joins the parts of a C or Rust name split at underscores, each
+// starting with an upper-case letter, and makes a name that starts with a
+// digit an identifier.
 func camel(name string) string {
 	var builder strings.Builder
 	for part := range strings.SplitSeq(name, "_") {

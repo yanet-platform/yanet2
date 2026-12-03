@@ -939,12 +939,33 @@ func Test_Shmgen_ReconcilesTypedefSources(t *testing.T) {
 	}
 }
 
-// Test_Shmgen_AnonymousUnion verifies that an unnamed union receives its
-// own view instead of colliding with the containing structure.
-func Test_Shmgen_AnonymousUnion(t *testing.T) {
-	options := fixtureOptions(t, buildFixture(t, "view.c"))
-	require.NoError(t, run(options, []string{"fixture_anonymous_union"}))
-	source, err := os.ReadFile(options.Output)
-	require.NoError(t, err)
-	require.Regexp(t, `Anonymous8\s+FixtureAnonymousUnionAnonymous8`, string(source))
+// Test_Shmgen_AnonymousMembers verifies that each unnamed type a member
+// holds gets a view named after the member's field, as the field is named
+// in its structure's view, so two members never share one view.
+func Test_Shmgen_AnonymousMembers(t *testing.T) {
+	binary := buildFixture(t, "view.c")
+	cases := []struct {
+		name     string
+		root     string
+		patterns []string
+	}{
+		{"unnamed union", "fixture_anonymous_union", []string{`Anonymous8\s+FixtureAnonymousUnionAnonymous8\n`}},
+		{"members of one go name", "fixture_alike_members", []string{
+			`AB\s+FixtureAlikeMembersAB\n`,
+			`AB2\s+FixtureAlikeMembersAB2\n`,
+			`type FixtureAlikeMembersAB struct {\n\s+X\s+uint32\n`,
+			`type FixtureAlikeMembersAB2 struct {\n\s+Y\s+uint64\n`,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, binary)
+			require.NoError(t, run(options, []string{tc.root}))
+			source, err := os.ReadFile(options.Output)
+			require.NoError(t, err)
+			for _, pattern := range tc.patterns {
+				require.Regexp(t, pattern, string(source))
+			}
+		})
+	}
 }

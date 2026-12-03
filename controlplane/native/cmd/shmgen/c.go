@@ -534,6 +534,7 @@ func (m *cFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		}
 	}
 	if len(m.conflicts) > 0 {
+		slices.Sort(m.conflicts)
 		return nil, fmt.Errorf("types disagree between compilation units:\n%s", strings.Join(m.conflicts, "\n"))
 	}
 	if err := m.checkKeys(); err != nil {
@@ -679,9 +680,16 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 	}
 }
 
+// fields lowers the members of a structure whose view is named context.
+//
+// The view of an unnamed type a member holds is named after the member's
+// field in the structure's view, so the names the emitter gives the fields
+// are replayed in their order: bit-field runs, pointers and members alike,
+// flexible arrays aside, as the emitter names those apart.
 func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageField, error) {
 	var result []storageField
 	cursor := int64(0)
+	used := map[string]bool{}
 	for idx := 0; idx < len(typ.Field); idx++ {
 		field := typ.Field[idx]
 		if field.BitSize != 0 {
@@ -699,7 +707,14 @@ func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageFiel
 			}
 			start := max(first/8, cursor)
 			size := (last+7)/8 - start
-			result = append(result, storageField{Name: fmt.Sprintf("Bits%d", start), Offset: start, Type: &bytesType{memoryLayout{Size: size}}, Comment: "bit-fields " + strings.Join(names, ", ")})
+			name := fmt.Sprintf("Bits%d", start)
+			unique(used, viewFieldName(name, start))
+			result = append(result, storageField{
+				Name:    name,
+				Offset:  start,
+				Type:    &bytesType{memoryLayout{Size: size}},
+				Comment: "bit-fields " + strings.Join(names, ", "),
+			})
 			cursor = start + size
 			continue
 		}
@@ -717,11 +732,16 @@ func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageFiel
 				return nil, fmt.Errorf("struct %s: field %s is a flexible array but -relative requires a pointer to 8-byte pointers", typ.StructName, field.Name)
 			}
 			value.Flexible = true
+			// One named local holds the absolute pointers only the dataplane
+			// fills and follows: it gets no accessor, so its element type is
+			// not lowered, and types only the dataplane uses get no view.
 			if local {
 				if !m.isPointer(array.Type) {
 					return nil, fmt.Errorf("struct %s: field %s is local but no flexible array of 8-byte pointers", typ.StructName, field.Name)
 				}
 				value.Hidden = true
+				result = append(result, value)
+				continue
 			}
 			element, err := m.lower(array.Type, context+camel(field.Name)+"Element")
 			if err != nil {
@@ -729,6 +749,7 @@ func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageFiel
 			}
 			value.Type = element
 		} else if local || relative || strings.HasPrefix(field.Name, "abs_") {
+			unique(used, viewFieldName(field.Name, field.ByteOffset))
 			pointer, ok := m.resolved(field.Type).(*dwarf.PtrType)
 			if !ok || m.size(field.Type) != 8 {
 				return nil, fmt.Errorf("struct %s: field %s is local or relative but no 8-byte pointer", typ.StructName, field.Name)
@@ -741,10 +762,7 @@ func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageFiel
 				value.Type = &relativePointer{memoryLayout: memoryLayout{Size: 8}, Target: value.Type}
 			}
 		} else {
-			fieldName := camel(field.Name)
-			if fieldName == "" {
-				fieldName = fmt.Sprintf("Anonymous%d", field.ByteOffset)
-			}
+			fieldName := unique(used, viewFieldName(field.Name, field.ByteOffset))
 			lowered, err := m.lower(field.Type, context+fieldName)
 			if err != nil {
 				return nil, err
