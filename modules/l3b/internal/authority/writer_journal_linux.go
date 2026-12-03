@@ -1699,7 +1699,8 @@ go_journal_module_config_effect(
 	    export_bytes == 0 || link_name == NULL ||
 	    !l3b_accepted_name_valid(link_name) || link_incarnation == 0 ||
 	    record->reserved_count != 1 || record->dependency_count != 1 ||
-	    !l3b_mutation_ref_equal(added->record, record->refs[0])) {
+	    !l3b_mutation_ref_equal(added->record, record->refs[0]) ||
+	    added->record.identity != record->target_identity) {
 		return false;
 	}
 	// The candidate keeps the other sections byte for byte and advances only
@@ -1926,6 +1927,14 @@ go_journal_accept(
 			l3b_root_guard_release(guard);
 
 			return 0;
+		}
+		// A module config create is proved only against the exact live guarded
+		// predecessor. A root that has moved on leaves the acceptance
+		// unproved, which is unavailable rather than a known refusal.
+		if (permit_kind == 3u && !unaccepted) {
+			l3b_root_guard_release(guard);
+
+			return 2;
 		}
 		name.length = (uint8_t)permit_name_bytes;
 		memcpy(name.bytes, permit_name, (size_t)permit_name_bytes);

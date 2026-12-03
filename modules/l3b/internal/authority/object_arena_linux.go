@@ -3443,7 +3443,9 @@ func (m *InstanceParticipant) ReadAcceptedModuleConfig(
 
 		return true
 	}) || status == C.GO_MODULE_CONFIG_UNAVAILABLE {
-		return AcceptedModuleConfig{}, false, ErrJournalRefused
+		// A read whose guard or epoch cannot be proved is unavailable, never a
+		// known refusal the caller may retry.
+		return AcceptedModuleConfig{}, false, ErrJournalUnavailable
 	}
 	if status == C.GO_MODULE_CONFIG_ABSENT {
 		return AcceptedModuleConfig{}, false, nil

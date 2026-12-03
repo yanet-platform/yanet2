@@ -802,9 +802,11 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	// unavailability without a retry, never a known refusal.
 	read, found, err := m.participant.ReadAcceptedModuleConfig(epoch, name)
 	if err != nil {
+		// The read is not the write's refusal: only the unavailable sentinel
+		// crosses this boundary, and the read error stays diagnostic text.
 		return l3bpb.AcceptedVersion{}, fmt.Errorf(
-			"the accepted module config cannot be read back: %w",
-			errors.Join(authority.ErrJournalUnavailable, err),
+			"the accepted module config cannot be read back: %v: %w",
+			err, authority.ErrJournalUnavailable,
 		)
 	}
 	if !found {

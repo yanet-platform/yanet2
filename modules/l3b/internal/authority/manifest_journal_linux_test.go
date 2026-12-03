@@ -644,15 +644,15 @@ func moduleEffectLaunch(
 	t.Helper()
 	capacity := authority.Block12Capacity{
 		Permits:           8,
-		MutationSlots:     12,
-		TargetHeads:       12,
+		MutationSlots:     13,
+		TargetHeads:       13,
 		HealthAssignments: 2,
 		HealthStreams:     1,
 		HealthCheckers:    2,
 		HealthOutcomes:    2,
 		HealthObligations: 1,
 	}
-	receipts := authority.Block11Capacity{MutationSlots: 12, EpochRecoveries: 2}
+	receipts := authority.Block11Capacity{MutationSlots: 13, EpochRecoveries: 2}
 	receiptBytes, ok := authority.Block11Bytes(receipts)
 	require.True(t, ok)
 	writerBytes, ok := authority.Block12Bytes(capacity)
@@ -665,9 +665,9 @@ func moduleEffectLaunch(
 	blocks[authority.PublisherV2ReceiptBlock] = receiptBytes
 	blocks[authority.PublisherV2WriterBlock] = writerBytes
 	blocks[authority.PublisherV2ReadyBlock] = authority.PublisherV2RosterBytes(1)
-	// One 312-byte staged record per case: the arena header plus eleven
+	// One 312-byte staged record per case: the arena header plus twelve
 	// records the refusals never publish.
-	blocks[5] = 40 + 11*312
+	blocks[5] = 40 + 12*312
 	profile, err := authority.NewInstanceProfile(
 		29, 2, 1, authority.PublisherV2Blocks, blocks,
 	)
@@ -687,7 +687,8 @@ func moduleEffectLaunch(
 // The expiry cut writes the last clock boundary into an isolated grant after
 // preparation, with no runtime clock hook and no sleeps. A record that names a
 // predecessor the live root has left cannot prove its link there, so the
-// acceptance refuses without publishing. No normal stop is attempted on the
+// acceptance is unavailable rather than a known refusal, and publishes
+// nothing. No normal stop is attempted on the
 // D1-adopted unaccepted slots: go_journal_drop_all refuses them, so the
 // backing is simply retained and discarded with the launch.
 func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
@@ -836,6 +837,7 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		request *l3bpb.CreateModuleConfigRequest,
 		dependency []authority.AllocationRef,
 		stale bool,
+		wrongTarget bool,
 		cut func(),
 	) {
 		normalized, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
@@ -858,6 +860,12 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		staged, err := participant.StageModuleConfig(1, at, root, vs, config)
 		require.NoError(t, err)
 		require.Equal(t, uint64(312), staged.RecordBytes)
+		target := staged.Record.Identity
+		if wrongTarget {
+			// A mutually consistent journal/manifest/D1 target that is not the
+			// published role-5 row: D2 stays independently correct.
+			target ^= 1
+		}
 		composition := compose(staged.Record)
 		composition.Predecessor = predecessorRef
 		plan := planSnapshotRows(t, participant, operation, predecessorRef,
@@ -872,7 +880,7 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 			Publisher:   incarnation,
 			Epoch:       1,
 			RequestKind: authority.PublisherV2RequestKindCreateModuleConfig,
-			Target:      staged.Record.Identity,
+			Target:      target,
 			Predecessor: predecessorRef,
 			Candidate:   candidate,
 			Reserved:    reserved,
@@ -891,7 +899,7 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 			Epoch:         1,
 			Publisher:     incarnation,
 			RequestKind:   authority.PublisherV2RequestKindCreateModuleConfig,
-			Target:        staged.Record.Identity,
+			Target:        target,
 			Predecessor:   predecessorRef,
 			Candidate:     candidate,
 			Cohort:        cohort,
@@ -915,7 +923,15 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		}
 		before := image()
 		err = participant.JournalAcceptMutation(1, at, operation, normalized, result, &admission)
-		require.ErrorIs(t, err, authority.ErrJournalRefused, label)
+		if stale {
+			// The live root has moved past the recorded predecessor, so the
+			// acceptance is unproved rather than refused.
+			require.ErrorIs(t, err, authority.ErrJournalUnavailable, label)
+			require.NotErrorIs(t, err, authority.ErrJournalRefused, label)
+		} else {
+			require.ErrorIs(t, err, authority.ErrJournalRefused, label)
+			require.NotErrorIs(t, err, authority.ErrJournalUnavailable, label)
+		}
 		require.True(t, bytes.Equal(before, image()),
 			label+": the refusal itself changed nothing")
 		record, err := participant.JournalRecord(1, at)
@@ -942,10 +958,10 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 	// Another requested link: the request names an incarnation the sealed
 	// record's link does not carry.
 	refuse("another requested link", goodCompose, requestOf(otherLink, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// Another requested body: the request's export is not the record's body.
 	refuse("another requested body", goodCompose, requestOf(otherBody, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// Wrong section: the new row sits in the virtual-service segment.
 	wrongSectionCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
 		composition := goodCompose(record)
@@ -959,13 +975,13 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		return composition
 	}
 	refuse("row in the wrong section", wrongSectionCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// Wrong name: the candidate's new row is not the admitted name.
 	wrongNameCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
 		return withRow(base.Services, base.ServiceRevision, record, "cfgx")
 	}
 	refuse("row of another name", wrongNameCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// Wrong ref: the new row is not the reserved role-5 record.
 	wrongRefCompose := func(authority.AllocationRef) authority.AcceptedSnapshot {
 		composition := base
@@ -977,11 +993,16 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		return composition
 	}
 	refuse("row of another record", wrongRefCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Wrong target: the journal, manifest and D1 name a consistent target that
+	// is not the published role-5 row, while the reserved reference, candidate
+	// row and independent D2 token stay correct.
+	refuse("target of another identity", goodCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, true, nil)
 	// Wrong dependency: the list names a reference that is not the linked
 	// virtual service.
 	refuse("dependency of another reference", goodCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{{Location: 0x9100, Identity: 0x9101}}, false, nil)
+		[]authority.AllocationRef{{Location: 0x9100, Identity: 0x9101}}, false, false, nil)
 	// The candidate altered a prior row.
 	alteredRowCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
 		return withRow([]authority.SnapshotRow{{
@@ -990,27 +1011,27 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		}}, base.ServiceRevision, record, "cfg")
 	}
 	refuse("candidate altered a prior row", alteredRowCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// The candidate altered a prior revision.
 	alteredRevisionCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
 		return withRow(base.Services, base.ServiceRevision+1, record, "cfg")
 	}
 	refuse("candidate altered a prior revision", alteredRevisionCompose,
-		requestOf(config, moduleGrant), []authority.AllocationRef{vs}, false, nil)
+		requestOf(config, moduleGrant), []authority.AllocationRef{vs}, false, false, nil)
 	// A stale predecessor: the journal names the bootstrap, which the live
 	// root has left, so the link cannot be proved against the predecessor the
-	// record names and the create refuses without publishing.
+	// record names and the acceptance is unavailable without publishing.
 	staleCompose := goodCompose
 	refuse("stale predecessor", staleCompose, requestOf(config, moduleGrant),
-		[]authority.AllocationRef{vs}, true, nil)
+		[]authority.AllocationRef{vs}, true, false, nil)
 	// Wrong-kind grant bytes with the correct admission kind: the grant in the
 	// registry is of another kind, so the permit check refuses it.
 	refuse("grant of another kind", goodCompose, requestOf(config, serviceGrant),
-		[]authority.AllocationRef{vs}, false, nil)
+		[]authority.AllocationRef{vs}, false, false, nil)
 	// Expiry at the last clock boundary, cut after preparation on an isolated
 	// grant.
 	refuse("expired grant", goodCompose, requestOf(config, expiryGrant),
-		[]authority.AllocationRef{vs}, false, cutExpiry)
+		[]authority.AllocationRef{vs}, false, false, cutExpiry)
 
 	_, err = os.Stdout.WriteString(done)
 	require.NoError(t, err)

@@ -512,6 +512,12 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 
 		// Leave the slot before the owner closes the epoch.
 		reader.Leave()
+		// A read whose enrollment was released is unavailable, never a known
+		// refusal: the accepted write above must not become retryable through a
+		// read that can no longer be proved.
+		_, _, err = reader.ReadAcceptedModuleConfig(launch.Epoch, "cfg")
+		require.ErrorIs(t, err, authority.ErrJournalUnavailable)
+		require.NotErrorIs(t, err, authority.ErrJournalRefused)
 		require.NoError(t, reader.Close())
 		require.NoError(t, backing.Close())
 	})
