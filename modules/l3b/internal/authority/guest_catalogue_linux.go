@@ -11,7 +11,8 @@ import (
 	"runtime"
 )
 
-// PublishInitialCatalogue accepts only a fresh single-participant instance.
+// PublishInitialCatalogue accepts a fresh one- or two-participant instance:
+// a second participant has to be proven by the launch roster.
 // On failure discard the instance; never retry partial claims or recycle IDs.
 func (m *InstanceParticipant) PublishInitialCatalogue(slot uint32, epoch, incarnation uint64) (CatalogueHeader, error) {
 	s := m.state

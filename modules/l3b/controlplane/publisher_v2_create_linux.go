@@ -576,8 +576,8 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 		return accepted, errors.New("publisher_v2 authority has no epoch")
 	}
 	// The whole request envelope is validated before anything is observed:
-	// the direct create runs the same validator the routed create runs, so
-	// unknown outer fields cannot reach the digest and the sealed effect.
+	// the direct create runs the existing request validator, so unknown
+	// outer fields cannot reach the digest and the sealed effect.
 	if err := request.Validate(); err != nil {
 		return accepted, fmt.Errorf("invalid module config create: %w", err)
 	}

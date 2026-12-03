@@ -408,10 +408,12 @@ l3b_catalogue_initial_pair_matches(
 	       );
 }
 
-/* Publish one prepared Service and its VS from a protected empty catalogue.
+/* Stage one prepared Service and its VS from a protected empty catalogue.
  *
- * The sole preparing caller retains all claims and reserves other dependencies
- * before entry. Success is the acceptance CAS, not settlement or release.
+ * The sole preparing caller retains all claims and reserves other
+ * dependencies before entry. With publish set, success is the acceptance
+ * CAS; with publish clear the pair is only staged and publication remains
+ * a later step. Neither settlement nor release happens here.
  */
 static inline bool
 l3b_catalogue_stage_first_pair(

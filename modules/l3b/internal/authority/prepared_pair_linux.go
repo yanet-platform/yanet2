@@ -400,6 +400,7 @@ static bool accept_closed_domain(const struct l3b_instance_view *v,const struct 
 }
 
 // Only the first private pair is enumerable here. A second member, a detached
+// owner or a moved root makes this abort refuse.
 static bool settle_offered_abort(const struct l3b_instance_view *v,const struct l3b_instance_profile *p,const struct l3b_layout_extent *b,uint64_t epoch){
 	struct tuple_domain *d=domain(v,p,b);
 	if(!d || d->epoch!=epoch || __atomic_load_n(&d->owner,__ATOMIC_SEQ_CST)!=d->operation || v->authority->mutation.intent.operation!=d->operation || (v->authority->mutation.phase!=L3B_CATALOGUE_PREPARING && manifest_decision(v,p,b,epoch)!=L3B_INTENT_NOT_ACCEPTED))return false;
