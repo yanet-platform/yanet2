@@ -285,10 +285,12 @@ func (m *Generation) Functions() []Function {
 	return functions
 }
 
-// Pipelines copies every published pipeline in registry order.
+// Pipelines returns the pipelines the generation publishes, in registry
+// order, as cp_config_gen_get_pipeline reads them slot by slot (attach:
+// trust).
 //
-// The generation must remain pinned while copying. Pipelines no device
-// reaches are included, and each pipeline retains its function order.
+// A pipeline no device runs is reported too, and each one keeps the order
+// of its functions.
 func (m *Generation) Pipelines() []Pipeline {
 	if m.Gen == nil {
 		return nil

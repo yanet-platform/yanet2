@@ -2,7 +2,6 @@ package builtin
 
 import (
 	"context"
-	"errors"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -20,8 +19,9 @@ type Pipeline struct {
 	ynpb.UnimplementedPipelineServiceServer
 
 	instance *zone.Instance
-	updates  []cpconfig.UpdateOption
-	log      *zap.Logger
+	// options reach every update and delete the service runs.
+	options []cpconfig.UpdateOption
+	log     *zap.Logger
 }
 
 // PipelineOption configures the Pipeline constructor.
@@ -48,8 +48,8 @@ func WithPipelineLog(log *zap.Logger) PipelineOption {
 // WithPipelineDelivery supplies worker delivery for an externally driven
 // dataplane.
 func WithPipelineDelivery(deliver cpconfig.Deliver) PipelineOption {
-	return func(options *pipelineOptions) {
-		options.Deliver = deliver
+	return func(o *pipelineOptions) {
+		o.Deliver = deliver
 	}
 }
 
@@ -62,7 +62,7 @@ func NewPipeline(instance *zone.Instance, options ...PipelineOption) *Pipeline {
 
 	return &Pipeline{
 		instance: instance,
-		updates:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
+		options:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
 		log:      opts.Log,
 	}
 }
@@ -88,12 +88,10 @@ func (m *Pipeline) List(
 	ctx context.Context,
 	request *ynpb.ListPipelinesRequest,
 ) (*ynpb.ListPipelinesResponse, error) {
-	generation, err := m.instance.Pin()
+	pipelines, err := m.pipelines()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	pipelines := generation.Pipelines()
-	generation.Release()
 
 	response := &ynpb.ListPipelinesResponse{
 		Ids: make([]*commonpb.PipelineId, len(pipelines)),
@@ -113,12 +111,10 @@ func (m *Pipeline) Get(
 	request *ynpb.GetPipelineRequest,
 ) (*ynpb.GetPipelineResponse, error) {
 	reqId := request.GetId()
-	generation, err := m.instance.Pin()
+	pipelines, err := m.pipelines()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	pipelines := generation.Pipelines()
-	generation.Release()
 	for _, pipeline := range pipelines {
 		if reqId.Name == pipeline.Name {
 			respFunctions := make([]*commonpb.FunctionId, len(pipeline.Functions))
@@ -160,15 +156,8 @@ func (m *Pipeline) Update(
 		pipeline.Functions[idx] = reqFunctionId.Name
 	}
 
-	if err := cpconfig.UpdatePipelines(m.instance, []cpconfig.PipelineConfig{pipeline}, m.updates...); err != nil {
-		if errors.Is(err, cpconfig.ErrRepeated) ||
-			errors.Is(err, cpconfig.ErrMissingModule) ||
-			errors.Is(err, cpconfig.ErrMissingFunction) ||
-			errors.Is(err, cpconfig.ErrMissingPipeline) ||
-			errors.Is(err, cpconfig.ErrMissingObject) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.UpdatePipelines(m.instance, []cpconfig.PipelineConfig{pipeline}, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.UpdatePipelineResponse{}, nil
@@ -182,20 +171,19 @@ func (m *Pipeline) Delete(
 	reqId := request.GetId()
 	pipelineName := reqId.Name
 
-	if err := cpconfig.DeletePipeline(m.instance, pipelineName, m.updates...); err != nil {
-		switch {
-		case errors.Is(err, cpconfig.ErrNotFound):
-			return nil, status.Error(codes.NotFound, err.Error())
-		case errors.Is(err, cpconfig.ErrRepeated) ||
-			errors.Is(err, cpconfig.ErrMissingModule) ||
-			errors.Is(err, cpconfig.ErrMissingFunction) ||
-			errors.Is(err, cpconfig.ErrMissingPipeline) ||
-			errors.Is(err, cpconfig.ErrMissingObject):
-			// The live configuration still runs the pipeline.
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.DeletePipeline(m.instance, pipelineName, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.DeletePipelineResponse{}, nil
+}
+
+// pipelines returns the pipelines the dataplane publishes now.
+func (m *Pipeline) pipelines() ([]zone.Pipeline, error) {
+	generation, err := m.instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer generation.Release()
+	return generation.Pipelines(), nil
 }

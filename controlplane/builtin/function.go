@@ -9,7 +9,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -20,8 +22,9 @@ type Function struct {
 	ynpb.UnimplementedFunctionServiceServer
 
 	instance *zone.Instance
-	updates  []cpconfig.UpdateOption
-	log      *zap.Logger
+	// options reach every update and delete the service runs.
+	options []cpconfig.UpdateOption
+	log     *zap.Logger
 }
 
 // FunctionOption configures the Function constructor.
@@ -48,8 +51,8 @@ func WithFunctionLog(log *zap.Logger) FunctionOption {
 // WithFunctionDelivery supplies worker delivery for an externally driven
 // dataplane.
 func WithFunctionDelivery(deliver cpconfig.Deliver) FunctionOption {
-	return func(options *functionOptions) {
-		options.Deliver = deliver
+	return func(o *functionOptions) {
+		o.Deliver = deliver
 	}
 }
 
@@ -62,7 +65,7 @@ func NewFunction(instance *zone.Instance, options ...FunctionOption) *Function {
 
 	return &Function{
 		instance: instance,
-		updates:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
+		options:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
 		log:      opts.Log,
 	}
 }
@@ -88,12 +91,10 @@ func (m *Function) List(
 	ctx context.Context,
 	request *ynpb.ListFunctionsRequest,
 ) (*ynpb.ListFunctionsResponse, error) {
-	generation, err := m.instance.Pin()
+	functions, err := m.functions()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	functions := generation.Functions()
-	generation.Release()
 
 	response := &ynpb.ListFunctionsResponse{
 		Ids: make([]*commonpb.FunctionId, len(functions)),
@@ -113,12 +114,10 @@ func (m *Function) Get(
 	request *ynpb.GetFunctionRequest,
 ) (*ynpb.GetFunctionResponse, error) {
 	reqId := request.GetId()
-	generation, err := m.instance.Pin()
+	functions, err := m.functions()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	functions := generation.Functions()
-	generation.Release()
 	for _, function := range functions {
 		if reqId.Name == function.Name {
 			respChains := make([]*ynpb.FunctionChain, len(function.Chains))
@@ -189,15 +188,8 @@ func (m *Function) Update(
 		function.Chains = append(function.Chains, functionChain)
 	}
 
-	if err := cpconfig.UpdateFunctions(m.instance, []cpconfig.FunctionConfig{function}, m.updates...); err != nil {
-		if errors.Is(err, cpconfig.ErrRepeated) ||
-			errors.Is(err, cpconfig.ErrMissingModule) ||
-			errors.Is(err, cpconfig.ErrMissingFunction) ||
-			errors.Is(err, cpconfig.ErrMissingPipeline) ||
-			errors.Is(err, cpconfig.ErrMissingObject) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.UpdateFunctions(m.instance, []cpconfig.FunctionConfig{function}, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.UpdateFunctionResponse{}, nil
@@ -211,20 +203,42 @@ func (m *Function) Delete(
 	reqId := request.GetId()
 	functionName := reqId.Name
 
-	if err := cpconfig.DeleteFunction(m.instance, functionName, m.updates...); err != nil {
-		switch {
-		case errors.Is(err, cpconfig.ErrNotFound):
-			return nil, status.Error(codes.NotFound, err.Error())
-		case errors.Is(err, cpconfig.ErrRepeated) ||
-			errors.Is(err, cpconfig.ErrMissingModule) ||
-			errors.Is(err, cpconfig.ErrMissingFunction) ||
-			errors.Is(err, cpconfig.ErrMissingPipeline) ||
-			errors.Is(err, cpconfig.ErrMissingObject):
-			// The live configuration still runs the function.
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.DeleteFunction(m.instance, functionName, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.DeleteFunctionResponse{}, nil
+}
+
+// functions returns the functions the dataplane publishes now.
+func (m *Function) functions() ([]zone.Function, error) {
+	generation, err := m.instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer generation.Release()
+	return generation.Functions(), nil
+}
+
+// topologyError turns a failed function or pipeline publication into its
+// gRPC status.
+//
+// A name the published generation does not hold reports NotFound, a change
+// the live topology refuses, such as deleting what a device still reaches,
+// reports FailedPrecondition, and a generation the zone has no room for
+// reports ResourceExhausted.
+func topologyError(err error) error {
+	err = crud.NativeError(err)
+	code := codes.Internal
+	switch {
+	case errors.Is(err, cerrors.NotFound):
+		code = codes.NotFound
+	case errors.Is(err, cerrors.FailedPrecondition):
+		code = codes.FailedPrecondition
+	case errors.Is(err, cerrors.ResourceExhausted):
+		code = codes.ResourceExhausted
+	case errors.Is(err, cerrors.InvalidArgument):
+		code = codes.InvalidArgument
+	}
+	return status.Error(code, err.Error())
 }

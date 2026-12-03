@@ -80,14 +80,15 @@ func UpdateFunctions(instance *zone.Instance, functions []FunctionConfig, option
 	})
 }
 
-// DeleteFunction publishes a generation without the named function.
+// DeleteFunction publishes a generation without the named function, as
+// cp_config_delete_function does.
 //
-// Names too long for the shared field or containing a NUL are refused
-// before touching the instance.
-// An absent name is refused under the configuration lock before allocating
-// the copy. A function still reached by a device fails the contexts' build;
-// the prior generation remains published. Success waits for every worker
-// to acknowledge the new generation, without a timeout.
+// It returns once every worker runs the generation, with no timeout, as C
+// does. A name its field cannot hold whole is refused before the instance
+// is touched, and a name the published generation does not hold before
+// the copy, so a zone with no room left still reports it as not found. A
+// function a device still runs fails the contexts' build, and nothing is
+// published then.
 func DeleteFunction(instance *zone.Instance, name string, options ...UpdateOption) error {
 	if err := checkNames("function", nameField{"name", name, len(layout.CpFunction{}.Name)}); err != nil {
 		return err

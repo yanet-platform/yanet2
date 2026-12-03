@@ -264,7 +264,7 @@ func Test_DeletePipeline_LiveRefusalPreservesGraph(t *testing.T) {
 // Later readers see recreation, and releasing pins reclaims their memory.
 func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 	memory := newPublishedFixture(t)
-	original := cpconfig.PipelineConfig{Name: "idle", Functions: []string{"absent", "drop"}}
+	original := idlePipeline()
 	require.NoError(t, updatePipelines(t, memory, original))
 	old, err := memory.Instance().Pin()
 	require.NoError(t, err)
@@ -296,11 +296,17 @@ func Test_DeletePipeline_PinnedReplacementDeleteRecreate(t *testing.T) {
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
+// idlePipeline returns a pipeline no device runs, its first function one
+// the generation does not publish.
+func idlePipeline() cpconfig.PipelineConfig {
+	return cpconfig.PipelineConfig{Name: "idle", Functions: []string{"absent", "drop"}}
+}
+
 // newIdlePipelineFixture returns a live topology plus a disconnected entry.
 func newIdlePipelineFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newPublishedFixture(t)
-	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "idle", Functions: []string{"absent", "drop"}}))
+	require.NoError(t, updatePipelines(t, memory, idlePipeline()))
 	return memory
 }
 

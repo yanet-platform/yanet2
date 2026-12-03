@@ -410,14 +410,17 @@ func Test_DeleteFunction_LiveRefusalPreservesGraph(t *testing.T) {
 // Later readers see recreation, and releasing pins reclaims their memory.
 func Test_DeleteFunction_PinnedReplacementDeleteRecreate(t *testing.T) {
 	memory := newPublishedFixture(t)
-	original := cpconfig.FunctionConfig{Name: "idle", Chains: []cpconfig.FunctionChainConfig{chainOf("spare", 3, "absent")}}
+	original := idleFunction()
 	require.NoError(t, updateFunctions(t, memory, original))
 	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "idle", Functions: []string{"idle"}}))
 	old, err := memory.Instance().Pin()
 	require.NoError(t, err)
 	defer old.Release()
 	originalSnapshot := old.Functions()
-	replacement := cpconfig.FunctionConfig{Name: "idle", Chains: []cpconfig.FunctionChainConfig{chainOf("new", 7, "missing")}}
+	replacement := cpconfig.FunctionConfig{
+		Name:   "idle",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("new", 7, "missing")},
+	}
 	require.NoError(t, updateFunctions(t, memory, replacement))
 	middle, err := memory.Instance().Pin()
 	require.NoError(t, err)
@@ -443,11 +446,20 @@ func Test_DeleteFunction_PinnedReplacementDeleteRecreate(t *testing.T) {
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
 }
 
+// idleFunction returns a function no device runs, its one chain running
+// a module the generation does not publish.
+func idleFunction() cpconfig.FunctionConfig {
+	return cpconfig.FunctionConfig{
+		Name:   "idle",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("spare", 3, "absent")},
+	}
+}
+
 // newIdleFunctionFixture returns a live topology plus a disconnected entry.
 func newIdleFunctionFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newPublishedFixture(t)
-	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{Name: "idle", Chains: []cpconfig.FunctionChainConfig{chainOf("spare", 3, "absent")}}))
+	require.NoError(t, updateFunctions(t, memory, idleFunction()))
 	return memory
 }
 

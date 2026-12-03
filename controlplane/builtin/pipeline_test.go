@@ -2,27 +2,19 @@ package builtin_test
 
 import (
 	"fmt"
-	"net"
 	"testing"
 
-	"github.com/c2h5oh/datasize"
-	"github.com/gopacket/gopacket"
-	"github.com/gopacket/gopacket/layers"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // pipelineDefinition returns an idle pipeline with ordered function names.
@@ -33,101 +25,135 @@ func pipelineDefinition(name string) *ynpb.Pipeline {
 	}
 }
 
-// Test_Pipeline_Roundtrip_OrderedIdleDefinitions verifies ordered RPC
-// roundtrips and validation before publication.
-//
-// Replacement, deletion and recreation preserve idle definitions; reads
-// release their pins, and malformed requests are refused.
-func Test_Pipeline_Roundtrip_OrderedIdleDefinitions(t *testing.T) {
+// Test_Pipeline_UpdateGet_Roundtrip verifies that a pipeline reads back as
+// written, its functions in order, including a replacement with no
+// functions, and that no read keeps a generation pinned.
+func Test_Pipeline_UpdateGet_Roundtrip(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
-	response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.ListPipelinesResponse, error) {
-		return client.List(t.Context(), &ynpb.ListPipelinesRequest{})
-	})
-	require.NoError(t, err)
-	require.Empty(t, response.GetIds())
 
-	for _, name := range []string{"first", "middle", "last"} {
-		definition := pipelineDefinition(name)
+	for _, definition := range []*ynpb.Pipeline{
+		pipelineDefinition("idle"),
+		{Id: &commonpb.PipelineId{Name: "idle"}},
+	} {
 		_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: definition})
 		require.NoError(t, err)
 		got, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetPipelineResponse, error) {
 			return client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: definition.Id})
 		})
 		require.NoError(t, err)
-		require.True(t, proto.Equal(definition, got.GetPipeline()))
+		require.Empty(t, cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()))
 	}
-	_, err = client.Update(t.Context(), &ynpb.UpdatePipelineRequest{
-		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "first"}},
-	})
-	require.NoError(t, err)
-	got, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetPipelineResponse, error) {
-		return client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: &commonpb.PipelineId{Name: "first"}})
-	})
-	require.NoError(t, err)
-	require.True(t, proto.Equal(&ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "first"}}, got.GetPipeline()))
+	require.Empty(t, dataplane.Instance().Agents())
+}
 
-	_, err = client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "middle"}})
+// Test_Pipeline_List_ReusesDeletedSlot verifies that pipelines are listed in
+// registry order, a pipeline created after a delete taking the freed slot.
+func Test_Pipeline_List_ReusesDeletedSlot(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	listNames := func() []string {
+		response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.ListPipelinesResponse, error) {
+			return client.List(t.Context(), &ynpb.ListPipelinesRequest{})
+		})
+		require.NoError(t, err)
+		var names []string
+		for _, id := range response.GetIds() {
+			names = append(names, id.GetName())
+		}
+		return names
+	}
+
+	require.Empty(t, listNames())
+	for _, name := range []string{"first", "middle", "last"} {
+		_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition(name)})
+		require.NoError(t, err)
+	}
+	_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "middle"}})
 	require.NoError(t, err)
 	_, err = client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition("recreated")})
 	require.NoError(t, err)
-	response, err = requireReadReleasesPin(t, dataplane, func() (*ynpb.ListPipelinesResponse, error) {
-		return client.List(t.Context(), &ynpb.ListPipelinesRequest{})
-	})
-	require.NoError(t, err)
-	var names []string
-	for _, id := range response.GetIds() {
-		names = append(names, id.GetName())
-	}
-	require.Equal(t, []string{"first", "recreated", "last"}, names)
+	require.Equal(t, []string{"first", "recreated", "last"}, listNames())
+}
 
-	for _, tc := range []struct {
+// Test_Pipeline_Refusals_Statuses verifies that an absent name reports
+// NotFound and a malformed request InvalidArgument.
+func Test_Pipeline_Refusals_Statuses(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	absent := &commonpb.PipelineId{Name: "absent"}
+	cases := []struct {
 		name string
-		call func(t *testing.T) error
+		call func() error
 		want codes.Code
 	}{
-		{"absent get", func(t *testing.T) error {
-			_, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetPipelineResponse, error) {
-				return client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: &commonpb.PipelineId{Name: "absent"}})
-			})
-			return err
-		}, codes.NotFound},
-		{"absent delete", func(t *testing.T) error {
-			_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "absent"}})
-			return err
-		}, codes.NotFound},
-		{"missing update payload", func(t *testing.T) error {
-			_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{})
-			return err
-		}, codes.InvalidArgument},
-		{"missing get identity", func(t *testing.T) error {
-			_, err := client.Get(t.Context(), &ynpb.GetPipelineRequest{})
-			return err
-		}, codes.InvalidArgument},
-		{"missing delete identity", func(t *testing.T) error {
-			_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{})
-			return err
-		}, codes.InvalidArgument},
-	} {
+		{
+			name: "absent get",
+			call: func() error {
+				_, err := client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: absent})
+				return err
+			},
+			want: codes.NotFound,
+		},
+		{
+			name: "absent delete",
+			call: func() error {
+				_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: absent})
+				return err
+			},
+			want: codes.NotFound,
+		},
+		{
+			name: "missing update payload",
+			call: func() error {
+				_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "missing get identity",
+			call: func() error {
+				_, err := client.Get(t.Context(), &ynpb.GetPipelineRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "missing delete identity",
+			call: func() error {
+				_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, status.Code(tc.call(t)))
+			require.Equal(t, tc.want, status.Code(tc.call()))
 		})
 	}
-	require.Empty(t, dataplane.Instance().Agents())
 }
 
 // Test_Pipeline_UpdateAndDelete_Concurrent verifies that concurrent writers
 // and readers preserve complete definitions without reserving agents.
 func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
+	const callers = 8
+	const rounds = 32
+
 	dataplane := newTopologyDataplane(t)
 	service := builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver))
+
+	// Callers open their windows together and then repeat the round, so
+	// publications that are not serialized overlap within a single run.
 	gate := make(chan struct{})
+
 	group, ctx := errgroup.WithContext(t.Context())
-	for caller := range 8 {
+	for caller := range callers {
 		group.Go(func() error {
 			definition := pipelineDefinition(fmt.Sprintf("entry%d", caller))
 			<-gate
-			for range 32 {
+			for range rounds {
 				if _, err := service.Update(ctx, &ynpb.UpdatePipelineRequest{Pipeline: definition}); err != nil {
 					return err
 				}
@@ -135,8 +161,8 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if !proto.Equal(definition, got.GetPipeline()) {
-					return fmt.Errorf("incomplete definition for %q", definition.Id.Name)
+				if diff := cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()); diff != "" {
+					return fmt.Errorf("incomplete definition for %q: %s", definition.Id.Name, diff)
 				}
 				if _, err := service.List(ctx, &ynpb.ListPipelinesRequest{}); err != nil {
 					return err
@@ -150,16 +176,19 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 	}
 	close(gate)
 	require.NoError(t, group.Wait())
+
 	response, err := service.List(t.Context(), &ynpb.ListPipelinesRequest{})
 	require.NoError(t, err)
 	require.Empty(t, response.GetIds())
 	require.Empty(t, dataplane.Instance().Agents())
 }
 
-// Test_Pipeline_Exhaustion_StatusesWithoutAgents verifies that missing deletes
-// remain NotFound under exhaustion and other mutation failures stay Internal.
+// Test_Pipeline_Exhaustion_StatusesWithoutAgents verifies that a delete of an
+// absent name reports NotFound in a zone with no room left, while an update
+// or delete the zone has no room for reports ResourceExhausted.
 //
-// Successful and failed calls reserve no service agent or arena.
+// Neither publishes anything nor reserves a service agent, and the pipeline
+// published before keeps reading back.
 func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	instance := dataplane.Instance()
@@ -171,140 +200,47 @@ func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 	published := instance.Cp.CpConfigGen.Get()
 	restore := nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator)
 	defer restore()
-	for _, tc := range []struct {
+
+	cases := []struct {
 		name string
 		call func() error
 		want codes.Code
 	}{
-		{"missing delete before allocation", func() error {
-			_, err := service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "absent"}})
-			return err
-		}, codes.NotFound},
-		{"update allocation failure", func() error {
-			_, err := service.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition("new")})
-			return err
-		}, codes.Internal},
-		{"delete allocation failure", func() error {
-			_, err := service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: definition.Id})
-			return err
-		}, codes.Internal},
-	} {
+		{
+			name: "absent delete",
+			call: func() error {
+				_, err := service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "absent"}})
+				return err
+			},
+			want: codes.NotFound,
+		},
+		{
+			name: "update without room",
+			call: func() error {
+				_, err := service.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition("new")})
+				return err
+			},
+			want: codes.ResourceExhausted,
+		},
+		{
+			name: "delete without room",
+			call: func() error {
+				_, err := service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: definition.Id})
+				return err
+			},
+			want: codes.ResourceExhausted,
+		},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, status.Code(tc.call()))
 			require.Same(t, published, instance.Cp.CpConfigGen.Get())
 			require.Empty(t, instance.Agents())
-			require.True(t, agentRegistry == instance.Cp.AgentRegistry.Get())
+			require.Same(t, agentRegistry, instance.Cp.AgentRegistry.Get())
 			got, err := service.Get(t.Context(), &ynpb.GetPipelineRequest{Id: definition.Id})
 			require.NoError(t, err)
-			require.True(t, proto.Equal(definition, got.GetPipeline()))
+			require.Empty(t, cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()))
 		})
-	}
-}
-
-// serviceTopology holds services whose published input forwards to port1.
-type serviceTopology struct {
-	Dataplane *nativetest.Dataplane
-	Function  *builtin.Function
-	Pipeline  *builtin.Pipeline
-}
-
-// newServiceTopology publishes both topology levels through their services.
-func newServiceTopology(t *testing.T) *serviceTopology {
-	t.Helper()
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
-		Devices:     []string{"port0", "port1"},
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
-	})
-	instance := dataplane.Instance()
-	owner, err := agent.Attach(instance, "forward-owner", uint64(32*datasize.MB))
-	require.NoError(t, err)
-	module, err := forwardshm.NewConfig(owner, "forward", []forwardshm.ForwardRule{{
-		Target: "port1", Mode: forwardshm.ModeOut, Counter: "forwarded",
-	}})
-	require.NoError(t, err)
-	deliver := cpconfig.WithDelivery(dataplane.Deliver)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
-	functions := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
-	pipelines := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
-	_, err = functions.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: forwardingFunction()})
-	require.NoError(t, err)
-	for _, pipeline := range []*ynpb.Pipeline{
-		{Id: &commonpb.PipelineId{Name: "live"}, Functions: []*commonpb.FunctionId{{Name: "live"}}},
-		{Id: &commonpb.PipelineId{Name: "empty"}},
-		{Id: &commonpb.PipelineId{Name: "empty_output"}},
-	} {
-		_, err := pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
-		require.NoError(t, err)
-	}
-	var devices []*layout.CpDevice
-	for _, name := range []string{"port0", "port1"} {
-		input := "empty"
-		if name == "port0" {
-			input = "live"
-		}
-		device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
-			Name:   name,
-			Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "empty_output", Weight: 1}},
-		})
-		require.NoError(t, err)
-		devices = append(devices, device)
-	}
-	require.NoError(t, cpconfig.UpdateDevices(instance, devices, deliver))
-	return &serviceTopology{Dataplane: dataplane, Function: functions, Pipeline: pipelines}
-}
-
-// forwardingFunction returns one weighted chain forwarding through the module.
-func forwardingFunction() *ynpb.Function {
-	return &ynpb.Function{
-		Id: &commonpb.FunctionId{Name: "live"},
-		Chains: []*ynpb.FunctionChain{{Weight: 1, Chain: &ynpb.Chain{
-			Name: "forward", Modules: []*commonpb.ModuleId{{Type: "forward", Name: "forward"}},
-		}}},
-	}
-}
-
-// requireForwarding checks packet delivery and cumulative topology counters.
-func requireForwarding(t *testing.T, topology *serviceTopology, packets uint64) {
-	t.Helper()
-	buffer := gopacket.NewSerializeBuffer()
-	require.NoError(t, gopacket.SerializeLayers(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
-		&layers.Ethernet{
-			SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2},
-			EthernetType: layers.EthernetTypeIPv4,
-		},
-		&layers.IPv4{
-			Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4,
-			SrcIP: net.IPv4(192, 0, 2, 1), DstIP: net.IPv4(198, 51, 100, 1),
-		},
-		&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)},
-	))
-	frame := buffer.Bytes()
-	result, err := topology.Dataplane.Round(0, 0, frame)
-	require.NoError(t, err)
-	require.Empty(t, result.Drop)
-	require.Equal(t, [][]byte{frame}, result.Output)
-	generation, err := topology.Dataplane.Instance().Pin()
-	require.NoError(t, err)
-	defer generation.Release()
-	for _, kind := range []string{"function", "pipeline"} {
-		groups, err := generation.Counters([]zone.CounterTag{
-			{Key: "kind", Value: kind}, {Key: kind, Value: "live"},
-		})
-		require.NoError(t, err)
-		var total uint64
-		for _, group := range groups {
-			for _, counter := range group.Counters {
-				if counter.Name == "input" {
-					for _, values := range counter.Values {
-						total += values[0]
-					}
-				}
-			}
-		}
-		require.Equal(t, packets, total, "%s input counter continues", kind)
 	}
 }
 
@@ -320,6 +256,7 @@ func Test_Pipeline_LiveTopology_PreservesForwarding(t *testing.T) {
 	require.NoError(t, err)
 	agents := topology.Dataplane.Instance().Agents()
 	requireForwarding(t, topology, 1)
+
 	replacement := &ynpb.Pipeline{
 		Id:        &commonpb.PipelineId{Name: "live"},
 		Functions: []*commonpb.FunctionId{{Name: "live"}, {Name: "second"}},
@@ -328,16 +265,20 @@ func Test_Pipeline_LiveTopology_PreservesForwarding(t *testing.T) {
 	require.NoError(t, err)
 	response, err := topology.Pipeline.Get(t.Context(), &ynpb.GetPipelineRequest{Id: replacement.Id})
 	require.NoError(t, err)
-	require.True(t, proto.Equal(replacement, response.GetPipeline()))
+	require.Empty(t, cmp.Diff(replacement, response.GetPipeline(), protocmp.Transform()))
 	requireForwarding(t, topology, 2)
+
 	published := topology.Dataplane.Instance().Cp.CpConfigGen.Get()
-	_, err = topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: &ynpb.Pipeline{
-		Id: &commonpb.PipelineId{Name: "live"}, Functions: []*commonpb.FunctionId{{Name: "absent"}},
-	}})
+	missing := &ynpb.Pipeline{
+		Id:        replacement.Id,
+		Functions: []*commonpb.FunctionId{{Name: "absent"}},
+	}
+	_, err = topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: missing})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 3)
-	_, err = topology.Pipeline.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "live"}})
+
+	_, err = topology.Pipeline.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: replacement.Id})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 4)
