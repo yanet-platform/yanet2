@@ -71,11 +71,10 @@ func configOf(module *layout.CpModule) *layout.PdumpModuleConfig {
 	return (*layout.PdumpModuleConfig)(unsafe.Pointer(module))
 }
 
-// captureConfig returns a configuration of the accepting program and the
-// text "ip" capturing input into the ring "capture-ring".
+// captureConfig returns a configuration of the accepting program
+// capturing input into the ring "capture-ring".
 func captureConfig() pdumpshm.Config {
 	return pdumpshm.Config{
-		Filter:  "ip",
 		Program: acceptAll,
 		Mode:    pdumpshm.DefaultMode,
 		Ring:    "capture-ring",
@@ -106,17 +105,6 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 	require.Zero(t, owner.Agent.LoadedEntityCount, "the agent's holds")
 }
 
-// filterText returns the NUL-terminated text a configuration stores, its
-// terminator included.
-func filterText(config *layout.PdumpModuleConfig) []byte {
-	text := config.Filter.Get()
-	length := 0
-	for *(*byte)(unsafe.Add(unsafe.Pointer(text), length)) != 0 {
-		length++
-	}
-	return unsafe.Slice(text, length+1)
-}
-
 // program returns the instructions a configuration stores.
 func program(config *layout.PdumpModuleConfig) []uint64 {
 	return unsafe.Slice((*uint64)(unsafe.Pointer(config.FilterIns.Get())), config.FilterInsCount)
@@ -124,9 +112,8 @@ func program(config *layout.PdumpModuleConfig) []uint64 {
 
 // Test_NewConfig_StoresCapture verifies that a configuration holds the
 // capture's mode, its snapshot length, zero selecting the largest packet,
-// the program word for word, the filter's text NUL-terminated and the link
-// to its ring, charging the configuration, the program and the text to the
-// agent.
+// the program word for word and the link to its ring, charging the
+// configuration and the program to the agent.
 func Test_NewConfig_StoresCapture(t *testing.T) {
 	long := make([]uint64, 4096)
 	for idx := range long {
@@ -134,23 +121,22 @@ func Test_NewConfig_StoresCapture(t *testing.T) {
 	}
 	cases := []struct {
 		name        string
-		filter      string
 		program     []uint64
 		mode        uint32
 		snaplen     uint32
 		wantSnaplen uint32
 	}{
-		{name: "input with the default snapshot", filter: "", program: acceptAll, mode: 1, snaplen: 0, wantSnaplen: pdumpshm.DefaultSnaplen},
-		{name: "drops with a short snapshot", filter: "ip", program: acceptAll, mode: 2, snaplen: 64, wantSnaplen: 64},
-		{name: "both queues with the largest snapshot", filter: "tcp port 80", program: acceptAll, mode: 3, snaplen: pdumpshm.DefaultSnaplen, wantSnaplen: pdumpshm.DefaultSnaplen},
-		{name: "no queue", filter: "ip6", program: acceptAll, mode: 0, snaplen: 1, wantSnaplen: 1},
-		{name: "a long program", filter: strings.Repeat("ip or ", 100) + "ip", program: long, mode: 1, snaplen: 128, wantSnaplen: 128},
+		{name: "input with the default snapshot", program: acceptAll, mode: 1, snaplen: 0, wantSnaplen: pdumpshm.DefaultSnaplen},
+		{name: "drops with a short snapshot", program: acceptAll, mode: 2, snaplen: 64, wantSnaplen: 64},
+		{name: "both queues with the largest snapshot", program: acceptAll, mode: 3, snaplen: pdumpshm.DefaultSnaplen, wantSnaplen: pdumpshm.DefaultSnaplen},
+		{name: "no queue", program: acceptAll, mode: 0, snaplen: 1, wantSnaplen: 1},
+		{name: "a long program", program: long, mode: 1, snaplen: 128, wantSnaplen: 128},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := newOwner(0)
 			config := newConfig(t, owner, pdumpshm.Config{
-				Filter: tc.filter, Program: tc.program, Mode: tc.mode, Snaplen: tc.snaplen, Ring: "capture-ring",
+				Program: tc.program, Mode: tc.mode, Snaplen: tc.snaplen, Ring: "capture-ring",
 			})
 
 			module := &config.CpModule
@@ -159,16 +145,15 @@ func Test_NewConfig_StoresCapture(t *testing.T) {
 			require.Equal(t, layout.PdumpMode(tc.mode), config.Mode)
 			require.Equal(t, tc.wantSnaplen, config.Snaplen)
 			require.Equal(t, tc.program, program(config))
-			require.Equal(t, append([]byte(tc.filter), 0), filterText(config))
 			require.True(t, config.RateBucket.IsNil(), "no rate, no bucket")
 			links := unsafe.Slice(module.Objects.Get(), module.ObjectCount)
 			require.Less(t, config.RingLinkIdx, module.ObjectCount)
 			link := links[config.RingLinkIdx]
 			require.Equal(t, []string{pdumpshm.RingType, "capture-ring"}, []string{shm.String(link.Type[:]), shm.String(link.Name[:])})
 			require.Equal(t,
-				uint64(unsafe.Sizeof(*config))+8*uint64(len(tc.program))+uint64(len(tc.filter))+1,
+				uint64(unsafe.Sizeof(*config))+8*uint64(len(tc.program)),
 				held(&owner.Agent.MemoryContext),
-				"the agent holds the configuration, the program and the text",
+				"the agent holds the configuration and the program",
 			)
 		})
 	}
@@ -241,9 +226,9 @@ func Test_NewConfig_RateChargesBucketOnlyWhenSet(t *testing.T) {
 }
 
 // Test_NewConfig_RefusesBeforeAllocating verifies that a name, a ring, a
-// mode, a rate, a program or a filter text the configuration cannot take,
-// and a rate before any worker published the time, are refused with their
-// sentinel and leave the agent as it found it.
+// mode, a rate or a program the configuration cannot take, and a rate
+// before any worker published the time, are refused with their sentinel
+// and leave the agent as it found it.
 func Test_NewConfig_RefusesBeforeAllocating(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -259,7 +244,6 @@ func Test_NewConfig_RefusesBeforeAllocating(t *testing.T) {
 		{name: "rate above the maximum", module: "capture", now: 1, change: func(config *pdumpshm.Config) { config.RatePPS = pdumpshm.MaxRatePPS + 1 }, err: pdumpshm.ErrInvalidConfig},
 		{name: "largest rate", module: "capture", now: 1, change: func(config *pdumpshm.Config) { config.RatePPS = math.MaxUint64 }, err: pdumpshm.ErrInvalidConfig},
 		{name: "empty program", module: "capture", change: func(config *pdumpshm.Config) { config.Program = nil }, err: pdumpshm.ErrInvalidConfig},
-		{name: "filter text with a NUL", module: "capture", change: func(config *pdumpshm.Config) { config.Filter = "ip\x00tcp" }, err: pdumpshm.ErrInvalidConfig},
 		{name: "rate without the time", module: "capture", change: func(config *pdumpshm.Config) { config.RatePPS = 1000 }, err: pdumpshm.ErrNoTime},
 	}
 	for _, tc := range cases {

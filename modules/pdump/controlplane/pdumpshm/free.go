@@ -31,8 +31,8 @@ func configOf(module *layout.CpModule) *layout.PdumpModuleConfig {
 	return (*layout.PdumpModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
 }
 
-// destroy frees a pdump configuration's bucket, then its filter text, its
-// program, its header and its block.
+// destroy frees a pdump configuration's bucket, then its program, its
+// header and its block.
 //
 // Every free is safe on a part left zeroed, so a configuration whose build
 // failed part way takes the same walk.
@@ -42,21 +42,9 @@ func destroy(config *layout.PdumpModuleConfig) {
 	if bucket := config.RateBucket.Get(); bucket != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(bucket), bucketSize)
 	}
-	if text := config.Filter.Get(); text != nil {
-		shmalloc.ContextFree(context, unsafe.Pointer(text), textLen(text)+1)
-	}
 	if program := config.FilterIns.Get(); program != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(program), instructionSize*uintptr(config.FilterInsCount))
 	}
 	cpconfig.FiniModule(&config.CpModule)
 	shmalloc.ContextFree(context, unsafe.Pointer(config), configSize)
-}
-
-// textLen returns the length of a NUL-terminated text, as strlen does.
-func textLen(text *byte) uintptr {
-	length := uintptr(0)
-	for *(*byte)(unsafe.Add(unsafe.Pointer(text), length)) != 0 {
-		length++
-	}
-	return length
 }

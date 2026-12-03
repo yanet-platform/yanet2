@@ -65,7 +65,6 @@ func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
 	}
 
 	module, err := pdumpshm.NewConfig(m.agent, name, pdumpshm.Config{
-		Filter:  settings.Filter,
 		Program: program,
 		Mode:    settings.Mode,
 		Snaplen: settings.Snaplen,

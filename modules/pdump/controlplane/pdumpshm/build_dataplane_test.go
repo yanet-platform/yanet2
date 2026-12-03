@@ -85,7 +85,7 @@ func Test_NewConfig_CapturesThroughDataplane(t *testing.T) {
 				})
 				before = append(before, cpconfig.ChainModuleConfig{Type: "blackhole", Name: "sink"})
 			}
-			capture.Publish(pdumpshm.Config{Filter: "ip", Program: tc.program, Mode: tc.mode, Snaplen: 64, Ring: "capture-ring"}, before...)
+			capture.Publish(pdumpshm.Config{Program: tc.program, Mode: tc.mode, Snaplen: 64, Ring: "capture-ring"}, before...)
 			readers, err := ring.OpenReaders()
 			require.NoError(t, err)
 			frames := [][]byte{pdumptest.Frame(t, 100, 'a'), pdumptest.Frame(t, 60, 'b')}

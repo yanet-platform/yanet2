@@ -3,17 +3,15 @@
 // Package pdumpshm builds pdump module configurations in shared memory
 // without cgo.
 //
-// A configuration holds the module header, the compiled filter and its
-// text, the capture mode and snapshot length, the capture rate's token
-// bucket and the link to the ring it captures into. The bucket, the filter
-// and its text are charged to the agent's memory context, as the
-// configuration itself is.
+// A configuration holds the module header, the compiled filter, the
+// capture mode and snapshot length, the capture rate's token bucket and the
+// link to the ring it captures into. The bucket and the filter are charged
+// to the agent's memory context, as the configuration itself is.
 package pdumpshm
 
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -63,9 +61,6 @@ var (
 
 // Config is what a pdump configuration captures.
 type Config struct {
-	// Filter is the filter's text, kept for the readers of the
-	// configuration.
-	Filter string
 	// Program is the compiled and verified filter, one word per
 	// instruction in DPDK's encoding.
 	Program []uint64
@@ -82,15 +77,14 @@ type Config struct {
 
 // NewConfig builds a pdump configuration in the agent's memory, in this
 // order: the header, its rate counter, the capture rate's bucket, the
-// program, the filter's text and the link to the ring.
+// program and the link to the ring.
 //
 // A module or ring name its field cannot hold whole is refused as an
 // invalid name; a missing ring, a mode outside MaxMode, a rate above
-// MaxRatePPS, an empty program and a filter text with a NUL as an invalid
-// configuration; a nonzero rate while no worker has published the time as
-// no time, all before anything is allocated. A later failure frees all
-// the build took; an exhausted agent fails with the allocator's
-// out-of-memory error.
+// MaxRatePPS and an empty program as an invalid configuration; a nonzero
+// rate while no worker has published the time as no time, all before
+// anything is allocated. A later failure frees all the build took; an
+// exhausted agent fails with the allocator's out-of-memory error.
 func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModule, err error) {
 	if err := cpconfig.CheckModuleNames(ModuleType, name); err != nil {
 		return nil, err
@@ -150,9 +144,6 @@ func NewConfig(owner *agent.Agent, name string, config Config) (_ *layout.CpModu
 	if err := setProgram(module, context, config.Program); err != nil {
 		return nil, fmt.Errorf("pdump module %q: %w", name, err)
 	}
-	if err := setFilter(module, context, config.Filter); err != nil {
-		return nil, fmt.Errorf("pdump module %q: %w", name, err)
-	}
 	if module.RingLinkIdx, err = cpconfig.LinkObject(&module.CpModule, RingType, config.Ring); err != nil {
 		return nil, fmt.Errorf("pdump module %q: link ring %q: %w", name, config.Ring, err)
 	}
@@ -173,11 +164,6 @@ func checkConfig(config *Config) error {
 	}
 	if len(config.Program) == 0 {
 		return fmt.Errorf("%w: empty program", ErrInvalidConfig)
-	}
-	// The stored text ends at its first NUL, so one inside it would cut
-	// the text and the size its free returns.
-	if strings.IndexByte(config.Filter, 0) >= 0 {
-		return fmt.Errorf("%w: filter %q contains a NUL byte", ErrInvalidConfig, config.Filter)
 	}
 	return nil
 }
@@ -204,19 +190,5 @@ func setProgram(module *layout.PdumpModuleConfig, context *layout.MemoryContext,
 	copy(unsafe.Slice((*uint64)(block), len(program)), program)
 	module.FilterIns.Set((*byte)(block))
 	module.FilterInsCount = uint32(len(program))
-	return nil
-}
-
-// setFilter copies the filter's text, NUL-terminated, into a block of the
-// context.
-func setFilter(module *layout.PdumpModuleConfig, context *layout.MemoryContext, filter string) error {
-	size := uintptr(len(filter)) + 1
-	block := shmalloc.ContextAlloc(context, size)
-	if block == nil {
-		return fmt.Errorf("allocate the filter text: %w", shmalloc.ErrNoMemory)
-	}
-	text := unsafe.Slice((*byte)(block), size)
-	text[copy(text, filter)] = 0
-	module.Filter.Set((*byte)(block))
 	return nil
 }
