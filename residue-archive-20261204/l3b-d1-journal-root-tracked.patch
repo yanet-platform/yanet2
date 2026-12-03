@@ -1,0 +1,5205 @@
+diff --git a/modules/l3b/internal/authority/writer_arena_linux.go b/modules/l3b/internal/authority/writer_arena_linux.go
+new file mode 100644
+index 000000000..3e0e33b12
+--- /dev/null
++++ b/modules/l3b/internal/authority/writer_arena_linux.go
+@@ -0,0 +1,374 @@
++package authority
++
++/*
++#cgo CFLAGS: -D_GNU_SOURCE -I../../../../
++#include <stdlib.h>
++#include "objects/l3b/api/l3b_writer.h"
++
++static struct l3b_role_arena *go_role_arena(void *storage) {
++	return storage;
++}
++*/
++import "C"
++
++import (
++	"crypto/rand"
++	"errors"
++	"unsafe"
++)
++
++// ErrWriterArena reports a refused writer-arena operation.
++var ErrWriterArena = errors.New("l3b writer arena: refused")
++
++// ErrPermitUnavailable reports an unprovable authoritative issuance.
++var ErrPermitUnavailable = errors.New("l3b writer arena: permit unavailable")
++
++// ErrPermitCapacity reports that every provisioned permit slot is live.
++var ErrPermitCapacity = errors.New("l3b writer arena: permit registry full")
++
++// WriterArena is one block-12 role arena owned by the writer.
++//
++// It is the storage side only: the claim, the epoch and the profile are checked
++// by the caller that resolved the block. Every method mirrors one C primitive so
++// the invariants are visible in Go and testable without a mapped instance.
++type WriterArena struct {
++	storage unsafe.Pointer
++	bytes   uint64
++	owned   bool
++}
++
++// NewWriterArena allocates a zeroed arena of the requested size.
++func NewWriterArena(bytes uint64) (*WriterArena, error) {
++	if bytes < uint64(C.sizeof_struct_l3b_role_arena) {
++		return nil, ErrWriterArena
++	}
++	storage := C.calloc(1, C.size_t(bytes))
++	if storage == nil {
++		return nil, ErrWriterArena
++	}
++
++	return &WriterArena{storage: storage, bytes: bytes, owned: true}, nil
++}
++
++// AttachWriterArena binds an already mapped region to the writer primitives.
++func AttachWriterArena(storage unsafe.Pointer, bytes uint64) (*WriterArena, error) {
++	if storage == nil || bytes < uint64(C.sizeof_struct_l3b_role_arena) {
++		return nil, ErrWriterArena
++	}
++
++	return &WriterArena{storage: storage, bytes: bytes}, nil
++}
++
++// Close releases an arena this package allocated.
++//
++// An attached arena belongs to the mapping owner and is left untouched.
++func (m *WriterArena) Close() {
++	if m == nil || !m.owned || m.storage == nil {
++		return
++	}
++	C.free(m.storage)
++	m.storage = nil
++	m.owned = false
++}
++
++// Bytes returns the arena size.
++func (m *WriterArena) Bytes() uint64 {
++	return m.bytes
++}
++
++// writerArenaBytes returns the exact block-12 size for the given capacities.
++func writerArenaBytes(permitCapacity, mutationSlots uint64) (uint64, error) {
++	bytes := uint64(C.l3b_writer_arena_bytes(
++		C.uint64_t(permitCapacity),
++		C.uint64_t(mutationSlots),
++	))
++	if bytes == 0 {
++		return 0, ErrWriterArena
++	}
++
++	return bytes, nil
++}
++
++func (m *WriterArena) arena() *C.struct_l3b_role_arena {
++	return C.go_role_arena(m.storage)
++}
++
++// Init initializes the role arena from the identity its claim allocated.
++func (m *WriterArena) Init(identity uint64, role uint32, format uint64) error {
++	claim := C.struct_l3b_pool_claim{
++		allocation: C.struct_l3b_allocation_ref{
++			location: C.uint64_t(1),
++			identity: C.uint64_t(identity),
++		},
++	}
++	if !C.l3b_role_arena_init(
++		m.arena(),
++		&claim,
++		C.uint32_t(role),
++		C.uint64_t(format),
++		C.uint64_t(m.bytes),
++	) {
++		return ErrWriterArena
++	}
++
++	return nil
++}
++
++// Append reserves one aligned record and returns its offset.
++func (m *WriterArena) Append(recordBytes uint64) (uint64, error) {
++	offset := uint64(C.l3b_role_arena_append(m.arena(), C.uint64_t(recordBytes)))
++	if offset == 0 {
++		return 0, ErrWriterArena
++	}
++
++	return offset, nil
++}
++
++// AppendOffset returns the current append cursor.
++func (m *WriterArena) AppendOffset() uint64 {
++	return uint64(m.arena().append_offset)
++}
++
++// Retire advances the retirement frontier to end.
++func (m *WriterArena) Retire(offset uint64) error {
++	if !C.l3b_role_arena_retire(m.arena(), C.uint64_t(offset)) {
++		return ErrWriterArena
++	}
++
++	return nil
++}
++
++// WriterDomainInit provisions block 12 for one epoch.
++func (m *WriterArena) WriterDomainInit(
++	epoch, ownerIncarnation, permitCapacity, mutationSlots uint64,
++) error {
++	if !C.l3b_writer_domain_init(
++		m.arena(),
++		C.uint64_t(epoch),
++		C.uint64_t(ownerIncarnation),
++		C.uint64_t(permitCapacity),
++		C.uint64_t(mutationSlots),
++	) {
++		return ErrWriterArena
++	}
++
++	return nil
++}
++
++// Domain exposes the resolved writer domain, or nil when it does not match.
++func (m *WriterArena) domain() *C.struct_l3b_writer_domain_v1 {
++	return C.l3b_writer_domain(m.arena())
++}
++
++// PermitCapacity reports the provisioned registry capacity.
++func (m *WriterArena) PermitCapacity() uint64 {
++	domain := m.domain()
++	if domain == nil {
++		return 0
++	}
++
++	return uint64(domain.permit_capacity)
++}
++
++// MutationSlots reports the provisioned journal capacity.
++func (m *WriterArena) MutationSlots() uint64 {
++	domain := m.domain()
++	if domain == nil {
++		return 0
++	}
++
++	return uint64(domain.mutation_slots)
++}
++
++// PermitCheck is the authority-side classification of a permit request.
++type PermitCheck int
++
++const (
++	PermitAccepted        PermitCheck = 0
++	PermitInvalidArgument PermitCheck = 1
++	PermitAborted         PermitCheck = 2
++	PermitUnavailable     PermitCheck = 3
++)
++
++// PermitLifetimeMS is the exact grant lifetime and the valid_for_ms value.
++const PermitLifetimeMS = uint32(C.L3B_PERMIT_VALID_FOR_MS)
++
++// permitName encodes an F01 name into the canonical 80-byte form.
++func permitName(name string) (C.struct_l3b_accepted_name, bool) {
++	var out C.struct_l3b_accepted_name
++	if len(name) == 0 || len(name) > len(out.bytes) {
++		return out, false
++	}
++	out.length = C.uint8_t(len(name))
++	for index, char := range []byte(name) {
++		out.bytes[index] = C.uint8_t(char)
++	}
++
++	return out, true
++}
++
++// PermitIssue issues one grant on the authoritative clock with Go CSPRNG bytes.
++func (m *WriterArena) PermitIssue(
++	epoch, instance, owner, kind uint64,
++	name string,
++	absenceStart, absenceEnd uint64,
++) ([]byte, error) {
++	domain := m.domain()
++	native, valid := permitName(name)
++	if domain == nil || !valid {
++		return nil, ErrWriterArena
++	}
++	var now C.uint64_t
++	if !C.l3b_writer_monotonic_ms(&now) {
++		return nil, ErrPermitUnavailable
++	}
++	entropy := make([]byte, C.L3B_PERMIT_ENTROPY_BYTES)
++	if _, err := rand.Read(entropy); err != nil {
++		return nil, ErrPermitUnavailable
++	}
++	token := make([]byte, C.L3B_PERMIT_TOKEN_BYTES)
++	result := C.l3b_permit_issue_at(
++		m.arena(),
++		domain,
++		C.uint64_t(epoch),
++		C.uint64_t(instance),
++		C.uint64_t(owner),
++		C.uint64_t(kind),
++		&native,
++		C.uint64_t(absenceStart),
++		C.uint64_t(absenceEnd),
++		now,
++		(*C.uint8_t)(unsafe.Pointer(&entropy[0])),
++		(*C.uint8_t)(unsafe.Pointer(&token[0])),
++	)
++	switch result {
++	case C.L3B_PERMIT_ISSUED:
++		return token, nil
++	case C.L3B_PERMIT_ISSUE_FULL:
++		return nil, ErrPermitCapacity
++	case C.L3B_PERMIT_ISSUE_UNAVAILABLE:
++		return nil, ErrPermitUnavailable
++	default:
++		return nil, ErrWriterArena
++	}
++}
++
++// PermitIssueAt issues one grant at an explicit time with explicit entropy.
++func (m *WriterArena) PermitIssueAt(
++	epoch, instance, owner, kind uint64,
++	name string,
++	absenceStart, absenceEnd, now uint64,
++	entropy []byte,
++) ([]byte, bool) {
++	domain := m.domain()
++	native, valid := permitName(name)
++	if domain == nil || !valid || len(entropy) != C.L3B_PERMIT_ENTROPY_BYTES {
++		return nil, false
++	}
++	token := make([]byte, C.L3B_PERMIT_TOKEN_BYTES)
++	result := C.l3b_permit_issue_at(
++		m.arena(),
++		domain,
++		C.uint64_t(epoch),
++		C.uint64_t(instance),
++		C.uint64_t(owner),
++		C.uint64_t(kind),
++		&native,
++		C.uint64_t(absenceStart),
++		C.uint64_t(absenceEnd),
++		C.uint64_t(now),
++		(*C.uint8_t)(unsafe.Pointer(&entropy[0])),
++		(*C.uint8_t)(unsafe.Pointer(&token[0])),
++	)
++	if result != C.L3B_PERMIT_ISSUED {
++		return nil, false
++	}
++
++	return token, true
++}
++
++// PermitCheckRequest classifies a permit request without consuming it.
++func (m *WriterArena) PermitCheckRequest(
++	request []byte,
++	kind uint64,
++	name string,
++	instance, epoch, absenceStart, absenceEnd, now uint64,
++) PermitCheck {
++	domain := m.domain()
++	native, valid := permitName(name)
++	if domain == nil || !valid {
++		return PermitAborted
++	}
++	var pointer *C.uint8_t
++	if len(request) > 0 {
++		pointer = (*C.uint8_t)(unsafe.Pointer(&request[0]))
++	}
++
++	return PermitCheck(C.l3b_permit_check(
++		m.arena(),
++		domain,
++		pointer,
++		C.size_t(len(request)),
++		C.uint64_t(kind),
++		&native,
++		C.uint64_t(instance),
++		C.uint64_t(epoch),
++		C.uint64_t(absenceStart),
++		C.uint64_t(absenceEnd),
++		C.uint64_t(now),
++	))
++}
++
++// PermitConsume consumes one permit and fences every preceding interval.
++func (m *WriterArena) PermitConsume(
++	request []byte,
++	kind uint64,
++	name string,
++	instance, epoch, absenceStart, absenceEnd, now uint64,
++) bool {
++	domain := m.domain()
++	native, valid := permitName(name)
++	if domain == nil || !valid || len(request) == 0 {
++		return false
++	}
++
++	return bool(C.l3b_permit_consume(
++		m.arena(),
++		domain,
++		(*C.uint8_t)(unsafe.Pointer(&request[0])),
++		C.size_t(len(request)),
++		C.uint64_t(kind),
++		&native,
++		C.uint64_t(instance),
++		C.uint64_t(epoch),
++		C.uint64_t(absenceStart),
++		C.uint64_t(absenceEnd),
++		C.uint64_t(now),
++	))
++}
++
++// PermitIssued reports how many grants were issued in this epoch.
++func (m *WriterArena) PermitIssued() uint64 {
++	domain := m.domain()
++	if domain == nil {
++		return 0
++	}
++	registry := C.l3b_permit_registry(m.arena(), domain)
++	if registry == nil {
++		return 0
++	}
++
++	return uint64(registry.issued)
++}
++
++// PermitInvalidateOwner invalidates every live grant of an owner.
++func (m *WriterArena) PermitInvalidateOwner(owner uint64) uint64 {
++	domain := m.domain()
++	if domain == nil {
++		return 0
++	}
++
++	return uint64(C.l3b_permit_invalidate_owner(
++		m.arena(), domain, C.uint64_t(owner),
++	))
++}
+diff --git a/modules/l3b/internal/authority/writer_arena_linux_test.go b/modules/l3b/internal/authority/writer_arena_linux_test.go
+new file mode 100644
+index 000000000..337b2118f
+--- /dev/null
++++ b/modules/l3b/internal/authority/writer_arena_linux_test.go
+@@ -0,0 +1,156 @@
++package authority
++
++import (
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// writerArena returns an initialized block-12 arena with the requested
++// capacities.
++func writerArena(t *testing.T, permits, slots uint64) *WriterArena {
++	t.Helper()
++	bytes, err := writerArenaBytes(permits, slots)
++	require.NoError(t, err)
++	arena, err := NewWriterArena(bytes)
++	require.NoError(t, err)
++	t.Cleanup(arena.Close)
++	require.NoError(t, arena.Init(17, 12, writerArenaFormat))
++	require.NoError(t, arena.WriterDomainInit(3, 11, permits, slots))
++
++	return arena
++}
++
++// TestWriterArena_LayoutSize verifies that the computed sealed size is exact.
++func TestWriterArena_LayoutSize(t *testing.T) {
++	bytes, err := writerArenaBytes(4, 2)
++	require.NoError(t, err)
++	_, err = writerArenaBytes(1, math.MaxUint64)
++	require.ErrorIs(t, err, ErrWriterArena)
++
++	tooSmall, err := NewWriterArena(bytes - 1)
++	require.NoError(t, err)
++	t.Cleanup(tooSmall.Close)
++	require.NoError(t, tooSmall.Init(17, 12, writerArenaFormat))
++	require.ErrorIs(
++		t,
++		tooSmall.WriterDomainInit(3, 11, 4, 2),
++		ErrWriterArena,
++	)
++
++	exact, err := NewWriterArena(bytes)
++	require.NoError(t, err)
++	t.Cleanup(exact.Close)
++	require.NoError(t, exact.Init(17, 12, writerArenaFormat))
++	require.NoError(t, exact.WriterDomainInit(3, 11, 4, 2))
++	require.Equal(t, bytes, exact.AppendOffset())
++}
++
++const writerArenaFormat = 0x5752444d00000001
++
++// TestWriterArena_Append verifies the append order: aligned offsets, no reuse
++// and a refusal instead of an overlap when the arena is full.
++func TestWriterArena_Append(t *testing.T) {
++	arena, err := NewWriterArena(256)
++	require.NoError(t, err)
++	t.Cleanup(arena.Close)
++	require.NoError(t, arena.Init(17, 12, writerArenaFormat))
++
++	first, err := arena.Append(32)
++	require.NoError(t, err)
++	require.Zero(t, first%8)
++
++	second, err := arena.Append(24)
++	require.NoError(t, err)
++	require.Greater(t, second, first)
++	require.Zero(t, second%8)
++
++	// A record that does not fit is refused, and the cursor does not move.
++	cursor := second
++	_, err = arena.Append(arena.Bytes())
++	require.ErrorIs(t, err, ErrWriterArena)
++	third, err := arena.Append(8)
++	require.NoError(t, err)
++	require.Greater(t, third, cursor)
++
++	// Unaligned and empty records are refused outright.
++	_, err = arena.Append(0)
++	require.ErrorIs(t, err, ErrWriterArena)
++	_, err = arena.Append(12)
++	require.ErrorIs(t, err, ErrWriterArena)
++}
++
++// TestWriterArena_Domain verifies the provisioned capacities, the refusal to
++// shrink them, and that a domain is only readable after it is sealed.
++func TestWriterArena_Domain(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	require.Equal(t, uint64(4), arena.PermitCapacity())
++	require.Equal(t, uint64(2), arena.MutationSlots())
++
++	// No domain before initialization.
++	blank, err := NewWriterArena(4096)
++	require.NoError(t, err)
++	t.Cleanup(blank.Close)
++	require.Zero(t, blank.PermitCapacity())
++	require.ErrorIs(t, blank.WriterDomainInit(3, 11, 4, 2), ErrWriterArena)
++
++	// A second initialization of a live arena is refused, not a silent reset.
++	require.ErrorIs(t, arena.WriterDomainInit(4, 12, 4, 2), ErrWriterArena)
++
++	// Capacities are provisioned, never clamped.
++	testCases := []struct {
++		name    string
++		permits uint64
++		slots   uint64
++	}{
++		{"zero permits", 0, 1},
++		{"above the permit limit", 16385, 1},
++		{"zero slots", 1, 0},
++	}
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			arena, err := NewWriterArena(4 << 21)
++			require.NoError(t, err)
++			t.Cleanup(arena.Close)
++			require.NoError(t, arena.Init(17, 12, writerArenaFormat))
++			require.ErrorIs(t,
++				arena.WriterDomainInit(3, 11, tc.permits, tc.slots),
++				ErrWriterArena,
++			)
++		})
++	}
++
++	// The cap itself is accepted.
++	atLimit, err := NewWriterArena(4 << 21)
++	require.NoError(t, err)
++	t.Cleanup(atLimit.Close)
++	require.NoError(t, atLimit.Init(17, 12, writerArenaFormat))
++	require.NoError(t, atLimit.WriterDomainInit(3, 11, 16384, 1))
++	require.Equal(t, uint64(16384), atLimit.PermitCapacity())
++}
++
++// TestWriterArena_Retire verifies that the retirement frontier only moves
++// forward, lands on the append cursor and never reopens retired space.
++func TestWriterArena_Retire(t *testing.T) {
++	arena, err := NewWriterArena(256)
++	require.NoError(t, err)
++	t.Cleanup(arena.Close)
++	require.NoError(t, arena.Init(17, 12, writerArenaFormat))
++
++	first, err := arena.Append(32)
++	require.NoError(t, err)
++	second, err := arena.Append(32)
++	require.NoError(t, err)
++	require.Greater(t, second, first)
++
++	require.ErrorIs(t, arena.Retire(second), ErrWriterArena,
++		"a retirement must not cut a record in half")
++	require.NoError(t, arena.Retire(arena.AppendOffset()))
++	require.ErrorIs(t, arena.Retire(first), ErrWriterArena,
++		"the frontier must not move backwards")
++	require.ErrorIs(t, arena.Retire(arena.AppendOffset()+8), ErrWriterArena,
++		"the frontier must not pass the append cursor")
++	require.NoError(t, arena.Retire(arena.AppendOffset()),
++		"a repeated retirement is a no-op")
++}
+diff --git a/modules/l3b/internal/authority/writer_journal_linux.go b/modules/l3b/internal/authority/writer_journal_linux.go
+new file mode 100644
+index 000000000..5f75b8288
+--- /dev/null
++++ b/modules/l3b/internal/authority/writer_journal_linux.go
+@@ -0,0 +1,286 @@
++package authority
++
++/*
++#cgo CFLAGS: -D_GNU_SOURCE -I../../../../
++#include <stdlib.h>
++#include "objects/l3b/api/l3b_journal.h"
++
++static bool go_accept_mutation(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	const struct l3b_enrollment_slot *slot,
++	uint64_t index,
++	uint64_t operation
++) {
++	if (slot == NULL || slot != view->slots ||
++	    __atomic_load_n(&view->authority->mutation.owner, __ATOMIC_SEQ_CST) != 0) {
++		return false;
++	}
++	struct l3b_role_arena *arena = l3b_mutation_arena(view, profile, blocks);
++	const struct l3b_writer_domain_v1 *domain = l3b_writer_domain(arena);
++	if (domain == NULL ||
++	    !l3b_catalogue_mutation_enrolled(view, 0, domain->epoch, domain->owner_incarnation)) {
++		return false;
++	}
++	struct l3b_mutation_v1 *record = l3b_journal_resolve_record(arena, domain, index);
++	if (record == NULL || record->record.operation != operation) {
++		return false;
++	}
++	size_t count = 0;
++	struct l3b_root_guard *guard = (void *)l3b_layout_guards(view->layout, &count);
++	if (guard == NULL || count == 0 ||
++	    l3b_root_acquire_once(&view->authority->catalogue, guard) != L3B_ROOT_ACQUIRED) {
++		return false;
++	}
++	const bool accepted = l3b_mutation_accept(record, view, profile, blocks, guard);
++	l3b_root_guard_release(guard);
++	return accepted;
++}
++*/
++import "C"
++
++import (
++	"errors"
++	"runtime"
++	"unsafe"
++)
++
++// ErrMutationEmpty identifies an untouched, unreserved journal slot.
++var ErrMutationEmpty = errors.New("l3b mutation journal: empty slot")
++
++// ErrMutationCorrupt identifies invalid journal evidence.
++var ErrMutationCorrupt = errors.New("l3b mutation journal: corrupt record")
++
++// AllocationRef names one exact record by its guarded location and identity.
++type AllocationRef struct {
++	Location uint64
++	Identity uint64
++}
++
++// JournalRequest is one operation reservation, with every reference the
++// journal must record before the candidate manifest can be sealed.
++type JournalRequest struct {
++	Operation   uint64
++	Publisher   uint64
++	Cohort      uint64
++	RequestKind uint64
++	Target      uint64
++	Predecessor AllocationRef
++	Candidate   AllocationRef
++	Reserved    []AllocationRef
++	Dependency  []AllocationRef
++}
++
++// cRefs copies a reference slice into C memory for the duration of one call.
++// The request struct itself points at it, so it cannot live in Go memory.
++func cRefs(refs []AllocationRef) (*C.struct_l3b_allocation_ref, func(), bool) {
++	release := func() {}
++	if len(refs) == 0 {
++		return nil, release, true
++	}
++	storage := C.calloc(1, C.size_t(len(refs))*C.size_t(C.sizeof_struct_l3b_allocation_ref))
++	if storage == nil {
++		return nil, release, false
++	}
++	native := unsafe.Slice((*C.struct_l3b_allocation_ref)(storage), len(refs))
++	for index, ref := range refs {
++		native[index] = C.struct_l3b_allocation_ref{
++			location: C.uint64_t(ref.Location),
++			identity: C.uint64_t(ref.Identity),
++		}
++	}
++
++	return &native[0], func() { C.free(storage) }, true
++}
++
++// JournalAppend reserves the next mutation slot for one operation.
++func (m *WriterArena) JournalAppend(request JournalRequest) (uint64, error) {
++	domain := m.domain()
++	if domain == nil || len(request.Reserved) > C.L3B_MUTATION_RESERVED_REFS ||
++		len(request.Dependency) > C.L3B_MUTATION_DEPENDENCY_REFS {
++		return 0, ErrWriterArena
++	}
++	reserved, releaseReserved, ok := cRefs(request.Reserved)
++	if !ok {
++		return 0, ErrWriterArena
++	}
++	defer releaseReserved()
++	dependency, releaseDependency, ok := cRefs(request.Dependency)
++	if !ok {
++		return 0, ErrWriterArena
++	}
++	defer releaseDependency()
++	native := C.struct_l3b_mutation_request{
++		operation:    C.uint64_t(request.Operation),
++		publisher:    C.uint64_t(request.Publisher),
++		cohort:       C.uint64_t(request.Cohort),
++		request_kind: C.uint64_t(request.RequestKind),
++		target:       C.uint64_t(request.Target),
++		predecessor: C.struct_l3b_allocation_ref{
++			location: C.uint64_t(request.Predecessor.Location),
++			identity: C.uint64_t(request.Predecessor.Identity),
++		},
++		candidate: C.struct_l3b_allocation_ref{
++			location: C.uint64_t(request.Candidate.Location),
++			identity: C.uint64_t(request.Candidate.Identity),
++		},
++		reserved:         reserved,
++		reserved_count:   C.uint64_t(len(request.Reserved)),
++		dependency:       dependency,
++		dependency_count: C.uint64_t(len(request.Dependency)),
++	}
++	slot := C.l3b_journal_append(m.arena(), domain, &native)
++	if slot == nil {
++		return 0, ErrWriterArena
++	}
++	base := uintptr(m.storage) + uintptr(domain.mutation_offset)
++	index := (uintptr(unsafe.Pointer(slot)) - base) /
++		uintptr(C.L3B_MUTATION_SLOT_BYTES)
++
++	return uint64(index), nil
++}
++
++// MutationSlot resolves one journal slot while the caller excludes writers.
++func (m *WriterArena) MutationSlot(index uint64) (*Mutation, error) {
++	domain := m.domain()
++	if domain == nil {
++		return nil, ErrWriterArena
++	}
++	slot := C.l3b_journal_slot(m.arena(), domain, C.uint64_t(index))
++	if slot == nil {
++		return nil, ErrWriterArena
++	}
++	cursor := uint64(C.l3b_journal_sequence(domain))
++	if cursor > uint64(domain.mutation_slots) {
++		return nil, ErrMutationCorrupt
++	}
++	if index >= cursor && bool(C.l3b_mutation_blank(slot)) {
++		return nil, ErrMutationEmpty
++	}
++	slot = C.l3b_journal_resolve_record(m.arena(), domain, C.uint64_t(index))
++	if slot == nil {
++		return nil, ErrMutationCorrupt
++	}
++
++	return &Mutation{slot: slot}, nil
++}
++
++// Mutation borrows one record while its mapping and writer exclusion remain held.
++type Mutation struct {
++	slot *C.struct_l3b_mutation_v1
++}
++
++// Operation returns the operation this record belongs to.
++func (m *Mutation) Operation() uint64 {
++	return uint64(m.slot.record.operation)
++}
++
++// State returns the current phase.
++func (m *Mutation) State() uint64 {
++	return uint64(C.l3b_mutation_state(m.slot))
++}
++
++// MutationSnapshot is one consistent read of the recorded fields.
++type MutationSnapshot struct {
++	Sequence           uint64
++	Publisher          uint64
++	Cohort             uint64
++	RequestKind        uint64
++	Target             uint64
++	Predecessor        AllocationRef
++	Candidate          AllocationRef
++	AcceptedResult     AllocationRef
++	AcceptedResultKind uint64
++	D1Receipt          AllocationRef
++	CPDropReceipt      AllocationRef
++	Reserved           []AllocationRef
++	Dependency         []AllocationRef
++}
++
++func allocationRef(ref C.struct_l3b_allocation_ref) AllocationRef {
++	return AllocationRef{Location: uint64(ref.location), Identity: uint64(ref.identity)}
++}
++
++func allocationRefs(
++	first *C.struct_l3b_allocation_ref, count uint64,
++) []AllocationRef {
++	out := make([]AllocationRef, count)
++	for index, native := range unsafe.Slice(first, int(count)) {
++		out[index] = allocationRef(native)
++	}
++
++	return out
++}
++
++// Snapshot copies only validated evidence under writer exclusion.
++func (m *Mutation) Snapshot() (MutationSnapshot, error) {
++	if !bool(C.l3b_mutation_header_valid(m.slot)) {
++		return MutationSnapshot{}, ErrMutationCorrupt
++	}
++	return MutationSnapshot{
++		Sequence:           uint64(m.slot.sequence),
++		Publisher:          uint64(m.slot.publisher),
++		Cohort:             uint64(m.slot.cohort),
++		RequestKind:        uint64(m.slot.request_kind),
++		Target:             uint64(m.slot.target),
++		Predecessor:        allocationRef(m.slot.predecessor),
++		Candidate:          allocationRef(m.slot.candidate),
++		AcceptedResult:     allocationRef(m.slot.accepted_result),
++		AcceptedResultKind: uint64(m.slot.accepted_result_kind),
++		D1Receipt:          allocationRef(m.slot.d1_receipt),
++		CPDropReceipt:      allocationRef(m.slot.cp_drop_receipt),
++		Reserved:           allocationRefs(&m.slot.reserved[0], uint64(m.slot.reserved_count)),
++		Dependency:         allocationRefs(&m.slot.dependency[0], uint64(m.slot.dependency_count)),
++	}, nil
++}
++
++// Seal records the SEALED phase after the candidate manifest is sealed.
++func (m *Mutation) Seal() bool {
++	return bool(C.l3b_mutation_seal(m.slot))
++}
++
++// AdoptD1 records the exact D1 adoption receipt.
++func (m *Mutation) AdoptD1(receipt AllocationRef) bool {
++	return bool(C.l3b_mutation_adopt_d1(m.slot, C.struct_l3b_allocation_ref{
++		location: C.uint64_t(receipt.Location),
++		identity: C.uint64_t(receipt.Identity),
++	}))
++}
++
++// AcceptMutation publishes an adopted operation from the enrolled writer.
++//
++// The caller holds writer exclusion and the candidate's structural right.
++func (m *InstanceParticipant) AcceptMutation(index, operation uint64) bool {
++	state := m.state
++	if state == nil {
++		return false
++	}
++	state.mutex.Lock()
++	defer state.mutex.Unlock()
++	if state.slot == nil {
++		return false
++	}
++	profile := state.profile
++	var pins runtime.Pinner
++	pins.Pin(&state.view)
++	pins.Pin(&profile.native)
++	pins.Pin(&profile.blocks[0])
++	defer pins.Unpin()
++	return bool(C.go_accept_mutation(
++		&state.view, &profile.native, &profile.blocks[0], state.slot,
++		C.uint64_t(index), C.uint64_t(operation),
++	))
++}
++
++// RecordCPDrop records the exact operation's CP drop.
++func (m *Mutation) RecordCPDrop(operation uint64, receipt AllocationRef) bool {
++	return bool(C.l3b_mutation_record_cp_drop(
++		m.slot,
++		C.uint64_t(operation),
++		C.struct_l3b_allocation_ref{
++			location: C.uint64_t(receipt.Location),
++			identity: C.uint64_t(receipt.Identity),
++		},
++	))
++}
+diff --git a/modules/l3b/internal/authority/writer_journal_linux_test.go b/modules/l3b/internal/authority/writer_journal_linux_test.go
+new file mode 100644
+index 000000000..1838533c9
+--- /dev/null
++++ b/modules/l3b/internal/authority/writer_journal_linux_test.go
+@@ -0,0 +1,492 @@
++package authority_test
++
++import (
++	"crypto/sha256"
++	"io"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
++	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
++)
++
++const (
++	journalOperation = 41
++	phaseReserved    = uint64(1)
++	phaseAdopted     = uint64(3)
++	phaseAccepted    = uint64(4)
++	resultAdopted    = uint64(1)
++	resultRetained   = uint64(2)
++)
++
++// newMappedJournal publishes the bootstrap and reserves space for a successor.
++func newMappedJournal(t *testing.T) (testutils.AcceptedSnapshotFixture, authority.JournalRequest) {
++	t.Helper()
++	fixture := testutils.NewAcceptedSnapshotFixture(testutils.AcceptedFixtureJournal)
++	require.NotNil(t, fixture.File)
++	t.Cleanup(func() { require.NoError(t, fixture.File.Close()) })
++	require.True(t, fixture.BootstrapPublished)
++	require.False(t, fixture.SuccessorPublished)
++	predecessor := authority.AllocationRef{Location: fixture.BootstrapLocation, Identity: fixture.BootstrapIdentity}
++	candidate := authority.AllocationRef{Location: fixture.SuccessorLocation, Identity: fixture.SuccessorIdentity}
++	return fixture, authority.JournalRequest{
++		Operation: journalOperation, Publisher: fixture.Incarnation,
++		Cohort: 5, RequestKind: 3, Target: 33,
++		Predecessor: predecessor, Candidate: candidate,
++		Reserved: []authority.AllocationRef{candidate}, Dependency: []authority.AllocationRef{predecessor},
++	}
++}
++
++// openMappedWriter borrows the journal under the fixture's single-writer exclusion.
++func openMappedWriter(t *testing.T, fixture testutils.AcceptedSnapshotFixture) (*authority.WriterArena, func()) {
++	t.Helper()
++	arena, unmap, err := fixture.OpenJournal()
++	require.NoError(t, err)
++	return arena, unmap
++}
++
++// openJournalParticipant opens a fresh view without taking enrollment.
++func openJournalParticipant(t *testing.T, fixture testutils.AcceptedSnapshotFixture) *authority.InstanceParticipant {
++	t.Helper()
++	profile, err := authority.NewInstanceProfile(19, 1, 1, 14, fixture.BlockBytes)
++	require.NoError(t, err)
++	participant, err := authority.AttachParticipant(fixture.File, profile)
++	require.NoError(t, err)
++	t.Cleanup(func() { require.NoError(t, participant.Close()) })
++	return participant
++}
++
++// adoptJournalMutation leaves one reserved operation at the pre-CAS boundary.
++func adoptJournalMutation(t *testing.T, fixture testutils.AcceptedSnapshotFixture, request authority.JournalRequest) {
++	t.Helper()
++	arena, unmap := openMappedWriter(t, fixture)
++	defer unmap()
++	index, err := arena.JournalAppend(request)
++	require.NoError(t, err)
++	require.Zero(t, index)
++	record, err := arena.MutationSlot(index)
++	require.NoError(t, err)
++	sealJournalCandidate(t, fixture)
++	require.True(t, record.Seal())
++	require.True(t, record.AdoptD1(request.Candidate))
++}
++
++// sealJournalCandidate witnesses that the journal is reserved before the snapshot seals.
++func sealJournalCandidate(t *testing.T, fixture testutils.AcceptedSnapshotFixture) {
++	t.Helper()
++	before := journalObservation(t, fixture, testutils.JournalInspect)
++	require.Equal(t, phaseReserved, before.Phase)
++	require.False(t, before.CandidateSealed)
++	sealed := journalObservation(t, fixture, testutils.JournalSealCandidate)
++	require.True(t, sealed.CandidateSealed)
++	require.Equal(t, phaseReserved, sealed.Phase)
++	require.Equal(t, fixture.BootstrapLocation, sealed.Root)
++}
++
++// pauseJournalAfterCAS leaves the old writer's guard in shared memory across reopen.
++func pauseJournalAfterCAS(t *testing.T, fixture testutils.AcceptedSnapshotFixture) testutils.JournalObservation {
++	t.Helper()
++	cut := fixture.ActOnJournal(testutils.JournalAfterCAS)
++	require.True(t, cut.OK)
++	require.Equal(t, fixture.SuccessorLocation, cut.Root)
++	require.Equal(t, fixture.BootstrapLocation, cut.Guard)
++	require.Equal(t, phaseAdopted, cut.Phase)
++	require.True(t, cut.PendingResult)
++	busy := fixture.ActOnJournal(testutils.JournalReconcile)
++	require.True(t, busy.OK)
++	require.Zero(t, busy.Result)
++	require.Zero(t, busy.ResultKind)
++	require.Equal(t, cut.Root, busy.Root)
++	require.Equal(t, cut.Guard, busy.Guard)
++	require.Equal(t, cut.Phase, busy.Phase)
++	journalObservation(t, fixture, testutils.JournalReleaseFencedGuard)
++	return cut
++}
++
++// journalObservation checks that the action completed without leaking a guard.
++func journalObservation(t *testing.T, fixture testutils.AcceptedSnapshotFixture, action uint32) testutils.JournalObservation {
++	t.Helper()
++	observation := fixture.ActOnJournal(action)
++	require.True(t, observation.OK)
++	require.Zero(t, observation.Guard)
++	return observation
++}
++
++// Test_Mutation_Acceptance verifies that only the exact enrolled operation can publish.
++func Test_Mutation_Acceptance(t *testing.T) {
++	fixture, request := newMappedJournal(t)
++	arena, unmap := openMappedWriter(t, fixture)
++	defer unmap()
++	_, err := arena.MutationSlot(0)
++	require.ErrorIs(t, err, authority.ErrMutationEmpty)
++	index, err := arena.JournalAppend(request)
++	require.NoError(t, err)
++	record, err := arena.MutationSlot(index)
++	require.NoError(t, err)
++	snapshot, err := record.Snapshot()
++	require.NoError(t, err)
++	require.Equal(t, request, authority.JournalRequest{
++		Operation: record.Operation(), Publisher: snapshot.Publisher,
++		Cohort: snapshot.Cohort, RequestKind: snapshot.RequestKind, Target: snapshot.Target,
++		Predecessor: snapshot.Predecessor, Candidate: snapshot.Candidate,
++		Reserved: snapshot.Reserved, Dependency: snapshot.Dependency,
++	})
++	participant := openJournalParticipant(t, fixture)
++	require.False(t, participant.AcceptMutation(index, request.Operation))
++	require.NoError(t, participant.Enter(0, 1, fixture.Incarnation))
++	require.False(t, participant.AcceptMutation(index, request.Operation))
++	sealJournalCandidate(t, fixture)
++	require.True(t, record.Seal())
++	require.True(t, record.Seal())
++	require.False(t, participant.AcceptMutation(index, request.Operation))
++	require.True(t, record.AdoptD1(request.Candidate))
++	require.True(t, record.AdoptD1(request.Candidate))
++	require.False(t, record.AdoptD1(request.Predecessor))
++	require.False(t, record.Seal())
++	require.False(t, record.RecordCPDrop(request.Operation, request.Predecessor))
++	require.False(t, participant.AcceptMutation(index, request.Operation+1))
++	require.Equal(t, request.Predecessor.Location, journalObservation(t, fixture, testutils.JournalInspect).Root)
++	require.True(t, participant.AcceptMutation(index, request.Operation))
++	require.Equal(t, phaseAccepted, record.State())
++	require.Equal(t, request.Candidate.Location, journalObservation(t, fixture, testutils.JournalInspect).Root)
++	snapshot, err = record.Snapshot()
++	require.NoError(t, err)
++	require.Equal(t, request.Candidate, snapshot.AcceptedResult)
++	require.Equal(t, resultAdopted, snapshot.AcceptedResultKind)
++	require.False(t, record.RecordCPDrop(request.Operation+1, request.Predecessor))
++	require.False(t, record.RecordCPDrop(request.Operation, authority.AllocationRef{}))
++	require.True(t, record.RecordCPDrop(request.Operation, request.Predecessor))
++	snapshot, err = record.Snapshot()
++	require.NoError(t, err)
++	require.Equal(t, request.Predecessor, snapshot.CPDropReceipt)
++	request.Operation++
++	_, err = arena.JournalAppend(request)
++	require.NoError(t, err)
++	request.Operation++
++	_, err = arena.JournalAppend(request)
++	require.ErrorIs(t, err, authority.ErrWriterArena, "a full journal is not recycled")
++}
++
++// Test_Mutation_RejectsClosedAdmission verifies that held enrollment alone
++// does not authorize publication after admission closes.
++func Test_Mutation_RejectsClosedAdmission(t *testing.T) {
++	fixture, request := newMappedJournal(t)
++	adoptJournalMutation(t, fixture, request)
++	participant := openJournalParticipant(t, fixture)
++	require.NoError(t, participant.Enter(0, 1, fixture.Incarnation))
++	closed := journalObservation(t, fixture, testutils.JournalCloseAdmission)
++	require.Equal(t, phaseAdopted, closed.Phase)
++	require.Equal(t, request.Predecessor.Location, closed.Root)
++	require.True(t, closed.ExactCandidateReadable)
++
++	// Compare the backing without attaching a new participant to a closed epoch.
++	info, err := fixture.File.Stat()
++	require.NoError(t, err)
++	size := info.Size()
++	require.Positive(t, size)
++	digestBacking := func() []byte {
++		t.Helper()
++		digest := sha256.New()
++		readBytes, err := io.Copy(digest, io.NewSectionReader(fixture.File, 0, size))
++		require.NoError(t, err)
++		require.Equal(t, size, readBytes)
++		return digest.Sum(nil)
++	}
++	before := digestBacking()
++	require.False(t, participant.AcceptMutation(0, request.Operation))
++	require.Equal(t, before, digestBacking(), "rejection changed the instance backing")
++}
++
++// Test_Mutation_ReconcileMappedCut verifies that recovery cannot publish or settle.
++func Test_Mutation_ReconcileMappedCut(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		cut   uint32
++		proof uint64
++		phase uint64
++	}{
++		{"predecessor retained before CAS", testutils.JournalInspect, resultRetained, phaseAdopted},
++		{"candidate already published before phase", testutils.JournalAfterCAS, resultAdopted, phaseAccepted},
++		{"failed CAS leaves unrelated root untouched", testutils.JournalFailCAS, 0, phaseAdopted},
++		{"empty root proves neither result", testutils.JournalEmptyRoot, 0, phaseAdopted},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			adoptJournalMutation(t, fixture, request)
++			var cut testutils.JournalObservation
++			if tc.cut == testutils.JournalAfterCAS {
++				cut = pauseJournalAfterCAS(t, fixture)
++			} else {
++				cut = journalObservation(t, fixture, tc.cut)
++			}
++			require.Zero(t, cut.Result)
++			if tc.cut == testutils.JournalFailCAS {
++				require.NotZero(t, cut.CompetingRoot)
++				require.Equal(t, cut.CompetingRoot, cut.Root)
++			}
++			arena, unmap := openMappedWriter(t, fixture)
++			defer unmap()
++			record, err := arena.MutationSlot(0)
++			require.NoError(t, err)
++			require.Equal(t, phaseAdopted, record.State())
++			for range 2 {
++				recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++				require.Equal(t, tc.proof, recovered.Result)
++				require.Equal(t, cut.Root, recovered.Root)
++				require.Equal(t, tc.phase, record.State())
++				snapshot, err := record.Snapshot()
++				require.NoError(t, err)
++				require.Zero(t, snapshot.CPDropReceipt)
++				if tc.proof == resultAdopted {
++					require.Equal(t, request.Candidate.Location, recovered.Root)
++					require.Equal(t, request.Candidate, snapshot.AcceptedResult)
++					require.Equal(t, resultAdopted, snapshot.AcceptedResultKind)
++					require.Equal(t, request.Predecessor, snapshot.Predecessor)
++					require.True(t, recovered.PredecessorReadable)
++					_, err := arena.MutationSlot(1)
++					require.ErrorIs(t, err, authority.ErrMutationEmpty)
++				} else {
++					require.Zero(t, snapshot.AcceptedResult)
++					require.Zero(t, snapshot.AcceptedResultKind)
++					if tc.proof == resultRetained {
++						require.True(t, recovered.ExactCandidateReadable)
++					}
++				}
++			}
++		})
++	}
++}
++
++// Test_Mutation_ReconcileInterruptedReceipt verifies that only an exact seal repairs the phase.
++func Test_Mutation_ReconcileInterruptedReceipt(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		action uint32
++		proof  uint64
++		phase  uint64
++	}{
++		{"torn result from exact candidate is repaired", testutils.JournalTornResult, resultAdopted, phaseAccepted},
++		{"published candidate with corrupt seal is refused", testutils.JournalCorruptCandidate, 0, phaseAdopted},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			adoptJournalMutation(t, fixture, request)
++			pauseJournalAfterCAS(t, fixture)
++			journalObservation(t, fixture, tc.action)
++			recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++			require.Equal(t, tc.proof, recovered.Result)
++			require.Equal(t, request.Candidate.Location, recovered.Root)
++			arena, unmap := openMappedWriter(t, fixture)
++			defer unmap()
++			record, err := arena.MutationSlot(0)
++			require.NoError(t, err)
++			require.Equal(t, tc.phase, record.State())
++		})
++	}
++}
++
++// Test_Mutation_ReconcileRejectsMismatchedRoot verifies that a valid seal alone is insufficient.
++func Test_Mutation_ReconcileRejectsMismatchedRoot(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		action uint32
++	}{
++		{"predecessor at the same location has another identity", testutils.JournalWrongPredecessorIdentity},
++		{"candidate at the same location has another identity", testutils.JournalWrongCandidateIdentity},
++		{"candidate with exact identity names another operation", testutils.JournalWrongCandidateOperation},
++		{"candidate with exact identity and operation names another predecessor", testutils.JournalWrongCandidatePredecessor},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			adoptJournalMutation(t, fixture, request)
++			expectedRoot := request.Predecessor.Location
++			if tc.action != testutils.JournalWrongPredecessorIdentity {
++				pauseJournalAfterCAS(t, fixture)
++				expectedRoot = request.Candidate.Location
++			}
++			changed := journalObservation(t, fixture, tc.action)
++			require.True(t, changed.CurrentReadable)
++			if tc.action == testutils.JournalWrongCandidatePredecessor {
++				require.True(t, changed.ExactCandidateReadable)
++			}
++			require.Equal(t, expectedRoot, changed.Root)
++			recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++			require.Zero(t, recovered.Result)
++			require.Zero(t, recovered.ResultKind)
++			require.Equal(t, expectedRoot, recovered.Root)
++			require.Equal(t, phaseAdopted, recovered.Phase)
++		})
++	}
++}
++
++// Test_Mutation_FailedCutReleasesGuard verifies that only a successful fixture
++// publication simulates an interruption while holding the guard.
++func Test_Mutation_FailedCutReleasesGuard(t *testing.T) {
++	fixture, request := newMappedJournal(t)
++	adoptJournalMutation(t, fixture, request)
++	journalObservation(t, fixture, testutils.JournalCorruptCandidate)
++	cut := fixture.ActOnJournal(testutils.JournalAfterCAS)
++	require.False(t, cut.OK)
++	require.Zero(t, cut.Guard)
++	require.Equal(t, request.Predecessor.Location, cut.Root)
++	require.Equal(t, phaseAdopted, cut.Phase)
++	require.True(t, cut.PendingResult)
++}
++
++// Test_Mutation_RejectInvalidCandidate verifies that matching location alone is insufficient.
++func Test_Mutation_RejectInvalidCandidate(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		alter  func(*authority.JournalRequest)
++		action uint32
++	}{
++		{"wrong candidate identity", func(request *authority.JournalRequest) { request.Candidate.Identity++ }, testutils.JournalInspect},
++		{"wrong predecessor identity", func(request *authority.JournalRequest) { request.Predecessor.Identity++ }, testutils.JournalInspect},
++		{"wrong snapshot operation", func(request *authority.JournalRequest) { request.Operation++ }, testutils.JournalInspect},
++		{"bad candidate checksum", func(*authority.JournalRequest) {}, testutils.JournalCorruptCandidate},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			tc.alter(&request)
++			adoptJournalMutation(t, fixture, request)
++			journalObservation(t, fixture, tc.action)
++			participant := openJournalParticipant(t, fixture)
++			require.NoError(t, participant.Enter(0, 1, fixture.Incarnation))
++			require.False(t, participant.AcceptMutation(0, request.Operation))
++			require.Equal(t, request.Predecessor.Location, journalObservation(t, fixture, testutils.JournalInspect).Root)
++			arena, unmap := openMappedWriter(t, fixture)
++			defer unmap()
++			record, err := arena.MutationSlot(0)
++			require.NoError(t, err)
++			require.Equal(t, phaseAdopted, record.State())
++		})
++	}
++}
++
++// Test_Mutation_RejectCorruptJournal verifies that corruption is not an empty slot.
++func Test_Mutation_RejectCorruptJournal(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		action uint32
++	}{
++		{"reserved count out of range", testutils.JournalCorruptReserved},
++		{"dependency count out of range", testutils.JournalCorruptDependency},
++		{"reserved reference corrupt with valid count", testutils.JournalCorruptReservedRef},
++		{"dependency reference corrupt with valid count", testutils.JournalCorruptDependencyRef},
++		{"malformed header with valid counts", testutils.JournalCorruptHeader},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			adoptJournalMutation(t, fixture, request)
++			arena, unmap := openMappedWriter(t, fixture)
++			record, err := arena.MutationSlot(0)
++			require.NoError(t, err)
++			journalObservation(t, fixture, tc.action)
++			_, err = record.Snapshot()
++			require.ErrorIs(t, err, authority.ErrMutationCorrupt)
++			unmap()
++			arena, unmap = openMappedWriter(t, fixture)
++			defer unmap()
++			_, err = arena.MutationSlot(0)
++			require.ErrorIs(t, err, authority.ErrMutationCorrupt)
++			recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++			require.Zero(t, recovered.Result)
++			require.Equal(t, request.Predecessor.Location, recovered.Root)
++			participant := openJournalParticipant(t, fixture)
++			require.NoError(t, participant.Enter(0, 1, fixture.Incarnation))
++			require.False(t, participant.AcceptMutation(0, request.Operation))
++		})
++	}
++}
++
++// Test_Mutation_ReconcileRejectsWrongSlot verifies that a matching root does not prove slot membership.
++func Test_Mutation_ReconcileRejectsWrongSlot(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		action  uint32
++		slotErr error
++	}{
++		{"valid header for wrong index", testutils.JournalWrongSlot, authority.ErrMutationCorrupt},
++		{"foreign publisher", testutils.JournalWrongPublisher, authority.ErrMutationCorrupt},
++		{"present slot beyond cursor", testutils.JournalPastCursor, authority.ErrMutationCorrupt},
++		{"cursor exceeds provisioned capacity", testutils.JournalWrongCursor, authority.ErrMutationCorrupt},
++		{"journal from another epoch", testutils.JournalWrongEpoch, nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fixture, request := newMappedJournal(t)
++			adoptJournalMutation(t, fixture, request)
++			pauseJournalAfterCAS(t, fixture)
++			journalObservation(t, fixture, tc.action)
++			arena, unmap := openMappedWriter(t, fixture)
++			defer unmap()
++			_, err := arena.MutationSlot(0)
++			require.ErrorIs(t, err, tc.slotErr)
++			recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++			require.Zero(t, recovered.Result)
++			require.Zero(t, recovered.ResultKind)
++			require.Equal(t, request.Candidate.Location, recovered.Root)
++			require.Equal(t, phaseAdopted, recovered.Phase)
++		})
++	}
++}
++
++// Test_Mutation_RejectsDuplicateOperation verifies that a root cannot settle an ambiguous request.
++func Test_Mutation_RejectsDuplicateOperation(t *testing.T) {
++	fixture, request := newMappedJournal(t)
++	adoptJournalMutation(t, fixture, request)
++	arena, unmap := openMappedWriter(t, fixture)
++	defer unmap()
++	other := request
++	other.Target++
++	_, err := arena.JournalAppend(other)
++	require.ErrorIs(t, err, authority.ErrWriterArena)
++	_, err = arena.MutationSlot(1)
++	require.ErrorIs(t, err, authority.ErrMutationEmpty)
++	other.Operation++
++	index, err := arena.JournalAppend(other)
++	require.NoError(t, err)
++	require.Equal(t, uint64(1), index)
++	pauseJournalAfterCAS(t, fixture)
++	journalObservation(t, fixture, testutils.JournalDuplicateOperation)
++	for idx := range uint64(2) {
++		_, err := arena.MutationSlot(idx)
++		require.ErrorIs(t, err, authority.ErrMutationCorrupt)
++	}
++	recovered := journalObservation(t, fixture, testutils.JournalReconcile)
++	require.Zero(t, recovered.Result)
++	require.Zero(t, recovered.ResultKind)
++	require.Equal(t, request.Candidate.Location, recovered.Root)
++	require.Equal(t, phaseAdopted, recovered.Phase)
++}
++
++// Test_WriterArena_InvalidJournalRequest verifies that refusals consume no slot.
++func Test_WriterArena_InvalidJournalRequest(t *testing.T) {
++	fixture, request := newMappedJournal(t)
++	arena, unmap := openMappedWriter(t, fixture)
++	defer unmap()
++	for _, tc := range []struct {
++		name  string
++		alter func(*authority.JournalRequest)
++	}{
++		{"oversized reservation", func(request *authority.JournalRequest) { request.Reserved = make([]authority.AllocationRef, 17) }},
++		{"oversized dependency", func(request *authority.JournalRequest) { request.Dependency = make([]authority.AllocationRef, 17) }},
++		{"missing reference", func(request *authority.JournalRequest) { request.Reserved = []authority.AllocationRef{{}} }},
++		{"same root location", func(request *authority.JournalRequest) { request.Candidate = request.Predecessor }},
++		{"zero operation", func(request *authority.JournalRequest) { request.Operation = 0 }},
++		{"zero publisher", func(request *authority.JournalRequest) { request.Publisher = 0 }},
++		{"foreign publisher", func(request *authority.JournalRequest) { request.Publisher++ }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			invalid := request
++			tc.alter(&invalid)
++			_, err := arena.JournalAppend(invalid)
++			require.ErrorIs(t, err, authority.ErrWriterArena)
++			_, err = arena.MutationSlot(0)
++			require.ErrorIs(t, err, authority.ErrMutationEmpty)
++		})
++	}
++	index, err := arena.JournalAppend(request)
++	require.NoError(t, err)
++	require.Zero(t, index)
++}
+diff --git a/modules/l3b/internal/authority/writer_permit_linux_test.go b/modules/l3b/internal/authority/writer_permit_linux_test.go
+new file mode 100644
+index 000000000..f7b428cd7
+--- /dev/null
++++ b/modules/l3b/internal/authority/writer_permit_linux_test.go
+@@ -0,0 +1,293 @@
++package authority
++
++import (
++	"encoding/binary"
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// Permit bindings used by every test below.
++const (
++	permitEpoch      = uint64(3)
++	permitInstance   = uint64(7)
++	permitOwner      = uint64(11)
++	permitKind       = uint64(1)
++	permitObjectName = "edge"
++)
++
++// permitEntropy returns 28 deterministic bytes for one issuance.
++func permitEntropy(seed byte) []byte {
++	entropy := make([]byte, 28)
++	for index := range entropy {
++		entropy[index] = seed + byte(index)
++	}
++
++	return entropy
++}
++
++// issuePermitAt issues one grant with an explicit clock and interval.
++func issuePermitAt(
++	t *testing.T,
++	arena *WriterArena,
++	now, absenceStart, absenceEnd uint64,
++	seed byte,
++) []byte {
++	t.Helper()
++	token, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner, permitKind,
++		permitObjectName, absenceStart, absenceEnd, now, permitEntropy(seed),
++	)
++	require.True(t, issued)
++
++	return token
++}
++
++// checkPermit classifies one request at an explicit clock.
++func checkPermit(
++	arena *WriterArena,
++	request []byte,
++	now uint64,
++) PermitCheck {
++	return arena.PermitCheckRequest(
++		request, permitKind, permitObjectName,
++		permitInstance, permitEpoch, 10, 20, now,
++	)
++}
++
++// TestPermit_RequestLengths covers the frozen 1..256-byte request field and the
++// issued 32-byte value, matching design :141 and :566.
++func TestPermit_RequestLengths(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	issued := issuePermitAt(t, arena, 1000, 10, 20, 0xa0)
++
++	testCases := []struct {
++		name    string
++		request []byte
++		expect  PermitCheck
++	}{
++		{"empty", []byte{}, PermitInvalidArgument},
++		{"one byte", []byte{0x01}, PermitAborted},
++		{"thirty one", make([]byte, 31), PermitAborted},
++		{"unknown thirty two", make([]byte, 32), PermitAborted},
++		{"thirty three", make([]byte, 33), PermitAborted},
++		{"two hundred fifty six", make([]byte, 256), PermitAborted},
++		{"two hundred fifty seven", make([]byte, 257), PermitInvalidArgument},
++	}
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			require.Equal(t, tc.expect, checkPermit(arena, tc.request, 1000))
++		})
++	}
++
++	require.Equal(t, PermitAccepted, checkPermit(arena, issued, 1000))
++
++	// One changed byte of the issued value matches no grant.
++	tampered := append([]byte(nil), issued...)
++	tampered[20] ^= 0xff
++	require.Equal(t, PermitAborted, checkPermit(arena, tampered, 1000))
++
++	// A well-shaped value naming a slot outside the capacity is Aborted.
++	beyond := append([]byte(nil), issued...)
++	beyond[0] = 0xff
++	require.Equal(t, PermitAborted, checkPermit(arena, beyond, 1000))
++}
++
++// TestPermit_TokenEncoding pins the native slot prefix and CSPRNG payload.
++func TestPermit_TokenEncoding(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	firstEntropy := permitEntropy(0x40)
++	first, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner, permitKind,
++		permitObjectName, 10, 20, 1000, firstEntropy,
++	)
++	require.True(t, issued)
++	require.Equal(t, uint32(0), binary.NativeEndian.Uint32(first[:4]))
++	require.Equal(t, firstEntropy, first[4:])
++
++	secondEntropy := permitEntropy(0x60)
++	second, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner, permitKind,
++		permitObjectName, 10, 20, 1000, secondEntropy,
++	)
++	require.True(t, issued)
++	require.Equal(t, uint32(1), binary.NativeEndian.Uint32(second[:4]))
++	require.Equal(t, secondEntropy, second[4:])
++}
++
++// TestPermit_Bindings verifies that every binding is rechecked: kind, name,
++// instance, epoch and the absence interval.
++func TestPermit_Bindings(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	issued := issuePermitAt(t, arena, 1000, 10, 20, 0xb0)
++	_, wrongEpochIssued := arena.PermitIssueAt(
++		permitEpoch+1, permitInstance, permitOwner, permitKind,
++		permitObjectName, 10, 20, 1000, permitEntropy(0xb1),
++	)
++	require.False(t, wrongEpochIssued)
++
++	require.Equal(t, PermitAccepted, checkPermit(arena, issued, 1000))
++
++	otherKind := arena.PermitCheckRequest(
++		issued, permitKind+1, permitObjectName, permitInstance, permitEpoch, 10, 20, 1000,
++	)
++	require.Equal(t, PermitAborted, otherKind)
++
++	otherName := arena.PermitCheckRequest(
++		issued, permitKind, "edge-internal", permitInstance, permitEpoch, 10, 20, 1000,
++	)
++	require.Equal(t, PermitAborted, otherName)
++
++	otherInstance := arena.PermitCheckRequest(
++		issued, permitKind, permitObjectName, permitInstance+1, permitEpoch, 10, 20, 1000,
++	)
++	require.Equal(t, PermitAborted, otherInstance)
++
++	otherEpoch := arena.PermitCheckRequest(
++		issued, permitKind, permitObjectName, permitInstance, permitEpoch+1, 10, 20, 1000,
++	)
++	require.Equal(t, PermitAborted, otherEpoch)
++
++	otherInterval := arena.PermitCheckRequest(
++		issued, permitKind, permitObjectName, permitInstance, permitEpoch, 10, 21, 1000,
++	)
++	require.Equal(t, PermitAborted, otherInterval)
++}
++
++// TestPermit_Lifetime verifies the exact 300000 ms lifetime and the readback.
++func TestPermit_Lifetime(t *testing.T) {
++	require.Equal(t, uint32(300000), PermitLifetimeMS)
++
++	arena := writerArena(t, 4, 2)
++	issued := issuePermitAt(t, arena, 1000, 10, 20, 0xc0)
++
++	require.Equal(t, PermitAccepted, checkPermit(arena, issued, 1000+299999))
++	require.Equal(t, PermitAborted, checkPermit(arena, issued, 1000+300000))
++}
++
++// TestPermit_IssueClassifiesCapacity verifies that production issuance keeps a
++// full registry distinct from an unavailable authority.
++func TestPermit_IssueClassifiesCapacity(t *testing.T) {
++	arena := writerArena(t, 1, 1)
++
++	token, err := arena.PermitIssue(
++		permitEpoch,
++		permitInstance,
++		permitOwner,
++		permitKind,
++		permitObjectName,
++		10,
++		20,
++	)
++	require.NoError(t, err)
++	require.Len(t, token, 32)
++	require.Equal(t, uint64(1), arena.PermitIssued())
++
++	_, err = arena.PermitIssue(
++		permitEpoch,
++		permitInstance,
++		permitOwner,
++		permitKind,
++		permitObjectName,
++		10,
++		20,
++	)
++	require.ErrorIs(t, err, ErrPermitCapacity)
++}
++
++// TestPermit_ExpiryOverflow verifies that an unrepresentable expiry issues
++// nothing instead of wrapping into the past.
++func TestPermit_ExpiryOverflow(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	before := arena.PermitIssued()
++
++	_, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner, permitKind,
++		permitObjectName, 10, 20, math.MaxUint64-100, permitEntropy(0xd0),
++	)
++	require.False(t, issued)
++	require.Equal(t, before, arena.PermitIssued(), "a refused issuance creates no grant")
++
++	// The registry is still usable afterwards.
++	issuePermitAt(t, arena, 1000, 10, 20, 0xd1)
++	require.Equal(t, before+1, arena.PermitIssued())
++}
++
++// TestPermit_OwnerTransition verifies that a new owner invalidates the grants of
++// the previous one.
++func TestPermit_OwnerTransition(t *testing.T) {
++	arena := writerArena(t, 2, 2)
++	first := issuePermitAt(t, arena, 1000, 10, 20, 0xe0)
++	second := issuePermitAt(t, arena, 1000, 10, 20, 0xe1)
++
++	require.Equal(t, uint64(2), arena.PermitInvalidateOwner(permitOwner))
++	require.Equal(t, PermitAborted, checkPermit(arena, first, 1000))
++	require.Equal(t, PermitAborted, checkPermit(arena, second, 1000))
++
++	// The next owner can issue again, and the old tokens stay dead.
++	next, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner+1, permitKind,
++		permitObjectName, 10, 20, 1000, permitEntropy(0xe2),
++	)
++	require.True(t, issued)
++	// The create request does not carry the owner; ownership is a grant property
++	// that the transition already invalidated above.
++	require.Equal(t, PermitAccepted, arena.PermitCheckRequest(
++		next, permitKind, permitObjectName, permitInstance, permitEpoch, 10, 20, 1000,
++	))
++}
++
++// TestPermit_CapacityAndReuse verifies that a live grant is never evicted and
++// that an expired slot is reused safely.
++func TestPermit_CapacityAndReuse(t *testing.T) {
++	arena := writerArena(t, 1, 1)
++	first := issuePermitAt(t, arena, 1000, 10, 20, 0xf0)
++
++	// The slot is live: no eviction, and the same request still works.
++	_, issued := arena.PermitIssueAt(
++		permitEpoch, permitInstance, permitOwner, permitKind,
++		permitObjectName, 10, 20, 1000, permitEntropy(0xf1),
++	)
++	require.False(t, issued, "a live grant must not be evicted")
++	require.Equal(t, PermitAccepted, checkPermit(arena, first, 1000))
++
++	// Once it expired the slot is reused, and the old token stays dead.
++	later := uint64(1000) + 300000
++	second := issuePermitAt(t, arena, later, 10, 20, 0xf2)
++	require.NotEqual(t, first, second)
++	require.Equal(t, PermitAborted, checkPermit(arena, first, later))
++	require.Equal(t, PermitAccepted, checkPermit(arena, second, later))
++}
++
++// TestPermit_ConsumeFencesIntervals verifies atomic consumption and complete
++// invalidation of the preceding absence interval.
++func TestPermit_ConsumeFencesIntervals(t *testing.T) {
++	arena := writerArena(t, 4, 2)
++	earlier := issuePermitAt(t, arena, 1000, 10, 20, 0x10)
++	accepted := issuePermitAt(t, arena, 1000, 30, 40, 0x20)
++	sameInterval := issuePermitAt(t, arena, 1000, 30, 40, 0x30)
++
++	consumed := arena.PermitConsume(
++		accepted, permitKind, permitObjectName,
++		permitInstance, permitEpoch, 30, 40, 1000,
++	)
++	require.True(t, consumed)
++
++	// The consumed grant and every preceding interval are gone.
++	require.Equal(t, PermitAborted, checkPermit(arena, accepted, 1000))
++	require.Equal(t, PermitAborted, arena.PermitCheckRequest(
++		earlier, permitKind, permitObjectName, permitInstance, permitEpoch, 10, 20, 1000,
++	))
++
++	// A grant of the same interval keeps its own validity.
++	require.Equal(t, PermitAccepted, arena.PermitCheckRequest(
++		sameInterval, permitKind, permitObjectName, permitInstance, permitEpoch, 30, 40, 1000,
++	))
++
++	// A second consumption of the same value is refused.
++	require.False(t, arena.PermitConsume(
++		accepted, permitKind, permitObjectName,
++		permitInstance, permitEpoch, 30, 40, 1000,
++	))
++}
+diff --git a/modules/l3b/internal/testutils/accepted_snapshot.go b/modules/l3b/internal/testutils/accepted_snapshot.go
+new file mode 100644
+index 000000000..f965e9130
+--- /dev/null
++++ b/modules/l3b/internal/testutils/accepted_snapshot.go
+@@ -0,0 +1,915 @@
++package testutils
++
++/*
++#cgo CFLAGS: -D_GNU_SOURCE -I../../../../
++#include <setjmp.h>
++#include <stdlib.h>
++
++#include "objects/l3b/api/l3b_accepted_snapshot.h"
++#include "objects/l3b/api/l3b_catalogue.h"
++
++static _Thread_local jmp_buf *l3b_journal_fixture_cut;
++
++static bool l3b_journal_fixture_publish(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_root_guard *guard,
++	struct l3b_allocation_ref predecessor,
++	struct l3b_allocation_ref candidate
++) {
++	const bool published = l3b_arena_root_publish(view, profile, blocks, guard,
++		predecessor, candidate);
++	if (published && l3b_journal_fixture_cut != NULL) {
++		longjmp(*l3b_journal_fixture_cut, 1);
++	}
++	return published;
++}
++
++// Only this fixture translation unit can stop after the real root CAS.
++#define l3b_arena_root_publish l3b_journal_fixture_publish
++#include "objects/l3b/api/l3b_journal.h"
++#undef l3b_arena_root_publish
++
++enum l3b_accepted_fixture_mutation {
++	L3B_ACCEPTED_FIXTURE_VALID_BOOTSTRAP,
++	L3B_ACCEPTED_FIXTURE_VALID_SUCCESSOR,
++	L3B_ACCEPTED_FIXTURE_EMPTY,
++	L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_LOCATION,
++	L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_IDENTITY,
++	L3B_ACCEPTED_FIXTURE_PARTIAL_PREDECESSOR,
++	L3B_ACCEPTED_FIXTURE_SAME_LOCATION_RECYCLE,
++	L3B_ACCEPTED_FIXTURE_WRONG_BLOCK,
++	L3B_ACCEPTED_FIXTURE_WRONG_ROLE,
++	L3B_ACCEPTED_FIXTURE_WRONG_CLAIM,
++	L3B_ACCEPTED_FIXTURE_WRONG_ARENA_IDENTITY,
++	L3B_ACCEPTED_FIXTURE_WRONG_ARENA_FORMAT,
++	L3B_ACCEPTED_FIXTURE_WRONG_ARENA_BYTES,
++	L3B_ACCEPTED_FIXTURE_WRONG_RECORD_IDENTITY,
++	L3B_ACCEPTED_FIXTURE_WRONG_RECORD_FORMAT,
++	L3B_ACCEPTED_FIXTURE_WRONG_RECORD_BYTES,
++	L3B_ACCEPTED_FIXTURE_WRONG_RECORD_STATE,
++	L3B_ACCEPTED_FIXTURE_WRONG_CHECKSUM,
++	L3B_ACCEPTED_FIXTURE_UNSORTED_NAMES,
++	L3B_ACCEPTED_FIXTURE_DUPLICATE_NAMES,
++	L3B_ACCEPTED_FIXTURE_INVALID_NAME,
++	L3B_ACCEPTED_FIXTURE_ZERO_REVISION,
++	L3B_ACCEPTED_FIXTURE_WRONG_MEMBER_REVISION,
++	L3B_ACCEPTED_FIXTURE_OVERFLOWED_COUNTS,
++	L3B_ACCEPTED_FIXTURE_LEGACY_ROOT,
++	L3B_ACCEPTED_FIXTURE_V2_ROOT_MISMATCH,
++	L3B_ACCEPTED_FIXTURE_JOURNAL,
++};
++
++struct l3b_accepted_fixture_result {
++	int fd;
++	uint64_t incarnation;
++	struct l3b_allocation_ref bootstrap;
++	struct l3b_allocation_ref successor;
++	bool bootstrap_published;
++	bool successor_published;
++};
++
++static bool l3b_accepted_fixture_profile(
++	struct l3b_instance_profile *profile,
++	struct l3b_layout_extent blocks[14],
++	const uint8_t *digest, bool journal
++) {
++	const uint64_t block_bytes = 1024;
++	if (!l3b_instance_profile_make(profile, 19, digest,
++		(struct l3b_instance_capacity){
++			.participants = 1, .guards = 1, .blocks = 14,
++			.payload_bytes = (journal ? 17 : 14) * block_bytes,
++			.claims_per_participant = 14,
++		})) {
++		return false;
++	}
++	uint64_t offset = profile->layout.pools.offset;
++	for (size_t index = 0; index < 14; ++index) {
++		const uint64_t bytes = journal && index == L3B_WRITER_ARENA_BLOCK
++			? 4096 : block_bytes;
++		blocks[index] = (struct l3b_layout_extent){offset, bytes};
++		offset += bytes;
++	}
++	return true;
++}
++
++static void l3b_accepted_fixture_name(
++	struct l3b_accepted_name *name, const char *value
++) {
++	const size_t length = strlen(value);
++	memset(name, 0, sizeof(*name));
++	name->length = length;
++	memcpy(name->bytes, value, length);
++}
++
++static struct l3b_accepted_snapshot_v1 *l3b_accepted_fixture_write(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent blocks[14],
++	size_t block,
++	uint64_t participant,
++	uint64_t arena_identity,
++	uint64_t record_identity,
++	uint64_t operation,
++	struct l3b_allocation_ref predecessor
++) {
++	const struct l3b_pool_view pool =
++		l3b_instance_profile_attach_pool(view->layout, profile, blocks);
++	const uint64_t token = l3b_instance_claim_location(profile, 0, block);
++	struct l3b_pool_claim *claim = (void *)l3b_pool_claim_record(pool, token);
++	struct l3b_role_arena *arena = l3b_layout_resolve(
++		view->layout, L3B_LAYOUT_POOLS, blocks[block].offset,
++		blocks[block].bytes, _Alignof(struct l3b_role_arena)
++	);
++	const uint64_t location = blocks[block].offset + sizeof(*arena);
++	const size_t row_count = operation == 0 ? 0 : 3;
++	const size_t bytes = sizeof(struct l3b_accepted_snapshot_v1) +
++		row_count * sizeof(struct l3b_accepted_snapshot_row);
++	struct l3b_accepted_snapshot_v1 *snapshot = l3b_layout_resolve(
++		view->layout, L3B_LAYOUT_POOLS, location, bytes,
++		_Alignof(struct l3b_accepted_snapshot_v1)
++	);
++	if (pool.blocks == NULL || claim == NULL || arena == NULL || snapshot == NULL) {
++		return NULL;
++	}
++	*claim = (struct l3b_pool_claim){
++		{blocks[block].offset, arena_identity}, participant, operation + 1
++	};
++	pool.blocks[block].claim = token;
++	*arena = (struct l3b_role_arena){
++		.allocation.identity = arena_identity,
++		.format = L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT,
++		.role = L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE,
++		.bytes = blocks[block].bytes,
++		.append_offset = sizeof(*arena) + bytes,
++		.retirement_offset = sizeof(*arena),
++	};
++	memset(snapshot, 0, bytes);
++	snapshot->record = (struct l3b_arena_record){
++		.allocation.identity = record_identity,
++		.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
++		.bytes = bytes,
++		.operation = operation,
++		.state = L3B_ACCEPTED_SNAPSHOT_SEALED,
++	};
++	snapshot->predecessor = predecessor;
++	snapshot->service_revision = operation + 11;
++	snapshot->virtual_service_revision = operation + 12;
++	snapshot->module_config_revision = operation + 13;
++	if (operation != 0) {
++		snapshot->service_count = 1;
++		snapshot->virtual_service_count = 1;
++		snapshot->module_config_count = 1;
++		l3b_accepted_fixture_name(&snapshot->rows[0].name, "service-a");
++		snapshot->rows[0].record = (struct l3b_allocation_ref){701, 801};
++		snapshot->rows[0].member_revision = operation + 21;
++		l3b_accepted_fixture_name(&snapshot->rows[1].name, "vs-a");
++		snapshot->rows[1].record = (struct l3b_allocation_ref){702, 802};
++		l3b_accepted_fixture_name(&snapshot->rows[2].name, "module-a");
++		snapshot->rows[2].record = (struct l3b_allocation_ref){703, 803};
++	}
++	snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
++	return snapshot;
++}
++
++static struct l3b_accepted_fixture_result l3b_accepted_fixture_create(
++	enum l3b_accepted_fixture_mutation mutation, const uint8_t *digest
++) {
++	struct l3b_accepted_fixture_result result = {.fd = -1};
++	struct l3b_instance_profile profile;
++	struct l3b_layout_extent blocks[14];
++	const bool journal = mutation == L3B_ACCEPTED_FIXTURE_JOURNAL;
++	if (!l3b_accepted_fixture_profile(&profile, blocks, digest, journal)) {
++		return result;
++	}
++	struct l3b_instance_owner owner = l3b_instance_create_profiled(&profile, blocks);
++	if (owner.fd < 0) {
++		return result;
++	}
++	const struct l3b_instance_view *view = &owner.view;
++	result.fd = owner.fd;
++	result.incarnation = l3b_instance_assign_once(&owner, 0);
++	const uint64_t identities = l3b_allocation_reserve_ids(
++		&view->authority->identity_high_water, journal ? 5 : 4
++	);
++	struct l3b_accepted_snapshot_v1 *bootstrap = l3b_accepted_fixture_write(
++		view, &profile, blocks, L3B_ACCEPTED_SNAPSHOT_BLOCK_A,
++		result.incarnation, identities, identities + 1, 0,
++		(struct l3b_allocation_ref){0}
++	);
++	result.bootstrap = (struct l3b_allocation_ref){
++		blocks[L3B_ACCEPTED_SNAPSHOT_BLOCK_A].offset + sizeof(struct l3b_role_arena),
++		identities + 1,
++	};
++	result.successor = (struct l3b_allocation_ref){
++		blocks[L3B_ACCEPTED_SNAPSHOT_BLOCK_B].offset + sizeof(struct l3b_role_arena),
++		identities + 3,
++	};
++	if (bootstrap == NULL) {
++		goto failed;
++	}
++	result.bootstrap_published = l3b_arena_root_publish(
++		view, &profile, blocks, NULL,
++		(struct l3b_allocation_ref){0}, result.bootstrap
++	);
++	struct l3b_accepted_snapshot_v1 *successor = NULL;
++	if (!journal && mutation != L3B_ACCEPTED_FIXTURE_VALID_BOOTSTRAP &&
++	    mutation != L3B_ACCEPTED_FIXTURE_EMPTY && result.bootstrap_published) {
++		successor = l3b_accepted_fixture_write(
++			view, &profile, blocks, L3B_ACCEPTED_SNAPSHOT_BLOCK_B,
++			result.incarnation, identities + 2, identities + 3, 41,
++			result.bootstrap
++		);
++		struct l3b_root_guard *guard = l3b_layout_resolve(
++			view->layout, L3B_LAYOUT_ROSTER, profile.layout.roster.offset,
++			sizeof(*guard), _Alignof(struct l3b_root_guard)
++		);
++		struct l3b_allocation_ref predecessor_arg = result.bootstrap;
++		struct l3b_allocation_ref candidate_arg = result.successor;
++		switch (mutation) {
++		case L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_LOCATION:
++			predecessor_arg.location++;
++			break;
++		case L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_IDENTITY:
++			predecessor_arg.identity++;
++			break;
++		case L3B_ACCEPTED_FIXTURE_PARTIAL_PREDECESSOR:
++			predecessor_arg.identity = 0;
++			break;
++		case L3B_ACCEPTED_FIXTURE_SAME_LOCATION_RECYCLE:
++			candidate_arg.location = result.bootstrap.location;
++			break;
++		default:
++			break;
++		}
++		if (successor != NULL && guard != NULL &&
++		    l3b_root_acquire_once(&view->authority->catalogue, guard) ==
++			    L3B_ROOT_ACQUIRED) {
++			result.successor_published = l3b_arena_root_publish(
++				view, &profile, blocks, guard,
++				predecessor_arg, candidate_arg
++			);
++			l3b_root_guard_release(guard);
++		}
++	}
++	if (journal) {
++		const size_t block = L3B_WRITER_ARENA_BLOCK;
++		const struct l3b_pool_view pool = l3b_instance_profile_attach_pool(view->layout, &profile, blocks);
++		const uint64_t locator = l3b_instance_claim_location(&profile, 0, block);
++		struct l3b_pool_claim *claim = (void *)l3b_pool_claim_record(pool, locator);
++		struct l3b_role_arena *writer = l3b_layout_resolve(
++			view->layout, L3B_LAYOUT_POOLS, blocks[block].offset,
++			blocks[block].bytes, _Alignof(struct l3b_role_arena)
++		);
++		if (!result.bootstrap_published || claim == NULL) {
++			goto failed;
++		}
++		*claim = (struct l3b_pool_claim){
++			{blocks[block].offset, identities + 4}, result.incarnation, 1
++		};
++		pool.blocks[block].claim = locator;
++		if (!l3b_role_arena_init(writer, claim, L3B_WRITER_ARENA_ROLE,
++			L3B_WRITER_ARENA_FORMAT, blocks[block].bytes) ||
++		    !l3b_writer_domain_init(writer, 1, result.incarnation, 1, 2)) {
++			goto failed;
++		}
++	}
++	if (mutation == L3B_ACCEPTED_FIXTURE_EMPTY) {
++		view->authority->catalogue.location = 0;
++	}
++	struct l3b_accepted_snapshot_v1 *current =
++		result.successor_published ? successor : bootstrap;
++	struct l3b_role_arena *arena = (void *)((uint8_t *)view->layout +
++		(result.successor_published ? blocks[13].offset : blocks[0].offset));
++	const struct l3b_pool_view pool =
++		l3b_instance_profile_attach_pool(view->layout, &profile, blocks);
++	const size_t block = result.successor_published ? 13 : 0;
++	struct l3b_pool_claim *claim = (void *)l3b_pool_claim_record(
++		pool, l3b_instance_claim_location(&profile, 0, block)
++	);
++	const bool rejected_lineage =
++		mutation == L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_LOCATION ||
++		mutation == L3B_ACCEPTED_FIXTURE_WRONG_PREDECESSOR_IDENTITY ||
++		mutation == L3B_ACCEPTED_FIXTURE_PARTIAL_PREDECESSOR ||
++		mutation == L3B_ACCEPTED_FIXTURE_SAME_LOCATION_RECYCLE;
++	bool refresh = true;
++	switch (mutation) {
++	case L3B_ACCEPTED_FIXTURE_WRONG_BLOCK:
++		view->authority->catalogue.location = blocks[1].offset;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_ROLE:
++		arena->role++;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_CLAIM:
++		pool.blocks[block].claim = 0;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_ARENA_IDENTITY:
++		arena->allocation.identity++;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_ARENA_FORMAT:
++		arena->format++;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_ARENA_BYTES:
++		arena->bytes--;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_RECORD_IDENTITY:
++		current->record.allocation.identity++;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_RECORD_FORMAT:
++		current->record.format++;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_RECORD_BYTES:
++		current->record.bytes--;
++		current->checksum = l3b_accepted_snapshot_checksum(current);
++		refresh = false;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_RECORD_STATE:
++		current->record.state = 0;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_CHECKSUM:
++		current->checksum++;
++		refresh = false;
++		break;
++	case L3B_ACCEPTED_FIXTURE_UNSORTED_NAMES:
++		current->service_count = 2;
++		current->virtual_service_count = 0;
++		l3b_accepted_fixture_name(&current->rows[0].name, "z");
++		l3b_accepted_fixture_name(&current->rows[1].name, "a");
++		current->rows[1].member_revision = 7;
++		break;
++	case L3B_ACCEPTED_FIXTURE_DUPLICATE_NAMES:
++		current->service_count = 2;
++		current->virtual_service_count = 0;
++		l3b_accepted_fixture_name(&current->rows[0].name, "same");
++		l3b_accepted_fixture_name(&current->rows[1].name, "same");
++		current->rows[1].member_revision = 7;
++		break;
++	case L3B_ACCEPTED_FIXTURE_INVALID_NAME:
++		current->rows[0].name.bytes[0] = ' ';
++		break;
++	case L3B_ACCEPTED_FIXTURE_ZERO_REVISION:
++		current->service_revision = 0;
++		break;
++	case L3B_ACCEPTED_FIXTURE_WRONG_MEMBER_REVISION:
++		current->rows[1].member_revision = 1;
++		break;
++	case L3B_ACCEPTED_FIXTURE_OVERFLOWED_COUNTS:
++		current->service_count = UINT32_MAX;
++		current->checksum = l3b_accepted_snapshot_checksum(current);
++		refresh = false;
++		break;
++	case L3B_ACCEPTED_FIXTURE_LEGACY_ROOT: {
++		struct l3b_catalogue *legacy = (void *)((uint8_t *)view->layout + blocks[1].offset);
++		memset(legacy, 0, sizeof(*legacy));
++		legacy->descriptor.allocation.identity = 99;
++		legacy->tag = L3B_CATALOGUE_TAG;
++		view->authority->catalogue.location = blocks[1].offset;
++		break;
++	}
++	case L3B_ACCEPTED_FIXTURE_V2_ROOT_MISMATCH:
++		claim->allocation.location++;
++		break;
++	default:
++		break;
++	}
++	if (refresh && !rejected_lineage) {
++		current->checksum = l3b_accepted_snapshot_checksum(current);
++	}
++	munmap((void *)owner.view.layout, profile.mapping_bytes);
++	return result;
++
++failed:
++	munmap((void *)owner.view.layout, profile.mapping_bytes);
++	close(owner.fd);
++	return (struct l3b_accepted_fixture_result){.fd = -1};
++}
++
++static uint64_t l3b_accepted_fixture_guard_location(
++	int fd, const uint8_t *digest
++) {
++	struct l3b_instance_profile profile;
++	struct l3b_layout_extent blocks[14];
++	if (!l3b_accepted_fixture_profile(&profile, blocks, digest, false)) {
++		return UINT64_MAX;
++	}
++	struct l3b_instance_view view =
++		l3b_instance_attach_profiled(fd, &profile, blocks);
++	if (view.layout == NULL) {
++		return UINT64_MAX;
++	}
++	struct l3b_root_guard *guard = l3b_layout_resolve(
++		view.layout, L3B_LAYOUT_ROSTER, profile.layout.roster.offset,
++		sizeof(*guard), _Alignof(struct l3b_root_guard)
++	);
++	const uint64_t location = guard == NULL ? UINT64_MAX : guard->location;
++	munmap((void *)view.layout, profile.mapping_bytes);
++	return location;
++}
++
++static bool l3b_accepted_fixture_close(int fd, const uint8_t *digest, uint64_t epoch) {
++	struct l3b_instance_profile profile;
++	struct l3b_layout_extent blocks[14];
++	if (!l3b_accepted_fixture_profile(&profile, blocks, digest, false)) {
++		return false;
++	}
++	struct l3b_instance_view view =
++		l3b_instance_attach_profiled(fd, &profile, blocks);
++	if (view.layout == NULL) {
++		return false;
++	}
++	const bool closed = __atomic_compare_exchange_n(
++		&view.authority->gate.state, &epoch, epoch | L3B_GATE_CLOSED_BIT,
++		false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
++	);
++	munmap((void *)view.layout, profile.mapping_bytes);
++	return closed;
++}
++
++struct l3b_journal_fixture_mapping {
++	struct l3b_instance_profile profile;
++	struct l3b_layout_extent blocks[14];
++	struct l3b_instance_view view;
++	struct l3b_role_arena *arena;
++};
++
++static bool l3b_journal_fixture_open(
++	struct l3b_journal_fixture_mapping *mapping, int fd, const uint8_t *digest
++) {
++	if (!l3b_accepted_fixture_profile(&mapping->profile, mapping->blocks, digest, true)) {
++		return false;
++	}
++	mapping->view = l3b_instance_attach_profiled(fd, &mapping->profile, mapping->blocks);
++	if (mapping->view.layout == NULL) {
++		return false;
++	}
++	mapping->arena = l3b_mutation_arena(&mapping->view, &mapping->profile, mapping->blocks);
++	if (mapping->arena == NULL) {
++		munmap((void *)mapping->view.layout, mapping->profile.mapping_bytes);
++		return false;
++	}
++	return true;
++}
++
++enum l3b_journal_fixture_action {
++	L3B_JOURNAL_INSPECT,
++	L3B_JOURNAL_CLOSE_ADMISSION,
++	L3B_JOURNAL_SEAL_CANDIDATE,
++	L3B_JOURNAL_RECONCILE,
++	L3B_JOURNAL_AFTER_CAS,
++	L3B_JOURNAL_RELEASE_FENCED_GUARD,
++	L3B_JOURNAL_FAIL_CAS,
++	L3B_JOURNAL_CORRUPT_CANDIDATE,
++	L3B_JOURNAL_CORRUPT_RESERVED,
++	L3B_JOURNAL_CORRUPT_DEPENDENCY,
++	L3B_JOURNAL_CORRUPT_RESERVED_REF,
++	L3B_JOURNAL_CORRUPT_DEPENDENCY_REF,
++	L3B_JOURNAL_CORRUPT_HEADER,
++	L3B_JOURNAL_WRONG_SLOT,
++	L3B_JOURNAL_WRONG_PUBLISHER,
++	L3B_JOURNAL_WRONG_EPOCH,
++	L3B_JOURNAL_PAST_CURSOR,
++	L3B_JOURNAL_WRONG_CURSOR,
++	L3B_JOURNAL_DUPLICATE_OPERATION,
++	L3B_JOURNAL_WRONG_CANDIDATE_IDENTITY,
++	L3B_JOURNAL_WRONG_PREDECESSOR_IDENTITY,
++	L3B_JOURNAL_WRONG_CANDIDATE_OPERATION,
++	L3B_JOURNAL_WRONG_CANDIDATE_PREDECESSOR,
++	L3B_JOURNAL_EMPTY_ROOT,
++	L3B_JOURNAL_TORN_RESULT,
++};
++
++#define L3B_JOURNAL_FIXTURE_OPERATION 41u
++
++struct l3b_journal_fixture_observation {
++	bool ok;
++	bool predecessor_readable;
++	bool current_readable;
++	bool candidate_sealed;
++	bool exact_candidate_readable;
++	bool pending_result;
++	uint64_t result;
++	uint64_t root;
++	uint64_t competing_root;
++	uint64_t guard;
++	uint64_t phase;
++	uint64_t result_kind;
++};
++
++static struct l3b_accepted_snapshot_v1 *l3b_journal_fixture_snapshot(
++	const struct l3b_journal_fixture_mapping *mapping, uint64_t location
++) {
++	return l3b_layout_resolve(mapping->view.layout, L3B_LAYOUT_POOLS, location,
++		sizeof(struct l3b_accepted_snapshot_v1), _Alignof(struct l3b_accepted_snapshot_v1));
++}
++
++static bool l3b_journal_fixture_resolves(
++	const struct l3b_journal_fixture_mapping *mapping, uint64_t location
++) {
++	const struct l3b_accepted_snapshot_v1 *snapshot = l3b_journal_fixture_snapshot(mapping, location);
++	return snapshot != NULL && l3b_accepted_snapshot_resolve_exact(&mapping->view,
++		&mapping->profile, mapping->blocks,
++		(struct l3b_allocation_ref){location, snapshot->record.allocation.identity},
++		snapshot->record.operation) != NULL;
++}
++
++// The jump stays in this C call and leaves the mapped guard held.
++static bool l3b_journal_fixture_accept_at_cut(
++	const struct l3b_journal_fixture_mapping *mapping,
++	struct l3b_mutation_v1 *record,
++	struct l3b_root_guard *guard
++) {
++	jmp_buf cut;
++	if (setjmp(cut) == 0) {
++		l3b_journal_fixture_cut = &cut;
++		l3b_mutation_accept(record, &mapping->view, &mapping->profile,
++			mapping->blocks, guard);
++		l3b_journal_fixture_cut = NULL;
++		return false;
++	}
++	l3b_journal_fixture_cut = NULL;
++	return true;
++}
++
++// Every action reattaches the backing; only this fixture can stop at the CAS.
++static struct l3b_journal_fixture_observation l3b_journal_fixture_act(
++	int fd, const uint8_t *digest, enum l3b_journal_fixture_action action
++) {
++	struct l3b_journal_fixture_mapping mapping = {0};
++	struct l3b_journal_fixture_observation out = {0};
++	if (!l3b_journal_fixture_open(&mapping, fd, digest)) {
++		return out;
++	}
++	struct l3b_writer_domain_v1 *domain = l3b_writer_domain(mapping.arena);
++	struct l3b_mutation_v1 *record = l3b_journal_slot(mapping.arena, domain, 0);
++	struct l3b_root *root = &mapping.view.authority->catalogue;
++	size_t count = 0;
++	struct l3b_root_guard *guard = (void *)l3b_layout_guards(mapping.view.layout, &count);
++	if (record == NULL || guard == NULL || count == 0) {
++		goto done;
++	}
++	const uint64_t predecessor_location = mapping.blocks[L3B_ACCEPTED_SNAPSHOT_BLOCK_A].offset + sizeof(*mapping.arena);
++	const uint64_t candidate_location = mapping.blocks[L3B_ACCEPTED_SNAPSHOT_BLOCK_B].offset + sizeof(*mapping.arena);
++	out.ok = true;
++	switch (action) {
++	case L3B_JOURNAL_INSPECT:
++		break;
++	case L3B_JOURNAL_CLOSE_ADMISSION:
++		out.ok = __atomic_load_n(&mapping.view.slots[0].held_epoch, __ATOMIC_SEQ_CST) == domain->epoch &&
++			l3b_gate_close(&mapping.view.authority->gate, domain->epoch);
++		break;
++	case L3B_JOURNAL_SEAL_CANDIDATE: {
++		const struct l3b_mutation_v1 *reserved = l3b_journal_resolve_record(mapping.arena, domain, 0);
++		const struct l3b_accepted_snapshot_read predecessor = l3b_accepted_snapshot_acquire_once(
++			&mapping.view, &mapping.profile, mapping.blocks, guard);
++		out.ok = false;
++		if (predecessor.result != L3B_ROOT_ACQUIRED) {
++			break;
++		}
++		if (reserved != NULL && l3b_mutation_state(reserved) == L3B_MUTATION_RESERVED &&
++		    predecessor.ref.location == predecessor_location &&
++		    !l3b_journal_fixture_resolves(&mapping, candidate_location)) {
++			out.ok = l3b_accepted_fixture_write(&mapping.view, &mapping.profile,
++				mapping.blocks, L3B_ACCEPTED_SNAPSHOT_BLOCK_B, domain->owner_incarnation,
++				predecessor.ref.identity + 1, predecessor.ref.identity + 2,
++				L3B_JOURNAL_FIXTURE_OPERATION, predecessor.ref) != NULL;
++		}
++		l3b_root_guard_release(guard);
++		break;
++	}
++	case L3B_JOURNAL_RECONCILE:
++		out.result = l3b_mutation_reconcile(&mapping.view, &mapping.profile,
++			mapping.blocks, guard, 0, L3B_JOURNAL_FIXTURE_OPERATION);
++		break;
++	case L3B_JOURNAL_AFTER_CAS:
++	case L3B_JOURNAL_FAIL_CAS:
++		out.ok = l3b_root_acquire_once(root, guard) == L3B_ROOT_ACQUIRED;
++		if (!out.ok) {
++			break;
++		}
++		if (action == L3B_JOURNAL_AFTER_CAS) {
++			out.ok = l3b_journal_fixture_accept_at_cut(&mapping, record, guard);
++			if (!out.ok) {
++				l3b_root_guard_release(guard);
++			}
++			break;
++		}
++		out.competing_root = mapping.blocks[1].offset;
++		__atomic_store_n(&root->location, out.competing_root, __ATOMIC_SEQ_CST);
++		out.result = l3b_mutation_accept(record, &mapping.view,
++			&mapping.profile, mapping.blocks, guard);
++		l3b_root_guard_release(guard);
++		break;
++	case L3B_JOURNAL_RELEASE_FENCED_GUARD:
++		// The fixture is the only writer; model release after non-resumption proof.
++		out.ok = __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) == predecessor_location;
++		if (out.ok) {
++			l3b_root_guard_release(guard);
++		}
++		break;
++	case L3B_JOURNAL_CORRUPT_CANDIDATE: {
++		struct l3b_accepted_snapshot_v1 *candidate = l3b_layout_resolve(
++			mapping.view.layout, L3B_LAYOUT_POOLS, record->candidate.location,
++			sizeof(*candidate), _Alignof(struct l3b_accepted_snapshot_v1)
++		);
++		out.ok = candidate != NULL;
++		if (candidate != NULL) {
++			candidate->checksum++;
++		}
++		break;
++	}
++	case L3B_JOURNAL_CORRUPT_RESERVED:
++		record->reserved_count = L3B_MUTATION_RESERVED_REFS + 1;
++		break;
++	case L3B_JOURNAL_CORRUPT_DEPENDENCY:
++		record->dependency_count = UINT64_MAX;
++		break;
++	case L3B_JOURNAL_CORRUPT_RESERVED_REF:
++		record->reserved[0].identity = 0;
++		break;
++	case L3B_JOURNAL_CORRUPT_DEPENDENCY_REF:
++		record->dependency[0].location = 0;
++		break;
++	case L3B_JOURNAL_CORRUPT_HEADER:
++		record->record.format = 0;
++		break;
++	case L3B_JOURNAL_WRONG_SLOT:
++		record->sequence++;
++		record->record.allocation.identity++;
++		break;
++	case L3B_JOURNAL_WRONG_PUBLISHER:
++		record->publisher++;
++		break;
++	case L3B_JOURNAL_WRONG_EPOCH:
++		domain->epoch++;
++		break;
++	case L3B_JOURNAL_PAST_CURSOR:
++		domain->sequence = 0;
++		break;
++	case L3B_JOURNAL_WRONG_CURSOR:
++		domain->sequence = domain->mutation_slots + 1;
++		break;
++	case L3B_JOURNAL_DUPLICATE_OPERATION: {
++		struct l3b_mutation_v1 *duplicate = l3b_journal_slot(mapping.arena, domain, 1);
++		out.ok = duplicate != NULL && l3b_journal_sequence(domain) == 2;
++		if (out.ok) {
++			duplicate->record.operation = record->record.operation;
++		}
++		break;
++	}
++	case L3B_JOURNAL_WRONG_CANDIDATE_IDENTITY:
++	case L3B_JOURNAL_WRONG_PREDECESSOR_IDENTITY:
++	case L3B_JOURNAL_WRONG_CANDIDATE_PREDECESSOR:
++	case L3B_JOURNAL_WRONG_CANDIDATE_OPERATION: {
++		const uint64_t location = action == L3B_JOURNAL_WRONG_PREDECESSOR_IDENTITY
++			? predecessor_location : candidate_location;
++		struct l3b_accepted_snapshot_v1 *snapshot = l3b_journal_fixture_snapshot(&mapping, location);
++		out.ok = l3b_journal_fixture_resolves(&mapping, location);
++		if (out.ok) {
++			if (action == L3B_JOURNAL_WRONG_CANDIDATE_OPERATION) {
++				snapshot->record.operation++;
++			} else if (action == L3B_JOURNAL_WRONG_CANDIDATE_PREDECESSOR) {
++				snapshot->predecessor.identity = l3b_allocation_reserve_ids(
++					&mapping.view.authority->identity_high_water, 1);
++			} else {
++				snapshot->record.allocation.identity = l3b_allocation_reserve_ids(
++					&mapping.view.authority->identity_high_water, 1);
++			}
++			snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
++			out.ok = l3b_journal_fixture_resolves(&mapping, location);
++		}
++		break;
++	}
++	case L3B_JOURNAL_EMPTY_ROOT:
++		__atomic_store_n(&root->location, 0, __ATOMIC_SEQ_CST);
++		break;
++	case L3B_JOURNAL_TORN_RESULT:
++		record->accepted_result.location = record->candidate.location;
++		break;
++	}
++	out.root = __atomic_load_n(&root->location, __ATOMIC_SEQ_CST);
++	out.guard = __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST);
++	out.phase = l3b_mutation_state(record);
++	out.result_kind = record->accepted_result_kind;
++	out.pending_result = l3b_mutation_pending_result(record);
++	out.predecessor_readable = l3b_accepted_snapshot_resolve_exact(&mapping.view,
++		&mapping.profile, mapping.blocks, record->predecessor, 0) != NULL;
++	out.candidate_sealed = l3b_journal_fixture_resolves(&mapping, candidate_location);
++	out.exact_candidate_readable = l3b_accepted_snapshot_resolve_exact(&mapping.view,
++		&mapping.profile, mapping.blocks, record->candidate, record->record.operation) != NULL;
++	out.current_readable = l3b_journal_fixture_resolves(&mapping, out.root);
++done:
++	munmap((void *)mapping.view.layout, mapping.profile.mapping_bytes);
++	return out;
++}
++*/
++import "C"
++
++import (
++	"os"
++	"runtime"
++	"unsafe"
++
++	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
++)
++
++const (
++	AcceptedFixtureValidBootstrap uint32 = iota
++	AcceptedFixtureValidSuccessor
++	AcceptedFixtureEmpty
++	AcceptedFixtureWrongPredecessorLocation
++	AcceptedFixtureWrongPredecessorIdentity
++	AcceptedFixturePartialPredecessor
++	AcceptedFixtureSameLocationRecycle
++	AcceptedFixtureWrongBlock
++	AcceptedFixtureWrongRole
++	AcceptedFixtureWrongClaim
++	AcceptedFixtureWrongArenaIdentity
++	AcceptedFixtureWrongArenaFormat
++	AcceptedFixtureWrongArenaBytes
++	AcceptedFixtureWrongRecordIdentity
++	AcceptedFixtureWrongRecordFormat
++	AcceptedFixtureWrongRecordBytes
++	AcceptedFixtureWrongRecordState
++	AcceptedFixtureWrongChecksum
++	AcceptedFixtureUnsortedNames
++	AcceptedFixtureDuplicateNames
++	AcceptedFixtureInvalidName
++	AcceptedFixtureZeroRevision
++	AcceptedFixtureWrongMemberRevision
++	AcceptedFixtureOverflowedCounts
++	AcceptedFixtureLegacyRoot
++	AcceptedFixtureV2RootMismatch
++	AcceptedFixtureJournal
++)
++
++// AcceptedSnapshotFixture owns a mapped authority backing and its publication facts.
++type AcceptedSnapshotFixture struct {
++	File               *os.File
++	BlockBytes         []uint64
++	Incarnation        uint64
++	BootstrapLocation  uint64
++	BootstrapIdentity  uint64
++	SuccessorLocation  uint64
++	SuccessorIdentity  uint64
++	BootstrapPublished bool
++	SuccessorPublished bool
++}
++
++// NewAcceptedSnapshotFixture creates one deterministic native authority root.
++func NewAcceptedSnapshotFixture(mutation uint32) AcceptedSnapshotFixture {
++	digest := authority.BootstrapLayoutDigest()
++	var nativeDigest [C.L3B_LAYOUT_DIGEST_BYTES]C.uint8_t
++	for idx := range digest {
++		nativeDigest[idx] = C.uint8_t(digest[idx])
++	}
++	var pins runtime.Pinner
++	pins.Pin(&nativeDigest[0])
++	defer pins.Unpin()
++	result := C.l3b_accepted_fixture_create(
++		C.enum_l3b_accepted_fixture_mutation(mutation),
++		&nativeDigest[0],
++	)
++	fixture := AcceptedSnapshotFixture{
++		BlockBytes:         []uint64{1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024},
++		Incarnation:        uint64(result.incarnation),
++		BootstrapLocation:  uint64(result.bootstrap.location),
++		BootstrapIdentity:  uint64(result.bootstrap.identity),
++		SuccessorLocation:  uint64(result.successor.location),
++		SuccessorIdentity:  uint64(result.successor.identity),
++		BootstrapPublished: bool(result.bootstrap_published),
++		SuccessorPublished: bool(result.successor_published),
++	}
++	if result.fd >= 0 {
++		fixture.File = os.NewFile(uintptr(result.fd), "l3b-accepted-snapshot")
++	}
++	if mutation == AcceptedFixtureJournal {
++		fixture.BlockBytes[C.L3B_WRITER_ARENA_BLOCK] = 4096
++	}
++	return fixture
++}
++
++// AcceptedSnapshotGuardLocation reads the fixture's mapped guard location.
++func AcceptedSnapshotGuardLocation(file *os.File) uint64 {
++	if file == nil {
++		return ^uint64(0)
++	}
++	digest := authority.BootstrapLayoutDigest()
++	var nativeDigest [C.L3B_LAYOUT_DIGEST_BYTES]C.uint8_t
++	for idx := range digest {
++		nativeDigest[idx] = C.uint8_t(digest[idx])
++	}
++	var pins runtime.Pinner
++	pins.Pin(&nativeDigest[0])
++	defer pins.Unpin()
++	return uint64(C.l3b_accepted_fixture_guard_location(C.int(file.Fd()), &nativeDigest[0]))
++}
++
++// CloseAcceptedSnapshotEpoch closes the fixture's current admission epoch.
++func CloseAcceptedSnapshotEpoch(file *os.File, epoch uint64) bool {
++	if file == nil {
++		return false
++	}
++	digest := authority.BootstrapLayoutDigest()
++	var nativeDigest [C.L3B_LAYOUT_DIGEST_BYTES]C.uint8_t
++	for idx := range digest {
++		nativeDigest[idx] = C.uint8_t(digest[idx])
++	}
++	var pins runtime.Pinner
++	pins.Pin(&nativeDigest[0])
++	defer pins.Unpin()
++	return bool(C.l3b_accepted_fixture_close(
++		C.int(file.Fd()),
++		&nativeDigest[0],
++		C.uint64_t(epoch),
++	))
++}
++
++const (
++	JournalInspect                   = C.L3B_JOURNAL_INSPECT
++	JournalCloseAdmission            = C.L3B_JOURNAL_CLOSE_ADMISSION
++	JournalSealCandidate             = C.L3B_JOURNAL_SEAL_CANDIDATE
++	JournalReconcile                 = C.L3B_JOURNAL_RECONCILE
++	JournalAfterCAS                  = C.L3B_JOURNAL_AFTER_CAS
++	JournalReleaseFencedGuard        = C.L3B_JOURNAL_RELEASE_FENCED_GUARD
++	JournalFailCAS                   = C.L3B_JOURNAL_FAIL_CAS
++	JournalCorruptCandidate          = C.L3B_JOURNAL_CORRUPT_CANDIDATE
++	JournalCorruptReserved           = C.L3B_JOURNAL_CORRUPT_RESERVED
++	JournalCorruptDependency         = C.L3B_JOURNAL_CORRUPT_DEPENDENCY
++	JournalCorruptReservedRef        = C.L3B_JOURNAL_CORRUPT_RESERVED_REF
++	JournalCorruptDependencyRef      = C.L3B_JOURNAL_CORRUPT_DEPENDENCY_REF
++	JournalCorruptHeader             = C.L3B_JOURNAL_CORRUPT_HEADER
++	JournalWrongSlot                 = C.L3B_JOURNAL_WRONG_SLOT
++	JournalWrongPublisher            = C.L3B_JOURNAL_WRONG_PUBLISHER
++	JournalWrongEpoch                = C.L3B_JOURNAL_WRONG_EPOCH
++	JournalPastCursor                = C.L3B_JOURNAL_PAST_CURSOR
++	JournalWrongCursor               = C.L3B_JOURNAL_WRONG_CURSOR
++	JournalDuplicateOperation        = C.L3B_JOURNAL_DUPLICATE_OPERATION
++	JournalWrongCandidateIdentity    = C.L3B_JOURNAL_WRONG_CANDIDATE_IDENTITY
++	JournalWrongPredecessorIdentity  = C.L3B_JOURNAL_WRONG_PREDECESSOR_IDENTITY
++	JournalWrongCandidateOperation   = C.L3B_JOURNAL_WRONG_CANDIDATE_OPERATION
++	JournalWrongCandidatePredecessor = C.L3B_JOURNAL_WRONG_CANDIDATE_PREDECESSOR
++	JournalEmptyRoot                 = C.L3B_JOURNAL_EMPTY_ROOT
++	JournalTornResult                = C.L3B_JOURNAL_TORN_RESULT
++)
++
++// JournalObservation records what survived one mapping of the backing.
++type JournalObservation struct {
++	OK                     bool
++	PredecessorReadable    bool
++	CurrentReadable        bool
++	CandidateSealed        bool
++	ExactCandidateReadable bool
++	PendingResult          bool
++	Result                 uint64
++	Root                   uint64
++	CompetingRoot          uint64
++	Guard                  uint64
++	Phase                  uint64
++	ResultKind             uint64
++}
++
++// ActOnJournal repeats attachment before observing or modifying the backing.
++func (m AcceptedSnapshotFixture) ActOnJournal(action uint32) JournalObservation {
++	digest := nativeAcceptedFixtureDigest()
++	var pins runtime.Pinner
++	pins.Pin(&digest[0])
++	defer pins.Unpin()
++	result := C.l3b_journal_fixture_act(C.int(m.File.Fd()), &digest[0], C.enum_l3b_journal_fixture_action(action))
++	return JournalObservation{
++		OK: bool(result.ok), PredecessorReadable: bool(result.predecessor_readable),
++		CurrentReadable: bool(result.current_readable), CandidateSealed: bool(result.candidate_sealed),
++		ExactCandidateReadable: bool(result.exact_candidate_readable),
++		PendingResult:          bool(result.pending_result),
++		Result:                 uint64(result.result), Root: uint64(result.root), CompetingRoot: uint64(result.competing_root),
++		Guard: uint64(result.guard), Phase: uint64(result.phase), ResultKind: uint64(result.result_kind),
++	}
++}
++
++// OpenJournal borrows the fixture arena until the returned unmap function runs.
++func (m AcceptedSnapshotFixture) OpenJournal() (*authority.WriterArena, func(), error) {
++	digest := nativeAcceptedFixtureDigest()
++	var mapping C.struct_l3b_journal_fixture_mapping
++	var pins runtime.Pinner
++	pins.Pin(&digest[0])
++	pins.Pin(&mapping)
++	defer pins.Unpin()
++	if !bool(C.l3b_journal_fixture_open(&mapping, C.int(m.File.Fd()), &digest[0])) {
++		return nil, nil, authority.ErrWriterArena
++	}
++	unmap := func() { C.munmap(unsafe.Pointer(mapping.view.layout), mapping.profile.mapping_bytes) }
++	arena, err := authority.AttachWriterArena(unsafe.Pointer(mapping.arena), uint64(mapping.arena.bytes))
++	if err != nil {
++		unmap()
++		return nil, nil, err
++	}
++	return arena, unmap, nil
++}
++
++func nativeAcceptedFixtureDigest() [C.L3B_LAYOUT_DIGEST_BYTES]C.uint8_t {
++	var native [C.L3B_LAYOUT_DIGEST_BYTES]C.uint8_t
++	for idx, value := range authority.BootstrapLayoutDigest() {
++		native[idx] = C.uint8_t(value)
++	}
++	return native
++}
+diff --git a/objects/l3b/api/l3b_accepted_snapshot.h b/objects/l3b/api/l3b_accepted_snapshot.h
+new file mode 100644
+index 000000000..1cb3ee10e
+--- /dev/null
++++ b/objects/l3b/api/l3b_accepted_snapshot.h
+@@ -0,0 +1,407 @@
++#pragma once
++
++#include "l3b_arena.h"
++
++#define L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT UINT64_C(0x534e415041520001)
++#define L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE UINT32_C(1)
++#define L3B_ACCEPTED_SNAPSHOT_FORMAT_V1 UINT32_C(0x534e5001)
++#define L3B_ACCEPTED_SNAPSHOT_SEALED UINT64_C(1)
++
++#define L3B_ACCEPTED_SNAPSHOT_BLOCK_A 0u
++#define L3B_ACCEPTED_SNAPSHOT_BLOCK_B 13u
++
++struct l3b_accepted_name {
++	uint8_t length;
++	uint8_t bytes[79];
++};
++
++struct l3b_accepted_snapshot_row {
++	struct l3b_accepted_name name;
++	struct l3b_allocation_ref record;
++	uint64_t member_revision;
++};
++
++struct l3b_accepted_snapshot_v1 {
++	struct l3b_arena_record record;
++	struct l3b_allocation_ref predecessor;
++	uint64_t checksum;
++	uint64_t service_revision;
++	uint64_t virtual_service_revision;
++	uint64_t module_config_revision;
++	uint32_t service_count;
++	uint32_t virtual_service_count;
++	uint32_t module_config_count;
++	uint32_t reserved;
++	struct l3b_accepted_snapshot_row rows[];
++};
++
++_Static_assert(
++	sizeof(struct l3b_accepted_name) == 80, "l3b accepted name size"
++);
++_Static_assert(
++	sizeof(struct l3b_accepted_snapshot_row) == 104,
++	"l3b accepted snapshot row size"
++);
++_Static_assert(
++	offsetof(struct l3b_accepted_snapshot_v1, record) == 0,
++	"l3b accepted snapshot record prefix"
++);
++_Static_assert(
++	offsetof(struct l3b_accepted_snapshot_v1, rows) == 96,
++	"l3b accepted snapshot header size"
++);
++_Static_assert(
++	sizeof(struct l3b_accepted_snapshot_v1) == 96,
++	"l3b accepted snapshot size"
++);
++
++static inline bool
++l3b_accepted_name_valid(const struct l3b_accepted_name *name) {
++	if (name == NULL || name->length == 0 ||
++	    name->length > sizeof(name->bytes)) {
++		return false;
++	}
++	for (size_t index = 0; index < sizeof(name->bytes); ++index) {
++		const uint8_t byte = name->bytes[index];
++		if (index >= name->length) {
++			if (byte != 0) {
++				return false;
++			}
++			continue;
++		}
++		if ((byte < 'A' || byte > 'Z') && (byte < 'a' || byte > 'z') &&
++		    (byte < '0' || byte > '9') && byte != '_' && byte != '-' &&
++		    byte != '.') {
++			return false;
++		}
++	}
++	return true;
++}
++
++static inline int
++l3b_accepted_name_compare(
++	const struct l3b_accepted_name *left,
++	const struct l3b_accepted_name *right
++) {
++	const size_t common =
++		left->length < right->length ? left->length : right->length;
++	const int compared = memcmp(left->bytes, right->bytes, common);
++	if (compared != 0) {
++		return compared;
++	}
++	return (left->length > right->length) - (left->length < right->length);
++}
++
++/* The checksum covers the complete sealed record with its own word cleared. */
++static inline uint64_t
++l3b_accepted_snapshot_checksum(
++	const struct l3b_accepted_snapshot_v1 *snapshot
++) {
++	const uint8_t *bytes = (const void *)snapshot;
++	const size_t checksum_offset =
++		offsetof(struct l3b_accepted_snapshot_v1, checksum);
++	uint64_t checksum = UINT64_C(14695981039346656037);
++	for (size_t index = 0; index < snapshot->record.bytes; ++index) {
++		const uint8_t byte =
++			index >= checksum_offset &&
++					index < checksum_offset +
++							sizeof(
++								snapshot->checksum
++							)
++				? 0
++				: bytes[index];
++		checksum = (checksum ^ byte) * UINT64_C(1099511628211);
++	}
++	return checksum;
++}
++
++static inline bool
++l3b_accepted_snapshot_rows_valid(
++	const struct l3b_accepted_snapshot_v1 *snapshot,
++	size_t first,
++	size_t count,
++	bool service
++) {
++	for (size_t index = 0; index < count; ++index) {
++		const struct l3b_accepted_snapshot_row *row =
++			&snapshot->rows[first + index];
++		if (!l3b_accepted_name_valid(&row->name) ||
++		    row->record.location == 0 || row->record.identity == 0 ||
++		    (service ? row->member_revision == 0
++			     : row->member_revision != 0) ||
++		    (index != 0 &&
++		     l3b_accepted_name_compare(
++			     &snapshot->rows[first + index - 1].name, &row->name
++		     ) >= 0)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static inline bool
++l3b_accepted_snapshot_valid(
++	const struct l3b_accepted_snapshot_v1 *snapshot,
++	struct l3b_allocation_ref ref,
++	uint64_t operation
++) {
++	if (snapshot == NULL || ref.location == 0 || ref.identity == 0 ||
++	    snapshot->record.allocation.identity != ref.identity ||
++	    snapshot->record.format != L3B_ACCEPTED_SNAPSHOT_FORMAT_V1 ||
++	    snapshot->record.bytes < sizeof(*snapshot) ||
++	    snapshot->record.operation != operation ||
++	    snapshot->record.state != L3B_ACCEPTED_SNAPSHOT_SEALED ||
++	    snapshot->service_revision == 0 ||
++	    snapshot->virtual_service_revision == 0 ||
++	    snapshot->module_config_revision == 0 || snapshot->reserved != 0) {
++		return false;
++	}
++	const size_t service_count = snapshot->service_count;
++	const size_t virtual_service_count = snapshot->virtual_service_count;
++	const size_t module_config_count = snapshot->module_config_count;
++	if (service_count > SIZE_MAX - virtual_service_count ||
++	    service_count + virtual_service_count >
++		    SIZE_MAX - module_config_count) {
++		return false;
++	}
++	const size_t row_count =
++		service_count + virtual_service_count + module_config_count;
++	if (row_count > (SIZE_MAX - sizeof(*snapshot)) /
++				sizeof(struct l3b_accepted_snapshot_row) ||
++	    (operation == 0 &&
++	     (row_count != 0 || snapshot->predecessor.location != 0 ||
++	      snapshot->predecessor.identity != 0)) ||
++	    (operation != 0 && (snapshot->predecessor.location == 0 ||
++				snapshot->predecessor.identity == 0)) ||
++	    snapshot->record.bytes !=
++		    sizeof(*snapshot) +
++			    row_count *
++				    sizeof(struct l3b_accepted_snapshot_row) ||
++	    snapshot->checksum != l3b_accepted_snapshot_checksum(snapshot)) {
++		return false;
++	}
++	return l3b_accepted_snapshot_rows_valid(
++		       snapshot, 0, service_count, true
++	       ) &&
++	       l3b_accepted_snapshot_rows_valid(
++		       snapshot, service_count, virtual_service_count, false
++	       ) &&
++	       l3b_accepted_snapshot_rows_valid(
++		       snapshot,
++		       service_count + virtual_service_count,
++		       module_config_count,
++		       false
++	       );
++}
++
++static inline const struct l3b_accepted_snapshot_v1 *
++l3b_accepted_snapshot_resolve_exact(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_allocation_ref ref,
++	uint64_t operation
++) {
++	if (view == NULL || profile == NULL || blocks == NULL ||
++	    ref.location == 0 || ref.identity == 0 ||
++	    profile->blocks <= L3B_ACCEPTED_SNAPSHOT_BLOCK_B) {
++		return NULL;
++	}
++	size_t block = L3B_ACCEPTED_SNAPSHOT_BLOCK_A;
++	if (ref.location < blocks[block].offset ||
++	    ref.location - blocks[block].offset >= blocks[block].bytes) {
++		block = L3B_ACCEPTED_SNAPSHOT_BLOCK_B;
++	}
++	if (ref.location < blocks[block].offset ||
++	    ref.location - blocks[block].offset >= blocks[block].bytes ||
++	    ref.location % _Alignof(struct l3b_accepted_snapshot_v1) != 0) {
++		return NULL;
++	}
++	const struct l3b_arena_record *prefix = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		ref.location,
++		sizeof(*prefix),
++		_Alignof(struct l3b_accepted_snapshot_v1)
++	);
++	if (prefix == NULL ||
++	    prefix->bytes < sizeof(struct l3b_accepted_snapshot_v1)) {
++		return NULL;
++	}
++	const struct l3b_arena_record_expectation expected = {
++		.role_block = block,
++		.claim_cell = block,
++		.arena_format = L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT,
++		.arena_role = L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE,
++		.record_format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
++		.record_bytes = prefix->bytes,
++		.record_operation = operation,
++	};
++	const struct l3b_accepted_snapshot_v1 *snapshot =
++		(const void *)l3b_arena_record_resolve_exact(
++			view, profile, blocks, ref, &expected
++		);
++	return l3b_accepted_snapshot_valid(snapshot, ref, operation) ? snapshot
++								     : NULL;
++}
++
++static inline const struct l3b_accepted_snapshot_v1 *
++l3b_accepted_snapshot_resolve_guarded(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	const struct l3b_root_guard *guard,
++	struct l3b_allocation_ref ref,
++	uint64_t operation
++) {
++	if (view == NULL || view->layout == NULL ||
++	    !l3b_layout_has_guard(view->layout, guard) ||
++	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
++		    ref.location) {
++		return NULL;
++	}
++	return l3b_accepted_snapshot_resolve_exact(
++		view, profile, blocks, ref, operation
++	);
++}
++
++struct l3b_accepted_snapshot_read {
++	enum l3b_root_acquire_result result;
++	const struct l3b_accepted_snapshot_v1 *snapshot;
++	struct l3b_allocation_ref ref;
++};
++
++/* A successful authority read retains the guard and returns an exact record. */
++static inline struct l3b_accepted_snapshot_read
++l3b_accepted_snapshot_acquire_once(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_root_guard *guard
++) {
++	if (view == NULL || view->authority == NULL || view->layout == NULL ||
++	    profile == NULL || blocks == NULL ||
++	    !l3b_layout_has_guard(view->layout, guard)) {
++		return (struct l3b_accepted_snapshot_read){
++			.result = L3B_ROOT_UNAVAILABLE
++		};
++	}
++	const enum l3b_root_acquire_result result =
++		l3b_root_acquire_once(&view->authority->catalogue, guard);
++	if (result != L3B_ROOT_ACQUIRED) {
++		return (struct l3b_accepted_snapshot_read){.result = result};
++	}
++	const uint64_t location =
++		__atomic_load_n(&guard->location, __ATOMIC_SEQ_CST);
++	const struct l3b_arena_record *prefix = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		location,
++		sizeof(*prefix),
++		_Alignof(struct l3b_accepted_snapshot_v1)
++	);
++	if (prefix != NULL && prefix->allocation.identity != 0) {
++		const struct l3b_allocation_ref ref = {
++			location, prefix->allocation.identity
++		};
++		const struct l3b_accepted_snapshot_v1 *snapshot =
++			l3b_accepted_snapshot_resolve_guarded(
++				view,
++				profile,
++				blocks,
++				guard,
++				ref,
++				prefix->operation
++			);
++		if (snapshot != NULL) {
++			return (struct l3b_accepted_snapshot_read){
++				L3B_ROOT_ACQUIRED, snapshot, ref
++			};
++		}
++	}
++	l3b_root_guard_release(guard);
++	return (struct l3b_accepted_snapshot_read){
++		.result = L3B_ROOT_UNAVAILABLE
++	};
++}
++
++/* Publish only an exact sealed bootstrap or successor snapshot. */
++static inline bool
++l3b_arena_root_publish(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_root_guard *guard,
++	struct l3b_allocation_ref predecessor,
++	struct l3b_allocation_ref candidate
++) {
++	if (view == NULL || view->layout == NULL || view->authority == NULL ||
++	    profile == NULL || blocks == NULL || candidate.location == 0 ||
++	    candidate.identity == 0 ||
++	    ((predecessor.location == 0) != (predecessor.identity == 0)) ||
++	    (predecessor.location != 0 &&
++	     candidate.location == predecessor.location)) {
++		return false;
++	}
++	if (predecessor.location == 0) {
++		const struct l3b_accepted_snapshot_v1 *bootstrap =
++			l3b_accepted_snapshot_resolve_exact(
++				view, profile, blocks, candidate, 0
++			);
++		return bootstrap != NULL && l3b_root_publish(
++						    &view->authority->catalogue,
++						    0,
++						    candidate.location
++					    );
++	}
++	if (guard == NULL || !l3b_layout_has_guard(view->layout, guard) ||
++	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
++		    predecessor.location) {
++		return false;
++	}
++	const struct l3b_arena_record *predecessor_prefix = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		predecessor.location,
++		sizeof(*predecessor_prefix),
++		_Alignof(struct l3b_accepted_snapshot_v1)
++	);
++	const struct l3b_accepted_snapshot_v1 *old =
++		predecessor_prefix == NULL
++			? NULL
++			: l3b_accepted_snapshot_resolve_guarded(
++				  view,
++				  profile,
++				  blocks,
++				  guard,
++				  predecessor,
++				  predecessor_prefix->operation
++			  );
++	const struct l3b_arena_record *candidate_prefix = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		candidate.location,
++		sizeof(*candidate_prefix),
++		_Alignof(struct l3b_accepted_snapshot_v1)
++	);
++	if (old == NULL || candidate_prefix == NULL ||
++	    candidate_prefix->operation == 0) {
++		return false;
++	}
++	const struct l3b_accepted_snapshot_v1 *next =
++		l3b_accepted_snapshot_resolve_exact(
++			view,
++			profile,
++			blocks,
++			candidate,
++			candidate_prefix->operation
++		);
++	return next != NULL &&
++	       next->predecessor.location == predecessor.location &&
++	       next->predecessor.identity == predecessor.identity &&
++	       l3b_root_publish(
++		       &view->authority->catalogue,
++		       predecessor.location,
++		       candidate.location
++	       );
++}
+diff --git a/objects/l3b/api/l3b_arena.h b/objects/l3b/api/l3b_arena.h
+new file mode 100644
+index 000000000..7349b3a6a
+--- /dev/null
++++ b/objects/l3b/api/l3b_arena.h
+@@ -0,0 +1,341 @@
++#pragma once
++
++#include "l3b_instance_profile.h"
++
++struct l3b_arena_record {
++	struct l3b_allocation_header allocation;
++	uint32_t format;
++	uint32_t bytes;
++	uint64_t operation;
++	uint64_t state;
++};
++
++struct l3b_role_arena {
++	struct l3b_allocation_header allocation;
++	uint64_t format;
++	uint32_t role;
++	uint32_t bytes;
++	uint64_t append_offset;
++	uint64_t retirement_offset;
++};
++
++struct l3b_arena_record_expectation {
++	size_t role_block;
++	size_t claim_cell;
++	uint64_t arena_format;
++	uint32_t arena_role;
++	uint32_t record_format;
++	uint32_t record_bytes;
++	uint64_t record_operation;
++};
++
++_Static_assert(sizeof(struct l3b_arena_record) == 32, "l3b arena record size");
++_Static_assert(
++	offsetof(struct l3b_arena_record, format) == 8,
++	"l3b arena record format offset"
++);
++_Static_assert(
++	offsetof(struct l3b_arena_record, operation) == 16,
++	"l3b arena record operation offset"
++);
++_Static_assert(
++	offsetof(struct l3b_arena_record, state) == 24,
++	"l3b arena record state offset"
++);
++_Static_assert(sizeof(struct l3b_role_arena) == 40, "l3b role arena size");
++_Static_assert(
++	offsetof(struct l3b_role_arena, format) == 8,
++	"l3b role arena format offset"
++);
++_Static_assert(
++	offsetof(struct l3b_role_arena, role) == 16,
++	"l3b role arena role offset"
++);
++_Static_assert(
++	offsetof(struct l3b_role_arena, bytes) == 20,
++	"l3b role arena bytes offset"
++);
++_Static_assert(
++	offsetof(struct l3b_role_arena, append_offset) == 24,
++	"l3b role arena append offset"
++);
++_Static_assert(
++	offsetof(struct l3b_role_arena, retirement_offset) == 32,
++	"l3b role arena retirement offset"
++);
++
++static inline const struct l3b_arena_record *
++l3b_arena_record_resolve_exact(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_allocation_ref ref,
++	const struct l3b_arena_record_expectation *expected
++) {
++	if (view == NULL || view->layout == NULL || profile == NULL ||
++	    blocks == NULL || expected == NULL || expected->role_block == 7 ||
++	    expected->role_block >= profile->blocks || view->slot_count == 0 ||
++	    view->slot_count != profile->participants ||
++	    expected->claim_cell >= profile->claims_per_participant ||
++	    expected->arena_format == 0 || expected->record_format == 0 ||
++	    expected->record_bytes < sizeof(struct l3b_arena_record) ||
++	    ref.location == 0 || ref.identity == 0) {
++		return NULL;
++	}
++
++	struct l3b_pool_view pool =
++		l3b_instance_profile_attach_pool(view->layout, profile, blocks);
++	if (pool.blocks == NULL || pool.layout != view->layout ||
++	    pool.count != profile->blocks ||
++	    pool.claim_cells.offset != profile->claim_table) {
++		return NULL;
++	}
++
++	const struct l3b_pool_block *block = &pool.blocks[expected->role_block];
++	const uint64_t locator =
++		l3b_instance_claim_location(profile, 0, expected->claim_cell);
++	const struct l3b_pool_claim *claim =
++		l3b_pool_claim_record(pool, locator);
++	const uint64_t incarnation =
++		__atomic_load_n(&view->slots[0].incarnation, __ATOMIC_SEQ_CST);
++	if (locator == 0 || claim == NULL || incarnation == 0 ||
++	    __atomic_load_n(&block->claim, __ATOMIC_SEQ_CST) != locator ||
++	    claim->allocation.location != block->storage.offset ||
++	    claim->allocation.identity == 0 ||
++	    claim->participant != incarnation || claim->operation == 0 ||
++	    block->storage.bytes > SIZE_MAX) {
++		return NULL;
++	}
++
++	const struct l3b_role_arena *arena = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		block->storage.offset,
++		(size_t)block->storage.bytes,
++		_Alignof(struct l3b_role_arena)
++	);
++	if (arena == NULL ||
++	    arena->allocation.identity != claim->allocation.identity ||
++	    arena->format != expected->arena_format ||
++	    arena->role != expected->arena_role ||
++	    arena->bytes != block->storage.bytes ||
++	    arena->bytes < sizeof(struct l3b_role_arena) ||
++	    arena->retirement_offset < sizeof(struct l3b_role_arena) ||
++	    arena->retirement_offset > arena->append_offset ||
++	    arena->append_offset > arena->bytes ||
++	    ref.location < block->storage.offset) {
++		return NULL;
++	}
++
++	const uint64_t record_offset = ref.location - block->storage.offset;
++	if (ref.location % _Alignof(struct l3b_arena_record) != 0 ||
++	    record_offset < arena->retirement_offset ||
++	    record_offset > arena->append_offset ||
++	    expected->record_bytes > arena->append_offset - record_offset ||
++	    expected->record_bytes > arena->bytes - record_offset) {
++		return NULL;
++	}
++
++	const struct l3b_arena_record *record = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		ref.location,
++		expected->record_bytes,
++		_Alignof(struct l3b_arena_record)
++	);
++	return record != NULL && record->allocation.identity == ref.identity &&
++			       record->format == expected->record_format &&
++			       record->bytes == expected->record_bytes &&
++			       record->operation == expected->record_operation
++		       ? record
++		       : NULL;
++}
++
++/* Resolve one exact sealed record from its permanently claimed role arena. */
++static inline const struct l3b_arena_record *
++l3b_arena_record_resolve_guarded(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	const struct l3b_root_guard *guard,
++	struct l3b_allocation_ref ref,
++	const struct l3b_arena_record_expectation *expected
++) {
++	if (view == NULL || view->layout == NULL ||
++	    !l3b_layout_has_guard(view->layout, guard) ||
++	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
++		    ref.location) {
++		return NULL;
++	}
++	return l3b_arena_record_resolve_exact(
++		view, profile, blocks, ref, expected
++	);
++}
++
++/* Every appended record starts on an eight-byte boundary: arena references are
++ * two-word aligned and the record head is a 64-bit allocation identity. */
++#define L3B_ROLE_ARENA_ALIGNMENT 8u
++
++/* Resolve the permanently claimed role arena of one block.
++ *
++ * The arena is written only by the process that holds the slot-0 claim of its
++ * block: the claim identity and the arena's own allocation identity must agree,
++ * so a reopened or reassigned block is refused rather than appended into. */
++static inline struct l3b_role_arena *
++l3b_role_arena_resolve(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	size_t role_block,
++	uint32_t role,
++	uint64_t format
++) {
++	/* Block 7 is the dataplane-owned launch roster, never a role arena. */
++	if (view == NULL || view->layout == NULL || profile == NULL ||
++	    blocks == NULL || view->authority == NULL || role_block == 7 ||
++	    role_block >= profile->blocks ||
++	    profile->blocks > SIZE_MAX / sizeof(struct l3b_pool_block) ||
++	    format == 0) {
++		return NULL;
++	}
++	struct l3b_pool_view pool =
++		l3b_instance_profile_attach_pool(view->layout, profile, blocks);
++	if (pool.blocks == NULL || pool.layout != view->layout ||
++	    pool.count != profile->blocks ||
++	    pool.claim_cells.offset != profile->claim_table) {
++		return NULL;
++	}
++	struct l3b_pool_block *block = &pool.blocks[role_block];
++	const uint64_t locator =
++		l3b_instance_claim_location(profile, 0, role_block);
++	const struct l3b_pool_claim *claim =
++		l3b_pool_claim_record(pool, locator);
++	const uint64_t incarnation =
++		__atomic_load_n(&view->slots[0].incarnation, __ATOMIC_SEQ_CST);
++	if (locator == 0 || claim == NULL || incarnation == 0 ||
++	    __atomic_load_n(&block->claim, __ATOMIC_SEQ_CST) != locator ||
++	    claim->allocation.location != block->storage.offset ||
++	    claim->allocation.identity == 0 ||
++	    claim->participant != incarnation ||
++	    block->storage.bytes > SIZE_MAX ||
++	    block->storage.bytes < sizeof(struct l3b_role_arena)) {
++		return NULL;
++	}
++	struct l3b_role_arena *arena = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		block->storage.offset,
++		(size_t)block->storage.bytes,
++		_Alignof(struct l3b_role_arena)
++	);
++	if (arena == NULL ||
++	    arena->allocation.identity != claim->allocation.identity ||
++	    arena->format != format || arena->role != role ||
++	    arena->bytes != block->storage.bytes ||
++	    arena->bytes < sizeof(struct l3b_role_arena) ||
++	    arena->retirement_offset < sizeof(struct l3b_role_arena) ||
++	    arena->retirement_offset > arena->append_offset ||
++	    arena->append_offset > arena->bytes) {
++		return NULL;
++	}
++
++	return arena;
++}
++
++/* Initialize a claimed role arena for the first time.
++ *
++ * Only a blank arena is initialized: the caller proved the claim, and the blank
++ * check makes a second initialization of a live arena a refusal instead of a
++ * silent reset of its append order. */
++static inline bool
++l3b_role_arena_init(
++	struct l3b_role_arena *arena,
++	const struct l3b_pool_claim *claim,
++	uint32_t role,
++	uint64_t format,
++	uint64_t bytes
++) {
++	if (arena == NULL || claim == NULL || format == 0 ||
++	    claim->allocation.identity == 0 ||
++	    claim->allocation.location == 0 ||
++	    bytes < sizeof(struct l3b_role_arena) || bytes > SIZE_MAX ||
++	    __atomic_load_n(&arena->allocation.identity, __ATOMIC_SEQ_CST) !=
++		    0 ||
++	    __atomic_load_n(&arena->format, __ATOMIC_SEQ_CST) != 0) {
++		return false;
++	}
++	arena->allocation.identity = claim->allocation.identity;
++	arena->role = role;
++	arena->bytes = (uint64_t)bytes;
++	arena->append_offset = sizeof(struct l3b_role_arena);
++	arena->retirement_offset = sizeof(struct l3b_role_arena);
++	/* The format is the seal: it is visible only after every field above.
++	 */
++	__atomic_store_n(&arena->format, format, __ATOMIC_SEQ_CST);
++
++	return true;
++}
++
++/* Append one aligned record and return its byte offset, or 0 when it does not
++ * fit.
++ *
++ * The writer domain is single-writer, so the cursor is read, checked and stored
++ * under that invariant; there is no compare/exchange loop pretending to be
++ * lock-free. Every step is checked arithmetic, and an offset is never returned
++ * twice inside an open epoch. */
++static inline uint64_t
++l3b_role_arena_append(struct l3b_role_arena *arena, uint64_t record_bytes) {
++	const uint64_t alignment = L3B_ROLE_ARENA_ALIGNMENT;
++	if (arena == NULL || record_bytes == 0 ||
++	    record_bytes % alignment != 0) {
++		return 0;
++	}
++	const uint64_t current =
++		__atomic_load_n(&arena->append_offset, __ATOMIC_SEQ_CST);
++	if (current < sizeof(struct l3b_role_arena) || current > arena->bytes ||
++	    current > UINT64_MAX - (alignment - 1)) {
++		return 0;
++	}
++	const uint64_t offset =
++		(current + alignment - 1) / alignment * alignment;
++	if (offset > arena->bytes || record_bytes > arena->bytes - offset) {
++		return 0;
++	}
++	__atomic_store_n(
++		&arena->append_offset, offset + record_bytes, __ATOMIC_SEQ_CST
++	);
++
++	return offset;
++}
++
++/* Advance the retirement frontier to `end`.
++ *
++ * Records below the frontier hold nothing a reader may still follow. The
++ * frontier only moves forward and must land exactly on the append cursor, so a
++ * retirement can neither claim space that was never appended, reopen retired
++ * space, nor cut a record in half.
++ *
++ * shortcut: retirement is per append batch, not per record, because the arena
++ * carries no record table; upgrade when a caller needs to retire one record
++ * while appending another. */
++static inline bool
++l3b_role_arena_retire(struct l3b_role_arena *arena, uint64_t end) {
++	if (arena == NULL || end % L3B_ROLE_ARENA_ALIGNMENT != 0 ||
++	    end < sizeof(struct l3b_role_arena)) {
++		return false;
++	}
++	uint64_t expected =
++		__atomic_load_n(&arena->retirement_offset, __ATOMIC_SEQ_CST);
++	if (end < expected || end != arena->append_offset) {
++		return false;
++	}
++
++	return __atomic_compare_exchange_n(
++		&arena->retirement_offset,
++		&expected,
++		end,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
+diff --git a/objects/l3b/api/l3b_catalogue.h b/objects/l3b/api/l3b_catalogue.h
+index df43f478d..1a19d53d5 100644
+--- a/objects/l3b/api/l3b_catalogue.h
++++ b/objects/l3b/api/l3b_catalogue.h
+@@ -8,6 +8,7 @@
+ #define L3B_CATALOGUE_TAG UINT32_C(0x4c334243)
+ #define L3B_CATALOGUE_SERVICE 1u
+ #define L3B_CATALOGUE_VIRTUAL_SERVICE 2u
++#define L3B_CATALOGUE_MODULE_CONFIG 3u
+ #define L3B_HANDLE_TAG UINT32_C(0x4c334248)
+ #define L3B_HANDLE_DESCRIPTOR_TAG UINT32_C(0x4c334244)
+ 
+@@ -415,11 +416,12 @@ l3b_catalogue_initial_pair_matches(
+  * before entry. Success is the acceptance CAS, not settlement or release.
+  */
+ static inline bool
+-l3b_catalogue_publish_first_pair(
++l3b_catalogue_stage_first_pair(
+ 	const struct l3b_instance_view *view,
+ 	struct l3b_pool_view pool,
+ 	const struct l3b_catalogue_first_pair *write,
+-	struct l3b_root_guard *const guards[static 4]
++	struct l3b_root_guard *const guards[static 4],
++	bool publish
+ ) {
+ 	if (view == NULL || write == NULL || pool.layout != view->layout ||
+ 	    write->member_revision == 0 ||
+@@ -518,19 +520,29 @@ l3b_catalogue_publish_first_pair(
+ 		   l3b_catalogue_mutation_enrolled(
+ 			   view, write->slot, write->epoch, write->owner
+ 		   ) &&
+-		   l3b_root_intent_try_publish(
+-			   pool,
+-			   &authority->catalogue,
+-			   guards[3],
+-			   &mutation->intent,
+-			   write->owner,
+-			   write->catalogue_token
+-		   );
++		   (!publish || l3b_root_intent_try_publish(
++					pool,
++					&authority->catalogue,
++					guards[3],
++					&mutation->intent,
++					write->owner,
++					write->catalogue_token
++				));
+ release_predecessor:
+ 	l3b_root_guard_release(guards[0]);
+ 	return accepted;
+ }
+ 
++static inline bool
++l3b_catalogue_publish_first_pair(
++	const struct l3b_instance_view *view,
++	struct l3b_pool_view pool,
++	const struct l3b_catalogue_first_pair *write,
++	struct l3b_root_guard *const guards[static 4]
++) {
++	return l3b_catalogue_stage_first_pair(view, pool, write, guards, true);
++}
++
+ static inline bool
+ l3b_catalogue_is_drained(
+ 	const struct l3b_instance_view *view,
+@@ -657,9 +669,11 @@ l3b_catalogue_first_pair_claims_match(
+ 	struct l3b_layout_extent owner_cells,
+ 	uint64_t owner,
+ 	uint64_t operation,
+-	const struct l3b_allocation_ref refs[static 5]
++	const struct l3b_allocation_ref refs[static 5],
++	const struct l3b_allocation_ref *dependencies,
++	size_t dependency_count
+ ) {
+-	if (owner_cells.bytes == 0) {
++	if (owner_cells.bytes == 0 || dependency_count > 16) {
+ 		return false;
+ 	}
+ 	unsigned seen = 0;
+@@ -693,11 +707,76 @@ l3b_catalogue_first_pair_claims_match(
+ 			}
+ 		}
+ 		if (j == 5) {
+-			return false;
++			if (!dependencies) {
++				return false;
++			}
++			for (; j < 5 + dependency_count; ++j) {
++				if (dependencies[j - 5].location ==
++					    claim->allocation.location &&
++				    dependencies[j - 5].identity ==
++					    claim->allocation.identity) {
++					break;
++				}
++			}
++			if (j == 5 + dependency_count) {
++				return false;
++			}
+ 		}
+ 		seen |= 1u << j;
+ 	}
+-	return seen == ((1u << 5) - 1);
++	return seen == ((1u << (5 + dependency_count)) - 1);
++}
++
++static inline bool
++l3b_catalogue_pair_descriptors_match(
++	struct l3b_pool_view pool,
++	struct l3b_root_guard *const guards[static 2],
++	const struct l3b_allocation_ref handles[static 2],
++	const struct l3b_allocation_ref descriptors[static 2],
++	uint64_t owner,
++	uint64_t operation
++) {
++	for (size_t index = 0; index < 2; ++index) {
++		const struct l3b_handle *handle = l3b_handle_acquire_referenced(
++			pool,
++			guards[0],
++			index + 2,
++			handles[index],
++			index ? L3B_CATALOGUE_VIRTUAL_SERVICE
++			      : L3B_CATALOGUE_SERVICE
++		);
++		if (handle == NULL) {
++			return false;
++		}
++		const struct l3b_descriptor_read descriptor =
++			l3b_handle_acquire_descriptor(
++				pool, guards[0], handles[index], guards[1]
++			);
++		bool complete = descriptor.result == L3B_ROOT_ACQUIRED &&
++				!memcmp(&descriptor.ref,
++					descriptors + index,
++					sizeof(descriptor.ref)) &&
++				descriptor.header->operation == operation;
++		if (descriptor.result == L3B_ROOT_ACQUIRED) {
++			const struct l3b_pool_claim *claim =
++				l3b_pool_claim_record(
++					pool,
++					__atomic_load_n(
++						&descriptor.block->claim,
++						__ATOMIC_SEQ_CST
++					)
++				);
++			complete = complete && claim != NULL &&
++				   claim->participant == owner &&
++				   claim->operation == operation;
++			l3b_root_guard_release(guards[1]);
++		}
++		l3b_root_guard_release(guards[0]);
++		if (!complete) {
++			return false;
++		}
++	}
++	return true;
+ }
+ 
+ /* Retire the initial empty catalogue without reopening admission.
+@@ -709,11 +788,14 @@ l3b_catalogue_first_pair_claims_match(
+  * accepted pair's initial descriptors before recording terminal retirement.
+  */
+ static inline bool
+-l3b_catalogue_retire_empty_closed(
++l3b_catalogue_retire_empty_dependencies_closed(
+ 	const struct l3b_instance_view *view,
+ 	uint64_t epoch,
+ 	struct l3b_pool_view pool,
+-	struct l3b_root_guard *const guards[static 3]
++	struct l3b_root_guard *const guards[static 3],
++	const struct l3b_allocation_ref *dependencies,
++	size_t dependency_count,
++	const struct l3b_allocation_ref *expected_descriptors
+ ) {
+ 	struct l3b_root_guard *guard = guards[0];
+ 	if (!l3b_catalogue_is_drained(view, epoch, pool, guard)) {
+@@ -794,20 +876,34 @@ l3b_catalogue_retire_empty_closed(
+ 		l3b_catalogue_entry_at(current.catalogue, 0);
+ 	const struct l3b_catalogue_entry *vs =
+ 		l3b_catalogue_entry_at(current.catalogue, 1);
+-	struct l3b_allocation_ref descriptors[2];
++	struct l3b_allocation_ref descriptors[2] = {0};
++	if (expected_descriptors != NULL) {
++		memcpy(descriptors, expected_descriptors, sizeof(descriptors));
++	}
+ 	const bool complete =
+ 		accepted && current.catalogue->count == 2 && service != NULL &&
+ 		service->kind == L3B_CATALOGUE_SERVICE && vs != NULL &&
+ 		vs->kind == L3B_CATALOGUE_VIRTUAL_SERVICE &&
+-		l3b_catalogue_initial_pair_matches(
+-			pool,
+-			guards + 1,
+-			service->handle,
+-			vs->handle,
+-			owner,
+-			intent->operation,
+-			descriptors
+-		) &&
++		(expected_descriptors != NULL
++			 ? l3b_catalogue_pair_descriptors_match(
++				   pool,
++				   guards + 1,
++				   (struct l3b_allocation_ref[]){
++					   service->handle, vs->handle
++				   },
++				   expected_descriptors,
++				   owner,
++				   intent->operation
++			   )
++			 : l3b_catalogue_initial_pair_matches(
++				   pool,
++				   guards + 1,
++				   service->handle,
++				   vs->handle,
++				   owner,
++				   intent->operation,
++				   descriptors
++			   )) &&
+ 		l3b_catalogue_first_pair_claims_match(
+ 			pool,
+ 			l3b_catalogue_owner_cells(view, pool, owner),
+@@ -819,7 +915,9 @@ l3b_catalogue_retire_empty_closed(
+ 				vs->handle,
+ 				descriptors[0],
+ 				descriptors[1]
+-			}
++			},
++			dependencies,
++			dependency_count
+ 		);
+ 	l3b_root_guard_release(guard);
+ 	if (!complete || (phase == L3B_CATALOGUE_RETIRED && live_token != 0)) {
+@@ -847,6 +945,18 @@ l3b_catalogue_retire_empty_closed(
+ 	return true;
+ }
+ 
++static inline bool
++l3b_catalogue_retire_empty_closed(
++	const struct l3b_instance_view *v,
++	uint64_t epoch,
++	struct l3b_pool_view pool,
++	struct l3b_root_guard *const guards[static 3]
++) {
++	return l3b_catalogue_retire_empty_dependencies_closed(
++		v, epoch, pool, guards, NULL, 0, NULL
++	);
++}
++
+ /* Discard reservations of an unaccepted first publication.
+  *
+  * The same owner holds closure and serializes settlement in the whole
+diff --git a/objects/l3b/api/l3b_instance_profile.h b/objects/l3b/api/l3b_instance_profile.h
+index ac6ba3149..b25de253c 100644
+--- a/objects/l3b/api/l3b_instance_profile.h
++++ b/objects/l3b/api/l3b_instance_profile.h
+@@ -171,6 +171,428 @@ l3b_instance_claim_location(
+ 		       sizeof(struct l3b_pool_claim);
+ }
+ 
++struct l3b_pool_epoch_rebind {
++	const struct l3b_instance_view *view;
++	const struct l3b_instance_profile *profile;
++	struct l3b_pool_view pool;
++	uint64_t closed_epoch;
++	uint64_t old_cp_participant;
++	uint64_t new_cp_participant;
++	const struct l3b_epoch_claim_expectation *expectations;
++	size_t expectation_count;
++};
++
++struct l3b_pool_roster_release {
++	const struct l3b_instance_view *view;
++	const struct l3b_instance_profile *profile;
++	struct l3b_pool_view pool;
++	uint64_t epoch;
++	uint64_t old_dp_participant;
++	size_t cell;
++	struct l3b_allocation_ref allocation;
++	uint64_t operation;
++};
++
++/*
++ * Release the fenced dataplane roster while its epoch remains closed.
++ *
++ * The operation marker is cleared last, so a retry can authenticate incomplete
++ * cleanup but a fully cleared record cannot authenticate again.
++ */
++static inline bool
++l3b_pool_release_epoch_roster(const struct l3b_pool_roster_release *release) {
++	if (release == NULL || release->view == NULL ||
++	    release->view->layout == NULL || release->profile == NULL ||
++	    release->old_dp_participant == 0 ||
++	    release->allocation.location == 0 ||
++	    release->allocation.identity == 0 || release->operation == 0) {
++		return false;
++	}
++	const struct l3b_instance_view *view = release->view;
++	const struct l3b_instance_profile *profile = release->profile;
++	const struct l3b_pool_view pool = release->pool;
++	if (view->authority == NULL || view->slots == NULL ||
++	    view->slot_count <= 1 || !l3b_instance_profile_has_pool(profile) ||
++	    pool.layout != view->layout || pool.blocks == NULL ||
++	    pool.blocks != l3b_layout_resolve(
++				   view->layout,
++				   L3B_LAYOUT_AUTHORITY,
++				   profile->block_table,
++				   profile->blocks * sizeof(*pool.blocks),
++				   _Alignof(struct l3b_pool_block)
++			   ) ||
++	    view->slot_count != profile->participants ||
++	    pool.count != profile->blocks || pool.count <= 7 ||
++	    pool.claim_cells.offset != profile->claim_table ||
++	    pool.claim_cells.bytes != profile->layout.authority.offset +
++					      profile->layout.authority.bytes -
++					      profile->claim_table ||
++	    view->layout->instance != profile->layout.instance ||
++	    view->layout->mapping_bytes != profile->mapping_bytes ||
++	    memcmp(view->layout->digest,
++		   profile->layout.digest,
++		   L3B_LAYOUT_DIGEST_BYTES) != 0 ||
++	    view->layout->authority.offset !=
++		    profile->layout.authority.offset ||
++	    view->layout->authority.bytes != profile->layout.authority.bytes ||
++	    view->layout->roster.offset != profile->layout.roster.offset ||
++	    view->layout->roster.bytes != profile->layout.roster.bytes ||
++	    view->layout->pools.offset != profile->layout.pools.offset ||
++	    view->layout->pools.bytes != profile->layout.pools.bytes ||
++	    release->epoch == 0 ||
++	    (release->epoch & L3B_GATE_CLOSED_BIT) != 0 ||
++	    __atomic_load_n(&view->layout->phase, __ATOMIC_SEQ_CST) !=
++		    L3B_LAYOUT_CLOSED ||
++	    __atomic_load_n(&view->authority->gate.state, __ATOMIC_SEQ_CST) !=
++		    (release->epoch | L3B_GATE_CLOSED_BIT) ||
++	    __atomic_load_n(&view->slots[1].incarnation, __ATOMIC_SEQ_CST) !=
++		    release->old_dp_participant ||
++	    release->cell >= profile->claims_per_participant) {
++		return false;
++	}
++	for (size_t index = 0; index < view->slot_count; ++index) {
++		if (__atomic_load_n(
++			    &view->slots[index].held_epoch, __ATOMIC_SEQ_CST
++		    ) != 0) {
++			return false;
++		}
++	}
++	const uint64_t locator =
++		l3b_instance_claim_location(profile, 1, release->cell);
++	struct l3b_pool_block *block = &pool.blocks[7];
++	struct l3b_pool_claim *record =
++		(void *)l3b_pool_claim_record(pool, locator);
++	const uint64_t installed =
++		__atomic_load_n(&block->claim, __ATOMIC_SEQ_CST);
++	const uint64_t record_location =
++		record == NULL
++			? 0
++			: __atomic_load_n(
++				  &record->allocation.location, __ATOMIC_SEQ_CST
++			  );
++	const uint64_t record_identity =
++		record == NULL
++			? 0
++			: __atomic_load_n(
++				  &record->allocation.identity, __ATOMIC_SEQ_CST
++			  );
++	const uint64_t record_participant =
++		record == NULL ? 0
++			       : __atomic_load_n(
++					 &record->participant, __ATOMIC_SEQ_CST
++				 );
++	const uint64_t record_operation =
++		record == NULL
++			? 0
++			: __atomic_load_n(&record->operation, __ATOMIC_SEQ_CST);
++	if (locator == 0 || (installed != locator && installed != 0) ||
++	    record == NULL ||
++	    block->storage.offset != release->allocation.location ||
++	    block->storage.bytes < sizeof(struct l3b_allocation_header) ||
++	    block->storage.bytes > view->layout->pools.bytes) {
++		return false;
++	}
++	const struct l3b_allocation_header *payload = l3b_layout_resolve(
++		view->layout,
++		L3B_LAYOUT_POOLS,
++		block->storage.offset,
++		(size_t)block->storage.bytes,
++		_Alignof(struct l3b_allocation_header)
++	);
++	size_t guard_count = 0;
++	const struct l3b_root_guard *guards =
++		l3b_layout_guards(view->layout, &guard_count);
++	if (payload == NULL ||
++	    __atomic_load_n(&payload->identity, __ATOMIC_SEQ_CST) !=
++		    release->allocation.identity ||
++	    !l3b_root_guards_clear(
++		    guards, guard_count, release->allocation.location
++	    )) {
++		return false;
++	}
++	if (installed == locator) {
++		if (record_location != release->allocation.location ||
++		    record_identity != release->allocation.identity ||
++		    record_participant != release->old_dp_participant ||
++		    record_operation != release->operation) {
++			return false;
++		}
++	} else if (
++		(record_location != release->allocation.location &&
++		 record_location != 0) ||
++		(record_identity != release->allocation.identity &&
++		 record_identity != 0) ||
++		(record_participant != release->old_dp_participant &&
++		 record_participant != 0) ||
++		record_operation != release->operation
++	) {
++		return false;
++	}
++	uint64_t expected_claim = installed;
++	if (!__atomic_compare_exchange_n(
++		    &block->claim,
++		    &expected_claim,
++		    0,
++		    false,
++		    __ATOMIC_SEQ_CST,
++		    __ATOMIC_SEQ_CST
++	    )) {
++		return false;
++	}
++	__atomic_store_n(&record->allocation.location, 0, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&record->allocation.identity, 0, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&record->participant, 0, __ATOMIC_SEQ_CST);
++	uint64_t expected_operation = release->operation;
++	return __atomic_compare_exchange_n(
++		&record->operation,
++		&expected_operation,
++		0,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
++
++/*
++ * Transfer settled control-plane claims while the old epoch remains closed.
++ *
++ * The retaining owner has independently proved that the old participant
++ * cannot resume. A failed preflight leaves every claim under its old owner.
++ */
++static inline bool
++l3b_pool_rebind_epoch_claims(const struct l3b_pool_epoch_rebind *rebind) {
++	if (rebind == NULL || rebind->view == NULL ||
++	    rebind->view->layout == NULL || rebind->profile == NULL ||
++	    rebind->expectations == NULL || rebind->expectation_count == 0 ||
++	    rebind->old_cp_participant == 0 ||
++	    rebind->new_cp_participant == 0 ||
++	    rebind->old_cp_participant == rebind->new_cp_participant) {
++		return false;
++	}
++	const struct l3b_instance_view *view = rebind->view;
++	const struct l3b_instance_profile *profile = rebind->profile;
++	const struct l3b_pool_view pool = rebind->pool;
++	const struct l3b_epoch_claim_expectation *expectations =
++		rebind->expectations;
++	const size_t count = rebind->expectation_count;
++	if (view->authority == NULL || view->slots == NULL ||
++	    !l3b_instance_profile_has_pool(profile) ||
++	    count > profile->claims_per_participant ||
++	    pool.layout != view->layout || pool.blocks == NULL ||
++	    pool.blocks != l3b_layout_resolve(
++				   view->layout,
++				   L3B_LAYOUT_AUTHORITY,
++				   profile->block_table,
++				   profile->blocks * sizeof(*pool.blocks),
++				   _Alignof(struct l3b_pool_block)
++			   ) ||
++	    view->slot_count != profile->participants ||
++	    pool.count != profile->blocks ||
++	    pool.claim_cells.offset != profile->claim_table ||
++	    pool.claim_cells.bytes != profile->layout.authority.offset +
++					      profile->layout.authority.bytes -
++					      profile->claim_table ||
++	    view->layout->instance != profile->layout.instance ||
++	    view->layout->mapping_bytes != profile->mapping_bytes ||
++	    memcmp(view->layout->digest,
++		   profile->layout.digest,
++		   L3B_LAYOUT_DIGEST_BYTES) != 0 ||
++	    view->layout->authority.offset !=
++		    profile->layout.authority.offset ||
++	    view->layout->authority.bytes != profile->layout.authority.bytes ||
++	    view->layout->roster.offset != profile->layout.roster.offset ||
++	    view->layout->roster.bytes != profile->layout.roster.bytes ||
++	    view->layout->pools.offset != profile->layout.pools.offset ||
++	    view->layout->pools.bytes != profile->layout.pools.bytes ||
++	    rebind->closed_epoch == 0 ||
++	    (rebind->closed_epoch & L3B_GATE_CLOSED_BIT) != 0 ||
++	    __atomic_load_n(&view->layout->phase, __ATOMIC_SEQ_CST) !=
++		    L3B_LAYOUT_CLOSED ||
++	    __atomic_load_n(&view->authority->gate.state, __ATOMIC_SEQ_CST) !=
++		    (rebind->closed_epoch | L3B_GATE_CLOSED_BIT) ||
++	    __atomic_load_n(&view->slots[0].incarnation, __ATOMIC_SEQ_CST) !=
++		    rebind->new_cp_participant) {
++		return false;
++	}
++	for (size_t index = 0; index < view->slot_count; ++index) {
++		if (__atomic_load_n(
++			    &view->slots[index].held_epoch, __ATOMIC_SEQ_CST
++		    ) != 0) {
++			return false;
++		}
++	}
++	size_t guard_count = 0;
++	const struct l3b_root_guard *guards =
++		l3b_layout_guards(view->layout, &guard_count);
++	for (size_t index = 0; index < count; ++index) {
++		const struct l3b_epoch_claim_expectation *expected =
++			&expectations[index];
++		if (expected->cell >= profile->claims_per_participant ||
++		    expected->block >= pool.count || expected->block == 7 ||
++		    expected->allocation.location == 0 ||
++		    expected->allocation.identity == 0 ||
++		    expected->operation == 0 || !expected->terminal) {
++			return false;
++		}
++		for (size_t prior = 0; prior < index; ++prior) {
++			if (expectations[prior].cell == expected->cell ||
++			    expectations[prior].block == expected->block) {
++				return false;
++			}
++		}
++		const uint64_t locator =
++			l3b_instance_claim_location(profile, 0, expected->cell);
++		const struct l3b_pool_block *block =
++			&pool.blocks[expected->block];
++		const struct l3b_pool_claim *record =
++			l3b_pool_claim_record(pool, locator);
++		if (locator == 0 ||
++		    __atomic_load_n(&block->claim, __ATOMIC_SEQ_CST) !=
++			    locator ||
++		    record == NULL ||
++		    record->allocation.location !=
++			    expected->allocation.location ||
++		    record->allocation.identity !=
++			    expected->allocation.identity ||
++		    record->participant != rebind->old_cp_participant ||
++		    record->operation != expected->operation ||
++		    l3b_pool_claim_payload(
++			    pool, block, locator, expected->allocation
++		    ) == NULL ||
++		    !l3b_root_guards_clear(
++			    guards, guard_count, expected->allocation.location
++		    )) {
++			return false;
++		}
++	}
++	size_t occupied = 0;
++	for (size_t cell = 0; cell < profile->claims_per_participant; ++cell) {
++		const uint64_t locator =
++			l3b_instance_claim_location(profile, 0, cell);
++		const struct l3b_pool_claim *record =
++			l3b_pool_claim_record(pool, locator);
++		if (locator == 0 || record == NULL) {
++			return false;
++		}
++		const uint64_t location = __atomic_load_n(
++			&record->allocation.location, __ATOMIC_SEQ_CST
++		);
++		const uint64_t identity = __atomic_load_n(
++			&record->allocation.identity, __ATOMIC_SEQ_CST
++		);
++		const uint64_t participant =
++			__atomic_load_n(&record->participant, __ATOMIC_SEQ_CST);
++		const uint64_t operation =
++			__atomic_load_n(&record->operation, __ATOMIC_SEQ_CST);
++		if (location == 0 && identity == 0 && participant == 0 &&
++		    operation == 0) {
++			continue;
++		}
++		if (location == 0 || identity == 0 ||
++		    participant != rebind->old_cp_participant ||
++		    operation == 0) {
++			return false;
++		}
++		size_t matches = 0;
++		for (size_t index = 0; index < count; ++index) {
++			const struct l3b_epoch_claim_expectation *expected =
++				&expectations[index];
++			matches += expected->cell == cell &&
++				   expected->allocation.location == location &&
++				   expected->allocation.identity == identity &&
++				   expected->operation == operation;
++		}
++		if (matches != 1) {
++			return false;
++		}
++		++occupied;
++	}
++	if (occupied != count) {
++		return false;
++	}
++	for (size_t index = 0; index < count; ++index) {
++		const uint64_t locator = l3b_instance_claim_location(
++			profile, 0, expectations[index].cell
++		);
++		struct l3b_pool_claim *record =
++			(void *)l3b_pool_claim_record(pool, locator);
++		__atomic_store_n(
++			&record->participant,
++			rebind->new_cp_participant,
++			__ATOMIC_SEQ_CST
++		);
++	}
++	return true;
++}
++
++/*
++ * Burn and publish a fresh identity for every participant while closed.
++ *
++ * The retaining owner has independently fenced the complete old process
++ * roster. This changes neither admission nor the layout phase.
++ */
++static inline bool
++l3b_instance_rotate_participants(
++	struct l3b_instance_owner *owner,
++	uint64_t epoch,
++	const uint64_t *old_incarnations,
++	uint64_t *new_incarnations,
++	size_t count
++) {
++	if (owner == NULL || old_incarnations == NULL ||
++	    new_incarnations == NULL || count == 0) {
++		return false;
++	}
++	struct l3b_instance_view *view = &owner->view;
++	if (view->layout == NULL || view->authority == NULL ||
++	    view->slots == NULL || count != view->slot_count || epoch == 0 ||
++	    (epoch & L3B_GATE_CLOSED_BIT) != 0 ||
++	    __atomic_load_n(&view->layout->phase, __ATOMIC_SEQ_CST) !=
++		    L3B_LAYOUT_CLOSED ||
++	    __atomic_load_n(&view->authority->gate.state, __ATOMIC_SEQ_CST) !=
++		    (epoch | L3B_GATE_CLOSED_BIT)) {
++		return false;
++	}
++	const uint64_t high_water = __atomic_load_n(
++		&view->authority->identity_high_water, __ATOMIC_SEQ_CST
++	);
++	for (size_t index = 0; index < count; ++index) {
++		if (old_incarnations[index] == 0 ||
++		    old_incarnations[index] > high_water ||
++		    __atomic_load_n(
++			    &view->slots[index].held_epoch, __ATOMIC_SEQ_CST
++		    ) != 0 ||
++		    __atomic_load_n(
++			    &view->slots[index].incarnation, __ATOMIC_SEQ_CST
++		    ) != old_incarnations[index]) {
++			return false;
++		}
++		for (size_t prior = 0; prior < index; ++prior) {
++			if (old_incarnations[prior] ==
++			    old_incarnations[index]) {
++				return false;
++			}
++		}
++	}
++	const uint64_t first = l3b_allocation_reserve_ids(
++		&view->authority->identity_high_water, count
++	);
++	if (first == 0) {
++		return false;
++	}
++	for (size_t index = 0; index < count; ++index) {
++		__atomic_store_n(
++			&view->slots[index].incarnation,
++			first + index,
++			__ATOMIC_SEQ_CST
++		);
++	}
++	for (size_t index = 0; index < count; ++index) {
++		new_incarnations[index] = first + index;
++	}
++	return true;
++}
++
+ static inline struct l3b_pool_view
+ l3b_instance_profile_attach_pool(
+ 	const struct l3b_layout_header *layout,
+diff --git a/objects/l3b/api/l3b_journal.h b/objects/l3b/api/l3b_journal.h
+new file mode 100644
+index 000000000..aec1e3d99
+--- /dev/null
++++ b/objects/l3b/api/l3b_journal.h
+@@ -0,0 +1,594 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "l3b_writer.h"
++
++/* The v2 operation journal: one format-tagged record per operation.
++ *
++ * Block 12 owns this fixed-capacity array. Only the shared writer domain
++ * changes a phase, and only along the ordered set below. The accepted-root
++ * compare/exchange from predecessor to candidate happens in
++ * `l3b_mutation_accept`, from `D1_ADOPTED` only, and is the sole irreversible
++ * acceptance point. This slice records the phases through `CP_DROPPED`; the
++ * drain and retirement evidence belongs to the settlement slice, which is why
++ * the two later phase values are reserved here but not reachable yet.
++ *
++ * The digest-covered legacy `l3b_instance_authority.mutation` is a different
++ * protocol. It stays byte-for-byte unchanged, inactive in publisher-v2 mode and
++ * mutually exclusive with this journal per instance: a v2 construction must
++ * refuse an instance with a live legacy mutation. Its phases are never
++ * translated into these. */
++
++#define L3B_MUTATION_FORMAT_V1 UINT32_C(0x4d555431)
++
++/* Reserved-record and dependency-reference capacity of one operation.
++ *
++ * These are provisioned slot bounds, not a truncation: `l3b_journal_append`
++ * refuses an operation that names more instead of recording a partial set. */
++#define L3B_MUTATION_RESERVED_REFS 16u
++#define L3B_MUTATION_DEPENDENCY_REFS 16u
++
++enum {
++	L3B_MUTATION_RESERVED = 1,
++	L3B_MUTATION_SEALED = 2,
++	L3B_MUTATION_D1_ADOPTED = 3,
++	L3B_MUTATION_ACCEPTED = 4,
++	L3B_MUTATION_CP_DROPPED = 5,
++	/* Recorded by the settlement slice; not reachable from this header. */
++	L3B_MUTATION_DRAINED = 6,
++	L3B_MUTATION_RETIRED = 7,
++};
++
++/* How the accepted root ended for this operation. */
++enum {
++	L3B_MUTATION_RESULT_NONE = 0,
++	/* The root compare/exchange moved the accepted root to the candidate.
++	 */
++	L3B_MUTATION_RESULT_ADOPTED = 1,
++	/* Recovery found the exact predecessor still accepted. */
++	L3B_MUTATION_RESULT_RETAINED = 2,
++};
++
++struct l3b_mutation_v1 {
++	/* `record.operation` is the operation identity, `record.state` the
++	 * phase and `record.allocation.identity` the identity of this journal
++	 * entry. */
++	struct l3b_arena_record record;
++	uint64_t sequence;
++	uint64_t publisher;
++	uint64_t cohort;
++	uint64_t request_kind;
++	uint64_t target;
++	uint64_t reserved_count;
++	uint64_t dependency_count;
++	struct l3b_allocation_ref predecessor;
++	struct l3b_allocation_ref candidate;
++	struct l3b_allocation_ref accepted_result;
++	struct l3b_allocation_ref d1_receipt;
++	struct l3b_allocation_ref cp_drop_receipt;
++	struct l3b_allocation_ref reserved[L3B_MUTATION_RESERVED_REFS];
++	struct l3b_allocation_ref dependency[L3B_MUTATION_DEPENDENCY_REFS];
++	uint64_t accepted_result_kind;
++};
++
++_Static_assert(
++	sizeof(struct l3b_mutation_v1) == L3B_MUTATION_SLOT_BYTES,
++	"mutation slot size"
++);
++_Static_assert(
++	offsetof(struct l3b_mutation_v1, predecessor) == 88,
++	"mutation predecessor position"
++);
++_Static_assert(
++	offsetof(struct l3b_mutation_v1, reserved) == 168,
++	"mutation reserved refs position"
++);
++_Static_assert(
++	offsetof(struct l3b_mutation_v1, accepted_result_kind) == 680,
++	"mutation accepted result position"
++);
++
++/* One reservation request: everything the journal must record before it can
++ * seal the candidate manifest. */
++struct l3b_mutation_request {
++	uint64_t operation;
++	uint64_t publisher;
++	uint64_t cohort;
++	uint64_t request_kind;
++	uint64_t target;
++	struct l3b_allocation_ref predecessor;
++	struct l3b_allocation_ref candidate;
++	const struct l3b_allocation_ref *reserved;
++	uint64_t reserved_count;
++	const struct l3b_allocation_ref *dependency;
++	uint64_t dependency_count;
++};
++
++static inline bool
++l3b_mutation_ref_valid(struct l3b_allocation_ref ref) {
++	return ref.location != 0 && ref.identity != 0;
++}
++
++static inline bool
++l3b_mutation_state_valid(uint64_t state) {
++	return state >= L3B_MUTATION_RESERVED && state <= L3B_MUTATION_RETIRED;
++}
++
++/* Read the reservation cursor without acquiring the writer domain. */
++static inline uint64_t
++l3b_journal_sequence(const struct l3b_writer_domain_v1 *domain) {
++	return domain == NULL
++		       ? 0
++		       : __atomic_load_n(&domain->sequence, __ATOMIC_SEQ_CST);
++}
++
++/* Read one record's phase. */
++static inline uint64_t
++l3b_mutation_state(const struct l3b_mutation_v1 *record) {
++	return record == NULL ? 0
++			      : __atomic_load_n(
++					&record->record.state, __ATOMIC_SEQ_CST
++				);
++}
++
++static inline bool
++l3b_mutation_refs_valid(const struct l3b_allocation_ref *refs, uint64_t count) {
++	for (uint64_t index = 0; index < count; ++index) {
++		if (!l3b_mutation_ref_valid(refs[index])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static inline bool
++l3b_mutation_header_valid(const struct l3b_mutation_v1 *record) {
++	return record != NULL &&
++	       record->record.format == L3B_MUTATION_FORMAT_V1 &&
++	       record->record.bytes == sizeof(*record) &&
++	       record->record.operation != 0 &&
++	       record->sequence != UINT64_MAX &&
++	       record->record.allocation.identity == record->sequence + 1 &&
++	       record->publisher != 0 &&
++	       l3b_mutation_ref_valid(record->predecessor) &&
++	       l3b_mutation_ref_valid(record->candidate) &&
++	       record->predecessor.location != record->candidate.location &&
++	       record->reserved_count <= L3B_MUTATION_RESERVED_REFS &&
++	       record->dependency_count <= L3B_MUTATION_DEPENDENCY_REFS &&
++	       l3b_mutation_state_valid(l3b_mutation_state(record)) &&
++	       l3b_mutation_refs_valid(
++		       record->reserved, record->reserved_count
++	       ) &&
++	       l3b_mutation_refs_valid(
++		       record->dependency, record->dependency_count
++	       );
++}
++
++static inline bool
++l3b_mutation_blank(const struct l3b_mutation_v1 *record) {
++	static const struct l3b_mutation_v1 blank;
++	return memcmp(record, &blank, sizeof(blank)) == 0;
++}
++
++/* Resolve one journal slot out of the provisioned capacity. */
++static inline struct l3b_mutation_v1 *
++l3b_journal_slot(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	uint64_t index
++) {
++	if (arena == NULL || domain == NULL || domain->mutation_slots == 0 ||
++	    index >= domain->mutation_slots ||
++	    domain->mutation_offset > arena->bytes ||
++	    index > (arena->bytes - domain->mutation_offset) /
++			    L3B_MUTATION_SLOT_BYTES) {
++		return NULL;
++	}
++	const uint64_t offset =
++		domain->mutation_offset + index * L3B_MUTATION_SLOT_BYTES;
++	if (offset > arena->bytes ||
++	    L3B_MUTATION_SLOT_BYTES > arena->bytes - offset) {
++		return NULL;
++	}
++	return (void *)((char *)arena + offset);
++}
++
++/* Check all reserved slots, including an unsealed slot with an operation ID. */
++static inline bool
++l3b_journal_operation_absent_elsewhere(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	uint64_t operation,
++	uint64_t except
++) {
++	const uint64_t cursor = l3b_journal_sequence(domain);
++	if (cursor > domain->mutation_slots) {
++		return false;
++	}
++	for (uint64_t index = 0; index < cursor; ++index) {
++		if (index == except) {
++			continue;
++		}
++		const struct l3b_mutation_v1 *slot =
++			l3b_journal_slot(arena, domain, index);
++		if (slot == NULL || slot->record.operation == operation) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* A well-formed header is not proof that the slot belongs to this writer. */
++static inline struct l3b_mutation_v1 *
++l3b_journal_resolve_record(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	uint64_t index
++) {
++	if (domain == NULL || index >= l3b_journal_sequence(domain)) {
++		return NULL;
++	}
++	struct l3b_mutation_v1 *slot = l3b_journal_slot(arena, domain, index);
++	if (!l3b_mutation_header_valid(slot) || slot->sequence != index ||
++	    slot->publisher != domain->owner_incarnation ||
++	    !l3b_journal_operation_absent_elsewhere(
++		    arena, domain, slot->record.operation, index
++	    )) {
++		return NULL;
++	}
++	return slot;
++}
++
++/* Reserve the next journal slot for one operation.
++ *
++ * The writer domain is single-writer, so the sequence and the slot are written
++ * under that invariant with checked arithmetic, not with a compare/exchange
++ * loop. A slot whose operation is not settled is never overwritten: with a full
++ * journal the append is refused and the caller reports the truthful failure
++ * instead of erasing evidence. */
++static inline struct l3b_mutation_v1 *
++l3b_journal_append(
++	struct l3b_role_arena *arena,
++	struct l3b_writer_domain_v1 *domain,
++	const struct l3b_mutation_request *request
++) {
++	if (arena == NULL || domain == NULL || request == NULL ||
++	    request->operation == 0 || request->publisher == 0 ||
++	    request->publisher != domain->owner_incarnation ||
++	    !l3b_mutation_ref_valid(request->predecessor) ||
++	    !l3b_mutation_ref_valid(request->candidate) ||
++	    request->predecessor.location == request->candidate.location ||
++	    request->reserved_count > L3B_MUTATION_RESERVED_REFS ||
++	    request->dependency_count > L3B_MUTATION_DEPENDENCY_REFS ||
++	    (request->reserved_count != 0 && request->reserved == NULL) ||
++	    (request->dependency_count != 0 && request->dependency == NULL)) {
++		return NULL;
++	}
++	if (domain->sequence >= domain->mutation_slots ||
++	    !l3b_mutation_refs_valid(
++		    request->reserved, request->reserved_count
++	    ) ||
++	    !l3b_mutation_refs_valid(
++		    request->dependency, request->dependency_count
++	    ) ||
++	    !l3b_journal_operation_absent_elsewhere(
++		    arena, domain, request->operation, UINT64_MAX
++	    )) {
++		return NULL;
++	}
++	const uint64_t sequence = domain->sequence;
++	struct l3b_mutation_v1 *slot =
++		l3b_journal_slot(arena, domain, sequence);
++	if (slot == NULL || !l3b_mutation_blank(slot)) {
++		return NULL;
++	}
++	__atomic_store_n(&domain->sequence, sequence + 1, __ATOMIC_SEQ_CST);
++	slot->sequence = sequence;
++	slot->publisher = request->publisher;
++	slot->cohort = request->cohort;
++	slot->request_kind = request->request_kind;
++	slot->target = request->target;
++	slot->reserved_count = request->reserved_count;
++	slot->dependency_count = request->dependency_count;
++	slot->predecessor = request->predecessor;
++	slot->candidate = request->candidate;
++	if (request->reserved_count != 0) {
++		memcpy(slot->reserved,
++		       request->reserved,
++		       request->reserved_count * sizeof(slot->reserved[0]));
++	}
++	if (request->dependency_count != 0) {
++		memcpy(slot->dependency,
++		       request->dependency,
++		       request->dependency_count * sizeof(slot->dependency[0]));
++	}
++	slot->record.allocation.identity = sequence + 1;
++	slot->record.bytes = sizeof(*slot);
++	slot->record.operation = request->operation;
++	/* The format and the state are the seal: nothing above is visible
++	 * before every field is written. */
++	__atomic_store_n(
++		&slot->record.format, L3B_MUTATION_FORMAT_V1, __ATOMIC_SEQ_CST
++	);
++	__atomic_store_n(
++		&slot->record.state, L3B_MUTATION_RESERVED, __ATOMIC_SEQ_CST
++	);
++
++	return slot;
++}
++
++/* Mark the record SEALED once the candidate manifest is sealed. */
++static inline bool
++l3b_mutation_seal(struct l3b_mutation_v1 *record) {
++	if (!l3b_mutation_header_valid(record) ||
++	    !l3b_mutation_ref_valid(record->candidate)) {
++		return false;
++	}
++	if (l3b_mutation_state(record) == L3B_MUTATION_SEALED) {
++		return true;
++	}
++	uint64_t expected = L3B_MUTATION_RESERVED;
++
++	return __atomic_compare_exchange_n(
++		&record->record.state,
++		&expected,
++		L3B_MUTATION_SEALED,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
++
++/* Record the exact D1 adoption receipt and move to D1_ADOPTED. */
++static inline bool
++l3b_mutation_adopt_d1(
++	struct l3b_mutation_v1 *record, struct l3b_allocation_ref receipt
++) {
++	if (!l3b_mutation_header_valid(record) ||
++	    !l3b_mutation_ref_valid(receipt)) {
++		return false;
++	}
++	if (l3b_mutation_state(record) == L3B_MUTATION_D1_ADOPTED) {
++		return record->d1_receipt.location == receipt.location &&
++		       record->d1_receipt.identity == receipt.identity;
++	}
++	uint64_t expected = L3B_MUTATION_SEALED;
++	if (__atomic_load_n(&record->record.state, __ATOMIC_SEQ_CST) !=
++	    expected) {
++		return false;
++	}
++	/* The receipt is recorded before the phase is published, so the phase
++	 * alone never names an unknown adoption. */
++	record->d1_receipt = receipt;
++
++	return __atomic_compare_exchange_n(
++		&record->record.state,
++		&expected,
++		L3B_MUTATION_D1_ADOPTED,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
++
++static inline bool
++l3b_mutation_ref_equal(
++	struct l3b_allocation_ref a, struct l3b_allocation_ref b
++) {
++	return a.location == b.location && a.identity == b.identity;
++}
++
++static inline bool
++l3b_mutation_candidate_matches(
++	const struct l3b_mutation_v1 *record,
++	const struct l3b_accepted_snapshot_v1 *snapshot
++) {
++	return snapshot != NULL &&
++	       snapshot->record.operation == record->record.operation &&
++	       l3b_mutation_ref_equal(
++		       snapshot->predecessor, record->predecessor
++	       );
++}
++
++static inline bool
++l3b_mutation_pending_result(const struct l3b_mutation_v1 *record) {
++	return record->accepted_result_kind == L3B_MUTATION_RESULT_NONE &&
++	       record->accepted_result.location == 0 &&
++	       record->accepted_result.identity == 0;
++}
++
++static inline bool
++l3b_mutation_record_acceptance(struct l3b_mutation_v1 *record) {
++	record->accepted_result = record->candidate;
++	record->accepted_result_kind = L3B_MUTATION_RESULT_ADOPTED;
++	uint64_t expected = L3B_MUTATION_D1_ADOPTED;
++
++	return __atomic_compare_exchange_n(
++		&record->record.state,
++		&expected,
++		L3B_MUTATION_ACCEPTED,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
++
++/* Accept only by publishing the exact candidate under writer exclusion.
++ *
++ * The caller owns the predecessor guard and the candidate's structural right.
++ * The journal phase follows the mapped CAS; it cannot undo acceptance.
++ */
++static inline bool
++l3b_mutation_accept(
++	struct l3b_mutation_v1 *record,
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_root_guard *guard
++) {
++	if (!l3b_mutation_header_valid(record) ||
++	    l3b_mutation_state(record) != L3B_MUTATION_D1_ADOPTED ||
++	    !l3b_mutation_ref_valid(record->d1_receipt) ||
++	    !l3b_mutation_pending_result(record)) {
++		return false;
++	}
++	const struct l3b_accepted_snapshot_v1 *candidate =
++		l3b_accepted_snapshot_resolve_exact(
++			view,
++			profile,
++			blocks,
++			record->candidate,
++			record->record.operation
++		);
++	return l3b_mutation_candidate_matches(record, candidate) &&
++	       l3b_arena_root_publish(
++		       view,
++		       profile,
++		       blocks,
++		       guard,
++		       record->predecessor,
++		       record->candidate
++	       ) &&
++	       l3b_mutation_record_acceptance(record);
++}
++
++/* Resolve only an already provisioned, claimed journal. */
++static inline struct l3b_role_arena *
++l3b_mutation_arena(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks
++) {
++	return l3b_role_arena_resolve(
++		view,
++		profile,
++		blocks,
++		L3B_WRITER_ARENA_BLOCK,
++		L3B_WRITER_ARENA_ROLE,
++		L3B_WRITER_ARENA_FORMAT
++	);
++}
++
++/* Reconcile the CAS/phase interruption without publishing or settling.
++ *
++ * The caller holds exclusive writer access or has fenced the old writer.
++ * The original slot-0 assignment still owns the journal and root claims.
++ * A retained predecessor is an observation, not a CP-drop receipt.
++ */
++static inline uint64_t
++l3b_mutation_reconcile(
++	const struct l3b_instance_view *view,
++	const struct l3b_instance_profile *profile,
++	const struct l3b_layout_extent *blocks,
++	struct l3b_root_guard *guard,
++	uint64_t index,
++	uint64_t operation
++) {
++	struct l3b_role_arena *arena =
++		l3b_mutation_arena(view, profile, blocks);
++	const struct l3b_writer_domain_v1 *domain = l3b_writer_domain(arena);
++	if (domain == NULL || domain->epoch == 0 ||
++	    domain->epoch !=
++		    (__atomic_load_n(
++			     &view->authority->gate.state, __ATOMIC_SEQ_CST
++		     ) &
++		     ~L3B_GATE_CLOSED_BIT) ||
++	    domain->owner_incarnation !=
++		    __atomic_load_n(
++			    &view->slots[0].incarnation, __ATOMIC_SEQ_CST
++		    )) {
++		return L3B_MUTATION_RESULT_NONE;
++	}
++	struct l3b_mutation_v1 *record =
++		l3b_journal_resolve_record(arena, domain, index);
++	if (record == NULL || record->record.operation != operation ||
++	    !l3b_mutation_ref_valid(record->d1_receipt)) {
++		return L3B_MUTATION_RESULT_NONE;
++	}
++	const uint64_t phase = l3b_mutation_state(record);
++	if (phase != L3B_MUTATION_D1_ADOPTED &&
++	    phase != L3B_MUTATION_ACCEPTED) {
++		return L3B_MUTATION_RESULT_NONE;
++	}
++	const struct l3b_accepted_snapshot_read root =
++		l3b_accepted_snapshot_acquire_once(
++			view, profile, blocks, guard
++		);
++	if (root.result != L3B_ROOT_ACQUIRED) {
++		return L3B_MUTATION_RESULT_NONE;
++	}
++	uint64_t result = L3B_MUTATION_RESULT_NONE;
++	if (phase == L3B_MUTATION_D1_ADOPTED &&
++	    l3b_mutation_pending_result(record) &&
++	    l3b_mutation_ref_equal(root.ref, record->predecessor)) {
++		result = L3B_MUTATION_RESULT_RETAINED;
++	} else if (
++		l3b_mutation_ref_equal(root.ref, record->candidate) &&
++		l3b_mutation_candidate_matches(record, root.snapshot)
++	) {
++		if (phase == L3B_MUTATION_D1_ADOPTED) {
++			/* Reconstruct only writes that could have accompanied
++			 * this CAS. */
++			if (record->accepted_result_kind <=
++				    L3B_MUTATION_RESULT_ADOPTED &&
++			    (record->accepted_result.location == 0 ||
++			     record->accepted_result.location ==
++				     root.ref.location) &&
++			    (record->accepted_result.identity == 0 ||
++			     record->accepted_result.identity ==
++				     root.ref.identity) &&
++			    l3b_mutation_record_acceptance(record)) {
++				result = L3B_MUTATION_RESULT_ADOPTED;
++			}
++		} else if (
++			record->accepted_result_kind ==
++				L3B_MUTATION_RESULT_ADOPTED &&
++			l3b_mutation_ref_equal(
++				record->accepted_result, root.ref
++			)
++		) {
++			result = L3B_MUTATION_RESULT_ADOPTED;
++		}
++	}
++	l3b_root_guard_release(guard);
++	return result;
++}
++
++/* Record the exact operation's CP drop.
++ *
++ * Called after the RPC copied its accepted result and released every
++ * preparation and object pointer. It is idempotent for that operation and
++ * refuses another operation or a phase that never reached acceptance. */
++static inline bool
++l3b_mutation_record_cp_drop(
++	struct l3b_mutation_v1 *record,
++	uint64_t operation,
++	struct l3b_allocation_ref receipt
++) {
++	if (!l3b_mutation_header_valid(record) || operation == 0 ||
++	    record->record.operation != operation) {
++		return false;
++	}
++	uint64_t state = l3b_mutation_state(record);
++	if (state == L3B_MUTATION_CP_DROPPED) {
++		return true;
++	}
++	if (state != L3B_MUTATION_ACCEPTED ||
++	    !l3b_mutation_ref_valid(receipt)) {
++		return false;
++	}
++	record->cp_drop_receipt = receipt;
++
++	return __atomic_compare_exchange_n(
++		&record->record.state,
++		&state,
++		L3B_MUTATION_CP_DROPPED,
++		false,
++		__ATOMIC_SEQ_CST,
++		__ATOMIC_SEQ_CST
++	);
++}
+diff --git a/objects/l3b/api/l3b_pool.h b/objects/l3b/api/l3b_pool.h
+index 6c8bc1d06..7684117c0 100644
+--- a/objects/l3b/api/l3b_pool.h
++++ b/objects/l3b/api/l3b_pool.h
+@@ -13,6 +13,14 @@ struct l3b_pool_claim {
+ 	uint64_t operation;
+ };
+ 
++struct l3b_epoch_claim_expectation {
++	size_t cell;
++	size_t block;
++	struct l3b_allocation_ref allocation;
++	uint64_t operation;
++	bool terminal;
++};
++
+ struct l3b_pool_view {
+ 	const struct l3b_layout_header *layout;
+ 	struct l3b_pool_block *blocks;
+diff --git a/objects/l3b/api/l3b_writer.h b/objects/l3b/api/l3b_writer.h
+new file mode 100644
+index 000000000..c1b9215e5
+--- /dev/null
++++ b/objects/l3b/api/l3b_writer.h
+@@ -0,0 +1,585 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++
++#include "l3b_accepted_snapshot.h"
++#include "l3b_arena.h"
++
++/* Block 12: the single writer domain and the provisioned permit registry.
++ *
++ * Block 12 is one role arena. Its first record is the writer domain, which
++ * names the epoch, the owning incarnation and every fixed-capacity region after
++ * it. The permit registry follows, then one mutation slot per configured
++ * capacity. Nothing here allocates: every capacity is provisioned by the
++ * assignment before the instance exists, and a startup that cannot hold the
++ * configured arrays must fail rather than shrink them.
++ *
++ * The writer domain is single-writer by contract. Every cursor below is plain
++ * read/compute/store under that domain invariant, never a compare/exchange
++ * loop pretending to be lock-free. */
++
++#define L3B_WRITER_ARENA_FORMAT UINT64_C(0x5752444d00000001)
++#define L3B_WRITER_ARENA_ROLE UINT32_C(12)
++#define L3B_WRITER_ARENA_BLOCK 12u
++#define L3B_WRITER_DOMAIN_FORMAT_V1 UINT32_C(0x5752444d)
++#define L3B_PERMIT_REGISTRY_FORMAT_V1 UINT32_C(0x5045524d)
++
++/* 16384 is a cap, not a startup minimum. */
++#define L3B_PERMIT_LIMIT 16384u
++
++/* One issued grant is exactly 32 bytes: the native-endian registry slot in
++ * bytes 0..3 and CSPRNG output in bytes 4..31. */
++#define L3B_PERMIT_TOKEN_BYTES 32u
++#define L3B_PERMIT_ENTROPY_BYTES 28u
++
++/* The request field accepts the frozen opaque 1..256-byte domain. */
++#define L3B_PERMIT_REQUEST_MAX 256u
++
++/* Every grant has this exact lifetime; valid_for_ms is always this value. */
++#define L3B_PERMIT_LIFETIME_MS UINT64_C(300000)
++#define L3B_PERMIT_VALID_FOR_MS UINT32_C(300000)
++
++/* The sealed size of one mutation slot; l3b_journal.h asserts it. */
++#define L3B_MUTATION_SLOT_BYTES 688u
++
++enum {
++	L3B_PERMIT_FREE = 0,
++	L3B_PERMIT_LIVE = 1,
++	L3B_PERMIT_CONSUMED = 2,
++};
++
++/* What a permit request turned into.
++ *
++ * These are the authority-side classifications. The service maps them onto the
++ * gRPC status codes: InvalidArgument for the request field itself, Aborted for
++ * a well-shaped value that matches no live grant, Unavailable when the clock or
++ * the expiry cannot be represented. */
++enum l3b_permit_check {
++	L3B_PERMIT_ACCEPTED = 0,
++	L3B_PERMIT_INVALID_ARGUMENT,
++	L3B_PERMIT_ABORTED,
++	L3B_PERMIT_UNAVAILABLE,
++};
++
++enum l3b_permit_issue_result {
++	L3B_PERMIT_ISSUED = 0,
++	L3B_PERMIT_ISSUE_FULL,
++	L3B_PERMIT_ISSUE_UNAVAILABLE,
++	L3B_PERMIT_ISSUE_INVALID,
++};
++
++/* One grant binds everything the create will be checked against, including the
++ * absence interval it belongs to. */
++struct l3b_permit_grant_v1 {
++	uint8_t token[L3B_PERMIT_TOKEN_BYTES];
++	struct l3b_accepted_name name;
++	uint64_t kind;
++	uint64_t instance;
++	uint64_t epoch;
++	uint64_t owner;
++	uint64_t absence_start;
++	uint64_t absence_end;
++	uint64_t expires;
++	uint64_t state;
++};
++
++struct l3b_permit_registry_v1 {
++	struct l3b_arena_record record;
++	uint64_t capacity;
++	uint64_t next;
++	uint64_t issued;
++	/* Accepting a create fences every grant of a preceding absence interval
++	 * through this single word. */
++	uint64_t consumed_absence_end;
++};
++
++struct l3b_writer_domain_v1 {
++	struct l3b_arena_record record;
++	uint64_t epoch;
++	uint64_t owner_incarnation;
++	uint64_t sequence;
++	uint64_t active_operation;
++	struct l3b_allocation_ref accepted_root;
++	uint64_t permit_capacity;
++	uint64_t mutation_slots;
++	uint64_t permit_offset;
++	uint64_t mutation_offset;
++};
++
++_Static_assert(sizeof(struct l3b_permit_grant_v1) == 176, "permit grant size");
++_Static_assert(
++	sizeof(struct l3b_writer_domain_v1) == 112, "writer domain size"
++);
++_Static_assert(
++	offsetof(struct l3b_writer_domain_v1, permit_offset) == 96,
++	"writer domain permit offset position"
++);
++
++struct l3b_writer_layout {
++	uint64_t registry_bytes;
++	uint64_t grants_bytes;
++	uint64_t mutation_offset;
++	uint64_t total_bytes;
++};
++
++/* Compute the exact sealed block-12 layout. */
++static inline bool
++l3b_writer_layout(
++	uint64_t permit_capacity,
++	uint64_t mutation_slots,
++	struct l3b_writer_layout *layout
++) {
++	if (layout == NULL || permit_capacity == 0 ||
++	    permit_capacity > L3B_PERMIT_LIMIT || mutation_slots == 0) {
++		return false;
++	}
++	const uint64_t registry_offset = sizeof(struct l3b_role_arena) +
++					 sizeof(struct l3b_writer_domain_v1);
++	const uint64_t registry_bytes = sizeof(struct l3b_permit_registry_v1);
++	if (registry_offset > UINT64_MAX - registry_bytes) {
++		return false;
++	}
++	const uint64_t grants_offset = registry_offset + registry_bytes;
++	if (permit_capacity >
++	    (UINT64_MAX - grants_offset) / sizeof(struct l3b_permit_grant_v1)) {
++		return false;
++	}
++	const uint64_t grants_bytes =
++		permit_capacity * sizeof(struct l3b_permit_grant_v1);
++	const uint64_t grants_end = grants_offset + grants_bytes;
++	const uint64_t alignment = L3B_ROLE_ARENA_ALIGNMENT;
++	if (grants_end > UINT64_MAX - (alignment - 1)) {
++		return false;
++	}
++	const uint64_t mutation_offset =
++		(grants_end + alignment - 1) / alignment * alignment;
++	if (mutation_slots >
++	    (UINT64_MAX - mutation_offset) / L3B_MUTATION_SLOT_BYTES) {
++		return false;
++	}
++	const uint64_t total_bytes =
++		mutation_offset + mutation_slots * L3B_MUTATION_SLOT_BYTES;
++	if (total_bytes > UINT32_MAX) {
++		return false;
++	}
++
++	*layout = (struct l3b_writer_layout){
++		.registry_bytes = registry_bytes,
++		.grants_bytes = grants_bytes,
++		.mutation_offset = mutation_offset,
++		.total_bytes = total_bytes,
++	};
++
++	return true;
++}
++
++/* Return the exact arena size, or zero for invalid capacities. */
++static inline uint64_t
++l3b_writer_arena_bytes(uint64_t permit_capacity, uint64_t mutation_slots) {
++	struct l3b_writer_layout layout;
++	if (!l3b_writer_layout(permit_capacity, mutation_slots, &layout)) {
++		return 0;
++	}
++
++	return layout.total_bytes;
++}
++
++/* Resolve the writer domain of an initialized block-12 role arena. */
++static inline struct l3b_writer_domain_v1 *
++l3b_writer_domain(const struct l3b_role_arena *arena) {
++	if (arena == NULL || arena->format != L3B_WRITER_ARENA_FORMAT ||
++	    arena->role != L3B_WRITER_ARENA_ROLE ||
++	    arena->append_offset <
++		    sizeof(struct l3b_role_arena) +
++			    sizeof(struct l3b_writer_domain_v1) ||
++	    arena->append_offset > arena->bytes) {
++		return NULL;
++	}
++	struct l3b_writer_domain_v1 *domain =
++		(void *)((char *)arena + sizeof(struct l3b_role_arena));
++	struct l3b_writer_layout layout;
++	if (domain->record.format != L3B_WRITER_DOMAIN_FORMAT_V1 ||
++	    domain->record.bytes != sizeof(*domain) ||
++	    domain->permit_offset != sizeof(struct l3b_role_arena) ||
++	    !l3b_writer_layout(
++		    domain->permit_capacity, domain->mutation_slots, &layout
++	    ) ||
++	    domain->mutation_offset != layout.mutation_offset ||
++	    arena->append_offset != layout.total_bytes ||
++	    layout.total_bytes > arena->bytes) {
++		return NULL;
++	}
++
++	return domain;
++}
++
++/* Initialize block 12 for one epoch. */
++static inline bool
++l3b_writer_domain_init(
++	struct l3b_role_arena *arena,
++	uint64_t epoch,
++	uint64_t owner_incarnation,
++	uint64_t permit_capacity,
++	uint64_t mutation_slots
++) {
++	struct l3b_writer_layout layout;
++	if (arena == NULL || epoch == 0 || owner_incarnation == 0 ||
++	    arena->format != L3B_WRITER_ARENA_FORMAT ||
++	    arena->role != L3B_WRITER_ARENA_ROLE ||
++	    arena->append_offset != sizeof(struct l3b_role_arena) ||
++	    !l3b_writer_layout(permit_capacity, mutation_slots, &layout) ||
++	    layout.total_bytes > arena->bytes) {
++		return false;
++	}
++	const uint64_t permit_offset = sizeof(struct l3b_role_arena);
++
++	struct l3b_writer_domain_v1 *domain =
++		(void *)((char *)arena + permit_offset);
++	*domain = (struct l3b_writer_domain_v1){0};
++	domain->record.bytes = sizeof(*domain);
++	domain->epoch = epoch;
++	domain->owner_incarnation = owner_incarnation;
++	domain->permit_capacity = permit_capacity;
++	domain->mutation_slots = mutation_slots;
++	domain->permit_offset = permit_offset;
++	domain->mutation_offset = layout.mutation_offset;
++
++	struct l3b_permit_registry_v1 *registry =
++		(void *)((char *)arena + permit_offset +
++			 sizeof(struct l3b_writer_domain_v1));
++	*registry = (struct l3b_permit_registry_v1){0};
++	registry->record.bytes = layout.registry_bytes + layout.grants_bytes;
++	registry->capacity = permit_capacity;
++
++	/* Formats and the append cursor are the seal. */
++	__atomic_store_n(
++		&registry->record.format,
++		L3B_PERMIT_REGISTRY_FORMAT_V1,
++		__ATOMIC_SEQ_CST
++	);
++	__atomic_store_n(
++		&domain->record.format,
++		L3B_WRITER_DOMAIN_FORMAT_V1,
++		__ATOMIC_SEQ_CST
++	);
++	__atomic_store_n(
++		&arena->append_offset, layout.total_bytes, __ATOMIC_SEQ_CST
++	);
++
++	return true;
++}
++
++/* Resolve the provisioned permit registry. */
++static inline struct l3b_permit_registry_v1 *
++l3b_permit_registry(
++	struct l3b_role_arena *arena, const struct l3b_writer_domain_v1 *domain
++) {
++	if (arena == NULL || domain == NULL ||
++	    domain != l3b_writer_domain(arena) ||
++	    domain->permit_capacity == 0 ||
++	    domain->permit_capacity > L3B_PERMIT_LIMIT) {
++		return NULL;
++	}
++	struct l3b_permit_registry_v1 *registry =
++		(void *)((char *)arena + domain->permit_offset +
++			 sizeof(struct l3b_writer_domain_v1));
++	const uint64_t expected =
++		sizeof(*registry) +
++		registry->capacity * sizeof(struct l3b_permit_grant_v1);
++	if (registry->record.format != L3B_PERMIT_REGISTRY_FORMAT_V1 ||
++	    registry->capacity != domain->permit_capacity ||
++	    registry->record.bytes != expected) {
++		return NULL;
++	}
++
++	return registry;
++}
++
++/* Grants follow the registry header. */
++static inline struct l3b_permit_grant_v1 *
++l3b_permit_grants(const struct l3b_permit_registry_v1 *registry) {
++	return (void *)((char *)registry + sizeof(*registry));
++}
++
++static inline bool
++l3b_writer_monotonic_ms(uint64_t *now) {
++	struct timespec time;
++	if (now == NULL || clock_gettime(CLOCK_MONOTONIC, &time) != 0 ||
++	    time.tv_sec < 0 ||
++	    (uint64_t)time.tv_sec > (UINT64_MAX - 999) / 1000) {
++		return false;
++	}
++	*now = (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
++
++	return true;
++}
++
++/* The request field accepts 1..256 opaque bytes and nothing else. */
++static inline bool
++l3b_permit_request_valid(size_t request_bytes) {
++	return request_bytes >= 1 && request_bytes <= L3B_PERMIT_REQUEST_MAX;
++}
++
++/* Issue one grant at an explicit time and with explicit entropy.
++ *
++ * This is the only issuance path; the public wrapper supplies the clock and the
++ * CSPRNG. Expiry is a checked uint64 addition: an unrepresentable expiry issues
++ * nothing rather than wrapping into the past. A live grant is never evicted. */
++static inline enum l3b_permit_issue_result
++l3b_permit_issue_at(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	uint64_t epoch,
++	uint64_t instance,
++	uint64_t owner,
++	uint64_t kind,
++	const struct l3b_accepted_name *name,
++	uint64_t absence_start,
++	uint64_t absence_end,
++	uint64_t now,
++	const uint8_t *entropy,
++	uint8_t *token
++) {
++	struct l3b_permit_registry_v1 *registry =
++		l3b_permit_registry(arena, domain);
++	if (registry == NULL || token == NULL || entropy == NULL ||
++	    epoch == 0 || epoch != domain->epoch || owner == 0 ||
++	    instance == 0 || name == NULL || !l3b_accepted_name_valid(name) ||
++	    absence_end < absence_start) {
++		return L3B_PERMIT_ISSUE_INVALID;
++	}
++	if (now > UINT64_MAX - L3B_PERMIT_LIFETIME_MS) {
++		return L3B_PERMIT_ISSUE_UNAVAILABLE;
++	}
++	struct l3b_permit_grant_v1 *grants = l3b_permit_grants(registry);
++	for (uint64_t scan = 0; scan < registry->capacity; ++scan) {
++		const uint64_t index =
++			(registry->next + scan) % registry->capacity;
++		struct l3b_permit_grant_v1 *grant = grants + index;
++		if (__atomic_load_n(&grant->state, __ATOMIC_SEQ_CST) ==
++			    L3B_PERMIT_LIVE &&
++		    __atomic_load_n(&grant->expires, __ATOMIC_SEQ_CST) > now) {
++			continue;
++		}
++		__atomic_store_n(
++			&grant->state, L3B_PERMIT_FREE, __ATOMIC_SEQ_CST
++		);
++		uint32_t slot = (uint32_t)index;
++		memcpy(token, &slot, sizeof(slot));
++		memcpy(token + sizeof(slot), entropy, L3B_PERMIT_ENTROPY_BYTES);
++		memcpy(grant->token, token, L3B_PERMIT_TOKEN_BYTES);
++		grant->name = *name;
++		grant->kind = kind;
++		grant->instance = instance;
++		grant->epoch = epoch;
++		grant->owner = owner;
++		grant->absence_start = absence_start;
++		grant->absence_end = absence_end;
++		grant->expires = now + L3B_PERMIT_LIFETIME_MS;
++		__atomic_store_n(
++			&grant->state, L3B_PERMIT_LIVE, __ATOMIC_SEQ_CST
++		);
++		registry->next = (index + 1) % registry->capacity;
++		__atomic_add_fetch(&registry->issued, 1, __ATOMIC_SEQ_CST);
++
++		return L3B_PERMIT_ISSUED;
++	}
++
++	return L3B_PERMIT_ISSUE_FULL;
++}
++
++/* Find the grant a request names, or NULL.
++ *
++ * Every binding must match and the grant must belong to an interval that is not
++ * fenced by an acceptance. A request shorter or longer than the issued 32 bytes
++ * is well shaped but cannot name a grant, so it is `Aborted` rather than
++ * `InvalidArgument`. */
++static inline struct l3b_permit_grant_v1 *
++l3b_permit_find(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	const uint8_t *request,
++	size_t request_bytes,
++	uint64_t kind,
++	const struct l3b_accepted_name *name,
++	uint64_t instance,
++	uint64_t epoch,
++	uint64_t absence_start,
++	uint64_t absence_end,
++	uint64_t now,
++	enum l3b_permit_check *result
++) {
++	struct l3b_permit_registry_v1 *registry =
++		l3b_permit_registry(arena, domain);
++	if (result != NULL) {
++		*result = L3B_PERMIT_ABORTED;
++	}
++	if (!l3b_permit_request_valid(request_bytes)) {
++		if (result != NULL) {
++			*result = L3B_PERMIT_INVALID_ARGUMENT;
++		}
++		return NULL;
++	}
++	if (registry == NULL || request == NULL || name == NULL ||
++	    request_bytes != L3B_PERMIT_TOKEN_BYTES || epoch != domain->epoch) {
++		return NULL;
++	}
++	uint32_t slot;
++	memcpy(&slot, request, sizeof(slot));
++	if (slot >= registry->capacity) {
++		return NULL;
++	}
++	struct l3b_permit_grant_v1 *grant = l3b_permit_grants(registry) + slot;
++	const uint64_t fence = __atomic_load_n(
++		&registry->consumed_absence_end, __ATOMIC_SEQ_CST
++	);
++	if (__atomic_load_n(&grant->state, __ATOMIC_SEQ_CST) !=
++		    L3B_PERMIT_LIVE ||
++	    memcmp(grant->token, request, L3B_PERMIT_TOKEN_BYTES) != 0 ||
++	    grant->kind != kind || grant->instance != instance ||
++	    grant->epoch != epoch ||
++	    memcmp(&grant->name, name, sizeof(*name)) != 0 ||
++	    grant->absence_start != absence_start ||
++	    grant->absence_end != absence_end ||
++	    (absence_end != 0 && absence_end <= fence) ||
++	    grant->expires <= now) {
++		return NULL;
++	}
++	if (result != NULL) {
++		*result = L3B_PERMIT_ACCEPTED;
++	}
++
++	return grant;
++}
++
++/* Check a permit request without consuming it. */
++static inline enum l3b_permit_check
++l3b_permit_check(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	const uint8_t *request,
++	size_t request_bytes,
++	uint64_t kind,
++	const struct l3b_accepted_name *name,
++	uint64_t instance,
++	uint64_t epoch,
++	uint64_t absence_start,
++	uint64_t absence_end,
++	uint64_t now
++) {
++	enum l3b_permit_check result = L3B_PERMIT_ABORTED;
++	(void)l3b_permit_find(
++		arena,
++		domain,
++		request,
++		request_bytes,
++		kind,
++		name,
++		instance,
++		epoch,
++		absence_start,
++		absence_end,
++		now,
++		&result
++	);
++
++	return result;
++}
++
++/* Consume one permit at acceptance.
++ *
++ * The fence is a single atomic word: publishing the accepted absence interval
++ * invalidates this grant and every grant of a preceding interval at once, so a
++ * reader can never observe a partially invalidated registry. Grants of the same
++ * interval keep their own validity; each one is consumed separately. */
++static inline bool
++l3b_permit_consume(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	const uint8_t *request,
++	size_t request_bytes,
++	uint64_t kind,
++	const struct l3b_accepted_name *name,
++	uint64_t instance,
++	uint64_t epoch,
++	uint64_t absence_start,
++	uint64_t absence_end,
++	uint64_t now
++) {
++	enum l3b_permit_check result = L3B_PERMIT_ABORTED;
++	struct l3b_permit_grant_v1 *grant = l3b_permit_find(
++		arena,
++		domain,
++		request,
++		request_bytes,
++		kind,
++		name,
++		instance,
++		epoch,
++		absence_start,
++		absence_end,
++		now,
++		&result
++	);
++	if (grant == NULL || result != L3B_PERMIT_ACCEPTED) {
++		return false;
++	}
++	struct l3b_permit_registry_v1 *registry =
++		l3b_permit_registry(arena, domain);
++	if (registry == NULL) {
++		return false;
++	}
++	/* Fence first: one store, and everything of a preceding interval is
++	 * out. The writer domain is single-writer, so this is a plain max
++	 * update. */
++	const uint64_t fence = absence_end == 0 ? 0 : absence_end - 1;
++	if (registry->consumed_absence_end < fence) {
++		__atomic_store_n(
++			&registry->consumed_absence_end, fence, __ATOMIC_SEQ_CST
++		);
++	}
++	__atomic_store_n(&grant->state, L3B_PERMIT_CONSUMED, __ATOMIC_SEQ_CST);
++
++	return true;
++}
++
++/* Invalidate every grant of an owner that no longer holds the domain. */
++static inline uint64_t
++l3b_permit_invalidate_owner(
++	struct l3b_role_arena *arena,
++	const struct l3b_writer_domain_v1 *domain,
++	uint64_t owner
++) {
++	struct l3b_permit_registry_v1 *registry =
++		l3b_permit_registry(arena, domain);
++	if (registry == NULL || owner == 0) {
++		return 0;
++	}
++	struct l3b_permit_grant_v1 *grants = l3b_permit_grants(registry);
++	uint64_t invalidated = 0;
++	for (uint64_t index = 0; index < registry->capacity; ++index) {
++		struct l3b_permit_grant_v1 *grant = grants + index;
++		if (__atomic_load_n(&grant->state, __ATOMIC_SEQ_CST) !=
++			    L3B_PERMIT_LIVE ||
++		    grant->owner != owner) {
++			continue;
++		}
++		uint64_t expected = L3B_PERMIT_LIVE;
++		if (__atomic_compare_exchange_n(
++			    &grant->state,
++			    &expected,
++			    L3B_PERMIT_FREE,
++			    false,
++			    __ATOMIC_SEQ_CST,
++			    __ATOMIC_SEQ_CST
++		    )) {
++			invalidated++;
++		}
++	}
++
++	return invalidated;
++}
