@@ -589,10 +589,10 @@ func Test_InstanceParticipant_StagesModuleConfig(t *testing.T) {
 	after := readBacking()
 	moduleArena, _, ok := profile.BlockExtent(5)
 	require.True(t, ok)
-	require.Equal(t, moduleArena+40, staged.Location)
-	record := after[staged.Location : staged.Location+312]
+	require.Equal(t, moduleArena+40, staged.Record.Location)
+	record := after[staged.Record.Location : staged.Record.Location+312]
 	word := binary.NativeEndian.Uint64
-	require.Equal(t, staged.Identity, word(record[0:8]))
+	require.Equal(t, staged.Record.Identity, word(record[0:8]))
 	require.Equal(t, uint32(0x4d434601), binary.NativeEndian.Uint32(record[8:12]))
 	require.Equal(t, uint64(1), word(record[24:32]), "record is SEALED")
 	owner := word(record[56:64])
@@ -622,12 +622,417 @@ func Test_InstanceParticipant_StagesModuleConfig(t *testing.T) {
 	require.Equal(t, sequence+1, word(intent[8:16]))
 	require.Equal(t, uint64(5), word(intent[32:40]))
 	require.Equal(t, uint64(40), word(intent[40:48]))
-	require.Equal(t, staged.Location, word(intent[48:56]))
-	require.Equal(t, staged.Identity, word(intent[56:64]))
+	require.Equal(t, staged.Record.Location, word(intent[48:56]))
+	require.Equal(t, staged.Record.Identity, word(intent[56:64]))
 	require.Equal(t, uint64(2), word(intent[64:72]), "record append is DONE")
 	rootAfter, ok := participant.AcceptedSnapshotRoot(1)
 	require.True(t, ok)
 	require.Equal(t, root, rootAfter, "staging does not publish a root")
+	_, err = os.Stdout.WriteString(done)
+	require.NoError(t, err)
+}
+
+// moduleEffectLaunch is the geometry of the module-config effect checks: the
+// same canonical receipt and writer blocks, a snapshot block with room for the
+// bootstrap, one accepted root and every deliberately bad candidate, and a
+// role-5 extent with one staged record per case (each case stages its own, so
+// the journal operation can match it) and one target head per stage. No figure
+// here is the startup profile.
+func moduleEffectLaunch(
+	t *testing.T,
+) (*authority.InstanceProfile, authority.Block11Capacity, authority.Block12Capacity) {
+	t.Helper()
+	capacity := authority.Block12Capacity{
+		Permits:           8,
+		MutationSlots:     13,
+		TargetHeads:       13,
+		HealthAssignments: 2,
+		HealthStreams:     1,
+		HealthCheckers:    2,
+		HealthOutcomes:    2,
+		HealthObligations: 1,
+	}
+	receipts := authority.Block11Capacity{MutationSlots: 13, EpochRecoveries: 2}
+	receiptBytes, ok := authority.Block11Bytes(receipts)
+	require.True(t, ok)
+	writerBytes, ok := authority.Block12Bytes(capacity)
+	require.True(t, ok)
+	blocks := make([]uint64, authority.PublisherV2Blocks)
+	for index := range blocks {
+		blocks[index] = 1024
+	}
+	blocks[0] = 8192
+	blocks[authority.PublisherV2ReceiptBlock] = receiptBytes
+	blocks[authority.PublisherV2WriterBlock] = writerBytes
+	blocks[authority.PublisherV2ReadyBlock] = authority.PublisherV2RosterBytes(1)
+	// One 312-byte staged record per case: the arena header plus twelve
+	// records the refusals never publish.
+	blocks[5] = 40 + 12*312
+	profile, err := authority.NewInstanceProfile(
+		29, 2, 1, authority.PublisherV2Blocks, blocks,
+	)
+	require.NoError(t, err)
+
+	return profile, receipts, capacity
+}
+
+// Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect verifies the
+// guarded ModuleConfig acceptance boundary on deliberately bad candidates
+// only: no positive acceptance runs here.
+//
+// Every cut is prepared to the compare/exchange — staged record, sealed
+// candidate, journal slot, manifest, D1 and D2 — and the refusal itself has to
+// change nothing: the complete backing stays as it was after preparation, the
+// journal keeps its D1-adopted retention and the accepted root does not move.
+// The expiry cut writes the last clock boundary into an isolated grant after
+// preparation, with no runtime clock hook and no sleeps. A record that names a
+// predecessor the live root has left cannot prove its link there, so the
+// acceptance is unavailable rather than a known refusal, and publishes
+// nothing. No normal stop is attempted on the
+// D1-adopted unaccepted slots: go_journal_drop_all refuses them, so the
+// backing is simply retained and discarded with the launch.
+func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
+	const cpMarker = "l3b-module-effect-cp"
+	const dpMarker = "l3b-module-effect-dp"
+	const done = "l3b module effect refusals\n"
+	profile, receipts, capacity := moduleEffectLaunch(t)
+	switch os.Args[len(os.Args)-1] {
+	case dpMarker:
+		runPublisherV2DataplaneChild(t, profile)
+		return
+	case cpMarker:
+	default:
+		runPublisherV2Launch(t, profile, cpMarker, dpMarker, done)
+		return
+	}
+	participant, predecessor, backing := preparePublisherV2Controlplane(t, profile, receipts, capacity)
+	require.NoError(t, participant.ClaimVirtualServiceArena(1))
+	require.NoError(t, participant.ClaimModuleConfigArena(1))
+
+	// One accepted virtual service the link can name.
+	const operation = 100
+	ranges, _, err := participant.PlanObjectAppends(1, 0, operation, predecessor, 0,
+		authority.AcceptedSnapshotBlockA, 1, 1, 0, 8,
+		[]authority.ObjectAppend{{Reference: 0, Block: authority.VirtualServiceBlock, Bytes: authority.VirtualServiceRecordBytes}},
+	)
+	require.NoError(t, err)
+	vsIncarnation, err := participant.ReserveObjectIdentity()
+	require.NoError(t, err)
+	vs, err := participant.AppendVirtualServiceRecord(1, 0, operation, 0,
+		authority.VirtualServiceRecord{
+			Name: "vs", Incarnation: vsIncarnation,
+			Service: authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+			Payload: authority.AllocationRef{Location: 0x7000, Identity: 0x71},
+		}, ranges[0],
+	)
+	require.NoError(t, err)
+	accepted, index, token := prepareAcceptedEntry(t, participant, predecessor, 1, operation,
+		authority.SnapshotRow{Name: "vs", Record: vs},
+	)
+	require.NoError(t, participant.JournalAcceptMutation(1, index, operation, publisherV2TestRequest, token, nil))
+	root, ok := participant.AcceptedSnapshotRoot(1)
+	require.True(t, ok)
+	require.Equal(t, accepted, root)
+	sequence, err := participant.JournalNextIndex(1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), sequence)
+
+	// Every case stages the same canonical body: the exact 26-byte export of
+	// cfg->vs in the 32-byte padded region, so the sealed record is 312
+	// bytes. Each case stages at its own journal index, exactly as the real
+	// create does, so the record's operation is the journal operation that
+	// claims it.
+	member := &l3bpb.ObjectRef{Name: "vs", Incarnation: binary.BigEndian.AppendUint64(nil, vsIncarnation)}
+	config := &l3bpb.ModuleConfig{Name: "cfg", Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{member}}}
+
+	// The grants the admissions carry. The instance number is the one the
+	// admissions have to repeat, and the absence interval is the pair's own.
+	now, err := authority.MonotonicMilliseconds()
+	require.NoError(t, err)
+	entropy := bytes.Repeat([]byte{0x5a}, authority.PermitEntropyBytes)
+	issue := func(kind authority.PermitKind) []byte {
+		grant, err := participant.IssuePermit(1, 7, kind, "cfg", 1, 2, now, entropy)
+		require.NoError(t, err)
+
+		return grant
+	}
+	moduleGrant := issue(authority.PermitKindModuleConfig)
+	serviceGrant := issue(authority.PermitKindService)
+	expiryGrant := issue(authority.PermitKindModuleConfig)
+
+	info, err := backing.Stat()
+	require.NoError(t, err)
+	image := func() []byte {
+		raw, err := io.ReadAll(io.NewSectionReader(backing, 0, info.Size()))
+		require.NoError(t, err)
+
+		return raw
+	}
+
+	// The live composition the good candidates build on. Each case's candidate
+	// is built from the record that case itself staged, so the composition is
+	// a builder over the staged record.
+	alpha := authority.SnapshotRow{
+		Name: "alpha", Record: authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+		MemberRevision: 7,
+	}
+	vsRow := authority.SnapshotRow{Name: "vs", Record: vs}
+	base := authority.AcceptedSnapshot{
+		Predecessor:            root,
+		Services:               []authority.SnapshotRow{alpha},
+		VirtualServices:        []authority.SnapshotRow{vsRow},
+		ServiceRevision:        2,
+		VirtualServiceRevision: 2,
+		ModuleConfigRevision:   1,
+	}
+	withRow := func(
+		services []authority.SnapshotRow, serviceRevision uint64,
+		record authority.AllocationRef, name string,
+	) authority.AcceptedSnapshot {
+		composition := base
+		composition.Services = services
+		composition.ServiceRevision = serviceRevision
+		composition.ModuleConfigs = []authority.SnapshotRow{{Name: name, Record: record}}
+		composition.ModuleConfigRevision = 2
+
+		return composition
+	}
+	goodCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
+		return withRow(base.Services, base.ServiceRevision, record, "cfg")
+	}
+
+	// The expiry cut writes the last clock boundary directly into the isolated
+	// grant, after that operation was prepared. The grants follow the 40-byte
+	// role arena header, the 176-byte writer domain and the 64-byte permit
+	// registry, one 176-byte grant per slot, with the expiry word 160 bytes in.
+	writerOffset, _, ok := profile.BlockExtent(authority.PublisherV2WriterBlock)
+	require.True(t, ok)
+	expirySlot := binary.NativeEndian.Uint32(expiryGrant[:4])
+	expiryWord := writerOffset + 280 + 176*uint64(expirySlot) + 160
+	cutExpiry := func() {
+		boundary, err := authority.MonotonicMilliseconds()
+		require.NoError(t, err)
+		var word [8]byte
+		binary.NativeEndian.PutUint64(word[:], boundary)
+		_, err = backing.WriteAt(word[:], int64(expiryWord))
+		require.NoError(t, err)
+	}
+
+	// The participant's own launch incarnation, shared by every journal entry.
+	incarnation, err := authority.ParticipantIncarnation()
+	require.NoError(t, err)
+
+	// refuse prepares one module-config operation up to the compare/exchange
+	// with the given candidate, request and dependency list, and proves the
+	// acceptance refuses it without changing anything. A stale case names the
+	// bootstrap as the predecessor instead of the live root.
+	// The record is staged at the journal slot the case then claims, exactly
+	// as the real create does, so the staged record's operation is the journal
+	// record's own and every later cut is reached for the reason it names.
+	// The admission carries the request's own permit bytes, exactly as the
+	// real create passes the same token in both places.
+	refuse := func(
+		label string,
+		compose func(record authority.AllocationRef) authority.AcceptedSnapshot,
+		request *l3bpb.CreateModuleConfigRequest,
+		dependency []authority.AllocationRef,
+		stale bool,
+		wrongTarget bool,
+		cut func(),
+	) {
+		normalized, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
+		require.NoError(t, err)
+		admission := authority.PermitAdmission{
+			Instance:     7,
+			Kind:         uint64(authority.PermitKindModuleConfig),
+			Name:         "cfg",
+			Token:        request.GetPermit(),
+			AbsenceStart: 1,
+			AbsenceEnd:   2,
+		}
+		predecessorRef := root
+		if stale {
+			predecessorRef = predecessor
+		}
+		at, err := participant.JournalNextIndex(1)
+		require.NoError(t, err)
+		operation := at + 1
+		staged, err := participant.StageModuleConfig(1, at, root, vs, config)
+		require.NoError(t, err)
+		require.Equal(t, uint64(312), staged.RecordBytes)
+		target := staged.Record.Identity
+		if wrongTarget {
+			// A mutually consistent journal/manifest/D1 target that is not the
+			// published role-5 row: D2 stays independently correct.
+			target ^= 1
+		}
+		composition := compose(staged.Record)
+		composition.Predecessor = predecessorRef
+		plan := planSnapshotRows(t, participant, operation, predecessorRef,
+			len(composition.Services), len(composition.VirtualServices),
+			len(composition.ModuleConfigs))
+		candidate, err := participant.SealAcceptedSnapshot(1, operation, composition,
+			authority.AcceptedSnapshotBlockA, plan)
+		require.NoError(t, err)
+		reserved := []authority.AllocationRef{staged.Record}
+		require.NoError(t, participant.JournalAppendAt(1, at, authority.JournalRequest{
+			Operation:   operation,
+			Publisher:   incarnation,
+			Epoch:       1,
+			RequestKind: authority.PublisherV2RequestKindCreateModuleConfig,
+			Target:      target,
+			Predecessor: predecessorRef,
+			Candidate:   candidate,
+			Reserved:    reserved,
+			Dependency:  dependency,
+		}))
+		cell, err := participant.ClaimManifestCell(1, at, operation)
+		require.NoError(t, err)
+		d1, err := participant.ClaimReceiptCell(1, at, operation, authority.ReceiptD1)
+		require.NoError(t, err)
+		d2, err := participant.ClaimReceiptCell(1, at, operation, authority.ReceiptD2)
+		require.NoError(t, err)
+		cohort, err := participant.WorkingCohort(1)
+		require.NoError(t, err)
+		manifest := authority.OperationManifest{
+			Operation:     operation,
+			Epoch:         1,
+			Publisher:     incarnation,
+			RequestKind:   authority.PublisherV2RequestKindCreateModuleConfig,
+			Target:        target,
+			Predecessor:   predecessorRef,
+			Candidate:     candidate,
+			Cohort:        cohort,
+			RequestDigest: authority.RequestDigest(normalized),
+			Reserved:      reserved,
+			Dependency:    dependency,
+		}
+		payload, err := authority.EncodeOperationManifest(manifest)
+		require.NoError(t, err)
+		require.NoError(t, participant.SealOperationManifest(1, at, operation, cell, manifest))
+		require.NoError(t, participant.SealD1Receipt(1, at, operation, d1, cohort, candidate,
+			authority.OperationManifestDigest(payload),
+			uint32(len(reserved)), uint32(staged.RecordBytes)))
+		require.NoError(t, participant.JournalAdoptD1(1, at, operation,
+			authority.D1Adoption{Receipt: d1, Cohort: cohort, Index: at}))
+		result := authority.MutationToken{Epoch: 1, Identity: staged.Record.Identity}
+		require.NoError(t, participant.SealD2Receipt(1, at, operation, d2, result))
+
+		if cut != nil {
+			cut()
+		}
+		before := image()
+		err = participant.JournalAcceptMutation(1, at, operation, normalized, result, &admission)
+		if stale {
+			// The live root has moved past the recorded predecessor, so the
+			// acceptance is unproved rather than refused.
+			require.ErrorIs(t, err, authority.ErrJournalUnavailable, label)
+			require.NotErrorIs(t, err, authority.ErrJournalRefused, label)
+		} else {
+			require.ErrorIs(t, err, authority.ErrJournalRefused, label)
+			require.NotErrorIs(t, err, authority.ErrJournalUnavailable, label)
+		}
+		require.True(t, bytes.Equal(before, image()),
+			label+": the refusal itself changed nothing")
+		record, err := participant.JournalRecord(1, at)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalD1Adopted), record.Phase,
+			label+": the journal keeps its D1-adopted retention")
+		require.Equal(t, authority.MutationToken{}, record.Accepted, label)
+		rootNow, ok := participant.AcceptedSnapshotRoot(1)
+		require.True(t, ok)
+		require.Equal(t, root, rootNow, label+": the accepted root did not move")
+	}
+
+	requestOf := func(cfg *l3bpb.ModuleConfig, grant []byte) *l3bpb.CreateModuleConfigRequest {
+		return &l3bpb.CreateModuleConfigRequest{Config: cfg, Permit: grant}
+	}
+	otherLink := proto.Clone(config).(*l3bpb.ModuleConfig)
+	otherLink.Bindings = &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{{
+		Name:        "vs",
+		Incarnation: binary.BigEndian.AppendUint64(nil, vsIncarnation+1),
+	}}}
+	otherBody := proto.Clone(config).(*l3bpb.ModuleConfig)
+	otherBody.Metadata = proto.String("another accepted body")
+
+	// Another requested link: the request names an incarnation the sealed
+	// record's link does not carry.
+	refuse("another requested link", goodCompose, requestOf(otherLink, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Another requested body: the request's export is not the record's body.
+	refuse("another requested body", goodCompose, requestOf(otherBody, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Wrong section: the new row sits in the virtual-service segment.
+	wrongSectionCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
+		composition := goodCompose(record)
+		composition.VirtualServices = []authority.SnapshotRow{
+			{Name: "cfg", Record: record}, vsRow,
+		}
+		composition.VirtualServiceRevision = 3
+		composition.ModuleConfigs = nil
+		composition.ModuleConfigRevision = base.ModuleConfigRevision
+
+		return composition
+	}
+	refuse("row in the wrong section", wrongSectionCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Wrong name: the candidate's new row is not the admitted name.
+	wrongNameCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
+		return withRow(base.Services, base.ServiceRevision, record, "cfgx")
+	}
+	refuse("row of another name", wrongNameCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Wrong ref: the new row is not the reserved role-5 record.
+	wrongRefCompose := func(authority.AllocationRef) authority.AcceptedSnapshot {
+		composition := base
+		composition.ModuleConfigs = []authority.SnapshotRow{{
+			Name: "cfg", Record: authority.AllocationRef{Location: 0x9000, Identity: 0x91},
+		}}
+		composition.ModuleConfigRevision = 2
+
+		return composition
+	}
+	refuse("row of another record", wrongRefCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Wrong target: the journal, manifest and D1 name a consistent target that
+	// is not the published role-5 row, while the reserved reference, candidate
+	// row and independent D2 token stay correct.
+	refuse("target of another identity", goodCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, true, nil)
+	// Wrong dependency: the list names a reference that is not the linked
+	// virtual service.
+	refuse("dependency of another reference", goodCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{{Location: 0x9100, Identity: 0x9101}}, false, false, nil)
+	// The candidate altered a prior row.
+	alteredRowCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
+		return withRow([]authority.SnapshotRow{{
+			Name: "alpha", Record: authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+			MemberRevision: 8,
+		}}, base.ServiceRevision, record, "cfg")
+	}
+	refuse("candidate altered a prior row", alteredRowCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// The candidate altered a prior revision.
+	alteredRevisionCompose := func(record authority.AllocationRef) authority.AcceptedSnapshot {
+		return withRow(base.Services, base.ServiceRevision+1, record, "cfg")
+	}
+	refuse("candidate altered a prior revision", alteredRevisionCompose,
+		requestOf(config, moduleGrant), []authority.AllocationRef{vs}, false, false, nil)
+	// A stale predecessor: the journal names the bootstrap, which the live
+	// root has left, so the link cannot be proved against the predecessor the
+	// record names and the acceptance is unavailable without publishing.
+	staleCompose := goodCompose
+	refuse("stale predecessor", staleCompose, requestOf(config, moduleGrant),
+		[]authority.AllocationRef{vs}, true, false, nil)
+	// Wrong-kind grant bytes with the correct admission kind: the grant in the
+	// registry is of another kind, so the permit check refuses it.
+	refuse("grant of another kind", goodCompose, requestOf(config, serviceGrant),
+		[]authority.AllocationRef{vs}, false, false, nil)
+	// Expiry at the last clock boundary, cut after preparation on an isolated
+	// grant.
+	refuse("expired grant", goodCompose, requestOf(config, expiryGrant),
+		[]authority.AllocationRef{vs}, false, false, cutExpiry)
+
 	_, err = os.Stdout.WriteString(done)
 	require.NoError(t, err)
 }

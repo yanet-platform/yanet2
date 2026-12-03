@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -292,6 +294,235 @@ func Test_BootstrapPublisherV2Authority_BindsBlock12(t *testing.T) {
 	})
 }
 
+// Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig verifies the bounded
+// one-link ModuleConfig acceptance on the real bootstrap.
+//
+// The controlled roster is an EXPLICIT test precondition: the dataplane child
+// claims the block-7 roster and testutils.MarkPublisherV2Ready writes the
+// worker rows with the synthetic journal value worker+1, which is not a
+// physical journal. Within that precondition the producers are the real
+// CreateService, CreateVirtualService and CreateModuleConfig calls.
+//
+// The public preflight negatives run before the positive: a wrong link and a
+// same-name grant of another kind must leave the complete backing untouched,
+// and a valid grant still succeeds afterwards. The readback re-attaches the
+// same backing through the test-only FD5 duplicate after the writer stopped
+// normally, re-enters slot zero of the still-open epoch with the same assigned
+// incarnation, and proves the accepted record from the separate attachment
+// before the owner closes the epoch.
+func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
+	runPublisherV2Authority(t, func(live *l3b.PublisherV2Authority) {
+		// FD5 is the test-only backing duplicate the launch handed over after
+		// the FD4 manifest; it is the same shared file the live writer maps.
+		backing := os.NewFile(5, "l3b-publisher-v2-backing-duplicate")
+		image := func() []byte {
+			info, err := backing.Stat()
+			require.NoError(t, err)
+			raw, err := io.ReadAll(io.NewSectionReader(backing, 0, info.Size()))
+			require.NoError(t, err)
+			require.Len(t, raw, int(info.Size()))
+
+			return raw
+		}
+
+		// One Service with the one-byte policy tuple and an explicit deny_all.
+		servicePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateService(&l3bpb.CreateServiceRequest{
+			Name: "s",
+			Policy: &l3bpb.PolicyBinding{
+				Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"),
+				Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
+			},
+			Permit: servicePermit,
+		})
+		require.NoError(t, err)
+		service, err := live.ReadAcceptedServicePolicy(t.Context(), "s")
+		require.NoError(t, err)
+		require.NotZero(t, service.Incarnation)
+
+		// One virtual service with an explicit sixteen slots, no maximum
+		// override, one authored IPv4 real with a nonzero port, short fields
+		// and no socket.
+		vsPermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE.Enum(), Name: "v",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateVirtualService(&l3bpb.CreateVirtualServiceRequest{
+			Vs: &l3bpb.VirtualService{
+				Name: "v",
+				Key: &l3bpb.VsKey{
+					Vip:  netip.MustParseAddr("192.0.2.1").AsSlice(),
+					Port: proto.Uint32(80),
+				},
+				Parent: &l3bpb.ObjectRef{
+					Name:        "s",
+					Incarnation: binary.BigEndian.AppendUint64(nil, service.Incarnation),
+				},
+				Reals: &l3bpb.RealList{Members: []*l3bpb.Real{{
+					Key: &l3bpb.RealKey{
+						DestinationAddress: netip.MustParseAddr("198.51.100.1").AsSlice(),
+						Port:               proto.Uint32(8080),
+					},
+				}}},
+				Scheduler: l3bpb.Scheduler_SCHEDULER_WRR.Enum(),
+			},
+			InitialSessionSlots: proto.Uint32(16),
+			Permit:              vsPermit,
+		})
+		require.NoError(t, err)
+		virtual, err := live.ReadAcceptedVirtualService(t.Context(), "v")
+		require.NoError(t, err)
+		require.NotZero(t, virtual.Incarnation)
+
+		// Public preflight negatives run BEFORE the positive and must leave the
+		// complete backing untouched. Both permits are issued before the
+		// reference image, because a grant itself is a shared write.
+		modulePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "cfg",
+		})
+		require.NoError(t, err)
+		wrongKind, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "cfg",
+		})
+		require.NoError(t, err)
+		before := image()
+		// A stale link: the binding names an incarnation the accepted virtual
+		// service does not carry.
+		_, err = live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
+			Config: &l3bpb.ModuleConfig{
+				Name: "cfg",
+				Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{{
+					Name:        "v",
+					Incarnation: binary.BigEndian.AppendUint64(nil, virtual.Incarnation+1),
+				}}},
+			},
+			Permit: modulePermit,
+		})
+		require.Error(t, err)
+		require.True(t, bytes.Equal(before, image()),
+			"a refused module config preflight must not touch the backing")
+		// A same-name grant of another kind is not this create's admission.
+		linked := &l3bpb.ModuleConfig{
+			Name: "cfg",
+			Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{{
+				Name:        "v",
+				Incarnation: binary.BigEndian.AppendUint64(nil, virtual.Incarnation),
+			}}},
+		}
+		_, err = live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
+			Config: linked, Permit: wrongKind,
+		})
+		require.ErrorIs(t, err, l3b.ErrPublisherV2PermitRefused)
+		require.True(t, bytes.Equal(before, image()),
+			"a wrong-kind grant must not touch the backing")
+
+		// A valid grant still succeeds.
+		accepted, err := live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
+			Config: linked, Permit: modulePermit,
+		})
+		require.NoError(t, err)
+		require.Len(t, accepted.GetIncarnation(), 8)
+		moduleIncarnation := binary.BigEndian.Uint64(accepted.GetIncarnation())
+		require.NotZero(t, moduleIncarnation)
+		require.Len(t, accepted.GetToken(), 16)
+		require.Equal(t, binary.BigEndian.AppendUint64(nil, 1),
+			accepted.GetToken()[:8])
+
+		// A replay after the success must not append or advance a revision: the
+		// name is already accepted, so the create refuses before any write.
+		replayed, err := live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
+			Config: linked, Permit: modulePermit,
+		})
+		require.ErrorIs(t, err, l3b.ErrPublisherV2AlreadyExists)
+		require.Zero(t, replayed)
+
+		// The writer stops normally; a failed or unknown stop would fail here.
+		require.NoError(t, live.Stop())
+
+		// The readback re-attaches the same backing through the test-only
+		// duplicate, re-enters slot zero of the still-open epoch with the same
+		// assigned incarnation, and reads through the enrolled guarded
+		// boundary. If this route does not work, the test stops here.
+		incarnation, err := authority.ParticipantIncarnation()
+		require.NoError(t, err)
+		launch, _, profile := publisherV2LaunchHandoff(t)
+		reader, err := authority.AttachParticipant(backing, profile)
+		require.NoError(t, err)
+		require.NoError(t, reader.Enter(
+			authority.PublisherV2ControlplaneSlot, launch.Epoch, incarnation,
+		))
+		root, err := reader.ResolveAcceptedSnapshotRoot(launch.Epoch)
+		require.NoError(t, err)
+		require.Len(t, root.Services, 1)
+		require.Len(t, root.VirtualServices, 1)
+		require.Len(t, root.ModuleConfigs, 1)
+		require.Equal(t, "cfg", root.ModuleConfigs[0].Name)
+		require.Equal(t, uint64(2), root.ServiceRevision)
+		require.Equal(t, uint64(2), root.VirtualServiceRevision)
+		require.Equal(t, uint64(2), root.ModuleConfigRevision,
+			"only the one create advanced the module-config revision")
+
+		read, found, err := reader.ReadAcceptedModuleConfig(launch.Epoch, "cfg")
+		require.NoError(t, err)
+		require.True(t, found)
+		// The exact root row, record and export: the short cfg->v body is the
+		// 26-byte export in the 32-byte padded region, so the sealed record is
+		// exactly the 312-byte role-5 record the one local slot holds.
+		require.Equal(t, root.ModuleConfigs[0].Record, read.Record)
+		require.Equal(t, root.ModuleConfigs[0].MemberRevision, uint64(0))
+		expectedExport, err := l3bpb.EncodeModuleConfigExport(linked)
+		require.NoError(t, err)
+		require.Equal(t, expectedExport, read.Export)
+		require.Equal(t, 26, len(read.Export))
+		require.Equal(t, uint64(312), read.RecordBytes)
+		require.Equal(t, moduleIncarnation, read.Incarnation)
+		// The exact link: the accepted virtual service by name, incarnation and
+		// full reference.
+		require.Equal(t, "v", read.Link.Name)
+		require.Equal(t, virtual.Incarnation, read.Link.Incarnation)
+		require.Equal(t, root.VirtualServices[0].Record, read.Link.VirtualService)
+		// The token identity, the record incarnation and the publisher are
+		// three distinct identities.
+		require.NotEqual(t, read.Incarnation, read.Token.Identity)
+		require.NotEqual(t, read.Incarnation, incarnation)
+		require.NotEqual(t, read.Token.Identity, incarnation)
+		require.Equal(t, moduleIncarnation, read.Incarnation)
+
+		// No active head: the record's target head is still bound and UNUSED,
+		// with sequence zero and an empty target, at its exact block-12 slot.
+		writerOffset, _, ok := profile.BlockExtent(authority.PublisherV2WriterBlock)
+		require.True(t, ok)
+		geometry, ok := authority.Block12LayoutOf(launch.Writer)
+		require.True(t, ok)
+		headIndex := read.TargetHead.Identity - 1
+		headOffset := writerOffset + geometry.TargetHeadsOffset + headIndex*80
+		require.Equal(t, headOffset, read.TargetHead.Location)
+		var head [80]byte
+		_, err = backing.ReadAt(head[:], int64(headOffset))
+		require.NoError(t, err)
+		require.Equal(t, uint32(0x54484731), binary.NativeEndian.Uint32(head[8:12]))
+		require.Equal(t, headIndex+1, binary.NativeEndian.Uint64(head[32:40]))
+		require.Equal(t, read.Incarnation, binary.NativeEndian.Uint64(head[40:48]))
+		require.Equal(t, uint64(0), binary.NativeEndian.Uint64(head[48:56]))
+		require.Equal(t, uint64(0), binary.NativeEndian.Uint64(head[56:64]))
+		require.Equal(t, make([]byte, 16), head[64:80], "head is UNUSED and targetless")
+
+		// Leave the slot before the owner closes the epoch.
+		reader.Leave()
+		// A read whose enrollment was released is unavailable, never a known
+		// refusal: the accepted write above must not become retryable through a
+		// read that can no longer be proved.
+		_, _, err = reader.ReadAcceptedModuleConfig(launch.Epoch, "cfg")
+		require.ErrorIs(t, err, authority.ErrJournalUnavailable)
+		require.NotErrorIs(t, err, authority.ErrJournalRefused)
+		require.NoError(t, reader.Close())
+		require.NoError(t, backing.Close())
+	})
+}
+
 // Test_UpdateRealServerState_NameValidationOrder verifies that a direct update
 // checks targets first and refuses a bad name before encoding or lookup.
 func Test_UpdateRealServerState_NameValidationOrder(t *testing.T) {
@@ -406,6 +637,13 @@ func runPublisherV2Authority(t *testing.T, run func(*l3b.PublisherV2Authority)) 
 	require.NoError(t, err)
 	require.Equal(t, "l3b publisher v2 reader enrolled\n", readerMarker)
 
+	// A test-only duplicate of the backing follows the FD4 manifest on FD5,
+	// so a check inside the control-plane child can re-attach the same bytes
+	// after the writer stopped, through the existing extra-file mechanism.
+	backingDuplicate, err := owner.BackingDescriptor()
+	require.NoError(t, err)
+	defer backingDuplicate.Close()
+
 	input, release, err := os.Pipe()
 	require.NoError(t, err)
 	defer input.Close()
@@ -418,7 +656,7 @@ func runPublisherV2Authority(t *testing.T, run func(*l3b.PublisherV2Authority)) 
 		0, executable,
 		[]string{executable, "-test.run=^" + t.Name() + "$", "--", controlplaneMarker},
 		[3]*os.File{input, output, output},
-		[]*os.File{workerManifestFixture(t, int(launch.Workers))},
+		[]*os.File{workerManifestFixture(t, int(launch.Workers)), backingDuplicate},
 	)
 	if process != nil {
 		t.Cleanup(func() {

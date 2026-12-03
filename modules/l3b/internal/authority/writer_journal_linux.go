@@ -4,6 +4,7 @@ package authority
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
 #include "objects/l3b/api/l3b_catalogue.h"
+#include "objects/l3b/api/l3b_module_config_v2.h"
 #include "objects/l3b/api/l3b_receipts.h"
 #include "objects/l3b/api/l3b_journal.h"
 #include "objects/l3b/api/l3b_publisher_v2_ready.h"
@@ -1658,7 +1659,147 @@ go_root_is_predecessor(
 	       ) != NULL;
 }
 
-// Accept one prepared operation, or report what is already recorded.// Accept one prepared operation, or report what is already recorded.
+// Prove the exact effect of one ModuleConfig create under the held guard.
+//
+// Everything is read from the sealed records and the request's own expected
+// bytes: nothing comes from the permit admission or a caller's stage output.
+// The predecessor and the candidate are the resolved snapshots the acceptance
+// already holds, so the comparison cannot run against a root that moved.
+//
+// The proof covers: one reserved role-5 record and one dependency; the new row
+// is that record with this operation's name and identity; every other row and
+// revision is byte for byte the predecessor's and only the module-config
+// revision advances by one without wrapping; the dependency is the exact
+// virtual-service row the link names, in the predecessor and therefore in the
+// unchanged candidate section too; the sealed record resolves through the
+// exact role-5 resolver, carries the request's export and link byte for byte,
+// and names a virtual service at that exact incarnation; the record's target
+// head resolves to its exact block-12 slot, bound to this config incarnation,
+// still UNUSED with sequence zero and an empty target; and no new head store
+// happens here at all.
+static bool
+go_journal_module_config_effect(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_role_arena *arena,
+	struct l3b_writer_domain_v1 *domain,
+	const struct l3b_mutation_v1 *record,
+	const struct l3b_accepted_snapshot_v1 *candidate,
+	const struct l3b_accepted_snapshot_v1 *predecessor,
+	const struct l3b_accepted_snapshot_row *added,
+	const uint8_t *export,
+	uint64_t export_bytes,
+	const struct l3b_accepted_name *link_name,
+	uint64_t link_incarnation
+) {
+	if (view == NULL || profile == NULL || blocks == NULL || arena == NULL ||
+	    domain == NULL || record == NULL || candidate == NULL ||
+	    predecessor == NULL || added == NULL || export == NULL ||
+	    export_bytes == 0 || link_name == NULL ||
+	    !l3b_accepted_name_valid(link_name) || link_incarnation == 0 ||
+	    record->reserved_count != 1 || record->dependency_count != 1 ||
+	    !l3b_mutation_ref_equal(added->record, record->refs[0]) ||
+	    added->record.identity != record->target_identity) {
+		return false;
+	}
+	// The candidate keeps the other sections byte for byte and advances only
+	// the module-config revision, by exactly one and without wrapping.
+	if (candidate->service_count != predecessor->service_count ||
+	    candidate->virtual_service_count !=
+		    predecessor->virtual_service_count ||
+	    candidate->module_config_count !=
+		    predecessor->module_config_count + 1 ||
+	    candidate->service_revision != predecessor->service_revision ||
+	    candidate->virtual_service_revision !=
+		    predecessor->virtual_service_revision ||
+	    predecessor->module_config_revision == UINT64_MAX ||
+	    candidate->module_config_revision !=
+		    predecessor->module_config_revision + 1) {
+		return false;
+	}
+	const uint64_t kept = predecessor->service_count +
+			      predecessor->virtual_service_count;
+	if (memcmp(candidate->rows, predecessor->rows,
+		   kept * sizeof(candidate->rows[0])) != 0 ||
+	    memcmp(candidate->rows + kept,
+		   predecessor->rows + kept,
+		   predecessor->module_config_count *
+			   sizeof(candidate->rows[0])) != 0) {
+		return false;
+	}
+	// The dependency names the exact virtual-service row the link resolves
+	// against: the predecessor's row, which the unchanged candidate section
+	// still holds.
+	const struct l3b_accepted_snapshot_row *vs_row = NULL;
+	if (l3b_mutation_row_named(
+		    predecessor, L3B_SNAPSHOT_VIRTUAL_SERVICE, link_name, &vs_row
+	    ) != L3B_ROW_FOUND ||
+	    !l3b_mutation_ref_equal(record->refs[1], vs_row->record)) {
+		return false;
+	}
+	const struct l3b_module_config_record_v1 *module =
+		l3b_module_config_record_resolve(
+			view, profile, blocks, record->refs[0]
+		);
+	if (module == NULL ||
+	    module->record.operation != record->record.operation ||
+	    l3b_accepted_name_compare(&module->name, &added->name) != 0) {
+		return false;
+	}
+	// The stored link and body are the request's own, byte for byte: the
+	// expected link's reference is the row just resolved, never a value the
+	// caller supplied.
+	const struct l3b_module_config_link_v1 expected = {
+		.name = *link_name,
+		.incarnation = link_incarnation,
+		.virtual_service = vs_row->record,
+	};
+	const struct l3b_module_config_link_v1 *stored =
+		(const void *)((const uint8_t *)module + module->links_offset);
+	if (memcmp(stored, &expected, sizeof(expected)) != 0 ||
+	    !l3b_module_config_link_vs_valid(
+		    view, profile, blocks, stored
+	    )) {
+		return false;
+	}
+	if (module->export_bytes != export_bytes ||
+	    memcmp((const uint8_t *)module + module->export_offset,
+		   export, (size_t)export_bytes) != 0) {
+		return false;
+	}
+	// The target head the record carries resolves to its exact block-12 slot.
+	// The slot identity is the reference's own identity minus one, so a head
+	// of another slot, another incarnation or any activity is a refusal.
+	const uint64_t head_index = module->target_head.identity - 1;
+	const uint64_t heads_base = blocks[L3B_WRITER_DOMAIN_BLOCK].offset +
+				    domain->target_heads_offset;
+	if (head_index >= domain->target_heads ||
+	    module->target_head.location !=
+		    heads_base + head_index * sizeof(struct l3b_target_head_v1)) {
+		return false;
+	}
+	const struct l3b_target_head_v1 *head = l3b_target_head_slot(
+		arena, domain, head_index
+	);
+	if (head == NULL ||
+	    head->record.format != L3B_TARGET_HEAD_FORMAT_V1 ||
+	    head->record.allocation.identity != 0 ||
+	    head->record.bytes != sizeof(*head) ||
+	    head->record.operation != 0 ||
+	    head->record.state != 0 ||
+	    head->slot_identity != head_index + 1 ||
+	    head->module_config_incarnation != module->incarnation ||
+	    head->sequence != 0 ||
+	    head->state != L3B_TARGET_HEAD_UNUSED ||
+	    head->target.location != 0 || head->target.identity != 0) {
+		return false;
+	}
+
+	return true;
+}
+
+// Accept one prepared operation, or report what is already recorded.
 //
 // Returns 1 for the exact accepted result, 0 when the operation is provably not
 // accepted, and 2 when the evidence does not settle it. The guard is taken
@@ -1687,7 +1828,13 @@ go_journal_accept(
 	const uint8_t *permit_token,
 	uint64_t permit_token_bytes,
 	uint64_t permit_absence_start,
-	uint64_t permit_absence_end
+	uint64_t permit_absence_end,
+	uint64_t module_config_effect,
+	const uint8_t *module_export,
+	uint64_t module_export_bytes,
+	const char *module_link_name,
+	uint64_t module_link_name_bytes,
+	uint64_t module_link_incarnation
 ) {
 	if (view == NULL || slot == NULL || slot != view->slots ||
 	    capacity == NULL || epoch == 0 || incarnation == 0 ||
@@ -1781,24 +1928,68 @@ go_journal_accept(
 
 			return 0;
 		}
+		// A module config create is proved only against the exact live guarded
+		// predecessor. A root that has moved on leaves the acceptance
+		// unproved, which is unavailable rather than a known refusal.
+		if (permit_kind == 3u && !unaccepted) {
+			l3b_root_guard_release(guard);
+
+			return 2;
+		}
 		name.length = (uint8_t)permit_name_bytes;
 		memcpy(name.bytes, permit_name, (size_t)permit_name_bytes);
 		// The admitted name has to be the row of ITS OWN kind whose record is exactly
 		// this operation's target: the sealed candidate is what says which object this
 		// create publishes, and a row of another kind is not that object.
+		//
+		// The third catalogue kind (PermitKindModuleConfig) is proved through the
+		// segment helpers, so absence and unprovability stay apart, and its effect
+		// proof runs after the pair was proved absent and before the clock.
+		struct l3b_accepted_name module_link = {0};
+		const struct l3b_accepted_snapshot_row *added = NULL;
 		const struct l3b_accepted_snapshot_row *rows = candidate->rows;
 		uint64_t rows_count = 0;
+		bool named = false;
 		if (permit_kind == L3B_CATALOGUE_SERVICE) {
 			rows_count = candidate->service_count;
 		} else if (permit_kind == L3B_CATALOGUE_VIRTUAL_SERVICE) {
 			rows += candidate->service_count;
 			rows_count = candidate->virtual_service_count;
+		} else if (permit_kind == 3u) {
+			if (module_config_effect == 0 || module_export == NULL ||
+			    module_export_bytes == 0 ||
+			    module_link_name == NULL ||
+			    module_link_name_bytes == 0 ||
+			    module_link_name_bytes > sizeof(module_link.bytes)) {
+				l3b_root_guard_release(guard);
+
+				return 0;
+			}
+			module_link.length = (uint8_t)module_link_name_bytes;
+			memcpy(module_link.bytes,
+			       module_link_name,
+			       (size_t)module_link_name_bytes);
+			switch (l3b_mutation_row_named(
+				candidate, L3B_SNAPSHOT_MODULE_CONFIG, &name,
+				&added
+			)) {
+			case L3B_ROW_FOUND:
+				named = added->record.identity == result_identity;
+				break;
+			case L3B_ROW_ABSENT:
+				break;
+			default:
+				l3b_root_guard_release(guard);
+
+				return 0;
+			}
+			rows = NULL;
+			rows_count = 0;
 		} else {
 			l3b_root_guard_release(guard);
 
 			return 0;
 		}
-		bool named = false;
 		for (uint64_t row = 0; row < rows_count; ++row) {
 			if (memcmp(&rows[row].name, &name, sizeof(name)) == 0 &&
 			    rows[row].record.identity == result_identity) {
@@ -1833,21 +2024,53 @@ go_journal_accept(
 		uint64_t older_count = 0;
 		if (permit_kind == L3B_CATALOGUE_SERVICE) {
 			older_count = predecessor->service_count;
-		} else {
+		} else if (permit_kind == L3B_CATALOGUE_VIRTUAL_SERVICE) {
 			older += predecessor->service_count;
 			older_count = predecessor->virtual_service_count;
+		} else {
+			older += predecessor->service_count +
+				 predecessor->virtual_service_count;
+			older_count = predecessor->module_config_count;
 		}
 		bool present = false;
-		for (uint64_t row = 0; row < older_count; ++row) {
-			if (memcmp(&older[row].name, &name, sizeof(name)) == 0) {
+		if (permit_kind == 3u) {
+			const struct l3b_accepted_snapshot_row *older_row = NULL;
+			switch (l3b_mutation_row_named(
+				predecessor, L3B_SNAPSHOT_MODULE_CONFIG, &name,
+				&older_row
+			)) {
+			case L3B_ROW_FOUND:
 				present = true;
-
+				break;
+			default:
 				break;
 			}
+		} else {
+			for (uint64_t row = 0; row < older_count; ++row) {
+				if (memcmp(&older[row].name, &name, sizeof(name)) == 0) {
+					present = true;
+
+					break;
+				}
+			}
 		}
+		// The exact module-config effect is proved here, under the guard, after
+		// the pair was proved still absent and before the clock is read: the
+		// permit check stays the last protected action before the single CAS.
+		// The requirement is the module kind's own: a service or virtual
+		// service create has no module-config effect to prove.
+		const bool module_effect = permit_kind != 3u ||
+					   go_journal_module_config_effect(
+						   view, profile, blocks, arena,
+						   domain, record, candidate,
+						   predecessor, added, module_export,
+						   module_export_bytes, &module_link,
+						   module_link_incarnation
+					   );
 		// The clock is read at the last instant: after the pair was proved still
 		// absent from the predecessor and with nothing but the acceptance left.
-		if (present || !named || !l3b_accepted_name_valid(&name) ||
+		if (present || !named || !module_effect ||
+		    !l3b_accepted_name_valid(&name) ||
 		    !l3b_writer_monotonic_ms(&now) ||
 		    l3b_permit_check(
 			    arena, domain, permit_token, (size_t)permit_token_bytes,
@@ -1983,6 +2206,7 @@ import "C"
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -2658,6 +2882,12 @@ func (m *InstanceParticipant) JournalAcceptMutation(
 	}
 	status := 0
 	var violation error
+	// The exact expected body and link of a ModuleConfig create, derived from
+	// the normalized request inside the protected section below.
+	var moduleExport []byte
+	var moduleLinkName []byte
+	var moduleLinkIncarnation uint64
+	moduleEffect := false
 	err := m.withJournal(epoch, false, func(
 		arena *C.struct_l3b_role_arena,
 		domain *C.struct_l3b_writer_domain_v1,
@@ -2746,9 +2976,40 @@ func (m *InstanceParticipant) JournalAcceptMutation(
 				return nil
 			}
 			if manifest.RequestKind == PublisherV2RequestKindCreateModuleConfig {
-				// The exact request can be verified, but the permit effect is not sealed.
-				violation = ErrJournalRefused
-				return nil
+				// The permit effect is sealed from the request's own bytes:
+				// the expected body and link are decoded here, after the
+				// digest was compared with the manifest, and never taken from
+				// the admission or a caller's stage output.
+				var request l3bpb.CreateModuleConfigRequest
+				if err := proto.Unmarshal(normalizedRequest, &request); err != nil {
+					violation = fmt.Errorf(
+						"re-read the module config create request: %w", err,
+					)
+
+					return nil
+				}
+				members := request.GetConfig().GetBindings().GetMembers()
+				if len(members) != 1 ||
+					len(members[0].GetIncarnation()) != 8 ||
+					binary.BigEndian.Uint64(members[0].GetIncarnation()) == 0 ||
+					len(members[0].GetName()) == 0 ||
+					len(members[0].GetName()) > 79 {
+					violation = ErrJournalRefused
+
+					return nil
+				}
+				export, err := l3bpb.EncodeModuleConfigExport(request.GetConfig())
+				if err != nil || len(export) == 0 {
+					violation = ErrJournalRefused
+
+					return nil
+				}
+				moduleExport = export
+				moduleLinkName = []byte(members[0].GetName())
+				moduleLinkIncarnation = binary.BigEndian.Uint64(
+					members[0].GetIncarnation(),
+				)
+				moduleEffect = true
 			}
 		}
 		var cohortLocation, cohortIdentity C.uint64_t
@@ -2806,13 +3067,27 @@ func (m *InstanceParticipant) JournalAcceptMutation(
 			permitEnd = C.uint64_t(admission.AbsenceEnd)
 			permitPins.Pin(&permitName[0])
 			permitPins.Pin(&permitToken[0])
-			defer permitPins.Unpin()
 			permitNamePtr = (*C.char)(unsafe.Pointer(&permitName[0]))
 			permitTokenPtr = (*C.uint8_t)(unsafe.Pointer(&permitToken[0]))
 		}
+		// The module-config proof buffers are pinned with the permit's: the
+		// effect is only derived when an admission exists to carry it.
+		defer permitPins.Unpin()
 		permitRequirement := C.uint64_t(0)
 		if permitRequired {
 			permitRequirement = C.uint64_t(1)
+		}
+		var moduleEffectFlag C.uint64_t
+		var moduleExportPtr *C.uint8_t
+		var moduleLinkNamePtr *C.char
+		var moduleLinkBytes C.uint64_t
+		if moduleEffect {
+			moduleEffectFlag = C.uint64_t(1)
+			moduleLinkBytes = C.uint64_t(len(moduleLinkName))
+			permitPins.Pin(&moduleExport[0])
+			permitPins.Pin(&moduleLinkName[0])
+			moduleExportPtr = (*C.uint8_t)(unsafe.Pointer(&moduleExport[0]))
+			moduleLinkNamePtr = (*C.char)(unsafe.Pointer(&moduleLinkName[0]))
 		}
 		status = int(C.go_journal_accept(
 			view,
@@ -2835,6 +3110,12 @@ func (m *InstanceParticipant) JournalAcceptMutation(
 			C.uint64_t(len(permitToken)),
 			permitStart,
 			permitEnd,
+			moduleEffectFlag,
+			moduleExportPtr,
+			C.uint64_t(len(moduleExport)),
+			moduleLinkNamePtr,
+			moduleLinkBytes,
+			C.uint64_t(moduleLinkIncarnation),
 		))
 
 		return nil
