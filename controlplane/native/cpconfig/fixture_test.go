@@ -118,15 +118,13 @@ func newRichFixture(t testing.TB) *publishedFixture {
 }
 
 // linkedModule returns the rich fixture's blackhole "linked", linking the
-// ring objects of the names, the devices port1 and virt and counting "hits"
+// ring objects of the names together, the devices port1 and virt and counting "hits"
 // in its runtime registry "rules".
 func linkedModule(t testing.TB, memory *publishedFixture, objects ...string) *layout.CpModule {
 	t.Helper()
 	module := newBlackhole(t, memory, "linked")
-	for _, name := range objects {
-		_, err := cpconfig.LinkObject(module, "ring", name)
-		require.NoError(t, err)
-	}
+	_, err := cpconfig.LinkObjects(module, "ring", objects)
+	require.NoError(t, err)
 	registerRuntimeCounter(t, module)
 	for _, device := range []string{"port1", "virt"} {
 		_, err := cpconfig.LinkDevice(module, device)

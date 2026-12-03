@@ -3,6 +3,7 @@
 package cpconfig_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,33 @@ func Test_LinkObject_RefusesNameItsFieldCannotHold(t *testing.T) {
 			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 		})
 	}
+}
+
+// Test_LinkObjects_RefusesNameItsFieldCannotHold verifies that a batch of
+// an object type C would cut short, or naming such a name after a valid
+// one, is refused before the module is touched.
+//
+// The module has no memory context, so any allocation from it would
+// fault.
+func Test_LinkObjects_RefusesNameItsFieldCannotHold(t *testing.T) {
+	cases := invalidIdentities(len(layout.CpModuleObject{}.Type), len(layout.CpModuleObject{}.Name), "ring", "state")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cpconfig.LinkObjects(&layout.CpModule{}, tc.entityType, []string{"state", tc.entityName})
+			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+		})
+	}
+}
+
+// Test_LinkObjects_RefusesTypeOfEmptyBatch verifies that a batch of no
+// names is refused for an object type C would cut short, as a single link
+// is.
+func Test_LinkObjects_RefusesTypeOfEmptyBatch(t *testing.T) {
+	objectType := strings.Repeat("x", len(layout.CpModuleObject{}.Type))
+
+	_, err := cpconfig.LinkObjects(&layout.CpModule{}, objectType, nil)
+
+	require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 }
 
 // Test_UpdateObjects_RefusesNilObject verifies that an update holding a

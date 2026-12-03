@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -770,6 +771,16 @@ func agentChildren(owner *layout.Agent) []*layout.MemoryContext {
 	return children
 }
 
+// linkNames returns each object the module links as "type:name", in index
+// order.
+func linkNames(module *layout.CpModule) []string {
+	var names []string
+	for _, link := range registry.Slice(module.Objects.Get(), module.ObjectCount) {
+		names = append(names, shm.String(link.Type[:])+":"+shm.String(link.Name[:]))
+	}
+	return names
+}
+
 // Test_LinkObject_IndexesLinks verifies that a module linking objects
 // appends each new object to its links and returns its index, and that
 // an update publishes it with the links resolved.
@@ -789,11 +800,7 @@ func Test_LinkObject_IndexesLinks(t *testing.T) {
 	require.NoError(t, updateModules(t, memory, module))
 
 	require.Equal(t, []uint64{0, 1, 0}, indexes)
-	var names []string
-	for _, link := range registry.Slice(module.Objects.Get(), module.ObjectCount) {
-		names = append(names, shm.String(link.Type[:])+":"+shm.String(link.Name[:]))
-	}
-	require.Equal(t, []string{"ring:state", "ring:events"}, names)
+	require.Equal(t, []string{"ring:state", "ring:events"}, linkNames(module))
 	require.Same(t, module, publishedModule(t, memory.Instance().Cp.CpConfigGen.Get(), "linking"))
 }
 
@@ -814,9 +821,188 @@ func Test_LinkObject_AgentMemoryFailureKeepsLinks(t *testing.T) {
 
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	require.Same(t, links, module.Objects.Get(), "the module keeps its links")
-	require.Equal(t, uint64(1), module.ObjectCount)
-	require.Equal(t, "state", shm.String(links.Name[:]))
+	require.Equal(t, []string{"ring:state"}, linkNames(module))
 	require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_LinkObjects_IndexesLinks verifies that linking objects of a type
+// together returns the first index of a name linked before or named twice,
+// and appends the others in their order.
+func Test_LinkObjects_IndexesLinks(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "ring", "state")
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{"events", "state", "extra", "events"})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 0, 2, 1}, indexes)
+	require.Equal(t, []string{"ring:state", "ring:events", "ring:extra"}, linkNames(module))
+}
+
+// Test_LinkObjects_PublishedLinksReachTheirObjects verifies that a module
+// with no links, given its objects together, publishes a context whose
+// link at each returned index reaches the object of its name.
+func Test_LinkObjects_PublishedLinksReachTheirObjects(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	module := newBlackhole(t, memory, "linked")
+	names := []string{"state", "events", "state"}
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", names)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, module))
+
+	linked := linkedModuleContext(t, memory)
+	links := unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)
+	for idx, name := range names {
+		object := links[indexes[idx]].ObjectEctx.Get().CpObject.Get()
+		require.Equal(t, name, shm.String(object.Name[:]), "name %d", idx)
+	}
+}
+
+// Test_LinkObjects_SameNameOfOtherTypeLinksAgain verifies that a name the
+// module links as an object of another type is appended as one of the
+// type.
+func Test_LinkObjects_SameNameOfOtherTypeLinksAgain(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "other", "events")
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{"events"})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, indexes)
+	require.Equal(t, []string{"other:events", "ring:events"}, linkNames(module))
+}
+
+// Test_LinkObjects_LongestNameLinksOnce verifies that a name as long as its
+// field holds is stored whole and found again by a later batch.
+func Test_LinkObjects_LongestNameLinksOnce(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	name := strings.Repeat("x", len(layout.CpModuleObject{}.Name)-1)
+	_, err = cpconfig.LinkObjects(module, "ring", []string{name})
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{name})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0}, indexes)
+	require.Equal(t, []string{"ring:" + name}, linkNames(module))
+}
+
+// Test_LinkObjects_NothingNewKeepsLinks verifies that a batch adding no
+// object returns the indexes of those it names and leaves the module's
+// links and the agent's memory as they were.
+func Test_LinkObjects_NothingNewKeepsLinks(t *testing.T) {
+	cases := []struct {
+		name    string
+		names   []string
+		indexes []uint64
+	}{
+		{name: "no names", names: nil, indexes: nil},
+		{name: "names linked before", names: []string{"state", "state"}, indexes: []uint64{0, 0}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+			require.NoError(t, err)
+			_, err = cpconfig.LinkObject(module, "ring", "state")
+			require.NoError(t, err)
+			links := module.Objects.Get()
+			free := shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator)
+
+			indexes, err := cpconfig.LinkObjects(module, "ring", tc.names)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.indexes, indexes)
+			require.Same(t, links, module.Objects.Get(), "the module keeps its links")
+			require.Equal(t, []string{"ring:state"}, linkNames(module))
+			require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+		})
+	}
+}
+
+// Test_LinkObjects_AgentMemoryFailureKeepsLinks verifies that a batch the
+// agent has memory for only in part links none of it, leaving the module's
+// links and the agent's memory as they were.
+//
+// The agent keeps one block for two links, enough to link the first new
+// name alone but not the four together.
+func Test_LinkObjects_AgentMemoryFailureKeepsLinks(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "ring", "state")
+	require.NoError(t, err)
+	links := module.Objects.Get()
+	nativetest.LeaveOnly(t, &memory.owner.Agent.BlockAllocator, 2*unsafe.Sizeof(layout.CpModuleObject{}))
+	free := shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator)
+
+	_, err = cpconfig.LinkObjects(module, "ring", []string{"events", "extra", "more", "last"})
+
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	require.Same(t, links, module.Objects.Get(), "the module keeps its links")
+	require.Equal(t, []string{"ring:state"}, linkNames(module))
+	require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Benchmark_LinkObjects_Names measures linking objects of one type to a
+// new module, one by one and together, per link.
+//
+// One by one compares each name with every link before it and copies the
+// links to grow them by one. The module is built and freed outside the
+// timing.
+func Benchmark_LinkObjects_Names(b *testing.B) {
+	modes := []struct {
+		name string
+		link func(module *layout.CpModule, names []string) error
+	}{
+		{name: "one by one", link: func(module *layout.CpModule, names []string) error {
+			for _, name := range names {
+				if _, err := cpconfig.LinkObject(module, "ring", name); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "together", link: func(module *layout.CpModule, names []string) error {
+			_, err := cpconfig.LinkObjects(module, "ring", names)
+			return err
+		}},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 8000} {
+			b.Run(fmt.Sprintf("%s/linked=%d", mode.name, count), func(b *testing.B) {
+				b.ReportAllocs()
+				memory := newPublishedFixture(b)
+				names := make([]string, count)
+				for idx := range names {
+					names[idx] = "object" + strconv.Itoa(idx)
+				}
+				rounds := 0
+				for b.Loop() {
+					b.StopTimer()
+					module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+					require.NoError(b, err)
+					b.StartTimer()
+					require.NoError(b, mode.link(module, names))
+					b.StopTimer()
+					rounds++
+					require.NoError(b, cpconfig.FreeBlackhole(module))
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/link")
+			})
+		}
+	}
 }
 
 // Test_InitObject_UnknownTypeLeavesAgentAsFound verifies that an object
