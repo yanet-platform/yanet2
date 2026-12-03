@@ -26,5 +26,19 @@ pub enum Payload {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn second() {
+    core::hint::black_box((&SAME, &DIFFERENT, &SIGNEDNESS));
     core::hint::black_box(core::ptr::null::<(Shared, Mode, SignedMode, Tagged, Payload)>());
 }
+
+#[repr(C)]
+pub struct Constants {
+    value: u64,
+}
+pub static SAME: Constants = Constants { value: 11 };
+pub static DIFFERENT: Constants = Constants { value: 22 };
+
+#[repr(C)]
+pub struct SignedConstants {
+    value: i64,
+}
+pub static SIGNEDNESS: SignedConstants = SignedConstants { value: 11 };

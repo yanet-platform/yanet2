@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"go/token"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -249,6 +250,15 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		values, err := m.staticConstants(path, offsets[0])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		for _, offset := range offsets[1:] {
+			other, err := m.staticConstants(path, offset)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if !reflect.DeepEqual(values, other) {
+				return nil, fmt.Errorf("%w: static %s", errDefinitionsDisagree, path)
+			}
 		}
 		graph.Constants = append(graph.Constants, values...)
 	}

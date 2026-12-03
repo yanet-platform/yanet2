@@ -141,8 +141,8 @@ type externView struct {
 }
 
 var (
-	// errDefinitionsDisagree marks a type whose definitions in two
-	// compilation units lay out differently, in either source language.
+	// errDefinitionsDisagree marks a type or static whose definitions
+	// disagree across compilation units.
 	errDefinitionsDisagree = errors.New("definitions disagree")
 
 	errExternalPackage   = errors.New("external package")

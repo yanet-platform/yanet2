@@ -311,9 +311,9 @@ func Test_Tagged_ActiveVariantAddresses(t *testing.T) {
 `)
 }
 
-// Test_Rust_RejectsDefinitionDisagreement verifies that equal-sized types
-// agree on alignment, payloads, discriminants and signedness across units.
-func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
+// buildRustDisagreementFixture links two versions of the same Rust crate.
+func buildRustDisagreementFixture(t *testing.T) string {
+	t.Helper()
 	compiler := rustCompiler(t)
 	directory := t.TempDir()
 	var objects []string
@@ -335,6 +335,13 @@ func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
 	arguments = append(arguments, objects...)
 	output, err := exec.Command(linker[0], arguments...).CombinedOutput()
 	require.NoError(t, err, string(output))
+	return binary
+}
+
+// Test_Rust_RejectsDefinitionDisagreement verifies that equal-sized types
+// agree on alignment, payloads, discriminants and signedness across units.
+func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
+	binary := buildRustDisagreementFixture(t)
 	for _, tc := range []struct{ name, root string }{
 		{"alignment", "Shared"},
 		{"tagged discriminant", "Tagged"},
@@ -347,6 +354,35 @@ func Test_Rust_RejectsDefinitionDisagreement(t *testing.T) {
 			options.Language = "rust"
 			require.ErrorIs(t, run(options, []string{"disagree::" + tc.root}), errDefinitionsDisagree)
 			require.NoFileExists(t, options.Output)
+		})
+	}
+}
+
+// Test_Rust_DuplicateStaticConstants verifies that matching definitions
+// emit one constant set, while different values or types fail generation.
+func Test_Rust_DuplicateStaticConstants(t *testing.T) {
+	binary := buildRustDisagreementFixture(t)
+	for _, tc := range []struct {
+		name, constant string
+		want           error
+	}{
+		{"matching definitions", "SAME", nil},
+		{"different values", "DIFFERENT", errDefinitionsDisagree},
+		{"different signedness", "SIGNEDNESS", errDefinitionsDisagree},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, binary)
+			options.Language = "rust"
+			options.Constants = []string{"disagree::" + tc.constant}
+			err := run(options, nil)
+			require.ErrorIs(t, err, tc.want)
+			if tc.want != nil {
+				require.NoFileExists(t, options.Output)
+				return
+			}
+			source, err := os.ReadFile(options.Output)
+			require.NoError(t, err)
+			require.Regexp(t, `Value\s+uint64\s+= 0xb\s+// 11\n`, string(source))
 		})
 	}
 }

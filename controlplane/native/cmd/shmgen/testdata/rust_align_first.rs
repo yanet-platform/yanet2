@@ -35,6 +35,7 @@ pub struct SignedHolder {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn first() {
+    core::hint::black_box((&SAME, &DIFFERENT, &SIGNEDNESS));
     core::hint::black_box(core::ptr::null::<(
         Shared,
         Mode,
@@ -45,3 +46,11 @@ pub extern "C" fn first() {
         SignedHolder,
     )>());
 }
+
+#[repr(C)]
+pub struct Constants {
+    value: u64,
+}
+pub static SAME: Constants = Constants { value: 11 };
+pub static DIFFERENT: Constants = Constants { value: 11 };
+pub static SIGNEDNESS: Constants = Constants { value: 11 };
