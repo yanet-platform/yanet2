@@ -3,7 +3,7 @@ package filter
 //#cgo CFLAGS: -I../../..
 //#include <stdlib.h>
 //#include <string.h>
-//#include "lib/filter/rule.h"
+//#include "common/filter_views.h"
 //#include "lib/classify/rule.h"
 import "C"
 

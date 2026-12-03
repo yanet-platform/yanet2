@@ -8,9 +8,8 @@ subdir('controlplane/config')
 subdir('dataplane/config')
 subdir('controlplane/agent')
 subdir('utils')
-subdir('filter') # depends on dataplane and utils libs
 subdir('statemap') # generic layered hash map core
-subdir('classify') # compositional classification library, parallel to filter
+subdir('classify') # compositional classification library
 subdir('fwstate') # depends on the statemap lib
 subdir('l3state')
 subdir('fuzzing')

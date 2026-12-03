@@ -2,9 +2,8 @@
 
 // Allocation-failure injector for the compiler OOM tests.
 //
-// Force-included ahead of every shimmed translation unit (see the
-// filter_compiler_oom_shim library and the oom_sweep executable in
-// meson.build, and classify_net6 in lib/classify/tests/meson.build) so
+// Force-included ahead of every shimmed translation unit (see
+// classify_net6 in lib/classify/tests/meson.build) so
 // every memory_balloc call on the compile path routes through a counter
 // that can be made to fail at an exact, armed call index.
 //

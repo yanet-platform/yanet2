@@ -4,10 +4,8 @@
  * conditions through, exchanged between the module rules and the
  * attribute compilers.
  *
- * Both the legacy lib/filter rule format and the lib/classify
- * attribute getters consume these views, so the declarations live
- * here once: a translation unit combining module APIs of the two
- * libraries compiles against one definition set.
+ * The lib/classify attribute getters and the module rules consume
+ * these views, so the declarations live here once.
  */
 
 #pragma once
