@@ -4,9 +4,11 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket/layers"
@@ -973,8 +975,11 @@ func Test_NewHarness_RefusesMisalignedControlPlaneZone(t *testing.T) {
 }
 
 // greFrame returns an Ethernet frame of a TCP segment in IPv4 in GRE in
-// IPv4, which a decap module of every IPv4 destination unwraps.
-func greFrame(t *testing.T) []byte {
+// an IPv4 header of the flags given.
+//
+// A decap module of every IPv4 destination unwraps it unless the header
+// is fragmented.
+func greFrame(t *testing.T, flags layers.IPv4Flag) []byte {
 	t.Helper()
 	inner := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(10, 0, 0, 2)}
 	tcp := &layers.TCP{SrcPort: 12345, DstPort: 80}
@@ -985,7 +990,7 @@ func greFrame(t *testing.T) []byte {
 			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
 			EthernetType: layers.EthernetTypeIPv4,
 		},
-		&layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolGRE, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 1)},
+		&layers.IPv4{Version: 4, TTL: 64, Flags: flags, Protocol: layers.IPProtocolGRE, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 1)},
 		&layers.GRE{Protocol: layers.EthernetTypeIPv4},
 		inner,
 		tcp,
@@ -1037,9 +1042,833 @@ func Test_Harness_RunRounds_RefusesChangedGeometry(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
 	outstanding := harness.OutstandingMbufs()
 
-	frames, err := harness.RunRounds(3, [][]byte{greFrame(t)}, WithPayloadReset())
+	frames, err := harness.RunRounds(3, [][]byte{greFrame(t, 0)}, WithPayloadReset())
 
 	require.ErrorIs(t, err, syscall.EINVAL)
 	require.Len(t, frames, 1, "the run gives the packet back")
 	require.Equal(t, outstanding, harness.OutstandingMbufs(), "the run leaks no mbuf")
+}
+
+// runModuleHarness is a one-worker harness with an agent attached and
+// nothing published.
+//
+// A scenario builds its modules with the agent, then publishes the chains
+// of its devices' two entries.
+type runModuleHarness struct {
+	harness *Harness
+	owner   *agent.Agent
+	option  cpconfig.UpdateOption
+	devices []string
+}
+
+// newRunModuleHarness returns a one-worker harness of dev0 loading the
+// module types of the module-running scenarios.
+func newRunModuleHarness(t *testing.T) *runModuleHarness {
+	t.Helper()
+	return newRunModuleHarnessOn(t, []string{"dev0"})
+}
+
+// newRunModuleHarnessOn returns a one-worker harness of the named devices
+// loading the module types of the module-running scenarios.
+func newRunModuleHarnessOn(t *testing.T, devices []string) *runModuleHarness {
+	t.Helper()
+	harness, err := NewHarness(Config{
+		CPMemory:      uint64(64 * datasize.MB),
+		DPMemory:      uint64(datasize.MB),
+		WorkerCount:   1,
+		Devices:       devices,
+		Modules:       []string{"decap", "forward", "blackhole"},
+		DevicesToLoad: []string{"plain"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+	owner, err := agent.Attach(harness.NativeInstance(t), "run-module", uint64(16*datasize.MB))
+	require.NoError(t, err)
+	return &runModuleHarness{harness: harness, owner: owner, option: cpconfig.WithDelivery(harness.NativeDelivery(t)), devices: devices}
+}
+
+// buildDecap returns a decap module of every IPv4 destination that no
+// generation holds yet.
+func (m *runModuleHarness) buildDecap(t *testing.T, name string) *layout.CpModule {
+	t.Helper()
+	config, err := decapshm.NewConfig(m.owner, name, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+	require.NoError(t, err)
+	return config
+}
+
+// publishModules publishes the modules at once.
+func (m *runModuleHarness) publishModules(t *testing.T, modules ...*layout.CpModule) {
+	t.Helper()
+	require.NoError(t, cpconfig.UpdateModules(m.owner.Instance, modules, m.option))
+}
+
+// publishChains wires every device with the module of each entry's chain,
+// an entry given none behind an empty pipeline.
+func (m *runModuleHarness) publishChains(t *testing.T, input, output *cpconfig.ChainModuleConfig) {
+	t.Helper()
+	pipelines := []cpconfig.PipelineConfig{{Name: "input"}, {Name: "output"}}
+	var functions []cpconfig.FunctionConfig
+	for idx, module := range []*cpconfig.ChainModuleConfig{input, output} {
+		if module == nil {
+			continue
+		}
+		name := pipelines[idx].Name
+		functions = append(functions, cpconfig.FunctionConfig{
+			Name: name,
+			Chains: []cpconfig.FunctionChainConfig{{
+				Weight: 1,
+				Chain:  cpconfig.ChainConfig{Name: name, Modules: []cpconfig.ChainModuleConfig{*module}},
+			}},
+		})
+		pipelines[idx].Functions = []string{name}
+	}
+	if len(functions) != 0 {
+		require.NoError(t, cpconfig.UpdateFunctions(m.owner.Instance, functions, m.option))
+	}
+	require.NoError(t, cpconfig.UpdatePipelines(m.owner.Instance, pipelines, m.option))
+	var devices []*layout.CpDevice
+	for _, name := range m.devices {
+		device, err := cpconfig.NewPlainDevice(m.owner, cpconfig.DeviceConfig{
+			Name:   name,
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+		})
+		require.NoError(t, err)
+		devices = append(devices, device)
+	}
+	require.NoError(t, cpconfig.UpdateDevices(m.owner.Instance, devices, m.option))
+}
+
+// blackholeProbe publishes a blackhole module named probe, run by the
+// probe handler that logs each call and passes the packets on.
+func (m *runModuleHarness) blackholeProbe(t *testing.T) *layout.CpModule {
+	t.Helper()
+	require.NoError(t, m.harness.ProbeHandler("blackhole"))
+	probe, err := cpconfig.NewBlackhole(m.owner, "probe")
+	require.NoError(t, err)
+	m.publishModules(t, probe)
+	return probe
+}
+
+// stalledBlackholeProbe publishes a blackhole module named probe, run by
+// the probe handler that logs each call and holds the packets back.
+func (m *runModuleHarness) stalledBlackholeProbe(t *testing.T) *layout.CpModule {
+	t.Helper()
+	require.NoError(t, m.harness.ProbeStalledHandler("blackhole"))
+	probe, err := cpconfig.NewBlackhole(m.owner, "probe")
+	require.NoError(t, err)
+	m.publishModules(t, probe)
+	return probe
+}
+
+// carryingFunction returns a function of one chain carrying the module,
+// both named as given.
+func carryingFunction(name string, module cpconfig.ChainModuleConfig) cpconfig.FunctionConfig {
+	return cpconfig.FunctionConfig{
+		Name: name,
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 1,
+			Chain:  cpconfig.ChainConfig{Name: name, Modules: []cpconfig.ChainModuleConfig{module}},
+		}},
+	}
+}
+
+// publishedUnwrap returns a harness whose dev0 unwraps its input through
+// a decap module, with the module's configuration.
+func publishedUnwrap(t *testing.T) (*runModuleHarness, *layout.CpModule) {
+	t.Helper()
+	env := newRunModuleHarness(t)
+	unwrap := env.buildDecap(t, "unwrap")
+	env.publishModules(t, unwrap)
+	env.publishChains(t, &cpconfig.ChainModuleConfig{Type: "decap", Name: "unwrap"}, nil)
+	return env, unwrap
+}
+
+// routedToOutput returns a settled harness whose dev0 routes its input to
+// its output entry, where a probed module runs.
+//
+// It comes with the routing module, the path of the probe and the number
+// of calls the probe logged so far.
+func routedToOutput(t *testing.T) (env *runModuleHarness, routes *layout.CpModule, probe CounterPath, logged int) {
+	t.Helper()
+	env = newRunModuleHarness(t)
+	require.NoError(t, env.harness.ProbeHandler("blackhole"))
+	sink, err := cpconfig.NewBlackhole(env.owner, "probe")
+	require.NoError(t, err)
+	routes, err = forwardshm.NewConfig(env.owner, "to-dev0", []forwardshm.ForwardRule{
+		{Target: "dev0", Mode: forwardshm.ModeOut, Counter: "routed"},
+	})
+	require.NoError(t, err)
+	env.publishModules(t, routes, sink)
+	env.publishChains(
+		t,
+		&cpconfig.ChainModuleConfig{Type: "forward", Name: "to-dev0"},
+		&cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"},
+	)
+	probe = CounterPath{
+		Device: "dev0", Pipeline: "output", Function: "output", Chain: "output",
+		ModuleType: "blackhole", ModuleName: "probe",
+	}
+	// A new generation fires every entry once at once; let it.
+	env.harness.SetCurrentTime(time.Unix(0, int64(time.Second)))
+	_, err = env.harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	return env, routes, probe, len(calls)
+}
+
+// requireLoggedCalls asserts how many calls the probed handlers of the
+// harness logged so far.
+func requireLoggedCalls(t *testing.T, harness *Harness, want int, message string) {
+	t.Helper()
+	calls, err := harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, want, message)
+}
+
+// publishedContext returns the context of the published generation the
+// first worker runs.
+func publishedContext(t *testing.T, harness *Harness) *layout.ConfigGenEctx {
+	t.Helper()
+	running, err := harness.WorkerExecutionContext(0)
+	require.NoError(t, err)
+	published := harness.NativeInstance(t).Cp.CpConfigGen.Get()
+	context := unsafe.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)[0].Get()
+	require.Equal(t, uintptr(unsafe.Pointer(context)), running, "the worker runs the published generation")
+	return context
+}
+
+// publishedDevices returns the devices a context holds, in their order.
+//
+// The slots are read in place: a relative pointer copied out of the
+// mapping points somewhere else.
+func publishedDevices(context *layout.ConfigGenEctx) []*layout.DeviceEctx {
+	slots := unsafe.Slice(context.DevicePtrs.Get(), context.DeviceCount)
+	var devices []*layout.DeviceEctx
+	for idx := range slots {
+		if built := slots[idx].Get(); built != nil {
+			devices = append(devices, built)
+		}
+	}
+	return devices
+}
+
+// dev0Entries returns the input and output entries of the first device in
+// the context.
+func dev0Entries(context *layout.ConfigGenEctx) (input, output *layout.DeviceEntryEctx) {
+	return deviceEntries(publishedDevices(context)[0])
+}
+
+// deviceEntries returns the input and output entries of a device.
+func deviceEntries(device *layout.DeviceEctx) (input, output *layout.DeviceEntryEctx) {
+	return device.InputPipelines.Get(), device.OutputPipelines.Get()
+}
+
+// moduleContexts returns the contexts of every module of an entry, in
+// the order a lookup walks them: pipelines, functions, chains, modules.
+//
+// The slots are read in place: a relative pointer copied out of the
+// mapping points somewhere else.
+func moduleContexts(entry *layout.DeviceEntryEctx) []*layout.ModuleEctx {
+	var modules []*layout.ModuleEctx
+	pipelines := unsafe.Slice(entry.PipelinePtrs.Get(), entry.PipelineCount)
+	for pipelineIdx := range pipelines {
+		pipeline := pipelines[pipelineIdx].Get()
+		functions := unsafe.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)
+		for functionIdx := range functions {
+			function := functions[functionIdx].Get()
+			chains := unsafe.Slice(function.ChainPtrs.Get(), function.ChainCount)
+			for chainIdx := range chains {
+				chain := chains[chainIdx].Get()
+				slots := unsafe.Slice(chain.ModulePtrs.Get(), chain.Length)
+				for slotIdx := range slots {
+					modules = append(modules, slots[slotIdx].Get())
+				}
+			}
+		}
+	}
+	return modules
+}
+
+// contextsOf returns the contexts of an entry that run the module, in
+// the order a lookup finds them.
+func contextsOf(entry *layout.DeviceEntryEctx, module *layout.CpModule) []*layout.ModuleEctx {
+	var contexts []*layout.ModuleEctx
+	for _, context := range moduleContexts(entry) {
+		if context.CpModule.Get() == module {
+			contexts = append(contexts, context)
+		}
+	}
+	return contexts
+}
+
+// requireCarriedOnce asserts that an entry carries the module once and
+// returns the context running it.
+func requireCarriedOnce(t *testing.T, entry *layout.DeviceEntryEctx, module *layout.CpModule) *layout.ModuleEctx {
+	t.Helper()
+	carriers := contextsOf(entry, module)
+	require.Len(t, carriers, 1, "the entry carries the module once")
+	return carriers[0]
+}
+
+// requireCarriedTwice asserts that an entry carries the module in two
+// contexts of its own and returns the first a lookup finds.
+func requireCarriedTwice(t *testing.T, entry *layout.DeviceEntryEctx, module *layout.CpModule) *layout.ModuleEctx {
+	t.Helper()
+	carriers := contextsOf(entry, module)
+	require.Len(t, carriers, 2, "the entry carries the module twice")
+	require.NotSame(t, carriers[0], carriers[1], "each carrier has a context of its own")
+	return carriers[0]
+}
+
+// Sizes of the Ethernet header and of the tunnel a decap module strips:
+// an IPv4 header and the GRE header following it.
+const (
+	ethernetHeader = 14
+	ipv4GreTunnel  = 20 + 4
+)
+
+// Test_Harness_RunModule_PassesThrough_FromEitherEntry verifies that a
+// module of either entry of a device gives a tunneled packet back unwrapped.
+//
+// A decap module unwraps the packet, and the unwrapped one is the output
+// alone, with nothing dropped and nothing left allocated.
+func Test_Harness_RunModule_PassesThrough_FromEitherEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output bool
+	}{
+		{name: "input entry", output: false},
+		{name: "output entry", output: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newRunModuleHarness(t)
+			unwrap := env.buildDecap(t, "unwrap")
+			env.publishModules(t, unwrap)
+			chain := cpconfig.ChainModuleConfig{Type: "decap", Name: "unwrap"}
+			var input, output *cpconfig.ChainModuleConfig
+			if tc.output {
+				output = &chain
+			} else {
+				input = &chain
+			}
+			env.publishChains(t, input, output)
+			tunneled := greFrame(t, 0)
+			// Unwrapping keeps the Ethernet header and what the tunnel carried.
+			unwrapped := slices.Concat(tunneled[:ethernetHeader], tunneled[ethernetHeader+ipv4GreTunnel:])
+
+			result, err := env.harness.RunModule(0, unsafe.Pointer(unwrap), tunneled)
+
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{unwrapped}, result.Output)
+			require.Empty(t, result.Drop)
+			require.Zero(t, env.harness.OutstandingMbufs())
+		})
+	}
+}
+
+// Test_Harness_RunModule_DroppedPacket_IsReturnedAmongDrops verifies that
+// a packet the handler refuses comes back among the drops.
+//
+// A decap module refuses a fragmented tunnel; the output stays empty and
+// nothing is left allocated.
+func Test_Harness_RunModule_DroppedPacket_IsReturnedAmongDrops(t *testing.T) {
+	env, unwrap := publishedUnwrap(t)
+	fragment := greFrame(t, layers.IPv4MoreFragments)
+
+	result, err := env.harness.RunModule(0, unsafe.Pointer(unwrap), fragment)
+
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.Equal(t, [][]byte{fragment}, result.Drop)
+	require.Zero(t, env.harness.OutstandingMbufs())
+}
+
+// Test_Harness_RunModule_RoutedPacket_IsOutput verifies that a packet the
+// handler routes into a device entry comes back as the output.
+//
+// The entry then holds nothing: a round before an armed deadline does
+// not run it, and at the deadline it runs once over nothing.
+func Test_Harness_RunModule_RoutedPacket_IsOutput(t *testing.T) {
+	env, routes, probe, logged := routedToOutput(t)
+	require.NoError(t, env.harness.ArmEntry(Stage{Output: true}, uint64(2*time.Second)))
+
+	result, err := env.harness.RunModule(0, unsafe.Pointer(routes), udpFrame())
+
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{udpFrame()}, result.Output)
+	require.Empty(t, result.Drop)
+	require.Zero(t, env.harness.OutstandingMbufs())
+
+	// A round before the deadline finds the output entry with nothing to run.
+	idle, err := env.harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	require.Empty(t, idle.Output, "no device entry keeps the routed packet")
+	requireLoggedCalls(t, env.harness, logged, "the entry the routing queued does not run over nothing")
+	RequireModuleCounter(t, env.harness, probe, "rx", 0, 0)
+
+	// At the deadline the entry runs for its own sake, over nothing.
+	env.harness.SetCurrentTime(time.Unix(0, int64(3*time.Second)))
+	_, err = env.harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	requireLoggedCalls(t, env.harness, logged+1, "the armed deadline survives the module run")
+	RequireModuleCounter(t, env.harness, probe, "rx", 0, 0)
+}
+
+// Test_Harness_RunModule_RoutedPacket_KeepsADueEntryQueued verifies that
+// taking a routed packet leaves an entry a due sweep queued still queued.
+//
+// The next round runs it, over nothing.
+func Test_Harness_RunModule_RoutedPacket_KeepsADueEntryQueued(t *testing.T) {
+	env, routes, probe, logged := routedToOutput(t)
+	require.NoError(t, env.harness.ArmEntry(Stage{Output: true}, uint64(time.Second)))
+	require.NoError(t, env.harness.ArmDue(0))
+
+	result, err := env.harness.RunModule(0, unsafe.Pointer(routes), udpFrame())
+
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{udpFrame()}, result.Output)
+	_, err = env.harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	requireLoggedCalls(t, env.harness, logged+1, "the sweep's queued invocation outlives the module run")
+	RequireModuleCounter(t, env.harness, probe, "rx", 0, 0)
+}
+
+// routedToEntry returns a settled harness whose dev0 routes its input into
+// its entry of the mode given, with the routing module.
+func routedToEntry(t *testing.T, mode forwardshm.ForwardMode) (*runModuleHarness, *layout.CpModule) {
+	t.Helper()
+	env := newRunModuleHarness(t)
+	routes, err := forwardshm.NewConfig(env.owner, "to-dev0", []forwardshm.ForwardRule{
+		{Target: "dev0", Mode: mode, Counter: "routed"},
+	})
+	require.NoError(t, err)
+	env.publishModules(t, routes)
+	env.publishChains(t, &cpconfig.ChainModuleConfig{Type: "forward", Name: "to-dev0"}, nil)
+	// A new generation fires every entry once at once; let it.
+	env.harness.SetCurrentTime(time.Unix(0, int64(time.Second)))
+	_, err = env.harness.HandleFramesOnDevice(0, 0)
+	require.NoError(t, err)
+	return env, routes
+}
+
+// Test_Harness_RunModule_RoutedPacket_IsChargedToNoChainAccounting verifies
+// that a routed packet charges none of the accounting a chain's call fills.
+//
+// A chain's call charges a routed packet to the pending input or output
+// of the module; the run leaves the receive, transmit, drop and both
+// pending counters of the routing module at zero, for a route into an
+// input entry and into an output one alike. The rule counter the module
+// keeps for itself is the handler's own and does advance.
+func Test_Harness_RunModule_RoutedPacket_IsChargedToNoChainAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode forwardshm.ForwardMode
+	}{
+		{name: "input entry", mode: forwardshm.ModeIn},
+		{name: "output entry", mode: forwardshm.ModeOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, routes := routedToEntry(t, tc.mode)
+
+			result, err := env.harness.RunModule(0, unsafe.Pointer(routes), udpFrame())
+
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{udpFrame()}, result.Output)
+			path := CounterPath{
+				Device: "dev0", Pipeline: "input", Function: "input", Chain: "input",
+				ModuleType: "forward", ModuleName: "to-dev0",
+			}
+			// The rule counter is the control: the route was taken.
+			RequireModuleCounter(t, env.harness, path, "routed", 1, uint64(len(udpFrame())))
+			for _, counter := range []string{"rx", "tx", "drop", "pending_input", "pending_output"} {
+				RequireModuleCounter(t, env.harness, path, counter, 0, 0)
+			}
+		})
+	}
+}
+
+// Test_Harness_RunModule_UnconsumedInput_IsDropped verifies that packets
+// a handler leaves on its input come back among the drops.
+//
+// The handler runs over them once and is not called again over what it left.
+func Test_Harness_RunModule_UnconsumedInput_IsDropped(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.stalledBlackholeProbe(t)
+	env.publishChains(t, &cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}, nil)
+	frames := [][]byte{udpFrame(), udpFrame()}
+
+	result, err := env.harness.RunModule(0, unsafe.Pointer(probe), frames...)
+
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.Equal(t, frames, result.Drop)
+	require.Zero(t, env.harness.OutstandingMbufs())
+	requireLoggedCalls(t, env.harness, 1, "the handler runs once, not again over what it left")
+}
+
+// Test_Harness_RunModule_CarryingEntry_IsObservableFromTheHandler verifies
+// that the handler sees the entry carrying it and names none afterwards.
+//
+// The entry is the one a chain's call would let the handler see.
+func Test_Harness_RunModule_CarryingEntry_IsObservableFromTheHandler(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.blackholeProbe(t)
+	env.publishChains(t, nil, &cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"})
+	context := publishedContext(t, env.harness)
+	_, output := dev0Entries(context)
+
+	_, err := env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(output)), calls[0].Entry)
+	require.Zero(t, context.CurrentEntry, "the context names no entry once the handler returns")
+}
+
+// Test_Harness_RunModule_CarriedByBothEntries_RunsUnderTheInputOne verifies
+// that a module both entries of a device carry runs under the input one.
+//
+// The input entry is the first of the lookup order.
+func Test_Harness_RunModule_CarriedByBothEntries_RunsUnderTheInputOne(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.blackholeProbe(t)
+	chain := cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}
+	env.publishChains(t, &chain, &chain)
+	input, output := dev0Entries(publishedContext(t, env.harness))
+	first := requireCarriedOnce(t, input, probe)
+	second := requireCarriedOnce(t, output, probe)
+	require.NotSame(t, first, second, "each entry carries the module in a context of its own")
+
+	_, err := env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(input)), calls[0].Entry)
+}
+
+// Test_Harness_RunModule_CarriedByTwoChains_RunsInTheFirstOne verifies that
+// a module two chains of a function carry runs in the first chain's context.
+func Test_Harness_RunModule_CarriedByTwoChains_RunsInTheFirstOne(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.blackholeProbe(t)
+	env.publishChains(t, &cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}, nil)
+	// The input function is published again with a second chain carrying it.
+	carries := cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}
+	require.NoError(t, cpconfig.UpdateFunctions(env.owner.Instance, []cpconfig.FunctionConfig{{
+		Name: "input",
+		Chains: []cpconfig.FunctionChainConfig{
+			{Weight: 1, Chain: cpconfig.ChainConfig{Name: "first", Modules: []cpconfig.ChainModuleConfig{carries}}},
+			{Weight: 1, Chain: cpconfig.ChainConfig{Name: "second", Modules: []cpconfig.ChainModuleConfig{carries}}},
+		},
+	}}, env.option))
+	input, _ := dev0Entries(publishedContext(t, env.harness))
+	first := requireCarriedTwice(t, input, probe)
+
+	_, err := env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(first)), calls[0].ModuleEctx, "the first chain's context runs")
+}
+
+// Test_Harness_RunModule_CarriedByTwoPipelines_RunsInTheFirstOne verifies
+// that a module two pipelines of an entry carry runs in the first one.
+func Test_Harness_RunModule_CarriedByTwoPipelines_RunsInTheFirstOne(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.blackholeProbe(t)
+	carries := cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}
+	env.publishChains(t, &carries, nil)
+	// A second pipeline joins the input of dev0, through a function carrying it.
+	require.NoError(t, cpconfig.UpdateFunctions(env.owner.Instance, []cpconfig.FunctionConfig{carryingFunction("second", carries)}, env.option))
+	require.NoError(t, cpconfig.UpdatePipelines(env.owner.Instance, []cpconfig.PipelineConfig{{Name: "second", Functions: []string{"second"}}}, env.option))
+	device, err := cpconfig.NewPlainDevice(env.owner, cpconfig.DeviceConfig{
+		Name:   "dev0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}, {Name: "second", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(env.owner.Instance, []*layout.CpDevice{device}, env.option))
+	input, _ := dev0Entries(publishedContext(t, env.harness))
+	first := requireCarriedTwice(t, input, probe)
+
+	_, err = env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(first)), calls[0].ModuleEctx, "the first pipeline's context runs")
+}
+
+// Test_Harness_RunModule_CarriedByTwoFunctions_RunsInTheFirstOne verifies
+// that a module two functions of a pipeline carry runs in the first one.
+func Test_Harness_RunModule_CarriedByTwoFunctions_RunsInTheFirstOne(t *testing.T) {
+	env := newRunModuleHarness(t)
+	probe := env.blackholeProbe(t)
+	carries := cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}
+	env.publishChains(t, &carries, nil)
+	// The input pipeline is published again with a second function carrying it.
+	require.NoError(t, cpconfig.UpdateFunctions(env.owner.Instance, []cpconfig.FunctionConfig{carryingFunction("second", carries)}, env.option))
+	require.NoError(t, cpconfig.UpdatePipelines(env.owner.Instance, []cpconfig.PipelineConfig{{Name: "input", Functions: []string{"input", "second"}}}, env.option))
+	input, _ := dev0Entries(publishedContext(t, env.harness))
+	first := requireCarriedTwice(t, input, probe)
+
+	_, err := env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(first)), calls[0].ModuleEctx, "the first function's context runs")
+}
+
+// Test_Harness_RunModule_CarriedByTwoDevices_RunsUnderTheFirstOne verifies
+// that a module two devices carry runs under the first one's entry.
+func Test_Harness_RunModule_CarriedByTwoDevices_RunsUnderTheFirstOne(t *testing.T) {
+	env := newRunModuleHarnessOn(t, []string{"dev0", "dev1"})
+	probe := env.blackholeProbe(t)
+	env.publishChains(t, &cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}, nil)
+	devices := publishedDevices(publishedContext(t, env.harness))
+	require.Len(t, devices, 2, "both devices are published")
+	input, _ := deviceEntries(devices[0])
+	latter, _ := deviceEntries(devices[1])
+	first := requireCarriedOnce(t, input, probe)
+	second := requireCarriedOnce(t, latter, probe)
+	require.NotSame(t, first, second, "each device carries the module in a context of its own")
+
+	_, err := env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(input)), calls[0].Entry, "the first device's entry carries the run")
+}
+
+// Test_Harness_RunModule_DeviceOrder_OutranksEntryOrder verifies that the
+// first device's output carries the run over the second device's input.
+//
+// A module is carried by the output entry of the first device and by the
+// input entry of the second, so the device order and the entry order name
+// different carriers.
+func Test_Harness_RunModule_DeviceOrder_OutranksEntryOrder(t *testing.T) {
+	env := newRunModuleHarnessOn(t, []string{"dev0", "dev1"})
+	probe := env.blackholeProbe(t)
+	carries := cpconfig.ChainModuleConfig{Type: "blackhole", Name: "probe"}
+	env.publishChains(t, nil, &carries)
+	// Both devices are published again, each with the module on one entry.
+	require.NoError(t, cpconfig.UpdateFunctions(env.owner.Instance, []cpconfig.FunctionConfig{carryingFunction("input", carries)}, env.option))
+	require.NoError(t, cpconfig.UpdatePipelines(env.owner.Instance, []cpconfig.PipelineConfig{{Name: "input", Functions: []string{"input"}}, {Name: "none"}}, env.option))
+	dev0, err := cpconfig.NewPlainDevice(env.owner, cpconfig.DeviceConfig{
+		Name:   "dev0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "none", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, err)
+	dev1, err := cpconfig.NewPlainDevice(env.owner, cpconfig.DeviceConfig{
+		Name:   "dev1",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "none", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(env.owner.Instance, []*layout.CpDevice{dev0, dev1}, env.option))
+	devices := publishedDevices(publishedContext(t, env.harness))
+	require.Len(t, devices, 2, "both devices are published")
+	firstInput, firstOutput := deviceEntries(devices[0])
+	secondInput, secondOutput := deviceEntries(devices[1])
+	require.Empty(t, contextsOf(firstInput, probe), "the first device carries the module in its output alone")
+	require.Len(t, contextsOf(firstOutput, probe), 1)
+	require.Len(t, contextsOf(secondInput, probe), 1, "the second device carries the module in its input alone")
+	require.Empty(t, contextsOf(secondOutput, probe))
+
+	_, err = env.harness.RunModule(0, unsafe.Pointer(probe), udpFrame())
+
+	require.NoError(t, err)
+	calls, err := env.harness.HandlerCalls()
+	require.NoError(t, err)
+	require.Len(t, calls, 1, "the handler runs once")
+	require.Equal(t, env.harness.Offset(unsafe.Pointer(firstOutput)), calls[0].Entry, "the first device's output carries the run")
+}
+
+// Test_Harness_RunModule_WaitsForTheRoundLock verifies that the call
+// takes the harness round lock.
+//
+// A lock held by the caller holds the call off until it is released.
+func Test_Harness_RunModule_WaitsForTheRoundLock(t *testing.T) {
+	env, unwrap := publishedUnwrap(t)
+	tunneled := greFrame(t, 0)
+	env.harness.holdRoundLock()
+
+	type outcome struct {
+		result *FrameResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := env.harness.RunModule(0, unsafe.Pointer(unwrap), tunneled)
+		done <- outcome{result: result, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		t.Fatalf("the call completed while the harness round lock is held: %v", got.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	env.harness.releaseRoundLock()
+
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.Len(t, got.result.Output, 1, "the call completes once the lock is released")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call did not complete once the harness round lock was released")
+	}
+}
+
+// Test_Harness_RunModule_EndsAnOpenStageSequence verifies that a call
+// whose frames were built ends an open stage sequence, as a round does.
+//
+// A refusal ends it too, while a frame that cannot be built fails the call
+// before it runs and leaves the sequence open.
+func Test_Harness_RunModule_EndsAnOpenStageSequence(t *testing.T) {
+	env, unwrap := publishedUnwrap(t)
+
+	require.NoError(t, env.harness.BeginRound(0))
+	_, err := env.harness.RunModule(0, unsafe.Pointer(unwrap), udpFrame())
+	require.NoError(t, err)
+	_, err = env.harness.RunStage(Stage{Output: true}, udpFrame())
+	require.Error(t, err, "the call prepared a round, which ends the open sequence")
+
+	require.NoError(t, env.harness.BeginRound(0))
+	_, err = env.harness.RunModule(0, unsafe.Pointer(unwrap), []byte{1})
+	require.Error(t, err, "a frame that does not parse fails the call before it runs")
+	result, err := env.harness.RunStage(Stage{Output: true}, udpFrame())
+	require.NoError(t, err, "the open sequence survives a call that failed before it ran")
+	require.Len(t, result.Output, 1)
+
+	require.NoError(t, env.harness.BeginRound(0))
+	_, err = env.harness.RunModule(0, nil, udpFrame())
+	require.ErrorIs(t, err, syscall.ENOENT)
+	_, err = env.harness.RunStage(Stage{Output: true}, udpFrame())
+	require.Error(t, err, "a refusal prepared a round too, ending the open sequence")
+}
+
+// Test_Harness_RunModule_DoesNotAdvanceChainAccounting verifies that the
+// packets and bytes a pipeline round charged a module stay as they were.
+//
+// A packet the handler passes and one it refuses, through the module run,
+// are charged to none of its receive, transmit and drop accounting.
+func Test_Harness_RunModule_DoesNotAdvanceChainAccounting(t *testing.T) {
+	env, unwrap := publishedUnwrap(t)
+	tunneled := greFrame(t, 0)
+	_, err := env.harness.HandleFramesOnDevice(0, 0, tunneled)
+	require.NoError(t, err)
+	for _, frame := range [][]byte{tunneled, greFrame(t, layers.IPv4MoreFragments)} {
+		_, err = env.harness.RunModule(0, unsafe.Pointer(unwrap), frame)
+		require.NoError(t, err)
+	}
+	path := CounterPath{
+		Device: "dev0", Pipeline: "input", Function: "input", Chain: "input",
+		ModuleType: "decap", ModuleName: "unwrap",
+	}
+
+	for _, tc := range []struct {
+		name    string
+		counter string
+		packets uint64
+		bytes   uint64
+	}{
+		{name: "receive", counter: "rx", packets: 1, bytes: uint64(len(tunneled))},
+		{name: "transmit", counter: "tx", packets: 1, bytes: uint64(len(tunneled) - ipv4GreTunnel)},
+		{name: "drops", counter: "drop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			RequireModuleCounter(t, env.harness, path, tc.counter, tc.packets, tc.bytes)
+		})
+	}
+}
+
+// Test_Harness_RunModule_UncarriedModule_IsRefused verifies that a module
+// no active chain carries is refused with ENOENT and its frames freed.
+//
+// So for a nil address, a built module no generation holds, a published
+// module no chain names and, on a harness with no generation, a built
+// module alike; a refusal leaves the harness free for a round.
+func Test_Harness_RunModule_UncarriedModule_IsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		module func(t *testing.T) (*Harness, unsafe.Pointer)
+	}{
+		{
+			name: "nil address on a published generation",
+			module: func(t *testing.T) (*Harness, unsafe.Pointer) {
+				env, _ := publishedUnwrap(t)
+				return env.harness, nil
+			},
+		},
+		{
+			name: "built module no generation holds",
+			module: func(t *testing.T) (*Harness, unsafe.Pointer) {
+				env, _ := publishedUnwrap(t)
+				return env.harness, unsafe.Pointer(env.buildDecap(t, "idle"))
+			},
+		},
+		{
+			name: "published module no chain names",
+			module: func(t *testing.T) (*Harness, unsafe.Pointer) {
+				env, _ := publishedUnwrap(t)
+				idle := env.buildDecap(t, "idle")
+				env.publishModules(t, idle)
+				return env.harness, unsafe.Pointer(idle)
+			},
+		},
+		{
+			name: "built module on a harness with no generation",
+			module: func(t *testing.T) (*Harness, unsafe.Pointer) {
+				env := newRunModuleHarness(t)
+				return env.harness, unsafe.Pointer(env.buildDecap(t, "idle"))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, module := tc.module(t)
+
+			result, err := harness.RunModule(0, module, udpFrame())
+
+			require.ErrorIs(t, err, syscall.ENOENT)
+			require.Nil(t, result)
+			require.Zero(t, harness.OutstandingMbufs(), "the refused frames are freed")
+			// A refusal leaves the harness free for a round.
+			roundDone := make(chan error, 1)
+			go func() {
+				_, roundErr := harness.HandleFramesOnDevice(0, 0)
+				roundDone <- roundErr
+			}()
+			select {
+			case roundErr := <-roundDone:
+				require.NoError(t, roundErr)
+			case <-time.After(10 * time.Second):
+				t.Fatal("a refused call left the harness round lock held")
+			}
+		})
+	}
+}
+
+// Test_Harness_RunModule_OutOfRangeWorker_IsRefused verifies that a
+// worker the topology lacks is refused before any frame is built.
+func Test_Harness_RunModule_OutOfRangeWorker_IsRefused(t *testing.T) {
+	env, unwrap := publishedUnwrap(t)
+
+	_, err := env.harness.RunModule(1, unsafe.Pointer(unwrap), udpFrame())
+
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	require.Zero(t, env.harness.OutstandingMbufs())
 }

@@ -80,6 +80,29 @@ dataplane_ut_run_frames(
 	return 0;
 }
 
+// dataplane_ut_run_module_frames runs one call of a module's handler on
+// frames in mbufs of the harness pool.
+//
+// A frame that cannot become a packet fails the call before it runs,
+// with the return value of dataplane_ut_frame_packet.
+static int
+dataplane_ut_run_module_frames(
+	struct dataplane_ut *ut,
+	size_t worker,
+	const struct cp_module *cp_module,
+	struct dataplane_ut_frames *frames,
+	struct dataplane_ut_round_result *result
+) {
+	struct dataplane_ut_round_result built;
+	int rc = dataplane_ut_build_frames(ut, frames, &built);
+	if (rc != 0) {
+		return rc;
+	}
+	return dataplane_ut_run_module(
+		ut, worker, cp_module, &built.output, result
+	);
+}
+
 // dataplane_ut_run_frame_rounds runs rounds pipeline rounds on worker 0
 // over packets of the frames in mbufs of the harness pool, recycled as
 // dataplane_ut_run_rounds recycles them, and leaves the packet set on the
@@ -665,6 +688,22 @@ func (m *Harness) ProbeHandler(module string) error {
 	return nil
 }
 
+// ProbeStalledHandler replaces the packet handler a loaded module type
+// declared with one that holds every packet back on its input.
+//
+// Each call is logged as ProbeHandler does, and the generations published
+// from then on run it, so a suite can show what a caller makes of input a
+// handler does not consume. An error is returned when the dataplane loaded
+// no module type of the name.
+func (m *Harness) ProbeStalledHandler(module string) error {
+	cModule := C.CString(module)
+	defer C.free(unsafe.Pointer(cModule))
+	if C.dataplane_ut_module_handler_stall_probe(m.ptr, cModule) != 0 {
+		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
+	}
+	return nil
+}
+
 // HandlerCall is one call of a probed handler: the device entry the
 // generation context named as executing, zero when it named none, and the
 // module context the handler ran in, as offsets of the harness storage.
@@ -961,21 +1000,69 @@ func (m *Harness) HandleFramesOnDevice(
 	// The lists point into the result, which C reads again to free them.
 	pinner.Pin(&result)
 	defer C.dataplane_ut_round_result_free(&result)
-
-	failed := round.failed
-	switch rc {
-	case 0:
-	case -C.ENOMEM:
-		return nil, fmt.Errorf("frame %d: the mbuf pool is empty: %w", failed, syscall.ENOMEM)
-	case -C.EMSGSIZE:
-		return nil, fmt.Errorf("frame %d of %d bytes does not fit an mbuf: %w", failed, len(frames[failed]), syscall.EMSGSIZE)
-	case -C.EINVAL:
-		return nil, fmt.Errorf("frame %d does not parse: %w", failed, syscall.EINVAL)
-	default:
-		return nil, fmt.Errorf("frame %d: %w", failed, syscall.Errno(-rc))
+	if err := frameBuildError(rc, &round, frames); err != nil {
+		return nil, err
 	}
 
 	return &FrameResult{Output: frameBytes(&result.output), Drop: frameBytes(&result.drop)}, nil
+}
+
+// RunModule runs the packet handler of one published module once on a
+// worker, with the pipeline left out.
+//
+// The module is named by the address of its configuration, as its native
+// builder returns it. The handler runs under the first device entry whose
+// chain carries the module and sees that entry for the call. The packets
+// it lets through or routes into a device are the output and the ones it
+// drops or leaves unconsumed the drops; no device entry keeps a packet,
+// and none of the accounting a chain fills advances. A module no active
+// chain carries, a nil address included, fails with ENOENT after the
+// frames are freed, and a frame that does not fit an mbuf or does not
+// parse fails the call before it runs. A call whose frames were built
+// prepares a round, so it ends an open stage sequence as a round does; a
+// failed frame leaves the sequence open.
+func (m *Harness) RunModule(worker int, module unsafe.Pointer, frames ...[]byte) (*FrameResult, error) {
+	if err := m.validateWorkerIdx(worker); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+	}
+	// One spare device keeps the first address valid for no frames.
+	devices := make([]uint16, len(frames)+1)
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	round := frameSet(&pinner, frames, devices)
+	var result C.struct_dataplane_ut_round_result
+	rc := C.dataplane_ut_run_module_frames(m.ptr, C.size_t(worker), (*C.struct_cp_module)(module), &round, &result)
+	// The lists point into the result, which C reads again to free them.
+	pinner.Pin(&result)
+	defer C.dataplane_ut_round_result_free(&result)
+	if rc == -C.ENOENT {
+		return nil, fmt.Errorf("no active chain carries the module on worker %d: %w", worker, syscall.ENOENT)
+	}
+	if err := frameBuildError(rc, &round, frames); err != nil {
+		return nil, err
+	}
+
+	return &FrameResult{Output: frameBytes(&result.output), Drop: frameBytes(&result.drop)}, nil
+}
+
+// frameBuildError maps the failure of a call that built frames to its
+// error, nil when they were built.
+//
+// The frame that could not become a packet names itself.
+func frameBuildError(rc C.int, round *C.struct_dataplane_ut_frames, frames [][]byte) error {
+	failed := round.failed
+	switch rc {
+	case 0:
+		return nil
+	case -C.ENOMEM:
+		return fmt.Errorf("frame %d: the mbuf pool is empty: %w", failed, syscall.ENOMEM)
+	case -C.EMSGSIZE:
+		return fmt.Errorf("frame %d of %d bytes does not fit an mbuf: %w", failed, len(frames[failed]), syscall.EMSGSIZE)
+	case -C.EINVAL:
+		return fmt.Errorf("frame %d does not parse: %w", failed, syscall.EINVAL)
+	default:
+		return fmt.Errorf("frame %d: %w", failed, syscall.Errno(-rc))
+	}
 }
 
 // frameSet lays the frames out for C back to back, each received on the
