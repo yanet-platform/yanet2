@@ -143,7 +143,6 @@ import "C"
 import (
 	"encoding/binary"
 	"net/netip"
-	"os"
 	"runtime"
 	"unsafe"
 )
@@ -192,7 +191,7 @@ func (m *InstanceOwner) RecoverMove(f SessionFront, epoch, worker, journal uint6
 		return false
 	}
 	info, err := m.state.file.Stat()
-	if err != nil || !os.SameFile(info, s.backing) || !m.FinishFencedClose(epoch) {
+	if err != nil || !s.sameBacking(info) || !m.FinishFencedClose(epoch) {
 		return false
 	}
 	p := InstanceParticipant{state: s}
@@ -236,7 +235,7 @@ func (m *InstanceParticipant) stripeStep(f SessionFront, epoch, worker, journal 
 	} else if s.slot == nil {
 		return 0, false
 	}
-	if s.view.layout == nil || dp == 0 || !os.SameFile(s.backing, f.pair.reservation.state.backing) {
+	if s.view.layout == nil || dp == 0 || !s.sameBackingState(f.pair.reservation.state) {
 		return 0, false
 	}
 	var pins runtime.Pinner

@@ -12,15 +12,17 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/bindings/go/croutempls"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	routempls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
+	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
 
 // Memory sizes for the route-mpls functional harness.
@@ -67,9 +69,9 @@ type tunnel struct {
 }
 
 // nexthop returns the tunnel as a weighted tunnel nexthop.
-func (m tunnel) nexthop(weight uint64) croutempls.Nexthop {
-	return croutempls.Nexthop{
-		Kind:        croutempls.KindTun,
+func (m tunnel) nexthop(weight uint64) routemplsshm.Nexthop {
+	return routemplsshm.Nexthop{
+		Kind:        routemplsshm.KindTun,
 		Source:      m.src,
 		Destination: m.dst,
 		MPLSLabel:   m.label,
@@ -97,21 +99,37 @@ var (
 		label:   47,
 		counter: "tun6",
 	}
+	tunnel6Alt = tunnel{
+		src:     netip.MustParseAddr("2424::1212"),
+		dst:     netip.MustParseAddr("ccee::12"),
+		label:   48,
+		counter: "tun6alt",
+	}
 )
 
 // rule4 builds a rule matching one IPv4 destination prefix.
-func rule4(prefix string, nexthops ...croutempls.Nexthop) croutempls.Rule {
-	return croutempls.Rule{
+func rule4(prefix string, nexthops ...routemplsshm.Nexthop) routemplsshm.Rule {
+	return routemplsshm.Rule{
 		Dst4s:    []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(prefix)},
 		Nexthops: nexthops,
 	}
 }
 
 // rule6 builds a rule matching one IPv6 destination prefix.
-func rule6(prefix string, nexthops ...croutempls.Nexthop) croutempls.Rule {
-	return croutempls.Rule{
+func rule6(prefix string, nexthops ...routemplsshm.Nexthop) routemplsshm.Rule {
+	return routemplsshm.Rule{
 		Dst6s:    []xnetip.BiContiguous{xnetip.MustParseBiContiguous(prefix)},
 		Nexthops: nexthops,
+	}
+}
+
+// noRoute returns the nexthop of a default rule: no tunnel, accounted under
+// counter.
+func noRoute(counter string) routemplsshm.Nexthop {
+	return routemplsshm.Nexthop{
+		Kind:    routemplsshm.KindNone,
+		Weight:  1,
+		Counter: counter,
 	}
 }
 
@@ -404,25 +422,25 @@ func requirePassthrough(t *testing.T, raw []byte, input gopacket.Packet) {
 //
 // The input entry point is not allowed to transmit directly, so route-mpls
 // output needs a catch-all egress rule behind it to reach the output stage.
-func catchAllForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{
+func catchAllForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: device}},
 		},
@@ -431,10 +449,10 @@ func catchAllForwardRules(device string) []cforward.ForwardRule {
 
 // loopForwardRules returns one forward rule that sends every IPv4 packet back
 // into the device's input stage, so the chain runs on it again.
-func loopForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{{
+func loopForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{{
 		Target:  device,
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "loop4",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -447,7 +465,7 @@ func loopForwardRules(device string) []cforward.ForwardRule {
 // The chain is route-mpls followed by a forward sink, behind one function,
 // one pipeline and one plain device. All teardown is registered through
 // t.Cleanup in LIFO order.
-func deployRules(t *testing.T, rules []croutempls.Rule) *dataplaneut.Harness {
+func deployRules(t *testing.T, rules []routemplsshm.Rule) *dataplaneut.Harness {
 	t.Helper()
 
 	return deployChain(t, rules, catchAllForwardRules(mplsDevice), 0)
@@ -455,7 +473,7 @@ func deployRules(t *testing.T, rules []croutempls.Rule) *dataplaneut.Harness {
 
 // deployLoop is deployRules with the forward stage sending every IPv4 packet
 // back into the ingress device under the given redirect limit.
-func deployLoop(t *testing.T, rules []croutempls.Rule, recircLimit uint16) *dataplaneut.Harness {
+func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *dataplaneut.Harness {
 	t.Helper()
 
 	return deployChain(t, rules, loopForwardRules(mplsDevice), recircLimit)
@@ -486,24 +504,48 @@ func newAgent(t *testing.T, recircLimit uint16) (*dataplaneut.Harness, *ffi.Agen
 	return harness, agent
 }
 
+// updateModule builds the rules as the route-mpls config and publishes it
+// natively through the agent the cgo control plane attached to the
+// harness, handing the workers their contexts as the harness needs.
+func updateModule(
+	t *testing.T,
+	harness *dataplaneut.Harness,
+	agent *ffi.Agent,
+	rules []routemplsshm.Rule,
+) (crud.Handle, error) {
+	t.Helper()
+
+	backend := routempls.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return backend.UpdateModule(mplsConfigName, rules)
+}
+
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
 // deployChain builds the harness behind deployRules and deployLoop with the
 // given forward rules as the chain's second stage.
 func deployChain(
 	t *testing.T,
-	rules []croutempls.Rule,
-	sinkRules []cforward.ForwardRule,
+	rules []routemplsshm.Rule,
+	sinkRules []forwardshm.ForwardRule,
 	recircLimit uint16,
 ) *dataplaneut.Harness {
 	t.Helper()
 
 	harness, agent := newAgent(t, recircLimit)
 
-	handle, err := routempls.NewBackend(agent).UpdateModule(mplsConfigName, rules)
+	handle, err := updateModule(t, harness, agent, rules)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 
 	sinkName := mplsConfigName + "-sink"
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, harness, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -528,12 +570,11 @@ func deployChain(
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   mplsDevice,
-		Input:  []ffi.DevicePipelineConfig{{Name: mplsConfigName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: mplsConfigName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	return harness
 }
@@ -583,7 +624,7 @@ func Test_RouteMPLS_EncapLoop_StopsBeforeThePacketDescriptor(t *testing.T) {
 	frame := ip4Frame(t, "10.1.1.5")
 	// The tunnel destination sits inside the matched prefix, so the
 	// encapsulated packet matches again on the next pass.
-	harness := deployLoop(t, []croutempls.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))}, recircLimit)
+	harness := deployLoop(t, []routemplsshm.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))}, recircLimit)
 
 	result, err := harness.HandlePackets(frame.packet)
 	require.NoError(t, err)
@@ -612,31 +653,31 @@ func Test_RouteMPLS_Encap(t *testing.T) {
 	cases := []struct {
 		name  string
 		frame func(t *testing.T) innerFrame
-		rules []croutempls.Rule
+		rules []routemplsshm.Rule
 		tun   tunnel
 	}{
 		{
 			name:  "IPv4 over IPv4 tunnel",
 			frame: func(t *testing.T) innerFrame { return ip4Frame(t, "10.1.1.5") },
-			rules: []croutempls.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))},
+			rules: []routemplsshm.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))},
 			tun:   tunnel4,
 		},
 		{
 			name:  "IPv4 over IPv6 tunnel",
 			frame: func(t *testing.T) innerFrame { return ip4Frame(t, "10.1.1.5") },
-			rules: []croutempls.Rule{rule4("10.0.0.0/8", tunnel6.nexthop(1))},
+			rules: []routemplsshm.Rule{rule4("10.0.0.0/8", tunnel6.nexthop(1))},
 			tun:   tunnel6,
 		},
 		{
 			name:  "IPv6 over IPv4 tunnel",
 			frame: func(t *testing.T) innerFrame { return ip6Frame(t, "2001:db8:1::5") },
-			rules: []croutempls.Rule{rule6("2001:db8::/32", tunnel4.nexthop(1))},
+			rules: []routemplsshm.Rule{rule6("2001:db8::/32", tunnel4.nexthop(1))},
 			tun:   tunnel4,
 		},
 		{
 			name:  "IPv6 over IPv6 tunnel",
 			frame: func(t *testing.T) innerFrame { return ip6Frame(t, "2001:db8:1::5") },
-			rules: []croutempls.Rule{rule6("2001:db8::/32", tunnel6.nexthop(1))},
+			rules: []routemplsshm.Rule{rule6("2001:db8::/32", tunnel6.nexthop(1))},
 			tun:   tunnel6,
 		},
 		{
@@ -644,7 +685,7 @@ func Test_RouteMPLS_Encap(t *testing.T) {
 			frame: func(t *testing.T) innerFrame {
 				return ip4FrameWithPayload(t, "10.1.1.5", oddInnerPayload)
 			},
-			rules: []croutempls.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))},
+			rules: []routemplsshm.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))},
 			tun:   tunnel4,
 		},
 		{
@@ -652,7 +693,7 @@ func Test_RouteMPLS_Encap(t *testing.T) {
 			frame: func(t *testing.T) innerFrame {
 				return ip6FrameWithPayload(t, "2001:db8:1::5", oddInnerPayload)
 			},
-			rules: []croutempls.Rule{rule6("2001:db8::/32", tunnel6.nexthop(1))},
+			rules: []routemplsshm.Rule{rule6("2001:db8::/32", tunnel6.nexthop(1))},
 			tun:   tunnel6,
 		},
 	}
@@ -679,7 +720,7 @@ func Test_RouteMPLS_Encap(t *testing.T) {
 // Covers a destination outside every prefix, a family with no rules at all,
 // and a frame that is not IP.
 func Test_RouteMPLS_NoMatch_PassesThrough(t *testing.T) {
-	rules := []croutempls.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))}
+	rules := []routemplsshm.Rule{rule4("10.0.0.0/8", tunnel4.nexthop(1))}
 
 	cases := []struct {
 		name  string
@@ -721,9 +762,9 @@ func Test_RouteMPLS_NoMatch_PassesThrough(t *testing.T) {
 // This is the shape the control plane uses for its default "no route" entries.
 func Test_RouteMPLS_NoneNexthop_CountsAndPassesThrough(t *testing.T) {
 	frame := ip4Frame(t, "10.1.1.5")
-	harness := deployRules(t, []croutempls.Rule{
-		rule4("0.0.0.0/0", croutempls.Nexthop{
-			Kind:    croutempls.KindNone,
+	harness := deployRules(t, []routemplsshm.Rule{
+		rule4("0.0.0.0/0", routemplsshm.Nexthop{
+			Kind:    routemplsshm.KindNone,
 			Weight:  1,
 			Counter: "no route",
 		}),
@@ -745,7 +786,7 @@ func Test_RouteMPLS_NoneNexthop_CountsAndPassesThrough(t *testing.T) {
 // chosen and no counter may move.
 func Test_RouteMPLS_ZeroWeightNexthops_PassThrough(t *testing.T) {
 	frame := ip4Frame(t, "10.1.1.5")
-	harness := deployRules(t, []croutempls.Rule{
+	harness := deployRules(t, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(0), tunnel4Alt.nexthop(0)),
 	})
 
@@ -760,31 +801,65 @@ func Test_RouteMPLS_ZeroWeightNexthops_PassThrough(t *testing.T) {
 }
 
 // Test_RouteMPLS_WrappingWeights_Refused verifies that a rule whose nexthop
-// weights sum past 64 bits is refused and its config freed without a crash.
+// weights sum past 64 bits is refused without a crash.
 //
 // The selection map takes one slot per unit of weight, so a wrapped sum
 // would size it at no slots while the fill wrote every slot of the real sum.
-// The refused update finalizes the config, and freeing it finalizes it again.
+// The refusal comes before the build allocates anything.
 func Test_RouteMPLS_WrappingWeights_Refused(t *testing.T) {
-	_, agent := newAgent(t, 0)
+	harness, agent := newAgent(t, 0)
 
-	_, err := routempls.NewBackend(agent).UpdateModule(mplsConfigName, []croutempls.Rule{
+	_, err := updateModule(t, harness, agent, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(1<<63), tunnel4Alt.nexthop(1<<63)),
 	})
+	require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
 	require.ErrorIs(t, err, ffi.ErrInvalidArgument)
 }
 
 // Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted verifies that a
 // selection map larger than the agent's memory is refused as exhausted.
 func Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted(t *testing.T) {
-	_, agent := newAgent(t, 0)
+	harness, agent := newAgent(t, 0)
 
 	// Three million slots take 24 MB, above the 16 MB agent but within one
 	// allocator block.
-	_, err := routempls.NewBackend(agent).UpdateModule(mplsConfigName, []croutempls.Rule{
+	_, err := updateModule(t, harness, agent, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(3_000_000)),
 	})
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
+}
+
+// Test_RouteMPLS_NothingToInstall_InvalidArgument verifies that an empty
+// ruleset and a rule without nexthops are refused as invalid, not as
+// exhausted memory.
+func Test_RouteMPLS_NothingToInstall_InvalidArgument(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []routemplsshm.Rule
+	}{
+		{
+			name:  "empty ruleset",
+			rules: []routemplsshm.Rule{},
+		},
+		{
+			name: "rule without nexthops after a valid one",
+			rules: []routemplsshm.Rule{
+				rule4("10.0.0.0/8", tunnel4.nexthop(1)),
+				rule6("2001:db8::/32"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, agent := newAgent(t, 0)
+
+			_, err := updateModule(t, harness, agent, tc.rules)
+			require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
+			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
+		})
+	}
 }
 
 // Test_RouteMPLS_ECMP_SelectsByWeightedHash verifies that the packet hash
@@ -794,7 +869,7 @@ func Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted(t *testing.T) {
 // counter must see exactly the packets routed to it.
 func Test_RouteMPLS_ECMP_SelectsByWeightedHash(t *testing.T) {
 	frame := ip4Frame(t, "10.1.1.5")
-	harness := deployRules(t, []croutempls.Rule{
+	harness := deployRules(t, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(1), tunnel4Alt.nexthop(3)),
 	})
 
@@ -833,28 +908,28 @@ func Test_RouteMPLS_OverlappingPrefixes_FirstRuleWins(t *testing.T) {
 
 	cases := []struct {
 		name  string
-		rules []croutempls.Rule
+		rules []routemplsshm.Rule
 		dst   string
 		want  tunnel
 		other tunnel
 	}{
 		{
 			name:  "specific rule first routes its prefix",
-			rules: []croutempls.Rule{specific, broad},
+			rules: []routemplsshm.Rule{specific, broad},
 			dst:   "10.1.1.5",
 			want:  tunnel4,
 			other: tunnel4Alt,
 		},
 		{
 			name:  "specific rule first leaves the rest to the broad rule",
-			rules: []croutempls.Rule{specific, broad},
+			rules: []routemplsshm.Rule{specific, broad},
 			dst:   "10.2.0.1",
 			want:  tunnel4Alt,
 			other: tunnel4,
 		},
 		{
 			name:  "broad rule first shadows the specific one",
-			rules: []croutempls.Rule{broad, specific},
+			rules: []routemplsshm.Rule{broad, specific},
 			dst:   "10.1.1.5",
 			want:  tunnel4Alt,
 			other: tunnel4,
@@ -878,6 +953,147 @@ func Test_RouteMPLS_OverlappingPrefixes_FirstRuleWins(t *testing.T) {
 	}
 }
 
+// Test_RouteMPLS_OverlappingIPv6Prefixes_FirstRuleWins verifies that when two
+// IPv6 rules cover a destination the earlier rule wins regardless of prefix
+// length.
+//
+// The specific prefix is longer than 64 bits, so it differs from the broad
+// one in the low half of the address only.
+func Test_RouteMPLS_OverlappingIPv6Prefixes_FirstRuleWins(t *testing.T) {
+	specific := rule6("2001:db8:0:0:1::/80", tunnel6.nexthop(1))
+	broad := rule6("2001:db8::/32", tunnel6Alt.nexthop(1))
+
+	cases := []struct {
+		name  string
+		rules []routemplsshm.Rule
+		dst   string
+		want  tunnel
+		other tunnel
+	}{
+		{
+			name:  "specific rule first routes its prefix",
+			rules: []routemplsshm.Rule{specific, broad},
+			dst:   "2001:db8::1:0:0:5",
+			want:  tunnel6,
+			other: tunnel6Alt,
+		},
+		{
+			name:  "specific rule first leaves the rest to the broad rule",
+			rules: []routemplsshm.Rule{specific, broad},
+			dst:   "2001:db8::2:0:0:5",
+			want:  tunnel6Alt,
+			other: tunnel6,
+		},
+		{
+			name:  "broad rule first shadows the specific one",
+			rules: []routemplsshm.Rule{broad, specific},
+			dst:   "2001:db8::1:0:0:5",
+			want:  tunnel6Alt,
+			other: tunnel6,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := ip6Frame(t, tc.dst)
+			harness := deployRules(t, tc.rules)
+
+			result, err := harness.HandlePacketsWithHashes([]uint32{0}, frame.packet)
+			require.NoError(t, err)
+			require.Len(t, result.Output, 1, "packet must reach egress")
+			require.Empty(t, result.Drop, "packet must not be dropped")
+
+			requireTunnelFrame(t, result.Output[0].RawData, frame, tc.want, 0)
+			requireNexthopCounter(t, harness, tc.want.counter, 1, frame.size())
+			requireNexthopCounter(t, harness, tc.other.counter, 0, 0)
+		})
+	}
+}
+
+// Test_RouteMPLS_ServiceShapedRuleset_RoutesLongestPrefixOrDefault verifies
+// that a ruleset in the order the control plane emits routes every
+// destination by its longest prefix and the rest by its family's default.
+//
+// The control plane emits nested prefixes of both families longest first,
+// interleaved by length, and appends one no-route rule per family, so each
+// family's rules sit at scattered indices of the whole ruleset.
+func Test_RouteMPLS_ServiceShapedRuleset_RoutesLongestPrefixOrDefault(t *testing.T) {
+	harness := deployRules(t, []routemplsshm.Rule{
+		rule6("2001:db8:1::/48", tunnel6.nexthop(1)),
+		rule6("2001:db8::/32", tunnel6Alt.nexthop(1)),
+		rule4("10.1.1.0/24", tunnel4.nexthop(1)),
+		rule4("10.0.0.0/8", tunnel4Alt.nexthop(1)),
+		rule4("0.0.0.0/0", noRoute("no route v4")),
+		rule6("::/0", noRoute("no route v6")),
+	})
+
+	specific4 := ip4Frame(t, "10.1.1.5")
+	broad4 := ip4Frame(t, "10.2.0.1")
+	default4 := ip4Frame(t, "192.168.1.1")
+	specific6 := ip6Frame(t, "2001:db8:1::5")
+	broad6 := ip6Frame(t, "2001:db8:2::5")
+	default6 := ip6Frame(t, "2001:db9::1")
+
+	hashes := []uint32{1, 2, 3, 4, 5, 6}
+	result, err := harness.HandlePacketsWithHashes(
+		hashes,
+		specific4.packet,
+		broad4.packet,
+		default4.packet,
+		specific6.packet,
+		broad6.packet,
+		default6.packet,
+	)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 6, "every frame must reach egress")
+	require.Empty(t, result.Drop, "no frame must be dropped")
+
+	requireTunnelFrame(t, result.Output[0].RawData, specific4, tunnel4, hashes[0])
+	requireTunnelFrame(t, result.Output[1].RawData, broad4, tunnel4Alt, hashes[1])
+	requirePassthrough(t, result.Output[2].RawData, default4.packet)
+	requireTunnelFrame(t, result.Output[3].RawData, specific6, tunnel6, hashes[3])
+	requireTunnelFrame(t, result.Output[4].RawData, broad6, tunnel6Alt, hashes[4])
+	requirePassthrough(t, result.Output[5].RawData, default6.packet)
+
+	requireNexthopCounter(t, harness, tunnel4.counter, 1, specific4.size())
+	requireNexthopCounter(t, harness, tunnel4Alt.counter, 1, broad4.size())
+	requireNexthopCounter(t, harness, "no route v4", 1, default4.size())
+	requireNexthopCounter(t, harness, tunnel6.counter, 1, specific6.size())
+	requireNexthopCounter(t, harness, tunnel6Alt.counter, 1, broad6.size())
+	requireNexthopCounter(t, harness, "no route v6", 1, default6.size())
+}
+
+// Test_RouteMPLS_DualFamilyRule_RoutesBothFamilies verifies that a rule with
+// prefixes of both families routes the packets of each family, behind an
+// earlier rule of one family that wins where it matches.
+func Test_RouteMPLS_DualFamilyRule_RoutesBothFamilies(t *testing.T) {
+	harness := deployRules(t, []routemplsshm.Rule{
+		rule6("2001:db8:1::/48", tunnel6.nexthop(1)),
+		{
+			Dst4s:    []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
+			Dst6s:    []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::/32")},
+			Nexthops: []routemplsshm.Nexthop{tunnel4.nexthop(1)},
+		},
+	})
+
+	dual4 := ip4Frame(t, "10.1.1.5")
+	earlier6 := ip6Frame(t, "2001:db8:1::5")
+	dual6 := ip6Frame(t, "2001:db8:2::5")
+
+	hashes := []uint32{1, 2, 3}
+	result, err := harness.HandlePacketsWithHashes(hashes, dual4.packet, earlier6.packet, dual6.packet)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 3, "every frame must reach egress")
+	require.Empty(t, result.Drop, "no frame must be dropped")
+
+	requireTunnelFrame(t, result.Output[0].RawData, dual4, tunnel4, hashes[0])
+	requireTunnelFrame(t, result.Output[1].RawData, earlier6, tunnel6, hashes[1])
+	requireTunnelFrame(t, result.Output[2].RawData, dual6, tunnel4, hashes[2])
+
+	requireNexthopCounter(t, harness, tunnel4.counter, 2, dual4.size()+dual6.size())
+	requireNexthopCounter(t, harness, tunnel6.counter, 1, earlier6.size())
+}
+
 // Test_RouteMPLS_MixedBurst_KeepsOrderAndPerFamilyLookups verifies that a
 // mixed burst comes out in input order with exactly the routed frames wrapped.
 //
@@ -886,7 +1102,7 @@ func Test_RouteMPLS_OverlappingPrefixes_FirstRuleWins(t *testing.T) {
 // the results back in a second pass, so an unmatched or non-IP frame in the
 // middle must not shift which result the following frames consume.
 func Test_RouteMPLS_MixedBurst_KeepsOrderAndPerFamilyLookups(t *testing.T) {
-	harness := deployRules(t, []croutempls.Rule{
+	harness := deployRules(t, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(1)),
 		rule6("2001:db8::/32", tunnel6.nexthop(1)),
 	})
@@ -930,7 +1146,7 @@ func Test_RouteMPLS_MixedBurst_KeepsOrderAndPerFamilyLookups(t *testing.T) {
 // the handler sizes its per-family batches from the front length, so this
 // round pins the zero-length path that #2065 made safe.
 func Test_RouteMPLS_EmptyRound(t *testing.T) {
-	harness := deployRules(t, []croutempls.Rule{
+	harness := deployRules(t, []routemplsshm.Rule{
 		rule4("10.0.0.0/8", tunnel4.nexthop(1)),
 	})
 

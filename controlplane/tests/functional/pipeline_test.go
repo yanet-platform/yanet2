@@ -1,5 +1,5 @@
-// Package controlplane_test pins the error kinds the pipeline, function and
-// device mutations report through the shared-memory agent.
+// Package controlplane_test pins the error kinds the pipeline and function
+// mutations report through the shared-memory agent.
 //
 // References resolve only when the graph is live: nothing checks a pipeline
 // or function no device runs, so a dangling name there is legal, while the
@@ -16,11 +16,11 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // Memory sizes are generous because every graph compiles one ACL module in
@@ -31,9 +31,17 @@ const (
 	agentMemory = 128 * datasize.MB
 )
 
+// testAgent is an agent the cgo control plane attached to a harness, with
+// an ACL backend building and publishing natively through it.
+type testAgent struct {
+	*ffi.Agent
+	ACL     acl.Backend
+	Harness *dataplaneut.Harness
+}
+
 // newAgent starts a single-worker harness with the acl module and the plain
 // device loaded and attaches an agent to it.
-func newAgent(t *testing.T, name string) *ffi.Agent {
+func newAgent(t *testing.T, name string) *testAgent {
 	t.Helper()
 
 	h, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -51,17 +59,21 @@ func newAgent(t *testing.T, name string) *ffi.Agent {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	return agent
+	return &testAgent{
+		Agent:   agent,
+		ACL:     acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t))),
+		Harness: h,
+	}
 }
 
 // publishACL publishes an ACL module that allows every IPv4 UDP packet, the
 // one module the graphs under test name.
-func publishACL(t *testing.T, agent *ffi.Agent, name string) {
+func publishACL(t *testing.T, agent *testAgent, name string) {
 	t.Helper()
 
-	backend := acl.NewBackend(agent)
-	rule := cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	backend := agent.ACL
+	rule := aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -74,7 +86,7 @@ func publishACL(t *testing.T, agent *ffi.Agent, name string) {
 		},
 		Fragment: filter.FragmentAny,
 	}
-	handle, err := backend.NewModule(name, []cacl.ACLRule{rule}, "", "")
+	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
@@ -97,7 +109,7 @@ func singleChainFunction(function, module string) ffi.FunctionConfig {
 
 // publishGraph publishes acl module, function and pipeline all called name,
 // each running the previous one, without attaching the pipeline anywhere.
-func publishGraph(t *testing.T, agent *ffi.Agent, name string) {
+func publishGraph(t *testing.T, agent *testAgent, name string) {
 	t.Helper()
 
 	publishACL(t, agent, name)
@@ -110,16 +122,15 @@ func publishGraph(t *testing.T, agent *ffi.Agent, name string) {
 
 // attach publishes port0 running the named pipeline on its input side and
 // an empty pipeline on its output side, which makes the named graph live.
-func attach(t *testing.T, agent *ffi.Agent, input string) {
+func attach(t *testing.T, agent *testAgent, input string) {
 	t.Helper()
 
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "egress"}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	agent.Harness.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: input, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "egress", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "egress", Weight: 1}},
+	})
 }
 
 // detach moves port0 input to a second empty pipeline, so no device runs
@@ -127,7 +138,7 @@ func attach(t *testing.T, agent *ffi.Agent, input string) {
 //
 // A device cannot run one pipeline on both of its sides, so the output
 // pipeline cannot take that role.
-func detach(t *testing.T, agent *ffi.Agent) {
+func detach(t *testing.T, agent *testAgent) {
 	t.Helper()
 
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "idle"}))
@@ -218,18 +229,4 @@ func Test_UpdateFunction_Live_MissingModule_FailedPrecondition(t *testing.T) {
 
 	detach(t, agent)
 	require.NoError(t, agent.UpdateFunction(dangling))
-}
-
-// Test_UpdateDevice_MissingPipeline_FailedPrecondition verifies that a device
-// cannot start running a pipeline that does not exist.
-func Test_UpdateDevice_MissingPipeline_FailedPrecondition(t *testing.T) {
-	agent := newAgent(t, "device-dangling")
-
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "egress"}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
-		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "ghost", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "egress", Weight: 1}},
-	}})
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
 }

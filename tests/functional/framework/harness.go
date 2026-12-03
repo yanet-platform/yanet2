@@ -64,10 +64,7 @@ type DataplaneOptions struct {
 // opts.
 func DataplaneConfig(opts DataplaneOptions) string {
 	plugins := ""
-	// The cp_memory value includes the default modules' and devices'
-	// control-plane agents; the l3b agent claims another 64 MiB on top of
-	// the default set.
-	cpMemory := "240 MiB"
+	cpMemory := "448 MiB"
 	packetRecircLimit := ""
 	if opts.PacketRecircLimit != 0 {
 		packetRecircLimit = fmt.Sprintf(
@@ -82,7 +79,7 @@ func DataplaneConfig(opts DataplaneOptions) string {
 				plugins += "    - " + module + "\n"
 			}
 		}
-		cpMemory = "256 MiB"
+		cpMemory = "480 MiB"
 	}
 	if len(opts.Objects) > 0 {
 		plugins += "  objects:\n"
@@ -91,16 +88,24 @@ func DataplaneConfig(opts DataplaneOptions) string {
 		}
 	}
 
-	// The plugin-loading configuration fills the rest of the hugepage pool
-	// (dpdk 64 + dp 64 + cp 256 = 384 MiB) to leave room for a standalone
-	// module control plane's agent and the gateway's ephemeral agents.
+	// The cp_memory value fits a control-plane restart beside a running
+	// dataplane: 448 MiB by default.
+	//
+	// The default modules and devices attach at most 216 MiB of agents. An
+	// agent whose configuration a generation still holds keeps its arena
+	// until the configuration is republished, so a restarted control plane
+	// attaches its agents beside the old ones; the pool holds both sets
+	// with room for the generations. The plugin-loading configuration adds
+	// 32 MiB of headroom for a standalone module control plane's agent,
+	// alongside the ephemeral per-update agents the gateway's builtin
+	// function and pipeline services attach.
 	return `
 dataplane:
   storage: /dev/hugepages/yanet
-  dpdk_memory: 64
+  dpdk_memory: 128
   loglevel: trace
 ` + packetRecircLimit + plugins + `  instances:
-    - dp_memory: 64 MiB
+    - dp_memory: 96 MiB
       cp_memory: ` + cpMemory + `
       numa_id: 0
   devices:

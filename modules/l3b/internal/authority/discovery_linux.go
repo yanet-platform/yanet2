@@ -137,7 +137,8 @@ func (m *InstanceOwner) RecoverDiscoveredMove(epoch uint64) bool {
 		return false
 	}
 	// Admission is closed; borrow the owner's retained mapping under its serialized lifetime.
-	p := InstanceParticipant{state: &instanceParticipantState{view: s.native.view, profile: s.profile, backing: info}}
+	backingDev, backingIno := fileIdentity(info)
+	p := InstanceParticipant{state: &instanceParticipantState{view: s.native.view, profile: s.profile, backingDev: backingDev, backingIno: backingIno}}
 	var f SessionFront
 	f.ref = d.front
 	f.pair.refs[1] = d.vs

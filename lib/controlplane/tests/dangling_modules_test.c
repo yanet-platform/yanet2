@@ -19,9 +19,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_module.h"
 #include "lib/controlplane/config/zone.h"
-
-#include "modules/decap/api/controlplane.h"
-#include "modules/forward/api/controlplane.h"
+#include "lib/controlplane/tests/bare_module.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -50,8 +48,8 @@ test_unregistered_free_destroys(struct yanet_shm *shm) {
 
 	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
 	TEST_ASSERT(
 		block_allocator_free_size(&agent->block_allocator) < baseline,
 		"constructing the module must consume arena memory"
@@ -59,7 +57,7 @@ test_unregistered_free_destroys(struct yanet_shm *shm) {
 
 	yanet_error *free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"freeing a never-registered module must destroy it"
 	);
 	TEST_ASSERT_EQUAL(
@@ -86,8 +84,8 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
 
 	// Simulate a live generation holding decap0: a registry reference,
 	// exactly like an install would take.
@@ -105,8 +103,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		decap_module_config_free(decap0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_module_free(decap0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced module must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
@@ -120,7 +117,7 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	cp_module_registry_fini(&reg);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"freeing a dangling module after its last generation retired "
 		"must destroy it"
 	);
@@ -134,10 +131,10 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// Two module types share one agent — as decap and forward do here, and as
-// acl and fwstate do in production. After the shared generation retires,
-// each type's owner destroys its own module without any knowledge of the
-// other type, and each destruction returns only that module's memory.
+// Two module types share one agent — as bare decap and dscp modules do
+// here, and as acl and fwstate do in production. After the shared generation
+// retires, each type's owner destroys its own module without any knowledge of
+// the other type, and each destruction returns only that module's memory.
 static int
 test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -147,11 +144,10 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_module *decap0 = decap_module_config_new(agent, "d0", &err);
-	TEST_ASSERT_NOT_NULL(decap0, "decap_module_config_new failed");
-	struct cp_module *forward0 =
-		forward_module_config_init(agent, "f0", &err);
-	TEST_ASSERT_NOT_NULL(forward0, "forward_module_config_init failed");
+	struct cp_module *decap0 = bare_module_new(agent, "decap", "d0", &err);
+	TEST_ASSERT_NOT_NULL(decap0, "building the decap module failed");
+	struct cp_module *dscp0 = bare_module_new(agent, "dscp", "s0", &err);
+	TEST_ASSERT_NOT_NULL(dscp0, "building the dscp module failed");
 
 	struct cp_module_registry reg;
 	TEST_ASSERT_SUCCESS(
@@ -165,48 +161,42 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 		"cp_module_registry_upsert(decap) failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		cp_module_registry_upsert(
-			&reg, "forward", "f0", forward0, &err
-		),
-		"cp_module_registry_upsert(forward) failed"
+		cp_module_registry_upsert(&reg, "dscp", "s0", dscp0, &err),
+		"cp_module_registry_upsert(dscp) failed"
 	);
 
 	// Both frees are refused while the generation holds the modules.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		decap_module_config_free(decap0, &free_err) == -1 &&
-			errno == EAGAIN,
+		bare_module_free(decap0, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced decap must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
 	free_err = NULL;
 	TEST_ASSERT(
-		forward_module_config_free(forward0, &free_err) == -1 &&
-			errno == EAGAIN,
-		"freeing a generation-referenced forward must fail with EAGAIN"
+		bare_module_free(dscp0, &free_err) == -1 && errno == EAGAIN,
+		"freeing a generation-referenced dscp must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);
 
-	// Retire the generation; the forward owner destroys its module only.
+	// Retire the generation; the dscp owner destroys its module only.
 	cp_module_registry_fini(&reg);
-	size_t after_forward =
-		block_allocator_free_size(&agent->block_allocator);
+	size_t after_dscp = block_allocator_free_size(&agent->block_allocator);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		forward_module_config_free(forward0, &free_err),
-		"forward's owner must destroy its dangling module"
+		bare_module_free(dscp0, &free_err),
+		"dscp's owner must destroy its dangling module"
 	);
 	TEST_ASSERT(
-		block_allocator_free_size(&agent->block_allocator) >
-			after_forward,
-		"destroying the forward module must return its memory"
+		block_allocator_free_size(&agent->block_allocator) > after_dscp,
+		"destroying the dscp module must return its memory"
 	);
 
 	// decap0 is still intact: its owner has not asked to destroy it, and
-	// nothing the forward owner did may touch it.
+	// nothing the dscp owner did may touch it.
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		decap_module_config_free(decap0, &free_err),
+		bare_module_free(decap0, &free_err),
 		"decap's owner must still be able to destroy its module"
 	);
 
@@ -218,7 +208,7 @@ int
 main(void) {
 	log_enable_name("debug");
 
-	const char *mods_to_load[] = {"decap", "forward"};
+	const char *mods_to_load[] = {"decap", "dscp"};
 
 	struct dataplane_ut_config cfg = {
 		.cp_memory = 1u << 24,

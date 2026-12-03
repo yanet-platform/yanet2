@@ -17,7 +17,7 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/reclaim.h"
 #include "lib/controlplane/config/zone.h"
-#include "modules/decap/api/controlplane.h"
+#include "lib/controlplane/tests/bare_module.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
@@ -113,7 +113,7 @@ run_superseded_refusal_test(struct yanet_shm *shm) {
 
 	// A module created through agent A must be refused the same way,
 	// leaving the published generation untouched.
-	struct cp_module *mod_a = decap_module_config_new(agent_a, "m0", &err);
+	struct cp_module *mod_a = bare_module_new(agent_a, "decap", "m0", &err);
 	TEST_ASSERT_NOT_NULL(mod_a, "module config new failed for agent A");
 	struct cp_module *mods_a[] = {mod_a};
 

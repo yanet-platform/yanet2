@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
 // PrepareWorker enables real execution-context publication without packet I/O.
@@ -27,6 +28,23 @@ func PrepareWorker(memory *ffi.SharedMemory) error {
 // FreeWorker releases the idle worker after backend and ring teardown.
 func FreeWorker(memory *ffi.SharedMemory) {
 	C.pdump_test_free_worker((*C.struct_yanet_shm)(memory.AsRawPtr()))
+}
+
+// Storage returns the memory of the storage as the cgo control plane maps
+// it, for the native control plane to attach through the same mapping.
+func Storage(memory *ffi.SharedMemory) []byte {
+	var size C.size_t
+	base := C.pdump_test_storage((*C.struct_yanet_shm)(memory.AsRawPtr()), &size)
+	return unsafe.Slice((*byte)(base), int(size))
+}
+
+// Deliver hands a generation the native control plane published to the
+// idle worker.
+//
+// It runs the commit handlers, as the publication of a dataplane without
+// workers of its own does.
+func Deliver(dp *layout.DpConfig, gen *layout.CpConfigGen) {
+	C.pdump_test_deliver((*C.struct_dp_config)(unsafe.Pointer(dp)), (*C.struct_cp_config_gen)(unsafe.Pointer(gen)))
 }
 
 // SetWorkerTime publishes a deterministic timestamp for the idle worker.

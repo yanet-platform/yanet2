@@ -2,13 +2,59 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#include "modules/dscp/api/controlplane.h"
 #include "modules/dscp/dataplane/config.h"
 #include "modules/dscp/dataplane/dataplane.h"
 
+#include "common/lpm.h"
 #include "lib/fuzzing/fuzzing.h"
 
 static struct fuzzing_params fuzz_params = {0};
+
+// Prepares the four empty prefix trees of a configuration under the
+// memory context, in the dataplane's order and names.
+//
+// A tree that cannot be prepared frees the trees before it.
+static int
+dscp_fuzz_trees_init(
+	struct dscp_module_config *config, struct memory_context *memory_context
+) {
+	if (lpm_init(&config->source_lpm_v4, memory_context, "source_lpm_v4")) {
+		return -1;
+	}
+	if (lpm_init(&config->source_lpm_v6, memory_context, "source_lpm_v6")) {
+		lpm_free(&config->source_lpm_v4);
+		return -1;
+	}
+	if (lpm_init(
+		    &config->destination_lpm_v4,
+		    memory_context,
+		    "destination_lpm_v4"
+	    )) {
+		lpm_free(&config->source_lpm_v6);
+		lpm_free(&config->source_lpm_v4);
+		return -1;
+	}
+	if (lpm_init(
+		    &config->destination_lpm_v6,
+		    memory_context,
+		    "destination_lpm_v6"
+	    )) {
+		lpm_free(&config->destination_lpm_v4);
+		lpm_free(&config->source_lpm_v6);
+		lpm_free(&config->source_lpm_v4);
+		return -1;
+	}
+	return 0;
+}
+
+// Frees the four prefix trees of a configuration.
+static void
+dscp_fuzz_trees_fini(struct dscp_module_config *config) {
+	lpm_free(&config->source_lpm_v4);
+	lpm_free(&config->source_lpm_v6);
+	lpm_free(&config->destination_lpm_v4);
+	lpm_free(&config->destination_lpm_v6);
+}
 
 static int
 dscp_test_config(struct cp_module **cp_module) {
@@ -36,60 +82,56 @@ dscp_test_config(struct cp_module **cp_module) {
 
 	struct memory_context *memory_context =
 		&config->cp_module.entity.memory_context;
-	if (dscp_module_config_data_init(config, memory_context)) {
+	if (dscp_fuzz_trees_init(config, memory_context)) {
 		goto error_config;
 	}
 
-	int rc = dscp_module_config_add_source_prefix_v4(
-		&config->cp_module,
-		(uint8_t[4]){0},
-		(uint8_t[4]){0x7f, 0xff, 0xff, 0xff}
-	);
-	if (rc != 0) {
+	// Sources 0.0.0.0/1 and ::/1.
+	if (lpm_insert(
+		    &config->source_lpm_v4,
+		    4,
+		    (uint8_t[4]){0},
+		    (uint8_t[4]){0x7f, 0xff, 0xff, 0xff},
+		    1
+	    ) ||
+	    lpm_insert(
+		    &config->source_lpm_v6,
+		    16,
+		    (uint8_t[16]){0},
+		    (uint8_t[16]){0x7f, [1 ... 15] = 0xff},
+		    1
+	    )) {
 		goto error_data;
 	}
-	rc = dscp_module_config_add_source_prefix_v6(
-		&config->cp_module,
-		(uint8_t[16]){0},
-		(uint8_t[16]){0x7f, [1 ... 15] = 0xff}
-	);
-	if (rc != 0) {
-		goto error_data;
-	}
+	config->has_source_prefixes = 1;
 
-	// 127.0.0.0/24
-	rc = dscp_module_config_add_destination_prefix_v4(
-		&config->cp_module,
-		(uint8_t[4]){127, 0, 0, 0},
-		(uint8_t[4]){127, 0, 0, 0xff}
-	);
-	if (rc != 0) {
+	// Destinations 127.0.0.0/24 and fe80::/96.
+	if (lpm_insert(
+		    &config->destination_lpm_v4,
+		    4,
+		    (uint8_t[4]){127, 0, 0, 0},
+		    (uint8_t[4]){127, 0, 0, 0xff},
+		    1
+	    ) ||
+	    lpm_insert(
+		    &config->destination_lpm_v6,
+		    16,
+		    (uint8_t[16]){0xfe, 0x80},
+		    (uint8_t[16]){0xfe, 0x80, [12 ... 15] = 0xff},
+		    1
+	    )) {
 		goto error_data;
 	}
-	// fe80::0/96
-	rc = dscp_module_config_add_destination_prefix_v6(
-		&config->cp_module,
-		(uint8_t[16]){0xfe, 0x80, [15] = 0},
-		(uint8_t[16]
-		){0xfe, 0x80, [12] = 0xff, [13] = 0xff, [14] = 0xff, [15] = 0xff
-		}
-	);
-	if (rc != 0) {
-		goto error_data;
-	}
+	config->has_destination_prefixes = 1;
 
-	rc = dscp_module_config_set_dscp_marking(
-		&config->cp_module, DSCP_MARK_DEFAULT, 46
-	);
-	if (rc != 0) {
-		goto error_data;
-	}
+	config->dscp.flag = DSCP_MARK_DEFAULT;
+	config->dscp.mark = 46;
 
 	*cp_module = (struct cp_module *)config;
 	return 0;
 
 error_data:
-	dscp_module_config_data_fini(config);
+	dscp_fuzz_trees_fini(config);
 
 error_config:
 	memory_bfree(

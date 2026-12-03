@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
@@ -15,10 +19,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 )
 
@@ -40,7 +49,7 @@ type recordingBackend struct {
 
 func (m *recordingBackend) Delete(name string) error {
 	if !m.running[name] {
-		return ffi.ErrNotFound
+		return cerrors.NotFound
 	}
 	m.deletedNames = append(m.deletedNames, name)
 	if m.deleteErr != nil {
@@ -343,7 +352,7 @@ func Test_TrafgenService_RefusedWrite(t *testing.T) {
 	}{
 		{
 			name: "unresolved pipeline",
-			err:  fmt.Errorf("pipeline 'p0' not found in device entry: %w", ffi.ErrFailedPrecondition),
+			err:  fmt.Errorf("pipeline 'p0' not found in device entry: %w", cerrors.FailedPrecondition),
 			code: codes.FailedPrecondition,
 		},
 		{
@@ -408,11 +417,201 @@ func Test_TrafgenService_DeleteDevice_RefusedDeleteKeepsConfig(t *testing.T) {
 	_, err := svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "trafgen0"})
 	require.NoError(t, err)
 
-	backend.deleteErr = ffi.ErrFailedPrecondition
+	backend.deleteErr = cerrors.FailedPrecondition
 	err = svc.DeleteDevice("trafgen0")
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	require.ErrorIs(t, err, cerrors.FailedPrecondition)
 
 	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"trafgen0"}, list.Configs)
+}
+
+// udpFrame returns an Ethernet frame of an IPv4 UDP datagram to the port,
+// which the dataplane parses.
+func udpFrame(t *testing.T, port layers.UDPPort) []byte {
+	t.Helper()
+	ip := &layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    net.IPv4(192, 0, 2, 1),
+		DstIP:    net.IPv4(198, 51, 100, 1),
+	}
+	udp := &layers.UDP{SrcPort: 12345, DstPort: port}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(ip))
+	return xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		ip,
+		udp,
+		gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)),
+	).Data()
+}
+
+// Test_TrafgenService_DataplaneEmitsUploadedFrames verifies that a
+// generator the service publishes to the dataplane, with uploaded frames,
+// a rate and an input pipeline set by separate calls, replays the frames
+// in order into that pipeline at the rate.
+//
+// The first round anchors the pacing and emits nothing; two milliseconds
+// later the bucket of a 1000 pps generator on one worker pays for two
+// frames, which the empty input pipeline counts and drops.
+func Test_TrafgenService_DataplaneEmitsUploadedFrames(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(32 * datasize.MB),
+		DeviceTypes: []string{"trafgen"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "trafgen", uint64(4*datasize.MB))
+	require.NoError(t, err)
+	err = cpconfig.UpdatePipelines(
+		dataplane.Instance(),
+		[]cpconfig.PipelineConfig{{Name: "in"}, {Name: "out"}},
+		cpconfig.WithDelivery(dataplane.Deliver),
+	)
+	require.NoError(t, err)
+	svc := NewTrafgenService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+	ctx := t.Context()
+	frames := [][]byte{udpFrame(t, 9), udpFrame(t, 7)}
+
+	_, err = svc.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: "gen0", Pcap: buildPcap(t, frames)})
+	require.NoError(t, err)
+	_, err = svc.SetRate(ctx, &trafgenpb.SetRateRequest{Name: "gen0", RatePps: 1000})
+	require.NoError(t, err)
+	_, err = svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{
+		Name: "gen0",
+		Device: &commonpb.Device{
+			Input:  []*commonpb.DevicePipeline{{Name: "in", Weight: 1}},
+			Output: []*commonpb.DevicePipeline{{Name: "out", Weight: 1}},
+		},
+	})
+	require.NoError(t, err)
+
+	start := time.Unix(1_700_000_000, 0)
+	require.NoError(t, dataplane.SetTime(start))
+	anchored, err := dataplane.Round(0, 0)
+	require.NoError(t, err)
+	require.NoError(t, dataplane.SetTime(start.Add(2*time.Millisecond)))
+	replayed, err := dataplane.Round(0, 0)
+	require.NoError(t, err)
+
+	require.Empty(t, anchored.Output)
+	require.Empty(t, anchored.Drop)
+	require.Empty(t, replayed.Output)
+	require.Equal(t, frames, replayed.Drop)
+	pinned, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	groups, err := pinned.Counters([]zone.CounterTag{
+		{Key: "device", Value: "gen0"},
+		{Key: "pipeline", Value: "in"},
+		{Key: "kind", Value: "pipeline"},
+	})
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	input := groups[0].Counters[slices.IndexFunc(groups[0].Counters, func(counter zone.Counter) bool {
+		return counter.Name == "input"
+	})]
+	require.Equal(t, uint64(len(frames)), input.Values[0][0], "the frames enter the input pipeline")
+}
+
+// Test_TrafgenService_ReportsRefusalStatuses verifies that a write the
+// real backend refuses reports the status of the refusal's kind and
+// publishes nothing.
+//
+// An over-long name and a weight past the bound report an invalid
+// argument, a pipeline no generation holds a failed precondition and
+// frames past the agent's memory exhausted resources.
+func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
+	large := make([][]byte, 4)
+	for idx := range large {
+		large[idx] = append(udpFrame(t, 9), bytes.Repeat([]byte{0xcd}, 60000)...)
+	}
+
+	cases := []struct {
+		name string
+		call func(t *testing.T, service *TrafgenService, device string) error
+		// device is the name written under.
+		device string
+		code   codes.Code
+	}{
+		{
+			name:   "over-long name",
+			device: strings.Repeat("g", 128),
+			call: func(t *testing.T, service *TrafgenService, device string) error {
+				_, err := service.SetRate(t.Context(), &trafgenpb.SetRateRequest{Name: device, RatePps: 1000})
+				return err
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:   "weight past the bound",
+			device: "gen0",
+			call: func(t *testing.T, service *TrafgenService, device string) error {
+				_, err := service.UpdateDevice(t.Context(), &trafgenpb.UpdateDeviceRequest{
+					Name:   device,
+					Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "in", Weight: 65536}}},
+				})
+				return err
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:   "missing pipeline",
+			device: "gen0",
+			call: func(t *testing.T, service *TrafgenService, device string) error {
+				_, err := service.UpdateDevice(t.Context(), &trafgenpb.UpdateDeviceRequest{
+					Name:   device,
+					Device: &commonpb.Device{Input: []*commonpb.DevicePipeline{{Name: "absent", Weight: 1}}},
+				})
+				return err
+			},
+			code: codes.FailedPrecondition,
+		},
+		{
+			name:   "agent memory exhausted",
+			device: "gen0",
+			call: func(t *testing.T, service *TrafgenService, device string) error {
+				_, err := service.UploadPcap(t.Context(), &trafgenpb.UploadPcapRequest{Name: device, Pcap: buildPcap(t, large)})
+				return err
+			},
+			code: codes.ResourceExhausted,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				CPMemory:    uint64(32 * datasize.MB),
+				DeviceTypes: []string{"trafgen"},
+			})
+			owner, err := agent.Attach(dataplane.Instance(), "trafgen", uint64(128*datasize.KB))
+			require.NoError(t, err)
+			service := NewTrafgenService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+
+			err = tc.call(t, service, tc.device)
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			_, err = service.ShowConfig(t.Context(), &trafgenpb.ShowConfigRequest{Name: tc.device})
+			require.Equal(t, codes.NotFound, status.Code(err), "a refused write publishes nothing")
+		})
+	}
+}
+
+// Test_Backend_Update_ReportsRefusedFramesAsInvalid verifies that a frame
+// longer than the dataplane replays, which the real backend refuses,
+// reports an invalid argument.
+//
+// The service refuses such a frame when it parses the capture, so only a
+// direct update reaches the backend's refusal.
+func Test_Backend_Update_ReportsRefusedFramesAsInvalid(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{DeviceTypes: []string{"trafgen"}})
+	owner, err := agent.Attach(dataplane.Instance(), "trafgen", uint64(4*datasize.MB))
+	require.NoError(t, err)
+	backend := NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver))
+
+	_, err = backend.Update("gen0", &DeviceState{Packets: [][]byte{make([]byte, maxFrameLen+1)}})
+
+	require.Equal(t, codes.InvalidArgument, status.Code(crud.PublishError("gen0", err)), "error: %v", err)
 }

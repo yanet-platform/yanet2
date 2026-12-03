@@ -674,7 +674,7 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 			*adoption=(struct l3b_allocation_ref){blocks[adoption_index].offset,adoption_id};
 			*adoption_cell=(struct l3b_pool_claim){*adoption,owner,policy.operation};
 			struct l3b_instance_claim_attempt adoption_attempt={.block=adoption_index,.cell=adoption_index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=*adoption};
-			struct l3b_adoption_extent *adoption_extent=l3b_instance_claim_block(v,p,pool,&adoption_attempt);if(!adoption_extent)goto release;
+			struct l3b_adoption_extent *adoption_extent=(void*)l3b_instance_claim_block(v,p,pool,&adoption_attempt);if(!adoption_extent)goto release;
 			adoption_extent->format=L3B_ADOPTION_FORMAT;adoption_extent->roster=roster;adoption_extent->vs=refs[1];
 			memset(adoption_extent->receipts,0,roster.count*sizeof(uint64_t));
 			const size_t successor_index=9;uint64_t successor_token=l3b_instance_claim_location(p,slot,successor_index);
@@ -692,7 +692,7 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 			*counters=(struct l3b_allocation_ref){blocks[index].offset,counter_id};
 			*cell=(struct l3b_pool_claim){*counters,owner,policy.operation};
 			struct l3b_instance_claim_attempt a={.block=index,.cell=index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=*counters};
-			counter=l3b_instance_claim_block(v,p,pool,&a);if(!counter)goto release;
+			counter=(void*)l3b_instance_claim_block(v,p,pool,&a);if(!counter)goto release;
 			counter->format=L3B_COUNTER_EXTENT_FORMAT;counter->accumulation_id=counter_id;counter->vs=refs[1];counter->policy=policy.allocation;counter->roster=roster;
 			counter->words_per_worker=program.counter_words_per_worker;
 			counter->binding_count=((const struct policy_record*)payload)->tag==UINT32_C(0x50544c33)?((const struct native_policy_arena*)payload)->rule_count:0;

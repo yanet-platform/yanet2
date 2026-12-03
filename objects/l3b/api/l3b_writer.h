@@ -27,6 +27,20 @@
 #define L3B_WRITER_ARENA_BLOCK 12u
 #define L3B_WRITER_DOMAIN_FORMAT_V1 UINT32_C(0x5752444d)
 #define L3B_PERMIT_REGISTRY_FORMAT_V1 UINT32_C(0x5045524d)
+#define L3B_TARGET_HEAD_FORMAT_V1 UINT32_C(0x54484731)
+#define L3B_HEALTH_CONTROL_FORMAT_V1 UINT32_C(0x48435431)
+#define L3B_HEALTH_RECORD_FORMAT_V1 UINT32_C(0x48524331)
+
+/* The health control header carries its own operation identity so a reader can
+ * tell it from a journal slot without a separate offset table. */
+#define L3B_BLOCK12_HEALTH_OPERATION UINT64_C(0x42483132)
+
+/* The five provisioned health arrays. */
+#define L3B_HEALTH_ASSIGNMENT UINT64_C(1)
+#define L3B_HEALTH_STREAM UINT64_C(2)
+#define L3B_HEALTH_CHECKER UINT64_C(3)
+#define L3B_HEALTH_OUTCOME UINT64_C(4)
+#define L3B_HEALTH_OBLIGATION UINT64_C(5)
 
 /* 16384 is a cap, not a startup minimum. */
 #define L3B_PERMIT_LIMIT 16384u
@@ -97,6 +111,70 @@ struct l3b_permit_registry_v1 {
 	uint64_t consumed_absence_end;
 };
 
+/* One stable, incarnation-bound ModuleConfig execution-target head.
+ *
+ * The slot identity never changes inside an epoch; update preserves it and
+ * delete tombstones it. The publication sequence is even when stable. */
+struct l3b_target_head_v1 {
+	struct l3b_arena_record record;
+	uint64_t slot_identity;
+	uint64_t module_config_incarnation;
+	uint64_t sequence;
+	uint64_t state;
+	struct l3b_allocation_ref target;
+};
+
+enum {
+	L3B_TARGET_HEAD_UNUSED = 0,
+	L3B_TARGET_HEAD_ACTIVE = 1,
+	L3B_TARGET_HEAD_TOMBSTONED = 2,
+};
+
+/* One bounded health record: assignment, stream, checker history, outcome or
+ * disable obligation. The kind is carried by `record.operation`; every array
+ * shares the sealed record size so the layout stays one canonical computation.
+ */
+struct l3b_health_record_v1 {
+	struct l3b_arena_record record;
+	uint64_t activation;
+	uint64_t sequence;
+	uint64_t subject;
+	uint64_t state;
+	uint64_t deadline_ms;
+	struct l3b_allocation_ref parent;
+};
+
+/* Block-12 health control: the configured capacities and the exact offsets of
+ * the five fixed arrays. No array is addressed by a hand-computed literal. */
+struct l3b_health_control_v1 {
+	struct l3b_arena_record record;
+	uint64_t total_bytes;
+	uint64_t record_bytes;
+	uint64_t assignments_offset;
+	uint64_t assignments_capacity;
+	uint64_t streams_offset;
+	uint64_t streams_capacity;
+	uint64_t checkers_offset;
+	uint64_t checkers_capacity;
+	uint64_t outcomes_offset;
+	uint64_t outcomes_capacity;
+	uint64_t obligations_offset;
+	uint64_t obligations_capacity;
+};
+
+/* The restart-scoped capacities of block 12. One value per provisioned array;
+ * they cannot change on reopen. */
+struct l3b_block12_capacity {
+	uint64_t permit_capacity;
+	uint64_t mutation_slots;
+	uint64_t target_heads;
+	uint64_t health_assignments;
+	uint64_t health_streams;
+	uint64_t health_checkers;
+	uint64_t health_outcomes;
+	uint64_t health_obligations;
+};
+
 struct l3b_writer_domain_v1 {
 	struct l3b_arena_record record;
 	uint64_t epoch;
@@ -106,37 +184,75 @@ struct l3b_writer_domain_v1 {
 	struct l3b_allocation_ref accepted_root;
 	uint64_t permit_capacity;
 	uint64_t mutation_slots;
+	uint64_t target_heads;
+	uint64_t health_assignments;
+	uint64_t health_streams;
+	uint64_t health_checkers;
+	uint64_t health_outcomes;
+	uint64_t health_obligations;
 	uint64_t permit_offset;
 	uint64_t mutation_offset;
+	uint64_t target_heads_offset;
+	uint64_t health_offset;
 };
 
 _Static_assert(sizeof(struct l3b_permit_grant_v1) == 176, "permit grant size");
 _Static_assert(
-	sizeof(struct l3b_writer_domain_v1) == 112, "writer domain size"
+	sizeof(struct l3b_writer_domain_v1) == 176, "writer domain size"
 );
 _Static_assert(
-	offsetof(struct l3b_writer_domain_v1, permit_offset) == 96,
+	offsetof(struct l3b_writer_domain_v1, permit_offset) == 144,
 	"writer domain permit offset position"
+);
+_Static_assert(sizeof(struct l3b_target_head_v1) == 80, "target head size");
+_Static_assert(sizeof(struct l3b_health_record_v1) == 88, "health record size");
+_Static_assert(
+	sizeof(struct l3b_health_control_v1) == 128, "health control size"
 );
 
 struct l3b_writer_layout {
 	uint64_t registry_bytes;
 	uint64_t grants_bytes;
 	uint64_t mutation_offset;
+	uint64_t target_heads_offset;
+	uint64_t health_offset;
 	uint64_t total_bytes;
 };
 
-/* Compute the exact sealed block-12 layout. */
+/* Checked aligned extent: refuse an unrepresentable offset or total. */
 static inline bool
-l3b_writer_layout(
-	uint64_t permit_capacity,
-	uint64_t mutation_slots,
-	struct l3b_writer_layout *layout
+l3b_block12_extent(
+	uint64_t base, uint64_t count, uint64_t record_bytes, uint64_t *end
 ) {
-	if (layout == NULL || permit_capacity == 0 ||
-	    permit_capacity > L3B_PERMIT_LIMIT || mutation_slots == 0) {
+	if (record_bytes != 0 && count > (UINT64_MAX - base) / record_bytes) {
 		return false;
 	}
+
+	*end = base + count * record_bytes;
+
+	return true;
+}
+
+/* Compute the exact sealed block-12 layout.
+ *
+ * This is the only place block 12 is sized: role arena header, writer domain,
+ * provisioned permit registry, the fixed mutation journal, the
+ * incarnation-bound target heads and the health control header with its five
+ * fixed arrays. Every capacity is restart-scoped, so nothing is provisioned
+ * outside the computed total and no array can be appended behind the journal.
+ */
+static inline bool
+l3b_writer_layout(
+	const struct l3b_block12_capacity *capacity,
+	struct l3b_writer_layout *layout
+) {
+	if (capacity == NULL || layout == NULL ||
+	    capacity->permit_capacity == 0 ||
+	    capacity->permit_capacity > L3B_PERMIT_LIMIT ||
+	    capacity->mutation_slots == 0) {
+		return false;
+	}
+	const uint64_t alignment = L3B_ROLE_ARENA_ALIGNMENT;
 	const uint64_t registry_offset = sizeof(struct l3b_role_arena) +
 					 sizeof(struct l3b_writer_domain_v1);
 	const uint64_t registry_bytes = sizeof(struct l3b_permit_registry_v1);
@@ -144,26 +260,92 @@ l3b_writer_layout(
 		return false;
 	}
 	const uint64_t grants_offset = registry_offset + registry_bytes;
-	if (permit_capacity >
-	    (UINT64_MAX - grants_offset) / sizeof(struct l3b_permit_grant_v1)) {
+	const uint64_t grants_bytes =
+		capacity->permit_capacity * sizeof(struct l3b_permit_grant_v1);
+	uint64_t grants_end;
+	if (!l3b_block12_extent(
+		    grants_offset,
+		    capacity->permit_capacity,
+		    sizeof(struct l3b_permit_grant_v1),
+		    &grants_end
+	    )) {
 		return false;
 	}
-	const uint64_t grants_bytes =
-		permit_capacity * sizeof(struct l3b_permit_grant_v1);
-	const uint64_t grants_end = grants_offset + grants_bytes;
-	const uint64_t alignment = L3B_ROLE_ARENA_ALIGNMENT;
 	if (grants_end > UINT64_MAX - (alignment - 1)) {
 		return false;
 	}
 	const uint64_t mutation_offset =
 		(grants_end + alignment - 1) / alignment * alignment;
-	if (mutation_slots >
-	    (UINT64_MAX - mutation_offset) / L3B_MUTATION_SLOT_BYTES) {
+	uint64_t mutation_end;
+	if (!l3b_block12_extent(
+		    mutation_offset,
+		    capacity->mutation_slots,
+		    L3B_MUTATION_SLOT_BYTES,
+		    &mutation_end
+	    )) {
 		return false;
 	}
-	const uint64_t total_bytes =
-		mutation_offset + mutation_slots * L3B_MUTATION_SLOT_BYTES;
-	if (total_bytes > UINT32_MAX) {
+	if (mutation_end > UINT64_MAX - (alignment - 1)) {
+		return false;
+	}
+	const uint64_t target_heads_offset =
+		(mutation_end + alignment - 1) / alignment * alignment;
+	uint64_t target_heads_end;
+	if (!l3b_block12_extent(
+		    target_heads_offset,
+		    capacity->target_heads,
+		    sizeof(struct l3b_target_head_v1),
+		    &target_heads_end
+	    )) {
+		return false;
+	}
+	if (target_heads_end > UINT64_MAX - (alignment - 1)) {
+		return false;
+	}
+	const uint64_t health_offset =
+		(target_heads_end + alignment - 1) / alignment * alignment;
+	const uint64_t record_bytes = sizeof(struct l3b_health_record_v1);
+	uint64_t assignments_end;
+	uint64_t streams_end;
+	uint64_t checkers_end;
+	uint64_t outcomes_end;
+	uint64_t obligations_end;
+	if (!l3b_block12_extent(
+		    health_offset + sizeof(struct l3b_health_control_v1),
+		    capacity->health_assignments,
+		    record_bytes,
+		    &assignments_end
+	    ) ||
+	    !l3b_block12_extent(
+		    assignments_end,
+		    capacity->health_streams,
+		    record_bytes,
+		    &streams_end
+	    ) ||
+	    !l3b_block12_extent(
+		    streams_end,
+		    capacity->health_checkers,
+		    record_bytes,
+		    &checkers_end
+	    ) ||
+	    !l3b_block12_extent(
+		    checkers_end,
+		    capacity->health_outcomes,
+		    record_bytes,
+		    &outcomes_end
+	    ) ||
+	    !l3b_block12_extent(
+		    outcomes_end,
+		    capacity->health_obligations,
+		    record_bytes,
+		    &obligations_end
+	    )) {
+		return false;
+	}
+	if (health_offset > UINT64_MAX - sizeof(struct l3b_health_control_v1)) {
+		return false;
+	}
+	if (obligations_end > UINT32_MAX) {
 		return false;
 	}
 
@@ -171,7 +353,9 @@ l3b_writer_layout(
 		.registry_bytes = registry_bytes,
 		.grants_bytes = grants_bytes,
 		.mutation_offset = mutation_offset,
-		.total_bytes = total_bytes,
+		.target_heads_offset = target_heads_offset,
+		.health_offset = health_offset,
+		.total_bytes = obligations_end,
 	};
 
 	return true;
@@ -179,36 +363,61 @@ l3b_writer_layout(
 
 /* Return the exact arena size, or zero for invalid capacities. */
 static inline uint64_t
-l3b_writer_arena_bytes(uint64_t permit_capacity, uint64_t mutation_slots) {
+l3b_writer_arena_bytes(const struct l3b_block12_capacity *capacity) {
 	struct l3b_writer_layout layout;
-	if (!l3b_writer_layout(permit_capacity, mutation_slots, &layout)) {
+	if (!l3b_writer_layout(capacity, &layout)) {
 		return 0;
 	}
 
 	return layout.total_bytes;
 }
 
-/* Resolve the writer domain of an initialized block-12 role arena. */
+/* Rebuild the capacity block a resolved domain was provisioned from. */
+static inline void
+l3b_block12_capacity_of(
+	const struct l3b_writer_domain_v1 *domain,
+	struct l3b_block12_capacity *capacity
+) {
+	*capacity = (struct l3b_block12_capacity){
+		.permit_capacity = domain->permit_capacity,
+		.mutation_slots = domain->mutation_slots,
+		.target_heads = domain->target_heads,
+		.health_assignments = domain->health_assignments,
+		.health_streams = domain->health_streams,
+		.health_checkers = domain->health_checkers,
+		.health_outcomes = domain->health_outcomes,
+		.health_obligations = domain->health_obligations,
+	};
+}
+
+/* Resolve the writer domain of an initialized block-12 role arena.
+ *
+ * The arena is accepted only when its append cursor is the exact recomputed
+ * total: a layout that provisioned a different number of journal slots, target
+ * heads or health arrays is refused rather than read shifted. */
 static inline struct l3b_writer_domain_v1 *
 l3b_writer_domain(const struct l3b_role_arena *arena) {
 	if (arena == NULL || arena->format != L3B_WRITER_ARENA_FORMAT ||
 	    arena->role != L3B_WRITER_ARENA_ROLE ||
-	    arena->append_offset <
-		    sizeof(struct l3b_role_arena) +
-			    sizeof(struct l3b_writer_domain_v1) ||
+	    arena->append_offset < sizeof(struct l3b_role_arena
+				   ) + sizeof(struct l3b_writer_domain_v1) ||
 	    arena->append_offset > arena->bytes) {
 		return NULL;
 	}
 	struct l3b_writer_domain_v1 *domain =
 		(void *)((char *)arena + sizeof(struct l3b_role_arena));
-	struct l3b_writer_layout layout;
 	if (domain->record.format != L3B_WRITER_DOMAIN_FORMAT_V1 ||
 	    domain->record.bytes != sizeof(*domain) ||
-	    domain->permit_offset != sizeof(struct l3b_role_arena) ||
-	    !l3b_writer_layout(
-		    domain->permit_capacity, domain->mutation_slots, &layout
-	    ) ||
+	    domain->permit_offset != sizeof(struct l3b_role_arena)) {
+		return NULL;
+	}
+	struct l3b_block12_capacity capacity;
+	l3b_block12_capacity_of(domain, &capacity);
+	struct l3b_writer_layout layout;
+	if (!l3b_writer_layout(&capacity, &layout) ||
 	    domain->mutation_offset != layout.mutation_offset ||
+	    domain->target_heads_offset != layout.target_heads_offset ||
+	    domain->health_offset != layout.health_offset ||
 	    arena->append_offset != layout.total_bytes ||
 	    layout.total_bytes > arena->bytes) {
 		return NULL;
@@ -223,15 +432,14 @@ l3b_writer_domain_init(
 	struct l3b_role_arena *arena,
 	uint64_t epoch,
 	uint64_t owner_incarnation,
-	uint64_t permit_capacity,
-	uint64_t mutation_slots
+	const struct l3b_block12_capacity *capacity
 ) {
 	struct l3b_writer_layout layout;
 	if (arena == NULL || epoch == 0 || owner_incarnation == 0 ||
-	    arena->format != L3B_WRITER_ARENA_FORMAT ||
+	    capacity == NULL || arena->format != L3B_WRITER_ARENA_FORMAT ||
 	    arena->role != L3B_WRITER_ARENA_ROLE ||
 	    arena->append_offset != sizeof(struct l3b_role_arena) ||
-	    !l3b_writer_layout(permit_capacity, mutation_slots, &layout) ||
+	    !l3b_writer_layout(capacity, &layout) ||
 	    layout.total_bytes > arena->bytes) {
 		return false;
 	}
@@ -243,22 +451,64 @@ l3b_writer_domain_init(
 	domain->record.bytes = sizeof(*domain);
 	domain->epoch = epoch;
 	domain->owner_incarnation = owner_incarnation;
-	domain->permit_capacity = permit_capacity;
-	domain->mutation_slots = mutation_slots;
+	domain->permit_capacity = capacity->permit_capacity;
+	domain->mutation_slots = capacity->mutation_slots;
+	domain->target_heads = capacity->target_heads;
+	domain->health_assignments = capacity->health_assignments;
+	domain->health_streams = capacity->health_streams;
+	domain->health_checkers = capacity->health_checkers;
+	domain->health_outcomes = capacity->health_outcomes;
+	domain->health_obligations = capacity->health_obligations;
 	domain->permit_offset = permit_offset;
 	domain->mutation_offset = layout.mutation_offset;
+	domain->target_heads_offset = layout.target_heads_offset;
+	domain->health_offset = layout.health_offset;
 
 	struct l3b_permit_registry_v1 *registry =
 		(void *)((char *)arena + permit_offset +
 			 sizeof(struct l3b_writer_domain_v1));
 	*registry = (struct l3b_permit_registry_v1){0};
 	registry->record.bytes = layout.registry_bytes + layout.grants_bytes;
-	registry->capacity = permit_capacity;
+	registry->capacity = capacity->permit_capacity;
+
+	/* The health header records the configured arrays and their offsets;
+	 * the arrays themselves are addressed only from here. */
+	struct l3b_health_control_v1 *health =
+		(void *)((char *)arena + layout.health_offset);
+	*health = (struct l3b_health_control_v1){0};
+	health->record.bytes = sizeof(*health);
+	health->record.operation = L3B_BLOCK12_HEALTH_OPERATION;
+	health->total_bytes = layout.total_bytes;
+	health->record_bytes = sizeof(struct l3b_health_record_v1);
+	health->assignments_offset =
+		layout.health_offset + sizeof(struct l3b_health_control_v1);
+	health->assignments_capacity = capacity->health_assignments;
+	health->streams_offset = health->assignments_offset +
+				 capacity->health_assignments *
+					 sizeof(struct l3b_health_record_v1);
+	health->streams_capacity = capacity->health_streams;
+	health->checkers_offset =
+		health->streams_offset +
+		capacity->health_streams * sizeof(struct l3b_health_record_v1);
+	health->checkers_capacity = capacity->health_checkers;
+	health->outcomes_offset =
+		health->checkers_offset +
+		capacity->health_checkers * sizeof(struct l3b_health_record_v1);
+	health->outcomes_capacity = capacity->health_outcomes;
+	health->obligations_offset =
+		health->outcomes_offset +
+		capacity->health_outcomes * sizeof(struct l3b_health_record_v1);
+	health->obligations_capacity = capacity->health_obligations;
 
 	/* Formats and the append cursor are the seal. */
 	__atomic_store_n(
 		&registry->record.format,
 		L3B_PERMIT_REGISTRY_FORMAT_V1,
+		__ATOMIC_SEQ_CST
+	);
+	__atomic_store_n(
+		&health->record.format,
+		L3B_HEALTH_CONTROL_FORMAT_V1,
 		__ATOMIC_SEQ_CST
 	);
 	__atomic_store_n(
@@ -268,6 +518,286 @@ l3b_writer_domain_init(
 	);
 	__atomic_store_n(
 		&arena->append_offset, layout.total_bytes, __ATOMIC_SEQ_CST
+	);
+
+	return true;
+}
+
+/* Admission is the writer domain's own state word: zero is a closed instance
+ * and nothing below changes a byte while it is closed. */
+#define L3B_WRITER_ADMITTED UINT64_C(1)
+
+static inline bool
+l3b_writer_admitted(const struct l3b_writer_domain_v1 *domain) {
+	return domain != NULL &&
+	       __atomic_load_n(&domain->record.state, __ATOMIC_SEQ_CST) ==
+		       L3B_WRITER_ADMITTED;
+}
+
+/* Open or close admission. Only the single writer calls these. */
+static inline bool
+l3b_writer_admit(struct l3b_writer_domain_v1 *domain) {
+	if (domain == NULL) {
+		return false;
+	}
+
+	return __atomic_exchange_n(
+		       &domain->record.state,
+		       L3B_WRITER_ADMITTED,
+		       __ATOMIC_SEQ_CST
+	       ) != L3B_WRITER_ADMITTED;
+}
+
+static inline bool
+l3b_writer_close_admission(struct l3b_writer_domain_v1 *domain) {
+	if (domain == NULL) {
+		return false;
+	}
+
+	return __atomic_exchange_n(
+		       &domain->record.state, 0, __ATOMIC_SEQ_CST
+	       ) == L3B_WRITER_ADMITTED;
+}
+
+/* Resolve one target-head slot of the provisioned array. */
+static inline struct l3b_target_head_v1 *
+l3b_target_head_slot(
+	struct l3b_role_arena *arena,
+	const struct l3b_writer_domain_v1 *domain,
+	uint64_t index
+) {
+	if (arena == NULL || domain == NULL ||
+	    domain != l3b_writer_domain(arena) || domain->target_heads == 0 ||
+	    index >= domain->target_heads) {
+		return NULL;
+	}
+	const uint64_t offset = domain->target_heads_offset;
+	const uint64_t record = sizeof(struct l3b_target_head_v1);
+	if (offset > arena->bytes || record > arena->bytes - offset ||
+	    index > (arena->bytes - offset - record) / record) {
+		return NULL;
+	}
+	struct l3b_target_head_v1 *head =
+		(void *)((char *)arena + offset + index * record);
+	if (head->record.format != 0 &&
+	    head->record.format != L3B_TARGET_HEAD_FORMAT_V1) {
+		return NULL;
+	}
+
+	return head;
+}
+
+/* Check a slot under writer exclusion before the operation opens intents. */
+static inline bool
+l3b_target_head_pristine(const struct l3b_target_head_v1 *head) {
+	return head != NULL && head->record.allocation.identity == 0 &&
+	       head->record.format == 0 && head->record.bytes == 0 &&
+	       head->record.operation == 0 && head->record.state == 0 &&
+	       head->slot_identity == 0 &&
+	       head->module_config_incarnation == 0 && head->sequence == 0 &&
+	       head->state == L3B_TARGET_HEAD_UNUSED &&
+	       head->target.location == 0 && head->target.identity == 0;
+}
+
+/* Bind a reserved head before D1 without making a target visible.
+ *
+ * The writer owns the slot from preflight through bind. Even a partial bind
+ * makes the slot unavailable for reuse in this epoch.
+ */
+static inline bool
+l3b_target_head_bind(
+	struct l3b_role_arena *arena,
+	struct l3b_writer_domain_v1 *domain,
+	uint64_t index,
+	uint64_t module_config_incarnation
+) {
+	if (!l3b_writer_admitted(domain) || module_config_incarnation == 0) {
+		return false;
+	}
+	struct l3b_target_head_v1 *head =
+		l3b_target_head_slot(arena, domain, index);
+	if (!l3b_target_head_pristine(head)) {
+		return false;
+	}
+	head->slot_identity = index + 1;
+	head->module_config_incarnation = module_config_incarnation;
+	head->record.bytes = sizeof(*head);
+	__atomic_store_n(
+		&head->record.format,
+		L3B_TARGET_HEAD_FORMAT_V1,
+		__ATOMIC_RELEASE
+	);
+	return true;
+}
+
+/* Publish one target head behind an even/odd sequence.
+ *
+ * The slot identity is the stable block-12 slot bound to the ModuleConfig
+ * incarnation: update preserves it, delete tombstones it. The caller proves
+ * accepted ownership and the installed generation before activation. */
+static inline bool
+l3b_target_head_publish(
+	struct l3b_role_arena *arena,
+	struct l3b_writer_domain_v1 *domain,
+	uint64_t index,
+	uint64_t module_config_incarnation,
+	struct l3b_allocation_ref target,
+	uint64_t state
+) {
+	if (!l3b_writer_admitted(domain) || module_config_incarnation == 0 ||
+	    target.location == 0 || target.identity == 0 ||
+	    (state != L3B_TARGET_HEAD_ACTIVE &&
+	     state != L3B_TARGET_HEAD_TOMBSTONED)) {
+		return false;
+	}
+	struct l3b_target_head_v1 *head =
+		l3b_target_head_slot(arena, domain, index);
+	if (head == NULL || head->record.format != L3B_TARGET_HEAD_FORMAT_V1 ||
+	    head->slot_identity != index + 1 ||
+	    head->record.bytes != sizeof(*head) ||
+	    head->module_config_incarnation != module_config_incarnation ||
+	    (head->state != L3B_TARGET_HEAD_UNUSED &&
+	     head->state != L3B_TARGET_HEAD_ACTIVE) ||
+	    (head->sequence & 1) != 0) {
+		return false;
+	}
+	const uint64_t next = head->sequence + 2;
+	if (next < head->sequence) {
+		return false;
+	}
+	__atomic_store_n(&head->sequence, next - 1, __ATOMIC_SEQ_CST);
+	head->slot_identity = index + 1;
+	head->module_config_incarnation = module_config_incarnation;
+	head->state = state;
+	head->target = target;
+	head->record.bytes = sizeof(*head);
+	__atomic_store_n(
+		&head->record.format,
+		L3B_TARGET_HEAD_FORMAT_V1,
+		__ATOMIC_SEQ_CST
+	);
+	__atomic_store_n(&head->sequence, next, __ATOMIC_SEQ_CST);
+
+	return true;
+}
+
+/* Resolve the health control header of a resolved domain. */
+static inline struct l3b_health_control_v1 *
+l3b_health_control(
+	struct l3b_role_arena *arena, const struct l3b_writer_domain_v1 *domain
+) {
+	if (arena == NULL || domain == NULL ||
+	    domain != l3b_writer_domain(arena) ||
+	    domain->health_offset > arena->bytes ||
+	    sizeof(struct l3b_health_control_v1) >
+		    arena->bytes - domain->health_offset) {
+		return NULL;
+	}
+	struct l3b_health_control_v1 *health =
+		(void *)((char *)arena + domain->health_offset);
+	if (health->record.format != L3B_HEALTH_CONTROL_FORMAT_V1 ||
+	    health->record.bytes != sizeof(*health) ||
+	    health->record_bytes != sizeof(struct l3b_health_record_v1) ||
+	    health->total_bytes != arena->append_offset) {
+		return NULL;
+	}
+
+	return health;
+}
+
+/* Resolve one record of a named health array. */
+static inline struct l3b_health_record_v1 *
+l3b_health_slot(
+	struct l3b_role_arena *arena,
+	const struct l3b_writer_domain_v1 *domain,
+	uint64_t kind,
+	uint64_t index
+) {
+	struct l3b_health_control_v1 *health =
+		l3b_health_control(arena, domain);
+	if (health == NULL) {
+		return NULL;
+	}
+	uint64_t offset;
+	uint64_t capacity;
+	switch (kind) {
+	case L3B_HEALTH_ASSIGNMENT:
+		offset = health->assignments_offset;
+		capacity = health->assignments_capacity;
+		break;
+	case L3B_HEALTH_STREAM:
+		offset = health->streams_offset;
+		capacity = health->streams_capacity;
+		break;
+	case L3B_HEALTH_CHECKER:
+		offset = health->checkers_offset;
+		capacity = health->checkers_capacity;
+		break;
+	case L3B_HEALTH_OUTCOME:
+		offset = health->outcomes_offset;
+		capacity = health->outcomes_capacity;
+		break;
+	case L3B_HEALTH_OBLIGATION:
+		offset = health->obligations_offset;
+		capacity = health->obligations_capacity;
+		break;
+	default:
+		return NULL;
+	}
+	const uint64_t record = sizeof(struct l3b_health_record_v1);
+	if (capacity == 0 || index >= capacity || offset > arena->bytes ||
+	    record > arena->bytes - offset ||
+	    index > (arena->bytes - offset - record) / record) {
+		return NULL;
+	}
+	struct l3b_health_record_v1 *slot =
+		(void *)((char *)arena + offset + index * record);
+	if (slot->record.format != 0 &&
+	    slot->record.format != L3B_HEALTH_RECORD_FORMAT_V1) {
+		return NULL;
+	}
+
+	return slot;
+}
+
+/* Commit one health record behind the admission gate. */
+static inline bool
+l3b_health_commit(
+	struct l3b_role_arena *arena,
+	struct l3b_writer_domain_v1 *domain,
+	uint64_t kind,
+	uint64_t index,
+	uint64_t activation,
+	uint64_t sequence,
+	uint64_t subject,
+	uint64_t state,
+	uint64_t deadline_ms,
+	struct l3b_allocation_ref parent
+) {
+	if (!l3b_writer_admitted(domain) || activation == 0 || sequence == 0) {
+		return false;
+	}
+	struct l3b_health_record_v1 *slot =
+		l3b_health_slot(arena, domain, kind, index);
+	if (slot == NULL) {
+		return false;
+	}
+	if (slot->record.format == L3B_HEALTH_RECORD_FORMAT_V1 &&
+	    slot->record.operation == kind && slot->sequence >= sequence) {
+		return false;
+	}
+	slot->activation = activation;
+	slot->sequence = sequence;
+	slot->subject = subject;
+	slot->state = state;
+	slot->deadline_ms = deadline_ms;
+	slot->parent = parent;
+	slot->record.bytes = sizeof(*slot);
+	__atomic_store_n(&slot->record.operation, kind, __ATOMIC_SEQ_CST);
+	__atomic_store_n(
+		&slot->record.format,
+		L3B_HEALTH_RECORD_FORMAT_V1,
+		__ATOMIC_SEQ_CST
 	);
 
 	return true;
@@ -347,8 +877,9 @@ l3b_permit_issue_at(
 	struct l3b_permit_registry_v1 *registry =
 		l3b_permit_registry(arena, domain);
 	if (registry == NULL || token == NULL || entropy == NULL ||
-	    epoch == 0 || epoch != domain->epoch || owner == 0 ||
-	    instance == 0 || name == NULL || !l3b_accepted_name_valid(name) ||
+	    !l3b_writer_admitted(domain) || epoch == 0 ||
+	    epoch != domain->epoch || owner == 0 || instance == 0 ||
+	    name == NULL || !l3b_accepted_name_valid(name) ||
 	    absence_end < absence_start) {
 		return L3B_PERMIT_ISSUE_INVALID;
 	}

@@ -60,8 +60,8 @@
 #include "lib/dataplane/worker/tx_pipe.h"
 
 #include "lib/logging/log.h"
-#include "objects/l3b/api/l3b_enrollment.h"
-#include "objects/l3b/api/l3b_launch_roster.h"
+
+#include "objects/l3b/api/l3b_publisher_v2_ready.h"
 
 #include <rte_errno.h>
 #include <rte_ethdev.h>
@@ -109,9 +109,9 @@ worker_rx_stage(struct dataplane_worker *worker) {
 
 			for (uint16_t idx = 0; idx < read; ++idx) {
 				rte_prefetch0(burst_mbufs[idx]->buf_addr);
-				rte_prefetch0(rte_pktmbuf_mtod(
-					burst_mbufs[idx], void *
-				));
+				rte_prefetch0(
+					rte_pktmbuf_mtod(burst_mbufs[idx], void *)
+				);
 			}
 
 			if (!worker_rx_service_continues(
@@ -318,14 +318,13 @@ worker_write(
 			}
 
 			struct packet *packet;
-			while ((packet = packet_list_pop(
-					buckets + bucket_idx
-				)) != NULL) {
+			while ((packet = packet_list_pop(buckets + bucket_idx)
+			       ) != NULL) {
 				if (assignment_idx < worker->assignment_count) {
 					if (to_write == ctx->write_size ||
 					    (to_write > 0 &&
-					     burst_assignment !=
-						     assignment_idx)) {
+					     burst_assignment != assignment_idx
+					    )) {
 						worker_submit_burst(
 							worker,
 							worker->assignments +
@@ -488,19 +487,6 @@ worker_loop_round(struct dataplane_worker *worker) {
 static void *
 worker_thread_start(void *arg) {
 	struct dataplane_worker *worker = (struct dataplane_worker *)arg;
-	if (worker->l3b_launch_state != NULL) {
-		uint64_t expected = L3B_LAUNCH_STARTING;
-		if (!__atomic_compare_exchange_n(
-			    worker->l3b_launch_state,
-			    &expected,
-			    L3B_LAUNCH_STARTED,
-			    false,
-			    __ATOMIC_RELEASE,
-			    __ATOMIC_RELAXED
-		    )) {
-			return NULL;
-		}
-	}
 
 	// Give the thread an lcore id so the pool cache serves it.
 	//
@@ -513,8 +499,7 @@ worker_thread_start(void *arg) {
 	// The call fails when EAL has no lcore id left or the multi-process
 	// channel is already in use, and the worker then runs without the
 	// cache.
-	const bool lcore_registered = rte_thread_register() == 0;
-	if (!lcore_registered) {
+	if (rte_thread_register() != 0) {
 		LOG(ERROR,
 		    "failed to register worker core_id=%u as an lcore, running "
 		    "without the pool cache: %s",
@@ -522,23 +507,41 @@ worker_thread_start(void *arg) {
 		    rte_strerror(rte_errno));
 	}
 
-	while (!__atomic_load_n(&worker->stop_requested, __ATOMIC_ACQUIRE) &&
-	       (worker->l3b_gate == NULL ||
-		l3b_gate_open_epoch(worker->l3b_gate) == worker->l3b_epoch)) {
+	// The worker marks itself in the v2 roster: a row that exists is a
+	// worker that entered its loop, and no other process writes it.
+	if (worker->dataplane->publisher_v2_roster != NULL) {
+		// The journal this worker drains is not known here: it is
+		// assigned by the launch mapping (D4), so the row records the
+		// worker and leaves the journal at zero instead of claiming the
+		// worker's number is one.
+		l3b_publisher_v2_roster_started(
+			worker->dataplane->publisher_v2_roster,
+			worker->dataplane->publisher_v2_workers,
+			worker->index,
+			0
+		);
+	}
+
+	while (1) {
 		worker_loop_round(worker);
+		// A v1 launch never sets stop_on_request: its loops keep
+		// running until the process is signalled, exactly as before.
+		// Only the v2 stop request ends a loop.
+		if (worker->dataplane->stop_on_request &&
+		    __atomic_load_n(
+			    &worker->stop_requested, __ATOMIC_RELAXED
+		    )) {
+			break;
+		}
 	}
-	worker_drop_staged(worker);
-	if (lcore_registered) {
-		rte_thread_unregister();
-	}
-	// A config waiter still needs the final assignment, but a worker that
-	// has stopped reading contexts has acknowledged every generation.
-	__atomic_store_n(&worker->dp_worker->gen, UINT64_MAX, __ATOMIC_RELEASE);
-	if (worker->l3b_drain_receipt != NULL) {
-		__atomic_store_n(
-			worker->l3b_drain_receipt,
-			worker->l3b_worker_incarnation,
-			__ATOMIC_RELEASE
+
+	// The loop is over: this worker records its own drain before returning,
+	// so a joined thread is a drained worker rather than an inference.
+	if (worker->dataplane->publisher_v2_roster != NULL) {
+		l3b_publisher_v2_roster_drained_mark(
+			worker->dataplane->publisher_v2_roster,
+			worker->dataplane->publisher_v2_workers,
+			worker->index
 		);
 	}
 
@@ -559,6 +562,7 @@ dataplane_worker_init(
 	    config->assignment_count);
 
 	worker->thread_started = false;
+	worker->stop_requested = false;
 
 	if (config->instance_id >= dataplane->instance_count) {
 		LOG(ERROR,
@@ -923,20 +927,6 @@ int
 dataplane_worker_start(struct dataplane_worker *worker) {
 	pthread_attr_t wrk_th_attr;
 	pthread_attr_init(&wrk_th_attr);
-	if (worker->l3b_launch_state != NULL) {
-		uint64_t expected = L3B_LAUNCH_UNATTEMPTED;
-		if (!__atomic_compare_exchange_n(
-			    worker->l3b_launch_state,
-			    &expected,
-			    L3B_LAUNCH_STARTING,
-			    false,
-			    __ATOMIC_RELEASE,
-			    __ATOMIC_RELAXED
-		    )) {
-			pthread_attr_destroy(&wrk_th_attr);
-			return -1;
-		}
-	}
 
 	cpu_set_t mask;
 	CPU_ZERO(&mask);
@@ -951,17 +941,6 @@ dataplane_worker_start(struct dataplane_worker *worker) {
 	pthread_attr_destroy(&wrk_th_attr);
 
 	if (rc != 0) {
-		if (worker->l3b_launch_state != NULL) {
-			uint64_t expected = L3B_LAUNCH_STARTING;
-			__atomic_compare_exchange_n(
-				worker->l3b_launch_state,
-				&expected,
-				L3B_LAUNCH_NEVER_STARTED,
-				false,
-				__ATOMIC_RELEASE,
-				__ATOMIC_RELAXED
-			);
-		}
 		LOG(ERROR,
 		    "failed to create thread for worker core_id=%u: %s",
 		    worker->config.core_id,
@@ -975,16 +954,14 @@ dataplane_worker_start(struct dataplane_worker *worker) {
 }
 
 void
-dataplane_worker_request_stop(struct dataplane_worker *worker) {
-	__atomic_store_n(&worker->stop_requested, true, __ATOMIC_RELEASE);
-}
-
-void
 dataplane_worker_stop(struct dataplane_worker *worker) {
 	if (!worker->thread_started) {
 		return;
 	}
 
+	// The loop leaves only after this request, so the join below proves the
+	// worker ended on request rather than being killed or parked.
+	__atomic_store_n(&worker->stop_requested, true, __ATOMIC_RELEASE);
 	pthread_join(worker->thread_id, NULL);
 	worker->thread_started = false;
 }

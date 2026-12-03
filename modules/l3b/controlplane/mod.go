@@ -40,6 +40,9 @@ type L3BModule struct {
 }
 
 func NewL3BModule(cfg *Config, options ...Option) (*L3BModule, error) {
+	if cfg.PublisherV2 != nil {
+		return nil, errors.New("publisher_v2 requires a v2 backend; legacy attachment is not allowed")
+	}
 	opts := newModuleOptions()
 	for _, o := range options {
 		o(opts)

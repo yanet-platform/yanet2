@@ -31,6 +31,11 @@ dataplane_instance_config_assigner_stop(struct dataplane_instance *instance);
 
 #define DATAPLANE_MAX_INSTANCES 8
 
+// The v2 launch roster of block 7, bound by the v2 path only. A v1 launch
+// leaves both fields zero: its workers never see a roster and never end on a
+// stop request, which is its original behaviour.
+struct l3b_publisher_v2_roster;
+
 struct dataplane {
 	struct dataplane_instance instances[DATAPLANE_MAX_INSTANCES];
 	uint32_t instance_count;
@@ -42,9 +47,14 @@ struct dataplane {
 	// or more device-queue assignments.
 	struct dataplane_worker *workers;
 	uint32_t worker_count;
-	uint64_t *l3b_launch_closed;
 
 	struct plugin_registry plugins;
+
+	// Set only by the v2 launch: the worker loops leave on a stop request,
+	// and each worker marks its own row in this roster.
+	bool stop_on_request;
+	struct l3b_publisher_v2_roster *publisher_v2_roster;
+	uint32_t publisher_v2_workers;
 };
 
 int
@@ -59,6 +69,20 @@ dataplane_start(struct dataplane *dataplane);
 
 int
 dataplane_stop(struct dataplane *dataplane);
+
+// Mark this dataplane as a v2 launch whose workers stop on request.
+void
+dataplane_set_stop_on_request(
+	struct dataplane *dataplane, bool stop_on_request
+);
+
+// Bind the v2 block-7 roster the workers mark themselves in.
+void
+dataplane_bind_publisher_v2_roster(
+	struct dataplane *dataplane,
+	struct l3b_publisher_v2_roster *roster,
+	uint32_t workers
+);
 
 struct packet_list;
 

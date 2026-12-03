@@ -13,8 +13,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // udpSubtypeZeroProto matches the zero subtype of UDP only: a UDP
@@ -45,8 +45,8 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		udpSubtypeZeroProto,
 	)
-	deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
-	rules := []cacl.ACLRule{
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	rules := []aclshm.ACLRule{
 		deny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -75,7 +75,7 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -90,7 +90,7 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandleSegmentedPackets([][]byte{frag})
 		require.NoError(t, err)
@@ -110,8 +110,8 @@ func TestACL_UDPSubtypeZeroMixedTCP(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		udpTcpMixedProto,
 	)
-	deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
-	rules := []cacl.ACLRule{
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	rules := []aclshm.ACLRule{
 		deny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -156,7 +156,7 @@ func TestACL_UDPSubtypeZeroMixedTCP(t *testing.T) {
 
 			h, agent, backend := setupACLHarness(t, []string{"port0"})
 			applyACLRules(t, backend, "test", rules)
-			wireACLPipeline(t, agent, "port0", "test")
+			wireACLPipeline(t, h, agent, "port0", "test")
 
 			result, err := h.HandlePackets(pkt)
 			require.NoError(t, err)

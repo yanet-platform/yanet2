@@ -1,0 +1,38 @@
+# ACL
+
+## Control plane
+
+The control plane builds ACL configurations in shared memory without cgo.
+`controlplane/aclshm` compiles a ruleset into what the dataplane reads
+(`dataplane/config.h`): the module header and its counters, one target per
+rule with its actions and counter, the device links, the fwstate map links,
+and the l2, IPv4 and IPv6 classifiers and filters packets are matched
+through. The service attaches its agent natively, publishes and deletes
+configurations through the native control plane and frees a replaced one
+once no generation holds it.
+
+A configuration links the fwstate maps by type (`fwstate_map_v4`,
+`fwstate_map_v6`) and name only. Each publication resolves the links against
+its generation, whichever agent published the maps, so a map the fwstate
+service replaces under the same name takes over at the next publication.
+
+A refused update reports its status; the first two refusals come before
+anything is allocated:
+
+| Request | Status |
+| --- | --- |
+| More than 8 actions in a rule, or an unknown action kind | InvalidArgument |
+| A module, counter, device or map name its field cannot hold whole | InvalidArgument |
+| A rule the classifier cannot take | InvalidArgument |
+| Agent memory exhausted | ResourceExhausted |
+| A linked map no generation publishes | FailedPrecondition |
+
+Metrics and rule counters are read from one pinned generation per scrape.
+`GetMetrics` exports the counters every configuration registers, as
+`acl_<counter>_packets` and `acl_<counter>_bytes` (`acl_no_match`,
+`acl_action_allow`, `acl_action_deny`, `acl_action_check_pass`,
+`acl_action_check_miss`, `acl_action_create_state`, `acl_action_invalid`,
+`acl_action_non_term`, `acl_sync_sent`), `acl_sync_overflow_records`, the
+module's `rx`, `tx`, `drop`, `pending_input` and `pending_output` totals, and
+the compile time and rule counts of each configuration. `GetMetricsRules`
+and `GetRulesCounters` serve the per-rule counters.

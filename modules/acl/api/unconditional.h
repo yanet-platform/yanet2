@@ -19,13 +19,6 @@ struct acl_addresses {
 	uint32_t fallback;
 	bool has4, has6;
 };
-int
-acl_compile_addresses(
-	struct memory_context *,
-	const struct acl_address_rule *,
-	uint32_t,
-	struct acl_addresses *
-);
 
 static inline uint32_t
 acl_match_addresses(
@@ -66,11 +59,6 @@ struct acl_unconditional {
 	struct classify_attr_device device;
 	struct vline rules;
 };
-
-int
-acl_compile_unconditional(
-	struct memory_context *, uint32_t, struct acl_unconditional *
-);
 
 static inline uint32_t
 acl_match_l2_rule(

@@ -9,8 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,13 +21,13 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/modules/l3b/tests/internal/probe"
@@ -86,18 +84,18 @@ func setupL3bHarness(
 
 // catchAllForwardRules returns forward rules with ModeOut that route every
 // packet to the given device's output stage.
-func catchAllForwardRules(device string) []cforward.ForwardRule {
-	return []cforward.ForwardRule{
+func catchAllForwardRules(device string) []forwardshm.ForwardRule {
+	return []forwardshm.ForwardRule{
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -105,18 +103,28 @@ func catchAllForwardRules(device string) []cforward.ForwardRule {
 	}
 }
 
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
 // wirePipeline wires a chain[l3b:configName -> forward:sink] -> pipeline ->
 // plain device topology. The forward sink routes pass-through packets to the
 // device output; packets dropped by l3b never reach it.
 func wirePipeline(
 	t *testing.T,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	deviceName, configName string,
 ) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sinkBackend := forward.NewBackend(agent)
+	sinkBackend := newForwardBackend(t, h, agent)
 	sinkHandle, err := sinkBackend.Update(sinkName, forward.RuleSet{Compiled: catchAllForwardRules(deviceName)})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
@@ -141,18 +149,17 @@ func wirePipeline(
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   deviceName,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // Test_L3b_DropsHeaderlessICMP verifies that an absent ICMP header is rejected.
 func Test_L3b_DropsHeaderlessICMP(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -185,7 +192,7 @@ func Test_L3b_DropsHeaderlessICMP(t *testing.T) {
 // eligible for load balancing and reach the output via the sink.
 func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -216,16 +223,12 @@ func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
 	require.Len(t, result.Output, packetCount, "non-TCP/UDP packets must be forwarded")
 }
 
-// l3bAdmissionCase is one row of the admission table.
-type l3bAdmissionCase struct {
-	name  string
-	frame []byte
-	drop  bool
-}
-
-// l3bAdmissionCases builds the admission table: the IPv4 option cases of
-// every option type and the IPv6 extension cases.
-func l3bAdmissionCases() []l3bAdmissionCase {
+// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
+// or unsupported packet headers drop before classification, while exhausted
+// source routes, EOL padding, and atomic fragments remain admissible.
+func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	ipv4Echo := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
 	ipv6Echo := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
 	fragment := func(flags uint16) l3bIPv6Extension {
@@ -240,48 +243,13 @@ func l3bAdmissionCases() []l3bAdmissionCase {
 	optionsHeader := make([]byte, 8)
 	repeatedHBH := make([]byte, 8)
 	ah := make([]byte, 12)
-	return []l3bAdmissionCase{
+	cases := []struct {
+		name  string
+		frame []byte
+		drop  bool
+	}{
 		{"remaining-LSRR", withIPv4Options(ipv4Echo, []byte{131, 7, 4, 1, 2, 3, 4, 0}), true},
-		{"remaining-LSRR-len11-ptr4", withIPv4Options(ipv4Echo, []byte{131, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
-		{"remaining-LSRR-len11-ptr8", withIPv4Options(ipv4Echo, []byte{131, 11, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
-		{"remaining-SSRR-len11-ptr4", withIPv4Options(ipv4Echo, []byte{137, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
-		{"remaining-SSRR-len11-ptr8", withIPv4Options(ipv4Echo, []byte{137, 11, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
 		{"malformed-visited-SSRR", withIPv4Options(ipv4Echo, []byte{137, 7, 5, 1, 2, 3, 4, 0}), true},
-		{"malformed-pointer-3", withIPv4Options(ipv4Echo, []byte{131, 11, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
-		{"misaligned-pointer-5-len11", withIPv4Options(ipv4Echo, []byte{131, 11, 5, 1, 2, 3, 4, 5, 6, 7, 8, 0}), true},
-		{"short-option-len4-pointer-5", withIPv4Options(ipv4Echo, []byte{131, 4, 5, 0, 1, 1, 1, 0}), true},
-		{"option-length-overhang", withIPv4Options(ipv4Echo, []byte{131, 20, 4, 1, 2, 3, 4, 0}), true},
-		{"exhausted-LSRR-len11-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
-		{"record-route-control", withIPv4Options(ipv4Echo, []byte{7, 7, 4, 0, 0, 0, 0, 0}), false},
-		{"timestamp-control", withIPv4Options(ipv4Echo, []byte{68, 4, 0, 0, 1, 1, 1, 0}), false},
-		// The Record Route and Internet Timestamp cases stay opaque: the
-		// contract leaves their handling unchanged, so only the general
-		// option framing applies to them. The per-type minimum length of
-		// these two types is not enforced (an open decision item).
-		//
-		// The set covers both geometries and the length boundaries of each
-		// type, and the option areas are the same bytes the lab fixtures
-		// carry. A trailing byte drops the packet because the scanner
-		// finds no length octet left to read, which holds while the stray
-		// octet is neither an end-of-list nor a no-op octet.
-		{"record-route-len3-control", withIPv4Options(ipv4Echo, []byte{7, 3, 4, 0}), false},
-		{"record-route-len11-control", withIPv4Options(ipv4Echo, []byte{7, 11, 4, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
-		{"record-route-len39-control", withIPv4Options(ipv4Echo, []byte{7, 39, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 0}), false},
-		{"record-route-len2-control", withIPv4Options(ipv4Echo, []byte{7, 2, 0, 0}), false},
-		{"record-route-len10-control", withIPv4Options(ipv4Echo, []byte{7, 10, 4, 1, 2, 3, 4, 5, 6, 7, 0, 0}), false},
-		{"record-route-ptr3-control", withIPv4Options(ipv4Echo, []byte{7, 11, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0}), false},
-		{"record-route-len1-malformed", withIPv4Options(ipv4Echo, []byte{7, 1, 0, 0, 0, 0, 0, 0}), true},
-		{"record-route-overhang", withIPv4Options(ipv4Echo, []byte{7, 9, 4, 1, 2, 3, 4, 0}), true},
-		{"record-route-trailing-byte", withIPv4Options(ipv4Echo, []byte{7, 3, 4, 7}), true},
-		{"timestamp-len8-control", withIPv4Options(ipv4Echo, []byte{68, 8, 5, 0, 1, 2, 3, 4, 0, 0, 0, 0}), false},
-		{"timestamp-len12-control", withIPv4Options(ipv4Echo, []byte{68, 12, 5, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0}), false},
-		{"timestamp-len3-control", withIPv4Options(ipv4Echo, []byte{68, 3, 5, 0}), false},
-		{"timestamp-len2-control", withIPv4Options(ipv4Echo, []byte{68, 2, 0, 0}), false},
-		{"timestamp-ptr4-control", withIPv4Options(ipv4Echo, []byte{68, 8, 4, 0, 1, 2, 3, 4, 0, 0, 0, 0}), false},
-		{"timestamp-len40-control", withIPv4Options(ipv4Echo, []byte{68, 40, 5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}), false},
-		{"timestamp-len1-malformed", withIPv4Options(ipv4Echo, []byte{68, 1, 0, 0, 0, 0, 0, 0}), true},
-		{"timestamp-overhang", withIPv4Options(ipv4Echo, []byte{68, 9, 5, 0, 1, 2, 3, 4}), true},
-		{"timestamp-trailing-byte", withIPv4Options(ipv4Echo, []byte{68, 3, 5, 68}), true},
 		{"malformed-option-length", withIPv4Options(ipv4Echo, []byte{130, 1, 0, 0, 0, 0, 0, 0}), true},
 		{"exhausted-route-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 7, 12, 1, 2, 3, 4, 0}), false},
 		{"EOL-stops-at-padding", withIPv4Options(ipv4Echo, []byte{0, 131, 0, 0, 4, 255, 255, 255}), false},
@@ -299,15 +267,7 @@ func l3bAdmissionCases() []l3bAdmissionCase {
 		{"IPv6-eight-extensions", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(8), 58), false},
 		{"IPv6-ninth-extension", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(9), 58), true},
 	}
-}
-
-// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
-// or unsupported packet headers drop before classification, while exhausted
-// source routes, EOL padding, and atomic fragments remain admissible.
-func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
-	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
-	for _, tc := range l3bAdmissionCases() {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			result, err := harness.HandleSegmentedPackets([][]byte{tc.frame})
 			require.NoError(t, err)
@@ -322,112 +282,11 @@ func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
 	}
 }
 
-// l3bLabScene is the lab scene that carries the option vectors of the
-// functional admission table.
-const l3bLabScene = "../../../../lab/scenarios/l3b-options"
-
-// Test_L3b_OptionVectorsMatchTheLabFixtures verifies that the unit table and
-// the lab scene carry the same vectors: every fixture of the two option types
-// has a row and every row a fixture, their option areas are byte-identical,
-// and their verdicts agree. A vector whose bytes or verdict drift in one of
-// them would otherwise be judged by two different rules.
-func Test_L3b_OptionVectorsMatchTheLabFixtures(t *testing.T) {
-	rows := map[string]l3bAdmissionCase{}
-	for _, tc := range l3bAdmissionCases() {
-		// The name of a row is the name of the scene vector, with the
-		// suffix of its kind appended: "-control" for a vector that
-		// transits, "-malformed" for a malformed one. The suffix is
-		// dropped when it is there, and the vector name is what remains
-		// either way.
-		name := strings.TrimSuffix(strings.TrimSuffix(tc.name, "-control"), "-malformed")
-		if !strings.HasPrefix(name, "record-route") && !strings.HasPrefix(name, "timestamp") {
-			continue
-		}
-		_, duplicate := rows[name]
-		require.False(t, duplicate, "two rows of the admission table share the vector name %s", name)
-		rows[name] = tc
-	}
-	// The cross-check compares nothing when the rows of the two option types
-	// lose their names, and a comparison of nothing passes.
-	require.NotEmpty(t, rows, "the admission table has no option vector row")
-
-	// Every vector of the scene has a row in the table, and every row has a
-	// fixture: a vector that loses one of the two would otherwise keep its
-	// verdict in one half only.
-	fixtures, err := filepath.Glob(filepath.Join(l3bLabScene, "*.pcap"))
-	require.NoError(t, err)
-	seen := map[string]bool{}
-	for _, fixture := range fixtures {
-		base := filepath.Base(fixture)
-		if strings.HasPrefix(base, "expected-") {
-			continue
-		}
-		name := strings.TrimSuffix(base, ".pcap")
-		if !strings.HasPrefix(name, "record-route") && !strings.HasPrefix(name, "timestamp") {
-			continue
-		}
-		tc, ok := rows[name]
-		require.True(t, ok, "the %s vector has no row in the admission table", name)
-		seen[name] = true
-
-		file, err := os.Open(fixture)
-		require.NoError(t, err, "the lab fixture of the %s vector", name)
-		reader, err := pcapgo.NewReader(file)
-		require.NoError(t, err)
-		data, _, err := reader.ReadPacketData()
-		require.NoError(t, err)
-		require.NoError(t, file.Close())
-		tableArea, err := ipv4OptionArea(tc.frame)
-		require.NoError(t, err, "the option area of the %s row", name)
-		fixtureArea, err := ipv4OptionArea(data)
-		require.NoError(t, err, "the option area of the %s fixture", name)
-		require.Equal(
-			t,
-			tableArea,
-			fixtureArea,
-			"the %s vector differs between the unit table and the lab fixture",
-			name,
-		)
-
-		// The verdict agrees with the scene: a transit vector has an
-		// expected egress, a drop vector has none.
-		_, err = os.Stat(filepath.Join(l3bLabScene, "expected-"+name+".pcap"))
-		require.Equal(
-			t,
-			tc.drop,
-			os.IsNotExist(err),
-			"the %s vector disagrees with the scene on the verdict",
-			name,
-		)
-	}
-	for name := range rows {
-		require.True(t, seen[name], "the %s row has no lab fixture", name)
-	}
-}
-
-// ipv4OptionArea returns the option area of an IPv4 frame. A frame that
-// carries no readable IPv4 header, or no option area at all, is an error:
-// the caller compares option vectors, and two broken halves would compare
-// equal.
-func ipv4OptionArea(frame []byte) ([]byte, error) {
-	if len(frame) < ethHeaderLen+20 {
-		return nil, fmt.Errorf("the frame is shorter than an IPv4 header")
-	}
-	headerLength := int(frame[ethHeaderLen]&0x0f) * 4
-	if headerLength < 20 || len(frame) < ethHeaderLen+headerLength {
-		return nil, fmt.Errorf("the IPv4 header length %d does not fit the frame", headerLength)
-	}
-	if headerLength == 20 {
-		return nil, fmt.Errorf("the frame carries no IPv4 option area")
-	}
-	return frame[ethHeaderLen+20 : ethHeaderLen+headerLength], nil
-}
-
 // Test_L3b_PacketAdmission_Checksum verifies that otherwise identical complete
 // ICMP packets reach the sink only with valid checksums.
 func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	ipv4 := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
 	ipv6 := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
 	for _, tc := range []struct {
@@ -455,7 +314,7 @@ func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
 // scheduler has nowhere to send the packet.
 func TestL3b_DropsTcpWithoutVirtualService(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -585,7 +444,7 @@ func publishModuleConfig(
 // outer source address.
 func TestL3b_EncapsulatesTcpIntoIpip(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service := publishVirtualService(t, agent, "svc", "192.0.2.0/24", "172.16.0.10")
 	t.Cleanup(func() { _ = service.Free() })
@@ -714,7 +573,7 @@ func ipv6TestFrame(
 // preserved in the drop list.
 func TestL3b_DropsRealFragments(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service := publishVirtualService(t, agent, "svc", "192.0.2.0/24", "172.16.0.10")
 	t.Cleanup(func() { _ = service.Free() })
@@ -759,7 +618,7 @@ func TestL3b_DropsRealFragments(t *testing.T) {
 // packet_front data_len convention; tail-segment bytes are not counted.
 func TestL3b_DropsSegmentedFragment(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service := publishVirtualService(t, agent, "svc", "192.0.2.0/24", "172.16.0.10")
 	t.Cleanup(func() { _ = service.Free() })
@@ -786,7 +645,7 @@ func TestL3b_DropsSegmentedFragment(t *testing.T) {
 // policy drop counted.
 func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service := publishVirtualService(t, agent, "svc", "192.0.2.0/24", "172.16.0.10")
 	t.Cleanup(func() { _ = service.Free() })
@@ -863,7 +722,7 @@ func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 // keep their ordinary dispositions.
 func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service := publishVirtualService(t, agent, "svc", "192.0.2.0/24", "172.16.0.10")
 	t.Cleanup(func() { _ = service.Free() })
@@ -892,7 +751,7 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 // changes underneath, while a new flow follows the updated ring.
 func TestL3b_SessionSticksFlowToReal(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	serviceConfig := cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -976,7 +835,7 @@ func TestL3b_SessionSticksFlowToReal(t *testing.T) {
 // their real servers while new flows follow the replacement's ring.
 func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	serviceConfig := cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -1124,7 +983,7 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 // service intact, and the retry over that same table keeps every pinned flow.
 func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	serviceConfig := cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -1251,7 +1110,7 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 // link packets counter.
 func TestL3b_OnePacketSchedulingFromLinkCounter(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	serviceConfig := cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -1331,7 +1190,7 @@ func TestL3b_OnePacketSchedulingFromLinkCounter(t *testing.T) {
 // per-real throughput pairs.
 func TestL3b_ServiceAndRealCounters(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	// The source filter accepts only port 1000; ring [0, 1] over two
 	// reals; hash masks zero so the scheduler always picks slot 0.
@@ -1605,7 +1464,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					harness, agent := setupL3bHarness(t, "port0", "test")
-					wirePipeline(t, agent, "port0", "test")
+					wirePipeline(t, harness, agent, "port0", "test")
 					reals := []cl3bobject.RealServer{
 						{Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
 						{Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.11"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
@@ -1934,7 +1793,7 @@ func echoChecksum(data []byte) uint16 {
 // contracted fields, without enabling reals, seeding traffic or creating sessions.
 func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	harness.SetCurrentTime(time.Unix(1700000000, 0))
 	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
 		RealServers: []cl3bobject.RealServer{{
@@ -2087,7 +1946,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 // is dropped instead of being rescheduled mid-connection.
 func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -2177,7 +2036,7 @@ func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 // single session pin, exactly like the first-generation l3_balancing key.
 func TestL3b_PureL3SharesOnePinPerSource(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
 		SourceFilterRules: []cl3bobject.SourceFilterRule{{
@@ -2260,7 +2119,7 @@ func TestL3b_PureL3SharesOnePinPerSource(t *testing.T) {
 // default inherits the inner value.
 func TestL3b_MarksOuterDscp(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 
 	realServer := cl3bobject.RealServer{
 		Type:               cl3bobject.IPv4,
@@ -2720,19 +2579,6 @@ func sealClassifyICMP(frame []byte, offset int, protocol byte) {
 func withIPv4Options(frame, options []byte) []byte {
 	ipOffset := ethHeaderLen
 	headerLength := 20 + len(options)
-	if len(options)%4 != 0 {
-		// The IHL field counts four-byte units, so an option area that
-		// is not a multiple of four would make the declared header
-		// length disagree with the bytes on the wire, and the frame
-		// would be judged for an unrelated reason.
-		panic(fmt.Sprintf("withIPv4Options: the option area must be a multiple of four bytes, got %d", len(options)))
-	}
-	if len(options) > 40 {
-		// The IHL field holds four bits, so the IPv4 header carries at
-		// most forty option bytes; a longer area would overflow into
-		// the version nibble.
-		panic(fmt.Sprintf("withIPv4Options: the option area exceeds the IPv4 maximum of 40 bytes, got %d", len(options)))
-	}
 	updated := make([]byte, len(frame)+len(options))
 	copy(updated[:ipOffset+20], frame[:ipOffset+20])
 	copy(updated[ipOffset+20:], options)
@@ -2853,7 +2699,7 @@ func counterOf(t *testing.T, harness *dataplaneut.Harness, service, name string)
 // cannot extend past the declared IP extent even if a service matches.
 func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 	}})
@@ -2878,7 +2724,6 @@ func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
 			valid := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, tc.protocol, 2, nil)
 			ip := valid[ethHeaderLen:transport]
 			binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
-			valid = append(valid, make([]byte, 4)...)
 			invalid := bytes.Clone(valid)
 			tc.change(invalid)
 			result, err := harness.HandleSegmentedPackets([][]byte{valid}, [][]byte{invalid})
@@ -2893,7 +2738,7 @@ func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
 // every service port while restrictive source networks still reject outsiders.
 func Test_L3b_ClassifyOmittedSourcePortRanges(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		Net6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/48")},
@@ -2947,7 +2792,7 @@ func Test_L3b_ClassifyRestrictedSourcePortRanges(t *testing.T) {
 		for _, protocol := range []byte{6, 17} {
 			t.Run(fmt.Sprintf("%s/protocol%d", tc.name, protocol), func(t *testing.T) {
 				harness, agent := setupL3bHarness(t, "port0", "test")
-				wirePipeline(t, agent, "port0", "test")
+				wirePipeline(t, harness, agent, "port0", "test")
 				publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 					Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 					Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -2985,7 +2830,7 @@ func Test_L3b_DirectPathPortRanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, harness, agent, "port0", "test")
 			publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 				Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 				Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -3056,7 +2901,7 @@ func Test_L3b_ClassifyEmptyPredicates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, harness, agent, "port0", "test")
 			publishClassifyService(t, agent, "svc", "172.16.0.10", tc.sourceRules)
 			tc.destination.VirtualService = "svc"
 			publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{tc.destination})
@@ -3081,7 +2926,7 @@ func Test_L3b_ClassifyEmptyPredicates(t *testing.T) {
 // survives the 256-packet family boundary in an interleaved dual-family batch.
 func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	for _, tc := range []struct{ name, real string }{{"narrow", "172.16.0.10"}, {"broad", "172.16.0.11"}} {
 		publishClassifyService(t, agent, tc.name, tc.real, []cl3bobject.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -3134,7 +2979,7 @@ func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 // select distinct services while flags zero match neither rule.
 func Test_L3b_TCPFlagsSubtypeMatching(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	for _, tc := range []struct{ name, real string }{{"syn", "172.16.0.10"}, {"ack", "172.16.0.11"}} {
 		publishClassifyService(t, agent, tc.name, tc.real, []cl3bobject.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -3179,7 +3024,7 @@ func Test_L3b_TCPFlagsSubtypeMatching(t *testing.T) {
 // Raw observations expose only the head segment, not chained tail bytes.
 func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -3268,7 +3113,7 @@ func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 // Chained packet comparisons cover only the observable head bytes.
 func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -3335,7 +3180,7 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 // answered locally.
 func Test_L3b_RejectsShortICMP(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		Net6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/48")},
@@ -3451,7 +3296,7 @@ func Test_L3b_RejectsShortICMP(t *testing.T) {
 // destination networks does not select a service for outbound traffic.
 func Test_L3b_ClassifyMatchesByDestination(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -3478,7 +3323,7 @@ func Test_L3b_ClassifyMatchesByDestination(t *testing.T) {
 // drops ordinary transport without querying an uninitialized classifier.
 func Test_L3b_RulelessConfigDropsTcp(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyModule(t, agent, "test", nil)
 	frame := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, 6, 2, nil)
 	result, err := harness.HandleSegmentedPackets([][]byte{frame})

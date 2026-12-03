@@ -16,12 +16,12 @@
 #include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/object/object.h"
 
 #include "lib/counters/counters.h"
 
 #include "devices/plain/api/controlplane.h"
-#include "modules/forward/api/controlplane.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -39,9 +39,12 @@
 // from the other tests' no-op agent_detach cycles.
 #define CP_MODULE_LINK_TEST_MEMORY_LIMIT (256u * 1024u)
 // The module-object-link integration test builds a full
-// device-pipeline-function-chain-module ectx tree plus a forward module
+// device-pipeline-function-chain-module ectx tree plus a decap module
 // and an object.
 #define MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
+// The overlong-name test publishes the same device-pipeline-function-chain-
+// module ectx tree as the module-object-link test above.
+#define OVERLONG_NAME_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
 
 // Update installs objects into the live generation; lookup, lookup_index,
 // and get_object all agree on identity and index, and a missing name
@@ -612,6 +615,145 @@ test_cp_module_link_object(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// Fills the whole buffer but its last byte with a name, NUL-terminated;
+// a buffer longer than the field the name is stored in gives a name the
+// field cuts, one of the field's size the longest name it holds.
+static void
+fill_overlong_name(char *buf, size_t size, char fill) {
+	memset(buf, fill, size - 1);
+	buf[size - 1] = '\0';
+}
+
+// Fills the buffer, as long as the device name field, with the name of the
+// topology port of this suite whose device name fills that field.
+static void
+fill_full_port_name(char *buf) {
+	fill_overlong_name(buf, CP_DEVICE_NAME_LEN, 'u');
+}
+
+// Fills the buffer, longer than the device name field, with the configured
+// name of the topology port of this suite whose name that field cuts.
+static void
+fill_overlong_port_name(char *buf, size_t size) {
+	fill_overlong_name(buf, size, 'q');
+}
+
+// Returns a zeroed base module whose memory context is a child of the
+// agent's, bypassing module-type loading.
+static struct cp_module *
+base_module_new(struct agent *agent) {
+	struct cp_module *module = (struct cp_module *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_module)
+	);
+	if (module == NULL) {
+		return NULL;
+	}
+	memset(module, 0, sizeof(struct cp_module));
+	memory_context_init_from(
+		&module->entity.memory_context,
+		&agent->memory_context,
+		"test-module"
+	);
+	return module;
+}
+
+// Verifies that linking an overlong device name twice finds the link stored
+// with the cut name: the repeat returns its index and appends nothing.
+static int
+test_cp_module_link_device_overlong_name(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-module-link-device-overlong",
+		CP_MODULE_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct cp_module *module = base_module_new(agent);
+	TEST_ASSERT_NOT_NULL(module, "module allocation failed");
+
+	char name[CP_DEVICE_NAME_LEN * 2];
+	fill_overlong_name(name, sizeof(name), 'd');
+
+	uint64_t idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_device(module, name, &idx, &err),
+		"link_device(overlong) failed"
+	);
+	uint64_t idx_again;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_device(module, name, &idx_again, &err),
+		"link_device(overlong) repeat failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)idx_again,
+		(long)idx,
+		"repeat link must return the existing index"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)module->device_count, 1L, "device_count must be 1"
+	);
+
+	cp_module_fini(module);
+	memory_bfree(&agent->memory_context, module, sizeof(*module));
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that linking an object with an overlong type and name twice finds
+// the link stored with both cut: the repeat returns its index and appends
+// nothing.
+static int
+test_cp_module_link_object_overlong_name(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-module-link-object-overlong",
+		CP_MODULE_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct cp_module *module = base_module_new(agent);
+	TEST_ASSERT_NOT_NULL(module, "module allocation failed");
+
+	char type[CP_OBJECT_TYPE_LEN * 2];
+	char name[CP_OBJECT_NAME_LEN * 2];
+	fill_overlong_name(type, sizeof(type), 't');
+	fill_overlong_name(name, sizeof(name), 'n');
+
+	uint64_t idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(module, type, name, &idx, &err),
+		"link_object(overlong) failed"
+	);
+	uint64_t idx_again;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(module, type, name, &idx_again, &err),
+		"link_object(overlong) repeat failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)idx_again,
+		(long)idx,
+		"repeat link must return the existing index"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)module->object_count, 1L, "object_count must be 1"
+	);
+
+	cp_module_fini(module);
+	memory_bfree(&agent->memory_context, module, sizeof(*module));
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 static int
 install_device_with_pipeline(
 	struct agent *agent,
@@ -651,7 +793,7 @@ install_device_with_pipeline(
 	return rc;
 }
 
-// A forward module linked to an installed object produces a per-worker link
+// A decap module linked to an installed object produces a per-worker link
 // execution context whose spawned counter storage carries the object's link
 // counters and is reachable through the tag-indexed registry under tags
 // inherited from both the module's path and the linked object.
@@ -696,10 +838,10 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 
-	// Create the forward module and link the object to it before install.
+	// Create the decap module and link the object to it before install.
 	struct cp_module *module =
-		forward_module_config_init(agent, "fwd0", &err);
-	TEST_ASSERT_NOT_NULL(module, "forward_module_config_init failed");
+		bare_module_new(agent, "decap", "decap0", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -722,8 +864,8 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 	// Install the function, pipeline, then the device. The device install
 	// triggers the full ectx build where the module's object link is
 	// resolved and the link counter storage is spawned and registered.
-	const char *const chain_types[] = {"forward"};
-	const char *const chain_names[] = {"fwd0"};
+	const char *const chain_types[] = {"decap"};
+	const char *const chain_names[] = {"decap0"};
 	struct cp_chain_config *chain_cfg =
 		cp_chain_config_create("chain0", 1, chain_types, chain_names);
 	TEST_ASSERT_NOT_NULL(chain_cfg, "chain_config_create failed");
@@ -776,8 +918,8 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
 
 	struct counter_tag tags[] = {
-		{.key = "module_type", .value = "forward"},
-		{.key = "module_name", .value = "fwd0"},
+		{.key = "module_type", .value = "decap"},
+		{.key = "module_name", .value = "decap0"},
 		{.key = "object_type", .value = "test"},
 		{.key = "object_name", .value = "linked"}
 	};
@@ -830,11 +972,11 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	struct dp_config *dp_config = agent_dp_config(agent);
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 
-	// Create the forward module linking to an object that was never
+	// Create the decap module linking to an object that was never
 	// installed.
 	struct cp_module *module =
-		forward_module_config_init(agent, "fwd-missing", &err);
-	TEST_ASSERT_NOT_NULL(module, "forward_module_config_init failed");
+		bare_module_new(agent, "decap", "decap-missing", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
 	uint64_t link_idx;
 	TEST_ASSERT_SUCCESS(
 		cp_module_link_object(
@@ -853,7 +995,7 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	TEST_ASSERT_STR_CONTAINS(
 		yanet_error_message(err),
 		"linked object 'test:nonexistent' not found for module "
-		"'forward:fwd-missing'",
+		"'decap:decap-missing'",
 		"the failure must name the missing object and the linking "
 		"module"
 	);
@@ -865,9 +1007,364 @@ test_module_object_link_missing_fails(struct yanet_shm *shm) {
 	struct cp_config_gen *config_gen = cp_config_current_gen(cp_config);
 	TEST_ASSERT_NULL(
 		cp_config_gen_lookup_module(
-			config_gen, "forward", "fwd-missing"
+			config_gen, "decap", "decap-missing"
 		),
 		"a module from a rejected update must not be published"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that deleting an object with an overlong name that a published
+// module links is refused as busy and leaves the object published, as for a
+// name that fits.
+static int
+test_delete_overlong_linked_object_refused(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"del-overlong-linked-object",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	char name[CP_OBJECT_NAME_LEN * 2];
+	fill_overlong_name(name, sizeof(name), 'o');
+
+	struct cp_object *obj = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	TEST_ASSERT_NOT_NULL(obj, "object allocation failed");
+	TEST_ASSERT_SUCCESS(
+		cp_object_init(obj, agent, "test", name, &err),
+		"cp_object_init failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct cp_object *objects[] = {obj};
+	TEST_ASSERT_SUCCESS(
+		agent_update_objects(agent, 1, objects, &err),
+		"agent_update_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_module *module =
+		bare_module_new(agent, "decap", "decap-overlong", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(module, "test", name, &link_idx, &err),
+		"cp_module_link_object failed"
+	);
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	TEST_ASSERT(
+		agent_delete_object(agent, "test", name, &err) != 0,
+		"deleting a linked object must fail"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)yanet_error_kind(err),
+		(long)YANET_ERROR_BUSY,
+		"the refusal must be reported as busy"
+	);
+	TEST_ASSERT_STR_CONTAINS(
+		yanet_error_message(err),
+		"is linked by module 'decap:decap-overlong'",
+		"the refusal must name the linking module"
+	);
+	yanet_error_free(err);
+	err = NULL;
+
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_object(
+			cp_config_current_gen(cp_config), "test", name
+		),
+		"a refused delete must leave the object published"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a module, function, pipeline and device published under a
+// name longer than its field keeps are each found by that name and deleted
+// by it, as they are under a name that fits.
+static int
+run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm, 0, "overlong-names", OVERLONG_NAME_TEST_MEMORY_LIMIT, &err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
+	uint64_t loaded_before = agent->loaded_entity_count;
+
+	char module_name[CP_MODULE_NAME_LEN * 2];
+	char function_name[CP_FUNCTION_NAME_LEN * 2];
+	char pipeline_name[CP_PIPELINE_NAME_LEN * 2];
+	char device_name[CP_DEVICE_NAME_LEN * 2];
+	fill_overlong_name(module_name, sizeof(module_name), 'm');
+	fill_overlong_name(function_name, sizeof(function_name), 'f');
+	fill_overlong_name(pipeline_name, sizeof(pipeline_name), 'p');
+	fill_overlong_name(device_name, sizeof(device_name), 'd');
+
+	// Publish the tree bottom up; every level names the one below it by
+	// its overlong name.
+	struct cp_module *module =
+		bare_module_new(agent, "decap", module_name, &err);
+	TEST_ASSERT_NOT_NULL(
+		module,
+		"building the decap module failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const chain_types[] = {"decap"};
+	const char *const chain_names[] = {module_name};
+	struct cp_chain_config *chain_cfg = cp_chain_config_create(
+		"overlong-chain", 1, chain_types, chain_names
+	);
+	TEST_ASSERT_NOT_NULL(chain_cfg, "chain_config_create failed");
+	struct cp_function_config *func_cfg =
+		cp_function_config_create(function_name, 1);
+	TEST_ASSERT_NOT_NULL(func_cfg, "function_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_function_config_set_chain(func_cfg, 0, chain_cfg, 1),
+		"set_chain failed"
+	);
+	struct cp_function_config *func_cfgs[] = {func_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_functions(
+			dp_config, cp_config, 1, func_cfgs, &err
+		),
+		"update_functions failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_function_config_free(func_cfg);
+
+	struct cp_pipeline_config *pipe_cfg =
+		cp_pipeline_config_create(pipeline_name, 1);
+	TEST_ASSERT_NOT_NULL(pipe_cfg, "pipeline_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_pipeline_config_set_function(pipe_cfg, 0, function_name),
+		"set_function failed"
+	);
+	struct cp_pipeline_config *pipe_cfgs[] = {pipe_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_pipelines(
+			dp_config, cp_config, 1, pipe_cfgs, &err
+		),
+		"update_pipelines failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_pipeline_config_free(pipe_cfg);
+
+	TEST_ASSERT_SUCCESS(
+		install_device_with_pipeline(
+			agent,
+			dp_config,
+			cp_config,
+			device_name,
+			pipeline_name,
+			&err
+		),
+		"update_devices failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_config_gen *gen = cp_config_current_gen(cp_config);
+	TEST_ASSERT(
+		cp_config_gen_lookup_module(gen, "decap", module_name) ==
+			module,
+		"the module must be found by its overlong name"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_function(gen, function_name),
+		"the function must be found by its overlong name"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_pipeline(gen, pipeline_name),
+		"the pipeline must be found by its overlong name"
+	);
+	struct cp_device *device = cp_device_registry_lookup(
+		&gen->device_registry, "plain", device_name
+	);
+	TEST_ASSERT_NOT_NULL(
+		device, "the device must be found by its overlong name"
+	);
+
+	// Take the tree down the same way, each by the name it was published
+	// under and a dependent before what it depends on.
+	TEST_ASSERT_SUCCESS(
+		agent_delete_device(agent, device_name, &err),
+		"delete_device failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		cp_device_plain_free(device, &err),
+		"freeing the deleted device failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		agent_delete_pipeline(agent, pipeline_name, &err),
+		"delete_pipeline failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		agent_delete_function(agent, function_name, &err),
+		"delete_function failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		agent_delete_module(agent, "decap", module_name, &err),
+		"delete_module failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		bare_module_free(module, &err),
+		"freeing the deleted module failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	gen = cp_config_current_gen(cp_config);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_module(gen, "decap", module_name),
+		"a deleted module must not be found"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_function(gen, function_name),
+		"a deleted function must not be found"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_pipeline(gen, pipeline_name),
+		"a deleted pipeline must not be found"
+	);
+	TEST_ASSERT_NULL(
+		cp_device_registry_lookup(
+			&gen->device_registry, "plain", device_name
+		),
+		"a deleted device must not be found"
+	);
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		loaded_before,
+		"the deleted module and device must leave the agent's loaded "
+		"count"
+	);
+
+	size_t after = block_allocator_free_size(&agent->block_allocator);
+	TEST_ASSERT_EQUAL(
+		(long)after,
+		(long)baseline,
+		"arena did not return to baseline: baseline=%zu after=%zu",
+		baseline,
+		after
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that predefined topology devices stay refused to delete under a
+// longer name that resolves to them: one by its name that fills the device
+// name field and by that name with one byte more, the other by its
+// configured name that the field cuts. Both stay published.
+static int
+run_delete_predefined_device_under_longer_name_refused_test(
+	struct yanet_shm *shm
+) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"del-predefined-longer-name",
+		CP_MODULE_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	char full_name[CP_DEVICE_NAME_LEN];
+	fill_full_port_name(full_name);
+
+	char longer_name[CP_DEVICE_NAME_LEN + 1];
+	fill_full_port_name(longer_name);
+	size_t full_len = strlen(longer_name);
+	longer_name[full_len] = 'x';
+	longer_name[full_len + 1] = '\0';
+
+	char configured_name[CP_DEVICE_NAME_LEN * 2];
+	fill_overlong_port_name(configured_name, sizeof(configured_name));
+
+	// The name that fills the field, the same with one byte more, and the
+	// configured name that the field cuts: the first two resolve to one
+	// predefined device, the last to the other.
+	const char *const names[] = {full_name, longer_name, configured_name};
+	for (uint64_t idx = 0; idx < sizeof(names) / sizeof(names[0]); ++idx) {
+		TEST_ASSERT(
+			agent_delete_device(agent, names[idx], &err) != 0,
+			"deleting the predefined device under '%s' must fail",
+			names[idx]
+		);
+		TEST_ASSERT_EQUAL(
+			(long)yanet_error_kind(err),
+			(long)YANET_ERROR_FAILED_PRECONDITION,
+			"the refusal under '%s' must be reported as failed "
+			"precondition",
+			names[idx]
+		);
+		TEST_ASSERT_STR_CONTAINS(
+			yanet_error_message(err),
+			"is a predefined topology device",
+			"the refusal under '%s' must name the device as "
+			"predefined",
+			names[idx]
+		);
+		yanet_error_free(err);
+		err = NULL;
+	}
+
+	char stored_name[CP_DEVICE_NAME_LEN];
+	strtcpy(stored_name, configured_name, sizeof(stored_name));
+	struct cp_config_gen *gen = cp_config_current_gen(cp_config);
+	TEST_ASSERT_NOT_NULL(
+		cp_device_registry_lookup(
+			&gen->device_registry, "plain", full_name
+		),
+		"the device of the full name must stay published"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_device_registry_lookup(
+			&gen->device_registry, "plain", stored_name
+		),
+		"the device of the configured name must stay published"
 	);
 
 	agent_detach(agent);
@@ -886,12 +1383,248 @@ new_object_test(void) {
 	return object;
 }
 
+// Publishes a fresh object of the test type under the name given, NULL on
+// failure.
+static struct cp_object *
+publish_test_object(struct agent *agent, const char *name) {
+	yanet_error *err = NULL;
+	struct cp_object *object = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	if (object == NULL) {
+		return NULL;
+	}
+	if (cp_object_init(object, agent, "test", name, &err)) {
+		yanet_error_free(err);
+		memory_bfree(&agent->memory_context, object, sizeof(*object));
+		return NULL;
+	}
+	struct cp_object *objects[] = {object};
+	if (agent_update_objects(agent, 1, objects, &err)) {
+		yanet_error_free(err);
+		cp_object_fini(object);
+		memory_bfree(&agent->memory_context, object, sizeof(*object));
+		return NULL;
+	}
+	return object;
+}
+
+// Verifies that deleting several published objects at once installs one
+// generation, which holds none of them and keeps the others, and drops
+// the owner's loaded count by each.
+static int
+run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-batch",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
+
+	struct cp_object *first = publish_test_object(agent, "batch-first");
+	struct cp_object *second = publish_test_object(agent, "batch-second");
+	struct cp_object *kept = publish_test_object(agent, "batch-kept");
+	TEST_ASSERT(
+		first != NULL && second != NULL && kept != NULL,
+		"publishing the objects failed"
+	);
+	uint64_t gen = cp_config_current_gen(cp_config)->gen;
+
+	const char *const names[] = {"batch-first", "batch-second"};
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 2, names, &err
+		),
+		"delete_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_config_gen *current = cp_config_current_gen(cp_config);
+	TEST_ASSERT_EQUAL(
+		(long)current->gen,
+		(long)(gen + 1),
+		"the delete must install one generation"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-first"),
+		"the first deleted object must be gone"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-second"),
+		"the second deleted object must be gone"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_object(current, "test", "batch-kept"),
+		"the object not named must stay"
+	);
+	TEST_ASSERT_EQUAL(
+		agent->loaded_entity_count,
+		1,
+		"loaded_entity_count must drop by each deleted object"
+	);
+
+	TEST_ASSERT_SUCCESS(
+		agent_delete_object(agent, "test", "batch-kept", &err),
+		"delete_object(batch-kept) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct cp_object *objects[] = {first, second, kept};
+	for (size_t idx = 0; idx < 3; ++idx) {
+		cp_object_fini(objects[idx]);
+		memory_bfree(
+			&agent->memory_context,
+			objects[idx],
+			sizeof(*objects[idx])
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		(long)block_allocator_free_size(&agent->block_allocator),
+		(long)baseline,
+		"the agent's arena must return to its baseline"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a delete naming one object the published generation does
+// not hold, one a published module links, or one twice, deletes none of
+// the objects and installs no generation, and that one naming no object
+// installs none either.
+static int
+run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-batch-refused",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(agent, "refused-kept"),
+		"publishing the kept object failed"
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(agent, "refused-linked"),
+		"publishing the linked object failed"
+	);
+	struct cp_module *module =
+		bare_module_new(agent, "decap", "decap-delete-batch", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			module, "test", "refused-linked", &link_idx, &err
+		),
+		"cp_module_link_object failed"
+	);
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const absent[] = {"refused-kept", "refused-absent"};
+	const char *const linked[] = {"refused-kept", "refused-linked"};
+	const char *const repeated[] = {"refused-kept", "refused-kept"};
+	struct {
+		const char *name;
+		const char *const *names;
+		enum yanet_error_kind kind;
+	} cases[] = {
+		{"an object not published", absent, YANET_ERROR_NOT_FOUND},
+		{"an object a module links", linked, YANET_ERROR_BUSY},
+		{"an object named twice",
+		 repeated,
+		 YANET_ERROR_FAILED_PRECONDITION},
+	};
+	for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+		uint64_t gen = cp_config_current_gen(cp_config)->gen;
+		TEST_ASSERT(
+			cp_config_delete_objects(
+				dp_config,
+				cp_config,
+				"test",
+				2,
+				cases[idx].names,
+				&err
+			) != 0,
+			"%s: the delete must be refused",
+			cases[idx].name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)yanet_error_kind(err),
+			(long)cases[idx].kind,
+			"%s: the refusal's kind",
+			cases[idx].name
+		);
+		yanet_error_free(err);
+		err = NULL;
+		struct cp_config_gen *current =
+			cp_config_current_gen(cp_config);
+		TEST_ASSERT_EQUAL(
+			(long)current->gen,
+			(long)gen,
+			"%s: no generation is installed",
+			cases[idx].name
+		);
+		TEST_ASSERT_NOT_NULL(
+			cp_config_gen_lookup_object(
+				current, "test", "refused-kept"
+			),
+			"%s: the published object must stay",
+			cases[idx].name
+		);
+	}
+
+	uint64_t gen = cp_config_current_gen(cp_config)->gen;
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 0, NULL, &err
+		),
+		"a delete of no objects must succeed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)cp_config_current_gen(cp_config)->gen,
+		(long)gen,
+		"a delete of no objects installs no generation"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
 
-	const char *port_names[] = {"01:00.0"};
-	const char *mods_to_load[] = {"forward"};
+	// The two long ports give this suite predefined devices with a name
+	// that fills its field and with a configured name the field cuts.
+	char full_port_name[CP_DEVICE_NAME_LEN];
+	char overlong_port_name[CP_DEVICE_NAME_LEN * 2];
+	fill_full_port_name(full_port_name);
+	fill_overlong_port_name(overlong_port_name, sizeof(overlong_port_name));
+
+	const char *port_names[] = {
+		"01:00.0", full_port_name, overlong_port_name
+	};
+	const char *mods_to_load[] = {"decap"};
 	const char *devs_to_load[] = {"plain"};
 	const char *objs_to_load[] = {"test"};
 
@@ -900,7 +1633,7 @@ main(void) {
 		.dp_memory = 1u << 20,
 		.worker_count = 1,
 		.devices = port_names,
-		.device_count = 1,
+		.device_count = 3,
 		.modules = mods_to_load,
 		.module_count = 1,
 		.devices_to_load = devs_to_load,
@@ -933,10 +1666,33 @@ main(void) {
 		res = test_cp_module_link_object(shm);
 	}
 	if (res == TEST_SUCCESS) {
+		res = test_cp_module_link_device_overlong_name(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_cp_module_link_object_overlong_name(shm);
+	}
+	if (res == TEST_SUCCESS) {
 		res = test_module_object_link_ectx(shm);
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_module_object_link_missing_fails(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_delete_overlong_linked_object_refused(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_overlong_names_found_and_deleted_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_predefined_device_under_longer_name_refused_test(
+			shm
+		);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_in_one_generation_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_refused_whole_test(shm);
 	}
 
 	dataplane_ut_free(ut);

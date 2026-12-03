@@ -20,6 +20,7 @@ func writerArena(t *testing.T, permits, slots uint64) *authority.WriterArena {
 	t.Cleanup(arena.Close)
 	require.NoError(t, arena.Init(17, 12, writerArenaFormat))
 	require.NoError(t, arena.WriterDomainInit(3, 11, permits, slots))
+	require.True(t, arena.Admit())
 
 	return arena
 }

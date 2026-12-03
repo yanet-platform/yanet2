@@ -22,17 +22,17 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
 
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -49,7 +49,7 @@ type compatEnv struct {
 func setupCompatEnv(t *testing.T) *compatEnv {
 	t.Helper()
 	h, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, h, agent, "port0", "test")
 	return &compatEnv{h: h, agent: agent}
 }
 
@@ -588,7 +588,8 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	// the balancer's own addresses — the old dstAddresses list; the old
 	// srcPrefixes half of the early-decap contract is not part of the new
 	// module and is dropped from the port.
-	decapHandle, err := decap.NewBackend(agent).Update("meta", decap.PrefixSets{
+	decapBackend := decap.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	decapHandle, err := decapBackend.Update("meta", decap.PrefixSets{
 		Prefixes4: []netip.Prefix{netip.MustParsePrefix("1.210.198.65/32")},
 		Prefixes6: []netip.Prefix{netip.MustParsePrefix("2222:898:0:320::b2a/128")},
 	})
@@ -625,23 +626,23 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 
 	// The old pipeline acl0 -> balancer0 -> route0 becomes
 	// decap -> l3b -> forward-sink.
-	sinkRules := []cforward.ForwardRule{
+	sinkRules := []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update("sink", forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update("sink", forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -664,12 +665,11 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 		Functions: []string{"test"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "test", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("00:00:00:00:00:01")),

@@ -8,9 +8,11 @@ YANET_CGO_CPPFLAGS = $$(cat build/yanet_cgo_cppflags)
 # defines their targets (meson option sdk_rust_fixtures).
 GO_FIXTURE_TAGS = $$(grep -qs '^build sdk-rust-fixtures:' build/build.ninja && echo -tags=sdk_rust_fixtures)
 
-# The Go packages the test targets run, every one when empty.
+# The Go packages the test targets run.
 #
-# A job that tests part of the tree sets it, and the meson tests are left out.
+# When empty, the plain suite runs every package but the VM suite, and the
+# asan suite the packages whose tests run code using unsafe or cgo. A job
+# that tests part of the tree sets it, and the meson tests are left out.
 GO_TEST_PACKAGES ?=
 
 # Default PREFIX for debian packaging
@@ -118,6 +120,8 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	build \
 	dataplane \
 	go-test-prepare \
+	native-layout \
+	native-nocgo \
 	install \
 	clean \
 	go-cache-clean \
@@ -136,6 +140,9 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	test-tsan \
 	test-functional \
 	bench \
+	bench-classify \
+	classify-lookup-trees \
+	test-classify-bench \
 	fuzz \
 	cli \
 	cli-build \
@@ -184,7 +191,7 @@ lint-go:
 	go test ./lint/style/cmd/stylelint/
 	go run ./lint/style/cmd/stylelint/
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		$(MAKE) proto-go; \
+		$(MAKE) proto-go native-layout; \
 		golangci-lint run ./...; \
 	else \
 		echo "WARN: 'golangci-lint' not found, skipping modernize lint (install: https://golangci-lint.run/welcome/install/)"; \
@@ -268,6 +275,46 @@ go-test-prepare:
 	meson compile -C build go-test-prepare
 	@test -f build/yanet_cgo_cppflags || { echo "ERROR: build/yanet_cgo_cppflags not found: go tests need this checkout's own build/, not a link to another one (remove it and run 'meson setup build')"; exit 1; }
 
+# Generates the native control plane's views of the shared-memory structures,
+# and those of the SDK fixture modules when build/ builds the fixtures.
+#
+# The Go packages need them to compile. Ninja regenerates its build files
+# first, so a build/ configured before this target existed learns it.
+native-layout:
+	ninja -C build native-layout
+
+# The packages the native control plane is built from: its own, the
+# module configuration and device builders on top of it and the module and
+# device control planes that run on nothing else, the rule attributes they
+# take and their conversion from the API, the base native modules attach
+# through and the config store their services publish through.
+NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
+	./controlplane/crud/... ./controlplane/configstore/... \
+	./common/go/filter/... ./bindings/go/filterpbconv/... \
+	./modules/blackhole/controlplane/... \
+	./modules/decap/controlplane/decapshm/... \
+	./modules/dscp/controlplane/... \
+	./modules/forward/controlplane/... \
+	./modules/fwstate/controlplane/... \
+	./objects/fwstate/controlplane/... \
+	./objects/l3b/controlplane/l3bshm \
+	./modules/mirror/controlplane/... \
+	./modules/acl/controlplane/... \
+	./modules/nat64/controlplane/... \
+	./modules/route/controlplane/... \
+	./modules/route-mpls/controlplane/... \
+	./modules/unrdup/controlplane/... \
+	./devices/plain/controlplane/... \
+	./devices/vlan/controlplane/... \
+	./devices/vxlan/controlplane/... \
+	./devices/trafgen/controlplane/...
+
+# Builds every native control-plane package without cgo.
+native-nocgo: native-layout
+	@set -eu; \
+	packages=$$(CGO_ENABLED=0 go list $(NATIVE_PACKAGES)); \
+	if [ -n "$$packages" ]; then CGO_ENABLED=0 go build $$packages; fi
+
 cli: cli-build
 
 # Cargo profile of the workspace CLI build; CI passes `ci`.
@@ -336,6 +383,7 @@ test-only: go-test-prepare
 		printf '%s\n' 'ERROR: no Go test packages selected' >&2; exit 1; \
 	fi; \
 	go test $(GO_FIXTURE_TAGS) -count=1 $$packages
+	$(if $(GO_TEST_PACKAGES),,CGO_ENABLED=0 go test -count=1 $(NATIVE_PACKAGES))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-asan:
@@ -365,9 +413,10 @@ setup-asan-clang:
 
 # Set a default sanitizer policy while preserving inherited Go flags and tags.
 #
-# -asan instruments the Go side too, so a Go access through unsafe past a C
-# allocation, or into a block the C allocator freed, aborts the test. It also
-# turns on the leak check at exit, so C memory a test never frees fails it.
+# -asan instruments the Go side too, so an access through unsafe or C past a
+# Go or C allocation, or into freed memory, aborts the test. It also turns on
+# the leak check at exit, so C memory a test never frees fails it. Only the
+# tests that run code using unsafe or cgo can hit that, so only those run.
 test-asan-only:
 	@if [ ! -d "build" ]; then \
 		$(MAKE) setup-asan-clang; \
@@ -383,7 +432,7 @@ test-asan-only:
 	export CGO_LDFLAGS="-fsanitize=address,undefined"; \
 	export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1}"; \
 	export CC="$(ASAN_CC)" CXX="$(ASAN_CXX)"; \
-	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(go list $(GO_FIXTURE_TAGS) ./... | grep -v '^github.com/yanet-platform/yanet2/tests/functional/main'))
+	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(scripts/asan-go-packages.sh $(GO_FIXTURE_TAGS)))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-tsan:
@@ -406,6 +455,28 @@ test-functional:
 bench:
 	$(MAKE) go-test-prepare
 	CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))" go test -run='^$$' -bench=. -benchmem ./bindings/go/dataplane_ut/... ./modules/acl/tests/functional/...
+
+# The file of the classifier trees the Rust lookup bench reads.
+CLASSIFY_LOOKUP_TREES = $(CURDIR)/build/classify-lookup-trees.bin
+
+# Lay out the classifier trees of the Rust lookup bench with the native Go
+# builder, which needs build/ configured with -Dsdk_rust_fixtures=enabled.
+classify-lookup-trees: native-layout
+	@grep -qs '^build sdk-rust-fixtures:' build/build.ninja || { echo "ERROR: build/ does not build the SDK fixtures; run 'meson configure build -Dsdk_rust_fixtures=enabled'"; exit 1; }
+	YANET_CLASSIFY_LOOKUP_TREES=$(CLASSIFY_LOOKUP_TREES) CGO_ENABLED=0 go test -tags=sdk_rust_fixtures -count=1 \
+		-run='^Test_BuildAssignClassifiers_LookupBenchTrees$$' ./controlplane/native/sdk/sdkfixture
+
+# Time the Rust SDK's classifier lookups over those trees.
+#
+# BENCH_ARGS go to criterion, e.g. BENCH_ARGS='--save-baseline main'.
+bench-classify: classify-lookup-trees
+	cd bindings/rust && YANET_CLASSIFY_LOOKUP_TREES=$(CLASSIFY_LOOKUP_TREES) $(CARGO) bench -p yanet-sys --bench lookup -- $(BENCH_ARGS)
+
+# Check the lookups of the bench, unoptimised and optimised and without timing
+# them, against the first rules a first-match scan in the Go test computes.
+test-classify-bench: classify-lookup-trees
+	cd bindings/rust && YANET_CLASSIFY_LOOKUP_TREES=$(CLASSIFY_LOOKUP_TREES) $(CARGO) test -p yanet-sys --bench lookup --locked
+	cd bindings/rust && YANET_CLASSIFY_LOOKUP_TREES=$(CLASSIFY_LOOKUP_TREES) $(CARGO) test -p yanet-sys --release --bench lookup --locked
 
 # Reconfigure an existing fuzz build so its Go targets keep current flags.
 fuzz:

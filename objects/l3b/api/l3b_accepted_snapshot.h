@@ -94,8 +94,7 @@ l3b_accepted_name_compare(
 
 /* The checksum covers the complete sealed record with its own word cleared. */
 static inline uint64_t
-l3b_accepted_snapshot_checksum(
-	const struct l3b_accepted_snapshot_v1 *snapshot
+l3b_accepted_snapshot_checksum(const struct l3b_accepted_snapshot_v1 *snapshot
 ) {
 	const uint8_t *bytes = (const void *)snapshot;
 	const size_t checksum_offset =
@@ -105,8 +104,7 @@ l3b_accepted_snapshot_checksum(
 		const uint8_t byte =
 			index >= checksum_offset &&
 					index < checksum_offset +
-							sizeof(
-								snapshot->checksum
+							sizeof(snapshot->checksum
 							)
 				? 0
 				: bytes[index];
@@ -145,12 +143,19 @@ l3b_accepted_snapshot_valid(
 	struct l3b_allocation_ref ref,
 	uint64_t operation
 ) {
-	if (snapshot == NULL || ref.location == 0 || ref.identity == 0 ||
-	    snapshot->record.allocation.identity != ref.identity ||
+	if (snapshot == NULL || ref.location == 0 || ref.identity == 0) {
+		return false;
+	}
+	// The publisher writes the body first and releases the sealed state
+	// last, so a reader pairs the two with an acquire load: a visible state
+	// is a visible body.
+	const uint64_t state =
+		__atomic_load_n(&snapshot->record.state, __ATOMIC_ACQUIRE);
+	if (snapshot->record.allocation.identity != ref.identity ||
 	    snapshot->record.format != L3B_ACCEPTED_SNAPSHOT_FORMAT_V1 ||
 	    snapshot->record.bytes < sizeof(*snapshot) ||
 	    snapshot->record.operation != operation ||
-	    snapshot->record.state != L3B_ACCEPTED_SNAPSHOT_SEALED ||
+	    state != L3B_ACCEPTED_SNAPSHOT_SEALED ||
 	    snapshot->service_revision == 0 ||
 	    snapshot->virtual_service_revision == 0 ||
 	    snapshot->module_config_revision == 0 || snapshot->reserved != 0) {
@@ -174,9 +179,8 @@ l3b_accepted_snapshot_valid(
 	    (operation != 0 && (snapshot->predecessor.location == 0 ||
 				snapshot->predecessor.identity == 0)) ||
 	    snapshot->record.bytes !=
-		    sizeof(*snapshot) +
-			    row_count *
-				    sizeof(struct l3b_accepted_snapshot_row) ||
+		    sizeof(*snapshot
+		    ) + row_count * sizeof(struct l3b_accepted_snapshot_row) ||
 	    snapshot->checksum != l3b_accepted_snapshot_checksum(snapshot)) {
 		return false;
 	}
@@ -224,8 +228,17 @@ l3b_accepted_snapshot_resolve_exact(
 		sizeof(*prefix),
 		_Alignof(struct l3b_accepted_snapshot_v1)
 	);
-	if (prefix == NULL ||
-	    prefix->bytes < sizeof(struct l3b_accepted_snapshot_v1)) {
+	if (prefix == NULL) {
+		return NULL;
+	}
+	/* The published state is read before the length or the body: a record
+	 * that is not sealed is not dereferenced, so a reader never sizes a
+	 * buffer from a header the publisher has not released yet. */
+	if (__atomic_load_n(&prefix->state, __ATOMIC_ACQUIRE) !=
+	    L3B_ACCEPTED_SNAPSHOT_SEALED) {
+		return NULL;
+	}
+	if (prefix->bytes < sizeof(struct l3b_accepted_snapshot_v1)) {
 		return NULL;
 	}
 	const struct l3b_arena_record_expectation expected = {
@@ -282,9 +295,8 @@ l3b_accepted_snapshot_acquire_once(
 	if (view == NULL || view->authority == NULL || view->layout == NULL ||
 	    profile == NULL || blocks == NULL ||
 	    !l3b_layout_has_guard(view->layout, guard)) {
-		return (struct l3b_accepted_snapshot_read){
-			.result = L3B_ROOT_UNAVAILABLE
-		};
+		return (struct l3b_accepted_snapshot_read
+		){.result = L3B_ROOT_UNAVAILABLE};
 	}
 	const enum l3b_root_acquire_result result =
 		l3b_root_acquire_once(&view->authority->catalogue, guard);
@@ -314,15 +326,13 @@ l3b_accepted_snapshot_acquire_once(
 				prefix->operation
 			);
 		if (snapshot != NULL) {
-			return (struct l3b_accepted_snapshot_read){
-				L3B_ROOT_ACQUIRED, snapshot, ref
-			};
+			return (struct l3b_accepted_snapshot_read
+			){L3B_ROOT_ACQUIRED, snapshot, ref};
 		}
 	}
 	l3b_root_guard_release(guard);
-	return (struct l3b_accepted_snapshot_read){
-		.result = L3B_ROOT_UNAVAILABLE
-	};
+	return (struct l3b_accepted_snapshot_read
+	){.result = L3B_ROOT_UNAVAILABLE};
 }
 
 /* Publish only an exact sealed bootstrap or successor snapshot. */

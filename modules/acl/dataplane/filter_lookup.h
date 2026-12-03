@@ -9,7 +9,7 @@
  * the lookup body, and the network and port getters are batched so the
  * parsing loops amortize over the batch. The dispatchers below pair
  * the leaves with the joints of the classifier structs exactly as the
- * compile stages of modules/acl/api/controlplane.c joined them.
+ * compile stages of modules/acl/controlplane/aclshm join them.
  */
 
 #include <netinet/in.h>

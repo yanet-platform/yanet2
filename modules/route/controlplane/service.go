@@ -18,9 +18,9 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/route/bindings/go/croute"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
 // RouteServiceOption configures the RouteService constructor.
@@ -76,8 +76,8 @@ type configEntry struct {
 	FIBRangeCountV4 uint64
 	// FIBRangeCountV6 is the number of IPv6 FIB ranges the config holds.
 	FIBRangeCountV6 uint64
-	// NexthopCount is the number of distinct hardware nexthops the config
-	// resolves its prefixes to.
+	// NexthopCount is the number of distinct hardware nexthops the config's
+	// table holds.
 	NexthopCount uint64
 	// NexthopCounterNames is the deduplicated, sorted set of per-nexthop
 	// counter names reachable through this config, so the metrics path
@@ -206,7 +206,7 @@ func (m *RouteService) ShowFIB(
 ) (*routepb.ShowFIBResponse, error) {
 	name := req.GetName()
 	entries, err := m.backend.DumpFIB(name)
-	if errors.Is(err, ffi.ErrNotFound) {
+	if errors.Is(err, cpconfig.ErrNotFound) {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 	if err != nil {
@@ -217,10 +217,10 @@ func (m *RouteService) ShowFIB(
 		Entries: make([]*routepb.FIBEntry, 0, len(entries)),
 	}
 	for _, e := range entries {
-		if req.GetIpv4Only() && e.AddressFamily != croute.AddressFamilyIPv4 {
+		if req.GetIpv4Only() && e.AddressFamily != routeshm.AddressFamilyIPv4 {
 			continue
 		}
-		if req.GetIpv6Only() && e.AddressFamily != croute.AddressFamilyIPv6 {
+		if req.GetIpv6Only() && e.AddressFamily != routeshm.AddressFamilyIPv6 {
 			continue
 		}
 
@@ -283,11 +283,11 @@ func (m *RouteService) DeleteConfig(
 // deletion. Either half may already be gone after a failed earlier attempt.
 func (m *RouteService) deleteFromDataplane(name string) (bool, error) {
 	moduleErr := m.backend.DeleteModule(name)
-	if moduleErr != nil && !errors.Is(moduleErr, ffi.ErrNotFound) {
+	if moduleErr != nil && !errors.Is(moduleErr, cpconfig.ErrNotFound) {
 		return true, fmt.Errorf("failed to delete module config: %w", moduleErr)
 	}
 	fibErr := m.backend.DeleteFIB(name)
-	if fibErr != nil && !errors.Is(fibErr, ffi.ErrNotFound) {
+	if fibErr != nil && !errors.Is(fibErr, cpconfig.ErrNotFound) {
 		return true, fmt.Errorf("failed to delete fib object: %w", fibErr)
 	}
 	return moduleErr == nil || fibErr == nil, nil
@@ -367,6 +367,12 @@ func (m *RouteService) UpdateFIB(
 		if start.Compare(end) > 0 {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid range: start %s is after end %s", start, end)
 		}
+		// A nexthop leaves through a device its module links by name.
+		for _, nexthop := range entry.GetNexthops() {
+			if nexthop.GetDevice() == "" {
+				return nil, status.Errorf(codes.InvalidArgument, "a nexthop of range [%s, %s] names no device", start, end)
+			}
+		}
 	}
 
 	// Materialize generated counter names before the backend call so the
@@ -381,7 +387,7 @@ func (m *RouteService) UpdateFIB(
 	var publishErr error
 	err := m.configs.Update(name, func(current *configEntry, ok bool) (*configEntry, error) {
 		published, err := m.backend.Published(name)
-		if err != nil && !errors.Is(err, ffi.ErrNotFound) {
+		if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 			return nil, fmt.Errorf("failed to read the published config %q: %w", name, err)
 		}
 		modulePublished := err == nil
@@ -469,27 +475,16 @@ func (m *RouteService) UpdateFIB(
 			current.Module = nil
 		}
 
-		// The exported set is the reachable one, read back off the handle
-		// rather than the request: an entry a later one fully shadows never
-		// materializes a range here, so its counter name is not exported.
-		nexthopCounterNames, err := fib.ActiveNexthopCounterNames()
-		if err != nil {
-			// The table is live, so this must never free it here: workers
-			// may dereference it. The caller retries on error and resends
-			// the whole FIB, so surfacing this one would burn a fresh
-			// generation from the arena, the worst response to memory
-			// pressure.
-			nexthopCounterNames = nil
-		}
-
-		// The counts are read once, here, off the handle just published:
-		// the FIB never changes again for this object, and each read walks
-		// the LPM keyspace.
+		// The counts and the exported counter names were measured once,
+		// when the table was built: the FIB never changes again for this
+		// object. The names are the reachable ones, not the request's: an
+		// entry a later one fully shadows never materializes a range, so
+		// its name is not exported.
 		entry.FIB = fib
 		entry.FIBRangeCountV4 = fib.FIBRangeCountV4()
 		entry.FIBRangeCountV6 = fib.FIBRangeCountV6()
 		entry.NexthopCount = fib.RouteCount()
-		entry.NexthopCounterNames = nexthopCounterNames
+		entry.NexthopCounterNames = fib.ActiveNexthopCounterNames()
 		// An apply that failed halfway keeps the previous apply time,
 		// nothing new runs whole.
 		entry.UpdatedAt = time.Now()
@@ -505,11 +500,8 @@ func (m *RouteService) UpdateFIB(
 		err = publishErr
 	}
 	if err != nil {
-		code := codes.Internal
-		if errors.Is(err, ErrTooManyNexthops) {
-			code = codes.InvalidArgument
-		}
-		return nil, status.Error(code, err.Error())
+		// A table the build refuses is the request's fault.
+		return nil, crud.PublishError(name, crud.NativeError(err, routeshm.ErrInvalidTable, ErrTooManyNexthops))
 	}
 
 	return &routepb.UpdateFIBResponse{}, nil
@@ -524,11 +516,11 @@ func (m *RouteService) discard(handle interface{ Free() error }) {
 // tableFacts measures a dumped table: ranges per family, distinct
 // hardware nexthops reachable through them and the sorted set of counter
 // names in use.
-func tableFacts(entries []croute.FIBEntry) (rangesV4, rangesV6, nexthops uint64, counterNames []string) {
+func tableFacts(entries []routeshm.FIBEntry) (rangesV4, rangesV6, nexthops uint64, counterNames []string) {
 	seen := map[HardwareRoute]struct{}{}
 	names := map[string]struct{}{}
 	for _, entry := range entries {
-		if entry.AddressFamily == croute.AddressFamilyIPv4 {
+		if entry.AddressFamily == routeshm.AddressFamilyIPv4 {
 			rangesV4++
 		} else {
 			rangesV6++
@@ -594,8 +586,16 @@ func extendDeviceTable(table []string, entries []*routepb.FIBEntry) ([]string, b
 //   - grpc_code:    gRPC status code string (grpc_server_handled_total only)
 func (m *RouteService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metric, error) {
 	result := m.collectConfigMetrics()
-	result = append(result, m.collectDataplaneMetrics(tags)...)
-	result = append(result, m.collectNexthopMetrics(tags)...)
+	dataplane, err := m.collectDataplaneMetrics(tags)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, dataplane...)
+	nexthops, err := m.collectNexthopMetrics(tags)
+	if err != nil {
+		return nil, err
+	}
+	result = append(result, nexthops...)
 	if m.metrics != nil {
 		result = append(result, m.metrics.Collect()...)
 	}

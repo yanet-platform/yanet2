@@ -8,7 +8,7 @@
 
 #include "common/memory.h"
 
-#include "lib/filter/query.h"
+#include "filter_lookup.h"
 
 #include "lib/logging/log.h"
 
@@ -26,10 +26,6 @@ struct route_module {
 	struct module module;
 };
 
-FILTER_QUERY_DECLARE(FILTER_IP4_DST_TAG, net4_dst);
-
-FILTER_QUERY_DECLARE(FILTER_IP6_DST_TAG, net6_dst);
-
 static void
 route_mpls_handle_packets(
 	struct dp_worker *dp_worker,
@@ -38,8 +34,10 @@ route_mpls_handle_packets(
 ) {
 	(void)dp_worker;
 
-	struct module_config *module_config = container_of(
-		module_ectx->abs_cp_module, struct module_config, cp_module
+	struct route_mpls_module_config *module_config = container_of(
+		module_ectx->abs_cp_module,
+		struct route_mpls_module_config,
+		cp_module
 	);
 
 	// The worker's per-tick force-poll can reach this handler with an empty
@@ -52,11 +50,11 @@ route_mpls_handle_packets(
 		return;
 	}
 
-	struct packet *ip4_packets[count];
+	const struct packet *ip4_packets[count];
 	uint32_t ip4_result[count];
 	uint64_t ip4_idx = 0;
 
-	struct packet *ip6_packets[count];
+	const struct packet *ip6_packets[count];
 	uint32_t ip6_result[count];
 	uint64_t ip6_idx = 0;
 
@@ -75,43 +73,34 @@ route_mpls_handle_packets(
 		}
 	}
 
-	filter_query(
-		&module_config->filter_ip4,
-		FILTER_IP4_DST_TAG,
-		ip4_packets,
-		ip4_result,
-		ip4_idx
+	route_mpls_classify_ip4(
+		&module_config->classifier_ip4, ip4_packets, ip4_result, ip4_idx
 	);
-
-	filter_query(
-		&module_config->filter_ip6,
-		FILTER_IP6_DST_TAG,
-		ip6_packets,
-		ip6_result,
-		ip6_idx
+	route_mpls_classify_ip6(
+		&module_config->classifier_ip6, ip6_packets, ip6_result, ip6_idx
 	);
 
 	ip4_idx = 0;
 	ip6_idx = 0;
 
-	struct target **targets = ADDR_OF(&module_config->targets);
+	struct route_mpls_target **targets = ADDR_OF(&module_config->targets);
 
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		// No lookup result — not IP, or IP no rule covers — passes on;
 		// popping it without re-queueing would leak the packet.
-		struct target *target = NULL;
+		struct route_mpls_target *target = NULL;
 
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-			if (ip4_result[ip4_idx] != FILTER_RULE_INVALID) {
+			if (ip4_result[ip4_idx] != CLASSIFY_RULE_INVALID) {
 				target = ADDR_OF(targets + ip4_result[ip4_idx]);
 			}
 
 			++ip4_idx;
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-			if (ip6_result[ip6_idx] != FILTER_RULE_INVALID) {
+			if (ip6_result[ip6_idx] != CLASSIFY_RULE_INVALID) {
 				target = ADDR_OF(targets + ip6_result[ip6_idx]);
 			}
 
@@ -131,7 +120,7 @@ route_mpls_handle_packets(
 		uint64_t nexthop_idx =
 			target->nexthop_map
 				[packet->hash % target->nexthop_map_size];
-		struct nexthop *nexthop =
+		struct route_mpls_nexthop *nexthop =
 			ADDR_OF(&target->nexthops) + nexthop_idx;
 		// Per-nexthop counters live in the "routes" runtime registry,
 		// resolved through its own per-worker storage.
@@ -144,7 +133,7 @@ route_mpls_handle_packets(
 		counters[0] += 1;
 		counters[1] += packet_data_len(packet);
 
-		if (nexthop->type == ROUTE_TYPE_NONE) {
+		if (nexthop->type == ROUTE_MPLS_NEXTHOP_TYPE_NONE) {
 			packet_front_output(packet_front, packet);
 			continue;
 		}
@@ -159,7 +148,7 @@ route_mpls_handle_packets(
 		uint16_t src_port = htobe16(0xc000 | (0x3fff & packet->hash));
 		uint16_t dst_port = htobe16(6635);
 
-		if (nexthop->type == ROUTE_TYPE_V4) {
+		if (nexthop->type == ROUTE_MPLS_NEXTHOP_TYPE_V4) {
 			if (packet_ip4_encap_udp(
 				    packet,
 				    nexthop->ip4_tunnel.src,

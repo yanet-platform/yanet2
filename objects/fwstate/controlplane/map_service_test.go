@@ -16,13 +16,37 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	"github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
+
+// newMapService returns a map service publishing through the agent
+// "fwstate", attached with an agent of the memory limit, 16 MB by default,
+// to a one-worker dataplane that loads both map types.
+func newMapService(t *testing.T, options ...fwstatemap.MapOption) (*fwstatemap.FWStateMapService, *nativetest.Dataplane) {
+	t.Helper()
+	return newMapServiceSized(t, 16*datasize.MB, options...)
+}
+
+// newMapServiceSized is newMapService with an agent of the memory limit.
+func newMapServiceSized(t *testing.T, agentMemory datasize.ByteSize, options ...fwstatemap.MapOption) (*fwstatemap.FWStateMapService, *nativetest.Dataplane) {
+	t.Helper()
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "fwstate", uint64(agentMemory))
+	require.NoError(t, err)
+	options = append(options, fwstatemap.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
+	return fwstatemap.NewFWStateMapService(owner, options...), dataplane
+}
 
 // TestValidateWorkerCount verifies that effective zero worker counts are
 // rejected and representable positive worker counts are accepted.
@@ -143,7 +167,7 @@ func TestResolveCreateWorkerCount(t *testing.T) {
 // TestMapStatsToProto verifies that MapStats are correctly converted to
 // the proto representation.
 func TestMapStatsToProto(t *testing.T) {
-	stats := cfwstate.MapStats{
+	stats := fwstatemapshm.Stats{
 		IndexSize:        1024,
 		ExtraBucketCount: 512,
 		MaxChainLength:   4,
@@ -162,12 +186,12 @@ func TestMapStatsToProto(t *testing.T) {
 	require.Equal(t, uint64(4096), pb.GetMemoryUsed())
 }
 
-// Test_FWStateMapSizingLimits_MatchC verifies that request sizing limits equal
-// the C bounds they mirror.
-func Test_FWStateMapSizingLimits_MatchC(t *testing.T) {
-	require.Equal(t, cfwstate.MinStashSize, uint64(fwstatemappb.MinStashSize))
-	require.Equal(t, cfwstate.MaxStashSize, uint64(fwstatemappb.MaxStashSize))
-	require.Equal(t, cfwstate.MaxIndexSize, fwstatemappb.MaxIndexSize)
+// Test_FWStateMapSizingLimits_MatchDataplane verifies that request sizing
+// limits equal the bounds the map build takes.
+func Test_FWStateMapSizingLimits_MatchDataplane(t *testing.T) {
+	require.Equal(t, uint64(fwstatemapshm.MinStashSize), uint64(fwstatemappb.MinStashSize))
+	require.Equal(t, uint64(fwstatemapshm.MaxStashSize), uint64(fwstatemappb.MaxStashSize))
+	require.Equal(t, uint32(statemap.MaxIndexSize), fwstatemappb.MaxIndexSize)
 }
 
 // Test_FWStateMapService_CreateMap_AcceptsStashSizeBounds verifies that the
@@ -175,20 +199,7 @@ func Test_FWStateMapSizingLimits_MatchC(t *testing.T) {
 // largest accepted sizes; the stored sizes are checked by the map object
 // tests.
 func Test_FWStateMapService_CreateMap_AcceptsStashSizeBounds(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	agent, err := h.SharedMemory().AgentAttach("fwstatemap-stash", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
+	svc, _ := newMapService(t)
 	cases := []struct {
 		name string
 		kind fwstatemappb.Kind
@@ -227,30 +238,27 @@ func TestMapLabeler(t *testing.T) {
 type recordingReclaimer struct {
 	mu        sync.Mutex
 	unlinkAt  []uint64
-	unlinkErr error
 	freeCalls int
 	onUnlink  func()
 	onFree    func()
 }
 
-func (m *recordingReclaimer) UnlinkStaleLayers(now uint64) error {
+func (m *recordingReclaimer) UnlinkStaleLayers(now uint64) {
 	m.mu.Lock()
 	m.unlinkAt = append(m.unlinkAt, now)
 	m.mu.Unlock()
 	if m.onUnlink != nil {
 		m.onUnlink()
 	}
-	return m.unlinkErr
 }
 
-func (m *recordingReclaimer) FreeStaleLayers() error {
+func (m *recordingReclaimer) FreeStaleLayers() {
 	m.mu.Lock()
 	m.freeCalls++
 	m.mu.Unlock()
 	if m.onFree != nil {
 		m.onFree()
 	}
-	return nil
 }
 
 func (m *recordingReclaimer) unlinkCalls() []uint64 {
@@ -276,7 +284,7 @@ type recordingBarrier struct {
 	errs  []error
 }
 
-func (m *recordingBarrier) invoke(cfwstate.MapObjectConfig) error {
+func (m *recordingBarrier) invoke(*fwstatemapshm.Map) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
@@ -290,21 +298,6 @@ func (m *recordingBarrier) count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.calls
-}
-
-// TestReclaimStaleLayersUnlinkFailureSkipsFree verifies that an unlink
-// failure runs no second barrier and frees nothing, without panicking.
-func TestReclaimStaleLayersUnlinkFailureSkipsFree(t *testing.T) {
-	reclaimer := &recordingReclaimer{unlinkErr: errors.New("unlink failed")}
-	barrier := &recordingBarrier{}
-
-	svc := fwstatemap.NewFWStateMapServiceForTest(barrier.invoke)
-
-	svc.ReclaimStaleLayers(reclaimer, cfwstate.MapObjectConfig{}, 0)
-
-	require.Equal(t, []uint64{0}, reclaimer.unlinkCalls())
-	require.Equal(t, 1, barrier.count(), "only the grace barrier runs when unlink fails")
-	require.Equal(t, 0, reclaimer.frees(), "nothing was parked, so nothing is freed")
 }
 
 // TestReclaimStaleLayersBarrierOrder verifies that the rotation grace
@@ -333,12 +326,12 @@ func TestReclaimStaleLayersBarrierOrder(t *testing.T) {
 		onFree:   func() { record("free") },
 	}
 
-	svc := fwstatemap.NewFWStateMapServiceForTest(func(cfwstate.MapObjectConfig) error {
+	svc := fwstatemap.NewFWStateMapServiceForTest(func(*fwstatemapshm.Map) error {
 		record("barrier")
 		return nil
 	})
 
-	svc.ReclaimStaleLayers(reclaimer, cfwstate.MapObjectConfig{}, 1)
+	svc.ReclaimStaleLayers(reclaimer, nil, 1)
 
 	require.Equal(t, []uint64{1}, reclaimer.unlinkCalls(), "unlink must receive the reclaim time")
 	eventsMu.Lock()
@@ -361,7 +354,7 @@ func TestReclaimStaleLayersGraceBarrierFailureSkipsUnlink(t *testing.T) {
 
 	svc := fwstatemap.NewFWStateMapServiceForTest(barrier.invoke)
 
-	svc.ReclaimStaleLayers(reclaimer, cfwstate.MapObjectConfig{}, 1)
+	svc.ReclaimStaleLayers(reclaimer, nil, 1)
 
 	require.Empty(t, reclaimer.unlinkCalls(), "unlink must not run when the grace barrier fails")
 	require.Equal(t, 1, barrier.count())
@@ -382,7 +375,7 @@ func TestReclaimStaleLayersBarrierFailureRetainsLayers(t *testing.T) {
 
 	svc := fwstatemap.NewFWStateMapServiceForTest(barrier.invoke)
 
-	svc.ReclaimStaleLayers(reclaimer, cfwstate.MapObjectConfig{}, 1)
+	svc.ReclaimStaleLayers(reclaimer, nil, 1)
 
 	require.Equal(t, []uint64{1}, reclaimer.unlinkCalls(), "unlink runs after a successful grace barrier")
 	require.Equal(t, 2, barrier.count(), "the grace barrier succeeds and the release barrier fails")
@@ -430,22 +423,8 @@ func TestListMapsConcurrent(t *testing.T) {
 // TestListEntriesEmptyMapTerminates verifies that both dump directions end
 // on an empty map and that a zero backward cursor starts at the upper bound.
 func TestListEntriesEmptyMapTerminates(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("fwstatemap-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
-	_, err = svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	svc, _ := newMapService(t)
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
 		Name:             "empty-v4",
 		Kind:             fwstatemappb.Kind_V4,
 		IndexSize:        1024,
@@ -484,21 +463,7 @@ func TestListEntriesEmptyMapTerminates(t *testing.T) {
 // address family, so callers can scope a name to a family without a
 // per-map lookup.
 func Test_ListMapsCarriesKinds(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("fwstatemap-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
+	svc, _ := newMapService(t)
 	for name, kind := range map[string]fwstatemappb.Kind{
 		"kinds-v4": fwstatemappb.Kind_V4,
 		"kinds-v6": fwstatemappb.Kind_V6,
@@ -566,26 +531,11 @@ func Test_FWStateMapService_MetricsExposesGRPCSeries(t *testing.T) {
 // and that label is derived from the instance's clock. Answering without
 // one would report every entry as live, expired ones included.
 func Test_FWStateMapService_ListEntriesWithoutInstanceTime(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
+	svc, dataplane := newMapService(t)
 	// Wind the instance back to where a worker that has never run leaves
 	// it, which is how it reports having no time at all.
-	h.SetCurrentTime(time.Unix(0, 0))
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("fwstatemap-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
-	_, err = svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
 		Name:             "no-time-list-v4",
 		Kind:             fwstatemappb.Kind_V4,
 		IndexSize:        1024,
@@ -609,26 +559,11 @@ func Test_FWStateMapService_ListEntriesWithoutInstanceTime(t *testing.T) {
 // from that clock there is nothing to measure it against, and a zero would
 // read on a dashboard as an expiry that has already happened.
 func Test_FWStateMapService_MetricsOmitLifetimeWithoutInstanceTime(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
+	svc, dataplane := newMapService(t)
 	// Wind the instance back to where a worker that has never run leaves
 	// it, which is how it reports having no time at all.
-	h.SetCurrentTime(time.Unix(0, 0))
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("fwstatemap-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
-	_, err = svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
 		Name:             "no-time-v4",
 		Kind:             fwstatemappb.Kind_V4,
 		IndexSize:        1024,
@@ -653,22 +588,8 @@ func Test_FWStateMapService_MetricsOmitLifetimeWithoutInstanceTime(t *testing.T)
 // service's metrics collection exports the table-statistics gauge set
 // for every live map, labelled with the map's name and address family.
 func Test_FWStateMapService_MetricsEmitPerMapGauges(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("fwstatemap-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	svc := fwstatemap.NewFWStateMapService(agent)
-	_, err = svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	svc, _ := newMapService(t)
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
 		Name:             "gauges-v4",
 		Kind:             fwstatemappb.Kind_V4,
 		IndexSize:        1024,
@@ -701,4 +622,80 @@ func Test_FWStateMapService_MetricsEmitPerMapGauges(t *testing.T) {
 	}
 	require.Equal(t, "gauges-v4", labels["map"])
 	require.Equal(t, "ipv4", labels["af"])
+}
+
+// Test_FWStateMapService_ReportsRefusalStatuses verifies that a map
+// request the real backend refuses reports the status of the refusal's
+// kind and leaves the published maps as they were: overflow buckets beyond
+// a chunk and a layer the map does not have as an invalid argument, an
+// exhausted agent as exhausted resources.
+func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
+	svc, _ := newMapServiceSized(t, 4*datasize.MB)
+	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+		Name: "kept", Kind: fwstatemappb.Kind_V4, IndexSize: 1024, ExtraBucketCount: 64,
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		call func() error
+		code codes.Code
+	}{
+		{
+			name: "create with overflow buckets beyond a chunk",
+			call: func() error {
+				_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+					Name: "refused", Kind: fwstatemappb.Kind_V4, IndexSize: 1024, ExtraBucketCount: 1<<20 + 1,
+				})
+				return err
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name: "create beyond the agent's memory",
+			call: func() error {
+				_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{Name: "refused", Kind: fwstatemappb.Kind_V6})
+				return err
+			},
+			code: codes.ResourceExhausted,
+		},
+		{
+			name: "insert with overflow buckets beyond a chunk",
+			call: func() error {
+				_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{Name: "kept", IndexSize: 1024, ExtraBucketCount: 1<<20 + 1})
+				return err
+			},
+			code: codes.InvalidArgument,
+		},
+		{
+			name: "insert beyond the agent's memory",
+			call: func() error {
+				_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{Name: "kept"})
+				return err
+			},
+			code: codes.ResourceExhausted,
+		},
+		{
+			name: "entries of a layer the map does not have",
+			call: func() error {
+				_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+					MapName: "kept", Direction: fwstatemappb.Direction_FORWARD, LayerIndex: 1,
+				})
+				return err
+			},
+			code: codes.InvalidArgument,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.code, status.Code(tc.call()))
+
+			maps, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+			require.NoError(t, err)
+			require.Equal(t, []string{"kept"}, maps.GetMaps())
+			stats, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{Name: "kept"})
+			require.NoError(t, err)
+			require.Equal(t, uint32(1), stats.GetStats().GetLayerCount())
+		})
+	}
 }

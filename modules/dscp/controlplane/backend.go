@@ -2,57 +2,87 @@ package dscp
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/dscp/bindings/go/cdscp"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 )
 
 // moduleType identifies the dscp module to the shared-memory agent.
 const moduleType = "dscp"
 
-// backend is the real Backend implementation backed by shared memory.
+// backend is the real Backend implementation backed by shared memory,
+// which it builds and publishes without cgo.
 type backend struct {
-	agent *ffi.Agent
+	agent   *agent.Agent
+	options []cpconfig.UpdateOption
 }
 
-// newBackend creates a Backend that operates on real shared memory.
-func newBackend(agent *ffi.Agent) *backend {
+// NewBackend creates a backend that operates on real shared memory
+// through the agent.
+//
+// The update options reach every publication and delete; a dataplane
+// whose workers take their contexts themselves needs none.
+func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	return &backend{
-		agent: agent,
+		agent:   owner,
+		options: options,
 	}
 }
 
 func (m *backend) Update(name string, payload *config) (crud.Handle, error) {
-	module, err := cdscp.NewModuleConfig(m.agent, name)
+	module, err := dscpshm.NewConfig(m.agent, name, dscpshm.Config{
+		SourcePrefixes4:      payload.SourcePrefixes4,
+		SourcePrefixes6:      payload.SourcePrefixes6,
+		DestinationPrefixes4: payload.DestinationPrefixes4,
+		DestinationPrefixes6: payload.DestinationPrefixes6,
+		Flag:                 payload.Config.Flag,
+		Mark:                 payload.Config.Mark,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create module config: %w", err)
+		return nil, fmt.Errorf("failed to create module config: %w", crud.NativeError(err, dscpshm.ErrInvalidConfig))
 	}
+	handle := &moduleHandle{module: module}
 
-	build := func(module *cdscp.ModuleConfig) error {
-		for _, prefix := range slices.Concat(payload.SourcePrefixes4, payload.SourcePrefixes6) {
-			if err := module.SourcePrefixAdd(prefix); err != nil {
-				return fmt.Errorf("failed to add source prefix: %w", err)
-			}
+	err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{module}, m.options...)
+	if err != nil {
+		err = fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		if freeErr := handle.Free(); freeErr != nil {
+			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
 		}
-		for _, prefix := range slices.Concat(payload.DestinationPrefixes4, payload.DestinationPrefixes6) {
-			if err := module.DestinationPrefixAdd(prefix); err != nil {
-				return fmt.Errorf("failed to add destination prefix: %w", err)
-			}
-		}
-		if err := module.SetDscpMarking(payload.Config.Flag, payload.Config.Mark); err != nil {
-			return fmt.Errorf("failed to set DSCP marking: %w", err)
-		}
-		return nil
-	}
-	if err := crud.PublishModule(m.agent, module, build); err != nil {
 		return nil, err
 	}
 
-	return module, nil
+	return handle, nil
 }
 
 func (m *backend) Delete(name string) error {
-	return m.agent.DeleteModuleConfig(moduleType, name)
+	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
+	}
+	return nil
+}
+
+// moduleHandle owns a dscp configuration the backend built until its free
+// succeeds.
+type moduleHandle struct {
+	module *layout.CpModule
+}
+
+// Free frees the configuration once no generation holds it.
+//
+// A refused free reports the configuration as still referenced and
+// leaves the handle usable for a retry. Repeated calls after a success
+// do nothing.
+func (m *moduleHandle) Free() error {
+	if m.module == nil {
+		return nil
+	}
+	if err := dscpshm.FreeConfig(m.module); err != nil {
+		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+	}
+	m.module = nil
+	return nil
 }

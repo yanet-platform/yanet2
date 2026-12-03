@@ -8,8 +8,8 @@ import (
 
 	filterpbconv "github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/mirror/bindings/go/cmirror"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
 // RuleSet is the published payload: the accepted rule document together
@@ -19,7 +19,7 @@ type RuleSet struct {
 	Rules []*mirrorpb.Rule
 	// Compiled is the rule document in the representation shared memory
 	// publishes.
-	Compiled []cmirror.MirrorRule
+	Compiled []mirrorshm.MirrorRule
 }
 
 // Backend abstracts shared memory operations.
@@ -68,7 +68,7 @@ func (m *MirrorService) UpdateConfig(
 	name := req.GetName()
 	reqRules := req.GetRules()
 
-	rules := make([]cmirror.MirrorRule, 0, len(reqRules))
+	rules := make([]mirrorshm.MirrorRule, 0, len(reqRules))
 	for _, reqRule := range reqRules {
 		action := reqRule.GetAction()
 
@@ -97,9 +97,9 @@ func (m *MirrorService) UpdateConfig(
 			return nil, err
 		}
 
-		rule := cmirror.MirrorRule{
+		rule := mirrorshm.MirrorRule{
 			Target:     action.Target,
-			Mode:       cmirror.ModeNone,
+			Mode:       ruleMode(action.Mode),
 			Counter:    action.Counter,
 			Devices:    devices,
 			VlanRanges: vlanRanges,
@@ -107,13 +107,6 @@ func (m *MirrorService) UpdateConfig(
 			Dst4s:      dst4s,
 			Src6s:      src6s,
 			Dst6s:      dst6s,
-		}
-
-		if action.Mode == mirrorpb.MirrorMode_IN {
-			rule.Mode = cmirror.ModeIn
-		}
-		if action.Mode == mirrorpb.MirrorMode_OUT {
-			rule.Mode = cmirror.ModeOut
 		}
 
 		rules = append(rules, rule)
@@ -136,4 +129,18 @@ func (m *MirrorService) DeleteConfig(
 	}
 
 	return &mirrorpb.DeleteConfigResponse{}, nil
+}
+
+// ruleMode returns the shared-memory mode of a request's mode; an unknown
+// mode passes through for the build to refuse.
+func ruleMode(mode mirrorpb.MirrorMode) mirrorshm.MirrorMode {
+	switch mode {
+	case mirrorpb.MirrorMode_NONE:
+		return mirrorshm.ModeNone
+	case mirrorpb.MirrorMode_IN:
+		return mirrorshm.ModeIn
+	case mirrorpb.MirrorMode_OUT:
+		return mirrorshm.ModeOut
+	}
+	return mirrorshm.MirrorMode(mode)
 }

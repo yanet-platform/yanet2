@@ -392,10 +392,8 @@ l3b_packet_headers_are_head_resident(const struct packet *packet) {
 				       sizeof(struct rte_ipv4_hdr)) {
 			return false;
 		}
-	} else if (
-		packet->network_header.type ==
-		rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)
-	) {
+	} else if (packet->network_header.type ==
+		   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 		if (data_len < packet->network_header.offset +
 				       sizeof(struct rte_ipv6_hdr)) {
 			return false;

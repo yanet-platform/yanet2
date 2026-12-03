@@ -23,9 +23,9 @@
  *
  * ## Architecture
  * The big_array splits a large logical array into multiple subarrays. All
- * subarrays except the last have the largest power-of-two size that fits one
- * allocator block (typically 64MB, 32MB under AddressSanitizer). The last
- * subarray is allocated with only the remaining size to avoid wasting memory.
+ * subarrays except the last have the size of the largest allocator block
+ * (64MB). The last subarray is allocated with only the remaining
+ * size to avoid wasting memory.
  * The implementation uses bit manipulation to efficiently calculate which
  * subarray contains a given index and the offset within that subarray.
  *
@@ -109,9 +109,9 @@ struct big_array {
 	 * @brief Log2 of subarray size (exponent)
 	 *
 	 * Each subarray (except possibly the last) has size (1 <<
-	 * subarray_len_exp), the largest power of two not above
-	 * MEMORY_BLOCK_ALLOCATOR_MAX_SIZE. This allows efficient index
-	 * calculation using bit shifts instead of division.
+	 * subarray_len_exp), the size of the largest allocator block. This
+	 * allows efficient index calculation using bit shifts instead of
+	 * division.
 	 */
 	size_t subarray_len_exp;
 
@@ -141,8 +141,8 @@ big_array_fini(struct big_array *array);
  *
  * Allocates and initializes a big_array capable of holding 'size' bytes.
  * The array is split into multiple subarrays. All subarrays except the last
- * have the largest power-of-two size that fits one allocator block. The last
- * subarray is allocated with only the remaining size to avoid wasting memory.
+ * have the size of the largest allocator block. The last subarray is
+ * allocated with only the remaining size to avoid wasting memory.
  *
  * @param array Pointer to uninitialized big_array structure
  * @param size Total size in bytes for the array
@@ -169,8 +169,7 @@ big_array_init(
 	memory_context_init_from(&array->mctx, mctx, "big_array");
 	array->subarrays = NULL;
 	array->size = size;
-	array->subarray_len_exp =
-		63 - __builtin_clzll(MEMORY_BLOCK_ALLOCATOR_MAX_SIZE);
+	array->subarray_len_exp = MEMORY_BLOCK_ALLOCATOR_MAX_BITS;
 	array->subarrays_count = (size + (1 << array->subarray_len_exp) - 1) >>
 				 array->subarray_len_exp;
 

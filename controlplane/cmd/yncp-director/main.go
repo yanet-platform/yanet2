@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +15,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/logging/clog"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xcmd"
-	"github.com/yanet-platform/yanet2/controlplane/bundle"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
@@ -26,9 +24,7 @@ var cmd Cmd
 // Cmd is the command line arguments.
 type Cmd struct {
 	// ConfigPath is the path to the configuration file.
-	ConfigPath           string
-	RequireL3BPublisher  bool
-	AssignmentManifestFD int
+	ConfigPath string
 }
 
 var rootCmd = &cobra.Command{
@@ -48,8 +44,6 @@ var rootCmd = &cobra.Command{
 }
 
 func init() {
-	rootCmd.Flags().BoolVar(&cmd.RequireL3BPublisher, "require-l3b-publisher", false, "Require an explicit l3b publisher assignment and launch backing")
-	rootCmd.Flags().IntVar(&cmd.AssignmentManifestFD, "assignment-manifest-fd", -1, "Sealed l3b worker assignment manifest descriptor")
 	rootCmd.Flags().StringVarP(&cmd.ConfigPath, "config", "c", "", "Path to the configuration file (required)")
 	rootCmd.MarkFlagRequired("config")
 }
@@ -78,60 +72,20 @@ func run(cmd Cmd) error {
 	clog.Attach(log)
 	clog.SetLevel(atomicLevel.Level())
 
-	options := []yncp.DirectorOption{yncp.WithLog(log), yncp.WithAtomicLogLevel(&atomicLevel), yncp.WithLogLevelObserver(clog.SetLevel)}
-	var backing *os.File
-	var assignmentManifest *l3b.PublisherAssignmentManifest
-	if module := cfg.Modules.L3B.Unwrap(); module != nil && module.Publisher != nil {
-		if cmd.RequireL3BPublisher && cmd.AssignmentManifestFD < 0 {
-			return errors.New("missing required l3b worker assignment manifest")
-		}
-		if cmd.AssignmentManifestFD >= 0 {
-			manifest, err := l3b.ReceivePublisherAssignmentManifest(
-				cmd.AssignmentManifestFD,
-				module.Publisher.Profile.Guards,
-			)
-			if err != nil {
-				return fmt.Errorf("receive l3b worker assignments: %w", err)
-			}
-			log.Info(
-				"verified l3b worker assignment manifest",
-				zap.Int("workers", len(manifest.Workers)),
-				zap.String("digest", hex.EncodeToString(manifest.Digest[:])),
-			)
-			assignmentManifest = &manifest
-		}
-		var incarnation uint64
-		backing, incarnation, err = l3b.ReceivePublisherBacking()
-		if err != nil {
-			return fmt.Errorf("receive l3b publisher launch: %w", err)
-		}
-		options = append(options, yncp.WithBundleOption(bundle.WithL3BPublisher(backing, incarnation, assignmentManifest)))
-	} else {
-		if cmd.AssignmentManifestFD >= 0 {
-			return errors.New("l3b worker assignment manifest has no publisher assignment")
-		}
-		if cmd.RequireL3BPublisher {
-			return errors.New("missing required l3b publisher assignment")
-		}
-		bootstrappedAuthority, err := l3b.BootstrapGuestAuthority()
-		if err != nil {
-			return fmt.Errorf("failed to attach l3b guest authority: %w", err)
-		}
-		if bootstrappedAuthority {
-			log.Info("attached l3b guest authority")
-			log.Info("published empty l3b guest catalogue")
-		}
+	bootstrappedAuthority, err := l3b.BootstrapGuestAuthority()
+	if err != nil {
+		return fmt.Errorf("failed to attach l3b guest authority: %w", err)
+	}
+	if bootstrappedAuthority {
+		log.Info("attached l3b guest authority")
+		log.Info("published empty l3b guest catalogue")
 	}
 
-	director, err := yncp.NewDirector(cfg, options...)
-	if backing != nil {
-		if closeErr := backing.Close(); closeErr != nil {
-			if director != nil {
-				closeErr = errors.Join(closeErr, director.Close())
-			}
-			return errors.Join(err, closeErr)
-		}
-	}
+	director, err := yncp.NewDirector(cfg,
+		yncp.WithLog(log),
+		yncp.WithAtomicLogLevel(&atomicLevel),
+		yncp.WithLogLevelObserver(clog.SetLevel),
+	)
 	if err != nil {
 		return fmt.Errorf("failed to create director: %w", err)
 	}

@@ -21,12 +21,12 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the scheduler benchmark harness.
@@ -99,7 +99,7 @@ func setupHarness(
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := forward.NewBackend(agent)
+	backend := forward.NewBackend(h.NativeAgent(b, agent), cpconfig.WithDelivery(h.NativeDelivery(b)))
 	return h, agent, backend
 }
 
@@ -112,6 +112,7 @@ func setupHarness(
 // non-empty: its first element is the egress target.
 func wireRedirect(
 	b *testing.B,
+	harness *dataplaneut.Harness,
 	agent *ffi.Agent,
 	backend forward.Backend,
 	primary string,
@@ -121,14 +122,14 @@ func wireRedirect(
 
 	const name = "bench"
 
-	rule := cforward.ForwardRule{
+	rule := forwardshm.ForwardRule{
 		Target:  extra[0],
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: name,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
-	handle, err := backend.Update(name, forward.RuleSet{Compiled: []cforward.ForwardRule{rule}})
+	handle, err := backend.Update(name, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = handle.Free() })
 
@@ -159,20 +160,19 @@ func wireRedirect(
 		}))
 	}
 
-	devices := []ffi.DeviceConfig{{
+	devices := []cpconfig.DeviceConfig{{
 		Name:   primary,
-		Input:  []ffi.DevicePipelineConfig{{Name: name, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 	}}
 	for _, dev := range extra {
-		devices = append(devices, ffi.DeviceConfig{
+		devices = append(devices, cpconfig.DeviceConfig{
 			Name:   dev,
-			Input:  []ffi.DevicePipelineConfig{{Name: "dummy_in_" + dev, Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy_out_" + dev, Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "dummy_in_" + dev, Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_out_" + dev, Weight: 1}},
 		})
 	}
-	_, err = cplain.UpdateDevices(agent, devices)
-	require.NoError(b, err)
+	harness.UpdatePlainDevices(b, agent, devices...)
 }
 
 func buildBench(
@@ -183,7 +183,7 @@ func buildBench(
 
 	ports := benchPorts(deviceCount)
 	h, agent, backend := setupHarness(b, ports)
-	wireRedirect(b, agent, backend, ports[0], ports[1:])
+	wireRedirect(b, h, agent, backend, ports[0], ports[1:])
 
 	pkts := make([]gopacket.Packet, batch)
 	for idx := range batch {

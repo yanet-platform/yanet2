@@ -101,9 +101,8 @@ l3b_catalogue_acquire_once(
 		pool.layout, guard, read.ref, read.block->storage
 	);
 	if (catalogue != NULL) {
-		return (struct l3b_catalogue_read){
-			L3B_ROOT_ACQUIRED, catalogue, read.ref
-		};
+		return (struct l3b_catalogue_read
+		){L3B_ROOT_ACQUIRED, catalogue, read.ref};
 	}
 	l3b_root_guard_release(guard);
 	return (struct l3b_catalogue_read){.result = L3B_ROOT_UNAVAILABLE};
@@ -147,9 +146,8 @@ l3b_handle_acquire_descriptor(
 	if (handle == NULL || handle->tag != L3B_HANDLE_TAG ||
 	    (handle->kind != L3B_CATALOGUE_SERVICE &&
 	     handle->kind != L3B_CATALOGUE_VIRTUAL_SERVICE)) {
-		return (struct l3b_descriptor_read){
-			.result = L3B_ROOT_UNAVAILABLE
-		};
+		return (struct l3b_descriptor_read
+		){.result = L3B_ROOT_UNAVAILABLE};
 	}
 	const struct l3b_descriptor_read read = l3b_descriptor_acquire_once(
 		pool, &handle->descriptor, descriptor_guard
@@ -450,9 +448,8 @@ l3b_catalogue_stage_first_pair(
 	const struct l3b_pool_block *block =
 		l3b_pool_find_block(pool, candidate.location);
 	if (block == NULL ||
-	    block->storage.bytes <
-		    sizeof(struct l3b_catalogue) +
-			    2 * sizeof(struct l3b_catalogue_entry) ||
+	    block->storage.bytes < sizeof(struct l3b_catalogue
+				   ) + 2 * sizeof(struct l3b_catalogue_entry) ||
 	    write->catalogue_token == 0 ||
 	    __atomic_load_n(&block->claim, __ATOMIC_SEQ_CST) !=
 		    write->catalogue_token) {
@@ -657,9 +654,8 @@ l3b_catalogue_owner_cells(
 	    bytes % sizeof(struct l3b_pool_claim) != 0) {
 		return none;
 	}
-	return (struct l3b_layout_extent){
-		pool.claim_cells.offset + owner_slot * bytes, bytes
-	};
+	return (struct l3b_layout_extent
+	){pool.claim_cells.offset + owner_slot * bytes, bytes};
 }
 
 /* Unexplained reservations cannot settle as part of the initial pair. */
@@ -888,9 +884,8 @@ l3b_catalogue_retire_empty_dependencies_closed(
 			 ? l3b_catalogue_pair_descriptors_match(
 				   pool,
 				   guards + 1,
-				   (struct l3b_allocation_ref[]){
-					   service->handle, vs->handle
-				   },
+				   (struct l3b_allocation_ref[]
+				   ){service->handle, vs->handle},
 				   expected_descriptors,
 				   owner,
 				   intent->operation
@@ -909,13 +904,11 @@ l3b_catalogue_retire_empty_dependencies_closed(
 			l3b_catalogue_owner_cells(view, pool, owner),
 			owner,
 			intent->operation,
-			(struct l3b_allocation_ref[]){
-				current.ref,
-				service->handle,
-				vs->handle,
-				descriptors[0],
-				descriptors[1]
-			},
+			(struct l3b_allocation_ref[]){current.ref,
+						      service->handle,
+						      vs->handle,
+						      descriptors[0],
+						      descriptors[1]},
 			dependencies,
 			dependency_count
 		);

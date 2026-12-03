@@ -281,6 +281,23 @@ cp_config_delete_object(
 	yanet_error **err
 );
 
+// Publishes one generation without the objects of a type and the names
+// given.
+//
+// Names compare as their fields keep them. A name the published generation
+// does not hold is refused as not found, one a published module links as
+// busy, and one given twice as a failed precondition, and a refusal
+// deletes none of the objects. No names publishes nothing.
+int
+cp_config_delete_objects(
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	const char *object_type,
+	uint64_t name_count,
+	const char *const object_names[],
+	yanet_error **err
+);
+
 struct cp_config_gen *
 cp_config_gen_new(struct agent *agent, yanet_error **err);
 

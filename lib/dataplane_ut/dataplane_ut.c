@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,95 @@
 
 #include "dataplane_ut.inc.h"
 
+// A call a probe's hook logged, and the dataplane it came from.
+struct dataplane_ut_probe_entry {
+	struct dp_config *dp_config;
+	enum dataplane_ut_probe_hook hook;
+	struct module_ectx *module_ectx;
+	struct cp_module *cp_module;
+	void *buffer;
+	struct device_entry_ectx *entry;
+};
+
+// The probes' log of their hooks' calls.
+//
+// The hooks get no harness, so the log is the process's: each call names
+// the dataplane it came from, and a harness reads and drops only its own.
+// A call the full log loses fails every read until the log empties.
+static struct {
+	pthread_mutex_t lock;
+	struct dataplane_ut_probe_entry calls[DATAPLANE_UT_PROBE_LOG_SIZE];
+	size_t count;
+	bool lost;
+} dataplane_ut_probe_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// Logs a call of a probe's hook in a module context.
+static void
+dataplane_ut_probe_record(struct dataplane_ut_probe_entry call) {
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	size_t idx = dataplane_ut_probe_log.count;
+	if (idx < DATAPLANE_UT_PROBE_LOG_SIZE) {
+		dataplane_ut_probe_log.calls[idx] = call;
+		dataplane_ut_probe_log.count = idx + 1;
+	} else {
+		dataplane_ut_probe_log.lost = true;
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+}
+
+// Logs a call of the prepare pass: the context, its configuration and the
+// buffer the pass derived for it.
+static void
+dataplane_ut_prepare_record(
+	struct module_ectx *module_ectx, struct cp_module *cp_module
+) {
+	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
+		.dp_config = module_ectx_dp_config(module_ectx),
+		.hook = DATAPLANE_UT_PROBE_PREPARE,
+		.module_ectx = module_ectx,
+		.cp_module = cp_module,
+		.buffer = module_ectx->abs_module_prepared,
+	});
+}
+
+// Logs a call of the packet handler with the entry executing it, and
+// passes the packets on.
+static void
+dataplane_ut_handler_record(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	(void)dp_worker;
+	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
+		.dp_config = module_ectx_dp_config(module_ectx),
+		.hook = DATAPLANE_UT_PROBE_HANDLER,
+		.module_ectx = module_ectx,
+		.entry = module_ectx_current_entry(module_ectx),
+	});
+	packet_front_pass(packet_front);
+}
+
+// Drops the logged calls of a harness's dataplane, so a later harness
+// at the same address starts without them, and forgets a lost call once
+// no call is left.
+static void
+dataplane_ut_probe_log_drop(struct dp_config *dp_config) {
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	size_t kept = 0;
+	for (size_t idx = 0; idx < dataplane_ut_probe_log.count; ++idx) {
+		if (dataplane_ut_probe_log.calls[idx].dp_config != dp_config) {
+			dataplane_ut_probe_log.calls[kept++] =
+				dataplane_ut_probe_log.calls[idx];
+		}
+	}
+	dataplane_ut_probe_log.count = kept;
+	if (kept == 0) {
+		dataplane_ut_probe_log.lost = false;
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+}
+
 struct dataplane_ut *
 dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	if (cfg == NULL) {
@@ -68,18 +158,29 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 		return NULL;
 	}
 
-	// Allocate the shared arena. calloc zeros the struct so every pointer
-	// field is NULL until explicitly set — partial-init free is safe.
+	// Allocate the shared arena unless the caller owns it. calloc zeros
+	// the struct so every pointer field is NULL until explicitly set —
+	// partial-init free is safe.
 	ut->arena_size = cfg->cp_memory + cfg->dp_memory;
-	ut->arena = aligned_alloc(64, ut->arena_size);
-	if (ut->arena == NULL) {
-		LOG(ERROR,
-		    "dataplane_ut_new: failed to allocate %zu-byte arena",
-		    ut->arena_size);
-		dataplane_ut_free(ut);
-		return NULL;
+	if (cfg->storage != NULL) {
+		ut->arena = cfg->storage;
+	} else {
+		// aligned_alloc takes only a multiple of the alignment, so odd
+		// zone sizes round the allocation up; the arena keeps its own
+		// size.
+		ut->arena =
+			aligned_alloc(64, (ut->arena_size + 63) & ~(size_t)63);
+		if (ut->arena == NULL) {
+			LOG(ERROR,
+			    "dataplane_ut_new: failed to allocate %zu-byte "
+			    "arena",
+			    ut->arena_size);
+			dataplane_ut_free(ut);
+			return NULL;
+		}
+		ut->owns_arena = true;
+		memset(ut->arena, 0, ut->arena_size);
 	}
-	memset(ut->arena, 0, ut->arena_size);
 	ut->shm.base = ut->arena;
 	ut->shm.size = ut->arena_size;
 
@@ -447,6 +548,10 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 
 	free(ut->stage_rounds);
 
+	if (ut->dp_config != NULL) {
+		dataplane_ut_probe_log_drop(ut->dp_config);
+	}
+
 	if (ut->mempool != NULL) {
 		test_mempool_free(ut->mempool);
 		ut->mempool = NULL;
@@ -460,10 +565,10 @@ dataplane_ut_free(struct dataplane_ut *ut) {
 		memory_context_fini(&ut->dp_config->memory_context);
 	}
 
-	if (ut->arena != NULL) {
+	if (ut->owns_arena) {
 		free(ut->arena);
-		ut->arena = NULL;
 	}
+	ut->arena = NULL;
 
 	dp_unload_plugins(&ut->plugins);
 
@@ -513,6 +618,59 @@ dataplane_ut_get_time_ns(struct dataplane_ut *ut) {
 struct rte_mbuf *
 dataplane_ut_alloc_mbuf(struct dataplane_ut *ut) {
 	return rte_pktmbuf_alloc(ut->mempool);
+}
+
+int
+dataplane_ut_frame_packet(
+	struct dataplane_ut *ut,
+	const uint8_t *frame,
+	size_t len,
+	struct packet **packet
+) {
+	struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(ut);
+	if (mbuf == NULL) {
+		return -ENOMEM;
+	}
+	if (len > rte_pktmbuf_tailroom(mbuf)) {
+		rte_pktmbuf_free(mbuf);
+		return -EMSGSIZE;
+	}
+	struct packet *built = mbuf_to_packet(mbuf);
+	memset(built, 0, sizeof(*built));
+	built->mbuf = mbuf;
+	if (len != 0) {
+		memcpy(rte_pktmbuf_append(mbuf, (uint16_t)len), frame, len);
+	}
+	if (parse_packet(built) != 0) {
+		rte_pktmbuf_free(mbuf);
+		return -EINVAL;
+	}
+	*packet = built;
+	return 0;
+}
+
+size_t
+dataplane_ut_packet_copy(
+	const struct packet *packet, uint8_t *dst, size_t size
+) {
+	size_t total = 0;
+	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
+	     segment = segment->next) {
+		total += segment->data_len;
+	}
+	if (dst == NULL || total > size) {
+		return total;
+	}
+	size_t done = 0;
+	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
+	     segment = segment->next) {
+		memcpy(dst + done,
+		       rte_pktmbuf_mtod(segment, const void *),
+		       segment->data_len);
+		done += segment->data_len;
+	}
+	return total;
 }
 
 static void
@@ -577,6 +735,89 @@ dataplane_ut_set_worker_counter(
 	}
 
 	return -1;
+}
+
+int
+dataplane_ut_module_prepare_probe(
+	struct dataplane_ut *ut,
+	const char *module,
+	uint64_t prepared_size,
+	int record
+) {
+	uint64_t idx;
+	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
+		return -1;
+	}
+	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
+	dp_modules[idx].prepared_size = prepared_size;
+	dp_modules[idx].commit_ectx_handler =
+		record ? dataplane_ut_prepare_record : NULL;
+	return 0;
+}
+
+int
+dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module) {
+	uint64_t idx;
+	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
+		return -1;
+	}
+	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
+	dp_modules[idx].handler = dataplane_ut_handler_record;
+	return 0;
+}
+
+// The offset of an address in the harness storage, zero for none.
+static uint64_t
+dataplane_ut_offset(struct dataplane_ut *ut, const void *address) {
+	return address == NULL ? 0 : (uintptr_t)address - (uintptr_t)ut->arena;
+}
+
+int
+dataplane_ut_probe_calls(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_probe_call *calls,
+	size_t capacity
+) {
+	int count = 0;
+	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
+	if (dataplane_ut_probe_log.lost) {
+		count = -1;
+	}
+	for (size_t idx = 0; count >= 0 && idx < dataplane_ut_probe_log.count;
+	     ++idx) {
+		struct dataplane_ut_probe_entry *entry =
+			dataplane_ut_probe_log.calls + idx;
+		if (entry->dp_config != ut->dp_config) {
+			continue;
+		}
+		if ((size_t)count == capacity) {
+			count = -1;
+			break;
+		}
+		calls[count++] = (struct dataplane_ut_probe_call){
+			.hook = entry->hook,
+			.module_ectx =
+				dataplane_ut_offset(ut, entry->module_ectx),
+			.cp_module = dataplane_ut_offset(ut, entry->cp_module),
+			.buffer = dataplane_ut_offset(ut, entry->buffer),
+			.entry = dataplane_ut_offset(ut, entry->entry),
+		};
+	}
+	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
+	return count;
+}
+
+int
+dataplane_ut_reassign(struct dataplane_ut *ut) {
+	if (cp_config_current_gen(ut->cp_config) == NULL) {
+		return -1;
+	}
+	// The pin keeps the generation alive should a publication retire it
+	// during the pass.
+	struct cp_config_gen *config_gen = cp_config_gen_acquire(ut->cp_config);
+	dp_config_wait_for_gen(ut->dp_config, config_gen);
+	cp_config_gen_release(ut->cp_config, config_gen);
+	return 0;
 }
 
 void
@@ -944,6 +1185,22 @@ dataplane_ut_limit_headroom(
 		packet = packet->next;
 	}
 	return 0;
+}
+
+uint16_t
+dataplane_ut_tailroom(const struct packet *packet) {
+	return rte_pktmbuf_tailroom(packet_to_mbuf(packet));
+}
+
+uint16_t
+dataplane_ut_buffer_slack(const struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	// The mbuf starts the allocation, and the buffer ends where its
+	// length says.
+	size_t used =
+		(uintptr_t)mbuf->buf_addr + mbuf->buf_len - (uintptr_t)mbuf;
+
+	return (uint16_t)(malloc_usable_size(mbuf) - used);
 }
 
 void

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,12 +40,22 @@ type Config struct {
 	Authenticators []AuthenticatorConfig `yaml:"authenticators"`
 	// PermissionsPath is the path to the permissions YAML file.
 	PermissionsPath string `yaml:"permissions_path"`
+	// PermissionsRefreshInterval enables polling; zero keeps startup permissions.
+	PermissionsRefreshInterval time.Duration `yaml:"permissions_refresh_interval,omitempty"`
 }
 
 // Validate rejects ambiguous policies and unsupported authentication modes.
 func (m *Config) Validate() error {
 	if m.Mode != "" && m.Disabled != nil {
 		return fmt.Errorf("mode and deprecated disabled cannot both be specified; remove disabled and use mode")
+	}
+	for idx, provider := range m.IdentityProviders {
+		if provider.RefreshInterval < 0 {
+			return fmt.Errorf("identity_providers[%d].refresh_interval must not be negative", idx)
+		}
+	}
+	if m.PermissionsRefreshInterval < 0 {
+		return fmt.Errorf("permissions_refresh_interval must not be negative")
 	}
 	switch m.Mode {
 	case "", ModeDisabled, ModeAudit, ModeEnabled:
@@ -60,6 +71,8 @@ type IdentityProviderConfig struct {
 	Type string `yaml:"type"`
 	// Path is the file path (for file-based providers).
 	Path string `yaml:"path"`
+	// RefreshInterval enables polling; zero keeps the startup identities.
+	RefreshInterval time.Duration `yaml:"refresh_interval,omitempty"`
 }
 
 // AuthenticatorConfig is a generic authenticator configuration entry.

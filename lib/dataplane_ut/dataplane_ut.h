@@ -54,6 +54,14 @@ struct dataplane_ut_config {
 	// must point to exactly worker_count entries, and entry idx configures
 	// worker idx.
 	const struct dataplane_ut_worker_spec *workers;
+
+	// Optional caller-owned storage of cp_memory + dp_memory bytes.
+	//
+	// NULL makes the harness allocate its own. Otherwise the harness lays
+	// its storage out in this memory and neither zeroes nor frees it: the
+	// caller hands it in zero-filled and aligned for the dataplane zone,
+	// and keeps it alive until the harness is freed.
+	void *storage;
 };
 
 // Construct an in-process dataplane harness.
@@ -90,6 +98,29 @@ dataplane_ut_get_time_ns(struct dataplane_ut *ut);
 struct rte_mbuf *
 dataplane_ut_alloc_mbuf(struct dataplane_ut *ut);
 
+// Build a parsed packet of a frame in an mbuf of the harness mempool.
+//
+// Returns 0 with *packet set, or -ENOMEM when the mempool is empty,
+// -EMSGSIZE when the frame does not fit an mbuf and -EINVAL when it does
+// not parse. The caller frees the packet's mbuf as a round result's.
+int
+dataplane_ut_frame_packet(
+	struct dataplane_ut *ut,
+	const uint8_t *frame,
+	size_t len,
+	struct packet **packet
+);
+
+// Copy the bytes of every segment of a packet into dst and return how many
+// its segments hold.
+//
+// Nothing is copied to a NULL dst or when they hold more than size bytes,
+// so a NULL dst asks for the length.
+size_t
+dataplane_ut_packet_copy(
+	const struct packet *packet, uint8_t *dst, size_t size
+);
+
 // Result of one pipeline round. The caller owns the mbufs in both lists
 // and must free them when done.
 struct dataplane_ut_round_result {
@@ -121,6 +152,75 @@ dataplane_ut_set_worker_counter(
 	const char *name,
 	uint64_t value
 );
+
+// The hook of a module type a probe logged a call of.
+enum dataplane_ut_probe_hook {
+	// The per-context prepare pass, through the prepare probe's commit
+	// hook.
+	DATAPLANE_UT_PROBE_PREPARE = 1,
+	// The packet handler the handler probe put in place.
+	DATAPLANE_UT_PROBE_HANDLER = 2,
+};
+
+// One call a probe logged, as offsets of the harness storage, zero for
+// none: its hook and the module context; of the prepare pass, the
+// context's configuration and the prepared buffer it was handed; of the
+// handler, the device entry the generation context named as executing.
+struct dataplane_ut_probe_call {
+	uint64_t hook;
+	uint64_t module_ectx;
+	uint64_t cp_module;
+	uint64_t buffer;
+	uint64_t entry;
+};
+
+// The calls the probes' log holds; a call past them is lost.
+#define DATAPLANE_UT_PROBE_LOG_SIZE 64
+
+// Probe the per-context prepare pass of a loaded module type.
+//
+// Overrides the prepared buffer size and the execution-context commit hook
+// the type's constructor declared: the hook becomes a recording one, or
+// none when record is zero. The generations published from then on give
+// each context of the type a buffer of the size, and every call of the
+// recording hook is logged for the reader below. Returns 0, or -1 when the
+// dataplane loaded no module type of the name.
+int
+dataplane_ut_module_prepare_probe(
+	struct dataplane_ut *ut,
+	const char *module,
+	uint64_t prepared_size,
+	int record
+);
+
+// Probe the packet handler of a loaded module type.
+//
+// Replaces the handler the type's constructor declared with one that
+// passes every packet on and logs each call, with the device entry
+// executing it, for the reader below. The generations published from
+// then on run it. Returns 0, or -1 when the dataplane loaded no module
+// type of the name.
+int
+dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module);
+
+// Copy the logged calls of the probes in this harness, in call order,
+// into calls.
+//
+// Returns how many were logged, or -1 when the log lost a call or holds
+// more than capacity.
+int
+dataplane_ut_probe_calls(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_probe_call *calls,
+	size_t capacity
+);
+
+// Run the assignment pass of the published generation again, under the
+// round lock, as its delivery ran it, with the generation pinned.
+//
+// Returns 0, or -1 when no generation is published.
+int
+dataplane_ut_reassign(struct dataplane_ut *ut);
 
 // Run one pipeline round on worker_idx with the given input.
 //
@@ -224,6 +324,21 @@ int
 dataplane_ut_limit_headroom(
 	struct packet_list *list, const uint16_t *headroom, size_t count
 );
+
+// Bytes a handler can still append to the first segment of the packet.
+uint16_t
+dataplane_ut_tailroom(const struct packet *packet);
+
+// Bytes of the allocation that hold nothing behind the first segment's buffer
+// of a packet just built from segments: zero when the buffer ends where the
+// allocation does.
+//
+// Only such a packet may be read: its mbuf starts an allocation, which no mbuf
+// of the pool does, and the allocator is asked for the size of the block.
+// Exact under AddressSanitizer, which sizes an allocation as asked; the libc
+// allocator rounds the size up, and so many bytes more are reported here.
+uint16_t
+dataplane_ut_buffer_slack(const struct packet *packet);
 
 // Install one named empty pipeline, forcing a generation switch.
 //

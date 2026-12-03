@@ -5,12 +5,103 @@ package dataplaneut
 
 #cgo LDFLAGS: -Wl,-E
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
+#include "common/memory_block.h"
+#include "lib/controlplane/agent/agent.h"
+#include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/zone.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/dataplane/packet/packet.h"
+#include "lib/logging/log.h"
+
+// The frames of a round: they lie back to back in data, lens[idx] bytes
+// each, received on devices[idx]. failed is the index of a frame that could
+// not enter the round.
+struct dataplane_ut_frames {
+	const uint8_t *data;
+	const uint32_t *lens;
+	const uint16_t *devices;
+	uint32_t count;
+	uint32_t failed;
+};
+
+// dataplane_ut_build_frames builds packets of the frames in mbufs of the
+// harness pool onto the output list of built, which it initialises.
+//
+// A frame that cannot become a packet fails the build with the return
+// value of dataplane_ut_frame_packet and leaves built empty.
+static int
+dataplane_ut_build_frames(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	struct dataplane_ut_round_result *built
+) {
+	packet_list_init(&built->output);
+	packet_list_init(&built->drop);
+	const uint8_t *data = frames->data;
+	for (uint32_t idx = 0; idx < frames->count; ++idx) {
+		struct packet *packet;
+		int rc = dataplane_ut_frame_packet(
+			ut, data, frames->lens[idx], &packet
+		);
+		if (rc != 0) {
+			frames->failed = idx;
+			dataplane_ut_round_result_free(built);
+			return rc;
+		}
+		packet_list_add(&built->output, packet);
+		data += frames->lens[idx];
+	}
+	return 0;
+}
+
+// dataplane_ut_run_frames runs one round of frames in mbufs of the harness
+// pool.
+//
+// A frame that cannot enter the round fails it before it runs, with the
+// return value of dataplane_ut_frame_packet.
+static int
+dataplane_ut_run_frames(
+	struct dataplane_ut *ut,
+	size_t worker,
+	struct dataplane_ut_frames *frames,
+	struct dataplane_ut_round_result *result
+) {
+	struct dataplane_ut_round_result built;
+	int rc = dataplane_ut_build_frames(ut, frames, &built);
+	if (rc != 0) {
+		return rc;
+	}
+	dataplane_ut_run(ut, worker, frames->devices, &built.output, result);
+	return 0;
+}
+
+// dataplane_ut_run_frame_rounds runs rounds pipeline rounds on worker 0
+// over packets of the frames in mbufs of the harness pool, recycled as
+// dataplane_ut_run_rounds recycles them, and leaves the packet set on the
+// output list of held, which it initialises.
+//
+// It returns the build's failure, which leaves held empty, or the run's.
+static int
+dataplane_ut_run_frame_rounds(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_frames *frames,
+	uint64_t rounds,
+	int reset,
+	struct dataplane_ut_round_result *held
+) {
+	int rc = dataplane_ut_build_frames(ut, frames, held);
+	if (rc != 0) {
+		return rc;
+	}
+	return dataplane_ut_run_rounds(
+		ut, 0, frames->devices, &held->output, rounds, reset
+	);
+}
 
 // dataplane_ut_set_hashes writes hashes[i] into the hash field of the
 // i-th packet in list, stopping at count or the end of the list,
@@ -85,6 +176,7 @@ keep_refs(void **ptrs) {
 	extern struct device *new_device_plain(void);
 	extern struct device *new_device_vlan(void);
 	extern struct device *new_device_vxlan(void);
+	extern struct device *new_device_trafgen(void);
 
 	extern struct object *new_object_fwstate_map_v4(void);
 	extern struct object *new_object_fwstate_map_v6(void);
@@ -111,6 +203,7 @@ keep_refs(void **ptrs) {
 		new_device_plain,
 		new_device_vlan,
 		new_device_vxlan,
+		new_device_trafgen,
 
 		new_object_fwstate_map_v4,
 		new_object_fwstate_map_v6,
@@ -126,9 +219,12 @@ keep_refs(void **ptrs) {
 import "C"
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -138,6 +234,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/dataplane"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -187,6 +284,27 @@ type Config struct {
 	// otherwise. Leave it off for a module that keeps packets beyond the
 	// round: it would free what the module still holds.
 	ReclaimLostPackets bool
+	// Storage optionally holds the harness in memory the caller owns, of
+	// at least CPMemory + DPMemory bytes, zero-filled, aligned to 64 bytes
+	// and outside the Go heap, as a mapping is.
+	//
+	// The harness lays its storage out there and neither zeroes nor frees
+	// it; the caller keeps it until the harness is freed, and may allocate
+	// in the control-plane zone from another process once it is set up.
+	Storage []byte
+}
+
+// ErrInvalidArgument marks storage, an offset, a worker or a device the
+// harness refuses before it reaches C.
+var ErrInvalidArgument = errors.New("invalid argument")
+
+// EnableLog makes the harness's C log write the level named, one of trace,
+// debug, info, warn and error, and every level above it to the error
+// output, without colours when that output is no terminal.
+func EnableLog(level string) {
+	name := C.CString(level)
+	defer C.free(unsafe.Pointer(name))
+	C.log_enable_name(name)
 }
 
 // Result of one pipeline round.
@@ -207,6 +325,13 @@ type RawResult struct {
 	// of Output and Drop, in the same order.
 	OutputDescriptors []PacketDescriptor
 	DropDescriptors   []PacketDescriptor
+	// InputSlack is what the allocation of each input's first segment holds
+	// behind its buffer, in input order: zero when the buffer ends where the
+	// allocation does.
+	//
+	// Exact under AddressSanitizer, which sizes an allocation as asked; the
+	// libc allocator's rounding is reported as slack.
+	InputSlack []uint16
 }
 
 // PacketDescriptor is what the dataplane keeps about a packet beside its
@@ -218,8 +343,10 @@ type PacketDescriptor struct {
 	TransportOffset uint16
 	// RecircRemaining is what is left of the packet's recirculation budget.
 	RecircRemaining uint16
-	// Headroom is the bytes of headers a module can still prepend.
+	// Headroom is the bytes of headers a module can still prepend, and Tailroom
+	// the bytes it can still append to the first segment.
 	Headroom uint16
+	Tailroom uint16
 }
 
 // Harness is a handle to an in-process dataplane harness.
@@ -237,6 +364,10 @@ type Harness struct {
 	workerCount int
 	// Whether a segmented round frees the input packets left on no list.
 	reclaimLostPackets bool
+	// The sizes of the dataplane zone and of the whole storage, which the
+	// control-plane zone ends.
+	dpMemory    uint64
+	storageSize uint64
 }
 
 // NewHarness constructs a Harness from cfg.
@@ -263,6 +394,16 @@ func NewHarness(cfg Config) (*Harness, error) {
 	deviceCount := len(cfg.Devices)
 	if deviceCount == 0 {
 		deviceCount = 1
+	}
+
+	storageSize := cfg.CPMemory + cfg.DPMemory
+	if cfg.Storage != nil && uint64(len(cfg.Storage)) < storageSize {
+		return nil, fmt.Errorf(
+			"%w: storage of %d bytes is shorter than %d",
+			ErrInvalidArgument,
+			len(cfg.Storage),
+			storageSize,
+		)
 	}
 
 	// The dp_worker->device_id field feeds the same per-device scheduling arrays
@@ -346,18 +487,26 @@ func NewHarness(cfg Config) (*Harness, error) {
 		cCfg.workers = cArr
 	}
 
+	if cfg.Storage != nil {
+		cCfg.storage = unsafe.Pointer(unsafe.SliceData(cfg.Storage))
+	}
+
 	ptr := C.dataplane_ut_new(&cCfg)
 	if ptr == nil {
 		return nil, fmt.Errorf("failed to create dataplane harness: dataplane_ut_new returned NULL")
 	}
-
 	return &Harness{
 		ptr:                ptr,
 		deviceCount:        deviceCount,
 		workerCount:        int(cfg.WorkerCount),
 		reclaimLostPackets: cfg.ReclaimLostPackets,
+		dpMemory:           cfg.DPMemory,
+		storageSize:        storageSize,
 	}, nil
 }
+
+// GenerationSize is the size of a configuration generation.
+const GenerationSize = C.sizeof_struct_cp_config_gen
 
 // Free tears down the harness. Nil-safe.
 func (m *Harness) Free() {
@@ -368,6 +517,33 @@ func (m *Harness) Free() {
 // OutstandingMbufs returns mock-mempool allocations not yet reclaimed.
 func (m *Harness) OutstandingMbufs() uint64 {
 	return uint64(C.dataplane_ut_mempool_outstanding(m.ptr))
+}
+
+// LeakMbuf takes an mbuf of the harness pool and never puts it back.
+//
+// A fault-injection hook for tests of what checks the outstanding mbufs.
+func (m *Harness) LeakMbuf() error {
+	if C.dataplane_ut_alloc_mbuf(m.ptr) == nil {
+		return fmt.Errorf("the mbuf pool is empty: %w", syscall.ENOMEM)
+	}
+	return nil
+}
+
+// Deliver hands the generation at the offset of the harness storage to the
+// workers under the round lock, as the publication of a dataplane without
+// workers of its own does.
+//
+// The commit handlers run and every worker holds its context of the
+// generation on return. The generation must lie in the control-plane zone.
+func (m *Harness) Deliver(offset uint64) error {
+	size := uint64(C.sizeof_struct_cp_config_gen)
+	if offset < m.dpMemory || m.storageSize < size || offset > m.storageSize-size {
+		return fmt.Errorf("%w: generation offset %#x lies outside the control-plane zone", ErrInvalidArgument, offset)
+	}
+	// The instance starts with its dataplane zone.
+	base := unsafe.Pointer(C.dataplane_ut_shm(m.ptr).base)
+	C.dp_config_wait_for_gen((*C.struct_dp_config)(base), (*C.struct_cp_config_gen)(unsafe.Add(base, offset)))
+	return nil
 }
 
 // holdRoundLock takes the harness round lock.
@@ -424,6 +600,119 @@ func (m *Harness) SetWorkerCounter(worker int, name string, value uint64) error 
 		return fmt.Errorf("failed to set worker %d counter %q", worker, name)
 	}
 	return nil
+}
+
+// ProbePrepare overrides the prepared buffer size and the context
+// commit hook a loaded module type declared: the hook becomes a recording
+// one, or none without record.
+//
+// The generations published from then on give each context of the type a
+// buffer of the size; the recording hook's calls are read with
+// PrepareCalls. An error is returned when the dataplane loaded no module
+// type of the name.
+func (m *Harness) ProbePrepare(module string, preparedSize uint64, record bool) error {
+	cModule := C.CString(module)
+	defer C.free(unsafe.Pointer(cModule))
+	cRecord := C.int(0)
+	if record {
+		cRecord = 1
+	}
+	if C.dataplane_ut_module_prepare_probe(m.ptr, cModule, C.uint64_t(preparedSize), cRecord) != 0 {
+		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
+	}
+	return nil
+}
+
+// PrepareCalls returns the calls of the prepare probe's recording hook in
+// this harness, in call order, as offsets of the harness storage.
+//
+// An error is returned when the probes' log lost a call.
+func (m *Harness) PrepareCalls() ([]helperproto.PrepareCall, error) {
+	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_PREPARE)
+	out := make([]helperproto.PrepareCall, len(calls))
+	for idx, call := range calls {
+		out[idx] = helperproto.PrepareCall{
+			ModuleEctx: uint64(call.module_ectx),
+			Module:     uint64(call.cp_module),
+			Buffer:     uint64(call.buffer),
+		}
+	}
+	return out, err
+}
+
+// ProbeHandler replaces the packet handler a loaded module type declared
+// with one that passes every packet on and logs each call, read with
+// HandlerCalls.
+//
+// The generations published from then on run it. An error is returned
+// when the dataplane loaded no module type of the name.
+func (m *Harness) ProbeHandler(module string) error {
+	cModule := C.CString(module)
+	defer C.free(unsafe.Pointer(cModule))
+	if C.dataplane_ut_module_handler_probe(m.ptr, cModule) != 0 {
+		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
+	}
+	return nil
+}
+
+// HandlerCall is one call of a probed handler: the device entry the
+// generation context named as executing, zero when it named none, and the
+// module context the handler ran in, as offsets of the harness storage.
+type HandlerCall struct {
+	Entry      uint64
+	ModuleEctx uint64
+}
+
+// HandlerCalls returns the calls of the probed handlers in this harness,
+// in call order.
+//
+// An error is returned when the probes' log lost a call.
+func (m *Harness) HandlerCalls() ([]HandlerCall, error) {
+	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_HANDLER)
+	out := make([]HandlerCall, len(calls))
+	for idx, call := range calls {
+		out[idx] = HandlerCall{Entry: uint64(call.entry), ModuleEctx: uint64(call.module_ectx)}
+	}
+	return out, err
+}
+
+// probeCalls returns the logged calls of the probes' hook in this harness,
+// in call order.
+func (m *Harness) probeCalls(hook C.uint64_t) ([]C.struct_dataplane_ut_probe_call, error) {
+	var calls [C.DATAPLANE_UT_PROBE_LOG_SIZE]C.struct_dataplane_ut_probe_call
+	count := C.dataplane_ut_probe_calls(m.ptr, &calls[0], C.size_t(len(calls)))
+	if count < 0 {
+		return nil, errors.New("the probes' log lost a call")
+	}
+	var out []C.struct_dataplane_ut_probe_call
+	for _, call := range calls[:count] {
+		if call.hook == hook {
+			out = append(out, call)
+		}
+	}
+	return out, nil
+}
+
+// Offset returns the offset in the harness storage of an address in it,
+// as the probes report addresses.
+func (m *Harness) Offset(address unsafe.Pointer) uint64 {
+	return uint64(uintptr(address) - uintptr(unsafe.Pointer(unsafe.SliceData(m.storage()))))
+}
+
+// Reassign runs the assignment pass of the published generation again,
+// under the round lock, as its delivery ran it.
+//
+// An error is returned when no generation is published.
+func (m *Harness) Reassign() error {
+	if C.dataplane_ut_reassign(m.ptr) != 0 {
+		return errors.New("no generation is published")
+	}
+	return nil
+}
+
+// storage returns the whole storage of the harness.
+func (m *Harness) storage() []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(C.dataplane_ut_shm(m.ptr).base)), m.storageSize)
 }
 
 // SharedMemory returns the shared-memory handle backing this harness.
@@ -544,15 +833,7 @@ func (m *Harness) HandlePacketsWithHashes(
 // multi-segment mbuf. The result is returned unparsed so callers can inspect
 // packets that gopacket cannot decode.
 func (m *Harness) HandleSegmentedPackets(packets ...[][]byte) (*RawResult, error) {
-	return m.handleSegmentedPackets(0, 0, nil, false, packets...)
-}
-
-// HandleSegmentedPacketsFullFrames captures all segments of each result
-// packet. Unlike HandleSegmentedPackets, whose Output and Drop hold only the
-// first segment's bytes, this variant returns the complete frame of every
-// emitted packet.
-func (m *Harness) HandleSegmentedPacketsFullFrames(packets ...[][]byte) (*RawResult, error) {
-	return m.handleSegmentedPackets(0, 0, nil, true, packets...)
+	return m.handleSegmentedPackets(0, 0, nil, nil, packets...)
 }
 
 // HandleSegmentedPacketsWithHeadroom runs one pipeline round on worker 0, as
@@ -576,7 +857,36 @@ func (m *Harness) HandleSegmentedPacketsWithHeadroom(
 			len(packets),
 		)
 	}
-	return m.handleSegmentedPackets(0, 0, headroom, false, packets...)
+	return m.handleSegmentedPackets(0, 0, headroom, nil, packets...)
+}
+
+// HandleSegmentedPacketsWithTailroom runs one pipeline round on worker 0, as
+// HandleSegmentedPackets does, over packets left with less room for appended
+// data.
+//
+// tailroom[i] is the bytes a module can still append to the first segment of
+// packets[i], whose buffer ends there: a write past it is seen by
+// AddressSanitizer. A frame received whole leaves the rest of its buffer behind
+// it, so here a test shows what a module does when the data it appends no
+// longer fits, or that it stays inside what fits. tailroom may be shorter than
+// packets — every packet takes that layout, the entries past len(tailroom)
+// leaving none. Returns an error if len(tailroom) > len(packets).
+func (m *Harness) HandleSegmentedPacketsWithTailroom(
+	tailroom []uint16,
+	packets ...[][]byte,
+) (*RawResult, error) {
+	if len(tailroom) > len(packets) {
+		return nil, fmt.Errorf(
+			"tailroom length %d exceeds packets length %d",
+			len(tailroom),
+			len(packets),
+		)
+	}
+	// An empty list is told apart from the plain entry point's absent one.
+	if tailroom == nil {
+		tailroom = []uint16{}
+	}
+	return m.handleSegmentedPackets(0, 0, nil, tailroom, packets...)
 }
 
 // HandleSegmentedPacketsOnDevice runs one pipeline round on the given worker
@@ -604,7 +914,93 @@ func (m *Harness) HandleSegmentedPacketsOnDevice(
 			m.deviceCount,
 		)
 	}
-	return m.handleSegmentedPackets(worker, deviceID, nil, false, packets...)
+	return m.handleSegmentedPackets(worker, deviceID, nil, nil, packets...)
+}
+
+// FrameResult holds the whole bytes of every packet a round put out and
+// dropped.
+type FrameResult struct {
+	Output [][]byte
+	Drop   [][]byte
+}
+
+// HandleFramesOnDevice runs one round of frames on a worker, all received
+// on one device, in mbufs of the harness pool.
+//
+// A frame the round neither puts out nor drops stays allocated from the
+// pool, so the harness counts it among its outstanding mbufs. A frame that
+// does not fit an mbuf or does not parse fails the round before it runs.
+func (m *Harness) HandleFramesOnDevice(
+	worker int,
+	deviceID uint16,
+	frames ...[]byte,
+) (*FrameResult, error) {
+	if err := m.validateWorkerIdx(worker); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+	}
+	// One spare device keeps the first address valid for no frames.
+	devices, err := m.packetDevices(slices.Repeat([]uint16{deviceID}, len(frames)+1), len(frames)+1)
+	if err != nil {
+		return nil, err
+	}
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	round := frameSet(&pinner, frames, devices)
+	var result C.struct_dataplane_ut_round_result
+	rc := C.dataplane_ut_run_frames(m.ptr, C.size_t(worker), &round, &result)
+	// The lists point into the result, which C reads again to free them.
+	pinner.Pin(&result)
+	defer C.dataplane_ut_round_result_free(&result)
+
+	failed := round.failed
+	switch rc {
+	case 0:
+	case -C.ENOMEM:
+		return nil, fmt.Errorf("frame %d: the mbuf pool is empty: %w", failed, syscall.ENOMEM)
+	case -C.EMSGSIZE:
+		return nil, fmt.Errorf("frame %d of %d bytes does not fit an mbuf: %w", failed, len(frames[failed]), syscall.EMSGSIZE)
+	case -C.EINVAL:
+		return nil, fmt.Errorf("frame %d does not parse: %w", failed, syscall.EINVAL)
+	default:
+		return nil, fmt.Errorf("frame %d: %w", failed, syscall.Errno(-rc))
+	}
+
+	return &FrameResult{Output: frameBytes(&result.output), Drop: frameBytes(&result.drop)}, nil
+}
+
+// frameSet lays the frames out for C back to back, each received on the
+// device of its index, pinning what C reads.
+//
+// The devices hold one id more than the frames, which keeps the first
+// address valid for no frames.
+func frameSet(pinner *runtime.Pinner, frames [][]byte, devices []uint16) C.struct_dataplane_ut_frames {
+	lens := make([]C.uint32_t, len(frames)+1)
+	for idx, frame := range frames {
+		lens[idx] = C.uint32_t(len(frame))
+	}
+	data := append(bytes.Join(frames, nil), 0)
+	pinner.Pin(&data[0])
+	pinner.Pin(&lens[0])
+	pinner.Pin(&devices[0])
+	return C.struct_dataplane_ut_frames{
+		data:    (*C.uint8_t)(&data[0]),
+		lens:    &lens[0],
+		devices: (*C.uint16_t)(&devices[0]),
+		count:   C.uint32_t(len(frames)),
+	}
+}
+
+// frameBytes copies the whole bytes of every packet of a list.
+func frameBytes(list *C.struct_packet_list) [][]byte {
+	var frames [][]byte
+	for packet := list.first; packet != nil; packet = packet.next {
+		frame := make([]byte, C.dataplane_ut_packet_copy(packet, nil, 0))
+		if len(frame) != 0 {
+			C.dataplane_ut_packet_copy(packet, (*C.uint8_t)(&frame[0]), C.size_t(len(frame)))
+		}
+		frames = append(frames, frame)
+	}
+	return frames
 }
 
 // freeLostPackets frees the packets that are on neither list.
@@ -625,13 +1021,16 @@ func freeLostPackets(packets []*dataplane.Packet, lists ...*dataplane.PacketList
 // handleSegmentedPackets is the shared implementation for the
 // HandleSegmentedPackets* variants.
 //
-// It builds the packets, optionally limits their headroom, then runs one
-// pipeline round on the given worker index.
+// It builds the packets, leaves their first segments the room asked and
+// optionally limits their headroom, then runs one pipeline round on the given
+// worker index. An absent tailroom list gives every packet the plain layout,
+// the alignment padding of its first segment behind the buffer; a present one
+// gives each a buffer ending where its allocation does.
 func (m *Harness) handleSegmentedPackets(
 	worker int,
 	deviceID uint16,
 	headroom []uint16,
-	fullFrames bool,
+	tailrooms []uint16,
 	packets ...[][]byte,
 ) (*RawResult, error) {
 	// The dataplane_ut_run call indexes ut->dp_config->workers[worker] directly.
@@ -649,12 +1048,31 @@ func (m *Harness) handleSegmentedPackets(
 
 	builtPackets := make([]*dataplane.Packet, 0, len(packets))
 	for idx := range packets {
-		pkt, err := dataplane.NewPacketFromSegments(packets[idx])
+		var pkt *dataplane.Packet
+		var err error
+		if tailrooms == nil {
+			pkt, err = dataplane.NewPacketFromSegments(packets[idx])
+		} else {
+			var tailroom uint16
+			if idx < len(tailrooms) {
+				tailroom = tailrooms[idx]
+			}
+			pkt, err = dataplane.NewPacketFromSegmentsWithTailroom(packets[idx], tailroom)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to build segmented packet at index %d: %w", idx, err)
 		}
 		pinner.Pin(pkt)
 		builtPackets = append(builtPackets, pkt)
+	}
+
+	// The slack is read here alone: only a packet just built from segments
+	// has its mbuf starting an allocation, which no mbuf of the pool does.
+	inputSlack := make([]uint16, len(builtPackets))
+	for idx, pkt := range builtPackets {
+		inputSlack[idx] = uint16(C.dataplane_ut_buffer_slack(
+			(*C.struct_packet)(unsafe.Pointer(pkt)),
+		))
 	}
 
 	packetList := dataplane.NewPacketList(&pinner, builtPackets)
@@ -703,37 +1121,7 @@ func (m *Harness) handleSegmentedPackets(
 		freeLostPackets(builtPackets, output, drop)
 	}
 
-	rawBytes := func(list *dataplane.PacketList) ([][]byte, error) {
-		if fullFrames {
-			out := make([][]byte, 0, list.Count())
-			for packet := list.First(); packet != nil; packet = packet.Next() {
-				cPacket := (*C.struct_packet)(unsafe.Pointer(packet))
-				length := C.dataplane_ut_frame_len(cPacket)
-				// A corrupt packet must surface as an error, not
-				// as a multi-gibibyte allocation panic.
-				if length > 1<<24 {
-					return nil, fmt.Errorf(
-						"frame length %d exceeds capture cap",
-						uint32(length),
-					)
-				}
-				frame := make([]byte, int(length))
-				if length != 0 {
-					pinner.Pin(&frame[0])
-					rc := C.dataplane_ut_copy_frame(
-						cPacket, unsafe.Pointer(&frame[0]), length,
-					)
-					if rc != 0 {
-						return nil, fmt.Errorf(
-							"could not capture full frame of %d bytes",
-							length,
-						)
-					}
-				}
-				out = append(out, frame)
-			}
-			return out, nil
-		}
+	rawBytes := func(list *dataplane.PacketList) [][]byte {
 		data := list.Data()
 		out := make([][]byte, 0, len(data))
 		for idx := range data {
@@ -741,7 +1129,7 @@ func (m *Harness) handleSegmentedPackets(
 			copy(b, data[idx].Payload)
 			out = append(out, b)
 		}
-		return out, nil
+		return out
 	}
 
 	descriptors := func(list *dataplane.PacketList) []PacketDescriptor {
@@ -753,24 +1141,18 @@ func (m *Harness) handleSegmentedPackets(
 				TransportOffset: uint16(cPacket.transport_header.offset),
 				RecircRemaining: uint16(cPacket.recirc_remaining),
 				Headroom:        uint16(C.dataplane_ut_headroom(cPacket)),
+				Tailroom:        uint16(C.dataplane_ut_tailroom(cPacket)),
 			})
 		}
 		return out
 	}
 
-	outputBytes, err := rawBytes(output)
-	if err != nil {
-		return nil, err
-	}
-	dropBytes, err := rawBytes(drop)
-	if err != nil {
-		return nil, err
-	}
 	return &RawResult{
-		Output:            outputBytes,
-		Drop:              dropBytes,
+		Output:            rawBytes(output),
+		Drop:              rawBytes(drop),
 		OutputDescriptors: descriptors(output),
 		DropDescriptors:   descriptors(drop),
+		InputSlack:        inputSlack,
 	}, nil
 }
 
@@ -965,30 +1347,34 @@ func WithDeviceIDs(ids []uint16) BenchOption {
 	}
 }
 
-// benchDevices returns the executing device id of each of count packets:
-// the ids the options give, then device 0.
+// packetDevices returns the executing device id of each of count
+// packets: the ids given, then device 0.
 //
 // The round dispatch indexes per-device scheduling arrays by the packet
-// device id, so an id outside the registered topology would corrupt memory
-// on the C side and fails the benchmark here.
-func (m *Harness) benchDevices(
-	b *testing.B, opts *benchOptions, count int,
-) []uint16 {
-	b.Helper()
-
-	for idx, deviceID := range opts.DeviceIDs {
+// device id, so an id outside the registered topology, which would corrupt
+// memory on the C side, is refused.
+func (m *Harness) packetDevices(ids []uint16, count int) ([]uint16, error) {
+	for idx, deviceID := range ids {
 		if int(deviceID) >= m.deviceCount {
-			b.Fatalf(
-				"device id %d at packet %d exceeds topology device count %d",
-				deviceID,
-				idx,
-				m.deviceCount,
+			return nil, fmt.Errorf(
+				"%w: device id %d at packet %d exceeds topology device count %d",
+				ErrInvalidArgument, deviceID, idx, m.deviceCount,
 			)
 		}
 	}
-
 	devices := make([]uint16, count)
-	copy(devices, opts.DeviceIDs)
+	copy(devices, ids)
+	return devices, nil
+}
+
+// benchDevices returns the executing device id of each of count packets,
+// as packetDevices does, failing the benchmark on a refused id.
+func (m *Harness) benchDevices(b *testing.B, opts *benchOptions, count int) []uint16 {
+	b.Helper()
+	devices, err := m.packetDevices(opts.DeviceIDs, count)
+	if err != nil {
+		b.Fatal(err)
+	}
 	return devices
 }
 
@@ -1055,6 +1441,40 @@ func (m *Harness) Bench(
 	}
 
 	reportThroughput(b, totalBytes, numPkts)
+}
+
+// RunRounds runs rounds pipeline rounds on worker 0 over packets of the
+// frames in mbufs of the harness pool, recycling them between rounds as
+// Bench does, and returns the frames of the packet set after the run.
+//
+// The options mean what they mean to Bench. A round whose handler changed
+// packet geometry the resets do not put back fails the run with
+// syscall.EINVAL; the packet set comes back then too. The packets are
+// freed before return.
+func (m *Harness) RunRounds(rounds uint64, frames [][]byte, options ...BenchOption) ([][]byte, error) {
+	opts := newBenchOptions()
+	for _, o := range options {
+		o(opts)
+	}
+	// One spare device keeps the first address valid for no frames.
+	devices, err := m.packetDevices(opts.DeviceIDs, len(frames)+1)
+	if err != nil {
+		return nil, err
+	}
+	pinner := runtime.Pinner{}
+	defer pinner.Unpin()
+	set := frameSet(&pinner, frames, devices)
+	var held C.struct_dataplane_ut_round_result
+	rc := C.dataplane_ut_run_frame_rounds(m.ptr, &set, C.uint64_t(rounds), opts.reset(), &held)
+	// The lists point into the result, which C reads again to free them.
+	pinner.Pin(&held)
+	defer C.dataplane_ut_round_result_free(&held)
+
+	returned := frameBytes(&held.output)
+	if rc != 0 {
+		return returned, fmt.Errorf("run %d rounds: %w", rounds, syscall.Errno(-rc))
+	}
+	return returned, nil
 }
 
 // toCStringArray converts a Go string slice to a slice of *C.char values and

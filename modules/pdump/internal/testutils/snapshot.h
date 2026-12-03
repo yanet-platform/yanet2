@@ -1,9 +1,12 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct agent;
+struct cp_config_gen;
+struct dp_config;
 struct yanet_shm;
 
 // Add one idle synchronous worker to a freshly bootstrapped storage fixture.
@@ -13,6 +16,15 @@ pdump_test_prepare_worker(struct yanet_shm *shm);
 // Release the idle worker after all publication and cleanup has finished.
 void
 pdump_test_free_worker(struct yanet_shm *shm);
+
+// Return the base of the storage as the cgo control plane maps it, and its
+// size through the out parameter.
+void *
+pdump_test_storage(struct yanet_shm *shm, size_t *size);
+
+// Hand a generation the native control plane published to the idle worker.
+void
+pdump_test_deliver(struct dp_config *dp_config, struct cp_config_gen *gen);
 
 // Publish a deterministic timestamp for the fixture's only worker.
 void

@@ -148,6 +148,18 @@ yanet_sys_dp_redirect(
 	}
 }
 
+void
+yanet_sys_dp_arm(struct module_ectx *module_ectx, uint64_t deadline_ns) {
+	struct device_entry_ectx *entry_ectx =
+		module_ectx_current_entry(module_ectx);
+	if (entry_ectx == NULL) {
+		return;
+	}
+	device_entry_ectx_arm(
+		module_ectx->abs_config_gen_ectx, entry_ectx, deadline_ns
+	);
+}
+
 char *
 yanet_sys_dp_headroom_prepend(struct rte_mbuf *mbuf, uint16_t len) {
 	return packet_headroom_prepend(mbuf, len);

@@ -127,7 +127,7 @@ func Test_MachineArgs_UsesSize(t *testing.T) {
 func Test_BootedImagePathFor_SeparatesVMSizes(t *testing.T) {
 	custom := VMSize{CPUs: 4, Memory: "8G"}
 
-	require.Equal(t, "/tmp/yanet-test-booted-v3-c4-m8G.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", custom))
-	require.Equal(t, "/tmp/yanet-test-booted-v3.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
+	require.Equal(t, "/tmp/yanet-test-booted-v5-c4-m8G.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", custom))
+	require.Equal(t, "/tmp/yanet-test-booted-v5.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
 	require.Equal(t, BootedImagePath("/tmp/yanet-test.qcow2"), BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
 }

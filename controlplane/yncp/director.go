@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/bundle"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // dataplaneReadyTimeout is the maximum time NewDirector will wait for the
@@ -25,12 +26,6 @@ type options struct {
 	Log              *zap.Logger
 	LogLevel         *zap.AtomicLevel
 	LogLevelObserver func(zapcore.Level)
-	BundleOptions    []bundle.Option
-}
-
-// WithBundleOption configures a built-in module's launch inputs.
-func WithBundleOption(option bundle.Option) DirectorOption {
-	return func(o *options) { o.BundleOptions = append(o.BundleOptions, option) }
 }
 
 func newOptions() *options {
@@ -102,6 +97,10 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 	waitCtx, cancel := context.WithTimeout(context.Background(), dataplaneReadyTimeout)
 	defer cancel()
 	var shm *ffi.SharedMemory
+	// storage is the native view of the mapping; it borrows the mapping,
+	// so it needs no release of its own.
+	var storage *zone.Storage
+	var storageErr error
 
 	// The deferred release below covers every failure return from here to
 	// the final success, so a failure path added later does not need its
@@ -127,6 +126,12 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 		if !shm.DataplaneReady(cfg.Gateway.InstanceID.Unwrap()) {
 			return errors.New("dataplane shared memory not ready")
 		}
+		// The native view needs every instance ready, as the natively
+		// attached modules do; any other refusal of the storage is final.
+		storage, storageErr = shm.Storage()
+		if errors.Is(storageErr, zone.ErrNotReady) {
+			return storageErr
+		}
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf(
@@ -135,11 +140,25 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			err,
 		)
 	}
-	log.Info("dataplane shared memory ready",
-		zap.Uint32("instance_id", cfg.Gateway.InstanceID.Unwrap()),
-	)
+	if storageErr != nil {
+		return nil, fmt.Errorf("failed to read dataplane shared memory %q: %w", cfg.MemoryPath, storageErr)
+	}
+	instanceID := cfg.Gateway.InstanceID.Unwrap()
+	if int(instanceID) >= len(storage.Instances) {
+		return nil, fmt.Errorf("shared memory %q holds no dataplane instance %d", cfg.MemoryPath, instanceID)
+	}
+	instance := storage.Instances[instanceID]
+	log.Info("dataplane shared memory ready", zap.Uint32("instance_id", instanceID))
 
-	bundle, err := bundle.NewBundle(cfg.Modules, cfg.Devices, append(opts.BundleOptions, bundle.WithLog(log))...)
+	// Natively attached modules wait for the instances only for what is
+	// left of the director's wait.
+	readyDeadline, _ := waitCtx.Deadline()
+	bundle, err := bundle.NewBundle(
+		cfg.Modules,
+		cfg.Devices,
+		bundle.WithLog(log),
+		bundle.WithReadyDeadline(readyDeadline),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize bundle: %w", err)
 	}
@@ -162,7 +181,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewInspect(cfg.Gateway.InstanceID.Unwrap(), shm),
+			builtin.NewInspect(cfg.Gateway.InstanceID.Unwrap(), shm, instance),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewPipeline(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithPipelineLog(log)),
@@ -174,7 +193,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			builtin.NewCounters(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithCountersLog(log)),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewDevice(cfg.Gateway.InstanceID.Unwrap(), shm, cfg.MemoryPath, deviceOwners...),
+			builtin.NewDevice(instance, cfg.MemoryPath, deviceOwners),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewMemory(cfg.Gateway.InstanceID.Unwrap(), shm),

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -49,33 +49,17 @@ type serviceFactory struct {
 // It instantiates each module/device from config and exposes them uniformly
 // as a slice of gateway.Service.
 type Bundle struct {
-	services                    []gateway.Service
-	publisherAssignmentManifest *l3b.PublisherAssignmentManifest
+	services []gateway.Service
 }
 
 // Option configures the NewBundle constructor.
 type Option func(*bundleOptions)
 
 type bundleOptions struct {
-	Publisher *publisherBacking
-	Log       *zap.Logger
-}
-
-type publisherBacking struct {
-	File        *os.File
-	Incarnation uint64
-	Manifest    *l3b.PublisherAssignmentManifest
-}
-
-// WithL3BPublisher lends the launch descriptor to NewBundle for construction only.
-func WithL3BPublisher(file *os.File, incarnation uint64, manifest *l3b.PublisherAssignmentManifest) Option {
-	return func(o *bundleOptions) {
-		o.Publisher = &publisherBacking{
-			File:        file,
-			Incarnation: incarnation,
-			Manifest:    manifest,
-		}
-	}
+	// The zero deadline leaves natively attached modules their default
+	// bound.
+	ReadyDeadline time.Time
+	Log           *zap.Logger
 }
 
 func newBundleOptions() *bundleOptions {
@@ -88,6 +72,15 @@ func newBundleOptions() *bundleOptions {
 func WithLog(log *zap.Logger) Option {
 	return func(o *bundleOptions) {
 		o.Log = log
+	}
+}
+
+// WithReadyDeadline bounds the wait of natively attached modules for the
+// dataplane's instances, so the director's own wait for its instance
+// leaves them only what is left of it.
+func WithReadyDeadline(deadline time.Time) Option {
+	return func(o *bundleOptions) {
+		o.ReadyDeadline = deadline
 	}
 }
 
@@ -107,14 +100,7 @@ func NewBundle(
 		return nil, err
 	}
 
-	var publisherAssignmentManifest *l3b.PublisherAssignmentManifest
-	if opts.Publisher != nil {
-		publisherAssignmentManifest = opts.Publisher.Manifest
-	}
-	return &Bundle{
-		services:                    services,
-		publisherAssignmentManifest: publisherAssignmentManifest,
-	}, nil
+	return &Bundle{services: services}, nil
 }
 
 func buildServices(
@@ -123,58 +109,82 @@ func buildServices(
 	opts *bundleOptions,
 ) ([]gateway.Service, error) {
 	log := opts.Log
-	cfg := modulesCfg.L3B.Unwrap()
-	if (cfg != nil && cfg.Publisher != nil) != (opts.Publisher != nil) {
-		return nil, errors.New("l3b publisher requires both a configured assignment and a launch backing")
-	}
 	factories := []serviceFactory{
 		{
 			Name:       "route module",
 			Configured: modulesCfg.Route.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return route.NewRouteModule(modulesCfg.Route.Unwrap(), route.WithLog(log))
+				return route.NewRouteModule(
+					modulesCfg.Route.Unwrap(),
+					route.WithLog(log),
+					route.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "route mpls module",
 			Configured: modulesCfg.RouteMPLS.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return route_mpls.NewRouteMPLSModule(modulesCfg.RouteMPLS.Unwrap(), route_mpls.WithLog(log))
+				return route_mpls.NewRouteMPLSModule(
+					modulesCfg.RouteMPLS.Unwrap(),
+					route_mpls.WithLog(log),
+					route_mpls.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "decap module",
 			Configured: modulesCfg.Decap.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return decap.NewDecapModule(modulesCfg.Decap.Unwrap(), decap.WithLog(log))
+				return decap.NewDecapModule(
+					modulesCfg.Decap.Unwrap(),
+					decap.WithLog(log),
+					decap.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "dscp module",
 			Configured: modulesCfg.DSCP.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return dscp.NewDSCPModule(modulesCfg.DSCP.Unwrap(), dscp.WithLog(log))
+				return dscp.NewDSCPModule(
+					modulesCfg.DSCP.Unwrap(),
+					dscp.WithLog(log),
+					dscp.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "forward module",
 			Configured: modulesCfg.Forward.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return forward.NewForwardModule(modulesCfg.Forward.Unwrap(), forward.WithLog(log))
+				return forward.NewForwardModule(
+					modulesCfg.Forward.Unwrap(),
+					forward.WithLog(log),
+					forward.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "mirror module",
 			Configured: modulesCfg.Mirror.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return mirror.NewMirrorModule(modulesCfg.Mirror.Unwrap(), mirror.WithLog(log))
+				return mirror.NewMirrorModule(
+					modulesCfg.Mirror.Unwrap(),
+					mirror.WithLog(log),
+					mirror.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "nat64 module",
 			Configured: modulesCfg.NAT64.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return nat64.NewNAT64Module(modulesCfg.NAT64.Unwrap(), nat64.WithLog(log))
+				return nat64.NewNAT64Module(
+					modulesCfg.NAT64.Unwrap(),
+					nat64.WithLog(log),
+					nat64.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
@@ -188,82 +198,95 @@ func buildServices(
 			Name:       "acl module",
 			Configured: modulesCfg.ACL.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return acl.NewACLModule(modulesCfg.ACL.Unwrap(), acl.WithModuleLog(log))
+				return acl.NewACLModule(
+					modulesCfg.ACL.Unwrap(),
+					acl.WithModuleLog(log),
+					acl.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "fwstate module",
 			Configured: modulesCfg.FWState.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return fwstate.NewFWStateModule(modulesCfg.FWState.Unwrap(), fwstate.WithModuleLog(log))
+				return fwstate.NewFWStateModule(
+					modulesCfg.FWState.Unwrap(),
+					fwstate.WithModuleLog(log),
+					fwstate.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "l3b module",
 			Configured: modulesCfg.L3B.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				if p := cfg.Publisher; p != nil {
-					if err := p.Slot.Validate(); err != nil {
-						return nil, fmt.Errorf("publisher slot: %w", err)
-					}
-					module, err := l3b.NewL3BModuleWithPublisher(cfg, opts.Publisher.File, p.Profile, p.Slot.Unwrap(), p.Epoch, opts.Publisher.Incarnation, l3b.WithLog(log))
-					if err != nil {
-						return nil, err
-					}
-					header, err := module.ReadPublisherCatalogue(nil)
-					switch {
-					case errors.Is(err, l3b.ErrCatalogueUnpublished):
-						log.Info("l3b publisher catalogue root is unpublished", zap.Uint64("instance", p.Profile.Instance), zap.Uint32("slot", p.Slot.Unwrap()), zap.Uint64("incarnation", opts.Publisher.Incarnation))
-					case err != nil:
-						return nil, errors.Join(err, module.Close())
-					default:
-						log.Info("read l3b publisher catalogue header", zap.Uint64("offset", header.Location), zap.Uint64("identity", header.Identity), zap.Uint32("entries", header.Count))
-					}
-					return module, nil
-				}
-				return l3b.NewL3BModule(cfg, l3b.WithLog(log))
+				return l3b.NewL3BModule(modulesCfg.L3B.Unwrap(), l3b.WithLog(log))
 			},
 		},
 		{
 			Name:       "blackhole module",
 			Configured: modulesCfg.Blackhole.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return blackhole.NewBlackholeModule(modulesCfg.Blackhole.Unwrap(), blackhole.WithLog(log))
+				return blackhole.NewBlackholeModule(
+					modulesCfg.Blackhole.Unwrap(),
+					blackhole.WithLog(log),
+					blackhole.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "unrdup module",
 			Configured: modulesCfg.Unrdup.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return unrdup.NewUnrdupModule(modulesCfg.Unrdup.Unwrap(), unrdup.WithLog(log))
+				return unrdup.NewUnrdupModule(
+					modulesCfg.Unrdup.Unwrap(),
+					unrdup.WithLog(log),
+					unrdup.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "plain device",
 			Configured: devicesCfg.Plain.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return plain.NewDevicePlainDevice(devicesCfg.Plain.Unwrap(), plain.WithLog(log))
+				return plain.NewDevicePlainDevice(
+					devicesCfg.Plain.Unwrap(),
+					plain.WithLog(log),
+					plain.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "vlan device",
 			Configured: devicesCfg.Vlan.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return vlan.NewDeviceVlanDevice(devicesCfg.Vlan.Unwrap(), vlan.WithLog(log))
+				return vlan.NewDeviceVlanDevice(
+					devicesCfg.Vlan.Unwrap(),
+					vlan.WithLog(log),
+					vlan.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "trafgen device",
 			Configured: devicesCfg.Trafgen.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return trafgen.NewTrafgenDevice(devicesCfg.Trafgen.Unwrap(), trafgen.WithLog(log))
+				return trafgen.NewTrafgenDevice(
+					devicesCfg.Trafgen.Unwrap(),
+					trafgen.WithLog(log),
+					trafgen.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{
 			Name:       "vxlan device",
 			Configured: devicesCfg.Vxlan.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return vxlan.NewDeviceVxlanDevice(devicesCfg.Vxlan.Unwrap(), vxlan.WithLog(log))
+				return vxlan.NewDeviceVxlanDevice(
+					devicesCfg.Vxlan.Unwrap(),
+					vxlan.WithLog(log),
+					vxlan.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 	}

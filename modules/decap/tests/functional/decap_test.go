@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -15,14 +16,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 const (
@@ -57,37 +59,53 @@ func setupDecapHarnessWithLimit(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := decap.NewBackend(agent)
-	return h, agent, backend
+	return h, agent, newBackend(t, h, agent)
 }
 
-func wireDecapPipeline(t *testing.T, agent *ffi.Agent, configName string) {
+// newBackend returns a decap backend publishing natively through the
+// agent the cgo control plane attached to the harness, handing the
+// workers their contexts as the harness needs.
+func newBackend(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent) decap.Backend {
+	t.Helper()
+	return decap.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+}
+
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	t.Helper()
+	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+}
+
+func wireDecapPipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, configName string) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sinkRules := []cforward.ForwardRule{
+	sinkRules := []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: "port0"}},
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -109,12 +127,11 @@ func wireDecapPipeline(t *testing.T, agent *ffi.Agent, configName string) {
 		Functions: []string{configName},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // prefixSets splits a flat prefix list into its family sets.
@@ -132,6 +149,7 @@ func prefixSets(prefixes []netip.Prefix) decap.PrefixSets {
 
 func applyDecapConfig(
 	t *testing.T,
+	h *dataplaneut.Harness,
 	backend decap.Backend,
 	agent *ffi.Agent,
 	name string,
@@ -142,7 +160,7 @@ func applyDecapConfig(
 	handle, err := backend.Update(name, prefixSets(prefixes))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
-	wireDecapPipeline(t, agent, name)
+	wireDecapPipeline(t, h, agent, name)
 }
 
 func requireSingleOutputEquals(t *testing.T, result *dataplaneut.Result, expected gopacket.Packet) {
@@ -186,7 +204,7 @@ func TestDecap_IPIPAndIPIP6_Match(t *testing.T) {
 	icmp6.SetNetworkLayerForChecksum(&ip6)
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "match4", []netip.Prefix{netip.MustParsePrefix("4.5.6.0/24")})
+	applyDecapConfig(t, h, backend, agent, "match4", []netip.Prefix{netip.MustParsePrefix("4.5.6.0/24")})
 
 	ipv4Outer := ip4
 	ipv4Outer.DstIP = net.ParseIP("4.5.6.7")
@@ -253,7 +271,7 @@ func TestDecap_IP6IPAndIP6IP6_Match_WithAndWithoutVLAN(t *testing.T) {
 	icmp6.SetNetworkLayerForChecksum(&ip6)
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "match6", []netip.Prefix{netip.MustParsePrefix("1:2:3:4::/64")})
+	applyDecapConfig(t, h, backend, agent, "match6", []netip.Prefix{netip.MustParsePrefix("1:2:3:4::/64")})
 
 	outer6 := ip6
 	outer6.NextHeader = layers.IPProtocolIPv4
@@ -332,7 +350,7 @@ func TestDecap_PrefixMiss_UnchangedOutput(t *testing.T) {
 	icmp6.SetNetworkLayerForChecksum(&ip6)
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "miss", []netip.Prefix{
+	applyDecapConfig(t, h, backend, agent, "miss", []netip.Prefix{
 		netip.MustParsePrefix("10.10.10.10/32"),
 		netip.MustParsePrefix("2001:db8:ffff::/48"),
 	})
@@ -400,7 +418,7 @@ func TestDecap_OuterFragmentHandling(t *testing.T) {
 	icmp4 := layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)}
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "frag", []netip.Prefix{
+	applyDecapConfig(t, h, backend, agent, "frag", []netip.Prefix{
 		netip.MustParsePrefix("4.5.6.7/32"),
 		netip.MustParsePrefix("1:2:3:4::abcd/128"),
 	})
@@ -481,7 +499,7 @@ func TestDecap_InnerIPv4FragmentsOverIPv6(t *testing.T) {
 	icmp4 := layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)}
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "inner_frag", []netip.Prefix{
+	applyDecapConfig(t, h, backend, agent, "inner_frag", []netip.Prefix{
 		netip.MustParsePrefix("1:2:3:4::/64"),
 	})
 
@@ -575,7 +593,7 @@ func TestDecap_GRE_ValidAndInvalid(t *testing.T) {
 	icmp6.SetNetworkLayerForChecksum(&ip6)
 
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "gre", []netip.Prefix{
+	applyDecapConfig(t, h, backend, agent, "gre", []netip.Prefix{
 		netip.MustParsePrefix("1:2:3:4::/64"),
 		netip.MustParsePrefix("1.2.3.0/24"),
 	})
@@ -724,7 +742,7 @@ func TestDecap_GRE_ValidAndInvalid(t *testing.T) {
 // decapsulation and are forwarded unchanged.
 func TestDecap_NonIPPacket_UnchangedOutput(t *testing.T) {
 	h, agent, backend := setupDecapHarness(t)
-	applyDecapConfig(t, backend, agent, "nonip", []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+	applyDecapConfig(t, h, backend, agent, "nonip", []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("00:00:00:00:00:01")),
@@ -761,10 +779,10 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = decapHandle.Free() })
 
-	forwardBackend := forward.NewBackend(agent)
-	loopHandle, err := forwardBackend.Update("nested-loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+	forwardBackend := newForwardBackend(t, h, agent)
+	loopHandle, err := forwardBackend.Update("nested-loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 		Target:  "port0",
-		Mode:    cforward.ModeIn,
+		Mode:    forwardshm.ModeIn,
 		Counter: "loop",
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
@@ -772,17 +790,17 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loopHandle.Free() })
 
-	sinkHandle, err := forwardBackend.Update("nested-sink", forward.RuleSet{Compiled: []cforward.ForwardRule{
+	sinkHandle, err := forwardBackend.Update("nested-sink", forward.RuleSet{Compiled: []forwardshm.ForwardRule{
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		},
 		{
 			Target:  "port0",
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink_l2",
 			Devices: filter.Devices{{Name: "port0"}},
 		},
@@ -809,12 +827,11 @@ func Test_Decap_NestedIPIPFiveLayersReachOutput(t *testing.T) {
 		Functions: []string{"nested"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "nested-dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "nested", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "nested-dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "nested", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "nested-dummy", Weight: 1}},
+	})
 
 	pkt := nestedIPv4Packet(t, 5)
 	expected := nestedIPv4Packet(t, 0)
@@ -884,10 +901,10 @@ func Test_Decap_NestedIPIPStopsAtTotalLimit(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = decapHandle.Free() })
 
-			forwardHandle, err := forward.NewBackend(agent).Update(
-				"loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+			forwardHandle, err := newForwardBackend(t, h, agent).Update(
+				"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 					Target:  "port0",
-					Mode:    cforward.ModeIn,
+					Mode:    forwardshm.ModeIn,
 					Counter: "loop",
 					Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 					Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("4.5.6.0/24")},
@@ -914,12 +931,11 @@ func Test_Decap_NestedIPIPStopsAtTotalLimit(t *testing.T) {
 				Functions: []string{"nested"},
 			}))
 			require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-			_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+			h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 				Name:   "port0",
-				Input:  []ffi.DevicePipelineConfig{{Name: "nested", Weight: 1}},
-				Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-			}})
-			require.NoError(t, err)
+				Input:  []cpconfig.DevicePipelineConfig{{Name: "nested", Weight: 1}},
+				Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+			})
 
 			packet := nestedIPv4Packet(t, int(limit)+2)
 			result, err := h.HandlePackets(packet)
@@ -958,10 +974,10 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = decapHandle.Free() })
 
-	forwardHandle, err := forward.NewBackend(agent).Update(
-		"loop", forward.RuleSet{Compiled: []cforward.ForwardRule{{
+	forwardHandle, err := newForwardBackend(t, h, agent).Update(
+		"loop", forward.RuleSet{Compiled: []forwardshm.ForwardRule{{
 			Target:  "port0",
-			Mode:    cforward.ModeIn,
+			Mode:    forwardshm.ModeIn,
 			Counter: "loop",
 			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -988,12 +1004,11 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 		Functions: []string{"miss"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: "miss", Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "miss", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	packet := nestedIPv4Packet(t, 1)
 	result, err := h.HandlePackets(packet)
@@ -1007,4 +1022,48 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 	)
 	require.Equal(t, []uint64{5, 5 * packetSize}, deviceCounters["input_rx"])
 	require.Equal(t, []uint64{1, packetSize}, deviceCounters["input_recirc_drop"])
+}
+
+// Test_Backend_RefusalsCarryCgoKinds verifies that the backend's refusals
+// carry the kinds the cgo control plane tagged them with, which the
+// service maps to its statuses.
+func Test_Backend_RefusalsCarryCgoKinds(t *testing.T) {
+	cases := []struct {
+		name   string
+		refuse func(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, backend decap.Backend) error
+		kind   error
+	}{
+		{
+			name: "delete of a config never published",
+			refuse: func(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, backend decap.Backend) error {
+				return backend.Delete("absent")
+			},
+			kind: ffi.ErrNotFound,
+		},
+		{
+			name: "delete of a config a chain runs",
+			refuse: func(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, backend decap.Backend) error {
+				applyDecapConfig(t, h, backend, agent, "chained", []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+				return backend.Delete("chained")
+			},
+			kind: ffi.ErrFailedPrecondition,
+		},
+		{
+			name: "update of a name its field cannot hold",
+			refuse: func(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, backend decap.Backend) error {
+				_, err := backend.Update(strings.Repeat("n", len(layout.CpModule{}.Name)), decap.PrefixSets{})
+				return err
+			},
+			kind: ffi.ErrInvalidArgument,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, backend := setupDecapHarness(t)
+
+			err := tc.refuse(t, h, agent, backend)
+
+			require.ErrorIs(t, err, tc.kind)
+		})
+	}
 }

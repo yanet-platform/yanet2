@@ -9,7 +9,6 @@
 #include "common/container_of.h"
 #include "common/memory.h"
 #include "common/memory_block.h"
-#include "common/numutils.h"
 #include "common/strutils.h"
 
 #include "lib/controlplane/agent/agent.h"
@@ -74,14 +73,15 @@ ring_object_fini(struct ring_object *self) {
 					ADDR_OF(&workers[idx].local.data);
 				memory_bfree(ctx, data, self->capacity);
 			}
-			void *raw = ADDR_OF(&self->workers_raw);
-			memory_bfree(ctx, raw, self->workers_raw_size);
+			memory_bfree(
+				ctx,
+				workers,
+				sizeof(struct ring_worker) * self->worker_count
+			);
 		}
 	}
 	// Clear the freed pointers, so a second fini frees nothing again.
 	SET_OFFSET_OF(&self->workers, NULL);
-	SET_OFFSET_OF(&self->workers_raw, NULL);
-	self->workers_raw_size = 0;
 	self->worker_count = 0;
 	cp_object_fini(&self->cp_object);
 }
@@ -158,55 +158,6 @@ ring_object_config_free(struct cp_object *cp_object, yanet_error **err) {
 	ring_object_destroy(cp_object);
 	agent_destroy_released(owner);
 	return 0;
-}
-
-void *
-ring_object_align_alloc(
-	struct memory_context *ctx,
-	uint64_t stride,
-	uint64_t count,
-	uint64_t alignment,
-	void **raw,
-	uint64_t *raw_size
-) {
-	// Every caller passes a constant power-of-two alignment. It never
-	// comes from external input, so an assert is enough.
-	assert(alignment != 0 && (alignment & (alignment - 1)) == 0);
-
-	if (stride > UINT64_MAX - (alignment - 1)) {
-		errno = EOVERFLOW;
-		return NULL;
-	}
-	uint64_t aligned_stride = next_divisible_pow2(stride, alignment);
-
-	uint64_t body_size = 0;
-	if (count != 0) {
-		if (aligned_stride > UINT64_MAX / count) {
-			errno = EOVERFLOW;
-			return NULL;
-		}
-		body_size = aligned_stride * count;
-	}
-
-	if (body_size > UINT64_MAX - (alignment - 1)) {
-		errno = EOVERFLOW;
-		return NULL;
-	}
-	uint64_t total_size = body_size + (alignment - 1);
-
-	void *block = memory_balloc(ctx, total_size);
-	if (block == NULL) {
-		errno = ENOMEM;
-		return NULL;
-	}
-	memset(block, 0, total_size);
-
-	uintptr_t aligned_addr =
-		(uintptr_t)next_divisible_pow2((uintptr_t)block, alignment);
-
-	*raw = block;
-	*raw_size = total_size;
-	return (void *)aligned_addr;
 }
 
 int
@@ -291,27 +242,24 @@ ring_object_create(
 
 	struct memory_context *ctx = &self->cp_object.entity.memory_context;
 
-	void *raw;
-	uint64_t raw_size;
-	struct ring_worker *workers =
-		(struct ring_worker *)ring_object_align_alloc(
-			ctx,
-			sizeof(struct ring_worker),
-			worker_count,
-			YANET_CACHE_LINE_SIZE,
-			&raw,
-			&raw_size
-		);
+	// The block itself aligns the metadata array to a cache line.
+	//
+	// The array is a whole number of cache-line aligned entries, and a
+	// block is aligned to its size rounded up to a power of two, up to
+	// the hugepage.
+	size_t workers_size = sizeof(struct ring_worker) * worker_count;
+	struct ring_worker *workers = memory_balloc(ctx, workers_size);
 	if (workers == NULL) {
-		int saved_errno = errno;
 		yanet_error_add(
 			err,
 			"failed to allocate ring metadata for %u workers",
 			(unsigned)worker_count
 		);
-		errno = saved_errno;
+		errno = ENOMEM;
 		return -1;
 	}
+	assert((uintptr_t)workers % _Alignof(struct ring_worker) == 0);
+	memset(workers, 0, workers_size);
 
 	for (uint16_t idx = 0; idx < worker_count; ++idx) {
 		uint8_t *data = memory_balloc(ctx, capacity);
@@ -321,7 +269,7 @@ ring_object_create(
 					ADDR_OF(&workers[prev].local.data);
 				memory_bfree(ctx, prior_data, capacity);
 			}
-			memory_bfree(ctx, raw, raw_size);
+			memory_bfree(ctx, workers, workers_size);
 
 			yanet_error_add(
 				err,
@@ -341,8 +289,6 @@ ring_object_create(
 	self->worker_count = worker_count;
 	self->capacity = capacity;
 	self->publish_batch = publish_batch;
-	self->workers_raw_size = raw_size;
-	SET_OFFSET_OF(&self->workers_raw, raw);
 	SET_OFFSET_OF(&self->workers, workers);
 
 	return 0;

@@ -20,7 +20,7 @@ func Test_ServicePolicy_NativeRules(t *testing.T) {
 		change func(rules *l3bpb.NativeRules)
 		want   string
 	}{
-		{name: "paired explicit zero IPv4 and contiguous IPv6, ordered actions and port zero"},
+		{name: "paired explicit zero IPv4 and bi-contiguous IPv6, ordered actions and port zero"},
 		{"state action after terminal action", func(rules *l3bpb.NativeRules) {
 			rule := rules.Rules[0]
 			rule.Actions = append(rule.Actions, &aclpb.Action{Kind: aclpb.ActionKind_ACTION_KIND_CREATE_STATE})
@@ -56,9 +56,6 @@ func Test_ServicePolicy_NativeRules(t *testing.T) {
 		{"protocol range reversed", func(rules *l3bpb.NativeRules) {
 			rules.Rules[0].ProtoRanges = []*filterpb.ProtoRange{{From: 12, To: 1}}
 		}, "proto_ranges[0]"},
-		{"protocol range above 255", func(rules *l3bpb.NativeRules) {
-			rules.Rules[0].ProtoRanges = []*filterpb.ProtoRange{{To: 256}}
-		}, "ordered 0..255"},
 		{"port range too large", func(rules *l3bpb.NativeRules) {
 			rules.Rules[0].DstPortRanges = []*filterpb.PortRange{{To: 65536}}
 		}, "dst_port_ranges[0]"},
@@ -73,17 +70,14 @@ func Test_ServicePolicy_NativeRules(t *testing.T) {
 		}, "IPv4 mask must be a contiguous prefix"},
 		{"holey IPv6 mask", func(rules *l3bpb.NativeRules) {
 			rules.Rules[0].Sources6[0].Mask.Lo = 0xffff0000ffff0000
-		}, "IPv6 mask must be a contiguous 128-bit prefix"},
-		{"IPv6 mask hole across halves", func(rules *l3bpb.NativeRules) {
-			rules.Rules[0].Sources6[0].Mask.Hi = 0xffffffff00000000
-		}, "IPv6 mask must be a contiguous 128-bit prefix"},
+		}, "IPv6 mask must be a contiguous prefix in each half"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			network4 := &commonpb.IPv4Network{Addr: &commonpb.IPv4Address{}, Mask: &commonpb.IPv4Address{}}
 			network6 := &commonpb.IPv6Network{
 				Addr: &commonpb.IPv6Address{Hi: 0x20010db800000001, Lo: 7},
-				Mask: &commonpb.IPv6Address{Hi: 0xffffffffffffffff, Lo: 0xffff000000000000},
+				Mask: &commonpb.IPv6Address{Hi: 0xffffffff00000000, Lo: 0xffff000000000000},
 			}
 			rules := &l3bpb.NativeRules{Rules: []*aclpb.Rule{{
 				Counter:       "service",
@@ -102,7 +96,7 @@ func Test_ServicePolicy_NativeRules(t *testing.T) {
 				Policy: &l3bpb.PolicyBinding_Rules{Rules: rules},
 			}
 			create := &l3bpb.CreateServiceRequest{Name: "svc", Permit: []byte("permit"), Policy: policy}
-			update := &l3bpb.UpdateServiceRequest{Name: "svc", ExpectedToken: testToken(1, 1), Policy: policy}
+			update := &l3bpb.UpdateServiceRequest{Name: "svc", ExpectedToken: []byte("token"), Policy: policy}
 			if tc.want != "" {
 				err := create.Validate()
 				require.ErrorContains(t, err, "policy: rules[")

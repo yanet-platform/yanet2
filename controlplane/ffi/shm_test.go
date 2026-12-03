@@ -20,6 +20,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // createStorageFile returns the path of a zero-filled file of the given size.
@@ -175,6 +177,48 @@ func Test_SharedMemory_AgentAttach_InstanceBounds(t *testing.T) {
 			require.Equal(t, agents1, memory.DPConfig(1).Agents())
 		})
 	}
+}
+
+// Test_Agent_NativeInstance_ViewsTheAgentsInstance verifies that the
+// native view of an agent's instance, read through the mapping it was
+// attached through, is the instance the agent serves.
+func Test_Agent_NativeInstance_ViewsTheAgentsInstance(t *testing.T) {
+	path := ffitest.NewStorage(t, ffitest.StorageTypes{InstanceCount: 2})
+	memory, err := ffi.AttachSharedMemory(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
+	agent, err := memory.AgentAttach("viewed", 1, 64*datasize.MB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, agent.Close()) })
+
+	instance, err := agent.NativeInstance()
+	require.NoError(t, err)
+
+	require.Equal(t, 1, instance.Index)
+	require.Equal(t, (*layout.Agent)(agent.AsRawPtr()).DpConfig.Get(), instance.Dp)
+	var names []string
+	for _, attached := range instance.Agents() {
+		names = append(names, attached.Name)
+	}
+	require.Equal(t, []string{"viewed"}, names)
+}
+
+// Test_SharedMemory_Storage_RefusesUnreadyInstance verifies that the native
+// view of a storage one of whose instances is not ready yet is refused as
+// not ready, which the director waits out.
+func Test_SharedMemory_Storage_RefusesUnreadyInstance(t *testing.T) {
+	readyInstanceCount := uint32(1)
+	path := ffitest.NewStorage(t, ffitest.StorageTypes{
+		InstanceCount:      2,
+		ReadyInstanceCount: &readyInstanceCount,
+	})
+	memory, err := ffi.AttachSharedMemory(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
+
+	_, err = memory.Storage()
+
+	require.ErrorIs(t, err, zone.ErrNotReady)
 }
 
 // Test_SharedMemory_AgentAttach_RejectsUnreadyTarget verifies that an

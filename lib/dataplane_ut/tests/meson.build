@@ -11,12 +11,7 @@ if not dataplane_only
   smoke_test_c_args += ['-DYANET_DATAPLANE_UT_CONTROLPLANE']
   smoke_test_dependencies += [
     lib_dev_plain_api_dep,
-    lib_decap_cp_dep,
-    lib_dscp_cp_dep,
-    lib_forward_cp_dep,
     lib_decap_dp_dep,
-    lib_dscp_dp_dep,
-    lib_forward_dp_dep,
     lib_errors_dep,
     lib_packet_dp_dep,
   ]
@@ -104,3 +99,16 @@ nat64state_ops_test = executable(
   include_directories: yanet_rootdir,
 )
 test('nat64state_ops', nat64state_ops_test, suite: 'dataplane_ut')
+
+storage_layout_test = executable(
+  'storage_layout_test',
+  ['storage_layout_test.c'],
+  dependencies: [
+    lib_config_dp_dep,
+    lib_dp_zone_dep,
+    lib_logging_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+test('storage_layout', storage_layout_test, suite: 'dataplane_ut')

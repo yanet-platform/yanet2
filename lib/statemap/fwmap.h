@@ -18,7 +18,7 @@
 
 #define FWMAP_BUCKET_ENTRIES 4
 #define FWMAP_BUCKET_SIZE 64
-#define FWMAP_CHUNK_MAX_SIZE ALIGN_DOWN_POW2(MEMORY_BLOCK_ALLOCATOR_MAX_SIZE)
+#define FWMAP_CHUNK_MAX_SIZE MEMORY_BLOCK_ALLOCATOR_MAX_SIZE
 #define FWMAP_CHUNK_INDEX_MAX_SIZE (FWMAP_CHUNK_MAX_SIZE / FWMAP_BUCKET_SIZE)
 #define FWMAP_CHUNK_INDEX_MASK (FWMAP_CHUNK_INDEX_MAX_SIZE - 1)
 
@@ -28,7 +28,7 @@ typedef enum {
 	FWMAP_UNINITIALIZED = 0,
 	FWMAP_HASH_FNV1A,
 	FWMAP_KEY_EQUAL_DEFAULT,
-	FWMAP_RAND_DEFAULT,
+	FWMAP_RAND_LCG,
 	FWMAP_RAND_SECURE,
 	FWMAP_COPY_KEY_DEFAULT,
 	FWMAP_UPDATE_VALUE_DEFAULT,
@@ -67,7 +67,10 @@ typedef bool (*fwmap_key_equal_fn_t)(
 
 // Random number generator for hash seed randomization.
 // Prevents hash collision attacks and ensures different distributions.
-typedef uint64_t (*fwmap_rand_fn_t)(void);
+//
+// Stores the value and returns 0, or returns -1 with errno set when no value
+// can be produced.
+typedef int (*fwmap_rand_fn_t)(uint64_t *value);
 
 // Copy/merge function types for custom key/value handling.
 //
@@ -146,10 +149,6 @@ typedef struct fwmap {
 	uint8_t update_value_fn_id;
 	uint8_t promote_value_fn_id;
 
-	// Alignment offsets for cache-aligned allocations
-	uint8_t map_alloc_offset;
-	uint8_t extra_buckets_alloc_offset;
-
 	uint32_t key_cursor;
 	uint32_t extra_free_idx;
 
@@ -160,7 +159,6 @@ typedef struct fwmap {
 
 	uint64_t max_deadline;
 	struct fwmap *next;
-	uint8_t *buckets_offsets;
 	uint64_t padding[2];
 	fwmap_counter_t counters[];
 } __attribute__((__aligned__(64))) fwmap_t;
@@ -232,20 +230,37 @@ fwmap_hash_fnv1a(const void *key, size_t key_size, uint32_t seed) {
 // contention.
 static uint64_t fwmap_rand_lcg_state = 1;
 
-// Simple LCG for testing and general use.
-static inline uint64_t
-fwmap_rand_default(void) {
+// Repeatable LCG for tests and benchmarks.
+//
+// Every process starts it from the same state, so the seeds it hands out are
+// predictable; tables facing untrusted traffic take the secure source.
+static inline int
+fwmap_rand_lcg(uint64_t *value) {
 	fwmap_rand_lcg_state = fwmap_rand_lcg_state * 1103515245 + 12345;
-	return fwmap_rand_lcg_state;
+	*value = fwmap_rand_lcg_state;
+	return 0;
 }
 
 // Secure random using system entropy.
-static inline uint64_t
-fwmap_rand_secure(void) {
+//
+// A read interrupted by a signal is retried; any other failure or a short
+// read fails rather than hand out an undefined seed.
+static inline int
+fwmap_rand_secure(uint64_t *value) {
 	uint32_t seed;
-	int ret = getrandom(&seed, sizeof(seed), 0);
-	(void)ret;
-	return seed;
+	ssize_t ret;
+	do {
+		ret = getrandom(&seed, sizeof(seed), 0);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		return -1;
+	}
+	if ((size_t)ret != sizeof(seed)) {
+		errno = EIO;
+		return -1;
+	}
+	*value = seed;
+	return 0;
 }
 
 // Default key comparison function using memcmp.
@@ -313,7 +328,7 @@ fwmap_config_set_defaults(fwmap_config_t *config) {
 		config->key_equal_fn_id = FWMAP_KEY_EQUAL_DEFAULT;
 	}
 	if (config->rand_fn_id == FWMAP_UNINITIALIZED) {
-		config->rand_fn_id = FWMAP_RAND_DEFAULT;
+		config->rand_fn_id = FWMAP_RAND_SECURE;
 	}
 	if (config->copy_key_fn_id == FWMAP_UNINITIALIZED) {
 		config->copy_key_fn_id = FWMAP_COPY_KEY_DEFAULT;
@@ -328,61 +343,6 @@ fwmap_config_set_defaults(fwmap_config_t *config) {
 
 // Utility Operations
 // ============================================================================
-
-// Helper function to allocate memory with 64-byte alignment
-// Returns aligned pointer and stores offset in *offset_ptr for later free
-static inline void *
-fwmap_balloc_aligned(
-	struct memory_context *ctx,
-	size_t size,
-	size_t alignment,
-	uint8_t *offset_ptr
-) {
-	if (size + alignment >= FWMAP_CHUNK_MAX_SIZE) {
-		*offset_ptr = 0;
-		return memory_balloc(ctx, size);
-	}
-
-	// Allocate extra space for alignment
-	size_t alloc_size = size + alignment - 1;
-	void *raw = memory_balloc(ctx, alloc_size);
-	if (!raw) {
-		return NULL;
-	}
-
-	// Calculate aligned address
-	uintptr_t raw_addr = (uintptr_t)raw;
-	uintptr_t aligned_addr = (raw_addr + alignment - 1) & ~(alignment - 1);
-
-	// Store offset for later deallocation
-	*offset_ptr = (uint8_t)(aligned_addr - raw_addr);
-
-	return (void *)aligned_addr;
-}
-
-// Helper function to free memory allocated with fwmap_balloc_aligned
-static inline void
-fwmap_bfree_aligned(
-	struct memory_context *ctx,
-	void *aligned_ptr,
-	size_t size,
-	size_t alignment,
-	uint8_t offset
-) {
-	if (!aligned_ptr) {
-		return;
-	}
-
-	// Calculate original allocation address using stored offset
-	void *raw = (void *)((uintptr_t)aligned_ptr - offset);
-
-	// Calculate original allocation size
-	size_t alloc_size = (size + alignment >= FWMAP_CHUNK_MAX_SIZE)
-				    ? size
-				    : size + alignment - 1;
-
-	memory_bfree(ctx, raw, alloc_size);
-}
 
 static inline uint8_t *
 fwmap_get_key(fwmap_t *map, uint32_t idx) {
@@ -501,10 +461,6 @@ fwmap_get_stats(const fwmap_t *map) {
 		(map->index_mask >> map->buckets_chunk_shift) + 1;
 	size_t chunks_array_size = sizeof(fwmap_bucket_t *) * chunk_count;
 	total_memory += chunks_array_size;
-
-	// 2.1 Bucket offsets array
-	size_t buckets_offsets_size = sizeof(uint8_t) * chunk_count;
-	total_memory += buckets_offsets_size;
 
 	// 3. Bucket chunks (actual bucket storage)
 	size_t index_chunk_size =
@@ -652,41 +608,23 @@ fwmap_free(fwmap_t *map, struct memory_context *ctx) {
 			sizeof(fwmap_bucket_t) *
 			((map->index_mask & FWMAP_CHUNK_INDEX_MASK) + 1);
 
-		uint8_t *buckets_offsets = ADDR_OF(&map->buckets_offsets);
-		if (buckets_offsets) {
-			for (size_t i = 0; i < chunk_count; i++) {
-				// In case of allocation failure, the first null
-				// pointer indicates the failed allocation.
-				if (!chunks[i]) {
-					break;
-				}
-				fwmap_bucket_t *buckets = ADDR_OF(&chunks[i]);
-				// Free the bucket array with alignment offset
-				fwmap_bfree_aligned(
-					ctx,
-					buckets,
-					chunk_size,
-					64,
-					buckets_offsets[i]
-				);
+		for (size_t i = 0; i < chunk_count; i++) {
+			// In case of allocation failure, the first null pointer
+			// indicates the failed allocation.
+			if (!chunks[i]) {
+				break;
 			}
-			memory_bfree(
-				ctx,
-				buckets_offsets,
-				sizeof(uint8_t) * chunk_count
-			);
+			memory_bfree(ctx, ADDR_OF(&chunks[i]), chunk_size);
 		}
 		memory_bfree(
 			ctx, chunks, sizeof(fwmap_bucket_t *) * chunk_count
 		);
 	}
 	if (map->extra_buckets) {
-		fwmap_bfree_aligned(
+		memory_bfree(
 			ctx,
 			ADDR_OF(&map->extra_buckets),
-			sizeof(fwmap_bucket_t) * map->extra_size,
-			64,
-			map->extra_buckets_alloc_offset
+			sizeof(fwmap_bucket_t) * map->extra_size
 		);
 	}
 
@@ -753,11 +691,7 @@ fwmap_free(fwmap_t *map, struct memory_context *ctx) {
 
 	size_t map_size =
 		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * map->worker_count;
-
-	// Calculate original allocation address using stored offset
-	void *raw_map = (void *)((uintptr_t)map - map->map_alloc_offset);
-	size_t alloc_size = map_size + 63;
-	memory_bfree(ctx, raw_map, alloc_size);
+	memory_bfree(ctx, map, map_size);
 }
 
 static inline fwmap_t *
@@ -814,35 +748,38 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 		return NULL;
 	}
 
-	fwmap_rand_fn_t rand_fn =
-		(fwmap_rand_fn_t)fwmap_func_registry[config.rand_fn_id];
+	// The seed is drawn before any allocation, so a failed draw leaves
+	// nothing to release.
+	uint32_t hash_seed = config.hash_seed;
+	if (hash_seed == 0) {
+		fwmap_rand_fn_t rand_fn =
+			(fwmap_rand_fn_t)fwmap_func_registry[config.rand_fn_id];
+		uint64_t value;
+		if (rand_fn(&value) != 0) {
+			return NULL;
+		}
+		hash_seed = (uint32_t)value;
+	}
 
 	size_t map_size =
 		sizeof(fwmap_t) + sizeof(fwmap_counter_t) * config.worker_count;
 
-	// Allocate with extra space for 64-byte alignment
-	size_t alloc_size = map_size + 63;
-	void *raw_map = memory_balloc(ctx, alloc_size);
-	if (!raw_map) {
+	// The block itself aligns the map and every 64-byte aligned array.
+	//
+	// Their sizes are whole numbers of 64-byte aligned entries, and a block
+	// is aligned to its size rounded up to a power of two, up to the
+	// hugepage.
+	fwmap_t *map = memory_balloc(ctx, map_size);
+	if (!map) {
 		errno = ENOMEM;
 		return NULL;
 	}
-
-	// Calculate 64-byte aligned address
-	uintptr_t raw_addr = (uintptr_t)raw_map;
-	uintptr_t aligned_addr = (raw_addr + 63) & ~(uintptr_t)63;
-	fwmap_t *map = (fwmap_t *)aligned_addr;
-
-	// Store offset for later deallocation
-	uint8_t offset = (uint8_t)(aligned_addr - raw_addr);
-
+	assert(((uintptr_t)map & 63) == 0 && "Map must be 64-byte aligned");
 	memset(map, 0, map_size);
-	map->map_alloc_offset = offset;
 
 	map->key_size = config.key_size;
 	map->value_size = config.value_size;
-	map->hash_seed =
-		config.hash_seed ? config.hash_seed : (uint32_t)rand_fn();
+	map->hash_seed = hash_seed;
 	map->worker_count = config.worker_count;
 
 	map->hash_fn_id = config.hash_fn_id;
@@ -874,7 +811,6 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 	fwmap_bucket_t *extra_buckets = NULL;
 	uint8_t **key_store = NULL;
 	uint8_t **value_store = NULL;
-	uint8_t *buckets_offsets = NULL;
 
 	// Allocate index.
 	uint32_t chunk_count =
@@ -886,22 +822,11 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 	}
 	SET_OFFSET_OF(&map->buckets, chunks);
 
-	if (!(buckets_offsets =
-		      memory_balloc(ctx, sizeof(uint8_t) * chunk_count))) {
-		errno = ENOMEM;
-		goto fail;
-	}
-	memset(buckets_offsets, 0, chunk_count);
-	SET_OFFSET_OF(&map->buckets_offsets, buckets_offsets);
-
 	size_t index_chunk_size =
 		sizeof(fwmap_bucket_t) *
 		((map->index_mask & FWMAP_CHUNK_INDEX_MASK) + 1);
 	for (uint32_t i = 0; i < chunk_count; i++) {
-		// Allocate with 64-byte alignment
-		fwmap_bucket_t *chunk = fwmap_balloc_aligned(
-			ctx, index_chunk_size, 64, &buckets_offsets[i]
-		);
+		fwmap_bucket_t *chunk = memory_balloc(ctx, index_chunk_size);
 		if (!chunk) {
 			// Stop point for the deallocation code.
 			chunks[i] = NULL;
@@ -919,13 +844,7 @@ fwmap_new(const fwmap_config_t *user_config, struct memory_context *ctx) {
 	// keys and values. The map size remains limited to index_size.
 	if (extra_size > 0) {
 		extra_buckets_size = sizeof(fwmap_bucket_t) * extra_size;
-		// Allocate with 64-byte alignment
-		extra_buckets = fwmap_balloc_aligned(
-			ctx,
-			extra_buckets_size,
-			64,
-			&map->extra_buckets_alloc_offset
-		);
+		extra_buckets = memory_balloc(ctx, extra_buckets_size);
 		if (!extra_buckets) {
 			errno = ENOMEM;
 			goto fail;

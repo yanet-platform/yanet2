@@ -73,6 +73,49 @@ test_overlapping_prefixes(void) {
 	return rc;
 }
 
+// verifies that a value with its top bit set is looked up as it was
+// inserted, not cut to 31 bits.
+static int
+run_value_keeps_top_bit_test(void) {
+	void *arena = malloc(ARENA_SIZE);
+	if (arena == NULL) {
+		return -1;
+	}
+
+	struct block_allocator ba;
+	block_allocator_init(&ba);
+	block_allocator_put_arena(&ba, arena, ARENA_SIZE);
+
+	struct memory_context mctx;
+	memory_context_init(&mctx, "lpm_top_bit", &ba);
+
+	struct lpm tree;
+	if (lpm_init(&tree, &mctx, "lpm")) {
+		free(arena);
+		return -1;
+	}
+
+	uint8_t from[4] = {0x0a, 0x00, 0x00, 0x00};
+	uint8_t to[4] = {0x0a, 0xff, 0xff, 0xff};
+	uint32_t value = 0x80000001;
+	int rc = -1;
+	if (lpm_insert(&tree, 4, from, to, value)) {
+		fprintf(stdout, "insert failed\n");
+	} else if (lpm_lookup(&tree, 4, from) != value) {
+		fprintf(stdout,
+			"lookup returned %#x, want %#x\n",
+			lpm_lookup(&tree, 4, from),
+			value);
+	} else {
+		rc = 0;
+	}
+
+	lpm_free(&tree);
+	memory_context_fini(&mctx);
+	free(arena);
+	return rc;
+}
+
 // A deterministic xorshift generator, so a failing run reproduces.
 static uint64_t
 next_random(uint64_t *state) {
@@ -248,15 +291,11 @@ live_bytes(const struct lpm *tree) {
  * verifies that the chunk directory grows past many power-of-two chunk
  * counts with every key kept, amortised O(1) offsets copied per chunk, and
  * a free that returns every block.
- *
- * At 39 chunks the directory holds 64 entries. A directory freed at the
- * chunk count instead, 312 bytes, falls into a smaller allocator pool than
- * its 512 bytes under the sanitizer red zones, so the free check sees it.
  */
 static int
 run_directory_growth_test(void) {
-	// Twice the chunks for the sanitizer red zones, twice for headroom.
-	size_t arena_size = 4 * GROWTH_CHUNKS * CHUNK_BYTES;
+	// Twice the chunks, for headroom.
+	size_t arena_size = 2 * GROWTH_CHUNKS * CHUNK_BYTES;
 	void *arena = malloc(arena_size);
 	if (arena == NULL) {
 		return -1;
@@ -464,6 +503,11 @@ main(int argc, char **argv) {
 
 	if (test_overlapping_prefixes()) {
 		fprintf(stdout, "test_overlapping_prefixes: FAILED\n");
+		return -1;
+	}
+
+	if (run_value_keeps_top_bit_test()) {
+		fprintf(stdout, "run_value_keeps_top_bit_test: FAILED\n");
 		return -1;
 	}
 

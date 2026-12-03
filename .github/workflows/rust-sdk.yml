@@ -7,9 +7,9 @@ name: Rust SDK
 # the C bindings and the layouts they check can differ; the rest does not
 # depend on the architecture and runs on x86_64 only.
 #
-# The bindings crate's build script runs bindgen and compiles the C shims of
-# common/ and of the dataplane, built into one library, over the repository's
-# C headers with the flags of a meson configuration's compilation database.
+# The bindings crate's build script runs bindgen and compiles the dataplane C
+# shim over the repository's C headers with the flags of a meson
+# configuration's compilation database.
 # C header and meson changes therefore re-run the jobs, and every job that
 # compiles the SDK runs in the CI image (ci/README.md) and configures meson
 # first (nothing is compiled).
@@ -82,7 +82,7 @@ jobs:
           toolchain: nightly-2026-10-22
           components: rustfmt
       - working-directory: bindings/rust
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
   # Unused dependencies of each package as a whole, its tests included.
   shear:
@@ -132,9 +132,6 @@ jobs:
       # tooling.
       - run: |
           meson setup build -Ddataplane_only=true
-      # The workspace lints (bindings/rust/Cargo.toml) are deny-level, from
-      # undocumented unsafe blocks to missing docs.
-      #
       # With CARGO_BUILD_WARNINGS=deny a crate that only warns still builds, so
       # --keep-going checks its dependents too and the run lists every warning
       # before it fails.
@@ -155,11 +152,10 @@ jobs:
       # Clippy runs no rustdoc, so the rustdoc lints of the workspace, such as
       # broken intra-doc links, fail only here.
       #
-      # The control-plane test owner of the testing crate is built only for
-      # the tests of other crates, so its feature is named here; the fixture's
-      # no_std plugin feature cannot be documented with std and stays out.
+      # The fixture's no_std plugin feature cannot be documented with std and
+      # stays out.
       - working-directory: bindings/rust
-        run: cargo doc --workspace --no-deps --locked --features yanet-sdk-testing/cp
+        run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
       # A bare-metal target has no std: the crates compile only if nothing
@@ -202,9 +198,7 @@ jobs:
         run: cargo test -p yanet-sys --release --locked
       # Criterion's test mode runs setup checks and each case once.
       - working-directory: bindings/rust
-        run: cargo test -p yanet-sys --bench dp --bench lookup --locked
-      - working-directory: bindings/rust
-        run: cargo test -p yanet-sys --release --bench lookup --locked
+        run: cargo test -p yanet-sys --bench dp --locked
 
   packet:
     name: yanet-packet standalone

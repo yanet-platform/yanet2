@@ -25,65 +25,17 @@ cgo_packages += {
     'libraries': [lib_logging],
   },
   'controlplane/ffi': {
-    'libraries': [lib_dev_plain_api, lib_dev_vlan_api, lib_agent_counters],
-  },
-  'devices/plain/bindings/go/cplain': {
-    'libraries': [lib_dev_plain_api],
-  },
-  'devices/trafgen/bindings/go/ctrafgen': {
-    'libraries': [lib_dev_trafgen_api],
-  },
-  'devices/vlan/bindings/go/cvlan': {
-    'libraries': [lib_dev_vlan_api],
-  },
-  'devices/vxlan/bindings/go/cvxlan': {
-    'libraries': [lib_dev_vxlan_api],
-  },
-  'modules/acl/bindings/go/cacl': {
-    'libraries': [lib_acl_cp, lib_fwstate_objects],
-  },
-  'modules/blackhole/bindings/go/cblackhole': {
-    'libraries': [lib_blackhole_cp],
-  },
-  'modules/decap/bindings/go/cdecap': {
-    'libraries': [lib_decap_cp],
-  },
-  'modules/dscp/bindings/go/cdscp': {
-    'libraries': [lib_dscp_cp],
-  },
-  'modules/forward/bindings/go/cforward': {
-    'libraries': [lib_forward_cp],
-  },
-  'modules/fwstate/bindings/go/cfwstate': {
-    'libraries': [lib_fwstate_cp, lib_fwstate_objects],
+    'libraries': [lib_agent_cp, lib_agent_counters],
   },
   'modules/l3b/bindings/go/cl3b': {
     'libraries': [lib_l3b_cp, lib_statemap],
-  },
-  'modules/mirror/bindings/go/cmirror': {
-    'libraries': [lib_mirror_cp],
-  },
-  'modules/nat64/bindings/go/cnat64': {
-    'libraries': [lib_nat64_cp],
   },
   'modules/pdump/bindings/go/cpdump': {
     'libraries': [lib_pdump_cp],
     'archives': [lib_rte_bpf, lib_pcap_static],
   },
-  'modules/route/bindings/go/croute': {
-    'libraries': [lib_route_cp],
-  },
   'modules/l3b/internal/authority': {
-    'libraries': [lib_acl_cp, lib_fwstate_objects],
-  },
-  'modules/route-mpls/bindings/go/croutempls': {
-    'libraries': [lib_route_mpls_cp],
-  },
-  'modules/unrdup/bindings/go/cunrdup': {
-    'libraries': [lib_unrdup_cp],
-  },
-  'objects/fwstate/bindings/go/cfwstate': {
-    'libraries': [lib_fwstate_objects],
+    'libraries': [lib_classify_compiler],
   },
   'objects/l3b/bindings/go/cl3bobject': {
     'libraries': [lib_l3b_objects, lib_l3state],
@@ -116,6 +68,7 @@ cgo_packages += {
       lib_dev_plain_dp,
       lib_dev_vlan_dp,
       lib_dev_vxlan_dp,
+      lib_dev_trafgen_dp,
       lib_dataplane_ut,
       lib_filter_compiler,
       lib_agent_counters,
@@ -135,17 +88,8 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'modules/acl/tests/functional/fwtable': {
-    'libraries': [lib_fwstate_objects],
-  },
   'modules/decap/tests/functional': {
     'libraries': [lib_config_cp],
-  },
-  'modules/fwstate/tests/functional': {
-    'libraries': [lib_counters],
-  },
-  'modules/fwstate/tests/dataplane/probe': {
-    'libraries': [lib_statemap],
   },
   'modules/l3b/internal/testutils': {
     'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp, lib_filter_compiler],
@@ -154,7 +98,7 @@ cgo_packages += {
     'libraries': [lib_l3b_objects, lib_l3state],
   },
   'modules/pdump/internal/testutils': {
-    'libraries': [lib_pdump_dp],
+    'libraries': [lib_pdump_dp, lib_forward_dp],
     'archives': [lib_rte_bpf],
   },
   'objects/ring/tests/ringtest': {

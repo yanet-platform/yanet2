@@ -3,6 +3,8 @@ package dataplaneut
 import (
 	"math"
 	"net"
+	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
@@ -10,14 +12,18 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // TestHarnessLifecycle exercises construction, shared-memory access, and
@@ -422,6 +428,78 @@ func Test_NewHarness_RejectsInvalidPacketRecircLimit(t *testing.T) {
 	}
 }
 
+// Test_NewHarness_RefusesShortStorage verifies that storage shorter than
+// both zones is refused before it reaches C.
+func Test_NewHarness_RefusesShortStorage(t *testing.T) {
+	const cpMemory, dpMemory = uint64(datasize.MB * 8), uint64(datasize.MB)
+	mapping, err := unix.Mmap(-1, 0, int(cpMemory+dpMemory)-1, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Munmap(mapping)) })
+
+	harness, err := NewHarness(Config{CPMemory: cpMemory, DPMemory: dpMemory, WorkerCount: 1, Storage: mapping})
+
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	require.Nil(t, harness)
+}
+
+// Test_Harness_Deliver_RefusesOffsetOutsideControlPlaneZone verifies that
+// a generation offset in the dataplane zone or past the storage is refused.
+func Test_Harness_Deliver_RefusesOffsetOutsideControlPlaneZone(t *testing.T) {
+	const cpMemory, dpMemory = uint64(datasize.MB * 8), uint64(datasize.MB)
+	harness, err := NewHarness(Config{CPMemory: cpMemory, DPMemory: dpMemory, WorkerCount: 1})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+
+	cases := []struct {
+		name   string
+		offset uint64
+	}{
+		{name: "offset in the dataplane zone", offset: dpMemory - 1},
+		{name: "generation crossing the end", offset: cpMemory + dpMemory - 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, harness.Deliver(tc.offset), ErrInvalidArgument)
+		})
+	}
+}
+
+// udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
+// payload, which the dataplane parses.
+func udpFrame() []byte {
+	return []byte{
+		0x02, 0, 0, 0, 0, 0x01, 0x02, 0, 0, 0, 0, 0x02, 0x08, 0x00,
+		0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0,
+		192, 0, 2, 1, 198, 51, 100, 1,
+		0x30, 0x39, 0, 53, 0, 8, 0, 0,
+	}
+}
+
+// Test_Harness_HandleFramesOnDevice_RefusesOutOfRange verifies that a
+// round on a worker or device outside the topology is refused before it
+// reaches C.
+func Test_Harness_HandleFramesOnDevice_RefusesOutOfRange(t *testing.T) {
+	harness, err := NewHarness(Config{CPMemory: uint64(datasize.MB * 8), DPMemory: uint64(datasize.MB), WorkerCount: 1})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+
+	cases := []struct {
+		name   string
+		worker int
+		device uint16
+	}{
+		{name: "worker out of range", worker: 1},
+		{name: "device out of range", device: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := harness.HandleFramesOnDevice(tc.worker, tc.device, udpFrame())
+
+			require.ErrorIs(t, err, ErrInvalidArgument)
+		})
+	}
+}
+
 // TestTimeRoundTrip verifies that SetCurrentTime and CurrentTime agree and
 // that AdvanceTime correctly accumulates the delta.
 func TestTimeRoundTrip(t *testing.T) {
@@ -678,6 +756,56 @@ func Test_HandleSegmentedPacketsWithHeadroom_RejectsInvalidHeadroom(t *testing.T
 	}
 }
 
+// Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom verifies that
+// a packet enters the round with the tailroom asked for it and its bytes
+// intact, and that a packet without an entry gets none.
+func Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom(t *testing.T) {
+	h, err := NewHarness(Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(h.Free)
+	frames := make([][]byte, 3)
+	for idx := range frames {
+		frames[idx] = make([]byte, 60)
+		frames[idx][0] = byte(0x42 + idx)
+	}
+
+	result, err := h.HandleSegmentedPacketsWithTailroom(
+		[]uint16{0, 40},
+		[][]byte{frames[0]}, [][]byte{frames[1]}, [][]byte{frames[2]},
+	)
+
+	require.NoError(t, err)
+	require.Equal(t, frames, result.Drop)
+	tailroom := make([]uint16, 0, len(result.DropDescriptors))
+	for _, descriptor := range result.DropDescriptors {
+		tailroom = append(tailroom, descriptor.Tailroom)
+	}
+	require.Equal(t, []uint16{0, 40, 0}, tailroom)
+}
+
+// Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom verifies
+// that a round is refused when more tailroom entries than packets are given.
+func Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom(t *testing.T) {
+	h, err := NewHarness(Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(h.Free)
+
+	result, err := h.HandleSegmentedPacketsWithTailroom(
+		[]uint16{0, 0}, [][]byte{make([]byte, 60)},
+	)
+
+	require.ErrorContains(t, err, "exceeds packets length")
+	require.Nil(t, result)
+}
+
 // Test_HandleSegmentedPackets_ReclaimLostPackets_KeepsListedPackets verifies
 // that a round which reclaims the packets it left on no list still returns,
 // and does not free, the packets it left on a list.
@@ -740,14 +868,14 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	assert.Equal(t, uint32(0), workerCounters[0].DeviceID)
 	assert.Equal(t, uint32(1), workerCounters[1].DeviceID)
 
-	backend := forward.NewBackend(agent)
-	rule := cforward.ForwardRule{
+	backend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	rule := forwardshm.ForwardRule{
 		Target:  "port1",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: "port1_rule",
 		Devices: filter.Devices{{Name: "port1"}},
 	}
-	moduleHandle, err := backend.Update("demux", forward.RuleSet{Compiled: []cforward.ForwardRule{rule}})
+	moduleHandle, err := backend.Update("demux", forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = moduleHandle.Free() })
 
@@ -769,18 +897,17 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 
 	// Port 0 has no output pipeline: the rule never targets it, so an
 	// unmatched packet has nowhere to go but drop.
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{
-		{
+	h.UpdatePlainDevices(t, agent,
+		cpconfig.DeviceConfig{
 			Name:  "port0",
-			Input: []ffi.DevicePipelineConfig{{Name: "demux", Weight: 1}},
+			Input: []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
 		},
-		{
+		cpconfig.DeviceConfig{
 			Name:   "port1",
-			Input:  []ffi.DevicePipelineConfig{{Name: "demux", Weight: 1}},
-			Output: []ffi.DevicePipelineConfig{{Name: "dummy_out", Weight: 1}},
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_out", Weight: 1}},
 		},
-	})
-	require.NoError(t, err)
+	)
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -828,4 +955,91 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	require.GreaterOrEqual(t, len(counters[0].Values), 2)
 	assert.Equal(t, []uint64{0, 0}, counters[0].Values[0], "worker 0 never ran the round")
 	assert.Equal(t, []uint64{1, uint64(len(payload))}, counters[0].Values[1], "worker 1 ran the matching round")
+}
+
+// Test_NewHarness_RefusesMisalignedControlPlaneZone verifies that the
+// storage bootstrap refuses dataplane memory that would misalign the
+// control-plane zone, the placement every reader of the storage assumes.
+func Test_NewHarness_RefusesMisalignedControlPlaneZone(t *testing.T) {
+	harness, err := NewHarness(Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB*4) + 1,
+		WorkerCount: 1,
+	})
+	if err == nil {
+		harness.Free()
+	}
+	require.Error(t, err)
+}
+
+// greFrame returns an Ethernet frame of a TCP segment in IPv4 in GRE in
+// IPv4, which a decap module of every IPv4 destination unwraps.
+func greFrame(t *testing.T) []byte {
+	t.Helper()
+	inner := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(10, 0, 0, 2)}
+	tcp := &layers.TCP{SrcPort: 12345, DstPort: 80}
+	require.NoError(t, tcp.SetNetworkLayerForChecksum(inner))
+	return xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		&layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolGRE, SrcIP: net.IPv4(198, 51, 100, 1), DstIP: net.IPv4(192, 0, 2, 1)},
+		&layers.GRE{Protocol: layers.EthernetTypeIPv4},
+		inner,
+		tcp,
+	).Data()
+}
+
+// Test_Harness_RunRounds_RefusesChangedGeometry verifies that a run of
+// rounds whose module strips a header, recycled with the payload reset
+// alone, fails as invalid once a round finds the packet's geometry
+// changed, gives the packet back and leaks no mbuf.
+//
+// A decap module of the native control plane unwraps the GRE packets the
+// device dev0 takes as input.
+func Test_Harness_RunRounds_RefusesChangedGeometry(t *testing.T) {
+	harness, err := NewHarness(Config{
+		CPMemory:      uint64(32 * datasize.MB),
+		DPMemory:      uint64(datasize.MB),
+		WorkerCount:   1,
+		Devices:       []string{"dev0"},
+		Modules:       []string{"decap"},
+		DevicesToLoad: []string{"plain"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+	instance := harness.NativeInstance(t)
+	deliver := cpconfig.WithDelivery(harness.NativeDelivery(t))
+	owner, err := agent.Attach(instance, "smoke-geometry-mismatch", uint64(8*datasize.MB))
+	require.NoError(t, err)
+	unwrap, err := decapshm.NewConfig(owner, "unwrap", []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{unwrap}, deliver))
+	require.NoError(t, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
+		Name: "function",
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 1,
+			Chain:  cpconfig.ChainConfig{Name: "chain", Modules: []cpconfig.ChainModuleConfig{{Type: "decap", Name: "unwrap"}}},
+		}},
+	}}, deliver))
+	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{
+		{Name: "input", Functions: []string{"function"}},
+		{Name: "output"},
+	}, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:   "dev0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
+	outstanding := harness.OutstandingMbufs()
+
+	frames, err := harness.RunRounds(3, [][]byte{greFrame(t)}, WithPayloadReset())
+
+	require.ErrorIs(t, err, syscall.EINVAL)
+	require.Len(t, frames, 1, "the run gives the packet back")
+	require.Equal(t, outstanding, harness.OutstandingMbufs(), "the run leaks no mbuf")
 }

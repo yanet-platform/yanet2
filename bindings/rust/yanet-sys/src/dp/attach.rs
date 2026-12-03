@@ -298,6 +298,14 @@ impl ModuleEctx {
         })
     }
 
+    #[inline]
+    pub fn arm(&self, deadline: u64) {
+        // SAFETY: attach: call, frozen. The shim reads this context's frozen
+        // generation pointer and lowers only the executing entry's and the
+        // generation's deadlines, scheduling state no Rust reference covers.
+        unsafe { bindings::yanet_sys_dp_arm(self.as_ptr(), deadline) }
+    }
+
     #[inline(always)]
     pub fn device_targets<'id>(&'id self, graph: Graph<'id>) -> &'id [DeviceTarget] {
         let Self(ectx) = self;

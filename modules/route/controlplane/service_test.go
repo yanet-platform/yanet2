@@ -13,11 +13,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/route/bindings/go/croute"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
 // fakeModuleHandle is an in-memory implementation of route.ModuleHandle.
@@ -32,7 +33,7 @@ type fakeModuleHandle struct {
 	published  bool
 
 	// freeRefusals counts down on every Free call, reporting
-	// ffi.ErrStillReferenced while it is positive.
+	// cerrors.ErrStillReferenced while it is positive.
 	freeRefusals int
 	// freed records whether the handle was ever actually released.
 	freed bool
@@ -55,7 +56,7 @@ func (m *fakeModuleHandle) Publish() error {
 func (m *fakeModuleHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
-		return ffi.ErrStillReferenced
+		return cerrors.ErrStillReferenced
 	}
 	m.freed = true
 	m.freeCount++
@@ -71,10 +72,6 @@ type fakeFIBHandle struct {
 	rangesV4            uint64
 	rangesV6            uint64
 	nexthopCounterNames []string
-	// activeNamesErr, when set, is returned by ActiveNexthopCounterNames
-	// instead of nexthopCounterNames, standing in for the control-plane
-	// OOM that is the only realistic way that call fails.
-	activeNamesErr error
 
 	// publishErr, when set, is returned by the next Publish call instead
 	// of taking effect, then cleared.
@@ -82,7 +79,7 @@ type fakeFIBHandle struct {
 	published  bool
 
 	// freeRefusals counts down on every Free call, reporting
-	// ffi.ErrStillReferenced while it is positive.
+	// cerrors.ErrStillReferenced while it is positive.
 	freeRefusals int
 	// freed records whether the handle was ever actually released.
 	freed bool
@@ -102,11 +99,8 @@ func (m *fakeFIBHandle) Publish() error {
 	return nil
 }
 
-func (m *fakeFIBHandle) ActiveNexthopCounterNames() ([]string, error) {
-	if m.activeNamesErr != nil {
-		return nil, m.activeNamesErr
-	}
-	return m.nexthopCounterNames, nil
+func (m *fakeFIBHandle) ActiveNexthopCounterNames() []string {
+	return m.nexthopCounterNames
 }
 
 func (m *fakeFIBHandle) RouteCount() uint64 {
@@ -124,7 +118,7 @@ func (m *fakeFIBHandle) FIBRangeCountV6() uint64 {
 func (m *fakeFIBHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
-		return ffi.ErrStillReferenced
+		return cerrors.ErrStillReferenced
 	}
 	m.freed = true
 	m.freeCount++
@@ -185,7 +179,7 @@ type fakeBackend struct {
 	// handle's Publish never derives it from the entries it was built
 	// from, so a test wanting ShowFIB to render something sets it
 	// directly.
-	dumpEntries map[string][]croute.FIBEntry
+	dumpEntries map[string][]routeshm.FIBEntry
 
 	// calls records the ordered build/delete backend call log per name,
 	// e.g. []string{"module", "fib"}.
@@ -201,8 +195,12 @@ type fakeBackend struct {
 	deleteFIBCalls    []string
 
 	counters []route.CounterView
+	// countersErr fails ModuleCounters.
+	countersErr error
 	// nexthopCounters backs NexthopCounters, the per-nexthop read.
 	nexthopCounters []route.CounterView
+	// nexthopCountersErr fails NexthopCounters.
+	nexthopCountersErr error
 	// queries records the counterNames argument of every ModuleCounters
 	// call, in call order.
 	queries [][]string
@@ -220,7 +218,7 @@ func newFakeBackend() *fakeBackend {
 		nextFIBHandle:    map[string]*fakeFIBHandle{},
 		lastModuleHandle: map[string]*fakeModuleHandle{},
 		lastFIBHandle:    map[string]*fakeFIBHandle{},
-		dumpEntries:      map[string][]croute.FIBEntry{},
+		dumpEntries:      map[string][]routeshm.FIBEntry{},
 		calls:            map[string][]string{},
 	}
 }
@@ -265,7 +263,7 @@ func (m *fakeBackend) Published(name string) (route.Published, error) {
 	defer m.mu.Unlock()
 
 	if !m.modulePublished[name] {
-		return route.Published{}, fmt.Errorf("module %q: %w", name, ffi.ErrNotFound)
+		return route.Published{}, fmt.Errorf("module %q: %w", name, cpconfig.ErrNotFound)
 	}
 	return route.Published{
 		Devices: append([]string(nil), m.moduleTable[name]...),
@@ -373,7 +371,7 @@ func (m *fakeBackend) DeleteModule(name string) error {
 		return m.deleteModuleErr
 	}
 	if !m.modulePublished[name] {
-		return fmt.Errorf("module %q: %w", name, ffi.ErrNotFound)
+		return fmt.Errorf("module %q: %w", name, cpconfig.ErrNotFound)
 	}
 	delete(m.modulePublished, name)
 	delete(m.moduleTable, name)
@@ -388,37 +386,37 @@ func (m *fakeBackend) DeleteFIB(name string) error {
 	m.deleteFIBCalls = append(m.deleteFIBCalls, name)
 
 	if !m.fibPublished[name] {
-		return fmt.Errorf("object %q: %w", name, ffi.ErrNotFound)
+		return fmt.Errorf("object %q: %w", name, cpconfig.ErrNotFound)
 	}
 	delete(m.fibPublished, name)
 	delete(m.dumpEntries, name)
 	return nil
 }
 
-func (m *fakeBackend) DumpFIB(name string) ([]croute.FIBEntry, error) {
+func (m *fakeBackend) DumpFIB(name string) ([]routeshm.FIBEntry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.fibPublished[name] {
-		return nil, fmt.Errorf("config %q: %w", name, ffi.ErrNotFound)
+		return nil, fmt.Errorf("config %q: %w", name, cpconfig.ErrNotFound)
 	}
 	return m.dumpEntries[name], nil
 }
 
-func (m *fakeBackend) ModuleCounters(name string, counterNames []string) []route.CounterView {
+func (m *fakeBackend) ModuleCounters(name string, counterNames []string) ([]route.CounterView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.queries = append(m.queries, append([]string(nil), counterNames...))
-	return m.counters
+	return m.counters, m.countersErr
 }
 
-func (m *fakeBackend) NexthopCounters(name string, counterNames []string) []route.CounterView {
+func (m *fakeBackend) NexthopCounters(name string, counterNames []string) ([]route.CounterView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.nexthopQueries = append(m.nexthopQueries, append([]string(nil), counterNames...))
-	return m.nexthopCounters
+	return m.nexthopCounters, m.nexthopCountersErr
 }
 
 // newServiceWithConfig returns a service holding a single applied config
@@ -768,7 +766,7 @@ func TestDeleteConfigRefused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'route:cfg' not found in chain 'chain0': %w", ffi.ErrFailedPrecondition),
+			err:  fmt.Errorf("module 'route:cfg' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
 			code: codes.FailedPrecondition,
 		},
 		{
@@ -965,39 +963,20 @@ func TestUpdateFIBRejectsConflictingCounterNamesAcrossEntries(t *testing.T) {
 	require.Empty(t, backend.calls, "the backend must not be called when validation rejects the request")
 }
 
-// TestUpdateFIBToleratesActiveNexthopCounterNamesFailure verifies that a
-// failure reading back the reachable counter-name set off an
-// already-published handle still reports success, since the FIB itself did
-// apply, and leaves the handle live and tracked rather than freeing it.
-func TestUpdateFIBToleratesActiveNexthopCounterNamesFailure(t *testing.T) {
+// Test_RouteService_UpdateFIB_RefusesNexthopWithoutDevice verifies that a
+// nexthop naming no device is refused as an invalid argument before
+// anything reaches the backend.
+func Test_RouteService_UpdateFIB_RefusesNexthopWithoutDevice(t *testing.T) {
 	backend := newFakeBackend()
-	handle := &fakeFIBHandle{routeCount: 3, activeNamesErr: errors.New("fib_iter_new: allocation failure")}
-	backend.nextFIBHandle["cfg"] = handle
-	backend.nexthopCounters = []route.CounterView{
-		counterView("nexthop_my_counter", [][]uint64{{1, 100}}),
-	}
 	service := route.NewRouteService(backend)
 
-	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
 	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routepb.FIBEntry{testFIBEntry(t, "10.0.0.0/32", testNexthop("", ""))},
 	})
-	require.NoError(t, err, "the FIB itself did apply, so the RPC must still report success")
-	require.False(t, handle.freed, "a published handle must never be freed on this path")
 
-	requireConfigGauges(t, service, 0, 0, 3)
-
-	all, err := service.Metrics()
-	require.NoError(t, err)
-	require.Empty(t, findMetrics(all, "route_nexthop_packets"), "the counter set must be empty until the next update")
-	for _, query := range append(append([][]string(nil), backend.queries...), backend.nexthopQueries...) {
-		require.NotContains(t, query, "nexthop_my_counter", "the empty counter set must never be queried for")
-	}
-
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
-	require.NoError(t, err)
-	require.True(t, handle.freed, "the config must still be tracked so DeleteConfig can free it")
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Empty(t, backend.calls, "the backend must not be called when validation rejects the request")
 }
 
 // TestNexthopMetricsSumWorkerInstances verifies that collectNexthopMetrics
@@ -1036,6 +1015,37 @@ func TestNexthopMetricsSumWorkerInstances(t *testing.T) {
 
 	bytes := requireMetric(t, all, "route_nexthop_bytes", wantLabels)
 	require.Equal(t, uint64(300), bytes.GetCounter())
+}
+
+// Test_RouteService_Metrics_ReportsFailedCounterRead verifies that a scrape
+// whose module or nexthop counters cannot be read fails with that error
+// instead of reporting the counters as absent.
+func Test_RouteService_Metrics_ReportsFailedCounterRead(t *testing.T) {
+	errUnreadable := errors.New("topology unreadable")
+	cases := []struct {
+		name string
+		fail func(backend *fakeBackend)
+	}{
+		{name: "module counters", fail: func(backend *fakeBackend) { backend.countersErr = errUnreadable }},
+		{name: "nexthop counters", fail: func(backend *fakeBackend) { backend.nexthopCountersErr = errUnreadable }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newFakeBackend()
+			service := route.NewRouteService(backend)
+			entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
+			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+				ModuleName: "cfg",
+				Entries:    []*routepb.FIBEntry{entry},
+			})
+			require.NoError(t, err)
+			tc.fail(backend)
+
+			_, err = service.Metrics()
+
+			require.ErrorIs(t, err, errUnreadable)
+		})
+	}
 }
 
 // TestNexthopMetricsExactTagNeverReadsForeignCounter verifies that an exact
@@ -1219,12 +1229,12 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 	backend.seedRestart("cfg", []string{"", "eth0"})
 	// The table the earlier process applied: two IPv4 ranges and one
 	// IPv6 range over two counted nexthops, one of them shared.
-	nexthopA := croute.FIBNexthop{DstMAC: net.HardwareAddr{0, 0, 0, 0, 0, 0xa}, SrcMAC: net.HardwareAddr{0, 0, 0, 0, 0, 1}, Device: "eth0", Counter: "nexthop_a"}
-	nexthopB := croute.FIBNexthop{DstMAC: net.HardwareAddr{0, 0, 0, 0, 0, 0xb}, SrcMAC: net.HardwareAddr{0, 0, 0, 0, 0, 1}, Device: "eth0", Counter: "nexthop_b"}
-	backend.dumpEntries["cfg"] = []croute.FIBEntry{
-		{AddressFamily: croute.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.0.0"), PrefixTo: netip.MustParseAddr("10.0.0.255"), Nexthops: []croute.FIBNexthop{nexthopA, nexthopB}},
-		{AddressFamily: croute.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.1.0"), PrefixTo: netip.MustParseAddr("10.0.1.255"), Nexthops: []croute.FIBNexthop{nexthopA}},
-		{AddressFamily: croute.AddressFamilyIPv6, PrefixFrom: netip.MustParseAddr("fd00::"), PrefixTo: netip.MustParseAddr("fd00::ffff"), Nexthops: []croute.FIBNexthop{nexthopB}},
+	nexthopA := routeshm.FIBNexthop{DstMAC: net.HardwareAddr{0, 0, 0, 0, 0, 0xa}, SrcMAC: net.HardwareAddr{0, 0, 0, 0, 0, 1}, Device: "eth0", Counter: "nexthop_a"}
+	nexthopB := routeshm.FIBNexthop{DstMAC: net.HardwareAddr{0, 0, 0, 0, 0, 0xb}, SrcMAC: net.HardwareAddr{0, 0, 0, 0, 0, 1}, Device: "eth0", Counter: "nexthop_b"}
+	backend.dumpEntries["cfg"] = []routeshm.FIBEntry{
+		{AddressFamily: routeshm.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.0.0"), PrefixTo: netip.MustParseAddr("10.0.0.255"), Nexthops: []routeshm.FIBNexthop{nexthopA, nexthopB}},
+		{AddressFamily: routeshm.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.1.0"), PrefixTo: netip.MustParseAddr("10.0.1.255"), Nexthops: []routeshm.FIBNexthop{nexthopA}},
+		{AddressFamily: routeshm.AddressFamilyIPv6, PrefixFrom: netip.MustParseAddr("fd00::"), PrefixTo: netip.MustParseAddr("fd00::ffff"), Nexthops: []routeshm.FIBNexthop{nexthopB}},
 	}
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{publishErr: errors.New("boom")}
 	service := route.NewRouteService(backend)
@@ -1472,11 +1482,11 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 	require.NoError(t, err)
 
 	addr := netip.MustParseAddr("10.0.0.0")
-	backend.dumpEntries["cfg"] = []croute.FIBEntry{{
-		AddressFamily: croute.AddressFamilyIPv4,
+	backend.dumpEntries["cfg"] = []routeshm.FIBEntry{{
+		AddressFamily: routeshm.AddressFamilyIPv4,
 		PrefixFrom:    addr,
 		PrefixTo:      addr,
-		Nexthops: []croute.FIBNexthop{{
+		Nexthops: []routeshm.FIBNexthop{{
 			DstMAC:  net.HardwareAddr(testDstMAC[:]),
 			SrcMAC:  net.HardwareAddr(testSrcMAC[:]),
 			Device:  "eth0",

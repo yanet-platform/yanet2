@@ -1,51 +1,69 @@
 #pragma once
 
+#include "common/value.h"
+
+#include "lib/classify/classifiers/net4.h"
+#include "lib/classify/classifiers/net6.h"
 #include "lib/controlplane/config/cp_module.h"
 
-#include "lib/filter/filter.h"
+#define ROUTE_MPLS_NEXTHOP_TYPE_NONE 0
+#define ROUTE_MPLS_NEXTHOP_TYPE_V4 1
+#define ROUTE_MPLS_NEXTHOP_TYPE_V6 2
 
-#define ROUTE_TYPE_NONE 0
-#define ROUTE_TYPE_V4 1
-#define ROUTE_TYPE_V6 2
-
-struct ip4_tunnel {
+struct route_mpls_nexthop_ip4_tunnel {
 	uint8_t src[4];
 	uint8_t dst[4];
 };
 
-struct ip6_tunnel {
+struct route_mpls_nexthop_ip6_tunnel {
 	uint8_t src[16];
 	uint8_t dst[16];
 };
 
-struct nexthop {
+struct route_mpls_nexthop {
 	uint16_t type;
 	uint16_t pad;
 	uint32_t mpls_label;
 	union {
-		struct ip4_tunnel ip4_tunnel;
-		struct ip6_tunnel ip6_tunnel;
+		struct route_mpls_nexthop_ip4_tunnel ip4_tunnel;
+		struct route_mpls_nexthop_ip6_tunnel ip6_tunnel;
 	};
 	uint64_t counter_id;
 };
 
-struct target {
-	struct nexthop *nexthops;
+struct route_mpls_target {
+	struct route_mpls_nexthop *nexthops;
 	uint64_t nexthop_count;
 	uint64_t nexthop_map_size;
 	uint64_t nexthop_map[];
 };
 
+// Destination classifier of the IPv4 family: the destination network
+// classes and the first rule by rule order covering each class.
+struct route_mpls_classifier_ip4 {
+	struct classify_attr_net4 dst_attr;
+	struct vline rule_map;
+};
+
+// Destination classifier of the IPv6 family, in the same shape as the
+// IPv4 one.
+struct route_mpls_classifier_ip6 {
+	struct classify_attr_net6 dst_attr;
+	struct vline rule_map;
+};
+
 /*
- * Route module configuration. Handler lookups route list index using
- * corresponding lpm and retrieves start position and count of applicable
- * route indexes. Using packet hash randomization the handler chooses one route
- * index and fetches one route to be applied to a packet.
+ * Route-mpls module configuration: one target per rule and a destination
+ * classifier per family.
+ *
+ * The handler classifies a packet's destination into the first rule
+ * covering it, and the packet hash picks a nexthop from that rule's
+ * target through its weighted selection map.
  */
-struct module_config {
+struct route_mpls_module_config {
 	struct cp_module cp_module;
 
-	struct target **targets;
+	struct route_mpls_target **targets;
 	uint64_t target_count;
 
 	// Index of the per-nexthop "routes" counter registry within
@@ -53,6 +71,8 @@ struct module_config {
 	// is resolved against this registry's per-worker storage.
 	uint64_t routes_registry_idx;
 
-	struct filter filter_ip4;
-	struct filter filter_ip6;
+	// Either family's classifier resolves a packet to a rule index into
+	// the targets.
+	struct route_mpls_classifier_ip4 classifier_ip4;
+	struct route_mpls_classifier_ip6 classifier_ip6;
 };

@@ -64,9 +64,9 @@ type QEMUManager struct {
 	enableSSHForward bool
 	forceStop        bool
 	serialReaderDone chan struct{}
-	// processExit is closed when the QEMU process for the current Start()
-	// call has exited. WaitForReady selects on it to fail immediately instead
-	// of waiting for the readiness timeout. Each Start() creates a fresh channel.
+	// processExit closes after the current process exits and stderr capture
+	// finishes, so readiness failures can include its final diagnostics.
+	// Each launch creates a fresh channel.
 	processExit chan struct{}
 	// processExitMsg holds a human-readable classification of the process exit
 	// (exit code, signal, core dump) written by the supervisor goroutine before
@@ -164,7 +164,7 @@ const (
 	// clean boot. When a pool VM's overlay contains this snapshot, Start()
 	// restores it instantly via -loadvm instead of waiting ~44s for boot.
 	BootedSnapshotName    = "booted"
-	bootedTemplateVersion = "v3"
+	bootedTemplateVersion = "v5"
 )
 
 // OverlayHasSnapshot returns true if the given qcow2 image contains a
@@ -367,21 +367,7 @@ func (q *QEMUManager) Start() (bool, error) {
 		return false, fmt.Errorf("failed to start QEMU: %w", err)
 	}
 
-	// Start goroutine to capture stderr for logging.
-	go q.captureStderr(stderr, logWriter)
-
-	// Supervise the QEMU process: call Wait exactly once and signal its exit.
-	// WaitForReady selects on processExit so a dead QEMU fails immediately
-	// instead of waiting for the readiness timeout. The command and channel
-	// are captured here so a later Start() replacing q.Command cannot cause
-	// a double wait or close the wrong channel.
-	cmd := q.Command
-	go func() {
-		waitErr := cmd.Wait()
-		q.processExitMsg = classifyProcessExit(cmd, waitErr)
-		q.log.Debugf("QEMU process exited: %s", q.processExitMsg)
-		close(exitCh)
-	}()
+	go q.superviseProcess(q.Command, stderr, logWriter, exitCh)
 
 	// Wait a bit and check if process is still running
 	time.Sleep(1 * time.Second)
@@ -878,6 +864,18 @@ func classifyProcessExit(cmd *exec.Cmd, waitErr error) string {
 		return msg
 	}
 	return waitErr.Error()
+}
+
+// superviseProcess publishes process completion after its stderr is drained.
+//
+// Waiting closes the command's pipe, so the reader must finish first. The
+// completion signal also protects the log from cleanup while it is written.
+func (m *QEMUManager) superviseProcess(command *exec.Cmd, stderr io.ReadCloser, logWriter *os.File, exited chan struct{}) {
+	m.captureStderr(stderr, logWriter)
+	waitErr := command.Wait()
+	m.processExitMsg = classifyProcessExit(command, waitErr)
+	m.log.Desugar().Debug("qemu process exited", zap.String("status", m.processExitMsg))
+	close(exited)
 }
 
 // captureStderr captures QEMU stderr into the per-VM log file and mirrors

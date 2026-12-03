@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_GUAR_ALIGN MEMORY_BLOCK_MAX_ALIGN
+#define MAX_GUAR_ALIGN MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN
 #define BIG_ALIGN (1u << 21)		  // 2 MiB
 #define RAW_ALLOC_SZ ((size_t)(1u << 22)) // 4 MiB
 
@@ -48,12 +48,6 @@ static inline int
 ptr_has_alignment(void *ptr, size_t align) {
 	return ((uintptr_t)ptr % align) == 0;
 }
-static inline size_t
-compute_target_pool(struct block_allocator *ba, size_t req) {
-	size_t internal = req + 2 * ASAN_RED_ZONE;
-	return block_allocator_pool_index(ba, internal);
-}
-/* duplicate compute_target_pool removed */
 
 static int
 test_init_and_empty_alloc(void) {
@@ -167,7 +161,7 @@ test_put_arena_single_block_and_exact_alloc(void) {
 	);
 
 	// Exact allocation hits the 2MiB block without borrowing.
-	size_t req = BIG_ALIGN - 2 * ASAN_RED_ZONE;
+	size_t req = BIG_ALIGN;
 	void *ptr = memory_balloc(&mctx, req);
 	dump_allocator_state("after exact alloc", &ba);
 	TEST_ASSERT(ptr != NULL, "exact 2MiB allocation returned NULL");
@@ -257,15 +251,14 @@ test_small_alloc_borrow_chain_and_mask_logic(void) {
 		"mctx init failed"
 	);
 
-	// Request size=1; compute actual target pool considering ASAN red zones
 	const size_t req = 1;
-	const size_t target_pi = compute_target_pool(&ba, req);
+	const size_t target_pi = block_allocator_pool_index(&ba, req);
 	const size_t target_block = block_allocator_pool_size(&ba, target_pi);
 	void *ptr = memory_balloc(&mctx, req);
 	dump_allocator_state("after small alloc", &ba);
 	TEST_ASSERT(ptr != NULL, "small allocation returned NULL");
 
-	// Guaranteed alignment: min(block_size, 64) == 8 for pool 0
+	// Guaranteed alignment: min(block_size, 2 MiB) == 8 for pool 0
 	size_t guar =
 		(target_block < MAX_GUAR_ALIGN) ? target_block : MAX_GUAR_ALIGN;
 	TEST_ASSERT(
@@ -363,9 +356,7 @@ test_alignment_matrix(void) {
 
 	for (size_t i = 0; i <= max_pool; ++i) {
 		size_t k_b = block_allocator_pool_size(&ba, i);
-		size_t req = (k_b > 2 * ASAN_RED_ZONE)
-				     ? (k_b - 2 * ASAN_RED_ZONE)
-				     : 1;
+		size_t req = k_b;
 		void *p = memory_balloc(&mctx, req);
 		TEST_ASSERT(
 			p != NULL,
@@ -454,6 +445,31 @@ test_reduction_loop_small_region(void) {
 	return 0;
 }
 
+// Verifies that under AddressSanitizer a freed block whose request is
+// shorter than its link word is unaddressable whole.
+static int
+test_free_poisons_whole_tiny_block(void) {
+#if defined(HAVE_ASAN)
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	void *raw = malloc(RAW_ALLOC_SZ + BIG_ALIGN);
+	TEST_ASSERT(raw != NULL, "failed to allocate raw");
+	void *arena = (void *)align_up_uint((uintptr_t)raw, BIG_ALIGN);
+	block_allocator_put_arena(&ba, arena, BIG_ALIGN);
+
+	void *block = block_allocator_balloc(&ba, 4);
+	TEST_ASSERT(block != NULL, "tiny allocation failed");
+	block_allocator_bfree(&ba, block, 4);
+	int poisoned = __asan_address_is_poisoned(block);
+
+	free(raw);
+	TEST_ASSERT(poisoned, "the freed tiny block stays addressable");
+#endif
+	return 0;
+}
+
 static int
 test_stats_empty_and_fragmented_capacity(void) {
 	struct block_allocator allocator;
@@ -488,7 +504,7 @@ test_stats_empty_and_fragmented_capacity(void) {
 	);
 
 	size_t half_size = arena_size / 2;
-	size_t request_size = half_size - 2 * ASAN_RED_ZONE;
+	size_t request_size = half_size;
 	void *block = block_allocator_balloc(&allocator, request_size);
 	TEST_ASSERT_NOT_NULL(block, "half-arena allocation failed");
 	block_allocator_bfree(&allocator, block, request_size);
@@ -541,6 +557,10 @@ main(void) {
 	}
 	if (test_reduction_loop_small_region() != 0) {
 		LOG(ERROR, "test_reduction_loop_small_region failed");
+		return -1;
+	}
+	if (test_free_poisons_whole_tiny_block() != 0) {
+		LOG(ERROR, "test_free_poisons_whole_tiny_block failed");
 		return -1;
 	}
 

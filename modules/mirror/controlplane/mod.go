@@ -1,6 +1,8 @@
 package mirror
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -8,10 +10,7 @@ import (
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 )
 
-const (
-	moduleType = "mirror"
-	agentName  = moduleType
-)
+const moduleType = "mirror"
 
 // Option configures the MirrorModule constructor.
 type Option = modulebase.Option
@@ -21,6 +20,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the mirror module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // MirrorModule is a control-plane component of a module that is responsible for
 // mirroring traffic between devices.
 type MirrorModule struct {
@@ -28,12 +33,12 @@ type MirrorModule struct {
 }
 
 func NewMirrorModule(cfg *Config, options ...Option) (*MirrorModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	mirrorService := NewMirrorService(NewBackend(base.Agent()))
+	mirrorService := NewMirrorService(NewBackend(base.NativeAgent()))
 	base.AddService(mirrorpb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		mirrorpb.RegisterMirrorServiceServer(server, mirrorService)
 	})

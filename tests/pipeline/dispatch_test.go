@@ -30,26 +30,25 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the dispatch regression harness.
 //
 // They are generous because a single test compiles two ACL modules in one
-// agent arena, and the ACL filter compilation must still fit under sanitizer
-// (ASan redzone) builds.
+// agent arena.
 const (
-	dispatchCPSize  = 256 * datasize.MB
+	dispatchCPSize  = 32 * datasize.MB
 	dispatchDPSize  = 16 * datasize.MB
-	dispatchMemSize = 128 * datasize.MB
+	dispatchMemSize = 16 * datasize.MB
 )
 
 // dispatchUDPPacket builds a single Ethernet/IPv4/UDP packet whose source and
@@ -100,7 +99,7 @@ func setupACLBackend(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
+	backend := acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	return h, agent, backend
 }
 
@@ -111,8 +110,8 @@ func setupACLBackend(
 func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action uint32) {
 	t.Helper()
 
-	rule := cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: action}},
+	rule := aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: action}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -125,7 +124,7 @@ func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action u
 		},
 		Fragment: filter.FragmentAny,
 	}
-	handle, err := backend.NewModule(name, []cacl.ACLRule{rule}, "", "")
+	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
@@ -141,7 +140,7 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 	const configName = "zw-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-test")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	// Register an ACL function whose single chain has weight 0, which the
 	// dataplane treats as fully disabled.
@@ -160,12 +159,11 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 		Functions: []string{configName},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	const packetCount = 4
 	pkts := make([]gopacket.Packet, packetCount)
@@ -201,8 +199,8 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 
 	// The funcA function allows every matching UDP IPv4 packet.
 	// The funcB function then drops them all.
-	publishMatchAllACL(t, backend, aclA, cacl.ActionAllow)
-	publishMatchAllACL(t, backend, aclB, cacl.ActionDeny)
+	publishMatchAllACL(t, backend, aclA, aclshm.ActionAllow)
+	publishMatchAllACL(t, backend, aclB, aclshm.ActionDeny)
 
 	// Wire both single-chain functions into one pipeline in order.
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
@@ -230,12 +228,11 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 		Functions: []string{aclA, aclB},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: pipelineAB, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: pipelineAB, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	const packetCount = 5
 	pkts := make([]gopacket.Packet, packetCount)
@@ -270,7 +267,7 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 	const configName = "zw-dev-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-dev-test")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
 	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
 		Name: configName,
@@ -290,12 +287,11 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 
 	// Bind the input pipeline with weight 0, which leaves the device entry's
 	// pipeline-map size at 0, so every packet is unroutable.
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 0}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 0}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	const packetCount = 4
 	pkts := make([]gopacket.Packet, packetCount)
@@ -326,18 +322,18 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	const forwardName = configName + "-fwd"
 
 	h, agent, backend := setupACLBackend(t, "sp-dev-test", "forward")
-	publishMatchAllACL(t, backend, configName, cacl.ActionAllow)
+	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
 
-	forwardBackend := forward.NewBackend(agent)
-	rule := cforward.ForwardRule{
+	forwardBackend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	rule := forwardshm.ForwardRule{
 		Target:  "port0",
-		Mode:    cforward.ModeOut,
+		Mode:    forwardshm.ModeOut,
 		Counter: forwardName,
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
 	handle, err := forwardBackend.Update(
-		forwardName, forward.RuleSet{Compiled: []cforward.ForwardRule{rule}},
+		forwardName, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
@@ -360,12 +356,11 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 		Functions: []string{configName},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	const packetCount = 5
 	pkts := make([]gopacket.Packet, packetCount)
@@ -398,12 +393,11 @@ func TestEmptyPipelineDeviceDropsAllPackets(t *testing.T) {
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
 	// The device input binds no pipeline at all, so the entry has nothing to
 	// dispatch to.
-	_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
-		Input:  []ffi.DevicePipelineConfig{},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(t, err)
+		Input:  []cpconfig.DevicePipelineConfig{},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 
 	const packetCount = 4
 	pkts := make([]gopacket.Packet, packetCount)

@@ -76,19 +76,6 @@ func (m *WriterArena) Bytes() uint64 {
 	return m.bytes
 }
 
-// writerArenaBytes returns the exact block-12 size for the given capacities.
-func writerArenaBytes(permitCapacity, mutationSlots uint64) (uint64, error) {
-	bytes := uint64(C.l3b_writer_arena_bytes(
-		C.uint64_t(permitCapacity),
-		C.uint64_t(mutationSlots),
-	))
-	if bytes == 0 {
-		return 0, ErrWriterArena
-	}
-
-	return bytes, nil
-}
-
 func (m *WriterArena) arena() *C.struct_l3b_role_arena {
 	return C.go_role_arena(m.storage)
 }
@@ -142,17 +129,26 @@ func (m *WriterArena) Retire(offset uint64) error {
 func (m *WriterArena) WriterDomainInit(
 	epoch, ownerIncarnation, permitCapacity, mutationSlots uint64,
 ) error {
+	capacity := C.struct_l3b_block12_capacity{
+		permit_capacity: C.uint64_t(permitCapacity),
+		mutation_slots:  C.uint64_t(mutationSlots),
+	}
 	if !C.l3b_writer_domain_init(
 		m.arena(),
 		C.uint64_t(epoch),
 		C.uint64_t(ownerIncarnation),
-		C.uint64_t(permitCapacity),
-		C.uint64_t(mutationSlots),
+		&capacity,
 	) {
 		return ErrWriterArena
 	}
 
 	return nil
+}
+
+// Admit opens the domain's admission. The go-native writer requires it
+// before a permit may issue.
+func (m *WriterArena) Admit() bool {
+	return bool(C.l3b_writer_admit(m.domain()))
 }
 
 // Domain exposes the resolved writer domain, or nil when it does not match.

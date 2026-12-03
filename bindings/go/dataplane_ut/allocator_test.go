@@ -8,7 +8,9 @@ import (
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
 // heldAgent returns an agent of a fresh harness, of 4 MB of memory.
@@ -84,17 +86,17 @@ func Test_AllocatorHold_EmptyHold_FailsTheAgentsRequests(t *testing.T) {
 	hold, err := dataplaneut.HoldAllocator(agent)
 	require.NoError(t, err)
 
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0"}})
+	instance, err := agent.NativeInstance()
+	require.NoError(t, err)
+	owner := &nativeagent.Agent{Instance: instance, Agent: (*layout.Agent)(agent.AsRawPtr())}
+
+	_, err = cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "port0"})
 	require.Error(t, err)
 	hold.Release()
 
-	devices, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: "port0"}})
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "port0"})
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		for _, device := range devices {
-			_ = device.Free()
-		}
-	})
+	require.NoError(t, cpconfig.FreePlainDevice(device))
 }
 
 // Test_AllocatorHold_Give_FillsTheBlocks verifies that a block given back

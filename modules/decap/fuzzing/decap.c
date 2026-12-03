@@ -3,7 +3,6 @@
 #include <stdlib.h>
 
 #include "lib/fuzzing/fuzzing.h"
-#include "modules/decap/api/controlplane.h"
 #include "modules/decap/dataplane/config.h"
 #include "modules/decap/dataplane/dataplane.h"
 
@@ -42,23 +41,29 @@ decap_test_config(struct cp_module **cp_module) {
 		goto error_lpm_v6;
 	}
 
-	// 127.0.0.0/24
-	decap_module_config_add_prefix_v4(
-		&config->cp_module,
-		(uint8_t[4]){127, 0, 0, 0},
-		(uint8_t[4]){127, 0, 0, 0xff}
-	);
-	// fe80::0/96
-	decap_module_config_add_prefix_v6(
-		&config->cp_module,
-		(uint8_t[16]){0xfe, 0x80, [15] = 0},
-		(uint8_t[16]
-		){0xfe, 0x80, [12] = 0xff, [13] = 0xff, [14] = 0xff, [15] = 0xff
-		}
-	);
+	// Destinations 127.0.0.0/24 and fe80::/96.
+	if (lpm_insert(
+		    &config->prefixes4,
+		    4,
+		    (uint8_t[4]){127, 0, 0, 0},
+		    (uint8_t[4]){127, 0, 0, 0xff},
+		    1
+	    ) ||
+	    lpm_insert(
+		    &config->prefixes6,
+		    16,
+		    (uint8_t[16]){0xfe, 0x80},
+		    (uint8_t[16]){0xfe, 0x80, [12 ... 15] = 0xff},
+		    1
+	    )) {
+		goto error_data;
+	}
 
 	*cp_module = (struct cp_module *)config;
 	return 0;
+
+error_data:
+	lpm_free(&config->prefixes6);
 
 error_lpm_v6:
 	lpm_free(&config->prefixes4);

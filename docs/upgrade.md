@@ -3,6 +3,75 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## File identities and permissions can refresh without a restart
+
+File policies accept independent, opt-in polling intervals:
+
+```yaml
+gateway:
+  auth:
+    identity_providers:
+      - type: file
+        path: /etc/yanet2/auth/identities.yaml
+        refresh_interval: 5s
+    permissions_path: /etc/yanet2/auth/permissions.yaml
+    permissions_refresh_interval: 5s
+```
+
+Omitting an interval or setting it to zero preserves startup-only loading.
+A negative interval is rejected, including in audit and disabled modes.
+Enabled mode requires valid initial policy files; audit and disabled modes do
+not read them. Each enabled source refreshes independently. A failed read,
+parse or permission glob compilation keeps its last valid data and is retried
+on the next tick.
+Logs identify the source on failure and recovery; successful polls are silent.
+
+New admissions see account additions, group changes, disabled accounts and
+permission grants or revocations without reconnecting. The caller still needs
+a credential accepted by the configured authenticator. Authenticator refresh
+behavior is unchanged. Already-running RPCs and streams are not interrupted.
+An admission waiting to reach a server is authorized again against current
+permissions when the server receives it.
+Removing an account from the first provider allows lookup in later providers;
+disabling it does not.
+
+User and group permissions are published separately. An authorization may
+observe different versions during a successful reload.
+
+Write ordinary files through atomic rename. An empty valid document clears
+that source; existing YAML parsing rules are unchanged. ConfigMap directory
+mounts update asynchronously, while `subPath` mounts do not refresh. The poll
+interval applies after delivery to the pod, not after updating the ConfigMap.
+A failed reload can preserve old access indefinitely.
+
+Deploy the new binary with the old configuration first, then enable polling.
+Remove the new interval settings before rolling back to an older binary.
+
+## The ready magic carries the module ABI version
+
+The value a dataplane writes into its shared memory once an instance is ready
+(`DP_CONFIG_READY_MAGIC`) keeps `0xDEAD10CC` in its high 32 bits, carries
+`YANET_MODULE_ABI_VERSION` in bits 16–31 and a layout counter
+(`DP_CONFIG_READY_LAYOUT`) in the low 16 bits, so every ABI bump changes it.
+The value differs from every earlier one, so the dataplane and every process
+that attaches to its shared memory must be deployed and restarted together:
+
+- The cgo control plane, old or new, reports a dataplane of another version
+  as one not yet initialised: `dataplane shared memory instance 0 is not yet
+  initialised`, and the controlplane director gives up with `dataplane shared
+  memory not ready` after its startup timeout.
+- The native reader and the developer inspector `yanet-native` name both
+  versions: `dataplane shared memory version differs: instance 0: dataplane
+  module ABI version 0, this build reads <version>`, where `<version>` is the
+  build's own module ABI version. Every dataplane from before the change reads
+  as ABI version 0.
+
+Every standalone binary that links the C control-plane library through cgo
+(the controlplane, module control planes and operators that attach agents)
+carries the value it expects and must be rebuilt from the new headers.
+Dataplane plugins built against an older ABI version are rejected at load
+and must be rebuilt too.
+
 ## The generic operator configures modules it does not link
 
 A config entry of a generic operator instance may name the module's descriptor set in `descriptors`: a FileDescriptorSet as protoc writes it with `--descriptor_set_out`, installed by the module's package. The operator then resolves the method, its request and its reply from the set, so the stock binary configures a module built outside this tree. A file of the set resolves its imports in the set first, then among the files linked into the binary, so a set written without `--include_imports` serves too. An entry without `descriptors` works as before.

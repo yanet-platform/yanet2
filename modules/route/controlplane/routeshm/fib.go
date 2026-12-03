@@ -1,0 +1,298 @@
+//go:build linux && (amd64 || arm64)
+
+package routeshm
+
+import (
+	"errors"
+	"fmt"
+	"iter"
+	"net/netip"
+	"unsafe"
+
+	"github.com/yanet-platform/yanet2/common/go/bitset"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/hwroute"
+)
+
+const (
+	objectType = "route_fib"
+	objectSize = unsafe.Sizeof(layout.RouteFibObject{})
+	// MaxRoutes is the most distinct hardware routes one table indexes: a
+	// route list is keyed by the set of its members.
+	MaxRoutes = bitset.MaxBits
+)
+
+var (
+	// ErrInvalidTable marks a route table the build cannot take.
+	ErrInvalidTable = errors.New("invalid route table")
+	// ErrTooManyNexthops marks a route table that resolves to more
+	// distinct hardware routes than one table indexes.
+	ErrTooManyNexthops = errors.New("too many distinct nexthops")
+)
+
+// Nexthop is a neighbour a range forwards to: the MAC addresses a packet
+// leaves with, the device it leaves through and the name of the counter
+// that counts it, none for an empty name.
+type Nexthop struct {
+	DstMAC  [6]byte
+	SrcMAC  [6]byte
+	Device  string
+	Counter string
+}
+
+// Entry maps the addresses from the start through the end, both of one
+// family, to its nexthops, among which a packet's hash picks one.
+type Entry struct {
+	Start    netip.Addr
+	End      netip.Addr
+	Nexthops []Nexthop
+}
+
+// NewFIB builds a route table object in the agent's memory.
+//
+// The object name is checked, and a nil iterator refused as an invalid
+// table, before anything is allocated; the one walk then checks each entry
+// in its turn: a bad range or a device empty or absent from the device
+// table given by index is an invalid table, a counter name a field cannot
+// hold whole an invalid name, more than MaxRoutes distinct hardware routes
+// too many nexthops, an exhausted agent the allocator's out-of-memory
+// error. A hardware route counts under the counter of the first nexthop
+// naming it; the counters of its later nexthops are neither checked nor
+// used. Any failure frees all the build took. The table holds the entries
+// yielded, so an iterator that cannot convert one yields it with an
+// invalid range rather than stopping; it may convert each in place,
+// reusing its nexthops, as no entry is kept past its turn.
+func NewFIB(owner *agent.Agent, name string, devices []string, entries iter.Seq[Entry]) (_ *layout.CpObject, err error) {
+	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("route table %q: %w: no entries given", name, ErrInvalidTable)
+	}
+
+	context := &owner.Agent.MemoryContext
+	object := (*layout.RouteFibObject)(shmalloc.ContextAlloc(context, objectSize))
+	if object == nil {
+		return nil, fmt.Errorf("allocate route table %q: %w", name, shmalloc.ErrNoMemory)
+	}
+	*object = layout.RouteFibObject{}
+	if err := cpconfig.InitObject(&object.CpObject, owner, objectType, name); err != nil {
+		shmalloc.ContextFree(context, unsafe.Pointer(object), objectSize)
+		return nil, err
+	}
+	// No registry or generation has seen the object, so a failure
+	// destroys it at once: every free of the walk is safe on a part the
+	// build left zeroed.
+	defer func() {
+		if err != nil {
+			destroyFIB(object)
+		}
+	}()
+
+	if err := fillTable(object, devices, entries); err != nil {
+		return nil, fmt.Errorf("route table %q: %w", name, err)
+	}
+	return &object.CpObject, nil
+}
+
+// fillTable initialises an object's prefix trees and walks the entries
+// once, appending routes and lists and mapping ranges in entry order.
+//
+// A new hardware route registers its counter and is appended, a new set
+// of routes is appended as a list of its members in ascending order, and
+// the range maps to its list over earlier ones; an entry without nexthops
+// maps nothing. Routes and lists are numbered in the order the entries
+// first name them. A failure leaves what it built for the destroy.
+func fillTable(object *layout.RouteFibObject, devices []string, entries iter.Seq[Entry]) error {
+	context := &object.CpObject.Entity.MemoryContext
+	fib := &object.Fib
+	if err := lpm.Init(&fib.LpmV4, context, "lpm_v4"); err != nil {
+		return fmt.Errorf("init the ipv4 tree: %w", err)
+	}
+	if err := lpm.Init(&fib.LpmV6, context, "lpm_v6"); err != nil {
+		return fmt.Errorf("init the ipv6 tree: %w", err)
+	}
+
+	deviceIndex := make(map[string]uint64, len(devices))
+	for idx, device := range devices {
+		deviceIndex[device] = uint64(idx)
+	}
+	routeIndex := map[hwroute.HardwareRoute]uint32{}
+	listIndex := map[bitset.TinyBitset]uint32{}
+	var fromKey, toKey [16]byte
+	idx := -1
+	for entry := range entries {
+		idx++
+		if err := checkRange(entry.Start, entry.End); err != nil {
+			return fmt.Errorf("entry %d: %w", idx, err)
+		}
+
+		key := bitset.TinyBitset{}
+		for nh := range entry.Nexthops {
+			nexthop := &entry.Nexthops[nh]
+			identity := hwroute.HardwareRoute{
+				SourceMAC:      nexthop.SrcMAC,
+				DestinationMAC: nexthop.DstMAC,
+				Device:         nexthop.Device,
+			}
+			route, ok := routeIndex[identity]
+			if !ok {
+				if len(routeIndex) >= MaxRoutes {
+					return fmt.Errorf("%w: a route table indexes at most %d", ErrTooManyNexthops, MaxRoutes)
+				}
+				// The first nexthop of a hardware route names its counter.
+				if err := addRoute(object, deviceIndex, nexthop); err != nil {
+					return fmt.Errorf("entry %d: %w", idx, err)
+				}
+				route = uint32(len(routeIndex))
+				routeIndex[identity] = route
+			}
+			key.Insert(route)
+		}
+		if key.Count() == 0 {
+			continue
+		}
+
+		list, ok := listIndex[key]
+		if !ok {
+			if err := addList(object, &key); err != nil {
+				return fmt.Errorf("entry %d: %w", idx, err)
+			}
+			list = uint32(len(listIndex))
+			listIndex[key] = list
+		}
+		tree, from, to := &fib.LpmV6, fromKey[:], toKey[:]
+		if entry.Start.Is4() {
+			start, end := entry.Start.As4(), entry.End.As4()
+			tree, from, to = &fib.LpmV4, start[:], end[:]
+		} else {
+			fromKey, toKey = entry.Start.As16(), entry.End.As16()
+		}
+		if err := lpm.Insert(tree, from, to, list); err != nil {
+			return fmt.Errorf("insert range [%s, %s]: %w", entry.Start, entry.End, err)
+		}
+	}
+	return nil
+}
+
+// checkRange checks that a range's ends are addresses of one family, the
+// start not after the end, an IPv4-mapped address being IPv6.
+func checkRange(start, end netip.Addr) error {
+	switch {
+	case !start.IsValid() || !end.IsValid():
+		return fmt.Errorf("%w: range [%s, %s] of an invalid address", ErrInvalidTable, start, end)
+	case start.Is4() != end.Is4():
+		return fmt.Errorf("%w: range [%s, %s] of two address families", ErrInvalidTable, start, end)
+	case start.Compare(end) > 0:
+		return fmt.Errorf("%w: range start %s is after its end %s", ErrInvalidTable, start, end)
+	}
+	return nil
+}
+
+// addRoute resolves a nexthop's device, registers its counter, if it has
+// one, and appends its route.
+//
+// The counter registers first, so a failed append leaves at most a
+// counter name nothing references.
+func addRoute(object *layout.RouteFibObject, deviceIndex map[string]uint64, nexthop *Nexthop) error {
+	device, ok := deviceIndex[nexthop.Device]
+	if !ok || nexthop.Device == "" {
+		return fmt.Errorf("%w: device %q is not in the module's device table", ErrInvalidTable, nexthop.Device)
+	}
+	counter := layout.CounterInvalid
+	if nexthop.Counter != "" {
+		var err error
+		if counter, err = cpconfig.RegisterCounter(&object.CpObject.LinkCounterRegistry, nexthop.Counter, counterSize); err != nil {
+			return fmt.Errorf("register counter %q: %w", nexthop.Counter, err)
+		}
+	}
+
+	fib := &object.Fib
+	routes := fib.Routes.Get()
+	if !shmalloc.ExpandArray(&object.CpObject.Entity.MemoryContext, &routes, &fib.RouteCount) {
+		return fmt.Errorf("grow the routes: %w", shmalloc.ErrNoMemory)
+	}
+	fib.Routes.Set(routes)
+	unsafe.Slice(routes, fib.RouteCount)[fib.RouteCount-1] = layout.Route{
+		DstAddr:   layout.EtherAddr{Addr: nexthop.DstMAC},
+		SrcAddr:   layout.EtherAddr{Addr: nexthop.SrcMAC},
+		DeviceId:  device,
+		CounterId: counter,
+	}
+	return nil
+}
+
+// addList appends the indexes of a set of routes one by one in ascending
+// order, then the list of them.
+//
+// The table names each grown array at once, so a later failure leaves no
+// moved block behind.
+func addList(object *layout.RouteFibObject, members *bitset.TinyBitset) error {
+	context := &object.CpObject.Entity.MemoryContext
+	fib := &object.Fib
+	start := fib.RouteIndexCount
+	indexes := fib.RouteIndexes.Get()
+	for member := range members.Iter() {
+		if !shmalloc.ExpandArray(context, &indexes, &fib.RouteIndexCount) {
+			return fmt.Errorf("grow the route indexes: %w", shmalloc.ErrNoMemory)
+		}
+		fib.RouteIndexes.Set(indexes)
+		unsafe.Slice(indexes, fib.RouteIndexCount)[fib.RouteIndexCount-1] = uint64(member)
+	}
+
+	lists := fib.RouteLists.Get()
+	if !shmalloc.ExpandArray(context, &lists, &fib.RouteListCount) {
+		return fmt.Errorf("grow the route lists: %w", shmalloc.ErrNoMemory)
+	}
+	fib.RouteLists.Set(lists)
+	unsafe.Slice(lists, fib.RouteListCount)[fib.RouteListCount-1] = layout.RouteList{
+		Start: start,
+		Count: uint64(members.Count()),
+	}
+	return nil
+}
+
+// FreeFIB frees a route table object no generation holds.
+//
+// One a generation holds is refused as still referenced, and nothing is
+// freed. The release of the agent's hold reclaims the agent when a later
+// attach superseded it during the free.
+func FreeFIB(object *layout.CpObject) error {
+	if err := cpconfig.TryDestroyObject(object); err != nil {
+		return err
+	}
+	owner := object.Entity.Agent.Get()
+	destroyFIB(fibObjectOf(object))
+	cpconfig.DestroyReleased(owner)
+	return nil
+}
+
+// fibObjectOf returns the route table object an object header opens.
+func fibObjectOf(object *layout.CpObject) *layout.RouteFibObject {
+	offset := unsafe.Offsetof(layout.RouteFibObject{}.CpObject)
+	return (*layout.RouteFibObject)(unsafe.Add(unsafe.Pointer(object), -int(offset)))
+}
+
+// destroyFIB frees a route table object's routes, route lists and route
+// indexes at the capacity they grew to, its IPv6 and IPv4 trees, its
+// header and its block.
+//
+// Every free is safe on a part left zeroed, so an object whose build
+// failed part way takes the same walk.
+func destroyFIB(object *layout.RouteFibObject) {
+	context := &object.CpObject.Entity.MemoryContext
+	fib := &object.Fib
+	shmalloc.FreeExpArray(context, fib.Routes.Get(), fib.RouteCount)
+	shmalloc.FreeExpArray(context, fib.RouteLists.Get(), fib.RouteListCount)
+	shmalloc.FreeExpArray(context, fib.RouteIndexes.Get(), fib.RouteIndexCount)
+	lpm.Free(&fib.LpmV6)
+	lpm.Free(&fib.LpmV4)
+
+	owner := object.CpObject.Entity.Agent.Get()
+	cpconfig.FiniObject(&object.CpObject)
+	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+}

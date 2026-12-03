@@ -276,6 +276,42 @@ l3b_role_arena_init(
 	return true;
 }
 
+/* Seal a role arena whose identity a claim has already written.
+ *
+ * l3b_pool_claim_block stores the reserved identity in the payload, and the
+ * payload is the arena's first word, so the arena is already claimed when this
+ * runs. The seal therefore accepts exactly that identity instead of demanding a
+ * blank one, and refuses any other: a different word means the arena belongs to
+ * another claim. The format is still the seal and the last write.
+ *
+ * The recorded length is a 32-bit field, so a longer extent is refused here
+ * instead of being stored short. */
+static inline bool
+l3b_role_arena_seal(
+	struct l3b_role_arena *arena,
+	const struct l3b_pool_claim *claim,
+	uint32_t role,
+	uint64_t format,
+	uint64_t bytes
+) {
+	if (arena == NULL || claim == NULL || format == 0 ||
+	    claim->allocation.identity == 0 ||
+	    claim->allocation.location == 0 ||
+	    bytes < sizeof(struct l3b_role_arena) || bytes > UINT32_MAX ||
+	    __atomic_load_n(&arena->allocation.identity, __ATOMIC_SEQ_CST) !=
+		    claim->allocation.identity ||
+	    __atomic_load_n(&arena->format, __ATOMIC_SEQ_CST) != 0) {
+		return false;
+	}
+	arena->role = role;
+	arena->bytes = (uint32_t)bytes;
+	arena->append_offset = sizeof(struct l3b_role_arena);
+	arena->retirement_offset = sizeof(struct l3b_role_arena);
+	__atomic_store_n(&arena->format, format, __ATOMIC_SEQ_CST);
+
+	return true;
+}
+
 /* Append one aligned record and return its byte offset, or 0 when it does not
  * fit.
  *

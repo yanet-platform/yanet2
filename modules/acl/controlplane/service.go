@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -16,9 +17,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
 // ModuleHandle is a handle to an ACL module configuration written to
@@ -26,8 +28,8 @@ import (
 // updated afterwards; Free releases it.
 type ModuleHandle interface {
 	Free() error
-	AsFFIModule() ffi.ModuleConfig
-	GetInfo() *cacl.ACLConfigInfo
+	Module() *layout.CpModule
+	GetInfo() *aclshm.ConfigInfo
 }
 
 // Backend abstracts shared-memory operations for the ACL service.
@@ -37,7 +39,7 @@ type Backend interface {
 	// linked. The returned handle is not yet published to the dataplane.
 	NewModule(
 		name string,
-		rules []cacl.ACLRule,
+		rules []aclshm.ACLRule,
 		fw4MapName, fw6MapName string,
 	) (ModuleHandle, error)
 	// UpdateModule publishes handle to dp_config_gen so the dataplane
@@ -45,9 +47,9 @@ type Backend interface {
 	UpdateModule(handle ModuleHandle) error
 	// DeleteModule removes a module config from the dataplane.
 	DeleteModule(name string) error
-	// DPConfig returns the dataplane configuration handle for counter
-	// and position queries.
-	DPConfig() *ffi.DPConfig
+	// Pin pins the generation the dataplane runs now for counter and
+	// position reads; the reader releases it when the read ends.
+	Pin() (*zone.Generation, error)
 }
 
 // Option configures an ACLService.
@@ -88,7 +90,7 @@ type aclConfig struct {
 	rules      []*aclpb.Rule
 	fw4MapName string
 	fw6MapName string
-	info       cacl.ACLConfigInfo
+	info       aclshm.ConfigInfo
 }
 
 // Rules returns the rules held by the config.
@@ -97,7 +99,7 @@ func (m *aclConfig) Rules() []*aclpb.Rule {
 }
 
 // Info returns the compile metadata of the config's module.
-func (m *aclConfig) Info() cacl.ACLConfigInfo {
+func (m *aclConfig) Info() aclshm.ConfigInfo {
 	return m.info
 }
 
@@ -137,7 +139,7 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 		name, rules, payload.Fw4MapName(), payload.Fw6MapName(),
 	)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to create module config: %v", err)
+		return nil, err
 	}
 
 	if err := m.backend.UpdateModule(handle); err != nil {
@@ -145,10 +147,7 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 			m.log.Error("failed to free unpublished acl module",
 				zap.Error(err))
 		}
-		if errors.Is(err, ffi.ErrFailedPrecondition) {
-			return nil, status.Errorf(codes.FailedPrecondition, "failed to update module: %v", err)
-		}
-		return nil, status.Errorf(codes.Internal, "failed to update module: %v", err)
+		return nil, fmt.Errorf("failed to update module: %w", err)
 	}
 
 	payload.CaptureInfo(handle)
@@ -174,7 +173,7 @@ type ACLService struct {
 	// ruleMetricsFlight coalesces concurrent per-rule counter reads of
 	// both rule RPCs into one shared-memory read, equally without
 	// holding a config lock.
-	ruleMetricsFlight metricsFlight[[]ffi.CounterGroup]
+	ruleMetricsFlight metricsFlight[[]zone.CounterGroup]
 
 	log *zap.Logger
 }
@@ -193,7 +192,7 @@ func NewACLService(backend Backend, options ...Option) *ACLService {
 			log:     opts.Log,
 		}),
 		moduleMetricsFlight: newMetricsFlight[[]*commonpb.Metric]("module_metrics"),
-		ruleMetricsFlight:   newMetricsFlight[[]ffi.CounterGroup]("rule_metrics"),
+		ruleMetricsFlight:   newMetricsFlight[[]zone.CounterGroup]("rule_metrics"),
 		log:                 opts.Log,
 	}
 	if opts.Metrics != nil {
@@ -233,9 +232,9 @@ func (m *ACLService) retention() func(metrics.MetricID) bool {
 }
 
 // configInfos returns the compile metadata of every published config.
-func (m *ACLService) configInfos() map[string]cacl.ACLConfigInfo {
+func (m *ACLService) configInfos() map[string]aclshm.ConfigInfo {
 	names := m.core.List()
-	infos := make(map[string]cacl.ACLConfigInfo, len(names))
+	infos := make(map[string]aclshm.ConfigInfo, len(names))
 	for _, name := range names {
 		if config, ok := m.core.Get(name); ok {
 			infos[name] = config.Info()
@@ -258,8 +257,8 @@ func labeler(fullMethod string, req any) metrics.Labels {
 	}
 }
 
-func convertRules(reqRules []*aclpb.Rule) ([]cacl.ACLRule, error) {
-	rules := make([]cacl.ACLRule, 0, len(reqRules))
+func convertRules(reqRules []*aclpb.Rule) ([]aclshm.ACLRule, error) {
+	rules := make([]aclshm.ACLRule, 0, len(reqRules))
 	for _, reqRule := range reqRules {
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)
 		if err != nil {
@@ -301,7 +300,7 @@ func convertRules(reqRules []*aclpb.Rule) ([]cacl.ACLRule, error) {
 		if err != nil {
 			return nil, err
 		}
-		rule := cacl.ACLRule{
+		rule := aclshm.ACLRule{
 			Actions:       actions,
 			Counter:       reqRule.GetCounter(),
 			Devices:       devices,
@@ -353,7 +352,7 @@ func (m *ACLService) UpdateConfig(
 		}, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, crud.PublishError(name, err)
 	}
 
 	return &aclpb.UpdateConfigResponse{}, nil
@@ -418,12 +417,7 @@ func (m *ACLService) GetRulesCounters(
 		}
 	}
 
-	dpConfig := m.backend.DPConfig()
-	if dpConfig == nil {
-		return &aclpb.GetRulesCountersResponse{}, nil
-	}
-
-	groups, err := m.readRuleCounterGroups(ctx, dpConfig)
+	groups, err := m.readRuleCounterGroups(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err

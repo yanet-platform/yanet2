@@ -24,30 +24,20 @@ import (
 // This neither transfers ownership nor enrolls the child. Reap any returned
 // process, including on handoff failure.
 func (m *ProcessRoster) StartWithBacking(index int, executable string, arguments []string, stdio [3]*os.File, backing *os.File) (*os.Process, error) {
-	return m.startWithBacking(backingLaunch{
-		Index:      index,
-		Executable: executable,
-		Arguments:  arguments,
-		Stdio:      stdio,
-		Backing:    backing,
-	})
+	return m.startWithBacking(index, executable, arguments, stdio, backing, nil, nil)
 }
 
-type backingLaunch struct {
-	Index      int
-	Executable string
-	Arguments  []string
-	Stdio      [3]*os.File
-	Backing    *os.File
-	ExtraFiles []*os.File
-	Env        []string
-}
-
-func (m *ProcessRoster) startWithBacking(launch backingLaunch) (*os.Process, error) {
-	if launch.Backing == nil {
+// startWithBacking launches one participant with the backing channel on
+// descriptor 3 and the caller's extra descriptors after it.
+//
+// The extra descriptors are inherited in the given order starting at 4, so the
+// argument that names the number and the file that lands there cannot drift: the
+// caller passes both, and this function keeps the order.
+func (m *ProcessRoster) startWithBacking(index int, executable string, arguments []string, stdio [3]*os.File, backing *os.File, env []string, extra []*os.File) (*os.Process, error) {
+	if backing == nil {
 		return nil, errors.New("l3b backing is missing")
 	}
-	descriptor, err := launch.Backing.SyscallConn()
+	descriptor, err := backing.SyscallConn()
 	if err != nil {
 		return nil, fmt.Errorf("l3b backing descriptor: %w", err)
 	}
@@ -63,11 +53,11 @@ func (m *ProcessRoster) startWithBacking(launch backingLaunch) (*os.Process, err
 	if err := errors.Join(err, flagError); err != nil {
 		return nil, fmt.Errorf("check l3b backing descriptor: %w", err)
 	}
-	backingInfo, err := launch.Backing.Stat()
+	backingInfo, err := backing.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat l3b backing: %w", err)
 	}
-	for _, stream := range launch.Stdio {
+	for _, stream := range stdio {
 		if stream == nil {
 			continue
 		}
@@ -79,42 +69,23 @@ func (m *ProcessRoster) startWithBacking(launch backingLaunch) (*os.Process, err
 			return nil, errors.New("l3b backing cannot be child stdio")
 		}
 	}
-	for _, file := range launch.ExtraFiles {
-		if file == nil {
-			return nil, errors.New("l3b child descriptor is missing")
-		}
-		info, err := file.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("stat l3b child descriptor: %w", err)
-		}
-		if os.SameFile(backingInfo, info) {
-			return nil, errors.New("l3b backing cannot be an extra child descriptor")
-		}
-	}
 	channels, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("l3b backing channel: %w", err)
 	}
 	defer unix.Close(channels[0])
+	for _, descriptor := range extra {
+		if descriptor == nil {
+			return nil, errors.New("l3b participant extra descriptor is missing")
+		}
+	}
 	child := os.NewFile(uintptr(channels[1]), "l3b-child-channel")
-	files := append(
-		[]*os.File{
-			launch.Stdio[0],
-			launch.Stdio[1],
-			launch.Stdio[2],
-			child,
-		},
-		launch.ExtraFiles...,
-	)
-	process, err := m.start(
-		launch.Index,
-		launch.Executable,
-		launch.Arguments,
-		&os.ProcAttr{
-			Env:   launch.Env,
-			Files: files,
-		},
-	)
+	files := []*os.File{stdio[0], stdio[1], stdio[2], child}
+	files = append(files, extra...)
+	process, err := m.start(index, executable, arguments, &os.ProcAttr{
+		Env:   env,
+		Files: files,
+	})
 	_ = child.Close()
 	if err != nil {
 		return process, err

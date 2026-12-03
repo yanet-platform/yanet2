@@ -2,10 +2,16 @@
 
 use core::{
     cell::UnsafeCell,
+    fmt,
+    marker::PhantomData,
+    mem::offset_of,
     ops::{Deref, DerefMut},
+    ptr::NonNull,
+    sync::atomic::AtomicU32,
 };
 
 use crate::{
+    layout::{Field, Kind, Node, Param},
     shm::ShmLayout,
     spinlock::{Spinlock, SpinlockGuard},
 };
@@ -16,11 +22,12 @@ use crate::{
 /// previous holder's writes; dropping the guard publishes this holder's
 /// writes. An unwinding panic releases the lock without poisoning it. A
 /// holder that never returns, such as a killed process or a forgotten guard,
-/// leaves it locked. The layout is independent of the C spinlock's layout.
+/// leaves it locked.
 /// Only copyable layout values are accepted, so the guard cannot move an
 /// owning edge or an address-relative pointer out of its storage.
-/// Storage follows the C representation: a lock byte, alignment padding and
-/// the value. Padding is not initialized data and must never be read as bytes.
+/// Storage follows the C representation: a 32-bit lock word, alignment padding
+/// and the value, which starts at the larger of 4 and its own alignment.
+/// Padding is not initialized data and must never be read as bytes.
 ///
 /// ```
 /// #![forbid(unsafe_code)]
@@ -91,10 +98,9 @@ where
     #[inline]
     fn guard<'a>(&'a self, lock: SpinlockGuard<'a>) -> MutexGuard<'a, T> {
         MutexGuard {
-            // SAFETY: every caller holds this mutex's lock, and the payload
-            // is private. The exclusive borrow ends before the guard unlocks.
-            value: unsafe { &mut *self.value.get() },
+            value: NonNull::from(&self.value).cast(),
             _lock: lock,
+            _payload: PhantomData,
         }
     }
 }
@@ -103,10 +109,37 @@ where
 // holder's access, and the payload can be transferred between threads.
 unsafe impl<T> Sync for Mutex<T> where T: Copy + ShmLayout + Send {}
 
-// SAFETY: the lock byte and payload accept every bit pattern and need no
-// drop. C representation aligns the payload; padding is never accessed as
-// data, and the whole value has the payload's permitted alignment.
-unsafe impl<T> ShmLayout for Mutex<T> where T: Copy + ShmLayout {}
+// SAFETY: the lock word accepts every bit pattern and the payload every one
+// its layout accepts, and neither needs drop. C representation aligns the
+// payload; padding is never accessed as data, and the whole value has the
+// payload's permitted alignment.
+unsafe impl<T> ShmLayout for Mutex<T>
+where
+    T: Copy + ShmLayout,
+{
+    // The lock as the atomic word it is, and the payload as the type argument.
+    //
+    // The payload's offset and the mutex's size follow the payload's
+    // alignment, so each instance describes its own; the generic Go view
+    // places the payload by the alignment of the argument's view, and an
+    // instance it would place otherwise has a view of its own.
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
+        kind: "mutex",
+        members: &[
+            Field {
+                name: "lock",
+                offset: offset_of!(Self, lock),
+                ty: AtomicU32::LAYOUT,
+            },
+            Field {
+                name: "value",
+                offset: offset_of!(Self, value),
+                ty: <Param<0>>::LAYOUT,
+            },
+        ],
+        args: &[T::LAYOUT],
+    });
+}
 
 /// An exclusive borrow that releases the mutex when dropped.
 ///
@@ -143,16 +176,48 @@ unsafe impl<T> ShmLayout for Mutex<T> where T: Copy + ShmLayout {}
 /// shared::<Mutex<Local>>();
 /// shared::<MutexGuard<'_, Local>>();
 /// ```
-#[derive(Debug)]
 #[must_use = "dropping the guard releases the mutex at once"]
 pub struct MutexGuard<'a, T>
 where
     T: Copy + ShmLayout,
 {
-    // The mutable reference also bounds sharing of the guard by whether the
-    // payload may be shared, independently of whether its mutex may be shared.
-    value: &'a mut T,
+    // The locked mutex's payload, live and the guard's own while it holds
+    // the lock.
+    value: NonNull<T>,
     _lock: SpinlockGuard<'a>,
+    // Borrows the payload for the guard's life, as a mutable reference.
+    _payload: PhantomData<&'a mut T>,
+}
+
+// SAFETY: the guard holds the payload exclusively, as a mutable reference
+// does, so it moves between threads as one: when the payload and the lock
+// guard may.
+unsafe impl<'a, T> Send for MutexGuard<'a, T>
+where
+    T: Copy + ShmLayout + Send,
+    SpinlockGuard<'a>: Send,
+{
+}
+
+// SAFETY: a shared guard only lends shared references to the payload, so it
+// is shared as a mutable reference is: when the payload and the lock guard
+// may be.
+unsafe impl<'a, T> Sync for MutexGuard<'a, T>
+where
+    T: Copy + ShmLayout + Sync,
+    SpinlockGuard<'a>: Sync,
+{
+}
+
+impl<T> fmt::Debug for MutexGuard<'_, T>
+where
+    T: Copy + ShmLayout + fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        f.debug_struct("MutexGuard")
+            .field("value", &**self)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Deref for MutexGuard<'_, T>
@@ -163,7 +228,9 @@ where
 
     #[inline]
     fn deref(&self) -> &T {
-        self.value
+        // SAFETY: the guard borrows the mutex for its life and holds its
+        // lock, so the payload is live and the guard's own while borrowed.
+        unsafe { self.value.as_ref() }
     }
 }
 
@@ -173,16 +240,18 @@ where
 {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        self.value
+        // SAFETY: the guard borrows the mutex for its life and holds its
+        // lock, so the payload is live and the guard's own while borrowed.
+        unsafe { self.value.as_mut() }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::{cell::Cell, marker::PhantomData};
+    use core::{assert_matches, cell::Cell, marker::PhantomData, mem::offset_of};
 
     use super::{Mutex, MutexGuard};
-    use crate::shm::ShmLayout;
+    use crate::{layout::Kind, shm::ShmLayout};
 
     #[derive(Clone, Copy)]
     #[repr(C, align(64))]
@@ -198,16 +267,18 @@ mod tests {
     // SAFETY: a word and a zero-sized marker, without padding or drop.
     unsafe impl ShmLayout for Local {}
 
-    /// Checks the compact representation and the payload's alignment.
+    /// Checks that the payload follows the lock word at the larger of 4 and
+    /// its alignment, and that the mutex takes that alignment.
     fn check_layout<T: Copy + ShmLayout>() {
-        assert_eq!(align_of::<T>(), core::mem::offset_of!(Mutex<T>, value));
-        assert_eq!(align_of::<T>() + size_of::<T>(), size_of::<Mutex<T>>());
-        assert_eq!(align_of::<T>(), align_of::<Mutex<T>>());
+        let align = align_of::<T>().max(4);
+        assert_eq!(align, offset_of!(Mutex<T>, value));
+        assert_eq!((align + size_of::<T>()).next_multiple_of(align), size_of::<Mutex<T>>());
+        assert_eq!(align, align_of::<Mutex<T>>());
         assert!(!core::mem::needs_drop::<Mutex<T>>());
     }
 
     #[test]
-    fn test_mutex_layout_is_compact_for_small_empty_and_aligned_payloads() {
+    fn test_mutex_layout_places_small_empty_and_aligned_payloads_after_the_lock_word() {
         check_layout::<()>();
         check_layout::<u8>();
         check_layout::<[u8; 3]>();
@@ -215,6 +286,34 @@ mod tests {
         check_layout::<u32>();
         check_layout::<u64>();
         check_layout::<Wide>();
+    }
+
+    /// The offset of the payload member and the type argument a mutex's
+    /// layout description gives.
+    fn described<T: Copy + ShmLayout>() -> (usize, usize) {
+        let Kind::Edge { kind, members, args } = &<Mutex<T>>::LAYOUT.kind else {
+            panic!("a mutex is a field type");
+        };
+        assert_eq!("mutex", *kind);
+        let [lock, value] = members else {
+            panic!("a mutex has two members");
+        };
+        assert_eq!(("lock", 0, 4), (lock.name, lock.offset, lock.ty.size));
+        assert_matches!(lock.ty.kind, Kind::Int { signed: false, atomic: true });
+        assert_eq!("value", value.name);
+        assert_matches!(value.ty.kind, Kind::Param { index: 0 });
+        let [arg] = args else {
+            panic!("a mutex has one type argument");
+        };
+        (value.offset, arg.size)
+    }
+
+    #[test]
+    fn test_mutex_layout_describes_the_lock_word_and_the_payload_offset() {
+        assert_eq!((4, 1), described::<u8>());
+        assert_eq!((4, 4), described::<u32>());
+        assert_eq!((8, 8), described::<u64>());
+        assert_eq!((64, 64), described::<Wide>());
     }
 
     #[test]
@@ -226,5 +325,39 @@ mod tests {
         share::<Mutex<Local>>();
         send::<MutexGuard<'_, Local>>();
         share::<MutexGuard<'_, u32>>();
+    }
+
+    /// Verifies that a guard moved into a call that drops it lets another
+    /// thread lock the mutex and reach the payload before the call returns.
+    #[test]
+    fn test_mutex_guard_dropped_inside_a_call_lends_the_payload_on() {
+        extern crate std;
+
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        // Unlocks the mutex by dropping the guard, then stays in the call
+        // until another thread has locked and unlocked it.
+        fn add_and_wait(mut guard: MutexGuard<'_, u64>, dropped: &AtomicBool, relocked: &AtomicBool) {
+            *guard += 1;
+            drop(guard);
+            dropped.store(true, Ordering::Release);
+            while !relocked.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        }
+
+        let mutex = Mutex::new(0_u64);
+        let (dropped, relocked) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| add_and_wait(mutex.lock(), &dropped, &relocked));
+            scope.spawn(|| {
+                while !dropped.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                *mutex.lock() += 1;
+                relocked.store(true, Ordering::Release);
+            });
+        });
+        assert_eq!(2, *mutex.lock());
     }
 }

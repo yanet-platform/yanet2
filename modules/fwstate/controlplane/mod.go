@@ -2,6 +2,7 @@ package fwstate
 
 import (
 	"context"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -21,6 +22,12 @@ func WithModuleLog(log *zap.Logger) ModuleOption {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the fwstate module's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) ModuleOption {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // FWStateModule is a control-plane component of the firewall-state sync
 // module.
 //
@@ -38,23 +45,24 @@ type FWStateModule struct {
 
 // NewFWStateModule creates a new fwstate module instance.
 func NewFWStateModule(cfg *Config, options ...ModuleOption) (*FWStateModule, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
+	owner := base.NativeAgent()
 
 	// The map service owns the fwstate-map objects both this module's
 	// configs and ACL configs link by name; a published object resolves
 	// through the shared config generation regardless of the linking
 	// module's agent.
 	mapService := fwstatemap.NewFWStateMapService(
-		base.Agent(),
+		owner,
 		fwstatemap.WithLog(base.Log()),
 		fwstatemap.WithMetrics(fwstatemap.NewMetricsFactory()),
 	)
 
 	fwstateService := NewFWStateService(
-		base.Agent(),
+		NewBackend(owner),
 		WithLog(base.Log()),
 		WithMetrics(NewMetricsFactory()),
 	)

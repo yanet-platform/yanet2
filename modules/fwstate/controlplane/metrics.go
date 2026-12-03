@@ -5,7 +5,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 )
 
@@ -86,8 +86,8 @@ func (m *FWStateService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metri
 	return metrics.Filter(result, tags), nil
 }
 
-// collectDataplaneMetrics emits per-config packet/byte counters read from the
-// dataplane counter storage via DPConfig.
+// collectDataplaneMetrics emits per-config packet/byte counters read from
+// the dataplane counter storage of one pinned generation.
 //
 // A "counter" tag is pushed down into the dataplane counter read, so
 // per-entry counters excluded by tags are never read from shared memory.
@@ -103,46 +103,30 @@ func (m *FWStateService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Metri
 //   - counter:  dataplane counter name (fwstate_counter_packets /
 //     fwstate_counter_bytes only)
 func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]*commonpb.Metric, error) {
-	dpConfig := m.agent.DPConfig()
-	if dpConfig == nil {
-		return []*commonpb.Metric{}, nil
-	}
-
-	positions := dpConfig.AllModulePositions(moduleType)
-
 	names, read := metrics.Query(tags,
 		metrics.WithStructuralCounters(fwstateStructuralCounters),
 		metrics.WithUnknownEntryCounters(),
 	)
+	if !read {
+		return []*commonpb.Metric{}, nil
+	}
+
+	views, err := m.backend.ModuleCounters(names)
+	if err != nil {
+		return nil, err
+	}
 
 	result := make([]*commonpb.Metric, 0)
-	for pos := range positions {
-		configName := pos.ModuleName
-
+	for _, view := range views {
+		position := view.Position
 		baseLabels := []*commonpb.Label{
-			{Name: "config", Value: configName},
-			{Name: "device", Value: pos.Device},
-			{Name: "pipeline", Value: pos.Pipeline},
-			{Name: "function", Value: pos.Function},
-			{Name: "chain", Value: pos.Chain},
+			{Name: "config", Value: position.ModuleName},
+			{Name: "device", Value: position.Device},
+			{Name: "pipeline", Value: position.Pipeline},
+			{Name: "function", Value: position.Function},
+			{Name: "chain", Value: position.Chain},
 		}
-
-		var counters []ffi.CounterInfo
-		if read {
-			counters = dpConfig.ModuleCounters(
-				pos.Device,
-				pos.Pipeline,
-				pos.Function,
-				pos.Chain,
-				moduleType,
-				configName,
-				names,
-			)
-		}
-
-		for _, counter := range counters {
-			result = append(result, emitCounterMetrics(counter, baseLabels)...)
-		}
+		result = append(result, emitCounterMetrics(view.Counter, baseLabels)...)
 	}
 
 	return result, nil
@@ -150,18 +134,17 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 
 // emitCounterMetrics converts a single dataplane counter into metric series.
 //
-// The dataplane registers a set of well-known fwstate counters (see
-// fwstate_module_config_new) plus the generic per-module counters registered
-// by cp_module_init: rx, tx, drop, pending_input, pending_output (each a
-// size-2 [packets, bytes] vector). Each known counter is exported under a
-// dedicated metric name with the correct semantic suffix (_packets, _bytes or
-// _entries). Any other counter (one added in the future) is exported
+// The configuration registers a set of well-known fwstate counters plus the
+// generic counters every module registers: rx, tx, drop, pending_input,
+// pending_output (each a size-2 [packets, bytes] vector). Each known counter
+// is exported under a dedicated metric name with the correct semantic
+// suffix (_packets, _bytes or _entries). Any other counter (one added in the future) is exported
 // through a generic pair labelled with the counter name so it is never
 // silently dropped.
 //
 // Counter series are omitted when all worker values are zero to reduce output
 // noise.
-func emitCounterMetrics(counter ffi.CounterInfo, baseLabels []*commonpb.Label) []*commonpb.Metric {
+func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*commonpb.Metric {
 	var packets, bytes uint64
 	for _, workerVals := range counter.Values {
 		if len(workerVals) > 0 {
@@ -230,8 +213,7 @@ func emitCounterMetrics(counter ffi.CounterInfo, baseLabels []*commonpb.Label) [
 		return []*commonpb.Metric{
 			commonpb.NewMetricCounter("fwstate_sync_alloc_failed_packets", packets, baseLabels...),
 		}
-	// Generic per-module counters registered by cp_module_init for every
-	// module.
+	// Generic per-module counters registered for every module.
 	case "rx":
 		return []*commonpb.Metric{
 			commonpb.NewMetricCounter("fwstate_rx_packets", packets, baseLabels...),

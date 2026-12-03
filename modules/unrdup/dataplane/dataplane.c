@@ -26,10 +26,8 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane/worker/worker.h"
-#include "lib/filter/query.h"
 
-FILTER_QUERY_DECLARE(unrdup_query4, net4_src, port_src);
-FILTER_QUERY_DECLARE(unrdup_query6, net6_src, port_src);
+#include "filter_lookup.h"
 
 #define UNRDUP_TUNNEL_TTL 64
 #define UNRDUP_IPV6_EXTENSION_LIMIT 8
@@ -121,10 +119,8 @@ unrdup_outer_end(struct packet *packet, uint32_t *end) {
 			return -1;
 		}
 		*end = offset + declared_len;
-	} else if (
-		packet->network_header.type ==
-		rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)
-	) {
+	} else if (packet->network_header.type ==
+		   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 		struct rte_ipv6_hdr storage;
 		const struct rte_ipv6_hdr *outer = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
@@ -165,19 +161,9 @@ unrdup_is_icmp4_error(uint8_t type) {
 }
 
 static int
-unrdup_is_icmp4_echo(uint8_t type) {
-	return type == ICMP_ECHO || type == ICMP_ECHOREPLY;
-}
-
-static int
 unrdup_is_icmp6_error(uint8_t type) {
 	return type == ICMP6_DST_UNREACH || type == ICMP6_PACKET_TOO_BIG ||
 	       type == ICMP6_TIME_EXCEEDED || type == ICMP6_PARAM_PROB;
-}
-
-static int
-unrdup_is_icmp6_echo(uint8_t type) {
-	return type == ICMP6_ECHO_REQUEST || type == ICMP6_ECHO_REPLY;
 }
 
 static int
@@ -374,14 +360,8 @@ unrdup_skip_ipv6_ext(
 	return 0;
 }
 
-enum unrdup_tunnel_disposition {
-	UNRDUP_TUNNEL_TRANSIT,
-	UNRDUP_TUNNEL_ICMP_ERROR,
-	UNRDUP_TUNNEL_MALFORMED_ICMP,
-};
-
-static enum unrdup_tunnel_disposition
-unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
+static int
+unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint32_t offset = packet->transport_header.offset;
 
@@ -389,23 +369,23 @@ unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
 		struct rte_ipv4_hdr storage;
 		if (offset > outer_end ||
 		    sizeof(storage) > outer_end - offset) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 		const struct rte_ipv4_hdr *inner = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (inner == NULL) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 		if ((inner->version_ihl >> 4) != 4 ||
+		    (inner->version_ihl & 0x0f) < 5 ||
 		    inner->next_proto_id != IPPROTO_ICMP) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 
 		uint32_t header_len = rte_ipv4_hdr_len(inner);
 		uint32_t total_len = rte_be_to_cpu_16(inner->total_length);
-		if (header_len < sizeof(*inner) || total_len < header_len ||
-		    total_len > outer_end - offset ||
+		if (total_len < header_len || total_len > outer_end - offset ||
 		    (rte_be_to_cpu_16(inner->fragment_offset) &
 		     (RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)) != 0 ||
 		    unrdup_validate_ipv4_options(
@@ -414,49 +394,41 @@ unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
 			    header_len - sizeof(*inner),
 			    0
 		    )) {
-			return UNRDUP_TUNNEL_MALFORMED_ICMP;
+			return 0;
 		}
 
 		uint32_t icmp_offset = offset + header_len;
 		if (!yanet_icmp4_checksum_valid(
 			    mbuf, offset, icmp_offset, offset + total_len
 		    )) {
-			return UNRDUP_TUNNEL_MALFORMED_ICMP;
+			return 0;
 		}
 
 		struct yanet_icmp_hdr icmp_storage;
 		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
 			mbuf, icmp_offset, sizeof(icmp_storage), &icmp_storage
 		);
-		if (icmp == NULL || icmp->icmp_type == ICMP_SOURCE_QUENCH ||
-		    icmp->icmp_type == ICMP_REDIRECT) {
-			return UNRDUP_TUNNEL_MALFORMED_ICMP;
-		}
-		return unrdup_is_icmp4_error(icmp->icmp_type)
-			       ? UNRDUP_TUNNEL_ICMP_ERROR
-			       : UNRDUP_TUNNEL_TRANSIT;
+		return icmp != NULL && unrdup_is_icmp4_error(icmp->icmp_type);
 	}
 
 	if (packet->transport_header.type == IPPROTO_IPV6) {
 		struct rte_ipv6_hdr storage;
 		if (offset > outer_end ||
 		    sizeof(storage) > outer_end - offset) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 		const struct rte_ipv6_hdr *inner = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (inner == NULL) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 		if ((rte_be_to_cpu_32(inner->vtc_flow) >> 28) != 6) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 		uint32_t payload_len = rte_be_to_cpu_16(inner->payload_len);
 		if (payload_len > outer_end - offset - sizeof(*inner)) {
-			return inner->proto == IPPROTO_ICMPV6
-				       ? UNRDUP_TUNNEL_MALFORMED_ICMP
-				       : UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 
 		uint8_t proto = inner->proto;
@@ -466,17 +438,17 @@ unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
 		if (unrdup_skip_ipv6_ext(
 			    mbuf, inner_end, &proto, &icmp_offset, NULL
 		    )) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 
 		if (proto != IPPROTO_ICMPV6) {
-			return UNRDUP_TUNNEL_TRANSIT;
+			return 0;
 		}
 
 		if (!yanet_icmp6_checksum_valid(
 			    mbuf, inner, icmp_offset, inner_end
 		    )) {
-			return UNRDUP_TUNNEL_MALFORMED_ICMP;
+			return 0;
 		}
 
 		struct yanet_icmp6_hdr icmp_storage;
@@ -484,15 +456,10 @@ unrdup_tunneled_icmp_disposition(struct packet *packet, uint32_t outer_end) {
 			mbuf, icmp_offset, sizeof(icmp_storage), &icmp_storage
 		);
 
-		if (icmp == NULL) {
-			return UNRDUP_TUNNEL_MALFORMED_ICMP;
-		}
-		return unrdup_is_icmp6_error(icmp->icmp6_type)
-			       ? UNRDUP_TUNNEL_ICMP_ERROR
-			       : UNRDUP_TUNNEL_TRANSIT;
+		return icmp != NULL && unrdup_is_icmp6_error(icmp->icmp6_type);
 	}
 
-	return UNRDUP_TUNNEL_TRANSIT;
+	return 0;
 }
 
 /*
@@ -525,13 +492,8 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 		const struct yanet_icmp_hdr *icmp = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
-		// Echo stays transit: the pinned contract reserves addressed
-		// Echo for reply roles, not for a malformed drop. Only types
-		// that are neither errors nor Echo are unsupported here.
-		return icmp == NULL
-			       ? -1
-			       : !unrdup_is_icmp4_error(icmp->icmp_type) &&
-					 !unrdup_is_icmp4_echo(icmp->icmp_type);
+		return icmp == NULL ? -1
+				    : !unrdup_is_icmp4_error(icmp->icmp_type);
 	}
 
 	if (packet->network_header.type ==
@@ -555,12 +517,8 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 		const struct yanet_icmp6_hdr *icmp = rte_pktmbuf_read(
 			mbuf, offset, sizeof(storage), &storage
 		);
-		// Echo stays transit for the same reason as IPv4.
-		return icmp == NULL
-			       ? -1
-			       : !unrdup_is_icmp6_error(
-					 icmp->icmp6_type
-				 ) && !unrdup_is_icmp6_echo(icmp->icmp6_type);
+		return icmp == NULL ? -1
+				    : !unrdup_is_icmp6_error(icmp->icmp6_type);
 	}
 
 	return 0;
@@ -813,27 +771,24 @@ unrdup_find_service(
 	struct packet *packet,
 	const struct unrdup_offending_flow *flow
 ) {
-	struct filter *filter;
-	const struct filter_query *query;
+	const void *classifier;
 	struct unrdup_endpoint *endpoints;
 	uint64_t endpoint_count;
 	uint16_t network_type;
 
 	if (flow->family == ip_family_ip4) {
-		filter = ADDR_OF(&config->filter4);
-		query = unrdup_query4;
+		classifier = ADDR_OF(&config->classifier4);
 		endpoints = ADDR_OF(&config->endpoints4);
 		endpoint_count = config->endpoint4_count;
 		network_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
 	} else {
-		filter = ADDR_OF(&config->filter6);
-		query = unrdup_query6;
+		classifier = ADDR_OF(&config->classifier6);
 		endpoints = ADDR_OF(&config->endpoints6);
 		endpoint_count = config->endpoint6_count;
 		network_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
 	}
 
-	if (endpoint_count == 0 || filter == NULL) {
+	if (endpoint_count == 0 || classifier == NULL) {
 		return NULL;
 	}
 
@@ -852,7 +807,10 @@ unrdup_find_service(
 		memcpy(key.ip.v6.src_addr, flow->vip.v6.bytes, NET6_LEN);
 	}
 	memcpy(key.ports, flow->ports, sizeof(key.ports));
-	struct rte_mbuf key_mbuf = {.buf_addr = &key};
+	struct rte_mbuf key_mbuf = {
+		.buf_addr = &key,
+		.data_len = sizeof(key),
+	};
 	struct packet quoted = *packet;
 	quoted.mbuf = &key_mbuf;
 	quoted.network_header.type = network_type;
@@ -860,15 +818,17 @@ unrdup_find_service(
 	quoted.transport_header.type = flow->proto;
 	quoted.transport_header.offset = offsetof(typeof(key), ports);
 
-	struct packet *quoted_ptr = &quoted;
-	uint32_t action = FILTER_RULE_INVALID;
-	filter_query(filter, query, &quoted_ptr, &action, 1);
+	uint32_t endpoint_idx =
+		flow->family == ip_family_ip4
+			? unrdup_classify_ip4(classifier, &quoted)
+			: unrdup_classify_ip6(classifier, &quoted);
 
-	if (action == FILTER_RULE_INVALID || action >= endpoint_count) {
+	if (endpoint_idx == CLASSIFY_RULE_INVALID ||
+	    endpoint_idx >= endpoint_count) {
 		return NULL;
 	}
 
-	const struct unrdup_endpoint *endpoint = endpoints + action;
+	const struct unrdup_endpoint *endpoint = endpoints + endpoint_idx;
 
 	uint32_t bit = flow->proto == IPPROTO_TCP ? UNRDUP_PROTO_TCP_BIT
 						  : UNRDUP_PROTO_UDP_BIT;
@@ -1163,16 +1123,7 @@ unrdup_handle_packets(
 		// clones once a read-only ownership interface is available.
 		//
 		// Run ahead of decap so a clone arrives here still tunnelled.
-		enum unrdup_tunnel_disposition tunnel =
-			unrdup_tunneled_icmp_disposition(packet, outer_end);
-		if (tunnel == UNRDUP_TUNNEL_MALFORMED_ICMP) {
-			unrdup_count_event(
-				counter_storage, config->malformed_counter_id
-			);
-			packet_front_drop(packet_front, packet);
-			continue;
-		}
-		if (tunnel == UNRDUP_TUNNEL_ICMP_ERROR) {
+		if (unrdup_is_tunneled_icmp_error(packet, outer_end)) {
 			unrdup_count_packet(
 				counter_storage,
 				config->tunneled_received_counter_id,

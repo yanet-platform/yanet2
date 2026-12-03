@@ -2,15 +2,14 @@ package forward
 
 import (
 	"context"
-	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	filterpbconv "github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // RuleSet is the published payload: the accepted rule document together
@@ -20,7 +19,7 @@ type RuleSet struct {
 	Rules []*forwardpb.Rule
 	// Compiled is the rule document in the representation shared memory
 	// publishes.
-	Compiled []cforward.ForwardRule
+	Compiled []forwardshm.ForwardRule
 }
 
 // Backend abstracts shared memory operations.
@@ -32,7 +31,7 @@ type Backend interface {
 	Delete(name string) error
 	// ModuleCounters returns selected dataplane counters collected for a module config.
 	// If counterNames is nil or empty, it returns all counters for the module config.
-	ModuleCounters(name string, counterNames []string) []CounterView
+	ModuleCounters(name string, counterNames []string) ([]CounterView, error)
 }
 
 type ForwardService struct {
@@ -64,36 +63,19 @@ func (m *ForwardService) ShowConfig(ctx context.Context, req *forwardpb.ShowConf
 	return &forwardpb.ShowConfigResponse{Name: req.Name, Rules: ruleSet.Rules}, nil
 }
 
-// materializeCounter builds the default counter name for a rule that left
-// it empty: "to_" plus the target, bounded to the counter-name limit.
-//
-// The cut lands on a rune boundary because a name split mid-rune is not
-// valid UTF-8, and a ShowConfig response carrying it would fail to marshal.
-func materializeCounter(target string) string {
-	name := "to_" + target
-	if len(name) <= cforward.CounterNameMaxLen {
-		return name
-	}
-
-	cut := cforward.CounterNameMaxLen
-	for cut > 0 && !utf8.RuneStart(name[cut]) {
-		cut--
-	}
-	return name[:cut]
-}
-
 // UpdateConfig replaces the rule set for a named forward module config and
 // publishes it to the dataplane.
 //
 // A rule that leaves its counter empty is stored with "to_" plus its
-// target, bounded to the counter-name limit, so ShowConfig never returns an
-// empty name for a rule applied here. A non-empty counter is passed through
+// target, so ShowConfig never returns an empty name for a rule applied here.
+// The request validation keeps a target within a device name, so the derived
+// name always fits a counter name. A non-empty counter is passed through
 // verbatim.
 func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.UpdateConfigRequest) (*forwardpb.UpdateConfigResponse, error) {
 	name := req.GetName()
 	reqRules := req.Rules
 
-	rules := make([]cforward.ForwardRule, 0, len(reqRules))
+	rules := make([]forwardshm.ForwardRule, 0, len(reqRules))
 	for _, reqRule := range reqRules {
 		action := reqRule.GetAction()
 
@@ -102,7 +84,7 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 		// the backend call both read this same action, so one assignment
 		// here keeps the shared-memory write and ShowConfig in agreement.
 		if action.Counter == "" {
-			action.Counter = materializeCounter(action.Target)
+			action.Counter = "to_" + action.Target
 		}
 
 		devices, err := filterpbconv.ToDevices(reqRule.Devices)
@@ -130,9 +112,9 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 			return nil, err
 		}
 
-		rule := cforward.ForwardRule{
+		rule := forwardshm.ForwardRule{
 			Target:     action.Target,
-			Mode:       cforward.ModeNone,
+			Mode:       ruleMode(action.Mode),
 			Counter:    action.Counter,
 			Devices:    devices,
 			VlanRanges: vlanRanges,
@@ -140,13 +122,6 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 			Dst4s:      dst4s,
 			Src6s:      src6s,
 			Dst6s:      dst6s,
-		}
-
-		if action.Mode == forwardpb.ForwardMode_IN {
-			rule.Mode = cforward.ModeIn
-		}
-		if action.Mode == forwardpb.ForwardMode_OUT {
-			rule.Mode = cforward.ModeOut
 		}
 
 		rules = append(rules, rule)
@@ -166,4 +141,18 @@ func (m *ForwardService) DeleteConfig(ctx context.Context, req *forwardpb.Delete
 	}
 
 	return &forwardpb.DeleteConfigResponse{}, nil
+}
+
+// ruleMode returns the shared-memory mode of a request's mode; an unknown
+// mode passes through for the build to refuse.
+func ruleMode(mode forwardpb.ForwardMode) forwardshm.ForwardMode {
+	switch mode {
+	case forwardpb.ForwardMode_NONE:
+		return forwardshm.ModeNone
+	case forwardpb.ForwardMode_IN:
+		return forwardshm.ModeIn
+	case forwardpb.ForwardMode_OUT:
+		return forwardshm.ModeOut
+	}
+	return forwardshm.ForwardMode(mode)
 }

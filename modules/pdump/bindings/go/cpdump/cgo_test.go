@@ -38,9 +38,10 @@ func Test_ModuleConfig_SetRate_RejectsBeforeDereference(t *testing.T) {
 	}
 }
 
-// Test_ModuleConfig_SetRate_ReusesDisabledAllocation verifies that disabling
-// retains storage, reenabling reuses it, and destruction releases it.
-func Test_ModuleConfig_SetRate_ReusesDisabledAllocation(t *testing.T) {
+// Test_ModuleConfig_SetRate_ReleasesDisabledAllocation verifies that
+// disabling releases the rate storage, reenabling allocates the same amount
+// again, and destruction releases everything.
+func Test_ModuleConfig_SetRate_ReleasesDisabledAllocation(t *testing.T) {
 	agent := newTestAgent(t)
 	before := agent.BlockAllocatorFreeSize()
 	config, err := cpdump.NewModuleConfig(agent, "rate-lifecycle")
@@ -55,12 +56,11 @@ func Test_ModuleConfig_SetRate_ReusesDisabledAllocation(t *testing.T) {
 
 	testutils.SetWorkerTime(agent, 0)
 	require.NoError(t, config.SetRate(0))
-	require.Equal(t, allocated, agent.BlockAllocatorFreeSize())
+	require.Equal(t, beforeEnable, agent.BlockAllocatorFreeSize())
 
 	testutils.SetWorkerTime(agent, 987_654_321)
 	require.NoError(t, config.SetRate(pdumppb.MaxRatePPS))
 	require.Equal(t, allocated, agent.BlockAllocatorFreeSize())
-	require.NoError(t, config.SetRate(0))
 	require.NoError(t, config.Free())
 	require.Equal(t, before, agent.BlockAllocatorFreeSize())
 }

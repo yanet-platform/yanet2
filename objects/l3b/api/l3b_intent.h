@@ -67,9 +67,8 @@ l3b_descriptor_acquire_once(
 ) {
 	if (pool.blocks == NULL || root == NULL ||
 	    !l3b_layout_has_guard(pool.layout, guard)) {
-		return (struct l3b_descriptor_read){
-			.result = L3B_ROOT_UNAVAILABLE
-		};
+		return (struct l3b_descriptor_read
+		){.result = L3B_ROOT_UNAVAILABLE};
 	}
 	const enum l3b_root_acquire_result result =
 		l3b_root_acquire_once(root, guard);
@@ -98,12 +97,11 @@ l3b_descriptor_acquire_once(
 				);
 			if (header != NULL &&
 			    header->operation == claim->operation) {
-				return (struct l3b_descriptor_read){
-					L3B_ROOT_ACQUIRED,
-					block,
-					header,
-					claim->allocation
-				};
+				return (struct l3b_descriptor_read
+				){L3B_ROOT_ACQUIRED,
+				  block,
+				  header,
+				  claim->allocation};
 			}
 		}
 	}

@@ -7,17 +7,20 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	"github.com/yanet-platform/yanet2/modules/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
 // setupACLFWStateHarness builds a harness with acl, forward, and fwstate
 // loaded and attaches one agent to all three, mirroring how the acl module
-// wires its own agent to the fwstate service in production.
-func setupACLFWStateHarness(tb testing.TB) (*ffi.Agent, acl.Backend) {
+// wires its own agent to the fwstate service in production, and returns
+// the harness, the agent and an ACL backend on it.
+func setupACLFWStateHarness(tb testing.TB) (*dataplaneut.Harness, *ffi.Agent, acl.Backend) {
 	tb.Helper()
 
 	cfg := dataplaneut.Config{
@@ -37,8 +40,8 @@ func setupACLFWStateHarness(tb testing.TB) (*ffi.Agent, acl.Backend) {
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
-	return agent, backend
+	backend := newBackend(tb, h, agent)
+	return h, agent, backend
 }
 
 // TestACL_FWStateAgentSharing_TypedDestroyIsolatedPerModule reproduces
@@ -53,25 +56,27 @@ func setupACLFWStateHarness(tb testing.TB) (*ffi.Agent, acl.Backend) {
 // destroy nor corrupt the fwstate module: destruction is scoped to the
 // owner that knows the type, never to whatever else shares the arena.
 func TestACL_FWStateAgentSharing_TypedDestroyIsolatedPerModule(t *testing.T) {
-	agent, backend := setupACLFWStateHarness(t)
+	h, agent, backend := setupACLFWStateHarness(t)
 
-	fwCfg, err := cfwstate.NewModuleConfig(agent, "fw0", nil, "", "")
+	native := h.NativeAgent(t, agent)
+	deliver := cpconfig.WithDelivery(h.NativeDelivery(t))
+	fwCfg, err := fwstateshm.NewModule(native, "fw0", nil, "", "")
 	require.NoError(t, err)
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{fwCfg.AsFFIModule()}))
+	require.NoError(t, cpconfig.UpdateModules(native.Instance, []*layout.CpModule{fwCfg}, deliver))
 
 	// The owner's free attempt is refused while the published generation
-	// still references fw0, and is queued for a retry.
-	fwCfg.Free()
+	// still references fw0.
+	require.ErrorIs(t, fwstateshm.FreeModule(fwCfg), cpconfig.ErrStillReferenced)
 
 	// Retiring the generation that still references fw0 is what lets the
-	// queued free succeed: the delete retries it on its way out and
-	// fwstate's own destructor destroys the module.
-	require.NoError(t, agent.DeleteModuleConfig("fwstate", "fw0"))
+	// free succeed: fwstate's own destructor destroys the module.
+	require.NoError(t, cpconfig.DeleteModule(native.Instance, "fwstate", "fw0", deliver))
+	require.NoError(t, fwstateshm.FreeModule(fwCfg))
 
 	// An ACL update on the shared agent must not touch anything but its
 	// own acl modules: destruction runs only through each owner's own
 	// free path.
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},

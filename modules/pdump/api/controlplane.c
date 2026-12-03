@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <errno.h>
 #include <pcap/pcap.h>
 
@@ -101,7 +102,6 @@ pdump_module_config_data_init(
 	config->snaplen = default_snaplen;
 	config->ring_link_idx = PDUMP_RING_LINK_NONE;
 	config->rate_bucket = NULL;
-	config->rate_bucket_raw = NULL;
 	config->rate_skipped_counter_id = COUNTER_INVALID;
 	return 0;
 }
@@ -112,12 +112,12 @@ pdump_module_config_destroy(struct cp_module *module) {
 		container_of(module, struct pdump_module_config, cp_module);
 
 	struct agent *agent = ADDR_OF(&module->entity.agent);
-	void *rate_bucket_raw = ADDR_OF(&config->rate_bucket_raw);
-	if (rate_bucket_raw != NULL) {
+	struct token_bucket *rate_bucket = ADDR_OF(&config->rate_bucket);
+	if (rate_bucket != NULL) {
 		memory_bfree(
 			&agent->memory_context,
-			rate_bucket_raw,
-			pdump_rate_bucket_raw_size()
+			rate_bucket,
+			sizeof(struct token_bucket)
 		);
 	}
 	char *filter = ADDR_OF(&config->filter);
@@ -324,34 +324,41 @@ pdump_module_config_set_rate(struct cp_module *module, uint64_t rate_pps) {
 	}
 	struct pdump_module_config *config =
 		container_of(module, struct pdump_module_config, cp_module);
-	if (rate_pps != 0) {
-		struct agent *agent = ADDR_OF(&module->entity.agent);
-		struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
-		uint64_t timestamp;
-		if (dataplane_instance_current_time(dp_config, &timestamp) !=
-		    0) {
-			errno = EAGAIN;
+	struct agent *agent = ADDR_OF(&module->entity.agent);
+	struct token_bucket *bucket = ADDR_OF(&config->rate_bucket);
+	if (rate_pps == 0) {
+		if (bucket != NULL) {
+			memory_bfree(
+				&agent->memory_context,
+				bucket,
+				sizeof(struct token_bucket)
+			);
+			config->rate_bucket = NULL;
+		}
+		return 0;
+	}
+
+	struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
+	uint64_t timestamp;
+	if (dataplane_instance_current_time(dp_config, &timestamp) != 0) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (bucket == NULL) {
+		// The block itself aligns the bucket to its cache line: a block
+		// is aligned to its size rounded up to a power of two.
+		bucket = memory_balloc(
+			&agent->memory_context, sizeof(struct token_bucket)
+		);
+		if (bucket == NULL) {
+			errno = ENOMEM;
 			return -1;
 		}
-		void *raw = ADDR_OF(&config->rate_bucket_raw);
-		if (raw == NULL) {
-			raw = memory_balloc(
-				&agent->memory_context,
-				pdump_rate_bucket_raw_size()
-			);
-			if (raw == NULL) {
-				errno = ENOMEM;
-				return -1;
-			}
-			memset(raw, 0, pdump_rate_bucket_raw_size());
-			SET_OFFSET_OF(&config->rate_bucket_raw, raw);
-		}
-		struct token_bucket *bucket = pdump_rate_bucket_align(raw);
-		pdump_rate_init(bucket, rate_pps, timestamp);
+		assert((uintptr_t)bucket % _Alignof(struct token_bucket) == 0);
+		memset(bucket, 0, sizeof(struct token_bucket));
 		SET_OFFSET_OF(&config->rate_bucket, bucket);
-	} else {
-		config->rate_bucket = NULL;
 	}
+	pdump_rate_init(bucket, rate_pps, timestamp);
 	return 0;
 }
 

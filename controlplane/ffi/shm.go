@@ -3,12 +3,12 @@ package ffi
 //#cgo CFLAGS: -I../../
 //#include "api/agent.h"
 //#include "api/counter.h"
+//#include "lib/controlplane/agent/agent.h"
 import "C"
 
 import (
 	"errors"
 	"fmt"
-	"iter"
 	"runtime"
 	"strings"
 	"unsafe"
@@ -16,6 +16,7 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // SharedMemory represents a handle to YANET shared memory segment.
@@ -87,6 +88,16 @@ func (m *SharedMemory) AsRawPtr() unsafe.Pointer {
 	return unsafe.Pointer(m.ptr)
 }
 
+// Storage returns the native view of the mapped storage, for the native
+// control plane to read through this mapping.
+//
+// The view borrows the mapping: it stays valid until Detach, and closing
+// it unmaps nothing. A storage whose instances are not all ready yet is
+// refused with the native reader's not-ready error.
+func (m *SharedMemory) Storage() (*zone.Storage, error) {
+	return zone.FromMemory(unsafe.Slice((*byte)(m.ptr.base), m.ptr.size))
+}
+
 // DPConfig gets configuration of the dataplane instance from shared memory.
 func (m *SharedMemory) DPConfig(instanceIdx uint32) *DPConfig {
 	ptr := C.yanet_shm_dp_config(m.ptr, C.uint32_t(instanceIdx))
@@ -132,7 +143,7 @@ func (m *SharedMemory) AgentAttach(
 		return nil, fmt.Errorf("failed to attach agent %q: %w", name, cerrors.FromC(unsafe.Pointer(cErr)))
 	}
 
-	return &Agent{name: name, ptr: ptr}, nil
+	return &Agent{name: name, ptr: ptr, shm: m, instanceIdx: instanceIdx}, nil
 }
 
 // ErrAgentNotFound reports that no agent is attached under the requested
@@ -478,8 +489,8 @@ func allocatorStats(stats *C.struct_cp_allocator_info) AllocatorStats {
 
 // AllocatorStats is a consistent free-capacity snapshot of one allocator.
 //
-// Sizes include allocator rounding and sanitizer red zones, so the largest
-// free block is not necessarily the maximum user payload.
+// Sizes are block sizes: the largest free block serves any request up to its
+// size.
 type AllocatorStats struct {
 	FreeBytes             uint64
 	LargestFreeBlockBytes uint64
@@ -577,145 +588,4 @@ func (m *DPModule) Name() string {
 // Used in "zap".
 func (m DPModule) String() string {
 	return m.Name()
-}
-
-// DevicePipelineInfo represents information about a pipeline in a device.
-type DevicePipelineInfo struct {
-	Name   string
-	Weight uint64
-}
-
-// DeviceInfo represents information about a device.
-type DeviceInfo struct {
-	Type            string
-	Name            string
-	Index           uint32
-	InputPipelines  []DevicePipelineInfo
-	OutputPipelines []DevicePipelineInfo
-}
-
-// Devices returns all device information from the dataplane.
-func (m *DPConfig) Devices() []DeviceInfo {
-	deviceListInfo := C.yanet_get_cp_device_list_info(m.ptr)
-	if deviceListInfo == nil {
-		return nil
-	}
-	defer C.cp_device_list_info_free(deviceListInfo)
-
-	out := make([]DeviceInfo, deviceListInfo.device_count)
-	for idx := C.uint64_t(0); idx < deviceListInfo.device_count; idx++ {
-		deviceInfo := C.yanet_get_cp_device_info(deviceListInfo, idx)
-		if deviceInfo == nil {
-			continue
-		}
-
-		inputPipelines := make([]DevicePipelineInfo, deviceInfo.input_count)
-		for pipelineIdx := C.uint64_t(0); pipelineIdx < deviceInfo.input_count; pipelineIdx++ {
-			pipelineInfo := C.yanet_get_cp_device_input_pipeline_info(
-				deviceInfo,
-				pipelineIdx,
-			)
-			if pipelineInfo == nil {
-				continue
-			}
-
-			inputPipelines[pipelineIdx] = DevicePipelineInfo{
-				Name:   C.GoString(&pipelineInfo.name[0]),
-				Weight: uint64(pipelineInfo.weight),
-			}
-		}
-
-		outputPipelines := make([]DevicePipelineInfo, deviceInfo.output_count)
-		for pipelineIdx := C.uint64_t(0); pipelineIdx < deviceInfo.output_count; pipelineIdx++ {
-			pipelineInfo := C.yanet_get_cp_device_output_pipeline_info(
-				deviceInfo,
-				pipelineIdx,
-			)
-			if pipelineInfo == nil {
-				continue
-			}
-
-			outputPipelines[pipelineIdx] = DevicePipelineInfo{
-				Name:   C.GoString(&pipelineInfo.name[0]),
-				Weight: uint64(pipelineInfo.weight),
-			}
-		}
-
-		out[idx] = DeviceInfo{
-			Type:            C.GoString(&deviceInfo._type[0]),
-			Name:            C.GoString(&deviceInfo.name[0]),
-			Index:           uint32(deviceInfo.index),
-			InputPipelines:  inputPipelines,
-			OutputPipelines: outputPipelines,
-		}
-	}
-
-	return out
-}
-
-// Device returns the device of the given type and name from the dataplane
-// registry, or false when none matches.
-func (m *DPConfig) Device(deviceType, name string) (DeviceInfo, bool) {
-	for _, device := range m.Devices() {
-		if device.Type == deviceType && device.Name == name {
-			return device, true
-		}
-	}
-	return DeviceInfo{}, false
-}
-
-type ModuleReference struct {
-	Device     string
-	Pipeline   string
-	Function   string
-	Chain      string
-	ModuleType string
-	ModuleName string
-}
-
-func (m *DPConfig) AllModulePositions(moduleType string) iter.Seq[ModuleReference] {
-	deviceList := m.Devices()
-
-	pipelineList := m.Pipelines()
-	pipelineFunctions := make(map[string][]string)
-	for _, pipeline := range pipelineList {
-		pipelineFunctions[pipeline.Name] = pipeline.Functions
-	}
-
-	functionList := m.Functions()
-	functions := make(map[string][]Chain)
-	for _, function := range functionList {
-		functions[function.Name] = function.Chains
-	}
-
-	return func(yield func(ModuleReference) bool) {
-		for _, device := range deviceList {
-			pipelineVariants := [][]DevicePipelineInfo{
-				device.InputPipelines,
-				device.OutputPipelines,
-			}
-			for _, pipelines := range pipelineVariants {
-				for _, pipeline := range pipelines {
-					for _, function := range pipelineFunctions[pipeline.Name] {
-						for _, chain := range functions[function] {
-							for _, module := range chain.Modules {
-								if module.Type == moduleType {
-									if !yield(ModuleReference{
-										Device:     device.Name,
-										Pipeline:   pipeline.Name,
-										Function:   function,
-										Chain:      chain.Name,
-										ModuleType: module.Type,
-										ModuleName: module.Name,
-									}) {
-										return
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
 }

@@ -15,9 +15,9 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
@@ -119,7 +119,7 @@ func Test_L3bVirtualService_RealServerAllocationFailureReclaimsCandidate(t *test
 // rejecting a later real preserves linked state and the borrowed table through retry.
 func Test_L3bVirtualService_InvalidRealFamilyPreservesActiveState(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
-	wirePipeline(t, agent, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
 	table, err := cl3bobject.CreateSessionTable(agent, "svc", 1, 64)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = table.Free() })
@@ -195,7 +195,7 @@ func Test_L3bBackend_RequiredCounterFailurePreservesActiveState(t *testing.T) {
 	for _, tc := range testutils.RequiredCounterFailures() {
 		t.Run(tc.Name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
-			wirePipeline(t, agent, "port0", "test")
+			wirePipeline(t, harness, agent, "port0", "test")
 			backend := l3b.NewBackend(agent)
 			request := &l3bpb.VirtualService{
 				Name:             "svc",
@@ -380,7 +380,7 @@ func Test_L3bModuleConfig_UpdateProtectsLinkedServiceLookup(t *testing.T) {
 // builds retain lookup provenance while another agent replaces and frees services.
 func Test_L3bModuleConfig_UpdateDuringOtherAgentPublication(t *testing.T) {
 	harness, updatingAgent := setupL3bHarness(t, "port0", "test")
-	// Leave control-plane capacity for sanitizer red zones and metadata.
+	// Leave control-plane capacity for metadata.
 	publishingAgent, err := harness.SharedMemory().AgentAttach("l3b-publisher", 0, l3bMemSize/2)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = publishingAgent.CleanUp() })

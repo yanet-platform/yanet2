@@ -2,31 +2,34 @@
 //!
 //! A configuration is a `#[repr(C)]` struct implementing `ShmLayout`. The
 //! trait is `unsafe`; this crate implements it for an allow-list of leaves,
-//! arrays and the owned edges, and a struct gets it from
+//! arrays and the owned edges, and a struct or an enum gets it from
 //! `#[derive(ShmLayout)]`, so every implementor is valid for every bit pattern
-//! C may write, needs no drop and is aligned to at most 64. Padding may be
-//! uninitialized and is never accessed as data. An IPv4 or IPv6 address of
+//! C may write, needs no drop and is aligned to at most 64. An enum's tag is
+//! the one exception: its producers write only its variants' tags, and zero is
+//! one of them, so zeroed memory holds a value. Padding may be uninitialized
+//! and is never accessed as data. An IPv4 or IPv6 address of
 //! `core::net` is a leaf too: the standard library documents no layout for
 //! it, so the build checks the one this crate relies on.
 
 use core::{
+    marker::PhantomData,
     mem::{align_of, transmute},
     net::{Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64},
 };
 
-use crate::rel::{ShmBox, ShmSlice};
+use crate::{
+    layout::{Field, Kind, Node, Param},
+    rel::{RelPtr, ShmBox, ShmSlice},
+};
 
-/// Largest alignment a shared-memory type may require.
+/// Largest alignment a shared-memory type may require: a cache line.
 ///
-/// The block allocator aligns a block to at least the smaller of this and its
-/// size rounded up to a power of two, so a type aligned to at most this is
-/// aligned in any block of at least its size.
-///
-/// C's `MEMORY_BLOCK_MAX_ALIGN` (`common/memory_block.h`): blocks are
-/// naturally aligned up to the 2 MiB hugepage, but a build with the address
-/// sanitizer shifts each one by its 64-byte red zone. This crate has no C, so
-/// `yanet-sys` asserts the two are equal.
+/// The block allocator aligns a block to its size rounded up to a power of
+/// two, up to the 2 MiB hugepage, so a type aligned to at most this is
+/// aligned in any block of at least its size. C's `MEMORY_BLOCK_MAX_ALIGN`
+/// (`common/memory_block.h`); this crate has no C, so `yanet-sys` asserts
+/// the two are equal.
 #[doc(alias = "MEMORY_BLOCK_MAX_ALIGN")]
 pub const MAX_ALIGN: usize = 64;
 
@@ -36,26 +39,45 @@ pub const MAX_ALIGN: usize = 64;
 ///
 /// Implementors are `#[repr(C)]` structs, allow-listed leaves, arrays or the
 /// owned edges such that every bit pattern is a valid value, dropping is a
-/// no-op and the alignment is at most [`MAX_ALIGN`]. Padding may be
+/// no-op and the alignment is at most [`MAX_ALIGN`]. A `#[repr(C)]` enum
+/// relaxes the first for its tag alone, wherever the enum lies, in a struct,
+/// an array or another field type too: its producers write the tag only from
+/// its variants, as they write an edge only from a block, and one variant's
+/// tag is zero, so zeroed memory holds a valid value. Padding may be
 /// uninitialized; this trait permits typed field access, not viewing the
 /// object representation as an initialized byte slice.
-pub unsafe trait ShmLayout: Sized + 'static {}
+pub unsafe trait ShmLayout: Sized + 'static {
+    /// The description of the layout, for the Go views.
+    ///
+    /// A type that describes nothing of itself is opaque, and the generator
+    /// refuses a root that reaches it in a field holding bytes.
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Opaque);
+}
 
 macro_rules! plain_leaf {
-    ($($ty:ty),* $(,)?) => {$(
+    ($({ signed: $signed:literal, atomic: $atomic:literal }: $($ty:ty),*;)*) => {$($(
         // SAFETY: the leaf accepts every bit pattern, has no padding, needs
         // no drop and is aligned to at most 8.
-        unsafe impl ShmLayout for $ty {}
-    )*};
+        unsafe impl ShmLayout for $ty {
+            const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Int { signed: $signed, atomic: $atomic });
+        }
+    )*)*};
 }
 
 plain_leaf! {
-    u8, u16, u32, u64,
-    i8, i16, i32, i64,
-    AtomicU8, AtomicU16, AtomicU32, AtomicU64,
-    AtomicI8, AtomicI16, AtomicI32, AtomicI64,
-    (),
+    { signed: false, atomic: false }: u8, u16, u32, u64;
+    { signed: true, atomic: false }: i8, i16, i32, i64, isize;
+    { signed: false, atomic: true }: AtomicU8, AtomicU16, AtomicU32, AtomicU64;
+    { signed: true, atomic: true }: AtomicI8, AtomicI16, AtomicI32, AtomicI64;
 }
+
+// SAFETY: the unit type has no bytes, so it has no invalid pattern, no
+// padding and no drop, and is aligned to 1.
+unsafe impl ShmLayout for () {}
+
+// SAFETY: PhantomData has size zero and alignment one for every T. It holds
+// no value of T, accepts the empty bit pattern and never runs T's destructor.
+unsafe impl<T> ShmLayout for PhantomData<T> where T: ?Sized + 'static {}
 
 // The build proves the layout of an address that the leaves below rely on.
 //
@@ -85,19 +107,64 @@ const _: () = {
 
 // SAFETY: an address is its octets alone, as the build proved above: every
 // bit pattern is a value, with no padding, no drop and an alignment of 1.
-unsafe impl ShmLayout for Ipv4Addr {}
+unsafe impl ShmLayout for Ipv4Addr {
+    const LAYOUT: &'static Node = <[u8; 4]>::LAYOUT;
+}
 
 // SAFETY: as for the IPv4 address.
-unsafe impl ShmLayout for Ipv6Addr {}
+unsafe impl ShmLayout for Ipv6Addr {
+    const LAYOUT: &'static Node = <[u8; 16]>::LAYOUT;
+}
 
 // SAFETY: an array of layout elements has no padding between elements and
-// no invalid pattern.
-unsafe impl<T: ShmLayout, const N: usize> ShmLayout for [T; N] {}
+// accepts every bit pattern its elements accept.
+unsafe impl<T: ShmLayout, const N: usize> ShmLayout for [T; N] {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Array { len: N, elem: T::LAYOUT });
+}
 
 // SAFETY: an offset accepts every bit pattern; the block it names is owned
-// by the graph and aligned for `T` by the builder.
-unsafe impl<T: ShmLayout> ShmLayout for ShmBox<T> {}
+// by the graph and aligned for `T` by the control plane.
+unsafe impl<T: ShmLayout> ShmLayout for ShmBox<T> {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
+        kind: "box",
+        members: &[Field {
+            name: "ptr",
+            offset: ShmBox::<T>::PTR_OFFSET,
+            ty: <RelPtr<Param<0>>>::LAYOUT,
+        }],
+        args: &[T::LAYOUT],
+    });
+}
 
 // SAFETY: as for the box, over the whole element range; an empty slice is
 // NULL with a zero count.
-unsafe impl<T: ShmLayout> ShmLayout for ShmSlice<T> {}
+unsafe impl<T: ShmLayout> ShmLayout for ShmSlice<T> {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
+        kind: "slice",
+        members: &[
+            Field {
+                name: "ptr",
+                offset: ShmSlice::<T>::PTR_OFFSET,
+                ty: <RelPtr<Param<0>>>::LAYOUT,
+            },
+            Field {
+                name: "len",
+                offset: ShmSlice::<T>::LEN_OFFSET,
+                ty: u64::LAYOUT,
+            },
+        ],
+        args: &[T::LAYOUT],
+    });
+}
+
+// SAFETY: an offset accepts every bit pattern, needs no drop and is aligned
+// to 8; whoever follows it checks the target.
+unsafe impl<T: ShmLayout> ShmLayout for RelPtr<T> {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Ptr { target: T::LAYOUT });
+}
+
+// SAFETY: a placeholder has no bytes, so it has no invalid pattern, no
+// padding and no drop, and is aligned to 1.
+unsafe impl<const N: usize> ShmLayout for Param<N> {
+    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Param { index: N });
+}

@@ -1,6 +1,8 @@
 package vxlan
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -16,6 +18,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the vxlan device's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // DeviceVxlanDevice is the control-plane component of the vxlan device.
 type DeviceVxlanDevice struct {
 	*modulebase.Base
@@ -26,12 +34,12 @@ type DeviceVxlanDevice struct {
 
 // NewDeviceVxlanDevice creates a new DeviceVxlanDevice.
 func NewDeviceVxlanDevice(cfg *Config, options ...Option) (*DeviceVxlanDevice, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, "vxlan", cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, deviceType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	service := NewDeviceVxlanService(NewBackend(base.Agent()))
+	service := NewDeviceVxlanService(NewBackend(base.NativeAgent()))
 	base.AddService(vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		vxlanpb.RegisterDeviceVxlanServiceServer(server, service)
 	})
@@ -41,7 +49,7 @@ func NewDeviceVxlanDevice(cfg *Config, options ...Option) (*DeviceVxlanDevice, e
 
 // DeviceType returns the registry type of the devices this module owns.
 func (m *DeviceVxlanDevice) DeviceType() string {
-	return "vxlan"
+	return deviceType
 }
 
 // Dataplane returns the shared-memory path and instance this module's

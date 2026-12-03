@@ -3,43 +3,99 @@ package acl
 import (
 	"fmt"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
-// backend is the production Backend implementation backed by *ffi.Agent.
+// backend is the production Backend implementation backed by shared
+// memory, which it builds, publishes and reads without cgo.
 type backend struct {
-	agent *ffi.Agent
+	agent   *agent.Agent
+	options []cpconfig.UpdateOption
 }
 
-// NewBackend creates a Backend that operates on real shared memory.
-func NewBackend(agent *ffi.Agent) Backend {
-	return &backend{agent: agent}
+// NewBackend creates a backend that operates on real shared memory
+// through the agent.
+//
+// The update options reach every publication and delete; a dataplane
+// whose workers take their contexts themselves needs none.
+func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
+	return &backend{
+		agent:   owner,
+		options: options,
+	}
 }
 
 func (m *backend) NewModule(
 	name string,
-	rules []cacl.ACLRule,
+	rules []aclshm.ACLRule,
 	fw4MapName, fw6MapName string,
 ) (ModuleHandle, error) {
-	handle, err := cacl.NewModuleConfig(
-		m.agent, name, rules, fw4MapName, fw6MapName,
-	)
+	module, err := aclshm.NewConfig(m.agent, name, rules, fw4MapName, fw6MapName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create module config: %w", err)
+		return nil, fmt.Errorf(
+			"failed to create module config: %w",
+			crud.NativeError(err, aclshm.ErrInvalidRule, classify.ErrInvalidRule),
+		)
 	}
 
-	return handle, nil
+	return &moduleHandle{module: module}, nil
 }
 
 func (m *backend) UpdateModule(handle ModuleHandle) error {
-	return m.agent.UpdateModules([]ffi.ModuleConfig{handle.AsFFIModule()})
+	err := cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{handle.Module()}, m.options...)
+	if err != nil {
+		return fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+	}
+	return nil
 }
 
 func (m *backend) DeleteModule(name string) error {
-	return m.agent.DeleteModuleConfig(moduleType, name)
+	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
+	}
+	return nil
 }
 
-func (m *backend) DPConfig() *ffi.DPConfig {
-	return m.agent.DPConfig()
+func (m *backend) Pin() (*zone.Generation, error) {
+	return m.agent.Instance.Pin()
+}
+
+// moduleHandle owns an ACL configuration the backend built until its free
+// succeeds.
+type moduleHandle struct {
+	module *layout.CpModule
+}
+
+// Free frees the configuration once no generation holds it.
+//
+// A refused free reports the configuration as still referenced and
+// leaves the handle usable for a retry. Repeated calls after a success
+// do nothing.
+func (m *moduleHandle) Free() error {
+	if m.module == nil {
+		return nil
+	}
+	if err := aclshm.FreeConfig(m.module); err != nil {
+		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+	}
+	m.module = nil
+	return nil
+}
+
+// Module returns the configuration's module header.
+func (m *moduleHandle) Module() *layout.CpModule {
+	return m.module
+}
+
+// GetInfo returns the compile time and the rule counts the configuration
+// was built with.
+func (m *moduleHandle) GetInfo() *aclshm.ConfigInfo {
+	info := aclshm.Info(m.module)
+	return &info
 }

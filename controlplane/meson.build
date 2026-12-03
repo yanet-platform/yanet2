@@ -16,8 +16,6 @@ if yanet_go_binaries
           join_paths(meson.project_source_root(), 'modules', 'l3b', 'cmd', 'l3b-supervisor'),
       ],
       env: yanet_go_env,
-      # The supervisor imports the generated Go protobuf packages, so every
-      # proto generator must be ready before its go build starts.
       depends: go_proto_targets + cgo_controlplane_deps,
       build_by_default: true,
       build_always_stale: true,
@@ -27,9 +25,12 @@ if yanet_go_binaries
   custom_target(
       'yanet-controlplane',
       output: 'yanet-controlplane',
+      # The native Go allocator shares free lists with the C one, so it must
+      # poison blocks as C does: an AddressSanitizer build builds it with -asan.
       command: [
           go,
           'build',
+      ] + (b_sanitize.contains('address') ? ['-asan'] : []) + [
           '-ldflags=' + controlplane_ld_flags,
           '-buildvcs=false',
           '-o', '@OUTPUT@',

@@ -10,6 +10,7 @@ package authority
 // sole policy reservation. No reuse or transfer before a settlement protocol.
 #include "prepared_policy.h"
 #include "common/memory.h"
+#include "policy_compile.h"
 
 // A native compiler reservation is one discard-only pool claim. Its allocator,
 // context and allocations all move together on a different attachment.
@@ -80,8 +81,8 @@ static bool policy_reservation(const struct l3b_instance_view *view,
 			if (!targets) goto done;
 			struct l3b_policy_tag *stored_tags=memory_balloc(&arena->context,count*sizeof(*stored_tags));
 			if (!stored_tags) goto done;
-			if(nets){if(acl_compile_addresses(&arena->context,nets,count,&arena->networks)) goto done;}
-			else if(acl_compile_unconditional(&arena->context,count,&arena->compiled)) goto done;
+			if(nets){if(l3b_policy_compile_addresses(&arena->context,nets,count,&arena->networks)) goto done;}
+			else if(l3b_policy_compile_unconditional(&arena->context,count,&arena->compiled)) goto done;
 			memcpy(targets,actions,count*sizeof(*targets));
 			memcpy(stored_tags,tags,count*sizeof(*stored_tags));
 			arena->actions_offset=(uint8_t*)targets-(uint8_t*)arena;
@@ -111,7 +112,6 @@ import (
 	"encoding/binary"
 	"errors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"runtime"
@@ -218,11 +218,11 @@ func (m *InstanceParticipant) policyReservation(slot uint32, epoch, incarnation 
 		for j, action := range rule.Actions {
 			switch action.Kind {
 			case aclpb.ActionKind_ACTION_KIND_DENY:
-				target.actions[j] = C.uint64_t(cacl.ActionDeny)
+				target.actions[j] = C.uint64_t(C.ACTION_DENY)
 			case aclpb.ActionKind_ACTION_KIND_PASS:
-				target.actions[j] = C.uint64_t(cacl.ActionAllow)
+				target.actions[j] = C.uint64_t(C.ACTION_ALLOW)
 			case aclpb.ActionKind_ACTION_KIND_COUNT:
-				target.actions[j] = C.uint64_t(cacl.ActionCount)
+				target.actions[j] = C.uint64_t(C.ACTION_COUNT)
 			default:
 				return PolicyReservation{}, errors.New("unsupported native policy action")
 			}

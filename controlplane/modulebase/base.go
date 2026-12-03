@@ -8,10 +8,13 @@
 package modulebase
 
 import (
+	"io"
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 )
 
 // Option configures the Base constructor.
@@ -19,7 +22,9 @@ type Option func(*options)
 
 // options holds the optional parameters of the Base constructor.
 type options struct {
-	Log *zap.Logger
+	// The zero deadline leaves a native attach its default bound.
+	ReadyDeadline time.Time
+	Log           *zap.Logger
 }
 
 func newOptions() *options {
@@ -32,6 +37,18 @@ func newOptions() *options {
 func WithLog(log *zap.Logger) Option {
 	return func(o *options) {
 		o.Log = log
+	}
+}
+
+// WithReadyDeadline bounds the wait of a native attach for every
+// dataplane instance of the storage to be ready.
+//
+// The director passes what is left of its own wait for its instance, so
+// startup waits once, not twice; without it the attach waits a bound of
+// its own.
+func WithReadyDeadline(deadline time.Time) Option {
+	return func(o *options) {
+		o.ReadyDeadline = deadline
 	}
 }
 
@@ -59,42 +76,56 @@ func (m registeredService) Register(server *grpc.Server) {
 // Services are added from the module constructor alone, before the
 // gateway reads the surface, so nothing guards the list.
 type Base struct {
-	attachment *ffi.Attachment
-	name       string
-	endpoint   string
-	services   []registeredService
+	// The constructor attached the module either through cgo or natively.
+	attachment io.Closer
+
+	name     string
+	endpoint string
+	services []registeredService
 
 	log *zap.Logger
 }
 
-// NewBase attaches to the shared-memory agent under the module's type
-// name.
+// NewNativeBase attaches to the shared-memory agent under the module's
+// type name without cgo.
 //
-// The returned base carries a logger scoped to the module.
-func NewBase(cfg ffi.AttachConfig, name, endpoint string, options ...Option) (*Base, error) {
-	opts := newOptions()
-	for _, option := range options {
-		option(opts)
-	}
+// The module publishes through the native agent, and the cgo agent is
+// nil. The returned base carries a logger scoped to the module.
+func NewNativeBase(cfg agent.AttachConfig, name, endpoint string, options ...Option) (*Base, error) {
+	opts := moduleOptions(name, options)
+	log := opts.Log
 
-	log := opts.Log.With(zap.String("module", name))
-
-	attachment, err := ffi.Attach(cfg, name, log)
+	native, err := attachNative(cfg, name, opts.ReadyDeadline, log)
 	if err != nil {
 		return nil, err
 	}
 
 	return &Base{
-		attachment: attachment,
+		attachment: native,
 		name:       name,
 		endpoint:   endpoint,
 		log:        log,
 	}, nil
 }
 
-// Agent returns the shared-memory agent the module publishes through.
-func (m *Base) Agent() *ffi.Agent {
-	return m.attachment.Agent
+// moduleOptions applies the options, scoping their logger to the module.
+func moduleOptions(name string, options []Option) *options {
+	opts := newOptions()
+	for _, option := range options {
+		option(opts)
+	}
+	opts.Log = opts.Log.With(zap.String("module", name))
+	return opts
+}
+
+// NativeAgent returns the agent a natively attached module publishes
+// through, or nil for a module attached through cgo.
+func (m *Base) NativeAgent() *agent.Agent {
+	native, ok := m.attachment.(*nativeAttachment)
+	if !ok {
+		return nil
+	}
+	return native.Agent
 }
 
 // Log returns the logger scoped to the module.

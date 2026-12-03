@@ -13,10 +13,11 @@ var ErrWriterArenaSize = errors.New("l3b testutils: writer arena size")
 
 // WriterArenaBytes returns the exact block-12 size for the given capacities.
 func WriterArenaBytes(permitCapacity, mutationSlots uint64) (uint64, error) {
-	bytes := uint64(C.l3b_writer_arena_bytes(
-		C.uint64_t(permitCapacity),
-		C.uint64_t(mutationSlots),
-	))
+	capacity := C.struct_l3b_block12_capacity{
+		permit_capacity: C.uint64_t(permitCapacity),
+		mutation_slots:  C.uint64_t(mutationSlots),
+	}
+	bytes := uint64(C.l3b_writer_arena_bytes(&capacity))
 	if bytes == 0 {
 		return 0, ErrWriterArenaSize
 	}

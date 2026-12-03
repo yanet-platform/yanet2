@@ -209,12 +209,11 @@ cp_object_gen_test = executable(
     lib_logging_dep,
     lib_errors_dep,
     lib_dev_plain_api_dep,
-    lib_forward_cp_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_counters_dep,
     lib_dev_plain_dp_dep,
-    lib_forward_dp_dep,
+    lib_decap_dp_dep,
     libdpdk_test_dep,
   ],
   include_directories: yanet_rootdir,
@@ -230,13 +229,11 @@ prepare_test = executable(
     lib_logging_dep,
     lib_errors_dep,
     lib_dev_plain_api_dep,
-    lib_forward_cp_dep,
-    lib_decap_cp_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dp_zone_dep,
     lib_dev_plain_dp_dep,
-    lib_forward_dp_dep,
+    lib_dscp_dp_dep,
     lib_decap_dp_dep,
     libdpdk_test_dep,
   ],
@@ -276,12 +273,10 @@ dangling_modules_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_decap_cp_dep,
-    lib_forward_cp_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_decap_dp_dep,
-    lib_forward_dp_dep,
+    lib_dscp_dp_dep,
     libdpdk_test_dep,
   ],
   include_directories: yanet_rootdir,
@@ -308,6 +303,26 @@ dangling_devices_test = executable(
 )
 
 test('dangling_devices', dangling_devices_test, suite: ['lib'])
+
+device_update_test = executable(
+  'device_update_test',
+  ['device_update_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_logging_dep,
+    lib_errors_dep,
+    lib_dev_plain_api_dep,
+    lib_dev_vlan_api_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
+    lib_dev_plain_dp_dep,
+    lib_dev_vlan_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('device_update', device_update_test, suite: ['lib'])
 
 dangling_objects_test = executable(
   'dangling_objects_test',
@@ -341,7 +356,6 @@ superseded_agent_test = executable(
     lib_logging_dep,
     lib_errors_dep,
     lib_dev_plain_api_dep,
-    lib_decap_cp_dep,
     lib_fwstate_objects_dep,
     libdpdk_dep,
   ],
@@ -380,6 +394,24 @@ test(
   timeout: 90,
 )
 
+fwstate_map_object_test = executable(
+  'fwstate_map_object_test',
+  ['fwstate_map_object_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_logging_dep,
+    lib_errors_dep,
+    lib_fwstate_objects_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
+    lib_dev_plain_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('fwstate_map_object', fwstate_map_object_test, suite: ['lib'])
+
 nat64state_map_object_test = executable(
   'nat64state_map_object_test',
   ['nat64state_map_object_test.c'],
@@ -397,3 +429,20 @@ nat64state_map_object_test = executable(
 )
 
 test('nat64state_map_object', nat64state_map_object_test, suite: ['lib'])
+
+zone_update_test = executable(
+  'zone_update_test',
+  ['zone_update_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_logging_dep,
+    lib_errors_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
+    lib_dev_plain_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('zone_update', zone_update_test, suite: ['lib'])

@@ -2,7 +2,6 @@ package fwstate
 
 import (
 	"context"
-	"errors"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -12,7 +11,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 )
 
@@ -117,24 +115,6 @@ func (m crudObserver) ObserveMutation(operation, phase string) {
 	m.observer.ObserveFWStateMutation(operation, phase)
 }
 
-// publishBackend publishes fwstate configs through the shared-memory
-// agent.
-type publishBackend struct {
-	agent *ffi.Agent
-}
-
-func (m *publishBackend) Update(name string, payload *FwStateConfig) (crud.Handle, error) {
-	if err := crud.PublishModule(m.agent, payload, nil); err != nil {
-		return nil, err
-	}
-
-	return payload, nil
-}
-
-func (m *publishBackend) Delete(name string) error {
-	return m.agent.DeleteModuleConfig(moduleType, name)
-}
-
 // FWStateService implements the gRPC service for FWState management.
 type FWStateService struct {
 	fwstatepb.UnimplementedFWStateServiceServer
@@ -148,7 +128,7 @@ type FWStateService struct {
 	// responsive while a publish is slow.
 	core *crud.Core[*FwStateConfig]
 
-	agent *ffi.Agent
+	backend Backend
 
 	metrics *grpcmetrics.ServerMetrics
 
@@ -160,7 +140,7 @@ type FWStateService struct {
 // When the WithMetrics option is supplied, gRPC call metrics are collected and
 // exposed through the module's MetricsService.
 func NewFWStateService(
-	agent *ffi.Agent,
+	backend Backend,
 	options ...Option,
 ) *FWStateService {
 	opts := newOptions()
@@ -175,9 +155,9 @@ func NewFWStateService(
 	}
 
 	m := &FWStateService{
-		core:  crud.NewCore[*FwStateConfig](&publishBackend{agent: agent}, coreOptions...),
-		agent: agent,
-		log:   opts.Log,
+		core:    crud.NewCore[*FwStateConfig](backend, coreOptions...),
+		backend: backend,
+		log:     opts.Log,
 	}
 	if opts.Metrics != nil {
 		m.metrics = opts.Metrics(m.retention)
@@ -221,24 +201,11 @@ func (m *FWStateService) UpdateConfig(
 		return m.prepareUpdate(name, current, req)
 	})
 	if err != nil {
-		return nil, m.updateStatus(err)
+		return nil, crud.PublishError(name, err)
 	}
 
 	m.log.Info("successfully updated FWState module", zap.String("config", name))
 	return &fwstatepb.UpdateConfigResponse{}, nil
-}
-
-// updateStatus maps a failed mutation to the gRPC status it reports: a
-// status the mutation itself produced passes through, a publish
-// failure reports by its own kind.
-func (m *FWStateService) updateStatus(err error) error {
-	if _, ok := status.FromError(err); ok {
-		return err
-	}
-	if errors.Is(err, ffi.ErrFailedPrecondition) {
-		return status.Errorf(codes.FailedPrecondition, "failed to publish fwstate config: %v", err)
-	}
-	return status.Errorf(codes.Internal, "failed to publish fwstate config: %v", err)
 }
 
 // prepareUpdate builds the replacement config for name in one step.
@@ -253,7 +220,7 @@ func (m *FWStateService) prepareUpdate(
 	req *fwstatepb.UpdateConfigRequest,
 ) (*FwStateConfig, error) {
 	mapNameV4, mapNameV6 := mergedMapNames(oldConfig, req)
-	// Validate the merged sync config before any C state is touched.
+	// Validate the merged sync config before any shared-memory state is touched.
 	syncConfig := mergedSyncConfig(oldConfig, req.GetSyncConfig())
 	if err := syncConfig.ValidateMerged(); err != nil {
 		m.log.Error("invalid sync config", zap.String("config", name), zap.Error(err))
@@ -264,21 +231,10 @@ func (m *FWStateService) prepareUpdate(
 	// and declares the map-name links: the names resolve against
 	// published objects when the new generation installs, so an unknown
 	// name surfaces from the publish, not from here.
-	nativeSyncConfig, err := SyncConfigToC(syncConfig)
-	if err != nil {
-		m.log.Error("invalid sync config", zap.String("config", name), zap.Error(err))
-		return nil, status.Errorf(codes.InvalidArgument, "invalid sync config: %v", err)
-	}
-	newConfig, err := newFWStateModuleConfig(
-		m.agent,
-		name,
-		nativeSyncConfig,
-		mapNameV4,
-		mapNameV6,
-	)
+	newConfig, err := m.backend.NewConfig(name, syncConfig, mapNameV4, mapNameV6)
 	if err != nil {
 		m.log.Error("failed to build fwstate config", zap.String("config", name), zap.Error(err))
-		return nil, status.Errorf(codes.Internal, "failed to build fwstate config: %v", err)
+		return nil, err
 	}
 
 	return newConfig, nil

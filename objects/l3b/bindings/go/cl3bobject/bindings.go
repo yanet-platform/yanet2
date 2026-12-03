@@ -90,7 +90,8 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	cfilter "github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 )
 
@@ -710,9 +711,9 @@ func (m *SourceFilterRule) cBuild(
 	pinner *runtime.Pinner,
 ) C.struct_l3b_source_filter_rule {
 	c := C.struct_l3b_source_filter_rule{}
-	filter.CBuildNet6s(&c.net6s, m.Net6s, pinner)
-	filter.CBuildNet4s(&c.net4s, m.Net4s, pinner)
-	filter.CBuildPortRanges(&c.port_ranges, m.PortRanges, pinner)
+	cfilter.CBuildNet6s(&c.net6s, m.Net6s, pinner)
+	cfilter.CBuildNet4s(&c.net4s, m.Net4s, pinner)
+	cfilter.CBuildPortRanges(&c.port_ranges, m.PortRanges, pinner)
 	return c
 }
 

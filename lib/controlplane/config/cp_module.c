@@ -43,8 +43,9 @@ cp_module_init(
 		    &cp_module->counter_registry,
 		    &cp_module->entity.memory_context
 	    )) {
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to initialize counter registry for module "
 			"'%s:%s'",
 			module_type,
@@ -217,8 +218,9 @@ cp_module_counter_registry(
 			&cp_module->entity.memory_context, sizeof(*slot)
 		);
 	if (slot == NULL) {
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to allocate counter registry '%s' for module "
 			"'%s:%s'",
 			tag,
@@ -234,8 +236,9 @@ cp_module_counter_registry(
 		memory_bfree(
 			&cp_module->entity.memory_context, slot, sizeof(*slot)
 		);
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to initialize counter registry '%s' for module "
 			"'%s:%s'",
 			tag,
@@ -255,8 +258,9 @@ cp_module_counter_registry(
 		memory_bfree(
 			&cp_module->entity.memory_context, slot, sizeof(*slot)
 		);
-		yanet_error_add(
+		yanet_error_add_kind(
 			err,
+			YANET_ERROR_RESOURCE_EXHAUSTED,
 			"failed to allocate counter registry '%s' for module "
 			"'%s:%s'",
 			tag,
@@ -299,9 +303,14 @@ cp_module_link_device(
 	uint64_t *index,
 	yanet_error **err
 ) {
+	// A link stores the name cut to its field, so the lookup matches the
+	// name cut the same way.
+	char key[CP_DEVICE_NAME_LEN];
+	strtcpy(key, name, sizeof(key));
+
 	struct cp_module_device *devices = ADDR_OF(&cp_module->devices);
 	for (uint64_t idx = 0; idx < cp_module->device_count; ++idx) {
-		if (!strncmp(devices[idx].name, name, CP_DEVICE_NAME_LEN)) {
+		if (!strncmp(devices[idx].name, key, CP_DEVICE_NAME_LEN)) {
 			*index = idx;
 			return 0;
 		}
@@ -340,14 +349,17 @@ cp_module_link_object(
 	uint64_t *index,
 	yanet_error **err
 ) {
+	// A link stores the type and name cut to their fields, so the lookup
+	// matches them cut the same way.
+	char type[CP_OBJECT_TYPE_LEN];
+	char name[CP_OBJECT_NAME_LEN];
+	strtcpy(type, object_type, sizeof(type));
+	strtcpy(name, object_name, sizeof(name));
+
 	struct cp_module_object *objects = ADDR_OF(&cp_module->objects);
 	for (uint64_t idx = 0; idx < cp_module->object_count; ++idx) {
-		if (!strncmp(
-			    objects[idx].type, object_type, CP_OBJECT_TYPE_LEN
-		    ) &&
-		    !strncmp(
-			    objects[idx].name, object_name, CP_OBJECT_NAME_LEN
-		    )) {
+		if (!strncmp(objects[idx].type, type, CP_OBJECT_TYPE_LEN) &&
+		    !strncmp(objects[idx].name, name, CP_OBJECT_NAME_LEN)) {
 			*index = idx;
 			return 0;
 		}
@@ -382,10 +394,20 @@ cp_module_link_object(
 	return 0;
 }
 
+// The key a module is looked up by: its type and name cut to their
+// fields, the form a stored module keeps them in.
 struct cp_module_cmp_data {
-	const char *type;
-	const char *name;
+	char type[CP_MODULE_TYPE_LEN];
+	char name[CP_MODULE_NAME_LEN];
 };
+
+static struct cp_module_cmp_data
+cp_module_cmp_data_init(const char *type, const char *name) {
+	struct cp_module_cmp_data cmp_data;
+	strtcpy(cmp_data.type, type, sizeof(cmp_data.type));
+	strtcpy(cmp_data.name, name, sizeof(cmp_data.name));
+	return cmp_data;
+}
 
 static int
 cp_module_registry_item_cmp(
@@ -588,10 +610,8 @@ cp_module_registry_lookup(
 	const char *type,
 	const char *name
 ) {
-	struct cp_module_cmp_data cmp_data = {
-		.type = type,
-		.name = name,
-	};
+	struct cp_module_cmp_data cmp_data =
+		cp_module_cmp_data_init(type, name);
 	uint64_t index;
 
 	if (registry_lookup(
@@ -619,10 +639,8 @@ cp_module_registry_upsert(
 	struct cp_module *new_module,
 	yanet_error **err
 ) {
-	struct cp_module_cmp_data cmp_data = {
-		.type = type,
-		.name = name,
-	};
+	struct cp_module_cmp_data cmp_data =
+		cp_module_cmp_data_init(type, name);
 
 	struct cp_module *old_module =
 		cp_module_registry_lookup(module_registry, type, name);
@@ -651,10 +669,8 @@ cp_module_registry_delete(
 	const char *type,
 	const char *name
 ) {
-	struct cp_module_cmp_data cmp_data = {
-		.type = type,
-		.name = name,
-	};
+	struct cp_module_cmp_data cmp_data =
+		cp_module_cmp_data_init(type, name);
 
 	return cp_entity_registry_replace(
 		&module_registry->entity_registry,

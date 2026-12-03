@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
 // sweepSource stands in for one map a sweep can consider: it answers the
@@ -19,7 +19,6 @@ type sweepSource struct {
 	mu          sync.Mutex
 	reclaimable []bool
 	parked      uint32
-	unlinkErr   error
 	unlinkCalls int
 	freeCalls   int
 	prechecks   int
@@ -43,18 +42,16 @@ func (m *sweepSource) StaleLayerCount() uint32 {
 	return m.parked
 }
 
-func (m *sweepSource) UnlinkStaleLayers(uint64) error {
+func (m *sweepSource) UnlinkStaleLayers(uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.unlinkCalls++
-	return m.unlinkErr
 }
 
-func (m *sweepSource) FreeStaleLayers() error {
+func (m *sweepSource) FreeStaleLayers() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.freeCalls++
-	return nil
 }
 
 func (m *sweepSource) counts() (int, int, int) {
@@ -67,7 +64,7 @@ func (m *sweepSource) counts() (int, int, int) {
 // can tell a declined sweep from one that published a generation.
 func newSweepService(barriers *int) *fwstatemap.FWStateMapService {
 	var mu sync.Mutex
-	return fwstatemap.NewFWStateMapServiceForTest(func(cfwstate.MapObjectConfig) error {
+	return fwstatemap.NewFWStateMapServiceForTest(func(*fwstatemapshm.Map) error {
 		mu.Lock()
 		defer mu.Unlock()
 		*barriers++
@@ -85,7 +82,7 @@ func Test_SweepMap_DeclinesWhenNothingToReclaim(t *testing.T) {
 	svc := newSweepService(&barriers)
 	source := &sweepSource{reclaimable: []bool{false}}
 
-	svc.SweepMap("m", source, cfwstate.MapObjectConfig{}, 100)
+	svc.SweepMap("m", source, nil, 100)
 
 	prechecks, unlinks, frees := source.counts()
 	require.Equal(t, 1, prechecks, "the precheck must run")
@@ -102,7 +99,7 @@ func Test_SweepMap_ReclaimsWhenWorkIsWaiting(t *testing.T) {
 	svc := newSweepService(&barriers)
 	source := &sweepSource{reclaimable: []bool{true}, parked: 1}
 
-	svc.SweepMap("m", source, cfwstate.MapObjectConfig{}, 100)
+	svc.SweepMap("m", source, nil, 100)
 
 	_, unlinks, frees := source.counts()
 	require.Equal(t, 1, unlinks)
@@ -110,30 +107,25 @@ func Test_SweepMap_ReclaimsWhenWorkIsWaiting(t *testing.T) {
 	require.Equal(t, 2, barriers, "one barrier before the unlink and one after")
 }
 
-// Test_SweepMap_RetriesAfterAFailedReclamation verifies that a sweep
-// whose reclamation failed is attempted again by the next one.
+// Test_SweepMap_RetriesAfterAFailedReclamation verifies that layers a
+// sweep left parked, because its release barrier failed, are freed by the
+// next sweep.
 //
 // A failed reclamation is not reported to whoever triggered it, so the
 // only thing that releases those layers is a later attempt.
 func Test_SweepMap_RetriesAfterAFailedReclamation(t *testing.T) {
-	barriers := 0
-	svc := newSweepService(&barriers)
-	source := &sweepSource{
-		reclaimable: []bool{true, true},
-		parked:      1,
-		unlinkErr:   errors.New("unlink failed"),
+	barrier := &recordingBarrier{
+		errs: []error{nil, errors.New("generation barrier failed")},
 	}
+	svc := fwstatemap.NewFWStateMapServiceForTest(barrier.invoke)
+	source := &sweepSource{reclaimable: []bool{true, true}, parked: 1}
 
-	svc.SweepMap("m", source, cfwstate.MapObjectConfig{}, 100)
+	svc.SweepMap("m", source, nil, 100)
 	_, unlinks, frees := source.counts()
 	require.Equal(t, 1, unlinks)
-	require.Equal(t, 0, frees, "a failed unlink frees nothing")
+	require.Equal(t, 0, frees, "a failed release barrier frees nothing")
 
-	source.mu.Lock()
-	source.unlinkErr = nil
-	source.mu.Unlock()
-
-	svc.SweepMap("m", source, cfwstate.MapObjectConfig{}, 200)
+	svc.SweepMap("m", source, nil, 200)
 	_, unlinks, frees = source.counts()
 	require.Equal(t, 2, unlinks, "the next sweep must try again")
 	require.Equal(t, 1, frees, "the retry releases what the failure left parked")

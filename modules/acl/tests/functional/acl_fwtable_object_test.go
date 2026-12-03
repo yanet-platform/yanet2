@@ -1,23 +1,26 @@
 package acl_test
 
 import (
+	"encoding/binary"
 	"github.com/yanet-platform/xnetip"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
-	"github.com/yanet-platform/yanet2/modules/acl/tests/functional/fwtable"
-	objfwstate "github.com/yanet-platform/yanet2/objects/fwstate/bindings/go/cfwstate"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
+	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
 // setupACLFWTableHarness builds a harness with the fwstate-map object
@@ -44,8 +47,8 @@ func setupACLFWTableHarnessSized(
 		CPMemory:      uint64(cpMemory),
 		DPMemory:      uint64(aclDPSize),
 		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"acl", "forward"},
+		Devices:       []string{"port0", "port1"},
+		Modules:       []string{"acl", "forward", "fwstate"},
 		DevicesToLoad: []string{"plain"},
 		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
@@ -58,17 +61,82 @@ func setupACLFWTableHarnessSized(
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
+	backend := newBackend(tb, h, agent)
 	return h, agent, backend
+}
+
+// seedV4State gives the IPv4 map of the name a live external state for
+// the direction srcIP:srcPort to dstIP:dstPort, of the TTL from the
+// harness's current time, through fwstate's sync path.
+//
+// A fwstate config linking the map, with the TTL as its UDP timeout,
+// receives a sync frame of the state on port1 in one harness round, as a
+// peer's sync would arrive; the state is external and counts one forward
+// packet.
+func seedV4State(
+	t *testing.T,
+	h *dataplaneut.Harness,
+	agent *ffi.Agent,
+	mapName string,
+	ttl uint64,
+	srcIP net.IP,
+	srcPort uint16,
+	dstIP net.IP,
+	dstPort uint16,
+) {
+	t.Helper()
+
+	listener := fwstateshm.SyncListenEndpoint{DstAddr: [16]byte(net.ParseIP("ff02::1").To16()), Port: 9999}
+	syncConfig := fwstateshm.DefaultSyncConfig()
+	syncConfig.Udp = ttl
+	syncConfig.Listeners = []fwstateshm.SyncListenEndpoint{listener}
+	publishFWStateConfig(t, h, agent, "seed", &syncConfig, mapName, "")
+	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+		Name: "seed",
+		Chains: []ffi.FunctionChainConfig{{
+			Weight: 1,
+			Chain:  ffi.ChainConfig{Name: "seed_chain", Modules: []ffi.ChainModuleConfig{{Type: "fwstate", Name: "seed"}}},
+		}},
+	}))
+	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "seed", Functions: []string{"seed"}}))
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+		Name:  "port1",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "seed", Weight: 1}},
+	})
+
+	frame := make([]byte, fwstatemapshm.SyncFrameSize)
+	copy(frame[0:4], dstIP.To4())
+	copy(frame[4:8], srcIP.To4())
+	binary.NativeEndian.PutUint16(frame[8:10], dstPort)
+	binary.NativeEndian.PutUint16(frame[10:12], srcPort)
+	frame[13] = uint8(layers.IPProtocolUDP)
+	frame[15] = 4
+	ip6 := &layers.IPv6{
+		Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolUDP,
+		SrcIP: net.ParseIP("fd00::99"), DstIP: listener.DstAddr[:],
+	}
+	udp := &layers.UDP{SrcPort: 9999, DstPort: layers.UDPPort(listener.Port)}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(ip6))
+	packet := xpacket.LayersToPacket(t,
+		&layers.Ethernet{SrcMAC: net.HardwareAddr{0x02, 0, 0, 0, 0, 9}, DstMAC: net.HardwareAddr{0x33, 0x33, 0, 0, 0, 1}, EthernetType: layers.EthernetTypeDot1Q},
+		&layers.Dot1Q{Type: layers.EthernetTypeIPv6},
+		ip6, udp, gopacket.Payload(frame),
+	)
+	result, err := h.HandleFramesOnDevice(0, 1, packet.Data())
+	require.NoError(t, err)
+	require.Len(t, result.Drop, 1, "fwstate must consume the sync frame")
+	requireModuleCounterPackets(t, h, dataplaneut.CounterPath{
+		Device: "port1", Pipeline: "seed", Function: "seed", Chain: "seed_chain", ModuleType: "fwstate", ModuleName: "seed",
+	}, "fwstate_sync_v4_inserted", 1)
 }
 
 // checkStateDeny4Rule builds a rule that allows a packet only when its
 // reverse direction has state in the linked fwtable.
-func checkStateDeny4Rule() cacl.ACLRule {
-	return cacl.ACLRule{
-		Actions: []cacl.ACLAction{
-			{Kind: cacl.ActionCheckState},
-			{Kind: cacl.ActionDeny},
+func checkStateDeny4Rule() aclshm.ACLRule {
+	return aclshm.ACLRule{
+		Actions: []aclshm.ACLAction{
+			{Kind: aclshm.ActionCheckState},
+			{Kind: aclshm.ActionDeny},
 		},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -89,26 +157,18 @@ func checkStateDeny4Rule() cacl.ACLRule {
 func TestACL_FWTableObjectStateLookup(t *testing.T) {
 	h, agent, backend := setupACLFWTableHarness(t)
 
-	map4, err := objfwstate.NewMapObjectConfig(agent, "obj4", objfwstate.KindV4)
-	require.NoError(t, err)
-	require.NoError(t, map4.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map4.Publish(agent))
-	t.Cleanup(func() { _ = map4.Free() })
+	map4 := publishFWStateMap(t, h, agent, "obj4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
-	map6, err := objfwstate.NewMapObjectConfig(agent, "obj6", objfwstate.KindV6)
-	require.NoError(t, err)
-	require.NoError(t, map6.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map6.Publish(agent))
-	t.Cleanup(func() { _ = map6.Free() })
+	publishFWStateMap(t, h, agent, "obj6", fwstatemapshm.KindV6, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
 	h.SetCurrentTime(now)
@@ -118,10 +178,7 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 	dstIP := net.ParseIP("10.0.0.1")
 	// CHECK_STATE looks up the reverse of the packet's tuple, so the
 	// state entry is seeded for the opposite direction.
-	require.True(t, fwtable.InsertV4State(
-		map4, 0, uint64(now.UnixNano()), ttl,
-		uint16(layers.IPProtocolUDP), dstIP, 80, srcIP, 12345,
-	), "failed to insert state into v4 fwtable")
+	seedV4State(t, h, agent, map4.Name(), ttl, dstIP, 80, srcIP, 12345)
 
 	eth := layers.Ethernet{
 		EthernetType: layers.EthernetTypeIPv4,
@@ -165,26 +222,18 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	h, agent, backend := setupACLFWTableHarness(t)
 
-	map4, err := objfwstate.NewMapObjectConfig(agent, "obj4", objfwstate.KindV4)
-	require.NoError(t, err)
-	require.NoError(t, map4.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map4.Publish(agent))
-	t.Cleanup(func() { _ = map4.Free() })
+	map4 := publishFWStateMap(t, h, agent, "obj4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
-	map6, err := objfwstate.NewMapObjectConfig(agent, "obj6", objfwstate.KindV6)
-	require.NoError(t, err)
-	require.NoError(t, map6.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map6.Publish(agent))
-	t.Cleanup(func() { _ = map6.Free() })
+	publishFWStateMap(t, h, agent, "obj6", fwstatemapshm.KindV6, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
 	h.SetCurrentTime(now)
@@ -194,10 +243,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	dstIP := net.ParseIP("10.0.0.1")
 	// CHECK_STATE looks up the reverse of the packet's tuple, so the
 	// state entry is seeded for the opposite direction.
-	require.True(t, fwtable.InsertV4State(
-		map4, 0, uint64(now.UnixNano()), ttl,
-		uint16(layers.IPProtocolUDP), dstIP, 80, srcIP, 12345,
-	), "failed to insert state into v4 fwtable")
+	seedV4State(t, h, agent, map4.Name(), ttl, dstIP, 80, srcIP, 12345)
 
 	// Control: the unfragmented packet with the real header passes.
 	eth := layers.Ethernet{
@@ -247,13 +293,13 @@ func TestACL_FWTableObjectFallbackWithoutNames(t *testing.T) {
 	h, agent, backend := setupACLFWTableHarness(t)
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	eth := layers.Ethernet{
 		EthernetType: layers.EthernetTypeIPv4,
@@ -286,7 +332,7 @@ func TestACL_FWTableObjectUnknownNameRejected(t *testing.T) {
 	_, _, backend := setupACLFWTableHarness(t)
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "no-such-map", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "no-such-map", "",
 	)
 	require.NoError(t, err, "construction only declares the link and must succeed")
 	t.Cleanup(func() { _ = handle.Free() })
@@ -305,40 +351,105 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	// The scenario holds two ACL configs alive at once (the linked one
 	// stays referenced by its published generation), so the agent needs
 	// a doubled memory budget.
-	_, agent, backend := setupACLFWTableHarnessSized(t, aclMemSize*2)
+	h, agent, backend := setupACLFWTableHarnessSized(t, aclMemSize*2)
 
-	map4, err := objfwstate.NewMapObjectConfig(agent, "obj4", objfwstate.KindV4)
-	require.NoError(t, err)
-	require.NoError(t, map4.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map4.Publish(agent))
-	t.Cleanup(func() { _ = map4.Free() })
+	publishFWStateMap(t, h, agent, "obj4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
-	map6, err := objfwstate.NewMapObjectConfig(agent, "obj6", objfwstate.KindV6)
-	require.NoError(t, err)
-	require.NoError(t, map6.CreateMap(objfwstate.MapConfig{IndexSize: 1024, WorkerCount: 1}))
-	require.NoError(t, map6.Publish(agent))
-	t.Cleanup(func() { _ = map6.Free() })
+	publishFWStateMap(t, h, agent, "obj6", fwstatemapshm.KindV6, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
 
 	handle, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
 
-	wireACLPipeline(t, agent, "port0", "acl0")
+	wireACLPipeline(t, h, agent, "port0", "acl0")
 
-	err = objfwstate.DeleteMapObject(agent, objfwstate.KindV4.ObjectType(), "obj4")
-	require.Error(t, err, "deleting a map a published module links must be refused")
-	require.Contains(t, err.Error(), "is linked by module")
+	native := h.NativeAgent(t, agent)
+	deliver := cpconfig.WithDelivery(h.NativeDelivery(t))
+	err = cpconfig.DeleteObject(native.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver)
+	require.ErrorIs(t, err, cpconfig.ErrObjectLinked, "deleting a map a published module links must be refused")
 
 	unlinked, err := backend.NewModule(
-		"acl0", []cacl.ACLRule{checkStateDeny4Rule()}, "", "",
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unlinked.Free() })
 	require.NoError(t, backend.UpdateModule(unlinked))
 	handle.Free()
 
-	require.NoError(t, objfwstate.DeleteMapObject(agent, objfwstate.KindV4.ObjectType(), "obj4"))
+	require.NoError(t, cpconfig.DeleteObject(native.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver))
+}
+
+// Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent verifies that an
+// ACL configuration linking a fwstate map another agent published answers
+// CHECK_STATE from the map that agent publishes under the same name in its
+// place, and that the replaced map is freed once no generation holds it.
+//
+// The second agent stands for the fwstate service, which creates and
+// replaces the maps the ACL configurations link by name.
+func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
+	h, agent, backend := setupACLFWTableHarness(t)
+
+	// The fwstate agent holds two small maps at most, so a quarter of the
+	// ACL agent's arena leaves the control-plane zone room for both
+	// arenas.
+	fwstateAgent, err := h.SharedMemory().AgentAttach("fwstate", 0, aclMemSize/4)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fwstateAgent.CleanUp() })
+
+	publishMap := func() *fwstatemapshm.Map {
+		t.Helper()
+		return publishFWStateMap(t, h, fwstateAgent, "obj4", fwstatemapshm.KindV4, fwstatemapshm.Config{IndexSize: 1024, WorkerCount: 1})
+	}
+	original := publishMap()
+
+	handle, err := backend.NewModule(
+		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "",
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = handle.Free() })
+	require.NoError(t, backend.UpdateModule(handle))
+
+	wireACLPipeline(t, h, agent, "port0", "acl0")
+
+	require.ErrorIs(t, original.Free(), cpconfig.ErrStillReferenced,
+		"the linked map must stay while the published generation holds it")
+
+	replacement := publishMap()
+	require.NoError(t, original.Free(),
+		"the replaced map must be freed once no generation holds it")
+
+	now := time.Now()
+	h.SetCurrentTime(now)
+	const ttl = 60 * uint64(time.Second)
+
+	srcIP := net.ParseIP("192.0.2.1")
+	dstIP := net.ParseIP("10.0.0.1")
+	// CHECK_STATE looks up the reverse of the packet's tuple, so the
+	// state entry is seeded for the opposite direction.
+	seedV4State(t, h, agent, replacement.Name(), ttl, dstIP, 80, srcIP, 12345)
+
+	eth := layers.Ethernet{
+		EthernetType: layers.EthernetTypeIPv4,
+		SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+		DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 2},
+	}
+	ip4 := layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    srcIP,
+		DstIP:    dstIP,
+	}
+	udp := layers.UDP{SrcPort: 12345, DstPort: 80}
+	udp.SetNetworkLayerForChecksum(&ip4)
+	stateful := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
+
+	result, err := h.HandlePackets(stateful)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 1, "state in the replacement map must let the packet pass")
+	require.Empty(t, result.Drop)
+	requireModuleCounterPackets(t, h, aclCounterPath("port0", "acl0"), "acl_action_check_pass", 1)
 }

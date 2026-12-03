@@ -11,13 +11,17 @@ import (
 	"runtime"
 
 	"github.com/yanet-platform/xnetip"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
-// MaxDeviceNameLen includes the terminating NUL in the C filter device name
-// buffer.
-const MaxDeviceNameLen = C.ACL_DEVICE_NAME_LEN
+// The device name bound carries the size of the C buffer: a bound that
+// differs indexes outside the array and fails the build.
+func _() {
+	var bounds [1]struct{}
+	_ = bounds[filter.MaxDeviceNameLen-C.ACL_DEVICE_NAME_LEN]
+}
 
-func (m *Device) build() C.struct_filter_device {
+func buildDevice(m *filter.Device) C.struct_filter_device {
 	var name [C.ACL_DEVICE_NAME_LEN]C.char
 
 	for idx := 0; idx < len(m.Name) && idx < len(name)-1; idx++ {
@@ -30,7 +34,7 @@ func (m *Device) build() C.struct_filter_device {
 	}
 }
 
-func (m Devices) cBuild(pinner *runtime.Pinner) *C.struct_filter_devices {
+func cBuildDevices(m filter.Devices, pinner *runtime.Pinner) *C.struct_filter_devices {
 	if len(m) == 0 {
 		return &C.struct_filter_devices{
 			items: nil,
@@ -40,7 +44,7 @@ func (m Devices) cBuild(pinner *runtime.Pinner) *C.struct_filter_devices {
 
 	cDevices := make([]C.struct_filter_device, len(m))
 	for idx, item := range m {
-		cDevices[idx] = item.build()
+		cDevices[idx] = buildDevice(&item)
 	}
 
 	pinner.Pin(&cDevices[0])
@@ -120,14 +124,14 @@ func cBuildNet6s(m []xnetip.BiContiguous, pinner *runtime.Pinner) *C.struct_filt
 	}
 }
 
-func (m *PortRange) build() C.struct_filter_port_range {
+func buildPortRange(m *filter.PortRange) C.struct_filter_port_range {
 	return C.struct_filter_port_range{
 		from: C.uint16_t(m.From),
 		to:   C.uint16_t(m.To),
 	}
 }
 
-func (m PortRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_port_ranges {
+func cBuildPortRanges(m filter.PortRanges, pinner *runtime.Pinner) *C.struct_filter_port_ranges {
 	if len(m) == 0 {
 		return &C.struct_filter_port_ranges{
 			items: nil,
@@ -137,7 +141,7 @@ func (m PortRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_port_ranges 
 
 	cPortRanges := make([]C.struct_filter_port_range, len(m))
 	for idx, item := range m {
-		cPortRanges[idx] = item.build()
+		cPortRanges[idx] = buildPortRange(&item)
 	}
 
 	pinner.Pin(&cPortRanges[0])
@@ -147,14 +151,14 @@ func (m PortRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_port_ranges 
 	}
 }
 
-func (m *ProtoRange) build() C.struct_filter_proto_range {
+func buildProtoRange(m *filter.ProtoRange) C.struct_filter_proto_range {
 	return C.struct_filter_proto_range{
 		from: C.uint16_t(m.From),
 		to:   C.uint16_t(m.To),
 	}
 }
 
-func (m ProtoRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_proto_ranges {
+func cBuildProtoRanges(m filter.ProtoRanges, pinner *runtime.Pinner) *C.struct_filter_proto_ranges {
 	if len(m) == 0 {
 		return &C.struct_filter_proto_ranges{
 			items: nil,
@@ -164,7 +168,7 @@ func (m ProtoRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_proto_range
 
 	cProtoRanges := make([]C.struct_filter_proto_range, len(m))
 	for idx, item := range m {
-		cProtoRanges[idx] = item.build()
+		cProtoRanges[idx] = buildProtoRange(&item)
 	}
 
 	pinner.Pin(&cProtoRanges[0])
@@ -174,14 +178,14 @@ func (m ProtoRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_proto_range
 	}
 }
 
-func (m *VlanRange) build() C.struct_filter_vlan_range {
+func buildVlanRange(m *filter.VlanRange) C.struct_filter_vlan_range {
 	return C.struct_filter_vlan_range{
 		from: C.uint16_t(m.From),
 		to:   C.uint16_t(m.To),
 	}
 }
 
-func (m VlanRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_vlan_ranges {
+func cBuildVlanRanges(m filter.VlanRanges, pinner *runtime.Pinner) *C.struct_filter_vlan_ranges {
 	if len(m) == 0 {
 		return &C.struct_filter_vlan_ranges{
 			items: nil,
@@ -191,7 +195,7 @@ func (m VlanRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_vlan_ranges 
 
 	cVlanRanges := make([]C.struct_filter_vlan_range, len(m))
 	for idx, item := range m {
-		cVlanRanges[idx] = item.build()
+		cVlanRanges[idx] = buildVlanRange(&item)
 	}
 
 	pinner.Pin(&cVlanRanges[0])
@@ -201,9 +205,10 @@ func (m VlanRanges) cBuild(pinner *runtime.Pinner) *C.struct_filter_vlan_ranges 
 	}
 }
 
-// cBuildLineRanges widens the VLAN ranges into the derived line
+// cBuildVlanLineRanges widens the VLAN ranges into the derived line
 // interval view the classification library consumes.
-func (m VlanRanges) cBuildLineRanges(
+func cBuildVlanLineRanges(
+	m filter.VlanRanges,
 	pinner *runtime.Pinner,
 ) *C.struct_classify_line_ranges {
 	if len(m) == 0 {

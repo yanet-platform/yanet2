@@ -29,7 +29,7 @@ struct route_module_config {
 	// Where the table sits among the module's object links.
 	uint64_t fib_link_idx;
 
-	// Module-level counters, registered by route_module_config_new
+	// Module-level counters, registered when the module is built.
 	struct route_family_counter_ids counters_v4;
 	struct route_family_counter_ids counters_v6;
 

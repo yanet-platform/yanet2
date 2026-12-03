@@ -607,9 +607,8 @@ l3b_instance_profile_attach_pool(
 		profile->block_table,
 		blocks,
 		profile->blocks,
-		(struct l3b_layout_extent){
-			profile->claim_table, end - profile->claim_table
-		}
+		(struct l3b_layout_extent){profile->claim_table,
+					   end - profile->claim_table}
 	);
 }
 

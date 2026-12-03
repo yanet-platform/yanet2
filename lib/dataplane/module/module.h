@@ -52,7 +52,15 @@
 // device-entry deadline scheduler.
 // 51: struct device_ectx gained the config_gen_ectx offset/absolute pair,
 // so device handlers reach the executing entry they may arm.
-#define YANET_MODULE_ABI_VERSION 52
+// 53: struct spinlock widened from a byte to a 32-bit word, which
+// widens every block allocator's lock and moves cp_config's agent lock.
+// 54: the Rust SDK mutex's lock widened from a byte to a 32-bit word,
+// which moves the value of every mutex in a plugin's configuration.
+// 55: the route-mpls configuration carries per-family destination
+// classifiers with rule maps in place of its filters.
+// 56: the unrdup configuration carries per-family endpoint classifiers in
+// place of its filters.
+#define YANET_MODULE_ABI_VERSION 56
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

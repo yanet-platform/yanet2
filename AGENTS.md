@@ -19,7 +19,7 @@ make test | make test-asan | make test-tsan        # Go + meson tests
 make test-functional                               # QEMU VM suite
 meson test -C build <name>; make build && go test -count=1 ./modules/route/...
 make proto-lint | make lint-go | make lint/clang-syntax | make lint-commit
-make proto-go                                      # *.pb.go, needed before go lint locally
+make proto-go | make native-layout                 # *.pb.go | Go shm views; both before go lint
 make gate                                          # CI checks for the layers changed since origin/main; prints failures only
 make hooks                                         # install git hooks (once per clone)
 make fuzz [MODULE=<name>]
@@ -40,44 +40,42 @@ make fuzz [MODULE=<name>]
 
 - `lab/` — local QEMU lab library; `cmd/yanet-lab/` — developer-only lab CLI (not packaged); `tests/functional/framework/` — QEMU harness shared by functional tests and the lab (imports `testing`).
 
-### Module layout (canonical — decap, dscp, forward, route as reference)
+### Module layout (canonical — forward, unrdup, dscp as reference)
 
 ```
 modules/<name>/
-  api/           C library for control-plane FFI (controlplane.c/h)
-  bindings/go/   CGO wrapper consumed by controlplane
-  controlplane/  <name>pb/ protos, mod.go (BuiltInModule, New(opts)), backend.go (shm write path), service.go (+_test), cfg.go
+  controlplane/  <name>pb/ protos, <name>shm/ (native cgo-free builder), mod.go (BuiltInModule, New(opts)), backend.go (publish path), service.go (+_test), cfg.go
   dataplane/     config.h (shm config struct), dataplane.c/h (entry; hot paths are static inline in headers)
   cli/           Rust crate (build.rs runs ync-build)
   tests/  fuzzing/  [internal/]
 ```
 
-Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy shape: `pdump` (CGO in `controlplane/ffi.go`, no `bindings/`); `fwstate` partially migrated. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
+Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy cgo shape (`api/` C library, `bindings/go/` wrapper): modules not yet native. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
-Shared-memory pattern: `ffi.SharedMemory` → `shm.AgentAttach(name, instanceIdx, size)` → write the C config through FFI (`<name>_module_config_update()`) with Go memory pinned by `runtime.Pinner` → the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range on the Go side.
+Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Legacy cgo modules write through their C api via `ffi.SharedMemory`, Go memory pinned by `runtime.Pinner`. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
 
 Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
 
 ## Conventions
 
-Language rules: `.agents/conventions/{go,rust,c,ts}.md` — read the one for the language you touch (Claude Code loads them by path via `.claude/rules/`). Comments (all languages): `.agents/conventions/comments.md`. Tests (all languages): `.agents/conventions/tests.md`.
+Language rules: `.agents/conventions/{go,rust,c,ts}.md` — read the one for your language (Claude Code loads them via `.claude/rules/`); all languages: `comments.md`, `tests.md` there.
 
 - After native changes run `meson compile -C build` before direct Go commands; `go test` needs the cache-line and sanitizer CGO flags that `make test`/`make test-asan` supply. Shm layout or `YANET_MODULE_ABI_VERSION` changes need rebuilt standalone CGO binaries and coordinated restarts; stop attached processes before removing stale `/dev/hugepages/yanet*`.
 - Skills live in `.agents/skills/<name>/` (symlinked from `.claude/skills/`). Hooks in `.agents/hooks/` (`.claude/settings.json`, `.codex/hooks.json`; Codex needs `/hooks` trust) format edited files and refuse writes on `main`, whole-tree `git add`, `--no-verify`, `git stash` and git commands that discard changes.
-- Test invariants, not CLI prose (ASCII-only paths and canonical MAC/hex are contracts). Dataplane-module behavior must use and extend `dataplane_ut`; see `.agents/conventions/tests.md`.
+- Test invariants, not CLI prose (ASCII-only paths and canonical MAC/hex are contracts). Dataplane-module behavior must use and extend `dataplane_ut` (native tests: `nativetest`); see `tests.md`.
 - Race tests need targeted `-run` repetition (~10–20 runs).
 - `modules/*/tests/vm` exit code 127/3 means binaries are not staged, not a product defect.
 - Benchmarks exercise the claimed path; `for b.Loop()` suppresses inlining — check allocations with `-gcflags=-m`.
 
 ## Worktrees
 
-Use linked worktrees at `.claude/worktrees/` (Claude Code) or `.agent-state/worktrees/` (Codex), on task branches from confirmed `origin/main`. Confirm root and branch first. Keep primary on `main`; write only ignored trees there, by absolute path. Gates using `build/` need their own build and initialized submodules; cargo/npm/lint-only gates may link primary `build/` and `*.pb.go`.
+Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees/` (Codex), from confirmed `origin/main`. Explicit user requests permit a task branch in the current checkout instead. Confirm root/branch; preserve existing changes. Otherwise keep primary on `main`, writing only ignored absolute paths there. Never edit tracked files on `main`. Go/build gates need their own configured `build/` and initialized submodules; only cargo/npm gates may link primary `build/` and `*.pb.go`.
 
 ## Commits & PRs
 
-- Write every PR review comment in English only, including inline comments, summaries, and replies. Do not mix languages.
+- PR review comments (inline, summaries, replies): English only, never mixed.
 - Never `git commit`/`--amend` unless the request asks for it; never `stash`/`checkout`/`reset`/`restore` to A/B a pre-existing state — read `git show HEAD:<path>` instead.
-- Subject: `feat|fix|refactor|perf|chore|docs|test|build|ci|style(<scope>)[!]: brief` — scope mandatory (lowercase, comma-separated), brief lowercase, no trailing period, no code-level detail. Enforced by the `commit-msg` hook and the Commit Lint CI job.
+- Subject: `feat|fix|refactor|perf|chore|docs|test|build|ci|style(<scope>)[!]: brief` — scope mandatory (lowercase, comma-separated), brief lowercase, no trailing period, no code-level detail. Enforced by the `commit-msg` hook and CI.
 - No `Co-Authored-By` / `Generated with` footers.
 - PR title = commit subject format. Body: bullets starting with a capital and ending with a period, `Closes #<n>.` when applicable, no `## Summary` header, no test-plan section.
 - GitHub via `gh`: reads freely, writes (PRs, comments, issues) only when the task asks.

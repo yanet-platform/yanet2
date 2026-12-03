@@ -650,6 +650,8 @@ cp_config_update_functions(
 				"failed to upsert function '%s'",
 				new_cp_function->name
 			);
+			cp_function_fini(new_cp_function);
+			cp_function_free(new_cp_function);
 			goto error_free;
 		}
 	}
@@ -811,6 +813,8 @@ cp_config_update_pipelines(
 				"failed to upsert pipeline '%s'",
 				new_cp_pipeline->name
 			);
+			cp_pipeline_fini(new_cp_pipeline);
+			cp_pipeline_free(new_cp_pipeline);
 			goto error_free;
 		}
 	}
@@ -1107,12 +1111,20 @@ cp_config_delete_device(
 	const char *name,
 	yanet_error **err
 ) {
+	// A topology device is stored under its port's name cut to the device
+	// name field, as a delete resolves the name it is given: both are
+	// matched cut.
+	char key[CP_DEVICE_NAME_LEN];
+	strtcpy(key, name, sizeof(key));
+
 	// Reject deletion of predefined topology devices.
 	for (uint64_t idx = 0; idx < dp_config->dp_topology.device_count;
 	     ++idx) {
 		struct dp_port *port =
 			&ADDR_OF(&dp_config->dp_topology.devices)[idx];
-		if (strncmp(port->device_name, name, CP_DEVICE_NAME_LEN) == 0) {
+		char port_name[CP_DEVICE_NAME_LEN];
+		strtcpy(port_name, port->device_name, sizeof(port_name));
+		if (strncmp(port_name, key, CP_DEVICE_NAME_LEN) == 0) {
 			yanet_error_add_kind(
 				err,
 				YANET_ERROR_FAILED_PRECONDITION,
@@ -1324,23 +1336,94 @@ cp_config_delete_object(
 	const char *object_name,
 	yanet_error **err
 ) {
+	const char *const object_names[] = {object_name};
+	return cp_config_delete_objects(
+		dp_config, cp_config, object_type, 1, object_names, err
+	);
+}
+
+// Orders pointers to object names by the bytes a name field keeps of them.
+static int
+object_name_compare(const void *left, const void *right) {
+	return strncmp(
+		*(const char *const *)left,
+		*(const char *const *)right,
+		CP_OBJECT_NAME_LEN - 1
+	);
+}
+
+int
+cp_config_delete_objects(
+	struct dp_config *dp_config,
+	struct cp_config *cp_config,
+	const char *object_type,
+	uint64_t name_count,
+	const char *const object_names[],
+	yanet_error **err
+) {
+	if (name_count == 0) {
+		return 0;
+	}
+
+	// The names sorted as their fields keep them, so a repeat sits next
+	// to its first and a link finds its name by a binary search. One name
+	// is sorted as it is given, so a single delete allocates nothing.
+	const char **copy = NULL;
+	const char *const *sorted = object_names;
+	if (name_count > 1) {
+		copy = calloc(name_count, sizeof(*copy));
+		if (copy == NULL) {
+			yanet_error_add(
+				err, "failed to allocate the deleted names"
+			);
+			return -1;
+		}
+		memcpy(copy, object_names, name_count * sizeof(*copy));
+		qsort(copy, name_count, sizeof(*copy), object_name_compare);
+		sorted = copy;
+	}
+
 	cp_config_lock(cp_config);
+
+	for (uint64_t idx = 1; idx < name_count; ++idx) {
+		if (!object_name_compare(&sorted[idx - 1], &sorted[idx])) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_FAILED_PRECONDITION,
+				"object '%s:%s' appears more than once in one "
+				"delete",
+				object_type,
+				sorted[idx]
+			);
+			goto error_unlock;
+		}
+	}
 
 	struct cp_config_gen *old_config_gen = cp_config_current_gen(cp_config);
 
-	uint64_t index;
-	if (cp_config_gen_lookup_object_index(
-		    old_config_gen, object_type, object_name, &index
-	    )) {
-		yanet_error_add_kind(
-			err,
-			YANET_ERROR_NOT_FOUND,
-			"object '%s:%s' not found",
-			object_type,
-			object_name
-		);
-		goto error_unlock;
+	for (uint64_t idx = 0; idx < name_count; ++idx) {
+		uint64_t index;
+		if (cp_config_gen_lookup_object_index(
+			    old_config_gen,
+			    object_type,
+			    object_names[idx],
+			    &index
+		    )) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_NOT_FOUND,
+				"object '%s:%s' not found",
+				object_type,
+				object_names[idx]
+			);
+			goto error_unlock;
+		}
 	}
+
+	// A link stores the type cut to its field, so the scan below matches
+	// it cut the same way.
+	char type[CP_OBJECT_TYPE_LEN];
+	strtcpy(type, object_type, sizeof(type));
 
 	// Refuse to delete an object a module of the published generation
 	// still links: with the object gone, the per-worker
@@ -1360,23 +1443,26 @@ cp_config_delete_object(
 			ADDR_OF(&module->objects);
 		for (uint64_t link_idx = 0; link_idx < module->object_count;
 		     ++link_idx) {
-			if (!strncmp(
-				    linked_objects[link_idx].type,
-				    object_type,
-				    CP_OBJECT_TYPE_LEN
-			    ) &&
-			    !strncmp(
-				    linked_objects[link_idx].name,
-				    object_name,
-				    CP_OBJECT_NAME_LEN
-			    )) {
+			if (strncmp(linked_objects[link_idx].type,
+				    type,
+				    CP_OBJECT_TYPE_LEN)) {
+				continue;
+			}
+			const char *linked = linked_objects[link_idx].name;
+			const char *const *found =
+				bsearch(&linked,
+					sorted,
+					name_count,
+					sizeof(*sorted),
+					object_name_compare);
+			if (found != NULL) {
 				yanet_error_add_kind(
 					err,
 					YANET_ERROR_BUSY,
 					"object '%s:%s' is linked by module "
 					"'%s:%s'",
 					object_type,
-					object_name,
+					*found,
 					module->type,
 					module->name
 				);
@@ -1391,17 +1477,22 @@ cp_config_delete_object(
 		goto error_unlock;
 	}
 
-	if (cp_object_registry_delete(
-		    &new_config_gen->object_registry, object_type, object_name
-	    )) {
-		yanet_error_add(err, "failed to delete object");
-		goto error_free;
+	for (uint64_t idx = 0; idx < name_count; ++idx) {
+		if (cp_object_registry_delete(
+			    &new_config_gen->object_registry,
+			    object_type,
+			    object_names[idx]
+		    )) {
+			yanet_error_add(err, "failed to delete object");
+			goto error_free;
+		}
 	}
 
 	if (cp_config_gen_install(dp_config, cp_config, new_config_gen, err)) {
 		goto error_free;
 	}
 	cp_config_unlock(cp_config);
+	free(copy);
 
 	return 0;
 
@@ -1414,6 +1505,7 @@ error_unlock:
 	cp_config_reclaim_unused_agents_locked(cp_config);
 	spinlock_unlock(&cp_config->agent_lock);
 	cp_config_unlock(cp_config);
+	free(copy);
 	return -1;
 }
 

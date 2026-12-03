@@ -5,8 +5,8 @@ package l3bpb
 // These bodies are not part of the v2 proto: the format fixes them, and the CLI
 // declares its own copy. The functions below are the publisher side of that
 // contract, so the bytes a page carries are written here instead of being
-// spelled out again in every test. No production call site uses them yet; the
-// page publisher that will spend these bytes is a separate change.
+// spelled out again in every test. Create and state-update paths also use these
+// encoders; the page publisher is a separate change.
 //
 // A body is canonical: fields ascend by number, a scalar without presence that
 // equals its proto3 default is absent, a map-like collection is ordered by its

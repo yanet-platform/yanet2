@@ -1,6 +1,8 @@
 package plain
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -16,6 +18,12 @@ func WithLog(log *zap.Logger) Option {
 	return modulebase.WithLog(log)
 }
 
+// WithReadyDeadline bounds the plain device's wait for the dataplane's
+// instances when it attaches.
+func WithReadyDeadline(deadline time.Time) Option {
+	return modulebase.WithReadyDeadline(deadline)
+}
+
 // DevicePlainDevice is a control-plane component responsible for plain devices
 type DevicePlainDevice struct {
 	*modulebase.Base
@@ -26,12 +34,12 @@ type DevicePlainDevice struct {
 
 // NewDevicePlainDevice creates a new DevicePlain device instance
 func NewDevicePlainDevice(cfg *Config, options ...Option) (*DevicePlainDevice, error) {
-	base, err := modulebase.NewBase(cfg.AttachConfig, "plain", cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, deviceType, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
 
-	service := NewDevicePlainService(NewBackend(base.Agent()))
+	service := NewDevicePlainService(NewBackend(base.NativeAgent()))
 	base.AddService(plainpb.DevicePlainService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		plainpb.RegisterDevicePlainServiceServer(server, service)
 	})
@@ -41,7 +49,7 @@ func NewDevicePlainDevice(cfg *Config, options ...Option) (*DevicePlainDevice, e
 
 // DeviceType returns the registry type of the devices this module owns.
 func (m *DevicePlainDevice) DeviceType() string {
-	return "plain"
+	return deviceType
 }
 
 // Dataplane returns the shared-memory path and instance this module's

@@ -13,9 +13,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -104,29 +106,29 @@ func stressUpdateRequest(tb testing.TB, version stressVersion) *routepb.UpdateFI
 	}
 }
 
-// unwireRouteInput clears the device's pipeline bindings, then deletes
-// the stress and dummy pipelines and the stress function, leaving the
-// route config unreferenced by any live chain so DeleteConfig can delete
-// it, a module a chain still names refuses to delete. Returns the device
-// handles the caller owns from then on.
-func unwireRouteInput(tb testing.TB, agent *ffi.Agent, deviceName string) []*cplain.DeviceConfig {
+// unwireRouteInput undoes wirePipeline: it clears the device's pipeline
+// bindings, then deletes the config's and the dummy pipelines and the
+// config's function, leaving the route config unreferenced by any live
+// chain so DeleteConfig can delete it, a module a chain still names
+// refuses to delete. Returns the device handles the caller owns from then
+// on.
+func unwireRouteInput(tb testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent, deviceName, configName string) []*layout.CpDevice {
 	tb.Helper()
 
-	devices, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{Name: deviceName}})
-	require.NoError(tb, err)
-	require.NoError(tb, agent.DeletePipeline(stressConfigName))
+	devices := harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{Name: deviceName})
+	require.NoError(tb, agent.DeletePipeline(configName))
 	require.NoError(tb, agent.DeletePipeline("dummy"))
-	require.NoError(tb, agent.DeleteFunction(stressConfigName))
+	require.NoError(tb, agent.DeleteFunction(configName))
 	return devices
 }
 
 // freeSuperseded frees every device handle whose config a later publish
 // replaced and keeps the rest, the one still published refusing as it
 // should.
-func freeSuperseded(handles []*cplain.DeviceConfig) []*cplain.DeviceConfig {
+func freeSuperseded(handles []*layout.CpDevice) []*layout.CpDevice {
 	kept := handles[:0]
 	for _, handle := range handles {
-		if err := handle.Free(); errors.Is(err, ffi.ErrStillReferenced) {
+		if err := cpconfig.FreePlainDevice(handle); errors.Is(err, cpconfig.ErrStillReferenced) {
 			kept = append(kept, handle)
 		}
 	}
@@ -162,11 +164,11 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	// a teardown, the device config with its bindings cleared, so the
 	// baseline is what a full cycle returns the arena to. Device handles
 	// are kept and freed once a later publish supersedes them.
-	var devices []*cplain.DeviceConfig
+	var devices []*layout.CpDevice
 	_, err := service.UpdateFIB(ctx, stressUpdateRequest(t, versions[0]))
 	require.NoError(t, err)
-	devices = append(devices, wirePipeline(t, agent, "port0", stressConfigName)...)
-	devices = append(devices, unwireRouteInput(t, agent, "port0")...)
+	devices = append(devices, wirePipeline(t, h, agent, "port0", stressConfigName)...)
+	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
 	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
 	require.NoError(t, err)
 	service.ReclaimDeferred()
@@ -176,7 +178,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	_, err = service.UpdateFIB(ctx, stressUpdateRequest(t, versions[0]))
 	require.NoError(t, err)
 
-	devices = append(devices, wirePipeline(t, agent, "port0", stressConfigName)...)
+	devices = append(devices, wirePipeline(t, h, agent, "port0", stressConfigName)...)
 
 	stop := make(chan struct{})
 	var writers sync.WaitGroup
@@ -306,7 +308,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.Positive(t, wholeReads.Load(), "no ShowFIB read came back whole, the torn-read check ran on nothing")
 	require.Positive(t, forwarded.Load(), "no packet was forwarded during the run")
 
-	devices = append(devices, unwireRouteInput(t, agent, "port0")...)
+	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
 
 	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
 	if err != nil {

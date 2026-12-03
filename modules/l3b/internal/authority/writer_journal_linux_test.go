@@ -1,306 +1,359 @@
 package authority_test
 
 import (
-	authority "github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
+	"bufio"
+	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
 )
 
-// ref names one exact record.
-func ref(location, identity uint64) authority.AllocationRef {
-	return authority.AllocationRef{Location: location, Identity: identity}
-}
-
-// journalRequest returns one complete reservation request.
-func journalRequest(operation uint64) authority.JournalRequest {
-	return authority.JournalRequest{
-		Operation:   operation,
-		Publisher:   21,
-		Cohort:      5,
-		RequestKind: 3,
-		Target:      33,
-		Predecessor: ref(512, 9),
-		Candidate:   ref(1024, 17),
-		Reserved:    []authority.AllocationRef{ref(1024, 17), ref(1088, 18)},
-		Dependency:  []authority.AllocationRef{ref(512, 9), ref(576, 10)},
+// Test_InstanceParticipant_JournalChain verifies the journal on a real mapped
+// writer: the reservation is recorded, one operation owns one slot, and every
+// transition that a later phase allows is refused until its own evidence is
+// sealed in the mapping.
+//
+// The chain stops at SEALED here on purpose. Sealing requires the sealed
+// candidate snapshot and the D1 receipt in block 11, and this slice has no
+// writer for either: block 11 is provisioned but not claimed and sealed by a
+// control-plane path. The test records the refusals and the unchanged phase
+// instead of fabricating a candidate or a receipt.
+func Test_InstanceParticipant_JournalChain(t *testing.T) {
+	const childMarker = "l3b-journal-chain-child"
+	capacity := authority.Block12Capacity{
+		Permits:           8,
+		MutationSlots:     4,
+		TargetHeads:       4,
+		HealthAssignments: 2,
+		HealthStreams:     1,
+		HealthCheckers:    2,
+		HealthOutcomes:    2,
+		HealthObligations: 1,
 	}
-}
-
-// appendJournal reserves one operation and returns its record.
-func appendJournal(t *testing.T, arena *authority.WriterArena, request authority.JournalRequest) *authority.Mutation {
-	t.Helper()
-	index, err := arena.JournalAppend(request)
-	require.NoError(t, err)
-	record, err := arena.MutationSlot(index)
+	receipts := authority.Block11Capacity{MutationSlots: 4, EpochRecoveries: 1}
+	profile, err := authority.NewPublisherV2Profile(21, 1, 1, 1, receipts, capacity)
 	require.NoError(t, err)
 
-	return record
-}
+	if os.Args[len(os.Args)-1] == childMarker {
+		incarnation, err := authority.ParticipantIncarnation()
+		require.NoError(t, err)
+		backing, err := authority.ReceiveBacking(3)
+		require.NoError(t, err)
+		participant, err := authority.AttachParticipant(backing, profile)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, participant.Close()) })
+		require.NoError(t, backing.Close())
+		require.NoError(t, participant.Enter(authority.PublisherV2ControlplaneSlot, 1, incarnation))
+		require.NoError(t, participant.PinBlock11Capacity(receipts))
+		// The capacity is a property of the launch: the same value is accepted
+		// again, another value is refused so a receipt cell cannot be re-addressed.
+		require.NoError(t, participant.PinBlock11Capacity(receipts))
+		require.ErrorIs(t, participant.PinBlock11Capacity(authority.Block11Capacity{
+			MutationSlots: receipts.MutationSlots + 1, EpochRecoveries: 1,
+		}), authority.ErrJournalRefused)
+		require.NoError(t, participant.BindWriterDomain(1, capacity))
+		require.NoError(t, participant.AdmitWriter(1))
+		// The receipt arrays live in the block-11 arena, so it is claimed and
+		// sealed before any cell exists.
+		require.NoError(t, participant.ClaimReceiptArena(1))
 
-// TestWriterArena_Journal verifies that every required field is recorded and
-// that the phase edges are the explicit ones.
-func TestWriterArena_Journal(t *testing.T) {
-	arena := writerArena(t, 2, 2)
-	request := journalRequest(101)
-	record := appendJournal(t, arena, request)
+		predecessor := authority.AllocationRef{Location: 0x1000, Identity: 0x11}
+		candidate := authority.AllocationRef{Location: 0x2000, Identity: 0x21}
+		manifest := authority.AllocationRef{Location: 0x3000, Identity: 0x31}
+		receipt := authority.AllocationRef{Location: 0x5000, Identity: 0x51}
+		outcome := authority.AllocationRef{Location: 0x6000, Identity: 0x61}
+		request := authority.JournalRequest{
+			Operation:   100,
+			Publisher:   incarnation,
+			Epoch:       1,
+			RequestKind: 2,
+			Target:      0x7777,
+			Predecessor: predecessor,
+			Candidate:   candidate,
+			Reserved:    []authority.AllocationRef{{Location: 0x8000, Identity: 0x81}},
+			Dependency:  []authority.AllocationRef{{Location: 0x9000, Identity: 0x91}},
+		}
 
-	require.Equal(t, uint64(101), record.Operation())
-	require.Equal(t, uint64(1), record.State())
+		// A reservation from another participant or epoch is refused before
+		// anything is appended.
+		mismatched := request
+		mismatched.Publisher = incarnation + 1
+		_, err = participant.JournalAppend(1, mismatched)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
+		mismatched = request
+		mismatched.Epoch = 2
+		_, err = participant.JournalAppend(1, mismatched)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
 
-	snapshot := record.Snapshot()
-	require.Equal(t, uint64(0), snapshot.Sequence)
-	require.Equal(t, request.Publisher, snapshot.Publisher)
-	require.Equal(t, request.Cohort, snapshot.Cohort)
-	require.Equal(t, request.RequestKind, snapshot.RequestKind)
-	require.Equal(t, request.Target, snapshot.Target)
-	require.Equal(t, request.Predecessor, snapshot.Predecessor)
-	require.Equal(t, request.Candidate, snapshot.Candidate)
-	require.Equal(t, request.Reserved, snapshot.Reserved)
-	require.Equal(t, request.Dependency, snapshot.Dependency)
-	require.Equal(t, uint64(0), snapshot.AcceptedResultKind)
-	require.Zero(t, snapshot.D1Receipt)
-	require.Zero(t, snapshot.CPDropReceipt)
+		index, err := participant.JournalAppend(1, request)
+		require.NoError(t, err)
+		require.Equal(t, uint64(0), index)
+		record, err := participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), record.Operation)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, incarnation, record.Publisher)
+		require.Equal(t, uint64(1), record.Epoch)
+		require.Equal(t, request.RequestKind, record.RequestKind)
+		require.Equal(t, request.Target, record.Target)
+		require.Equal(t, predecessor, record.Predecessor)
+		require.Equal(t, candidate, record.Candidate)
+		require.Equal(t, request.Reserved, record.Reserved)
+		require.Equal(t, request.Dependency, record.Dependency)
 
-	second := appendJournal(t, arena, journalRequest(102))
-	require.Equal(t, uint64(1), second.Snapshot().Sequence)
+		// One operation, one slot.
+		_, err = participant.JournalAppend(1, request)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
 
-	// A full journal keeps its live records: the next operation is refused.
-	_, err := arena.JournalAppend(journalRequest(103))
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+		// The manifest cannot be sealed before the candidate snapshot is sealed
+		// in the mapping: the record may not name an inventory that is not there.
+		require.ErrorIs(t, participant.JournalSealManifest(1, index, request.Operation, manifest),
+			authority.ErrJournalRefused)
+		require.ErrorIs(t, participant.JournalSealManifest(1, index, request.Operation+1, manifest),
+			authority.ErrJournalRefused)
+		record, err = participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, authority.AllocationRef{}, record.Manifest)
 
-	// The fixed order. Acceptance has its own primitive and is not reachable
-	// from the seal steps.
-	require.True(t, record.Seal())
-	require.True(t, record.Seal(), "a repeated seal is idempotent")
-	require.False(t, record.Accept(), "acceptance needs D1 adoption")
+		// D1 cannot be adopted before the manifest is sealed, whatever receipt
+		// the caller names.
+		adoption := authority.D1Adoption{
+			Receipt: receipt,
+			Cohort:  authority.AllocationRef{Location: 0xa000, Identity: 0xa1},
+			Index:   0,
+		}
+		require.ErrorIs(t, participant.JournalAdoptD1(1, index, request.Operation, adoption),
+			authority.ErrJournalRefused)
+		other := adoption
+		other.Receipt = authority.AllocationRef{Location: 0xb000, Identity: 0xb1}
+		require.ErrorIs(t, participant.JournalAdoptD1(1, index, request.Operation, other),
+			authority.ErrJournalRefused)
+		other = adoption
+		other.Cohort = authority.AllocationRef{Location: 0xc000, Identity: 0xc1}
+		require.ErrorIs(t, participant.JournalAdoptD1(1, index, request.Operation, other),
+			authority.ErrJournalRefused)
+		record, err = participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, authority.AllocationRef{}, record.D1Receipt)
 
-	receipt := ref(2048, 41)
-	require.True(t, record.AdoptD1(receipt))
-	require.True(t, record.AdoptD1(receipt), "a repeated adoption is idempotent")
-	require.False(t, record.AdoptD1(ref(2112, 42)), "another receipt is refused")
-	require.False(t, record.Seal(), "the seal phase cannot go backwards")
+		// Acceptance and a drop are both refused while the record never reached
+		// them, and neither writes a phase or an accepted result.
+		require.ErrorIs(t, participant.JournalAcceptMutation(1, index, request.Operation,
+			[]byte("normalized request"), authority.MutationToken{
+				Epoch: 1, Identity: 0x2100,
+			}, nil), authority.ErrJournalRefused)
+		require.ErrorIs(t, participant.JournalAcceptMutation(1, index, request.Operation,
+			[]byte("normalized request"), authority.MutationToken{}, nil), authority.ErrJournalRefused)
+		record, err = participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, authority.MutationToken{}, record.Accepted)
 
-	require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-	require.True(t, record.Accept())
-	require.Equal(t, uint64(4), record.State())
-	require.True(t, record.Accept(), "a repeated acceptance is idempotent")
+		require.ErrorIs(t, participant.JournalRecordCPDrop(1, index, request.Operation, authority.CPDrop{
+			Receipt: outcome,
+			Index:   0,
+		}), authority.ErrJournalRefused)
+		record, err = participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, authority.AllocationRef{}, record.OutcomeReceipt)
 
-	snapshot = record.Snapshot()
-	require.Equal(t, request.Candidate, snapshot.AcceptedResult)
-	require.Equal(t, uint64(1), snapshot.AcceptedResultKind)
-	root, err := arena.AcceptedRoot()
-	require.NoError(t, err)
-	require.Equal(t, request.Candidate, root)
+		// D2 is resolved only for an accepted operation: before acceptance the
+		// sealed result does not exist, and nothing is guessed in its place.
+		// Reading it twice is the same refusal, and the record is untouched:
+		// the read never writes a phase, an accepted result or a receipt.
+		_, err = participant.JournalResolveD2(1, index, request.Operation)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
+		_, err = participant.JournalResolveD2(1, index, request.Operation)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
+		record, err = participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
+		require.Equal(t, authority.MutationToken{}, record.Accepted)
+		require.Equal(t, authority.AllocationRef{}, record.Manifest)
+		require.Equal(t, authority.AllocationRef{}, record.D1Receipt)
 
-	// An accepted operation cannot be abandoned.
-	require.False(t, record.Abandon())
+		// The receipt cells of a slot can be prepared before any manifest or
+		// snapshot exists: each claim takes one identity from the instance
+		// high-water mark, and a cell is claimed once.
+		for kind := authority.ReceiptD1; kind <= authority.ReceiptOutcome; kind++ {
+			cell, err := participant.ClaimReceiptCell(1, index, request.Operation, kind)
+			require.NoError(t, err)
+			require.NotZero(t, cell.Identity)
+			require.NotZero(t, cell.Location, "the cell names its offset")
+			_, err = participant.ClaimReceiptCell(1, index, request.Operation, kind)
+			require.ErrorIs(t, err, authority.ErrJournalRefused, "a cell is claimed once")
+		}
+		_, err = participant.ClaimReceiptCell(1, index, request.Operation, authority.ReceiptKind(3))
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
+		// A cell belongs to the reserved operation: another one is refused and
+		// the already claimed cell is not rewritten.
+		_, err = participant.ClaimReceiptCell(1, index, request.Operation+1, authority.ReceiptD1)
+		require.ErrorIs(t, err, authority.ErrJournalRefused)
 
-	drop := ref(3072, 61)
-	require.False(t, record.RecordCPDrop(102, drop), "another operation")
-	require.True(t, record.RecordCPDrop(101, drop))
-	require.Equal(t, uint64(5), record.State())
-	require.Equal(t, drop, record.Snapshot().CPDropReceipt)
-	require.True(t, record.RecordCPDrop(101, drop), "a repeated drop is idempotent")
-}
+		// An empty slot is empty, not corrupt.
+		_, err = participant.JournalRecord(1, 3)
+		require.ErrorIs(t, err, authority.ErrJournalEmpty)
 
-// TestWriterArena_JournalAbandon covers the crash/phase matrix of a
-// never-published operation: every pre-acceptance phase settles only with the
-// predecessor proof, and any uncertainty retains the evidence.
-func TestWriterArena_JournalAbandon(t *testing.T) {
-	phases := []struct {
-		name    string
-		advance func(t *testing.T, record *authority.Mutation)
-	}{
-		{"reserved", func(t *testing.T, record *authority.Mutation) {}},
-		{"sealed", func(t *testing.T, record *authority.Mutation) {
-			require.True(t, record.Seal())
-		}},
-		{"d1 adopted", func(t *testing.T, record *authority.Mutation) {
-			require.True(t, record.Seal())
-			require.True(t, record.AdoptD1(ref(2048, 41)))
-		}},
+		// A second operation has its own slot.
+		second := request
+		second.Operation = 101
+		secondIndex, err := participant.JournalAppend(1, second)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), secondIndex)
+
+		// After the enrollment is released the journal is not reachable at all.
+		participant.Leave()
+		_, err = participant.JournalRecord(1, index)
+		require.Error(t, err)
+
+		_, err = fmt.Fprintln(os.Stdout, "l3b journal chain recorded")
+		require.NoError(t, err)
+		return
 	}
-	for _, phase := range phases {
-		t.Run(phase.name, func(t *testing.T) {
-			arena := writerArena(t, 2, 1)
-			request := journalRequest(201)
-			record := appendJournal(t, arena, request)
-			phase.advance(t, record)
-			require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
 
-			require.True(t, record.Abandon())
-			require.Equal(t, uint64(5), record.State())
-
-			snapshot := record.Snapshot()
-			require.Equal(t, request.Predecessor, snapshot.AcceptedResult)
-			require.Equal(t, uint64(2), snapshot.AcceptedResultKind)
-			require.True(t, record.Abandon(), "abandon is idempotent")
+	owner, err := authority.NewInstanceOwner(profile)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	ready, output, err := os.Pipe()
+	require.NoError(t, err)
+	defer ready.Close()
+	defer output.Close()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	arguments := []string{executable, "-test.run=^" + t.Name() + "$", "--", childMarker}
+	process, err := owner.StartParticipant(
+		authority.PublisherV2ControlplaneSlot, executable, arguments,
+		[3]*os.File{os.Stdin, output, output},
+	)
+	if process != nil {
+		t.Cleanup(func() {
+			_ = process.Kill()
+			_, _ = process.Wait()
 		})
 	}
-
-	t.Run("wrong root", func(t *testing.T) {
-		arena := writerArena(t, 2, 1)
-		record := appendJournal(t, arena, journalRequest(202))
-		require.NoError(t, arena.SetAcceptedRoot(ref(4096, 71)))
-
-		require.False(t, record.Abandon())
-		require.Equal(t, uint64(1), record.State())
-		require.Equal(t, uint64(0), record.Snapshot().AcceptedResultKind)
-	})
-
-	t.Run("unset root", func(t *testing.T) {
-		arena := writerArena(t, 2, 1)
-		record := appendJournal(t, arena, journalRequest(203))
-
-		require.False(t, record.Abandon(), "uncertainty retains the evidence")
-		require.Equal(t, uint64(1), record.State())
-	})
-
-	t.Run("accepted", func(t *testing.T) {
-		arena := writerArena(t, 2, 1)
-		request := journalRequest(204)
-		record := appendJournal(t, arena, request)
-		require.True(t, record.Seal())
-		require.True(t, record.AdoptD1(ref(2048, 41)))
-		require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-		require.True(t, record.Accept())
-
-		require.False(t, record.Abandon())
-		require.Equal(t, uint64(4), record.State())
-	})
-}
-
-// TestWriterArena_JournalAccept verifies that acceptance runs only from
-// D1_ADOPTED and only when the accepted root is the exact predecessor.
-func TestWriterArena_JournalAccept(t *testing.T) {
-	arena := writerArena(t, 2, 3)
-	request := journalRequest(301)
-	record := appendJournal(t, arena, request)
-	require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-
-	require.False(t, record.Accept(), "RESERVED does not accept")
-	require.True(t, record.Seal())
-	require.False(t, record.Accept(), "SEALED does not accept")
-
-	require.True(t, record.AdoptD1(ref(2048, 41)))
-	require.NoError(t, arena.SetAcceptedRoot(ref(4096, 71)))
-	require.False(t, record.Accept(), "a different root refuses")
-	require.Equal(t, uint64(3), record.State())
-	root, err := arena.AcceptedRoot()
 	require.NoError(t, err)
-	require.Equal(t, ref(4096, 71), root)
-
-	require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-	require.True(t, record.Accept())
-	require.Equal(t, uint64(4), record.State())
-
-	// The next operation records the published candidate as its predecessor.
-	next := appendJournal(t, arena, authority.JournalRequest{
-		Operation:   302,
-		Publisher:   21,
-		RequestKind: 3,
-		Predecessor: request.Candidate,
-		Candidate:   ref(1536, 25),
-	})
-	require.True(t, next.Seal())
-	require.True(t, next.AdoptD1(ref(2176, 43)))
-	require.True(t, next.Accept())
-	root, err = arena.AcceptedRoot()
+	watchdog := time.AfterFunc(10*time.Second, func() { _ = process.Kill() })
+	defer watchdog.Stop()
+	require.NoError(t, output.Close())
+	marker, err := bufio.NewReader(ready).ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, ref(1536, 25), root)
-
-	// A stale predecessor is refused.
-	stale := appendJournal(t, arena, authority.JournalRequest{
-		Operation:   303,
-		Publisher:   21,
-		RequestKind: 3,
-		Predecessor: request.Predecessor,
-		Candidate:   ref(1600, 26),
-	})
-	require.True(t, stale.Seal())
-	require.True(t, stale.AdoptD1(ref(2240, 44)))
-	require.False(t, stale.Accept())
-	require.Equal(t, uint64(3), stale.State())
+	require.Equal(t, "l3b journal chain recorded\n", marker)
+	exit, err := process.Wait()
+	require.NoError(t, err)
+	require.True(t, exit.Success())
 }
 
-// TestWriterArena_JournalCPDrop verifies the exact-operation, exact-phase CP
-// drop and its idempotency.
-func TestWriterArena_JournalCPDrop(t *testing.T) {
-	arena := writerArena(t, 2, 1)
-	request := journalRequest(401)
-	record := appendJournal(t, arena, request)
-	drop := ref(3072, 61)
-
-	require.False(t, record.RecordCPDrop(401, drop), "RESERVED has not accepted")
-	require.True(t, record.Seal())
-	require.False(t, record.RecordCPDrop(401, drop), "SEALED has not accepted")
-	require.True(t, record.AdoptD1(ref(2048, 41)))
-	require.False(t, record.RecordCPDrop(401, drop), "D1_ADOPTED has not accepted")
-
-	require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-	require.True(t, record.Accept())
-
-	require.False(t, record.RecordCPDrop(402, drop), "another operation")
-	require.Equal(t, uint64(4), record.State())
-	require.Zero(t, record.Snapshot().CPDropReceipt)
-	require.False(t, record.RecordCPDrop(401, authority.AllocationRef{}), "a zero receipt")
-
-	require.True(t, record.RecordCPDrop(401, drop))
-	require.Equal(t, uint64(5), record.State())
-	require.Equal(t, drop, record.Snapshot().CPDropReceipt)
-}
-
-// TestWriterArena_JournalRefs verifies that a request is refused rather than
-// recorded partially, and that a refusal does not consume a slot.
-func TestWriterArena_JournalRefs(t *testing.T) {
-	arena := writerArena(t, 2, 1)
-
-	tooMany := journalRequest(501)
-	tooMany.Reserved = make([]authority.AllocationRef, 17)
-	for index := range tooMany.Reserved {
-		tooMany.Reserved[index] = ref(uint64(1024+index*64), uint64(17+index))
+// Test_InstanceParticipant_JournalRefusesWriteAfterClose verifies that every
+// mutating journal path is refused once the writer domain stops admitting,
+// while a read of the same record still answers and the drop path keeps its own
+// rules.
+func Test_InstanceParticipant_JournalRefusesWriteAfterClose(t *testing.T) {
+	const childMarker = "l3b-journal-closed-child"
+	capacity := authority.Block12Capacity{
+		Permits:           8,
+		MutationSlots:     4,
+		TargetHeads:       4,
+		HealthAssignments: 2,
+		HealthStreams:     1,
+		HealthCheckers:    2,
+		HealthOutcomes:    2,
+		HealthObligations: 1,
 	}
-	_, err := arena.JournalAppend(tooMany)
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+	receipts := authority.Block11Capacity{MutationSlots: 4, EpochRecoveries: 1}
+	profile, err := authority.NewPublisherV2Profile(22, 1, 1, 1, receipts, capacity)
+	require.NoError(t, err)
 
-	missing := journalRequest(502)
-	missing.Reserved[0] = authority.AllocationRef{}
-	_, err = arena.JournalAppend(missing)
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+	if os.Args[len(os.Args)-1] == childMarker {
+		incarnation, err := authority.ParticipantIncarnation()
+		require.NoError(t, err)
+		backing, err := authority.ReceiveBacking(3)
+		require.NoError(t, err)
+		participant, err := authority.AttachParticipant(backing, profile)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, participant.Close()) })
+		require.NoError(t, backing.Close())
+		require.NoError(t, participant.Enter(authority.PublisherV2ControlplaneSlot, 1, incarnation))
+		require.NoError(t, participant.PinBlock11Capacity(receipts))
+		// The capacity is a property of the launch: the same value is accepted
+		// again, another value is refused so a receipt cell cannot be re-addressed.
+		require.NoError(t, participant.PinBlock11Capacity(receipts))
+		require.ErrorIs(t, participant.PinBlock11Capacity(authority.Block11Capacity{
+			MutationSlots: receipts.MutationSlots + 1, EpochRecoveries: 1,
+		}), authority.ErrJournalRefused)
+		require.NoError(t, participant.BindWriterDomain(1, capacity))
+		require.NoError(t, participant.AdmitWriter(1))
+		// The receipt arrays live in the block-11 arena, so it is claimed and
+		// sealed before any cell exists.
+		require.NoError(t, participant.ClaimReceiptArena(1))
+		request := authority.JournalRequest{
+			Operation:   200,
+			Publisher:   incarnation,
+			Epoch:       1,
+			RequestKind: 1,
+			Target:      0x1234,
+			Predecessor: authority.AllocationRef{Location: 0x1000, Identity: 0x11},
+			Candidate:   authority.AllocationRef{Location: 0x2000, Identity: 0x21},
+			Reserved:    []authority.AllocationRef{{Location: 0x8000, Identity: 0x81}},
+		}
+		index, err := participant.JournalAppend(1, request)
+		require.NoError(t, err)
+		require.NoError(t, participant.CloseWriterAdmission(1))
 
-	same := journalRequest(503)
-	same.Candidate = same.Predecessor
-	_, err = arena.JournalAppend(same)
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+		// The epoch gate is still open, but the domain does not admit: every
+		// mutating path refuses instead of appending after the writer stopped.
+		_, err = participant.JournalAppend(1, request)
+		require.ErrorIs(t, err, authority.ErrJournalClosed)
+		require.ErrorIs(t, participant.JournalSealManifest(1, index, request.Operation,
+			authority.AllocationRef{Location: 0x3000, Identity: 0x31}), authority.ErrJournalRefused)
+		require.ErrorIs(t, participant.JournalAcceptMutation(1, index, request.Operation,
+			[]byte("normalized request"), authority.MutationToken{Epoch: 1, Identity: 0x2100}, nil),
+			authority.ErrJournalRefused)
 
-	zeroOperation := journalRequest(0)
-	_, err = arena.JournalAppend(zeroOperation)
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+		// Reading the same record is still possible after the close.
+		record, err := participant.JournalRecord(1, index)
+		require.NoError(t, err)
+		require.Equal(t, uint64(authority.JournalReserved), record.Phase)
 
-	zeroPublisher := journalRequest(504)
-	zeroPublisher.Publisher = 0
-	_, err = arena.JournalAppend(zeroPublisher)
-	require.ErrorIs(t, err, authority.ErrWriterArena)
+		_, err = fmt.Fprintln(os.Stdout, "l3b journal closed recorded")
+		require.NoError(t, err)
+		return
+	}
 
-	// None of the refusals consumed a slot.
-	record := appendJournal(t, arena, journalRequest(505))
-	require.Equal(t, uint64(0), record.Snapshot().Sequence)
-}
-
-// TestWriterArena_JournalExhaustion verifies that a settled slot is still not
-// reused inside an open epoch.
-func TestWriterArena_JournalExhaustion(t *testing.T) {
-	arena := writerArena(t, 2, 1)
-	request := journalRequest(601)
-	record := appendJournal(t, arena, request)
-	require.True(t, record.Seal())
-	require.True(t, record.AdoptD1(ref(2048, 41)))
-	require.NoError(t, arena.SetAcceptedRoot(request.Predecessor))
-	require.True(t, record.Accept())
-	require.True(t, record.RecordCPDrop(601, ref(3072, 61)))
-	require.Equal(t, uint64(5), record.State())
-
-	_, err := arena.JournalAppend(journalRequest(602))
-	require.ErrorIs(t, err, authority.ErrWriterArena, "slots are not recycled in an epoch")
+	owner, err := authority.NewInstanceOwner(profile)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	ready, output, err := os.Pipe()
+	require.NoError(t, err)
+	defer ready.Close()
+	defer output.Close()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	process, err := owner.StartParticipant(
+		authority.PublisherV2ControlplaneSlot, executable,
+		[]string{executable, "-test.run=^" + t.Name() + "$", "--", childMarker},
+		[3]*os.File{os.Stdin, output, output},
+	)
+	if process != nil {
+		t.Cleanup(func() {
+			_ = process.Kill()
+			_, _ = process.Wait()
+		})
+	}
+	require.NoError(t, err)
+	watchdog := time.AfterFunc(10*time.Second, func() { _ = process.Kill() })
+	defer watchdog.Stop()
+	require.NoError(t, output.Close())
+	marker, err := bufio.NewReader(ready).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "l3b journal closed recorded\n", marker)
+	exit, err := process.Wait()
+	require.NoError(t, err)
+	require.True(t, exit.Success())
 }

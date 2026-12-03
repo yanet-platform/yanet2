@@ -3,19 +3,12 @@
 
 use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{
-    rel::RelPtr,
-    root::ShmRoot,
-    shm::{MAX_ALIGN, ShmLayout},
-};
+use yanet_shm::{layout::Param, rel::RelPtr, root::ShmRoot, shm::ShmLayout};
 
-use crate::{
-    common::LINE_BLOCK_ALIGN,
-    dp::{
-        cx::{Cx, PrepareCx},
-        module::Module,
-        object::Object,
-    },
+use crate::dp::{
+    cx::{Cx, PrepareCx},
+    module::Module,
+    object::Object,
 };
 
 /// Per-worker counter of the module, registered by the control plane as a C
@@ -91,8 +84,8 @@ impl<T> TaggedCounter<T> {
     }
 }
 
-// The builder writes the two indices as the two words of the value, in the
-// order of the fields.
+// The control plane writes the two indices as the two words of the value, in
+// the order of the fields.
 const _: () = assert!(size_of::<TaggedCounter>() == 2 * size_of::<u64>());
 
 /// Per-worker counters of the module in one of its tagged registries, picked
@@ -143,8 +136,8 @@ impl<T> TaggedCounters<T> {
     }
 }
 
-// The builder writes the registry index and the number of counters as the two
-// words of the value, in the order of the fields.
+// The control plane writes the registry index and the number of counters as
+// the two words of the value, in the order of the fields.
 const _: () = assert!(size_of::<TaggedCounters>() == 2 * size_of::<u64>());
 
 /// Per-worker counter of an object, registered by the control plane in the
@@ -424,56 +417,71 @@ impl<O> ObjectLink<O> {
 // SAFETY: a registry index accepts every bit pattern, and the layout is a
 // zero-sized marker; the control plane writes the id the module's counter
 // registry assigned.
-unsafe impl<T: CounterLayout> ShmLayout for Counter<T> {}
+unsafe impl<T: CounterLayout> ShmLayout for Counter<T> {
+    edge_layout!("counter", Self, [id], []);
+}
 
 // SAFETY: a registry index and a counter index accept every bit pattern, and
 // the layout is a zero-sized marker; the control plane writes the indices the
 // module's tagged registry assigned.
-unsafe impl<T> ShmLayout for TaggedCounter<T> where T: CounterLayout {}
+unsafe impl<T> ShmLayout for TaggedCounter<T>
+where
+    T: CounterLayout,
+{
+    edge_layout!("tagged_counter", Self, [registry, id], []);
+}
 
 // SAFETY: a registry index and a number of counters accept every bit pattern,
 // and the layout is a zero-sized marker; the control plane writes the index the
 // module's tagged registry assigned and the number of counters it registered.
-unsafe impl<T> ShmLayout for TaggedCounters<T> where T: CounterLayout {}
+unsafe impl<T> ShmLayout for TaggedCounters<T>
+where
+    T: CounterLayout,
+{
+    edge_layout!("tagged_counters", Self, [registry, len], []);
+}
 
 // SAFETY: a registry index accepts every bit pattern, and the layout is a
 // zero-sized marker; the control plane writes the id the object's counter
 // registry assigned.
-unsafe impl<T> ShmLayout for ObjectCounter<T> where T: CounterLayout {}
+unsafe impl<T> ShmLayout for ObjectCounter<T>
+where
+    T: CounterLayout,
+{
+    edge_layout!("object_counter", Self, [id], []);
+}
 
 // SAFETY: a device index accepts every bit pattern; the control plane writes
 // the index the module's device list assigned.
-unsafe impl ShmLayout for Device {}
+unsafe impl ShmLayout for Device {
+    edge_layout!("device", Self, [index], []);
+}
 
 // SAFETY: a link index accepts every bit pattern, and the object type is a
 // zero-sized marker; the control plane writes the index the module's object
 // links assigned.
-unsafe impl<O: Object> ShmLayout for ObjectLink<O> {}
+unsafe impl<O: Object> ShmLayout for ObjectLink<O> {
+    edge_layout!("object_link", Self, [index], []);
+}
 
 /// Bytes of the widest cache line a slot of [`PerWorker`] or a region of
 /// [`PerWorkerSlice`] keeps to itself.
+///
+/// The C block allocator aligns a block of a line or more to the line, so a
+/// block of whole lines holds them from its start.
 const SLOT_LINE: usize = 128;
 
-/// Most bytes the first 128-byte line of a slot or region block lies past the
-/// block's start.
+/// The start of a slot or region block of `T` at the given address, which
+/// starts on a line since the block holds whole lines.
 ///
-/// Every such block is at least a line, which its owner aligns to
-/// [`LINE_BLOCK_ALIGN`]: to the line itself, so a block of whole lines takes
-/// no slack, unless the C allocator keeps sanitizer red zones, which leave
-/// the next line up to 64 bytes on.
-const LINE_SLACK: usize = SLOT_LINE - LINE_BLOCK_ALIGN;
-
-// The slack holds only while the owner's alignment divides the line and is
-// no less than the alignment of a layout type.
-const _: () = {
-    assert!(LINE_BLOCK_ALIGN.is_power_of_two() && SLOT_LINE.is_multiple_of(LINE_BLOCK_ALIGN));
-    assert!(LINE_BLOCK_ALIGN >= MAX_ALIGN);
-};
-
-/// The first 128-byte line at or after the address.
+/// A zero-sized `T` takes no block, so its address need not be on a line.
 #[inline(always)]
-const fn next_line(addr: usize) -> usize {
-    addr.wrapping_add(SLOT_LINE - 1) & !(SLOT_LINE - 1)
+const fn line_start<T>(block: usize) -> usize {
+    debug_assert!(
+        size_of::<T>() == 0 || block.is_multiple_of(SLOT_LINE),
+        "per-worker block off a 128-byte line"
+    );
+    block
 }
 
 /// One value of `T` per dataplane worker; the control plane builds every slot
@@ -512,24 +520,17 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 
     /// Bytes of the slot block of the given number of workers, `None` when
     /// the size overflows.
-    ///
-    /// It holds the slots and the most the first slot may lie past the
-    /// block's start: nothing where the owner aligns the block to a line,
-    /// 64 bytes where a sanitizer build shifts it by its red zone.
     #[doc(hidden)]
     pub const fn block_size(workers: usize) -> Option<usize> {
-        match workers.checked_mul(Self::STRIDE) {
-            Some(slots) => slots.checked_add(LINE_SLACK),
-            None => None,
-        }
+        workers.checked_mul(Self::STRIDE)
     }
 
     /// Address of the first slot of the slot block at the given address:
-    /// the next 128-byte line.
+    /// the block's start.
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_slot(block: usize) -> usize {
-        next_line(block)
+        line_start::<T>(block)
     }
 
     /// Number of slots, one per worker.
@@ -860,12 +861,13 @@ impl<'id, T: Copy + ShmLayout> WorkerSlot<'id, T> {
 unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorker<T> {}
 
 // SAFETY: as above; the block it names is owned by the graph and its slots
-// are plain values aligned for `T` by the builder.
-unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorker<T> {}
+// are plain values aligned for `T` by the control plane.
+unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorker<T> {
+    edge_layout!("per_worker", PerWorker<Param<0>>, [slots, workers], [T]);
+}
 
-// The builder writes and frees the field through two raw words, the offset
-// and then the count right after it, not through the struct, so its layout
-// must stay what these assertions state.
+// The field is two raw words, the offset and then the count right after it,
+// and its layout must stay what these assertions state.
 const _: () = {
     assert!(size_of::<PerWorker<u64>>() == 16);
     assert!(core::mem::offset_of!(PerWorker<u64>, workers) == size_of::<isize>());
@@ -901,28 +903,22 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     /// Bytes of the block of one region of the given number of values, zero
     /// when the values take no bytes, `None` when the size overflows.
     ///
-    /// The values are rounded up to whole 128-byte lines, plus the most the
-    /// region may lie past the block's start: nothing where the owner aligns
-    /// the block to a line, so a power-of-two array takes a block of its own
-    /// size, and 64 bytes where a sanitizer build shifts it by its red zone.
+    /// The values are rounded up to whole 128-byte lines, so a power-of-two
+    /// array takes a block of its own size.
     #[doc(hidden)]
     pub const fn region_block(len: usize) -> Option<usize> {
         match len.checked_mul(size_of::<T>()) {
-            Some(0) => Some(0),
-            Some(bytes) => match bytes.checked_next_multiple_of(SLOT_LINE) {
-                Some(lines) => lines.checked_add(LINE_SLACK),
-                None => None,
-            },
+            Some(bytes) => bytes.checked_next_multiple_of(SLOT_LINE),
             None => None,
         }
     }
 
     /// Address of the first value of the region block at the given address:
-    /// the next 128-byte line.
+    /// the block's start.
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_element(block: usize) -> usize {
-        next_line(block)
+        line_start::<T>(block)
     }
 
     /// Number of regions, one per worker.
@@ -1090,7 +1086,7 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 /// fn layout<T: ShmLayout>() {}
 /// layout::<PerWorkerSlice<u64>>();
 /// ```
-pub struct WorkerSlice<'p, T: Copy + ShmLayout> {
+pub struct WorkerSlice<'p, T> {
     region: NonNull<T>,
     len: usize,
     // Invariant brand of the context that made or read the handle: only the
@@ -1274,12 +1270,19 @@ impl<'id, T: Copy + ShmLayout> WorkerSlice<'id, T> {
 unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorkerSlice<T> {}
 
 // SAFETY: as above; the table and the regions it names are owned by the graph,
-// and the regions hold plain values aligned for `T` by the builder.
-unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerSlice<T> {}
+// and the regions hold plain values aligned for `T` by the control plane.
+unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerSlice<T> {
+    edge_layout!(
+        "per_worker_slice",
+        PerWorkerSlice<Param<0>>,
+        [regions, workers, len],
+        [T]
+    );
+}
 
-// The builder writes and frees the field through three raw words, the table
-// offset, then the worker count and the length right after it, not through the
-// struct, so its layout must stay what these assertions state.
+// The field is three raw words, the table offset, then the worker count and
+// the length right after it, and its layout must stay what these assertions
+// state.
 const _: () = {
     assert!(size_of::<PerWorkerSlice<u64>>() == 24);
     assert!(core::mem::offset_of!(PerWorkerSlice<u64>, workers) == size_of::<isize>());

@@ -69,9 +69,8 @@ l3b_initial_catalogue_publish(
 		.allocation = {block.offset, identity},
 	};
 	struct l3b_pool_claim *claim = (void *)unused;
-	*claim = (struct l3b_pool_claim){
-		attempt.allocation, incarnation, attempt.operation
-	};
+	*claim = (struct l3b_pool_claim
+	){attempt.allocation, incarnation, attempt.operation};
 	struct l3b_catalogue *catalogue =
 		(void *)l3b_instance_claim_block(view, profile, pool, &attempt);
 	if (catalogue == NULL) {

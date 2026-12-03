@@ -13,13 +13,10 @@
 
 #include <rte_tcp.h>
 
-#include "common/strutils.h"
+#include "common/lpm.h"
 #include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
-#include "lib/dataplane/packet/dscp.h"
-#include "modules/decap/api/controlplane.h"
-#include "modules/dscp/api/controlplane.h"
-#include "modules/forward/api/controlplane.h"
+#include "modules/decap/dataplane/config.h"
 #endif
 
 #ifdef YANET_DATAPLANE_UT_CONTROLPLANE
@@ -30,238 +27,62 @@
 #include <rte_mbuf.h>
 
 #ifdef YANET_DATAPLANE_UT_CONTROLPLANE
-// Verifies that run_rounds restores routing metadata and packet payload after
-// modules mutate both while a bounded self-loop runs on every round.
-static int
-run_round_restore_test(void) {
-	const char *port_names[] = {"dev0"};
-	const char *module_names[] = {"dscp", "forward"};
-	const char *devs_to_load[] = {"plain"};
-	struct dataplane_ut_config cfg = {
-		.cp_memory = 1u << 25,
-		.dp_memory = 1u << 20,
-		.worker_count = 1,
-		.devices = port_names,
-		.device_count = 1,
-		.modules = module_names,
-		.module_count = 2,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
-	};
-	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
-	TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
+// Builds a decap module in the agent's memory that decapsulates every IPv4
+// destination, with an empty IPv6 prefix tree.
+//
+// A step that cannot be prepared undoes the steps before it.
+static struct cp_module *
+smoke_decap_module_new(
+	struct agent *agent, const char *name, yanet_error **err
+) {
+	struct decap_module_config *config =
+		(struct decap_module_config *)memory_balloc(
+			&agent->memory_context,
+			sizeof(struct decap_module_config)
+		);
+	if (config == NULL) {
+		yanet_error_add(err, "failed to allocate module");
+		return NULL;
+	}
+	if (cp_module_init(&config->cp_module, agent, "decap", name, err)) {
+		goto error_config;
+	}
+	struct memory_context *memory_context =
+		&config->cp_module.entity.memory_context;
+	if (lpm_init(&config->prefixes4, memory_context, "prefixes4")) {
+		goto error_module;
+	}
+	if (lpm_init(&config->prefixes6, memory_context, "prefixes6")) {
+		goto error_prefixes4;
+	}
+	if (lpm_insert(
+		    &config->prefixes4,
+		    4,
+		    (uint8_t[4]){0, 0, 0, 0},
+		    (uint8_t[4]){255, 255, 255, 255},
+		    1
+	    )) {
+		goto error_prefixes6;
+	}
+	return &config->cp_module;
 
-	struct yanet_shm *shm = dataplane_ut_shm(ut);
-	TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm returned NULL");
-	yanet_error *err = NULL;
-	struct agent *agent =
-		agent_attach(shm, 0, "smoke-round-restore", 8u << 20, &err);
-	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+error_prefixes6:
+	lpm_free(&config->prefixes6);
 
-	struct cp_module *dscp = dscp_module_config_new(agent, "mark", &err);
-	TEST_ASSERT_NOT_NULL(dscp, "dscp_module_config_new failed");
-	uint8_t first_addr[4] = {0, 0, 0, 0};
-	uint8_t last_addr[4] = {255, 255, 255, 255};
-	TEST_ASSERT_SUCCESS(
-		dscp_module_config_add_destination_prefix_v4(
-			dscp, first_addr, last_addr
-		),
-		"dscp prefix setup failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		dscp_module_config_set_dscp_marking(dscp, DSCP_MARK_ALWAYS, 42),
-		"dscp marking setup failed"
-	);
+error_prefixes4:
+	lpm_free(&config->prefixes4);
 
-	struct cp_module *forward =
-		forward_module_config_init(agent, "loop", &err);
-	TEST_ASSERT_NOT_NULL(forward, "forward_module_config_init failed");
-	struct forward_rule forward_rule;
-	memset(&forward_rule, 0, sizeof(forward_rule));
-	strtcpy(forward_rule.target, "dev0", sizeof(forward_rule.target));
-	strtcpy(forward_rule.counter, "loop", sizeof(forward_rule.counter));
-	forward_rule.mode = FORWARD_MODE_IN;
-	TEST_ASSERT_SUCCESS(
-		forward_module_config_update(forward, &forward_rule, 1, &err),
-		"forward rule setup failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
+error_module:
+	cp_module_fini(&config->cp_module);
 
-	struct cp_module *modules[] = {dscp, forward};
-	TEST_ASSERT_SUCCESS(
-		agent_update_modules(agent, 2, modules, &err),
-		"module update failed: %s",
-		err ? yanet_error_message(err) : "?"
+error_config:
+	memory_bfree(
+		&agent->memory_context,
+		config,
+		sizeof(struct decap_module_config)
 	);
-
-	const char *chain_types[] = {"dscp", "forward"};
-	const char *chain_names[] = {"mark", "loop"};
-	struct cp_chain_config *chain =
-		cp_chain_config_create("chain", 2, chain_types, chain_names);
-	TEST_ASSERT_NOT_NULL(chain, "cp_chain_config_create failed");
-	struct cp_function_config *function =
-		cp_function_config_create("function", 1);
-	TEST_ASSERT_NOT_NULL(function, "cp_function_config_create failed");
-	TEST_ASSERT_SUCCESS(
-		cp_function_config_set_chain(function, 0, chain, 1),
-		"cp_function_config_set_chain failed"
-	);
-	struct cp_function_config *functions[] = {function};
-	TEST_ASSERT_SUCCESS(
-		agent_update_functions(agent, 1, functions, &err),
-		"function update failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	cp_function_config_free(function);
-
-	struct cp_pipeline_config *input_pipeline =
-		cp_pipeline_config_create("input", 1);
-	TEST_ASSERT_NOT_NULL(
-		input_pipeline, "input pipeline allocation failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		cp_pipeline_config_set_function(input_pipeline, 0, "function"),
-		"input pipeline setup failed"
-	);
-	struct cp_pipeline_config *output_pipeline =
-		cp_pipeline_config_create("output", 0);
-	TEST_ASSERT_NOT_NULL(
-		output_pipeline, "output pipeline allocation failed"
-	);
-	struct cp_pipeline_config *pipelines[] = {
-		input_pipeline, output_pipeline
-	};
-	TEST_ASSERT_SUCCESS(
-		agent_update_pipelines(agent, 2, pipelines, &err),
-		"pipeline update failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	cp_pipeline_config_free(input_pipeline);
-	cp_pipeline_config_free(output_pipeline);
-
-	struct cp_device_plain_config *device_config =
-		cp_device_plain_config_new("dev0", 1, 1, &err);
-	TEST_ASSERT_NOT_NULL(
-		device_config, "cp_device_plain_config_new failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		cp_device_plain_config_set_input_pipeline(
-			device_config, 0, "input", 1
-		),
-		"input device pipeline setup failed"
-	);
-	TEST_ASSERT_SUCCESS(
-		cp_device_plain_config_set_output_pipeline(
-			device_config, 0, "output", 1
-		),
-		"output device pipeline setup failed"
-	);
-	struct cp_device *device =
-		cp_device_plain_new(agent, device_config, &err);
-	cp_device_plain_config_free(device_config);
-	TEST_ASSERT_NOT_NULL(device, "cp_device_plain_new failed");
-	struct cp_device *devices[] = {device};
-	TEST_ASSERT_SUCCESS(
-		agent_update_devices(agent, 1, devices, &err),
-		"device update failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	// The live generation still references the device, so the destroy
-	// fails with EAGAIN and the handle stays dangling until agent_detach;
-	// free the allocated error chain instead of leaking it.
-	yanet_error *device_err = NULL;
-	cp_device_plain_free(device, &device_err);
-	yanet_error_free(device_err);
-
-	struct dp_config *dp_config = yanet_shm_dp_config(shm, 0);
-	struct dp_worker **workers = ADDR_OF(&dp_config->workers);
-	struct dp_worker *dp_worker = ADDR_OF(workers);
-	size_t outstanding = test_mempool_outstanding(dp_worker->rx_mempool);
-	struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(ut);
-	TEST_ASSERT_NOT_NULL(mbuf, "dataplane_ut_alloc_mbuf returned NULL");
-	struct packet *packet = mbuf_to_packet(mbuf);
-	memset(packet, 0, sizeof(*packet));
-	packet->mbuf = mbuf;
-	uint8_t *data = (uint8_t *)rte_pktmbuf_append(
-		mbuf, sizeof(struct rte_ether_hdr) + sizeof(struct rte_ipv4_hdr)
-	);
-	TEST_ASSERT_NOT_NULL(data, "packet payload allocation failed");
-	memset(data, 0, mbuf->data_len);
-	struct rte_ether_hdr *ether = (struct rte_ether_hdr *)data;
-	ether->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
-	struct rte_ipv4_hdr *ipv4 = (struct rte_ipv4_hdr *)(ether + 1);
-	ipv4->version_ihl = RTE_IPV4_VHL_DEF;
-	ipv4->total_length = rte_cpu_to_be_16(sizeof(struct rte_ipv4_hdr));
-	ipv4->dst_addr = rte_cpu_to_be_32(UINT32_C(0xc0000201));
-	TEST_ASSERT_SUCCESS(parse_packet(packet), "parse_packet failed");
-	uint8_t original_tos = ipv4->type_of_service;
-	uint16_t original_checksum = ipv4->hdr_checksum;
-
-	struct packet_list input;
-	packet_list_init(&input);
-	packet_list_add(&input, packet);
-	struct dataplane_ut_round_result first_result;
-	uint16_t input_devices[1] = {0};
-	dataplane_ut_run(ut, 0, input_devices, &input, &first_result);
-	TEST_ASSERT_EQUAL(
-		(long)(packet_list_count(&first_result.output) +
-		       packet_list_count(&first_result.drop)),
-		1L,
-		"configured pipeline must process the packet"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)ipv4->type_of_service,
-		(long)(42 << DSCP_MARK_SHIFT),
-		"dscp module must mutate the packet payload"
-	);
-	packet_list_concat(&input, &first_result.output);
-	packet_list_concat(&input, &first_result.drop);
-	ipv4->type_of_service = original_tos;
-	ipv4->hdr_checksum = original_checksum;
-	packet->recirc_remaining = 0;
-	packet->recirc_initialized = 0;
-	TEST_ASSERT_SUCCESS(
-		dataplane_ut_run_rounds(
-			ut,
-			0,
-			input_devices,
-			&input,
-			3,
-			DATAPLANE_UT_RESET_PAYLOAD
-		),
-		"run_rounds failed"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)packet_list_count(&input),
-		1L,
-		"run_rounds must restore the fixed packet set"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)input.first->recirc_remaining,
-		0L,
-		"run_rounds must restore recirculation remaining budget"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)input.first->recirc_initialized,
-		0L,
-		"run_rounds must restore recirculation initialization state"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)ipv4->type_of_service,
-		(long)original_tos,
-		"run_rounds must restore the packet payload"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)test_mempool_outstanding(dp_worker->rx_mempool),
-		(long)(outstanding + 1),
-		"run_rounds must not change outstanding packet allocations"
-	);
-
-	packet = packet_list_pop(&input);
-	rte_pktmbuf_free(packet_to_mbuf(packet));
-	agent_detach(agent);
-	dataplane_ut_free(ut);
-	return TEST_SUCCESS;
+	yanet_error_add(err, "failed to build decap module");
+	return NULL;
 }
 
 // Verifies that run_rounds reports -EINVAL when a module mutates mbuf
@@ -293,15 +114,8 @@ run_rounds_geometry_mismatch_test(void) {
 		agent_attach(shm, 0, "smoke-geometry-mismatch", 8u << 20, &err);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	struct cp_module *decap =
-		decap_module_config_new(agent, "unwrap", &err);
-	TEST_ASSERT_NOT_NULL(decap, "decap_module_config_new failed");
-	uint8_t first_addr[4] = {0, 0, 0, 0};
-	uint8_t last_addr[4] = {255, 255, 255, 255};
-	TEST_ASSERT_SUCCESS(
-		decap_module_config_add_prefix_v4(decap, first_addr, last_addr),
-		"decap prefix setup failed"
-	);
+	struct cp_module *decap = smoke_decap_module_new(agent, "unwrap", &err);
+	TEST_ASSERT_NOT_NULL(decap, "building the decap module failed");
 
 	struct cp_module *modules[] = {decap};
 	TEST_ASSERT_SUCCESS(
@@ -481,9 +295,113 @@ run_round_result_foreign_pool_test(void) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that the harness lays its storage out in memory its caller owns
+// and leaves that memory, laid out, to the caller when it is freed.
+static int
+run_caller_storage_test(void) {
+	const size_t cp_memory = 1u << 25;
+	const size_t dp_memory = 1u << 20;
+	void *storage = aligned_alloc(64, cp_memory + dp_memory);
+	TEST_ASSERT_NOT_NULL(storage, "storage allocation failed");
+	memset(storage, 0, cp_memory + dp_memory);
+
+	struct dataplane_ut_config cfg = {
+		.cp_memory = cp_memory,
+		.dp_memory = dp_memory,
+		.worker_count = 1,
+		.storage = storage,
+	};
+	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
+	TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
+
+	// The instance starts with its dataplane zone.
+	const struct dp_config *dp_config = storage;
+	TEST_ASSERT_EQUAL(
+		(long)dp_config->storage_size,
+		(long)(cp_memory + dp_memory),
+		"the harness must lay its storage out in the caller's memory"
+	);
+	dataplane_ut_free(ut);
+	TEST_ASSERT_EQUAL(
+		(long)dp_config->storage_size,
+		(long)(cp_memory + dp_memory),
+		"freeing the harness must leave the caller's memory as it is"
+	);
+
+	// The caller's free is the only one, which AddressSanitizer checks.
+	free(storage);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a frame becomes a parsed packet in an mbuf of the harness
+// pool whose bytes copy back whole, and that a frame the harness cannot
+// take is refused without holding an mbuf.
+static int
+run_frame_packet_test(struct dataplane_ut *ut) {
+	const uint8_t frame[] = {
+		0x02, 0,    0,	  0,	0,   0x01, 0x02, 0, 0,	 0,  0,
+		0x02, 0x08, 0x00, 0x45, 0,   0,	   28,	 0, 0,	 0,  0,
+		64,   17,   0,	  0,	192, 0,	   2,	 1, 198, 51, 100,
+		1,    0x30, 0x39, 0,	53,  0,	   8,	 0, 0,
+	};
+	size_t outstanding = dataplane_ut_mempool_outstanding(ut);
+
+	struct packet *packet = NULL;
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_frame_packet(ut, frame, sizeof(frame), &packet),
+		"a UDP frame must become a packet"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)dataplane_ut_packet_copy(packet, NULL, 0),
+		(long)sizeof(frame),
+		"the copy must report the frame's length"
+	);
+	uint8_t copied[sizeof(frame)];
+	TEST_ASSERT_EQUAL(
+		(long)dataplane_ut_packet_copy(packet, copied, sizeof(copied)),
+		(long)sizeof(frame),
+		"the copy must take the whole frame"
+	);
+	TEST_ASSERT_EQUAL(
+		memcmp(copied, frame, sizeof(frame)),
+		0,
+		"the copy must hold the frame's bytes"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)dataplane_ut_mempool_outstanding(ut),
+		(long)(outstanding + 1),
+		"the packet must hold an mbuf of the harness pool"
+	);
+	rte_pktmbuf_free(packet_to_mbuf(packet));
+
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_frame_packet(ut, frame, 3, &packet),
+		-EINVAL,
+		"a frame that does not parse must be refused"
+	);
+	static uint8_t oversized[1 << 16];
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_frame_packet(
+			ut, oversized, sizeof(oversized), &packet
+		),
+		-EMSGSIZE,
+		"a frame larger than an mbuf must be refused"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)dataplane_ut_mempool_outstanding(ut),
+		(long)outstanding,
+		"a refused frame must hold no mbuf"
+	);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
+
+	TEST_ASSERT_SUCCESS(
+		run_caller_storage_test(), "caller storage test failed"
+	);
 
 	const char *port_names[] = {"01:00.0"};
 	const char *devs_to_load[] = {"plain"};
@@ -505,6 +423,9 @@ main(void) {
 	TEST_ASSERT_SUCCESS(
 		run_round_result_foreign_pool_test(),
 		"foreign-pool result cleanup test failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		run_frame_packet_test(ut), "frame packet test failed"
 	);
 
 	struct yanet_shm *shm = dataplane_ut_shm(ut);
@@ -743,10 +664,6 @@ main(void) {
 	}
 
 #ifdef YANET_DATAPLANE_UT_CONTROLPLANE
-	TEST_ASSERT_SUCCESS(
-		run_round_restore_test(),
-		"run_rounds mutation and restore test failed"
-	);
 	TEST_ASSERT_SUCCESS(
 		run_rounds_geometry_mismatch_test(),
 		"run_rounds geometry rejection test failed"

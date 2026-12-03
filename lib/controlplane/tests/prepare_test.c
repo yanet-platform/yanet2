@@ -24,13 +24,12 @@
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
-#include "modules/decap/api/controlplane.h"
-#include "modules/forward/api/controlplane.h"
 
 #define PREPARE_TEST_MEMORY_LIMIT (8u * 1024u * 1024u)
 #define PREPARE_TEST_BUFFER_SIZE 64
@@ -233,8 +232,8 @@ struct prepare_test_env {
 	struct cp_config_gen *gen;
 };
 
-// Builds the chain [forward:hook-a, forward:hook-b, decap:no-buffer]
-// and installs it behind device dev0. The forward dataplane slot is
+// Builds the chain [dscp:hook-a, dscp:hook-b, decap:no-buffer]
+// and installs it behind device dev0. The dscp dataplane slot is
 // patched to the counting hook with a declared buffer size before the
 // install, so the ectx build and the delivery pass run the real
 // allocation and hook paths; decap keeps its zero declared size.
@@ -260,29 +259,29 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 	TEST_ASSERT_SUCCESS(
 		prepare_test_patch_module(
 			env->dp_config,
-			"forward",
+			"dscp",
 			prepare_test_count,
 			PREPARE_TEST_BUFFER_SIZE
 		),
-		"patching the forward slot failed"
+		"patching the dscp slot failed"
 	);
 
 	struct cp_module *hook_a =
-		forward_module_config_init(env->agent, "hook-a", &err);
+		bare_module_new(env->agent, "dscp", "hook-a", &err);
 	TEST_ASSERT_NOT_NULL(
 		hook_a,
-		"forward module 'hook-a' failed: %s",
+		"dscp module 'hook-a' failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *hook_b =
-		forward_module_config_init(env->agent, "hook-b", &err);
+		bare_module_new(env->agent, "dscp", "hook-b", &err);
 	TEST_ASSERT_NOT_NULL(
 		hook_b,
-		"forward module 'hook-b' failed: %s",
+		"dscp module 'hook-b' failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 	struct cp_module *no_buffer =
-		decap_module_config_new(env->agent, "no-buffer", &err);
+		bare_module_new(env->agent, "decap", "no-buffer", &err);
 	TEST_ASSERT_NOT_NULL(
 		no_buffer,
 		"decap module 'no-buffer' failed: %s",
@@ -297,7 +296,7 @@ prepare_test_setup(struct prepare_test_env *env, struct dataplane_ut *ut) {
 		err ? yanet_error_message(err) : "?"
 	);
 
-	const char *const chain_types[] = {"forward", "forward", "decap"};
+	const char *const chain_types[] = {"dscp", "dscp", "decap"};
 	const char *const chain_names[] = {"hook-a", "hook-b", "no-buffer"};
 	struct cp_chain_config *chain_cfg =
 		cp_chain_config_create("chain0", 3, chain_types, chain_names);
@@ -364,9 +363,9 @@ run_prepare_hook_invoked_per_ectx_test(struct prepare_test_env *env) {
 	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
 
 	struct module_ectx *hook_a_ectx =
-		prepare_test_find_module_ectx(ectx, "forward", "hook-a");
+		prepare_test_find_module_ectx(ectx, "dscp", "hook-a");
 	struct module_ectx *hook_b_ectx =
-		prepare_test_find_module_ectx(ectx, "forward", "hook-b");
+		prepare_test_find_module_ectx(ectx, "dscp", "hook-b");
 	TEST_ASSERT_NOT_NULL(
 		hook_a_ectx, "module context of 'hook-a' must exist"
 	);
@@ -535,7 +534,7 @@ main(void) {
 	log_enable_name("info");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *mods_to_load[] = {"forward", "decap"};
+	const char *mods_to_load[] = {"dscp", "decap"};
 	const char *devs_to_load[] = {"plain"};
 
 	struct dataplane_ut_config cfg = {

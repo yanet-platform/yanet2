@@ -1,0 +1,884 @@
+//go:build linux && (amd64 || arm64)
+
+package nativetest_test
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/c2h5oh/datasize"
+	"github.com/gopacket/gopacket/layers"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+)
+
+// faultTimeout is the reply timeout of the tests of a helper that never
+// answers, long enough for the helper to start under a sanitizer.
+const faultTimeout = time.Second
+
+// recorder is a test the client fails in place of the real one, so a test
+// can check that a failure reaches it.
+//
+// It embeds the real test for what the client and require do not call.
+// Fatal failures stop the goroutine, as they stop a test, and cleanups run
+// when the test asks.
+type recorder struct {
+	testing.TB
+	mu       sync.Mutex
+	failures []string
+	errors   []error
+	logs     []string
+	cleanups []func()
+}
+
+func (m *recorder) Helper() {}
+
+func (m *recorder) Errorf(format string, args ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failures = append(m.failures, fmt.Sprintf(format, args...))
+	for _, arg := range args {
+		if err, ok := arg.(error); ok {
+			m.errors = append(m.errors, err)
+		}
+	}
+}
+
+func (m *recorder) Fatalf(format string, args ...any) {
+	m.Errorf(format, args...)
+	runtime.Goexit()
+}
+
+func (m *recorder) FailNow() {
+	m.Errorf("failed")
+	runtime.Goexit()
+}
+
+func (m *recorder) Failed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.failures) != 0
+}
+
+func (m *recorder) Logf(format string, args ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logs = append(m.logs, fmt.Sprintf(format, args...))
+}
+
+func (m *recorder) Cleanup(cleanup func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanups = append(m.cleanups, cleanup)
+}
+
+// Failures returns every failure recorded, one per line.
+func (m *recorder) Failures() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.Join(m.failures, "\n")
+}
+
+// FailedWith reports whether a failure was formatted from an error that
+// is the target, as errors.Is matches it.
+func (m *recorder) FailedWith(target error) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, err := range m.errors {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// HelperFailure returns the first failure of the helper process the
+// test failed with.
+func (m *recorder) HelperFailure(t *testing.T) *nativetest.HelperError {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, err := range m.errors {
+		if failure, ok := errors.AsType[*nativetest.HelperError](err); ok {
+			return failure
+		}
+	}
+	require.Fail(t, "no failure of the helper", "failures: %s", strings.Join(m.failures, "\n"))
+	return nil
+}
+
+// Logs returns every log line recorded.
+func (m *recorder) Logs() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.Join(m.logs, "\n")
+}
+
+// record runs a test body against a recorder, as the testing package runs
+// a test: in a goroutine of its own, then its cleanups in reverse order.
+func record(t *testing.T, body func(t testing.TB)) *recorder {
+	m := &recorder{TB: t}
+	runToEnd(func() { body(m) })
+	for {
+		m.mu.Lock()
+		count := len(m.cleanups)
+		if count == 0 {
+			m.mu.Unlock()
+			return m
+		}
+		cleanup := m.cleanups[count-1]
+		m.cleanups = m.cleanups[:count-1]
+		m.mu.Unlock()
+		runToEnd(cleanup)
+	}
+}
+
+// runToEnd runs a function in a goroutine and returns when it returned or
+// stopped, as a fatal failure stops it.
+func runToEnd(fn func()) {
+	var group sync.WaitGroup
+	group.Go(fn)
+	group.Wait()
+}
+
+// helperFailure returns the failure of the helper process an error is.
+func helperFailure(t *testing.T, err error) *nativetest.HelperError {
+	t.Helper()
+	failure, ok := errors.AsType[*nativetest.HelperError](err)
+	require.True(t, ok, "not a failure of the helper: %v", err)
+	return failure
+}
+
+// signalOf returns the signal that ended a process, or zero.
+func signalOf(state *os.ProcessState) syscall.Signal {
+	status, ok := state.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() {
+		return 0
+	}
+	return status.Signal()
+}
+
+// udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
+// payload, which the dataplane parses.
+func udpFrame(t *testing.T) []byte {
+	ip := &layers.IPv4{
+		Version:  4,
+		TTL:      64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    net.IPv4(192, 0, 2, 1),
+		DstIP:    net.IPv4(198, 51, 100, 1),
+	}
+	udp := &layers.UDP{SrcPort: 12345, DstPort: 53}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(ip))
+	return xpacket.LayersToPacket(t,
+		&layers.Ethernet{
+			SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+			DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		ip,
+		udp,
+	).Data()
+}
+
+// publishPipeline publishes through the dataplane a plain device whose
+// input runs the pipeline, of functions running the chains of modules.
+func publishPipeline(t testing.TB, dataplane *nativetest.Dataplane, modules []*layout.CpModule, owner *agent.Agent, chains ...cpconfig.ChainConfig) {
+	t.Helper()
+	instance := dataplane.Instance()
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	if len(modules) != 0 {
+		require.NoError(t, cpconfig.UpdateModules(instance, modules, deliver))
+	}
+	var functions []string
+	for _, chain := range chains {
+		require.NoError(t, cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
+			Name:   chain.Name,
+			Chains: []cpconfig.FunctionChainConfig{{Chain: chain, Weight: 1}},
+		}}, deliver))
+		functions = append(functions, chain.Name)
+	}
+	require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{
+		{Name: "input", Functions: functions},
+		{Name: "output"},
+	}, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
+}
+
+// newDataplane starts a dataplane of two workers with one plain device and
+// the blackhole module, and attaches an agent to it.
+func newDataplane(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
+	t.Helper()
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Workers:     2,
+		Devices:     []string{"port0"},
+		Modules:     []string{"blackhole"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "native", uint64(8*datasize.MB))
+	require.NoError(t, err)
+	return dataplane, owner
+}
+
+// Test_Dataplane_Round_DropsThroughPublishedBlackhole verifies that a
+// topology Go published and the helper delivered runs in the helper's
+// rounds: a blackhole on the device's input drops every frame.
+func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name:    "drop",
+		Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+
+	frame := udpFrame(t)
+	result, err := dataplane.Round(1, 0, frame, frame)
+
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.Equal(t, [][]byte{frame, frame}, result.Drop)
+}
+
+// Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime verifies that a
+// round without frames makes its worker acknowledge the generation last
+// delivered, while the time set reaches every worker at once.
+func Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishPipeline(t, dataplane, nil, owner)
+	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	now := time.Unix(1_700_000_000, 5)
+
+	require.NoError(t, dataplane.SetTime(now))
+	_, err := dataplane.Round(1, 0)
+
+	require.NoError(t, err)
+	workers, err := dataplane.Instance().Workers()
+	require.NoError(t, err)
+	require.Less(t, workers[0].Generation, published, "the idle worker has not acknowledged")
+	require.Equal(t, published, workers[1].Generation)
+	current, ok := dataplane.Instance().CurrentTime()
+	require.True(t, ok)
+	require.Equal(t, uint64(now.UnixNano()), current)
+}
+
+// Test_Dataplane_RunStage_RunsDeviceEntry verifies that a stage runs the
+// published device entry it names: the device's output entry sends the
+// frames out of the port it backs, and its input entry runs the pipeline
+// a blackhole drops them in.
+func Test_Dataplane_RunStage_RunsDeviceEntry(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name:    "drop",
+		Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+	frame := udpFrame(t)
+
+	output, err := dataplane.RunStage(nativetest.Stage{Worker: 1, Output: true}, frame)
+	require.NoError(t, err)
+	input, err := dataplane.RunStage(nativetest.Stage{Worker: 1}, frame)
+	require.NoError(t, err)
+
+	require.Equal(t, [][]byte{frame}, output.Output)
+	require.Empty(t, output.Drop)
+	require.Empty(t, input.Output)
+	require.Equal(t, [][]byte{frame}, input.Drop)
+}
+
+// Test_Dataplane_Round_ErrorReplyFailsCaller verifies that a request the
+// helper refuses fails the caller, not the test, and that the helper
+// answers the next request.
+func Test_Dataplane_Round_ErrorReplyFailsCaller(t *testing.T) {
+	var refused, next error
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultError})
+		_, refused = dataplane.Round(0, 0)
+		_, next = dataplane.Round(0, 0)
+	})
+
+	require.ErrorIs(t, refused, nativetest.ErrRefused)
+	require.False(t, test.Failed(), test.Failures())
+	require.NoError(t, next)
+}
+
+// Test_Dataplane_Round_CrashFailsTest verifies that a helper that panics
+// aborts, never replying, and fails the request and the test with its end
+// and its panic and stack on its error output.
+func Test_Dataplane_Round_CrashFailsTest(t *testing.T) {
+	var roundErr error
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultCrash})
+		_, roundErr = dataplane.Round(0, 0)
+	})
+
+	failure := helperFailure(t, roundErr)
+	require.NotErrorIs(t, roundErr, nativetest.ErrRefused)
+	require.Equal(t, syscall.SIGABRT, signalOf(failure.State))
+	require.Contains(t, failure.Stderr, "panic: injected crash")
+	require.Contains(t, failure.Stderr, "goroutine ")
+	require.Equal(t, syscall.SIGABRT, signalOf(test.HelperFailure(t).State))
+}
+
+// Test_Dataplane_Round_ExitLeavingProcessFailsTestAtOnce verifies that a
+// helper that exits while a process it started holds its error output
+// fails the request and the test at once, well within the reply timeout,
+// with its end and its output: the kill reaches that process too.
+func Test_Dataplane_Round_ExitLeavingProcessFailsTestAtOnce(t *testing.T) {
+	var roundErr error
+	var elapsed time.Duration
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultLinger})
+		start := time.Now()
+		_, roundErr = dataplane.Round(0, 0)
+		elapsed = time.Since(start)
+	})
+
+	failure := helperFailure(t, roundErr)
+	require.NotNil(t, failure.State, "the helper ended")
+	require.Equal(t, 1, failure.State.ExitCode())
+	require.Contains(t, failure.Stderr, "injected exit leaving a process behind")
+	require.True(t, test.Failed())
+	require.Less(t, elapsed, time.Second)
+}
+
+// Test_Dataplane_Round_HangFailsTestWithinTimeout verifies that a helper
+// that does not answer is killed at the reply timeout and fails the
+// request and the test.
+func Test_Dataplane_Round_HangFailsTestWithinTimeout(t *testing.T) {
+	var roundErr error
+	var start time.Time
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultHang, ReplyTimeout: faultTimeout})
+		start = time.Now()
+		_, roundErr = dataplane.Round(0, 0)
+	})
+
+	require.ErrorIs(t, roundErr, os.ErrDeadlineExceeded)
+	require.Equal(t, syscall.SIGKILL, signalOf(helperFailure(t, roundErr).State))
+	require.True(t, test.FailedWith(os.ErrDeadlineExceeded))
+	require.Less(t, time.Since(start), 2*faultTimeout)
+}
+
+// Test_Dataplane_Deliver_FailureFailsTest verifies that a delivery the
+// helper refuses fails the next request, and the test at its end with
+// how the helper ended.
+func Test_Dataplane_Deliver_FailureFailsTest(t *testing.T) {
+	var roundErr error
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultError})
+		instance := dataplane.Instance()
+		dataplane.Deliver(instance.Dp, instance.Cp.CpConfigGen.Get())
+		_, roundErr = dataplane.Round(0, 0)
+	})
+
+	require.ErrorIs(t, roundErr, nativetest.ErrRefused)
+	failure := test.HelperFailure(t)
+	require.ErrorIs(t, failure, nativetest.ErrRefused)
+	require.True(t, failure.State.Success(), "the helper quit cleanly")
+}
+
+// Test_Dataplane_Close_NonzeroExitFailsTest verifies that a helper that
+// answers quit and exits nonzero fails the test.
+func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultExit})
+	})
+
+	require.Equal(t, 3, test.HelperFailure(t).State.ExitCode())
+}
+
+// Test_Dataplane_Close_LeakedMbufFailsTest verifies that an mbuf the
+// dataplane still holds at quit fails the test.
+func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultLeak})
+		_, err := dataplane.Round(0, 0)
+		require.NoError(t, err)
+	})
+
+	failure := test.HelperFailure(t)
+	require.ErrorIs(t, failure, nativetest.ErrRefused)
+	require.Equal(t, 1, failure.State.ExitCode())
+}
+
+// Test_NewDataplane_UnknownModuleFailsTestWithLog verifies that a helper
+// that cannot build its harness fails the test with its end and the
+// harness's log of the cause.
+func Test_NewDataplane_UnknownModuleFailsTestWithLog(t *testing.T) {
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"no-such-module"}})
+	})
+
+	failure := test.HelperFailure(t)
+	require.ErrorIs(t, failure, nativetest.ErrRefused)
+	require.Equal(t, 1, failure.State.ExitCode())
+	require.Contains(t, failure.Stderr, "no-such-module")
+}
+
+// loaderPluginDir holds the plugin of the harness's loader test, relative
+// to the module's build directory.
+const loaderPluginDir = "lib/dataplane_ut/tests/loader_plugin"
+
+// moduleBuildDir is this module's build directory, relative to this
+// package's directory, where the tests run.
+const moduleBuildDir = "../../../build"
+
+// The helper's places in a module's build directory: of the module's own
+// build of yanet2 and of yanet2 built as its meson subproject.
+const (
+	ownHelperPlace        = "tests/native/dataplane-helper"
+	subprojectHelperPlace = "subprojects/yanet2/tests/native/dataplane-helper"
+)
+
+// helperKind is what a place of a module's build directory holds.
+type helperKind int
+
+const (
+	// noHelper leaves the place empty.
+	noHelper helperKind = iota
+	// workingHelper is the helper this module's tests run.
+	workingHelper
+	// brokenHelper is a file that does not run.
+	brokenHelper
+)
+
+// builtHelper returns the absolute path of the helper this module's tests
+// run: the one the environment names or the one this module's build holds.
+func builtHelper(t *testing.T) string {
+	t.Helper()
+	path := os.Getenv(nativetest.HelperEnv)
+	if path == "" {
+		path = filepath.Join(moduleBuildDir, ownHelperPlace)
+	}
+	path, err := filepath.Abs(path)
+	require.NoError(t, err)
+	return path
+}
+
+// builtLoaderPlugins returns the absolute path of the directory this
+// module's build holds the plugin of the harness's loader test in.
+func builtLoaderPlugins(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join(moduleBuildDir, loaderPluginDir))
+	require.NoError(t, err)
+	return path
+}
+
+// enterModule moves the test into a package of a new module, with no
+// helper named by the environment, and returns the module's build
+// directory, which holds the helpers of the kinds at their places.
+//
+// A working helper is a link to the one this module's tests run, so the
+// paths are taken before the test leaves this package.
+func enterModule(t *testing.T, helpers map[string]helperKind) string {
+	t.Helper()
+	working := builtHelper(t)
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/consumer\n"), 0o644))
+	build := filepath.Join(root, "build")
+	for place, kind := range helpers {
+		path := filepath.Join(build, place)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		switch kind {
+		case workingHelper:
+			require.NoError(t, os.Symlink(working, path))
+		case brokenHelper:
+			require.NoError(t, os.WriteFile(path, nil, 0o755))
+		}
+	}
+	pkg := filepath.Join(root, "modules", "consumer")
+	require.NoError(t, os.MkdirAll(pkg, 0o755))
+	t.Chdir(pkg)
+	t.Setenv(nativetest.HelperEnv, "")
+	return build
+}
+
+// Test_NewDataplane_FindsHelper verifies that the helper the environment
+// names runs first, then the one of the module's own build of yanet2, then
+// the one of yanet2 built as the module's meson subproject.
+func Test_NewDataplane_FindsHelper(t *testing.T) {
+	cases := []struct {
+		name    string
+		named   bool
+		helpers map[string]helperKind
+	}{
+		{
+			name:    "named by the environment over the module's build",
+			named:   true,
+			helpers: map[string]helperKind{ownHelperPlace: brokenHelper},
+		},
+		{
+			name:    "own build",
+			helpers: map[string]helperKind{ownHelperPlace: workingHelper},
+		},
+		{
+			name: "own build over the subproject build",
+			helpers: map[string]helperKind{
+				ownHelperPlace:        workingHelper,
+				subprojectHelperPlace: brokenHelper,
+			},
+		},
+		{
+			name:    "subproject build",
+			helpers: map[string]helperKind{subprojectHelperPlace: workingHelper},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			working := builtHelper(t)
+			enterModule(t, tc.helpers)
+			if tc.named {
+				t.Setenv(nativetest.HelperEnv, working)
+			}
+
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+
+			require.NotNil(t, dataplane.Instance())
+		})
+	}
+}
+
+// Test_NewDataplane_NoHelperInBuildFailsTest verifies that a module whose
+// build directory holds the helper at none of its places fails the test
+// with a missing file, naming each place.
+func Test_NewDataplane_NoHelperInBuildFailsTest(t *testing.T) {
+	build := enterModule(t, nil)
+
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{})
+	})
+
+	require.True(t, test.FailedWith(fs.ErrNotExist))
+	require.Contains(t, test.Failures(), filepath.Join(build, ownHelperPlace))
+	require.Contains(t, test.Failures(), filepath.Join(build, subprojectHelperPlace))
+}
+
+// Test_NewDataplane_ResolvesPluginDir verifies that a relative plugin
+// directory starts at the build directory of the module holding the test,
+// and an absolute one is taken as given.
+func Test_NewDataplane_ResolvesPluginDir(t *testing.T) {
+	cases := []struct {
+		name string
+		// pluginDir returns the directory the test names, given the
+		// absolute directory of the loader plugin.
+		pluginDir func(plugins string) string
+	}{
+		{
+			name:      "relative to the module's build directory",
+			pluginDir: func(string) string { return "plugins" },
+		},
+		{
+			name:      "absolute as given",
+			pluginDir: func(plugins string) string { return plugins },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugins := builtLoaderPlugins(t)
+			build := enterModule(t, map[string]helperKind{ownHelperPlace: workingHelper})
+			require.NoError(t, os.Symlink(plugins, filepath.Join(build, "plugins")))
+
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				ObjectTypes: []string{"loader_probe"},
+				PluginDir:   tc.pluginDir(plugins),
+			})
+
+			require.Contains(
+				t,
+				dataplane.Instance().DataplaneObjects(),
+				zone.DataplaneObject{Name: "loader_probe", PreparedSize: 24},
+			)
+		})
+	}
+}
+
+// Test_NewDataplane_LoadsPluginObjectType verifies that the helper loads a
+// type only a plugin provides, at the prepared size its constructor declares.
+func Test_NewDataplane_LoadsPluginObjectType(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		ObjectTypes: []string{"loader_probe"},
+		PluginDir:   loaderPluginDir,
+	})
+
+	require.Contains(
+		t,
+		dataplane.Instance().DataplaneObjects(),
+		zone.DataplaneObject{Name: "loader_probe", PreparedSize: 24},
+	)
+}
+
+// Test_NewDataplane_AssignsWorkerQueues verifies that each worker polls the
+// device queue assigned to it, and every worker polls device 0 at the queue
+// of its index when none is.
+func Test_NewDataplane_AssignsWorkerQueues(t *testing.T) {
+	cases := []struct {
+		name        string
+		assignments []helperproto.Assignment
+		want        []zone.Assignment
+	}{
+		{
+			name: "default queues on the first device",
+			want: []zone.Assignment{
+				{DeviceID: 0, QueueID: 0, Weight: 1},
+				{DeviceID: 0, QueueID: 1, Weight: 1},
+			},
+		},
+		{
+			name:        "first queue of each worker's own device",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}, {DeviceID: 1, QueueID: 0}},
+			want: []zone.Assignment{
+				{DeviceID: 0, QueueID: 0, Weight: 1},
+				{DeviceID: 1, QueueID: 0, Weight: 1},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				Workers:     2,
+				Devices:     []string{"port0", "port1"},
+				DeviceTypes: []string{"plain"},
+				Assignments: tc.assignments,
+			})
+
+			workers, err := dataplane.Instance().Workers()
+
+			require.NoError(t, err)
+			require.Len(t, workers, len(tc.want))
+			for idx, worker := range workers {
+				require.Equal(t, []zone.Assignment{tc.want[idx]}, worker.Assignments, "worker %d", idx)
+			}
+		})
+	}
+}
+
+// Test_NewDataplane_InvalidAssignmentsFailTest verifies that the helper
+// refuses assignments that do not give each worker one of the devices, and
+// the test fails with its end.
+func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
+	cases := []struct {
+		name        string
+		assignments []helperproto.Assignment
+	}{
+		{
+			name:        "device past the topology",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}, {DeviceID: 2, QueueID: 0}},
+		},
+		{
+			name:        "fewer assignments than workers",
+			assignments: []helperproto.Assignment{{DeviceID: 0, QueueID: 0}},
+		},
+		{
+			name: "more assignments than workers",
+			assignments: []helperproto.Assignment{
+				{DeviceID: 0, QueueID: 0},
+				{DeviceID: 1, QueueID: 0},
+				{DeviceID: 1, QueueID: 1},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := record(t, func(t testing.TB) {
+				nativetest.NewDataplane(t, nativetest.Config{
+					Workers:     2,
+					Devices:     []string{"port0", "port1"},
+					DeviceTypes: []string{"plain"},
+					Assignments: tc.assignments,
+				})
+			})
+
+			failure := test.HelperFailure(t)
+			require.ErrorIs(t, failure, nativetest.ErrRefused)
+			require.Equal(t, 1, failure.State.ExitCode())
+		})
+	}
+}
+
+// Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is
+// not built fails the test naming the build target.
+func Test_NewDataplane_MissingHelperFailsTest(t *testing.T) {
+	t.Setenv(nativetest.HelperEnv, filepath.Join(t.TempDir(), "dataplane-helper"))
+
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{})
+	})
+
+	require.True(t, test.FailedWith(fs.ErrNotExist))
+	require.Contains(t, test.Failures(), "meson compile -C build")
+}
+
+// Test_Dataplane_Abandon_KeepsStorageMapped verifies that an abandoned
+// dataplane's helper is killed at the end of the test without failing it,
+// and that its storage stays readable.
+func Test_Dataplane_Abandon_KeepsStorageMapped(t *testing.T) {
+	var dataplane *nativetest.Dataplane
+	test := record(t, func(t testing.TB) {
+		dataplane = nativetest.NewDataplane(t, nativetest.Config{Workers: 3})
+		dataplane.Abandon()
+	})
+
+	require.False(t, test.Failed(), test.Failures())
+	require.Equal(t, uint64(3), dataplane.Instance().Dp.WorkerCount)
+}
+
+// Test_Dataplane_Abandon_CrashFailsTest verifies that an abandoned
+// dataplane's helper that crashed still fails the test.
+func Test_Dataplane_Abandon_CrashFailsTest(t *testing.T) {
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultCrash})
+		dataplane.Abandon()
+		_, err := dataplane.Round(0, 0)
+		require.Error(t, err)
+	})
+
+	require.Equal(t, syscall.SIGABRT, signalOf(test.HelperFailure(t).State))
+}
+
+// Test_Dataplane_Abandon_KeptFailureFailsTest verifies that a delivery
+// that failed before the dataplane was abandoned still fails the test,
+// although the helper ends by the kill.
+func Test_Dataplane_Abandon_KeptFailureFailsTest(t *testing.T) {
+	cases := []struct {
+		name  string
+		fault helperproto.Fault
+		// foreign delivers to a dataplane zone not the dataplane's.
+		foreign bool
+		// failure is the error the test fails with, when it has one.
+		failure error
+	}{
+		{name: "refused delivery", fault: helperproto.FaultError, failure: nativetest.ErrRefused},
+		{name: "timed out delivery", fault: helperproto.FaultHang, failure: os.ErrDeadlineExceeded},
+		{name: "delivery to another dataplane zone", foreign: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := record(t, func(t testing.TB) {
+				dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: tc.fault, ReplyTimeout: faultTimeout})
+				instance := dataplane.Instance()
+				dp := instance.Dp
+				if tc.foreign {
+					dp = &layout.DpConfig{}
+				}
+				dataplane.Deliver(dp, instance.Cp.CpConfigGen.Get())
+				dataplane.Abandon()
+			})
+
+			require.True(t, test.Failed())
+			if tc.failure != nil {
+				require.True(t, test.FailedWith(tc.failure), test.Failures())
+			}
+		})
+	}
+}
+
+// Test_Dataplane_Abandon_RequestInFlightEndsByKill verifies that the kill
+// of an abandoned dataplane ends a request in flight with an error that
+// does not fail the test.
+func Test_Dataplane_Abandon_RequestInFlightEndsByKill(t *testing.T) {
+	var inFlight errgroup.Group
+	test := record(t, func(t testing.TB) {
+		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultHang})
+		dataplane.Abandon()
+		inFlight.Go(func() error {
+			_, err := dataplane.Round(0, 0)
+			if err == nil {
+				return errors.New("the request in flight ended without an error")
+			}
+			return nil
+		})
+	})
+
+	require.NoError(t, inFlight.Wait())
+	require.False(t, test.Failed(), test.Failures())
+}
+
+// anonymousStorage counts the descriptors and mappings of anonymous
+// dataplane storage this process holds.
+func anonymousStorage(t testing.TB) int {
+	t.Helper()
+	count := 0
+	entries, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	for _, entry := range entries {
+		// A descriptor closed since the listing has no link left.
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err == nil && strings.Contains(target, "memfd:"+nativetest.MemfdName) {
+			count++
+		}
+	}
+	maps, err := os.ReadFile("/proc/self/maps")
+	require.NoError(t, err)
+	return count + strings.Count(string(maps), "memfd:"+nativetest.MemfdName)
+}
+
+// Test_NewDataplane_LeavesNoAnonymousStorage verifies that the storage is
+// mapped while the dataplane runs and that neither a descriptor nor a
+// mapping of it is left when the test ends.
+func Test_NewDataplane_LeavesNoAnonymousStorage(t *testing.T) {
+	before := anonymousStorage(t)
+	var during int
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{})
+		during = anonymousStorage(t)
+	})
+
+	require.False(t, test.Failed(), test.Failures())
+	require.Equal(t, before+1, during, "the storage is mapped once and its descriptor closed")
+	require.Equal(t, before, anonymousStorage(t))
+}
+
+// Test_NewDataplane_KeepsNamedStorage verifies that storage the
+// environment asks to keep is a new private file in its directory, named
+// in the test log and left there with the dataplane's layout.
+func Test_NewDataplane_KeepsNamedStorage(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, dir)
+
+	test := record(t, func(t testing.TB) {
+		nativetest.NewDataplane(t, nativetest.Config{CPMemory: uint64(8 * datasize.MB), DPMemory: uint64(datasize.MB)})
+	})
+
+	require.False(t, test.Failed(), test.Failures())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	path := filepath.Join(dir, entries[0].Name())
+	require.Contains(t, test.Logs(), path)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	require.Equal(t, int64(9*datasize.MB), info.Size())
+	storage, err := zone.Attach(path)
+	require.NoError(t, err)
+	require.Len(t, storage.Instances, 1)
+	require.NoError(t, storage.Close())
+}

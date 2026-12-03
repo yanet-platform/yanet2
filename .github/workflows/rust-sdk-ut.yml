@@ -6,8 +6,8 @@ name: Rust SDK dataplane tests
 #
 # They are separate from build.yml, which excludes bindings/rust and installs no
 # Rust toolchain, while the meson build of these tests runs cargo. A change to
-# what the archive, the plugins and the tests are built from or link re-runs
-# the job. It writes its ccache and cargo caches from main only, since a cache
+# what the plugins and the tests are built from or link re-runs the job. It
+# writes its ccache and cargo caches from main only, since a cache
 # written on a pull-request ref is readable only from that pull request. The
 # Go build cache has profiles of its own, since the cgo package of the
 # fixtures is not in build.yml's.
@@ -27,9 +27,13 @@ on:
       - "lib/**.h"
       - "bindings/go/cerrors/**"
       - "bindings/go/dataplane_ut/**"
-      - "common/go/dataplane/**"
+      - "common/commonpb/**"
+      - "common/go/**"
+      - "controlplane/configstore/**"
+      - "controlplane/crud/**"
       - "controlplane/ffi/**"
-      - "devices/plain/bindings/go/cplain/**"
+      - "controlplane/native/**"
+      - "tests/functional/framework/**"
       - "**/meson.build"
       - "meson_options.txt"
       - "Makefile"
@@ -57,9 +61,13 @@ on:
       - "lib/**.h"
       - "bindings/go/cerrors/**"
       - "bindings/go/dataplane_ut/**"
-      - "common/go/dataplane/**"
+      - "common/commonpb/**"
+      - "common/go/**"
+      - "controlplane/configstore/**"
+      - "controlplane/crud/**"
       - "controlplane/ffi/**"
-      - "devices/plain/bindings/go/cplain/**"
+      - "controlplane/native/**"
+      - "tests/functional/framework/**"
       - "**/meson.build"
       - "meson_options.txt"
       - "Makefile"
@@ -98,8 +106,9 @@ jobs:
     timeout-minutes: 45
     container: ghcr.io/yanet-platform/yanet2-ci@sha256:3cbb2aae05beb4efc16f160cfa4d5307deba5d3110005d6557fdb49e5e2ee7a1
     env:
-      # The Makefile runs just these Go packages, and no meson tests.
-      GO_TEST_PACKAGES: ./bindings/rust/yanet-sdk-fixture-api/bindings/go/cfixture
+      # The Makefile runs just these Go packages, and no meson tests: the
+      # fixture tests and the generated test of the fixture's Go views.
+      GO_TEST_PACKAGES: ./bindings/rust/yanet-sdk-fixture/tests/dataplane ./controlplane/native/sdk/...
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,16 +149,27 @@ jobs:
       - name: Test
         run: make test-only
 
+      # The fixture builders are native control-plane code: they build without
+      # cgo, as the rest of it does.
+      - name: Build the fixture builders without cgo
+        run: CGO_ENABLED=0 go build -tags sdk_rust_fixtures ./controlplane/native/sdk/...
+
+      # The Rust lookup bench reads trees the Go builder lays out; its checks
+      # run here, where the fixtures are built. Cargo shares meson's cached
+      # target directory.
+      - name: Check the classifier lookup bench
+        run: CARGO_TARGET_DIR="$PWD/build/bindings/rust/cargo-target" make test-classify-bench
+
       - name: Configure lint
         run: echo "CGO_CPPFLAGS=$(cat build/yanet_cgo_cppflags)" >> "$GITHUB_ENV"
 
-      # go-lint.yml cannot type-check this package: its files carry a build tag
-      # and its header exists only after the build above.
+      # go-lint.yml cannot type-check these packages: their files carry a build
+      # tag, and the cgo header and the Go views exist only after the build above.
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.15.0
-          args: --timeout 5m --build-tags sdk_rust_fixtures ./bindings/rust/...
+          args: --timeout 5m --build-tags sdk_rust_fixtures ./bindings/rust/... ./controlplane/native/sdk/...
 
       - name: Save Go build cache
         if: success() && github.ref == 'refs/heads/main' && steps.go-buildcache.outputs.cache-hit != 'true' && !env.ACT

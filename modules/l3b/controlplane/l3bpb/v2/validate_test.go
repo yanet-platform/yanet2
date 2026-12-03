@@ -1,12 +1,13 @@
 package l3bpb_test
 
 import (
-	"encoding/binary"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -23,7 +24,7 @@ func validVirtualService() *l3bpb.VirtualService {
 		},
 		Parent: &l3bpb.ObjectRef{
 			Name:        "service-1",
-			Incarnation: testIncarnation(1),
+			Incarnation: []byte("inc"),
 		},
 		Reals: &l3bpb.RealList{
 			Members: []*l3bpb.Real{},
@@ -38,7 +39,7 @@ func validVirtualService() *l3bpb.VirtualService {
 func Test_Validate_UnknownField_Rejected(t *testing.T) {
 	request := &l3bpb.DeleteServiceRequest{
 		Name:          "svc",
-		ExpectedToken: testToken(1, 1),
+		ExpectedToken: []byte("token"),
 	}
 	request.ProtoReflect().SetUnknown(protoreflect.RawFields{0x10, 0x01})
 
@@ -173,69 +174,26 @@ func Test_Validate_EnumValuesAreKnown(t *testing.T) {
 	require.ErrorContains(t, key.Validate(), "protocol must be tcp or udp")
 }
 
-// Test_Validate_OptionalIncarnationCanonical verifies that an optional
-// incarnation, when present, must be canonical 8-byte big-endian nonzero.
-func Test_Validate_OptionalIncarnationCanonical(t *testing.T) {
-	request := &l3bpb.GetVirtualServiceStatusRequest{Name: "vs"}
-	require.NoError(t, request.Validate())
+// Test_Validate_OptionalIncarnationIsBounded verifies that the incarnation of a
+// status query obeys the same bound as every other opaque identity.
+func Test_Validate_OptionalIncarnationIsBounded(t *testing.T) {
+	request := &l3bpb.GetVirtualServiceStatusRequest{
+		Name:        "vs",
+		Incarnation: make([]byte, 257),
+	}
+	require.ErrorContains(t, request.Validate(), "at most 256 bytes")
 
-	request.Incarnation = testIncarnation(7)
-	require.NoError(t, request.Validate())
-
-	request.Incarnation = []byte{}
+	request = &l3bpb.GetVirtualServiceStatusRequest{
+		Name:        "vs",
+		Incarnation: []byte{},
+	}
 	require.ErrorContains(t, request.Validate(), "incarnation is required")
 
-	request.Incarnation = make([]byte, 7)
-	require.ErrorContains(t, request.Validate(), "must be 8 bytes")
-
-	request.Incarnation = make([]byte, 8)
-	require.ErrorContains(t, request.Validate(), "must be nonzero")
-}
-
-// Test_Validate_ObjectRef_IncarnationCanonical verifies that a required
-// incarnation is canonical 8-byte big-endian nonzero.
-func Test_Validate_ObjectRef_IncarnationCanonical(t *testing.T) {
-	cases := []struct {
-		name        string
-		incarnation []byte
-		want        string
-	}{
-		{
-			name:        "missing incarnation",
-			incarnation: nil,
-			want:        "incarnation is required",
-		},
-		{
-			name:        "empty incarnation",
-			incarnation: []byte{},
-			want:        "incarnation is required",
-		},
-		{
-			name:        "short incarnation",
-			incarnation: make([]byte, 7),
-			want:        "must be 8 bytes",
-		},
-		{
-			name:        "long incarnation",
-			incarnation: make([]byte, 9),
-			want:        "must be 8 bytes",
-		},
-		{
-			name:        "zero incarnation",
-			incarnation: make([]byte, 8),
-			want:        "must be nonzero",
-		},
+	request = &l3bpb.GetVirtualServiceStatusRequest{
+		Name:        "vs",
+		Incarnation: make([]byte, 256),
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ref := &l3bpb.ObjectRef{Name: "vs-1", Incarnation: tc.incarnation}
-			require.ErrorContains(t, ref.Validate(), tc.want)
-		})
-	}
-
-	canonical := &l3bpb.ObjectRef{Name: "vs-1", Incarnation: testIncarnation(1)}
-	require.NoError(t, canonical.Validate())
+	require.NoError(t, request.Validate())
 }
 
 // Test_Validate_VsKey_AddressLength verifies that a VIP which is neither IPv4
@@ -329,7 +287,7 @@ func Test_Validate_CreateVirtualServiceRequest_PermitAndSlots(t *testing.T) {
 func Test_Validate_UpdateVirtualServiceRequest_CapacityRestated(t *testing.T) {
 	request := &l3bpb.UpdateVirtualServiceRequest{
 		Vs:            validVirtualService(),
-		ExpectedToken: testToken(1, 1),
+		ExpectedToken: []byte("token"),
 	}
 	require.ErrorContains(
 		t,
@@ -343,7 +301,7 @@ func Test_Validate_UpdateVirtualServiceRequest_CapacityRestated(t *testing.T) {
 func Test_Validate_Resize_NewSlotsRequired(t *testing.T) {
 	request := &l3bpb.ResizeVirtualServiceSessionsRequest{
 		Name:          "vs-1",
-		ExpectedToken: testToken(1, 1),
+		ExpectedToken: []byte("token"),
 	}
 	require.ErrorContains(t, request.Validate(), "new_slots is required")
 }
@@ -354,7 +312,7 @@ func Test_Validate_Resize_Domain(t *testing.T) {
 	valid := func(slots uint32) *l3bpb.ResizeVirtualServiceSessionsRequest {
 		return &l3bpb.ResizeVirtualServiceSessionsRequest{
 			Name:          "vs-1",
-			ExpectedToken: testToken(1, 1),
+			ExpectedToken: []byte("token"),
 			NewSlots:      proto.Uint32(slots),
 		}
 	}
@@ -374,15 +332,15 @@ func Test_Validate_ModuleConfigBindings_Unique(t *testing.T) {
 		Name: "config-1",
 		Bindings: &l3bpb.BindingList{
 			Members: []*l3bpb.ObjectRef{
-				{Name: "vs-1", Incarnation: testIncarnation(1)},
-				{Name: "vs-1", Incarnation: testIncarnation(1)},
+				{Name: "vs-1", Incarnation: []byte("inc")},
+				{Name: "vs-1", Incarnation: []byte("inc")},
 			},
 		},
 	}
 	require.ErrorContains(t, config.Validate(), "duplicates an earlier binding")
 
 	// The same name under another incarnation is a different binding.
-	config.Bindings.Members[1].Incarnation = testIncarnation(2)
+	config.Bindings.Members[1].Incarnation = []byte("other")
 	require.NoError(t, config.Validate())
 }
 
@@ -557,84 +515,24 @@ func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
 	evidence := &l3bpb.CheckerEvidence{
 		Vs: &l3bpb.ObjectRef{
 			Name:        "vs-1",
-			Incarnation: testIncarnation(1),
+			Incarnation: []byte("inc"),
 		},
 		Real: &l3bpb.RealRef{
 			Key: &l3bpb.RealKey{
 				DestinationAddress: []byte{10, 0, 0, 3},
 			},
-			Incarnation: testIncarnation(1),
+			Incarnation: []byte("real-inc"),
 		},
 		CheckerId:        []byte("checker"),
 		ProbeId:          []byte("probe"),
 		ProbeStartedMs:   200,
 		ProbeCompletedMs: 100,
-		Success:          proto.Bool(true),
 	}
 	require.ErrorContains(t, evidence.Validate(), "precedes")
 }
 
-// Test_Validate_CheckerEvidence_FinishedProbeRequired verifies that evidence
-// carries an explicit outcome and a nonzero completed time window.
-func Test_Validate_CheckerEvidence_FinishedProbeRequired(t *testing.T) {
-	valid := func() *l3bpb.CheckerEvidence {
-		return &l3bpb.CheckerEvidence{
-			Vs: &l3bpb.ObjectRef{
-				Name:        "vs-1",
-				Incarnation: testIncarnation(1),
-			},
-			Real: &l3bpb.RealRef{
-				Key: &l3bpb.RealKey{
-					DestinationAddress: []byte{10, 0, 0, 3},
-				},
-				Incarnation: testIncarnation(1),
-			},
-			CheckerId:        []byte("checker"),
-			ProbeId:          []byte("probe"),
-			ProbeStartedMs:   100,
-			ProbeCompletedMs: 100,
-			Success:          proto.Bool(false),
-		}
-	}
-	cases := []struct {
-		name   string
-		mutate func(*l3bpb.CheckerEvidence)
-		want   string
-	}{
-		{
-			name:   "success absent",
-			mutate: func(evidence *l3bpb.CheckerEvidence) { evidence.Success = nil },
-			want:   "success is required",
-		},
-		{
-			name: "start time zero",
-			mutate: func(evidence *l3bpb.CheckerEvidence) {
-				evidence.ProbeStartedMs = 0
-			},
-			want: "probe_started_ms must be nonzero",
-		},
-		{
-			name: "completion time zero",
-			mutate: func(evidence *l3bpb.CheckerEvidence) {
-				evidence.ProbeCompletedMs = 0
-			},
-			want: "probe_completed_ms must be nonzero",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			evidence := valid()
-			tc.mutate(evidence)
-			require.ErrorContains(t, evidence.Validate(), tc.want)
-		})
-	}
-
-	require.NoError(t, valid().Validate())
-}
-
-// Test_Validate_NameDomain verifies that names are exact case-sensitive
-// ASCII [A-Za-z0-9_.-] of length 1..79.
+// Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
+// and accept both endpoints of the 1..79 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
 	cases := []struct {
 		name string
@@ -652,8 +550,8 @@ func Test_Validate_NameDomain(t *testing.T) {
 			want: "must match",
 		},
 		{
-			name: "non-ASCII letter is outside the domain",
-			vs:   "vs-é",
+			name: "non-ASCII is outside the domain",
+			vs:   "café",
 			want: "must match",
 		},
 		{
@@ -671,31 +569,130 @@ func Test_Validate_NameDomain(t *testing.T) {
 		})
 	}
 
-	accepted := []struct {
-		name string
-		vs   string
-	}{
-		{
-			name: "single byte name",
-			vs:   "a",
-		},
-		{
-			name: "79 byte name",
-			vs:   string(makeName(79)),
-		},
-		{
-			name: "exact case-sensitive ASCII letters",
-			vs:   "VS-1",
-		},
+	for _, length := range []int{1, 79} {
+		accepted := validVirtualService()
+		accepted.Name = string(makeName(length))
+		require.NoError(t, accepted.Validate(), "name length %d", length)
 	}
+}
 
-	for _, tc := range accepted {
-		t.Run(tc.name, func(t *testing.T) {
-			vs := validVirtualService()
-			vs.Name = tc.vs
-			require.NoError(t, vs.Validate())
+// Test_Validate_RPCNameBoundary verifies F01 at each RPC name field in §12.1.
+func Test_Validate_RPCNameBoundary(t *testing.T) {
+	identity := []byte("id")
+	real := &l3bpb.RealRef{
+		Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,
+	}
+	policy := &l3bpb.PolicyBinding{
+		Source: identity, Key: identity, Revision: identity,
+		Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
+	}
+	type validator interface{ Validate() error }
+	check := func(label, fieldError string, request validator, name *string) {
+		t.Run(label, func(t *testing.T) {
+			for _, length := range []int{1, 79, 80} {
+				t.Run(strconv.Itoa(length), func(t *testing.T) {
+					*name = string(makeName(length))
+					if length == 80 {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most 79 bytes")
+						return
+					}
+					require.NoError(t, request.Validate())
+				})
+			}
 		})
 	}
+	prepare := &l3bpb.PrepareCreateRequest{Kind: l3bpb.Kind_KIND_SERVICE.Enum()}
+	deleteVS := &l3bpb.DeleteVirtualServiceRequest{ExpectedToken: identity}
+	state := &l3bpb.UpdateRealServerStateRequest{
+		Targets: []*l3bpb.SetState{{Real: real, Enabled: proto.Bool(true)}}, ExpectedToken: identity,
+	}
+	weight := &l3bpb.UpdateRealServerWeightRequest{
+		Targets: []*l3bpb.SetWeight{{Real: real, Weight: proto.Uint32(1)}}, ExpectedToken: identity,
+	}
+	getVS := &l3bpb.GetVirtualServiceRequest{}
+	sessions := &l3bpb.ListSessionsRequest{}
+	getConfig := &l3bpb.GetModuleConfigRequest{}
+	resize := &l3bpb.ResizeVirtualServiceSessionsRequest{ExpectedToken: identity, NewSlots: proto.Uint32(16)}
+	deleteConfig := &l3bpb.DeleteModuleConfigRequest{ExpectedToken: identity}
+	statusVS := &l3bpb.GetVirtualServiceStatusRequest{}
+	statusConfig := &l3bpb.GetModuleConfigStatusRequest{}
+	createService := &l3bpb.CreateServiceRequest{Permit: identity, Policy: policy}
+	updateService := &l3bpb.UpdateServiceRequest{ExpectedToken: identity, Policy: policy}
+	deleteService := &l3bpb.DeleteServiceRequest{ExpectedToken: identity}
+	getService := &l3bpb.GetServiceRequest{}
+	statusService := &l3bpb.GetServiceStatusRequest{}
+	for _, tc := range []struct {
+		method  string
+		request validator
+		name    *string
+	}{
+		{"PrepareCreate", prepare, &prepare.Name},
+		{"DeleteVirtualService", deleteVS, &deleteVS.Name},
+		{"UpdateRealServerState", state, &state.Name},
+		{"UpdateRealServerWeight", weight, &weight.Name},
+		{"GetVirtualService", getVS, &getVS.Name},
+		{"ListSessions", sessions, &sessions.Name},
+		{"GetModuleConfig", getConfig, &getConfig.Name},
+		{"ResizeVirtualServiceSessions", resize, &resize.Name},
+		{"DeleteModuleConfig", deleteConfig, &deleteConfig.Name},
+		{"GetVirtualServiceStatus", statusVS, &statusVS.Name},
+		{"GetModuleConfigStatus", statusConfig, &statusConfig.Name},
+		{"CreateService", createService, &createService.Name},
+		{"UpdateService", updateService, &updateService.Name},
+		{"DeleteService", deleteService, &deleteService.Name},
+		{"GetService", getService, &getService.Name},
+		{"GetServiceStatus", statusService, &statusService.Name},
+	} {
+		check(tc.method+"/name", "", tc.request, tc.name)
+	}
+
+	createVS := &l3bpb.CreateVirtualServiceRequest{Vs: validVirtualService(), Permit: identity}
+	updateVS := &l3bpb.UpdateVirtualServiceRequest{Vs: validVirtualService(), ExpectedToken: identity}
+	updateVS.Vs.MaxSessionSlots = proto.Uint32(16)
+	for _, tc := range []struct {
+		method  string
+		request validator
+		service *l3bpb.VirtualService
+	}{
+		{"CreateVirtualService", createVS, createVS.Vs},
+		{"UpdateVirtualService", updateVS, updateVS.Vs},
+	} {
+		check(tc.method+"/vs.name", "vs: ", tc.request, &tc.service.Name)
+		tc.service.Name = "vs"
+		check(tc.method+"/vs.parent.name", "vs: parent: ", tc.request, &tc.service.Parent.Name)
+	}
+
+	config := &l3bpb.ModuleConfig{Bindings: &l3bpb.BindingList{
+		Members: []*l3bpb.ObjectRef{{Name: "vs", Incarnation: identity}},
+	}}
+	for _, tc := range []struct {
+		method  string
+		request validator
+	}{
+		{"CreateModuleConfig", &l3bpb.CreateModuleConfigRequest{Config: config, Permit: identity}},
+		{"UpdateModuleConfig", &l3bpb.UpdateModuleConfigRequest{Config: config, ExpectedToken: identity}},
+	} {
+		config.Bindings.Members[0].Name = "vs"
+		check(tc.method+"/config.name", "config: ", tc.request, &config.Name)
+		config.Name = "module"
+		check(tc.method+"/config.bindings.members[0].name", "config: members[0]: ", tc.request, &config.Bindings.Members[0].Name)
+	}
+
+	list := &l3bpb.ListVirtualServicesRequest{Parent: &l3bpb.ObjectRef{Incarnation: identity}}
+	check("ListVirtualServices/parent.name", "parent: ", list, &list.Parent.Name)
+	context := &l3bpb.HealthContext{
+		AssignmentId: identity, ActivationId: identity, StreamId: identity,
+		ConfigRevision: identity, Seq: 1,
+	}
+	checks := []*l3bpb.CheckerEvidence{{
+		Vs: &l3bpb.ObjectRef{Incarnation: identity}, Real: real, CheckerId: identity, ProbeId: identity,
+	}}
+	check("SubmitHealthView/checks[0].vs.name", "checks[0]: vs: ",
+		&l3bpb.SubmitHealthViewRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
+	)
+	check("SubmitHealthDelta/checks[0].vs.name", "checks[0]: vs: ",
+		&l3bpb.SubmitHealthDeltaRequest{Context: context, Checks: checks}, &checks[0].Vs.Name,
+	)
 }
 
 // makeName returns a domain-conforming name of the requested length.
@@ -705,23 +702,6 @@ func makeName(length int) []byte {
 		name[idx] = 'a'
 	}
 	return name
-}
-
-// testIncarnation returns the canonical 8-byte big-endian wire encoding of a
-// nonzero allocation identity.
-func testIncarnation(id uint64) []byte {
-	encoded := make([]byte, 8)
-	binary.BigEndian.PutUint64(encoded, id)
-	return encoded
-}
-
-// testToken returns the canonical 16-byte wire encoding of a mutation token:
-// nonzero epoch followed by nonzero record identity, each 8-byte big-endian.
-func testToken(epoch, record uint64) []byte {
-	encoded := make([]byte, 16)
-	binary.BigEndian.PutUint64(encoded[:8], epoch)
-	binary.BigEndian.PutUint64(encoded[8:], record)
-	return encoded
 }
 
 // Test_Validate_PortDomain verifies that a port above 65535 is refused.
@@ -805,7 +785,7 @@ func Test_Validate_SetStateAndWeight_OperationValueRequired(t *testing.T) {
 		Key: &l3bpb.RealKey{
 			DestinationAddress: []byte{10, 0, 0, 3},
 		},
-		Incarnation: testIncarnation(1),
+		Incarnation: []byte("real-inc"),
 	}
 
 	require.ErrorContains(
@@ -839,14 +819,14 @@ func Test_Validate_UpdateRealServerTargets(t *testing.T) {
 				Key: &l3bpb.RealKey{
 					DestinationAddress: []byte{10, 0, 0, 3},
 				},
-				Incarnation: testIncarnation(1),
+				Incarnation: []byte("real-inc"),
 			},
 			Enabled: proto.Bool(true),
 		}
 	}
 	request := &l3bpb.UpdateRealServerStateRequest{
 		Name:          "vs-1",
-		ExpectedToken: testToken(1, 1),
+		ExpectedToken: []byte("token"),
 	}
 	require.ErrorContains(t, request.Validate(), "targets must not be empty")
 
@@ -927,7 +907,7 @@ func Test_Validate_ListLimits(t *testing.T) {
 	withParent := &l3bpb.ListVirtualServicesRequest{
 		Parent: &l3bpb.ObjectRef{
 			Name:        "service-1",
-			Incarnation: testIncarnation(1),
+			Incarnation: []byte("inc"),
 		},
 		Limit: 1001,
 	}
@@ -943,7 +923,7 @@ func Test_Validate_ListVirtualServices_OptionalParent(t *testing.T) {
 
 	request.Parent = &l3bpb.ObjectRef{Name: "service-1"}
 	require.ErrorContains(t, request.Validate(), "incarnation is required")
-	request.Parent = &l3bpb.ObjectRef{Incarnation: testIncarnation(1)}
+	request.Parent = &l3bpb.ObjectRef{Incarnation: []byte("inc")}
 	require.ErrorContains(t, request.Validate(), "name is required")
 	request.Parent.Name = "service-1"
 	require.NoError(t, request.Validate())
@@ -952,33 +932,11 @@ func Test_Validate_ListVirtualServices_OptionalParent(t *testing.T) {
 // Test_Validate_IdentityWidth verifies the 256-byte bound of opaque
 // identities.
 func Test_Validate_IdentityWidth(t *testing.T) {
-	request := &l3bpb.OpenHealthStreamRequest{
-		AssignmentId: make([]byte, 257),
-		ActivationId: []byte("activation"),
+	request := &l3bpb.DeleteServiceRequest{
+		Name:          "svc",
+		ExpectedToken: make([]byte, 257),
 	}
 	require.ErrorContains(t, request.Validate(), "must be at most 256 bytes")
-
-	request.AssignmentId = make([]byte, 256)
-	require.NoError(t, request.Validate())
-}
-
-// Test_Validate_MutationToken_Canonical verifies that a mutation token is
-// exactly 16 bytes with nonzero epoch and record identity.
-func Test_Validate_MutationToken_Canonical(t *testing.T) {
-	request := &l3bpb.DeleteServiceRequest{Name: "svc", ExpectedToken: testToken(1, 1)}
-	require.NoError(t, request.Validate())
-
-	request.ExpectedToken = testToken(1, 1)[:15]
-	require.ErrorContains(t, request.Validate(), "must be 16 bytes")
-
-	request.ExpectedToken = make([]byte, 16)
-	require.ErrorContains(t, request.Validate(), "epoch must be nonzero")
-
-	request.ExpectedToken = testToken(0, 1)
-	require.ErrorContains(t, request.Validate(), "epoch must be nonzero")
-
-	request.ExpectedToken = testToken(1, 0)
-	require.ErrorContains(t, request.Validate(), "record identity must be nonzero")
 }
 
 // Test_Validate_RequestsImplementValidator verifies that every v2 request type

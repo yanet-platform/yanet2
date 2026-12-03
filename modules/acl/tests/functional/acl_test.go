@@ -19,25 +19,26 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cplain "github.com/yanet-platform/yanet2/devices/plain/bindings/go/cplain"
-	"github.com/yanet-platform/yanet2/modules/acl/bindings/go/cacl"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // Memory sizes for the ACL functional harness.
 const (
 	aclCPSize  = 64 * datasize.MB
 	aclDPSize  = 4 * datasize.MB
-	aclMemSize = 16 * datasize.MB
+	aclMemSize = 8 * datasize.MB
 )
 
 // udpProto matches any UDP packet.
@@ -106,54 +107,73 @@ func setupACLHarnessSized(
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = agent.CleanUp() })
 
-	backend := acl.NewBackend(agent)
+	backend := newBackend(tb, h, agent)
 	return h, agent, backend
+}
+
+// newBackend returns an ACL backend building and publishing natively
+// through the agent the cgo control plane attached to the harness,
+// handing the workers their contexts as the harness needs.
+func newBackend(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent) acl.Backend {
+	tb.Helper()
+	return acl.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
+}
+
+// newForwardBackend returns a native forward backend on the harness's agent.
+//
+// It publishes through the agent the cgo control plane attached and hands
+// the workers their contexts, as the harness needs.
+func newForwardBackend(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+	tb.Helper()
+	return forward.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
 }
 
 // Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that
 // repeated counter registration failures leave a valid config compilable.
 func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
-	_, agent, _ := setupACLHarness(t, []string{"port0"})
-	rule := cacl.ACLRule{
-		Actions: []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	h, agent, _ := setupACLHarness(t, []string{"port0"})
+	owner := h.NativeAgent(t, agent)
+	rule := aclshm.ACLRule{
+		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Counter: strings.Repeat("a", 128),
 	}
 
 	for range 20 {
-		config, err := cacl.NewModuleConfig(agent, "counter-boundary", []cacl.ACLRule{rule}, "", "")
-		require.ErrorContains(t, err, "name length exceeds max")
+		config, err := aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{rule}, "", "")
+		require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 		require.Nil(t, config)
 
 		validRule := rule
 		validRule.Counter = strings.Repeat("a", 127)
-		config, err = cacl.NewModuleConfig(agent, "counter-boundary", []cacl.ACLRule{validRule}, "", "")
+		config, err = aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{validRule}, "", "")
 		require.NoError(t, err)
-		require.NoError(t, config.Free())
+		require.NoError(t, aclshm.FreeConfig(config))
 	}
 }
 
 // Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry verifies that
 // counter allocation failures leave a smaller configuration compilable.
 func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
-	// Recovery compiles need sanitizer headroom, while the full ruleset
-	// must still exhaust counter storage.
-	_, agent, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
-	rules := make([]cacl.ACLRule, 16384)
+	// The agent fits the recovery compiles, while the full ruleset must
+	// still exhaust counter storage.
+	h, agent, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
+	owner := h.NativeAgent(t, agent)
+	rules := make([]aclshm.ACLRule, 16384)
 	for idx := range rules {
-		rules[idx] = cacl.ACLRule{
-			Actions: []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+		rules[idx] = aclshm.ACLRule{
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Counter: fmt.Sprintf("counter-%d", idx),
 		}
 	}
 
 	for range 20 {
-		config, err := cacl.NewModuleConfig(agent, "counter-allocation", rules, "", "")
-		require.ErrorContains(t, err, "failed to allocate counter names")
+		config, err := aclshm.NewConfig(owner, "counter-allocation", rules, "", "")
+		require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 		require.Nil(t, config)
 
-		config, err = cacl.NewModuleConfig(agent, "counter-allocation", rules[:1], "", "")
+		config, err = aclshm.NewConfig(owner, "counter-allocation", rules[:1], "", "")
 		require.NoError(t, err)
-		require.NoError(t, config.Free())
+		require.NoError(t, aclshm.FreeConfig(config))
 	}
 }
 
@@ -163,7 +183,7 @@ func applyACLRules(
 	tb testing.TB,
 	backend acl.Backend,
 	name string,
-	rules []cacl.ACLRule,
+	rules []aclshm.ACLRule,
 ) acl.ModuleHandle {
 	tb.Helper()
 
@@ -187,25 +207,26 @@ func applyACLRules(
 // before UpdatePlainDevices resolves chain module references.
 func wireACLPipeline(
 	tb testing.TB,
+	h *dataplaneut.Harness,
 	agent *ffi.Agent,
 	device, configName string,
 ) {
 	tb.Helper()
 
 	sinkName := configName + "-sink"
-	sinkRules := []cforward.ForwardRule{
+	sinkRules := []forwardshm.ForwardRule{
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink4",
 		},
 		{
 			Target:  device,
-			Mode:    cforward.ModeOut,
+			Mode:    forwardshm.ModeOut,
 			Counter: "sink6",
 		},
 	}
-	sinkHandle, err := forward.NewBackend(agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
+	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = sinkHandle.Free() })
 
@@ -229,12 +250,11 @@ func wireACLPipeline(
 	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	_, err = cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+	h.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{
 		Name:   device,
-		Input:  []ffi.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}})
-	require.NoError(tb, err)
+		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
 }
 
 // aclCounterPath returns the CounterPath for an ACL module in the test topology.
@@ -303,9 +323,9 @@ func requireModuleCounterBytes(
 
 // allow4Rule builds an IPv4 ALLOW rule for the given source and destination host
 // addresses and protocol range.
-func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) cacl.ACLRule {
-	return cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
+	return aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         src4,
 		Dst4s:         dst4,
@@ -320,17 +340,17 @@ func allow4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.P
 
 // deny4Rule builds an IPv4 DENY rule for the given source and destination host
 // addresses and protocol range.
-func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) cacl.ACLRule {
+func deny4Rule(src4, dst4 []xnetip.Contiguous[xnetip.Network4], protos filter.ProtoRanges) aclshm.ACLRule {
 	r := allow4Rule(src4, dst4, protos)
-	r.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
+	r.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	return r
 }
 
 // allow6Rule builds an IPv6 ALLOW rule for the given source and destination
 // prefixes and protocol range.
-func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) cacl.ACLRule {
-	return cacl.ACLRule{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) aclshm.ACLRule {
+	return aclshm.ACLRule{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -361,7 +381,7 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 		TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0),
 	}
 	// Rule matches a different source address, so the test packet misses it.
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.10.10.10/255.255.255.255")},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -372,7 +392,7 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -418,7 +438,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
 	// A round holds two published and two compiling configs, which the
-	// production default agent memory fits even with sanitizer red zones.
+	// production default agent memory fits.
 	h, agent, backend := setupACLHarnessSized(t, []string{"port0"}, 128*datasize.MB, 64*datasize.MB)
 	svc := acl.NewACLService(backend)
 
@@ -451,8 +471,8 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 		require.NoError(t, group.Wait())
 
 		if round == 0 {
-			wireACLPipeline(t, agent, "port0", "a")
-			wireACLPipeline(t, agent, "port0", "b")
+			wireACLPipeline(t, h, agent, "port0", "a")
+			wireACLPipeline(t, h, agent, "port0", "b")
 		}
 
 		cases := []struct {
@@ -463,12 +483,11 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 			{config: "b", denies: !denyA},
 		}
 		for _, tc := range cases {
-			_, err := cplain.UpdateDevices(agent, []ffi.DeviceConfig{{
+			h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 				Name:   "port0",
-				Input:  []ffi.DevicePipelineConfig{{Name: tc.config, Weight: 1}},
-				Output: []ffi.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-			}})
-			require.NoError(t, err)
+				Input:  []cpconfig.DevicePipelineConfig{{Name: tc.config, Weight: 1}},
+				Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+			})
 
 			before := verdictCounters(tc.config)
 			result, err := h.HandlePackets(pkt)
@@ -493,8 +512,8 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 // A rule that targets TCP with exact subtype 0x02 (SYN only) matches a
 // SYN-only handshake packet and misses a RST-only packet.
 func TestACL_TCP_SYNFlag(t *testing.T) {
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -529,7 +548,7 @@ func TestACL_TCP_SYNFlag(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	t.Run("syn_matches", func(t *testing.T) {
 		result, err := h.HandlePackets(synPkt)
@@ -563,7 +582,7 @@ func TestACL_Allow_UDP_IPv4(t *testing.T) {
 	udp.SetNetworkLayerForChecksum(&ip4)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -573,7 +592,7 @@ func TestACL_Allow_UDP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -602,7 +621,7 @@ func TestACL_Deny_UDP_IPv4(t *testing.T) {
 	udp.SetNetworkLayerForChecksum(&ip4)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		deny4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -612,7 +631,7 @@ func TestACL_Deny_UDP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -639,8 +658,8 @@ func TestACL_PortRange_UDP(t *testing.T) {
 		DstIP:    net.ParseIP("10.0.0.1"),
 	}
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -658,7 +677,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -673,7 +692,7 @@ func TestACL_PortRange_UDP(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -699,8 +718,8 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 			DstIP:    net.ParseIP("10.0.0.1"),
 		}
 
-		rules := []cacl.ACLRule{{
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+		rules := []aclshm.ACLRule{{
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -721,7 +740,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(missPkt, matchPkt)
 		require.NoError(t, err)
@@ -743,8 +762,8 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 			DstIP:      net.ParseIP("2001:db8::2"),
 		}
 
-		rules := []cacl.ACLRule{{
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+		rules := []aclshm.ACLRule{{
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
 			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -765,7 +784,7 @@ func TestACL_PortRange_BatchResultsAdvance(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(missPkt, matchPkt)
 		require.NoError(t, err)
@@ -794,7 +813,7 @@ func TestACL_Subnet_IPv4(t *testing.T) {
 	udp.SetNetworkLayerForChecksum(&ip4)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/24")},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -804,7 +823,7 @@ func TestACL_Subnet_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -881,11 +900,11 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 				bytes[match] += uint64(len(packets[idx].Data()))
 			}
 			for round := range 3 {
-				firstAction, broadAction := uint32(cacl.ActionAllow), uint32(cacl.ActionDeny)
+				firstAction, broadAction := uint32(aclshm.ActionAllow), uint32(aclshm.ActionDeny)
 				if round == 1 {
-					firstAction, broadAction = cacl.ActionDeny, cacl.ActionAllow
+					firstAction, broadAction = aclshm.ActionDeny, aclshm.ActionAllow
 				}
-				base := cacl.ACLRule{
+				base := aclshm.ACLRule{
 					Devices:       filter.Devices{{Name: "port0"}},
 					SrcPortRanges: allPorts,
 					ProtoRanges:   udpProto,
@@ -907,12 +926,12 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 				first.Counter = fmt.Sprintf("first-%d", round)
 				shadowed.Counter = fmt.Sprintf("shadowed-%d", round)
 				broad.Counter = fmt.Sprintf("broad-%d", round)
-				first.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: firstAction}}
-				shadowed.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: broadAction}}
-				broad.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: broadAction}}
-				applyACLRules(t, backend, "generated", []cacl.ACLRule{first, shadowed, broad})
+				first.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: firstAction}}
+				shadowed.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: broadAction}}
+				broad.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: broadAction}}
+				applyACLRules(t, backend, "generated", []aclshm.ACLRule{first, shadowed, broad})
 				if round == 0 {
-					wireACLPipeline(t, agent, "port0", "generated")
+					wireACLPipeline(t, harness, agent, "port0", "generated")
 				}
 				result, err := harness.HandlePackets(packets...)
 				require.NoError(t, err)
@@ -958,8 +977,8 @@ func TestACL_TCP_IPv4(t *testing.T) {
 	tcp.SetNetworkLayerForChecksum(&ip4)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &tcp)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -972,7 +991,7 @@ func TestACL_TCP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1003,7 +1022,7 @@ func TestACL_ICMP_IPv4(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp4)
 
 	// ICMP has no port concept, so the rule uses the ip4 filter, not ip4_port.
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1013,7 +1032,7 @@ func TestACL_ICMP_IPv4(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1042,8 +1061,8 @@ func TestACL_IPv6_TCP(t *testing.T) {
 	tcp.SetNetworkLayerForChecksum(&ip6)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip6, &tcp)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -1056,7 +1075,7 @@ func TestACL_IPv6_TCP(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1087,7 +1106,7 @@ func TestACL_IPv6_ICMP(t *testing.T) {
 	icmp6.SetNetworkLayerForChecksum(&ip6)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip6, &icmp6)
 
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow6Rule(
 			[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
@@ -1097,7 +1116,7 @@ func TestACL_IPv6_ICMP(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1122,7 +1141,7 @@ func TestACL_IPv6_ICMP(t *testing.T) {
 // rules 2 and 3 — min index is 2 (ALLOW). A packet from 192.0.10.1 (/16 but
 // not /24) matches only rule 3 — min index is 3 (DENY).
 func TestACL_Overlapping_RulePriority(t *testing.T) {
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.0.2.0/255.255.255.254")},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, udpProto,
@@ -1165,7 +1184,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1182,7 +1201,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1199,7 +1218,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1216,7 +1235,7 @@ func TestACL_Overlapping_RulePriority(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1252,7 +1271,7 @@ func TestACL_NonIP_Drop(t *testing.T) {
 
 	// The rule only matches UDP IPv4 — it is invisible to the vlan filter for
 	// the ARP packet, so the vlan filter returns FILTER_RULE_INVALID.
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1262,7 +1281,7 @@ func TestACL_NonIP_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1291,12 +1310,12 @@ func serializeFragPacket(t *testing.T, lyrs ...gopacket.SerializableLayer) gopac
 
 // TestACL_Counters exercises both size-2 per-rule COUNT counters and size-1
 // action counters to verify the counter semantics documented in
-// modules/acl/api/controlplane.c.
+// modules/acl/controlplane/aclshm.
 func TestACL_Counters(t *testing.T) {
 	t.Run("per_rule_count_action", func(t *testing.T) {
 		// Rule: COUNT (size 2: packets+bytes) then ALLOW.
-		rules := []cacl.ACLRule{{
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}},
+		rules := []aclshm.ACLRule{{
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			Counter:       "acl_http",
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1327,7 +1346,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 3 {
 			result, err := h.HandlePackets(pkt)
@@ -1342,9 +1361,9 @@ func TestACL_Counters(t *testing.T) {
 	t.Run("multiple_named_counters", func(t *testing.T) {
 		// Two rules, each with a distinct named counter, matched by different
 		// source IPs.  Verifies that per-rule COUNT counters are independent.
-		rules := []cacl.ACLRule{
+		rules := []aclshm.ACLRule{
 			{
-				Actions:       []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}},
+				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "http",
 				Devices:       filter.Devices{{Name: "port0"}},
 				Src4s:         []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.1/255.255.255.255")},
@@ -1356,7 +1375,7 @@ func TestACL_Counters(t *testing.T) {
 				ProtoRanges:   udpProto,
 			},
 			{
-				Actions:       []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}},
+				Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 				Counter:       "dns",
 				Devices:       filter.Devices{{Name: "port0"}},
 				Src4s:         []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.2/255.255.255.255")},
@@ -1398,7 +1417,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		// Send 3 packets through rule 0.
 		for range 3 {
@@ -1455,14 +1474,14 @@ func TestACL_Counters(t *testing.T) {
 		pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 		pktSize := uint64(len(pkt.Data()))
 
-		h, agent, _ := setupACLHarness(t, []string{"port0"})
-		svc := acl.NewACLService(acl.NewBackend(agent))
+		h, agent, backend := setupACLHarness(t, []string{"port0"})
+		svc := acl.NewACLService(backend)
 		_, err := svc.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{
 			Name:  "test",
 			Rules: pbRules,
 		})
 		require.NoError(t, err)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 3 {
 			result, err := h.HandlePackets(pkt)
@@ -1579,8 +1598,8 @@ func TestACL_Counters(t *testing.T) {
 		// A rule with no Counter field causes the C config layer to synthesise
 		// the name "rule 0" (0-based index).  Verifies the synthetic name is
 		// observable from the harness.
-		rules := []cacl.ACLRule{{
-			Actions: []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}},
+		rules := []aclshm.ACLRule{{
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}},
 			// Counter intentionally left empty — C layer synthesises "rule 0".
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1611,7 +1630,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		for range 2 {
 			result, err := h.HandlePackets(pkt)
@@ -1628,8 +1647,8 @@ func TestACL_Counters(t *testing.T) {
 		// unconditionally (counter_registry_register is called per-target in the
 		// C config layer regardless of actions), but the counter stays at zero
 		// because ACTION_COUNT is what increments it at packet-processing time.
-		rules := []cacl.ACLRule{{
-			Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+		rules := []aclshm.ACLRule{{
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 			Counter:       "unused",
 			Devices:       filter.Devices{{Name: "port0"}},
 			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1659,7 +1678,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -1675,7 +1694,7 @@ func TestACL_Counters(t *testing.T) {
 
 	t.Run("action_counters_size1", func(t *testing.T) {
 		// Two rules: first allows packets from 10.0.0.1, second denies from 10.0.0.2.
-		rules := []cacl.ACLRule{
+		rules := []aclshm.ACLRule{
 			allow4Rule(
 				[]xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.1/255.255.255.255")},
 				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1711,7 +1730,7 @@ func TestACL_Counters(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		// Send two allow packets (from 10.0.0.1).
 		for range 2 {
@@ -1761,8 +1780,8 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 	udp.SetNetworkLayerForChecksum(&ip4)
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionLog}, {Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionLog}, {Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1775,7 +1794,7 @@ func TestACL_Log_AllowPasses(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1809,8 +1828,8 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 	pktSize := uint64(len(pkt.Data()))
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionCount}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionCount}},
 		Counter:       "acl_count_only",
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1824,7 +1843,7 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1868,8 +1887,8 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 	// LayersToPacket to report an error layer.
 	pkt := serializeFragPacket(t, &eth, &ip4, &udp)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1882,7 +1901,7 @@ func TestACL_IPv4Fragment_FirstFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1921,8 +1940,8 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 
 	pkt := serializeFragPacket(t, &eth, &ip4, payload)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1935,7 +1954,7 @@ func TestACL_IPv4Fragment_LaterFragment_PortRule(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1969,7 +1988,7 @@ func TestACL_IPv4Fragment_LaterFragment_NoPortRule(t *testing.T) {
 	payload := gopacket.Payload([]byte{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04})
 	pkt := serializeFragPacket(t, &eth, &ip4, payload)
 
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -1979,7 +1998,7 @@ func TestACL_IPv4Fragment_LaterFragment_NoPortRule(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2025,8 +2044,8 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 
 	pkt := serializeFragPacket(t, &eth, &ip6, &frag, &tcp)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2039,7 +2058,7 @@ func TestACL_IPv6Fragment_FirstFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2081,8 +2100,8 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 
 	pkt := serializeFragPacket(t, &eth, &ip6, &frag, payload)
 
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{},
@@ -2095,7 +2114,7 @@ func TestACL_IPv6Fragment_LaterFragment(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -2141,8 +2160,8 @@ func rawIPv4Frame(
 // fragment matches the rule without any transport header being read, and an
 // unfragmented DF-only packet with the same addresses matches as before.
 func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
-	rules := []cacl.ACLRule{{
-		Actions:       []cacl.ACLAction{{Kind: cacl.ActionAllow}},
+	rules := []aclshm.ACLRule{{
+		Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
 		Devices:       filter.Devices{{Name: "port0"}},
 		Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2155,7 +2174,7 @@ func TestACL_Fragment_ProtoRuleDeclaredProtocol(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	fragment := rawIPv4Frame(true, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{fragment})
@@ -2189,9 +2208,9 @@ func TestACL_Fragment_TCPFragRuleDeny(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		tcpProto,
 	)
-	deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
+	deny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
 	deny.Fragment = filter.FragmentFrag
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		deny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2202,7 +2221,7 @@ func TestACL_Fragment_TCPFragRuleDeny(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	tcpFragment := rawIPv4Frame(false, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{tcpFragment})
@@ -2247,8 +2266,8 @@ func TestACL_Fragment_ProtoZeroRuleSkipsFragments(t *testing.T) {
 		[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		protoZero,
 	)
-	zeroDeny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
-	rules := []cacl.ACLRule{
+	zeroDeny.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionDeny}}
+	rules := []aclshm.ACLRule{
 		zeroDeny,
 		allow4Rule(
 			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -2259,7 +2278,7 @@ func TestACL_Fragment_ProtoZeroRuleSkipsFragments(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	tcpFragment := rawIPv4Frame(true, true, 1, layers.IPProtocolTCP, make([]byte, 8))
 	result, err := h.HandleSegmentedPackets([][]byte{tcpFragment})
@@ -2409,13 +2428,13 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 	}
 
 	udp4 := allow4Rule(allow4, []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, udpProto)
-	udp4.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}}
+	udp4.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}}
 	udp4.Counter = "udp4"
 	tcp4 := deny4Rule(allow4, []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, tcpProto)
-	tcp4.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionDeny}}
+	tcp4.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionDeny}}
 	tcp4.Counter = "tcp4"
 	icmp4 := allow4Rule(allow4, []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, icmp4Proto)
-	icmp4.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}}
+	icmp4.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}}
 	icmp4.Counter = "icmp4"
 
 	udp6 := allow6Rule(
@@ -2423,28 +2442,28 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		udpProto,
 	)
-	udp6.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionAllow}}
+	udp6.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow}}
 	udp6.Counter = "udp6"
 	tcp6 := allow6Rule(
 		[]xnetip.BiContiguous{v6Net},
 		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		tcpProto,
 	)
-	tcp6.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionDeny}}
+	tcp6.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionDeny}}
 	tcp6.Counter = "tcp6"
 	icmp6 := allow6Rule(
 		[]xnetip.BiContiguous{v6Net},
 		[]xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		icmp6Proto,
 	)
-	icmp6.Actions = []cacl.ACLAction{{Kind: cacl.ActionCount}, {Kind: cacl.ActionDeny}}
+	icmp6.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionDeny}}
 	icmp6.Counter = "icmp6"
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
-	applyACLRules(t, backend, "multibatch", []cacl.ACLRule{
+	applyACLRules(t, backend, "multibatch", []aclshm.ACLRule{
 		udp4, tcp4, icmp4, udp6, tcp6, icmp6,
 	})
-	wireACLPipeline(t, agent, "port0", "multibatch")
+	wireACLPipeline(t, h, agent, "port0", "multibatch")
 
 	counts := make([]int, kindCount)
 	sizes := make([]int, kindCount)
@@ -2537,7 +2556,7 @@ var grePayload = append([]byte{0x00, 0x00, 0x08, 0x00}, make([]byte, 8)...)
 func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		deny4Rule(unspec4, unspec4, synOrGreProto),
 		allow4Rule(unspec4, unspec4, allProtos),
 	}
@@ -2562,7 +2581,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2584,7 +2603,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2606,7 +2625,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandlePackets(pkt)
 		require.NoError(t, err)
@@ -2619,7 +2638,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandleSegmentedPackets([][]byte{gre})
 		require.NoError(t, err)
@@ -2635,7 +2654,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 
 		h, agent, backend := setupACLHarness(t, []string{"port0"})
 		applyACLRules(t, backend, "test", rules)
-		wireACLPipeline(t, agent, "port0", "test")
+		wireACLPipeline(t, h, agent, "port0", "test")
 
 		result, err := h.HandleSegmentedPackets([][]byte{frag})
 		require.NoError(t, err)
@@ -2650,7 +2669,7 @@ func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
 func Test_ACL_GreOnlyDeny(t *testing.T) {
 	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		deny4Rule(unspec4, unspec4, greProto),
 		allow4Rule(unspec4, unspec4, allProtos),
 	}
@@ -2659,7 +2678,7 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	result, err := h.HandleSegmentedPackets([][]byte{gre})
 	require.NoError(t, err)
@@ -2675,7 +2694,7 @@ func Test_ACL_GreOnlyDeny(t *testing.T) {
 func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 	allProtos := filter.ProtoRanges{{From: 0, To: 65535}}
 	unspec4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
-	rules := []cacl.ACLRule{
+	rules := []aclshm.ACLRule{
 		deny4Rule(unspec4, unspec4, filter.ProtoRanges{}),
 		allow4Rule(unspec4, unspec4, allProtos),
 	}
@@ -2688,7 +2707,7 @@ func Test_ACL_NoProtoRanges_DeniesEveryProtocol(t *testing.T) {
 
 	h, agent, backend := setupACLHarness(t, []string{"port0"})
 	applyACLRules(t, backend, "test", rules)
-	wireACLPipeline(t, agent, "port0", "test")
+	wireACLPipeline(t, h, agent, "port0", "test")
 
 	t.Run("gre_denied", func(t *testing.T) {
 		gre := rawIPv4Frame(false, false, 0, layers.IPProtocolGRE, grePayload)

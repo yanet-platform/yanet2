@@ -1,7 +1,7 @@
 /*
  * Lifecycle tests for the ring shared object.
  *
- * They cover the checked allocation, parameter checks, refusal to free a
+ * They cover the metadata alignment, parameter checks, refusal to free a
  * referenced object, and rollback on failure. Bad parameters are refused
  * and the arena stays unchanged. The object has one ring per dataplane
  * worker. While a generation references the object, a free is refused, the
@@ -35,75 +35,58 @@
 
 #define RING_OBJECT_TEST_MEMORY_LIMIT (2u * 1024u * 1024u)
 
-// The aligned allocation rounds the array start and each entry size up.
+// Every worker's metadata starts on a cache line.
 //
-// Both go up to the requested alignment, and the matching free restores the
-// arena. A buddy block is always aligned to at least its own size. So only
-// the ASan red zone can shift the raw block off the alignment. The checks
-// hold in both cases.
+// The array is its own block, so the block's alignment is the array's.
+// Freeing the object returns exactly what it took.
 static int
-run_ring_object_align_alloc_test(struct yanet_shm *shm) {
+run_ring_object_worker_alignment_test(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
 
 	struct agent *agent = agent_attach(
-		shm, 0, "ring-align-alloc", RING_OBJECT_TEST_MEMORY_LIMIT, &err
+		shm,
+		0,
+		"ring-worker-alignment",
+		RING_OBJECT_TEST_MEMORY_LIMIT,
+		&err
 	);
 	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
 
-	uint64_t alignments[] = {64, 128};
-	for (size_t i = 0; i < sizeof(alignments) / sizeof(alignments[0]);
-	     ++i) {
-		uint64_t alignment = alignments[i];
-		size_t baseline =
-			block_allocator_free_size(&agent->block_allocator);
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
 
-		uint64_t stride = 100;
-		uint64_t count = 3;
-		void *raw;
-		uint64_t raw_size;
-		void *result = ring_object_align_alloc(
-			&agent->memory_context,
-			stride,
-			count,
-			alignment,
-			&raw,
-			&raw_size
-		);
+	struct cp_object *object = ring_object_config_new(
+		agent, "worker-alignment", 64, RING_PUBLISH_BATCH_DEFAULT, &err
+	);
+	TEST_ASSERT_NOT_NULL(
+		object,
+		"ring_object_config_new failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	uint64_t worker_count = agent_dp_config(agent)->worker_count;
+	for (uint64_t idx = 0; idx < worker_count; ++idx) {
+		struct ring_worker *worker = ring_object_worker(object, idx);
 		TEST_ASSERT_NOT_NULL(
-			result,
-			"align_alloc must succeed at alignment %lu",
-			alignment
+			worker, "worker %lu has no ring", (unsigned long)idx
 		);
 		TEST_ASSERT_EQUAL(
-			(uintptr_t)result % alignment,
+			(uintptr_t)worker % YANET_CACHE_LINE_SIZE,
 			0,
-			"the array base must be aligned to %lu",
-			alignment
-		);
-
-		uint64_t expected_stride =
-			(stride + alignment - 1) & ~(alignment - 1);
-		uint64_t expected_body = expected_stride * count;
-		TEST_ASSERT(
-			raw_size >= expected_body &&
-				raw_size < expected_body + alignment,
-			"raw_size must cover exactly the aligned-stride body "
-			"plus "
-			"at most one alignment unit of slack"
-		);
-		TEST_ASSERT(
-			(uintptr_t)result - (uintptr_t)raw < alignment,
-			"the base must round up by less than one alignment unit"
-		);
-
-		memory_bfree(&agent->memory_context, raw, raw_size);
-		TEST_ASSERT_EQUAL(
-			(long)block_allocator_free_size(&agent->block_allocator
-			),
-			(long)baseline,
-			"freeing the raw allocation must restore the arena"
+			"worker %lu metadata must start on a cache line",
+			(unsigned long)idx
 		);
 	}
+
+	yanet_error *free_err = NULL;
+	TEST_ASSERT_SUCCESS(
+		ring_object_config_free(object, &free_err),
+		"freeing a dangling ring object must succeed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)block_allocator_free_size(&agent->block_allocator),
+		(long)baseline,
+		"freeing the object must restore the arena"
+	);
 
 	agent_detach(agent);
 	return TEST_SUCCESS;
@@ -111,8 +94,7 @@ run_ring_object_align_alloc_test(struct yanet_shm *shm) {
 
 // Smallest power of two above the allocator's largest block.
 //
-// It is a too-big capacity that is still a power of two. This holds with
-// or without ASan, whose red zones lower the largest block.
+// It is a too-big capacity that is still a power of two.
 static uint32_t
 oversize_capacity(void) {
 	uint64_t capacity = next_power_of_two(
@@ -682,7 +664,7 @@ main(void) {
 	};
 
 	struct test_case cases[] = {
-		{"align_alloc", run_ring_object_align_alloc_test},
+		{"worker_alignment", run_ring_object_worker_alignment_test},
 		{"bad_parameters", run_ring_object_bad_parameters_test},
 		{"bad_name", run_ring_object_bad_name_test},
 		{"bad_worker_count", run_ring_object_bad_worker_count_test},

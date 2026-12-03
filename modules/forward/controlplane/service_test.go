@@ -1,25 +1,29 @@
 package forward_test
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/xnetip"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/forward/bindings/go/cforward"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // mockModuleHandle is a shared-memory handle whose release always succeeds.
@@ -38,11 +42,11 @@ func (m *mockBackend) Update(name string, payload forward.RuleSet) (crud.Handle,
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return ffi.ErrNotFound
+	return cerrors.NotFound
 }
 
-func (m *mockBackend) ModuleCounters(name string, counterNames []string) []forward.CounterView {
-	return nil
+func (m *mockBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
+	return nil, nil
 }
 
 type blockingMetricsBackend struct {
@@ -51,10 +55,10 @@ type blockingMetricsBackend struct {
 	release chan struct{}
 }
 
-func (m *blockingMetricsBackend) ModuleCounters(name string, counterNames []string) []forward.CounterView {
+func (m *blockingMetricsBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
 	m.entered <- struct{}{}
 	<-m.release
-	return nil
+	return nil, nil
 }
 
 // recordingBackend captures the rules handed to the update so a test can
@@ -65,7 +69,7 @@ func (m *blockingMetricsBackend) ModuleCounters(name string, counterNames []stri
 type recordingBackend struct {
 	mockBackend
 
-	rules []cforward.ForwardRule
+	rules []forwardshm.ForwardRule
 }
 
 func (m *recordingBackend) Update(name string, payload forward.RuleSet) (crud.Handle, error) {
@@ -82,11 +86,11 @@ type counterQueryBackend struct {
 	queries [][]string
 }
 
-func (m *counterQueryBackend) ModuleCounters(name string, counterNames []string) []forward.CounterView {
+func (m *counterQueryBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
 	m.queries = append(m.queries, counterNames)
 	return []forward.CounterView{
 		{Device: "dev0", Pipeline: "pipe0", Function: "func0", Chain: "chain0", Name: "rx", Values: [][]uint64{{1, 100}}},
-	}
+	}, nil
 }
 
 // TestShowConfigUnknownConfig verifies that ShowConfig reports NotFound for
@@ -194,71 +198,6 @@ func TestUpdateConfigEmptyCounterEmptyTarget(t *testing.T) {
 	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
 	require.NoError(t, err)
 	require.Equal(t, "to_", response.GetRules()[0].GetAction().GetCounter())
-}
-
-// TestUpdateConfigMaterializesEmptyCounterLongTarget verifies that a target
-// long enough to overflow the counter-name limit still applies, with the
-// counter cut to exactly that limit.
-//
-// The expected length (127) is asserted as a literal, not derived from
-// cforward.CounterNameMaxLen, so an off-by-one in that constant would not
-// make this test pass vacuously.
-func TestUpdateConfigMaterializesEmptyCounterLongTarget(t *testing.T) {
-	backend := &recordingBackend{}
-	svc := forward.NewForwardService(backend)
-
-	target := strings.Repeat("a", 300)
-
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "config",
-		Rules: []*forwardpb.Rule{
-			{
-				Action: &forwardpb.Action{Target: target},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Len(t, backend.rules, 1)
-	require.Len(t, backend.rules[0].Counter, 127)
-	require.True(t, strings.HasPrefix(backend.rules[0].Counter, "to_aaa"))
-
-	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
-	require.NoError(t, err)
-	require.Equal(t, backend.rules[0].Counter, response.GetRules()[0].GetAction().GetCounter())
-}
-
-// TestUpdateConfigMaterializesEmptyCounterUTF8Boundary verifies that when
-// the counter-name cut would otherwise split a multi-byte rune, UpdateConfig
-// backs it off to the previous rune boundary instead.
-//
-// The target places a two-byte "é" rune where a byte-wise cut would land on
-// its continuation byte. proto.Marshal is the oracle, not utf8.ValidString
-// alone, because a marshal failure is what a real ShowConfig call would hit.
-func TestUpdateConfigMaterializesEmptyCounterUTF8Boundary(t *testing.T) {
-	backend := &recordingBackend{}
-	svc := forward.NewForwardService(backend)
-
-	target := strings.Repeat("a", 123) + "é" + strings.Repeat("b", 10)
-
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "config",
-		Rules: []*forwardpb.Rule{
-			{
-				Action: &forwardpb.Action{Target: target},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Len(t, backend.rules, 1)
-	require.True(t, utf8.ValidString(backend.rules[0].Counter), "counter must be valid UTF-8")
-
-	response, err := svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "config"})
-	require.NoError(t, err)
-
-	_, err = proto.Marshal(response)
-	require.NoError(t, err, "ShowConfigResponse carrying the materialised counter must marshal")
 }
 
 // v4net builds an IPv4Network message from xnetip network text, in any
@@ -399,6 +338,30 @@ func TestMetricsExactTagNeverReadsForeignCounter(t *testing.T) {
 	require.Empty(t, backend.queries, "rx is not one of the config's own rule counters, so ModuleCounters must never be called")
 }
 
+// failingMetricsBackend fails every counter read, as a backend whose
+// generation pin is refused does.
+type failingMetricsBackend struct {
+	mockBackend
+}
+
+func (m *failingMetricsBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
+	return nil, errors.New("pin refused")
+}
+
+// Test_ForwardService_MetricsReportsFailedReadAsInternal verifies that a
+// counter read the backend fails is reported as an internal error.
+func Test_ForwardService_MetricsReportsFailedReadAsInternal(t *testing.T) {
+	svc := forward.NewForwardService(&failingMetricsBackend{})
+	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
+		Name:  "test",
+		Rules: []*forwardpb.Rule{{Action: &forwardpb.Action{Target: "port0", Counter: "rule"}}},
+	})
+	require.NoError(t, err)
+
+	_, err = svc.Metrics()
+	require.Equal(t, codes.Internal, status.Code(err))
+}
+
 // TestConcurrentMetricsReads verifies that concurrent metrics reads both reach
 // the dataplane counter backend without serializing behind the service lock.
 func TestConcurrentMetricsReads(t *testing.T) {
@@ -453,4 +416,79 @@ func TestConcurrentMetricsReads(t *testing.T) {
 
 	release()
 	require.NoError(t, group.Wait())
+}
+
+// newNativeService returns a forward service publishing through the real
+// backend on an agent of the memory limit.
+//
+// The agent is attached to a one-worker dataplane that loads the forward
+// module.
+func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *forward.ForwardService {
+	t.Helper()
+
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		Devices:     []string{"port0"},
+		Modules:     []string{"forward"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner, err := agent.Attach(dataplane.Instance(), "forward", uint64(agentMemory))
+	require.NoError(t, err)
+	return forward.NewForwardService(forward.NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
+}
+
+// Test_ForwardService_UpdateConfig_ReportsRefusalStatuses verifies that an
+// update the real backend refuses reports the status of the refusal's kind.
+//
+// An empty ruleset, an over-long counter name and an unknown mode report an
+// invalid argument, exhausted agent memory exhausted resources, and none of
+// them publishes the configuration.
+func Test_ForwardService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
+	counted := make([]*forwardpb.Rule, 4096)
+	for idx := range counted {
+		counted[idx] = &forwardpb.Rule{Action: &forwardpb.Action{Target: "port0", Counter: fmt.Sprintf("counter-%d", idx)}}
+	}
+
+	cases := []struct {
+		name        string
+		agentMemory datasize.ByteSize
+		rules       []*forwardpb.Rule
+		code        codes.Code
+	}{
+		{
+			name:        "empty ruleset",
+			agentMemory: 16 * datasize.MB,
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "over-long counter name",
+			agentMemory: 16 * datasize.MB,
+			rules:       []*forwardpb.Rule{{Action: &forwardpb.Action{Target: "port0", Counter: strings.Repeat("c", 128)}}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "unknown mode",
+			agentMemory: 16 * datasize.MB,
+			rules:       []*forwardpb.Rule{{Action: &forwardpb.Action{Target: "port0", Mode: forwardpb.ForwardMode(7)}}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "agent memory exhausted",
+			agentMemory: datasize.MB,
+			rules:       counted,
+			code:        codes.ResourceExhausted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newNativeService(t, tc.agentMemory)
+
+			_, err := service.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{Name: "forward0", Rules: tc.rules})
+			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
+
+			_, err = service.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "forward0"})
+			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
+		})
+	}
 }

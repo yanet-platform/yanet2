@@ -140,12 +140,12 @@ func requirePublishedConfig(
 
 func TestFWStateReadsDoNotWaitForUpdate(t *testing.T) {
 	const name = "fwstate0"
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-read-locks")
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-read-locks")
 	tasks := newAsyncTasks(t)
 	observer := newBlockingObserver()
-	mapsA := newFWStateTestMaps(t, agent, "maps-a", 1024)
-	mapsB := newFWStateTestMaps(t, agent, "maps-b", 2048)
-	service := fwstate.NewFWStateService(agent,
+	mapsA := newFWStateTestMaps(t, harness, agent, "maps-a", 1024)
+	mapsB := newFWStateTestMaps(t, harness, agent, "maps-b", 2048)
+	service := newTestService(harness, agent,
 		fwstate.WithMutationObserver(observer),
 	)
 
@@ -179,10 +179,10 @@ func TestFWStateReadsDoNotWaitForUpdate(t *testing.T) {
 
 func TestFWStateUpdateRollbackKeepsPublishedConfig(t *testing.T) {
 	const name = "fwstate0"
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-rollback")
-	service := fwstate.NewFWStateService(agent)
-	mapsA := newFWStateTestMaps(t, agent, "maps-a", 1024)
-	mapsB := newFWStateTestMaps(t, agent, "maps-b", 2048)
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-rollback")
+	service := newTestService(harness, agent)
+	mapsA := newFWStateTestMaps(t, harness, agent, "maps-a", 1024)
+	mapsB := newFWStateTestMaps(t, harness, agent, "maps-b", 2048)
 	publishConfig(t, service, concurrencyUpdateRequest(name, mapsA, 9999))
 
 	// A map name that resolves to no published object fails the update
@@ -201,12 +201,12 @@ func TestFWStateUpdateRollbackKeepsPublishedConfig(t *testing.T) {
 
 func TestFWStateMutationsRemainSerialized(t *testing.T) {
 	const name = "fwstate0"
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-mutations")
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-mutations")
 	tasks := newAsyncTasks(t)
 	observer := newBlockingObserver()
-	service := fwstate.NewFWStateService(agent, fwstate.WithMutationObserver(observer))
-	mapsA := newFWStateTestMaps(t, agent, "maps-a", 1024)
-	mapsB := newFWStateTestMaps(t, agent, "maps-b", 2048)
+	service := newTestService(harness, agent, fwstate.WithMutationObserver(observer))
+	mapsA := newFWStateTestMaps(t, harness, agent, "maps-a", 1024)
+	mapsB := newFWStateTestMaps(t, harness, agent, "maps-b", 2048)
 	publishConfig(t, service, concurrencyUpdateRequest(name, mapsA, 9999))
 	observer.events = make(chan mutationEvent, 16)
 	requireEvent := func(operation, phase string) {
@@ -238,10 +238,10 @@ func TestFWStateMutationsRemainSerialized(t *testing.T) {
 
 func TestFWStateConcurrentReadersUpdateAndDelete(t *testing.T) {
 	const name = "fwstate0"
-	_, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-lifetime")
-	mapsA := newFWStateTestMaps(t, agent, "maps-a", 1024)
-	mapsB := newFWStateTestMaps(t, agent, "maps-b", 2048)
-	service := fwstate.NewFWStateService(agent)
+	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-lifetime")
+	mapsA := newFWStateTestMaps(t, harness, agent, "maps-a", 1024)
+	mapsB := newFWStateTestMaps(t, harness, agent, "maps-b", 2048)
+	service := newTestService(harness, agent)
 	publishConfig(t, service, concurrencyUpdateRequest(name, mapsA, 9999))
 	allowedSnapshots := map[fwstateStateSnapshot]struct{}{
 		{mapNameV4: mapsA.v4Name(), port: 9999}: {},

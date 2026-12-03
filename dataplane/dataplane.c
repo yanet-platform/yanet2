@@ -603,6 +603,9 @@ dataplane_create_workers(
 	for (dataplane->worker_count = 0;
 	     dataplane->worker_count < config->worker_count;
 	     ++dataplane->worker_count) {
+		// The roster names a worker by its position in this flat list.
+		dataplane->workers[dataplane->worker_count].index =
+			dataplane->worker_count;
 		if (dataplane_worker_init(
 			    dataplane,
 			    dataplane->workers + dataplane->worker_count,
@@ -736,6 +739,20 @@ dataplane_init(
 			    "page size");
 			return -1;
 		}
+		if (!dp_storage_layout_valid(
+			    storage + instance_offset,
+			    instance_config->dp_memory,
+			    instance_config->cp_memory
+		    )) {
+			LOG(ERROR,
+			    "instance %u: dp_memory %zu and cp_memory %zu must "
+			    "each hold their zone, and dp_memory must keep the "
+			    "control-plane zone aligned",
+			    instance_idx,
+			    instance_config->dp_memory,
+			    instance_config->cp_memory);
+			return -1;
+		}
 
 		LOG(INFO, "initialize storage for instance %u", instance_idx);
 
@@ -826,9 +843,8 @@ dataplane_init(
 
 		for (uint64_t i = 0; i < config->module_count; ++i) {
 			bool is_default = false;
-			for (size_t j = 0;
-			     j < sizeof(default_modules) /
-					 sizeof(default_modules[0]);
+			for (size_t j = 0; j < sizeof(default_modules
+					       ) / sizeof(default_modules[0]);
 			     ++j) {
 				if (strcmp(config->module_names[i],
 					   default_modules[j]) == 0) {
@@ -942,9 +958,8 @@ dataplane_init(
 		if (strncmp(device->port_name,
 			    "virtio_user_",
 			    strlen("virtio_user_")) &&
-		    strncmp(device->port_name,
-			    "net_ring_",
-			    strlen("net_ring_"))) {
+		    strncmp(device->port_name, "net_ring_", strlen("net_ring_")
+		    )) {
 			pci_port_names[pci_port_count++] = device->port_name;
 		}
 	}
@@ -1274,22 +1289,12 @@ stat_thread(void *arg) {
 	return NULL;
 }
 
-static void
-dataplane_l3b_launch_close(struct dataplane *dataplane) {
-	if (dataplane->l3b_launch_closed != NULL) {
-		__atomic_store_n(
-			dataplane->l3b_launch_closed, 1, __ATOMIC_RELEASE
-		);
-	}
-}
-
 int
 dataplane_start(struct dataplane *dataplane) {
 	for (size_t dev_idx = 0; dev_idx < dataplane->device_count; ++dev_idx) {
 		if (dataplane_device_start(
 			    dataplane, dataplane->devices + dev_idx
 		    )) {
-			dataplane_l3b_launch_close(dataplane);
 			return -1;
 		}
 	}
@@ -1300,11 +1305,9 @@ dataplane_start(struct dataplane *dataplane) {
 	for (uint32_t wrk_idx = 0; wrk_idx < dataplane->worker_count;
 	     ++wrk_idx) {
 		if (dataplane_worker_start(dataplane->workers + wrk_idx)) {
-			dataplane_l3b_launch_close(dataplane);
 			return -1;
 		}
 	}
-	dataplane_l3b_launch_close(dataplane);
 
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
@@ -1330,6 +1333,23 @@ dataplane_start(struct dataplane *dataplane) {
 	return 0;
 }
 
+void
+dataplane_set_stop_on_request(
+	struct dataplane *dataplane, bool stop_on_request
+) {
+	dataplane->stop_on_request = stop_on_request;
+}
+
+void
+dataplane_bind_publisher_v2_roster(
+	struct dataplane *dataplane,
+	struct l3b_publisher_v2_roster *roster,
+	uint32_t workers
+) {
+	dataplane->publisher_v2_roster = roster;
+	dataplane->publisher_v2_workers = workers;
+}
+
 int
 dataplane_stop(struct dataplane *dataplane) {
 	for (uint32_t wrk_idx = 0; wrk_idx < dataplane->worker_count;
@@ -1337,13 +1357,11 @@ dataplane_stop(struct dataplane *dataplane) {
 		dataplane_worker_stop(dataplane->workers + wrk_idx);
 	}
 
-	// Keep config assigners alive until every worker has joined.
-	//
-	// A runtime-bound worker returns after authority closure, and partial
-	// startup cleanup requests a local stop. Until either event, the
-	// ordinary non-runtime join remains intentionally blocking. Assigners
-	// keep publishing generations while any worker can still acknowledge
-	// them.
+	// The workers are joined above while the assigners still run: the
+	// stop request makes each loop leave after its current round, and the
+	// assigners must keep publishing generations for as long as workers
+	// acknowledge them. The assigners are stopped only after every worker
+	// loop has ended.
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
 	     ++instance_idx) {

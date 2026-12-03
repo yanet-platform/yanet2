@@ -2,7 +2,7 @@ project(
   'yanet',
   'c',
   meson_version: '>= 1.3',
-  version: '0.6.0',
+  version: '0.8.0',
   default_options: [
     'buildtype=release',
     'warning_level=2',
@@ -440,11 +440,16 @@ configure_file(output: build_stamp, configuration: yanet_stamp)
 # build constraint of every file of the package.
 cgo_packages = {}
 
-# Every protoc generator in the tree; each Go binary depends on all of them.
+# Every Go code generator in the tree; each Go binary depends on all of them.
 #
-# No Go binary can then be built before a generated package it imports, and
-# the extra edges are cheap: a generator run takes a fraction of a second.
+# No Go binary can then be built before a generated package it imports. The
+# protoc generators take a fraction of a second; the native views compile one
+# C translation unit and run shmgen, and join before any directory declares a
+# Go target that may import them.
 go_proto_targets = []
+if not dataplane_only
+  subdir('controlplane/native/layout')
+endif
 subdir('common')
 subdir('lib')
 subdir('devices')
@@ -464,6 +469,11 @@ if not dataplane_only
   # Their cgo package is test-only, so the directory is entered after the
   # production closure of the control plane is fixed.
   subdir('bindings/rust')
+
+  # Every generated Go view of the shared-memory layouts: make native-layout.
+  if native_layout_enabled
+    alias_target('native-layout', native_layout_gen, get_variable('rust_sdk_fixture_layout', []))
+  endif
 
   # Meson computes the link closure of each package for a probe program.
   #
@@ -578,8 +588,10 @@ if not dataplane_only
   subdir('operators/route/operatorpb')
   subdir('controlplane')
   subdir('operators')
+  # Test-only binaries the Go tests start.
+  native_test_deps = []
   subdir('tests')
-  alias_target('go-test-prepare', go_proto_targets + cgo_test_deps)
+  alias_target('go-test-prepare', go_proto_targets + cgo_test_deps + native_test_deps)
 endif
 
 # Each project archive an executable links must be used by its own objects, by

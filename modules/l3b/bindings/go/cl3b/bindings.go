@@ -19,7 +19,8 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/bindings/go/filter"
+	cfilter "github.com/yanet-platform/yanet2/bindings/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 )
 
@@ -152,9 +153,9 @@ func (m *DestinationFilterRule) cBuild(
 	virtualService *C.char,
 ) C.struct_l3b_destination_filter_rule {
 	c := C.struct_l3b_destination_filter_rule{}
-	filter.CBuildNet6s(&c.net6s, m.Net6s, pinner)
-	filter.CBuildNet4s(&c.net4s, m.Net4s, pinner)
-	filter.CBuildProtoRanges(&c.proto_ranges, m.ProtoRanges, pinner)
+	cfilter.CBuildNet6s(&c.net6s, m.Net6s, pinner)
+	cfilter.CBuildNet4s(&c.net4s, m.Net4s, pinner)
+	cfilter.CBuildProtoRanges(&c.proto_ranges, m.ProtoRanges, pinner)
 	c.virtual_service = virtualService
 	return c
 }
