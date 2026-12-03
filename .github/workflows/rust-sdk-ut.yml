@@ -46,6 +46,7 @@ on:
       - ".github/actions/go-buildcache/**"
       - ".github/actions/go-modcache/**"
       - ".github/workflows/rust-sdk-ut.yml"
+      - ".github/actions/rust-toolchain/**"
   pull_request:
     # A stacked pull request has a non-main base, so a main-only filter would skip it.
     branches: ["**"]
@@ -80,6 +81,7 @@ on:
       - ".github/actions/go-buildcache/**"
       - ".github/actions/go-modcache/**"
       - ".github/workflows/rust-sdk-ut.yml"
+      - ".github/actions/rust-toolchain/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -133,7 +135,7 @@ jobs:
         with:
           profile: rust-sdk-release
 
-      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Configure meson
         run: meson setup build -Dsdk_rust_fixtures=enabled

@@ -37,6 +37,7 @@ on:
       - ".github/scripts/release-deb-artifacts.sh"
       - ".github/scripts/verify-deb-artifacts_test.sh"
       - ".github/workflows/build-deb.yml"
+      - ".github/actions/rust-toolchain/**"
   schedule:
     - cron: "30 3 * * *"
   workflow_dispatch:
@@ -96,14 +97,16 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
-      # A release rerun from main builds an older tag whose tree may predate the
-      # Go version file, so a manual run takes it from the workflow's commit.
+      # A manual release can build a tag that predates the current toolchain
+      # configuration, so take it from the workflow's commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'workflow_dispatch'
         with:
           ref: ${{ github.sha }}
           path: release-tools
-          sparse-checkout: ci/go-version
+          sparse-checkout: |
+            ci/go-version
+            .github/actions/rust-toolchain
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -121,7 +124,12 @@ jobs:
           apt-get update
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        if: github.event_name != 'workflow_dispatch'
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Install Rust toolchain for a manual release
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./release-tools/.github/actions/rust-toolchain
 
       - name: Install packaging tools
         timeout-minutes: 10

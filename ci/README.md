@@ -20,7 +20,7 @@ The native jobs of `.github/workflows/build.yml` and `.github/workflows/go-race.
 grep -rl 'yanet2-ci@sha256:' .github/workflows | xargs sed -i 's/<old digest>/<new digest>/'
 ```
 
-The `CI image pins agree` check verifies one digest everywhere and runs its Rust compiler on amd64 and arm64. Its version must match the stable Rust setup steps. After publishing an image, update its digest and the stable toolchain pins together; a stale image fails this check before the full build finishes.
+The `CI image pins agree` check verifies one digest everywhere and runs its Rust compiler on amd64 and arm64. Its compiler must match the one installed by the shared `.github/actions/rust-toolchain` action. After publishing an image, update its digest and the shared action together; a stale image fails this check before the full build finishes.
 
 The Go build cache of these jobs is keyed on the image's package set, so a rebuild that leaves the packages unchanged keeps it.
 

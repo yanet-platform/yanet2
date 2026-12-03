@@ -38,6 +38,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/rust-toolchain
+
       - name: Compare the image references of the workflows
         run: |
           set -euo pipefail
@@ -55,14 +57,6 @@ jobs:
           fi
           echo "every native job runs ghcr.io/yanet-platform/yanet2-ci$digests"
 
-          versions=$(sed -nE 's/^[[:space:]]*(- )?uses: dtolnay\/rust-toolchain@[0-9a-f]{40} # ([0-9]+\.[0-9]+\.[0-9]+)$/\2/p' .github/workflows/*.yml | sort -u)
-          if [[ -z $versions || $versions == *$'\n'* ]]; then
-            echo "::error::the stable Rust setup steps must pin one version: $versions"
-            exit 1
-          fi
-          actual=$(docker run --rm "ghcr.io/yanet-platform/yanet2-ci$digests" rustc --version | awk '{print $2}')
-          if [[ $actual != "$versions" ]]; then
-            echo "::error::the pinned CI image carries Rust $actual, but the workflows require $versions; publish the matching image and update its digest"
-            exit 1
-          fi
-          echo "the pinned CI image carries Rust $actual"
+          rustc --version >"$RUNNER_TEMP/rust-expected.txt"
+          docker run --rm "ghcr.io/yanet-platform/yanet2-ci$digests" rustc --version >"$RUNNER_TEMP/rust-actual.txt"
+          diff -u "$RUNNER_TEMP/rust-expected.txt" "$RUNNER_TEMP/rust-actual.txt"

@@ -30,6 +30,7 @@ on:
       - "**/Cargo.lock"
       - ".cargo/config.toml"
       - ".github/workflows/build.yml"
+      - ".github/actions/rust-toolchain/**"
       - ".github/actions/apt-packages/**"
       - ".github/actions/apt-failover/**"
       - ".github/actions/go-modcache/**"
@@ -72,6 +73,7 @@ on:
       - "**/Cargo.lock"
       - ".cargo/config.toml"
       - ".github/workflows/build.yml"
+      - ".github/actions/rust-toolchain/**"
       - ".github/actions/apt-packages/**"
       - ".github/actions/apt-failover/**"
       - ".github/actions/go-modcache/**"
@@ -239,7 +241,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.built.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: ./.github/actions/rust-toolchain
 
       # A cache written on a pull-request ref is readable only from that
       # same pull request, so only main writes this one.
@@ -400,7 +402,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.binaries.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        uses: ./.github/actions/rust-toolchain
 
       # A cache written on a pull-request ref is readable only from that
       # same pull request, so only main writes this one.

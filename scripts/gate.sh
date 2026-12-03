@@ -206,12 +206,11 @@ gate_sdk() {
 		fail sdk "the SDK bindings read the DPDK sources and this checkout's own build/; run 'git submodule update --init && meson setup build' (AGENTS.md, Worktrees)"
 		return 1
 	fi
-	# The toolchains rust-sdk.yml pins: the nightly of its formatter and the
-	# stable of every other job, which a newer local one would not match.
+	# Match CI's formatter and shared stable compiler.
 	toolchain=$(sed -n 's/^ *toolchain: *\(nightly-[0-9-]*\).*/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
-	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/workflows/rust-sdk.yml | head -n 1)
+	stable=$(sed -n 's/^ *- uses: dtolnay\/rust-toolchain@[0-9a-f]* # \([0-9][0-9.]*\)$/\1/p' .github/actions/rust-toolchain/action.yml | head -n 1)
 	if [ -z "$toolchain" ] || [ -z "$stable" ]; then
-		fail sdk "rust-sdk.yml names no nightly and stable toolchain to read"
+		fail sdk "CI names no nightly and stable toolchain to read"
 		return 1
 	elif [ "$list" != 1 ] && ! rustup run "$stable" cargo-clippy --version >/dev/null 2>&1; then
 		fail sdk "Rust $stable with clippy is not installed; run 'rustup toolchain install $stable -c clippy -t $(uname -m)-unknown-none'"
@@ -373,7 +372,7 @@ matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$)'
 # The SDK layer runs on the paths rust-sdk.yml lists: the C headers, packet
 # sources and build configuration that feed its bindings and shim, and the
 # workflow itself.
-matching '(^bindings/rust/|^\.rustfmt\.toml$|^\.cargo/config\.toml$|^(common|lib)/.*\.h$|^lib/dataplane/packet/.*\.c$|^subprojects/dpdk$|(^|/)meson\.build$|^meson_options\.txt$|^\.github/workflows/rust-sdk\.yml$)' >/dev/null && gate_sdk
+matching '(^bindings/rust/|^\.rustfmt\.toml$|^\.cargo/config\.toml$|^(common|lib)/.*\.h$|^lib/dataplane/packet/.*\.c$|^subprojects/dpdk$|(^|/)meson\.build$|^meson_options\.txt$|^\.github/workflows/rust-sdk\.yml$|^\.github/actions/rust-toolchain/)' >/dev/null && gate_sdk
 matching '(^|/)web/|^package(-lock)?\.json$' >/dev/null && gate_web
 matching '\.proto$' >/dev/null && step proto-lint make --no-print-directory proto-lint
 [ -n "$(git rev-list "$base"..HEAD)" ] && step commitlint lint/commit/commitlint.sh --range "$base..HEAD"
