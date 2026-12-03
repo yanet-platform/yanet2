@@ -114,6 +114,7 @@ class DockerTestRecipe(unittest.TestCase):
             environment.pop("MFLAGS", None)
             environment.pop("MAKELEVEL", None)
             environment.pop("DOCKER_CACHE_DIR", None)
+            environment.pop("MESON_SETUP_FLAGS", None)
             environment.pop("GOFLAGS", None)
             environment.pop("RECIPE_PACKAGES", None)
             environment.pop("GIT_TEST_ASSUME_DIFFERENT_OWNER", None)
@@ -219,6 +220,9 @@ class DockerTestRecipe(unittest.TestCase):
             test_log = fixture / "build/meson-logs/testlog.json"
             meson_tests = [json.loads(line) for line in test_log.read_text().splitlines()] if test_log.exists() else []
             c_log = Path(environment["RECIPE_C_TEST_LOG"])
+            options_file = fixture / "build/meson-info/intro-buildoptions.json"
+            meson_options = {option["name"]: option["value"] for option in json.loads(options_file.read_text())} if options_file.exists() else {}
+            meson_archives = [str(path.relative_to(fixture)) for path in sorted((fixture / "build/modules").glob("*/*.a"))]
             EVIDENCE.append({"flags": flags, "packages": packages, "recipe": recipe,
                              "source_root": source_root, "ordinary": ordinary,
                              "remove_trust": remove_trust, "real_go": real_go,
@@ -230,6 +234,7 @@ class DockerTestRecipe(unittest.TestCase):
                              "pretrusted_directories": pretrusted, "ownership": ownership,
                              "real_meson": real_meson, "leak_options": leak_options,
                              "meson_tests": meson_tests,
+                             "meson_options": meson_options, "meson_archives": meson_archives,
                              "c_test_events": c_log.read_text().splitlines() if c_log.exists() else [],
                              "exit": result.returncode, "stdout": result.stdout,
                              "stderr": result.stderr, "commands": commands})
@@ -272,7 +277,8 @@ class DockerTestRecipe(unittest.TestCase):
 
     def meson_files(self):
         """Return an owned C project with two registered cases and an observable failing case."""
-        return {"meson.build": "project('recipe-boundary', 'c')\n"
+        return {"meson_options.txt": "option('extra_modules', type: 'array', value: [])\n",
+                "meson.build": "project('recipe-boundary', 'c')\n"
                                "boundary = executable('boundary', 'boundary.c')\n"
                                "test('boundary-alpha', boundary, args: ['alpha'])\n"
                                "test('boundary-beta', boundary, args: ['beta'])\n",
@@ -297,6 +303,112 @@ main(int argc, char **argv) {
 	return fail && !strcmp(fail, argv[1]) ? 17 : 0;
 }
 '''}
+
+    def optional_module_files(self):
+        """Return two optional archives, a public directory, and a Go package requiring external C code."""
+        files = self.meson_files() | {
+            "go.mod": "module recipe.invalid/optional\n\ngo 1.27.1\n",
+            "modules/route/meson.build": "message('public directory is not optional')\n",
+        }
+        files["meson.build"] += "foreach name : get_option('extra_modules')\n  subdir('modules/' + name)\nendforeach\n"
+        for name in ("recipe-optional-alpha", "recipe-optional-beta"):
+            symbol = name.replace("-", "_")
+            files["modules/" + name + "/meson.build"] = "static_library('" + symbol + "', 'native.c')\n"
+            files["modules/" + name + "/native.c"] = "int\n" + symbol + "(void) {\n\treturn 2906;\n}\n"
+        files["modules/recipe-optional-alpha/controlplane/value.go"] = '''package fixture
+
+/*
+#cgo LDFLAGS: ${SRCDIR}/../../../build/modules/recipe-optional-alpha/librecipe_optional_alpha.a
+int recipe_optional_alpha(void);
+*/
+import "C"
+
+func Value() int { return int(C.recipe_optional_alpha()) }
+'''
+        files["modules/recipe-optional-alpha/controlplane/value_test.go"] = '''package fixture_test
+
+import (
+	"fmt"
+	"testing"
+
+	fixture "recipe.invalid/optional/modules/recipe-optional-alpha/controlplane"
+)
+
+// Test_OptionalArchive_Value verifies that the C archive supplies the Go result.
+func Test_OptionalArchive_Value(t *testing.T) {
+	if value := fixture.Value(); value != 2906 {
+		t.Fatal(value)
+	}
+	fmt.Println("OPTIONAL_ARCHIVE_VALUE 2906")
+}
+'''
+        return files
+
+    def test_setup_forwards_only_optional_modules_and_debug_coverage(self):
+        for optional in (False, True):
+            for coverage in ("false", "true"):
+                with self.subTest(optional=optional, coverage=coverage):
+                    files = {"modules/route/meson.build": ""}
+                    if optional:
+                        files.update({"modules/recipe-optional-alpha/meson.build": "",
+                                      "modules/recipe-optional-beta/meson.build": ""})
+                    result, commands = self.run_recipe(recipe="dsetup", positional=[coverage], fixture_files=files)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    setup = next(args for name, args, _, _ in commands if name == "meson" and args[0] == "setup")
+                    selected = "recipe-optional-alpha,recipe-optional-beta" if optional else ""
+                    self.assertEqual(setup, ["setup", "-Dbuildtype=debug", "-Db_coverage=" + coverage,
+                                             "-Dextra_modules=" + selected, "build"])
+
+    def test_plain_make_setup_keeps_default_options(self):
+        for optional in (False, True):
+            with self.subTest(optional=optional):
+                files = {"modules/route/meson.build": ""}
+                if optional:
+                    files.update({"modules/recipe-optional-alpha/meson.build": "",
+                                  "modules/recipe-optional-beta/meson.build": ""})
+                result, commands = self.run_recipe(recipe="_docker_run", positional=["-it", "make setup"], fixture_files=files)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                setup = next(args for name, args, _, _ in commands if name == "meson" and args[0] == "setup")
+                selected = "recipe-optional-alpha,recipe-optional-beta" if optional else ""
+                self.assertEqual(setup, ["setup", "-Dextra_modules=" + selected, "build"])
+
+    def test_optional_meson_archive_supplies_automatically_selected_go_package(self):
+        for omitted in (False, True):
+            with self.subTest(optional_setup_omitted=omitted):
+                files = self.optional_module_files()
+                if omitted:
+                    files["Justfile"] = (ROOT / "Justfile").read_text().replace(
+                        '    @make setup MESON_SETUP_FLAGS="-Dbuildtype=debug -Db_coverage={{ COVERAGE_MODE }}"',
+                        "    @meson setup build -Dbuildtype=debug -Db_coverage={{ COVERAGE_MODE }}")
+                result, commands = self.run_recipe("-v", real_go="all", real_meson=True, fixture_files=files)
+                evidence = EVIDENCE[-1]
+                self.assertEqual(result.returncode == 0, not omitted, result.stderr)
+                self.assertEqual(evidence["meson_options"]["extra_modules"], [] if omitted else
+                                 ["recipe-optional-alpha", "recipe-optional-beta"])
+                self.assertEqual(evidence["meson_options"]["buildtype"], "debug")
+                self.assertFalse(evidence["meson_options"]["b_coverage"])
+                self.assertEqual(evidence["meson_options"]["optimization"], "0")
+                self.assertEqual(evidence["meson_options"]["b_sanitize"], "none")
+                operations = [(name, args[0]) for name, args, _, _ in commands if name in ("go", "meson")]
+                expected = [("meson", "setup"), ("go", "clean"), ("meson", "compile"), ("go", "list"), ("go", "test")]
+                if omitted:
+                    self.assertEqual(evidence["meson_archives"], [])
+                    self.assertIn("librecipe_optional_alpha.a: No such file or directory", result.stderr)
+                    self.assertEqual(operations, expected)
+                    self.assertEqual(evidence["meson_tests"], [])
+                    self.assertEqual(evidence["c_test_events"], [])
+                else:
+                    self.assertEqual(evidence["meson_archives"], [
+                        "build/modules/recipe-optional-alpha/librecipe_optional_alpha.a",
+                        "build/modules/recipe-optional-beta/librecipe_optional_beta.a",
+                    ])
+                    self.assertIn("OPTIONAL_ARCHIVE_VALUE 2906", result.stdout)
+                    invocation = next(args for name, args, _, _ in commands if name == "go" and args[0] == "test")
+                    self.assertEqual(invocation, ["test", "-count=1", "recipe.invalid/optional/modules/recipe-optional-alpha/controlplane", "-v"])
+                    self.assertEqual(operations, expected + [("meson", "test")])
+                    self.assertCountEqual(evidence["c_test_events"], ["alpha", "beta"])
+                    self.assertEqual({test["name"] for test in evidence["meson_tests"]}, {"boundary-alpha", "boundary-beta"})
+                    self.assertTrue(all(test["result"] == "OK" and test["returncode"] == 0 for test in evidence["meson_tests"]))
 
     def test_isolated_home_preserves_only_narrow_linked_source_trust(self):
         for trust in (True, False):

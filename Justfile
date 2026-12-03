@@ -28,7 +28,7 @@ build-debug:
 
 # Setup build environment with optional coverage
 setup COVERAGE_MODE="false":
-    @meson setup build -Dbuildtype=debug -Db_coverage={{ COVERAGE_MODE }}
+    @make setup MESON_SETUP_FLAGS="-Dbuildtype=debug -Db_coverage={{ COVERAGE_MODE }}"
 
 # === Test Targets ===
 

@@ -274,7 +274,7 @@ go-cache-clean:
 	go clean -cache
 
 setup:
-	meson setup $(EXTRA_MODULES_FLAG) build
+	meson setup $(MESON_SETUP_FLAGS) $(EXTRA_MODULES_FLAG) build
 
 setup-debug:
 	@if [ ! -d "build" ]; then \
