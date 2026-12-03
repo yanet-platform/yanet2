@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"debug/dwarf"
 	"debug/elf"
 	"encoding/json"
 	"fmt"
@@ -416,6 +417,44 @@ func Test_Rust_RelativePointers(t *testing.T) {
 		require.Regexp(t, pattern, string(source))
 	}
 	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_RelativePointerAliases verifies that typedefs preserve the
+// signed offset requirement, independently of the compiler's DWARF encoding.
+func Test_Rust_RelativePointerAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  error
+	}{
+		{"signed alias", nil, nil},
+		{"unsigned alias", []string{"--cfg", "unsigned_offset"}, errUnsupportedStorage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := elf.Open(buildSDKFixture(t, tc.flags...))
+			require.NoError(t, err)
+			defer file.Close()
+			data, err := file.DWARF()
+			require.NoError(t, err)
+			types, err := newRustTypes(data)
+			require.NoError(t, err)
+			for name, offsets := range types.Definitions {
+				if !strings.HasPrefix(name, "yanet_shm::rel::RelPtr<") {
+					continue
+				}
+				for _, offset := range offsets {
+					original, err := types.Read(offset)
+					require.NoError(t, err)
+					field := original.(*dwarf.StructType).Field[0]
+					field.Type = &dwarf.TypedefType{Type: field.Type}
+				}
+			}
+			frontend, err := newRustFrontend(file, data, options{})
+			require.NoError(t, err)
+			_, err = frontend.Load([]string{"yanet_shm::Holder"}, nil)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }
 
 // Test_Rust_SDKContainers verifies that the SDK's containers become the

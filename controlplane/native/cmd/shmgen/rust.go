@@ -461,7 +461,15 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			if len(info.Arguments) != 1 || typ.ByteSize != 8 || info.Align != 8 || len(fields) != 1 || fields[0].ByteOffset != 0 || fields[0].Type.Size() != 8 {
 				return nil, fmt.Errorf("%w: unexpected SDK relative pointer representation", errUnsupportedStorage)
 			}
-			if _, signed := fields[0].Type.(*dwarf.IntType); !signed {
+			storage := fields[0].Type
+			for {
+				alias, ok := storage.(*dwarf.TypedefType)
+				if !ok {
+					break
+				}
+				storage = alias.Type
+			}
+			if _, signed := storage.(*dwarf.IntType); !signed {
 				return nil, fmt.Errorf("%w: unexpected SDK relative pointer storage", errUnsupportedStorage)
 			}
 			value := &relativePointer{memoryLayout: layout}
