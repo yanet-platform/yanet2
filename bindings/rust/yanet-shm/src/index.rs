@@ -11,15 +11,9 @@
 //! run. Unlike C `hash_index`, a slot holds the key itself, so a lookup reads
 //! no other array.
 
-use core::{
-    mem::offset_of,
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use core::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{
-    layout::{Field, Kind, Node},
-    shm::ShmLayout,
-};
+use crate::shm::ShmLayout;
 
 /// The position of a slot that holds no key.
 const FREE: u32 = u32::MAX;
@@ -83,24 +77,7 @@ impl<K: HashIndexKey> HashIndexSlot<K> {
 // SAFETY: a key of a fixed layout, valid for every bit pattern its layout
 // accepts, and a 32-bit word, valid for every bit pattern, neither needing
 // drop, aligned as the larger of the two.
-unsafe impl<K: ShmLayout> ShmLayout for HashIndexSlot<K> {
-    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Struct {
-        name: concat!(module_path!(), "::HashIndexSlot"),
-        fields: &[
-            Field {
-                name: "key",
-                offset: offset_of!(Self, key),
-                ty: K::LAYOUT,
-            },
-            Field {
-                name: "position",
-                offset: offset_of!(Self, position),
-                ty: u32::LAYOUT,
-            },
-        ],
-        args: &[K::LAYOUT],
-    });
-}
+unsafe impl<K: ShmLayout> ShmLayout for HashIndexSlot<K> {}
 
 /// An exact-match index resolved for the batch of one handler call.
 #[derive(Clone, Copy)]

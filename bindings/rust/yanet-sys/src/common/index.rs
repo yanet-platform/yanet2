@@ -15,7 +15,6 @@ use core::{
 
 use yanet_shm::{
     index::{HashIndexKey, HashIndexRef, HashIndexSlot},
-    layout::{Field, Kind, Node},
     opaque::Opaque,
     rel::ShmSlice,
     resolve::Resolve,
@@ -57,26 +56,4 @@ impl<K: HashIndexKey> HashIndex<K> {
 // count words of a slice, sizes and offsets asserted with no padding. Every
 // pattern is valid: Rust never reads the context, and the slice is two words.
 // Dropping is a no-op and the alignment is 8.
-unsafe impl<K: ShmLayout> ShmLayout for HashIndex<K> {
-    // The context as its C view and the slice of the slots.
-    //
-    // The description takes no type argument: a slot holds its key by value,
-    // so each key type gives the index another shape, and a module whose
-    // indices hold two key types fails generation.
-    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
-        kind: "hash_index",
-        members: &[
-            Field {
-                name: "memory_context",
-                offset: offset_of!(Self, _memory_context),
-                ty: &Node::of::<bindings::memory_context>(Kind::C { name: "memory_context" }),
-            },
-            Field {
-                name: "slots",
-                offset: offset_of!(Self, slots),
-                ty: <ShmSlice<HashIndexSlot<K>>>::LAYOUT,
-            },
-        ],
-        args: &[],
-    });
-}
+unsafe impl<K: ShmLayout> ShmLayout for HashIndex<K> {}
