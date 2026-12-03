@@ -15,15 +15,15 @@ use crate::{
 
 /// A dataplane module written in Rust.
 ///
-/// One impl feeds both the generated plugin and the layout description the
-/// Go views of the control plane are generated from, so the body the control
+/// One impl feeds both the generated plugin and the layout target the Go
+/// views of the control plane are generated from, so the body the control
 /// plane builds and the body the handler reads are one type.
 pub trait Module: Sized + 'static {
     /// Module type name, as the dataplane registers the module.
     const NAME: &'static str;
 
     /// Configuration body, frozen for a generation and shared by workers; the
-    /// control plane builds it as its [`ShmLayout`] describes it.
+    /// control plane builds it through the Go views generated from its layout.
     type Config: ShmLayout + Sync;
 
     /// Per-worker value of each placement and generation, made by the

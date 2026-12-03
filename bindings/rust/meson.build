@@ -58,8 +58,9 @@ if sdk_rust_fixtures.enabled()
   # The layout target builds with the profile and target of the plugins, so
   # its DWARF holds the layouts they were compiled with; only its own crate
   # gets full debug info, and its dependencies are the plugins'. The Rust
-  # types that mirror C structures take the C views, so the same build
-  # writes both into the source tree.
+  # types that mirror C structures take the C views, which the views pin to
+  # their DWARF sizes, so views written against C layouts of other sizes
+  # fail to compile.
   rust_sdk_fixture_layout_dir = meson.project_source_root() / 'controlplane/native/sdk/sdkfixture'
   rust_sdk_fixture_layout_binary = rust_target_dir / rust_triple / 'plugin/yanet-sdk-fixture-layout'
   rust_sdk_fixture_layout_externs = [

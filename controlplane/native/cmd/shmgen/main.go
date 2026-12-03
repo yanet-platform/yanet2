@@ -2,11 +2,11 @@
 // shared memory, from the DWARF of a built binary.
 //
 // The layout is read from what the compiler emitted for the binary: each
-// field of a view sits at the offset the C compiler chose, gaps become
+// field of a view sits at the offset the compiler chose, gaps become
 // explicit padding, and every definition the binary carries of one
 // structure must agree. A generated test pins each size and offset, so a
 // view the Go compiler lays out differently fails before it touches
-// shared memory. The build runs it on a binary the meson target
+// shared memory. For C, the build runs it on a binary the meson target
 // native-layout compiles from the structures' headers with the project's
 // arguments. The structures reach DPDK through pointers only, which the
 // views keep opaque, so DPDK's headers take no part in their layouts.
@@ -18,7 +18,9 @@
 // A structure named as external is one another package already has a view
 // of: fields of its type take that view, named after the last element of
 // the package's import path, and what only it reaches gets no view here.
-// The other package's own test pins that view against its definition.
+// The other package's own test pins a C view against its definition; a
+// Rust type mirroring a C structure has no definition there, so the
+// generated views pin each external view's size at compile time instead.
 //
 // Rust inputs use -language rust and qualified roots such as
 // example::Config=Config. See README.md for layout targets and SDK mappings.

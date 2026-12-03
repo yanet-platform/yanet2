@@ -13,9 +13,10 @@ import (
 // generic arguments: ShmSlice<Route> is ShmSliceRoute, Lpm<4> is Lpm4.
 // Types that would share a name take more segments of their paths, and a
 // hash of their identity once their whole paths are taken, so a name
-// changes only when another type would take it. Roots named on the command
-// line keep their names, and the payloads of tagged enums, which the
-// emitter names after their enum, take part in no collision.
+// changes only when it, or the name of one of its arguments, would be
+// taken by another type. Roots named on the command line keep their names,
+// and the payloads of tagged enums, which the emitter names after their
+// enum, take part in no collision.
 func (m *rustFrontend) nameTypes(fixed map[string]string) error {
 	namer := &rustNamer{symbols: m.symbols, fixed: fixed, levels: map[string]int{}, hashed: map[string]bool{}}
 	return namer.Assign(m.payloads)

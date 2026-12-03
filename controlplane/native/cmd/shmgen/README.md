@@ -139,7 +139,8 @@ of its generic arguments: `yanet_shm::rel::ShmSlice<my_module::Route>` is
 `Counter2Traffic`. Types that would take one name take more segments of
 their paths (`first::Same` and `second::Same` are `FirstSame` and
 `SecondSame`), and a hash of their identity once their whole paths are
-taken, so a name changes only when another type would take it.
+taken, so a name changes only when it, or the name of one of its
+arguments, would be taken by another type.
 
 ## Rust storage rules
 
