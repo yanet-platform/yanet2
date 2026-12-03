@@ -544,6 +544,405 @@ test_value_registry_child_context(void) {
 	return 0;
 }
 
+// Make count children under root in index order, so the last made comes
+// first in the root's list.
+static int
+helper_make_children(
+	struct memory_context *root,
+	struct memory_context *children,
+	size_t count
+) {
+	for (size_t idx = 0; idx < count; ++idx) {
+		if (memory_context_init_from(&children[idx], root, "child")) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+// Return 1 if every byte of the context is zero, 0 otherwise.
+static int
+helper_is_zeroed(const struct memory_context *context) {
+	const unsigned char *bytes = (const unsigned char *)context;
+	for (size_t idx = 0; idx < sizeof(*context); ++idx) {
+		if (bytes[idx] != 0) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+// Return 1 if the children of parent are exactly the count expected, in
+// their order, 0 otherwise.
+static int
+helper_children_are(
+	struct memory_context *parent,
+	struct memory_context *const *expected,
+	size_t count
+) {
+	struct memory_context *child = ADDR_OF(&parent->first_child);
+	for (size_t idx = 0; idx < count; ++idx) {
+		if (child != expected[idx]) {
+			return 0;
+		}
+		child = ADDR_OF(&child->next_sibling);
+	}
+	return child == NULL;
+}
+
+// Verifies that finalising the first, the last and middle children of a
+// root leaves the root's other children linked to it in their order.
+static int
+test_fini_many_keeps_other_children_in_order(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[6];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 6) == 0,
+		"children init failed"
+	);
+
+	struct memory_context *const finalised[] = {
+		&children[5], &children[0], &children[3], &children[2]
+	};
+	memory_context_fini_many(finalised, 4);
+
+	struct memory_context *const kept[] = {&children[4], &children[1]};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 2),
+		"children 4 and 1 must stay in order"
+	);
+	for (size_t idx = 0; idx < 2; ++idx) {
+		TEST_ASSERT(
+			ADDR_OF(&kept[idx]->parent) == &root &&
+				ADDR_OF(&kept[idx]->block_allocator) == &ba,
+			"kept child %zu must keep its parent and allocator",
+			idx
+		);
+	}
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that every context finalised together is left zeroed, as
+// memory_context_fini leaves one.
+static int
+test_fini_many_zeroes_finalised(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[6];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 6) == 0,
+		"children init failed"
+	);
+
+	struct memory_context *const finalised[] = {
+		&children[5], &children[0], &children[3], &children[2]
+	};
+	memory_context_fini_many(finalised, 4);
+
+	for (size_t idx = 0; idx < 4; ++idx) {
+		TEST_ASSERT(
+			helper_is_zeroed(finalised[idx]),
+			"finalised context %zu must be zeroed",
+			idx
+		);
+	}
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that finalising a child of a kept nested parent beside a child
+// of the root leaves the nested parent's other children in their order.
+static int
+test_fini_many_keeps_nested_parents_children_in_order(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3], grandchildren[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&children[2], grandchildren, 3) == 0,
+		"grandchildren init failed"
+	);
+
+	struct memory_context *const finalised[] = {
+		&grandchildren[1], &children[0]
+	};
+	memory_context_fini_many(finalised, 2);
+
+	struct memory_context *const nested[] = {
+		&grandchildren[2], &grandchildren[0]
+	};
+	TEST_ASSERT(
+		helper_children_are(&children[2], nested, 2),
+		"grandchildren 2 and 0 must stay in order"
+	);
+	struct memory_context *const kept[] = {&children[2], &children[1]};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 2),
+		"children 2 and 1 must stay in order"
+	);
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that the children of a finalised context are left without a
+// parent or a sibling, and can be finalised after it, while those of a
+// context kept stay linked.
+static int
+test_fini_many_detaches_their_children(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[2], grandchildren[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 2) == 0,
+		"children init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&children[0], grandchildren, 2) == 0,
+		"grandchildren init failed"
+	);
+	TEST_ASSERT(
+		memory_context_init_from(
+			&grandchildren[2], &children[1], "kept"
+		) == 0,
+		"kept grandchild init failed"
+	);
+
+	struct memory_context *const finalised[] = {&children[0]};
+	memory_context_fini_many(finalised, 1);
+
+	for (size_t idx = 0; idx < 2; ++idx) {
+		TEST_ASSERT(
+			ADDR_OF(&grandchildren[idx].parent) == NULL &&
+				ADDR_OF(&grandchildren[idx].next_sibling) ==
+					NULL,
+			"grandchild %zu must lose its parent and sibling",
+			idx
+		);
+		memory_context_fini(&grandchildren[idx]);
+		TEST_ASSERT(
+			helper_is_zeroed(&grandchildren[idx]),
+			"grandchild %zu must be finalisable",
+			idx
+		);
+	}
+	TEST_ASSERT(
+		helper_child_is_linked(&children[1], &grandchildren[2]),
+		"the kept context's child must stay linked"
+	);
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that finalising a parent and one of its children together, in
+// either order, beside a child of another parent, unlinks and zeroes all
+// three and detaches the parent's other children.
+static int
+test_fini_many_parents_with_their_children(int child_first) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3], grandchildren[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&children[1], grandchildren, 3) == 0,
+		"grandchildren init failed"
+	);
+
+	struct memory_context *finalised[3] = {
+		&grandchildren[1], &children[1], &children[0]
+	};
+	if (!child_first) {
+		finalised[0] = &children[1];
+		finalised[1] = &grandchildren[1];
+	}
+	memory_context_fini_many(finalised, 3);
+
+	struct memory_context *const kept[] = {&children[2]};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 1),
+		"child 2 must be the root's only child"
+	);
+	TEST_ASSERT(
+		ADDR_OF(&grandchildren[0].parent) == NULL &&
+			ADDR_OF(&grandchildren[2].parent) == NULL,
+		"the finalised parent's other children must lose their parent"
+	);
+	for (size_t idx = 0; idx < 3; ++idx) {
+		TEST_ASSERT(
+			helper_is_zeroed(finalised[idx]),
+			"finalised context %zu must be zeroed",
+			idx
+		);
+	}
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that a root finalised with one of its children is zeroed with
+// it, and its other children are detached.
+static int
+test_fini_many_finalises_root(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+
+	struct memory_context *const finalised[] = {&root, &children[1]};
+	memory_context_fini_many(finalised, 2);
+
+	TEST_ASSERT(
+		helper_is_zeroed(&root) && helper_is_zeroed(&children[1]),
+		"the root and child 1 must be zeroed"
+	);
+	TEST_ASSERT(
+		ADDR_OF(&children[0].parent) == NULL &&
+			ADDR_OF(&children[2].parent) == NULL,
+		"children 0 and 2 must lose their parent"
+	);
+	return 0;
+}
+
+// Verifies that finalising no contexts leaves the tree as it is.
+static int
+test_fini_many_ignores_empty_batch(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+
+	memory_context_fini_many(NULL, 0);
+
+	struct memory_context *const kept[] = {
+		&children[2], &children[1], &children[0]
+	};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 3),
+		"the root must keep its children in order"
+	);
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that a context finalised before is left as it is, and the tree
+// with it.
+static int
+test_fini_many_ignores_finalised_context(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+	memory_context_fini(&children[0]);
+
+	struct memory_context *const finalised[] = {&children[0]};
+	memory_context_fini_many(finalised, 1);
+
+	TEST_ASSERT(helper_is_zeroed(&children[0]), "child 0 must stay zeroed");
+	struct memory_context *const kept[] = {&children[2], &children[1]};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 2),
+		"children 2 and 1 must stay in order"
+	);
+
+	memory_context_fini(&root);
+	return 0;
+}
+
+// Verifies that a context named twice, beside one finalised before, is
+// unlinked and zeroed once.
+static int
+test_fini_many_finalises_repeated_context_once(void) {
+	struct block_allocator ba;
+	TEST_ASSERT(
+		block_allocator_init(&ba) == 0, "block_allocator_init failed"
+	);
+	struct memory_context root, children[3];
+	TEST_ASSERT(
+		memory_context_init(&root, "root", &ba) == 0, "root init failed"
+	);
+	TEST_ASSERT(
+		helper_make_children(&root, children, 3) == 0,
+		"children init failed"
+	);
+	memory_context_fini(&children[0]);
+
+	struct memory_context *const finalised[] = {
+		&children[0], &children[1], &children[1]
+	};
+	memory_context_fini_many(finalised, 3);
+
+	struct memory_context *const kept[] = {&children[2]};
+	TEST_ASSERT(
+		helper_children_are(&root, kept, 1),
+		"child 2 must be the root's only child"
+	);
+	TEST_ASSERT(helper_is_zeroed(&children[1]), "child 1 must be zeroed");
+
+	memory_context_fini(&root);
+	return 0;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -578,6 +977,52 @@ main(void) {
 	}
 	if (test_stress_init_fini_cycle() != 0) {
 		LOG(ERROR, "test_stress_init_fini_cycle failed");
+		return -1;
+	}
+	if (test_fini_many_keeps_other_children_in_order() != 0) {
+		LOG(ERROR,
+		    "test_fini_many_keeps_other_children_in_order() failed");
+		return -1;
+	}
+	if (test_fini_many_zeroes_finalised() != 0) {
+		LOG(ERROR, "test_fini_many_zeroes_finalised() failed");
+		return -1;
+	}
+	if (test_fini_many_keeps_nested_parents_children_in_order() != 0) {
+		LOG(ERROR,
+		    "test_fini_many_keeps_nested_parents_children_in_order() "
+		    "failed");
+		return -1;
+	}
+	if (test_fini_many_detaches_their_children() != 0) {
+		LOG(ERROR, "test_fini_many_detaches_their_children() failed");
+		return -1;
+	}
+	if (test_fini_many_parents_with_their_children(1) != 0) {
+		LOG(ERROR,
+		    "test_fini_many_parents_with_their_children(1) failed");
+		return -1;
+	}
+	if (test_fini_many_parents_with_their_children(0) != 0) {
+		LOG(ERROR,
+		    "test_fini_many_parents_with_their_children(0) failed");
+		return -1;
+	}
+	if (test_fini_many_finalises_root() != 0) {
+		LOG(ERROR, "test_fini_many_finalises_root() failed");
+		return -1;
+	}
+	if (test_fini_many_ignores_empty_batch() != 0) {
+		LOG(ERROR, "test_fini_many_ignores_empty_batch() failed");
+		return -1;
+	}
+	if (test_fini_many_ignores_finalised_context() != 0) {
+		LOG(ERROR, "test_fini_many_ignores_finalised_context() failed");
+		return -1;
+	}
+	if (test_fini_many_finalises_repeated_context_once() != 0) {
+		LOG(ERROR,
+		    "test_fini_many_finalises_repeated_context_once() failed");
 		return -1;
 	}
 	if (test_value_table_child_context() != 0) {

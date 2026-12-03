@@ -81,6 +81,13 @@ balloc_bench = executable(
 )
 benchmark('balloc_bench', balloc_bench, timeout: 300)
 
+memory_context_bench = executable(
+  'memory_context_bench',
+  ['memory_context_bench.c'],
+  dependencies: dependencies
+)
+benchmark('memory_context_bench', memory_context_bench, timeout: 300)
+
 big_array_test = executable(
   'big_array_test',
   ['big_array_test.c'],
