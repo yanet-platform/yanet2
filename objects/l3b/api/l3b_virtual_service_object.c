@@ -394,6 +394,12 @@ l3b_virtual_service_create(
 	memset(&vs->classifier_ip6, 0, sizeof(vs->classifier_ip6));
 	memset(&vs->classifier_ip4, 0, sizeof(vs->classifier_ip4));
 	vs->source_filter_rule_count = 0;
+	// No policy binding until the producer publishes one. The sentinel is
+	// trustworthy only on objects created by this layout: older-layout
+	// objects lack these bytes entirely, and the acquire path must
+	// confirm the format before the field is ever read (see the struct
+	// field comment).
+	vs->policy_ref = (struct l3b_allocation_ref){0, 0};
 
 	vs->scheduler_hash_mask = virtual_service->hash_mask;
 	vs->scheduler_index_mask = virtual_service->index_mask;

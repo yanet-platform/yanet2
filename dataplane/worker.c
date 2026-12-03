@@ -60,6 +60,7 @@
 #include "lib/dataplane/worker/tx_pipe.h"
 
 #include "lib/logging/log.h"
+#include "objects/l3b/api/l3b_enrollment.h"
 
 #include <rte_errno.h>
 #include <rte_ethdev.h>
@@ -497,7 +498,8 @@ worker_thread_start(void *arg) {
 	// The call fails when EAL has no lcore id left or the multi-process
 	// channel is already in use, and the worker then runs without the
 	// cache.
-	if (rte_thread_register() != 0) {
+	const bool lcore_registered = rte_thread_register() == 0;
+	if (!lcore_registered) {
 		LOG(ERROR,
 		    "failed to register worker core_id=%u as an lcore, running "
 		    "without the pool cache: %s",
@@ -505,8 +507,22 @@ worker_thread_start(void *arg) {
 		    rte_strerror(rte_errno));
 	}
 
-	while (1) {
+	while (!__atomic_load_n(&worker->stop_requested, __ATOMIC_ACQUIRE) &&
+	       (worker->l3b_gate == NULL ||
+		l3b_gate_open_epoch(worker->l3b_gate) == worker->l3b_epoch)) {
 		worker_loop_round(worker);
+	}
+	worker_drop_staged(worker);
+	// An exited worker has quiesced past every assigned generation.
+	//
+	// Config assigners remain live until workers join and may publish one
+	// last context after the final round. The pointer check still
+	// identifies that context; the terminal acknowledgement lets its waiter
+	// reclaim older contexts without requiring another packet-processing
+	// round.
+	__atomic_store_n(&worker->dp_worker->gen, UINT64_MAX, __ATOMIC_RELEASE);
+	if (lcore_registered) {
+		rte_thread_unregister();
 	}
 
 	return NULL;
@@ -914,6 +930,11 @@ dataplane_worker_start(struct dataplane_worker *worker) {
 	worker->thread_started = true;
 
 	return 0;
+}
+
+void
+dataplane_worker_request_stop(struct dataplane_worker *worker) {
+	__atomic_store_n(&worker->stop_requested, true, __ATOMIC_RELEASE);
 }
 
 void

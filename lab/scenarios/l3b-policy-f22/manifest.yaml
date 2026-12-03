@@ -1,0 +1,67 @@
+$schema: ../../yanet2-lab.schema.json
+version: 1
+name: l3b-policy-f22
+description: F22 service-policy acceptance scene — one Service with a nonempty native ACL (shared COUNT tag + catch-all DENY) evaluated in the counter contexts of two VSes (TCP 192.0.2.1:80, TCP 192.0.2.1:443). Probes assert the shared tag's per-VS isolation with different nonzero deltas. BLOCKED today by the missing policy wiring; see EXPECTED-COUNTERS.md for the first missing call.
+steps:
+  # Step 1 exists today (empty module config).
+  - name: configure-l3b
+    argv: [/tmp/yanet/cli/yanet-cli-l3b, update-module-config, --name, l3b_lab]
+  # Step 2 is the first blocked invocation: the CLI document and the
+  # L3bService proto carry VirtualService only; there is no Service object
+  # and no F22 policy binding anywhere in the API. The document below is
+  # the desired snapshot in the O18/O19 shape, carried through the retained
+  # publication (existing managedService/retainedHandle machinery), so the
+  # step becomes runnable verbatim once the binding exists.
+  - name: create-service-s
+    argv:
+      - /tmp/yanet/cli/yanet-cli-l3b
+      - create-service
+      - --name, s-f22
+      - --file, /mnt/config/l3b-policy-f22/service-s-f22.yaml
+  - name: attach-samepath
+    argv:
+      - /tmp/yanet/cli/yanet-cli-function
+      - update
+      - --name=fn:lab
+      - --chains
+      - default:1=l3b:l3b_lab,forward:forward0
+probes:
+  # P1: client inside 198.51.100.0/24 to :80 — rule[0] (COUNT c_shared,
+  # PASS) in the vs_http counter context, then real encap.
+  - name: http-allowed-counted
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: http-allowed.pcap
+    expect:
+      pcap: expected-http-allowed.pcap
+  # P2/P4: clients inside 198.51.100.0/24 to :443 — SAME rule, SAME tag,
+  # but the vs_https counter context. Two probes make the vs_https delta
+  # (+2) differ from the vs_http delta (+1).
+  - name: https-allowed-counted
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: https-allowed.pcap
+    expect:
+      pcap: expected-https-allowed.pcap
+  - name: https-allowed-counted-2
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: https-allowed-2.pcap
+    expect:
+      pcap: expected-https-allowed-2.pcap
+  # P3: client outside 198.51.100.0/24 to :80 — rule[0] source fails,
+  # catch-all DENY.
+  - name: http-outsider-denied
+    ingress: 0
+    egress: 0
+    timeout: 2s
+    send:
+      pcap: http-outsider.pcap
+    expect:
+      drop: true

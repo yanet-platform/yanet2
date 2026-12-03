@@ -25,8 +25,26 @@ worker_clone_packet(
 	struct packet *packet,
 	uint16_t packet_recirc_limit
 ) {
+	return worker_clone_packet_prefix(
+		dp_worker,
+		packet,
+		packet_recirc_limit,
+		rte_pktmbuf_pkt_len(packet->mbuf)
+	);
+}
+
+struct packet *
+worker_clone_packet_prefix(
+	struct dp_worker *dp_worker,
+	struct packet *packet,
+	uint16_t packet_recirc_limit,
+	uint32_t length
+) {
+	if (length > rte_pktmbuf_pkt_len(packet->mbuf)) {
+		return NULL;
+	}
 	struct rte_mbuf *mbuf = rte_pktmbuf_copy(
-		packet->mbuf, dp_worker->rx_mempool, 0, UINT32_MAX
+		packet->mbuf, dp_worker->rx_mempool, 0, length
 	);
 	if (mbuf == NULL) {
 		return NULL;

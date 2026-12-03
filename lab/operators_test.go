@@ -82,7 +82,7 @@ func TestRequiredArtifacts(t *testing.T) {
 	for _, name := range framework.CLIBinaryNames {
 		expected = append(expected, filepath.Join(root, "target", "release", name))
 	}
-	for _, name := range []string{"yanet-cli-ready", "yanet-cli-operator-route", "yanet-cli-operator-neighbour", "yanet-cli-operator-pipeline"} {
+	for _, name := range []string{"yanet-cli-ready", "yanet-cli-operator-route", "yanet-cli-operator-neighbour", "yanet-cli-operator-pipeline", "yanet-cli-unrdup"} {
 		expected = append(expected, filepath.Join(root, "target", "release", name))
 	}
 	require.Equal(t, expected, artifacts)

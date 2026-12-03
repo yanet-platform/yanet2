@@ -900,6 +900,27 @@ dataplane_ut_headroom(const struct packet *packet) {
 }
 
 int
+dataplane_ut_copy_frame(const struct packet *packet, void *dst, uint32_t len) {
+	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (len != rte_pktmbuf_pkt_len(mbuf)) {
+		return -EINVAL;
+	}
+	const void *data = rte_pktmbuf_read(mbuf, 0, len, dst);
+	if (data == NULL) {
+		return -EINVAL;
+	}
+	if (data != dst) {
+		memcpy(dst, data, len);
+	}
+	return 0;
+}
+
+uint32_t
+dataplane_ut_frame_len(const struct packet *packet) {
+	return rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
+}
+
+int
 dataplane_ut_limit_headroom(
 	struct packet_list *list, const uint16_t *headroom, size_t count
 ) {

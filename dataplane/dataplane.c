@@ -1323,12 +1323,13 @@ dataplane_stop(struct dataplane *dataplane) {
 		dataplane_worker_stop(dataplane->workers + wrk_idx);
 	}
 
-	// The workers are joined above while the assigners still run:
-	// this call parks the process (the worker loops never return on
-	// their own), and a join only ends once the worker's loop has
-	// ended, so the assigners must keep publishing generations for
-	// as long as workers acknowledge them. The assigners are stopped
-	// only after every worker loop has ended.
+	// Keep config assigners alive until every worker has joined.
+	//
+	// A runtime-bound worker returns after authority closure, and partial
+	// startup cleanup requests a local stop. Until either event, the
+	// ordinary non-runtime join remains intentionally blocking. Assigners
+	// keep publishing generations while any worker can still acknowledge
+	// them.
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
 	     ++instance_idx) {

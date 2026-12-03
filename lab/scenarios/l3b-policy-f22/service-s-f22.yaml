@@ -1,0 +1,61 @@
+# Service s-f22 — O18/O19 payload with the complete F22 binding.
+#
+# Written against the pinned contract (9625ea3dd:docs/l3b-contract.md
+# sections 13-16, 14's native grammar; aclpb/filterpb pinned at ea506c95).
+# The l3b API does not accept this document today: the first missing piece
+# is the binding publication (see EXPECTED-COUNTERS.md). Nothing here
+# invents schema.
+#
+# The document is the DESIRED snapshot carried through the retained
+# publication — the existing managedService/retainedHandle machinery
+# (modules/l3b/controlplane/backend.go) that VS and session-table handles
+# already use — not a new v1 API method.
+service:
+  name: s-f22
+  # F22 binding: source-scoped identity + immutable revision + complete
+  # native content (the nonempty branch; explicit empty would be the other
+  # accepted branch).
+  policy:
+    source_namespace: lab
+    key: policy-a
+    revision: r1
+    rules:
+      # rule[0]: member TCP traffic to ports 80..443 from the client
+      # network. ONE counter tag (c_shared) is counted in the matched VS
+      # context: vs_http for :80 traffic, vs_https for :443 traffic. The
+      # isolation proof reads both contexts back separately (see
+      # EXPECTED-COUNTERS.md).
+      - counter: c_shared
+        sources4: [198.51.100.0/24]
+        destinations4: [192.0.2.0/24]
+        proto_ranges: [{from: 1536, to: 1791}] # TCP, packed (proto<<8)|subtype
+        dst_port_ranges: [{from: 80, to: 443}]
+        actions:
+          - kind: COUNT
+          - kind: PASS
+      # rule[1]: unconditional native L2 catch-all — all four network lists
+      # empty, no protocol or port restriction, fragment Any. Counter tag
+      # is required by the grammar even without a COUNT action.
+      - counter: c_deny
+        actions:
+          - kind: DENY
+  members:
+    - name: vs_http
+      protocol: tcp
+      vip: 192.0.2.1
+      port: 80
+      reals:
+        # /32 source network pins the outer source to the real address
+        # (outer_src = real_addr ^ (inner_src & ~mask)); byte-exact egress
+        # fixtures rely on this.
+        - address: 10.111.0.1
+          source_network: 10.111.0.1/32
+          enabled: true
+    - name: vs_https
+      protocol: tcp
+      vip: 192.0.2.1
+      port: 443
+      reals:
+        - address: 10.111.0.2
+          source_network: 10.111.0.2/32
+          enabled: true

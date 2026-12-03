@@ -544,7 +544,15 @@ func (m *Harness) HandlePacketsWithHashes(
 // multi-segment mbuf. The result is returned unparsed so callers can inspect
 // packets that gopacket cannot decode.
 func (m *Harness) HandleSegmentedPackets(packets ...[][]byte) (*RawResult, error) {
-	return m.handleSegmentedPackets(0, 0, nil, packets...)
+	return m.handleSegmentedPackets(0, 0, nil, false, packets...)
+}
+
+// HandleSegmentedPacketsFullFrames captures all segments of each result
+// packet. Unlike HandleSegmentedPackets, whose Output and Drop hold only the
+// first segment's bytes, this variant returns the complete frame of every
+// emitted packet.
+func (m *Harness) HandleSegmentedPacketsFullFrames(packets ...[][]byte) (*RawResult, error) {
+	return m.handleSegmentedPackets(0, 0, nil, true, packets...)
 }
 
 // HandleSegmentedPacketsWithHeadroom runs one pipeline round on worker 0, as
@@ -568,7 +576,7 @@ func (m *Harness) HandleSegmentedPacketsWithHeadroom(
 			len(packets),
 		)
 	}
-	return m.handleSegmentedPackets(0, 0, headroom, packets...)
+	return m.handleSegmentedPackets(0, 0, headroom, false, packets...)
 }
 
 // HandleSegmentedPacketsOnDevice runs one pipeline round on the given worker
@@ -596,7 +604,7 @@ func (m *Harness) HandleSegmentedPacketsOnDevice(
 			m.deviceCount,
 		)
 	}
-	return m.handleSegmentedPackets(worker, deviceID, nil, packets...)
+	return m.handleSegmentedPackets(worker, deviceID, nil, false, packets...)
 }
 
 // freeLostPackets frees the packets that are on neither list.
@@ -623,6 +631,7 @@ func (m *Harness) handleSegmentedPackets(
 	worker int,
 	deviceID uint16,
 	headroom []uint16,
+	fullFrames bool,
 	packets ...[][]byte,
 ) (*RawResult, error) {
 	// The dataplane_ut_run call indexes ut->dp_config->workers[worker] directly.
@@ -694,7 +703,37 @@ func (m *Harness) handleSegmentedPackets(
 		freeLostPackets(builtPackets, output, drop)
 	}
 
-	rawBytes := func(list *dataplane.PacketList) [][]byte {
+	rawBytes := func(list *dataplane.PacketList) ([][]byte, error) {
+		if fullFrames {
+			out := make([][]byte, 0, list.Count())
+			for packet := list.First(); packet != nil; packet = packet.Next() {
+				cPacket := (*C.struct_packet)(unsafe.Pointer(packet))
+				length := C.dataplane_ut_frame_len(cPacket)
+				// A corrupt packet must surface as an error, not
+				// as a multi-gibibyte allocation panic.
+				if length > 1<<24 {
+					return nil, fmt.Errorf(
+						"frame length %d exceeds capture cap",
+						uint32(length),
+					)
+				}
+				frame := make([]byte, int(length))
+				if length != 0 {
+					pinner.Pin(&frame[0])
+					rc := C.dataplane_ut_copy_frame(
+						cPacket, unsafe.Pointer(&frame[0]), length,
+					)
+					if rc != 0 {
+						return nil, fmt.Errorf(
+							"could not capture full frame of %d bytes",
+							length,
+						)
+					}
+				}
+				out = append(out, frame)
+			}
+			return out, nil
+		}
 		data := list.Data()
 		out := make([][]byte, 0, len(data))
 		for idx := range data {
@@ -702,7 +741,7 @@ func (m *Harness) handleSegmentedPackets(
 			copy(b, data[idx].Payload)
 			out = append(out, b)
 		}
-		return out
+		return out, nil
 	}
 
 	descriptors := func(list *dataplane.PacketList) []PacketDescriptor {
@@ -719,9 +758,17 @@ func (m *Harness) handleSegmentedPackets(
 		return out
 	}
 
+	outputBytes, err := rawBytes(output)
+	if err != nil {
+		return nil, err
+	}
+	dropBytes, err := rawBytes(drop)
+	if err != nil {
+		return nil, err
+	}
 	return &RawResult{
-		Output:            rawBytes(output),
-		Drop:              rawBytes(drop),
+		Output:            outputBytes,
+		Drop:              dropBytes,
 		OutputDescriptors: descriptors(output),
 		DropDescriptors:   descriptors(drop),
 	}, nil

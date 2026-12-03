@@ -1,4 +1,5 @@
 #include <getopt.h>
+#include <signal.h>
 #include <stdio.h>
 
 #include <rte_common.h>
@@ -8,6 +9,8 @@
 #include "common/buildinfo.h"
 #include "config.h"
 #include "dataplane.h"
+#include "l3b_guest.h"
+#include "l3b_runtime.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/logging/log.h"
 #include "yanet_build_stamp.h"
@@ -77,17 +80,23 @@ int
 main(int argc, char **argv) {
 	static struct option long_options[] = {
 		{"config", required_argument, 0, 'c'},
+		{"l3b-runtime", required_argument, 0, 'R'},
 		{"version", no_argument, 0, 'v'},
 		{"help", no_argument, 0, 'h'},
 		{0, 0, 0, 0}
 	};
 
 	const char *config_path = NULL;
+	char *runtime_profile = NULL;
+	struct l3b_dp_runtime runtime = {0};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "c:vh", long_options, NULL)) != -1
-	) {
+	while ((opt = getopt_long(argc, argv, "c:vh", long_options, NULL)) !=
+	       -1) {
 		switch (opt) {
+		case 'R':
+			runtime_profile = optarg;
+			break;
 		case 'c':
 			config_path = optarg;
 			break;
@@ -118,6 +127,19 @@ main(int argc, char **argv) {
 		}
 	}
 
+	// Runtime shutdown is gate-driven so handled signals cannot bypass
+	// drain.
+	if (runtime_profile != NULL) {
+		sigset_t signals;
+		if (sigemptyset(&signals) != 0 ||
+		    sigaddset(&signals, SIGTERM) != 0 ||
+		    sigaddset(&signals, SIGINT) != 0 ||
+		    sigprocmask(SIG_BLOCK, &signals, NULL) != 0) {
+			perror("failed to block l3b runtime shutdown signals");
+			return -1;
+		}
+	}
+
 	// This function initializes and enables logging
 	log_enable_name("debug");
 
@@ -143,7 +165,17 @@ main(int argc, char **argv) {
 
 	log_enable_name(config->loglevel);
 
-	struct dataplane dataplane;
+	if (runtime_profile && !l3b_runtime_attach(&runtime, runtime_profile)) {
+		LOG(ERROR, "l3b DP runtime attachment refused");
+		return -1;
+	}
+	if (!runtime_profile && !l3b_guest_bootstrap()) {
+		LOG(ERROR, "failed to attach l3b guest dataplane authority");
+		dataplane_config_free(config);
+		return -1;
+	}
+
+	static struct dataplane dataplane;
 
 	LOG(INFO, "initialize dataplane");
 	// FIXME: dataplane error handling
@@ -154,16 +186,43 @@ main(int argc, char **argv) {
 	}
 
 	LOG(INFO, "start dataplane");
+	if (runtime_profile && !l3b_runtime_bind(&runtime, &dataplane)) {
+		LOG(ERROR, "l3b DP worker registration refused");
+		return -1;
+	}
 	rc = dataplane_start(&dataplane);
 	if (rc != 0) {
 		LOG(ERROR, "failed to start dataplane");
+		for (uint32_t wrk_idx = 0; wrk_idx < dataplane.worker_count;
+		     ++wrk_idx) {
+			dataplane_worker_request_stop(
+				dataplane.workers + wrk_idx
+			);
+		}
+		dataplane_stop(&dataplane);
+		if (runtime_profile) {
+			l3b_runtime_leave(&runtime);
+			munmap((void *)runtime.view.layout,
+			       runtime.profile.mapping_bytes);
+		}
 		return -1;
 	}
 
-	// FIXME: infinite sleep effectively
 	LOG(INFO, "wait dataplane");
+	if (runtime_profile) {
+		for (uint32_t wrk_idx = 0; wrk_idx < dataplane.worker_count;
+		     ++wrk_idx) {
+			dataplane_worker_stop(dataplane.workers + wrk_idx);
+		}
+		l3b_runtime_wait_peer_drain(&runtime);
+	}
 	dataplane_stop(&dataplane);
 	LOG(INFO, "dataplane is stopped");
+	if (runtime_profile) {
+		l3b_runtime_leave(&runtime);
+		munmap((void *)runtime.view.layout,
+		       runtime.profile.mapping_bytes);
+	}
 
 	LOG(INFO, "deallocate dataplane");
 	dataplane_config_free(config);

@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #include "common/filter_views.h"
+#include "objects/l3b/api/l3b_allocation.h"
+
 #include "common/network.h"
 #include "common/value.h"
 
@@ -223,7 +225,31 @@ struct virtual_service {
 	// Hash index of client flows pinned to real servers; supplied at
 	// creation and owned outside the service object.
 	struct l3b_session_table_object *session_table;
+
+	// F22 compiled Service policy: the D01 exact reference to the retained
+	// policy allocation (Publisher direction). Never a raw pointer — the
+	// dataplane maps the backing separately, so the ref is resolved under
+	// the generation guard for the whole evaluation (the Publisher
+	// machinery checks identity against a reused location).
+	//
+	// location == zero means "no policy binding" — but ONLY for objects
+	// created by THIS layout's publish path, which clears the field
+	// explicitly (the object comes from a recycled arena, not calloc).
+	// Objects published by an older, smaller layout have no such bytes at
+	// all. The reader must therefore distinguish THREE states through
+	// the producer's binding query, which runs BEFORE any access to this
+	// field: proven absent (confirmed legacy layout, or a zero ref on a
+	// confirmed-format object), confirmed present (exact ref, proceed to
+	// acquire), and UNKNOWN — an unconfirmed format MUST fail closed
+	// (deny), never be treated as absent: if a policy could have been
+	// assigned, processing without the ACL is unacceptable. Note an
+	// allocation extent alone proves neither the layout generation nor
+	// that this field was initialized — provenance comes from the
+	// creating layout's unconditional create-time init plus the
+	// allocator metadata recorded at allocation time.
+	struct l3b_allocation_ref policy_ref;
 };
+
 
 /*
  * A named virtual service published as a standalone shared-memory object.

@@ -22,6 +22,7 @@ var operatorCLIs = []string{
 	"yanet-cli-operator-route",
 	"yanet-cli-operator-neighbour",
 	"yanet-cli-operator-pipeline",
+	"yanet-cli-unrdup",
 }
 
 var operatorArtifacts = []string{
@@ -274,6 +275,10 @@ func PrepareOperators(fw *framework.TestFramework) error {
 		if err := fw.WriteGuestFile(path, contents); err != nil {
 			return err
 		}
+	}
+	clockCommand := fmt.Sprintf(`guest=$(date -u +%%s) && skew=$((%d - guest)) && { [ "$skew" -ge -300 ] && [ "$skew" -le 300 ] || date -u -s "@%d"; }`, time.Now().Unix(), time.Now().Unix())
+	if output, err := fw.ExecuteCommandWithTimeout(clockCommand, time.Minute); err != nil {
+		return operatorStagingError(clockCommand, output, err)
 	}
 	installBird := fmt.Sprintf("python3 -c \"import hashlib,sys,urllib.request; u='%s'; p='/tmp/yanet/bird/bird.tar.gz'; urllib.request.urlretrieve(u,p); h=hashlib.sha256(open(p,'rb').read()).hexdigest(); print(h); sys.exit(h != '%s')\" && tar -xzf /tmp/yanet/bird/bird.tar.gz -C /tmp/yanet/bird && dpkg -i /tmp/yanet/bird/ubuntu-24.04/yanet-bird2_%s/yanet-bird2_%s_amd64.deb && { systemctl stop bird bird6 2>/dev/null || true; pkill bird 2>/dev/null || true; }", birdArchiveURL, birdArchiveSHA256, birdVersion, birdVersion)
 	if output, err := fw.ExecuteCommandWithTimeout(installBird, 3*time.Minute); err != nil {
