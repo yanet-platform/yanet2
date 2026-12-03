@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -48,6 +49,21 @@ type Service interface {
 	RegisterService(server *grpc.Server)
 }
 
+// IdentityAuthority reports whether admission resolves credentials to accounts.
+type IdentityAuthority interface {
+	ResolvesCredentials() bool
+}
+
+// BuiltinServiceFactory constructs a direct service from the enforcing
+// authentication authority.
+type BuiltinServiceFactory func(IdentityAuthority) (Service, error)
+
+// HandlerValidatedService marks a direct service whose handlers own request
+// validation ordering.
+type HandlerValidatedService interface {
+	HandlerValidatesRequests() bool
+}
+
 // BackgroundService is an optional interface for services that need to run
 // background work while the gateway is active.
 type BackgroundService interface {
@@ -79,13 +95,14 @@ const errorReasonMetadataKey = "x-yanet-error-reason"
 const errorReasonServiceUnregistered = "service-unregistered"
 
 type gatewayOptions struct {
-	Services      []serviceEntry
-	Log           *zap.Logger
-	LogLevel      *zap.AtomicLevel
-	Listener      net.Listener
-	TLSListener   net.Listener
-	HTTPListener  net.Listener
-	HTTPSListener net.Listener
+	Services                []serviceEntry
+	BuiltinServiceFactories []BuiltinServiceFactory
+	Log                     *zap.Logger
+	LogLevel                *zap.AtomicLevel
+	Listener                net.Listener
+	TLSListener             net.Listener
+	HTTPListener            net.Listener
+	HTTPSListener           net.Listener
 }
 
 func newGatewayOptions() *gatewayOptions {
@@ -106,6 +123,14 @@ func WithService(service Service) GatewayOption {
 func WithBuiltinService(service Service) GatewayOption {
 	return func(o *gatewayOptions) {
 		o.Services = append(o.Services, serviceEntry{Service: service, Kind: BackendKindBuiltin})
+	}
+}
+
+// WithBuiltinServiceFactory adds a direct service constructed from the same
+// authentication authority used by the interceptor chain.
+func WithBuiltinServiceFactory(factory BuiltinServiceFactory) GatewayOption {
+	return func(o *gatewayOptions) {
+		o.BuiltinServiceFactories = append(o.BuiltinServiceFactories, factory)
 	}
 }
 
@@ -266,7 +291,7 @@ type grpcListener struct {
 }
 
 // NewGateway creates a new Gateway API.
-func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
+func NewGateway(cfg Config, options ...GatewayOption) (result *Gateway, resultErr error) {
 	opts := newGatewayOptions()
 	for _, o := range options {
 		o(opts)
@@ -400,6 +425,35 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		)
 	}
 
+	var factoryServices []Service
+	defer func() {
+		if result != nil {
+			return
+		}
+		for idx := len(factoryServices) - 1; idx >= 0; idx-- {
+			if closer, ok := factoryServices[idx].(io.Closer); ok {
+				resultErr = errors.Join(resultErr, closer.Close())
+			}
+		}
+	}()
+	for idx, factory := range opts.BuiltinServiceFactories {
+		if factory == nil {
+			return nil, fmt.Errorf("builtin service factory %d is nil", idx)
+		}
+		service, err := factory(authManager)
+		if err != nil {
+			return nil, fmt.Errorf("construct builtin service %d: %w", idx, err)
+		}
+		if service == nil {
+			return nil, fmt.Errorf("builtin service factory %d returned nil", idx)
+		}
+		factoryServices = append(factoryServices, service)
+		opts.Services = append(opts.Services, serviceEntry{
+			Service: service,
+			Kind:    BackendKindBuiltin,
+		})
+	}
+
 	authService := NewAuthService(authManager)
 
 	director := func(ctx context.Context, fullMethodName string) (proxy.Mode, []proxy.Backend, error) {
@@ -516,14 +570,8 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		grpcmetrics.WithServiceFilter(serviceFilter),
 	)
 
+	validateUnary := commonxgrpc.ValidateUnaryInterceptor()
 	serverOpts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(
-			commonxgrpc.ResponseCompressionUnaryInterceptor(),
-			serverMetrics.UnaryServerInterceptor(),
-			auth.UnaryServerInterceptor(authManager, log),
-			xgrpc.AccessLogInterceptor(log),
-			commonxgrpc.ValidateUnaryInterceptor(),
-		),
 		grpc.ChainStreamInterceptor(
 			commonxgrpc.ResponseCompressionStreamInterceptor(),
 			serverMetrics.StreamServerInterceptor(),
@@ -559,17 +607,58 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		}
 	}
 
-	// Every gRPC server shares the options, the interceptor instances and
-	// the services, and adds only transport options of its own.
+	// Each server fixes its validation exceptions before it can serve.
 	newServer := func(options ...grpc.ServerOption) *grpc.Server {
-		server := grpc.NewServer(slices.Concat(serverOpts, options)...)
+		handlerValidatedMethods := map[string]struct{}{}
+		gatewayValidateUnary := func(
+			ctx context.Context,
+			request any,
+			info *grpc.UnaryServerInfo,
+			handler grpc.UnaryHandler,
+		) (any, error) {
+			if _, ok := handlerValidatedMethods[info.FullMethod]; ok {
+				return handler(ctx, request)
+			}
+			return validateUnary(ctx, request, info, handler)
+		}
+		unary := grpc.ChainUnaryInterceptor(
+			commonxgrpc.ResponseCompressionUnaryInterceptor(),
+			serverMetrics.UnaryServerInterceptor(),
+			auth.UnaryServerInterceptor(authManager, log),
+			xgrpc.AccessLogInterceptor(log),
+			gatewayValidateUnary,
+		)
+		server := grpc.NewServer(slices.Concat(serverOpts, options, []grpc.ServerOption{unary})...)
 		ynpb.RegisterGatewayServer(server, gatewayService)
 		ynpb.RegisterAuthServiceServer(server, authService)
 		ynpb.RegisterReadinessServiceServer(server, readinessSvc)
 		ynpb.RegisterMetricsServiceServer(server, metricsService)
 		ynpb.RegisterPortMetricsServiceServer(server, portMetricsService)
 		for _, service := range builtins {
+			marked, ok := service.(HandlerValidatedService)
+			if !ok || !marked.HandlerValidatesRequests() {
+				service.RegisterService(server)
+				continue
+			}
+
+			// A declaration alone cannot opt another builtin out of validation.
+			before := server.GetServiceInfo()
 			service.RegisterService(server)
+			after := server.GetServiceInfo()
+			for _, name := range service.ServicesNames() {
+				if _, exists := before[name]; exists {
+					continue
+				}
+				serviceInfo, registered := after[name]
+				if !registered {
+					continue
+				}
+				for _, method := range serviceInfo.Methods {
+					if !method.IsClientStream && !method.IsServerStream {
+						handlerValidatedMethods["/"+name+"/"+method.Name] = struct{}{}
+					}
+				}
+			}
 		}
 
 		return server
@@ -696,6 +785,9 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 			return nil, fmt.Errorf("service %q has unknown backend kind %s", entry.Service.Name(), entry.Kind)
 		}
 	}
+
+	// Only closure is ordered. Background jobs still start concurrently.
+	slices.Reverse(runners[len(runners)-len(factoryServices):])
 
 	return &Gateway{
 		cfg:               cfg,
