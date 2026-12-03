@@ -98,6 +98,9 @@ func newVMPool(size int, baseName string, qemuImage string, bootedTemplate strin
 	if size < 1 {
 		size = 1
 	}
+	if os.Getenv("YANET_QEMU_TEMPLATE_DIR") != "" {
+		baseName = fmt.Sprintf("%s-%d", baseName, os.Getpid())
+	}
 
 	pool := &VMPool{
 		vms:                  make([]*poolEntry, size),
@@ -183,6 +186,13 @@ func (p *VMPool) StartAll() error {
 	if p.templateOverlay != "" && p.templateSnapshotName != "" && OverlayHasSnapshot(p.templateOverlay, p.templateSnapshotName) {
 		p.log.Infof("Preferred template found at %s; starting all slots from %q", p.templateOverlay, p.templateSnapshotName)
 		return p.startAllFromTemplate(p.templateOverlay, p.templateSnapshotName)
+	}
+	if os.Getenv("YANET_QEMU_TEMPLATE_DIR") != "" {
+		lock, err := acquireBaselineLock(p.bootedTemplate)
+		if err != nil {
+			return fmt.Errorf("lock booted template: %w", err)
+		}
+		defer lock.Close()
 	}
 
 	if _, err := os.Stat(p.bootedTemplate); err == nil && HasBootedSnapshot(p.bootedTemplate) {

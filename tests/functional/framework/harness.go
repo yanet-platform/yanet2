@@ -427,12 +427,16 @@ func SetupHarness(config HarnessConfig) (_ *Harness, cleanup func(), err error) 
 		return nil, nil, fmt.Errorf("failed to set up harness: %w", err)
 	}
 
-	bootedTemplate := BootedImagePathFor(qemuImage, vmSize)
+	seed, err := TemplateSeed(projectRoot, qemuImage)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve QEMU template directory: %w", err)
+	}
+	bootedTemplate := BootedImagePathFor(seed, vmSize)
 	fingerprint, err := baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route, config.FingerprintFiles, config.SkipCommonConfig, vmSize)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fingerprint baseline: %w", err)
 	}
-	baselineTemplate := baselineTemplatePathFor(qemuImage, baselineTag+"-"+fingerprint[:16], vmSize)
+	baselineTemplate := baselineTemplatePathFor(seed, baselineTag+"-"+fingerprint[:16], vmSize)
 
 	baseline := &baselineSetup{
 		dataplane:        dataplane,
@@ -692,7 +696,9 @@ func (m *baselineSetup) ensureTemplate(qemuImage, bootedTemplate, baselineTempla
 
 	m.log.Infof("Baseline template cached at %s", baselineTemplate)
 
-	pruneSupersededBaselines(baselineTemplate, m.fingerprint, m.vmSize, m.log)
+	if os.Getenv("YANET_QEMU_TEMPLATE_DIR") == "" {
+		pruneSupersededBaselines(baselineTemplate, m.fingerprint, m.vmSize, m.log)
+	}
 	return nil
 }
 

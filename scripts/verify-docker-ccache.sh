@@ -16,6 +16,7 @@ probe_dir="$(mktemp -d "${cache_root}/ccache-probe.XXXXXX")"
 trap 'rm -rf "$probe_dir"' EXIT
 
 export DOCKER_CACHE_DIR="${probe_dir}"
+unset YANET_DOCKER_CARGO_CACHE
 
 # Fixed source path, flags, and output keep both compiles deterministic.
 #

@@ -114,7 +114,13 @@ _docker_run IT *COMMAND:
     # Add working directory to safe list to avoid it.
 
     set -euo pipefail
-    mkdir -p "${DOCKER_CACHE_DIR}/gomodcache" "${DOCKER_CACHE_DIR}/gocache" "${DOCKER_CACHE_DIR}/ccache"
+    if [[ "$DOCKER_CACHE_DIR" == /tmp ]]; then
+        mkdir -p /tmp/{gomodcache,gocache,ccache}
+        cache_args=(-v /tmp/gomodcache:/tmp/gomodcache -v /tmp/gocache:/tmp/gocache -v /tmp/ccache:/ccache)
+    else
+        source "{{ ROOT_DIR }}/scripts/docker-dev-cache.sh"
+        dev_cache_args "{{ ROOT_DIR }}" "$DOCKER_CACHE_DIR"
+    fi
     docker_mounts=(-v "{{ ROOT_DIR }}:/yanet2")
     if [ "{{ ROOT_DIR }}" != /yanet2 ]; then
         docker_mounts+=(-v "{{ ROOT_DIR }}:{{ ROOT_DIR }}")
@@ -136,13 +142,13 @@ _docker_run IT *COMMAND:
     # ccache applies this umask only when creating entries in its cache
     # directory and restores the umask before running the compiler, so
     # compile outputs keep default permissions.
-    docker run {{ IT }} --rm \
+    tty_args=()
+    if [[ "$1" == -it && -t 0 && -t 1 ]]; then tty_args=(-it); fi
+    YANET_DOCKER_EXPLICIT_MOUNTS=1 docker run "${tty_args[@]}" --rm \
         --platform linux/amd64 \
         --network=host \
         "${docker_mounts[@]}" \
-        -v "${DOCKER_CACHE_DIR}/gomodcache:/tmp/gomodcache:rw" \
-        -v "${DOCKER_CACHE_DIR}/gocache:/tmp/gocache:rw" \
-        -v "${DOCKER_CACHE_DIR}/ccache:/ccache:rw" \
+        "${cache_args[@]}" \
         {{ TAG }} \
         sh -c 'cd "$1" && git config --global --add safe.directory /yanet2 && git config --global --add safe.directory "$1" && export CCACHE_UMASK=000 && shift && sh -c "$*"' sh "{{ ROOT_DIR }}" "${@:2}"
 
