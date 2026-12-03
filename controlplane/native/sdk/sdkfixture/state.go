@@ -47,7 +47,7 @@ func NewStateObject(owner *agent.Agent, name string, seed, count uint64) (*layou
 	}
 
 	context := &owner.Agent.MemoryContext
-	object := shmalloc.AllocNode[ObjectConfig](context, 0)
+	object := shmalloc.AllocNode[ObjectConfigStateConfig](context, 0)
 	if object == nil {
 		return nil, fmt.Errorf("allocate state object %q: %w", name, shmalloc.ErrNoMemory)
 	}
@@ -72,14 +72,14 @@ func FreeStateObject(object *layout.CpObject) error {
 		return err
 	}
 	owner := object.Entity.Agent.Get()
-	destroyState((*ObjectConfig)(unsafe.Pointer(object)))
+	destroyState((*ObjectConfigStateConfig)(unsafe.Pointer(object)))
 	cpconfig.DestroyReleased(owner)
 	return nil
 }
 
 // buildState builds the body in the SDK's order: the seed, the slots,
 // the slot per worker, the regions, the gauge and the locked count.
-func buildState(object *ObjectConfig, workers, seed, count uint64) error {
+func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) error {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	body.Seed = seed
@@ -100,7 +100,7 @@ func buildState(object *ObjectConfig, workers, seed, count uint64) error {
 	if err != nil {
 		return fmt.Errorf("gauge: %w", err)
 	}
-	body.Held.ID = id
+	body.Held.Id = id
 	body.Locked.Value = seed
 	return nil
 }
@@ -129,8 +129,9 @@ func regionBlock[T any](count uint64) uintptr {
 // worker's slot, each next worker's slot a stride further.
 //
 // A field of no workers holds no block.
-func newSlots[T any](context *layout.MemoryContext, field *PerWorker[T], workers uint64, init T) error {
-	*field = PerWorker[T]{}
+func newSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T], workers uint64, init T) error {
+	field.Slots.Set(nil)
+	field.Workers = 0
 	if workers == 0 {
 		return nil
 	}
@@ -147,15 +148,16 @@ func newSlots[T any](context *layout.MemoryContext, field *PerWorker[T], workers
 }
 
 // newRegions writes a per-worker slice field of count values per worker,
-// each holding init, as the SDK lays one out: a table of each worker's
-// region, as its offset from the table's entry, and the regions, each a
-// block of its own whose values start on its first line.
+// each value holding init, as the SDK lays one out: a table of each
+// worker's region, as its offset from the table's entry, and the regions,
+// each a block of its own whose values start on its first line.
 //
 // A field of no values, or of no workers, holds no table. A failure
 // leaves what it allocated in the field for its free.
-func newRegions[T any](context *layout.MemoryContext, field *PerWorkerSlice[T], workers, count uint64, init T) error {
+func newRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T], workers, count uint64, init T) error {
 	region := regionBlock[T](count)
-	*field = PerWorkerSlice[T]{Workers: workers}
+	field.Regions.Set(nil)
+	field.Workers, field.Len = workers, 0
 	if region == 0 || workers == 0 {
 		return nil
 	}
@@ -182,7 +184,7 @@ func newRegions[T any](context *layout.MemoryContext, field *PerWorkerSlice[T], 
 
 // destroyState frees what the body holds in the SDK's release order,
 // field by field, then the header and the block.
-func destroyState(object *ObjectConfig) {
+func destroyState(object *ObjectConfigStateConfig) {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	freeSlice(context, &body.Slots)
@@ -195,13 +197,13 @@ func destroyState(object *ObjectConfig) {
 }
 
 // freeSlots frees the block of a per-worker field's slots.
-func freeSlots[T any](context *layout.MemoryContext, field *PerWorker[T]) {
+func freeSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T]) {
 	shmalloc.ContextFree(context, unsafe.Pointer(field.Slots.Get()), slotBlock[T](field.Workers))
 }
 
-// freeRegions frees each worker's region, the last first, then the
-// table.
-func freeRegions[T any](context *layout.MemoryContext, field *PerWorkerSlice[T]) {
+// freeRegions frees each worker's region of a per-worker slice field, the
+// last region first, then the table.
+func freeRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T]) {
 	table := field.Regions.Get()
 	if table == nil {
 		return
@@ -228,7 +230,7 @@ type StateShape struct {
 
 // stateOf returns the body of a state object.
 func stateOf(object *layout.CpObject) *StateConfig {
-	return &(*ObjectConfig)(unsafe.Pointer(object)).Body
+	return &(*ObjectConfigStateConfig)(unsafe.Pointer(object)).Body
 }
 
 // stateSlots returns the slots of a state object.
@@ -277,8 +279,8 @@ func StateLocked(object *layout.CpObject) uint64 {
 // the sum, wrapping.
 func StateLockedAdd(object *layout.CpObject, delta uint64) uint64 {
 	locked := &stateOf(object).Locked
-	shm.Lock(&locked.Lock)
-	defer shm.Unlock(&locked.Lock)
+	shm.Lock(&locked.Lock.Word)
+	defer shm.Unlock(&locked.Lock.Word)
 	locked.Value += delta
 	return locked.Value
 }

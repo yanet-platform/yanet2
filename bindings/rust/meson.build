@@ -28,6 +28,7 @@ if sdk_rust_fixtures.enabled()
     error('no Rust target for @0@/@1@'.format(host_machine.system(), host_machine.cpu_family()))
   endif
   rust_triple = rust_triples[host_machine.cpu_family()]
+  rust_goarch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[host_machine.cpu_family()]
 
   rust_manifest = meson.current_source_dir() / 'Cargo.toml'
   rust_target_dir = meson.current_build_dir() / 'cargo-target'
@@ -51,26 +52,58 @@ if sdk_rust_fixtures.enabled()
 
   subdir('plugins')
 
-  # The Go views of the fixture modules' configurations, which the layout
-  # generator writes from the layout description of their roots.
+  # The Go views of the fixture modules' configurations, which shmgen
+  # writes from the DWARF of the fixture's layout target.
   #
-  # The generator builds with the profile and target of the plugins, so it
-  # describes the layouts they were compiled with. The views instantiate the
-  # C views, so the same build writes both into the source tree.
-  if native_layout_enabled
-    rust_sdk_fixture_layout = custom_target(
-      'sdk-fixture-layout',
-      output: 'sdk-fixture-layout.stamp',
-      command: [
-        'sh', '-c', '"$1" run --profile plugin --locked --manifest-path "$2" -p yanet-layout --target "$3" && touch "$4"',
-        'sh', cargo, rust_manifest, rust_triple, '@OUTPUT@',
-      ],
-      env: rust_env,
-      build_always_stale: true,
-      build_by_default: false,
-    )
-    go_proto_targets += rust_sdk_fixture_layout
-  endif
+  # The layout target builds with the profile and target of the plugins, so
+  # its DWARF holds the layouts they were compiled with; only its own crate
+  # gets full debug info, and its dependencies are the plugins'. The Rust
+  # types that mirror C structures take the C views, which the views pin to
+  # their DWARF sizes, so views written against C layouts of other sizes
+  # fail to compile.
+  rust_sdk_fixture_layout_dir = meson.project_source_root() / 'controlplane/native/sdk/sdkfixture'
+  rust_sdk_fixture_layout_binary = rust_target_dir / rust_triple / 'plugin/yanet-sdk-fixture-layout'
+  rust_sdk_fixture_layout_externs = [
+    'yanet_sys::common::lpm::Lpm=Lpm',
+    'yanet_sys::classify::Net4Attr=ClassifyAttrNet4',
+    'yanet_sys::classify::Net6Attr=ClassifyAttrNet6',
+    'yanet_sys::classify::PortAttr=ClassifyAttrPort',
+    'yanet_sys::classify::LineAttr=ClassifyAttrLine',
+    'yanet_sys::classify::Joint=ValueTable',
+    'yanet_sys::classify::RuleTable=RuleTable',
+    'yanet_sys::classify::RuleMap=Vline',
+    'yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>=CpObject',
+    'yanet_shm::opaque::Opaque<yanet_sys::bindings::memory_context>=MemoryContext',
+  ]
+  rust_sdk_fixture_layout_roots = [
+    'yanet_sdk_fixture::Config',
+    'yanet_sdk_fixture::TallyConfig',
+    'yanet_sdk_fixture::RouteFib',
+    'yanet_sdk_fixture::assign::AssignConfig',
+    'yanet_sdk_fixture::hosts::HostsConfig',
+    'yanet_sdk_fixture::StashConfig',
+    'yanet_sys::dp::object::ObjectConfig<yanet_sdk_fixture::StateConfig>',
+  ]
+  rust_sdk_fixture_layout = custom_target(
+    'sdk-fixture-layout',
+    output: 'sdk-fixture-layout.stamp',
+    command: [
+      'sh', '-c', 'cargo="$1" manifest="$2" triple="$3" go="$4" root="$5" stamp="$6"; shift 6; "$cargo" rustc --profile plugin --locked --manifest-path "$manifest" -p yanet-sdk-fixture-layout --bin yanet-sdk-fixture-layout --target "$triple" -- -C debuginfo=2 -C strip=none && "$go" -C "$root" run ./controlplane/native/cmd/shmgen "$@" && touch "$stamp"',
+      'sdk-fixture-layout', cargo, rust_manifest, rust_triple, go.full_path(), meson.project_source_root(), '@OUTPUT@',
+      '-language', 'rust',
+      '-binary', rust_sdk_fixture_layout_binary,
+      '-package', 'sdkfixture',
+      '-constants', 'yanet_sdk_fixture_layout::CONSTANTS',
+      '-import', 'github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture',
+      '-out', rust_sdk_fixture_layout_dir / 'zz_layout_' + rust_goarch + '.go',
+      '-test', rust_sdk_fixture_layout_dir / 'zz_layout_' + rust_goarch + '_test.go',
+      '-extern', 'github.com/yanet-platform/yanet2/controlplane/native/layout:' + ','.join(rust_sdk_fixture_layout_externs),
+    ] + rust_sdk_fixture_layout_roots,
+    env: rust_env + yanet_go_nocgo_env,
+    build_always_stale: true,
+    build_by_default: false,
+  )
+  go_proto_targets += rust_sdk_fixture_layout
 
   alias_target('sdk-rust-fixtures', rust_sdk_fixture_plugins)
 

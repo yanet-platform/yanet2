@@ -16,9 +16,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// hostsType is the dataplane module a hosts configuration configures.
-const hostsType = "hosts"
-
 // freeSlot is the position of an index slot that holds no key.
 const freeSlot = math.MaxUint32
 
@@ -50,7 +47,7 @@ func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*layout.CpMo
 	build := func(config *moduleBlock[HostsConfig]) error {
 		return buildHosts(config, hosts)
 	}
-	return newModule(owner, hostsType, name, build, destroyHosts)
+	return newModule(owner, HostsType, name, build, destroyHosts)
 }
 
 // FreeHostsConfig frees a hosts configuration no generation holds.
@@ -74,7 +71,7 @@ func checkHosts(hosts []Host) error {
 		}
 		positions[host.Addr] = idx
 	}
-	if slotsFor(len(hosts))*uint64(unsafe.Sizeof(HashIndexSlot{})) > uint64(shmalloc.MaxSize) {
+	if slotsFor(len(hosts))*uint64(unsafe.Sizeof(HashIndexSlotIpv4Addr{})) > uint64(shmalloc.MaxSize) {
 		return fmt.Errorf("an index of %d hosts, past the largest block: %w", len(hosts), ErrInvalidArgument)
 	}
 	return nil
@@ -89,7 +86,7 @@ func buildHosts(config *moduleBlock[HostsConfig], hosts []Host) error {
 		return fmt.Errorf("counters: %w", err)
 	}
 	for idx, host := range hosts {
-		counters[idx].ID, err = cpconfig.RegisterCounter(&module.CounterRegistry, host.Counter, trafficValues)
+		counters[idx].Id, err = cpconfig.RegisterCounter(&module.CounterRegistry, host.Counter, trafficValues)
 		if err != nil {
 			return fmt.Errorf("counter of host %d: %w", idx, err)
 		}
@@ -106,20 +103,20 @@ func buildHosts(config *moduleBlock[HostsConfig], hosts []Host) error {
 //
 // No hosts leave the index zeroed, holding no memory context. A failure
 // leaves the index zeroed and its context closed.
-func buildHashIndex(index *HashIndex, parent *layout.MemoryContext, hosts []Host) error {
-	*index = HashIndex{}
+func buildHashIndex(index *HashIndexIpv4Addr, parent *layout.MemoryContext, hosts []Host) error {
+	*index = HashIndexIpv4Addr{}
 	if len(hosts) == 0 {
 		return nil
 	}
 	shmalloc.ContextInitFrom(&index.MemoryContext, parent, "hash_index")
-	slots, ok := shmalloc.AllocArray[HashIndexSlot](&index.MemoryContext, slotsFor(len(hosts)))
+	slots, ok := shmalloc.AllocArray[HashIndexSlotIpv4Addr](&index.MemoryContext, slotsFor(len(hosts)))
 	if !ok {
 		shmalloc.ContextFini(&index.MemoryContext)
-		*index = HashIndex{}
+		*index = HashIndexIpv4Addr{}
 		return shmalloc.ErrNoMemory
 	}
 	for idx := range slots {
-		slots[idx] = HashIndexSlot{Position: freeSlot}
+		slots[idx] = HashIndexSlotIpv4Addr{Position: freeSlot}
 	}
 	for position, host := range hosts {
 		place(slots, host.Addr.As4(), uint32(position))
@@ -138,11 +135,11 @@ func slotsFor(keys int) uint64 {
 // place puts the key in the first free slot of its walk: from its home
 // slot on, wrapping. Keys are distinct and the slots at least twice as
 // many, so the walk meets a free one.
-func place(slots []HashIndexSlot, key [4]byte, position uint32) {
+func place(slots []HashIndexSlotIpv4Addr, key [4]byte, position uint32) {
 	mask := uint64(len(slots) - 1)
 	for at := home(key, len(slots)); ; at = (at + 1) & mask {
 		if slots[at].Position == freeSlot {
-			slots[at] = HashIndexSlot{Key: key, Position: position}
+			slots[at] = HashIndexSlotIpv4Addr{Key: Ipv4Addr{Octets: key}, Position: position}
 			return
 		}
 	}

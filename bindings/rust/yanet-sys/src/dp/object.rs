@@ -1,13 +1,9 @@
 //! The object trait: one impl per object type binds its type name and its
 //! configuration.
 
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
-use yanet_shm::{
-    layout::{Field, Kind, Node},
-    opaque::Opaque,
-    shm::ShmLayout,
-};
+use yanet_shm::{opaque::Opaque, shm::ShmLayout};
 
 use crate::{bindings, dp::cx::ObjectCommitCx};
 
@@ -18,7 +14,7 @@ use crate::{bindings, dp::cx::ObjectCommitCx};
 /// generation by name, and replaced by publishing another of the same type
 /// and name; module configurations come and go around it. One impl feeds both
 /// the object's plugin, which registers the type with the dataplane, and the
-/// layout description the control plane builds it to.
+/// layout target the control plane's Go views of it are generated from.
 ///
 /// An object type ships in the plugin of a module that lists it in its
 /// `export_module!`, or in a plugin of its own through `export_object!`, as
@@ -28,9 +24,9 @@ pub trait Object: Sized + 'static {
     /// Object type name, as the dataplane registers the type and as the
     /// object's plugin exports it.
     const TYPE: &'static str;
-    /// Configuration body, the object's state; the control plane builds it as
-    /// its [`ShmLayout`] describes it and may read it while it is published,
-    /// so it is `Sync`.
+    /// Configuration body, the object's state; the control plane builds it
+    /// through the Go views generated from its layout and may read it while
+    /// it is published, so it is `Sync`.
     type Config: ShmLayout + Sync;
 
     /// Value of each worker context of the object in a generation, made by
@@ -125,24 +121,7 @@ pub struct ObjectConfig<B> {
 
 // SAFETY: the opaque header accepts every bit pattern and needs no drop;
 // the body upholds the shared-memory contract, including its alignment.
-unsafe impl<B: ShmLayout> ShmLayout for ObjectConfig<B> {
-    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Struct {
-        name: concat!(module_path!(), "::ObjectConfig"),
-        fields: &[
-            Field {
-                name: "header",
-                offset: offset_of!(Self, header),
-                ty: &Node::of::<Opaque<bindings::cp_object>>(Kind::C { name: "cp_object" }),
-            },
-            Field {
-                name: "body",
-                offset: offset_of!(Self, body),
-                ty: B::LAYOUT,
-            },
-        ],
-        args: &[B::LAYOUT],
-    });
-}
+unsafe impl<B: ShmLayout> ShmLayout for ObjectConfig<B> {}
 
 impl<B> ObjectConfig<B> {
     /// Offset of the body inside the block.

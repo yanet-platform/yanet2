@@ -10,9 +10,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// fibType is the dataplane module a FIB configuration configures.
-const fibType = "fib"
-
 // fibSource is the byte of the source address every route of a FIB
 // writes.
 const fibSource = 0xee
@@ -68,7 +65,7 @@ func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*layout.CpModule, e
 	build := func(config *moduleBlock[RouteFib]) error {
 		return buildFib(config, fib)
 	}
-	return newModule(owner, fibType, name, build, destroyFib)
+	return newModule(owner, FibType, name, build, destroyFib)
 }
 
 // FreeFibConfig frees a FIB configuration no generation holds.
@@ -106,7 +103,7 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 			DstAddr: route.DstAddr,
 			SrcAddr: [6]byte{fibSource, fibSource, fibSource, fibSource, fibSource, fibSource},
 			Device:  Device{Index: devices[route.Device]},
-			Counter: Counter{ID: id},
+			Counter: CounterU64{Id: id},
 		}
 	}
 	lists, err := newSlice(context, &body.RouteLists, uint64(len(fib.Lists)))

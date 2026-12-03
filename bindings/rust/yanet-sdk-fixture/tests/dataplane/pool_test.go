@@ -16,7 +16,7 @@ import (
 // poolBed starts a bed that publishes a fixture of that mode before a
 // forwarding instance, so a packet it passes ends on the transmit list and one
 // it drops on the drop list.
-func poolBed(t *testing.T, mode, arg uint64) *bed {
+func poolBed(t *testing.T, mode uint64, arg uint64) *bed {
 	t.Helper()
 
 	bed := newBed(t)

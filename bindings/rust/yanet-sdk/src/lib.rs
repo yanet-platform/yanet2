@@ -4,8 +4,8 @@
 //! crate: shared-memory types derive [`ShmLayout`], the handler receives the
 //! invocation context [`Cx`] and the packet [`Batch`], and edges of the
 //! configuration resolve through the context. The control plane, in Go,
-//! builds a configuration in place through the views generated from the layout
-//! description the derive gives. A device is registered once and every entry
+//! builds a configuration in place through the views shmgen generates from the
+//! DWARF of the module's types. A device is registered once and every entry
 //! that uses it holds its index:
 //!
 //! ```
@@ -117,7 +117,6 @@ pub use yanet_packet as packet;
 pub use yanet_sdk_derive::ShmLayout;
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
-    layout,
     mutex::{Mutex, MutexGuard},
     rel::{ShmBox, ShmSlice},
     resolve::{Graph, Resolve},
@@ -148,10 +147,7 @@ pub mod prelude {
 /// Paths the derive expands to; not part of the API.
 #[doc(hidden)]
 pub mod __private {
-    pub use yanet_shm::{
-        layout::{Field as LayoutField, Kind as LayoutKind, Node as LayoutNode, Variant as LayoutVariant},
-        shm::{MAX_ALIGN, ShmLayout},
-    };
+    pub use yanet_shm::shm::{MAX_ALIGN, ShmLayout};
 }
 
 /// Doc tests that pin what a configuration refuses, with the compile error

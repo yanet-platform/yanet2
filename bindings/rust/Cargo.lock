@@ -611,14 +611,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yanet-layout"
-version = "0.8.0"
-dependencies = [
- "yanet-sdk",
- "yanet-sdk-fixture",
-]
-
-[[package]]
 name = "yanet-packet"
 version = "0.8.0"
 dependencies = [
@@ -654,6 +646,14 @@ version = "0.8.0"
 dependencies = [
  "yanet-sdk",
  "yanet-sdk-plugin",
+]
+
+[[package]]
+name = "yanet-sdk-fixture-layout"
+version = "0.8.0"
+dependencies = [
+ "yanet-sdk",
+ "yanet-sdk-fixture",
 ]
 
 [[package]]
