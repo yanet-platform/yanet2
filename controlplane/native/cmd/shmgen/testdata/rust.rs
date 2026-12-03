@@ -148,6 +148,11 @@ pub static CONSTANTS: Constants = Constants {
     negative: -5,
     index: 42,
 };
+std::thread_local! {
+    /// Thread-local storage, whose template section has an address and no
+    /// bytes in the image, overlapping what the loader maps after it.
+    static SCRATCH: core::cell::Cell<[u64; 1024]> = const { core::cell::Cell::new([0; 1024]) };
+}
 /// A static with a field no Go constant holds.
 #[repr(C)]
 pub struct Flags {
@@ -157,6 +162,10 @@ pub static FLAGS: Flags = Flags { enabled: true };
 
 fn main() {
     core::hint::black_box((&CONSTANTS, &FLAGS));
+    SCRATCH.with(|scratch| {
+        scratch.set(core::hint::black_box([1; 1024]));
+        core::hint::black_box(scratch.get());
+    });
     core::hint::black_box(Pair { first: 7u16, second: 9u64 }.first(1u8));
     core::hint::black_box(core::ptr::null::<(
         Config,

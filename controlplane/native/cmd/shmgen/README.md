@@ -204,7 +204,9 @@ arguments, would be taken by another type.
   field becomes a Go constant of its name: an integer of its width and
   signedness, or a `&'static str` as a `string`. shmgen reads the values
   from the binary's data, following the relocation of each string's
-  pointer, and refuses a field of another type:
+  pointer, and refuses a field of another type. The static must be
+  located by its address (`DW_OP_addr`, as DWARF 4 writes it); a DWARF 5
+  address index fails generation:
 
   ```rust
   #[repr(C)]

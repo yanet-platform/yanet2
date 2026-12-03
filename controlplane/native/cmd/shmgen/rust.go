@@ -180,7 +180,9 @@ var (
 // storage graph.
 type rustFrontend struct {
 	types *rustTypes
-	// image reads the statics whose fields are constants.
+	file  *elf.File
+	// image reads the statics whose fields are constants, made when the
+	// first is named.
 	image   *elfImage
 	externs map[string]externView
 	lowered map[dwarf.Type]storageType
@@ -212,12 +214,8 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 		return nil, err
 	}
 	types.Prepare()
-	image, err := newElfImage(file)
-	if err != nil {
-		return nil, err
-	}
 	return &rustFrontend{
-		types: types, image: image, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
+		types: types, file: file, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
 		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
 	}, nil
 }
@@ -240,6 +238,13 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		}
 		if renamed {
 			return nil, fmt.Errorf("%w: the constants of static %s take the names of its fields", errInvalidRootName, path)
+		}
+		if m.image == nil {
+			image, err := newElfImage(m.file)
+			if err != nil {
+				return nil, err
+			}
+			m.image = image
 		}
 		values, err := m.staticConstants(path, offsets[0])
 		if err != nil {

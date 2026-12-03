@@ -55,21 +55,28 @@ func rustCompiler(t *testing.T) []string {
 	return compiler
 }
 
-// rustFixture builds testdata/rust.rs once, with optimization and thin LTO,
-// whose main retains the roots.
-var rustFixture = sync.OnceValues(func() (string, error) {
+// compileRustFixture builds testdata/rust.rs into binary, with
+// optimization, thin LTO and the given flags; its main retains the roots.
+func compileRustFixture(binary string, flags ...string) error {
 	compiler, err := rustCompilerCommand()
 	if err != nil {
-		return "", err
+		return err
 	}
-	binary := filepath.Join(sharedDirectory, "rust-fixture")
-	arguments := append(compiler[1:], "--edition=2024", "--crate-name", "rust_fixture", "-C", "debuginfo=2",
-		"-C", "opt-level=3", "-C", "lto=thin", "-C", "panic=abort", "testdata/rust.rs", "-o", binary,
+	arguments := append(slices.Clone(compiler[1:]), "--edition=2024", "--crate-name", "rust_fixture", "-C", "debuginfo=2",
+		"-C", "opt-level=3", "-C", "lto=thin", "-C", "panic=abort",
 	)
+	arguments = append(append(arguments, flags...), "testdata/rust.rs", "-o", binary)
 	if output, err := exec.Command(compiler[0], arguments...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("build testdata/rust.rs: %w\n%s", err, output)
+		return fmt.Errorf("build testdata/rust.rs: %w\n%s", err, output)
 	}
-	return binary, nil
+	return nil
+}
+
+// rustFixture builds testdata/rust.rs once, as a position-independent
+// executable.
+var rustFixture = sync.OnceValues(func() (string, error) {
+	binary := filepath.Join(sharedDirectory, "rust-fixture")
+	return binary, compileRustFixture(binary)
 })
 
 // buildRustFixture returns the binary of testdata/rust.rs.
@@ -159,25 +166,60 @@ func Test_Rust_EnumValues(t *testing.T) {
 
 // Test_Rust_StaticConstants verifies that the fields of a static named as
 // constants become typed constants of their names and values, strings
-// read through their relocated pointers.
+// read through their pointers, relocated in a position-independent
+// executable and plain in a fixed one.
 func Test_Rust_StaticConstants(t *testing.T) {
-	options := fixtureOptions(t, buildRustFixture(t))
-	options.Language = "rust"
-	options.Constants = []string{"rust_fixture::CONSTANTS"}
-	require.NoError(t, run(options, nil))
-	source, err := os.ReadFile(options.Output)
-	require.NoError(t, err)
-	for _, pattern := range []string{
-		`Name\s+string\s+= "fixture"`,
-		`Empty\s+string\s+= ""`,
-		`Small\s+uint8\s+= 0x7\s+// 7\n`,
-		`Wide\s+uint64\s+= 0xffffffffffffffff`,
-		`Negative\s+int32\s+= -5\n`,
-		`Index\s+uint64\s+= 0x2a\s+// 42\n`,
+	for _, tc := range []struct {
+		name  string
+		build func(t *testing.T) string
+	}{
+		{"position-independent executable", buildRustFixture},
+		{"fixed-address executable", func(t *testing.T) string {
+			binary := filepath.Join(t.TempDir(), "rust-fixture")
+			require.NoError(t, compileRustFixture(binary, "-C", "relocation-model=static"))
+			return binary
+		}},
 	} {
-		require.Regexp(t, pattern, string(source))
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, tc.build(t))
+			options.Language = "rust"
+			options.Constants = []string{"rust_fixture::CONSTANTS"}
+			require.NoError(t, run(options, nil))
+			source, err := os.ReadFile(options.Output)
+			require.NoError(t, err)
+			for _, pattern := range []string{
+				`Name\s+string\s+= "fixture"`,
+				`Empty\s+string\s+= ""`,
+				`Small\s+uint8\s+= 0x7\s+// 7\n`,
+				`Wide\s+uint64\s+= 0xffffffffffffffff`,
+				`Negative\s+int32\s+= -5\n`,
+				`Index\s+uint64\s+= 0x2a\s+// 42\n`,
+			} {
+				require.Regexp(t, pattern, string(source))
+			}
+			runRustViewChecks(t, options, "")
+		})
 	}
-	runRustViewChecks(t, options, "")
+}
+
+// Test_Rust_StaticConstantsBesideThreadLocals verifies that the fixture's
+// constants lie in the addresses of its thread-local template, whose
+// zeroed part has no bytes in the image, so that the constants test reads
+// them past that template.
+func Test_Rust_StaticConstantsBesideThreadLocals(t *testing.T) {
+	file, err := elf.Open(buildRustFixture(t))
+	require.NoError(t, err)
+	defer file.Close()
+	template := file.Section(".tbss")
+	require.NotNil(t, template)
+	symbols, err := file.Symbols()
+	require.NoError(t, err)
+	index := slices.IndexFunc(symbols, func(symbol elf.Symbol) bool { return strings.HasSuffix(symbol.Name, "9CONSTANTS") })
+	require.GreaterOrEqual(t, index, 0)
+	address := symbols[index].Value
+	require.True(t, address >= template.Addr && address < template.Addr+template.Size,
+		"CONSTANTS at %#x, thread-local template at %#x+%#x", address, template.Addr, template.Size,
+	)
 }
 
 // Test_Rust_RejectsStaticConstants verifies that a static whose fields no
@@ -377,7 +419,8 @@ func Test_Rust_RelativePointers(t *testing.T) {
 
 // Test_Rust_SDKContainers verifies that the SDK's containers become the
 // shm package's containers of their elements, including the element a
-// per-worker slice names only in its type, which gets a view of its own.
+// per-worker slice names only in its type, which gets a view of its own,
+// and an element holding a container of itself.
 func Test_Rust_SDKContainers(t *testing.T) {
 	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
@@ -386,6 +429,7 @@ func Test_Rust_SDKContainers(t *testing.T) {
 	require.NoError(t, err)
 	for _, pattern := range []string{
 		`Boxed\s+shm\.Box\[Node\]\n`,
+		`Child\s+shm\.Box\[Node\]\n`,
 		`Items\s+shm\.Slice\[uint64\]\n`,
 		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,

@@ -18,19 +18,17 @@ type elfImage struct {
 }
 
 // newElfImage indexes the relative relocations of the binary's loaded
-// relocation sections.
+// relocation sections, of one of the 64-bit machines shmgen generates
+// views for.
 //
 // A position-independent executable keeps the addend of each relative
 // relocation in its .rela.dyn entry and leaves the word itself zero; a
 // fixed or packed one keeps the address in the word, which reads as it is.
 func newElfImage(file *elf.File) (*elfImage, error) {
-	relative, ok := map[elf.Machine]uint32{
+	relative := map[elf.Machine]uint32{
 		elf.EM_X86_64:  uint32(elf.R_X86_64_RELATIVE),
 		elf.EM_AARCH64: uint32(elf.R_AARCH64_RELATIVE),
 	}[file.Machine]
-	if !ok || file.Class != elf.ELFCLASS64 {
-		return nil, fmt.Errorf("%w: unsupported machine %v", errMalformedDWARF, file.Machine)
-	}
 	m := &elfImage{file: file, relocated: map[uint64]uint64{}}
 	for _, section := range file.Sections {
 		if section.Type != elf.SHT_RELA || section.Flags&elf.SHF_ALLOC == 0 {
@@ -52,9 +50,13 @@ func newElfImage(file *elf.File) (*elfImage, error) {
 
 // Read returns the size bytes at an address of a loaded section; those of
 // a section the loader zeroes read as zero.
+//
+// A thread-local section is skipped: its addresses lay out the template
+// each thread's copy is made from, and those of its zeroed part overlap
+// the sections the loader maps after it.
 func (m *elfImage) Read(address, size uint64) ([]byte, error) {
 	for _, section := range m.file.Sections {
-		if section.Flags&elf.SHF_ALLOC == 0 || address < section.Addr || address-section.Addr > section.Size || size > section.Size-(address-section.Addr) {
+		if section.Flags&elf.SHF_ALLOC == 0 || section.Flags&elf.SHF_TLS != 0 || address < section.Addr || address-section.Addr > section.Size || size > section.Size-(address-section.Addr) {
 			continue
 		}
 		if section.Type == elf.SHT_NOBITS {

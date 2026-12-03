@@ -36,11 +36,12 @@ pub mod rel {
     }
 }
 
-/// A list node: a relative pointer back to its own type.
+/// A list node: a relative pointer and a box back to its own type.
 #[repr(C)]
 pub struct Node {
     value: u32,
     next: rel::RelPtr<Node>,
+    child: rel::ShmBox<Node>,
 }
 
 #[repr(C)]

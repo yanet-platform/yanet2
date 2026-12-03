@@ -68,6 +68,13 @@ func (m *rustFrontend) container(typ *dwarf.StructType, info *rustType, layout m
 	if value.Element, err = m.lower(original); err != nil {
 		return nil, err
 	}
+	// A pointer is matched to the element by its Rust type: the element can
+	// have another definition still being lowered, which Load compares.
+	argument := info.Name[strings.IndexByte(info.Name, '<')+1 : len(info.Name)-1]
+	pointers := map[containerField]string{
+		elementPointer: "yanet_shm::rel::RelPtr<" + argument + ">",
+		offsetPointer:  "yanet_shm::rel::RelPtr<isize>",
+	}
 	for idx, want := range sdk.Fields {
 		field := fields[idx]
 		if field.Name != want.Name || field.ByteOffset != int64(8*idx) {
@@ -77,31 +84,18 @@ func (m *rustFrontend) container(typ *dwarf.StructType, info *rustType, layout m
 		if err != nil {
 			return nil, err
 		}
-		if !containerWord(lowered, want.Kind, value.Element) {
+		_, isPointer := lowered.(*relativePointer)
+		word, isWord := lowered.(*integerType)
+		matches := isWord && word.Size == 8 && !word.Signed
+		if want.Kind != count {
+			identity := m.types.Metadata[field.Type]
+			matches = isPointer && identity != nil && identity.Name == pointers[want.Kind]
+		}
+		if !matches {
 			return nil, fmt.Errorf("%w: %s.%s of unexpected storage", errUnsupportedStorage, info.Name, field.Name)
 		}
 	}
 	return value, nil
-}
-
-// containerWord reports whether a lowered field is the word an SDK
-// container holds there.
-func containerWord(typ storageType, kind containerField, element storageType) bool {
-	switch kind {
-	case elementPointer:
-		pointer, ok := typ.(*relativePointer)
-		return ok && sameStorage(pointer.Target, element, map[storagePair]bool{})
-	case offsetPointer:
-		pointer, ok := typ.(*relativePointer)
-		if !ok {
-			return false
-		}
-		target, ok := pointer.Target.(*integerType)
-		return ok && target.Size == 8 && target.Signed
-	default:
-		word, ok := typ.(*integerType)
-		return ok && word.Size == 8 && !word.Signed
-	}
 }
 
 // sdkContainerOf returns the SDK container a Rust type is an instance of.
