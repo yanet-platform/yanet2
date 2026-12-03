@@ -55,6 +55,23 @@ func FiniObject(object *layout.CpObject) {
 	shmalloc.ContextFini(&object.Entity.MemoryContext)
 }
 
+// FiniObjects frees what the headers of several objects of one agent hold,
+// as FiniObject does for each, in time linear in them and the agent's other
+// children.
+//
+// A typed free of many objects runs it once every body is freed, after
+// reading the agent, and before any block is returned to the agent.
+func FiniObjects(objects []*layout.CpObject) {
+	contexts := make([]*layout.MemoryContext, len(objects))
+	for idx, object := range objects {
+		teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
+		teardown.FiniCounterRegistry(&object.CounterRegistry)
+		object.Entity.Agent.Set(nil)
+		contexts[idx] = &object.Entity.MemoryContext
+	}
+	shmalloc.ContextFiniMany(contexts)
+}
+
 // CheckObjectNames refuses an object type or name its field cannot hold
 // whole.
 //

@@ -4,6 +4,7 @@ package cpconfig_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -652,6 +653,121 @@ func Test_UpdateObjects_CounterLinkFailureFreesCopy(t *testing.T) {
 			requireLeftAsFound(t, before, memory, object)
 		})
 	}
+}
+
+// Test_FiniObjects_UnlinksOnlyTheirContexts verifies that finalising
+// objects made before another unlinks their memory contexts from the
+// agent's and leaves the others in their order.
+func Test_FiniObjects_UnlinksOnlyTheirContexts(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	owner := memory.owner.Agent
+	before := agentChildren(owner)
+	replaced := newObjects(t, memory, owner, "old", 3)
+	kept := newObject(t, memory, owner, "new", "hits")
+
+	cpconfig.FiniObjects(replaced)
+
+	require.Equal(t, append([]*layout.MemoryContext{&kept.Entity.MemoryContext}, before...), agentChildren(owner))
+}
+
+// Test_FiniObjects_ClearsTheirAgent verifies that each object finalised
+// together loses its agent, as FiniObject leaves one.
+func Test_FiniObjects_ClearsTheirAgent(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	replaced := newObjects(t, memory, memory.owner.Agent, "old", 3)
+
+	cpconfig.FiniObjects(replaced)
+
+	for idx, object := range replaced {
+		require.Nil(t, object.Entity.Agent.Get(), "object %d", idx)
+	}
+}
+
+// Test_FiniObjects_ReturnsEveryByte verifies that freeing the blocks of
+// objects finalised together returns every byte they and their counters
+// took.
+func Test_FiniObjects_ReturnsEveryByte(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	owner := memory.owner.Agent
+	free := shmalloc.FreeSize(&owner.BlockAllocator)
+	var replaced []*layout.CpObject
+	for idx := range 3 {
+		replaced = append(replaced, newObject(t, memory, owner, "old"+strconv.Itoa(idx), "hits"))
+	}
+
+	cpconfig.FiniObjects(replaced)
+	for _, object := range replaced {
+		shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+	}
+
+	require.Equal(t, free, shmalloc.FreeSize(&owner.BlockAllocator))
+}
+
+// Benchmark_FiniObjects_Replaced measures finalising the older half of an
+// agent's objects, one by one and together, per object.
+//
+// The older half is made first, as the objects an update replaced are made
+// before their replacements. Blocks are freed outside the timing.
+func Benchmark_FiniObjects_Replaced(b *testing.B) {
+	modes := []struct {
+		name string
+		fini func(objects []*layout.CpObject)
+	}{
+		{name: "one by one", fini: func(objects []*layout.CpObject) {
+			for _, object := range objects {
+				cpconfig.FiniObject(object)
+			}
+		}},
+		{name: "together", fini: cpconfig.FiniObjects},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 8000} {
+			b.Run(fmt.Sprintf("%s/replaced=%d", mode.name, count), func(b *testing.B) {
+				memory := newObjectsFixture(b, 0)
+				owner := memory.owner.Agent
+				rounds := 0
+				for b.Loop() {
+					b.StopTimer()
+					replaced := newObjects(b, memory, owner, "old", count)
+					kept := newObjects(b, memory, owner, "new", count)
+					b.StartTimer()
+					mode.fini(replaced)
+					b.StopTimer()
+					rounds++
+					for _, object := range replaced {
+						shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+					}
+					for _, object := range slices.Backward(kept) {
+						cpconfig.FiniObject(object)
+						shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+					}
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
+			})
+		}
+	}
+}
+
+// newObjects builds count ring objects of the agent named prefix and their
+// index, without counters.
+func newObjects(t testing.TB, memory *publishedFixture, owner *layout.Agent, prefix string, count int) []*layout.CpObject {
+	t.Helper()
+	objects := make([]*layout.CpObject, count)
+	for idx := range objects {
+		objects[idx] = newObject(t, memory, owner, prefix+strconv.Itoa(idx))
+	}
+	return objects
+}
+
+// agentChildren returns the memory contexts of the agent's children in
+// list order.
+func agentChildren(owner *layout.Agent) []*layout.MemoryContext {
+	var children []*layout.MemoryContext
+	for child := owner.MemoryContext.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		children = append(children, child)
+	}
+	return children
 }
 
 // Test_LinkObject_IndexesLinks verifies that a module linking objects
