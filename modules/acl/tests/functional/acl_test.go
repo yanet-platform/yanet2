@@ -2,9 +2,15 @@ package acl_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -268,6 +274,206 @@ func allow6Rule(src6, dst6 []xnetip.BiContiguous, protos filter.ProtoRanges) cac
 	}
 }
 
+// Test_ACL_MixedProtocolAlternatives verifies that adding a TCP alternative
+// does not remove a GRE match from an IP-scoped deny rule.
+func Test_ACL_MixedProtocolAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mixed    bool
+		protocol layers.IPProtocol
+		wantDrop bool
+	}{
+		{"GRE only denies GRE", false, layers.IPProtocolGRE, true},
+		{"TCP SYN plus GRE denies GRE", true, layers.IPProtocolGRE, true},
+		{"TCP SYN plus GRE denies TCP SYN", true, layers.IPProtocolTCP, true},
+		{"TCP SYN plus GRE allows UDP", true, layers.IPProtocolUDP, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			protocols := filter.ProtoRanges{{From: 0x2f00, To: 0x2fff}}
+			if tc.mixed {
+				protocols = append(protocols, filter.ProtoRange{From: 0x0602, To: 0x0602})
+			}
+			networks := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+			rules := []cacl.ACLRule{
+				deny4Rule(networks, networks, protocols),
+				allow4Rule(networks, networks, filter.ProtoRanges{{From: 0, To: 65535}}),
+			}
+			ethernet := layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
+			network := layers.IPv4{Version: 4, TTL: 64, SrcIP: net.ParseIP("192.0.2.1"), DstIP: net.ParseIP("198.51.100.1"), Protocol: tc.protocol}
+			var transport gopacket.SerializableLayer
+			switch tc.protocol {
+			case layers.IPProtocolGRE:
+				transport = &layers.GRE{Protocol: layers.EthernetTypeIPv4}
+			case layers.IPProtocolTCP:
+				tcp := &layers.TCP{SrcPort: 12345, DstPort: 443, SYN: true}
+				require.NoError(t, tcp.SetNetworkLayerForChecksum(&network))
+				transport = tcp
+			case layers.IPProtocolUDP:
+				udp := &layers.UDP{SrcPort: 12345, DstPort: 443}
+				require.NoError(t, udp.SetNetworkLayerForChecksum(&network))
+				transport = udp
+			}
+			packetLayers := []gopacket.SerializableLayer{&ethernet, &network, transport}
+			if tc.protocol == layers.IPProtocolGRE {
+				packetLayers = append(packetLayers,
+					&layers.IPv4{Version: 4, TTL: 64, SrcIP: net.ParseIP("203.0.113.1"), DstIP: net.ParseIP("203.0.113.2"), Protocol: layers.IPProtocolICMPv4},
+					&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)},
+				)
+			}
+			packetLayers = append(packetLayers, gopacket.Payload(make([]byte, 32)))
+			packet := xpacket.LayersToPacket(t, packetLayers...)
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "mixed", rules)
+			wireACLPipeline(t, agent, "port0", "mixed")
+			result, err := harness.HandlePackets(packet)
+			require.NoError(t, err)
+			t.Logf("protocol=%d output=%d drop=%d", tc.protocol, len(result.Output), len(result.Drop))
+			if tc.wantDrop {
+				assert.Empty(t, result.Output)
+				assert.Len(t, result.Drop, 1)
+			} else {
+				assert.Len(t, result.Output, 1)
+				assert.Empty(t, result.Drop)
+			}
+		})
+	}
+}
+
+// Test_ACL_ICMPProtocolTypeCorrelation verifies that a dual-stack rule does
+// not apply an IPv4 ICMP type constraint to IPv6 packets.
+func Test_ACL_ICMPProtocolTypeCorrelation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mixed     bool
+		icmpType  uint8
+		wantAllow bool
+	}{
+		{"IPv6 only denies unrelated type", false, 3, false},
+		{"dual stack denies IPv4 type in IPv6", true, 3, false},
+		{"dual stack allows intended IPv6 type", true, 128, true},
+		{"dual stack denies other IPv6 type", true, 129, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			protocols := filter.ProtoRanges{{From: 0x3a80, To: 0x3a80}}
+			if tc.mixed {
+				protocols = append(protocols, filter.ProtoRange{From: 0x0103, To: 0x0103})
+			}
+			networks4 := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+			networks6 := []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+			allow := allow4Rule(networks4, networks4, protocols)
+			allow.Src6s, allow.Dst6s = networks6, networks6
+			deny := allow
+			deny.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
+			deny.ProtoRanges = filter.ProtoRanges{{From: 0, To: 65535}}
+			ethernet := layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv6}
+			network := layers.IPv6{Version: 6, HopLimit: 64, SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2"), NextHeader: layers.IPProtocolICMPv6}
+			icmp := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(tc.icmpType, 0)}
+			require.NoError(t, icmp.SetNetworkLayerForChecksum(&network))
+			payload := gopacket.Payload(make([]byte, 48))
+			if tc.icmpType == 3 {
+				quotedNetwork := layers.IPv6{Version: 6, HopLimit: 1, NextHeader: layers.IPProtocolUDP, SrcIP: network.DstIP, DstIP: network.SrcIP}
+				quotedUDP := layers.UDP{SrcPort: 12345, DstPort: 80}
+				require.NoError(t, quotedUDP.SetNetworkLayerForChecksum(&quotedNetwork))
+				quoted := gopacket.NewSerializeBuffer()
+				require.NoError(t, gopacket.SerializeLayers(quoted, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, &quotedNetwork, &quotedUDP))
+				payload = append(make([]byte, 4), quoted.Bytes()...)
+			}
+			packet := xpacket.LayersToPacket(t, &ethernet, &network, icmp, payload)
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "correlation", []cacl.ACLRule{allow, deny})
+			wireACLPipeline(t, agent, "port0", "correlation")
+			result, err := harness.HandlePackets(packet)
+			require.NoError(t, err)
+			t.Logf("type=%d mixed=%t output=%d drop=%d", tc.icmpType, tc.mixed, len(result.Output), len(result.Drop))
+			if tc.wantAllow {
+				assert.Len(t, result.Output, 1)
+				assert.Empty(t, result.Drop)
+			} else {
+				assert.Empty(t, result.Output)
+				assert.Len(t, result.Drop, 1)
+			}
+		})
+	}
+}
+
+// Test_ACL_ConfigFreeReclaimsCompilerMemory verifies that repeatedly compiling
+// and freeing unpublished configurations does not consume the agent's arena.
+func Test_ACL_ConfigFreeReclaimsCompilerMemory(t *testing.T) {
+	_, agent, _ := setupACLHarness(t, []string{"port0"})
+	for idx := range 3 {
+		before := agent.BlockAllocatorFreeSize()
+		config, err := cforward.NewModuleConfig(agent, "control")
+		require.NoError(t, err)
+		require.NoError(t, config.Free())
+		after := agent.BlockAllocatorFreeSize()
+		t.Logf("forward control iteration=%d before=%d after=%d", idx, before, after)
+		require.Equal(t, before, after)
+	}
+	networks := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	rules := []cacl.ACLRule{allow4Rule(networks, networks, tcpProto)}
+	for idx := range 6 {
+		before := agent.BlockAllocatorFreeSize()
+		config, err := cacl.NewModuleConfig(agent, "lifecycle", rules, "", "")
+		require.NoError(t, err)
+		require.NoError(t, config.Free())
+		after := agent.BlockAllocatorFreeSize()
+		t.Logf("iteration=%d before=%d after=%d lost=%d", idx, before, after, int64(before)-int64(after))
+		if idx > 0 {
+			assert.Equal(t, before, after, "unpublished configuration must release its allocations")
+		}
+	}
+}
+
+// Test_ACL_CounterNameRejectedSafely verifies that invalid counter input
+// returns an error without terminating the configuration process.
+func Test_ACL_CounterNameRejectedSafely(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int
+	}{
+		{"maximum terminated counter succeeds", 127},
+		{"unterminated counter returns error", 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, executable, "-test.run=^Test_ACL_CounterNameProcess$", "-test.v", "-test.timeout=20s")
+			command.Env = append(os.Environ(), "ACL_REPRO_COUNTER_LENGTH="+strconv.Itoa(tc.length))
+			output, err := command.CombinedOutput()
+			t.Logf("counter_length=%d process_error=%v\n%s", tc.length, err, output)
+			require.NoError(t, ctx.Err())
+			require.NoError(t, err)
+		})
+	}
+}
+
+// Test_ACL_CounterNameProcess verifies counter rejection in an isolated process
+// so a native cleanup failure cannot terminate unrelated diagnostic cases.
+func Test_ACL_CounterNameProcess(t *testing.T) {
+	lengthText := os.Getenv("ACL_REPRO_COUNTER_LENGTH")
+	if lengthText == "" {
+		t.Skip("subprocess only")
+	}
+	length, err := strconv.Atoi(lengthText)
+	require.NoError(t, err)
+	_, agent, _ := setupACLHarness(t, []string{"port0"})
+	networks := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
+	rule := allow4Rule(networks, networks, tcpProto)
+	rule.Counter = strings.Repeat("a", length)
+	t.Logf("creating configuration with counter_length=%d", length)
+	config, err := cacl.NewModuleConfig(agent, "counter", []cacl.ACLRule{rule}, "", "")
+	if length == 128 {
+		require.Error(t, err)
+		require.Nil(t, config)
+		t.Logf("configuration rejected: %v", err)
+	} else {
+		require.NoError(t, err)
+		require.NoError(t, config.Free())
+	}
+}
+
 // TestACL_NoMatch_Drop verifies that a packet not matched by any rule is
 // dropped and the acl_no_match counter increments.
 func TestACL_NoMatch_Drop(t *testing.T) {
@@ -507,6 +713,213 @@ func TestACL_Allow_UDP_IPv4(t *testing.T) {
 	require.Empty(t, result.Drop, "UDP ALLOW packet must not be dropped")
 
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "test"), "acl_action_allow", 1)
+}
+
+// Test_ACL_ProtocolAlternatives_ICMPFamilies verifies that an ICMP type
+// alternative applies only to its authored IP protocol, not the other family.
+func Test_ACL_ProtocolAlternatives_ICMPFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		family6  bool
+		icmpType uint8
+		allow    bool
+	}{
+		{"ipv4 destination unreachable allowed", false, 3, true},
+		{"ipv4 echo denied", false, 8, false},
+		{"ipv6 echo allowed", true, 128, true},
+		{"ipv6 destination unreachable denied", true, 1, false},
+		{"ipv6 time exceeded denied", true, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := allow4Rule(
+				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				filter.ProtoRanges{{From: 0x0103, To: 0x0103}, {From: 0x3a80, To: 0x3a80}},
+			)
+			rule.Src6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+			rule.Dst6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+			fallback := rule
+			fallback.ProtoRanges = filter.ProtoRanges{{From: 0, To: 65535}}
+			fallback.Actions = []cacl.ACLAction{{Kind: cacl.ActionDeny}}
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "test", []cacl.ACLRule{rule, fallback})
+			wireACLPipeline(t, agent, "port0", "test")
+			ethernet := layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
+			var packet gopacket.Packet
+			if tc.family6 {
+				ethernet.EthernetType = layers.EthernetTypeIPv6
+				ip := layers.IPv6{Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolICMPv6, SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2")}
+				icmp := layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(tc.icmpType, 0)}
+				require.NoError(t, icmp.SetNetworkLayerForChecksum(&ip))
+				quotedIP := layers.IPv6{Version: 6, HopLimit: 1, NextHeader: layers.IPProtocolUDP, SrcIP: ip.DstIP, DstIP: ip.SrcIP}
+				quotedUDP := layers.UDP{SrcPort: 12345, DstPort: 80}
+				require.NoError(t, quotedUDP.SetNetworkLayerForChecksum(&quotedIP))
+				quoted := gopacket.NewSerializeBuffer()
+				require.NoError(t, gopacket.SerializeLayers(quoted, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, &quotedIP, &quotedUDP))
+				packet = xpacket.LayersToPacket(t, &ethernet, &ip, &icmp, gopacket.Payload(append(make([]byte, 4), quoted.Bytes()...)))
+			} else {
+				ip := layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4, SrcIP: net.ParseIP("192.0.2.1"), DstIP: net.ParseIP("192.0.2.2")}
+				icmp := layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(tc.icmpType, 0)}
+				quotedIP := layers.IPv4{Version: 4, TTL: 1, Protocol: layers.IPProtocolUDP, SrcIP: ip.DstIP, DstIP: ip.SrcIP}
+				quotedUDP := layers.UDP{SrcPort: 12345, DstPort: 80}
+				require.NoError(t, quotedUDP.SetNetworkLayerForChecksum(&quotedIP))
+				quoted := gopacket.NewSerializeBuffer()
+				require.NoError(t, gopacket.SerializeLayers(quoted, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, &quotedIP, &quotedUDP))
+				packet = xpacket.LayersToPacket(t, &ethernet, &ip, &icmp, gopacket.Payload(quoted.Bytes()))
+			}
+			result, err := harness.HandlePackets(packet)
+			require.NoError(t, err)
+			t.Logf("family6=%t type=%d output=%d drop=%d expectedAllow=%t frame=%x", tc.family6, tc.icmpType, len(result.Output), len(result.Drop), tc.allow, packet.Data())
+			assert.Equal(t, tc.allow, len(result.Output) == 1)
+			assert.Equal(t, !tc.allow, len(result.Drop) == 1)
+		})
+	}
+}
+
+// Test_ACL_ProtocolAlternatives_TCPAndGRE verifies that a TCP flag restriction
+// does not suppress the independent GRE alternative of the same deny rule.
+func Test_ACL_ProtocolAlternatives_TCPAndGRE(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		greOnly  bool
+		protocol layers.IPProtocol
+		syn      bool
+		deny     bool
+	}{
+		{"mixed rule denies GRE", false, layers.IPProtocolGRE, false, true},
+		{"GRE only rule denies GRE", true, layers.IPProtocolGRE, false, true},
+		{"mixed rule denies TCP SYN", false, layers.IPProtocolTCP, true, true},
+		{"mixed rule allows TCP ACK", false, layers.IPProtocolTCP, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			protocols := filter.ProtoRanges{{From: 0x0602, To: 0x0602}, {From: 0x2f00, To: 0x2fff}}
+			if tc.greOnly {
+				protocols = protocols[1:]
+			}
+			rule := deny4Rule(
+				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+				protocols,
+			)
+			fallback := rule
+			fallback.ProtoRanges = filter.ProtoRanges{{From: 0, To: 65535}}
+			fallback.Actions = []cacl.ACLAction{{Kind: cacl.ActionAllow}}
+			harness, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "test", []cacl.ACLRule{rule, fallback})
+			wireACLPipeline(t, agent, "port0", "test")
+			ethernet := layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
+			ip := layers.IPv4{Version: 4, TTL: 64, Protocol: tc.protocol, SrcIP: net.ParseIP("192.0.2.1"), DstIP: net.ParseIP("192.0.2.2")}
+			var packet gopacket.Packet
+			if tc.protocol == layers.IPProtocolTCP {
+				tcp := layers.TCP{SrcPort: 12345, DstPort: 80, SYN: tc.syn, ACK: !tc.syn}
+				require.NoError(t, tcp.SetNetworkLayerForChecksum(&ip))
+				packet = xpacket.LayersToPacket(t, &ethernet, &ip, &tcp)
+			} else {
+				gre := layers.GRE{Protocol: layers.EthernetTypeIPv4}
+				inner := layers.IPv4{Version: 4, TTL: 32, Protocol: layers.IPProtocolICMPv4, SrcIP: net.ParseIP("198.51.100.1"), DstIP: net.ParseIP("198.51.100.2")}
+				icmp := layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(8, 0)}
+				packet = xpacket.LayersToPacket(t, &ethernet, &ip, &gre, &inner, &icmp)
+			}
+			result, err := harness.HandlePackets(packet)
+			require.NoError(t, err)
+			t.Logf("protocol=%d greOnly=%t output=%d drop=%d expectedDeny=%t frame=%x", tc.protocol, tc.greOnly, len(result.Output), len(result.Drop), tc.deny, packet.Data())
+			assert.Equal(t, tc.deny, len(result.Drop) == 1)
+			assert.Equal(t, !tc.deny, len(result.Output) == 1)
+		})
+	}
+}
+
+// Test_ACL_ModuleConfig_CounterLength verifies that an overlong counter returns
+// an error without crashing, while shorter counters still compile.
+func Test_ACL_ModuleConfig_CounterLength(t *testing.T) {
+	if length := os.Getenv("ACL_COUNTER_CHILD_LENGTH"); length != "" {
+		count, err := strconv.Atoi(length)
+		require.NoError(t, err)
+		_, agent, _ := setupACLHarness(t, []string{"port0"})
+		rule := allow4Rule(
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			filter.ProtoRanges{{From: 0, To: 65535}},
+		)
+		rule.Counter = strings.Repeat("a", count)
+		t.Logf("calling public constructor with %d non-NUL ASCII counter bytes", count)
+		config, err := cacl.NewModuleConfig(agent, "test", []cacl.ACLRule{rule}, "", "")
+		if count == 128 {
+			require.Error(t, err)
+			t.Logf("constructor returned: %v", err)
+		} else {
+			require.NoError(t, err)
+			require.NoError(t, config.Free())
+		}
+		return
+	}
+	for _, count := range []int{0, 16, 127, 128} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^Test_ACL_ModuleConfig_CounterLength$", "-test.v", "-test.timeout=15s")
+			command.Env = append(os.Environ(), "ACL_COUNTER_CHILD_LENGTH="+strconv.Itoa(count))
+			output, err := command.CombinedOutput()
+			t.Logf("counterBytes=%d processError=%v output:\n%s", count, err, output)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// Test_ACL_ModuleConfig_FreeReclaimsAllocator verifies that repeated successful
+// unpublished configurations return allocator capacity after warm-up.
+func Test_ACL_ModuleConfig_FreeReclaimsAllocator(t *testing.T) {
+	for _, family := range []string{"forward", "empty", "ipv4", "ipv6", "dual"} {
+		t.Run(family, func(t *testing.T) {
+			harness, agent, _ := setupACLHarness(t, []string{"port0"})
+			var rules []cacl.ACLRule
+			if family != "empty" && family != "forward" {
+				rule := allow4Rule(
+					[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+					[]xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+					filter.ProtoRanges{{From: 0x1100, To: 0x11ff}},
+				)
+				if family != "ipv4" {
+					rule.Src6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+					rule.Dst6s = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+				}
+				if family == "ipv6" {
+					rule.Src4s, rule.Dst4s = nil, nil
+				}
+				rules = []cacl.ACLRule{rule}
+			}
+			var warmed uint64
+			for idx := range 12 {
+				before := agent.BlockAllocatorFreeSize()
+				var config interface{ Free() error }
+				var err error
+				if family == "forward" {
+					config, err = cforward.NewModuleConfig(agent, "test")
+				} else {
+					config, err = cacl.NewModuleConfig(agent, "test", rules, "", "")
+				}
+				require.NoError(t, err)
+				live := agent.BlockAllocatorFreeSize()
+				if idx == 0 {
+					for _, info := range harness.SharedMemory().DPConfig(0).Agents() {
+						for _, instance := range info.Instances {
+							for _, node := range instance.MemoryTree {
+								t.Logf("live context: %+v", node)
+							}
+						}
+					}
+				}
+				require.NoError(t, config.Free())
+				after := agent.BlockAllocatorFreeSize()
+				t.Logf("cycle=%d before=%d live=%d after=%d unreclaimed=%d", idx, before, live, after, int64(before)-int64(after))
+				if idx == 0 {
+					warmed = after
+				}
+			}
+			t.Logf("remaining contexts: %+v", harness.SharedMemory().DPConfig(0).Agents())
+			assert.Equal(t, warmed, agent.BlockAllocatorFreeSize(), "unpublished configs must not retain more memory per cycle")
+		})
+	}
 }
 
 // TestACL_Deny_UDP_IPv4 verifies that a UDP IPv4 packet matching a DENY rule
