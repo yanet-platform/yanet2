@@ -5,33 +5,55 @@ type storageType interface {
 	Layout() memoryLayout
 }
 
+// memoryLayout is the size of a storage type and the alignment an
+// allocation of it needs.
+//
+// The Rust frontend gives every named type the alignment its DWARF
+// records, which may exceed what a Go view can have, and the emitter
+// generates an Align constant of it. The C frontend gives none (zero),
+// and its views take Go's natural alignment, but for an external view,
+// whose alignment is the one Go gives that view.
 type memoryLayout struct {
 	Size      int64
 	Alignment int64
 }
 
+// Layout returns the layout, so that every storage type embedding it is
+// one.
 func (m memoryLayout) Layout() memoryLayout { return m }
 
+// integerType is a two's-complement integer of 1, 2, 4 or 8 bytes.
 type integerType struct {
 	memoryLayout
 	Signed bool
 }
 
+// floatType, booleanType and characterType are the scalars they name;
+// bytesType is storage kept as raw bytes, as a scalar with no Go type of
+// its size.
 type floatType struct{ memoryLayout }
 type booleanType struct{ memoryLayout }
 type characterType struct{ memoryLayout }
 type bytesType struct{ memoryLayout }
 
+// atomicType is an integer read and written atomically, a sync/atomic
+// value in Go.
 type atomicType struct{ Integer *integerType }
 
 func (m *atomicType) Layout() memoryLayout { return m.Integer.Layout() }
 
+// localPointer is an address only the writing process can follow, an
+// opaque word in Go.
 type localPointer struct{ memoryLayout }
+
+// relativePointer is an offset from its own slot to Target, a shm.Ptr in
+// Go.
 type relativePointer struct {
 	memoryLayout
 	Target storageType
 }
 
+// arrayType is Count elements of Element.
 type arrayType struct {
 	memoryLayout
 	Element storageType
@@ -45,17 +67,21 @@ type typeSymbol struct {
 	Description string
 }
 
+// recordType is a structure: its fields at their offsets.
 type recordType struct {
 	memoryLayout
 	typeSymbol
 	Fields []storageField
 }
 
+// opaqueType is storage of a known size whose members the views do not
+// interpret, as a union.
 type opaqueType struct {
 	memoryLayout
 	typeSymbol
 }
 
+// externalType is a type another package declares the view of.
 type externalType struct {
 	memoryLayout
 	typeSymbol
@@ -66,6 +92,9 @@ type externalType struct {
 	Pinned bool
 }
 
+// storageField is a member of a record. A flexible member has no bytes of
+// its own and is reached through an accessor; a hidden one, which only
+// the dataplane follows, gets none.
 type storageField struct {
 	Name     string
 	Offset   int64
@@ -75,12 +104,15 @@ type storageField struct {
 	Hidden   bool
 }
 
+// enumValue is one enumerator: its source name, its Go name and its value.
 type enumValue struct {
 	SourceName string
 	Name       string
 	Value      int64
 }
 
+// enumType is an integer of named values; a scoped one prefixes its values'
+// Go names with its own.
 type enumType struct {
 	memoryLayout
 	typeSymbol
@@ -89,12 +121,16 @@ type enumType struct {
 	Values []enumValue
 }
 
+// variant is one alternative of a tagged type: its tag and its payload,
+// laid out over the whole type.
 type variant struct {
 	Name string
 	Tag  int64
 	Body *recordType
 }
 
+// taggedType is an enum with payloads: an integer tag at offset 0 and one
+// variant per tag.
 type taggedType struct {
 	memoryLayout
 	typeSymbol
@@ -102,24 +138,31 @@ type taggedType struct {
 	Variants []variant
 }
 
+// constant is a value the source defines, generated as a typed constant.
 type constant struct {
 	Name  string
 	Type  *integerType
 	Value uint64
 }
 
+// typeGraph is what a frontend gives the emitter: the roots and the
+// constants.
 type typeGraph struct {
 	Roots     []storageType
 	Constants []constant
 }
 
+// namedType is a storage type declared under a name.
 type namedType interface {
 	storageType
 	Symbol() *typeSymbol
 }
 
+// Symbol returns the identity and the name of the type.
 func (m *typeSymbol) Symbol() *typeSymbol { return m }
 
+// symbol returns the identity and the name of a named storage type, or nil
+// for an unnamed one.
 func symbol(typ storageType) *typeSymbol {
 	if named, ok := typ.(namedType); ok {
 		return named.Symbol()
@@ -127,6 +170,8 @@ func symbol(typ storageType) *typeSymbol {
 	return nil
 }
 
+// storagePair is two types sameStorage compares, recorded to stop at
+// cycles.
 type storagePair struct{ Left, Right storageType }
 
 // sameStorage compares recursive layouts without requiring identical nodes.

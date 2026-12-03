@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// cFrontend lowers the C structures and enumerations a binary's DWARF
+// describes to the storage graph, applying what the C declarations do not
+// say about pointers.
 type cFrontend struct {
 	data                       *dwarf.Data
 	definitions                map[string][]dwarf.Offset
@@ -23,6 +26,8 @@ type cFrontend struct {
 	declarations               map[string]dwarf.Type
 }
 
+// newCFrontend indexes the definitions of the binary's structures and
+// enumerations and its _Atomic types.
 func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*cFrontend, error) {
 	m := &cFrontend{
 		data:         data,
@@ -99,6 +104,8 @@ func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*c
 	return m, nil
 }
 
+// normalizeBitOffset converts the legacy offset from the high end of a
+// storage unit to the bit position from the start of the structure.
 func (m *cFrontend) normalizeBitOffset(owner dwarf.Offset, member int, offset int64, order binary.ByteOrder) error {
 	typ, err := m.data.Type(owner)
 	if err != nil {
@@ -121,6 +128,10 @@ func (m *cFrontend) normalizeBitOffset(owner dwarf.Offset, member int, offset in
 	return nil
 }
 
+// addAtomic records the type an _Atomic qualifier applies to.
+//
+// debug/dwarf caches types by offset, so a field typed by this qualifier
+// refers to the same value as the key.
 func (m *cFrontend) addAtomic(entry *dwarf.Entry) error {
 	underlying, ok := entry.Val(dwarf.AttrType).(dwarf.Offset)
 	if !ok {
@@ -138,6 +149,8 @@ func (m *cFrontend) addAtomic(entry *dwarf.Entry) error {
 	return nil
 }
 
+// addEnum indexes a named enumeration and records whether its underlying
+// type is signed.
 func (m *cFrontend) addEnum(entry *dwarf.Entry) error {
 	typ, err := m.data.Type(entry.Offset)
 	if err != nil {
@@ -179,10 +192,17 @@ func (m *cFrontend) addEnum(entry *dwarf.Entry) error {
 	return nil
 }
 
+// enumDefinition returns the enumeration of that name, reconciled across
+// the compilation units that declare it, or nil when the binary has none.
 func (m *cFrontend) enumDefinition(name string) (*dwarf.EnumType, error) {
 	return m.reconcileEnums(name, m.enums[name])
 }
 
+// reconcileEnums reconciles the integer representation and enumerators
+// recorded in different compilation units.
+//
+// A forward declaration can supply a width or signedness while omitting
+// the enumerators. Only the properties present in both units must agree.
 func (m *cFrontend) reconcileEnums(name string, entries []*dwarf.EnumType) (*dwarf.EnumType, error) {
 	if len(entries) == 0 {
 		return nil, nil
@@ -192,7 +212,7 @@ func (m *cFrontend) reconcileEnums(name string, entries []*dwarf.EnumType) (*dwa
 		label = "anonymous enum"
 	}
 	disagreement := func(first, other *dwarf.EnumType) error {
-		return fmt.Errorf("%s: definitions disagree:\n%s\n%s", label, m.enumSignature(first), m.enumSignature(other))
+		return fmt.Errorf("%s: %w:\n%s\n%s", label, errDefinitionsDisagree, m.enumSignature(first), m.enumSignature(other))
 	}
 	var sized, signed, complete *dwarf.EnumType
 	for _, entry := range entries {
@@ -233,6 +253,8 @@ func (m *cFrontend) reconcileEnums(name string, entries []*dwarf.EnumType) (*dwa
 	return complete, nil
 }
 
+// enumSignature describes an enumeration's size, signedness and
+// enumerators, for a report of a disagreement.
 func (m *cFrontend) enumSignature(typ *dwarf.EnumType) string {
 	sign := "unknown signedness"
 	if m.signedEnums[typ] {
@@ -243,6 +265,7 @@ func (m *cFrontend) enumSignature(typ *dwarf.EnumType) string {
 	return fmt.Sprintf("size %d %s %s", typ.ByteSize, sign, typ)
 }
 
+// enumView selects the complete enumeration when another unit defines it.
 func (m *cFrontend) enumView(typ *dwarf.EnumType) *dwarf.EnumType {
 	full, err := m.enumDefinition(typ.EnumName)
 	if err != nil {
@@ -253,6 +276,12 @@ func (m *cFrontend) enumView(typ *dwarf.EnumType) *dwarf.EnumType {
 	return typ
 }
 
+// definition returns the complete definition of a structure or union, or
+// nil when the binary has none.
+//
+// A structure compiled into several units has one definition per unit;
+// they must agree field by field, else two parts of the binary disagree
+// about the bytes they share.
 func (m *cFrontend) definition(name string) (*dwarf.StructType, error) {
 	offsets := m.definitions[name]
 	if len(offsets) == 0 {
@@ -277,12 +306,14 @@ func (m *cFrontend) definition(name string) (*dwarf.StructType, error) {
 	return first, nil
 }
 
+// compareStructs fails when two definitions of a structure differ, their
+// enumerations included.
 func (m *cFrontend) compareStructs(name string, first, other *dwarf.StructType) error {
 	var left, right []*dwarf.EnumType
 	firstLayout := m.structSignature(first, &left)
 	otherLayout := m.structSignature(other, &right)
 	if firstLayout != otherLayout || len(left) != len(right) {
-		return fmt.Errorf("struct %s: definitions disagree:\n%s\n%s", name, firstLayout, otherLayout)
+		return fmt.Errorf("struct %s: %w:\n%s\n%s", name, errDefinitionsDisagree, firstLayout, otherLayout)
 	}
 	for idx, enum := range left {
 		if _, err := m.reconcileEnums(enum.EnumName, []*dwarf.EnumType{enum, right[idx]}); err != nil {
@@ -292,6 +323,8 @@ func (m *cFrontend) compareStructs(name string, first, other *dwarf.StructType) 
 	return nil
 }
 
+// structSignature describes a structure's size and fields as one string
+// two definitions are compared by.
 func (m *cFrontend) structSignature(typ *dwarf.StructType, enums *[]*dwarf.EnumType) string {
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "%s %s size %d:", typ.Kind, typ.StructName, typ.ByteSize)
@@ -303,6 +336,8 @@ func (m *cFrontend) structSignature(typ *dwarf.StructType, enums *[]*dwarf.EnumT
 	return builder.String()
 }
 
+// fieldSignature records enum leaves in field order so their DWARF
+// properties can be reconciled after the enclosing shapes match.
 func (m *cFrontend) fieldSignature(typ dwarf.Type, enums *[]*dwarf.EnumType) string {
 	var prefix strings.Builder
 	sawTypedef := false
@@ -348,6 +383,8 @@ func (m *cFrontend) fieldSignature(typ dwarf.Type, enums *[]*dwarf.EnumType) str
 	return typ.String()
 }
 
+// underlying strips qualifiers, _Atomic included: they change how C
+// accesses a value, not its layout.
 func (m *cFrontend) underlying(typ dwarf.Type) dwarf.Type {
 	for {
 		if qualified, ok := typ.(*dwarf.QualType); ok {
@@ -362,6 +399,7 @@ func (m *cFrontend) underlying(typ dwarf.Type) dwarf.Type {
 	}
 }
 
+// resolved strips qualifiers and typedefs.
 func (m *cFrontend) resolved(typ dwarf.Type) dwarf.Type {
 	for {
 		typ = m.underlying(typ)
@@ -373,6 +411,7 @@ func (m *cFrontend) resolved(typ dwarf.Type) dwarf.Type {
 	}
 }
 
+// isAtomic reports whether C reads and writes the type atomically.
 func (m *cFrontend) isAtomic(typ dwarf.Type) bool {
 	for {
 		if _, ok := m.atomics[typ]; ok {
@@ -389,6 +428,8 @@ func (m *cFrontend) isAtomic(typ dwarf.Type) bool {
 	}
 }
 
+// size returns the size of a C type, which debug/dwarf leaves unknown
+// for _Atomic types and the arrays and typedefs built on them.
 func (m *cFrontend) size(typ dwarf.Type) int64 {
 	switch typ := m.resolved(typ).(type) {
 	case *dwarf.EnumType:
@@ -406,6 +447,10 @@ func (m *cFrontend) size(typ dwarf.Type) int64 {
 	}
 }
 
+// goAlign returns the alignment Go gives the view generated for a C type.
+//
+// It is at most a word, one for a union kept as raw bytes, and one for a
+// structure member that C packed off its natural alignment.
 func (m *cFrontend) goAlign(typ dwarf.Type) int64 {
 	switch typ := m.resolved(typ).(type) {
 	case *dwarf.StructType:
@@ -436,11 +481,14 @@ func (m *cFrontend) goAlign(typ dwarf.Type) int64 {
 	return 1
 }
 
+// isPointer reports whether a C type is an 8-byte pointer.
 func (m *cFrontend) isPointer(typ dwarf.Type) bool {
 	_, ok := m.resolved(typ).(*dwarf.PtrType)
 	return ok && m.size(typ) == 8
 }
 
+// flexibleArray returns the array type of a flexible array member, or nil
+// for any other member.
 func (m *cFrontend) flexibleArray(typ dwarf.Type) *dwarf.ArrayType {
 	if array, ok := m.resolved(typ).(*dwarf.ArrayType); ok && m.size(array) == 0 {
 		return array
@@ -448,6 +496,8 @@ func (m *cFrontend) flexibleArray(typ dwarf.Type) *dwarf.ArrayType {
 	return nil
 }
 
+// enumSigned uses the DWARF encoding or underlying integer type when
+// known and otherwise infers signedness from a negative enumerator.
 func (m *cFrontend) enumSigned(typ *dwarf.EnumType) bool {
 	if signed, known := m.signedEnums[typ]; known {
 		return signed
@@ -457,6 +507,10 @@ func (m *cFrontend) enumSigned(typ *dwarf.EnumType) bool {
 	})
 }
 
+// checkKeys fails on a local or relative struct.field key no view field took.
+//
+// A renamed field or structure would otherwise leave a pointer silently
+// typed as a shared one.
 func (m *cFrontend) checkKeys() error {
 	var unmatched []string
 	for _, keys := range []struct {
@@ -475,6 +529,8 @@ func (m *cFrontend) checkKeys() error {
 	return nil
 }
 
+// checkExterns fails on an external structure no view field took, so a
+// misspelt name does not pass unnoticed.
 func (m *cFrontend) checkExterns() error {
 	var unreached []string
 	for _, name := range sortedKeys(m.externs) {
@@ -488,6 +544,14 @@ func (m *cFrontend) checkExterns() error {
 	return nil
 }
 
+// Load lowers the roots, after checking that every definition of each in
+// the binary has one layout, and the enumerators of the enumerations named
+// as constants to unsigned constants of their size.
+//
+// Every definition of such an enumeration must agree. An enumerator's
+// constant is named after it less the prefix it shares with its
+// enumeration's name: in enum native_layout_u32, the enumerator
+// native_layout_module_ABI_version becomes ModuleABIVersion.
 func (m *cFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
 	for _, name := range roots {
@@ -567,6 +631,8 @@ func (m *cFrontend) declare(name string, typ dwarf.Type) error {
 	return fmt.Errorf("%s names both a structure and an enumeration", name)
 }
 
+// lower returns the storage of a C type; context names the view of an
+// anonymous structure after the field that holds it.
 func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, error) {
 	original = m.underlying(original)
 	if alias, ok := original.(*dwarf.TypedefType); ok {

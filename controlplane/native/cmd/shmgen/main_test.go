@@ -490,12 +490,14 @@ func Test_Shmgen_FailsOnNameCollisions(t *testing.T) {
 	cases := []struct {
 		name string
 		root string
-		want string
+		want error
 	}{
-		{"accessor and field", "fixture_accessor", "struct FixtureAccessor: the accessor of a flexible array takes the field name Items"},
-		{"constant and view", "fixture_named", "enumerator constants take view names: FixtureNode"},
-		{"two enumerators", "fixture_twinned", "enum fixture_twins: enumerator fixture_twin: constant FixtureTwin is taken"},
-		{"distinct enum tags", "fixture_tag_collision", "enum FixtureTag: definitions disagree"},
+		{"accessor and field", "fixture_accessor", errNameTaken},
+		{"constant and view", "fixture_named", errNameTaken},
+		{"two enumerators", "fixture_twinned", errNameTaken},
+		// Two enumerations of one Go name meet in the frontend, which sees
+		// them as one enumeration defined two ways.
+		{"distinct enum tags", "fixture_tag_collision", errDefinitionsDisagree},
 	}
 	binary := buildFixtureWithFlags(t, []string{"-std=c2x"}, "collisions.c")
 	for _, tc := range cases {
@@ -503,7 +505,7 @@ func Test_Shmgen_FailsOnNameCollisions(t *testing.T) {
 			options := fixtureOptions(t, binary)
 
 			err := run(options, []string{tc.root})
-			require.ErrorContains(t, err, tc.want)
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }

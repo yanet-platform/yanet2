@@ -36,6 +36,8 @@ func scalarStorage(typ dwarf.Type) storageType {
 	return &bytesType{layout}
 }
 
+// enumEncoding reports an enumeration's signedness from its underlying type
+// or its DWARF encoding, and whether either gives it.
 func enumEncoding(data *dwarf.Data, entry *dwarf.Entry) (signed, known bool) {
 	if offset, ok := entry.Val(dwarf.AttrType).(dwarf.Offset); ok {
 		typ, err := data.Type(offset)
@@ -57,6 +59,8 @@ func enumEncoding(data *dwarf.Data, entry *dwarf.Entry) (signed, known bool) {
 	return false, false
 }
 
+// rawScalar reports whether a scalar has no Go type of its size, as
+// __int128, long double or _Float16, and is kept as raw bytes.
 func rawScalar(typ dwarf.Type) bool {
 	switch typ := typ.(type) {
 	case *dwarf.IntType, *dwarf.UintType:

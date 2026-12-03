@@ -7,10 +7,14 @@ import (
 	"strings"
 )
 
+// sortedKeys returns the keys of a map in order, so that the output does
+// not depend on map iteration.
 func sortedKeys[V any](values map[string]V) []string {
 	return slices.Sorted(maps.Keys(values))
 }
 
+// unique returns name, or name and the first free number from 2, and
+// marks it used.
 func unique(used map[string]bool, name string) string {
 	candidate := name
 	for idx := 2; used[candidate]; idx++ {
@@ -51,6 +55,12 @@ func camel(name string) string {
 	return result
 }
 
+// unsignedValue returns an enumerator's value as an unsigned integer of
+// size bytes.
+//
+// debug/dwarf reads every value as an int64: a 64-bit value with its top
+// bit set comes back negative, and a narrower one may come back with its
+// sign extended; both are the same bits.
 func unsignedValue(value, size int64) (uint64, error) {
 	bits := uint(size * 8)
 	unsigned := uint64(value)
@@ -63,6 +73,8 @@ func unsignedValue(value, size int64) (uint64, error) {
 	return unsigned & (1<<bits - 1), nil
 }
 
+// enumeratorStem returns an enumerator's name less the prefix, up to an
+// underscore, it shares with its enumeration's name.
 func enumeratorStem(enumName, enumerator string) string {
 	prefix := enumName + "_"
 	shared := 0
@@ -72,6 +84,7 @@ func enumeratorStem(enumName, enumerator string) string {
 	return enumerator[strings.LastIndexByte(enumerator[:shared], '_')+1:]
 }
 
+// integer returns the Go integer type of size bytes.
 func integer(size int64, signed bool) string {
 	name := fmt.Sprintf("int%d", size*8)
 	if !signed {

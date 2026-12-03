@@ -20,6 +20,9 @@ type rustType struct {
 	SignedKnown   bool
 }
 
+// rustTypes indexes the Rust types of a binary's DWARF by their qualified
+// names, with what debug/dwarf's types omit: alignment, template arguments
+// and variant parts.
 type rustTypes struct {
 	Data        *dwarf.Data
 	entries     map[dwarf.Offset]*rustType
@@ -27,6 +30,8 @@ type rustTypes struct {
 	Metadata    map[dwarf.Type]*rustType
 }
 
+// newRustTypes walks the DWARF once, tracking the namespaces and the type
+// each entry is nested in.
 func newRustTypes(data *dwarf.Data) (*rustTypes, error) {
 	m := &rustTypes{
 		Data: data, entries: map[dwarf.Offset]*rustType{},
@@ -125,6 +130,8 @@ func (m *rustTypes) Prepare() {
 	}
 }
 
+// atomicStorage returns the integer an atomic holds, through the
+// single-field wrappers the standard library nests it in.
 func atomicStorage(typ dwarf.Type) (dwarf.Type, error) {
 	for depth := 0; depth < 8; depth++ {
 		switch value := typ.(type) {
@@ -146,9 +153,6 @@ func atomicStorage(typ dwarf.Type) (dwarf.Type, error) {
 var (
 	// errNoDefinition marks a root the binary has no definition of.
 	errNoDefinition = errors.New("no definition in the binary")
-	// errDefinitionsDisagree marks a Rust type whose definitions in two
-	// compilation units lay out differently.
-	errDefinitionsDisagree = errors.New("definitions disagree")
 	// errUnsupportedStorage marks a Rust type no Go view can hold as it is.
 	errUnsupportedStorage = errors.New("unsupported storage")
 	// errInvalidRootName marks a Go name a root cannot take.
@@ -174,6 +178,9 @@ type rustFrontend struct {
 	externals map[string]bool
 }
 
+// newRustFrontend indexes the binary's Rust types. Rust takes no -local or
+// -relative: its types say what a pointer is, and an external view needs
+// a Go name, as a Rust path makes none.
 func newRustFrontend(data *dwarf.Data, options options) (*rustFrontend, error) {
 	if len(options.Locals)+len(options.Relatives) != 0 {
 		return nil, fmt.Errorf("Rust storage semantics come from types; -local and -relative are C frontend options")
@@ -194,6 +201,8 @@ func newRustFrontend(data *dwarf.Data, options options) (*rustFrontend, error) {
 	}, nil
 }
 
+// Load lowers the roots, checks that every definition of each type they
+// reach agrees across compilation units, and names the views.
 func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
 	aliases := map[string]string{}
@@ -286,6 +295,8 @@ func (m *rustFrontend) track(label *typeSymbol) {
 	m.symbols[label.Identity] = append(m.symbols[label.Identity], label)
 }
 
+// remember caches a lowered type and records the first lowering of each
+// Rust type, which Load compares the other definitions with.
 func (m *rustFrontend) remember(original dwarf.Type, typ storageType) {
 	m.lowered[original] = typ
 	if info := m.types.Metadata[original]; info != nil {
@@ -295,6 +306,9 @@ func (m *rustFrontend) remember(original dwarf.Type, typ storageType) {
 	}
 }
 
+// lower returns the storage of a Rust type: external views, atomics,
+// UnsafeCell and the SDK's relative pointer by their paths, the rest by
+// their DWARF.
 func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	if cached, ok := m.lowered[original]; ok {
 		return cached, nil
@@ -463,6 +477,8 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 	}
 }
 
+// variants reads the variant part of a tagged enum: its tag, and one
+// payload per explicit tag value.
 func (m *rustFrontend) variants(typ *taggedType, info *rustType) error {
 	reader := m.types.Data.Reader()
 	reader.Seek(info.VariantOffset)

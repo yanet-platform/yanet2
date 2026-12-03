@@ -138,6 +138,10 @@ type externView struct {
 }
 
 var (
+	// errDefinitionsDisagree marks a type whose definitions in two
+	// compilation units lay out differently, in either source language.
+	errDefinitionsDisagree = errors.New("definitions disagree")
+
 	errExternalPackage   = errors.New("external package")
 	errExternalRoot      = errors.New("external structure named as a root")
 	errExternalUnreached = errors.New("external structures no view reaches")
@@ -233,6 +237,8 @@ type frontend interface {
 	Load(roots, constants []string) (*typeGraph, error)
 }
 
+// run generates the views of the roots from the binary's DWARF and writes
+// them, leaving the previous outputs on any failure.
 func run(options options, roots []string) error {
 	binary, packageName, importPath := options.Binary, options.PackageName, options.ImportPath
 	output, testOutput := options.Output, options.TestOutput
@@ -286,6 +292,7 @@ func run(options options, roots []string) error {
 	return writeOutputs(output, source, testOutput, test)
 }
 
+// writeOutputs restores the previous view if replacing its test fails.
 func writeOutputs(output string, source []byte, testOutput string, test []byte) error {
 	directory, err := os.Open(filepath.Dir(output))
 	if err != nil {
@@ -356,6 +363,8 @@ func writeOutputs(output string, source []byte, testOutput string, test []byte) 
 	return nil
 }
 
+// stageFile prepares a complete replacement next to its destination.
+// An omitted or unchanged output needs no temporary file.
 func stageFile(path string, data []byte) (name string, err error) {
 	if path == "" {
 		return "", nil

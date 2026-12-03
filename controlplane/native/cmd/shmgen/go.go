@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/format"
 	"maps"
@@ -10,16 +11,27 @@ import (
 	"strings"
 )
 
+// errNameTaken marks two declarations generated under one Go name, which
+// would not compile, or one of which would be dropped.
+var errNameTaken = errors.New("Go name taken")
+
+// check is one size or offset the generated test pins.
 type check struct {
 	Name, Expression string
 	Want             int64
 }
+
+// typedConstant is one value generated as a typed constant.
 type typedConstant struct {
 	Name, Type string
 	Value      uint64
 }
+
+// view is the Go source of one generated type.
 type view struct{ Source string }
 
+// goEmitter turns a storage graph into Go views and the test that pins
+// them. It reads the graph alone: neither DWARF nor the source language.
 type goEmitter struct {
 	graph          *typeGraph
 	names          map[storageType]string
@@ -40,6 +52,8 @@ type goEmitter struct {
 	usesAtomic bool
 }
 
+// newGoEmitter names and renders every declaration the roots reach, and
+// checks that no generated constant takes the name of a view.
 func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter, error) {
 	m := &goEmitter{
 		graph: graph, names: map[storageType]string{}, identities: map[string]string{}, declarations: map[string]storageType{},
@@ -53,7 +67,7 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 	}
 	for _, value := range graph.Constants {
 		if m.constantNames[value.Name] {
-			return nil, fmt.Errorf("constant %s is taken", value.Name)
+			return nil, fmt.Errorf("%w: constant %s, which another generated constant takes", errNameTaken, value.Name)
 		}
 		m.constantNames[value.Name] = true
 		m.typedConstants = append(m.typedConstants, typedConstant{Name: value.Name, Type: integer(value.Type.Size, value.Type.Signed), Value: value.Value})
@@ -89,11 +103,16 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		}
 	}
 	if len(collisions) > 0 {
-		return nil, fmt.Errorf("enumerator constants take view names: %s", strings.Join(collisions, ", "))
+		return nil, fmt.Errorf("%w: %s, each both a view and a generated constant (a view's Size or Align, a tag or a value)", errNameTaken, strings.Join(collisions, ", "))
 	}
 	return m, nil
 }
 
+// named returns the Go name of a declaration, queueing the declaration on
+// first sight; an explicit name overrides the one its symbol carries.
+//
+// One identity takes one name, and two declarations under one name must
+// have one storage, else they would be two Go types of one name.
 func (m *goEmitter) named(typ storageType, name string) (string, error) {
 	if previous, ok := m.names[typ]; ok {
 		return previous, nil
@@ -117,10 +136,10 @@ func (m *goEmitter) named(typ storageType, name string) (string, error) {
 		if !sameStorage(previous, typ, map[storagePair]bool{}) {
 			if _, ok := typ.(*enumType); ok {
 				if _, ok := previous.(*enumType); ok {
-					return "", fmt.Errorf("enum %s: definitions disagree", name)
+					return "", fmt.Errorf("%w: enum %s, by enumerations of other values", errNameTaken, name)
 				}
 			}
-			return "", fmt.Errorf("%s names disagreeing types", name)
+			return "", fmt.Errorf("%w: %s, by types of other layouts", errNameTaken, name)
 		}
 		m.names[typ] = name
 		return name, nil
@@ -134,6 +153,8 @@ func (m *goEmitter) named(typ storageType, name string) (string, error) {
 	return name, nil
 }
 
+// expression returns the Go type expression of a storage type, naming the
+// declarations it reaches.
 func (m *goEmitter) expression(typ storageType) (string, error) {
 	switch typ := typ.(type) {
 	case *integerType:
@@ -202,15 +223,19 @@ func goAlignment(typ storageType) int64 {
 	}
 }
 
+// addConstant declares an untyped constant; a name already taken fails,
+// as two Go declarations of one name would not compile.
 func (m *goEmitter) addConstant(name, value string) error {
 	if m.constantNames[name] {
-		return fmt.Errorf("constant %s is taken", name)
+		return fmt.Errorf("%w: constant %s, which another generated constant takes", errNameTaken, name)
 	}
 	m.constantNames[name] = true
 	m.constants[name] = value
 	return nil
 }
 
+// emit renders a named declaration: its size and alignment constants,
+// when the source gives an alignment, and its view.
 func (m *goEmitter) emit(name string, typ storageType) error {
 	if layout := typ.Layout(); layout.Alignment > 0 {
 		if err := m.addConstant(name+"Size", fmt.Sprintf("%sSize = %d", name, layout.Size)); err != nil {
@@ -275,7 +300,16 @@ func (m *goEmitter) emit(name string, typ storageType) error {
 			if err := m.addConstant(key, fmt.Sprintf("%s = %s", key, literal)); err != nil {
 				return err
 			}
-			m.methods = append(m.methods, fmt.Sprintf("// As%[1]s returns the active variant, or nil for another tag.\nfunc (m *%[2]s) As%[1]s() *%[3]s {\nif m.Tag != %[4]s { return nil }; return (*%[3]s)(unsafe.Pointer(m))\n}\n", variant.Name, name, variantName, key))
+			// The variant's view spans the whole enum, its tag included, so
+			// an assignment of a whole variant value writes the tag's bytes
+			// too: a writer sets the tag, then the variant's fields.
+			m.methods = append(m.methods, fmt.Sprintf(
+				"// As%[1]s returns the active variant, or nil for another tag.\n"+
+					"func (m *%[2]s) As%[1]s() *%[3]s {\n"+
+					"\tif m.Tag != %[4]s {\n\t\treturn nil\n\t}\n"+
+					"\treturn (*%[3]s)(unsafe.Pointer(m))\n}\n",
+				variant.Name, name, variantName, key,
+			))
 		}
 		return nil
 	default:
@@ -283,6 +317,8 @@ func (m *goEmitter) emit(name string, typ storageType) error {
 	}
 }
 
+// integerLiteral writes a value of an integer of size bytes: sign-extended
+// when signed, and as its unsigned bits otherwise.
 func integerLiteral(value, size int64, signed bool) (string, error) {
 	if signed {
 		shift := uint(64 - size*8)
@@ -295,6 +331,12 @@ func integerLiteral(value, size int64, signed bool) (string, error) {
 	return strconv.FormatUint(unsigned, 10), nil
 }
 
+// emitRecord renders a structure's view and the checks of its size and
+// offsets.
+//
+// Each field sits at its offset, gaps become explicit padding, a field Go
+// would place elsewhere is kept as raw bytes, and a flexible array, which
+// has no bytes of its own, gets an accessor sized by the caller.
 func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 	var body strings.Builder
 	fmt.Fprintf(&body, "// %s is the %s, %d bytes.\ntype %s struct {\n", name, typ.Description, typ.Size, name)
@@ -323,8 +365,26 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 			}
 			accessor := camel(field.Name)
 			accessors = append(accessors, accessor)
-			m.methods = append(m.methods, fmt.Sprintf("// %[1]s returns the first count elements of the flexible array %[4]s.\nfunc (m *%[2]s) %[1]s(count int) []%[3]s {\nreturn unsafe.Slice((*%[3]s)(unsafe.Add(unsafe.Pointer(m), %[5]d)), count)\n}\n", accessor, name, element, field.Name, field.Offset))
-			m.checks = append(m.checks, check{Name: name + "." + accessor + " address", Expression: fmt.Sprintf("func() uintptr {\nvar probe *layout.%[1]s\nbuffer := make([]uint64, (unsafe.Sizeof(layout.%[1]s{})+unsafe.Sizeof(probe.%[2]s(0)[0]))/8+1)\nview := (*layout.%[1]s)(unsafe.Pointer(&buffer[0]))\nreturn uintptr(unsafe.Pointer(&view.%[2]s(1)[0])) - uintptr(unsafe.Pointer(view))\n}()", name, accessor), Want: field.Offset})
+			m.methods = append(m.methods, fmt.Sprintf(
+				"// %[1]s returns the first count elements of the flexible array %[4]s.\n"+
+					"func (m *%[2]s) %[1]s(count int) []%[3]s {\n"+
+					"\treturn unsafe.Slice((*%[3]s)(unsafe.Add(unsafe.Pointer(m), %[5]d)), count)\n}\n",
+				accessor, name, element, field.Name, field.Offset,
+			))
+			// The accessor reads one element past the view.
+			//
+			// The buffer holds the view and that element, so the address
+			// check stays inside one allocation.
+			m.checks = append(m.checks, check{
+				Name: name + "." + accessor + " address",
+				Expression: fmt.Sprintf("func() uintptr {\n"+
+					"\tvar probe *layout.%[1]s\n"+
+					"\tbuffer := make([]uint64, (unsafe.Sizeof(layout.%[1]s{})+unsafe.Sizeof(probe.%[2]s(0)[0]))/8+1)\n"+
+					"\tview := (*layout.%[1]s)(unsafe.Pointer(&buffer[0]))\n"+
+					"\treturn uintptr(unsafe.Pointer(&view.%[2]s(1)[0])) - uintptr(unsafe.Pointer(view))\n"+
+					"}()", name, accessor),
+				Want: field.Offset,
+			})
 			continue
 		}
 		if field.Offset < cursor {
@@ -362,7 +422,7 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 	body.WriteString("}\n")
 	for _, accessor := range accessors {
 		if used[accessor] {
-			return fmt.Errorf("struct %s: the accessor of a flexible array takes the field name %s", name, accessor)
+			return fmt.Errorf("%w: struct %s: the accessor of a flexible array takes the field name %s", errNameTaken, name, accessor)
 		}
 		used[accessor] = true
 	}
@@ -371,6 +431,7 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 	return nil
 }
 
+// Generate returns the views and, when asked, their test.
 func (m *goEmitter) Generate(packageName, importPath, binary, constraint string, withTest bool) ([]byte, []byte, error) {
 	source, err := m.render(packageName, binary, constraint)
 	if err != nil {
@@ -383,6 +444,8 @@ func (m *goEmitter) Generate(packageName, importPath, binary, constraint string,
 	return source, test, err
 }
 
+// externalImports returns the import lines of the packages of external
+// views, each under its name.
 func (m *goEmitter) externalImports() string {
 	var imports strings.Builder
 	for _, path := range slices.Sorted(maps.Keys(m.packages)) {
@@ -391,6 +454,8 @@ func (m *goEmitter) externalImports() string {
 	return imports.String()
 }
 
+// render writes the views: the constants, the declarations, their methods
+// and the imports they use.
 func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, error) {
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "// Code generated by shmgen from the DWARF of %s. DO NOT EDIT.\n\n", binary)
@@ -453,6 +518,8 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 	return format.Source(out.Bytes())
 }
 
+// renderTest writes the test that pins each view's size and offsets and
+// each typed constant's value.
 func (m *goEmitter) renderTest(packageName, importPath, binary, constraint string) ([]byte, error) {
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "// Code generated by shmgen from the DWARF of %s. DO NOT EDIT.\n\n", binary)
