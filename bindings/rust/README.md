@@ -14,7 +14,7 @@ builds, publishes and reads the configurations is the native Go one
 | `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` handle bound to read and add, which also takes from a gauge and picks a value of `[T; N]` by a constant index, per-worker state (`PerWorker` slots and `PerWorkerSlice` regions, one block per worker, reached only through the `WorkerSlot` and `WorkerSlice` handles a prepare step makes through `PrepareCx` and the handler uses with its `Cx`; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
 | `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check and the layout description |
 | `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker` and `PerWorkerSlice` with their prepared `WorkerSlot` and `WorkerSlice` handles, ...) and the derive |
-| `yanet-layout` | `std`, outside the default members | the generator of the Go views of the layouts, and its binary that lists the fixture modules' roots |
+| `yanet-sdk-fixture-layout` | `std` | the layout target of the fixture modules: an executable that retains their roots, whose DWARF shmgen generates the Go views from |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
 | `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`) and `Stash` (writes a linked `State`), and the object type `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
@@ -38,16 +38,15 @@ module that lists it,
 module's plugin carries its object types, or in a plugin of its own through
 `export_object!`: every plugin exports one `yanet_module_abi_version`.
 
-Generate an object's complete allocation by listing
-`ObjectConfig::<StateConfig>::LAYOUT` as a root instead of its body alone.
-The generated Go view contains `Header layout.CpObject` and `Body StateConfig`,
-with the padding, total size and body offset taken from Rust. A sole object
-root is named `ObjectConfig`; multiple body types add their type suffixes.
-Allocate that generated type through the shared-memory allocator, which
-provides the alignment Rust requires, and pass its `Header` to publication.
-Go's own struct alignment is not sufficient for bodies aligned above eight
-bytes. The fixture's native builder in
-`controlplane/native/sdk/sdkfixture/state.go` uses this path.
+Generate an object's complete allocation by retaining `ObjectConfig<StateConfig>`
+in the layout target and naming it as a root instead of its body alone.
+The generated Go view, `ObjectConfigStateConfig`, contains
+`Header layout.CpObject` and `Body StateConfig`, with the padding, total size
+and body offset taken from Rust. Allocate it through the shared-memory
+allocator, which provides the alignment Rust requires (its `Align` constant),
+and pass its `Header` to publication. Go's own struct alignment is not
+sufficient for bodies aligned above eight bytes. The fixture's native builder
+in `controlplane/native/sdk/sdkfixture/state.go` uses this path.
 
 ## Build
 
@@ -70,7 +69,7 @@ meson setup build
 cd bindings/rust
 export CLANG_PATH=/usr/bin/clang-23 LIBCLANG_PATH=/usr/lib/llvm-23/lib
 cargo test --workspace                      # native suites
-MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-10-22 miri nextest run --workspace --exclude yanet-packet --exclude yanet-layout   # Miri (cargo-nextest); add -Zmiri-tree-borrows for Tree Borrows; yanet-packet forbids unsafe code; yanet-layout writes files, which Miri isolation refuses
+MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-10-22 miri nextest run --workspace --exclude yanet-packet   # Miri (cargo-nextest); add -Zmiri-tree-borrows for Tree Borrows; yanet-packet forbids unsafe code
 cargo bench -p yanet-sys --bench dp --no-run                                        # dataplane hot path, built on every core
 taskset -c 2 cargo bench -p yanet-sys --bench dp -- --save-baseline main            # run pinned to one core, -- --baseline main on the change
 cargo bench -p yanet-sys --bench dp --profile plugin --no-run                       # adds the plugins' thin LTO, keeps unwinding
@@ -149,27 +148,35 @@ natively in `.github/workflows/rust-sdk-ut.yml` and under ASan in
 
 ## Go views of the layouts
 
-The native Go control plane reads a configuration through Go views generated
-from the layout description of its `ShmLayout` types: the derive gives rustc's
-own offsets of every field, private ones included, and each SDK field type its
-members over placeholder type arguments. `HashIndex` takes no type argument
-in its description: its slots hold the key, so a module's indices take one key
-type. `Mutex` is its 32-bit lock word and its value, which the generic
-`Mutex[T]` view places by the value's alignment as Rust does. A mutex whose
-value that view would place otherwise, such as one Rust aligns past its view,
-gets a view of its own named by its argument (`MutexWide`), padded to Rust's
-offsets and with an alignment constant, as an over-aligned struct has. A
-mutex of a zero-sized value is viewed as its lock word, an `atomic.Uint32`,
-or, when Rust aligns the value past the lock word, as a view of its own
-padded to Rust's size. The native control plane takes the lock with
-`shm.Lock`. A generic struct or enum reached in several instances has a view of each, named with a suffix of its type arguments (`Pair4x16`).
-A type without a description, an atomic narrower than 32 bits, a struct or an enum over a
-type parameter, a type parameter held by value inside a field type's member
-and a root that reaches no view fail generation.
-`yanet-layout` lists the fixture modules' roots;
-`make native-layout` runs it, with the plugins' profile and target, when the
-fixtures are on (see the `sdkfixture` package for what it writes). Views for
-arm64 come from `make native-layout` in a build directory configured on arm64.
+The native Go control plane reads a configuration through Go views that
+`controlplane/native/cmd/shmgen` generates from the DWARF rustc emits for the
+module's types, as it does for the C structures: sizes, field offsets
+(private fields included), alignment and generic instances come from the
+compiler, and nothing in the SDK describes a layout.
+
+A module keeps a layout target: a small executable that retains its roots
+in one tuple (`yanet-sdk-fixture-layout` for the fixtures). The build compiles
+it with the plugins' toolchain, profile, target and features, with full debug
+info for the target's own crate alone, and runs shmgen on it:
+
+- each view is named by the last segment of its type's path and the names of
+  its generic arguments (`ShmSliceRoute`, `JoinNet4AttrNet4Attr`, `Lpm4`);
+  more of the path, then a hash, is added only where two types would take one
+  name;
+- `RelPtr<T>` becomes `shm.Ptr[T]`, atomics of 32 and 64 bits `sync/atomic`
+  values; the other SDK field types are plain views of their members;
+- the Rust types that mirror C structures (`Lpm`, the classifier attributes
+  and tables, `Opaque<cp_object>`) take the C views of
+  `controlplane/native/layout` through `-extern`, each pinned to Rust's size
+  at compile time;
+- the variants of a fieldless `#[repr(uN)]` enum named as a root become typed
+  Go constants, which is how a module exposes its constants;
+- a type no view can hold (a narrower atomic, a niche-encoded enum, an
+  unsized array) and a root the binary lacks fail generation.
+
+`make native-layout` runs it when the fixtures are on (see the `sdkfixture`
+package for what it writes). Views for arm64 come from `make native-layout`
+in a build directory configured on arm64.
 
 `PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
 

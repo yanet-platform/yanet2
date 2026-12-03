@@ -74,16 +74,16 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 	body := &config.Body
 	body.Word = word
 	counters := []tallyCounter{
-		{"routes", "even", countValues, &body.TaggedHeld.ID, &body.TaggedHeld.Registry},
-		{"", "held", countValues, &body.Held.ID, nil},
-		{"", "v2", countValues, &body.ByValue[2].ID, nil},
-		{"rules", "odd", trafficValues, &body.ByParity[1].ID, &body.ByParity[1].Registry},
-		{"", "v0", countValues, &body.ByValue[0].ID, nil},
-		{"", "v1", countValues, &body.ByValue[1].ID, nil},
-		{"rules", "even", trafficValues, &body.ByParity[0].ID, &body.ByParity[0].Registry},
-		{"", "traffic", trafficValues, &body.Traffic.ID, nil},
-		{"", "parity", parityValues, &body.Parity.ID, nil},
-		{"", "running", countValues, &body.Running.ID, nil},
+		{"routes", "even", countValues, &body.TaggedHeld.Id, &body.TaggedHeld.Registry},
+		{"", "held", countValues, &body.Held.Id, nil},
+		{"", "v2", countValues, &body.ByValue[2].Id, nil},
+		{"rules", "odd", trafficValues, &body.ByParity[1].Id, &body.ByParity[1].Registry},
+		{"", "v0", countValues, &body.ByValue[0].Id, nil},
+		{"", "v1", countValues, &body.ByValue[1].Id, nil},
+		{"rules", "even", trafficValues, &body.ByParity[0].Id, &body.ByParity[0].Registry},
+		{"", "traffic", trafficValues, &body.Traffic.Id, nil},
+		{"", "parity", parityValues, &body.Parity.Id, nil},
+		{"", "running", countValues, &body.Running.Id, nil},
 	}
 	for _, counter := range counters {
 		registry := &module.CounterRegistry
@@ -103,7 +103,7 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 	if err := buildLanes(module, &body.ById, withLanes); err != nil {
 		return err
 	}
-	if err := newSlots(&module.Entity.MemoryContext, &body.Seen, workers, 0); err != nil {
+	if err := newSlots(&module.Entity.MemoryContext, &body.Seen.Slots, &body.Seen.Workers, workers, 0); err != nil {
 		return fmt.Errorf("worker slots: %w", err)
 	}
 	return nil
@@ -111,7 +111,7 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 
 // buildLanes creates the registry lanes and, with lanes, registers wide,
 // narrow and wide again in it: as many counters as distinct names.
-func buildLanes(module *layout.CpModule, field *TaggedCounters, withLanes bool) error {
+func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes bool) error {
 	registry, index, err := cpconfig.ModuleCounterRegistry(module, "lanes")
 	if err != nil {
 		return fmt.Errorf("registry lanes: %w", err)
@@ -132,6 +132,6 @@ func buildLanes(module *layout.CpModule, field *TaggedCounters, withLanes bool) 
 
 // destroyTally frees the slot per worker, then the header and the block.
 func destroyTally(config *moduleBlock[TallyConfig]) {
-	freeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen)
+	freeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen.Slots, config.Body.Seen.Workers)
 	finiModule(config)
 }

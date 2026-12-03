@@ -19,8 +19,8 @@ const fixtureWeights = 3
 
 // Fixture is what a fixture configuration is built from.
 type Fixture struct {
-	// Mode is a FixtureMode constant: what the module does with a batch.
-	Mode uint64
+	// Mode is what the module does with a batch.
+	Mode FixtureMode
 	// Arg is the argument some modes read.
 	Arg uint64
 	// Counter and Device name the counter and the device the configuration
@@ -61,16 +61,16 @@ func FreeFixtureConfig(module *layout.CpModule) error {
 func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
-	body.Mode = fixture.Mode
+	body.Mode = uint64(fixture.Mode)
 	body.Arg = fixture.Arg
-	weights, err := newSlice(context, &body.Weights, fixtureWeights)
+	weights, err := newSlice(context, &body.Weights.Ptr, &body.Weights.Len, fixtureWeights)
 	if err != nil {
 		return fmt.Errorf("weights: %w", err)
 	}
 	for idx := range weights {
 		weights[idx] = uint64(idx) + 1
 	}
-	body.Counter.ID, err = cpconfig.RegisterCounter(&config.Header.CounterRegistry, fixture.Counter, 1)
+	body.Counter.Id, err = cpconfig.RegisterCounter(&config.Header.CounterRegistry, fixture.Counter, 1)
 	if err != nil {
 		return fmt.Errorf("counter: %w", err)
 	}
@@ -89,6 +89,6 @@ func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 func destroyFixture(config *moduleBlock[Config]) {
 	body := &config.Body
 	freeLpm(&body.Routes)
-	freeSlice(&config.Header.Entity.MemoryContext, &body.Weights)
+	freeSlice(&config.Header.Entity.MemoryContext, &body.Weights.Ptr, body.Weights.Len)
 	finiModule(config)
 }

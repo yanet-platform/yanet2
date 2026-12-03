@@ -93,7 +93,7 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 		}
 		devices = append(devices, index)
 	}
-	routes, err := newSlice(context, &body.Routes, uint64(len(fib.Routes)))
+	routes, err := newSlice(context, &body.Routes.Ptr, &body.Routes.Len, uint64(len(fib.Routes)))
 	if err != nil {
 		return fmt.Errorf("routes: %w", err)
 	}
@@ -106,15 +106,15 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 			DstAddr: route.DstAddr,
 			SrcAddr: [6]byte{fibSource, fibSource, fibSource, fibSource, fibSource, fibSource},
 			Device:  Device{Index: devices[route.Device]},
-			Counter: Counter{ID: id},
+			Counter: CounterU64{Id: id},
 		}
 	}
-	lists, err := newSlice(context, &body.RouteLists, uint64(len(fib.Lists)))
+	lists, err := newSlice(context, &body.RouteLists.Ptr, &body.RouteLists.Len, uint64(len(fib.Lists)))
 	if err != nil {
 		return fmt.Errorf("route lists: %w", err)
 	}
 	copy(lists, fib.Lists)
-	indexes, err := newSlice(context, &body.RouteIndexes, uint64(len(fib.Indexes)))
+	indexes, err := newSlice(context, &body.RouteIndexes.Ptr, &body.RouteIndexes.Len, uint64(len(fib.Indexes)))
 	if err != nil {
 		return fmt.Errorf("route indexes: %w", err)
 	}
@@ -135,8 +135,8 @@ func destroyFib(config *moduleBlock[RouteFib]) {
 	body := &config.Body
 	freeLpm(&body.LpmV6)
 	freeLpm(&body.LpmV4)
-	freeSlice(context, &body.Routes)
-	freeSlice(context, &body.RouteLists)
-	freeSlice(context, &body.RouteIndexes)
+	freeSlice(context, &body.Routes.Ptr, body.Routes.Len)
+	freeSlice(context, &body.RouteLists.Ptr, body.RouteLists.Len)
+	freeSlice(context, &body.RouteIndexes.Ptr, body.RouteIndexes.Len)
 	finiModule(config)
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -84,19 +85,21 @@ func finiModule[B any](config *moduleBlock[B]) {
 	shmalloc.FreeNode(&owner.MemoryContext, config, 0)
 }
 
-// newSlice allocates count elements for the slice field, which owns them
-// from then on, and returns them to be written; no elements take no block.
-func newSlice[T any](context *layout.MemoryContext, field *Slice[T], count uint64) ([]T, error) {
+// newSlice allocates count elements for a slice field, given by its
+// pointer and its length, which own them from then on, and returns them
+// to be written; no elements take no block.
+func newSlice[T any](context *layout.MemoryContext, ptr *shm.Ptr[T], length *uint64, count uint64) ([]T, error) {
 	elements, ok := shmalloc.AllocArray[T](context, count)
 	if !ok {
 		return nil, shmalloc.ErrNoMemory
 	}
-	field.Ptr.Set(unsafe.SliceData(elements))
-	field.Len = count
+	ptr.Set(unsafe.SliceData(elements))
+	*length = count
 	return elements, nil
 }
 
-// freeSlice frees the elements a slice field holds, which own nothing.
-func freeSlice[T any](context *layout.MemoryContext, field *Slice[T]) {
-	shmalloc.FreeArray(context, unsafe.Slice(field.Ptr.Get(), field.Len))
+// freeSlice frees the elements a slice field holds, given by its pointer
+// and its length, which own nothing.
+func freeSlice[T any](context *layout.MemoryContext, ptr *shm.Ptr[T], length uint64) {
+	shmalloc.FreeArray(context, unsafe.Slice(ptr.Get(), length))
 }

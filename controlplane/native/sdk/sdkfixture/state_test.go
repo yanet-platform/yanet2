@@ -91,7 +91,7 @@ func Test_NewStateObject_PerWorkerFieldsHoldEveryWorker(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sdkfixture.FreeStateObject(object)) })
 
-	state := &(*sdkfixture.ObjectConfig)(unsafe.Pointer(object)).Body
+	state := &(*sdkfixture.ObjectConfigStateConfig)(unsafe.Pointer(object)).Body
 
 	require.Equal(t, owner.Instance.Dp.WorkerCount, state.Workers.Workers)
 	require.False(t, state.Workers.Slots.IsNil(), "no slot block")

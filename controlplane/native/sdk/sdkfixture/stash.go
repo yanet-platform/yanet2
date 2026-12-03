@@ -51,10 +51,10 @@ func buildStash(config *moduleBlock[StashConfig], state string) error {
 	if body.State.Index, err = cpconfig.LinkObject(module, StateType, state); err != nil {
 		return fmt.Errorf("state %q: %w", state, err)
 	}
-	if body.Seen.ID, err = cpconfig.RegisterCounter(&module.CounterRegistry, "seen", countValues); err != nil {
+	if body.Seen.Id, err = cpconfig.RegisterCounter(&module.CounterRegistry, "seen", countValues); err != nil {
 		return fmt.Errorf("counter seen: %w", err)
 	}
-	if body.Filled.ID, err = cpconfig.RegisterCounter(&module.CounterRegistry, "filled", countValues); err != nil {
+	if body.Filled.Id, err = cpconfig.RegisterCounter(&module.CounterRegistry, "filled", countValues); err != nil {
 		return fmt.Errorf("counter filled: %w", err)
 	}
 	return nil
