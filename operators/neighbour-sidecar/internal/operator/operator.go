@@ -8,6 +8,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 type options struct {
@@ -29,7 +30,7 @@ func WithLog(log *zap.Logger) Option {
 }
 
 // NewOperator connects the shared kernel monitor to a snapshot publisher.
-func NewOperator(cfg *Config, options ...Option) (*operator.Operator[neigh.NexthopCacheView], error) {
+func NewOperator(cfg *Config, options ...Option) (*operator.Operator[*operatorpb.SwapNeighboursRequest], error) {
 	opts := newOptions()
 	for _, o := range options {
 		o(opts)
@@ -56,17 +57,26 @@ func NewOperator(cfg *Config, options ...Option) (*operator.Operator[neigh.Nexth
 	}
 	// Every committed discovery is published whole; nothing is published
 	// before the first one.
-	desired := operator.NewLatest[neigh.NexthopCacheView]()
+	desired := operator.NewLatest[*operatorpb.SwapNeighboursRequest]()
 	monitor := neigh.NewNeighMonitor(table, kernel,
 		neigh.WithLog(opts.Log),
 		neigh.WithLinkMap(cfg.LinkMap),
 		neigh.WithUpdateInterval(cfg.UpdateInterval.Unwrap()),
-		neigh.WithOnHealthy(func() { desired.Publish(table.View()) }),
+		neigh.WithOnHealthy(func() {
+			request := &operatorpb.SwapNeighboursRequest{
+				Entries: neighbourEntriesToProto(kernel.Cache.View()),
+				Links:   map[int32]string{},
+			}
+			for index, device := range kernel.Links.View().Iter() {
+				request.Links[int32(index)] = device
+			}
+			desired.Publish(request)
+		}),
 	)
 	// The gateways are alternative transports to one receiver, so the
 	// publisher is the only target, and it reports its readiness itself.
 	return operator.NewOperator(
-		[]operator.Target[neigh.NexthopCacheView]{{Name: "receiver", Actuator: publisher}},
+		[]operator.Target[*operatorpb.SwapNeighboursRequest]{{Name: "receiver", Actuator: publisher}},
 		desired,
 		operator.WithLog(opts.Log),
 		operator.WithReconcile(cfg.Reconcile),

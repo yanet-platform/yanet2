@@ -3,7 +3,6 @@ package operatorpb
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"time"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
@@ -22,6 +21,9 @@ func (m *NeighbourEntry) Validate() error {
 	}
 	if m.GetLinkAddr().GetAddr()>>48 != 0 {
 		return errors.New("link_addr must be an EUI-48 address")
+	}
+	if m.GetIfindex() < 0 {
+		return errors.New("ifindex must not be negative")
 	}
 
 	return commonpb.ValidateDeviceName("device", m.GetDevice())
@@ -60,17 +62,22 @@ func (m *SwapNeighboursRequest) Validate() error {
 
 // ToNeighbourEntries converts a validated snapshot, rejecting malformed next hops.
 //
-// An invalid entry rejects the entire observation. Repeated next hops retain
-// the last entry in the request.
-func (m *SwapNeighboursRequest) ToNeighbourEntries() (map[netip.Addr]neigh.NeighbourEntry, error) {
-	entries := make(map[netip.Addr]neigh.NeighbourEntry, len(m.GetEntries()))
+// An invalid entry rejects the entire observation. Repeated IP/device pairs
+// retain the last entry in the request.
+func (m *SwapNeighboursRequest) ToNeighbourEntries() (map[neigh.Key]neigh.NeighbourEntry, error) {
+	entries := make(map[neigh.Key]neigh.NeighbourEntry, len(m.GetEntries()))
 	for _, entry := range m.GetEntries() {
 		address, err := entry.GetNextHop().ToAddr()
 		if err != nil {
 			return nil, fmt.Errorf("invalid next hop: %w", err)
 		}
-		entries[address] = neigh.NeighbourEntry{
-			NextHop: address,
+		key, err := neigh.NewKey(address, entry.GetDevice())
+		if err != nil {
+			return nil, err
+		}
+		entries[key] = neigh.NeighbourEntry{
+			NextHop: key.Address,
+			Ifindex: int(entry.GetIfindex()),
 			HardwareRoute: neigh.HardwareRoute{
 				SourceMAC:      entry.GetHardwareAddr().EUI48(),
 				DestinationMAC: entry.GetLinkAddr().EUI48(),
@@ -82,4 +89,12 @@ func (m *SwapNeighboursRequest) ToNeighbourEntries() (map[netip.Addr]neigh.Neigh
 		}
 	}
 	return entries, nil
+}
+
+// Validate checks the optional exact device used for neighbour removal.
+func (m *RemoveNeighboursRequest) Validate() error {
+	if m.GetDevice() == "" {
+		return nil
+	}
+	return commonpb.ValidateDeviceName("device", m.GetDevice())
 }

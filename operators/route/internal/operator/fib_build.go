@@ -36,8 +36,7 @@ type FIBBuildStats struct {
 	// LocalBirdRoutes counts BIRD records with resolved nexthops on allowed
 	// devices, before best-per-source selection and hardware deduplication.
 	LocalBirdRoutes int
-	// NeighbourNotFound counts route records whose nexthops are absent from
-	// the full neighbour snapshot; their device ownership is unknown.
+	// NeighbourNotFound counts routes with missing or ambiguous neighbours.
 	NeighbourNotFound int
 	// DeviceExcludedRoutes counts resolved route records on devices outside
 	// the gateway's non-empty device restriction.
@@ -59,7 +58,8 @@ type FIBBuildStats struct {
 // eligible.
 func BuildFIB(
 	ribDump maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList],
-	neighbours neigh.NexthopCacheView,
+	snapshot RouteSnapshot,
+	name string,
 	devices neigh.DeviceScope,
 ) (FIB, FIBBuildStats) {
 	var stats FIBBuildStats
@@ -83,7 +83,7 @@ func BuildFIB(
 				if r.SourceID == rib.RouteSourceBird {
 					stats.BirdRoutes++
 				}
-				entry, ok := neighbours.Lookup(r.NextHop.Unmap())
+				entry, ok := lookupNeighbour(snapshot, r, name)
 				if !ok {
 					stats.NeighbourNotFound++
 					continue
@@ -109,7 +109,7 @@ func BuildFIB(
 
 			nexthops := make([]neigh.HardwareRoute, 0, len(bestRoutes))
 			for _, r := range bestRoutes {
-				entry, _ := neighbours.Lookup(r.NextHop.Unmap())
+				entry, _ := lookupNeighbour(snapshot, r, name)
 				nexthops = append(nexthops, entry.HardwareRoute)
 			}
 

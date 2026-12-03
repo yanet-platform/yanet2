@@ -70,7 +70,11 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		return nil, fmt.Errorf("failed to create static neighbour source: %w", err)
 	}
 
-	source := NewRouteSource(neighTable, routeRIBStore)
+	localDiscoverySource := ""
+	if !cfg.NetlinkMonitor.Disabled {
+		localDiscoverySource = cfg.NetlinkMonitor.TableName
+	}
+	source := NewRouteSource(neighTable, routeRIBStore, cfg.DiscoverySources, localDiscoverySource)
 	desired := operator.NewRebuilder(source.Build)
 	invalidateOnNeighbours = desired.Invalidate
 

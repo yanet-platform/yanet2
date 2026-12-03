@@ -20,12 +20,12 @@ import (
 // Test_FilterByDevices_Eligibility verifies that the compatibility helper
 // preserves full entries and never mutates the supplied neighbour snapshot.
 func Test_FilterByDevices_Eligibility(t *testing.T) {
-	entries := map[netip.Addr]neigh.NeighbourEntry{
-		netip.MustParseAddr("192.0.2.1"): {HardwareRoute: neigh.HardwareRoute{Device: "eth0"}},
-		netip.MustParseAddr("192.0.2.2"): {HardwareRoute: neigh.HardwareRoute{Device: "eth1"}},
+	entries := map[neigh.Key]neigh.NeighbourEntry{
+		{Address: netip.MustParseAddr("192.0.2.1"), Device: "eth0"}: {HardwareRoute: neigh.HardwareRoute{Device: "eth0"}},
+		{Address: netip.MustParseAddr("192.0.2.2"), Device: "eth1"}: {HardwareRoute: neigh.HardwareRoute{Device: "eth1"}},
 	}
 	for address, entry := range entries {
-		entry.NextHop = address
+		entry.NextHop = address.Address
 		entry.Source = "static"
 		entry.Priority = 100
 		entry.State = neigh.NeighbourStatePermanent
@@ -48,7 +48,10 @@ func Test_FilterByDevices_Eligibility(t *testing.T) {
 			filtered := neigh.FilterByDevices(view, tc.devices)
 			require.Equal(t, len(tc.addresses), filtered.Len())
 			for _, address := range tc.addresses {
-				key := netip.MustParseAddr(address)
+				key := neigh.Key{Address: netip.MustParseAddr(address), Device: "eth0"}
+				if address == "192.0.2.2" {
+					key.Device = "eth1"
+				}
 				entry, ok := filtered.Lookup(key)
 				require.True(t, ok)
 				require.Equal(t, entries[key], entry)
@@ -77,6 +80,42 @@ func (m fakeKernelTable) LinkList() ([]netlink.Link, error) {
 // NeighList returns the fixed neighbour list.
 func (m fakeKernelTable) NeighList() ([]netlink.Neigh, error) {
 	return m.neighs, nil
+}
+
+// Test_NeighMonitor_LastPairWins verifies that kernel order selects the last
+// duplicate pair without collapsing other devices or discarding MAC-less links.
+func Test_NeighMonitor_LastPairWins(t *testing.T) {
+	table := neigh.NewNeighTable()
+	source, err := table.CreateSource("kernel", 100, true)
+	require.NoError(t, err)
+	kernel := fakeKernelTable{
+		links: []netlink.Link{
+			&netlink.Device{Index: 11, Name: "eth0", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}},
+			&netlink.Device{Index: 22, Name: "eth1"},
+			&netlink.Device{Index: 33, Name: "eth2", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 3}},
+		},
+		neighs: []netlink.Neigh{
+			{LinkIndex: 11, IP: net.ParseIP("fe80::1"), HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 1, 1}},
+			{LinkIndex: 11, IP: net.ParseIP("fe80::1"), HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 1, 2}},
+			{LinkIndex: 33, IP: net.ParseIP("fe80::1"), HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 1, 3}},
+		},
+	}
+
+	neigh.NewNeighMonitor(table, source, neigh.WithKernelTable(kernel))
+
+	view, ok := table.SourceView("kernel")
+	require.True(t, ok)
+	require.Equal(t, 2, view.Len())
+	entry, ok := view.Lookup(neigh.Key{Address: netip.MustParseAddr("fe80::1"), Device: "eth0"})
+	require.True(t, ok)
+	require.Equal(t, byte(2), entry.HardwareRoute.DestinationMAC[5])
+	other, ok := view.Lookup(neigh.Key{Address: entry.NextHop, Device: "eth2"})
+	require.True(t, ok)
+	require.Equal(t, 33, other.Ifindex)
+	require.Equal(t, byte(3), other.HardwareRoute.DestinationMAC[5])
+	device, ok := source.Links.View().Lookup(22)
+	require.True(t, ok)
+	require.Equal(t, "eth1", device)
 }
 
 // TestNeighMonitorRejectsUnusableSourceMAC verifies that a neighbour whose
@@ -142,7 +181,7 @@ func TestNeighMonitorRejectsUnusableSourceMAC(t *testing.T) {
 				neigh.WithLog(zap.NewNop()),
 			)
 
-			entry, ok := table.View().Lookup(nexthop)
+			entry, ok := table.View().Lookup(neigh.Key{Address: nexthop, Device: "eth0"})
 			require.Equal(t, tt.wantPresent, ok)
 			if tt.wantPresent {
 				require.Equal(t, [6]byte(tt.linkHardwareAddr), entry.HardwareRoute.SourceMAC)
@@ -208,7 +247,7 @@ func TestNeighMonitorClassifiesMissingVsMalformedDestinationMAC(t *testing.T) {
 				neigh.WithLog(zap.New(core)),
 			)
 
-			_, ok := table.View().Lookup(nexthop)
+			_, ok := table.View().Lookup(neigh.Key{Address: nexthop, Device: "eth0"})
 			require.False(t, ok, "entry with a bad destination MAC must never enter the cache")
 
 			gotWarn := false
