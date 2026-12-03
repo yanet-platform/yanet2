@@ -282,7 +282,7 @@ func (m *goEmitter) emit(name string, typ storageType) error {
 	case *taggedType:
 		fields := []storageField{{Name: "tag", Type: typ.Tag}}
 		if size := typ.Size - typ.Tag.Size; size > 0 {
-			fields = append(fields, storageField{Name: "payload", Offset: typ.Tag.Size, Type: &arrayType{memoryLayout: memoryLayout{Size: size}, Element: &integerType{memoryLayout: memoryLayout{Size: 1}}, Count: size}})
+			fields = append(fields, storageField{Name: "payload", Offset: typ.Tag.Size, Type: &arrayType{Size: size, Element: &integerType{Size: 1}, Count: size}})
 		}
 		if err := m.emitRecord(name, &recordType{memoryLayout: typ.Layout(), typeSymbol: *typ.Symbol(), Fields: fields}); err != nil {
 			return err

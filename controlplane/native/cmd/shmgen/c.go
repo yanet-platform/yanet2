@@ -594,7 +594,7 @@ func (m *cFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			if err != nil {
 				return nil, err
 			}
-			graph.Constants = append(graph.Constants, constant{Name: key, Type: &integerType{memoryLayout: memoryLayout{Size: typ.ByteSize}}, Value: unsigned})
+			graph.Constants = append(graph.Constants, constant{Name: key, Type: &integerType{Size: typ.ByteSize}, Value: unsigned})
 		}
 	}
 	if len(m.conflicts) > 0 {
@@ -653,7 +653,7 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 	typ := m.resolved(original)
 	if enumeration, ok := typ.(*dwarf.EnumType); ok && enumeration.EnumName == "" {
 		if _, named := original.(*dwarf.TypedefType); !named {
-			return &integerType{memoryLayout: memoryLayout{Size: typ.Size()}, Signed: m.enumSigned(enumeration)}, nil
+			return &integerType{Size: typ.Size(), Signed: m.enumSigned(enumeration)}, nil
 		}
 	}
 	if cached, ok := m.lowered[typ]; ok {
@@ -664,7 +664,7 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 	case *dwarf.StructType:
 		if view, ok := m.externs[typ.StructName]; ok {
 			m.reached[typ.StructName] = true
-			return &externalType{memoryLayout: memoryLayout{Size: typ.ByteSize, Alignment: m.goAlign(typ)}, typeSymbol: typeSymbol{Identity: typ.StructName, Name: cmp.Or(view.Name, camel(typ.StructName))}, Package: view.Package}, nil
+			return &externalType{Size: typ.ByteSize, Alignment: m.goAlign(typ), Identity: typ.StructName, Name: cmp.Or(view.Name, camel(typ.StructName)), Package: view.Package}, nil
 		}
 		if typ.StructName != "" {
 			full, err := m.definition(typ.StructName)
@@ -714,7 +714,7 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 		if err := m.declare(context, typ); err != nil {
 			return nil, err
 		}
-		value := &enumType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: typ.EnumName, Name: context, Description: "C enum " + typ.EnumName}, Signed: m.enumSigned(typ)}
+		value := &enumType{memoryLayout: layout, Identity: typ.EnumName, Name: context, Description: "C enum " + typ.EnumName, Signed: m.enumSigned(typ)}
 		for _, entry := range typ.Val {
 			value.Values = append(value.Values, enumValue{SourceName: entry.Name, Name: camel(strings.ToLower(entry.Name)), Value: entry.Val})
 		}
@@ -825,7 +825,7 @@ func (m *cFrontend) fields(typ *dwarf.StructType, context string) ([]storageFiel
 				if !m.isPointer(pointer.Type) {
 					return nil, fmt.Errorf("struct %s: field %s is relative but no pointer to 8-byte pointers", typ.StructName, field.Name)
 				}
-				value.Type = &relativePointer{memoryLayout: memoryLayout{Size: 8}, Target: value.Type}
+				value.Type = &relativePointer{Size: 8, Target: value.Type}
 			}
 		} else {
 			fieldName := unique(used, viewFieldName(field.Name, field.ByteOffset))

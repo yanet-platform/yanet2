@@ -131,11 +131,12 @@ func (m *rustNamer) argument(text string) string {
 		return "Unit"
 	}
 	path, arguments := splitGeneric(text)
-	name := pascal(path[strings.LastIndex(path, "::")+1:])
+	var name strings.Builder
+	name.WriteString(pascal(path[strings.LastIndex(path, "::")+1:]))
 	for _, argument := range arguments {
-		name += m.argument(argument)
+		name.WriteString(m.argument(argument))
 	}
-	return name
+	return name.String()
 }
 
 // splitGeneric splits a Rust type name into its path and the generic

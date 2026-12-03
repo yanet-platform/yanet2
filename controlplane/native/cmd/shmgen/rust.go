@@ -133,7 +133,7 @@ func (m *rustTypes) Prepare() {
 // atomicStorage returns the integer an atomic holds, through the
 // single-field wrappers the standard library nests it in.
 func atomicStorage(typ dwarf.Type) (dwarf.Type, error) {
-	for depth := 0; depth < 8; depth++ {
+	for range 8 {
 		switch value := typ.(type) {
 		case *dwarf.IntType, *dwarf.UintType:
 			return typ, nil
@@ -347,7 +347,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		layout.Alignment = info.Align
 		if view, key, ok := m.external(info.Name); ok {
 			m.externals[key] = true
-			value := &externalType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: info.Name, Name: view.Name}, Package: view.Package, Pinned: true}
+			value := &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
 			m.lowered[typ] = value
 			return value, nil
 		}
@@ -463,7 +463,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		if !info.SignedKnown {
 			signed = slices.ContainsFunc(typ.Val, func(value *dwarf.EnumValue) bool { return value.Val < 0 })
 		}
-		value := &enumType{memoryLayout: layout, typeSymbol: typeSymbol{Identity: info.Name, Description: "Rust enum " + info.Name}, Signed: signed, Scoped: true}
+		value := &enumType{memoryLayout: layout, Identity: info.Name, Description: "Rust enum " + info.Name, Signed: signed, Scoped: true}
 		for _, entry := range typ.Val {
 			value.Values = append(value.Values, enumValue{Name: camel(entry.Name), Value: entry.Val})
 		}
