@@ -2823,7 +2823,9 @@ dependencies = [
 name = "yanet-cli-l3b"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "http-body",
  "log",
  "prost",
  "serde",
