@@ -493,6 +493,17 @@ selected here. Accumulation identity alone does not settle that obligation;
 
 ### Semantic Counter Catalogue
 
+The [packet drop precedence](#packet-drop-precedence) is normative for each
+packet-owner invocation: the first terminal fault in that sequence supplies its
+single primary drop reason. Do not evaluate later dependent checks or increment
+their drop reasons. This is attribution among existing outcomes, not additional
+rejection or rollback of earlier native COUNT, consumed WRR positions, packet
+preparation or committed session effects. Existing no-partial-session rules
+remain. Funded peer attempts are separate units and continue independently.
+Stage labels below are documentation references, not counter tags or wire fields.
+Shared failure reasons have branch-scoped rows; repeating a reason in S4/S5/S6
+does not create a new reason or permit ordinary-only checks on another branch.
+
 This is the complete target semantic catalogue, including paths not implemented
 today, not an inventory of currently available counters. Each owner invocation
 records input packets/bytes, successful output packets/bytes, and terminal dropped
@@ -513,27 +524,31 @@ layout and numeric widths are not selected. A row listing alternatives requires
 distinct reasons for those alternatives, not one catch-all counter. Relevant VS
 and real views apply only after their identity is safely established.
 
-| Counted outcome/reason | Owner and observation attribution |
-| --- | --- |
-| Malformed/truncated packet or invalid length; missing required transport fields | Detecting l3b invocation: module, plus safely established VS/real; external quote parser stays external. |
-| Real IPv4/IPv6 fragment | Detecting owner before transport/VS lookup; module only in l3b. |
-| Unsupported upper protocol, live AH, ESP or No Next Header | Detecting owner before dispatch; distinct unsupported reasons, no fabricated VS. |
-| IPv4 LSRR/SSRR option with a remaining route; malformed IPv4 source-route option length/pointer | Detecting l3b invocation before dispatch; module only, two distinct reasons; quoted options stay structural quote reasons. |
-| Extension bound/length failure, ninth extension, misplaced/repeated HBH, malformed TLV, rejecting unknown-option action, nonzero live Routing Segments Left | Detecting parser owner; distinguish each admission failure; quoted structural failures remain quote reasons. |
-| Bad enclosing IPv4 checksum on ICMP, bad ICMPv4 message checksum, bad ICMPv6 message/pseudo-header checksum | Detecting ICMP owner before reply/query/fanout; distinguish checks. |
-| Unsupported ICMP type; malformed/incomplete quote, quoted noninitial fragment or missing required quote fields | Detecting ICMP/parser owner; no query/session effect; external parser counters stay external. |
-| No matching VS, including empty ModuleConfig | l3b module only; never attribute to an invented VS. |
-| Echo-inactive (every linked VS at the family/VIP has an empty real set; dedicated reason, not no matching VS), forbidden Echo VIP source, forbidden Echo client source/destination role | Module totals/reasons; no reply increment or arbitrary VS/real attribution. |
-| Descriptor acquisition exhaustion | Pre-provisioned l3b acquisition-failure accounting, module and only safely known child context; never fabricated session miss. |
-| Service-policy denial/no match/empty or COUNT-only terminal actions; runtime policy unavailable | l3b module and known VS; denial and unavailable distinct; native COUNT remains separate. |
-| Session lookup/read failure; selector/coherent selection failure; no eligible real/empty selector; invalid live pin not authorized to reschedule | l3b module and VS, plus real only when safely resolved; distinct causes, not ordinary miss. |
-| Deadline arithmetic failure; required insertion, refresh, copy-forward or rebind failure; suppression-resource admission failure; bounded authority revalidation/repreparation failure | l3b module/VS and safely established real, distinguish each required operation/cause; no partial session/suppression changes. |
-| Malformed eligible MSS option/tail; required MSS packet-buffer space failure | l3b module/VS and selected real; valid logical option-space exhaustion is unchanged forwarding, not a drop. |
-| Encapsulation representable-length failure; headroom/buffer failure | l3b module/VS and selected real; no mode fallback or successful output increment. |
-| Missing/expired session at reverse delivery after owned query; invalid reverse-delivery pin | l3b delivery owner with known VS, real only when established; no requery/reselect/refanout. |
-| Absent, multiple, stale or unprovable ingress/service association | External distributor diagnostics, distinct association reasons; no fabricated l3b child attribution. |
-| Indeterminate ownership; fanout not-ready (including unknown peers, missing family source or peers exceeding burst); insufficient budget | External distributor, distinct failures before clone reservation/output as applicable. |
-| Funded clone allocation/complete-copy failure; funded clone encapsulation length/headroom failure | External distributor per failed attempt, distinct clone failures; remaining funded peers continue, with no refund. |
+| Counted outcome/reason | Stage | Owner and observation attribution |
+| --- | --- | --- |
+| Malformed/truncated packet or invalid length at base-IP validation | S1 | Detecting owner; module only in l3b, external envelope parser stays external. |
+| Malformed/truncated ICMP header or invalid ICMP message length | S3 | Same structural-failure family, at the detecting ICMP owner before dependent checksum/type access; no invented child. |
+| Missing required TCP/UDP transport fields or invalid transport bounds | S5 | Same structural-failure family, before dependent lookup; module only in l3b. |
+| Real IPv4/IPv6 fragment | S2 | Detecting owner before transport/VS lookup; module only in l3b. |
+| Unsupported upper protocol, live AH, ESP or No Next Header | S2 | Detecting owner before dispatch; distinct unsupported reasons, no fabricated VS. |
+| IPv4 LSRR/SSRR option with a remaining route; malformed IPv4 source-route option length/pointer | S2 | Detecting l3b invocation before dispatch; module only, two distinct reasons; quoted options stay structural quote reasons. |
+| Extension bound/length failure, ninth extension, misplaced/repeated HBH, malformed TLV, rejecting unknown-option action, nonzero live Routing Segments Left | S2 | Detecting parser owner; distinguish each admission failure; quoted structural failures remain quote reasons. |
+| Bad enclosing IPv4 checksum on ICMP, bad ICMPv4 message checksum, bad ICMPv6 message/pseudo-header checksum | S3 | Detecting ICMP owner before reply/query/fanout; distinguish checks. |
+| Unsupported ICMP type; malformed/incomplete quote, quoted noninitial fragment or missing required quote fields | S4 | Detecting ICMP/parser owner; no query/session effect; external parser counters stay external. |
+| No matching VS for ordinary traffic, including empty ModuleConfig | S5 | l3b module only; never attribute to an invented VS. |
+| Echo-inactive (every linked VS at the family/VIP has an empty real set; dedicated reason, not no matching VS), forbidden Echo VIP source, forbidden Echo client source/destination role | S4 | Module totals/reasons; no reply increment or arbitrary VS/real attribution. |
+| Echo eligibility acquisition failure; unclaimed Echo destination; Echo reply construction/buffer failure | S4 | Existing acquisition, no-matching-VS and preparation-failure reasons on the Echo branch, respectively; module only, no reply or invented VS/real. |
+| Descriptor acquisition exhaustion | S5 | Pre-provisioned l3b acquisition-failure accounting, module and only safely known child context; never fabricated session miss. |
+| Service-policy denial/no match/empty or COUNT-only terminal actions; runtime policy unavailable | S5 | l3b module and known VS; denial and unavailable distinct; native COUNT remains separate. |
+| Session lookup/read failure; selector/coherent selection failure; no eligible real/empty selector; invalid live pin not authorized to reschedule | S5 | l3b module and VS, plus real only when safely resolved; distinct causes, not ordinary miss. |
+| Deadline arithmetic failure; required insertion, refresh, copy-forward or rebind failure; suppression-resource admission failure; bounded authority revalidation/repreparation failure | S5 | l3b module/VS and safely established real, distinguish each required operation/cause; no partial session/suppression changes. |
+| Malformed eligible MSS option/tail; required MSS packet-buffer space failure | S5 | l3b module/VS and selected real; valid logical option-space exhaustion is unchanged forwarding, not a drop. |
+| Encapsulation representable-length failure; headroom/buffer failure | S5 | l3b module/VS and selected real; no mode fallback or successful output increment. |
+| Reverse-delivery acquisition/read failure; required deadline, refresh, copy-forward, suppression, revalidation/repreparation or encapsulation length/buffer failure | S6 | Existing shared failure reasons on the delivery branch, distinct per cause; l3b module and safely established VS/real, no partial session/suppression effect or successful output. |
+| Missing/expired session at reverse delivery after owned query; invalid reverse-delivery pin | S6 | l3b delivery owner with known VS, real only when established; no requery/reselect/refanout. |
+| Absent, multiple, stale or unprovable ingress/service association | S6 | External distributor diagnostics, distinct association reasons; no fabricated l3b child attribution. |
+| Indeterminate ownership; fanout not-ready (including unknown peers, missing family source or peers exceeding burst); insufficient budget | S6 | External distributor, distinct failures before clone reservation/output as applicable. |
+| Funded clone allocation/complete-copy failure; funded clone encapsulation length/headroom failure | S7 | External distributor per failed attempt, distinct clone failures; remaining funded peers continue, with no refund. |
 
 External original terminal-drop accounting and funded clone-attempt failures are
 different units: one original has at most one primary terminal-drop reason, while
@@ -1440,6 +1455,44 @@ remain unchanged; this is not a global martian filter or a change to DHCP.
 
 ## 12. Packet Surfaces
 
+### Packet Drop Precedence
+
+The sequence below orders the selected packet checks for multi-fault attribution,
+separately at each detecting owner. Branches skip inapplicable stages; a stage
+does not authorize an otherwise inapplicable check. Containing structure and
+required authority are validated before dependent semantics, with bounds/length
+before semantics within each element. Structural guards run where their fields
+are required, not as an eager transport or quote scan before the fragment floor.
+The catalogue scopes shared failure families to their producing branch/stage;
+it does not add drop reasons. Management RPC precedence is unchanged.
+
+| Stage | Normative sequence |
+| --- | --- |
+| S1 Live base structure | Validate the fixed IP header, declared lengths and the complete IPv4 option-region bounds against the available packet. Do not scan individual options or access transport here. |
+| S2 Family admission | IPv4: real-fragment floor, then options in wire order, then upper-protocol dispatch (including unsupported AH/ESP). In one option, bounds/length/pointer validation precedes remaining-route semantics. IPv6: walk the chain in wire order; a ninth supported extension is rejected without reading its body. Within each supported header, bounds/length precede HBH-position and applicable Fragment, Routing or TLV semantics; TLVs follow wire order. Encountered AH/ESP/No Next Header or unsupported upper protocol rejects using the validated protocol tag, without inspecting an unsupported body. Then dispatch the admitted upper protocol. |
+| S3 ICMP integrity | Bounds-check the required ICMP header/message first; for IPv4 validate the enclosing IPv4 header checksum, then the complete ICMP message checksum. ICMPv6 validates its complete message/pseudo-header checksum. Integrity precedes type, Echo roles and quote parsing. |
+| S4 Branch admission | Reject unsupported ICMP types. Echo: addressed-VIP reply-source role, then request-source/reply-destination role, then acquire required coherent eligibility authority before deciding whether the VIP is linked and active/inactive; acquisition failure is not no-match, an unclaimed VIP uses no-matching-VS, and an all-empty linked set uses Echo-inactive. Only then prepare and hand off the reply, counting any construction failure without a partial reply. No ordinary TCP/UDP VS or service-policy admission, session resolution, real selection or MSS. Error: bounded quote parsing, including structural headers and required fields in wire order, before association/query. Quoted action bits and remaining routes retain their nonexecuting rules. |
+| S5 Ordinary forwarding | Bounds-check required TCP/UDP fields before dependent lookup. Acquire required descriptor/configuration authority before using it to establish VS match or absence: inability to evaluate a match is not no-match. Then service-policy availability/evaluation, session resolution, eligible-real selection, MSS parsing/preparation, encapsulation representable length then headroom/buffer, required atomic session commit, handoff. Preserve existing operation-specific dependencies, bounded revalidation/repreparation and no-rollback rules. |
+| S6 External association and delivery | Preserve trusted ingress binding; complete required quote validation before association/query. If association authority cannot be established, classify unprovable rather than fabricate multiple/stale/absent. With established authority, distinguish multiple candidates, a stale-only association, or no association. Query only a valid unique association; indeterminate drops before delivery/fanout. Owned uses local l3b delivery: acquire required authority, resolve the session and validate its live pin, prepare encapsulation with representable length before headroom/buffer, then any required atomic permitted refresh/copy-forward commit and handoff. Preserve operation-specific deadline, suppression and bounded revalidation/repreparation rules; no creation, ordinary service-policy/MSS, reselection, rebind, requery or refanout. Fanout readiness is not a delivery gate. Not-owned checks unknown peer configuration, missing needed source, peers-above-burst, then credit/reservation. |
+| S7 Funded peer attempts | Independently for each funded peer: allocation, complete-copy, representable length, then headroom. Stop that failed attempt only; attempt all remaining funded peers without retries/refunds. These failures are not original terminal drops. |
+
+**UNSET ordinary TCP/UDP checksum admission stage:** this amendment does not
+select checksum validation/drop behavior or its final exact position in this
+sequence, including offload assumptions or zero-checksum UDP/IPv6 handling.
+The decision is required before any target-contract implementation or conformance
+work whose result depends on ordinary TCP/UDP checksum behavior, and in any case
+before full packet semantic acceptance. This explicitly incomplete packet-policy
+area does not block the scoped representation/mutation inventory of #2718; it is
+not a promise that malformed-checksum outcomes already agree across implementations.
+
+On the first terminal fault, stop later dependent processing and count only that
+primary terminal reason at this owner, with the entry byte snapshot. Earlier
+native COUNT, successful WRR consumption or preparation are not rolled back;
+session atomicity and postcommit behavior remain as specified. Funded clones use
+their separate S7 attempts, not a global stop after the first failed peer.
+
+### Packet Path Rules
+
 - Once invoked, l3b consumes and counted-drops ordinary traffic with no matching
   VS, including an empty ModuleConfig; there is no implicit pass-through.
   Unrelated routing must occur before this invocation. Unsupported ordinary
@@ -1800,9 +1853,10 @@ The following vectors are required and **NOT RUN**:
   pointer is not greater than its length, counted-drops before dispatch with a
   dedicated source-route reason: no transport-dependent processing, VS lookup,
   ACL evaluation, session/selector effects, Echo reply or encapsulation. A
-  malformed option length or pointer, including a pointer below the RFC 791
+  malformed option length or pointer in the currently visited option, including a pointer below the RFC 791
   minimum of 4 or an option length outside the IPv4 option area, counted-drops
-  under a distinct malformed-option reason, never the remaining-route reason.
+  under a distinct malformed-option reason, never the remaining-route reason
+  for that option. A terminal fault in an earlier option stops the scan.
   An exhausted option (pointer greater than length, which RFC 791 defines as an
   exhausted route) is unchanged, as are Record Route and Timestamp handling.
   l3b executes no route and rewrites no destination. Quoted IPv4 headers are
@@ -2452,6 +2506,30 @@ all earlier checks passing. No assertion chooses overflow behavior (#3121).
   first allocation and second encapsulation, hand off the third: two distinct
   clone-attempt failures, one clone output, no drop merely for consuming the
   original and no refunds. Valid zero peers likewise consume with no drop/output.
+
+### Multi-Fault Counter Vectors
+
+All vectors below are **NOT RUN**. For each original terminal drop, assert one
+input/drop entry-byte increment, exactly the named primary reason, zero output
+and no later reason increment or dependent processing. Prior permitted COUNT,
+cursor/preparation effects are not undone. Unmentioned prerequisites pass.
+Armed later failures are not permission to execute checks after the terminal fault.
+
+| Vector | Combined faults and required attribution |
+| --- | --- |
+| MF01 Base before fragment | Invalid base declared length plus IPv4 MF -> base malformed/length reason only; do not trust fragment/transport fields from an invalid enclosing structure. IPv4 IHL option region exceeds available bytes while a complete remaining LSRR lies in the available prefix -> S1 region/length reason only, no individual-option scan or remaining-route reason. |
+| MF02 Fragment floor | Valid base, MF plus malformed LSRR -> real-fragment only. Noninitial fragment plus missing required transport fields -> fragment only. No option/transport scan, VS lookup or later effects. |
+| MF03 IPv4 wire order | Well-formed remaining LSRR before a malformed source-route option -> remaining-route only; reversed option order -> malformed-option only. Within one malformed option, no remaining-route attribution. |
+| MF04 Options before protocol | Remaining LSRR plus IPv4 protocol 51 -> source-route only, before unsupported-protocol dispatch. |
+| MF05 IPv6 wire order | Malformed TLV before Fragment(M=1) -> TLV only; real Fragment before the otherwise malformed later TLV -> fragment only. Within each otherwise bounded live HBH and Destination Options header, valid unknown action01/10/11 before malformed PadN -> rejecting-action only; reversed TLVs -> malformed-TLV only. Do not process later TLVs after either terminal fault. |
+| MF06 IPv6 bound and tag | AH before Routing(Segments Left nonzero) -> AH only. Ninth supported extension with invalid internal length -> ninth-extension only, without reading that header. |
+| MF07 Integrity before branch | Bad enclosing IPv4 and ICMP checksums plus forbidden Echo client -> enclosing-checksum only. Valid enclosing checksum plus bad ICMP checksum and malformed quote -> message-checksum only. In both families, structurally valid unsupported ICMP type plus bad complete-message checksum (IPv4 enclosing checksum valid; IPv6 pseudo-header correctly formed) -> message-checksum only, zero unsupported-type reason and no later dependent processing. |
+| MF08 Echo ties | Forbidden VIP and client plus all linked real sets empty -> forbidden-VIP only; valid VIP plus forbidden client and empty sets -> forbidden-client only. No Echo-inactive/reply count. Valid roles but unclaimed VIP plus armed reply-construction failure -> no-matching-VS only, no reply preparation. |
+| MF09 Acquisition before absence | Required descriptor acquisition fails while a lookup without authoritative context would appear absent -> acquisition-failure, not no-matching-VS or session miss; no cursor advance. Repeat for required Echo eligibility-authority acquisition before deciding VIP membership, with no reply. |
+| MF10 Ordinary dependencies | Policy DENY plus armed session-read failure -> policy-denial only, no session read. Malformed eligible MSS plus armed encapsulation/commit failures -> MSS-malformed only, no encapsulation or session commit. |
+| MF11 Encapsulation ties | Unrepresentable encapsulated length plus insufficient headroom -> length only, no headroom acquisition or commit. Repeat on reverse delivery after a valid owned query and live pin; no required refresh/copy-forward commit, requery or refanout. |
+| MF12 External admission | Stale association plus armed ownership/readiness faults -> stale-association only, no query/tokens. Not-owned with unknown peers plus missing source/burst/credit faults -> unknown-peers only; known peers with the latter three -> missing-source only, no reservation. |
+| MF13 Independent clones | Funded A allocation failure plus latent encapsulation fault -> allocation only. After successful allocation, complete-copy failure plus unrepresentable length -> copy only. After successful copy, unrepresentable length plus insufficient headroom -> length only. In each case B is valid and still attempted; no later A operation/reason, extra original terminal-drop reason or refund. |
 
 The following additional bounded vectors are **NOT RUN**:
 
