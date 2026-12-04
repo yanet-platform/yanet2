@@ -17,22 +17,21 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
+	"github.com/yanet-platform/xnetip"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
-
-	"github.com/yanet-platform/xnetip"
-
-	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bobjectshm"
+	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bobjectshm/l3bobjecttest"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -40,7 +39,7 @@ import (
 // the chained module configuration name.
 type compatEnv struct {
 	h     *dataplaneut.Harness
-	agent *ffi.Agent
+	agent *testAgent
 }
 
 // setupCompatEnv builds the standard one-port topology of the old suite:
@@ -69,23 +68,23 @@ func (m *compatEnv) compatService(
 	proto uint8,
 	vport uint16,
 	reals []compatReal,
-) *cl3bobject.VirtualServiceObject {
+) *l3bobjectshm.VirtualServiceObject {
 	t.Helper()
 
-	realServers := make([]cl3bobject.RealServer, 0, len(reals))
+	realServers := make([]l3bobjectshm.RealServer, 0, len(reals))
 	var weights []uint32
 	for _, real := range reals {
 		address := xerror.Unwrap(netip.ParseAddr(real.ip))
-		family := cl3bobject.IPv6
+		family := l3bobjectshm.IPv6
 		if address.Is4() {
-			family = cl3bobject.IPv4
+			family = l3bobjectshm.IPv4
 		}
 		sourceNet := xnetip.MustParseNetwork("192.0.2.0/24")
-		if family == cl3bobject.IPv6 {
+		if family == l3bobjectshm.IPv6 {
 			// The first-generation module source network.
 			sourceNet = xnetip.MustParseNetwork("2000:51b::/64")
 		}
-		realServers = append(realServers, cl3bobject.RealServer{
+		realServers = append(realServers, l3bobjectshm.RealServer{
 			Type:               family,
 			DestinationAddress: address,
 			SourceNet:          sourceNet,
@@ -93,19 +92,19 @@ func (m *compatEnv) compatService(
 		weights = append(weights, real.weight)
 	}
 
-	service, _ := newVirtualService(t, m.agent, name, cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	service, _ := newVirtualService(t, m.agent, name, l3bobjectshm.VirtualServiceConfig{
+		SourceFilterRules: []l3bobjectshm.SourceFilterRule{{
 			Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: vport, To: vport}},
 		}},
 		RealServers:    realServers,
 		RingCapacity:   uint32(len(reals)) * maxCompatWeight,
-		SchedulerFlags: cl3bobject.SchedulerCounter,
+		SchedulerFlags: l3bobjectshm.SchedulerCounter,
 		IndexMask:      0xFFFFFFFF,
 	})
 	require.NoError(t, service.UpdateRing(controlplane.RingFromWeights(weights)))
-	require.NoError(t, service.Publish(m.agent))
+	require.NoError(t, service.Publish(m.agent.Native, m.agent.Delivery))
 	return service
 }
 
@@ -117,14 +116,14 @@ func (m *compatEnv) compatModule(
 ) {
 	t.Helper()
 
-	module, err := cl3b.NewModuleConfig(m.agent, "test")
+	module, err := newTestModule(m.agent, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = module.Free() })
 
-	rules := make([]cl3b.DestinationFilterRule, 0, len(routes))
+	rules := make([]l3bshm.DestinationFilterRule, 0, len(routes))
 	for _, route := range routes {
 		address := xerror.Unwrap(netip.ParseAddr(route.vip))
-		var rule cl3b.DestinationFilterRule
+		var rule l3bshm.DestinationFilterRule
 		if address.Is4() {
 			rule.Net4s = []xnetip.Contiguous[xnetip.Network4]{
 				xnetip.MustParseContiguous4(route.vip + "/32"),
@@ -142,7 +141,7 @@ func (m *compatEnv) compatModule(
 	}
 
 	require.NoError(t, module.Update(rules))
-	require.NoError(t, m.agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+	require.NoError(t, m.agent.UpdateModules([]*layout.CpModule{module.Module()}))
 }
 
 type compatRoute struct {
@@ -381,31 +380,31 @@ func Test_CompatBalancerRealIpv4(t *testing.T) {
 func Test_CompatBalancerOuterSourceNetwork(t *testing.T) {
 	env := setupCompatEnv(t)
 
-	service, _ := newVirtualService(t, env.agent, "fixedsrc", cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	service, _ := newVirtualService(t, env.agent, "fixedsrc", l3bobjectshm.VirtualServiceConfig{
+		SourceFilterRules: []l3bobjectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 80, To: 80}},
 		}},
-		RealServers: []cl3bobject.RealServer{{
-			Type:               cl3bobject.IPv4,
+		RealServers: []l3bobjectshm.RealServer{{
+			Type:               l3bobjectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr("100.0.0.42")),
 			SourceNet:          xnetip.MustParseNetwork("123.0.0.12/32"),
 		}},
 		RingCapacity: 1000,
 	})
 	require.NoError(t, service.UpdateRing([]uint32{0}))
-	require.NoError(t, service.Publish(env.agent))
+	require.NoError(t, service.Publish(env.agent.Native, env.agent.Delivery))
 
-	module, err := cl3b.NewModuleConfig(env.agent, "test")
+	module, err := newTestModule(env.agent, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = module.Free() })
-	rules := []cl3b.DestinationFilterRule{{
+	rules := []l3bshm.DestinationFilterRule{{
 		Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.42/32")},
 		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
 		VirtualService: "fixedsrc",
 	}}
 	require.NoError(t, module.Update(rules))
-	require.NoError(t, env.agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+	require.NoError(t, env.agent.UpdateModules([]*layout.CpModule{module.Module()}))
 
 	for idx := 1; idx <= 3; idx++ {
 		flow := compatFlow{srcIP: fmt.Sprintf("1.1.0.%d", idx), port: 12380}
@@ -513,14 +512,12 @@ func Test_CompatACLBalancerRoute(t *testing.T) {
 
 	// The old counters block: per-service packets and per-real
 	// throughput observe the whole run (8 + 8 per service so far).
-	ectx, err := env.h.PublishedExecutionContext(0)
-	require.NoError(t, err)
 	for _, service := range []string{"v4-80", "v6-80"} {
-		packets, _, err := cl3bobject.ReadServiceCounter(ectx, service, "incoming")
+		packets, _, err := l3bobjecttest.ReadServiceCounter(env.agent.Native.Instance, service, "incoming")
 		require.NoError(t, err)
 		require.EqualValues(t, 8, packets, "service %s must account 8 packets", service)
 	}
-	real1Packets, _, err := cl3bobject.ReadServiceCounter(ectx, "v4-80", "real/1")
+	real1Packets, _, err := l3bobjecttest.ReadServiceCounter(env.agent.Native.Instance, "v4-80", "real/1")
 	require.NoError(t, err)
 	require.EqualValues(t, 4, real1Packets,
 		"the second real of the v4 service must account the swapped flows")
@@ -580,15 +577,16 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	agent, err := h.SharedMemory().AgentAttach("meta-test", 0, l3bMemSize)
+	attached, err := h.SharedMemory().AgentAttach("meta-test", 0, l3bMemSize)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	t.Cleanup(func() { _ = attached.CleanUp() })
+	agent := &testAgent{Agent: attached, Native: h.NativeAgent(t, attached), Delivery: cpconfig.WithDelivery(h.NativeDelivery(t))}
 
 	// The decap module strips a tunnel whose outer destination is one of
 	// the balancer's own addresses — the old dstAddresses list; the old
 	// srcPrefixes half of the early-decap contract is not part of the new
 	// module and is dropped from the port.
-	decapBackend := decap.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	decapBackend := decap.NewBackend(agent.Native, cpconfig.WithDelivery(h.NativeDelivery(t)))
 	decapHandle, err := decapBackend.Update("meta", decap.PrefixSets{
 		Prefixes4: []netip.Prefix{netip.MustParsePrefix("1.210.198.65/32")},
 		Prefixes6: []netip.Prefix{netip.MustParsePrefix("2222:898:0:320::b2a/128")},
@@ -606,10 +604,10 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	require.NoError(t, v4Service.UpdateRing([]uint32{0}))
 	require.NoError(t, v6Service.UpdateRing([]uint32{0}))
 
-	module, err := cl3b.NewModuleConfig(agent, "test")
+	module, err := newTestModule(agent, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = module.Free() })
-	rules := []cl3b.DestinationFilterRule{
+	rules := []l3bshm.DestinationFilterRule{
 		{
 			Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.1/32")},
 			ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
@@ -622,7 +620,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 		},
 	}
 	require.NoError(t, module.Update(rules))
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+	require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
 
 	// The old pipeline acl0 -> balancer0 -> route0 becomes
 	// decap -> l3b -> forward-sink.
@@ -665,7 +663,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 		Functions: []string{"test"},
 	}))
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},

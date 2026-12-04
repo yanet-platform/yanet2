@@ -42,7 +42,7 @@ struct l3b_destination_classifier_ip6 {
  * until a rule is installed and must not be queried without rules: their
  * relative pointers have no compiled targets yet.
  */
-struct module_config {
+struct l3b_module_config {
 	struct cp_module cp_module;
 
 	uint32_t destination_filter_rule_count;

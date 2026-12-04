@@ -30,9 +30,10 @@ static struct fuzzing_params fuzz_params = {0};
 
 static int
 l3b_test_config(struct cp_module **cp_module) {
-	struct module_config *config = (struct module_config *)memory_balloc(
-		&fuzz_params.mctx, sizeof(struct module_config)
-	);
+	struct l3b_module_config *config =
+		(struct l3b_module_config *)memory_balloc(
+			&fuzz_params.mctx, sizeof(struct l3b_module_config)
+		);
 	if (config == NULL) {
 		return -ENOMEM;
 	}
