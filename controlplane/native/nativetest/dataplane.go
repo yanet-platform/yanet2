@@ -81,6 +81,9 @@ var sanitizerOptions = []struct {
 type Config struct {
 	// Workers is the worker count; zero means one.
 	Workers int
+	// PacketRecircLimit bounds redirects across a packet lineage; zero
+	// keeps the dataplane default. Nonzero limits must be from 4 to 256.
+	PacketRecircLimit uint16
 	// CPMemory and DPMemory size the control-plane and dataplane zones;
 	// zero means 64 MB and 4 MB.
 	CPMemory uint64
@@ -272,16 +275,17 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	t.Cleanup(m.close)
 
 	_, err = m.exchange("start", helperproto.Options{
-		Workers:     config.Workers,
-		CPMemory:    config.CPMemory,
-		DPMemory:    config.DPMemory,
-		Devices:     config.Devices,
-		Modules:     config.Modules,
-		DeviceTypes: config.DeviceTypes,
-		ObjectTypes: config.ObjectTypes,
-		PluginDir:   pluginDir,
-		Assignments: config.Assignments,
-		Fault:       config.Fault,
+		Workers:           config.Workers,
+		PacketRecircLimit: config.PacketRecircLimit,
+		CPMemory:          config.CPMemory,
+		DPMemory:          config.DPMemory,
+		Devices:           config.Devices,
+		Modules:           config.Modules,
+		DeviceTypes:       config.DeviceTypes,
+		ObjectTypes:       config.ObjectTypes,
+		PluginDir:         pluginDir,
+		Assignments:       config.Assignments,
+		Fault:             config.Fault,
 	})
 	if err != nil {
 		// A helper that refused to start exits; its end and its log

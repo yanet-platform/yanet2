@@ -7,51 +7,45 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 )
 
-// TestRestart_WithoutRelease_ReclaimsSupersededAgents verifies that
+// Test_Restart_WithoutRelease_ReclaimsSupersededAgents verifies that
 // republishing without releasing never leaks an agent arena per restart.
 //
-// Construction also takes a reference for the module's creator, and a
-// crashed creator never drops it. An earlier design mirrored that reference
-// into the agent's live-module count, so it never returned to zero and the
-// agent reclaimer withheld cleanup forever. Each round here republishes the
-// same module name and abandons the returned handle without releasing it,
-// then requires the previous generation to already be gone.
-func TestRestart_WithoutRelease_ReclaimsSupersededAgents(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 16),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"decap"},
-		DevicesToLoad: []string{"plain"},
+// Each round republishes the same module name and abandons the owner's
+// handle, modeling a control plane that crashed before cleanup. Once the
+// published generation no longer references the previous attachment, its
+// arena must be reclaimed despite the abandoned handle.
+func Test_Restart_WithoutRelease_ReclaimsSupersededAgents(t *testing.T) {
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(datasize.MB * 16),
+		DPMemory:    uint64(datasize.MB * 4),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     []string{"decap"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
+	instance := harness.Instance()
 	const agentName = "decap-restart"
 	const moduleName = "decap0"
 
 	var baselineFreeBytes uint64
 	for round := range 6 {
-		agent, err := shm.AgentAttach(agentName, 0, datasize.MB*1)
+		owner, err := agent.Attach(instance, agentName, uint64(datasize.MB))
 		require.NoErrorf(t, err, "round %d: attach failed", round)
 
-		// The returned handle is deliberately dropped rather than released,
-		// modeling a creator that crashed before it could drop its own
-		// reference.
-		_, err = newBackend(t, h, agent).Update(
+		// Abandoning the owner's handle models a crash before cleanup.
+		_, err = newBackend(t, harness, owner).Update(
 			moduleName,
 			decap.PrefixSets{Prefixes6: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}},
 		)
 		require.NoErrorf(t, err, "round %d: publish failed", round)
 
-		instances := restartTestAgentInstances(t, shm, agentName)
+		instances := agentInstances(t, instance, agentName)
 		require.Lenf(
 			t, instances, 1,
 			"round %d: %d superseded generation(s) were not reclaimed",
@@ -70,14 +64,14 @@ func TestRestart_WithoutRelease_ReclaimsSupersededAgents(t *testing.T) {
 	}
 }
 
-// restartTestAgentInstances returns the live generation list reported for
-// the named agent: one entry per not-yet-reclaimed superseded generation.
-func restartTestAgentInstances(
-	t *testing.T, shm *ffi.SharedMemory, name string,
-) []ffi.AgentInstanceInfo {
+// agentInstances returns the named agent's current attachment and any
+// superseded attachments whose arenas have not yet been reclaimed.
+func agentInstances(
+	t *testing.T, instance *zone.Instance, name string,
+) []zone.AgentInstance {
 	t.Helper()
 
-	for _, agentInfo := range shm.DPConfig(0).Agents() {
+	for _, agentInfo := range instance.Agents() {
 		if agentInfo.Name == name {
 			return agentInfo.Instances
 		}

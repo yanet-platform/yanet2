@@ -17,9 +17,11 @@ const StorageFD = 3
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
-	Workers  int
-	CPMemory uint64
-	DPMemory uint64
+	// PacketRecircLimit bounds redirects; zero keeps the dataplane default.
+	PacketRecircLimit uint16
+	Workers           int
+	CPMemory          uint64
+	DPMemory          uint64
 	// Devices names the dataplane's devices, in index order.
 	Devices []string
 	// Modules, DeviceTypes and ObjectTypes are the types the dataplane

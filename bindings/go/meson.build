@@ -82,9 +82,6 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'modules/decap/tests/functional': {
-    'libraries': [lib_config_cp],
-  },
   'modules/l3b/internal/testutils': {
     'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp, lib_filter_compiler],
   },
