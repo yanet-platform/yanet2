@@ -8,6 +8,7 @@ package dataplane
 import "C"
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -44,9 +45,8 @@ type Packet C.struct_packet
 // in a buffer rounded up to the alignment of the mbuf: an over-read past a
 // segment's bytes is detectable by AddressSanitizer once past that rounding.
 // parse_packet is run on the assembled head mbuf.
-// Returns an error if segments is empty, the total payload is zero, the first
-// segment does not fit the buffer an mbuf can hold, or the underlying C call
-// fails.
+// Returns an error if segments is empty, the total payload is zero or exceeds
+// 65535 bytes, the first segment does not fit its mbuf buffer, or the C call fails.
 func NewPacketFromSegments(segments [][]byte) (*Packet, error) {
 	return newPacketFromSegments(segments, 0, false)
 }
@@ -80,6 +80,9 @@ func newPacketFromSegments(
 	// Concatenate all segments into one contiguous payload buffer.
 	total := 0
 	for idx := range segments {
+		if len(segments[idx]) > math.MaxUint16-total {
+			return nil, fmt.Errorf("failed to create segmented packet: payload exceeds %d bytes", math.MaxUint16)
+		}
 		total += len(segments[idx])
 	}
 	if total == 0 {

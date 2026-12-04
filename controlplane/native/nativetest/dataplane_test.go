@@ -409,6 +409,8 @@ func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
 	invalidFrame := udpFrame(t)
 	invalidFrame[14] = 0x44
 	invalid := [][]byte{invalidFrame[:headLength], invalidFrame[headLength:]}
+	oversized := make([]byte, 1<<16+len(frame)-headLength)
+	copy(oversized, frame[headLength:])
 	cases := []struct {
 		name    string
 		packets [][][]byte
@@ -419,6 +421,7 @@ func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
 		{name: "valid prefix then empty segment list", packets: [][][]byte{valid, valid, nil}},
 		{name: "zero total payload", packets: [][][]byte{{{}, {}}}},
 		{name: "valid prefix then zero total payload", packets: [][][]byte{valid, valid, {{}, {}}}},
+		{name: "valid prefix then oversized segment", packets: [][][]byte{valid, {frame[:headLength], oversized}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -443,6 +443,14 @@ func Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLen
 		build func() (*Packet, error)
 	}{
 		{
+			name: "oversized segment with a parseable prefix",
+			build: func() (*Packet, error) {
+				frame := ipv6FragmentFrame(6, false, 1, make([]byte, 8))
+				frame = append(frame, make([]byte, math.MaxUint16+1)...)
+				return NewPacketFromSegmentsWithTailroom([][]byte{frame}, 1)
+			},
+		},
+		{
 			name: "a first segment as wide as the length field",
 			build: func() (*Packet, error) {
 				return NewPacketFromSegments(
