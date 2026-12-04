@@ -12,8 +12,9 @@
 // its ruleset and classifies synthetic packets through the packet getters
 // and the library lookup core. One more scenario pins the unwind of a
 // failed attribute commit, the region scenario checks the combined regions
-// against the network sets covering every cell, and one more refuses every
-// allocation of a compile in turn.
+// against the network sets covering every cell, one more refuses every
+// allocation of a compile in turn, and the lookup through a key getter
+// reads the addresses straight out of the packets.
 
 #include "lib/classify/compiler/net6.h"
 #include "lib/classify/classify.h"
@@ -72,6 +73,18 @@ test_get_net6_src_batch(
 		);
 		memcpy(addrs + idx * NET6_LEN, ipv6_hdr->src_addr, NET6_LEN);
 	}
+}
+
+// The destination address of the packet at an index, straight out of
+// its network header: the key getter of a batch held as packets.
+static const uint8_t *
+test_net6_dst_at(const void *keys, uint32_t idx) {
+	const struct packet *packet = ((const struct packet *const *)keys)[idx];
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
+		mbuf, struct rte_ipv6_hdr *, packet->network_header.offset
+	);
+	return ipv6_hdr->dst_addr;
 }
 
 // The test rule: the network pair of the classified scenarios, the
@@ -363,6 +376,73 @@ run_scenario(scenario_func scenario, void *memory) {
 	scenario(&mctx, memory);
 
 	memory_context_fini(&mctx);
+}
+
+// Verifies that a batch classified through a key getter yields the
+// classes of the address array, the high half alone resolving one
+// address and a marked row resolving another through the low half.
+static void
+run_lookup_by_getter_test(struct memory_context *mctx, void *memory) {
+	(void)memory;
+
+	const uint8_t src[NET6_LEN] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 9};
+	const uint8_t dsts[][NET6_LEN] = {
+		{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5},
+		{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1},
+		{0x20, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+	};
+	const uint32_t count = sizeof(dsts) / sizeof(dsts[0]);
+
+	const uint8_t net_addr[NET6_LEN] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1};
+	struct net6 nets[] = {
+		net6_halves(net_addr, 8, 4),
+		net6_halves(net_addr, 4, 0),
+	};
+	struct test_rule rules[] = {
+		rule_dst(&nets[0], 1),
+		rule_dst(&nets[1], 1),
+	};
+	const struct classifier_rule *rule_ptrs[] = {
+		&rules[0].rule, &rules[1].rule
+	};
+	struct test_filter_net6_dst flt;
+	test_filter_net6_dst_compile(mctx, rule_ptrs, 2, &flt);
+
+	struct packet packets[sizeof(dsts) / sizeof(dsts[0])] = {0};
+	struct packet *packet_ptrs[sizeof(packets) / sizeof(packets[0])];
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		assert(fill_packet_net6(
+			       &packets[idx],
+			       src,
+			       dsts[idx],
+			       100,
+			       200,
+			       IPPROTO_UDP,
+			       0
+		       ) == 0);
+		packet_ptrs[idx] = &packets[idx];
+	}
+
+	uint8_t addrs[sizeof(dsts) / sizeof(dsts[0])][NET6_LEN];
+	uint32_t from_array[3], from_getter[3], results[3];
+	test_get_net6_dst_batch(
+		(const struct packet **)packet_ptrs, addrs[0], count
+	);
+	classify_net6_lookup(&flt.dst_attr, addrs[0], from_array, count);
+	classify_net6_lookup_by(
+		&flt.dst_attr, test_net6_dst_at, packet_ptrs, from_getter, count
+	);
+	assert(memcmp(from_array, from_getter, sizeof(from_array)) == 0);
+
+	classify_resolve(&flt.rule_map, from_getter, results, count);
+	assert(results[0] == 0);
+	assert(results[1] == 1);
+	assert(results[2] == FILTER_RULE_INVALID);
+
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		free_packet(&packets[idx]);
+	}
+	test_filter_net6_dst_free(mctx, &flt);
 }
 
 // Verifies that a mask spanning both halves matches exactly the addresses
@@ -1089,6 +1169,7 @@ main(void) {
 	void *memory = malloc(1 << 24);
 
 	run_scenario(run_mask_split_test, memory);
+	run_scenario(run_lookup_by_getter_test, memory);
 	run_scenario(run_shared_networks_test, memory);
 	run_scenario(run_nested_networks_test, memory);
 	run_scenario(run_src_dst_test, memory);
