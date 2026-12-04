@@ -7,7 +7,10 @@
 // hash address classes must join with a port attribute into the same
 // rule rows the LPM classes join into. Rules share addresses, so the
 // collection of the hashed side collapses the repeats into single
-// regions the join must resolve the same way.
+// regions the join must resolve the same way. A lookup through a key
+// getter over the whole batch of probe addresses yields the classes of
+// the array lookup for both families, with the addresses at a padded
+// layout.
 
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net4_hash.h"
@@ -115,6 +118,18 @@ static void
 host6_of(struct net6 *net6, const uint8_t *addr) {
 	memcpy(net6->addr, addr, NET6_LEN);
 	memset(net6->mask, 0xff, NET6_LEN);
+}
+
+// An address followed by padding: a layout no lookup may assume, so a
+// lookup finds every address of a batch through the key getter alone.
+struct padded_addr {
+	uint8_t bytes[NET6_LEN + 7];
+};
+
+// The key getter of a batch of padded addresses.
+static const uint8_t *
+padded_addr_at(const void *keys, uint32_t idx) {
+	return ((const struct padded_addr *)keys)[idx].bytes;
 }
 
 int
@@ -307,18 +322,40 @@ main(void) {
 		FILTER_RULE_INVALID,
 	};
 
+	// The classes of the whole probe batch, by the array lookup and by
+	// the key getter over the padded copies: equal at every index.
+	uint32_t probe4[sizeof(addrs) / sizeof(addrs[0])];
+	struct padded_addr keys4[sizeof(addrs) / sizeof(addrs[0])];
+	for (uint32_t idx = 0; idx < sizeof(addrs) / sizeof(addrs[0]); ++idx) {
+		probe4[idx] = htonl(addrs[idx]);
+		memset(&keys4[idx], 0, sizeof(keys4[idx]));
+		memcpy(keys4[idx].bytes, &probe4[idx], sizeof(probe4[idx]));
+	}
+	uint32_t lpm_nets4[sizeof(addrs) / sizeof(addrs[0])];
+	uint32_t lpm_nets4_by_getter[sizeof(addrs) / sizeof(addrs[0])];
+	classify_net4_lookup(
+		&lpm4_attr, probe4, lpm_nets4, sizeof(addrs) / sizeof(addrs[0])
+	);
+	classify_net4_lookup_by(
+		&lpm4_attr,
+		padded_addr_at,
+		keys4,
+		lpm_nets4_by_getter,
+		sizeof(addrs) / sizeof(addrs[0])
+	);
+	assert(memcmp(lpm_nets4, lpm_nets4_by_getter, sizeof(lpm_nets4)) == 0);
+
 	for (uint32_t addr_idx = 0; addr_idx < sizeof(addrs) / sizeof(addrs[0]);
 	     ++addr_idx) {
 		for (uint32_t port_idx = 0;
 		     port_idx < sizeof(ports) / sizeof(ports[0]);
 		     ++port_idx) {
-			const uint32_t addr = htonl(addrs[addr_idx]);
 			uint32_t port_class = vline_get(
 				(struct vline *)&port_attr.line, ports[port_idx]
 			);
+			const uint32_t addr = htonl(addrs[addr_idx]);
+			uint32_t lpm_net = lpm_nets4[addr_idx];
 
-			uint32_t lpm_net;
-			classify_net4_lookup(&lpm4_attr, &addr, &lpm_net, 1);
 			uint32_t lpm_rule;
 			classify_rule_table_lookup(
 				&lpm4_rules, &lpm_net, &port_class, &lpm_rule, 1
@@ -390,6 +427,33 @@ main(void) {
 		{0x2a, 0x0d, 0x11, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
 		}, // miss
 	};
+	// The same over the IPv6 probe batch.
+	struct padded_addr
+		keys6[sizeof(addrs6_probe) / sizeof(addrs6_probe[0])];
+	for (uint32_t idx = 0;
+	     idx < sizeof(addrs6_probe) / sizeof(addrs6_probe[0]);
+	     ++idx) {
+		memset(&keys6[idx], 0, sizeof(keys6[idx]));
+		memcpy(keys6[idx].bytes, addrs6_probe[idx], NET6_LEN);
+	}
+	uint32_t lpm_nets6[sizeof(addrs6_probe) / sizeof(addrs6_probe[0])];
+	uint32_t lpm_nets6_by_getter
+		[sizeof(addrs6_probe) / sizeof(addrs6_probe[0])];
+	classify_net6_lookup(
+		&lpm6_attr,
+		addrs6_probe[0],
+		lpm_nets6,
+		sizeof(addrs6_probe) / sizeof(addrs6_probe[0])
+	);
+	classify_net6_lookup_by(
+		&lpm6_attr,
+		padded_addr_at,
+		keys6,
+		lpm_nets6_by_getter,
+		sizeof(addrs6_probe) / sizeof(addrs6_probe[0])
+	);
+	assert(memcmp(lpm_nets6, lpm_nets6_by_getter, sizeof(lpm_nets6)) == 0);
+
 	for (uint32_t addr_idx = 0;
 	     addr_idx < sizeof(addrs6_probe) / sizeof(addrs6_probe[0]);
 	     ++addr_idx) {
@@ -400,10 +464,8 @@ main(void) {
 				(struct vline *)&port_attr.line, ports[port_idx]
 			);
 
-			uint32_t lpm_net;
-			classify_net6_lookup(
-				&lpm6_attr, addrs6_probe[addr_idx], &lpm_net, 1
-			);
+			uint32_t lpm_net = lpm_nets6[addr_idx];
+
 			uint32_t lpm_rule;
 			classify_rule_table_lookup(
 				&lpm6_rules, &lpm_net, &port_class, &lpm_rule, 1
