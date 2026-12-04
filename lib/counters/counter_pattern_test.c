@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -6,73 +7,36 @@
 #include "lib/logging/log.h"
 
 static int
-expect_kind(const char *pattern, enum counter_pattern_kind want) {
-	struct counter_pattern compiled;
-	char err[256] = {0};
-
-	TEST_ASSERT(
-		counter_pattern_compile(&compiled, pattern, err, sizeof(err)),
-		"pattern '%s' did not compile: %s",
-		pattern,
-		err
-	);
-
-	enum counter_pattern_kind got = compiled.kind;
-	counter_pattern_free(&compiled);
-
-	TEST_ASSERT_EQUAL(
-		got, want, "pattern '%s' reduced to wrong kind", pattern
-	);
-
-	return TEST_SUCCESS;
-}
-
-static int
 expect_match(const char *pattern, const char *name, bool want) {
-	struct counter_pattern compiled;
+	struct counter_pattern_set compiled;
 	char err[256] = {0};
 
 	TEST_ASSERT(
-		counter_pattern_compile(&compiled, pattern, err, sizeof(err)),
+		counter_pattern_set_compile(
+			&compiled, &pattern, 1, err, sizeof(err)
+		) == COUNTER_PATTERN_OK,
 		"pattern '%s' did not compile: %s",
 		pattern,
 		err
 	);
 
-	bool got = counter_pattern_match(&compiled, name);
-	counter_pattern_free(&compiled);
+	bool got = counter_pattern_set_match(&compiled, name);
+	counter_pattern_set_free(&compiled);
 
 	TEST_ASSERT_EQUAL(
-		got, want, "pattern '%s' vs name '%s'", pattern, name
+		got,
+		want,
+		"pattern '%s' vs name '%.*s'",
+		pattern,
+		COUNTER_NAME_LEN,
+		name
 	);
 
 	return TEST_SUCCESS;
 }
 
 static int
-test_fast_path_kinds() {
-	TEST_ASSERT_SUCCESS(
-		expect_kind("acl_no_match", COUNTER_PATTERN_EXACT), "exact"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_kind("rule 7", COUNTER_PATTERN_EXACT),
-		"exact with a space"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_kind("acl_.*", COUNTER_PATTERN_PREFIX), "prefix"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_kind(".*_drop", COUNTER_PATTERN_SUFFIX), "suffix"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_kind(".*", COUNTER_PATTERN_ANY), "catch-all"
-	);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_fast_path_matching() {
+test_glob_matching() {
 	TEST_ASSERT_SUCCESS(
 		expect_match("acl_no_match", "acl_no_match", true), "exact hit"
 	);
@@ -81,137 +45,94 @@ test_fast_path_matching() {
 		"exact must not match a longer name"
 	);
 	TEST_ASSERT_SUCCESS(
-		expect_match("acl_.*", "acl_sync_sent", true), "prefix hit"
+		expect_match("acl_*", "acl_sync_sent", true), "prefix hit"
 	);
-	TEST_ASSERT_SUCCESS(expect_match("acl_.*", "rx", false), "prefix miss");
+	TEST_ASSERT_SUCCESS(expect_match("acl_*", "rx", false), "prefix miss");
 	TEST_ASSERT_SUCCESS(
-		expect_match(".*_drop", "input_drop", true), "suffix hit"
+		expect_match("*_drop", "input_drop", true), "suffix hit"
 	);
 	TEST_ASSERT_SUCCESS(
-		expect_match(".*_drop", "drop_input", false),
+		expect_match("*_drop", "drop_input", false),
 		"suffix must not match the literal elsewhere"
 	);
 	TEST_ASSERT_SUCCESS(
-		expect_match(".*_drop", "drop", false),
+		expect_match("*_drop", "drop", false),
 		"suffix must not match a name shorter than the literal"
 	);
-	TEST_ASSERT_SUCCESS(expect_match(".*", "anything", true), "catch-all");
+	TEST_ASSERT_SUCCESS(expect_match("*", "anything", true), "catch-all");
 
 	return TEST_SUCCESS;
 }
 
+// Verifies that the byte bound is inclusive and a rejected set owns nothing.
 static int
-test_engine_pattern_count_is_capped() {
-	const char *engines[COUNTER_PATTERN_MAX_ENGINE + 1];
-	for (size_t idx = 0; idx < COUNTER_PATTERN_MAX_ENGINE + 1; ++idx) {
-		engines[idx] = "[a-z]+_drop";
-	}
-
+test_pattern_length_bound() {
+	char text[COUNTER_PATTERN_MAX + 2];
+	memset(text, 'a', sizeof(text) - 1);
+	text[sizeof(text) - 1] = '\0';
+	const char *patterns[] = {text};
 	struct counter_pattern_set set;
-	char err[256] = {0};
-
-	TEST_ASSERT(
+	char error[256] = {0};
+	TEST_ASSERT_EQUAL(
 		counter_pattern_set_compile(
-			&set,
-			engines,
-			COUNTER_PATTERN_MAX_ENGINE + 1,
-			err,
-			sizeof(err)
-		) == COUNTER_PATTERN_REJECTED,
-		"an over-long engine list was accepted"
+			&set, patterns, 1, error, sizeof(error)
+		),
+		COUNTER_PATTERN_REJECTED,
+		"overlong pattern was accepted"
 	);
-	TEST_ASSERT_STR_CONTAINS(
-		err, "regex engine", "error should cite the engine limit"
-	);
-	TEST_ASSERT_NULL(
-		set.patterns, "a rejected list must leave nothing allocated"
-	);
-
-	TEST_ASSERT(
+	TEST_ASSERT_NULL(set.patterns, "rejected set retained patterns");
+	text[COUNTER_PATTERN_MAX] = '\0';
+	TEST_ASSERT_EQUAL(
 		counter_pattern_set_compile(
-			&set,
-			engines,
-			COUNTER_PATTERN_MAX_ENGINE,
-			err,
-			sizeof(err)
-		) == COUNTER_PATTERN_OK,
-		"a list at the limit was rejected: %s",
-		err
+			&set, patterns, 1, error, sizeof(error)
+		),
+		COUNTER_PATTERN_OK,
+		"pattern at the limit was rejected: %s",
+		error
 	);
 	counter_pattern_set_free(&set);
-
-	const char *exact[COUNTER_PATTERN_MAX_ENGINE * 4];
-	char names[COUNTER_PATTERN_MAX_ENGINE * 4][16];
-	for (size_t idx = 0; idx < COUNTER_PATTERN_MAX_ENGINE * 4; ++idx) {
-		snprintf(names[idx], sizeof(names[idx]), "rule_%zu", idx);
-		exact[idx] = names[idx];
-	}
-
-	TEST_ASSERT(
-		counter_pattern_set_compile(
-			&set,
-			exact,
-			COUNTER_PATTERN_MAX_ENGINE * 4,
-			err,
-			sizeof(err)
-		) == COUNTER_PATTERN_OK,
-		"a long exact-name list was rejected: %s",
-		err
-	);
-	TEST_ASSERT(
-		counter_pattern_set_match(&set, "rule_200"),
-		"a long exact-name list must still match"
-	);
-	counter_pattern_set_free(&set);
-
 	return TEST_SUCCESS;
 }
 
+// Verifies that libc globs match and nonterminated names are read within
+// bounds.
 static int
-test_overlong_pattern_is_rejected() {
-	size_t len = COUNTER_PATTERN_MAX + 64;
-	char *pattern = malloc(len + 4);
-	TEST_ASSERT_NOT_NULL(pattern, "malloc failed");
-
-	memset(pattern, 'a', len);
-	memcpy(pattern + len, "|.*", 4);
-
-	struct counter_pattern compiled;
-	char err[256] = {0};
-	bool accepted =
-		counter_pattern_compile(&compiled, pattern, err, sizeof(err));
-	if (accepted) {
-		counter_pattern_free(&compiled);
+test_libc_globs() {
+	struct {
+		const char *pattern;
+		const char *name;
+		bool matched;
+	} cases[] = {
+		{"?", "x", true},
+		{"[a-c]x", "bx", true},
+		{"[!a]", "b", true},
+		{"[[:digit:]]", "5", true},
+		{"[", "[", true},
+		{"[", "x", false},
+		{"[/]", "/", false},
+		{"*", "a/b", false},
+		{"a/*", "a/b", true},
+		{"*", ".hidden", true},
+		{"rx\\*", "rx*", true},
+		{"rx*rx", "rx", false},
+	};
+	int result = TEST_SUCCESS;
+	for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+		if (expect_match(
+			    cases[idx].pattern,
+			    cases[idx].name,
+			    cases[idx].matched
+		    ) != TEST_SUCCESS) {
+			result = TEST_FAILED;
+			break;
+		}
 	}
-	free(pattern);
-
-	TEST_ASSERT(!accepted, "overlong pattern was accepted");
-	TEST_ASSERT_STR_CONTAINS(
-		err, "longer than", "rejection should cite the length limit"
+	TEST_ASSERT_SUCCESS(result, "libc glob contract");
+	char bounded[COUNTER_NAME_LEN];
+	memset(bounded, 'x', sizeof(bounded));
+	TEST_ASSERT_SUCCESS(
+		expect_match("*", bounded, true), "bounded nonterminated name"
 	);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_pattern_at_the_limit_compiles() {
-	char *pattern = malloc(COUNTER_PATTERN_MAX + 1);
-	TEST_ASSERT_NOT_NULL(pattern, "malloc failed");
-
-	memset(pattern, 'a', COUNTER_PATTERN_MAX);
-	pattern[COUNTER_PATTERN_MAX] = '\0';
-
-	struct counter_pattern compiled;
-	char err[256] = {0};
-	bool accepted =
-		counter_pattern_compile(&compiled, pattern, err, sizeof(err));
-	if (accepted) {
-		counter_pattern_free(&compiled);
-	}
-	free(pattern);
-
-	TEST_ASSERT(accepted, "pattern at the limit was rejected");
-
 	return TEST_SUCCESS;
 }
 
@@ -219,7 +140,7 @@ static int
 test_pattern_set() {
 	struct counter_pattern_set set;
 	char err[256] = {0};
-	const char *patterns[] = {"acl_.*", "rule 7"};
+	const char *patterns[] = {"acl_*", "rule 7"};
 
 	TEST_ASSERT(
 		counter_pattern_set_compile(
@@ -264,7 +185,7 @@ test_pattern_set_partial_failure() {
 	memset(toolong, 'a', sizeof(toolong) - 1);
 	toolong[sizeof(toolong) - 1] = '\0';
 
-	const char *patterns[] = {"acl_.*", toolong};
+	const char *patterns[] = {"*", toolong};
 
 	struct counter_pattern_set set;
 	char err[256] = {0};
@@ -282,123 +203,23 @@ test_pattern_set_partial_failure() {
 		set.patterns, "a failed compile must leave nothing allocated"
 	);
 
-	return TEST_SUCCESS;
-}
-
-static int
-test_engine_matching() {
-	TEST_ASSERT_SUCCESS(
-		expect_kind(
-			"acl_action_(check_pass|check_miss)",
-			COUNTER_PATTERN_ENGINE
+	patterns[1] = NULL;
+	TEST_ASSERT_EQUAL(
+		counter_pattern_set_compile(
+			&set, patterns, 2, err, sizeof(err)
 		),
-		"alternation needs the engine"
+		COUNTER_PATTERN_REJECTED,
+		"NULL pattern was accepted"
 	);
-	TEST_ASSERT_SUCCESS(
-		expect_kind("[a-z]+_drop", COUNTER_PATTERN_ENGINE),
-		"character class needs the engine"
-	);
-
-	TEST_ASSERT_SUCCESS(
-		expect_match(
-			"acl_action_(check_pass|check_miss)",
-			"acl_action_check_pass",
-			true
+	TEST_ASSERT_NULL(set.patterns, "a NULL pattern must release the set");
+	TEST_ASSERT_EQUAL(
+		counter_pattern_set_compile(
+			&set, NULL, SIZE_MAX, err, sizeof(err)
 		),
-		"alternation hit"
+		COUNTER_PATTERN_REJECTED,
+		"NULL array must be rejected before attempting allocation"
 	);
-	TEST_ASSERT_SUCCESS(
-		expect_match(
-			"acl_action_(check_pass|check_miss)",
-			"acl_action_invalid",
-			false
-		),
-		"alternation miss"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("rule [0-9]+", "rule 42", true), "class hit"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("rule [0-9]+", "rule x", false), "class miss"
-	);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_engine_anchoring() {
-	TEST_ASSERT_SUCCESS(
-		expect_match("web|db", "web", true), "alternation hit"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("web|db", "web_extra", false),
-		"anchors must bind the whole alternation, not one branch"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("web|db", "prefix_db", false),
-		"anchors must bind the trailing branch too"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("(?m)web", "other\nweb", false),
-		"a multiline flag must not turn the anchors into line anchors"
-	);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_unterminated_verbose_comment_is_rejected() {
-	struct counter_pattern compiled;
-	char err[256] = {0};
-
-	bool accepted = counter_pattern_compile(
-		&compiled, "(?x)rx # counter", err, sizeof(err)
-	);
-	if (accepted) {
-		counter_pattern_free(&compiled);
-	}
-
-	TEST_ASSERT(!accepted, "an unterminated comment was accepted");
-	TEST_ASSERT(err[0] != '\0', "rejection did not explain itself");
-
-	TEST_ASSERT_SUCCESS(
-		expect_match("(?x)prefix_ rx", "prefix_rx", true),
-		"verbose mode must still ignore whitespace"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("(?x)rx # counter\n|tx", "tx", true),
-		"a comment the pattern terminates itself must work"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("(?x)rx # counter\n", "rx_extra", false),
-		"the end anchor must survive a terminated comment"
-	);
-
-	TEST_ASSERT_SUCCESS(
-		expect_match("(a|b)#c", "a#c", true), "a literal hash matches"
-	);
-	TEST_ASSERT_SUCCESS(
-		expect_match("(a|b)#c", "a#c_extra", false),
-		"a literal hash must not lose the end anchor"
-	);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_invalid_syntax_is_rejected() {
-	struct counter_pattern compiled;
-	char err[256] = {0};
-
-	bool accepted = counter_pattern_compile(
-		&compiled, "acl_(unclosed", err, sizeof(err)
-	);
-	if (accepted) {
-		counter_pattern_free(&compiled);
-	}
-
-	TEST_ASSERT(!accepted, "unbalanced group was accepted");
-	TEST_ASSERT(err[0] != '\0', "rejection did not explain itself");
+	TEST_ASSERT_NULL(set.patterns, "a NULL array must release the set");
 
 	return TEST_SUCCESS;
 }
@@ -414,22 +235,12 @@ main() {
 		const char *name;
 		int (*run)();
 	} tests[] = {
-		{"fast_path_kinds", test_fast_path_kinds},
-		{"fast_path_matching", test_fast_path_matching},
-		{"engine_pattern_count_is_capped",
-		 test_engine_pattern_count_is_capped},
-		{"overlong_pattern_is_rejected",
-		 test_overlong_pattern_is_rejected},
+		{"glob_matching", test_glob_matching},
+		{"pattern_length_bound", test_pattern_length_bound},
+		{"libc_globs", test_libc_globs},
 		{"pattern_set", test_pattern_set},
 		{"pattern_set_partial_failure", test_pattern_set_partial_failure
 		},
-		{"pattern_at_the_limit_compiles",
-		 test_pattern_at_the_limit_compiles},
-		{"engine_matching", test_engine_matching},
-		{"engine_anchoring", test_engine_anchoring},
-		{"unterminated_verbose_comment_is_rejected",
-		 test_unterminated_verbose_comment_is_rejected},
-		{"invalid_syntax_is_rejected", test_invalid_syntax_is_rejected},
 	};
 
 	for (size_t idx = 0; idx < sizeof(tests) / sizeof(tests[0]); ++idx) {

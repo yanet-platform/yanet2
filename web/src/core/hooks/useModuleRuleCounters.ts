@@ -65,7 +65,7 @@ export const useModuleRuleCounters = <T extends { id: string }>(
                     { key: 'module_name', value: configName },
                     { key: 'kind', value: 'module' },
                 ],
-                query: counterNames,
+                query: counterNames.map((name) => name.replace(/[\\*?\[\]]/g, '\\$&')),
             });
             const grouped = groupCounterGroupsByTagsAndName(response.groups, [], 0);
             for (const counterName of counterNames) {
