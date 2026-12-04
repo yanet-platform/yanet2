@@ -835,11 +835,12 @@ struct Tracked {
 // drop.
 unsafe impl ShmLayout for Tracked {}
 
-/// A worker's own state of the tracking module, a view nested in its view.
+/// Generic worker state nested in a view, with opening bounds inferred by the
+/// derive.
 #[derive(Open)]
-struct Own<'cx> {
-    seen: &'cx mut u64,
-    values: &'cx mut [u64],
+struct Own<'cx, T> {
+    seen: &'cx mut T,
+    values: &'cx mut [T],
 }
 
 /// The view of the tracking module: a copied step, its counter, its own
@@ -849,7 +850,7 @@ struct Own<'cx> {
 struct Tracking<'cx> {
     step: u64,
     hits: BoundCounter<'cx>,
-    own: Own<'cx>,
+    own: Own<'cx, u64>,
     #[object(Budgets)]
     active: &'cx mut u64,
     #[object(Budgets)]
