@@ -48,14 +48,53 @@ classify_attr_net6_free(
 }
 
 /*
- * Resolves the class of every address of a batch through the two half
- * longest prefix matches.
+ * Resolves the class of one address through the two half longest prefix
+ * matches.
  *
- * The addresses are whole IPv6 addresses, one per packet. An address
- * resolves through the high half alone unless its region row carries a
- * low half distinction, in which case the low half resolves the row of
- * the join table behind the mark.
+ * An address resolves through the high half alone unless its region row
+ * carries a low half distinction, in which case the low half resolves the
+ * row of the join table behind the mark.
  */
+static inline uint32_t
+classify_net6_lookup_addr(
+	const struct classify_attr_net6 *attr, const uint8_t *addr
+) {
+	uint32_t hi = lpm8_lookup(&attr->hi, addr);
+	if (!(hi & FILTER_NET6_ROW_MARK)) {
+		return hi;
+	}
+	uint32_t lo = lpm8_lookup(&attr->lo, addr + 8);
+	return *value_table_get_ptr(
+		&attr->comb, hi & ~FILTER_NET6_ROW_MARK, lo
+	);
+}
+
+// The key getter of whole IPv6 addresses laid out one after another.
+static inline const uint8_t *
+classify_net6_addr_at(const void *keys, uint32_t idx) {
+	return (const uint8_t *)keys + idx * NET6_LEN;
+}
+
+/*
+ * Resolves the class of every address of a batch, each address read
+ * through the key getter, as the single lookup does.
+ */
+static inline void
+classify_net6_lookup_by(
+	const struct classify_attr_net6 *attr,
+	classify_key_get get_key,
+	const void *keys,
+	uint32_t *results,
+	uint32_t count
+) {
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		results[idx] =
+			classify_net6_lookup_addr(attr, get_key(keys, idx));
+	}
+}
+
+// Resolves the class of every address of a batch held as whole IPv6
+// addresses, one after another.
 static inline void
 classify_net6_lookup(
 	const struct classify_attr_net6 *attr,
@@ -63,16 +102,7 @@ classify_net6_lookup(
 	uint32_t *results,
 	uint32_t count
 ) {
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		const uint8_t *addr = addrs + idx * NET6_LEN;
-		uint32_t hi = lpm8_lookup(&attr->hi, addr);
-		if (!(hi & FILTER_NET6_ROW_MARK)) {
-			results[idx] = hi;
-			continue;
-		}
-		uint32_t lo = lpm8_lookup(&attr->lo, addr + 8);
-		results[idx] = *value_table_get_ptr(
-			&attr->comb, hi & ~FILTER_NET6_ROW_MARK, lo
-		);
-	}
+	classify_net6_lookup_by(
+		attr, classify_net6_addr_at, addrs, results, count
+	);
 }
