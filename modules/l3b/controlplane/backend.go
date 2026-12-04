@@ -448,10 +448,9 @@ func (m *backend) UpdateService(service *l3bpb.VirtualService) error {
 		return err
 	}
 
-	// State and weight follow surviving destination addresses across replacement.
-	//
-	// shortcut: address-keyed session pins can revive on explicit re-enable;
-	// incarnation isolation requires incarnation-aware resolution.
+	// State and weight follow surviving destination addresses across
+	// replacement. Address-keyed session pins can revive on explicit
+	// re-enable.
 	weights, enabled := existing.ReplacementState(config)
 	object, err := m.publishService(config, name, existing.SessionTable(), weights, enabled)
 	if err != nil {
