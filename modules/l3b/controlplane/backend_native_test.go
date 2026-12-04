@@ -9,6 +9,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
 
 // Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion exercises a
@@ -55,4 +56,30 @@ func Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion(t *testing.
 	require.NoError(t, cpconfig.FreeBlackhole(module))
 	require.NoError(t, backend.CreateService(request))
 	require.NoError(t, backend.DeleteService("svc"))
+}
+
+// Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion pins the
+// deletion-window guard on the table itself: the backend's AlreadyExists
+// check hides this path today, but the shared-memory operations must not
+// hand out a second table while the previous deletion is midway.
+func Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion(t *testing.T) {
+	_, owner, dataplane := newTestBackendFixture(t)
+	ops := controlplane.NewSharedMemoryOps(owner.Agent, cpconfig.WithDelivery(dataplane.Deliver))
+	backend := controlplane.NewBackendWithSharedMemory(ops)
+	request := serviceWithRealServer("svc")
+	require.NoError(t, backend.CreateService(request))
+	module, err := cpconfig.NewBlackhole(owner.Agent, "table-holder")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "l3b_session_table", "svc")
+	require.NoError(t, err)
+	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, options...))
+	require.Equal(t, codes.FailedPrecondition, status.Code(backend.DeleteService("svc")))
+	_, err = ops.CreateSessionTable("svc", 1, 16)
+	require.ErrorContains(t, err, "incomplete deletion")
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "table-holder", options...))
+	require.NoError(t, backend.DeleteService("svc"))
+	table, err := ops.CreateSessionTable("svc", 1, 16)
+	require.NoError(t, err)
+	require.NoError(t, table.Free())
 }
