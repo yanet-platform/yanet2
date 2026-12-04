@@ -66,7 +66,10 @@
 //! share, such as a flow table, is a [`PerWorkerSlice`] field: a region of
 //! values per worker, each its own block, built from one value repeated over a
 //! length chosen at build time, which the handler opens in place through the
-//! [`WorkerSlice`] handle its prepare step keeps.
+//! [`WorkerSlice`] handle its prepare step keeps. State too large for one
+//! block, such as a session table, is a [`PerWorkerChunks`] field: chunks of
+//! values per worker, each its own block, which the handler opens through the
+//! [`WorkerChunks`] handle to a [`ChunksMut`] addressing them by one index.
 //!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
@@ -151,19 +154,21 @@ pub use yanet_sys::{
         lpm::{Lpm4, Lpm6, LpmKey},
     },
     dp::{
-        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout, CounterRef, Cx,
-        Device, DeviceRef, Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink,
-        ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView, ParseError, PerWorker,
-        PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter, TaggedCounters, TaggedCountersRef,
-        Traffic, TunnelError, Verdict, WorkerSlice, WorkerSlot,
+        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, ChunksMut, CommitCx, Counter, CounterLayout,
+        CounterRef, Cx, Device, DeviceRef, Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig,
+        ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView,
+        ParseError, PerWorker, PerWorkerChunks, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss,
+        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice,
+        WorkerSlot,
     },
 };
 
 /// Everything a module crate usually imports.
 pub mod prelude {
     pub use crate::{
-        Batch, BoundCounter, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker, PerWorkerSlice,
-        PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
+        PerWorkerChunks, PerWorkerSlice, PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerChunks,
+        WorkerSlice, WorkerSlot,
     };
 }
 

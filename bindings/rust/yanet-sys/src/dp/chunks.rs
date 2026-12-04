@@ -1,0 +1,497 @@
+//! Per-worker state of many blocks: chunks of values per worker, each a block
+//! of its own, opened together in a call.
+
+use core::marker::PhantomData;
+
+use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
+
+use crate::dp::{
+    cx::PrepareCx,
+    fields::PerWorkerSlice,
+    open::{Open, View},
+};
+
+/// `chunks` blocks of `len` values of `T` per dataplane worker, which a
+/// worker's call addresses as one run of `chunks * len` values; the control
+/// plane builds every value from one initial value, a prepare step makes the
+/// handle of its worker's chunks with [`Self::handle`], and the handler's
+/// call opens the handle to a [`ChunksMut`].
+///
+/// For per-worker state larger than the allocator's largest block, such as a
+/// session table: a [`PerWorkerSlice`] region is one block, chunks are as many
+/// as the state needs. A value never straddles two chunks, and a value keeps
+/// its address while it lives. The field holds a table of each worker's
+/// chunks, read once by the prepare step and once per access by the call. A
+/// chunk holds only plain values, as a slot does.
+///
+/// Each chunk starts on a 128-byte line and spans whole 128-byte lines of its
+/// block, so no chunk shares a cache line of up to 128 bytes with another
+/// chunk, another worker's chunk or memory outside it.
+///
+/// The table holds `workers * chunks` entries, a worker's chunks in a row,
+/// each entry the distance from itself to its chunk's block, as a
+/// [`PerWorkerSlice`]'s table does for its regions.
+///
+/// Chunks live as long as the configuration or object that holds them, as
+/// slots do.
+#[repr(C)]
+pub struct PerWorkerChunks<T> {
+    table: RelPtr<isize>,
+    workers: u64,
+    chunks: u64,
+    len: u64,
+    // What a chunk holds; the field stores the table and the counts only.
+    _element: PhantomData<fn() -> T>,
+}
+
+impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
+    /// Bytes of the block of one chunk of the given number of values, zero
+    /// when the values take no bytes, `None` when the size overflows.
+    ///
+    /// The values are rounded up to whole 128-byte lines, as a region's are.
+    #[doc(hidden)]
+    pub const fn chunk_block(len: usize) -> Option<usize> {
+        PerWorkerSlice::<T>::region_block(len)
+    }
+
+    /// Address of the first value of the chunk block at the given address:
+    /// the block's start.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn first_element(block: usize) -> usize {
+        PerWorkerSlice::<T>::first_element(block)
+    }
+
+    /// Number of chunks of each worker.
+    #[inline(always)]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks as usize
+    }
+
+    /// Number of values in each chunk.
+    #[inline(always)]
+    pub fn chunk_len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// A handle on the chunks of the prepare context's worker, for its
+    /// prepared value: the only way to them, which the handler's call opens.
+    ///
+    /// ```
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorkerChunks, Verdict, WorkerChunks};
+    /// struct Mine;
+    /// impl Module for Mine {
+    ///     const NAME: &'static str = "mine";
+    ///     type Config = PerWorkerChunks<u64>;
+    ///     type Prepared<'p> = WorkerChunks<'p, u64>;
+    ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+    ///         let (_, mut buckets, _) = cx.split();
+    ///         batch.dispatch(|packet| {
+    ///             let hash = usize::from(packet.data()[0]);
+    ///             if let Some(bucket) = hash
+    ///                 .checked_rem(buckets.len())
+    ///                 .and_then(|idx| buckets.get_mut(idx))
+    ///             {
+    ///                 *bucket += 1;
+    ///             }
+    ///             Verdict::Pass
+    ///         });
+    ///     }
+    ///     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> WorkerChunks<'p, u64> {
+    ///         cx.config().handle(cx)
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Only a prepare context makes one:
+    ///
+    /// ```compile_fail,E0277
+    /// # use yanet_sys::dp::{Cx, Module, PerWorkerChunks};
+    /// fn late<'id, M: Module<Config = PerWorkerChunks<u64>>>(cx: &Cx<'id, M>) {
+    ///     let _ = cx.config().handle(cx);
+    /// }
+    /// ```
+    #[inline(always)]
+    pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerChunks<'p, T> {
+        WorkerChunks {
+            chunks: self.chunks_of(cx.graph().root(), cx.prepare_worker()),
+            _brand: PhantomData,
+        }
+    }
+
+    /// The chunks of the worker of the given index, one of the dataplane's
+    /// workers, none when the field holds no table or its counts overflow.
+    #[inline(always)]
+    fn chunks_of(&self, root: ShmRoot, worker: u64) -> Chunks<T> {
+        debug_assert!(
+            worker < self.workers,
+            "a per-worker field without chunks for the worker"
+        );
+        let count = self.chunks as usize;
+        let chunk_len = self.len as usize;
+        let len = match self.table.offset() {
+            0 => 0,
+            _ => count.checked_mul(chunk_len).unwrap_or(0),
+        };
+        let field = core::ptr::from_ref(self).addr();
+        let row = field
+            .wrapping_add_signed(self.table.offset())
+            .wrapping_add((worker as usize).wrapping_mul(count).wrapping_mul(size_of::<isize>()));
+        Chunks {
+            root,
+            row,
+            count,
+            chunk_len,
+            len,
+            split: Split::new(chunk_len, len),
+            _element: PhantomData,
+        }
+    }
+}
+
+/// The chunks of one worker of a [`PerWorkerChunks`], made by that worker's
+/// prepare step and kept in its prepared value; the handler's call opens it to
+/// a [`ChunksMut`] with [`Cx::split`](crate::dp::Cx::split), which changes the
+/// values in place.
+///
+/// A prepare step makes and stores the handle but cannot open it, as for a
+/// [`WorkerSlice`](crate::dp::WorkerSlice):
+///
+/// ```compile_fail,E0133
+/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorkerChunks};
+/// fn early<'p, M: Module<Config = PerWorkerChunks<u64>>>(cx: &CommitCx<'p, M>) {
+///     let _ = cx.config().handle(cx).open().get_mut(0);
+/// }
+/// ```
+///
+/// Neither `Copy` nor `Clone`, as the one way to its chunks:
+///
+/// ```compile_fail,E0382
+/// # use yanet_sys::dp::WorkerChunks;
+/// fn twice(table: WorkerChunks<'_, u64>) -> [WorkerChunks<'_, u64>; 2] {
+///     [table, table]
+/// }
+/// ```
+///
+/// Moved once, it is accepted:
+///
+/// ```
+/// # use yanet_sys::dp::WorkerChunks;
+/// fn once(table: WorkerChunks<'_, u64>) -> [WorkerChunks<'_, u64>; 1] {
+///     [table]
+/// }
+/// ```
+///
+/// The handle is `Send` for `Send` values, as the prepared value travels from
+/// the assigner thread to its worker. It claims every chunk, so a prepared
+/// value of two handles lending one chunk makes the commit hook log it and
+/// panic, which aborts the dataplane.
+///
+/// It has no shared-memory layout, so it is never a configuration field,
+/// which would outlive the blocks it points into:
+///
+/// ```compile_fail,E0277
+/// # use yanet_shm::shm::ShmLayout;
+/// # use yanet_sys::dp::WorkerChunks;
+/// fn layout<T: ShmLayout>() {}
+/// layout::<WorkerChunks<'static, u64>>();
+/// ```
+pub struct WorkerChunks<'p, T> {
+    chunks: Chunks<T>,
+    // Invariant brand of the context that made the handle.
+    _brand: PhantomData<fn(&'p ()) -> &'p ()>,
+}
+
+// SAFETY: the handle is addresses and counts and touches nothing by itself;
+// only the call opens it, on the handle's worker; the values it reaches are
+// `Send`, as they move to that worker's thread.
+unsafe impl<T: Copy + ShmLayout + Send> Send for WorkerChunks<'_, T> {}
+
+// SAFETY: it claims each of its chunks, the only memory it lends, reading the
+// frozen table at the same entries on every walk.
+unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
+    type Opened<'a>
+        = ChunksMut<'a, T>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn open(&mut self) -> ChunksMut<'_, T> {
+        ChunksMut {
+            chunks: self.chunks,
+            _values: PhantomData,
+        }
+    }
+
+    fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
+        let Self { chunks, .. } = self;
+        if chunks.len == 0 {
+            return;
+        }
+        let bytes = chunks.chunk_len.saturating_mul(size_of::<T>());
+        for chunk in 0..chunks.count {
+            // SAFETY: a chunk of the handle's worker, below the field's count.
+            claim(unsafe { chunks.first(chunk) }, bytes);
+        }
+    }
+}
+
+/// The chunks of a worker opened for the handler's call: `chunks * len`
+/// values, addressed by one index, changed in place.
+///
+/// What it gives borrows it, mutably for [`Self::get_mut`], so a value is not
+/// given twice at once. It finds the chunk of a value at each access: one read
+/// of the frozen table and a multiply, or a shift when a chunk's length is a
+/// power of two.
+///
+/// A value it gives lives no longer than the view:
+///
+/// ```compile_fail,E0499
+/// # use yanet_sys::dp::ChunksMut;
+/// fn both(values: &mut ChunksMut<'_, u64>) {
+///     let first = values.get_mut(0);
+///     let second = values.get_mut(1);
+///     drop((first, second));
+/// }
+/// ```
+pub struct ChunksMut<'a, T> {
+    chunks: Chunks<T>,
+    // The worker's chunks, lent to the view for the call.
+    _values: PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: the view lends its values as `&mut [T]` would; the table it reads
+// is frozen configuration.
+unsafe impl<T: Send> Send for ChunksMut<'_, T> {}
+
+// SAFETY: as above, shared access gives shared values only.
+unsafe impl<T: Sync> Sync for ChunksMut<'_, T> {}
+
+impl<T> ChunksMut<'_, T> {
+    /// Number of values in all chunks.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.chunks.len
+    }
+
+    /// Whether the chunks hold no value.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.len == 0
+    }
+
+    /// The value at the index, `None` past the values.
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> Option<&T> {
+        let value = self.chunks.value(idx)?;
+        // SAFETY: the view's value, under its shared borrow. The handle that
+        // opened the view claimed its chunk, which the commit gave this call
+        // alone, written whole by the build and aligned for `T` (attach:
+        // per-worker, frozen, reclaim).
+        Some(unsafe { &*value })
+    }
+
+    /// The value at the index, mutably, `None` past the values.
+    #[inline(always)]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        let value = self.chunks.value(idx)?;
+        // SAFETY: as for `get`, under the view's mutable borrow, so the value
+        // is given once at a time.
+        Some(unsafe { &mut *value })
+    }
+}
+
+impl<T> View for ChunksMut<'_, T> {
+    type Prepared<'p>
+        = WorkerChunks<'p, T>
+    where
+        Self: 'p;
+}
+
+/// The addresses of a worker's chunks: its row of the table and how an index
+/// splits into a chunk and a place in it.
+struct Chunks<T> {
+    root: ShmRoot,
+    // The worker's first table entry.
+    row: usize,
+    count: usize,
+    chunk_len: usize,
+    // Values in all chunks, zero for a field of no table or of counts whose
+    // product overflows.
+    len: usize,
+    split: Split,
+    _element: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Chunks<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Chunks<T> {}
+
+impl<T> Chunks<T> {
+    /// Address of the first value of the chunk.
+    ///
+    /// # Safety
+    ///
+    /// The chunk is below the field's count, of a field with a table.
+    #[inline(always)]
+    unsafe fn first(&self, chunk: usize) -> usize {
+        let entry = self.row.wrapping_add(chunk.wrapping_mul(size_of::<isize>()));
+        // SAFETY: attach: per-worker, frozen. The table holds an entry per
+        // chunk of every worker of the dataplane, the handle's included,
+        // written whole by the build, aligned, and frozen with the
+        // configuration (caller contract for the chunk).
+        let offset = unsafe { self.root.ptr::<isize>(entry).read() };
+        let first = entry.wrapping_add_signed(offset);
+        debug_assert!(
+            size_of::<T>() == 0 || first.is_multiple_of(128),
+            "per-worker chunk off a 128-byte line"
+        );
+        first
+    }
+
+    /// Pointer to the value at the index, `None` past the values.
+    #[inline(always)]
+    fn value(&self, idx: usize) -> Option<*mut T> {
+        if idx >= self.len {
+            return None;
+        }
+        let (chunk, place) = self.split.locate(idx, self.chunk_len);
+        debug_assert!(
+            chunk < self.count && place < self.chunk_len,
+            "an index split off its chunk"
+        );
+        // SAFETY: an index below the total lies in a chunk below the count.
+        let first = unsafe { self.first(chunk) };
+        let value = self
+            .root
+            .ptr::<T>(first.wrapping_add(place.wrapping_mul(size_of::<T>())));
+        debug_assert!(value.is_aligned(), "misaligned per-worker chunk value");
+        // A value of the chunk, not at address zero (attach: per-worker).
+        Some(value)
+    }
+}
+
+/// How an index of a value splits into its chunk and its place there,
+/// chosen once for the chunks' length.
+#[derive(Clone, Copy)]
+enum Split {
+    /// A power-of-two length: the chunk is the index shifted right by the
+    /// length's bits.
+    Shift(u32),
+    /// Another length, with every index below `2^32`: the chunk is the high
+    /// word of the index times `⌈2^64 / len⌉`, which is exact for 32-bit
+    /// indices and lengths.
+    Reciprocal(u64),
+    /// Any other length: a division.
+    Divide,
+}
+
+impl Split {
+    /// The split of the indices below `total` into chunks of `len` values.
+    #[inline(always)]
+    fn new(len: usize, total: usize) -> Self {
+        if len.is_power_of_two() {
+            Self::Shift(len.trailing_zeros())
+        } else if len != 0 && (total as u64) <= 1 << 32 {
+            Self::Reciprocal((u64::MAX / len as u64).wrapping_add(1))
+        } else {
+            Self::Divide
+        }
+    }
+
+    /// The chunk and the place in it of an index below the split's total.
+    #[inline(always)]
+    fn locate(self, idx: usize, len: usize) -> (usize, usize) {
+        match self {
+            Self::Shift(bits) => (idx >> bits, idx & len.wrapping_sub(1)),
+            Self::Reciprocal(magic) => {
+                let chunk = ((u128::from(magic) * idx as u128) >> 64) as usize;
+                (chunk, idx.wrapping_sub(chunk.wrapping_mul(len)))
+            }
+            Self::Divide => (idx / len, idx % len),
+        }
+    }
+}
+
+// SAFETY: the shared field is an offset and three counts, which accept every
+// bit pattern, with no padding and no drop; the chunks live in their blocks,
+// which only the handles reach, each a worker's own chunks, used only with
+// that worker's call context, which is neither `Send` nor `Sync` and so never
+// leaves the worker's thread; the values are `Send`, as each chunk is reached
+// from its worker's thread. The table is frozen with the configuration.
+unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorkerChunks<T> {}
+
+// SAFETY: as above; the table and the chunks it names are owned by the graph,
+// and the chunks hold plain values aligned for `T` by the control plane.
+unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerChunks<T> {}
+
+// The field is four raw words, the table offset, then the worker count, the
+// chunk count and the chunk length, and its layout must stay what these
+// assertions state.
+const _: () = {
+    assert!(size_of::<PerWorkerChunks<u64>>() == 32);
+    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, workers) == size_of::<isize>());
+    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, chunks) == 2 * size_of::<isize>());
+    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, len) == 3 * size_of::<isize>());
+};
+
+#[cfg(test)]
+mod tests {
+    use super::Split;
+
+    /// Chunk lengths of every kind: powers of two, small odd and even ones,
+    /// the counts of 104- and 152-byte values in a 64 MiB block, and the
+    /// largest 32-bit ones.
+    const LENGTHS: [usize; 12] = [
+        1,
+        2,
+        3,
+        7,
+        12,
+        100,
+        1 << 20,
+        645_277,
+        441_505,
+        (1 << 31) - 1,
+        (1 << 31) + 1,
+        u32::MAX as usize,
+    ];
+
+    /// Indices below `2^32` that reach the ends of chunks and of the range.
+    fn indices(len: usize) -> impl Iterator<Item = usize> {
+        let edges = [0, 1, len - 1, len, len + 1, 2 * len - 1, 2 * len];
+        let spread = (0..4096u64).map(|step| (step * 1_048_573 + step * step * 977) as usize);
+        let top = [u32::MAX as usize - 1, u32::MAX as usize];
+        edges
+            .into_iter()
+            .chain(spread)
+            .chain(top)
+            .filter(|&idx| idx <= u32::MAX as usize)
+    }
+
+    #[test]
+    fn test_split_locate_matches_division_for_32_bit_indices() {
+        for len in LENGTHS {
+            let split = Split::new(len, 1 << 32);
+            for idx in indices(len) {
+                assert_eq!((idx / len, idx % len), split.locate(idx, len), "{idx} / {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_locate_matches_division_past_32_bit_totals() {
+        for len in [3, 100, 645_277] {
+            let split = Split::new(len, (1 << 32) + 1);
+            assert!(matches!(split, Split::Divide));
+            for idx in [0, len, u32::MAX as usize + 7, 1 << 40] {
+                assert_eq!((idx / len, idx % len), split.locate(idx, len));
+            }
+        }
+    }
+}

@@ -93,16 +93,16 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// Generates `<Name>Prepared`, which the prepare step makes and the context
 /// keeps, and what `Cx::split` opens it to. Each field is kept as its type
 /// says: a field naming the call's lifetime by what opens to it, `&'cx mut T`
-/// as the worker's slot, `&'cx mut [T]` as its region, a bound counter as the
-/// counter's handle, `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the
-/// objects a slice of links names, `&'cx T` as itself, and `Option`, an array
-/// or another view part by part; a field marked `#[object(O)]` as a handle on
-/// the linked object `O`, whose own view it opens to, or, for an `Option` of
-/// that view, as an optional handle; any other field as it is, copied at each
-/// call. A view of copied values only names the call's lifetime in a
-/// `PhantomData<&'cx ()>` field. The view lends each handle's memory once: a
-/// value two of whose handles lend one block makes the commit hook log it and
-/// panic, which aborts the dataplane.
+/// as the worker's slot, `&'cx mut [T]` as its region, `ChunksMut<'cx, T>` as
+/// the handle of its chunks, a bound counter as the counter's handle,
+/// `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the objects a slice of links
+/// names, `&'cx T` as itself, and `Option`, an array or another view part by
+/// part; a field marked `#[object(O)]` as a handle on the linked object `O`,
+/// whose own view it opens to, or, for an `Option` of that view, as an optional
+/// handle; any other field as it is, copied at each call. A view of copied
+/// values only names the call's lifetime in a `PhantomData<&'cx ()>` field. The
+/// view lends each handle's memory once: a value two of whose handles lend one
+/// block makes the commit hook log it and panic, which aborts the dataplane.
 ///
 /// ```
 /// use yanet_sdk::{
@@ -158,7 +158,7 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// A domain type of the module's own, generic or not, mixing values and
 /// worker state, is a view of its own, nested in another. The view and its
 /// prepared type need no added trait bounds on their declarations. Mutable
-/// reference and slice payloads require `Copy + ShmLayout`, inferred
+/// reference, slice and chunk payloads require `Copy + ShmLayout`, inferred
 /// recursively through `Option`, arrays and tuples. Shared references impose no
 /// `Copy` requirement on their referents. Copied fields require `Copy`. These
 /// bounds apply only to the generated `Open` implementation.

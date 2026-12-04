@@ -523,8 +523,8 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 
 // Test_Rust_SDKContainers verifies that the SDK's containers become the
 // shm package's containers of their elements, including the element a
-// per-worker slice names only in its type, which gets a view of its own,
-// and an element holding a container of itself.
+// per-worker slice or chunks field names only in its type, which gets a
+// view of its own, and an element holding a container of itself.
 func Test_Rust_SDKContainers(t *testing.T) {
 	options := fixtureOptions(t, buildSDKFixture(t))
 	options.Language = "rust"
@@ -538,6 +538,8 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
+		`Records\s+shm\.PerWorkerChunks\[Record\]\n`,
+		`type Record struct`,
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
