@@ -136,9 +136,16 @@ func RegisterCounter(counters *layout.CounterRegistry, name string, size uint64)
 	return counterInsert(counters, name, size, 0)
 }
 
-// LookupCounter returns a counter's index, or the invalid counter id when
-// the registry has no counter of that name. The caller pins its generation.
+// LookupCounter returns a counter's index, or the invalid counter id for
+// an invalid or unregistered name.
+//
+// The caller keeps the owning configuration alive throughout lookup,
+// either through its owning handle or by pinning the generation from
+// which the registry was borrowed.
 func LookupCounter(counters *layout.CounterRegistry, name string) uint64 {
+	if CheckCounterName(name) != nil {
+		return uint64(layout.CounterInvalid)
+	}
 	index := counterLookup(counters, name)
 	if index == registry.Invalid {
 		return uint64(layout.CounterInvalid)
