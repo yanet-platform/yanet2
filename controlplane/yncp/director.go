@@ -181,7 +181,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewInspect(cfg.Gateway.InstanceID.Unwrap(), shm, instance),
+			builtin.NewInspect(instance),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewPipeline(instance, builtin.WithPipelineLog(log)),
