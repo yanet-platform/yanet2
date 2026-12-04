@@ -16,9 +16,8 @@ import (
 // ReadSessions preserves v1's best-effort physical-slot listing.
 //
 // The caller holds service and table leases. Slot copies are observations,
-// not a transactional snapshot; this operation never rotates or frees layers.
-// shortcut: concurrent writes may mix fields; use a crash-safe snapshot protocol
-// if the API requires coherent records rather than v1 best-effort observations.
+// not a transactional snapshot: concurrent writers may mix fields within one
+// record, and this operation never rotates or frees layers.
 func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, limit uint32) ([]Session, uint64, uint64, error) {
 	if limit == 0 {
 		limit = 1
