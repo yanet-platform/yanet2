@@ -7,17 +7,34 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
+// newInspectHarness builds a one-instance in-process dataplane with a
+// predefined plain device and registers its teardown.
+func newInspectHarness(t *testing.T) *dataplaneut.Harness {
+	t.Helper()
+	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
+		CPMemory:      uint64(datasize.MB * 32),
+		DPMemory:      uint64(datasize.MB * 4),
+		WorkerCount:   1,
+		Devices:       []string{"d0"},
+		DevicesToLoad: []string{"plain"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(harness.Free)
+	return harness
+}
+
 // Test_Inspect_Inspect_ReportsDevicesWithPipelines verifies that the
 // inspection lists every device the dataplane publishes in registry order,
 // each with its index and the weighted pipelines of its input and output.
 func Test_Inspect_Inspect_ReportsDevicesWithPipelines(t *testing.T) {
-	harness := newDeviceHarness(t)
+	harness := newInspectHarness(t)
 	shm := harness.SharedMemory()
 	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
 	require.NoError(t, err)

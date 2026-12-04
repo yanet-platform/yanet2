@@ -10,12 +10,14 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
@@ -34,36 +36,47 @@ var (
 	_ builtin.DeviceOwner = (*vxlan.DeviceVxlanDevice)(nil)
 )
 
-// newDeviceHarness builds a one-instance in-process dataplane harness with
-// a single predefined topology device "d0" of type "plain" and registers
-// its teardown.
-func newDeviceHarness(t *testing.T) *dataplaneut.Harness {
+// newDeviceHarness starts a one-worker dataplane with a predefined plain
+// device and owns its storage until the test ends.
+func newDeviceHarness(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
-
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"d0"},
-		DevicesToLoad: []string{"plain"},
+	return nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		Devices:     []string{"d0"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+}
 
-	return harness
+// attachDeviceAgent attaches a plain agent in the fixture's storage.
+func attachDeviceAgent(t *testing.T, harness *nativetest.Dataplane) *agent.Agent {
+	t.Helper()
+	owner, err := agent.Attach(harness.Instance(), "plain", uint64(datasize.MB*4))
+	require.NoError(t, err)
+	return owner
+}
+
+// publishPlainDevice publishes a plain device outside its service's store.
+func publishPlainDevice(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, name string) {
+	t.Helper()
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: name})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(
+		harness.Instance(), []*layout.CpDevice{device}, cpconfig.WithDelivery(harness.Deliver),
+	))
 }
 
 // deviceNames returns the names of the devices the harness's dataplane
 // publishes now, in registry order.
-func deviceNames(t *testing.T, harness *dataplaneut.Harness) []string {
+func deviceNames(t *testing.T, harness *nativetest.Dataplane) []string {
 	t.Helper()
 
-	gen, err := harness.NativeInstance(t).Pin()
+	generation, err := harness.Instance().Pin()
 	require.NoError(t, err)
-	defer gen.Release()
+	defer generation.Release()
 
 	var names []string
-	for _, device := range gen.Devices() {
+	for _, device := range generation.Devices() {
 		names = append(names, device.Name)
 	}
 	return names
@@ -71,14 +84,14 @@ func deviceNames(t *testing.T, harness *dataplaneut.Harness) []string {
 
 // newDeviceService returns a Device service over the harness's dataplane
 // with the owners, delivering what its own deletes publish.
-func newDeviceService(t *testing.T, harness *dataplaneut.Harness, owners ...builtin.DeviceOwner) *builtin.Device {
+func newDeviceService(t *testing.T, harness *nativetest.Dataplane, owners ...builtin.DeviceOwner) *builtin.Device {
 	t.Helper()
 
 	return builtin.NewDevice(
-		harness.NativeInstance(t),
+		harness.Instance(),
 		deviceOwnerPath,
 		owners,
-		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+		cpconfig.WithDelivery(harness.Deliver),
 	)
 }
 
@@ -87,13 +100,11 @@ func newDeviceService(t *testing.T, harness *dataplaneut.Harness, owners ...buil
 // index, the topology device first.
 func Test_Device_List_ReportsDevicesInRegistryOrder(t *testing.T) {
 	harness := newDeviceHarness(t)
-	agent, err := harness.SharedMemory().AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
-	svc := newDeviceService(t, harness)
+	owner := attachDeviceAgent(t, harness)
+	publishPlainDevice(t, harness, owner, "extra")
+	service := newDeviceService(t, harness)
 
-	response, err := svc.List(t.Context(), &ynpb.ListDevicesRequest{})
+	response, err := service.List(t.Context(), &ynpb.ListDevicesRequest{})
 	require.NoError(t, err)
 
 	want := []*ynpb.DeviceId{
@@ -111,18 +122,14 @@ func Test_Device_List_ReportsDevicesInRegistryOrder(t *testing.T) {
 // predefined topology device in place.
 func Test_Device_Delete_RemovesDevice(t *testing.T) {
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
+	publishPlainDevice(t, harness, owner, "extra")
 	require.Contains(t, deviceNames(t, harness), "extra")
 
-	svc := newDeviceService(t, harness)
+	service := newDeviceService(t, harness)
 
-	_, err = svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	names := deviceNames(t, harness)
@@ -135,9 +142,9 @@ func Test_Device_Delete_RemovesDevice(t *testing.T) {
 func Test_Device_Delete_RefusesTopologyDevice(t *testing.T) {
 	harness := newDeviceHarness(t)
 
-	svc := newDeviceService(t, harness)
+	service := newDeviceService(t, harness)
 
-	_, err := svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
 
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, deviceNames(t, harness), "d0")
@@ -149,9 +156,9 @@ func Test_Device_Delete_RefusesTopologyDevice(t *testing.T) {
 func Test_Device_Delete_RefusesOverlongName(t *testing.T) {
 	harness := newDeviceHarness(t)
 
-	svc := newDeviceService(t, harness)
+	service := newDeviceService(t, harness)
 
-	_, err := svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0" + strings.Repeat("x", 128)})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0" + strings.Repeat("x", 128)})
 
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Contains(t, deviceNames(t, harness), "d0")
@@ -162,9 +169,9 @@ func Test_Device_Delete_RefusesOverlongName(t *testing.T) {
 func Test_Device_Delete_MissingDevice(t *testing.T) {
 	harness := newDeviceHarness(t)
 
-	svc := newDeviceService(t, harness)
+	service := newDeviceService(t, harness)
 
-	_, err := svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "absent"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "absent"})
 
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
@@ -217,18 +224,14 @@ const deviceOwnerPath = "/dev/hugepages/yanet"
 
 // newPlainOwnerHarness attaches a plain agent and publishes the named
 // device through a real plain service.
-func newPlainOwnerHarness(t *testing.T, name string) (*dataplaneut.Harness, *plain.DevicePlainService) {
+func newPlainOwnerHarness(t *testing.T, name string) (*nativetest.Dataplane, *plain.DevicePlainService) {
 	t.Helper()
 
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	service := plain.NewDevicePlainService(plain.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t))))
-	_, err = service.UpdateDevice(
+	service := plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver)))
+	_, err := service.UpdateDevice(
 		t.Context(),
 		&plainpb.UpdateDevicePlainRequest{Name: name, Device: &commonpb.Device{}},
 	)
@@ -242,16 +245,16 @@ func newPlainOwnerHarness(t *testing.T, name string) (*dataplaneut.Harness, *pla
 // the owner's published entry, so the handle does not wait for a later
 // update under the same name.
 func Test_Device_Delete_ReclaimsOwnerEntry(t *testing.T) {
-	harness, service := newPlainOwnerHarness(t, "extra")
+	harness, ownerService := newPlainOwnerHarness(t, "extra")
 	require.Contains(t, deviceNames(t, harness), "extra")
 
-	svc := newDeviceService(t, harness, &plainOwner{service: service})
+	service := newDeviceService(t, harness, &plainOwner{service: ownerService})
 
-	_, err := svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	require.NotContains(t, deviceNames(t, harness), "extra")
-	err = service.DeleteDevice("extra")
+	err = ownerService.DeleteDevice("extra")
 	require.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
@@ -261,17 +264,13 @@ func Test_Device_Delete_ReclaimsOwnerEntry(t *testing.T) {
 // of the name.
 func Test_Device_Delete_RemovesDevicePublishedBesideOwner(t *testing.T) {
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	publishPlainDevice(t, harness, owner, "extra")
 
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
+	service := newDeviceService(t, harness, &plainOwner{service: plain.NewDevicePlainService(plain.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver)))})
 
-	svc := newDeviceService(t, harness, &plainOwner{service: plain.NewDevicePlainService(plain.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t))))})
-
-	_, err = svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	require.NotContains(t, deviceNames(t, harness), "extra")
@@ -281,18 +280,14 @@ func Test_Device_Delete_RemovesDevicePublishedBesideOwner(t *testing.T) {
 // of the deleted device's type is asked to reclaim the name.
 func Test_Device_Delete_IgnoresOwnerOfOtherType(t *testing.T) {
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
+	publishPlainDevice(t, harness, owner, "extra")
 
 	other := &recordingOwner{deviceType: "vlan", memoryPath: deviceOwnerPath}
-	svc := newDeviceService(t, harness, other)
+	service := newDeviceService(t, harness, other)
 
-	_, err = svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	require.Empty(t, other.deleted)
@@ -308,11 +303,11 @@ func Test_Device_Delete_ReportsOwnerRefusal(t *testing.T) {
 	owner := &recordingOwner{
 		deviceType: "plain",
 		memoryPath: deviceOwnerPath,
-		err:        ffi.ErrFailedPrecondition,
+		err:        cerrors.FailedPrecondition,
 	}
-	svc := newDeviceService(t, harness, owner)
+	service := newDeviceService(t, harness, owner)
 
-	_, err := svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "d0"})
 
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Equal(t, []string{"d0"}, owner.deleted)
@@ -324,21 +319,17 @@ func Test_Device_Delete_ReportsOwnerRefusal(t *testing.T) {
 // deletes: the device is removed from this dataplane's registry alone.
 func Test_Device_Delete_IgnoresOwnerOfOtherDataplane(t *testing.T) {
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
+	publishPlainDevice(t, harness, owner, "extra")
 
 	foreign := &recordingOwner{
 		deviceType: "plain",
 		memoryPath: "/dev/hugepages/other",
 	}
-	svc := newDeviceService(t, harness, foreign)
+	service := newDeviceService(t, harness, foreign)
 
-	_, err = svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	require.Empty(t, foreign.deleted)
@@ -350,22 +341,18 @@ func Test_Device_Delete_IgnoresOwnerOfOtherDataplane(t *testing.T) {
 // routed this service's deletes either.
 func Test_Device_Delete_IgnoresOwnerOfOtherInstance(t *testing.T) {
 	harness := newDeviceHarness(t)
-	shm := harness.SharedMemory()
+	owner := attachDeviceAgent(t, harness)
 
-	agent, err := shm.AgentAttach("plain", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "extra"})
+	publishPlainDevice(t, harness, owner, "extra")
 
 	foreign := &recordingOwner{
 		deviceType: "plain",
 		memoryPath: deviceOwnerPath,
 		instanceID: 1,
 	}
-	svc := newDeviceService(t, harness, foreign)
+	service := newDeviceService(t, harness, foreign)
 
-	_, err = svc.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
+	_, err := service.Delete(t.Context(), &ynpb.DeleteDeviceRequest{Name: "extra"})
 	require.NoError(t, err)
 
 	require.Empty(t, foreign.deleted)

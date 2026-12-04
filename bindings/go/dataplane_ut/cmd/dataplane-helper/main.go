@@ -209,6 +209,13 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 			return nil, err
 		}
 		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+	case helperproto.OpSegmentedRound:
+		poison(m.storage, m.cpStart, request.Marks)
+		result, err := m.harness.HandleSegmentedPacketsOnDevice(request.Worker, request.Device, request.Segments...)
+		if err != nil {
+			return nil, err
+		}
+		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
 	case helperproto.OpStage:
 		poison(m.storage, m.cpStart, request.Marks)
 		if err := m.harness.BeginRound(request.Worker); err != nil {

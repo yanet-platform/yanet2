@@ -66,6 +66,8 @@ const (
 	// OpStage runs one device entry of a worker on frames, after a round
 	// that polls no entry.
 	OpStage
+	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
+	OpSegmentedRound
 )
 
 // Request is a request of the client.
@@ -80,6 +82,8 @@ type Request struct {
 	Device uint16
 	Frames [][]byte
 	Output bool
+	// Segments holds each frame as ordered mbuf segments.
+	Segments [][][]byte
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
 	// Module, PreparedSize and Record are a prepare probe's arguments.
