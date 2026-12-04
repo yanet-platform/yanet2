@@ -75,8 +75,36 @@ type Route struct {
 	// SourceID identifies the origin of this route's information,
 	// such as static or Bird.
 	SourceID RouteSourceID
+	// MplsLabelStack is the route's MPLS label stack, outermost label first.
+	//
+	// It is empty for plain L3 routes. A route with a route distinguisher
+	// lands in the MPLS RIB, where the outermost label and the nexthop
+	// identify the tunnel.
+	MplsLabelStack []uint32
 	// ToRemove signals whether the route has been withdrawn from the routing table.
 	ToRemove bool
+}
+
+// Label returns the route's outermost MPLS label, or zero when it carries
+// none.
+func (m *Route) Label() uint32 {
+	if len(m.MplsLabelStack) == 0 {
+		return 0
+	}
+	return m.MplsLabelStack[0]
+}
+
+// Weight returns the ECMP weight of the route: the value of its first
+// 13238:1 large community, or 1 when it carries none.
+func (m *Route) Weight() uint64 {
+	for _, community := range m.LargeCommunities {
+		if community.GlobalAdministrator == 13238 &&
+			community.LocalDataPart1 == 1 {
+			return uint64(community.LocalDataPart2)
+		}
+	}
+
+	return 1
 }
 
 // IsSameIdentity reports whether two routes share the same RIB identity.
