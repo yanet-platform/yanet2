@@ -287,6 +287,8 @@ func (m entityRef) String() string {
 // superseded agent's memory, the configurations in it included, under
 // that lock alone.
 func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx int) entityRef) ([]*layout.Agent, error) {
+	type identity struct{ Type, Name string }
+	seen := make(map[identity]struct{}, count)
 	shm.LockSpin(&cp.AgentLock.Locked)
 	defer shm.UnlockSpin(&cp.AgentLock.Locked)
 	entities := make([]entityRef, count)
@@ -304,13 +306,13 @@ func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx
 		}
 		owners = append(owners, entity.Owner)
 	}
-	for idx, entity := range entities {
-		for _, previous := range entities[:idx] {
-			if entity.Type == previous.Type && entity.Name == previous.Name {
-				releaseOwners(owners)
-				return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrRepeated)
-			}
+	for _, entity := range entities {
+		key := identity{entity.Type, entity.Name}
+		if _, ok := seen[key]; ok {
+			releaseOwners(owners)
+			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrRepeated)
 		}
+		seen[key] = struct{}{}
 	}
 	return owners, nil
 }

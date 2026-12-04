@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
@@ -529,17 +530,57 @@ func Test_UpdateObjects_RefusesSupersededOwner(t *testing.T) {
 }
 
 // Test_UpdateObjects_RefusesRepeatedObject verifies that an update naming
-// one object twice is refused, publishing nothing and taking nothing.
+// an object twice, in a row or apart, is refused whole as a repeat.
 func Test_UpdateObjects_RefusesRepeatedObject(t *testing.T) {
+	tests := []struct {
+		name  string
+		order func(first, second, other *layout.CpObject) []*layout.CpObject
+	}{
+		{name: "named twice in a row", order: func(first, second, other *layout.CpObject) []*layout.CpObject {
+			return []*layout.CpObject{first, second, other}
+		}},
+		{name: "named again after others", order: func(first, second, other *layout.CpObject) []*layout.CpObject {
+			return []*layout.CpObject{first, other, second}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			memory := newRichFixture(t)
+			before := sharedState(memory)
+			first := newObject(t, memory, memory.owner.Agent, "twice")
+			second := newObject(t, memory, memory.owner.Agent, "twice")
+			other := newObject(t, memory, memory.owner.Agent, "other")
+			objects := tt.order(first, second, other)
+
+			err := updateObjects(t, memory, objects...)
+
+			require.ErrorIs(t, err, cpconfig.ErrRepeated)
+			requireLeftAsFound(t, before, memory, objects...)
+		})
+	}
+}
+
+// Test_UpdateObjects_AcceptsOneNameOfTwoTypes verifies that an update
+// naming objects of two types by one name publishes both.
+func Test_UpdateObjects_AcceptsOneNameOfTwoTypes(t *testing.T) {
 	memory := newRichFixture(t)
-	before := sharedState(memory)
-	first := newObject(t, memory, memory.owner.Agent, "twice")
-	second := newObject(t, memory, memory.owner.Agent, "twice")
+	ring := newObject(t, memory, memory.owner.Agent, "shared")
+	other := (*layout.CpObject)(shmalloc.ContextAlloc(&memory.owner.Agent.MemoryContext, objectSize))
+	require.NotNil(t, other)
+	require.NoError(t, cpconfig.InitObject(other, memory.owner, "fwstate_map_v4", "shared"))
 
-	err := updateObjects(t, memory, first, second)
+	require.NoError(t, updateObjects(t, memory, ring, other))
 
-	require.ErrorIs(t, err, cpconfig.ErrRepeated)
-	requireLeftAsFound(t, before, memory, first, second)
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	published := map[string]*layout.CpObject{}
+	for _, item := range registry.Items(&gen.ObjectRegistry.EntityRegistry.Registry) {
+		object := (*layout.CpObject)(unsafe.Pointer(item))
+		if shm.String(object.Name[:]) == "shared" {
+			published[shm.String(object.Type[:])] = object
+		}
+	}
+	require.Same(t, ring, published["ring"])
+	require.Same(t, other, published["fwstate_map_v4"])
 }
 
 // Test_UpdateObjects_ExhaustedZoneFreesUpdate verifies that an object
@@ -747,6 +788,54 @@ func Benchmark_FiniObjects_Replaced(b *testing.B) {
 				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
 			})
 		}
+	}
+}
+
+// Benchmark_UpdateObjects_Distinct measures a whole update publishing
+// objects of distinct names, each replacing the objects of the last, per
+// object.
+//
+// The objects are built, and those each update replaces freed, outside
+// the timing. Every published object takes counter storage on each
+// worker, so the control-plane zone holds two updates' objects.
+func Benchmark_UpdateObjects_Distinct(b *testing.B) {
+	for _, count := range []int{1000, 8000} {
+		b.Run(fmt.Sprintf("objects=%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			memory := newFixture(b, nativetest.Config{
+				ObjectTypes: []string{"ring"},
+				CPMemory:    uint64(256 * datasize.MB),
+			})
+			owner := memory.owner.Agent
+			replaced := newObjects(b, memory, owner, "service", count)
+			require.NoError(b, updateObjects(b, memory, replaced...))
+			rounds := 0
+			for b.Loop() {
+				b.StopTimer()
+				objects := newObjects(b, memory, owner, "service", count)
+				b.StartTimer()
+				require.NoError(b, updateObjects(b, memory, objects...))
+				b.StopTimer()
+				rounds++
+				freeReplacedObjects(b, owner, replaced)
+				replaced = objects
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
+		})
+	}
+}
+
+// freeReplacedObjects frees objects of the agent no generation holds.
+func freeReplacedObjects(t testing.TB, owner *layout.Agent, objects []*layout.CpObject) {
+	t.Helper()
+	for _, object := range objects {
+		require.NoError(t, cpconfig.TryDestroyObject(object))
+	}
+	cpconfig.FiniObjects(objects)
+	for _, object := range objects {
+		shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+		cpconfig.DestroyReleased(owner)
 	}
 }
 

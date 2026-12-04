@@ -376,3 +376,17 @@ zone_update_test = executable(
 )
 
 test('zone_update', zone_update_test, suite: ['lib'])
+
+repeat_check_bench = executable(
+  'repeat_check_bench',
+  ['repeat_check_bench.c'],
+  dependencies: [lib_logging_dep],
+  include_directories: yanet_rootdir,
+)
+
+benchmark(
+  'repeat_check_bench',
+  repeat_check_bench,
+  suite: ['lib'],
+  timeout: 300,
+)
