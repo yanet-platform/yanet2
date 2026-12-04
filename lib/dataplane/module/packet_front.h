@@ -116,6 +116,47 @@ packet_front_drop(struct packet_front *packet_front, struct packet *packet) {
 	packet_front->drop_bytes += packet->data_len;
 }
 
+/*
+ * Appends a run of consecutive packets to one of the lists and counts
+ * it as the per-packet entry does: the run moves in one step, and the
+ * byte total sums the cached lengths.
+ *
+ * The packets sit in an array in list order, linked one to the next,
+ * and belong to no list yet.
+ */
+static inline void
+packet_front_input_run(
+	struct packet_front *packet_front,
+	struct packet **packets,
+	uint32_t count
+) {
+	packet_list_add_run(&packet_front->input, packets, count);
+	packet_front->input_count += count;
+	packet_front->input_bytes += packet_run_bytes(packets, count);
+}
+
+static inline void
+packet_front_output_run(
+	struct packet_front *packet_front,
+	struct packet **packets,
+	uint32_t count
+) {
+	packet_list_add_run(&packet_front->output, packets, count);
+	packet_front->output_count += count;
+	packet_front->output_bytes += packet_run_bytes(packets, count);
+}
+
+static inline void
+packet_front_drop_run(
+	struct packet_front *packet_front,
+	struct packet **packets,
+	uint32_t count
+) {
+	packet_list_add_run(&packet_front->drop, packets, count);
+	packet_front->drop_count += count;
+	packet_front->drop_bytes += packet_run_bytes(packets, count);
+}
+
 // Collects up to the given number of packets from the front's input
 // list without consuming them.
 //
@@ -133,6 +174,40 @@ packet_front_collect_input(
 	     packet != NULL && count < capacity;
 	     packet = packet->next) {
 		packets[count++] = packet;
+	}
+	return count;
+}
+
+/*
+ * Takes up to the given number of packets off the head of the input
+ * list into the array, in list order.
+ *
+ * A handler working through an unbounded front in fixed batches takes
+ * one batch after another: the packets of a batch leave the input list
+ * as they are taken and stay linked one to the next, so the handler
+ * places each of them exactly once, a stretch of them in one step, and
+ * the remainder stays listed for the next batch. The input counters do
+ * not move with them: they count what the front received, which its
+ * caller reads before the handler runs.
+ */
+static inline uint32_t
+packet_front_dequeue_input(
+	struct packet_front *packet_front,
+	struct packet **packets,
+	uint32_t capacity
+) {
+	struct packet *packet = packet_list_first(&packet_front->input);
+	uint32_t count = 0;
+	for (; packet != NULL && count < capacity; packet = packet->next) {
+		packets[count++] = packet;
+	}
+	if (count == 0) {
+		return 0;
+	}
+
+	packet_front->input.first = packets[count - 1]->next;
+	if (packet_front->input.first == NULL) {
+		packet_front->input.last = NULL;
 	}
 	return count;
 }
