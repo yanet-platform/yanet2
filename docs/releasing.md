@@ -10,7 +10,8 @@ existing PR CI passes.
 
 An administrator must configure these GitHub settings before the first release:
 
-- Protect `release/*` branches, excluding `release/alpha`: require pull requests,
+- Protect `release/*` branches, excluding `release/alpha`: require pull requests
+  with an approval of the latest push and stale reviews dismissed on push,
   require Commit Lint, which runs on every PR, and block force pushes and
   deletion. Add a write-enabled deploy key for this repository and
   allow deploy keys to bypass the ruleset. Store its private key as
@@ -40,7 +41,9 @@ branch exists but lags a tag on `main`, preflight fast-forwards it only when the
 tip and previous release tag are on the tag's first-parent history. A divergent
 branch blocks publication. Open a pull request for each selected backport.
 Cherry-pick from `main` with `git cherry-pick -x <commit>` on a branch based on
-`release/X.Y`, then target that release branch with the pull request.
+`release/X.Y`, then target that release branch with the pull request. The
+`backport` skill in `.agents/skills/backport` drives a backport and its patch
+release: which fixes qualify, the cherry-pick, the version bump and the tag.
 
 ## Build a candidate (optional)
 

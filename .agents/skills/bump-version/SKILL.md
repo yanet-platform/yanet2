@@ -17,7 +17,7 @@ One run moves a release forward from wherever it stopped. `scripts/bump.sh` (nex
 
 - **Version rule.** While the major version is 0, a breaking change bumps minor and anything else bumps patch. From 1.0.0 on, a breaking change bumps major, a `feat` bumps minor and anything else bumps patch. A commit is breaking when its subject has `!` before the colon or its body has a `BREAKING CHANGE:` line. `bump.sh next` applies the rule; an argument `major|minor|patch|X.Y.Z` from the user overrides it, and 1.0.0 happens only that way.
 - **One version everywhere.** `bump.sh apply` sets it in `meson.build` (dataplane, controlplane and operator binaries), every tracked `Cargo.toml` package and workspace package version, local packages in every tracked `Cargo.lock`, `web/package.json` and `package-lock.json`, and prepends a `debian/changelog` entry. Cargo version inheritance is preserved; each workspace lock is updated offline without upgrading external dependencies. `check` reads inherited versions from their workspace without resolving dependencies or changing locks. Deb packages and images still take their version from the tag.
-- **Releases come from `main` only.** A patch for a `release/X.Y` line after backports follows `docs/releasing.md` by hand.
+- **Releases come from `main` only.** A patch for a `release/X.Y` line after backports follows the `backport` skill.
 - **Tags are immutable.** Nothing is tagged until the level is re-checked on the exact commit and the user has approved the final notes.
 - **Only origin counts.** The script reads tags with `git ls-remote`, so stale local tags do not change the version.
 - **Re-checks look only at new commits.** `next` prints `expect=`, the higher of the computed and the chosen version. Later re-checks pass it as `--expect E` and exit 5 only when commits merged since then call for more, so a level the user chose on purpose is never overruled.
@@ -76,7 +76,7 @@ Start with `bump.sh status` and continue from the phase it prints.
    ```
 
    A local `vV` left from an earlier attempt blocks `git tag`: origin has no such tag (status proved it), so `git tag -d vV` first. If the push is refused, delete the local tag.
-5. The tag push starts **Publish Release**. It takes a moment to register, so poll `gh run list --workflow release.yml --event push --json databaseId,headSha --jq '.[] | select(.headSha == "C") | .databaseId'` until it prints the run id, then `gh run watch <id> --exit-status`. On success report `gh release view vV --json url`. On failure report it and point to "Patches and retries" in `docs/releasing.md`.
+5. The tag push starts **Publish Release**. It takes a moment to register, so poll `gh run list --workflow release.yml --event push --branch vV --json databaseId,headSha,headBranch --jq '.[] | select(.headBranch == "vV" and .headSha == "C") | .databaseId'` until it prints one run id, The list holds the runs of the tag only, so runs of other tags pushed later cannot push it out of the window. then `gh run watch <id> --exit-status`. On success report `gh release view vV --json url`. On failure report it and point to "Patches and retries" in `docs/releasing.md`.
 6. Remove the release worktree and the local branch.
 
 ## Release notes
