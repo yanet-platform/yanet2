@@ -497,3 +497,36 @@ func TestRoutesListDeletion(t *testing.T) {
 	require.Equal(t, 2, len(routesTruncated))
 
 }
+
+// Test_Route_Weight verifies that a route weighs the value of its first
+// 13238:1 large community and 1 without one.
+func Test_Route_Weight(t *testing.T) {
+	weight := func(value uint32) LargeCommunity {
+		return LargeCommunity{GlobalAdministrator: 13238, LocalDataPart1: 1, LocalDataPart2: value}
+	}
+
+	cases := []struct {
+		name        string
+		communities []LargeCommunity
+		weight      uint64
+	}{
+		{name: "no communities weigh 1", weight: 1},
+		{
+			name:        "other communities are ignored",
+			communities: []LargeCommunity{{GlobalAdministrator: 13238, LocalDataPart1: 2, LocalDataPart2: 9}},
+			weight:      1,
+		},
+		{
+			name:        "first weight community wins",
+			communities: []LargeCommunity{weight(5), weight(7)},
+			weight:      5,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			route := Route{LargeCommunities: tc.communities}
+			require.Equal(t, tc.weight, route.Weight())
+		})
+	}
+}
