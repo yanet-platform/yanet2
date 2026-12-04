@@ -54,7 +54,9 @@
 // so device handlers reach the executing entry they may arm.
 // 53: struct spinlock widened from a byte to a 32-bit word, which
 // widens every block allocator's lock and moves cp_config's agent lock.
-#define YANET_MODULE_ABI_VERSION 53
+// 54: the forward configuration resolves the core class of every VLAN in
+// the commit of a context and decodes its family root joints in place.
+#define YANET_MODULE_ABI_VERSION 54
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

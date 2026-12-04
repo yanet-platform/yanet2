@@ -154,11 +154,26 @@ forward_test_config(struct cp_module **cp_module, yanet_error **err) {
 	SET_OFFSET_OF(&fuzz_params.module_ectx.counter_storage, cs);
 	fuzz_params.module_ectx.abs_counter_storage = cs;
 
-	// The device classification and routing resolve through the context:
-	// the hand-built module context never runs the execution-context
-	// commit, so the zeroed module device id classifies every packet as
-	// module device zero and the empty device target table drops every
-	// routed packet safely.
+	// The handler reads the core class of a packet's VLAN out of the
+	// module's prepared buffer, which the execution-context commit
+	// resolves.
+	//
+	// The hand-built module context never runs one, so the fuzzer runs
+	// it over a buffer of its own: the zeroed module device id classifies
+	// every packet as of module device zero, and the empty device target
+	// table drops every routed packet safely.
+	struct forward_prepared *prepared = memory_balloc(
+		&fuzz_params.mctx, sizeof(struct forward_prepared)
+	);
+	if (prepared == NULL) {
+		goto fail;
+	}
+	memset(prepared, 0, sizeof(*prepared));
+	SET_OFFSET_OF(&fuzz_params.module_ectx.module_prepared, prepared);
+	fuzz_params.module_ectx.abs_module_prepared = prepared;
+	fuzz_params.module->commit_ectx_handler(
+		&fuzz_params.module_ectx, &config->cp_module
+	);
 
 	*cp_module = (struct cp_module *)config;
 	return 0;
