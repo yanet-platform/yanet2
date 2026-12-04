@@ -75,3 +75,15 @@ storage_layout_test = executable(
   include_directories: yanet_rootdir,
 )
 test('storage_layout', storage_layout_test, suite: 'dataplane_ut')
+
+packet_run_test = executable(
+  'packet_run_test',
+  ['packet_run_test.c'],
+  dependencies: [
+    lib_common_dep,
+    lib_logging_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+test('packet_run', packet_run_test, suite: 'dataplane_ut')
