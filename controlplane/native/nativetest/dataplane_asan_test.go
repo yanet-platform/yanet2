@@ -63,7 +63,10 @@ func Test_Dataplane_Round_SanitizerReportFailsTest(t *testing.T) {
 // Test_Dataplane_Round_ReadOfFreedBlockFailsTest verifies that a round
 // reading a control-plane block this process freed halts the helper with
 // a sanitizer report: a publication whose delivery never reaches the
-// workers retires the generation they still run.
+// workers retires the generation they still run. The newer generation can
+// reuse the freed blocks, so the worker may follow a rewritten pointer
+// before touching a poisoned byte and the report is not always a
+// use-after-poison.
 func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 	var roundErr error
 	test := record(t, func(t testing.TB) {
@@ -77,7 +80,7 @@ func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 		_, roundErr = dataplane.Round(0, 0)
 	})
 
-	requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
+	requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer")
 	require.True(t, test.Failed())
 }
 
@@ -220,14 +223,18 @@ func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 }
 
 // Test_Dataplane_AllocatorMappingRejectsInvalidReads requires both delivery and
-// round faults to reach the helper through the selected alias's sanitizer marks.
+// round faults to reach the helper through the selected alias's sanitizer
+// marks. A delivery fault reads past a block tail and always reports a
+// use-after-poison; a round fault through retired memory may follow a
+// rewritten pointer first, so only the sanitizer report is required.
 func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 	for _, tc := range []struct {
-		Name  string
-		Fault helperproto.Fault
+		Name   string
+		Fault  helperproto.Fault
+		Report string
 	}{
-		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration},
-		{Name: "round"},
+		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration, Report: "ERROR: AddressSanitizer: use-after-poison"},
+		{Name: "round", Report: "ERROR: AddressSanitizer"},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
 			var roundErr error
@@ -249,7 +256,7 @@ func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 				}
 				_, roundErr = dataplane.Round(0, 0)
 			})
-			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
+			requireSanitizerReport(t, roundErr, tc.Report)
 			require.True(t, test.Failed())
 		})
 	}
