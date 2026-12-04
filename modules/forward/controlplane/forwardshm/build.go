@@ -291,8 +291,8 @@ func buildCore(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stag
 }
 
 // buildNet4 builds the IPv4 network pair over the IPv4 rules, joins it
-// onto the core into the IPv4 filter's root and decodes the filter's rule
-// map.
+// onto the core into the IPv4 filter's root and decodes the root in
+// place: a lookup of the root yields the rule.
 //
 // The core spans the rules of every projection and the pair only the
 // IPv4 ones, so a rule absent from either side keeps no class of the
@@ -322,7 +322,7 @@ func buildNet4(config *layout.ForwardModuleConfig, set *ruleset, core *classify.
 	if err != nil {
 		return err
 	}
-	return root.Decode(set.Has4, &config.FilterIp4.RuleMap, context, "ip4:rules")
+	return root.DecodeJoint(set.Has4, &config.FilterIp4.RootJoint)
 }
 
 // buildNet6 builds the IPv6 filter in the shape of the IPv4 one.
@@ -351,5 +351,5 @@ func buildNet6(config *layout.ForwardModuleConfig, set *ruleset, core *classify.
 	if err != nil {
 		return err
 	}
-	return root.Decode(set.Has6, &config.FilterIp6.RuleMap, context, "ip6:rules")
+	return root.DecodeJoint(set.Has6, &config.FilterIp6.RootJoint)
 }

@@ -16,8 +16,105 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/pipeline.h"
 
-// One fixed batch of the input front processed by the handler.
-#define FORWARD_HANDLE_MAX_BATCH 64
+/*
+ * The packets of one address family inside a batch, in batch order.
+ *
+ * A family packet keeps the position it holds in the batch, so the rule
+ * the family yields for it lands next to the rules of the other packets.
+ */
+struct forward_family {
+	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t positions[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t core_classes[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t net_classes[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t count;
+};
+
+/*
+ * Folds the rules of one family into the rules of the batch.
+ *
+ * The family root joint holds the rule of every core and network pair
+ * class, so the family costs one lookup per packet. The rule of a
+ * packet is the first of its l2 rule and its family rule; the invalid
+ * rule never wins.
+ */
+static inline void
+forward_merge_family(
+	const struct value_table *root_joint,
+	const struct forward_family *family,
+	uint32_t *actions
+) {
+	for (uint32_t idx = 0; idx < family->count; ++idx) {
+		const uint32_t rule = value_table_get(
+			root_joint,
+			family->core_classes[idx],
+			family->net_classes[idx]
+		);
+		uint32_t *action = &actions[family->positions[idx]];
+		if (rule < *action) {
+			*action = rule;
+		}
+	}
+}
+
+/*
+ * Places one run: consecutive packets that matched the same rule.
+ *
+ * The rule is charged before the routing decides where its packets go,
+ * so a dropped one is charged the same as a routed one. A packet no
+ * rule matched goes on through the chain.
+ */
+static void
+forward_route_run(
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front,
+	struct forward_target *target,
+	struct packet **packets,
+	uint32_t count
+) {
+	if (target == NULL) {
+		packet_front_output_run(packet_front, packets, count);
+		return;
+	}
+
+	uint64_t bytes = 0;
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		bytes += packet_data_len(packets[idx]);
+	}
+
+	uint64_t *counters = counter_get_address(
+		target->counter_id, module_ectx->abs_counter_storage
+	);
+	counters[0] += count;
+	counters[1] += bytes;
+
+	struct module_device_target *device_target =
+		module_ectx_device_target(module_ectx, target->device_id);
+	if (device_target == NULL) {
+		packet_front_drop_run(packet_front, packets, count);
+		return;
+	}
+
+	if (target->mode == FORWARD_MODE_IN) {
+		module_ectx_route_input_run(
+			module_ectx,
+			packet_front,
+			device_target->abs_input_entry,
+			packets,
+			count
+		);
+	} else if (target->mode == FORWARD_MODE_OUT) {
+		module_ectx_route_output_run(
+			module_ectx,
+			packet_front,
+			device_target->abs_output_entry,
+			packets,
+			count
+		);
+	} else {
+		packet_front_output_run(packet_front, packets, count);
+	}
+}
 
 static void
 forward_handle_packets(
@@ -33,187 +130,118 @@ forward_handle_packets(
 		cp_module
 	);
 
+	// The core classes by VLAN id were resolved for this context by the
+	// execution-context commit.
+	const struct forward_prepared *prepared =
+		module_ectx->abs_module_prepared;
+
 	// The scratch holds one fixed batch of the input front.
 	//
 	// A front handed to the handler has no size ceiling: routed fronts
 	// accumulate packets from other entries and cloning modules grow
-	// them further. The burst is processed batch by batch: each batch
-	// is classified, then its verdict consumes exactly the packets the
-	// classification covered, so the remainder of the input list stays
-	// listed for the next iteration. The vlan stage runs over the
-	// batch itself and needs no separate pointer array.
+	// them further. The burst is processed batch by batch: a batch
+	// leaves the input list as it is taken, and its verdict routes
+	// exactly the packets the classification covered, so the remainder
+	// of the input list stays listed for the next iteration.
 	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t vlan_result[FORWARD_HANDLE_MAX_BATCH];
 
-	struct packet *ip4_packets[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t ip4_result[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t ip4_pos[FORWARD_HANDLE_MAX_BATCH];
+	// The rule of every packet of the batch: the l2 rule it starts
+	// with, kept down to the rule of its family.
+	uint32_t actions[FORWARD_HANDLE_MAX_BATCH];
 
-	struct packet *ip6_packets[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t ip6_result[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t ip6_pos[FORWARD_HANDLE_MAX_BATCH];
+	struct forward_family family4;
+	struct forward_family family6;
 
-	uint32_t core_classes[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t core4_classes[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t net4_classes[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t core6_classes[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t net6_classes[FORWARD_HANDLE_MAX_BATCH];
-
-	struct packet *packet;
 	uint32_t count;
-	while ((count = packet_front_collect_input(
+	while ((count = packet_front_dequeue_input(
 			packet_front, packets, FORWARD_HANDLE_MAX_BATCH
 		)) != 0) {
-		uint32_t ip4_idx = 0;
-		uint32_t ip6_idx = 0;
+		family4.count = 0;
+		family6.count = 0;
 
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			packet = packets[idx];
+			struct packet *packet = packets[idx];
 
+			const uint32_t core_class =
+				prepared->core_by_vlan[packet->vlan];
+			actions[idx] = vline_get(
+				&forward_config->filter_vlan.rule_map,
+				core_class
+			);
+
+			// The family filters share the core classification:
+			// each keeps the core class of its packets to combine
+			// with the network pair classes.
+			struct forward_family *family = NULL;
 			if (packet->network_header.type ==
 			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-				// The position of the family packet inside
-				// the batch: the shared core classes are
-				// gathered through it.
-				ip4_pos[ip4_idx] = idx;
-				ip4_packets[ip4_idx++] = packet;
-			}
-
-			if (packet->network_header.type ==
-			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-				ip6_pos[ip6_idx] = idx;
-				ip6_packets[ip6_idx++] = packet;
-			}
-		}
-
-		// The family filters share the core classification: the core
-		// classes are computed once per batch, the vlan filter
-		// resolves them through its decoder and the family results
-		// combine them with the network pair classes through the root
-		// joints.
-		fwd_classify_core(
-			&forward_config->classifier_core,
-			module_ectx->module_device_id,
-			(const struct packet **)packets,
-			core_classes,
-			count
-		);
-		classify_resolve(
-			&forward_config->filter_vlan.rule_map,
-			core_classes,
-			vlan_result,
-			count
-		);
-
-		for (uint32_t idx = 0; idx < ip4_idx; ++idx) {
-			core4_classes[idx] = core_classes[ip4_pos[idx]];
-		}
-		fwd_classify_net4(
-			&forward_config->classifier_net4,
-			(const struct packet **)ip4_packets,
-			net4_classes,
-			ip4_idx
-		);
-		classify_combine(
-			&forward_config->filter_ip4.root_joint,
-			&forward_config->filter_ip4.rule_map,
-			core4_classes,
-			net4_classes,
-			ip4_result,
-			ip4_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip6_idx; ++idx) {
-			core6_classes[idx] = core_classes[ip6_pos[idx]];
-		}
-		fwd_classify_net6(
-			&forward_config->classifier_net6,
-			(const struct packet **)ip6_packets,
-			net6_classes,
-			ip6_idx
-		);
-		classify_combine(
-			&forward_config->filter_ip6.root_joint,
-			&forward_config->filter_ip6.rule_map,
-			core6_classes,
-			net6_classes,
-			ip6_result,
-			ip6_idx
-		);
-
-		ip4_idx = 0;
-		ip6_idx = 0;
-
-		for (uint32_t idx = 0; idx < count; ++idx) {
-			packet = packet_list_pop(&packet_front->input);
-			struct forward_target *target = NULL;
-
-			uint32_t action = vlan_result[idx];
-
-			if (packet->network_header.type ==
-			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-				if (ip4_result[ip4_idx] < action) {
-					action = ip4_result[ip4_idx];
-				}
-				++ip4_idx;
+				family = &family4;
 			} else if (packet->network_header.type ==
 				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-				if (ip6_result[ip6_idx] < action) {
-					action = ip6_result[ip6_idx];
-				}
-				++ip6_idx;
+				family = &family6;
+			}
+			if (family == NULL) {
+				continue;
 			}
 
+			family->packets[family->count] = packet;
+			family->positions[family->count] = idx;
+			family->core_classes[family->count] = core_class;
+			++family->count;
+		}
+
+		if (family4.count != 0) {
+			fwd_classify_net4(
+				&forward_config->classifier_net4,
+				(const struct packet **)family4.packets,
+				family4.net_classes,
+				family4.count
+			);
+			forward_merge_family(
+				&forward_config->filter_ip4.root_joint,
+				&family4,
+				actions
+			);
+		}
+
+		if (family6.count != 0) {
+			fwd_classify_net6(
+				&forward_config->classifier_net6,
+				(const struct packet **)family6.packets,
+				family6.net_classes,
+				family6.count
+			);
+			forward_merge_family(
+				&forward_config->filter_ip6.root_joint,
+				&family6,
+				actions
+			);
+		}
+
+		// The packets that matched the same rule and sit next to one
+		// another move together.
+		uint32_t begin = 0;
+		while (begin < count) {
+			const uint32_t action = actions[begin];
+			uint32_t end = begin + 1;
+			while (end < count && actions[end] == action) {
+				++end;
+			}
+
+			struct forward_target *target = NULL;
 			if (action != CLASSIFY_RULE_INVALID) {
 				target = ADDR_OF(&forward_config->targets) +
 					 action;
 			}
+			forward_route_run(
+				module_ectx,
+				packet_front,
+				target,
+				packets + begin,
+				end - begin
+			);
 
-			if (target != NULL) {
-				uint64_t *counters = counter_get_address(
-					target->counter_id,
-					module_ectx->abs_counter_storage
-				);
-				counters[0] += 1;
-				counters[1] += packet_data_len(packet);
-
-				struct module_device_target *device_target =
-					module_ectx_device_target(
-						module_ectx, target->device_id
-					);
-
-				if (device_target == NULL) {
-					packet_front_drop(packet_front, packet);
-					continue;
-				}
-
-				if (target->mode == FORWARD_MODE_IN) {
-					module_ectx_route_input(
-						module_ectx,
-						packet_front,
-						device_target->abs_input_entry,
-						packet
-					);
-				} else if (target->mode == FORWARD_MODE_OUT) {
-					module_ectx_route_output(
-						module_ectx,
-						packet_front,
-						device_target->abs_output_entry,
-						packet
-					);
-				} else {
-					packet_front_output(
-						packet_front, packet
-					);
-				}
-
-			} else {
-				// If the forwarding module doesn't modify the
-				// target device_id, the packet should be
-				// placed in the output queue, which will be
-				// the input queue for the next module.
-				packet_front_output(packet_front, packet);
-			}
+			begin = end;
 		}
 	}
 }
@@ -222,12 +250,46 @@ struct forward_module {
 	struct module module;
 };
 
+/*
+ * Resolves the core classes of the context into its private buffer: one
+ * class per VLAN id, so the handler reads the core class of a packet
+ * with a single load.
+ *
+ * The device class is one for the whole context, so the VLAN line and
+ * the device joint of the core classifier fold into that line here. A
+ * module that was never updated holds no classifier to resolve, and its
+ * table stays zeroed.
+ */
 static void
 forward_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
 ) {
-	(void)module_ectx;
-	(void)cp_module;
+	// An absent buffer belongs to a context that was given none; the
+	// module declares its size, so every context of the dataplane has
+	// one.
+	struct forward_prepared *prepared = module_ectx->abs_module_prepared;
+	if (prepared == NULL) {
+		return;
+	}
+
+	struct forward_module_config *config = container_of(
+		cp_module, struct forward_module_config, cp_module
+	);
+	const struct fwd_classifier_core *core = &config->classifier_core;
+	if (ADDR_OF(&core->joint.values) == NULL) {
+		return;
+	}
+
+	const uint32_t dev_class = fwd_lookup_device(
+		&core->dev_attr, module_ectx->module_device_id
+	);
+	for (uint32_t vlan = 0; vlan < FORWARD_VLAN_COUNT; ++vlan) {
+		prepared->core_by_vlan[vlan] = value_table_get(
+			&core->joint,
+			dev_class,
+			fwd_lookup_vlan(&core->vlan_attr, vlan)
+		);
+	}
 }
 
 static void
