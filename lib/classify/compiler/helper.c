@@ -7,39 +7,32 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-int
-classify_decode(
-	struct memory_context *memory_context,
-	const char *name,
+/*
+ * The rule map of a stage over a rule projection: for every value of
+ * the stage the first member rule whose group reaches it, the invalid
+ * rule where none does.
+ *
+ * The same class may be produced by several rules, the first one wins
+ * to preserve the rule ordering. A rule absent from the projection
+ * holds no group even when the classes were enumerated over a wider
+ * shared ruleset. The map takes one entry per value of the stage.
+ */
+static void
+classify_rule_map_fill(
 	const struct classifier *cls,
 	const struct classifier_rule *const *rules,
 	uint32_t rule_count,
-	struct vline *rule_map
+	uint32_t *rule_map
 ) {
 	const struct value_registry *registry = &cls->registry;
 	const uint32_t *rule_to_group = cls->rule_groups;
-	if (vline_init(
-		    rule_map,
-		    memory_context,
-		    name,
-		    value_registry_capacity(registry)
-	    )) {
-		return -1;
+
+	for (uint32_t idx = 0; idx < value_registry_capacity(registry); ++idx) {
+		rule_map[idx] = FILTER_RULE_INVALID;
 	}
 
-	for (uint32_t idx = 0; idx < rule_map->size; ++idx) {
-		*vline_get_ptr(rule_map, idx) = FILTER_RULE_INVALID;
-	}
-
-	/*
-	 * The same class may be produced by several rules, the first one
-	 * wins to preserve the rule ordering.
-	 */
 	struct value_range *ranges = ADDR_OF(&registry->ranges);
 	for (uint32_t rule_idx = 0; rule_idx < rule_count; ++rule_idx) {
-		// A rule absent from the ruleset this map belongs to holds no
-		// group even when the classes were enumerated over a wider
-		// shared ruleset.
 		if (rules[rule_idx] == NULL) {
 			continue;
 		}
@@ -53,14 +46,78 @@ classify_decode(
 		uint32_t *values = ADDR_OF(&range->values);
 
 		for (uint32_t idx = 0; idx < range->count; ++idx) {
-			uint32_t *rule_idx_ptr =
-				vline_get_ptr(rule_map, values[idx]);
-			if (*rule_idx_ptr == FILTER_RULE_INVALID) {
-				*rule_idx_ptr = rule_idx;
+			if (rule_map[values[idx]] == FILTER_RULE_INVALID) {
+				rule_map[values[idx]] = rule_idx;
+			}
+		}
+	}
+}
+
+int
+classify_decode(
+	struct memory_context *memory_context,
+	const char *name,
+	const struct classifier *cls,
+	const struct classifier_rule *const *rules,
+	uint32_t rule_count,
+	struct vline *rule_map
+) {
+	if (vline_init(
+		    rule_map,
+		    memory_context,
+		    name,
+		    value_registry_capacity(&cls->registry)
+	    )) {
+		return -1;
+	}
+
+	classify_rule_map_fill(
+		cls, rules, rule_count, ADDR_OF_NONNULL(&rule_map->values)
+	);
+	return 0;
+}
+
+int
+classify_decode_joint(
+	const struct classifier *cls,
+	const struct classifier_rule *const *rules,
+	uint32_t rule_count,
+	struct value_table *joint
+) {
+	const uint32_t capacity = value_registry_capacity(&cls->registry);
+	uint32_t *rule_map = malloc(sizeof(uint32_t) * capacity);
+	if (rule_map == NULL) {
+		return -1;
+	}
+	classify_rule_map_fill(cls, rules, rule_count, rule_map);
+
+	// A joint of another stage is refused before any of its cells is
+	// rewritten, so it stays as it was.
+	uint32_t **rows = ADDR_OF(&joint->values);
+	for (uint32_t v_idx = 0; v_idx < joint->v_dim; ++v_idx) {
+		uint32_t *row = ADDR_OF(rows + v_idx);
+		if (row == NULL) {
+			continue;
+		}
+		for (uint32_t h_idx = 0; h_idx < joint->h_dim; ++h_idx) {
+			if (row[h_idx] >= capacity) {
+				free(rule_map);
+				return -1;
 			}
 		}
 	}
 
+	for (uint32_t v_idx = 0; v_idx < joint->v_dim; ++v_idx) {
+		uint32_t *row = ADDR_OF(rows + v_idx);
+		if (row == NULL) {
+			continue;
+		}
+		for (uint32_t h_idx = 0; h_idx < joint->h_dim; ++h_idx) {
+			row[h_idx] = rule_map[row[h_idx]];
+		}
+	}
+
+	free(rule_map);
 	return 0;
 }
 
