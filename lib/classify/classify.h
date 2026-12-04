@@ -63,10 +63,11 @@ struct classifier {
 /*
  * Yields the key bytes of the item at an index of a batch.
  *
- * The batch lookups of the attribute classifiers take one, so a consumer
- * classifies straight out of where its keys lie instead of gathering
- * them into an array first. The library stays ignorant of the items: the
- * keys are whatever the consumer's getter reads them from.
+ * The longest prefix match batch lookups of the network classifiers take
+ * one, so a consumer classifies straight out of where its addresses lie
+ * instead of gathering them into an array first. The library stays
+ * ignorant of the items: the keys are whatever the consumer's getter
+ * reads them from.
  */
 typedef const uint8_t *(*classify_key_get)(const void *keys, uint32_t idx);
 
