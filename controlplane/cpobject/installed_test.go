@@ -3,11 +3,13 @@
 package cpobject_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/yanet2/controlplane/cpobject"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
 // Test_Installed_FindsLinkedObject verifies that lookup reports the linked
@@ -47,4 +49,49 @@ func Test_Installed_FindsLinkedObject(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_Installed_RejectsAliasedNames verifies that malformed module identities
+// cannot resolve an existing module through a truncated or NUL-terminated key.
+func Test_Installed_RejectsAliasedNames(t *testing.T) {
+	fixture := newDataplane(t)
+	owner := fixture.attach(t, "owner")
+	fixture.publishObject(t, owner, "ring")
+	name := strings.Repeat("n", len(layout.CpModule{}.Name)-1)
+	fixture.publishModule(t, owner, name, "ring")
+	fixture.publishModule(t, owner, "short", "ring")
+	cases := []struct {
+		name       string
+		moduleType string
+		moduleName string
+	}{
+		{name: "name exceeds its field", moduleType: "blackhole", moduleName: name + "x"},
+		{name: "name contains NUL", moduleType: "blackhole", moduleName: "short\x00suffix"},
+		{name: "type contains NUL", moduleType: "blackhole\x00suffix", moduleName: name},
+		{name: "type exceeds its field", moduleType: strings.Repeat("t", len(layout.CpModule{}.Type)), moduleName: name},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			object, owned, ok, err := cpobject.Installed(owner, tc.moduleType, tc.moduleName, ringType)
+			require.NoError(t, err)
+			require.Nil(t, object)
+			require.False(t, owned)
+			require.False(t, ok)
+		})
+	}
+}
+
+// Test_Installed_SelectsFirstLink verifies that multiple links of the requested
+// type resolve in their published order.
+func Test_Installed_SelectsFirstLink(t *testing.T) {
+	fixture := newDataplane(t)
+	owner := fixture.attach(t, "owner")
+	first := fixture.publishObject(t, owner, "first")
+	fixture.publishObject(t, owner, "second")
+	fixture.publishModule(t, owner, "cfg", "first", "second")
+	object, owned, ok, err := cpobject.Installed(owner, "blackhole", "cfg", ringType)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, owned)
+	require.Same(t, first, object)
 }

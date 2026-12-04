@@ -42,11 +42,11 @@ func Test_NativeAgent_RetiresObjects(t *testing.T) {
 
 			require.Equal(t, 1, item.freed, "the frees of the handle")
 			require.False(t, objects.Pending("cfg0"), "the retirement pending")
-			gen, err := fixture.Instance().Pin()
+			generation, err := fixture.Instance().Pin()
 			require.NoError(t, err)
-			defer gen.Release()
-			require.Nil(t, gen.LookupModule("blackhole", "cfg0"), "the published module")
-			require.Nil(t, gen.LookupObject(ringType, "cfg0"), "the published object")
+			defer generation.Release()
+			require.Nil(t, generation.LookupModule("blackhole", "cfg0"), "the published module")
+			require.Nil(t, generation.LookupObject(ringType, "cfg0"), "the published object")
 		})
 	}
 }
@@ -54,8 +54,15 @@ func Test_NativeAgent_RetiresObjects(t *testing.T) {
 // Test_NativeAgent_RetainsPinnedHandles verifies native refused frees retain
 // ownership through both parking and retirement until generation pins drain.
 func Test_NativeAgent_RetainsPinnedHandles(t *testing.T) {
-	for _, retire := range []bool{false, true} {
-		t.Run(map[bool]string{false: "park", true: "retire"}[retire], func(t *testing.T) {
+	cases := []struct {
+		name   string
+		retire bool
+	}{
+		{name: "park until the generation drains"},
+		{name: "retire until the generation drains", retire: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			fixture := newDataplane(t)
 			owner := fixture.attach(t, "owner")
 			before := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
@@ -65,7 +72,7 @@ func Test_NativeAgent_RetainsPinnedHandles(t *testing.T) {
 			require.NoError(t, err)
 			defer generation.Release()
 			objects := cpobject.NewObjects(cpobject.NewNativeAgent(fixture.Instance(), fixture.deliver()), ringshm.ObjectType)
-			if retire {
+			if tc.retire {
 				objects.Retire("ring", ring, "")
 			} else {
 				objects.ParkOrFree(ring)
@@ -146,4 +153,46 @@ func Test_NativeAgent_DisplacesEveryOldHandle(t *testing.T) {
 	generation.Release()
 	require.NoError(t, cpconfig.DeleteObject(fixture.Instance(), ringshm.ObjectType, "ring", fixture.deliver()))
 	require.NoError(t, replacement.Free())
+}
+
+// Test_NativeAgent_RetainsLinkedObject verifies that a real native deletion
+// refusal retains the handle until a published module releases its link.
+func Test_NativeAgent_RetainsLinkedObject(t *testing.T) {
+	fixture := newDataplane(t)
+	owner := fixture.attach(t, "owner")
+	ring := newRing(t, owner, "ring")
+	require.NoError(t, cpconfig.UpdateObjects(fixture.Instance(), []*layout.CpObject{ring.Object()}, fixture.deliver()))
+	fixture.publishModule(t, owner, "blocker", "ring")
+	deletions := cpobject.NewNativeAgent(fixture.Instance(), fixture.deliver())
+	require.ErrorIs(t, deletions.DeleteObject(ringType, "ring"), cpconfig.ErrObjectLinked)
+	objects := cpobject.NewObjects(deletions, ringType)
+	objects.Retire("ring", ring, "")
+	objects.Reclaim()
+	require.True(t, objects.Pending("ring"))
+	require.NotNil(t, ring.Object())
+	require.NoError(t, deletions.DeleteModuleConfig("blackhole", "blocker"))
+	objects.Reclaim()
+	require.False(t, objects.Pending("ring"))
+	require.Nil(t, ring.Object())
+}
+
+// Test_NativeAgent_MissingKinds verifies that absent native entries preserve
+// both the native and tracker not-found identities.
+func Test_NativeAgent_MissingKinds(t *testing.T) {
+	fixture := newDataplane(t)
+	deletions := cpobject.NewNativeAgent(fixture.Instance(), fixture.deliver())
+	cases := []struct {
+		name   string
+		remove func() error
+	}{
+		{name: "absent module", remove: func() error { return deletions.DeleteModuleConfig("blackhole", "missing") }},
+		{name: "absent object", remove: func() error { return deletions.DeleteObject(ringType, "missing") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.remove()
+			require.ErrorIs(t, err, cpconfig.ErrNotFound)
+			require.ErrorIs(t, err, cerrors.NotFound)
+		})
+	}
 }

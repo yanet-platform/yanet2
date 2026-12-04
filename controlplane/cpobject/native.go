@@ -44,7 +44,13 @@ func (m *NativeAgent) DeleteModuleConfig(moduleType, configName string) error {
 // hold with the not-found kind, which a retirement counts as done.
 func withNotFound(err error) error {
 	if errors.Is(err, cpconfig.ErrNotFound) {
-		return errors.Join(err, cerrors.NotFound)
+		return notFoundError{err}
 	}
 	return err
 }
+
+// notFoundError preserves the native diagnostic while adding the tracker kind.
+type notFoundError struct{ error }
+
+func (m notFoundError) Is(target error) bool { return target == cerrors.NotFound }
+func (m notFoundError) Unwrap() error        { return m.error }

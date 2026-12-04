@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
@@ -15,11 +17,13 @@ const objectType = "test_object"
 
 // fakeItem counts completed frees and can refuse release with an injected error.
 type fakeItem struct {
-	freeErr error
-	freed   int
+	freeErr  error
+	attempts int
+	freed    int
 }
 
 func (m *fakeItem) Free() error {
+	m.attempts++
 	if m.freeErr != nil {
 		return m.freeErr
 	}
@@ -31,6 +35,7 @@ func (m *fakeItem) Free() error {
 type fakeAgent struct {
 	deleteErr       error
 	moduleDeleteErr error
+	moduleErrors    map[string]error
 	objectDeletes   []string
 	moduleDeletes   []string
 	objectTypeSeen  string
@@ -44,6 +49,9 @@ func (m *fakeAgent) DeleteObject(objectType, objectName string) error {
 
 func (m *fakeAgent) DeleteModuleConfig(moduleType, configName string) error {
 	m.moduleDeletes = append(m.moduleDeletes, moduleType+":"+configName)
+	if m.moduleErrors != nil {
+		return m.moduleErrors[moduleType]
+	}
 	return m.moduleDeleteErr
 }
 
@@ -165,4 +173,148 @@ func Test_Objects_Displace_DropsPendingRetirement(t *testing.T) {
 	objects.Reclaim()
 	assert.Len(t, agent.objectDeletes, deletesBefore,
 		"a displaced retirement must not delete the fresh object of its name")
+}
+
+// Test_Objects_Retire_RemembersModuleDeletion verifies that an object retry
+// never deletes a module whose deletion already completed.
+func Test_Objects_Retire_RemembersModuleDeletion(t *testing.T) {
+	cases := []struct {
+		name        string
+		moduleError error
+	}{
+		{name: "module deletion succeeds"},
+		{name: "module is already absent", moduleError: fmt.Errorf("absent: %w", cerrors.NotFound)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := &fakeAgent{moduleDeleteErr: tc.moduleError, deleteErr: cerrors.Busy}
+			objects := cpobject.NewObjects(agent, objectType)
+			item := &fakeItem{}
+			objects.Retire("cfg", item, "module")
+			require.True(t, objects.Pending("cfg"))
+			agent.moduleDeleteErr = errors.New("replacement module must survive")
+			agent.deleteErr = nil
+			objects.Reclaim()
+			require.False(t, objects.Pending("cfg"))
+			require.Equal(t, []string{"module:cfg"}, agent.moduleDeletes)
+			require.Equal(t, 1, item.freed)
+		})
+	}
+}
+
+// Test_Objects_Retire_CoalescesNames verifies that successful retirement of a
+// replacement leaves no older name deletion to remove a later replacement.
+func Test_Objects_Retire_CoalescesNames(t *testing.T) {
+	agent := &fakeAgent{deleteErr: cerrors.Busy}
+	objects := cpobject.NewObjects(agent, objectType)
+	first, second := &fakeItem{}, &fakeItem{}
+	objects.Retire("cfg", first, "")
+	agent.deleteErr = nil
+	objects.Retire("cfg", second, "")
+	require.False(t, objects.Pending("cfg"))
+	require.Equal(t, 1, first.freed)
+	require.Equal(t, 1, second.freed)
+	objects.Reclaim()
+	require.Len(t, agent.objectDeletes, 2)
+}
+
+// Test_Objects_Retire_PreservesPendingModules verifies that repeated names
+// retain distinct unfinished module deletions and delete the object once.
+func Test_Objects_Retire_PreservesPendingModules(t *testing.T) {
+	cases := []struct {
+		name        string
+		moduleType  string
+		wantModules []string
+	}{
+		{name: "untyped replacement keeps the pending module", wantModules: []string{"first:cfg"}},
+		{name: "same module type is deleted once", moduleType: "first", wantModules: []string{"first:cfg"}},
+		{
+			name:        "distinct module types are both deleted",
+			moduleType:  "second",
+			wantModules: []string{"first:cfg", "second:cfg"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := &fakeAgent{moduleDeleteErr: cerrors.Busy}
+			objects := cpobject.NewObjects(agent, objectType)
+			first, second := &fakeItem{freeErr: cerrors.Busy}, &fakeItem{}
+			objects.Retire("cfg", first, "first")
+			objects.Retire("cfg", second, tc.moduleType)
+			agent.moduleDeletes = nil
+			agent.moduleDeleteErr = nil
+			first.freeErr = nil
+			objects.Reclaim()
+			require.Equal(t, tc.wantModules, agent.moduleDeletes)
+			require.Equal(t, []string{"cfg"}, agent.objectDeletes)
+			require.Equal(t, 1, first.freed)
+			require.Equal(t, 1, second.freed)
+			require.False(t, objects.Pending("cfg"))
+		})
+	}
+}
+
+// Test_Objects_Reclaim_AttemptsEachFreeOnce verifies that a newly retired
+// pinned handle waits until the next sweep before retrying its failed free.
+func Test_Objects_Reclaim_AttemptsEachFreeOnce(t *testing.T) {
+	agent := &fakeAgent{deleteErr: cerrors.Busy}
+	objects := cpobject.NewObjects(agent, objectType)
+	item := &fakeItem{freeErr: cerrors.ErrStillReferenced}
+	objects.Retire("cfg", item, "")
+	agent.deleteErr = nil
+	objects.Reclaim()
+	require.Equal(t, 1, item.attempts)
+	item.freeErr = nil
+	objects.Reclaim()
+	require.Equal(t, 2, item.attempts)
+	require.Equal(t, 1, item.freed)
+}
+
+// Test_Objects_ConcurrentIndependentNames verifies that concurrent tracker
+// calls release each transferred handle exactly once without publishing.
+func Test_Objects_ConcurrentIndependentNames(t *testing.T) {
+	const count = 16
+	agent := &fakeAgent{}
+	objects := cpobject.NewObjects(agent, objectType)
+	items := make([]fakeItem, count)
+	var group errgroup.Group
+	for idx := range count {
+		group.Go(func() error {
+			name := fmt.Sprintf("object-%d", idx)
+			objects.Retire(name, &items[idx], "")
+			objects.Reclaim()
+			objects.Displace(name)
+			if objects.Pending(name) {
+				return fmt.Errorf("retirement %q remained pending", name)
+			}
+			return nil
+		})
+	}
+	require.NoError(t, group.Wait())
+	require.Len(t, agent.objectDeletes, count)
+	for idx := range items {
+		require.Equal(t, 1, items[idx].freed)
+	}
+}
+
+// Test_Objects_Retire_RetainsPartialModuleProgress verifies that coalesced
+// module deletions retry only stages that have not completed.
+func Test_Objects_Retire_RetainsPartialModuleProgress(t *testing.T) {
+	agent := &fakeAgent{moduleDeleteErr: cerrors.Busy}
+	objects := cpobject.NewObjects(agent, objectType)
+	first, second := &fakeItem{}, &fakeItem{}
+	objects.Retire("cfg", first, "first")
+	objects.Retire("cfg", second, "second")
+	agent.moduleDeletes = nil
+	agent.moduleErrors = map[string]error{"second": cerrors.Busy}
+	objects.Reclaim()
+	require.True(t, objects.Pending("cfg"))
+	require.Empty(t, agent.objectDeletes)
+	agent.moduleErrors["second"] = nil
+	objects.Reclaim()
+	require.Equal(t, []string{"first:cfg", "second:cfg", "second:cfg"}, agent.moduleDeletes)
+	require.Equal(t, []string{"cfg"}, agent.objectDeletes)
+	require.False(t, objects.Pending("cfg"))
+	require.Equal(t, 1, first.freed)
+	require.Equal(t, 1, second.freed)
 }

@@ -18,7 +18,8 @@ import (
 
 // Freer is a shared-memory configuration or object released after use.
 //
-// Any Free error leaves ownership with the tracker, which retries until success.
+// An owning handle must refuse release while a live generation references it.
+// Any error leaves ownership with the tracker, which retries until success.
 type Freer interface {
 	Free() error
 }
@@ -34,12 +35,12 @@ type Agent interface {
 // configuration generation references them: superseded handles, and the
 // published objects of one type that leave the configuration.
 //
-// It is safe for concurrent use. A backend hands it an item only once its
-// own lookups can no longer reach that item, so a free never races a read
-// through the backend's handles, and it calls the tracker without holding the
-// lock those reads take: a retirement is a configuration update that waits
-// on the dataplane.
-// Each handle transfers to the tracker once, even when names are reused.
+// Methods serialize tracker state, not publication by other callers. All
+// publishers must serialize changes to tracked object and module names with
+// retirement and reclamation. Hold that external lock from replacement
+// publication through Displace; a failed publication leaves retirement intact.
+// Calls must not hold locks that dataplane delivery or readers need.
+// Each handle transfers once, after backend readers can no longer reach it.
 type Objects struct {
 	agent      Agent
 	objectType string
@@ -61,10 +62,8 @@ type retirement struct {
 	Name   string
 	Object Freer
 
-	// ModuleType, when set, names the module config of the same name the
-	// retirement deletes first: the object deletion is refused while a
-	// published module links the object.
-	ModuleType string
+	// ModuleTypes holds unfinished deletions of same-name module configs.
+	ModuleTypes []string
 }
 
 // NewObjects tracks one backend's handles and objects of the given type.
@@ -95,36 +94,40 @@ func (m *Objects) parkOrFree(item Freer) {
 // An optional module type names the module config of the same name to delete
 // first. An object that another agent owns is retired through a handle whose
 // free does nothing: that agent's memory, the object's included, is
-// reclaimed once nothing references it.
+// reclaimed once nothing references it. Repeated names keep one pending
+// object deletion and retain all unfinished module deletions.
 func (m *Objects) Retire(name string, object Freer, moduleType string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	retirement := retirement{Name: name, Object: object, ModuleType: moduleType}
-	if !m.step(retirement) {
+	retirement := retirement{Name: name, Object: object}
+	if idx := m.retirementIndex(name); idx >= 0 {
+		previous := m.retiring[idx]
+		retirement.ModuleTypes = previous.ModuleTypes
+		m.retiring = slices.Delete(m.retiring, idx, idx+1)
+		m.parkOrFree(previous.Object)
+	}
+	if moduleType != "" && !slices.Contains(retirement.ModuleTypes, moduleType) {
+		retirement.ModuleTypes = append(retirement.ModuleTypes, moduleType)
+	}
+	if !m.step(&retirement) {
 		m.retiring = append(m.retiring, retirement)
 	}
 }
 
-// Displace drops all pending retirements of name after a fresh object replaces
-// them in the configuration, then releases or parks each displaced handle.
+// Displace cancels retirement after a replacement is successfully published.
 //
-// A retirement left pending would otherwise delete the fresh object by its
-// name.
+// The caller holds its publication lock across publication and this call,
+// excluding every retirement or reclamation that could delete the new name.
 func (m *Objects) Displace(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	kept := m.retiring[:0]
-	for _, retirement := range m.retiring {
-		if retirement.Name == name {
-			m.parkOrFree(retirement.Object)
-		} else {
-			kept = append(kept, retirement)
-		}
+	if idx := m.retirementIndex(name); idx >= 0 {
+		object := m.retiring[idx].Object
+		m.retiring = slices.Delete(m.retiring, idx, idx+1)
+		m.parkOrFree(object)
 	}
-	clear(m.retiring[len(kept):])
-	m.retiring = kept
 }
 
 // Pending reports whether name has a retirement that has not landed yet.
@@ -134,20 +137,13 @@ func (m *Objects) Pending(name string) bool {
 	return m.retirementIndex(name) >= 0
 }
 
-// Reclaim retries every pending retirement and deferred free, dropping the
-// ones that landed and keeping the rest.
+// Reclaim retries deferred frees and pending retirements once per call.
+//
+// The caller excludes publication through its corresponding displacement,
+// including publication by other agents sharing the tracked names.
 func (m *Objects) Reclaim() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	keptRetirements := m.retiring[:0]
-	for _, retirement := range m.retiring {
-		if !m.step(retirement) {
-			keptRetirements = append(keptRetirements, retirement)
-		}
-	}
-	clear(m.retiring[len(keptRetirements):])
-	m.retiring = keptRetirements
 
 	kept := m.deferred[:0]
 	for _, item := range m.deferred {
@@ -157,17 +153,28 @@ func (m *Objects) Reclaim() {
 	}
 	clear(m.deferred[len(kept):])
 	m.deferred = kept
+
+	keptRetirements := m.retiring[:0]
+	for _, retirement := range m.retiring {
+		if !m.step(&retirement) {
+			keptRetirements = append(keptRetirements, retirement)
+		}
+	}
+	clear(m.retiring[len(keptRetirements):])
+	m.retiring = keptRetirements
 }
 
 // step runs a retirement once and reports whether it landed. An object the
 // configuration no longer carries counts as deleted, so a retirement whose
 // object is already gone still frees it. The caller holds the tracker lock.
-func (m *Objects) step(retirement retirement) bool {
-	if retirement.ModuleType != "" {
-		err := m.agent.DeleteModuleConfig(retirement.ModuleType, retirement.Name)
+func (m *Objects) step(retirement *retirement) bool {
+	for len(retirement.ModuleTypes) != 0 {
+		err := m.agent.DeleteModuleConfig(retirement.ModuleTypes[0], retirement.Name)
 		if err != nil && !errors.Is(err, cerrors.NotFound) {
 			return false
 		}
+		retirement.ModuleTypes[0] = ""
+		retirement.ModuleTypes = retirement.ModuleTypes[1:]
 	}
 
 	err := m.agent.DeleteObject(m.objectType, retirement.Name)

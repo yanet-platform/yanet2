@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
@@ -17,21 +18,24 @@ import (
 // It lets a restarted control plane, which holds no handle of its own yet,
 // keep running on the state its predecessor published. The first link of
 // the type counts, and no config, or one linking no object of the type,
-// finds nothing. An object another agent owns is that agent's to free: its
-// memory is reclaimed once no generation holds the object. The generation is
-// pinned only during lookup. The returned pointer is borrowed: the caller must
-// keep the object published and serialize competing replacement or removal for
-// the entire borrow, including changes by other publishers.
+// finds nothing. Invalid module types or names also find nothing.
+// An object another agent owns is reclaimed once no generation holds it.
+// The generation is pinned only during lookup. The returned pointer is
+// borrowed: the caller keeps the object published and serializes replacement
+// or removal for the entire borrow, including changes by other publishers.
 func Installed(
 	owner *agent.Agent, moduleType, moduleName, objectType string,
 ) (_ *layout.CpObject, owned bool, ok bool, err error) {
-	gen, err := owner.Instance.Pin()
+	if cpconfig.CheckModuleNames(moduleType, moduleName) != nil {
+		return nil, false, false, nil
+	}
+	generation, err := owner.Instance.Pin()
 	if err != nil {
 		return nil, false, false, err
 	}
-	defer gen.Release()
+	defer generation.Release()
 
-	module := gen.LookupModule(moduleType, moduleName)
+	module := generation.LookupModule(moduleType, moduleName)
 	if module == nil || module.Objects.IsNil() {
 		return nil, false, false, nil
 	}
@@ -39,7 +43,7 @@ func Installed(
 	links := unsafe.Slice(module.Objects.Get(), module.ObjectCount)
 	for idx := range links {
 		if shm.Equal(links[idx].Type[:], objectType) {
-			object = gen.LookupObject(objectType, shm.String(links[idx].Name[:]))
+			object = generation.LookupObject(objectType, shm.String(links[idx].Name[:]))
 			break
 		}
 	}
