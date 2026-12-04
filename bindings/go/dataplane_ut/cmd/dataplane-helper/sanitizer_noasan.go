@@ -23,3 +23,6 @@ func readPast([]byte, uint64) error {
 
 // poison does nothing without AddressSanitizer.
 func poison([]byte, uint64, []helperproto.Range) {}
+
+// prepareExit does nothing without a sanitizer leak check.
+func prepareExit() {}

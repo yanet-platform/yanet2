@@ -1157,6 +1157,9 @@ func (m *Harness) handleSegmentedPackets(
 			pkt, err = dataplane.NewPacketFromSegmentsWithTailroom(packets[idx], tailroom)
 		}
 		if err != nil {
+			for _, packet := range builtPackets {
+				packet.Free()
+			}
 			return nil, fmt.Errorf("failed to build segmented packet at index %d: %w", idx, err)
 		}
 		pinner.Pin(pkt)
