@@ -680,6 +680,54 @@ func Test_NewDataplane_AssignsWorkerQueues(t *testing.T) {
 	}
 }
 
+// Test_NewDataplane_PacketRecircLimitReachesDataplane verifies that the
+// default and each configured redirect limit reach the shared dataplane.
+func Test_NewDataplane_PacketRecircLimitReachesDataplane(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured uint16
+		want       uint16
+	}{
+		{name: "zero selects default", configured: 0, want: 64},
+		{name: "minimum limit", configured: 4, want: 4},
+		{name: "nondefault limit", configured: 37, want: 37},
+		{name: "maximum limit", configured: 256, want: 256},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				PacketRecircLimit: tc.configured,
+			})
+			require.Equal(t, tc.want, dataplane.Instance().Dp.PacketRecircLimit)
+		})
+	}
+}
+
+// Test_NewDataplane_InvalidPacketRecircLimitFailsTest verifies that an
+// out-of-range limit fails startup with the helper's refusal and exit code.
+func Test_NewDataplane_InvalidPacketRecircLimitFailsTest(t *testing.T) {
+	cases := []struct {
+		name  string
+		limit uint16
+	}{
+		{name: "below minimum", limit: 3},
+		{name: "above maximum", limit: 257},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := record(t, func(t testing.TB) {
+				nativetest.NewDataplane(t, nativetest.Config{
+					PacketRecircLimit: tc.limit,
+				})
+			})
+			failure := test.HelperFailure(t)
+			require.ErrorIs(t, failure, nativetest.ErrRefused)
+			require.NotNil(t, failure.State)
+			require.Equal(t, 1, failure.State.ExitCode())
+		})
+	}
+}
+
 // Test_NewDataplane_InvalidAssignmentsFailTest verifies that the helper
 // refuses assignments that do not give each worker one of the devices, and
 // the test fails with its end.
