@@ -30,18 +30,20 @@ func FromRIBRoute(route *rib.Route, isBest bool) (*Route, error) {
 	}
 
 	return &Route{
-		Prefix:           prefix,
-		NextHop:          commonpb.NewIPAddressFromAddr(route.NextHop),
-		Peer:             peer,
-		PeerAs:           route.PeerAS,
-		OriginAs:         route.OriginAS,
-		Med:              route.Med,
-		Pref:             route.Pref,
-		Source:           RouteSourceID(route.SourceID),
-		LargeCommunities: communities,
-		IsBest:           isBest,
-		GlobalId:         route.GlobalID,
-		Ifindex:          route.Ifindex,
+		Prefix:             prefix,
+		NextHop:            commonpb.NewIPAddressFromAddr(route.NextHop),
+		Peer:               peer,
+		RouteDistinguisher: route.RD,
+		PeerAs:             route.PeerAS,
+		OriginAs:           route.OriginAS,
+		Med:                route.Med,
+		Pref:               route.Pref,
+		Source:             RouteSourceID(route.SourceID),
+		LargeCommunities:   communities,
+		IsBest:             isBest,
+		GlobalId:           route.GlobalID,
+		Ifindex:            route.Ifindex,
+		MplsLabelStack:     route.MplsLabelStack,
 	}, nil
 }
 
@@ -107,9 +109,10 @@ func ToRIBRoute(route *Route, toRemove bool) (*rib.Route, error) {
 		Pref:             route.GetPref(),
 		// Wire field is uint32 — saturate so absurdly long paths stay worst
 		// instead of wrapping to best.
-		ASPathLen: uint8(min(route.GetAsPathLen(), uint32(math.MaxUint8))),
-		SourceID:  sourceID,
-		ToRemove:  toRemove,
+		ASPathLen:      uint8(min(route.GetAsPathLen(), uint32(math.MaxUint8))),
+		SourceID:       sourceID,
+		MplsLabelStack: route.GetMplsLabelStack(),
+		ToRemove:       toRemove,
 	}, nil
 }
 

@@ -3,6 +3,43 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## The route operator publishes the MPLS tables
+
+The route operator takes VPN routes, those with a route distinguisher, on
+`FeedRIB` with the L3 routes. It puts them in an MPLS RIB of the same name
+instead of the L3 RIB, selects the best paths, and replaces the route-mpls
+config of that name with the whole table through `CreateConfig` on every
+gateway. The MPLS tables have a reconcile loop of their own, apart from the
+FIBs: a flush after VPN routes publishes them and a flush after L3 routes
+does not, and every reconcile pass publishes them again.
+
+- Set the tunnel source addresses in the route operator config:
+
+  ```yaml
+  mpls:
+    source_v4: 192.0.2.254
+    source_v6: "2001:db8::fe"
+  ```
+
+  Without them the operator publishes no MPLS table, and the route-mpls
+  configs keep what they ran.
+- With the sources set, the route operator reports the MPLS tables of each
+  gateway in a readiness scope of their own, `mpls:<gateway>`. A failed
+  MPLS push leaves the `fib:<gateway>:<module>` scope and the FIBs as they
+  are, and the MPLS loop retries it with the reconcile backoff.
+- With the sources set, every gateway the route operator manages needs
+  `route-mpls` among the `modules` of its control plane config. Without it
+  every MPLS push to the gateway fails. Its `mpls:<gateway>` scope still
+  turns ready while no feed has sent VPN routes, because there is no table
+  to push yet. The scope degrades once the first VPN routes arrive and
+  stays degraded until `route-mpls` is added.
+- The route operator sends no MPLS counter names, so every nexthop counts
+  into one shared counter with an empty name. One name per route would
+  outgrow the counter registry, which holds at most 262,144 names.
+- The route operator merges the best routes of several RDs that reach the
+  same tunnel, the same destination and label within one prefix, into one
+  rule with the weight of the route with the lowest RD.
+
 ## fwstate-map objects gain a nat64 kind for NAT64 sessions
 
 A stateful NAT64 instance records its sessions in two tables, the lan one

@@ -88,6 +88,24 @@ func Test_ReadinessScopeSpecs_ConfigurationMappings(t *testing.T) {
 			},
 			absentScopes: []string{"bird-session"},
 		},
+		{
+			name: "configured mpls sources add an mpls scope per gateway",
+			configure: func(config *Config) {
+				config.MPLS = MPLSConfig{
+					SourceV4: netip.MustParseAddr("192.0.2.254"),
+					SourceV6: netip.MustParseAddr("2001:db8::fe"),
+				}
+			},
+			expectedIntervals: map[string]time.Duration{
+				"fib:gw0:route0": 10 * time.Second,
+				"fib:gw1:route0": 10 * time.Second,
+				"mpls:gw0":       10 * time.Second,
+				"mpls:gw1":       10 * time.Second,
+				"neighbours":     neigh.DefaultUpdateInterval,
+				"rib":            2 * time.Second,
+				"bird-session":   2 * time.Second,
+			},
+		},
 	}
 
 	for _, test := range tests {

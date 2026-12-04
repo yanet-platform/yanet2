@@ -70,8 +70,10 @@ func WithGatewayDialOptions(dialOptions ...grpc.DialOption) Option {
 
 type routeServiceOptions struct {
 	RIBs              *RIBStore
+	MPLSRIBs          *MPLSRIBStore
 	RIBTTL            time.Duration
 	OnChanged         func()
+	OnMPLSChanged     func()
 	OnRIBSessionStart func(name string, sessionID uint64)
 	OnRIBUpdate       func(n int)
 	OnRIBSessionEnd   func(name string, sessionID uint64)
@@ -82,8 +84,10 @@ type routeServiceOptions struct {
 func newRouteServiceOptions() *routeServiceOptions {
 	return &routeServiceOptions{
 		RIBs:              newRIBStore(),
+		MPLSRIBs:          newMPLSRIBStore(),
 		RIBTTL:            DefaultRIBTTL,
 		OnChanged:         func() {},
+		OnMPLSChanged:     func() {},
 		OnRIBSessionStart: func(string, uint64) {},
 		OnRIBUpdate:       func(int) {},
 		OnRIBSessionEnd:   func(string, uint64) {},
@@ -101,6 +105,13 @@ func WithRouteServiceRIBStore(store *RIBStore) RouteServiceOption {
 	}
 }
 
+// WithRouteServiceMPLSRIBStore sets the shared MPLS RIB store.
+func WithRouteServiceMPLSRIBStore(store *MPLSRIBStore) RouteServiceOption {
+	return func(o *routeServiceOptions) {
+		o.MPLSRIBs = store
+	}
+}
+
 // WithRouteServiceRIBTTL sets the TTL applied to FeedRIB cleanup tasks.
 func WithRouteServiceRIBTTL(ttl time.Duration) RouteServiceOption {
 	return func(o *routeServiceOptions) {
@@ -108,11 +119,20 @@ func WithRouteServiceRIBTTL(ttl time.Duration) RouteServiceOption {
 	}
 }
 
-// WithRouteServiceOnChanged registers a callback fired after a flush or the
-// end of a feed session, so the change reaches the gateways at once.
+// WithRouteServiceOnChanged registers a callback fired after a flush that
+// follows an L3 change, or the end of a feed session, so the change reaches
+// the gateways at once.
 func WithRouteServiceOnChanged(fn func()) RouteServiceOption {
 	return func(o *routeServiceOptions) {
 		o.OnChanged = fn
+	}
+}
+
+// WithRouteServiceOnMPLSChanged registers a callback fired after a flush
+// that follows a VPN route, or the end of a feed session.
+func WithRouteServiceOnMPLSChanged(fn func()) RouteServiceOption {
+	return func(o *routeServiceOptions) {
+		o.OnMPLSChanged = fn
 	}
 }
 
@@ -261,5 +281,63 @@ func WithGatewayActuatorDialOptions(dialOptions ...grpc.DialOption) GatewayActua
 func WithGatewayActuatorOnFIBBuilt(fn func(module string, stats FIBBuildStats)) GatewayActuatorOption {
 	return func(o *gatewayActuatorOptions) {
 		o.OnFIBBuilt = fn
+	}
+}
+
+type mplsActuatorOptions struct {
+	DialOptions []grpc.DialOption
+	Log         *zap.Logger
+}
+
+func newMPLSActuatorOptions() *mplsActuatorOptions {
+	return &mplsActuatorOptions{
+		Log: zap.NewNop(),
+	}
+}
+
+// MPLSActuatorOption configures NewMPLSActuator.
+type MPLSActuatorOption func(*mplsActuatorOptions)
+
+// WithMPLSActuatorLog sets the logger for a single MPLS actuator.
+func WithMPLSActuatorLog(log *zap.Logger) MPLSActuatorOption {
+	return func(o *mplsActuatorOptions) {
+		o.Log = log
+	}
+}
+
+// WithMPLSActuatorDialOptions adds gRPC dial options to the gateway
+// connection.
+func WithMPLSActuatorDialOptions(dialOptions ...grpc.DialOption) MPLSActuatorOption {
+	return func(o *mplsActuatorOptions) {
+		o.DialOptions = append(o.DialOptions, dialOptions...)
+	}
+}
+
+type mplsLoopOptions struct {
+	DialOptions []grpc.DialOption
+	Log         *zap.Logger
+}
+
+func newMPLSLoopOptions() *mplsLoopOptions {
+	return &mplsLoopOptions{
+		Log: zap.NewNop(),
+	}
+}
+
+// mplsLoopOption configures newMPLSLoop.
+type mplsLoopOption func(*mplsLoopOptions)
+
+// withMPLSLoopLog sets the logger of the MPLS loop and its actuators.
+func withMPLSLoopLog(log *zap.Logger) mplsLoopOption {
+	return func(o *mplsLoopOptions) {
+		o.Log = log
+	}
+}
+
+// withMPLSLoopDialOptions adds gRPC dial options to the MPLS loop's gateway
+// connections.
+func withMPLSLoopDialOptions(dialOptions ...grpc.DialOption) mplsLoopOption {
+	return func(o *mplsLoopOptions) {
+		o.DialOptions = append(o.DialOptions, dialOptions...)
 	}
 }
