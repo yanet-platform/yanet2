@@ -196,7 +196,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			builtin.NewDevice(instance, cfg.MemoryPath, deviceOwners),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewMemory(cfg.Gateway.InstanceID.Unwrap(), shm),
+			builtin.NewMemory(instance),
 		),
 		gateway.WithLog(log),
 		gateway.WithAtomicLogLevel(opts.LogLevel),

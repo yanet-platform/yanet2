@@ -5,13 +5,14 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/c2h5oh/datasize"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -20,16 +21,12 @@ import (
 type Memory struct {
 	ynpb.UnimplementedMemoryServiceServer
 
-	instanceID uint32
-	shm        *ffi.SharedMemory
+	instance *zone.Instance
 }
 
 // NewMemory creates a new Memory service.
-func NewMemory(instanceID uint32, shm *ffi.SharedMemory) *Memory {
-	return &Memory{
-		instanceID: instanceID,
-		shm:        shm,
-	}
+func NewMemory(instance *zone.Instance) *Memory {
+	return &Memory{instance: instance}
 }
 
 // Name returns the service name.
@@ -53,16 +50,15 @@ func (m *Memory) ListArenas(
 	ctx context.Context,
 	request *ynpb.ListArenasRequest,
 ) (*ynpb.ListArenasResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	agents := dpConfig.Agents()
+	agents := m.instance.Agents()
 
 	arenas := make([]*ynpb.ArenaInfo, 0)
 	for _, agent := range agents {
 		for genIdx, instance := range agent.Instances {
 			arenas = append(arenas, &ynpb.ArenaInfo{
 				Agent:       agent.Name,
-				Generation:  instance.Gen,
-				Pid:         instance.PID,
+				Generation:  instance.Generation,
+				Pid:         uint32(instance.Pid),
 				MemoryLimit: instance.MemoryLimit,
 				FreeBytes:   instance.FreeBytes,
 				Retired:     genIdx > 0,
@@ -82,28 +78,24 @@ func (m *Memory) ExtendAgent(
 	request *ynpb.ExtendAgentRequest,
 ) (*ynpb.ExtendAgentResponse, error) {
 	name := request.GetAgent()
-	size := datasize.ByteSize(request.GetSize())
-
-	if !m.shm.DataplaneReady(m.instanceID) {
-		return nil, status.Error(codes.Unavailable, "dataplane instance is not ready")
-	}
-
-	memoryLimit, err := m.shm.ExtendAgent(m.instanceID, name, size)
+	memoryLimit, err := agent.Extend(m.instance, name, request.GetSize())
 	switch {
-	case errors.Is(err, ffi.ErrAgentNotFound):
+	case errors.Is(err, zone.ErrNotReady):
+		return nil, status.Error(codes.Unavailable, "dataplane instance is not ready")
+	case errors.Is(err, agent.ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "agent %q is not attached", name)
-	case errors.Is(err, ffi.ErrFailedPrecondition):
+	case errors.Is(err, agent.ErrFailedPrecondition):
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, ffi.ErrInvalidArgument):
+	case errors.Is(err, agent.ErrInvalidArgument):
 		return nil, status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, ffi.ErrResourceExhausted):
+	case errors.Is(err, shmalloc.ErrNoMemory):
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
 	case err != nil:
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	return &ynpb.ExtendAgentResponse{
-		MemoryLimit: uint64(memoryLimit),
+		MemoryLimit: memoryLimit,
 	}, nil
 }
 
@@ -116,21 +108,18 @@ func (m *Memory) ExtendAgent(
 // drop a live subtree from the tree walk, so the tree is attribution
 // only.
 func (m *Memory) Collect() []*commonpb.Metric {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	metrics := MemoryMetrics(dpConfig.Agents())
-	if cp := dpConfig.CPMemory(); cp != nil {
-		metrics = append(metrics, CPMemoryMetrics(*cp)...)
-	}
-	return append(metrics, CPAllocatorMetrics(dpConfig.CPAllocatorStats())...)
+	metrics := MemoryMetrics(m.instance.AgentMemory())
+	metrics = append(metrics, CPMemoryMetrics(m.instance.CPMemory())...)
+	return append(metrics, CPAllocatorMetrics(m.instance.CPAllocatorStats())...)
 }
 
 // CPAllocatorMetrics reports shared control-plane capacity independently of
 // whether any agent has attached.
-func CPAllocatorMetrics(stats ffi.AllocatorStats) []*commonpb.Metric {
+func CPAllocatorMetrics(stats zone.AllocatorStats) []*commonpb.Metric {
 	return allocatorMetrics("cp", "", stats)
 }
 
-func allocatorMetrics(scope string, agent string, stats ffi.AllocatorStats) []*commonpb.Metric {
+func allocatorMetrics(scope string, agent string, stats zone.AllocatorStats) []*commonpb.Metric {
 	labels := []*commonpb.Label{
 		commonpb.NewLabel("scope", scope),
 		commonpb.NewLabel("agent", agent),
@@ -152,7 +141,7 @@ func allocatorMetrics(scope string, agent string, stats ffi.AllocatorStats) []*c
 }
 
 // MemoryMetrics converts a shared-memory agent snapshot into gauges.
-func MemoryMetrics(agents []ffi.AgentInfo) []*commonpb.Metric {
+func MemoryMetrics(agents []zone.AgentMemory) []*commonpb.Metric {
 	metrics := make([]*commonpb.Metric, 0)
 
 	for _, agent := range agents {
@@ -188,7 +177,7 @@ func MemoryMetrics(agents []ffi.AgentInfo) []*commonpb.Metric {
 // stay distinguishable. Nodes that still resolve to an identical path
 // are summed into one series instead of being emitted as duplicates,
 // which a scraper would otherwise reject.
-func contextUsedMetrics(agent string, tree []ffi.MemoryNode) []*commonpb.Metric {
+func contextUsedMetrics(agent string, tree []zone.MemoryNode) []*commonpb.Metric {
 	usage := contextPathUsed(tree)
 
 	metrics := make([]*commonpb.Metric, 0, len(usage))
@@ -210,7 +199,7 @@ func contextUsedMetrics(agent string, tree []ffi.MemoryNode) []*commonpb.Metric 
 // The zone is not an agent arena, and a path key alone cannot separate it
 // from an agent of the same name, so its gauges live under memory_cp_*
 // names instead of the agent-labelled memory_* ones.
-func CPMemoryMetrics(cp ffi.CPMemoryInfo) []*commonpb.Metric {
+func CPMemoryMetrics(cp zone.CPMemory) []*commonpb.Metric {
 	usage := contextPathUsed(cp.MemoryTree)
 
 	metrics := make([]*commonpb.Metric, 0, len(usage)+1)
@@ -237,7 +226,7 @@ type contextUsage struct {
 // contextPathUsed sums live bytes (balloc minus bfree) per full
 // root-to-node path over a depth-first tree snapshot, preserving first
 // appearance order.
-func contextPathUsed(tree []ffi.MemoryNode) []contextUsage {
+func contextPathUsed(tree []zone.MemoryNode) []contextUsage {
 	paths := make([]string, len(tree))
 	index := make(map[string]int, len(tree))
 	usage := make([]contextUsage, 0, len(tree))
