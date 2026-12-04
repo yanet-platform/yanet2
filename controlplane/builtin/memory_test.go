@@ -5,17 +5,23 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -52,10 +58,10 @@ func gaugeValue(t *testing.T, metric *commonpb.Metric) float64 {
 // Test_CPAllocatorMetrics_AllocatorCapacity verifies that shared capacity is
 // exported even without agents and zero-valued classes are not omitted.
 func Test_CPAllocatorMetrics_AllocatorCapacity(t *testing.T) {
-	stats := ffi.AllocatorStats{
+	stats := zone.AllocatorStats{
 		FreeBytes:             48,
 		LargestFreeBlockBytes: 32,
-		Pools: []ffi.AllocatorPoolStats{
+		Pools: []zone.AllocatorPoolStats{
 			{BlockSizeBytes: 8, FreeBlocks: 2},
 			{BlockSizeBytes: 16, FreeBlocks: 0},
 			{BlockSizeBytes: 32, FreeBlocks: 1},
@@ -69,19 +75,19 @@ func Test_CPAllocatorMetrics_AllocatorCapacity(t *testing.T) {
 // Test_MemoryMetrics_AllocatorUsesLiveGeneration verifies that retired
 // arenas do not produce duplicate series or inflate live free capacity.
 func Test_MemoryMetrics_AllocatorUsesLiveGeneration(t *testing.T) {
-	stats := ffi.AllocatorStats{
+	stats := zone.AllocatorStats{
 		FreeBytes:             64,
 		LargestFreeBlockBytes: 32,
-		Pools: []ffi.AllocatorPoolStats{
+		Pools: []zone.AllocatorPoolStats{
 			{BlockSizeBytes: 16, FreeBlocks: 0},
 			{BlockSizeBytes: 32, FreeBlocks: 2},
 		},
 	}
-	agents := []ffi.AgentInfo{{
+	agents := []zone.AgentMemory{{
 		Name: "route",
-		Instances: []ffi.AgentInstanceInfo{
+		Instances: []zone.AgentMemoryInstance{
 			{Allocator: stats},
-			{Allocator: ffi.AllocatorStats{FreeBytes: 1024, LargestFreeBlockBytes: 512}},
+			{Allocator: zone.AllocatorStats{FreeBytes: 1024, LargestFreeBlockBytes: 512}},
 		},
 	}}
 	metrics := builtin.MemoryMetrics(agents)
@@ -97,7 +103,7 @@ func Test_MemoryMetrics_AllocatorUsesLiveGeneration(t *testing.T) {
 
 // assertAllocatorMetrics checks exact labels and raw size-class counts
 // without introducing PID or generation labels into monitoring.
-func assertAllocatorMetrics(t *testing.T, metrics []*commonpb.Metric, scope string, agent string, stats ffi.AllocatorStats) {
+func assertAllocatorMetrics(t *testing.T, metrics []*commonpb.Metric, scope string, agent string, stats zone.AllocatorStats) {
 	t.Helper()
 	labels := map[string]string{"scope": scope, "agent": agent}
 	require.Equal(t, float64(stats.FreeBytes), gaugeValue(t,
@@ -122,12 +128,12 @@ func assertAllocatorMetrics(t *testing.T, metrics []*commonpb.Metric, scope stri
 // the memory-context tree resolves to a path of just its own name and
 // that a child node resolves to its full ancestry chain.
 func TestMemoryMetricsContextPathResolution(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "acl", ParentIdx: math.MaxUint32, BAllocSize: 100},
 						{Name: "acl-in", ParentIdx: 0, BAllocSize: 60},
 						{Name: "filter", ParentIdx: 1, BAllocSize: 40},
@@ -153,12 +159,12 @@ func TestMemoryMetricsContextPathResolution(t *testing.T) {
 // same-named leaves under different module-config subtrees produce
 // distinct series.
 func TestMemoryMetricsContextDistinguishesSiblingSubtrees(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "acl", ParentIdx: math.MaxUint32},
 						{Name: "acl-in", ParentIdx: 0},
 						{Name: "filter", ParentIdx: 1},
@@ -187,12 +193,12 @@ func TestMemoryMetricsContextDistinguishesSiblingSubtrees(t *testing.T) {
 // where BFreeSize exceeds BAllocSize publishes a zero gauge instead of the
 // unsigned-subtraction wraparound value.
 func TestMemoryMetricsContextClampsUnderflow(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "root", ParentIdx: math.MaxUint32, BAllocSize: 10, BFreeSize: 20},
 					},
 				},
@@ -212,10 +218,10 @@ func TestMemoryMetricsContextClampsUnderflow(t *testing.T) {
 // their own gauge, and that a single-generation agent still emits a
 // present, zero-valued retired gauge.
 func TestMemoryMetricsRetiredArenaBytes(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{MemoryLimit: 1000, FreeBytes: 700},
 				{MemoryLimit: 200},
 				{MemoryLimit: 300},
@@ -223,7 +229,7 @@ func TestMemoryMetricsRetiredArenaBytes(t *testing.T) {
 		},
 		{
 			Name: "decap",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{MemoryLimit: 500, FreeBytes: 500},
 			},
 		},
@@ -250,12 +256,12 @@ func TestMemoryMetricsRetiredArenaBytes(t *testing.T) {
 // math.MaxUint32 sentinel -- is treated as a root instead of panicking
 // or hanging, guarding against a torn best-effort snapshot.
 func TestMemoryMetricsNonDecreasingParentResolvesToRoot(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "out-of-range", ParentIdx: 99, BAllocSize: 10},
 						{Name: "self-ref", ParentIdx: 1, BAllocSize: 20},
 						{Name: "forward-ref", ParentIdx: 3, BAllocSize: 30},
@@ -293,12 +299,12 @@ func TestMemoryMetricsNonDecreasingParentResolvesToRoot(t *testing.T) {
 // path and are summed into a single series instead of being emitted as
 // duplicates under the same label set.
 func TestMemoryMetricsContextAggregatesDuplicateLabels(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "root", ParentIdx: math.MaxUint32, BAllocSize: 100},
 						{Name: "filter", ParentIdx: 0, BAllocSize: 30},
 						{Name: "filter", ParentIdx: 0, BAllocSize: 20},
@@ -327,12 +333,12 @@ func TestMemoryMetricsContextAggregatesDuplicateLabels(t *testing.T) {
 // sibling is clamped to zero on underflow before the sum, so an
 // underflowing sibling cannot cancel a healthy one's contribution.
 func TestMemoryMetricsContextClampsBeforeAggregating(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{
 			Name: "acl",
-			Instances: []ffi.AgentInstanceInfo{
+			Instances: []zone.AgentMemoryInstance{
 				{
-					MemoryTree: []ffi.MemoryNode{
+					MemoryTree: []zone.MemoryNode{
 						{Name: "root", ParentIdx: math.MaxUint32, BAllocSize: 100},
 						{Name: "filter", ParentIdx: 0, BAllocSize: 100, BFreeSize: 0},
 						{Name: "filter", ParentIdx: 0, BAllocSize: 10, BFreeSize: 40},
@@ -352,7 +358,7 @@ func TestMemoryMetricsContextClampsBeforeAggregating(t *testing.T) {
 // TestMemoryMetricsSkipsAgentWithNoInstances verifies that an agent whose
 // Instances slice is empty is skipped rather than indexed into.
 func TestMemoryMetricsSkipsAgentWithNoInstances(t *testing.T) {
-	agents := []ffi.AgentInfo{
+	agents := []zone.AgentMemory{
 		{Name: "empty"},
 	}
 
@@ -366,9 +372,9 @@ func TestMemoryMetricsSkipsAgentWithNoInstances(t *testing.T) {
 // snapshot exports the allocator's free byte count and per-path context
 // gauges rooted at the "cp" bootstrap context.
 func TestCPMemoryMetricsZoneTree(t *testing.T) {
-	cp := ffi.CPMemoryInfo{
+	cp := zone.CPMemory{
 		FreeBytes: 4096,
-		MemoryTree: []ffi.MemoryNode{
+		MemoryTree: []zone.MemoryNode{
 			{Name: "cp", ParentIdx: math.MaxUint32, BAllocSize: 100},
 			{Name: "ectx", ParentIdx: 0, BAllocSize: 60, BFreeSize: 10},
 			{Name: "counter_storage", ParentIdx: 0, BAllocSize: 20},
@@ -403,8 +409,8 @@ func TestCPMemoryMetricsZoneTree(t *testing.T) {
 // and context gauges for the zone's fixed ectx and counter-storage
 // contexts.
 func Test_Memory_Collect_ExportsCPZone(t *testing.T) {
-	shm := newMemoryHarness(t).SharedMemory()
-	svc := builtin.NewMemory(0, shm)
+	instance := newMemoryHarness(t).Instance()
+	svc := builtin.NewMemory(instance)
 
 	metrics := svc.Collect()
 
@@ -425,28 +431,21 @@ const moduleAgentSize = 4 * datasize.MB
 
 // newMemoryHarness returns a single-instance dataplane harness with a
 // 32 MiB controlplane pool, freed when the test ends.
-func newMemoryHarness(t *testing.T) *dataplaneut.Harness {
+func newMemoryHarness(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
-
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"d0"},
-		DevicesToLoad: []string{"plain"},
+	return nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(datasize.MB * 32),
+		DPMemory:    uint64(datasize.MB * 4),
+		Workers:     1,
+		Devices:     []string{"d0"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	return harness
 }
 
-// attachModuleAgent attaches an agent with its own arena of
-// moduleAgentSize under the given name, as a module control plane does.
-func attachModuleAgent(t *testing.T, shm *ffi.SharedMemory, name string) {
+// attachModuleAgent attaches an agent with its own arena under the given name.
+func attachModuleAgent(t *testing.T, instance *zone.Instance, name string) {
 	t.Helper()
-
-	_, err := shm.AgentAttach(name, 0, moduleAgentSize)
+	_, err := agent.Attach(instance, name, uint64(moduleAgentSize))
 	require.NoError(t, err)
 }
 
@@ -468,13 +467,58 @@ func liveArenaLimit(t *testing.T, svc *builtin.Memory, name string) uint64 {
 	return 0
 }
 
+// Test_Memory_ListArenas_RetainedMetadata verifies that registry order and
+// each attachment's generation, process and capacity survive RPC conversion.
+func Test_Memory_ListArenas_RetainedMetadata(t *testing.T) {
+	dataplane := newMemoryHarness(t)
+	instance := dataplane.Instance()
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, deliver))
+	previous, err := agent.Attach(instance, "route", 64)
+	require.NoError(t, err)
+	require.NotZero(t, previous.Agent.Gen)
+	previous.Agent.Pid = 101
+	atomic.StoreUint64(&previous.Agent.LoadedEntityCount, 1)
+	defer atomic.StoreUint64(&previous.Agent.LoadedEntityCount, 0)
+	previousBlock := shmalloc.ContextAlloc(&previous.Agent.MemoryContext, 8)
+	require.NotNil(t, previousBlock)
+	defer shmalloc.ContextFree(&previous.Agent.MemoryContext, previousBlock, 8)
+	other, err := agent.Attach(instance, "acl", 128)
+	require.NoError(t, err)
+	other.Agent.Pid = 202
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, deliver))
+	current, err := agent.Attach(instance, "route", 256)
+	require.NoError(t, err)
+	require.Greater(t, current.Agent.Gen, previous.Agent.Gen)
+	current.Agent.Pid = 303
+	currentBlock := shmalloc.ContextAlloc(&current.Agent.MemoryContext, 16)
+	require.NotNil(t, currentBlock)
+	defer shmalloc.ContextFree(&current.Agent.MemoryContext, currentBlock, 16)
+	service := builtin.NewMemory(instance)
+	expected := &ynpb.ListArenasResponse{Arenas: []*ynpb.ArenaInfo{
+		{Agent: "route", Generation: current.Agent.Gen, Pid: 303, MemoryLimit: 256, FreeBytes: 240},
+		{Agent: "route", Generation: previous.Agent.Gen, Pid: 101, MemoryLimit: 64, FreeBytes: 56, Retired: true},
+		{Agent: "acl", Generation: other.Agent.Gen, Pid: 202, MemoryLimit: 128, FreeBytes: 128},
+	}}
+
+	response, err := service.ListArenas(t.Context(), &ynpb.ListArenasRequest{})
+
+	require.NoError(t, err)
+	require.True(t, proto.Equal(expected, response), "expected %v, got %v", expected, response)
+	atomic.StoreUint64(&previous.Agent.LoadedEntityCount, 0)
+	service.Collect()
+	response, err = service.ListArenas(t.Context(), &ynpb.ListArenasRequest{})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(expected, response), "reads must not sweep a retained attachment")
+}
+
 // Test_Memory_ExtendAgent_GrowsModuleAgent verifies that growing a module
 // agent by an aligned size reports the attached size plus exactly that
 // size.
 func Test_Memory_ExtendAgent_GrowsModuleAgent(t *testing.T) {
-	shm := newMemoryHarness(t).SharedMemory()
-	attachModuleAgent(t, shm, "route")
-	svc := builtin.NewMemory(0, shm)
+	instance := newMemoryHarness(t).Instance()
+	attachModuleAgent(t, instance, "route")
+	svc := builtin.NewMemory(instance)
 
 	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
 		Agent: "route",
@@ -487,9 +531,9 @@ func Test_Memory_ExtendAgent_GrowsModuleAgent(t *testing.T) {
 // Test_Memory_ExtendAgent_ListsGrownLimit verifies that the limit a growth
 // reports is the one the arena listing shows for the live generation.
 func Test_Memory_ExtendAgent_ListsGrownLimit(t *testing.T) {
-	shm := newMemoryHarness(t).SharedMemory()
-	attachModuleAgent(t, shm, "route")
-	svc := builtin.NewMemory(0, shm)
+	instance := newMemoryHarness(t).Instance()
+	attachModuleAgent(t, instance, "route")
+	svc := builtin.NewMemory(instance)
 
 	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
 		Agent: "route",
@@ -502,9 +546,9 @@ func Test_Memory_ExtendAgent_ListsGrownLimit(t *testing.T) {
 // Test_Memory_ExtendAgent_ExportsGrownLimit verifies that the limit a
 // growth reports is the one the arena limit gauge exports for the agent.
 func Test_Memory_ExtendAgent_ExportsGrownLimit(t *testing.T) {
-	shm := newMemoryHarness(t).SharedMemory()
-	attachModuleAgent(t, shm, "route")
-	svc := builtin.NewMemory(0, shm)
+	instance := newMemoryHarness(t).Instance()
+	attachModuleAgent(t, instance, "route")
+	svc := builtin.NewMemory(instance)
 
 	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
 		Agent: "route",
@@ -520,9 +564,9 @@ func Test_Memory_ExtendAgent_ExportsGrownLimit(t *testing.T) {
 // Test_Memory_ExtendAgent_RoundsUpUnalignedSize verifies that a size below
 // the allocator granularity still grows the agent, by more than was asked.
 func Test_Memory_ExtendAgent_RoundsUpUnalignedSize(t *testing.T) {
-	shm := newMemoryHarness(t).SharedMemory()
-	attachModuleAgent(t, shm, "route")
-	svc := builtin.NewMemory(0, shm)
+	instance := newMemoryHarness(t).Instance()
+	attachModuleAgent(t, instance, "route")
+	svc := builtin.NewMemory(instance)
 
 	response, err := svc.ExtendAgent(t.Context(), &ynpb.ExtendAgentRequest{
 		Agent: "route",
@@ -536,59 +580,44 @@ func Test_Memory_ExtendAgent_RoundsUpUnalignedSize(t *testing.T) {
 // their gRPC status and leave every attached agent at its prior limit.
 func Test_Memory_ExtendAgent_Rejects(t *testing.T) {
 	cases := []struct {
-		name string
-		// instanceID is the dataplane instance the service is bound to.
-		instanceID uint32
-		// agent attaches the agent under test and returns its name.
-		agent func(t *testing.T, shm *ffi.SharedMemory) string
-		size  uint64
-		code  codes.Code
+		name     string
+		agent    string
+		unready  bool
+		borrowed bool
+		size     uint64
+		code     codes.Code
 	}{
-		{
-			name:       "agent nobody attached",
-			instanceID: 0,
-			agent:      func(*testing.T, *ffi.SharedMemory) string { return "missing" },
-			size:       uint64(datasize.MB),
-			code:       codes.NotFound,
-		},
-		{
-			name:       "dataplane instance not initialised",
-			instanceID: 1,
-			agent: func(t *testing.T, shm *ffi.SharedMemory) string {
-				attachModuleAgent(t, shm, "route")
-				return "route"
-			},
-			size: uint64(datasize.MB),
-			code: codes.Unavailable,
-		},
-		{
-			name:       "controlplane pool too small",
-			instanceID: 0,
-			agent: func(t *testing.T, shm *ffi.SharedMemory) string {
-				attachModuleAgent(t, shm, "route")
-				return "route"
-			},
-			size: uint64(datasize.GB),
-			code: codes.ResourceExhausted,
-		},
+		{name: "agent nobody attached", agent: "missing", size: uint64(datasize.MB), code: codes.NotFound},
+		{name: "dataplane instance not initialised", agent: "route", unready: true, size: uint64(datasize.MB), code: codes.Unavailable},
+		{name: "controlplane pool too small", agent: "route", size: uint64(datasize.GB), code: codes.ResourceExhausted},
+		{name: "system agent uses controlplane pool", agent: "route", borrowed: true, size: uint64(datasize.MB), code: codes.FailedPrecondition},
+		{name: "rounding would overflow", agent: "route", size: math.MaxUint64, code: codes.InvalidArgument},
+		{name: "NUL name preserves prefix agent", agent: "route\x00suffix", size: 8, code: codes.Internal},
+		{name: "readiness precedes NUL rejection", agent: "route\x00suffix", unready: true, size: 8, code: codes.Unavailable},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			shm := newMemoryHarness(t).SharedMemory()
-			name := tc.agent(t, shm)
+			instance := newMemoryHarness(t).Instance()
+			attached, err := agent.Attach(instance, "route", uint64(moduleAgentSize))
+			require.NoError(t, err)
+			if tc.borrowed {
+				attached.Agent.MemoryContext.BlockAllocator.Set(&instance.Cp.BlockAllocator)
+				defer attached.Agent.MemoryContext.BlockAllocator.Set(&attached.Agent.BlockAllocator)
+			}
+			service := builtin.NewMemory(instance)
+			before := service.Collect()
+			if tc.unready {
+				atomic.StoreUint64(&instance.Dp.ReadyMagic, 0)
+				defer atomic.StoreUint64(&instance.Dp.ReadyMagic, layout.DpConfigReadyMagic)
+			}
 
-			before := builtin.NewMemory(0, shm).Collect()
-
-			_, err := builtin.NewMemory(tc.instanceID, shm).ExtendAgent(
+			_, err = service.ExtendAgent(
 				t.Context(),
-				&ynpb.ExtendAgentRequest{Agent: name, Size: tc.size},
+				&ynpb.ExtendAgentRequest{Agent: tc.agent, Size: tc.size},
 			)
 			require.Equal(t, tc.code, status.Code(err), "error: %v", err)
-
-			require.Equal(t,
-				limitGauges(before),
-				limitGauges(builtin.NewMemory(0, shm).Collect()),
+			require.Equal(t, limitGauges(before), limitGauges(service.Collect()),
 				"a rejected growth must leave every arena limit as it was",
 			)
 		})
