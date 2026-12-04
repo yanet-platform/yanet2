@@ -29,5 +29,13 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
 - **`assert_eq!` order**: expected first, actual second: `assert_eq!(expected, actual)`.
 - **`assert_matches!` for shapes**: in new or touched tests, assert a variant with `assert_matches!(result, Err(Error::Parse { .. }))`, not `assert!(result.is_err())` or `assert!(matches!(…))`: a failure prints the value, and the pattern pins the error kind rather than any error (`Err(_)` when the error type has no variant to name). The macro is not in the prelude: `use core::assert_matches;`.
 - **Style**: prefer shadowing to `_str`, destructure `self` rather than `self.0`, put bounds in `where`, and import types directly.
+- **Generic structs**: never put trait bounds on struct declarations,
+  either inline (`struct State<T: Copy>`) or in a `where` clause.
+  Put requirements on the `impl` blocks or methods that need them.
+  Predicates on field types, such as `Slot<T>: Copy`, are no exception.
+  Derives must add operational bounds to generated implementations,
+  not to generated struct declarations. If a derive or field representation
+  forces declaration bounds, fix the derive or agree on a representation/API
+  change first. Do not propagate those bounds into enclosing structs.
 - **Struct literals**: follow declaration order, including generated protos; rustfmt/clippy do not check this.
 - **Tests**: follow `.agents/conventions/tests.md` (naming `fn test_<what_to_test>_<case>`, one-brief `verifies that` doc comment, self-describing `#[case]` names). Reference: `modules/pdump/cli/src/printer.rs`.
