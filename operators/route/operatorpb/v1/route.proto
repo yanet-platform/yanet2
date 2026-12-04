@@ -156,6 +156,12 @@ message Route {
   // Ifindex is the egress interface index advertised by BIRD as a u32
   // route attribute.
   uint32 ifindex = 14;
+  // MplsLabelStack is the route's MPLS label stack, outermost label first.
+  //
+  // It is empty for plain L3 routes. The route distinguisher, not this
+  // field, sends a route to the MPLS RIB, where the outermost label and the
+  // nexthop identify the tunnel.
+  repeated uint32 mpls_label_stack = 15;
 }
 
 // LargeCommunity represents a BGP Large Community value.

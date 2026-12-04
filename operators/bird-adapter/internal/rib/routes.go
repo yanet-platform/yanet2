@@ -5,7 +5,6 @@ import (
 	"net/netip"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
@@ -91,18 +90,6 @@ type Route struct {
 	ToRemove bool
 }
 
-// Weight returns the ECMP weight of the route: the value of its first
-// 13238:1 large community, or 1 when it carries none.
-func (m *Route) Weight() uint64 {
-	for _, community := range m.LargeCommunities {
-		if community.ASN == 13238 && community.Function == 1 {
-			return uint64(community.Value)
-		}
-	}
-
-	return 1
-}
-
 func convertLargeCommunity(community LargeCommunity) *routepb.LargeCommunity {
 	return &routepb.LargeCommunity{
 		GlobalAdministrator: community.ASN,
@@ -139,60 +126,19 @@ func ToPBRoute(route *Route) (*routepb.Route, error) {
 	}
 
 	return &routepb.Route{
-		Prefix:           prefix,
-		NextHop:          commonpb.NewIPAddressFromAddr(route.NextHop),
-		Peer:             peer,
-		PeerAs:           peerAS,
-		OriginAs:         originAS,
-		Med:              route.Med,
-		Pref:             route.Pref,
-		AsPathLen:        route.ASPathLen,
-		Source:           routepb.RouteSourceID(route.SourceID),
-		LargeCommunities: communities,
-		GlobalId:         route.GlobalID,
-		Ifindex:          route.Ifindex,
-	}, nil
-}
-
-// ToPBMPLSRoute converts an adapter Route to the wire MPLS rule.
-//
-// The tunnel takes the family of the nexthop, not of the prefix, and
-// starts at the source address of that family. BIRD hands over an IPv4
-// nexthop as an IPv4-mapped address, for an IPv6 route as well. Returns an
-// error if the route carries an invalid prefix, which the structured wire
-// message cannot represent.
-func ToPBMPLSRoute(
-	route *Route,
-	sourceV4 netip.Addr,
-	sourceV6 netip.Addr,
-) (*routemplspb.Rule, error) {
-	destination := route.NextHop.Unmap()
-	source := sourceV6
-	if destination.Is4() {
-		source = sourceV4
-	}
-
-	label := uint32(0)
-	if len(route.MplsLabelStack) > 0 {
-		label = route.MplsLabelStack[0]
-	}
-
-	prefix, err := commonpb.NewIPPrefixFromPrefix(route.Prefix)
-	if err != nil {
-		return nil, fmt.Errorf("invalid prefix %q: %w", route.Prefix, err)
-	}
-
-	return &routemplspb.Rule{
-		Prefix: prefix,
-		Nexthop: &routemplspb.NextHop{
-			Kind:          routemplspb.ActionKind_ACTION_KIND_TUNNEL,
-			Label:         label,
-			DestinationIp: commonpb.NewIPAddressFromAddr(destination),
-			SourceIp:      commonpb.NewIPAddressFromAddr(source),
-
-			Weight: route.Weight(),
-
-			Counter: fmt.Sprintf("%s/%s/%d", route.Prefix.String(), destination.String(), label),
-		},
+		Prefix:             prefix,
+		NextHop:            commonpb.NewIPAddressFromAddr(route.NextHop),
+		Peer:               peer,
+		RouteDistinguisher: route.RD,
+		PeerAs:             peerAS,
+		OriginAs:           originAS,
+		Med:                route.Med,
+		Pref:               route.Pref,
+		AsPathLen:          route.ASPathLen,
+		Source:             routepb.RouteSourceID(route.SourceID),
+		LargeCommunities:   communities,
+		GlobalId:           route.GlobalID,
+		Ifindex:            route.Ifindex,
+		MplsLabelStack:     route.MplsLabelStack,
 	}, nil
 }

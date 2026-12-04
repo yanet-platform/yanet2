@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,10 +22,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/bird"
-	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/mpls"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/rib"
 	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
@@ -38,17 +35,9 @@ const (
 	// importHeartbeatInterval is how long a stream stays silent before an
 	// idle tick sends a heartbeat on it, whatever the dump timeout.
 	importHeartbeatInterval = 5 * time.Second
-	// importIdleInterval is how often an import checks for a due heartbeat
-	// and retries its MPLS push, apart from the dump timeout.
+	// importIdleInterval is how often an import checks for a due heartbeat,
+	// apart from the dump timeout.
 	importIdleInterval = time.Second
-	// importMPLSPushTimeout bounds each MPLS push, which shares its goroutine
-	// with the route dumps and the heartbeats.
-	//
-	// A push that times out counts as failed: the sync sends the whole table
-	// on a later push and skips every push until its retry delay has passed,
-	// so a silent route-mpls holds the routes back at most this long per
-	// retry.
-	importMPLSPushTimeout = 10 * time.Second
 	// importHealthyUptime is how long an attempt must stay up for the retry
 	// delay to start over from its initial value.
 	importHealthyUptime = 10 * time.Minute
@@ -264,21 +253,13 @@ func (m *AdapterService) SetupConfig(
 	ctx context.Context,
 	req *adapterpb.SetupConfigRequest,
 ) (*adapterpb.SetupConfigResponse, error) {
-	mplsV4Src := req.GetSourceV4().ToAddr()
-	mplsV6Src := req.GetSourceV6().ToAddr()
-
 	cfg := bird.DefaultConfig()
 	req.GetConfig().ToConfig(cfg)
 
 	params := ImportParams{
 		Name:     req.GetName(),
 		Config:   cfg,
-		SourceV4: mplsV4Src,
-		SourceV6: mplsV6Src,
 		LogLevel: req.GetConfig().GetLogLevel(),
-	}
-	if err := validateImportParams(params); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := m.setupImport(ctx, params); err != nil {
 		code := codes.Internal
@@ -301,22 +282,7 @@ func (m *AdapterService) SetupConfig(
 type ImportParams struct {
 	Name     string
 	Config   *bird.Config
-	SourceV4 netip.Addr
-	SourceV6 netip.Addr
 	LogLevel string
-}
-
-// validateImportParams returns an error when the parameters cannot describe an
-// import.
-func validateImportParams(params ImportParams) error {
-	if !params.SourceV4.Is4() {
-		return fmt.Errorf("v4 source %q is not an IPv4 address", params.SourceV4)
-	}
-	if !params.SourceV6.Is6() || params.SourceV6.Is4In6() {
-		return fmt.Errorf("v6 source %q is not a pure IPv6 address", params.SourceV6)
-	}
-
-	return nil
 }
 
 // SetupImport configures and starts a BIRD import, bypassing SetupConfig's
@@ -339,10 +305,6 @@ func (m *AdapterService) SetupImport(params ImportParams) error {
 // waits for the import it replaces, it completes as usual and its reply is
 // dropped, so the import may still take over the name.
 func (m *AdapterService) setupImport(ctx context.Context, params ImportParams) error {
-	if err := validateImportParams(params); err != nil {
-		return err
-	}
-
 	m.log.Info("setting up the configuration",
 		zap.String("name", params.Name),
 		zap.String("log_level", params.LogLevel),
@@ -447,16 +409,14 @@ func (m *AdapterService) prepareImport(
 	return holder, attempt, nil
 }
 
-// importHolder owns one BIRD import: its connection to the route operator,
-// its MPLS sync and the attempts that feed the RIB one after another.
+// importHolder owns one BIRD import: its connection to the route operator
+// and the attempts that feed the RIB one after another.
 type importHolder struct {
 	// Name is the RIB the import feeds.
 	Name      string
 	config    *bird.Config
 	createdAt time.Time        // Timestamp when the session was created
 	conn      *grpc.ClientConn // gRPC connection to the route operator's RouteService
-	// mplsSync is shared by the attempts, which never overlap.
-	mplsSync *mpls.Sync
 	// birdDialer connects to the BIRD export sockets when set.
 	birdDialer bird.Dialer
 	// routeLog reports single routes at the level the import asks for, and
@@ -512,23 +472,10 @@ func newImportHolder(
 	}
 
 	return &importHolder{
-		Name:      params.Name,
-		config:    params.Config,
-		createdAt: time.Now(),
-		conn:      conn,
-		// The sync keeps the route-mpls config in step with the MPLS
-		// routes, across control-plane restarts and failed pushes.
-		//
-		// It logs to the import logger, so a lost route-mpls config or a
-		// route dropped for its label is reported whatever log level the
-		// import sets.
-		mplsSync: mpls.NewSync(
-			params.Name,
-			routemplspb.NewRouteMPLSServiceClient(conn),
-			params.SourceV4,
-			params.SourceV6,
-			mpls.WithLog(opts.Log),
-		),
+		Name:       params.Name,
+		config:     params.Config,
+		createdAt:  time.Now(),
+		conn:       conn,
 		birdDialer: opts.BIRDDialer,
 		routeLog:   opts.RouteLog,
 		log:        opts.Log,
@@ -635,12 +582,8 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				continue
 			}
 
-			if routes[idx].RD != 0 {
-				// Assume it is a MPLS route
-				m.mplsSync.Apply(routes[idx])
-				continue
-			}
-
+			// A VPN route, one with a route distinguisher, goes on the same
+			// stream: the route operator sends it to its MPLS RIB.
 			route, err := rib.ToPBRoute(&routes[idx])
 			if err != nil {
 				m.routeLog.Debug("route cannot be converted to protobuf, skip",
@@ -659,8 +602,6 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				return fmt.Errorf("send BIRD route update for %s failed: %w", routes[idx].Prefix, err)
 			}
 		}
-
-		m.pushMPLS(ctx)
 
 		return nil
 	}
@@ -681,8 +622,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 	// heartbeat interval, also while routes wait for their dump; its
 	// unacknowledged bytes let the kernel find a half-open connection.
 	//
-	// A failed heartbeat ends the attempt. Idle ticks push MPLS too, so a
-	// failed push is retried even while BIRD sends nothing.
+	// A failed heartbeat ends the attempt.
 	onIdle := func(ctx context.Context) {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
@@ -693,7 +633,6 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				return
 			}
 		}
-		m.pushMPLS(ctx)
 	}
 
 	options := []bird.ExportReaderOption{
@@ -705,20 +644,6 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 		options = append(options, bird.WithExportReaderDialer(m.birdDialer))
 	}
 	return bird.NewExportReader(m.config, onUpdate, onFlush, options...)
-}
-
-// pushMPLS delivers the MPLS changes in bounded time, only logging a
-// failure so that it does not hold back the IP routes: the sync sends the
-// whole table once route-mpls recovers.
-func (m *importHolder) pushMPLS(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, importMPLSPushTimeout)
-	defer cancel()
-
-	if err := m.mplsSync.Push(ctx); err != nil {
-		m.log.Warn("failed to push mpls routes",
-			zap.Error(err),
-		)
-	}
 }
 
 // importAttempt is one restart unit of an import: a stream opened with the

@@ -18,7 +18,7 @@ gRPC server managing BIRD route imports:
 - Connects to `route_operator_endpoint` (route service) to send route updates
 - Manages multiple imports simultaneously
 
-**Note:** `route_operator_endpoint` is the endpoint serving the route operator's RouteService. The adapter can connect to the route operator directly or through the gateway, which proxies by service name. MPLS route updates (RouteMPLSService) are only available through the gateway.
+**Note:** `route_operator_endpoint` is the endpoint serving the route operator's RouteService. The adapter can connect to the route operator directly or through the gateway, which proxies by service name. The adapter sends every BIRD route on FeedRIB, VPN routes with their route distinguisher, and the route operator puts those in its MPLS RIB. It publishes the MPLS tables to route-mpls itself, with the tunnel sources of its `mpls` config, so the adapter no longer needs any route-mpls access or MPLS source addresses.
 
 ### Client ([`client.go`](client.go:1))
 CLI for configuring the server:
@@ -51,8 +51,6 @@ bird:
   sockets:
     - /var/run/bird/yanet-master4.sock
     - /var/run/bird/yanet-master6.sock
-  source_v4: "127.0.0.1"
-  source_v6: "::1"
 ```
 
 The `bird` block is applied automatically at startup when present. Older

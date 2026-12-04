@@ -391,8 +391,6 @@ var operatorFiles = map[string]string{
   --server-config /tmp/yanet/config/operators/bird-adapter.yaml \
   --config route0 \
   --sockets /tmp/yanet/bird/master4.sock,/tmp/yanet/bird/master6.sock \
-  --source-v4 127.0.0.1 \
-  --source-v6 ::1 \
   --log-level debug
 `,
 	"/tmp/yanet/config/operators/route.yaml": `logging: {level: info}
