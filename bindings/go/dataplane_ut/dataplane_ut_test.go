@@ -1049,6 +1049,27 @@ func Test_Harness_RunRounds_RefusesChangedGeometry(t *testing.T) {
 	require.Equal(t, outstanding, harness.OutstandingMbufs(), "the run leaks no mbuf")
 }
 
+// Test_Harness_RunRounds_KeepsALargePacketSet verifies that repeated rounds
+// preserve packet bytes and order without leaking mbufs.
+func Test_Harness_RunRounds_KeepsALargePacketSet(t *testing.T) {
+	environment := newRunModuleHarness(t)
+	environment.publishChains(t, nil, nil)
+	frames := make([][]byte, 300)
+	for idx := range frames {
+		frame := udpFrame()
+		// The source port tells the packets apart.
+		frame[34], frame[35] = byte(idx>>8), byte(idx)
+		frames[idx] = frame
+	}
+	outstanding := environment.harness.OutstandingMbufs()
+
+	returned, err := environment.harness.RunRounds(4, frames)
+
+	require.NoError(t, err)
+	require.Equal(t, frames, returned, "the run gives every packet back as it was")
+	require.Equal(t, outstanding, environment.harness.OutstandingMbufs(), "the run leaks no mbuf")
+}
+
 // runModuleHarness is a one-worker harness with an agent attached and
 // nothing published.
 //

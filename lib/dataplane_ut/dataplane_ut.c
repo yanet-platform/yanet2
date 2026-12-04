@@ -1148,27 +1148,31 @@ struct saved_packet {
 	uint16_t first_data_len;
 };
 
+static int
+packet_address_compare(const void *left, const void *right) {
+	uintptr_t left_address = (uintptr_t)*(struct packet *const *)left;
+	uintptr_t right_address = (uintptr_t)*(struct packet *const *)right;
+	return (left_address > right_address) - (left_address < right_address);
+}
+
 static bool
 saved_packet_contains(
-	const struct saved_packet *saved,
-	size_t count,
-	const struct packet *packet
+	struct packet *const *sorted, size_t count, struct packet *packet
 ) {
-	for (size_t idx = 0; idx < count; ++idx) {
-		if (saved[idx].pkt == packet) {
-			return true;
-		}
-	}
-	return false;
+	return bsearch(&packet,
+		       sorted,
+		       count,
+		       sizeof(*sorted),
+		       packet_address_compare) != NULL;
 }
 
 static void
 saved_packet_list_free_extra(
-	struct packet_list *list, const struct saved_packet *saved, size_t count
+	struct packet_list *list, struct packet *const *sorted, size_t count
 ) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		if (saved_packet_contains(saved, count, packet)) {
+		if (saved_packet_contains(sorted, count, packet)) {
 			continue;
 		}
 
@@ -1264,6 +1268,13 @@ dataplane_ut_run_rounds(
 	if (saved == NULL) {
 		return -ENOMEM;
 	}
+	// Sort a separate index to preserve the input order when restoring
+	// packets.
+	struct packet **sorted = calloc(count, sizeof(*sorted));
+	if (sorted == NULL) {
+		free(saved);
+		return -ENOMEM;
+	}
 
 	int result = 0;
 	int captured = 0;
@@ -1305,9 +1316,11 @@ dataplane_ut_run_rounds(
 				goto cleanup;
 			}
 		}
+		sorted[idx] = pkt;
 		pkt = pkt->next;
 	}
 	captured = 1;
+	qsort(sorted, count, sizeof(*sorted), packet_address_compare);
 
 	// The saved packet set must remain allocated and each round must return
 	// every saved packet through output or drop. Newly emitted packets are
@@ -1321,9 +1334,9 @@ dataplane_ut_run_rounds(
 		struct dataplane_ut_round_result round_result;
 		dataplane_ut_run(ut, worker, device_ids, input, &round_result);
 		saved_packet_list_free_extra(
-			&round_result.output, saved, count
+			&round_result.output, sorted, count
 		);
-		saved_packet_list_free_extra(&round_result.drop, saved, count);
+		saved_packet_list_free_extra(&round_result.drop, sorted, count);
 	}
 
 	// Leave input holding all packets so the caller can free them.
@@ -1339,6 +1352,7 @@ cleanup:
 		free(saved[idx].data);
 	}
 
+	free(sorted);
 	free(saved);
 	return result;
 }
