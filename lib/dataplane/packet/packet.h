@@ -178,6 +178,40 @@ packet_list_pop(struct packet_list *packets) {
 	return res;
 }
 
+// Sums the cached byte length of consecutive packets held in an array.
+static inline uint64_t
+packet_run_bytes(struct packet **packets, uint32_t count) {
+	uint64_t bytes = 0;
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		bytes += packets[idx]->data_len;
+	}
+	return bytes;
+}
+
+/*
+ * Appends consecutive packets, held in an array and listed one after
+ * another, to the list, and ends the list at the last of them.
+ *
+ * The packets belong to no list yet and keep their links to one
+ * another: the splice hangs the run after the list's last packet by its
+ * first packet and moves the list's tail to its last, without walking
+ * the packets.
+ */
+static inline void
+packet_list_add_run(
+	struct packet_list *list, struct packet **packets, uint32_t count
+) {
+	if (count == 0) {
+		return;
+	}
+	if (list->last == NULL) {
+		list->last = &list->first;
+	}
+	*list->last = packets[0];
+	list->last = &packets[count - 1]->next;
+	packets[count - 1]->next = NULL;
+}
+
 static inline uint64_t
 packet_list_count(struct packet_list *packets) {
 	uint64_t count = 0;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdbool.h>
+
 #include "common/rlist.h"
 #include "lib/counters/counters.h"
 #include "lib/dataplane/packet/data.h"
@@ -105,6 +107,29 @@ device_entry_ectx_schedule(
 	packet_front_input(&device_entry_ectx->schedule, packet);
 }
 
+/*
+ * Schedules a run of consecutive packets onto a device entry's input
+ * list, moving the entry onto the round's ready list when needed.
+ *
+ * The entry moves as the single-packet scheduling moves it. The packets
+ * sit in an array in list order, linked one to the next, and belong to
+ * no list yet.
+ */
+static inline void
+device_entry_ectx_schedule_run(
+	struct config_gen_ectx *config_gen_ectx,
+	struct device_entry_ectx *device_entry_ectx,
+	struct packet **packets,
+	uint32_t count
+) {
+	if (count == 0) {
+		return;
+	}
+	device_entry_ectx_move_ready(config_gen_ectx, device_entry_ectx);
+
+	packet_front_input_run(&device_entry_ectx->schedule, packets, count);
+}
+
 // Arm an entry's time-driven invocation.
 //
 // The deadline only decreases — a later arm never postpones an earlier
@@ -203,5 +228,98 @@ module_ectx_route_output(
 	}
 	device_entry_ectx_schedule(
 		module_ectx->abs_config_gen_ectx, entry_ectx, packet
+	);
+}
+
+/*
+ * Routes a run of consecutive packets to the target device entry, and
+ * counts them as pending on the originating schedule.
+ *
+ * Every packet keeps the budget of the single-packet routing: one whose
+ * budget is exhausted is dropped on the originating schedule and counted
+ * in the target entry's recirculation drop counter, and the packets
+ * still routable reach the entry in the stretches between the dropped
+ * ones. The pending counters count every packet of the run. The flag
+ * selects which pending counter counts it, the output one for a run
+ * bound for an output entry, as the single-packet routing counts. The
+ * entry scheduled is the one given, with the pipelines it holds.
+ */
+static inline void
+module_ectx_route_run(
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front,
+	struct device_entry_ectx *entry_ectx,
+	struct packet **packets,
+	uint32_t count,
+	bool output
+) {
+	// An empty run may come as a null array, and no offset may be taken
+	// from a null pointer.
+	if (count == 0) {
+		return;
+	}
+
+	uint64_t *pending_count = output ? &packet_front->pending_output_count
+					 : &packet_front->pending_input_count;
+	uint64_t *pending_bytes = output ? &packet_front->pending_output_bytes
+					 : &packet_front->pending_input_bytes;
+	*pending_count += count;
+	*pending_bytes += packet_run_bytes(packets, count);
+
+	uint32_t stretch = 0;
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		struct packet *packet = packets[idx];
+		if (packet_recirc_try_redirect(
+			    packet, module_ectx->packet_recirc_limit
+		    )) {
+			++stretch;
+			continue;
+		}
+
+		device_entry_ectx_schedule_run(
+			module_ectx->abs_config_gen_ectx,
+			entry_ectx,
+			packets + idx - stretch,
+			stretch
+		);
+		stretch = 0;
+		device_entry_ectx_count_recirc_drop(entry_ectx, packet);
+		packet_front_drop(packet_front, packet);
+	}
+	device_entry_ectx_schedule_run(
+		module_ectx->abs_config_gen_ectx,
+		entry_ectx,
+		packets + count - stretch,
+		stretch
+	);
+}
+
+// Route a run of consecutive packets to a target device's input entry,
+// as module_ectx_route_input routes one.
+static inline void
+module_ectx_route_input_run(
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front,
+	struct device_entry_ectx *entry_ectx,
+	struct packet **packets,
+	uint32_t count
+) {
+	module_ectx_route_run(
+		module_ectx, packet_front, entry_ectx, packets, count, false
+	);
+}
+
+// Route a run of consecutive packets to a target device's output entry,
+// as module_ectx_route_output routes one.
+static inline void
+module_ectx_route_output_run(
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front,
+	struct device_entry_ectx *entry_ectx,
+	struct packet **packets,
+	uint32_t count
+) {
+	module_ectx_route_run(
+		module_ectx, packet_front, entry_ectx, packets, count, true
 	);
 }
