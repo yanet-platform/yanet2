@@ -82,4 +82,5 @@ func Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion(t *testing.
 	table, err := ops.CreateSessionTable("svc", 1, 16)
 	require.NoError(t, err)
 	require.NoError(t, table.Free())
+	require.NoError(t, cpconfig.FreeBlackhole(module))
 }
