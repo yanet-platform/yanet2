@@ -4,16 +4,18 @@
  * Module authored attribute lookups of the forward classifiers.
  *
  * Each leaf routine reads one attribute classifier the compile side
- * produced and yields the class of every packet of the batch; the
- * network getters are batched so the parsing loops amortize over the
- * batch. The dispatchers below pair the leaves with the joints of the
- * classifier structs exactly as the control plane's builder joined
- * them.
+ * produced. The network lookups classify straight out of the packets:
+ * the library lookups ask the getters below for the bytes of an
+ * address, and a getter points at where the address lies in the packet.
+ * The dispatchers pair the leaves with the joints of the classifier
+ * structs exactly as the control plane's builder joined them. A
+ * dispatcher takes at most one handler batch, and its scratch holds the
+ * classes of one batch.
  */
 
 #include <rte_ip.h>
 #include <rte_mbuf.h>
-#include <rte_memcpy.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "common/network.h"
@@ -32,10 +34,10 @@
 
 #include "config.h"
 
-// Resolve the device class of the whole invocation: the context carries
-// the module device id of the device entry it executes under, so the
-// device attribute reads that id instead of each packet's device. A
-// device outside the module keeps the module device zero.
+// Resolve the device class of an execution context: the context carries
+// the module device id of the device entry it runs under, and the commit
+// reads the device attribute at that id once, for every packet of the
+// context. A device outside the module keeps the module device zero.
 static inline uint32_t
 fwd_lookup_device(
 	const struct classify_attr_device *attr, uint32_t module_device_id
@@ -47,158 +49,82 @@ fwd_lookup_device(
 	return vline_get((struct vline *)&attr->line, device_id);
 }
 
-static inline void
-fwd_lookup_vlan(
-	const struct classify_attr_line *attr,
-	const struct packet **packets,
-	uint32_t *results,
-	uint32_t count
-) {
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		const uint16_t vlan_id = packets[idx]->vlan;
-		results[idx] = vline_get((struct vline *)&attr->line, vlan_id);
-	}
+// The VLAN class of one id.
+static inline uint32_t
+fwd_lookup_vlan(const struct classify_attr_line *attr, uint32_t vlan_id) {
+	return vline_get((struct vline *)&attr->line, vlan_id);
 }
 
-static inline void
-fwd_packet_get_net4_src_batch(
-	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
+/*
+ * Points at the bytes of a packet's network header from a byte offset
+ * on, as many as asked for, or at zero bytes when they do not lie in the
+ * head segment of a chained packet.
+ *
+ * The bound covers the bytes whole, so a read of them steps no further
+ * than the data the segment holds. An absent address classifies as
+ * zero.
+ */
+static inline const uint8_t *
+fwd_packet_header_bytes(
+	const struct packet *packet, uint16_t offset, uint16_t len
 ) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
-		);
-		// The header word can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + 4) {
-			addrs[idx] = ipv4_hdr->src_addr;
-		} else {
-			addrs[idx] = 0;
-		}
+	static const uint8_t absent[NET6_LEN];
+
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	const uint32_t at = (uint32_t)packet->network_header.offset + offset;
+	if (rte_pktmbuf_data_len(mbuf) < at + len) {
+		return absent;
 	}
+	const uint8_t *header = rte_pktmbuf_mtod_offset(
+		mbuf, const uint8_t *, packet->network_header.offset
+	);
+	return header + offset;
 }
 
-static inline void
-fwd_packet_get_net4_dst_batch(
-	const struct packet **packets, uint32_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv4_hdr *ipv4_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv4_hdr *,
-			packet->network_header.offset
-		);
-		// The header word can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + 4) {
-			addrs[idx] = ipv4_hdr->dst_addr;
-		} else {
-			addrs[idx] = 0;
-		}
-	}
+// The address getters of a batch held as packets: the key getters the
+// network lookups of the batch take.
+static inline const uint8_t *
+fwd_packet_net4_src(const void *keys, uint32_t idx) {
+	const struct packet *packet = ((const struct packet *const *)keys)[idx];
+	return fwd_packet_header_bytes(
+		packet, offsetof(struct rte_ipv4_hdr, src_addr), NET4_LEN
+	);
 }
 
-static inline void
-fwd_packet_get_net6_src_batch(
-	const struct packet **packets, uint8_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
-		);
-		// The address can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->src_addr);
-		} else {
-			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
-		}
-	}
+static inline const uint8_t *
+fwd_packet_net4_dst(const void *keys, uint32_t idx) {
+	const struct packet *packet = ((const struct packet *const *)keys)[idx];
+	return fwd_packet_header_bytes(
+		packet, offsetof(struct rte_ipv4_hdr, dst_addr), NET4_LEN
+	);
 }
 
-static inline void
-fwd_packet_get_net6_dst_batch(
-	const struct packet **packets, uint8_t *addrs, uint32_t packet_count
-) {
-	for (uint32_t idx = 0; idx < packet_count; ++idx) {
-		const struct packet *packet = packets[idx];
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_ipv6_hdr *,
-			packet->network_header.offset
-		);
-		// The address can sit past the head segment of a chained
-		// packet; the absent address classifies as zero.
-		if (rte_pktmbuf_data_len(mbuf) >=
-		    packet->network_header.offset + NET6_LEN) {
-			rte_mov16(addrs + idx * NET6_LEN, ipv6_hdr->dst_addr);
-		} else {
-			memset(addrs + idx * NET6_LEN, 0, NET6_LEN);
-		}
-	}
+static inline const uint8_t *
+fwd_packet_net6_src(const void *keys, uint32_t idx) {
+	const struct packet *packet = ((const struct packet *const *)keys)[idx];
+	return fwd_packet_header_bytes(
+		packet, offsetof(struct rte_ipv6_hdr, src_addr), NET6_LEN
+	);
+}
+
+static inline const uint8_t *
+fwd_packet_net6_dst(const void *keys, uint32_t idx) {
+	const struct packet *packet = ((const struct packet *const *)keys)[idx];
+	return fwd_packet_header_bytes(
+		packet, offsetof(struct rte_ipv6_hdr, dst_addr), NET6_LEN
+	);
 }
 
 /*
  * Inline dispatchers of the dataplane hot path. Every leaf routine and
  * every library core is called by name, so the compiler inlines the
- * leaves with their packet getters into the dispatcher body and no per
+ * leaves with their getters into the dispatcher body and no per
  * attribute indirect dispatch remains.
  *
- * The family results share the core classification: the core
- * dispatcher evaluates the device class once per execution context
- * and the vlan attribute once per batch, and the family dispatcher of
- * every network pair is combined with the core classes through the
- * family root joint at the caller.
+ * The network pair of every family is joined through the joint of the
+ * classifier; the caller combines the pair classes with the core
+ * classes through the family root joint.
  */
-
-// The dispatcher scratch is one fixed frame per classifier: batches
-// are processed in chunks of FWD_CLASSIFY_MAX_BATCH packets, and the
-// worst frame - the net6 dispatcher, two class arrays beside its 4KB
-// address scratch - stays below the 8KB single values frame of the
-// former tape walkers.
-#define FWD_CLASSIFY_MAX_BATCH 256
-
-static inline void
-fwd_classify_core(
-	const struct fwd_classifier_core *cls,
-	uint32_t module_device_id,
-	const struct packet **packets,
-	uint32_t *classes,
-	uint32_t packet_count
-) {
-	uint32_t dev_class =
-		fwd_lookup_device(&cls->dev_attr, module_device_id);
-	uint32_t vlan[FWD_CLASSIFY_MAX_BATCH];
-
-	for (uint32_t off = 0; off < packet_count;
-	     off += FWD_CLASSIFY_MAX_BATCH) {
-		uint32_t count = packet_count - off < FWD_CLASSIFY_MAX_BATCH
-					 ? packet_count - off
-					 : FWD_CLASSIFY_MAX_BATCH;
-		const struct packet **batch = packets + off;
-
-		fwd_lookup_vlan(&cls->vlan_attr, batch, vlan, count);
-
-		classify_joint_lookup_const(
-			&cls->joint, dev_class, vlan, classes + off, count
-		);
-	}
-}
-
 static inline void
 fwd_classify_net4(
 	const struct fwd_classifier_net4 *cls,
@@ -206,27 +132,17 @@ fwd_classify_net4(
 	uint32_t *classes,
 	uint32_t packet_count
 ) {
-	uint32_t src[FWD_CLASSIFY_MAX_BATCH];
-	uint32_t dst[FWD_CLASSIFY_MAX_BATCH];
-	uint32_t addrs4[FWD_CLASSIFY_MAX_BATCH];
+	uint32_t src[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t dst[FORWARD_HANDLE_MAX_BATCH];
 
-	for (uint32_t off = 0; off < packet_count;
-	     off += FWD_CLASSIFY_MAX_BATCH) {
-		uint32_t count = packet_count - off < FWD_CLASSIFY_MAX_BATCH
-					 ? packet_count - off
-					 : FWD_CLASSIFY_MAX_BATCH;
-		const struct packet **batch = packets + off;
+	classify_net4_lookup_by(
+		&cls->src_attr, fwd_packet_net4_src, packets, src, packet_count
+	);
+	classify_net4_lookup_by(
+		&cls->dst_attr, fwd_packet_net4_dst, packets, dst, packet_count
+	);
 
-		fwd_packet_get_net4_src_batch(batch, addrs4, count);
-		classify_net4_lookup(&cls->src_attr, addrs4, src, count);
-
-		fwd_packet_get_net4_dst_batch(batch, addrs4, count);
-		classify_net4_lookup(&cls->dst_attr, addrs4, dst, count);
-
-		classify_joint_lookup(
-			&cls->joint, src, dst, classes + off, count
-		);
-	}
+	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);
 }
 
 static inline void
@@ -236,25 +152,15 @@ fwd_classify_net6(
 	uint32_t *classes,
 	uint32_t packet_count
 ) {
-	uint32_t src[FWD_CLASSIFY_MAX_BATCH];
-	uint32_t dst[FWD_CLASSIFY_MAX_BATCH];
-	uint8_t addrs6[FWD_CLASSIFY_MAX_BATCH][NET6_LEN];
+	uint32_t src[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t dst[FORWARD_HANDLE_MAX_BATCH];
 
-	for (uint32_t off = 0; off < packet_count;
-	     off += FWD_CLASSIFY_MAX_BATCH) {
-		uint32_t count = packet_count - off < FWD_CLASSIFY_MAX_BATCH
-					 ? packet_count - off
-					 : FWD_CLASSIFY_MAX_BATCH;
-		const struct packet **batch = packets + off;
+	classify_net6_lookup_by(
+		&cls->src_attr, fwd_packet_net6_src, packets, src, packet_count
+	);
+	classify_net6_lookup_by(
+		&cls->dst_attr, fwd_packet_net6_dst, packets, dst, packet_count
+	);
 
-		fwd_packet_get_net6_src_batch(batch, addrs6[0], count);
-		classify_net6_lookup(&cls->src_attr, addrs6[0], src, count);
-
-		fwd_packet_get_net6_dst_batch(batch, addrs6[0], count);
-		classify_net6_lookup(&cls->dst_attr, addrs6[0], dst, count);
-
-		classify_joint_lookup(
-			&cls->joint, src, dst, classes + off, count
-		);
-	}
+	classify_joint_lookup(&cls->joint, src, dst, classes, packet_count);
 }
