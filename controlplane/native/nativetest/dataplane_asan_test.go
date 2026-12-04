@@ -60,28 +60,43 @@ func Test_Dataplane_Round_SanitizerReportFailsTest(t *testing.T) {
 	}
 }
 
-// Test_Dataplane_Round_ReadOfFreedBlockFailsTest verifies that a round
-// reading a control-plane block this process freed halts the helper with
-// a sanitizer report: a publication whose delivery never reaches the
-// workers retires the generation they still run. The newer generation can
-// reuse the freed blocks, so the worker may follow a rewritten pointer
-// before touching a poisoned byte and the report is not always a
-// use-after-poison.
+// Test_Dataplane_Round_ReadOfFreedBlockFailsTest verifies that both round
+// forms report a sanitizer failure on retired control-plane memory.
+//
+// An undelivered publication retires the generation the workers still run.
+// The newer generation can reuse the freed blocks, so the worker may follow
+// a rewritten pointer before touching a poisoned byte and the report is not
+// always a use-after-poison.
 func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
-	var roundErr error
-	test := record(t, func(t testing.TB) {
-		dataplane, owner := newDataplane(t)
-		publishPipeline(t, dataplane, nil, owner)
-		undelivered := cpconfig.WithDelivery(func(*layout.DpConfig, *layout.CpConfigGen) {})
-		require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
-			{Name: "input"},
-			{Name: "output"},
-		}, undelivered))
-		_, roundErr = dataplane.Round(0, 0)
-	})
+	cases := []struct {
+		name      string
+		segmented bool
+	}{
+		{name: "ordinary frames"},
+		{name: "segmented frames", segmented: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var roundErr error
+			test := record(t, func(t testing.TB) {
+				dataplane, owner := newDataplane(t)
+				publishPipeline(t, dataplane, nil, owner)
+				undelivered := cpconfig.WithDelivery(func(*layout.DpConfig, *layout.CpConfigGen) {})
+				require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+					{Name: "input"},
+					{Name: "output"},
+				}, undelivered))
+				if tc.segmented {
+					_, roundErr = dataplane.SegmentedRound(0, 0)
+				} else {
+					_, roundErr = dataplane.Round(0, 0)
+				}
+			})
 
-	requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer")
-	require.True(t, test.Failed())
+			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer")
+			require.True(t, test.Failed())
+		})
+	}
 }
 
 // Test_NewDataplane_PoisonsTailsOfZoneBlocks verifies that a block this

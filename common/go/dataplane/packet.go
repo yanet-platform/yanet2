@@ -8,6 +8,7 @@ package dataplane
 import "C"
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -40,13 +41,12 @@ type Packet C.struct_packet
 // NewPacketFromSegments builds a chained (multi-segment) packet from the given
 // segments, each copied into an mbuf segment of its own.
 //
-// Each element of segments becomes one mbuf segment holding that segment alone,
+// Each input slice becomes one mbuf segment holding that segment alone,
 // in a buffer rounded up to the alignment of the mbuf: an over-read past a
 // segment's bytes is detectable by AddressSanitizer once past that rounding.
-// parse_packet is run on the assembled head mbuf.
-// Returns an error if segments is empty, the total payload is zero, the first
-// segment does not fit the buffer an mbuf can hold, or the underlying C call
-// fails.
+// The assembled head mbuf is parsed before the packet is returned.
+// Returns an error if the segment count or total payload is zero or exceeds
+// 65535, the first segment does not fit its mbuf buffer, or the C call fails.
 func NewPacketFromSegments(segments [][]byte) (*Packet, error) {
 	return newPacketFromSegments(segments, 0, false)
 }
@@ -76,10 +76,16 @@ func newPacketFromSegments(
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("failed to create segmented packet: no segments provided")
 	}
+	if len(segments) > math.MaxUint16 {
+		return nil, fmt.Errorf("failed to create segmented packet: more than %d segments", math.MaxUint16)
+	}
 
 	// Concatenate all segments into one contiguous payload buffer.
 	total := 0
 	for idx := range segments {
+		if len(segments[idx]) > math.MaxUint16-total {
+			return nil, fmt.Errorf("failed to create segmented packet: payload exceeds %d bytes", math.MaxUint16)
+		}
 		total += len(segments[idx])
 	}
 	if total == 0 {
@@ -126,6 +132,7 @@ func newPacketFromSegments(
 		)
 	}
 	if rc != 0 {
+		C.free_packet(&packet)
 		return nil, fmt.Errorf("failed to create segmented packet: rc=%d", rc)
 	}
 

@@ -21,6 +21,7 @@ import "C"
 
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
@@ -57,4 +58,11 @@ func poison(storage []byte, from uint64, runs []helperproto.Range) {
 		region := storage[run.Offset : run.Offset+run.Size]
 		C.__asan_poison_memory_region(unsafe.Pointer(unsafe.SliceData(region)), C.size_t(len(region)))
 	}
+}
+
+// prepareExit collects unreachable Go wrappers before the exit leak check.
+//
+// Their C pointers would otherwise keep leaked allocations reachable to LSan.
+func prepareExit() {
+	runtime.GC()
 }

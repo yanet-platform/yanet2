@@ -367,6 +367,15 @@ error_unlock:
 	return -1;
 }
 
+// Orders pointers to modules by type, then by name.
+static int
+module_identity_compare(const void *left, const void *right) {
+	const struct cp_module *a = *(const struct cp_module *const *)left;
+	const struct cp_module *b = *(const struct cp_module *const *)right;
+	int cmp = strncmp(a->type, b->type, CP_MODULE_TYPE_LEN);
+	return cmp != 0 ? cmp : strncmp(a->name, b->name, CP_MODULE_NAME_LEN);
+}
+
 int
 cp_config_update_modules(
 	struct dp_config *dp_config,
@@ -390,6 +399,25 @@ cp_config_update_modules(
 			);
 			goto error_unlock;
 		}
+	}
+
+	// A copy of the modules to sort, so a repeat sits next to its first.
+	struct cp_module **sorted = NULL;
+	if (module_count > 1) {
+		sorted = (struct cp_module **)malloc(
+			sizeof(*sorted) * module_count
+		);
+		if (sorted == NULL) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_RESOURCE_EXHAUSTED,
+				"failed to allocate the repeat check"
+			);
+			free(owners);
+			owners = NULL;
+			goto error_unlock;
+		}
+		memcpy(sorted, cp_modules, sizeof(*sorted) * module_count);
 	}
 
 	// Refuse modules owned by a superseded agent: creating through a
@@ -420,6 +448,7 @@ cp_config_update_modules(
 			);
 			agent_unload_references(owners, idx);
 			spinlock_unlock(&cp_config->agent_lock);
+			free(sorted);
 			free(owners);
 			owners = NULL;
 			goto error_unlock;
@@ -440,35 +469,32 @@ cp_config_update_modules(
 	// than allowed to shorten that grace. The check reads the items
 	// under the agent lock for the same reason the owner validation
 	// above does.
-	for (uint64_t idx = 0; idx < module_count; ++idx) {
-		for (uint64_t prev = 0; prev < idx; ++prev) {
-			if (!strncmp(
-				    cp_modules[idx]->type,
-				    cp_modules[prev]->type,
-				    CP_MODULE_TYPE_LEN
-			    ) &&
-			    !strncmp(
-				    cp_modules[idx]->name,
-				    cp_modules[prev]->name,
-				    CP_MODULE_NAME_LEN
-			    )) {
-				yanet_error_add_kind(
-					err,
-					YANET_ERROR_FAILED_PRECONDITION,
-					"module '%s:%s' appears more than once "
-					"in one update",
-					cp_modules[idx]->type,
-					cp_modules[idx]->name
-				);
-				agent_unload_references(owners, module_count);
-				spinlock_unlock(&cp_config->agent_lock);
-				free(owners);
-				owners = NULL;
-				goto error_unlock;
-			}
+	if (sorted != NULL) {
+		qsort(sorted,
+		      module_count,
+		      sizeof(*sorted),
+		      module_identity_compare);
+	}
+	for (uint64_t idx = 1; idx < module_count; ++idx) {
+		if (!module_identity_compare(&sorted[idx - 1], &sorted[idx])) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_FAILED_PRECONDITION,
+				"module '%s:%s' appears more than once in one "
+				"update",
+				sorted[idx]->type,
+				sorted[idx]->name
+			);
+			agent_unload_references(owners, module_count);
+			spinlock_unlock(&cp_config->agent_lock);
+			free(sorted);
+			free(owners);
+			owners = NULL;
+			goto error_unlock;
 		}
 	}
 	spinlock_unlock(&cp_config->agent_lock);
+	free(sorted);
 
 	struct cp_config_gen *old_config_gen = cp_config_current_gen(cp_config);
 	struct cp_config_gen *new_config_gen =
@@ -1175,6 +1201,15 @@ error_unlock:
 	return -1;
 }
 
+// Orders pointers to objects by type, then by name.
+static int
+object_identity_compare(const void *left, const void *right) {
+	const struct cp_object *a = *(const struct cp_object *const *)left;
+	const struct cp_object *b = *(const struct cp_object *const *)right;
+	int cmp = strncmp(a->type, b->type, CP_OBJECT_TYPE_LEN);
+	return cmp != 0 ? cmp : strncmp(a->name, b->name, CP_OBJECT_NAME_LEN);
+}
+
 int
 cp_config_update_objects(
 	struct dp_config *dp_config,
@@ -1198,6 +1233,25 @@ cp_config_update_objects(
 			);
 			goto error_unlock;
 		}
+	}
+
+	// A copy of the objects to sort, so a repeat sits next to its first.
+	struct cp_object **sorted = NULL;
+	if (object_count > 1) {
+		sorted = (struct cp_object **)malloc(
+			sizeof(*sorted) * object_count
+		);
+		if (sorted == NULL) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_RESOURCE_EXHAUSTED,
+				"failed to allocate the repeat check"
+			);
+			free(owners);
+			owners = NULL;
+			goto error_unlock;
+		}
+		memcpy(sorted, objects, sizeof(*sorted) * object_count);
 	}
 
 	// Refuse objects owned by a superseded agent; see the module update
@@ -1225,6 +1279,7 @@ cp_config_update_objects(
 			);
 			agent_unload_references(owners, idx);
 			spinlock_unlock(&cp_config->agent_lock);
+			free(sorted);
 			free(owners);
 			owners = NULL;
 			goto error_unlock;
@@ -1242,35 +1297,32 @@ cp_config_update_objects(
 	// counter value slot reuse cannot allow; the check reads the items
 	// under the agent lock for the same reason the owner validation
 	// above does.
-	for (uint64_t idx = 0; idx < object_count; ++idx) {
-		for (uint64_t prev = 0; prev < idx; ++prev) {
-			if (!strncmp(
-				    objects[idx]->type,
-				    objects[prev]->type,
-				    CP_OBJECT_TYPE_LEN
-			    ) &&
-			    !strncmp(
-				    objects[idx]->name,
-				    objects[prev]->name,
-				    CP_OBJECT_NAME_LEN
-			    )) {
-				yanet_error_add_kind(
-					err,
-					YANET_ERROR_FAILED_PRECONDITION,
-					"object '%s:%s' appears more than once "
-					"in one update",
-					objects[idx]->type,
-					objects[idx]->name
-				);
-				agent_unload_references(owners, object_count);
-				spinlock_unlock(&cp_config->agent_lock);
-				free(owners);
-				owners = NULL;
-				goto error_unlock;
-			}
+	if (sorted != NULL) {
+		qsort(sorted,
+		      object_count,
+		      sizeof(*sorted),
+		      object_identity_compare);
+	}
+	for (uint64_t idx = 1; idx < object_count; ++idx) {
+		if (!object_identity_compare(&sorted[idx - 1], &sorted[idx])) {
+			yanet_error_add_kind(
+				err,
+				YANET_ERROR_FAILED_PRECONDITION,
+				"object '%s:%s' appears more than once in one "
+				"update",
+				sorted[idx]->type,
+				sorted[idx]->name
+			);
+			agent_unload_references(owners, object_count);
+			spinlock_unlock(&cp_config->agent_lock);
+			free(sorted);
+			free(owners);
+			owners = NULL;
+			goto error_unlock;
 		}
 	}
 	spinlock_unlock(&cp_config->agent_lock);
+	free(sorted);
 
 	struct cp_config_gen *old_config_gen = cp_config_current_gen(cp_config);
 	struct cp_config_gen *new_config_gen =
