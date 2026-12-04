@@ -35,11 +35,9 @@ forward_module_config_destroy(struct cp_module *cp_module) {
 	memset(&config->filter_vlan, 0, sizeof(config->filter_vlan));
 
 	value_table_free(&config->filter_ip4.root_joint);
-	vline_free(&config->filter_ip4.rule_map);
 	memset(&config->filter_ip4, 0, sizeof(config->filter_ip4));
 
 	value_table_free(&config->filter_ip6.root_joint);
-	vline_free(&config->filter_ip6.rule_map);
 	memset(&config->filter_ip6, 0, sizeof(config->filter_ip6));
 
 	struct fwd_classifier_core *core = &config->classifier_core;
@@ -417,9 +415,9 @@ forward_module_derive_l2(
 
 /*
  * Compiles the net4 classification: the network pair classifier over
- * the ip4 family projection, the family root joint joining the pair
- * classes onto the core classes of the stage argument, and the family
- * filter decoding the same projection out of the root classes.
+ * the ip4 family projection and the family root joint joining the pair
+ * classes onto the core classes of the stage argument, which the
+ * derivation decodes over the same projection.
  *
  * The core groups come from the union projection of the l2 build
  * while the network groups come from the family one, so a rule absent
@@ -520,10 +518,11 @@ error:
 }
 
 /*
- * Derives the ip4 family filter decoder: the rule map of the family
- * projection resolved out of the root classes of the build. The stage
- * argument is the root stage the build handed out; the derivation
- * consumes it, so it is released here.
+ * Decodes the ip4 family root joint: the rule of the family projection
+ * resolved out of the root classes of the build, in place, so a lookup
+ * of the joint yields the rule directly. The stage argument is the root
+ * stage the build handed out; the derivation consumes it, so it is
+ * released here.
  */
 static int
 forward_module_derive_net4(
@@ -546,13 +545,11 @@ forward_module_derive_net4(
 		yanet_error_add(err, "failed to init filter_ip4");
 		return -1;
 	}
-	if (classify_decode(
-		    memory_context,
-		    "ip4:rules",
+	if (classify_decode_joint(
 		    ip4_stage,
 		    rule_ptrs,
 		    forward_rule_count,
-		    &config->filter_ip4.rule_map
+		    &config->filter_ip4.root_joint
 	    )) {
 		free(rule_ptrs);
 		classifier_fini(ip4_stage, memory_context, forward_rule_count);
@@ -654,10 +651,7 @@ error:
 }
 
 /*
- * Derives the ip6 family filter decoder: the rule map of the family
- * projection resolved out of the root classes of the build. The stage
- * argument is the root stage the build handed out; the derivation
- * consumes it, so it is released here.
+ * Decodes the ip6 family root joint, as the ip4 one is decoded.
  */
 static int
 forward_module_derive_net6(
@@ -680,13 +674,11 @@ forward_module_derive_net6(
 		yanet_error_add(err, "failed to init filter_ip6");
 		return -1;
 	}
-	if (classify_decode(
-		    memory_context,
-		    "ip6:rules",
+	if (classify_decode_joint(
 		    ip6_stage,
 		    rule_ptrs,
 		    forward_rule_count,
-		    &config->filter_ip6.rule_map
+		    &config->filter_ip6.root_joint
 	    )) {
 		free(rule_ptrs);
 		classifier_fini(ip6_stage, memory_context, forward_rule_count);
