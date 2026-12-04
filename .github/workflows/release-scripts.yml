@@ -1,9 +1,10 @@
 name: Release scripts
 
-# Tests the release helper on pull requests that can change how a release is
-# checked and its branch prepared.
+# Tests the release helpers on pull requests that can change how a release is
+# checked, its branch prepared or a fix backported onto it.
 #
-# Nothing else runs the helper before a real release does.
+# The backport helper runs the bump helper of bump-version, so a change to
+# either runs its tests. Nothing else runs a helper before a real release does.
 on:
   pull_request:
     paths:
@@ -12,6 +13,8 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/release-candidate.yml"
       - ".github/workflows/release-scripts.yml"
+      - ".agents/skills/backport/scripts/**"
+      - ".agents/skills/bump-version/scripts/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -32,3 +35,16 @@ jobs:
 
       - name: Run the release helper tests
         run: .github/scripts/release-ref_test.sh
+
+  backport:
+    name: Test the backport helper
+    runs-on: ubuntu-latest
+    # The suite builds a repository per scenario and grows with the helper.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the backport helper tests
+        run: .agents/skills/backport/scripts/backport_test.sh
