@@ -50,7 +50,7 @@ func Extend(instance *zone.Instance, name string, size uint64) (uint64, error) {
 		for attached := range registry.Pointees(agents.Agents(int(agents.Count))) {
 			if shm.Equal(attached.Name[:], name) {
 				if err := extendLocked(cp, attached, size); err != nil {
-					return 0, err
+					return 0, fmt.Errorf("extend agent %q: %w", name, err)
 				}
 				return atomic.LoadUint64(&attached.MemoryLimit), nil
 			}
@@ -96,12 +96,12 @@ func extendLocked(cp *layout.CpConfig, attached *layout.Agent, size uint64) erro
 		reserved := min(left, shmalloc.MaxSize)
 		data := shmalloc.ContextAlloc(&cp.MemoryContext, uintptr(reserved))
 		if data == nil {
-			for offset := range idx - count {
-				rollback := count + offset
+			for previous := range offset {
+				rollback := count + previous
 				shmalloc.ContextFree(&cp.MemoryContext, unsafe.Pointer(arenas[rollback].Data.Get()), uintptr(arenas[rollback].Size))
 			}
 			shmalloc.ContextFree(&cp.MemoryContext, table, tableSize)
-			return fmt.Errorf("allocate arena %d of %d: %w", idx-count+1, added, ErrNoMemory)
+			return fmt.Errorf("allocate arena %d of %d: %w", offset+1, added, ErrNoMemory)
 		}
 		arenas[idx].Data.Set((*byte)(data))
 		arenas[idx].Size = reserved
@@ -109,7 +109,7 @@ func extendLocked(cp *layout.CpConfig, attached *layout.Agent, size uint64) erro
 	}
 
 	old := attached.Arenas.Get()
-	previous := unsafe.Slice(old, count)
+	previous := registry.Slice(old, count)
 	for idx := range previous {
 		arenas[idx].Data.Set(previous[idx].Data.Get())
 		arenas[idx].Size = previous[idx].Size
