@@ -107,8 +107,9 @@ l3s_default_ttl(void) {
  * Look up the real server a flow is pinned to.
  *
  * Returns 0 and copies the pinned real server's identity on hit, or -1 when
- * the table has no live record for the key. Entries past their deadline count
- * as absent.
+ * the first layer holding the key has no live record for it. An entry past
+ * its deadline counts as absent and hides the copies behind it until
+ * another key takes its slot.
  */
 static inline int
 l3s_table_lookup(
@@ -145,8 +146,10 @@ l3s_table_lookup(
  *
  * Inserts the record into the active layer with the given time-to-live; an
  * existing record in a deeper layer is promoted first-write-wins, so a flow
- * keeps the backend it was pinned to across layer rotations. Returns 0 on
- * success, -1 when the active layer is full.
+ * keeps the backend it was pinned to across layer rotations, unless its newest
+ * record has expired: a flow whose SYN or FIN timed out is then scheduled
+ * anew, as it is without layers, until another key takes the expired slot.
+ * Returns 0 on success, -1 when the active layer is full.
  */
 static inline int
 l3s_table_insert(
