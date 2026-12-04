@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
 // TestHarnessLifecycle exercises construction, shared-memory access, and
@@ -1070,6 +1072,74 @@ func Test_Harness_RunRounds_KeepsALargePacketSet(t *testing.T) {
 	require.Equal(t, outstanding, environment.harness.OutstandingMbufs(), "the run leaks no mbuf")
 }
 
+// Test_Harness_RunRounds_ReclaimsGeneratedPackets verifies that copies on
+// either result list are freed while the original packets survive every round.
+func Test_Harness_RunRounds_ReclaimsGeneratedPackets(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		dropCopies   bool
+		outputCopies int
+	}{
+		{name: "copies on output", outputCopies: 1},
+		{name: "copies on drop", dropCopies: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			environment := newMirroringRunHarness(t, tc.dropCopies)
+			frames := [][]byte{udpFrame(), udpFrame()}
+			frames[1][34], frames[1][35] = 0x12, 0x34
+			outstanding := environment.harness.OutstandingMbufs()
+
+			probe, err := environment.harness.HandleFramesOnDevice(0, 0, frames...)
+			require.NoError(t, err)
+			require.Len(t, probe.Output, tc.outputCopies*len(frames))
+			require.Equal(t, 2*len(frames), len(probe.Output)+len(probe.Drop), "each packet produces a copy")
+
+			returned, err := environment.harness.RunRounds(4, frames)
+
+			require.NoError(t, err)
+			require.Equal(t, frames, returned)
+			require.Equal(t, outstanding, environment.harness.OutstandingMbufs())
+		})
+	}
+}
+
+// Test_Harness_Bench_ReclaimsGeneratedPackets verifies that recycling
+// unpooled input packets still frees the pooled copies produced each round.
+func Test_Harness_Bench_ReclaimsGeneratedPackets(t *testing.T) {
+	environment := newMirroringRunHarness(t, false)
+	packets := []gopacket.Packet{gopacket.NewPacket(udpFrame(), layers.LayerTypeEthernet, gopacket.Default)}
+	outstanding := environment.harness.OutstandingMbufs()
+
+	result := testing.Benchmark(func(benchmark *testing.B) {
+		environment.harness.Bench(benchmark, packets)
+	})
+
+	require.NotZero(t, result.N)
+	require.Equal(t, outstanding, environment.harness.OutstandingMbufs())
+}
+
+// newMirroringRunHarness returns a pipeline that copies every input packet
+// to output or drop, leaving the original on drop.
+func newMirroringRunHarness(t *testing.T, dropCopies bool) *runModuleHarness {
+	t.Helper()
+	environment := newRunModuleHarness(t)
+	module, err := mirrorshm.NewConfig(environment.owner, "mirror", []mirrorshm.MirrorRule{{
+		Target: "dev0", Mode: mirrorshm.ModeOut, Counter: "copies",
+	}})
+	require.NoError(t, err)
+	modules := []*layout.CpModule{module}
+	var output *cpconfig.ChainModuleConfig
+	if dropCopies {
+		module, err := cpconfig.NewBlackhole(environment.owner, "drop")
+		require.NoError(t, err)
+		modules = append(modules, module)
+		output = &cpconfig.ChainModuleConfig{Type: "blackhole", Name: "drop"}
+	}
+	environment.publishModules(t, modules...)
+	environment.publishChains(t, &cpconfig.ChainModuleConfig{Type: "mirror", Name: "mirror"}, output)
+	return environment
+}
+
 // runModuleHarness is a one-worker harness with an agent attached and
 // nothing published.
 //
@@ -1098,7 +1168,7 @@ func newRunModuleHarnessOn(t *testing.T, devices []string) *runModuleHarness {
 		DPMemory:      uint64(datasize.MB),
 		WorkerCount:   1,
 		Devices:       devices,
-		Modules:       []string{"decap", "forward", "blackhole"},
+		Modules:       []string{"decap", "forward", "blackhole", "mirror"},
 		DevicesToLoad: []string{"plain"},
 	})
 	require.NoError(t, err)
