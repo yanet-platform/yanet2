@@ -76,11 +76,12 @@ type Request struct {
 	// Offset is the storage offset of the generation a delivery hands
 	// over.
 	Offset uint64
-	// Worker, Device and Frames are a round's and a stage's; Output
-	// runs a stage's output entry in place of its input one.
+	// Worker and Device select execution for either round form or a stage.
 	Worker int
 	Device uint16
+	// Frames holds contiguous frames for an ordinary round or a stage.
 	Frames [][]byte
+	// Output runs a stage's output entry in place of its input one.
 	Output bool
 	// Segments holds each frame as ordered mbuf segments.
 	Segments [][][]byte

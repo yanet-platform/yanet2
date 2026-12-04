@@ -397,6 +397,48 @@ func Test_Dataplane_SegmentedRound_InvalidIndexLeavesHelperUsable(t *testing.T) 
 	}
 }
 
+// Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch verifies that
+// failed construction releases every segment and leaves the helper usable.
+//
+// Sanitized helper teardown detects leaks from the failed chain or from
+// packets constructed before it in the same batch.
+func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
+	frame := udpFrame(t)
+	headLength := 14 + 20 + 8
+	valid := [][]byte{frame[:headLength], frame[headLength:]}
+	invalidFrame := udpFrame(t)
+	invalidFrame[14] = 0x44
+	invalid := [][]byte{invalidFrame[:headLength], invalidFrame[headLength:]}
+	cases := []struct {
+		name    string
+		packets [][][]byte
+	}{
+		{name: "parse-invalid chain", packets: [][][]byte{invalid}},
+		{name: "valid prefix then parse-invalid chain", packets: [][][]byte{valid, valid, invalid}},
+		{name: "empty segment list", packets: [][][]byte{nil}},
+		{name: "valid prefix then empty segment list", packets: [][][]byte{valid, valid, nil}},
+		{name: "zero total payload", packets: [][][]byte{{{}, {}}}},
+		{name: "valid prefix then zero total payload", packets: [][][]byte{valid, valid, {{}, {}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newDataplane(t)
+			publishPipeline(t, dataplane, nil, owner)
+
+			result, err := dataplane.SegmentedRound(0, 0, tc.packets...)
+
+			require.Nil(t, result)
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+
+			result, err = dataplane.SegmentedRound(0, 0, valid)
+
+			require.NoError(t, err)
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{valid[0]}, result.Drop)
+		})
+	}
+}
+
 // Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime verifies that a
 // round without frames makes its worker acknowledge the generation last
 // delivered, while the time set reaches every worker at once.

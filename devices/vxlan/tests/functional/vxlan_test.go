@@ -669,8 +669,7 @@ func patchBE16(frame []byte, offset int, value uint16) {
 	binary.BigEndian.PutUint16(frame[offset:], value)
 }
 
-// lazyPacket wraps raw frame bytes so the malformed-frame table can feed
-// them through its gopacket-based runner without decoding them.
+// lazyPacket wraps raw frame bytes without decoding malformed tunnel headers.
 func lazyPacket(frame []byte) gopacket.Packet {
 	return gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Lazy)
 }
@@ -840,17 +839,12 @@ func Test_Vxlan_InputDropsMalformedFrames(t *testing.T) {
 		},
 	}
 
-	frames := make([]gopacket.Packet, 0, len(cases))
+	frames := make([][]byte, 0, len(cases))
 	for _, tc := range cases {
-		frames = append(frames, tc.frame(t))
+		frames = append(frames, tc.frame(t).Data())
 	}
 
-	segments := make([][][]byte, 0, len(frames))
-	for _, frame := range frames {
-		segments = append(segments, [][]byte{frame.Data()})
-	}
-
-	result, err := harness.SegmentedRound(0, 0, segments...)
+	result, err := harness.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, len(cases))
@@ -858,7 +852,7 @@ func Test_Vxlan_InputDropsMalformedFrames(t *testing.T) {
 	for idx, tc := range cases {
 		require.Equalf(
 			t,
-			frames[idx].Data(),
+			frames[idx],
 			result.Drop[idx],
 			"dropped frame %q must come out unchanged",
 			tc.name,
@@ -882,7 +876,7 @@ func Test_Vxlan_DecapOuterIpOptions(t *testing.T) {
 		t.Run(fmt.Sprintf("ihl_%d", ipHdrLen/4), func(t *testing.T) {
 			frame := rawVxlanFrame(ipHdrLen, 0, inner.Data())
 
-			result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
+			result, err := harness.Round(0, 0, frame)
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, 1)
@@ -903,7 +897,7 @@ func Test_Vxlan_DecapTrimsTrailingPadding(t *testing.T) {
 	inner := innerFrame(t)
 	frame := append(rawVxlanFrame(20, 0, inner.Data()), bytes.Repeat([]byte{0xAB}, 20)...)
 
-	result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
+	result, err := harness.Round(0, 0, frame)
 	require.NoError(t, err)
 	require.Empty(t, result.Drop)
 	require.Len(t, result.Output, 1)
@@ -931,7 +925,7 @@ func Test_Vxlan_DecapDropsInnerBeyondUdpDatagram(t *testing.T) {
 	frame := rawVxlanFrame(20, 0, arpInnerFrame(t).Data())
 	patchBE16(frame, etherHeaderLen+20+4, uint16(vxlanUdpOverhead))
 
-	result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
+	result, err := harness.Round(0, 0, frame)
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 1)
@@ -954,7 +948,7 @@ func Test_Vxlan_DecapTrimsToUdpDatagramEnd(t *testing.T) {
 	// still ends at the inner frame's last byte.
 	patchBE16(frame, etherHeaderLen+2, uint16(20+vxlanUdpOverhead+len(inner.Data())+paddingLen))
 
-	result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
+	result, err := harness.Round(0, 0, frame)
 	require.NoError(t, err)
 	require.Empty(t, result.Drop)
 	require.Len(t, result.Output, 1)

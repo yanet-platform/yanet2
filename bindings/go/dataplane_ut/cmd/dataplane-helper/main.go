@@ -37,7 +37,11 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == holdArg {
 		hold()
 	}
-	os.Exit(run())
+	exitCode := run()
+	if exitCode == 0 {
+		prepareExit()
+	}
+	os.Exit(exitCode)
 }
 
 // hold keeps the error output it inherited open until its input, the

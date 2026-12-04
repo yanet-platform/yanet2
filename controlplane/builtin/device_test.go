@@ -56,7 +56,9 @@ func attachDeviceAgent(t *testing.T, harness *nativetest.Dataplane) *agent.Agent
 	return owner
 }
 
-// publishPlainDevice publishes a plain device outside its service's store.
+// publishPlainDevice publishes a plain device directly into the registry.
+//
+// Its allocation remains in the fixture's storage until teardown.
 func publishPlainDevice(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, name string) {
 	t.Helper()
 	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: name})

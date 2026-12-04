@@ -126,6 +126,7 @@ func newPacketFromSegments(
 		)
 	}
 	if rc != 0 {
+		C.free_packet(&packet)
 		return nil, fmt.Errorf("failed to create segmented packet: rc=%d", rc)
 	}
 
