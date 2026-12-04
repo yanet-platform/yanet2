@@ -10,23 +10,23 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bobjectshm"
+	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bobjectshm/l3bobjecttest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
 )
 
 type mockBackend struct {
 	services           map[string]*l3bpb.VirtualService
 	moduleConfigs      map[string]*l3bpb.ModuleConfig
-	sessions           []cl3bobject.Session
+	sessions           []l3bobjectshm.Session
 	getServiceResponse *l3bpb.GetServiceResponse
 	createErr          error
 	createCallCount    int
@@ -101,7 +101,7 @@ func (m *mockBackend) ListSessions(
 	service string,
 	cursor uint64,
 	limit uint32,
-) ([]cl3bobject.Session, uint64, uint64, error) {
+) ([]l3bobjectshm.Session, uint64, uint64, error) {
 	if _, ok := m.services[service]; !ok {
 		return nil, 0, 0, errNotFound
 	}
@@ -250,7 +250,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		before, err := backend.GetService("vs0")
 		require.NoError(t, err)
 		require.False(t, before.RealServers[0].Enabled)
-		modules := agent.DPConfig().CPConfigs()
+		modules := agent.DPConfig().CPConfigs(t)
 		generation, err := harness.PublishedExecutionContext(0)
 		require.NoError(t, err)
 		require.NotZero(t, generation)
@@ -263,7 +263,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		require.Equal(t, before, after)
 		require.Equal(t, []string{"vs0"}, backend.ListServices())
 		require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
-		require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs())
+		require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs(t))
 		current, err := harness.PublishedExecutionContext(0)
 		require.NoError(t, err)
 		require.Equal(t, generation, current)
@@ -273,7 +273,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	modules := agent.DPConfig().CPConfigs()
+	modules := agent.DPConfig().CPConfigs(t)
 	response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
 	require.NoError(t, err)
 	require.True(t, response.Deleted)
@@ -281,8 +281,8 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Empty(t, backend.ListServices())
 	require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
-	require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs())
-	_, err = testutils.ReadRealRing(agent, "vs0", 1)
+	require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs(t))
+	_, err = l3bobjecttest.ReadRealRing(agent.Agent, "vs0", 1)
 	require.Error(t, err)
 }
 
@@ -294,8 +294,8 @@ func Test_L3BService_DeleteService_Errors(t *testing.T) {
 		err  error
 		code codes.Code
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy), codes.FailedPrecondition},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound), codes.Internal},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked), codes.FailedPrecondition},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound), codes.Internal},
 		{"unclassified failure", errors.New("deletion failed"), codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,7 +326,7 @@ func Test_L3BService_DeleteService_MissingName(t *testing.T) {
 	operations.Hook = func(operation string) error {
 		if operation == "delete-service" {
 			deletions++
-			return ffi.ErrBusy
+			return cpconfig.ErrObjectLinked
 		}
 		return nil
 	}
@@ -343,8 +343,8 @@ func Test_L3BService_DeleteService_FailurePreservesOwnership(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy)},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound)},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked)},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound)},
 		{"unclassified failure", errors.New("deletion failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,8 +379,8 @@ func Test_L3BService_DeleteService_RetryAfterFailure(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy)},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound)},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked)},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound)},
 		{"unclassified failure", errors.New("deletion failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -475,7 +475,7 @@ func Test_L3BService_ListSessions(t *testing.T) {
 	_, err := svc.CreateService(t.Context(), &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
 	require.NoError(t, err)
 
-	backend.sessions = []cl3bobject.Session{{
+	backend.sessions = []l3bobjectshm.Session{{
 		SourceAddress: netip.MustParseAddr("10.0.0.1"),
 		SourcePort:    12345,
 		RealAddress:   netip.MustParseAddr("172.16.0.10"),
@@ -525,4 +525,46 @@ func Test_L3BService_GetService(t *testing.T) {
 
 	_, err = svc.GetService(t.Context(), &l3bpb.GetServiceRequest{Name: "absent"})
 	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
+// Test_L3BService_ExhaustedAgentPreservesPublication verifies that failed native
+// builds report resource exhaustion without changing accepted or shared state.
+func Test_L3BService_ExhaustedAgentPreservesPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*controlplane.L3BService, context.Context) error
+	}{
+		{"create service", func(service *controlplane.L3BService, ctx context.Context) error {
+			_, err := service.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: sampleService("new")})
+			return err
+		}},
+		{"replace service", func(service *controlplane.L3BService, ctx context.Context) error {
+			_, err := service.UpdateService(ctx, &l3bpb.UpdateServiceRequest{Service: serviceWithRealServer("svc")})
+			return err
+		}},
+		{"replace module", func(service *controlplane.L3BService, ctx context.Context) error {
+			_, err := service.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{Config: &l3bpb.ModuleConfig{Name: "test"}})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, owner, dataplane := newTestBackendFixture(t)
+			require.NoError(t, backend.CreateService(serviceWithRealServer("svc")))
+			require.NoError(t, backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "test"}))
+			before, err := backend.GetService("svc")
+			require.NoError(t, err)
+			generation := dataplane.PublishedGeneration(t)
+			capacity := owner.BlockAllocatorFreeSize()
+			restore := nativetest.LeaveOnly(t, &owner.Agent.Agent.BlockAllocator)
+			err = tc.call(controlplane.NewL3BService(backend), t.Context())
+			restore()
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.Equal(t, capacity, owner.BlockAllocatorFreeSize())
+			require.Equal(t, generation, dataplane.PublishedGeneration(t))
+			after, err := backend.GetService("svc")
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.Equal(t, []string{"svc"}, backend.ListServices())
+		})
+	}
 }

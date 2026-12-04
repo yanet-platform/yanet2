@@ -9,6 +9,16 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
+	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
+	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/yncp"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
+	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -17,24 +27,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-
-	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
-	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/controlplane/gateway"
-	"github.com/yanet-platform/yanet2/controlplane/yncp"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
-	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
-	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	l3btestutils "github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
 )
 
 // newL3BDirectorConfig creates a ready fixture with one configured module.
 func newL3BDirectorConfig(t *testing.T) *yncp.Config {
 	t.Helper()
 	config := yncp.DefaultConfig()
-	config.MemoryPath = l3btestutils.NewStorage(t)
+	config.MemoryPath = ffitest.NewStorage(t, ffitest.StorageTypes{})
 	config.Gateway.InstanceID = xcfg.NewRequired(uint32(0))
 	config.Gateway.Server.Endpoint = "127.0.0.1:0"
 	config.Gateway.Server.HTTPEndpoint = ""

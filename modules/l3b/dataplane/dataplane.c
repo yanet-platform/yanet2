@@ -33,9 +33,9 @@ l3b_handle_packets(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front
 ) {
-	struct module_config *config = container_of(
+	struct l3b_module_config *config = container_of(
 		ADDR_OF(&module_ectx->cp_module),
-		struct module_config,
+		struct l3b_module_config,
 		cp_module
 	);
 

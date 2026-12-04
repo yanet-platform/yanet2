@@ -1,78 +1,33 @@
-// Package l3b implements L3b module.
+// Package l3b implements the l3b control plane.
 package l3b
 
 import (
+	"time"
+
+	"github.com/yanet-platform/yanet2/controlplane/modulebase"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 )
 
-// Option configures the L3BModule constructor.
-type Option func(*moduleOptions)
+// Option configures the module's attachment.
+type Option = modulebase.Option
 
-type moduleOptions struct {
-	Log *zap.Logger
-}
+// WithLog sets the module logger.
+func WithLog(log *zap.Logger) Option { return modulebase.WithLog(log) }
 
-func newModuleOptions() *moduleOptions {
-	return &moduleOptions{
-		Log: zap.NewNop(),
-	}
-}
+// WithReadyDeadline bounds the wait for dataplane readiness.
+func WithReadyDeadline(deadline time.Time) Option { return modulebase.WithReadyDeadline(deadline) }
 
-// WithLog sets the logger for the l3b module.
-func WithLog(log *zap.Logger) Option {
-	return func(o *moduleOptions) {
-		o.Log = log
-	}
-}
-
-// L3BModule is the control-plane component of the l3b module.
-type L3BModule struct {
-	cfg        *Config
-	attachment *ffi.Attachment
-	l3bService *L3BService
-}
+// L3BModule hosts the service on a native agent.
+type L3BModule struct{ *modulebase.Base }
 
 func NewL3BModule(cfg *Config, options ...Option) (*L3BModule, error) {
-	opts := newModuleOptions()
-	for _, o := range options {
-		o(opts)
-	}
-
-	log := opts.Log.With(zap.String("module", "l3b"))
-
-	attachment, err := ffi.Attach(cfg.AttachConfig, "l3b", log)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, "l3b", cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}
-
-	return &L3BModule{
-		cfg:        cfg,
-		attachment: attachment,
-		l3bService: NewL3BService(NewBackend(attachment.Agent)),
-	}, nil
-}
-
-func (m *L3BModule) Name() string {
-	return "l3b"
-}
-
-func (m *L3BModule) Endpoint() string {
-	return m.cfg.Endpoint.Unwrap()
-}
-
-func (m *L3BModule) ServicesNames() []string {
-	return []string{l3bpb.L3BService_ServiceDesc.ServiceName}
-}
-
-func (m *L3BModule) RegisterService(server *grpc.Server) {
-	l3bpb.RegisterL3BServiceServer(server, m.l3bService)
-}
-
-// Close closes the module.
-func (m *L3BModule) Close() error {
-	return m.attachment.Close()
+	service := NewL3BService(NewBackend(base.NativeAgent()))
+	base.AddService(l3bpb.L3BService_ServiceDesc.ServiceName, func(server *grpc.Server) { l3bpb.RegisterL3BServiceServer(server, service) })
+	return &L3BModule{Base: base}, nil
 }

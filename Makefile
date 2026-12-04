@@ -291,6 +291,7 @@ native-layout:
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
+	./modules/l3b/controlplane/... ./objects/l3b/controlplane/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/decapshm/... \
 	./modules/dscp/controlplane/... \

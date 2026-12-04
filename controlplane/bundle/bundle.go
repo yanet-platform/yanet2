@@ -224,7 +224,7 @@ func buildServices(
 			Name:       "l3b module",
 			Configured: modulesCfg.L3B.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return l3b.NewL3BModule(modulesCfg.L3B.Unwrap(), l3b.WithLog(log))
+				return l3b.NewL3BModule(modulesCfg.L3B.Unwrap(), l3b.WithLog(log), l3b.WithReadyDeadline(opts.ReadyDeadline))
 			},
 		},
 		{

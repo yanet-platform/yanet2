@@ -27,15 +27,9 @@ cgo_packages += {
   'controlplane/ffi': {
     'libraries': [lib_agent_cp, lib_agent_counters],
   },
-  'modules/l3b/bindings/go/cl3b': {
-    'libraries': [lib_l3b_cp, lib_statemap],
-  },
   'modules/pdump/bindings/go/cbpf': {
     'libraries': [lib_pdump_bpf],
     'archives': [lib_rte_bpf, lib_pcap_static],
-  },
-  'objects/l3b/bindings/go/cl3bobject': {
-    'libraries': [lib_l3b_objects, lib_l3state],
   },
 }
 
@@ -79,17 +73,10 @@ cgo_packages += {
       lib_agent_cp,
       lib_filter_compiler,
       lib_statemap,
-      lib_l3state,
     ],
   },
   'modules/decap/tests/functional': {
     'libraries': [lib_config_cp],
-  },
-  'modules/l3b/internal/testutils': {
-    'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp, lib_filter_compiler],
-  },
-  'modules/l3b/tests/internal/probe': {
-    'libraries': [lib_l3b_objects, lib_l3state],
   },
   'tests/counters': {},
 }

@@ -2,15 +2,20 @@ package l3b
 
 import (
 	"context"
+	"errors"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bobjectshm"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 )
 
 // backendError preserves a gRPC status returned by the backend and wraps any
-// other error as Internal.
+// native refusals as their public error kinds.
 func backendError(err error) error {
 	if err == nil {
 		return nil
@@ -18,7 +23,20 @@ func backendError(err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
-	return status.Error(codes.Internal, err.Error())
+	err = crud.NativeError(
+		err, classify.ErrInvalidRule, l3bshm.ErrInvalidConfig,
+		l3bobjectshm.ErrInvalidTable, l3bobjectshm.ErrInvalidService,
+	)
+	code := codes.Internal
+	switch {
+	case errors.Is(err, cerrors.FailedPrecondition):
+		code = codes.FailedPrecondition
+	case errors.Is(err, cerrors.ResourceExhausted):
+		code = codes.ResourceExhausted
+	case errors.Is(err, cerrors.InvalidArgument):
+		code = codes.InvalidArgument
+	}
+	return status.Error(code, err.Error())
 }
 
 // L3BService implements the L3BService gRPC server.
