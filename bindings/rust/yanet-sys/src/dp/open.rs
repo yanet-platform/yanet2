@@ -5,8 +5,6 @@ use core::{
     marker::PhantomData,
 };
 
-use yanet_shm::shm::ShmLayout;
-
 use crate::dp::{
     cx::{BoundCounter, BoundTaggedCounters, CounterRef, TaggedCountersRef},
     fields::{CounterLayout, WorkerSlice, WorkerSlot},
@@ -152,20 +150,20 @@ unsafe impl<T: ?Sized> Open for &T {
 /// an [`ObjectSlice`](crate::dp::ObjectSlice), a shared reference and
 /// `PhantomData` as themselves, and `Option`, arrays and tuples part by part.
 pub trait View {
-    /// The prepared value that opens to the type.
-    type Prepared<'p>: Open
+    /// The stored representation, with opening bounds checked separately.
+    type Prepared<'p>
     where
         Self: 'p;
 }
 
-impl<T: Copy + ShmLayout> View for &mut T {
+impl<T> View for &mut T {
     type Prepared<'p>
         = WorkerSlot<'p, T>
     where
         Self: 'p;
 }
 
-impl<T: Copy + ShmLayout> View for &mut [T] {
+impl<T> View for &mut [T] {
     type Prepared<'p>
         = WorkerSlice<'p, T>
     where

@@ -3,7 +3,8 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
-    Data, DeriveInput, Fields, Ident, Lifetime, Type,
+    Data, DeriveInput, Fields, GenericArgument, Generics, Ident, Lifetime, PathArguments, Token, Type, WherePredicate,
+    parse::Parse,
     spanned::Spanned,
     visit::{self, Visit},
     visit_mut::VisitMut,
@@ -50,6 +51,42 @@ fn optional(ty: &Type) -> bool {
     }
 }
 
+/// Infers payload bounds only where the field syntax names worker memory.
+fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
+    match ty {
+        Type::Reference(reference) if reference.mutability.is_some() => {
+            let payload = match &*reference.elem {
+                Type::Slice(slice) => &*slice.elem,
+                payload => payload,
+            };
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#payload: ::core::marker::Copy + #sdk::ShmLayout));
+        }
+        Type::Array(array) => bound_payloads(&array.elem, sdk, generics),
+        Type::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                bound_payloads(elem, sdk, generics);
+            }
+        }
+        Type::Paren(paren) => bound_payloads(&paren.elem, sdk, generics),
+        Type::Group(group) => bound_payloads(&group.elem, sdk, generics),
+        Type::Path(path) if optional(ty) => {
+            if let Some(last) = path.path.segments.last()
+                && let PathArguments::AngleBracketed(args) = &last.arguments
+            {
+                for arg in &args.args {
+                    if let GenericArgument::Type(ty) = arg {
+                        bound_payloads(ty, sdk, generics);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let name = &input.ident;
     let Data::Struct(data) = &input.data else {
@@ -70,11 +107,13 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let p = Lifetime::new("'__p", Span::mixed_site());
     let a = Lifetime::new("'__a", Span::mixed_site());
 
-    // The prepared value has the view's parameters, its own lifetime in place
-    // of the call's, which every type parameter outlives.
-    let mut generics = input.generics.clone();
-    Rename { from: call, to: &p }.visit_generics_mut(&mut generics);
-    let outlives: Vec<syn::WherePredicate> = generics
+    // Describing the prepared fields needs no opening bounds. Keep those on
+    // the implementations, so generic views remain ordinary data types.
+    let mut stored_generics = input.generics.clone();
+    Rename { from: call, to: &p }.visit_generics_mut(&mut stored_generics);
+    let (stored_impl, ty_generics, stored_where) = stored_generics.split_for_impl();
+    let mut generics = stored_generics.clone();
+    let outlives: Vec<WherePredicate> = generics
         .type_params()
         .map(|param| {
             let ident = &param.ident;
@@ -82,7 +121,21 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         })
         .collect();
     generics.make_where_clause().predicates.extend(outlives);
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    for attr in input.attrs.iter().filter(|attr| attr.path().is_ident("open")) {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("bound") {
+                return Err(meta.error("Open supports only #[open(bound(...))]"));
+            }
+            let content;
+            syn::parenthesized!(content in meta.input);
+            let mut predicates = content.parse_terminated(WherePredicate::parse, Token![,])?;
+            for predicate in &mut predicates {
+                Rename { from: call, to: &p }.visit_where_predicate_mut(predicate);
+            }
+            generics.make_where_clause().predicates.extend(predicates);
+            Ok(())
+        })?;
+    }
     let mut opened = input.generics.clone();
     Rename { from: call, to: &a }.visit_generics_mut(&mut opened);
     let (_, opened_generics, _) = opened.split_for_impl();
@@ -139,14 +192,21 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         };
         let (stored, value, about) = match handle {
             Some((stored, about)) => {
+                if object.is_none() {
+                    bound_payloads(&ty, &sdk, &mut generics);
+                }
                 claims.push(quote!(#private::Open::claims(&self.#member, claim);));
                 (stored, quote!(unsafe { #private::Open::open(#binding) }), about)
             }
-            None => (
-                quote!(#ty),
-                quote_spanned!(span=> *#binding),
-                format!("Copied to {viewed} at each call."),
-            ),
+            None => {
+                let bound: WherePredicate = syn::parse_quote!(#ty: ::core::marker::Copy);
+                generics.make_where_clause().predicates.push(bound);
+                (
+                    quote!(#ty),
+                    quote_spanned!(span=> *#binding),
+                    format!("Copied to {viewed} at each call."),
+                )
+            }
         };
         let separator = (!docs.is_empty()).then(|| quote!(#[doc = ""]));
         let field_vis = &field.vis;
@@ -155,6 +215,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         opens.push(quote!(#prefix #value));
         bindings.push(quote!(#member: #binding));
     }
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
 
     let doc = format!(
         "What [`{name}`] opens from: the value a prepare step makes and its context keeps, generated by \
@@ -162,11 +223,11 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     );
     let (body, construct) = match &data.fields {
         Fields::Named(_) => (
-            quote!(#where_clause { #(#stored_fields,)* }),
+            quote!(#stored_where { #(#stored_fields,)* }),
             quote!(#name { #(#opens,)* }),
         ),
         _ => (
-            quote!(( #(#stored_fields,)* ) #where_clause;),
+            quote!(( #(#stored_fields,)* ) #stored_where;),
             quote!(#name( #(#opens,)* )),
         ),
     };
@@ -176,21 +237,20 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         extern crate yanet_sdk as #sdk;
 
         #[doc = #doc]
-        #vis struct #prepared #impl_generics #body
+        #vis struct #prepared #stored_impl #body
 
         impl #view_impl_generics #private::View for #name #view_generics #view_where {
             type Prepared<#p> = #prepared #ty_generics where Self: #p;
         }
 
-        // SAFETY: the value lends what its handles lend, each claimed through
-        // its own implementation, and copies its other fields; the view
-        // borrows the value for the call.
+        // SAFETY: each field opens under its exclusive reborrow. Claims
+        // report every worker-memory block those fields lend.
         unsafe impl #impl_generics #private::Open for #prepared #ty_generics #where_clause {
             type Opened<#a> = #name #opened_generics where Self: #a;
 
             #[inline(always)]
             unsafe fn open<#a>(&#a mut self) -> Self::Opened<#a> {
-                let Self { #(#bindings,)* } = self;
+                let #prepared { #(#bindings,)* } = self;
                 #construct
             }
 

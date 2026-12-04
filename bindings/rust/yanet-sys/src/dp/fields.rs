@@ -677,7 +677,7 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
 /// fn layout<T: ShmLayout>() {}
 /// layout::<PerWorker<u64>>();
 /// ```
-pub struct WorkerSlot<'p, T: Copy + ShmLayout> {
+pub struct WorkerSlot<'p, T> {
     slot: NonNull<T>,
     // Invariant brand of the context that made the handle.
     _brand: PhantomData<fn(&'p ()) -> &'p ()>,
