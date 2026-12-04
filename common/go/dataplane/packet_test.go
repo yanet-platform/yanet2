@@ -431,17 +431,21 @@ func TestPacket_IPv6ShortExtChainAccepted(t *testing.T) {
 		"the chain's terminal next header is the transport type")
 }
 
-// Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLength
-// verifies that a first segment whose headroom, bytes and tailroom do not fit
-// the sixteen-bit length of an mbuf buffer is refused, while a large one that
-// fits is built.
-func Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLength(
-	t *testing.T,
-) {
+// Test_NewPacketFromSegments_RejectsUnrepresentableInput verifies that mbuf limits
+// reject unrepresentable input and permit a large frame.
+func Test_NewPacketFromSegments_RejectsUnrepresentableInput(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		build func() (*Packet, error)
 	}{
+		{
+			name: "segment count exceeds the length field",
+			build: func() (*Packet, error) {
+				segments := make([][]byte, math.MaxUint16+1)
+				segments[0] = ipv6FragmentFrame(6, false, 1, make([]byte, 8))
+				return NewPacketFromSegments(segments)
+			},
+		},
 		{
 			name: "oversized segment with a parseable prefix",
 			build: func() (*Packet, error) {
@@ -480,7 +484,7 @@ func Test_NewPacketFromSegmentsWithTailroom_RejectsAFirstSegmentBeyondTheMbufLen
 		t.Run(tc.name, func(t *testing.T) {
 			packet, err := tc.build()
 
-			require.Error(t, err, "the first segment must be refused")
+			require.Error(t, err, "the input must be refused")
 			require.Nil(t, packet)
 		})
 	}
