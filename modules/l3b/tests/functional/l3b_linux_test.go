@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
@@ -20,6 +22,10 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
@@ -27,6 +33,37 @@ import (
 	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
+
+// Test_L3b_CRingSequenceNeverWraps verifies that the C reference writer refuses
+// exhausted and odd versions without changing the last accepted ring.
+func Test_L3b_CRingSequenceNeverWraps(t *testing.T) {
+	harness, owner := setupL3bHarness(t, "port0", "test")
+	table, err := cl3bobject.CreateSessionTable(owner, "svc", 1, 16)
+	require.NoError(t, err)
+	service, err := cl3bobject.CreateVirtualService(owner, "svc", counterServiceConfig(), table)
+	require.NoError(t, err)
+	require.NoError(t, service.Publish(owner))
+	view, err := harness.NativeInstance(t).Pin()
+	require.NoError(t, err)
+	defer view.Release()
+	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(view.LookupObject("l3b_virtual_service", "svc"))).VirtualService
+	ring := &value.RealRing
+	atomic.StoreUint32(&ring.Sequence, ^uint32(0)-3)
+	require.NoError(t, service.UpdateRing([]uint32{1, 0}))
+	require.Equal(t, ^uint32(0)-1, ring.Sequence)
+	for _, sequence := range []uint32{^uint32(0) - 1, ^uint32(0), 1} {
+		atomic.StoreUint32(&ring.Sequence, sequence)
+		before := append([]uint32{}, unsafe.Slice(ring.ServerIndexes.Get(), ring.Capacity)...)
+		require.Error(t, service.UpdateRing([]uint32{0}))
+		require.Equal(t, sequence, ring.Sequence)
+		require.EqualValues(t, 2, ring.Count)
+		require.Equal(t, before, unsafe.Slice(ring.ServerIndexes.Get(), ring.Capacity))
+	}
+	view.Release()
+	require.NoError(t, cl3bobject.DeleteVirtualService(owner, "svc"))
+	require.NoError(t, service.Free())
+	require.NoError(t, table.Free())
+}
 
 // counterServiceConfig returns two reals and an accepting source filter.
 func counterServiceConfig() cl3bobject.VirtualServiceConfig {
@@ -189,14 +226,21 @@ func Test_L3bVirtualService_InvalidRealFamilyPreservesActiveState(t *testing.T) 
 	}
 }
 
-// Test_L3bBackend_RequiredCounterFailurePreservesActiveState verifies that a
+// Test_L3bBackend_AllocationFailurePreservesActiveState verifies that a
 // real rejected update keeps accepted state, accounting and pins through retry.
-func Test_L3bBackend_RequiredCounterFailurePreservesActiveState(t *testing.T) {
-	for _, tc := range testutils.RequiredCounterFailures() {
-		t.Run(tc.Name, func(t *testing.T) {
+func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		blocks []uintptr
+	}{
+		{name: "empty arena"},
+		{name: "one object block", blocks: []uintptr{2048}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
 			wirePipeline(t, harness, agent, "port0", "test")
-			backend := l3b.NewBackend(agent)
+			nativeOwner := harness.NativeAgent(t, agent)
+			backend := l3b.NewBackend(nativeOwner, cpconfig.WithDelivery(harness.NativeDelivery(t)))
 			request := &l3bpb.VirtualService{
 				Name:             "svc",
 				SessionIndexSize: 64,
@@ -265,11 +309,10 @@ func Test_L3bBackend_RequiredCounterFailurePreservesActiveState(t *testing.T) {
 				require.Zero(t, next)
 				generation, before := readState()
 				capacity := agent.BlockAllocatorFreeSize()
-				witness, err := testutils.WithCounterFailure("svc", tc, func() error {
-					return backend.UpdateService(replacement)
-				})
-				require.Error(t, err)
-				require.Equal(t, testutils.CounterWitness{Matches: 1, Failures: 1, RegisteredBefore: tc.RegisteredBefore}, witness)
+				restore := nativetest.LeaveOnly(t, &nativeOwner.Agent.BlockAllocator, tc.blocks...)
+				err = backend.UpdateService(replacement)
+				restore()
+				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 				require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
 				current, after := readState()
 				require.Equal(t, generation, current)

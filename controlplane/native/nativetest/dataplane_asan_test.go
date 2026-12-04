@@ -96,6 +96,35 @@ func Test_NewDataplane_PoisonsTailsOfZoneBlocks(t *testing.T) {
 	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)), "the tail past the request")
 }
 
+// Test_Dataplane_AllocatorMappingPreservesShadow verifies that helper marks
+// follow allocation tails and frees in the second mapping, not stale shadow.
+func Test_Dataplane_AllocatorMappingPreservesShadow(t *testing.T) {
+	dataplane, owner := allocatorDataplane(t, nativetest.Config{})
+	header := unsafe.Pointer(owner.Agent)
+	headerSize := unsafe.Sizeof(*owner.Agent)
+	require.False(t, nativetest.Unaddressable(unsafe.Add(header, headerSize-1)))
+	require.True(t, nativetest.Unaddressable(unsafe.Add(header, headerSize)))
+	context := &owner.Agent.MemoryContext
+	block := shmalloc.ContextAlloc(context, 100)
+	require.NotNil(t, block)
+	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)))
+	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)))
+	poisoned := func(offset uint64) bool {
+		for _, region := range dataplane.Marks() {
+			if offset >= region.Offset && offset-region.Offset < region.Size {
+				return true
+			}
+		}
+		return false
+	}
+	require.False(t, poisoned(dataplane.Offset(unsafe.Add(block, 99))))
+	require.True(t, poisoned(dataplane.Offset(unsafe.Add(block, 100))))
+	require.False(t, poisoned(dataplane.Offset(unsafe.Add(header, headerSize-1))))
+	require.True(t, poisoned(dataplane.Offset(unsafe.Add(header, headerSize))))
+	shmalloc.ContextFree(context, block, 100)
+	require.True(t, poisoned(dataplane.Offset(unsafe.Add(block, 99))))
+}
+
 // Test_Dataplane_Marks_MatchSanitizer verifies that the runs the helper is
 // sent are exactly the bytes of the control-plane zone this process's
 // sanitizer holds unaddressable: each run starts and ends where they do,
@@ -188,6 +217,42 @@ func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 
 	requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
 	require.True(t, test.Failed())
+}
+
+// Test_Dataplane_AllocatorMappingRejectsInvalidReads requires both delivery and
+// round faults to reach the helper through the selected alias's sanitizer marks.
+func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
+	for _, tc := range []struct {
+		Name  string
+		Fault helperproto.Fault
+	}{
+		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration},
+		{Name: "round"},
+	} {
+		t.Run(tc.Name, func(t *testing.T) {
+			var roundErr error
+			test := record(t, func(t testing.TB) {
+				dataplane, owner := allocatorDataplane(t, nativetest.Config{
+					Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Fault: tc.Fault,
+				})
+				if tc.Fault == helperproto.FaultReadPastGeneration {
+					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+						{Name: "input"},
+					}, cpconfig.WithDelivery(dataplane.Deliver)))
+				} else {
+					publishPipeline(t, dataplane, nil, owner)
+					_, err := dataplane.Round(0, 0)
+					require.NoError(t, err)
+					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+						{Name: "input"}, {Name: "output"},
+					}, cpconfig.WithDelivery(func(*layout.DpConfig, *layout.CpConfigGen) {})))
+				}
+				_, roundErr = dataplane.Round(0, 0)
+			})
+			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
+			require.True(t, test.Failed())
+		})
+	}
 }
 
 // requireSanitizerReport checks that a request failed with a helper that

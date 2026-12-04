@@ -116,9 +116,8 @@ func Unpoison(memory []byte) {
 // process takes from them keep their tails past the request
 // unaddressable.
 //
-// It runs right after mapping, before any agent attaches: from then on
-// this process is the zone's only allocator and its shadow holds every
-// free block, which the helper is sent. A broken free list fails it.
+// It runs on mapping or when selecting the sole allocator's fresh alias.
+// Existing live allocations keep their own marks. A broken free list fails it.
 func markFreeBlocks(cp *layout.CpConfig, memory []byte) error {
 	start := uintptr(unsafe.Pointer(cp))
 	end := uintptr(unsafe.Pointer(&memory[0])) + uintptr(len(memory))
@@ -132,11 +131,20 @@ func markFreeBlocks(cp *layout.CpConfig, memory []byte) error {
 		// The recorded count bounds the walk of a broken list.
 		for ; block != nil && count < allocator.Pools[pool].Free; count++ {
 			position := uintptr(block)
-			if position < start || position > end || end-position < size {
+			if position < start || position > end || end-position < size || position%shm.PtrSize != 0 {
 				break
 			}
 			blocks = append(blocks, freeBlock{address: block, size: size})
-			block = unsafe.Pointer((*shm.Ptr[byte])(block).Get())
+			// The allocator leaves its free link poisoned after split or free.
+			poisoned := Unaddressable(block)
+			if poisoned {
+				C.__asan_unpoison_memory_region(block, C.size_t(shm.PtrSize))
+			}
+			next := (*shm.Ptr[byte])(block).Get()
+			if poisoned {
+				C.__asan_poison_memory_region(block, C.size_t(shm.PtrSize))
+			}
+			block = unsafe.Pointer(next)
 		}
 		if block != nil || count != allocator.Pools[pool].Free {
 			shmalloc.Unlock(allocator)

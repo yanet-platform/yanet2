@@ -28,12 +28,14 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/fwstate/sync.h"
+#include "lib/l3state/l3state.h"
 #include "lib/statemap/fwmap.h"
 #include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
 #include "modules/dscp/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
 #include "modules/fwstate/dataplane/config.h"
+#include "modules/l3b/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
 #include "modules/pdump/dataplane/config.h"
@@ -43,6 +45,8 @@
 #include "modules/unrdup/dataplane/config.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
+#include "objects/l3b/api/l3b_session_table_object.h"
+#include "objects/l3b/api/l3b_virtual_service_object.h"
 #include "objects/ring/api/ring_object.h"
 #include "yanet_build_config.h"
 
@@ -84,6 +88,10 @@ enum native_layout_allocator {
 // smallest ring and absent ring link of a pdump configuration, and the
 // record frame, eviction chunk and publish batch bounds of a ring.
 enum native_layout_modules {
+	native_layout_l3b_ip4 = ip_family_ip4,
+	native_layout_l3b_ip6 = ip_family_ip6,
+	native_layout_l3b_real_disabled = real_state_disabled,
+	native_layout_l3b_real_enabled = real_state_enabled,
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
 	native_layout_acl_action_count = ACTION_COUNT,
@@ -130,6 +138,17 @@ enum native_layout_modules {
 // A sync record packs its frame and status to 57 bytes, which no Go view
 // can take, so its geometry and statuses come as values instead.
 enum native_layout_state {
+	native_layout_l3s_index_size = L3S_INDEX_SIZE,
+	native_layout_l3s_extra_buckets = L3S_EXTRA_BUCKETS,
+	native_layout_fwmap_promote_value_keep_old =
+		FWMAP_PROMOTE_VALUE_KEEP_OLD,
+	native_layout_l3b_session_table_object_align =
+		_Alignof(struct l3b_session_table_object),
+	native_layout_l3s_key_align = _Alignof(struct l3s_key),
+	native_layout_l3s_value_align = _Alignof(struct l3s_value),
+	native_layout_fwmap_align = _Alignof(fwmap_t),
+	native_layout_fwmap_bucket_align = _Alignof(fwmap_bucket_t),
+	native_layout_fwmap_counter_align = _Alignof(fwmap_counter_t),
 	native_layout_fwmap_uninitialized = FWMAP_UNINITIALIZED,
 	native_layout_fwmap_hash_fnv1a = FWMAP_HASH_FNV1A,
 	native_layout_fwmap_key_equal_default = FWMAP_KEY_EQUAL_DEFAULT,

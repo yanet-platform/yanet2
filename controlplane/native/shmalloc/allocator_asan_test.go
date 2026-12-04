@@ -4,12 +4,24 @@ package shmalloc_test
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
+
+// Test_Alloc_PoisonsTailInFreshMapping preserves bounds without inherited shadow.
+func Test_Alloc_PoisonsTailInFreshMapping(t *testing.T) {
+	memory, allocator := newAllocatorRegion(t)
+	nativetest.Unpoison(unsafe.Slice((*byte)(memory.arena()), arenaSize))
+	block := shmalloc.Alloc(allocator, 100)
+	require.NotNil(t, block)
+	t.Cleanup(func() { shmalloc.Free(allocator, block, 100) })
+	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)))
+	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)))
+}
 
 // Test_PutArena_PoisonsFreeBlocks verifies that in AddressSanitizer
 // builds the start of a fresh arena is left unaddressable, so a read of a

@@ -1,3 +1,5 @@
+//go:build cgo
+
 package l3b_test
 
 import (
@@ -167,7 +169,7 @@ func Test_L3BModule_NontrafficConstructorErrors(t *testing.T) {
 			if tc == "missing memory file" {
 				require.ErrorIs(t, err, os.ErrNotExist)
 			} else {
-				require.ErrorContains(t, err, "failed to attach agent")
+				require.ErrorContains(t, err, "instance 1")
 			}
 		})
 	}
