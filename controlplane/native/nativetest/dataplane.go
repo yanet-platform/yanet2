@@ -531,7 +531,7 @@ func mappingIdentity(address unsafe.Pointer, size uintptr) (string, error) {
 		return "", fmt.Errorf("read mapping identity: %w", err)
 	}
 	position := uintptr(address)
-	for _, line := range strings.Split(string(maps), "\n") {
+	for line := range strings.SplitSeq(string(maps), "\n") {
 		var start, end uintptr
 		var offset, inode uint64
 		var permissions, device string
