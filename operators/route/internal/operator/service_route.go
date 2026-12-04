@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
@@ -28,11 +30,14 @@ type RouteService struct {
 	operatorpb.UnimplementedRouteServiceServer
 
 	ribs       *RIBStore
+	mplsRIBs   *MPLSRIBStore
 	neighTable *neigh.NeighTable
+	sessionMu  sync.Mutex
 
 	ribTTL            time.Duration
 	quitCh            chan bool
 	onChanged         func()
+	onMPLSChanged     func()
 	onRIBSessionStart func(name string, sessionID uint64)
 	onRIBUpdate       func(n int)
 	onRIBSessionEnd   func(name string, sessionID uint64)
@@ -65,10 +70,12 @@ func NewRouteService(
 
 	return &RouteService{
 		ribs:              opts.RIBs,
+		mplsRIBs:          opts.MPLSRIBs,
 		neighTable:        neighTable,
 		ribTTL:            opts.RIBTTL,
 		quitCh:            make(chan bool),
 		onChanged:         opts.OnChanged,
+		onMPLSChanged:     opts.OnMPLSChanged,
 		onRIBSessionStart: opts.OnRIBSessionStart,
 		onRIBUpdate:       opts.OnRIBUpdate,
 		onRIBSessionEnd:   opts.OnRIBSessionEnd,
@@ -313,13 +320,28 @@ func (m *RouteService) FlushRoutes(
 // matching RIB. Session semantics mirror the legacy route-module
 // implementation: a new stream supersedes any prior session for the
 // same RIB and stale routes are cleaned up after RIBTTL.
+//
+// A route with a route distinguisher is a VPN route and goes to the MPLS
+// RIB of the same name instead, which keeps a session of its own that
+// starts and ends with the stream. Only the L3 routes drive the RIB
+// readiness callbacks.
+//
+// A flush reports only what changed since the previous flush: the L3
+// callback after an L3 route, the MPLS callback after a VPN route. So a
+// batch of one kind never republishes the tables of the other.
 func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) error {
 	var (
-		update    *operatorpb.Update
-		name      string
-		err       error
-		ribRef    *rib.RIB
-		sessionID uint64
+		update        *operatorpb.Update
+		name          string
+		err           error
+		ribRef        *rib.RIB
+		sessionID     uint64
+		mplsRef       *rib.MPLSRIB
+		mplsSessionID uint64
+		// l3Pending and mplsPending tell whether a route of each kind
+		// landed since the previous flush.
+		l3Pending   bool
+		mplsPending bool
 	)
 	for {
 		update, err = stream.Recv()
@@ -336,7 +358,8 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 		if ribRef == nil {
 			name = update.GetName()
 			ribRef = m.getOrCreateRib(name)
-			sessionID = ribRef.NewSession()
+			mplsRef = m.mplsRIBs.GetOrCreate(name)
+			sessionID, mplsSessionID = m.newSessions(ribRef, mplsRef)
 			m.log.Info("started FeedRIB session",
 				zap.Uint64("session_id", sessionID),
 				zap.String("name", name),
@@ -346,6 +369,9 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			// after the TTL, even when an older stream never ends.
 			if sessionID > 1 {
 				go ribRef.CleanupTask(sessionID-1, m.quitCh, m.ribTTL)
+			}
+			if mplsSessionID > 1 {
+				go mplsRef.CleanupTask(mplsSessionID-1, m.quitCh, m.ribTTL)
 			}
 		}
 
@@ -369,8 +395,16 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			m.log.Info("flushed routes due to FeedRIB flush event",
 				zap.Uint64("session_id", sessionID),
 				zap.String("name", name),
+				zap.Bool("l3_changed", l3Pending),
+				zap.Bool("mpls_changed", mplsPending),
 			)
-			m.onChanged()
+			if l3Pending {
+				m.onChanged()
+			}
+			if mplsPending {
+				m.onMPLSChanged()
+			}
+			l3Pending, mplsPending = false, false
 			continue
 		}
 
@@ -388,10 +422,19 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			)
 			continue
 		}
+		if route.RD != 0 {
+			if !mplsRef.Update(mplsSessionID, m.mplsRoute(*route)) {
+				err = m.terminateFeedRIBSession(stream, name, sessionID)
+				break
+			}
+			mplsPending = true
+			continue
+		}
 		if !ribRef.Update(sessionID, *route) {
 			err = m.terminateFeedRIBSession(stream, name, sessionID)
 			break
 		}
+		l3Pending = true
 		m.onRIBUpdate(1)
 	}
 
@@ -403,10 +446,41 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 		)
 		m.onRIBSessionEnd(name, sessionID)
 		go ribRef.CleanupTask(sessionID, m.quitCh, m.ribTTL)
+		go mplsRef.CleanupTask(mplsSessionID, m.quitCh, m.ribTTL)
 		m.onChanged()
+		m.onMPLSChanged()
 	}
 
 	return err
+}
+
+// newSessions starts a stream's L3 and MPLS sessions as one step and
+// returns their ids.
+//
+// Streams of one name that start at once would otherwise interleave the two
+// starts, so one stream could own the L3 RIB and another the MPLS RIB, and
+// the newest stream would be cut off at its first VPN route.
+func (m *RouteService) newSessions(ribRef *rib.RIB, mplsRef *rib.MPLSRIB) (uint64, uint64) {
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+
+	return ribRef.NewSession(), mplsRef.NewSession()
+}
+
+// mplsRoute returns the VPN route as the MPLS RIB takes it.
+//
+// A route whose outermost label the dataplane cannot carry counts as a
+// withdraw, so it neither displaces a valid route nor fails a whole-table
+// push.
+func (m *RouteService) mplsRoute(route rib.Route) rib.Route {
+	if !route.ToRemove && route.Label() > routemplspb.MaxMPLSLabel {
+		m.log.Warn("mpls label out of range, treating the route as withdrawn",
+			zap.Stringer("prefix", route.Prefix),
+			zap.Uint32("label", route.Label()),
+		)
+		route.ToRemove = true
+	}
+	return route
 }
 
 // terminateFeedRIBSession warns that a stream lost its session to a newer

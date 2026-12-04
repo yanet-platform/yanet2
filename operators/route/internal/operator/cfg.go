@@ -3,6 +3,7 @@ package operator
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"go.uber.org/zap/zapcore"
@@ -58,6 +59,40 @@ type Config struct {
 	// A gateway absent from the map or mapped to an empty list owns every
 	// device and receives the full FIB unfiltered.
 	GatewayDevices map[string][]string `yaml:"gateway_devices"`
+	// MPLS configures the tunnels of the VPN routes FeedRIB receives.
+	MPLS MPLSConfig `yaml:"mpls"`
+}
+
+// MPLSConfig sets the tunnel source addresses of the route-mpls tables the
+// operator publishes.
+//
+// Both addresses are set together. Without them the operator still keeps
+// the MPLS RIBs its feeds fill, but publishes none of them.
+type MPLSConfig struct {
+	// SourceV4 is the source address of tunnels to an IPv4 nexthop.
+	SourceV4 netip.Addr `yaml:"source_v4"`
+	// SourceV6 is the source address of tunnels to an IPv6 nexthop.
+	SourceV6 netip.Addr `yaml:"source_v6"`
+}
+
+// Enabled reports whether the operator publishes MPLS tables.
+func (m *MPLSConfig) Enabled() bool {
+	return m.SourceV4.IsValid() || m.SourceV6.IsValid()
+}
+
+// Validate requires both source addresses, each of its own family, once
+// either is set.
+func (m *MPLSConfig) Validate() error {
+	if !m.Enabled() {
+		return nil
+	}
+	if !m.SourceV4.Is4() {
+		return fmt.Errorf("source_v4 %q is not an IPv4 address", m.SourceV4)
+	}
+	if !m.SourceV6.Is6() || m.SourceV6.Is4In6() {
+		return fmt.Errorf("source_v6 %q is not a pure IPv6 address", m.SourceV6)
+	}
+	return nil
 }
 
 // ReadinessConfig controls readiness and BIRD forwarding requirements.

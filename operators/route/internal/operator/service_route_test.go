@@ -1045,3 +1045,250 @@ func birdExportChunk(prefix netip.Prefix) []byte {
 	binary.LittleEndian.PutUint32(update[:4], uint32(len(update)-4))
 	return update
 }
+
+// mplsUpdate returns a FeedRIB update announcing the prefix through the
+// nexthop as a VPN route under RD 1 with one label.
+func mplsUpdate(t *testing.T, prefix string, nexthop string, label uint32) *operatorpb.Update {
+	t.Helper()
+
+	return &operatorpb.Update{
+		Name: "route0",
+		Route: &operatorpb.Route{
+			Prefix:             mustNetwork(t, prefix),
+			NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop)),
+			Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+			RouteDistinguisher: 1,
+			Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+			MplsLabelStack:     []uint32{label},
+		},
+	}
+}
+
+// mplsPrefixes returns the prefixes of the best routes the MPLS RIB of
+// route0 holds.
+func mplsPrefixes(t *testing.T, svc *RouteService) []netip.Prefix {
+	t.Helper()
+
+	mplsRib, ok := svc.mplsRIBs.Get("route0")
+	require.True(t, ok)
+	prefixes := []netip.Prefix{}
+	for _, route := range mplsRib.Best() {
+		prefixes = append(prefixes, route.Prefix)
+	}
+	return prefixes
+}
+
+// Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB verifies that a route with
+// a route distinguisher lands in the MPLS RIB of the stream's name, with its
+// label and RD, and stays out of the L3 RIB and its readiness count, while
+// a plain route of the same stream lands in the L3 RIB.
+func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
+	updates := 0
+	svc := NewRouteService(neigh.NewNeighTable(),
+		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
+	)
+
+	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+		{
+			Name: "route0",
+			Route: &operatorpb.Route{
+				Prefix:  mustNetwork(t, "10.1.0.0/24"),
+				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+			},
+		},
+	}}
+	require.NoError(t, svc.FeedRIB(stream))
+
+	mplsRib, ok := svc.mplsRIBs.Get("route0")
+	require.True(t, ok)
+	best := mplsRib.Best()
+	require.Len(t, best, 1)
+	require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), best[0].Prefix)
+	require.Equal(t, []uint32{100}, best[0].MplsLabelStack)
+	require.Equal(t, uint64(1), best[0].RD)
+
+	response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	require.NoError(t, err)
+	require.Len(t, response.GetRoutes(), 1, "the VPN route must stay out of the L3 RIB")
+	prefix, err := response.GetRoutes()[0].GetPrefix().ToPrefix()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParsePrefix("10.1.0.0/24"), prefix)
+	require.Equal(t, 1, updates, "only the L3 route counts towards the RIB readiness")
+}
+
+// Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind verifies that a
+// flush reports an L3 change only after an L3 route and an MPLS change
+// only after a VPN route, while the end of the stream reports both.
+func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
+	flush := &operatorpb.Update{Name: "route0"}
+	l3Update := func() *operatorpb.Update {
+		return &operatorpb.Update{
+			Name: "route0",
+			Route: &operatorpb.Route{
+				Prefix:  mustNetwork(t, "10.1.0.0/24"),
+				NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+				Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+			},
+		}
+	}
+
+	cases := []struct {
+		name        string
+		updates     []*operatorpb.Update
+		l3Changes   int
+		mplsChanges int
+	}{
+		{
+			name:        "bare flush reports nothing before the stream ends",
+			updates:     []*operatorpb.Update{flush},
+			l3Changes:   1,
+			mplsChanges: 1,
+		},
+		{
+			name:        "L3 batch reports an L3 change only",
+			updates:     []*operatorpb.Update{l3Update(), flush},
+			l3Changes:   2,
+			mplsChanges: 1,
+		},
+		{
+			name:        "VPN batch reports an MPLS change only",
+			updates:     []*operatorpb.Update{mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100), flush},
+			l3Changes:   1,
+			mplsChanges: 2,
+		},
+		{
+			name: "mixed batch reports both changes",
+			updates: []*operatorpb.Update{
+				l3Update(),
+				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+				flush,
+			},
+			l3Changes:   2,
+			mplsChanges: 2,
+		},
+		{
+			name: "second flush reports only the batch after the first",
+			updates: []*operatorpb.Update{
+				l3Update(),
+				flush,
+				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+				flush,
+			},
+			l3Changes:   2,
+			mplsChanges: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l3Changes := 0
+			mplsChanges := 0
+			svc := NewRouteService(neigh.NewNeighTable(),
+				WithRouteServiceOnChanged(func() { l3Changes++ }),
+				WithRouteServiceOnMPLSChanged(func() { mplsChanges++ }),
+			)
+			defer func() {
+				require.NoError(t, svc.Close())
+			}()
+
+			require.NoError(t, svc.FeedRIB(&feedRIBTestStream{updates: tc.updates}))
+			require.Equal(t, tc.l3Changes, l3Changes, "L3 changes, the end of the stream included")
+			require.Equal(t, tc.mplsChanges, mplsChanges, "MPLS changes, the end of the stream included")
+		})
+	}
+}
+
+// Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws verifies that a VPN
+// route whose label the dataplane cannot carry withdraws the route it
+// replaces instead of entering the MPLS RIB.
+func Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable())
+
+	stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 1<<20),
+	}}
+	require.NoError(t, svc.FeedRIB(stream))
+
+	require.Empty(t, mplsPrefixes(t, svc))
+}
+
+// Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected verifies that
+// a newer stream supersedes the MPLS session of an older one too, whose next
+// VPN route is refused and ends it, while the newer stream keeps writing.
+func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Hour))
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+
+	older := &channelFeedRIBStream{updates: make(chan *operatorpb.Update, 2)}
+	var workers errgroup.Group
+	workers.Go(func() error {
+		return svc.FeedRIB(older)
+	})
+	older.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
+	require.Eventually(t, func() bool {
+		mplsRib, ok := svc.mplsRIBs.Get("route0")
+		return ok && len(mplsRib.Best()) == 1
+	}, time.Second, time.Millisecond)
+
+	newer := &feedRIBTestStream{updates: []*operatorpb.Update{
+		mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
+	}}
+	require.NoError(t, svc.FeedRIB(newer))
+
+	older.updates <- mplsUpdate(t, "10.2.0.0/24", "192.0.2.3", 300)
+	require.NoError(t, workers.Wait())
+
+	require.ElementsMatch(t, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.1.0.0/24"),
+	}, mplsPrefixes(t, svc), "the superseded stream's VPN route must not land")
+}
+
+// Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp verifies that the
+// VPN routes of a stream go once its session has ended and the TTL passed.
+func Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Minute))
+		t.Cleanup(func() { require.NoError(t, svc.Close()) })
+
+		stream := &feedRIBTestStream{updates: []*operatorpb.Update{
+			mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
+		}}
+		require.NoError(t, svc.FeedRIB(stream))
+		require.Len(t, mplsPrefixes(t, svc), 1)
+
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+
+		require.Empty(t, mplsPrefixes(t, svc))
+	})
+}
+
+// Test_RouteService_NewSessions_SameOwnerForBothRIBs verifies that streams
+// starting at once leave the newest L3 session and the newest MPLS session
+// to one stream.
+func Test_RouteService_NewSessions_SameOwnerForBothRIBs(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable())
+	ribRef := svc.getOrCreateRib("route0")
+	mplsRef := svc.mplsRIBs.GetOrCreate("route0")
+
+	const streams = 64
+	sessions := make([][2]uint64, streams)
+	var wg errgroup.Group
+	for idx := range streams {
+		wg.Go(func() error {
+			sessions[idx][0], sessions[idx][1] = svc.newSessions(ribRef, mplsRef)
+			return nil
+		})
+	}
+	require.NoError(t, wg.Wait())
+
+	for _, session := range sessions {
+		require.Equal(t, ribRef.IsActive(session[0]), mplsRef.IsActive(session[1]),
+			"the stream owning one RIB must own the other",
+		)
+	}
+}
