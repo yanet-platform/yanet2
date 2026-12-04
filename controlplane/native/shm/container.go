@@ -38,3 +38,18 @@ type PerWorkerSlice[T any] struct {
 	Workers uint64
 	Len     uint64
 }
+
+// PerWorkerChunks is Chunks blocks of Len values of T for each of Workers
+// dataplane workers, each chunk a block of its own, the SDK's
+// PerWorkerChunks<T>.
+//
+// Table points at a table of Workers*Chunks relative offsets, a worker's
+// chunks in a row, each the distance from its own entry to the chunk's
+// block, as a Ptr stores it. Each chunk's values start on its first line.
+// T is the type of a chunk's values, which the table does not hold.
+type PerWorkerChunks[T any] struct {
+	Table   Ptr[int64]
+	Workers uint64
+	Chunks  uint64
+	Len     uint64
+}

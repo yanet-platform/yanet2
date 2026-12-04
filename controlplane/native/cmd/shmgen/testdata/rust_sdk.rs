@@ -1,7 +1,8 @@
 // The SDK's per-worker fields, laid out as yanet-sys declares them, under
-// the crate and module path the Rust frontend maps to shm.PerWorker and
-// shm.PerWorkerSlice; linked with the yanet_shm fixture, whose relative
-// pointer they hold. Its main retains the roots of both crates.
+// the crate and module paths the Rust frontend maps to shm.PerWorker,
+// shm.PerWorkerSlice and shm.PerWorkerChunks; linked with the yanet_shm
+// fixture, whose relative pointer they hold. Its main retains the roots of
+// both crates.
 #![allow(dead_code)]
 
 pub mod dp {
@@ -24,6 +25,21 @@ pub mod dp {
             _element: PhantomData<fn() -> T>,
         }
     }
+
+    pub mod chunks {
+        use core::marker::PhantomData;
+
+        use yanet_shm::rel::RelPtr;
+
+        #[repr(C)]
+        pub struct PerWorkerChunks<T> {
+            table: RelPtr<isize>,
+            workers: u64,
+            chunks: u64,
+            len: u64,
+            _element: PhantomData<fn() -> T>,
+        }
+    }
 }
 
 /// A value of one worker's slot.
@@ -38,10 +54,17 @@ pub struct Bucket {
     keys: [u32; 4],
 }
 
+/// A value of one worker's chunks, which only the field's type names.
+#[repr(C)]
+pub struct Record {
+    flow: [u32; 3],
+}
+
 #[repr(C)]
 pub struct Workers {
     budgets: dp::fields::PerWorker<Budget>,
     buckets: dp::fields::PerWorkerSlice<Bucket>,
+    records: dp::chunks::PerWorkerChunks<Record>,
 }
 
 fn main() {

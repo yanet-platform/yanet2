@@ -43,6 +43,10 @@ var sdkContainers = map[string]sdkContainer{
 	"yanet_sys::dp::fields::PerWorkerSlice": {
 		"PerWorkerSlice", []namedContainerField{{"regions", offsetPointer}, {"workers", count}, {"len", count}},
 	},
+	"yanet_sys::dp::chunks::PerWorkerChunks": {
+		"PerWorkerChunks",
+		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"chunks", count}, {"len", count}},
+	},
 }
 
 // container lowers an instance of an SDK container to the shared-memory

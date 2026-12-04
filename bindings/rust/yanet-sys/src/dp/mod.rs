@@ -107,6 +107,7 @@
 
 mod attach;
 pub mod batch;
+mod chunks;
 pub mod cx;
 pub mod fields;
 pub mod module;
@@ -119,6 +120,7 @@ pub use attach::{PhysicalPort, Rss};
 pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
+pub use chunks::{ChunksMut, PerWorkerChunks, WorkerChunks};
 pub use cx::{
     BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
     TaggedCountersRef,

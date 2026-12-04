@@ -145,9 +145,11 @@ unsafe impl<T: ?Sized> Open for &T {
 /// opens to it: what `#[derive(Open)]` stores for a field of a view.
 ///
 /// A worker's slot, `&mut T`, is stored as a [`WorkerSlot`], its region,
-/// `&mut [T]`, as a [`WorkerSlice`], a bound counter as its handle, the
-/// objects a slice of links names, [`ObjectsMut`](crate::dp::ObjectsMut), as
-/// an [`ObjectSlice`](crate::dp::ObjectSlice), a shared reference and
+/// `&mut [T]`, as a [`WorkerSlice`], its chunks,
+/// [`ChunksMut`](crate::dp::ChunksMut), as a
+/// [`WorkerChunks`](crate::dp::WorkerChunks), a bound counter as its handle,
+/// the objects a slice of links names, [`ObjectsMut`](crate::dp::ObjectsMut),
+/// as an [`ObjectSlice`](crate::dp::ObjectSlice), a shared reference and
 /// `PhantomData` as themselves, and `Option`, arrays and tuples part by part.
 pub trait View {
     /// The stored representation, with opening bounds checked separately.

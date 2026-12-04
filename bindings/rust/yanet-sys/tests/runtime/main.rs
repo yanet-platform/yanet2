@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod chunks;
 mod common;
 mod handler;
 mod link;

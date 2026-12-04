@@ -41,14 +41,36 @@ fn names(ty: &Type, lifetime: &Lifetime) -> bool {
     names.found
 }
 
-/// Whether a type is an `Option`, by the last segment of its path.
-fn optional(ty: &Type) -> bool {
+/// Whether a type is a path whose last segment has the name.
+fn named(ty: &Type, name: &str) -> bool {
     match ty {
-        Type::Path(path) if path.qself.is_none() => {
-            path.path.segments.last().is_some_and(|last| last.ident == "Option")
-        }
+        Type::Path(path) if path.qself.is_none() => path.path.segments.last().is_some_and(|last| last.ident == name),
         _ => false,
     }
+}
+
+/// Whether a type is an `Option`, by the last segment of its path.
+fn optional(ty: &Type) -> bool {
+    named(ty, "Option")
+}
+
+/// The type arguments of the last segment of a path type.
+fn type_arguments(ty: &Type) -> impl Iterator<Item = &Type> {
+    let arguments = match ty {
+        Type::Path(path) => path.path.segments.last().map(|last| &last.arguments),
+        _ => None,
+    };
+    arguments
+        .into_iter()
+        .filter_map(|arguments| match arguments {
+            PathArguments::AngleBracketed(args) => Some(args.args.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|arg| match arg {
+            GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
 }
 
 /// Infers payload bounds only where the field syntax names worker memory.
@@ -72,15 +94,18 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
         }
         Type::Paren(paren) => bound_payloads(&paren.elem, sdk, generics),
         Type::Group(group) => bound_payloads(&group.elem, sdk, generics),
-        Type::Path(path) if optional(ty) => {
-            if let Some(last) = path.path.segments.last()
-                && let PathArguments::AngleBracketed(args) = &last.arguments
-            {
-                for arg in &args.args {
-                    if let GenericArgument::Type(ty) = arg {
-                        bound_payloads(ty, sdk, generics);
-                    }
-                }
+        Type::Path(_) if optional(ty) => {
+            for ty in type_arguments(ty) {
+                bound_payloads(ty, sdk, generics);
+            }
+        }
+        // Chunks of worker values, which bind their values as a region does.
+        Type::Path(_) if named(ty, "ChunksMut") => {
+            for payload in type_arguments(ty) {
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(#payload: ::core::marker::Copy + #sdk::ShmLayout));
             }
         }
         _ => {}
