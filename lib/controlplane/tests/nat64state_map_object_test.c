@@ -1,11 +1,13 @@
 /*
  * Tests for the nat64state map objects: the lan and wan tables of a map
- * link per worker like the v4/v6 families, and their sessions keep their
- * identity across refreshes through the nat64state value ops.
+ * link per worker like the v4/v6 families.
  *
- * The map is a stand-in laid out by hand, as the fuzzers lay out theirs:
- * real tables in the agent's memory and one worker's stash. The test links
- * the fwstate callback registry itself.
+ * Their sessions keep their identity across refreshes through the
+ * nat64state value ops, keep their creation time across a refresh made on
+ * finding no entry, and latch their establishment across a refresh that
+ * omits it. The map is a stand-in laid out by hand, as the fuzzers lay out
+ * theirs: real tables in the agent's memory and one worker's stash. The
+ * test links the fwstate callback registry itself.
  */
 
 #include "api/agent.h"
@@ -169,7 +171,6 @@ test_lan_session_identity(struct yanet_shm *shm) {
 	first.last_ttl = 30ull * 1000000000ull;
 	first.ip4 = 0x0a000001;
 	first.port = 40000;
-	first.tcp_established = true;
 
 	rwlock_t *lock = NULL;
 	TEST_ASSERT(
@@ -182,6 +183,10 @@ test_lan_session_identity(struct yanet_shm *shm) {
 
 	// A refresh whose writer raced the first packet and derived a
 	// different allocation must not steal the installed one.
+	//
+	// Its writer found no entry, as a packet of the same session does
+	// while the first one's insert is not committed yet: the session
+	// keeps its creation time.
 	struct nat64state_value refresh = {0};
 	refresh.created_at = 200;
 	refresh.updated_at = 200;
@@ -219,14 +224,71 @@ test_lan_session_identity(struct yanet_shm *shm) {
 	);
 	TEST_ASSERT_EQUAL(seen->port, 40000, "the first port must win");
 	TEST_ASSERT_EQUAL(
-		seen->created_at, 100, "the creation timestamp must survive"
+		seen->created_at,
+		100,
+		"a refresh made on finding no entry must keep the creation time"
+	);
+
+	// The next refreshes are built from a read of the entry, so they carry
+	// its creation time; the second omits what the first brought.
+	struct nat64state_value later = {0};
+	later.created_at = 100;
+	later.updated_at = 230;
+	later.last_ttl = 30ull * 1000000000ull;
+	later.tcp_established = true;
+
+	TEST_ASSERT(
+		fwtable_insert(
+			link.table, 0, 230, later.last_ttl, &key, &later, &lock
+		) >= 0,
+		"lan session later refresh failed"
+	);
+	rwlock_write_unlock(lock);
+
+	struct nat64state_value quiet = {0};
+	quiet.created_at = 100;
+	quiet.updated_at = 250;
+	quiet.last_ttl = 30ull * 1000000000ull;
+
+	TEST_ASSERT(
+		fwtable_insert(
+			link.table, 0, 250, quiet.last_ttl, &key, &quiet, &lock
+		) >= 0,
+		"lan session quiet refresh failed"
+	);
+	rwlock_write_unlock(lock);
+
+	TEST_ASSERT(
+		fwtable_lookup(
+			link.table, 260, &key, &valuep, &lock, &from_stale
+		) >= 0,
+		"lan session lookup failed"
+	);
+	rwlock_read_unlock(lock);
+	seen = valuep;
+	TEST_ASSERT_EQUAL(
+		seen->ip4,
+		0x0a000001,
+		"a refresh carrying no allocation must "
+		"leave the installed one"
 	);
 	TEST_ASSERT_EQUAL(
-		seen->updated_at, 200, "the refresh timestamp must apply"
+		seen->port,
+		40000,
+		"a refresh carrying no port must leave the "
+		"installed one"
+	);
+	TEST_ASSERT_EQUAL(
+		seen->created_at,
+		100,
+		"a refresh built from the entry must keep its creation time"
+	);
+	TEST_ASSERT_EQUAL(
+		seen->updated_at, 250, "the refresh timestamp must apply"
 	);
 	TEST_ASSERT(
 		seen->tcp_established,
-		"establishment must latch across the refresh"
+		"establishment must latch across the refresh that omits it"
 	);
 
 	// A key with garbage in its padding bytes is the same key: only the
@@ -240,7 +302,7 @@ test_lan_session_identity(struct yanet_shm *shm) {
 	memcpy(noisy.dst_addr, key.dst_addr, 16);
 	TEST_ASSERT(
 		fwtable_lookup(
-			link.table, 210, &noisy, &valuep, &lock, &from_stale
+			link.table, 260, &noisy, &valuep, &lock, &from_stale
 		) >= 0,
 		"a key with garbage padding must find the session"
 	);
@@ -249,7 +311,7 @@ test_lan_session_identity(struct yanet_shm *shm) {
 	struct nat64state_lan_key other = lan_key(IPPROTO_UDP, 5000, 443);
 	TEST_ASSERT(
 		fwtable_lookup(
-			link.table, 210, &other, &valuep, &lock, &from_stale
+			link.table, 260, &other, &valuep, &lock, &from_stale
 		) < 0,
 		"a different flow must miss"
 	);
