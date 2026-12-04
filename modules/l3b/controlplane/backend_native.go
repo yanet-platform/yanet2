@@ -23,6 +23,9 @@ type agentOps struct {
 func (m *agentOps) WorkerCount() uint32 { return uint32(m.Agent.Instance.Dp.WorkerCount) }
 
 func (m *agentOps) CreateSessionTable(name string, workers uint16, size uint32) (SessionTableHandle, error) {
+	if m.deleting[name] {
+		return nil, fmt.Errorf("session table %q has an incomplete deletion: %w", name, errServiceDeleting)
+	}
 	return objectshm.NewSessionTable(m.Agent, name, workers, size, 0)
 }
 
