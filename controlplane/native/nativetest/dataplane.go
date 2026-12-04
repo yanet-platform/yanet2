@@ -524,6 +524,28 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
 }
 
+// SegmentedRound runs a round with each frame's segments kept as separate
+// mbufs and returns only the head segment's bytes for outputs and drops.
+//
+// Every frame is parsed during construction, before the round runs. An empty
+// segment list, a zero-length payload or a parse failure refuses the request
+// and releases the whole batch; a later valid round can still run.
+func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reply, err := m.exchangeLocked("segmented round", &helperproto.Request{
+		Op:       helperproto.OpSegmentedRound,
+		Worker:   worker,
+		Device:   device,
+		Segments: frames,
+		Marks:    m.Marks(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+}
+
 // Stage is a device entry a stage runs: the worker it runs on, the
 // device's slot in the published generation, which may lie past the
 // topology's ports, and its direction.
