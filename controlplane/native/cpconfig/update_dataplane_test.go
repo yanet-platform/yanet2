@@ -262,17 +262,34 @@ func Test_UpdateModules_RefusesSupersededOwner(t *testing.T) {
 }
 
 // Test_UpdateModules_RefusesRepeatedModule verifies that an update naming
-// one module twice is refused, publishing nothing and taking nothing.
+// a module twice, in a row or apart, is refused whole as a repeat.
 func Test_UpdateModules_RefusesRepeatedModule(t *testing.T) {
-	memory := newPublishedFixture(t)
-	before := sharedState(memory)
-	first := newBlackhole(t, memory, "twice")
-	second := newBlackhole(t, memory, "twice")
+	tests := []struct {
+		name  string
+		order func(first, second, other *layout.CpModule) []*layout.CpModule
+	}{
+		{name: "named twice in a row", order: func(first, second, other *layout.CpModule) []*layout.CpModule {
+			return []*layout.CpModule{first, second, other}
+		}},
+		{name: "named again after others", order: func(first, second, other *layout.CpModule) []*layout.CpModule {
+			return []*layout.CpModule{first, other, second}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
+			first := newBlackhole(t, memory, "twice")
+			second := newBlackhole(t, memory, "twice")
+			other := newBlackhole(t, memory, "other")
+			modules := tt.order(first, second, other)
 
-	err := updateModules(t, memory, first, second)
+			err := updateModules(t, memory, modules...)
 
-	require.ErrorIs(t, err, cpconfig.ErrRepeated)
-	requireLeftAsFound(t, before, memory, first, second)
+			require.ErrorIs(t, err, cpconfig.ErrRepeated)
+			requireLeftAsFound(t, before, memory, modules...)
+		})
+	}
 }
 
 // Test_UpdateModules_ExhaustedZoneFreesUpdate verifies that an update the
