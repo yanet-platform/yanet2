@@ -91,7 +91,7 @@ func Attach(path string) (*Storage, error) {
 	}
 	m := &Storage{data: data}
 	if err := m.findInstances(); err != nil {
-		_ = syscall.Munmap(data)
+		_ = m.Close()
 		return nil, err
 	}
 	return m, nil
@@ -120,6 +120,7 @@ func (m *Storage) Close() error {
 	if m.borrowed || data == nil {
 		return nil
 	}
+	unpoisonMapping(data)
 	return syscall.Munmap(data)
 }
 
