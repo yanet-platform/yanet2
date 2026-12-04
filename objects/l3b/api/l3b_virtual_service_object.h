@@ -124,15 +124,14 @@ struct source_filter {
 /*
  * Round-robin index ring used by the scheduler to pick a real server.
  *
- * server_indexes is a relative pointer to an array of real_server array
- * indexes; the dataplane selects among the first count entries.
- *
- * Replacement protocol: the control plane flips sequence to odd (unstable),
- * rewrites the entries, publishes the new count and flips sequence back to
- * even (stable). The dataplane reads sequence, count and the selected entry,
- * then re-reads sequence, retrying while the value changes — a reader that
- * acquired the old count can therefore never act on a mixture of the old and
- * new rings.
+ * The relative array holds real-server indexes in its first count entries.
+ * A serialized writer checks the replacement, stores an odd sequence, then
+ * release-stores entries, count and the next even sequence. The reader
+ * acquire-loads sequence, count, the selected entry and sequence again,
+ * accepting only equal even versions, including when count is zero.
+ * Payload acquire loads keep a mixed ring from passing the version check.
+ * Writers refuse sequence reuse; exhaustion or a writer dying with an odd
+ * sequence requires replacement of the service object.
  */
 struct real_ring {
 	uint32_t *server_indexes;

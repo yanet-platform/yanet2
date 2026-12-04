@@ -748,17 +748,24 @@ l3b_virtual_service_update_ring(
 	// retries instead of acting on a mixture of the old and new rings.
 	struct real_ring *ring = &virtual_service->real_ring;
 	uint32_t sequence = __atomic_load_n(&ring->sequence, __ATOMIC_RELAXED);
+	if ((sequence & 1) || sequence >= UINT32_MAX - 1) {
+		yanet_error_add(
+			err,
+			"ring sequence exhausted or unstable; replace the "
+			"virtual service"
+		);
+		return -1;
+	}
 	__atomic_store_n(&ring->sequence, sequence + 1, __ATOMIC_RELEASE);
 
-	// Relaxed atomic stores: readers access the entries under the seqlock
-	// with matching relaxed atomic loads, keeping the guarded data accesses
-	// race-free in the C memory model.
+	// An acquire payload read must carry this update's odd sequence to the
+	// reader's final version check, even when its first version was old.
 	uint32_t *ring_indexes = ADDR_OF(&ring->server_indexes);
 	for (uint32_t idx = 0; idx < server_index_count; ++idx) {
 		__atomic_store_n(
 			&ring_indexes[idx],
 			server_indexes[idx],
-			__ATOMIC_RELAXED
+			__ATOMIC_RELEASE
 		);
 	}
 

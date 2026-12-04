@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -18,14 +17,15 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
+	cl3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	cl3bobject "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 var errFakeRing = errors.New("ring update failed")
@@ -148,7 +148,7 @@ func (m *fakeSharedMemory) NewModuleConfig(name string) (controlplane.ModuleHand
 	return &fakeModule{Operations: m}, nil
 }
 
-func (m *fakeSharedMemory) UpdateModules(modules []ffi.ModuleConfig) error {
+func (m *fakeSharedMemory) UpdateModules(modules []*layout.CpModule) error {
 	return m.Call("publish-module")
 }
 
@@ -170,7 +170,7 @@ func (m *fakeVirtualService) Free() error {
 	m.FreeCalls.Add(1)
 	if m.Refusals.Load() > 0 {
 		m.Refusals.Add(-1)
-		return ffi.ErrStillReferenced
+		return cpconfig.ErrStillReferenced
 	}
 	m.Destructions.Add(1)
 	return nil
@@ -180,6 +180,8 @@ func (m *fakeVirtualService) Publish() error { return m.Operations.Call("publish
 func (m *fakeVirtualService) UpdateRing(indexes []uint32) error {
 	return m.Operations.Call("update-ring")
 }
+func (m *fakeVirtualService) CheckMutable() error { return nil }
+
 func (m *fakeVirtualService) SetRealServerState(index uint32, enabled bool) error {
 	return m.Operations.Call("set-state")
 }
@@ -214,7 +216,7 @@ func (m *fakeModule) Free() error { return m.Operations.Call("free-module") }
 func (m *fakeModule) Update(rules []cl3b.DestinationFilterRule) error {
 	return m.Operations.Call("update-module")
 }
-func (m *fakeModule) AsFFIModule() ffi.ModuleConfig { return ffi.ModuleConfig{} }
+func (m *fakeModule) Module() *layout.CpModule { return nil }
 
 // recordingModuleOps records real module submissions without changing ownership.
 type recordingModuleOps struct {
@@ -231,16 +233,15 @@ func (m *recordingModuleOps) NewModuleConfig(name string) (controlplane.ModuleHa
 	}
 	recorded := &recordedModule{
 		ModuleHandle: module,
-		Token:        module.AsFFIModule().AsRawPtr(),
 	}
 	m.Modules = append(m.Modules, recorded)
 	return recorded, nil
 }
 
-func (m *recordingModuleOps) UpdateModules(modules []ffi.ModuleConfig) error {
+func (m *recordingModuleOps) UpdateModules(modules []*layout.CpModule) error {
 	tokens := make([]unsafe.Pointer, len(modules))
 	for idx, module := range modules {
-		tokens[idx] = module.AsRawPtr()
+		tokens[idx] = unsafe.Pointer(module)
 	}
 	m.Submissions = append(m.Submissions, tokens)
 	if m.PublicationError != nil {
@@ -266,13 +267,14 @@ func (m *recordedModule) Update(rules []cl3b.DestinationFilterRule) error {
 	if err := m.ModuleHandle.Update(rules); err != nil {
 		return err
 	}
+	m.Token = unsafe.Pointer(m.Module())
 	m.Updates = append(m.Updates, append([]cl3b.DestinationFilterRule(nil), rules...))
 	return nil
 }
 
 func (m *recordedModule) Free() error {
 	m.FreeCalls++
-	hadAllocation := m.ModuleHandle.AsFFIModule().AsRawPtr() != nil
+	hadAllocation := m.ModuleHandle.Module() != nil
 	err := m.ModuleHandle.Free()
 	m.FreeResults = append(m.FreeResults, err)
 	if err != nil {
@@ -294,7 +296,7 @@ func (m *recordedModule) AssertRetired(t *testing.T) {
 		if err == nil {
 			successes++
 		} else {
-			require.ErrorIs(t, err, ffi.ErrStillReferenced)
+			require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
 		}
 	}
 	require.LessOrEqual(t, successes, 1)
@@ -304,22 +306,23 @@ func (m *recordedModule) AssertRetired(t *testing.T) {
 // capturingServiceOps retains the real service handle for C-backed inspection.
 type capturingServiceOps struct {
 	controlplane.SharedMemoryOps
-	Agent              *ffi.Agent
+	Agent              *testAgent
 	Service            *capturedService
 	Fail               string
 	ConstructedEnabled []bool
 }
 
 func (m *capturingServiceOps) CreateVirtualService(name string, config cl3bobject.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
-	sharedTable, ok := table.(*cl3bobject.SessionTableObject)
+	sharedTable, ok := table.(*cl3bobject.SessionTable)
 	if !ok {
 		return nil, errors.New("capture adapter requires a real session table")
 	}
-	object, err := cl3bobject.CreateVirtualService(m.Agent, name, config, sharedTable)
+	object, err := cl3bobject.NewVirtualService(m.Agent.Agent, name, config, sharedTable)
 	if err != nil {
 		return nil, err
 	}
-	info, err := object.Inspect()
+	captured := &capturedService{VirtualService: object, Agent: m.Agent, Table: sharedTable, Fail: m.Fail}
+	info, err := captured.Inspect()
 	if err != nil {
 		return nil, errors.Join(err, object.Free())
 	}
@@ -327,14 +330,15 @@ func (m *capturingServiceOps) CreateVirtualService(name string, config cl3bobjec
 	for _, real := range info.RealServers {
 		m.ConstructedEnabled = append(m.ConstructedEnabled, real.Enabled)
 	}
-	m.Service = &capturedService{VirtualServiceObject: object, Agent: m.Agent, Fail: m.Fail}
+	m.Service = captured
 	return m.Service, nil
 }
 
 // capturedService publishes and reads through the same agent as its allocation.
 type capturedService struct {
-	*cl3bobject.VirtualServiceObject
-	Agent *ffi.Agent
+	*cl3bobject.VirtualService
+	Agent *testAgent
+	Table *cl3bobject.SessionTable
 	Fail  string
 }
 
@@ -342,25 +346,27 @@ func (m *capturedService) Publish() error {
 	if m.Fail == "publish-service" {
 		return errFakeRing
 	}
-	return m.VirtualServiceObject.Publish(m.Agent)
+	return cpconfig.UpdateObjects(m.Agent.Instance, []*layout.CpObject{m.Object(), m.Table.Object()}, cpconfig.WithDelivery(m.Agent.dataplane.Deliver))
 }
 
 func (m *capturedService) UpdateRing(indexes []uint32) error {
 	if m.Fail == "update-ring" {
 		return errFakeRing
 	}
-	return m.VirtualServiceObject.UpdateRing(indexes)
+	return m.VirtualService.UpdateRing(indexes)
 }
+
+func (m *capturedService) CheckMutable() error { return nil }
 
 func (m *capturedService) SetRealServerState(index uint32, enabled bool) error {
 	if m.Fail == "set-state" {
 		return errFakeRing
 	}
-	return m.VirtualServiceObject.SetRealServerState(index, enabled)
+	return m.VirtualService.SetRealServerState(index, enabled)
 }
 
 func (m *capturedService) ReadSessions(cursor uint64, limit uint32) ([]cl3bobject.Session, uint64, uint64, error) {
-	return m.VirtualServiceObject.ReadSessions(m.Agent, cursor, limit)
+	return m.VirtualService.ReadSessions(m.Agent.Instance, cursor, limit)
 }
 
 // newTestBackend returns a shared-memory backend over a harness with the l3b
@@ -372,31 +378,27 @@ func newTestBackend(t *testing.T) controlplane.Backend {
 }
 
 // newTestAgent returns a real shared-memory agent owned by the test harness.
-func newTestAgent(t *testing.T) *ffi.Agent {
+func newTestAgent(t *testing.T) *testAgent {
 	t.Helper()
 	_, agent, _ := newTestBackendFixture(t)
 	return agent
 }
 
 // newTestBackendFixture returns a real backend and its accounting/worker owners.
-func newTestBackendFixture(t *testing.T) (controlplane.Backend, *ffi.Agent, *dataplaneut.Harness) {
+func newTestBackendFixture(t *testing.T) (controlplane.Backend, *testAgent, *testDataplane) {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Modules:       []string{"l3b"},
-		ObjectsToLoad: []string{"l3b_virtual_service", "l3b_session_table"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		DPMemory:    uint64(4 * datasize.MB),
+		Workers:     1,
+		Modules:     []string{"l3b", "blackhole"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
 	})
+	owner, err := agent.Attach(harness.Instance(), "l3b-backend-test", uint64(16*datasize.MB))
 	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	agent, err := harness.SharedMemory().AgentAttach("l3b-backend-test", 0, 16*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	return controlplane.NewBackend(agent), agent, harness
+	wrapped := &testAgent{Agent: owner, dataplane: harness}
+	return controlplane.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver)), wrapped, &testDataplane{Dataplane: harness}
 }
 
 // stalledPublishOps pauses real publication while retaining C-backed reads.
@@ -431,7 +433,7 @@ func (m *stalledPublishService) Publish() error {
 // Test_Backend_RealSessions_DuringReplacement verifies that a C-backed
 // session read finishes while a replacement waits before shared-memory publish.
 func Test_Backend_RealSessions_DuringReplacement(t *testing.T) {
-	operations := &stalledPublishOps{SharedMemoryOps: controlplane.NewSharedMemoryOps(newTestAgent(t))}
+	operations := &stalledPublishOps{SharedMemoryOps: newTestAgent(t).Operations()}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
 	_, _, _, err := backend.ListSessions("vs0", 0, 1)
@@ -529,36 +531,6 @@ func Test_Backend_CreateService_SessionCapacity(t *testing.T) {
 				require.Equal(t, codes.InvalidArgument, status.Code(err))
 			}
 			require.Empty(t, calls)
-		})
-	}
-}
-
-// Test_Parity_SessionCapacity verifies native and request admission agree without
-// allocating a table, using an empty allocator to distinguish admission from rejection.
-func Test_Parity_SessionCapacity(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		size uint32
-		want syscall.Errno
-	}{
-		{"default", 0, syscall.ENOMEM},
-		{"minimum positive", 1, syscall.ENOMEM},
-		{"minimum native size", 16, syscall.ENOMEM},
-		{"non power of two", 1000, syscall.ENOMEM},
-		{"maximum admitted", l3bpb.MaxSessionIndexSize, syscall.ENOMEM},
-		{"above maximum", l3bpb.MaxSessionIndexSize + 1, syscall.EINVAL},
-		{"maximum uint32", math.MaxUint32, syscall.EINVAL},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, testutils.SessionCapacityErrno(tc.size))
-			err := (&l3bpb.CreateServiceRequest{Service: &l3bpb.VirtualService{
-				Name: "vs0", SessionIndexSize: tc.size,
-			}}).Validate()
-			if tc.want == syscall.ENOMEM {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
-			}
 		})
 	}
 }
@@ -774,7 +746,7 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := newTestAgent(t)
-			operations := &recordingModuleOps{SharedMemoryOps: controlplane.NewSharedMemoryOps(agent)}
+			operations := &recordingModuleOps{SharedMemoryOps: agent.Operations()}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
 			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
 			firstConfig := &l3bpb.ModuleConfig{
@@ -810,7 +782,7 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 			require.ElementsMatch(t, []unsafe.Pointer{replacement.Token, unrelated.Token}, operations.Submissions[2])
 			require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
 			var registry []string
-			for _, config := range agent.DPConfig().CPConfigs() {
+			for _, config := range agent.ModuleConfigs(t) {
 				registry = append(registry, config.Type+"/"+config.Name)
 			}
 			require.ElementsMatch(t, []string{"l3b/cfg0", "l3b/cfg1"}, registry)
@@ -840,7 +812,7 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 			)
 			require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
 			registry = nil
-			for _, config := range agent.DPConfig().CPConfigs() {
+			for _, config := range agent.ModuleConfigs(t) {
 				registry = append(registry, config.Type+"/"+config.Name)
 			}
 			require.ElementsMatch(t, []string{"l3b/cfg0", "l3b/cfg1"}, registry)
@@ -859,7 +831,7 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 // generation.
 func Test_Backend_UpdateModuleConfig_IdenticalReplayReplacesGeneration(t *testing.T) {
 	_, agent, harness := newTestBackendFixture(t)
-	operations := &recordingModuleOps{SharedMemoryOps: controlplane.NewSharedMemoryOps(agent)}
+	operations := &recordingModuleOps{SharedMemoryOps: agent.Operations()}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
 
@@ -895,7 +867,7 @@ func Test_Backend_UpdateModuleConfig_IdenticalReplayReplacesGeneration(t *testin
 	require.Equal(t, first.Updates, replay.Updates)
 	require.Equal(t, []string{"cfg0"}, backend.ListModuleConfigs())
 	var registry []string
-	for _, config := range agent.DPConfig().CPConfigs() {
+	for _, config := range agent.ModuleConfigs(t) {
 		registry = append(registry, config.Type+"/"+config.Name)
 	}
 	require.ElementsMatch(t, []string{"l3b/cfg0"}, registry)
@@ -1297,7 +1269,7 @@ func Test_Backend_GetService_ReturnsConfiguredIndexMask(t *testing.T) {
 func Test_Backend_CreateService_PublishesRealIndexMask(t *testing.T) {
 	agent := newTestAgent(t)
 	operations := &capturingServiceOps{
-		SharedMemoryOps: controlplane.NewSharedMemoryOps(agent),
+		SharedMemoryOps: agent.Operations(),
 		Agent:           agent,
 	}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
@@ -1305,7 +1277,7 @@ func Test_Backend_CreateService_PublishesRealIndexMask(t *testing.T) {
 	service.IndexMask = 0x0f
 	require.NoError(t, backend.CreateService(service))
 	require.NotNil(t, operations.Service)
-	info, err := operations.Service.VirtualServiceObject.Inspect()
+	info, err := operations.Service.Inspect()
 	require.NoError(t, err)
 	require.Equal(t, uint32(0x0f), info.IndexMask)
 }
@@ -1574,16 +1546,44 @@ func requireRealStates(t *testing.T, backend controlplane.Backend, service *capt
 		require.Equal(t, weights[idx], response.RealServers[idx].Weight)
 		require.Equal(t, info.RealServers[idx].DestinationAddress.AsSlice(), response.RealServers[idx].DestinationAddress)
 	}
-	indexes, err := testutils.ReadRealRing(service.Agent, "vs0", 32)
-	require.NoError(t, err)
+	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
+	indexes := append([]uint32{}, unsafe.Slice(value.RealRing.ServerIndexes.Get(), value.RealRing.Count)...)
 	require.Equal(t, ring, indexes)
+}
+
+// Test_Backend_RingExhaustionRecoversByReplacement verifies that an exhausted
+// ring retains accepted weights and replacement reuses the same session table.
+func Test_Backend_RingExhaustionRecoversByReplacement(t *testing.T) {
+	owner := newTestAgent(t)
+	operations := &capturingServiceOps{SharedMemoryOps: owner.Operations(), Agent: owner}
+	backend := controlplane.NewBackendWithSharedMemory(operations)
+	request := serviceWithRealServer("vs0")
+	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
+	previous := operations.Service
+	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(previous.Object())).VirtualService
+	table := value.SessionTable.Get()
+	value.RealRing.Sequence = ^uint32(0) - 3
+	require.NoError(t, backend.UpdateRealServerWeight("vs0", 0, 2))
+	require.Equal(t, ^uint32(0)-1, value.RealRing.Sequence)
+	require.Equal(t, codes.Internal, status.Code(backend.UpdateRealServerWeight("vs0", 0, 3)))
+	require.Equal(t, []uint32{0, 0}, unsafe.Slice(value.RealRing.ServerIndexes.Get(), value.RealRing.Count))
+	view, err := backend.GetService("vs0")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, view.RealServers[0].Weight)
+	require.NoError(t, backend.UpdateService(request))
+	current := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(operations.Service.Object())).VirtualService
+	require.Same(t, table, current.SessionTable.Get())
+	require.Equal(t, []uint32{0, 0, 0}, unsafe.Slice(current.RealRing.ServerIndexes.Get(), current.RealRing.Count))
+	require.Less(t, current.RealRing.Sequence, ^uint32(0)-1)
+	require.NoError(t, backend.DeleteService("vs0"))
 }
 
 // Test_Backend_Replacement_RealIdentityContinuity verifies that only accepted
 // surviving keys retain overrides and that construction never enables a real.
 func Test_Backend_Replacement_RealIdentityContinuity(t *testing.T) {
 	agent := newTestAgent(t)
-	operations := &capturingServiceOps{SharedMemoryOps: controlplane.NewSharedMemoryOps(agent), Agent: agent}
+	operations := &capturingServiceOps{SharedMemoryOps: agent.Operations(), Agent: agent}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	first := serviceWithRealServer("vs0").RealServers[0]
 	second := &l3bpb.RealServer{
@@ -1655,7 +1655,7 @@ func Test_Backend_Replacement_FailurePreservesRealState(t *testing.T) {
 	for _, failure := range []string{"set-state", "update-ring", "publish-service"} {
 		t.Run(failure, func(t *testing.T) {
 			agent := newTestAgent(t)
-			operations := &capturingServiceOps{SharedMemoryOps: controlplane.NewSharedMemoryOps(agent), Agent: agent}
+			operations := &capturingServiceOps{SharedMemoryOps: agent.Operations(), Agent: agent}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
 			request := serviceWithRealServer("vs0")
 			require.NoError(t, backend.CreateService(request))

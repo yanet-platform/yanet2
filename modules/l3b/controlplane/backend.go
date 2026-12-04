@@ -14,10 +14,12 @@ import (
 
 	"github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
+	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 // Backend abstracts the shared-memory operations behind the l3b service.
@@ -48,7 +50,7 @@ type Backend interface {
 		service string,
 		cursor uint64,
 		limit uint32,
-	) ([]cl3bobject.Session, uint64, uint64, error)
+	) ([]objectshm.Session, uint64, uint64, error)
 	// GetService returns an owned snapshot of accepted configuration and state.
 	//
 	// Runtime state and weights become visible after the shared-memory call
@@ -69,75 +71,29 @@ type SessionTableHandle interface {
 
 // VirtualServiceHandle is a service object owned by the backend.
 type VirtualServiceHandle interface {
+	CheckMutable() error
 	Free() error
 	Publish() error
 	UpdateRing([]uint32) error
 	SetRealServerState(uint32, bool) error
-	ReadSessions(uint64, uint32) ([]cl3bobject.Session, uint64, uint64, error)
+	ReadSessions(uint64, uint32) ([]objectshm.Session, uint64, uint64, error)
 }
 
 // ModuleHandle is a module configuration owned by the backend.
 type ModuleHandle interface {
 	Free() error
-	Update([]cl3b.DestinationFilterRule) error
-	AsFFIModule() ffi.ModuleConfig
+	Update([]moduleshm.DestinationFilterRule) error
+	Module() *layout.CpModule
 }
 
 // SharedMemoryOps separates allocation and publication from backend bookkeeping.
 type SharedMemoryOps interface {
 	WorkerCount() uint32
 	CreateSessionTable(string, uint16, uint32) (SessionTableHandle, error)
-	CreateVirtualService(string, cl3bobject.VirtualServiceConfig, SessionTableHandle) (VirtualServiceHandle, error)
+	CreateVirtualService(string, objectshm.VirtualServiceConfig, SessionTableHandle) (VirtualServiceHandle, error)
 	DeleteVirtualService(string) error
 	NewModuleConfig(string) (ModuleHandle, error)
-	UpdateModules([]ffi.ModuleConfig) error
-}
-
-type agentOps struct{ agent *ffi.Agent }
-
-func (m agentOps) WorkerCount() uint32 { return m.agent.DPConfig().WorkerCount() }
-
-func (m agentOps) CreateSessionTable(name string, workers uint16, size uint32) (SessionTableHandle, error) {
-	return cl3bobject.CreateSessionTable(m.agent, name, workers, size)
-}
-
-func (m agentOps) CreateVirtualService(name string, config cl3bobject.VirtualServiceConfig, table SessionTableHandle) (VirtualServiceHandle, error) {
-	sharedTable, ok := table.(*cl3bobject.SessionTableObject)
-	if !ok {
-		return nil, fmt.Errorf("invalid session table handle for virtual service %q: %T", name, table)
-	}
-	object, err := cl3bobject.CreateVirtualService(m.agent, name, config, sharedTable)
-	if err != nil {
-		return nil, err
-	}
-	return agentService{object: object, agent: m.agent}, nil
-}
-
-func (m agentOps) DeleteVirtualService(name string) error {
-	return cl3bobject.DeleteVirtualService(m.agent, name)
-}
-
-func (m agentOps) NewModuleConfig(name string) (ModuleHandle, error) {
-	return cl3b.NewModuleConfig(m.agent, name)
-}
-
-func (m agentOps) UpdateModules(modules []ffi.ModuleConfig) error {
-	return m.agent.UpdateModules(modules)
-}
-
-type agentService struct {
-	object *cl3bobject.VirtualServiceObject
-	agent  *ffi.Agent
-}
-
-func (m agentService) Free() error                       { return m.object.Free() }
-func (m agentService) Publish() error                    { return m.object.Publish(m.agent) }
-func (m agentService) UpdateRing(indexes []uint32) error { return m.object.UpdateRing(indexes) }
-func (m agentService) SetRealServerState(index uint32, enabled bool) error {
-	return m.object.SetRealServerState(index, enabled)
-}
-func (m agentService) ReadSessions(cursor uint64, limit uint32) ([]cl3bobject.Session, uint64, uint64, error) {
-	return m.object.ReadSessions(m.agent, cursor, limit)
+	UpdateModules([]*layout.CpModule) error
 }
 
 type retainedHandle struct {
@@ -174,7 +130,7 @@ type managedService struct {
 	// Deletion retires the shared table; destruction waits for admitted readers
 	// and every referencing configuration generation to drain.
 	sessionTable *retainedHandle
-	config       cl3bobject.VirtualServiceConfig
+	config       objectshm.VirtualServiceConfig
 	// Configured weights survive disabling and re-enabling real servers.
 	weights []uint32
 	// Traffic state changes precede ring rebuilding; disabled servers leave the
@@ -185,7 +141,7 @@ type managedService struct {
 // Replace commits a published generation and returns the superseded allocation.
 func (m *managedService) Replace(
 	object *retainedHandle,
-	config cl3bobject.VirtualServiceConfig,
+	config objectshm.VirtualServiceConfig,
 	weights []uint32,
 	enabled []bool,
 ) *retainedHandle {
@@ -198,7 +154,7 @@ func (m *managedService) Replace(
 }
 
 // ReplacementState carries overrides only from the current accepted membership.
-func (m *managedService) ReplacementState(config cl3bobject.VirtualServiceConfig) ([]uint32, []bool) {
+func (m *managedService) ReplacementState(config objectshm.VirtualServiceConfig) ([]uint32, []bool) {
 	previous := map[netip.Addr]int{}
 	for idx, real := range m.config.RealServers {
 		previous[real.DestinationAddress] = idx
@@ -246,6 +202,9 @@ func (m *managedService) SetRealServerState(
 	realServerIndex uint32,
 	enabled bool,
 ) error {
+	if err := m.PublishTarget().CheckMutable(); err != nil {
+		return err
+	}
 	if int(realServerIndex) >= len(m.enabled) {
 		return fmt.Errorf("%w: %d", errRealServerIndexOutOfRange, realServerIndex)
 	}
@@ -265,6 +224,9 @@ func (m *managedService) SetRealServerWeight(
 	realServerIndex uint32,
 	weight uint32,
 ) error {
+	if err := m.PublishTarget().CheckMutable(); err != nil {
+		return err
+	}
 	if int(realServerIndex) >= len(m.weights) {
 		return fmt.Errorf("%w: %d", errRealServerIndexOutOfRange, realServerIndex)
 	}
@@ -315,9 +277,9 @@ type managedConfig struct {
 	module ModuleHandle
 }
 
-// FFIModule returns the shared-memory handle of the module configuration.
-func (m *managedConfig) FFIModule() ffi.ModuleConfig {
-	return m.module.AsFFIModule()
+// Module returns the shared-memory handle of the module configuration.
+func (m *managedConfig) Module() *layout.CpModule {
+	return m.module.Module()
 }
 
 // Retire returns the module configuration for deferred destruction.
@@ -342,13 +304,13 @@ type backend struct {
 }
 
 // NewBackend operates on real shared memory through the supplied agent.
-func NewBackend(agent *ffi.Agent) Backend {
-	return NewBackendWithSharedMemory(NewSharedMemoryOps(agent))
+func NewBackend(agent *agent.Agent, options ...cpconfig.UpdateOption) Backend {
+	return NewBackendWithSharedMemory(NewSharedMemoryOps(agent, options...))
 }
 
-// NewSharedMemoryOps preserves C ownership and publication through the agent.
-func NewSharedMemoryOps(agent *ffi.Agent) agentOps {
-	return agentOps{agent: agent}
+// NewSharedMemoryOps publishes native objects and preserves partial deletions.
+func NewSharedMemoryOps(agent *agent.Agent, options ...cpconfig.UpdateOption) *agentOps {
+	return &agentOps{Agent: agent, UpdateOptions: options, deleting: map[string]bool{}}
 }
 
 // NewBackendWithSharedMemory serializes writes independently of reads.
@@ -389,7 +351,7 @@ func (m *backend) reclaimDeferred() {
 }
 
 func isStillReferenced(err error) bool {
-	return errors.Is(err, ffi.ErrStillReferenced)
+	return errors.Is(err, cpconfig.ErrStillReferenced)
 }
 
 // deferOrFree retires a handle and attempts serialized reclamation.
@@ -512,7 +474,7 @@ func (m *backend) UpdateService(service *l3bpb.VirtualService) error {
 //
 // The service borrows the session table, and the caller holds the writer lock.
 func (m *backend) publishService(
-	config cl3bobject.VirtualServiceConfig,
+	config objectshm.VirtualServiceConfig,
 	name string,
 	table SessionTableHandle,
 	weights []uint32,
@@ -520,6 +482,9 @@ func (m *backend) publishService(
 ) (VirtualServiceHandle, error) {
 	object, err := m.operations.CreateVirtualService(name, config, table)
 	if err != nil {
+		if errors.Is(err, errServiceDeleting) {
+			return nil, status.Errorf(codes.FailedPrecondition, "virtual service %q has an incomplete deletion", name)
+		}
 		return nil, fmt.Errorf("failed to create virtual service %q: %w", name, err)
 	}
 
@@ -557,7 +522,7 @@ func (m *backend) DeleteService(name string) error {
 	}
 
 	if err := m.operations.DeleteVirtualService(name); err != nil {
-		if errors.Is(err, ffi.ErrBusy) {
+		if errors.Is(err, cpconfig.ErrObjectLinked) {
 			return status.Errorf(codes.FailedPrecondition, "failed to delete virtual service %q: %v", name, err)
 		}
 		return fmt.Errorf("failed to delete virtual service %q: %w", name, err)
@@ -595,7 +560,7 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 
 	// Resolve the service each rule names before building anything; the
 	// rules themselves carry the names into the module configuration.
-	rules := make([]cl3b.DestinationFilterRule, 0, len(config.GetDestinationFilterRules()))
+	rules := make([]moduleshm.DestinationFilterRule, 0, len(config.GetDestinationFilterRules()))
 	for _, rule := range config.GetDestinationFilterRules() {
 		serviceName := rule.GetService()
 		if _, ok := m.service(serviceName); !ok {
@@ -615,7 +580,7 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 			return status.Errorf(codes.InvalidArgument, "invalid proto ranges: %s", status.Convert(err).Message())
 		}
 
-		rules = append(rules, cl3b.DestinationFilterRule{
+		rules = append(rules, moduleshm.DestinationFilterRule{
 			Net6s:          net6s,
 			Net4s:          net4s,
 			ProtoRanges:    protoRanges,
@@ -639,13 +604,13 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 	managed := &managedConfig{module: module}
 	previous, ok := m.configs[name]
 
-	modules := make([]ffi.ModuleConfig, 0, len(m.configs)+1)
+	modules := make([]*layout.CpModule, 0, len(m.configs)+1)
 	for configName, current := range m.configs {
 		if configName != name {
-			modules = append(modules, current.FFIModule())
+			modules = append(modules, current.Module())
 		}
 	}
-	modules = append(modules, managed.FFIModule())
+	modules = append(modules, managed.Module())
 	if err := m.operations.UpdateModules(modules); err != nil {
 		m.deferOrFree(module)
 		return fmt.Errorf("failed to update module config %q: %w", name, err)
@@ -695,6 +660,8 @@ func (m *backend) UpdateRealServerState(
 		code := codes.Internal
 		if errors.Is(err, errRealServerIndexOutOfRange) {
 			code = codes.InvalidArgument
+		} else if errors.Is(err, errServiceDeleting) {
+			code = codes.FailedPrecondition
 		}
 		return status.Errorf(
 			code,
@@ -727,6 +694,8 @@ func (m *backend) UpdateRealServerWeight(
 		code := codes.Internal
 		if errors.Is(err, errRealServerIndexOutOfRange) {
 			code = codes.InvalidArgument
+		} else if errors.Is(err, errServiceDeleting) {
+			code = codes.FailedPrecondition
 		}
 		return status.Errorf(
 			code,
@@ -748,7 +717,7 @@ func (m *backend) ListSessions(
 	service string,
 	cursor uint64,
 	limit uint32,
-) ([]cl3bobject.Session, uint64, uint64, error) {
+) ([]objectshm.Session, uint64, uint64, error) {
 	m.mu.Lock()
 
 	existing, ok := m.services[service]
@@ -835,33 +804,33 @@ func RingFromWeights(weights []uint32) []uint32 {
 
 func buildVirtualServiceConfig(
 	service *l3bpb.VirtualService,
-) (cl3bobject.VirtualServiceConfig, error) {
+) (objectshm.VirtualServiceConfig, error) {
 	invalid := func(reason string) error {
 		return status.Errorf(codes.InvalidArgument, "invalid virtual service %q: %s", service.GetName(), reason)
 	}
 
 	policy := service.GetSessionTimeouts()
 
-	realServers := make([]cl3bobject.RealServer, 0, len(service.GetRealServers()))
+	realServers := make([]objectshm.RealServer, 0, len(service.GetRealServers()))
 	seen := map[netip.Addr]struct{}{}
 	for _, server := range service.GetRealServers() {
 		destinationAddress, ok := netip.AddrFromSlice(server.GetDestinationAddress())
 		if !ok {
-			return cl3bobject.VirtualServiceConfig{}, invalid("real server destination address is not a valid 4- or 16-byte IP address")
+			return objectshm.VirtualServiceConfig{}, invalid("real server destination address is not a valid 4- or 16-byte IP address")
 		}
 		if _, ok := seen[destinationAddress]; ok {
-			return cl3bobject.VirtualServiceConfig{}, invalid("duplicate real server destination address")
+			return objectshm.VirtualServiceConfig{}, invalid("duplicate real server destination address")
 		}
 		seen[destinationAddress] = struct{}{}
 
 		sourceNet, err := server.GetSourceNetwork().ToNetwork()
 		if err != nil {
-			return cl3bobject.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid real server source network: %v", err))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid real server source network: %v", err))
 		}
 
-		family := cl3bobject.IPv4
+		family := objectshm.IPv4
 		if destinationAddress.Is6() {
-			family = cl3bobject.IPv6
+			family = objectshm.IPv6
 		}
 
 		// The tunnel family selects which union members the dataplane
@@ -869,42 +838,42 @@ func buildVirtualServiceConfig(
 		// on the address conversion below.
 		sourceNetAddr := sourceNet.Addr()
 		if sourceNetAddr.Is4() != destinationAddress.Is4() {
-			return cl3bobject.VirtualServiceConfig{}, invalid(fmt.Sprintf(
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf(
 				"real server %d pairs a %s destination with a %s source network",
 				len(realServers), familyLabel(destinationAddress), familyLabel(sourceNetAddr),
 			))
 		}
 
-		realServers = append(realServers, cl3bobject.RealServer{
+		realServers = append(realServers, objectshm.RealServer{
 			Type:               family,
 			DestinationAddress: destinationAddress,
 			SourceNet:          sourceNet,
 		})
 	}
 
-	sourceFilterRules := make([]cl3bobject.SourceFilterRule, 0, len(service.GetSourceFilterRules()))
+	sourceFilterRules := make([]objectshm.SourceFilterRule, 0, len(service.GetSourceFilterRules()))
 	for _, rule := range service.GetSourceFilterRules() {
 		net6s, err := filterpbconv.ToNet6sFromNetworks(rule.GetNet6S())
 		if err != nil {
-			return cl3bobject.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net6s: %s", status.Convert(err).Message()))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net6s: %s", status.Convert(err).Message()))
 		}
 		net4s, err := filterpbconv.ToNet4sFromNetworks(rule.GetNet4S())
 		if err != nil {
-			return cl3bobject.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net4s: %s", status.Convert(err).Message()))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net4s: %s", status.Convert(err).Message()))
 		}
 		portRanges, err := filterpbconv.ToPortRanges(rule.GetPortRanges())
 		if err != nil {
-			return cl3bobject.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source port ranges: %s", status.Convert(err).Message()))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source port ranges: %s", status.Convert(err).Message()))
 		}
 
-		sourceFilterRules = append(sourceFilterRules, cl3bobject.SourceFilterRule{
+		sourceFilterRules = append(sourceFilterRules, objectshm.SourceFilterRule{
 			Net6s:      net6s,
 			Net4s:      net4s,
 			PortRanges: portRanges,
 		})
 	}
 
-	return cl3bobject.VirtualServiceConfig{
+	return objectshm.VirtualServiceConfig{
 		SourceFilterRules: sourceFilterRules,
 		RealServers:       realServers,
 		HashMask:          service.GetHashMask(),
@@ -913,7 +882,7 @@ func buildVirtualServiceConfig(
 		SchedulerFlags:    service.GetSchedulerFlags(),
 		Flags:             service.GetFlags(),
 		DSCPFlags:         service.GetDscpFlags(),
-		SessionTimeouts: cl3bobject.SessionTimeouts{
+		SessionTimeouts: objectshm.SessionTimeouts{
 			TCP:       policy.GetTcp(),
 			TCPSyn:    policy.GetTcpSyn(),
 			TCPSynAck: policy.GetTcpSynAck(),

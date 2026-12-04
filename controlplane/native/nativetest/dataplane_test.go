@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket/layers"
@@ -33,6 +34,66 @@ import (
 // faultTimeout is the reply timeout of the tests of a helper that never
 // answers, long enough for the helper to start under a sanitizer.
 const faultTimeout = time.Second
+
+// allocatorDataplane uses a second file mapping for all control-plane writes.
+func allocatorDataplane(t testing.TB, config nativetest.Config) (*nativetest.Dataplane, *agent.Agent) {
+	t.Helper()
+	directory := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, directory)
+	dataplane := nativetest.NewDataplane(t, config)
+	files, err := filepath.Glob(filepath.Join(directory, "*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	alias, err := zone.Attach(files[0])
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, alias.Close()) })
+	require.NotSame(t, dataplane.Instance().Dp, alias.Instances[0].Dp)
+	owner, err := agent.Attach(alias.Instances[0], "alias-owner", uint64(8*datasize.MB))
+	require.NoError(t, err)
+	require.NoError(t, dataplane.UseAllocatorMapping(alias.Instances[0]))
+	return dataplane, owner
+}
+
+// Test_Dataplane_UseAllocatorMapping verifies that publication and offsets use
+// the borrowed allocator mapping and it cannot be switched again afterwards.
+func Test_Dataplane_UseAllocatorMapping(t *testing.T) {
+	dataplane, owner := allocatorDataplane(t, nativetest.Config{Modules: []string{"blackhole"}})
+	require.Same(t, owner.Instance, dataplane.Instance())
+	require.ErrorContains(t, dataplane.UseAllocatorMapping(owner.Instance), "already selected")
+	module, err := cpconfig.NewBlackhole(owner, "alias-module")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(dataplane.Deliver)))
+	generation, err := owner.Instance.Pin()
+	require.NoError(t, err)
+	require.NotZero(t, dataplane.Offset(unsafe.Pointer(generation.Gen)))
+	generation.Release()
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "alias-module", cpconfig.WithDelivery(dataplane.Deliver)))
+	require.NoError(t, cpconfig.FreeBlackhole(module))
+}
+
+// Test_Dataplane_UseAllocatorMappingRejectsGeometry verifies that invalid
+// mappings do not replace the original instance or prevent a later selection.
+func Test_Dataplane_UseAllocatorMappingRejectsGeometry(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	original := dataplane.Instance()
+	for _, instance := range []*zone.Instance{nil, {}, {Index: 1}, {Dp: &layout.DpConfig{StorageSize: 1}, Cp: &layout.CpConfig{}}} {
+		require.Error(t, dataplane.UseAllocatorMapping(instance))
+		require.Same(t, original, dataplane.Instance())
+	}
+	require.NoError(t, dataplane.UseAllocatorMapping(original))
+}
+
+// Test_Dataplane_UseAllocatorMappingRejectsForeignStorage preserves selection
+// after rejecting a different file with the same shared-memory geometry.
+func Test_Dataplane_UseAllocatorMappingRejectsForeignStorage(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	foreign := nativetest.NewDataplane(t, nativetest.Config{})
+	original := dataplane.Instance()
+	require.Equal(t, original.Dp.StorageSize, foreign.Instance().Dp.StorageSize)
+	require.ErrorContains(t, dataplane.UseAllocatorMapping(foreign.Instance()), "different storage")
+	require.Same(t, original, dataplane.Instance())
+	require.NoError(t, dataplane.UseAllocatorMapping(original))
+}
 
 // recorder is a test the client fails in place of the real one, so a test
 // can check that a failure reaches it.
