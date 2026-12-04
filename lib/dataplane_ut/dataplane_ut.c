@@ -1148,27 +1148,11 @@ struct saved_packet {
 	uint16_t first_data_len;
 };
 
-static bool
-saved_packet_contains(
-	const struct saved_packet *saved,
-	size_t count,
-	const struct packet *packet
-) {
-	for (size_t idx = 0; idx < count; ++idx) {
-		if (saved[idx].pkt == packet) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static void
-saved_packet_list_free_extra(
-	struct packet_list *list, const struct saved_packet *saved, size_t count
-) {
+saved_packet_list_free_extra(struct packet_list *list) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		if (saved_packet_contains(saved, count, packet)) {
+		if (packet->mbuf == NULL) {
 			continue;
 		}
 
@@ -1320,10 +1304,17 @@ dataplane_ut_run_rounds(
 
 		struct dataplane_ut_round_result round_result;
 		dataplane_ut_run(ut, worker, device_ids, input, &round_result);
-		saved_packet_list_free_extra(
-			&round_result.output, saved, count
-		);
-		saved_packet_list_free_extra(&round_result.drop, saved, count);
+		// Mark saved descriptors only while draining the completed
+		// round.
+		//
+		// Newly emitted packets still name their buffers and are freed.
+		// The snapshots restore every saved buffer pointer before the
+		// next handler call or return, including error returns.
+		for (size_t idx = 0; idx < count; ++idx) {
+			saved[idx].pkt->mbuf = NULL;
+		}
+		saved_packet_list_free_extra(&round_result.output);
+		saved_packet_list_free_extra(&round_result.drop);
 	}
 
 	// Leave input holding all packets so the caller can free them.
