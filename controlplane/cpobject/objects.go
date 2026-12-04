@@ -26,6 +26,9 @@ type Freer interface {
 
 // Agent is what Objects needs of an agent to take objects out of the
 // configuration.
+//
+// Deletion of an absent entry returns nil or an error matching
+// cerrors.NotFound through errors.Is. Every other error is retried.
 type Agent interface {
 	DeleteObject(objectType, objectName string) error
 	DeleteModuleConfig(moduleType, configName string) error
@@ -75,6 +78,8 @@ func NewObjects(agent Agent, objectType string) *Objects {
 }
 
 // ParkOrFree attempts release, retaining item for Reclaim on any error.
+//
+// A nil interface carries no owned handle and needs no release.
 func (m *Objects) ParkOrFree(item Freer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -83,6 +88,9 @@ func (m *Objects) ParkOrFree(item Freer) {
 
 // parkOrFree releases an unreferenced handle with the tracker lock held.
 func (m *Objects) parkOrFree(item Freer) {
+	if item == nil {
+		return
+	}
 	if err := item.Free(); err != nil {
 		m.deferred = append(m.deferred, item)
 	}
@@ -92,10 +100,10 @@ func (m *Objects) parkOrFree(item Freer) {
 // once nothing references it; a refused deletion is retried by Reclaim.
 //
 // An optional module type names the module config of the same name to delete
-// first. An object that another agent owns is retired through a handle whose
-// free does nothing: that agent's memory, the object's included, is
-// reclaimed once nothing references it. Repeated names keep one pending
-// object deletion and retain all unfinished module deletions.
+// first. For an object owned by another agent, pass a nil interface or a
+// handle whose free does nothing. Its owner reclaims the memory once nothing
+// references it. Repeated names keep one pending object deletion and retain
+// all unfinished module deletions.
 func (m *Objects) Retire(name string, object Freer, moduleType string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -164,17 +172,23 @@ func (m *Objects) Reclaim() {
 	m.retiring = keptRetirements
 }
 
-// step runs a retirement once and reports whether it landed. An object the
-// configuration no longer carries counts as deleted, so a retirement whose
-// object is already gone still frees it. The caller holds the tracker lock.
+// step runs a retirement once and reports whether it landed.
+//
+// Each pending module deletion is attempted even when another is refused.
+// An absent object counts as deleted and still releases its handle.
+// The caller holds the tracker lock.
 func (m *Objects) step(retirement *retirement) bool {
-	for len(retirement.ModuleTypes) != 0 {
-		err := m.agent.DeleteModuleConfig(retirement.ModuleTypes[0], retirement.Name)
+	kept := retirement.ModuleTypes[:0]
+	for _, moduleType := range retirement.ModuleTypes {
+		err := m.agent.DeleteModuleConfig(moduleType, retirement.Name)
 		if err != nil && !errors.Is(err, cerrors.NotFound) {
-			return false
+			kept = append(kept, moduleType)
 		}
-		retirement.ModuleTypes[0] = ""
-		retirement.ModuleTypes = retirement.ModuleTypes[1:]
+	}
+	clear(retirement.ModuleTypes[len(kept):])
+	retirement.ModuleTypes = kept
+	if len(kept) != 0 {
+		return false
 	}
 
 	err := m.agent.DeleteObject(m.objectType, retirement.Name)
