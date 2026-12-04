@@ -1,13 +1,5 @@
 /*
- * Rule condition value views shared by the rule compiling libraries:
- * the lists and intervals a module rule addresses its match
- * conditions through, exchanged between the module rules and the
- * attribute compilers.
- *
- * Both the legacy lib/filter rule format and the lib/classify
- * attribute getters consume these views, so the declarations live
- * here once: a translation unit combining module APIs of the two
- * libraries compiles against one definition set.
+ * Rule attribute views shared by modules and classification.
  */
 
 #pragma once

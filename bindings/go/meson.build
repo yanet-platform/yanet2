@@ -64,7 +64,6 @@ cgo_packages += {
       lib_dev_vxlan_dp,
       lib_dev_trafgen_dp,
       lib_dataplane_ut,
-      lib_filter_compiler,
       lib_agent_counters,
     ],
     'archives': [lib_rte_bpf] + dpdk_runtime_libraries,
@@ -77,7 +76,6 @@ cgo_packages += {
       lib_config_dp,
       lib_packet_dp,
       lib_agent_cp,
-      lib_filter_compiler,
       lib_statemap,
       lib_l3state,
     ],
@@ -86,7 +84,7 @@ cgo_packages += {
     'libraries': [lib_config_cp],
   },
   'modules/l3b/internal/testutils': {
-    'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp, lib_filter_compiler],
+    'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp],
   },
   'modules/l3b/tests/internal/probe': {
     'libraries': [lib_l3b_objects, lib_l3state],
