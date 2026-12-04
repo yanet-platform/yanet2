@@ -289,7 +289,7 @@ native-layout:
 # take and their conversion from the API, the base native modules attach
 # through and the config store their services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
-	./controlplane/crud/... ./controlplane/configstore/... \
+	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/decapshm/... \
