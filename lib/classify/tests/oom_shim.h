@@ -2,17 +2,8 @@
 
 // Allocation-failure injector for the compiler OOM tests.
 //
-// Force-included ahead of every shimmed translation unit (see the
-// filter_compiler_oom_shim library and the oom_sweep executable in
-// meson.build, and classify_net6 in lib/classify/tests/meson.build) so
-// every memory_balloc call on the compile path routes through a counter
-// that can be made to fail at an exact, armed call index.
-//
-// The real header is included first, so its static inline memory_balloc
-// definition is fully parsed before the macro below exists. Dropping this
-// include would let the force-included macro rewrite that real definition
-// itself into a syntax error, which is why the redefinition stays scoped
-// to call sites rather than the definition itself.
+// Force-included before the compiler so its allocation calls can fail at
+// an armed index. The real allocator is parsed before the macros below.
 #include "common/memory.h"
 
 // Armed by the driver around one compile call at a time, so a fixture's

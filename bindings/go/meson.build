@@ -20,7 +20,6 @@ cgo_packages += {
   'bindings/go/cerrors': {
     'libraries': [lib_errors],
   },
-  'bindings/go/filter': {},
   'common/go/logging/clog': {
     'libraries': [lib_logging],
   },
@@ -58,7 +57,6 @@ cgo_packages += {
       lib_dev_vxlan_dp,
       lib_dev_trafgen_dp,
       lib_dataplane_ut,
-      lib_filter_compiler,
       lib_agent_counters,
     ],
     'archives': [lib_rte_bpf] + dpdk_runtime_libraries,
@@ -71,7 +69,6 @@ cgo_packages += {
       lib_config_dp,
       lib_packet_dp,
       lib_agent_cp,
-      lib_filter_compiler,
       lib_statemap,
     ],
   },
