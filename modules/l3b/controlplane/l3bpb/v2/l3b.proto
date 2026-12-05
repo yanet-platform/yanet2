@@ -1,0 +1,859 @@
+syntax = "proto3";
+
+package modules.l3b.controlplane.l3bpb.v2;
+
+import "google/protobuf/empty.proto";
+import "modules/acl/controlplane/aclpb/v1/acl.proto";
+
+option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2;l3bpb";
+
+// L3bService is the second generation of the l3b control protocol.
+//
+// Object names carry incarnations, mutations require explicit expectations,
+// and reads return bounded pages.
+service L3bService {
+  // PrepareCreate issues a permit for a create that does not exist yet.
+  rpc PrepareCreate(PrepareCreateRequest) returns (PrepareCreateResponse);
+
+  // CreateVirtualService creates a virtual service under a permit.
+  rpc CreateVirtualService(CreateVirtualServiceRequest) returns (CreateVirtualServiceResponse);
+
+  // UpdateVirtualService replaces the writable block of a virtual service.
+  rpc UpdateVirtualService(UpdateVirtualServiceRequest) returns (UpdateVirtualServiceResponse);
+
+  // DeleteVirtualService removes a virtual service.
+  rpc DeleteVirtualService(DeleteVirtualServiceRequest) returns (DeleteVirtualServiceResponse);
+
+  // ListVirtualServices pages through the names of one parent.
+  rpc ListVirtualServices(ListVirtualServicesRequest) returns (ListVirtualServicesResponse);
+
+  // CreateModuleConfig creates a module configuration under a permit.
+  rpc CreateModuleConfig(CreateModuleConfigRequest) returns (CreateModuleConfigResponse);
+
+  // UpdateModuleConfig replaces the writable block of a module configuration.
+  rpc UpdateModuleConfig(UpdateModuleConfigRequest) returns (UpdateModuleConfigResponse);
+
+  // ListModuleConfigs pages through the module configuration names.
+  rpc ListModuleConfigs(ListModuleConfigsRequest) returns (ListModuleConfigsResponse);
+
+  // UpdateRealServerState enables or disables reals of a virtual service.
+  rpc UpdateRealServerState(UpdateRealServerStateRequest) returns (UpdateRealServerStateResponse);
+
+  // UpdateRealServerWeight sets the configured weights of reals of a virtual
+  // service.
+  rpc UpdateRealServerWeight(UpdateRealServerWeightRequest) returns (UpdateRealServerWeightResponse);
+
+  // GetVirtualService pages through the accepted export of a virtual service.
+  rpc GetVirtualService(GetVirtualServiceRequest) returns (GetVirtualServiceResponse);
+
+  // ListSessions pages through the logical sessions of a virtual service.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+
+  // GetModuleConfig pages through the accepted export of a module
+  // configuration.
+  rpc GetModuleConfig(GetModuleConfigRequest) returns (GetModuleConfigResponse);
+
+  // ResizeVirtualServiceSessions grows the session capacity of a virtual
+  // service.
+  rpc ResizeVirtualServiceSessions(ResizeVirtualServiceSessionsRequest) returns (ResizeVirtualServiceSessionsResponse);
+
+  // DeleteModuleConfig removes a module configuration.
+  rpc DeleteModuleConfig(DeleteModuleConfigRequest) returns (DeleteModuleConfigResponse);
+
+  // GetVirtualServiceStatus reports the runtime state of a virtual service.
+  rpc GetVirtualServiceStatus(GetVirtualServiceStatusRequest) returns (GetVirtualServiceStatusResponse);
+
+  // GetModuleConfigStatus reports publication status with counter groups.
+  rpc GetModuleConfigStatus(GetModuleConfigStatusRequest) returns (GetModuleConfigStatusResponse);
+
+  // CreateService creates a service under a permit.
+  rpc CreateService(CreateServiceRequest) returns (CreateServiceResponse);
+
+  // UpdateService replaces the policy binding of a service.
+  rpc UpdateService(UpdateServiceRequest) returns (UpdateServiceResponse);
+
+  // DeleteService removes a service; adoption and reclamation stay separate.
+  rpc DeleteService(DeleteServiceRequest) returns (DeleteServiceResponse);
+
+  // ListServices pages through the service names.
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+
+  // GetService pages through the accepted export of a service.
+  rpc GetService(GetServiceRequest) returns (GetServiceResponse);
+
+  // GetServiceStatus reports publication status without counter groups.
+  rpc GetServiceStatus(GetServiceStatusRequest) returns (GetServiceStatusResponse);
+
+  // OpenHealthStream opens the outcome stream of one assignment activation.
+  rpc OpenHealthStream(OpenHealthStreamRequest) returns (OpenHealthStreamResponse);
+
+  // SubmitHealthView submits the first complete view of an activation.
+  rpc SubmitHealthView(SubmitHealthViewRequest) returns (SubmitHealthViewResponse);
+
+  // SubmitHealthDelta submits the changes since the accepted sequence.
+  rpc SubmitHealthDelta(SubmitHealthDeltaRequest) returns (SubmitHealthDeltaResponse);
+
+  // HeartbeatHealth keeps an activation alive without checker evidence.
+  rpc HeartbeatHealth(HeartbeatHealthRequest) returns (HeartbeatHealthResponse);
+
+  // GetHealthOutcome re-reads the outcome of an accepted submission.
+  rpc GetHealthOutcome(GetHealthOutcomeRequest) returns (GetHealthOutcomeResponse);
+}
+
+// Transport selects the transport protocol of a virtual service key.
+enum Transport {
+  TRANSPORT_UNSPECIFIED = 0;
+  TRANSPORT_TCP = 1;
+  TRANSPORT_UDP = 2;
+}
+
+// Scheduler selects the real server selection function.
+enum Scheduler {
+  SCHEDULER_UNSPECIFIED = 0;
+  SCHEDULER_WRR = 1;
+  SCHEDULER_HASH = 2;
+  SCHEDULER_WLC = 3;
+}
+
+// Encapsulation selects the outer header of the real server tunnel.
+enum Encapsulation {
+  ENCAPSULATION_UNSPECIFIED = 0;
+  ENCAPSULATION_IPIP = 1;
+  ENCAPSULATION_GRE = 2;
+}
+
+// Kind names the object class a permit is issued for.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_SERVICE = 1;
+  KIND_VIRTUAL_SERVICE = 2;
+  KIND_MODULE_CONFIG = 3;
+}
+
+// LayerRole names the position of a session layer.
+enum LayerRole {
+  LAYER_ROLE_UNSPECIFIED = 0;
+  LAYER_ROLE_FRONT = 1;
+  LAYER_ROLE_BACK = 2;
+}
+
+// Adoption reports how far an object has reached its reader cohort.
+enum Adoption {
+  ADOPTION_UNSPECIFIED = 0;
+  ADOPTION_ADOPTED = 1;
+  ADOPTION_PENDING = 2;
+  ADOPTION_UNAVAILABLE = 3;
+  ADOPTION_NOT_APPLICABLE = 4;
+}
+
+// Availability reports whether a runtime fact is currently known.
+enum Availability {
+  AVAILABILITY_UNSPECIFIED = 0;
+  AVAILABILITY_AVAILABLE = 1;
+  AVAILABILITY_UNAVAILABLE = 2;
+  AVAILABILITY_NOT_APPLICABLE = 3;
+}
+
+// ReadinessScope names one component of virtual service readiness.
+enum ReadinessScope {
+  READINESS_SCOPE_UNSPECIFIED = 0;
+  READINESS_SCOPE_SELECTION = 1;
+  READINESS_SCOPE_SESSION = 2;
+  READINESS_SCOPE_WLC = 3;
+  READINESS_SCOPE_PUBLICATION = 4;
+  READINESS_SCOPE_SERVING = 5;
+}
+
+// CleanupPhase names the stage of owner-gated reclamation.
+enum CleanupPhase {
+  CLEANUP_PHASE_UNSPECIFIED = 0;
+  CLEANUP_PHASE_EXPIRY = 1;
+  CLEANUP_PHASE_READER_SAFETY = 2;
+  CLEANUP_PHASE_RECLAMATION = 3;
+}
+
+// WlcFreshness reports how current the applied WLC result is.
+enum WlcFreshness {
+  WLC_FRESHNESS_UNSPECIFIED = 0;
+  WLC_FRESHNESS_FRESH = 1;
+  WLC_FRESHNESS_DEGRADED = 2;
+  WLC_FRESHNESS_FALLBACK = 3;
+}
+
+// OutcomeState names the publication state of an accepted health input.
+enum OutcomeState {
+  OUTCOME_STATE_UNSPECIFIED = 0;
+  OUTCOME_STATE_ACCEPTED_PENDING = 1;
+  OUTCOME_STATE_PUBLISHED = 2;
+  OUTCOME_STATE_SUPERSEDED_BEFORE_PUBLICATION = 3;
+}
+
+// ObjectRef names an object incarnation.
+message ObjectRef {
+  string name = 1;
+  bytes incarnation = 2;
+}
+
+// AcceptedVersion couples the accepted incarnation with its root token.
+message AcceptedVersion {
+  bytes incarnation = 1;
+  bytes token = 2;
+}
+
+// VsKey is the client-visible identity of a virtual service.
+message VsKey {
+  bytes vip = 1;
+  optional Transport protocol = 2;
+  optional uint32 port = 3;
+}
+
+// RealKey identifies one real server destination.
+message RealKey {
+  bytes destination_address = 1;
+  optional uint32 port = 2;
+}
+
+// RealRef names a real server incarnation.
+message RealRef {
+  RealKey key = 1;
+  bytes incarnation = 2;
+}
+
+// Ipv6SourceTemplate derives the outer source address of a tunnel.
+message Ipv6SourceTemplate {
+  bytes address = 1;
+  optional uint32 prefix_length = 2;
+}
+
+// Real is one writable real server of a virtual service.
+message Real {
+  RealKey key = 1;
+  optional uint32 initial_weight = 2;
+  optional string metadata = 3;
+}
+
+// RealList wraps the real server list so an explicit empty list is
+// distinguishable from an absent one.
+message RealList {
+  repeated Real members = 1;
+}
+
+// BindingList wraps the module binding list so an explicit empty list is
+// distinguishable from an absent one.
+message BindingList {
+  repeated ObjectRef members = 1;
+}
+
+// SessionTimeouts is the session lifetime policy in milliseconds.
+//
+// The v1 names tcp_syn_ack and tcp_fin are retired; the same numbers stay
+// reserved. Every unset field selects the published default.
+message SessionTimeouts {
+  reserved 1 to 16;
+  reserved "tcp_syn_ack", "tcp_fin";
+
+  optional uint32 tcp = 17;
+  optional uint32 tcp_established = 18;
+  optional uint32 tcp_syn = 19;
+  optional uint32 tcp_time_wait = 20;
+  optional uint32 udp = 21;
+  optional uint32 other = 22;
+}
+
+// VirtualService is one named load balancing virtual service.
+//
+// The first sixteen tags of the v1 message are reserved: v2 keeps the v1
+// name but not the v1 meaning of any field, so no old number is reused.
+message VirtualService {
+  reserved 1 to 16;
+  reserved "source_filter_rules", "real_servers", "hash_mask", "index_mask",
+      "session_index_size", "scheduler_flags", "flags", "dscp_flags";
+
+  string name = 17;
+  VsKey key = 18;
+  ObjectRef parent = 19;
+  RealList reals = 20;
+  optional Scheduler scheduler = 21;
+  optional bool ops = 22;
+  optional uint32 wlc_power = 23;
+  SessionTimeouts session_timeouts = 24;
+  optional bytes source_base_ipv4 = 25;
+  optional bytes source_base_ipv6 = 26;
+  optional bytes source_override_ipv4 = 27;
+  Ipv6SourceTemplate source_template_ipv6 = 28;
+  optional Encapsulation encapsulation = 29;
+  optional string metadata = 30;
+  optional uint32 max_session_slots = 31;
+}
+
+// ModuleConfig binds virtual services to a module configuration.
+message ModuleConfig {
+  reserved 1 to 16;
+  reserved "destination_filter_rules";
+
+  string name = 17;
+  BindingList bindings = 18;
+  optional string metadata = 19;
+}
+
+// NativeRules wraps the ordered native ACL rules of a policy binding.
+message NativeRules {
+  repeated modules.acl.controlplane.aclpb.v1.Rule rules = 1;
+}
+
+// PolicyBinding is the service policy revision exactly as the source
+// published it.
+message PolicyBinding {
+  bytes source = 1;
+  bytes key = 2;
+  bytes revision = 3;
+
+  oneof policy {
+    NativeRules rules = 4;
+    google.protobuf.Empty deny_all = 5;
+  }
+}
+
+// SetState is one requested administrative state change of a real.
+message SetState {
+  RealRef real = 1;
+  optional bool enabled = 2;
+}
+
+// SetWeight is one requested configured weight change of a real.
+message SetWeight {
+  RealRef real = 1;
+  optional uint32 weight = 2;
+}
+
+// SnapshotPage is one bounded chunk of a canonical export.
+message SnapshotPage {
+  AcceptedVersion accepted = 1;
+  uint32 encoding_version = 2;
+  uint64 total_bytes = 3;
+  uint64 offset = 4;
+  bytes chunk = 5;
+  bool complete = 6;
+  bytes next_cursor = 7;
+}
+
+// InventoryPage is one bounded page of object names.
+message InventoryPage {
+  repeated ObjectRef members = 1;
+  bool complete = 2;
+  bytes next_cursor = 3;
+}
+
+// SessionKey is the logical identity of one session.
+message SessionKey {
+  Transport protocol = 1;
+  bytes client = 2;
+  bytes vip = 3;
+  optional uint32 client_port = 4;
+  optional uint32 vip_port = 5;
+}
+
+// SessionRecord is one logical session pinned to a real.
+message SessionRecord {
+  reserved 1 to 16;
+  reserved "source_address", "source_port", "real_address", "expires_at";
+
+  SessionKey key = 17;
+  RealRef real = 18;
+  uint64 expires_at_ms = 19;
+  bytes layer_id = 20;
+  LayerRole layer_role = 21;
+}
+
+// SessionPage is one bounded page of logical sessions.
+message SessionPage {
+  ObjectRef vs = 1;
+  bytes chain_id = 2;
+  bytes clock_domain = 3;
+  uint64 now_ms = 4;
+  repeated SessionRecord records = 5;
+  bool complete = 6;
+  bytes next_cursor = 7;
+}
+
+// PageEnd closes a status page.
+message PageEnd {
+  bool complete = 1;
+  bytes next_cursor = 2;
+}
+
+// WorkerStatus is the adoption of one worker.
+message WorkerStatus {
+  bytes worker_id = 1;
+  Adoption adoption = 2;
+  bytes publication = 3;
+}
+
+// CounterValue is one metric of a semantic counter group.
+message CounterValue {
+  string metric = 1;
+  optional uint64 packets = 2;
+  optional uint64 bytes = 3;
+}
+
+// CounterGroup is one semantic counter group with its provenance.
+message CounterGroup {
+  bytes semantic_id = 1;
+  bytes accumulation_id = 2;
+  Availability availability = 3;
+  bytes provenance = 4;
+  repeated CounterValue values = 5;
+}
+
+// PublicationStatusPage is the publication status of one object.
+message PublicationStatusPage {
+  ObjectRef object = 1;
+  bytes accepted_token = 2;
+  bytes target_publication = 3;
+  bytes cohort = 4;
+  Adoption adoption = 5;
+  repeated WorkerStatus workers = 6;
+  repeated CounterGroup groups = 7;
+  PageEnd end = 8;
+}
+
+// ReadinessGroup is one readiness component of a virtual service.
+message ReadinessGroup {
+  ReadinessScope scope = 1;
+  Availability availability = 2;
+  optional bool ready = 3;
+  bytes provenance = 4;
+}
+
+// CleanupStatus is the reclamation state of a virtual service.
+message CleanupStatus {
+  Availability availability = 1;
+  CleanupPhase phase = 2;
+  optional uint64 retained_bytes = 3;
+  bytes provenance = 4;
+}
+
+// WlcStatus is the applied weighted least connections result.
+message WlcStatus {
+  Availability availability = 1;
+  Scheduler mode = 2;
+  WlcFreshness freshness = 3;
+  optional bool applicable = 4;
+  bytes sample_id = 5;
+  bytes input_publication = 6;
+  bytes result_publication = 7;
+  bytes confirmation_id = 8;
+  Adoption adoption = 9;
+  bytes cohort = 10;
+}
+
+// RealRuntime is the runtime state of one real server.
+message RealRuntime {
+  RealRef real = 1;
+  bool admin_enabled = 2;
+  Availability health = 3;
+  optional bool health_eligible = 4;
+  optional bool effective_enabled = 5;
+  uint32 configured_weight = 6;
+  optional uint32 selector_weight = 7;
+  bytes publication = 8;
+  optional uint64 deadline_ms = 9;
+}
+
+// VsRuntime is the runtime state of one virtual service.
+message VsRuntime {
+  bytes publication = 1;
+  repeated ReadinessGroup readiness = 2;
+  CleanupStatus cleanup = 3;
+  uint32 front_slots = 4;
+  optional uint32 back_slots = 5;
+  WlcStatus wlc = 6;
+  optional uint32 front_occupied_slots = 7;
+}
+
+// VsStatusPage is the status of one virtual service.
+message VsStatusPage {
+  ObjectRef vs = 1;
+  bytes accepted_token = 2;
+  ObjectRef parent = 3;
+  bytes observed_policy_publication = 4;
+  VsRuntime vs_state = 5;
+  repeated RealRuntime reals = 6;
+  repeated CounterGroup groups = 7;
+  PageEnd end = 8;
+}
+
+// PrepareCreateRequest asks for a permit for a name that does not exist.
+message PrepareCreateRequest {
+  optional Kind kind = 1;
+  string name = 2;
+}
+
+// PrepareCreateResponse returns the permit and its remaining lifetime.
+message PrepareCreateResponse {
+  bytes permit = 1;
+  uint32 valid_for_ms = 2;
+}
+
+// CreateVirtualServiceRequest creates a virtual service under a permit.
+message CreateVirtualServiceRequest {
+  VirtualService vs = 1;
+  bytes permit = 2;
+  optional uint32 initial_session_slots = 3;
+}
+
+// CreateVirtualServiceResponse returns the accepted version.
+message CreateVirtualServiceResponse {
+  AcceptedVersion accepted = 1;
+}
+
+// UpdateVirtualServiceRequest replaces a virtual service under its token.
+message UpdateVirtualServiceRequest {
+  VirtualService vs = 1;
+  bytes expected_token = 2;
+}
+
+// UpdateVirtualServiceResponse returns the accepted version.
+message UpdateVirtualServiceResponse {
+  AcceptedVersion accepted = 1;
+}
+
+// DeleteVirtualServiceRequest deletes a virtual service under its token.
+message DeleteVirtualServiceRequest {
+  string name = 1;
+  bytes expected_token = 2;
+}
+
+// DeleteVirtualServiceResponse is empty on success.
+message DeleteVirtualServiceResponse {}
+
+// ListVirtualServicesRequest pages through the children of one parent.
+message ListVirtualServicesRequest {
+  bytes cursor = 1;
+  uint32 limit = 2;
+  ObjectRef parent = 3;
+}
+
+// ListVirtualServicesResponse returns one inventory page.
+message ListVirtualServicesResponse {
+  InventoryPage page = 1;
+}
+
+// CreateModuleConfigRequest creates a module configuration under a permit.
+message CreateModuleConfigRequest {
+  ModuleConfig config = 1;
+  bytes permit = 2;
+}
+
+// CreateModuleConfigResponse returns the accepted version.
+message CreateModuleConfigResponse {
+  AcceptedVersion accepted = 1;
+}
+
+// UpdateModuleConfigRequest replaces a module configuration under its token.
+message UpdateModuleConfigRequest {
+  reserved 1 to 16;
+  ModuleConfig config = 17;
+  bytes expected_token = 18;
+}
+
+// UpdateModuleConfigResponse returns the accepted version.
+message UpdateModuleConfigResponse {
+  reserved 1 to 16;
+  AcceptedVersion accepted = 17;
+}
+
+// ListModuleConfigsRequest pages through the module configuration names.
+message ListModuleConfigsRequest {
+  reserved 1 to 16;
+  bytes cursor = 17;
+  uint32 limit = 18;
+}
+
+// ListModuleConfigsResponse returns one inventory page.
+message ListModuleConfigsResponse {
+  reserved 1 to 16;
+  reserved "configs";
+  InventoryPage page = 17;
+}
+
+// UpdateRealServerStateRequest changes administrative states of reals.
+message UpdateRealServerStateRequest {
+  reserved 1 to 16;
+  reserved "service", "real_server_index", "enabled";
+  string name = 17;
+  bytes expected_token = 18;
+  repeated SetState targets = 19;
+}
+
+// UpdateRealServerStateResponse returns the accepted version.
+message UpdateRealServerStateResponse {
+  reserved 1 to 16;
+  AcceptedVersion accepted = 17;
+}
+
+// UpdateRealServerWeightRequest changes configured weights of reals.
+message UpdateRealServerWeightRequest {
+  reserved 1 to 16;
+  reserved "service", "real_server_index", "weight";
+  string name = 17;
+  bytes expected_token = 18;
+  repeated SetWeight targets = 19;
+}
+
+// UpdateRealServerWeightResponse returns the accepted version.
+message UpdateRealServerWeightResponse {
+  reserved 1 to 16;
+  AcceptedVersion accepted = 17;
+}
+
+// GetVirtualServiceRequest pages through the export of a virtual service.
+message GetVirtualServiceRequest {
+  string name = 1;
+  bytes cursor = 2;
+}
+
+// GetVirtualServiceResponse returns one export chunk.
+message GetVirtualServiceResponse {
+  SnapshotPage page = 1;
+}
+
+// ListSessionsRequest pages through the sessions of a virtual service.
+message ListSessionsRequest {
+  reserved 1 to 16;
+  reserved "service";
+  string name = 17;
+  bytes cursor = 18;
+  uint32 limit = 19;
+}
+
+// ListSessionsResponse returns one session page.
+message ListSessionsResponse {
+  reserved 1 to 16;
+  reserved "sessions", "next_cursor", "now_ns";
+  SessionPage page = 17;
+}
+
+// GetModuleConfigRequest pages through the export of a module configuration.
+message GetModuleConfigRequest {
+  string name = 1;
+  bytes cursor = 2;
+}
+
+// GetModuleConfigResponse returns one export chunk.
+message GetModuleConfigResponse {
+  SnapshotPage page = 1;
+}
+
+// ResizeVirtualServiceSessionsRequest grows the session capacity.
+message ResizeVirtualServiceSessionsRequest {
+  string name = 1;
+  bytes expected_token = 2;
+  optional uint32 new_slots = 3;
+}
+
+// ResizeVirtualServiceSessionsResponse returns the accepted version.
+message ResizeVirtualServiceSessionsResponse {
+  AcceptedVersion accepted = 1;
+}
+
+// DeleteModuleConfigRequest deletes a module configuration under its token.
+message DeleteModuleConfigRequest {
+  string name = 1;
+  bytes expected_token = 2;
+}
+
+// DeleteModuleConfigResponse is empty on success.
+message DeleteModuleConfigResponse {}
+
+// GetVirtualServiceStatusRequest pages through the virtual service status.
+message GetVirtualServiceStatusRequest {
+  string name = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+  optional bytes incarnation = 4;
+}
+
+// GetVirtualServiceStatusResponse returns one status page.
+message GetVirtualServiceStatusResponse {
+  VsStatusPage page = 1;
+}
+
+// GetModuleConfigStatusRequest pages through the module configuration
+// status.
+message GetModuleConfigStatusRequest {
+  string name = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+}
+
+// GetModuleConfigStatusResponse returns one status page.
+message GetModuleConfigStatusResponse {
+  PublicationStatusPage page = 1;
+}
+
+// CreateServiceRequest creates a service under a permit.
+message CreateServiceRequest {
+  reserved 1 to 16;
+  reserved "service";
+  string name = 17;
+  PolicyBinding policy = 18;
+  bytes permit = 19;
+}
+
+// CreateServiceResponse returns the accepted version.
+message CreateServiceResponse {
+  reserved 1 to 16;
+  AcceptedVersion accepted = 17;
+}
+
+// UpdateServiceRequest replaces the policy binding under its token.
+message UpdateServiceRequest {
+  reserved 1 to 16;
+  reserved "service";
+  string name = 17;
+  PolicyBinding policy = 18;
+  bytes expected_token = 19;
+}
+
+// UpdateServiceResponse returns the accepted version.
+message UpdateServiceResponse {
+  reserved 1 to 16;
+  AcceptedVersion accepted = 17;
+}
+
+// DeleteServiceRequest deletes a service under its token.
+message DeleteServiceRequest {
+  reserved 1 to 16;
+  string name = 17;
+  bytes expected_token = 18;
+}
+
+// DeleteServiceResponse is empty on success.
+message DeleteServiceResponse {
+  reserved 1 to 16;
+  reserved "deleted";
+}
+
+// ListServicesRequest pages through the service names.
+message ListServicesRequest {
+  reserved 1 to 16;
+  bytes cursor = 17;
+  uint32 limit = 18;
+}
+
+// ListServicesResponse returns one inventory page.
+message ListServicesResponse {
+  reserved 1 to 16;
+  reserved "services";
+  InventoryPage page = 17;
+}
+
+// GetServiceRequest pages through the export of a service.
+message GetServiceRequest {
+  reserved 1 to 16;
+  string name = 17;
+  bytes cursor = 18;
+}
+
+// GetServiceResponse returns one export chunk.
+message GetServiceResponse {
+  reserved 1 to 16;
+  reserved "hash_mask", "index_mask", "real_servers";
+  SnapshotPage page = 17;
+}
+
+// GetServiceStatusRequest pages through the service status.
+message GetServiceStatusRequest {
+  string name = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+}
+
+// GetServiceStatusResponse returns one status page without counter groups.
+message GetServiceStatusResponse {
+  PublicationStatusPage page = 1;
+}
+
+// HealthContext identifies one submitted health input.
+message HealthContext {
+  bytes assignment_id = 1;
+  bytes activation_id = 2;
+  bytes stream_id = 3;
+  uint64 seq = 4;
+  bytes config_revision = 5;
+}
+
+// CheckerEvidence is one finished probe of one checker.
+message CheckerEvidence {
+  ObjectRef vs = 1;
+  RealRef real = 2;
+  bytes checker_id = 3;
+  bytes probe_id = 4;
+  uint64 probe_started_ms = 5;
+  uint64 probe_completed_ms = 6;
+  optional bool success = 7;
+  optional uint32 quorum_weight = 8;
+}
+
+// HealthOutcome is the publication state of an accepted input.
+message HealthOutcome {
+  uint64 accepted_sequence = 1;
+  OutcomeState state = 2;
+  bytes target_publication = 3;
+  bytes predecessor_publication = 4;
+}
+
+// OpenHealthStreamRequest opens the outcome stream of an activation.
+message OpenHealthStreamRequest {
+  bytes assignment_id = 1;
+  bytes activation_id = 2;
+}
+
+// OpenHealthStreamResponse returns the stream identity and its lifetime.
+message OpenHealthStreamResponse {
+  bytes stream_id = 1;
+  uint32 valid_for_ms = 2;
+}
+
+// SubmitHealthViewRequest submits the first complete view of an activation.
+message SubmitHealthViewRequest {
+  HealthContext context = 1;
+  repeated CheckerEvidence checks = 2;
+}
+
+// SubmitHealthViewResponse returns the resulting outcome.
+message SubmitHealthViewResponse {
+  HealthOutcome outcome = 1;
+}
+
+// SubmitHealthDeltaRequest submits the changes since the accepted sequence.
+message SubmitHealthDeltaRequest {
+  HealthContext context = 1;
+  repeated CheckerEvidence checks = 2;
+}
+
+// SubmitHealthDeltaResponse returns the resulting outcome.
+message SubmitHealthDeltaResponse {
+  HealthOutcome outcome = 1;
+}
+
+// HeartbeatHealthRequest keeps an activation alive.
+message HeartbeatHealthRequest {
+  HealthContext context = 1;
+}
+
+// HeartbeatHealthResponse returns the resulting outcome.
+message HeartbeatHealthResponse {
+  HealthOutcome outcome = 1;
+}
+
+// GetHealthOutcomeRequest re-reads the outcome of an accepted submission.
+message GetHealthOutcomeRequest {
+  HealthContext context = 1;
+}
+
+// GetHealthOutcomeResponse returns the stored outcome.
+message GetHealthOutcomeResponse {
+  HealthOutcome outcome = 1;
+}
