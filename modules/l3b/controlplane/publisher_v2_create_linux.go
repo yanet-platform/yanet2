@@ -561,8 +561,8 @@ func (m *PublisherV2Authority) CreateService(
 // The accepted incarnation is read back from the sealed role-5 record itself.
 func (m *PublisherV2Authority) CreateModuleConfig(
 	request *l3bpb.CreateModuleConfigRequest,
-) (l3bpb.AcceptedVersion, error) {
-	var accepted l3bpb.AcceptedVersion
+) (*l3bpb.AcceptedVersion, error) {
+	var accepted *l3bpb.AcceptedVersion
 	if m == nil {
 		return accepted, errPublisherV2Detached
 	}
@@ -772,14 +772,14 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 		return accepted, err
 	}
 
-	accepted = l3bpb.AcceptedVersion{
+	accepted = &l3bpb.AcceptedVersion{
 		Token: moduleConfigToken(epoch, staged.Record.Identity),
 	}
 	if err := m.participant.SealD2Receipt(
 		epoch, index, operation, d2,
 		authority.MutationToken{Epoch: epoch, Identity: staged.Record.Identity},
 	); err != nil {
-		return l3bpb.AcceptedVersion{}, err
+		return nil, err
 	}
 	// The grant is checked inside the acceptance itself: the protection that
 	// resolves the manifest, compares the cohort, proves the exact module-config
@@ -797,7 +797,7 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 		authority.MutationToken{Epoch: epoch, Identity: staged.Record.Identity},
 		&admission,
 	); err != nil {
-		return l3bpb.AcceptedVersion{}, err
+		return nil, err
 	}
 	// The proven acceptance is what makes the earlier interval of this pair
 	// stale, and only of this pair.
@@ -810,13 +810,13 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	if err != nil {
 		// The read is not the write's refusal: only the unavailable sentinel
 		// crosses this boundary, and the read error stays diagnostic text.
-		return l3bpb.AcceptedVersion{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"the accepted module config cannot be read back: %v: %w",
 			err, authority.ErrJournalUnavailable,
 		)
 	}
 	if !found {
-		return l3bpb.AcceptedVersion{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"the accepted module config is not in the root: %w",
 			authority.ErrJournalUnavailable,
 		)
