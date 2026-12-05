@@ -82,7 +82,8 @@ func Test_NewVirtualService_EachAllocationFailure(t *testing.T) {
 
 // Test_NewVirtualService_RealServerFamilies verifies that a tunnel type must
 // agree with the address families of its endpoint before anything is
-// allocated, and that a valid endpoint is stored exactly as it was given.
+// allocated, that a valid endpoint is stored exactly as it was given, and
+// that a service built without real servers stores none.
 func Test_NewVirtualService_RealServerFamilies(t *testing.T) {
 	owner, _ := serviceOwner(t)
 	table, err := l3bshm.NewSessionTable(owner, "families", 1, 64, 4)
@@ -147,6 +148,14 @@ func Test_NewVirtualService_RealServerFamilies(t *testing.T) {
 			require.Equal(t, before, snapshotOwner(owner))
 		})
 	}
+	t.Run("empty real collection", func(t *testing.T) {
+		service, err := l3bshm.NewVirtualService(owner, "empty", l3bshm.VirtualServiceConfig{}, table)
+		require.NoError(t, err)
+		virtualService := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
+		require.Zero(t, virtualService.RealServerCount)
+		require.NoError(t, service.Free())
+		require.Equal(t, before, snapshotOwner(owner))
+	})
 	require.NoError(t, table.Free())
 }
 

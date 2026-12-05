@@ -483,40 +483,75 @@ func Test_Backend_CreateService_FilterErrorNotNested(t *testing.T) {
 
 // Test_Backend_MaskClassAtBothEntrypoints verifies that the source filter of
 // a service and the destination rules of a module configuration refuse a mask
-// with a hole inside either IPv6 half and accept independently contiguous
-// halves.
+// with a hole inside either IPv6 half in every network of a rule and in every
+// rule, accept independently contiguous halves, and leave the arena, the
+// published generation and the published services as they were on a refusal.
 func Test_Backend_MaskClassAtBothEntrypoints(t *testing.T) {
+	nets4 := func(cidrs ...string) []*commonpb.IPv4Network {
+		networks := make([]*commonpb.IPv4Network, 0, len(cidrs))
+		for _, cidr := range cidrs {
+			networks = append(networks, commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4(cidr)))
+		}
+		return networks
+	}
+	nets6 := func(cidrs ...string) []*commonpb.IPv6Network {
+		networks := make([]*commonpb.IPv6Network, 0, len(cidrs))
+		for _, cidr := range cidrs {
+			networks = append(networks, commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6(cidr)))
+		}
+		return networks
+	}
 	for _, tc := range []struct {
-		name    string
-		net4    *commonpb.IPv4Network
-		net6    *commonpb.IPv6Network
-		refused bool
+		name       string
+		net4s      []*commonpb.IPv4Network
+		net6s      []*commonpb.IPv6Network
+		secondRule bool
+		refused    bool
 	}{
-		{name: "IPv4 hole", net4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/255.0.255.0")), refused: true},
-		{name: "IPv6 first half hole", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:0:ffff::")), refused: true},
-		{name: "IPv6 second half hole", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:ffff:0:0:0:ffff::")), refused: true},
-		{name: "IPv6 gap between the halves", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:ffff:0:0:ffff:ffff::"))},
+		{name: "IPv4 hole", net4s: nets4("192.0.2.0/255.0.255.0"), refused: true},
+		{name: "IPv6 first half hole", net6s: nets6("2001:db8::/ffff:0:ffff::"), refused: true},
+		{name: "IPv6 second half hole", net6s: nets6("2001:db8::/ffff:ffff:0:0:0:ffff::"), refused: true},
+		{name: "IPv6 gap between the halves", net6s: nets6("2001:db8::/ffff:ffff:0:0:ffff:ffff::")},
+		{name: "IPv4 hole in the second network", net4s: nets4("192.0.2.0/24", "192.0.2.0/255.0.255.0"), refused: true},
+		{name: "IPv6 first half hole in the second network", net6s: nets6("2001:db8::/64", "2001:db8::/ffff:0:ffff::"), refused: true},
+		{name: "IPv6 second half hole in the second network", net6s: nets6("2001:db8::/64", "2001:db8::/ffff:ffff:0:0:0:ffff::"), refused: true},
+		{name: "two valid IPv4 networks", net4s: nets4("192.0.2.0/24", "198.51.100.0/24")},
+		{name: "two valid IPv6 networks", net6s: nets6("2001:db8::/64", "2001:db8:1::/64")},
+		{name: "IPv6 gap between the halves in the second network", net6s: nets6("2001:db8::/64", "2001:db8::/ffff:ffff:0:0:ffff:ffff::")},
+		{name: "IPv4 hole in the second rule", net4s: nets4("192.0.2.0/255.0.255.0"), secondRule: true, refused: true},
+		{name: "IPv6 first half hole in the second rule", net6s: nets6("2001:db8::/ffff:0:ffff::"), secondRule: true, refused: true},
+		{name: "IPv6 second half hole in the second rule", net6s: nets6("2001:db8::/ffff:ffff:0:0:0:ffff::"), secondRule: true, refused: true},
+		{name: "IPv4 prefix and IPv6 gap between the halves in the second rule", net4s: nets4("192.0.2.0/24"), net6s: nets6("2001:db8::/ffff:ffff:0:0:ffff:ffff::"), secondRule: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			backend, _, _ := newTestBackendFixture(t)
+			backend, owner, harness := newTestBackendFixture(t)
 			require.NoError(t, backend.CreateService(serviceWithRealServer("svc")))
-			var net4s []*commonpb.IPv4Network
-			if tc.net4 != nil {
-				net4s = append(net4s, tc.net4)
-			}
-			var net6s []*commonpb.IPv6Network
-			if tc.net6 != nil {
-				net6s = append(net6s, tc.net6)
+			before, err := backend.GetService("svc")
+			require.NoError(t, err)
+			capacity, generation := owner.BlockAllocatorFreeSize(), harness.PublishedGeneration()
+
+			source := []*l3bpb.SourceFilterRule{{Net4S: tc.net4s, Net6S: tc.net6s}}
+			destination := []*l3bpb.DestinationFilterRule{{Service: "svc", Net4S: tc.net4s, Net6S: tc.net6s}}
+			if tc.secondRule {
+				source = []*l3bpb.SourceFilterRule{{}, source[0]}
+				destination = []*l3bpb.DestinationFilterRule{{Service: "svc"}, destination[0]}
 			}
 			service := serviceWithRealServer("masked")
-			service.SourceFilterRules = []*l3bpb.SourceFilterRule{{Net4S: net4s, Net6S: net6s}}
-			config := &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "svc", Net4S: net4s, Net6S: net6s}}}
+			service.SourceFilterRules = source
+			config := &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: destination}
 
 			errService := backend.CreateService(service)
 			errModule := backend.UpdateModuleConfig(config)
+			after, err := backend.GetService("svc")
+			require.NoError(t, err)
+			require.Equal(t, before, after)
 			if tc.refused {
 				require.Equal(t, codes.InvalidArgument, status.Code(errService))
 				require.Equal(t, codes.InvalidArgument, status.Code(errModule))
+				require.Equal(t, capacity, owner.BlockAllocatorFreeSize())
+				require.Equal(t, generation, harness.PublishedGeneration())
+				require.Equal(t, []string{"svc"}, backend.ListServices())
+				require.Empty(t, backend.ListModuleConfigs())
 				return
 			}
 			require.NoError(t, errService)
