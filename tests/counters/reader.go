@@ -23,9 +23,7 @@ const (
 	counterNameLen     = C.COUNTER_NAME_LEN
 )
 
-// counterReader exercises the retained C API without merging its per-worker snapshots.
-//
-// Only these C allocation and query tests use it; functional tests read through zone.
+// counterReader copies the C API's per-worker snapshots without merging them.
 type counterReader struct {
 	instance *zone.Instance
 }

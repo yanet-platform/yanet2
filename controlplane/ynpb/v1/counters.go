@@ -20,8 +20,7 @@ const (
 	maxPatternBytes  = 512
 	// Mirrors MAX_TAG_COUNT in lib/controlplane/config/cp_counter.h.
 	//
-	// Kept local for portable request validation; native reader tests check
-	// the accepted boundary and the first rejected count against the layout.
+	// Kept local for request validation without cgo.
 	maxCounterTags = 16
 )
 
