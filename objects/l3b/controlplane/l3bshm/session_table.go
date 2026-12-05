@@ -1,6 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
-// Package l3bshm builds legacy L3B session tables in shared memory without cgo.
+// Package l3bshm builds L3B session tables and virtual services in shared
+// memory without cgo, and lists the sessions of a service.
 package l3bshm
 
 import (
@@ -16,7 +17,7 @@ import (
 
 const objectType = "l3b_session_table"
 
-// SessionTable owns an unpublished legacy table until it is freed.
+// SessionTable owns its legacy table allocation through publication.
 //
 // The caller keeps its owner and backing alive, does not copy the handle, and
 // serializes use, publication and destruction. Readers stop before teardown.

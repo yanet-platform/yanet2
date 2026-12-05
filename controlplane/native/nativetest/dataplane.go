@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -165,7 +166,10 @@ func (m *HelperError) Unwrap() error {
 type Dataplane struct {
 	t       testing.TB
 	timeout time.Duration
-	command *exec.Cmd
+	// An explicitly selected allocator mapping is borrowed, not unmapped here.
+	allocatorInstance *zone.Instance
+	allocatorMemory   []byte
+	command           *exec.Cmd
 	// requests and replies are this process's ends of the helper's input
 	// and output.
 	requests *os.File
@@ -470,7 +474,88 @@ func helperEnviron() []string {
 
 // Instance returns the dataplane's instance in this process's mapping.
 func (m *Dataplane) Instance() *zone.Instance {
+	if m.allocatorInstance != nil {
+		return m.allocatorInstance
+	}
 	return m.storage.Instances[0]
+}
+
+// UseAllocatorMapping selects another mapping of this same storage instance.
+//
+// Call once on fresh storage, immediately after the sole allocator attaches,
+// before publication or rounds. The caller keeps the alias alive through the
+// last request. Linux mapping identity and geometry are checked before its
+// allocator is read. Sanitizer marks and offsets then follow the borrowed alias.
+func (m *Dataplane) UseAllocatorMapping(instance *zone.Instance) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.allocatorInstance != nil {
+		return errors.New("allocator mapping already selected")
+	}
+	if instance == nil || instance.Dp == nil || instance.Cp == nil || instance.Index != 0 {
+		return errors.New("allocator mapping must contain instance 0")
+	}
+	if instance.Dp != m.storage.Instances[0].Dp {
+		original, err := mappingIdentity(unsafe.Pointer(&m.memory[0]), uintptr(len(m.memory)))
+		if err != nil {
+			return err
+		}
+		alias, err := mappingIdentity(unsafe.Pointer(instance.Dp), uintptr(len(m.memory)))
+		if err != nil {
+			return err
+		}
+		if alias != original {
+			return errors.New("allocator mapping belongs to different storage")
+		}
+	}
+	if instance.Dp.StorageSize != uint64(len(m.memory)) ||
+		instance.Dp.CpConfig.Get() != instance.Cp ||
+		uintptr(unsafe.Pointer(instance.Cp))-uintptr(unsafe.Pointer(instance.Dp)) != uintptr(m.cpStart) {
+		return errors.New("allocator mapping has different storage geometry")
+	}
+	memory := unsafe.Slice((*byte)(unsafe.Pointer(instance.Dp)), len(m.memory))
+	if instance.Dp != m.storage.Instances[0].Dp {
+		if err := markFreeBlocks(instance.Cp, memory); err != nil {
+			return fmt.Errorf("allocator mapping: %w", err)
+		}
+	}
+	m.allocatorInstance = instance
+	m.allocatorMemory = memory
+	return nil
+}
+
+// mappingIdentity checks a complete shared writable interval against Linux's VMA.
+func mappingIdentity(address unsafe.Pointer, size uintptr) (string, error) {
+	maps, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		return "", fmt.Errorf("read mapping identity: %w", err)
+	}
+	position := uintptr(address)
+	for line := range strings.SplitSeq(string(maps), "\n") {
+		var start, end uintptr
+		var offset, inode uint64
+		var permissions, device string
+		if count, _ := fmt.Sscanf(line, "%x-%x %s %x %s %d", &start, &end, &permissions, &offset, &device, &inode); count != 6 {
+			continue
+		}
+		if permissions != "rw-s" || inode == 0 || position < start || position >= end || size > end-position {
+			continue
+		}
+		delta := uint64(position - start)
+		if offset > ^uint64(0)-delta {
+			break
+		}
+		return fmt.Sprintf("%s:%d:%x", device, inode, offset+delta), nil
+	}
+	return "", errors.New("allocator mapping is not a complete shared writable file mapping")
+}
+
+// allocationMemory is the mapping whose allocator owns the sanitizer marks.
+func (m *Dataplane) allocationMemory() []byte {
+	if m.allocatorMemory != nil {
+		return m.allocatorMemory
+	}
+	return m.memory
 }
 
 // Deliver hands a generation this process published to the workers, as
@@ -495,7 +580,11 @@ func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) 
 	if dp != m.Instance().Dp {
 		return errors.New("deliver: the dataplane zone is not this dataplane's")
 	}
-	offset := uintptr(unsafe.Pointer(gen)) - uintptr(unsafe.Pointer(&m.memory[0]))
+	memory := m.allocationMemory()
+	offset := uintptr(unsafe.Pointer(gen)) - uintptr(unsafe.Pointer(&memory[0]))
+	if offset < uintptr(m.cpStart) || offset > uintptr(len(memory)) || unsafe.Sizeof(*gen) > uintptr(len(memory))-offset {
+		return errors.New("deliver: generation lies outside the control-plane zone")
+	}
 	request := &helperproto.Request{Op: helperproto.OpDeliver, Offset: uint64(offset), Marks: m.Marks()}
 	if _, err := m.exchangeLocked("deliver", request); err != nil {
 		return fmt.Errorf("deliver generation %d: %w", gen.Gen, err)
@@ -585,7 +674,7 @@ func (m *Dataplane) Marks() []helperproto.Range {
 	if !sanitized {
 		return nil
 	}
-	runs := unaddressableRuns(m.memory, m.cpStart, int(m.marks.Load()))
+	runs := unaddressableRuns(m.allocationMemory(), m.cpStart, int(m.marks.Load()))
 	m.marks.Store(int64(len(runs)))
 	return runs
 }
@@ -628,8 +717,9 @@ func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
 // fails the test.
 func (m *Dataplane) Offset(address unsafe.Pointer) uint64 {
 	m.t.Helper()
-	offset := uintptr(address) - uintptr(unsafe.Pointer(&m.memory[0]))
-	if offset >= uintptr(len(m.memory)) {
+	memory := m.allocationMemory()
+	offset := uintptr(address) - uintptr(unsafe.Pointer(&memory[0]))
+	if offset >= uintptr(len(memory)) {
 		m.t.Fatalf("address %p lies outside the dataplane storage", address)
 	}
 	return uint64(offset)
