@@ -28,11 +28,12 @@ type ResolvedIdentity struct {
 
 // BackendV2 is the typed seam between the v2 gRPC surface and the publisher.
 //
-// The service validates a request and hands the message over unchanged: the
-// wire messages are the data-transfer objects of this generation, so no
-// parallel type system repeats their fields. Everything the backend needs that
-// is not in the request — incarnations, tokens, membership revisions, page
-// identities — belongs to the publisher and stays out of this interface.
+// The gateway validates a request before the service hands it over
+// unchanged: the wire messages are the data-transfer objects of this
+// generation, so no parallel type system repeats their fields. Everything the
+// backend needs that is not in the request — incarnations, tokens, membership
+// revisions, page identities — belongs to the publisher and stays out of this
+// interface.
 //
 // Proposal state: the shape below is the gateway side of the contract with the
 // publisher owner. It is not implemented by any backend yet, and no method may
