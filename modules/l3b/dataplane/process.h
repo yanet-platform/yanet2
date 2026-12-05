@@ -1024,9 +1024,9 @@ l3b_packet_tcp_flags(const struct packet *packet) {
 
 /*
  * The session lifetime a packet grants its record, after the
- * first-generation policy: TCP by its flags — SYN alone shortest, established
- * flows the full TCP timeout — UDP its own value, everything else the
- * catch-all.
+ * first-generation policy: TCP by its flags, SYN before FIN, UDP its own
+ * value, everything else the catch-all. The policy is held in milliseconds
+ * and returned in nanoseconds.
  */
 static inline uint64_t
 l3b_session_ttl(
@@ -1044,20 +1044,20 @@ l3b_session_ttl(
 				RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG;
 			if ((flags & syn_ack) == syn_ack) {
 				return (uint64_t)timeouts->tcp_syn_ack *
-				       1000000000ull;
+				       1000000ull;
 			}
-			return (uint64_t)timeouts->tcp_syn * 1000000000ull;
+			return (uint64_t)timeouts->tcp_syn * 1000000ull;
 		}
 		if (flags & RTE_TCP_FIN_FLAG) {
-			return (uint64_t)timeouts->tcp_fin * 1000000000ull;
+			return (uint64_t)timeouts->tcp_fin * 1000000ull;
 		}
-		return (uint64_t)timeouts->tcp * 1000000000ull;
+		return (uint64_t)timeouts->tcp * 1000000ull;
 	}
 
 	if (packet->transport_header.type == IPPROTO_UDP) {
-		return (uint64_t)timeouts->udp * 1000000000ull;
+		return (uint64_t)timeouts->udp * 1000000ull;
 	}
-	return (uint64_t)timeouts->other * 1000000000ull;
+	return (uint64_t)timeouts->other * 1000000ull;
 }
 
 /*

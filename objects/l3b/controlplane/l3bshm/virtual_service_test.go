@@ -201,8 +201,11 @@ func Test_VirtualService_LayoutRuntimeAndBorrowedTable(t *testing.T) {
 	require.NoError(t, err)
 	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
 	require.Equal(t, uint32(9), value.SessionTimeouts.TcpSyn)
-	require.Equal(t, uint32(60), value.SessionTimeouts.Tcp)
-	require.Equal(t, uint32(60), value.SessionTimeouts.Udp)
+	require.Equal(t, uint32(60_000), value.SessionTimeouts.Tcp)
+	require.Equal(t, uint32(60_000), value.SessionTimeouts.TcpSynAck)
+	require.Equal(t, uint32(60_000), value.SessionTimeouts.TcpFin)
+	require.Equal(t, uint32(60_000), value.SessionTimeouts.Udp)
+	require.Equal(t, uint32(60_000), value.SessionTimeouts.Other)
 	require.Equal(t, config.HashMask, value.SchedulerHashMask)
 	require.Equal(t, config.IndexMask, value.SchedulerIndexMask)
 	require.Equal(t, config.Flags, value.Flags)

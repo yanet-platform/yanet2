@@ -35,7 +35,7 @@ type SourceFilterRule struct {
 	PortRanges filter.PortRanges
 }
 
-// SessionTimeouts holds seconds; each zero field independently selects 60.
+// SessionTimeouts holds milliseconds. Each zero field selects 60,000 ms.
 type SessionTimeouts struct {
 	TCP, TCPSyn, TCPSynAck, TCPFin, UDP, Other uint32
 }

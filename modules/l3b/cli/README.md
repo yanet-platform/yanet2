@@ -32,6 +32,19 @@ Existing optional nulls remain supported: `dscp: null` means no marking, and
 null protocol subtype endpoints select their existing defaults. Imported native
 network semantics are unchanged.
 
+L3B v1 `session_timeouts` values are unsigned integers in milliseconds. Each
+omitted or zero field uses 60000 ms (60 seconds). Omit the entire map or use `{}`
+to select all defaults. For example, `session_timeouts: {udp: 500}` sets the UDP
+lifetime to half a second.
+
+Multiply old nonzero values in seconds by 1000. The largest supported value is
+4,294,967,295 ms. Leave omitted and zero fields unchanged. Update gRPC clients
+that send seconds as well.
+
+Upgrade and restart the control plane and dataplane together. Do not reuse L3B
+state published by a different version. Apply converted values only to the
+upgraded service. On rollback, restore the original values in seconds.
+
 The `v2` write inputs are strict: a field the writable block does not carry is an
 error rather than a warning, because dropping it would accept a document that
 means something else. The `v2 vs create` and `v2 vs update` documents carry a

@@ -31,7 +31,7 @@ const (
 // a source filter that admits the tunnel network on every destination port.
 //
 // The UDP session lives 300 seconds, long enough to outlive the scenario
-// under slow emulation.
+// under slow emulation. The timeouts are in milliseconds.
 func l3bServiceDocument() string {
 	return `real_servers:
   - destination_address: "` + l3bRealIP + `"
@@ -43,7 +43,7 @@ source_filter_rules:
       - from: 0
         to: 65535
 session_timeouts:
-  udp: 300
+  udp: 300000
 `
 }
 

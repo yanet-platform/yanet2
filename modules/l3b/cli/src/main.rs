@@ -258,8 +258,8 @@ struct ServiceDocument {
     /// 6-bit value.
     #[serde(default)]
     dscp: Option<DSCPMarkingDoc>,
-    /// Session lifetime policy in seconds; omitted fields select the
-    /// defaults.
+    /// Session lifetime policy in milliseconds. Each omitted or zero field
+    /// selects 60000 ms.
     #[serde(default)]
     session_timeouts: SessionTimeoutsDoc,
 }
@@ -285,7 +285,7 @@ enum DSCPMarkMode {
     Always,
 }
 
-/// Session lifetime policy, in seconds.
+/// Session lifetime policy in milliseconds.
 #[derive(Debug, Default, Deserialize)]
 struct SessionTimeoutsDoc {
     /// Established TCP flows.
