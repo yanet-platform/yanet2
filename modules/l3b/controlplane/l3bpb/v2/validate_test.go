@@ -140,6 +140,8 @@ func Test_Validate_VirtualService_RequiredParts(t *testing.T) {
 	}
 }
 
+// Test_Validate_VirtualService_OptionalTimeouts verifies that validation
+// accepts omission and preserves the distinction between omission and zero.
 func Test_Validate_VirtualService_OptionalTimeouts(t *testing.T) {
 	vs := validVirtualService()
 	vs.SessionTimeouts = nil
@@ -335,8 +337,8 @@ func Test_Validate_Resize_NewSlotsRequired(t *testing.T) {
 	require.ErrorContains(t, request.Validate(), "new_slots is required")
 }
 
-// Test_Validate_Resize_Domain verifies the resize target domain: a positive
-// target rounds upward, and zero or a value above the domain rejects.
+// Test_Validate_Resize_Domain verifies that a non-power-of-two target and the
+// maximum pass validation, while zero and a target above the maximum do not.
 func Test_Validate_Resize_Domain(t *testing.T) {
 	valid := func(slots uint32) *l3bpb.ResizeVirtualServiceSessionsRequest {
 		return &l3bpb.ResizeVirtualServiceSessionsRequest{
@@ -346,7 +348,6 @@ func Test_Validate_Resize_Domain(t *testing.T) {
 		}
 	}
 
-	// 1025 is accepted and becomes 2048; rounding is the publisher's step.
 	require.NoError(t, valid(1025).Validate())
 	require.NoError(t, valid(1<<30).Validate())
 
@@ -517,9 +518,8 @@ func Test_Validate_PrepareCreate_Kind(t *testing.T) {
 	}
 }
 
-// Test_Validate_AcceptedDomains verifies the accept side of the domains that
-// bound rejections elsewhere: a validator that refuses a valid input would be
-// as wrong as one that accepts an invalid input.
+// Test_Validate_AcceptedDomains verifies that supported boundary values and
+// optional descriptor forms pass validation.
 func Test_Validate_AcceptedDomains(t *testing.T) {
 	t.Run("capacity ceiling bounds", func(t *testing.T) {
 		for _, slots := range []uint32{16, 1 << 30} {
@@ -778,8 +778,8 @@ func Test_Validate_PortDomain(t *testing.T) {
 	require.NoError(t, key.Validate())
 }
 
-// Test_Validate_Metadata verifies the 256-byte UTF-8 metadata bound and the
-// refusal of NUL.
+// Test_Validate_Metadata verifies that metadata exceeding 256 bytes, invalid
+// UTF-8, and embedded NUL are refused.
 func Test_Validate_Metadata(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -812,7 +812,8 @@ func Test_Validate_Metadata(t *testing.T) {
 	}
 }
 
-// Test_Validate_ConfiguredWeight verifies the 0..16777215 weighted domain.
+// Test_Validate_ConfiguredWeight verifies that the maximum weight is valid
+// and the next value is refused.
 func Test_Validate_ConfiguredWeight(t *testing.T) {
 	real := &l3bpb.Real{
 		Key: &l3bpb.RealKey{
@@ -873,7 +874,7 @@ func Test_Validate_SetStateAndWeight_OperationValueRequired(t *testing.T) {
 }
 
 // Test_Validate_UpdateRealServerTargets verifies that an empty vector and a
-// duplicated target are both refused before token checks.
+// duplicated target are both refused even with a valid token.
 func Test_Validate_UpdateRealServerTargets(t *testing.T) {
 	target := func() *l3bpb.SetState {
 		return &l3bpb.SetState{
@@ -976,6 +977,8 @@ func Test_Validate_ListLimits(t *testing.T) {
 	require.ErrorContains(t, withParent.Validate(), "limit must be at most 1000")
 }
 
+// Test_Validate_ListVirtualServices_OptionalParent verifies that an optional
+// parent needs both identity fields when present and that the cursor is bounded.
 func Test_Validate_ListVirtualServices_OptionalParent(t *testing.T) {
 	request := &l3bpb.ListVirtualServicesRequest{Limit: 1000}
 	require.NoError(t, request.Validate())
@@ -991,8 +994,7 @@ func Test_Validate_ListVirtualServices_OptionalParent(t *testing.T) {
 	require.NoError(t, request.Validate())
 }
 
-// Test_Validate_IdentityWidth verifies the 256-byte bound of opaque
-// identities.
+// Test_Validate_IdentityWidth verifies that a 257-byte token is refused.
 func Test_Validate_IdentityWidth(t *testing.T) {
 	request := &l3bpb.DeleteServiceRequest{
 		Name:          "svc",

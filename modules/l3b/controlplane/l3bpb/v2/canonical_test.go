@@ -10,7 +10,9 @@ import (
 	"testing"
 )
 
-func Test_PolicyCanonicalContent(t *testing.T) {
+// Test_PolicyBinding_CanonicalContent verifies that host bits do not affect
+// encoding, but action order and a repeated source prefix do.
+func Test_PolicyBinding_CanonicalContent(t *testing.T) {
 	n := &commonpb.IPv4Network{Addr: &commonpb.IPv4Address{Addr: 0xc0000201}, Mask: &commonpb.IPv4Address{Addr: 0xffffff00}}
 	v := &commonpb.IPv6Network{Addr: &commonpb.IPv6Address{Hi: 1, Lo: 7}, Mask: &commonpb.IPv6Address{Hi: 0xffffffffffffffff, Lo: 0xffff000000000000}}
 	r := &aclpb.Rule{Counter: "c", Actions: []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}, {}}, Sources4: []*commonpb.IPv4Network{n}, Destinations4: []*commonpb.IPv4Network{n}, Sources6: []*commonpb.IPv6Network{v}, Destinations6: []*commonpb.IPv6Network{v}}
