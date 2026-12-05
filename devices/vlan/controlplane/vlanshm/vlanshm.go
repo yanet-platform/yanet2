@@ -1,8 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
-// Package vlanshm builds vlan devices in shared memory without cgo, as the
-// C vlan api does: a device header and the tag the device's output
-// writes.
+// Package vlanshm builds vlan devices in shared memory without cgo: a
+// device header and the tag the device's output writes.
 package vlanshm
 
 import (
@@ -20,8 +19,7 @@ import (
 const deviceType = "vlan"
 
 // NewDevice builds a vlan device in the agent's memory whose output tags
-// packets with the vlan, as cp_device_vlan_new does; vlan 0 leaves them
-// untagged.
+// packets with the vlan; vlan 0 leaves them untagged.
 //
 // A name its field cannot hold whole and a pipeline weighing past the
 // bound are refused before anything is allocated. A header that cannot be
@@ -45,8 +43,7 @@ func NewDevice(owner *agent.Agent, config cpconfig.DeviceConfig, vlan uint16) (*
 	return &device.CpDevice, nil
 }
 
-// FreeDevice frees a vlan device no generation holds, as
-// cp_device_vlan_free does.
+// FreeDevice frees a vlan device no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later
@@ -63,8 +60,7 @@ func FreeDevice(device *layout.CpDevice) error {
 }
 
 // Vlan returns the vlan of the vlan device of a name the generation
-// publishes, as cp_device_vlan_get_vlan reads it, and whether there is
-// one.
+// publishes, and whether there is one.
 func Vlan(gen *zone.Generation, name string) (uint16, bool) {
 	device := gen.LookupDevice(deviceType, name)
 	if device == nil {

@@ -19,6 +19,7 @@ var nativeKinds = []struct {
 	{cpconfig.ErrRepeated, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingObject, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingModule, cerrors.FailedPrecondition},
+	{cpconfig.ErrMissingFunction, cerrors.FailedPrecondition},
 	{cpconfig.ErrMissingPipeline, cerrors.FailedPrecondition},
 	{cpconfig.ErrTopologyDevice, cerrors.FailedPrecondition},
 	{cpconfig.ErrObjectLinked, cerrors.Busy},

@@ -2,7 +2,10 @@
 //! entries run over a hand-laid context, so that Miri executes the reads of
 //! the absolute pointers they follow. No module behaviour is tested here.
 
-use core::mem::{offset_of, size_of};
+use core::{
+    cell::Cell,
+    mem::{offset_of, size_of},
+};
 
 use yanet_shm::{rel::RelPtr, shm::ShmLayout};
 use yanet_sys::{
@@ -49,21 +52,14 @@ impl Module for Reach {
         CounterRef<'p>,
         CounterRef<'p, Traffic>,
         CounterRef<'p, Traffic>,
+        CounterRef<'p, Traffic>,
         TaggedCountersRef<'p, Traffic>,
         CounterRef<'p, [[Traffic; 2]; 2]>,
     );
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        let config = cx.config();
-        let (mut held, mut held_pair, mut held_tagged, by_id, pairs) = (
-            cx.prepared().0.bind(cx),
-            cx.prepared().1.bind(cx),
-            cx.prepared().2.bind(cx),
-            cx.prepared().3.bind(cx),
-            cx.prepared().4.bind(cx),
-        );
+        let (config, (mut held, mut held_pair, rebound_pair, mut held_tagged, by_id, pairs), cx) = cx.split();
         let copied_pair = held_pair;
-        let rebound_pair = cx.prepared().1.bind(cx);
         let copied_pairs = pairs;
         let present = config.device.resolve(cx).is_some();
         let _ = (cx.worker(), cx.now());
@@ -138,6 +134,7 @@ impl Module for Reach {
         let config = cx.config();
         (
             config.counter.resolve(cx),
+            config.pair.resolve(cx),
             config.pair.resolve(cx),
             config.tagged.resolve(cx),
             config.by_id.resolve(cx),
@@ -214,7 +211,14 @@ fn test_miri_reach_of_the_handler_and_commit_entries() {
     ectx.run(&mut packets);
 }
 
-/// Reads the attached worker values on every callback, including a later round.
+thread_local! {
+    /// The worker, round time and configuration the last callback of
+    /// [`WorkerValues`] on this thread read.
+    static SEEN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// Reads the attached worker values on every callback, including a later round,
+/// and records them.
 struct WorkerValues;
 
 impl Module for WorkerValues {
@@ -223,7 +227,7 @@ impl Module for WorkerValues {
     type Prepared<'p> = ();
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
-        assert_eq!(cx.worker() * 100 + cx.config(), cx.now());
+        SEEN.with(|seen| seen.set((cx.worker(), cx.now(), *cx.config())));
         batch.pass_all();
     }
 
@@ -232,13 +236,17 @@ impl Module for WorkerValues {
 
 #[test]
 fn test_worker_values_belong_to_each_callback() {
-    // SAFETY: the one word is the whole configuration. This module uses no
-    // storage, links, pool or routing generation.
-    let mut ectx = unsafe { Ectx::<WorkerValues>::new(&[7], |_, _, _| {}) };
     let mut packets = numbered(2);
     for worker in [1, 3] {
-        ectx.set_worker(worker);
-        ectx.set_time(worker * 100 + 7);
-        ectx.run(&mut packets);
+        // SAFETY: the one word is the whole configuration. This module uses
+        // no storage, links, pool or routing generation.
+        let mut ectx = unsafe { Ectx::<WorkerValues>::on_worker(worker, &[7], |_, _, _| {}) };
+        for now in [worker * 100, worker * 100 + 50] {
+            ectx.set_time(now);
+
+            ectx.run(&mut packets);
+
+            assert_eq!((worker, now, 7), SEEN.with(Cell::get));
+        }
     }
 }

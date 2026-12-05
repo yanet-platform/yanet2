@@ -19,9 +19,9 @@
 
 #include "common/test_assert.h"
 
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -78,15 +78,11 @@ race_write_once(struct list_race_state *state, unsigned iteration) {
 			dev_name, sizeof(dev_name), "race-dev-%s", state->name
 		);
 
-		struct cp_device_plain_config *cfg =
-			cp_device_plain_config_new(dev_name, 0, 0, &err);
-		if (cfg == NULL) {
-			fprintf(stderr, "device config new failed\n");
-			yanet_error_free(err);
-			return -1;
-		}
-		struct cp_device *dev = cp_device_plain_new(agent, cfg, &err);
-		cp_device_plain_config_free(cfg);
+		struct bare_device_config config = {
+			.type = "plain",
+			.name = dev_name,
+		};
+		struct cp_device *dev = bare_device_new(agent, &config, &err);
 		if (dev == NULL) {
 			fprintf(stderr, "device new failed\n");
 			yanet_error_free(err);

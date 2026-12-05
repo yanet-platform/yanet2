@@ -55,6 +55,23 @@ func FiniObject(object *layout.CpObject) {
 	shmalloc.ContextFini(&object.Entity.MemoryContext)
 }
 
+// FiniObjects frees what the headers of several objects of one agent hold,
+// as FiniObject does for each, in time linear in them and the agent's other
+// children.
+//
+// A typed free of many objects runs it once every body is freed, after
+// reading the agent, and before any block is returned to the agent.
+func FiniObjects(objects []*layout.CpObject) {
+	contexts := make([]*layout.MemoryContext, len(objects))
+	for idx, object := range objects {
+		teardown.FiniCounterRegistry(&object.LinkCounterRegistry)
+		teardown.FiniCounterRegistry(&object.CounterRegistry)
+		object.Entity.Agent.Set(nil)
+		contexts[idx] = &object.Entity.MemoryContext
+	}
+	shmalloc.ContextFiniMany(contexts)
+}
+
 // CheckObjectNames refuses an object type or name its field cannot hold
 // whole.
 //
@@ -108,22 +125,97 @@ func LinkObject(module *layout.CpModule, objectType, name string) (uint64, error
 			return uint64(idx), nil
 		}
 	}
+	index := module.ObjectCount
+	if err := appendLinks(module, objectType, []string{name}); err != nil {
+		return 0, err
+	}
+	return index, nil
+}
+
+// LinkObjects returns the index of the object of a type and each name
+// among those the module links, as LinkObject does for each name in order,
+// in time linear in the names and the module's links.
+//
+// A name linked before, or named twice, returns its first index, and the
+// others are appended in their order. A type or name its field cannot hold
+// whole, or a batch the agent has no memory for, is refused before the
+// module is touched.
+func LinkObjects(module *layout.CpModule, objectType string, names []string) ([]uint64, error) {
+	if err := checkNames("linked object", nameField{"type", objectType, len(layout.CpModuleObject{}.Type)}); err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if err := checkNames("linked object", nameField{"name", name, len(layout.CpModuleObject{}.Name)}); err != nil {
+			return nil, err
+		}
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	// Each distinct name has a slot holding its first index, so the scan of
+	// the module's links only looks names up and makes no strings.
+	const unlinked = ^uint64(0)
+	slots := make(map[string]int, len(names))
+	first := make([]uint64, 0, len(names))
+	for _, name := range names {
+		if _, ok := slots[name]; !ok {
+			slots[name] = len(first)
+			first = append(first, unlinked)
+		}
+	}
+	links := registry.Slice(module.Objects.Get(), module.ObjectCount)
+	for idx := range links {
+		if !shm.Equal(links[idx].Type[:], objectType) {
+			continue
+		}
+		if slot, ok := slots[string(shm.Bytes(links[idx].Name[:]))]; ok && first[slot] == unlinked {
+			first[slot] = uint64(idx)
+		}
+	}
+
+	indexes := make([]uint64, len(names))
+	var added []string
+	for idx, name := range names {
+		slot := slots[name]
+		if first[slot] == unlinked {
+			first[slot] = module.ObjectCount + uint64(len(added))
+			added = append(added, name)
+		}
+		indexes[idx] = first[slot]
+	}
+	if err := appendLinks(module, objectType, added); err != nil {
+		return nil, err
+	}
+	return indexes, nil
+}
+
+// appendLinks appends a link to the object of a type and each name, in one
+// allocation, keeping the module's links as they were when the agent has
+// no memory for them.
+func appendLinks(module *layout.CpModule, objectType string, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	links := registry.Slice(module.Objects.Get(), module.ObjectCount)
 	context := &module.Entity.MemoryContext
-	grown, ok := shmalloc.AllocArray[layout.CpModuleObject](context, module.ObjectCount+1)
+	grown, ok := shmalloc.AllocArray[layout.CpModuleObject](context, module.ObjectCount+uint64(len(names)))
 	if !ok {
-		return 0, fmt.Errorf(
+		return fmt.Errorf(
 			"grow objects of module %s:%s: %w",
 			shm.String(module.Type[:]), shm.String(module.Name[:]), errAgentMemory,
 		)
 	}
 	copy(grown, links)
 	shmalloc.FreeArray(context, links)
-	index := module.ObjectCount
-	shm.CopyString(grown[index].Type[:], objectType)
-	shm.CopyString(grown[index].Name[:], name)
+	for idx, name := range names {
+		link := &grown[len(links)+idx]
+		shm.CopyString(link.Type[:], objectType)
+		shm.CopyString(link.Name[:], name)
+	}
 	module.Objects.Set(&grown[0])
-	module.ObjectCount++
-	return index, nil
+	module.ObjectCount += uint64(len(names))
+	return nil
 }
 
 // UpdateObjects publishes a generation in which the objects replace those

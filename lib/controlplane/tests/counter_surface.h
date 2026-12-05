@@ -5,10 +5,10 @@
 #include "api/agent.h"
 
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_pipeline.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
 
@@ -70,28 +70,37 @@ install_device(
 	size_t pipeline_count
 ) {
 	yanet_error *err = NULL;
-	struct cp_device_plain_config *cfg = cp_device_plain_config_new(
-		device_name, pipeline_count, 0, &err
+	char(*names)[CP_PIPELINE_NAME_LEN] =
+		calloc(pipeline_count, sizeof(*names));
+	struct bare_device_pipeline *pipelines =
+		calloc(pipeline_count, sizeof(*pipelines));
+	TEST_ASSERT(
+		names != NULL && pipelines != NULL,
+		"failed to allocate the device's pipelines"
 	);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"device config new failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-
-	char name[CP_PIPELINE_NAME_LEN];
 	for (size_t idx = 0; idx < pipeline_count; ++idx) {
-		snprintf(name, sizeof(name), "%s-%zu", pipeline_prefix, idx);
-		int rc = cp_device_plain_config_set_input_pipeline(
-			cfg, idx, name, 1
+		snprintf(
+			names[idx],
+			sizeof(names[idx]),
+			"%s-%zu",
+			pipeline_prefix,
+			idx
 		);
-		TEST_ASSERT_EQUAL(
-			rc, 0, "set_input_pipeline failed at index %zu", idx
-		);
+		pipelines[idx] = (struct bare_device_pipeline){
+			.name = names[idx],
+			.weight = 1,
+		};
 	}
 
-	struct cp_device *dev = cp_device_plain_new(agent, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = device_name,
+		.input_pipelines = pipelines,
+		.input_count = pipeline_count,
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, &err);
+	free(pipelines);
+	free(names);
 	TEST_ASSERT_NOT_NULL(
 		dev,
 		"device new failed: %s",
@@ -111,7 +120,7 @@ install_device(
 	// which reclaims the arena wholesale.
 	yanet_error *free_err = NULL;
 	TEST_ASSERT(
-		cp_device_plain_free(dev, &free_err) == -1 && errno == EAGAIN,
+		bare_device_free(dev, &free_err) == -1 && errno == EAGAIN,
 		"freeing a generation-referenced device must fail with EAGAIN"
 	);
 	yanet_error_free(free_err);

@@ -1,0 +1,243 @@
+# Shared-memory views from compiler DWARF
+
+`shmgen` compiles ELF/DWARF layouts into Go views and layout checks.
+C remains the default input language. `-language rust` selects the Rust
+frontend at the command boundary.
+
+## Compiler stages
+
+```text
+ELF / DWARF -> C frontend    -> storage type graph -> Go emitter -> views + checks
+           -> Rust frontend ->
+```
+
+- `c.go` resolves C declarations and typedefs, reconciles compilation units,
+  and applies pointer annotations, bit-fields, flexible arrays and external
+  views before lowering.
+- `rust.go` resolves qualified identities and generic arguments, reconciles
+  definitions, and lowers SDK relative pointers, atomics and tagged enums.
+- `types.go` defines the storage graph: scalar types, arrays, local and
+  relative pointers, atomic integers, records, opaque storage, enumerations
+  and tagged unions. Sizes, alignment, field offsets and variants belong to
+  these types. The model has no DWARF dependency or source-language flag.
+- `go.go` names declarations, lays out Go fields and padding, emits variant
+  and flexible-array accessors, and generates layout assertions. It consumes
+  only the type graph. It does not interpret DWARF or dispatch on C/Rust.
+
+Source validation happens before lossy storage lowering. C typedef identity,
+qualifiers and enum forward declarations still participate in cross-unit
+checks even when their storage representation becomes a scalar. C atomic
+qualifiers retain the existing plain-view API, while Rust atomics lower to
+explicit atomic-integer nodes. The emitter handles that storage distinction
+without consulting the source language.
+
+## Rust layout target
+
+A module owns a small executable that retains its configuration roots:
+
+```rust
+use core::{hint::black_box, ptr};
+use my_module::{Config, Mailbox, MyModule, NO_SLOT, Runtime};
+use yanet_sdk::{Module, ShmLayout};
+
+#[derive(ShmLayout)]
+#[repr(C)]
+struct ShmRoots {
+    config: Config,
+    runtime: Runtime,
+    mailbox: Mailbox,
+}
+
+#[repr(C)]
+pub struct Constants {
+    module_type: &'static str,
+    no_slot: u32,
+}
+
+pub static CONSTANTS: Constants = Constants {
+    module_type: <MyModule as Module>::NAME,
+    no_slot: NO_SLOT,
+};
+
+fn main() {
+    black_box((ptr::null::<ShmRoots>(), &CONSTANTS));
+}
+```
+
+Keep the roots in **one structure**, retained by one `black_box` with the
+constants. Separate identical generic functions can lose roots during
+optimization. The roots that live in shared memory are the fields of one
+`ShmLayout` structure: DWARF records no trait, so the derive is what
+refuses a type that never lives in shared memory before it gets a view.
+Generation fails if a requested root is absent; this must remain a build
+check when the compiler changes.
+
+Build the layout target with the plugin's Rust toolchain, target, profile,
+features and cfg, with full debuginfo and no stripping for the layout
+crate alone: its DWARF holds every type the roots reach, and its
+dependencies stay the plugin's, so no other crate is rebuilt. For a Cargo
+profile named `plugin`:
+
+```sh
+cargo rustc --locked --profile plugin --target aarch64-unknown-linux-gnu \
+    -p module-layout --bin module-layout -- -C debuginfo=2 -C strip=none
+
+shmgen -language rust \
+    -binary target/aarch64-unknown-linux-gnu/plugin/module-layout \
+    -package view -import example.com/module/controlplane/internal/view \
+    -out controlplane/internal/view/layout_arm64.go \
+    -test controlplane/internal/view/layout_arm64_test.go \
+    -constants module_layout::CONSTANTS \
+    my_module::Config=Config my_module::Runtime=Runtime \
+    my_module::Mailbox=Mailbox
+```
+
+The generator runs on the build host and does not execute the target ELF.
+The shipping plugin needs no new exports, runtime calls or debuginfo.
+The layout target imports the real types, including their private fields;
+it reproduces none of their member lists.
+
+## Plugin-only features
+
+When the module's production feature enables a `no_std` panic handler,
+retain the roots in a separate `cdylib` layout target built with that same
+feature and profile. A `std` executable cannot link that panic handler.
+The layout plugin can use the normal module export macro and this anchor:
+
+```rust
+#[unsafe(no_mangle)]
+pub extern "C" fn module_layout_roots() -> *const ShmRoots {
+    core::hint::black_box(&CONSTANTS);
+    core::hint::black_box(core::ptr::null())
+}
+```
+
+This target is a build input, not a shipping plugin. Read its ELF directly
+with `-binary`. No execution or C++ compiler is needed for generation.
+SDK modules still need their normal C build for bindgen and the C shim.
+
+The SDK's containers carry their element types into Go, so a root's
+`PerWorkerSlice<Bucket>` gives `Bucket` a view even though the field
+stores only a table of offsets. The roots structure can hold the module
+allocation, the object allocations and any other type a control plane
+writes as fields.
+
+Rust types that mirror C structures (the SDK's `Lpm`, classifier attributes
+and tables, `Opaque<cp_object>` headers) take the C views another package
+declares, through `-extern PACKAGE:RUST_PATH=GoName,...`. A full type name
+(`yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>`) is matched
+before a path without generic arguments (`yanet_sys::common::lpm::Lpm`),
+which stands for every instance. A Rust type takes no Go name from its
+path, so each needs one. The views pin each external view's size to the
+DWARF size at compile time, so a view of another size never builds; Rust
+asserts its mirrors against bindgen on its side. Sizes and body offsets are
+generated for the complete allocations.
+
+## Out-of-tree example
+
+[testdata/out-of-tree](testdata/out-of-tree) is an independent Cargo
+workspace. Its dependency on `yanet-shm` is a path into this repository;
+an external module points that dependency at its own SDK checkout.
+The example's types derive nothing from the SDK, so its layout target
+retains its roots in a plain tuple, without the `ShmLayout` check.
+
+shmgen's tests check it on the build host's architecture
+(`Test_Rust_OutOfTreeExample`), which CI runs on amd64 and arm64. To check
+both architectures from an amd64 host, from the repository root:
+
+```sh
+sh controlplane/native/cmd/shmgen/testdata/out-of-tree/check.sh amd64
+sh controlplane/native/cmd/shmgen/testdata/out-of-tree/check.sh arm64
+```
+
+The scripts use Rust 1.100.0, optimization and thin LTO. The ARM check needs
+the Rust arm64 target, `aarch64-linux-gnu-gcc`, `qemu-aarch64` and the sysroot
+at `/usr/aarch64-linux-gnu`. Both runs compile the generated Go code, run
+its DWARF size/offset checks, and build a graph with an atomic counter,
+relative slice and tagged enum. They also compare independent Rust
+`size_of`, `align_of` and `offset_of` results. Generated files are ignored.
+The example's Go buffer illustrates construction; a real CP uses its
+shared-memory allocator and publication protocol.
+
+No external module registry is needed in the generator. Roots are fully
+qualified DWARF names, with optional exported Go aliases after `=`.
+Every other type is named by the last segment of its path and the names
+of its generic arguments: `yanet_sys::classify::tree::Join<A, B>` is
+`JoinAB`, `Lpm<4>` is `Lpm4`, `Counter<[Traffic; 2]>` is
+`Counter2Traffic`. Types that would take one name take more segments of
+their paths (`first::Same` and `second::Same` are `FirstSame` and
+`SecondSame`), and a hash of their identity once their whole paths are
+taken, so a name changes only when it, or the name of one of its
+arguments, would be taken by another type.
+
+## Rust storage rules
+
+- Sizes, field offsets, array lengths, discriminants and allocation
+  alignment come from DWARF. All definitions of a reached structure must
+  agree, including alignment.
+- Each emitted structure has `NameSize` and `NameAlign` constants. Go can
+  align a view to at most eight bytes. Allocate using **`NameAlign`**, not
+  `unsafe.Alignof`, and use the view in place. DWARF alignment can be 64 or
+  128 bytes even though the Go type's alignment is eight.
+- Private members are exported in the Go view. Zero-sized members,
+  including phantom markers, have no Go field; their containing type's
+  size and allocation alignment are retained.
+- `UnsafeCell<T>` is transparent after checking its storage. Rust integer
+  atomics of four or eight bytes, in the `core::sync::atomic::Atomic<T>`
+  form the supported toolchains give them, become `sync/atomic` fields.
+  Subword atomics fail generation because a larger Go atomic would overwrite
+  neighboring storage, and so does any other `core::sync::atomic` type.
+- SDK `yanet_shm::rel::RelPtr<T>` becomes `shm.Ptr[T]` after checking its
+  representation and resolving its DWARF template argument. The SDK's
+  containers become the `shm` package's generic containers of their
+  element, each once its words are checked against the container's
+  layout: `ShmBox<T>` is `shm.Box[T]`, `ShmSlice<T>` `shm.Slice[T]`,
+  `PerWorker<T>` `shm.PerWorker[T]` and `PerWorkerSlice<T>`
+  `shm.PerWorkerSlice[T]`, the element from the DWARF template argument.
+  Other SDK types are ordinary concrete structures from DWARF. Raw Rust
+  pointers become opaque `shm.Local` words; they are not inferred to be
+  relative pointers.
+- Fieldless enum roots emit typed Go constants. An enum can also be named
+  through `-constants qualified::Enum=Name`; without a representation a
+  one-value enum has no tag and fails generation, and an enum wider than
+  eight bytes fails too, having no Go integer type.
+- A module's constants come from one static of a `#[repr(C)]` structure in
+  the layout target, named through `-constants qualified::STATIC`. Each
+  field becomes a Go constant of its name: an integer of its width and
+  signedness, or a `&'static str` as a `string`. shmgen reads the values
+  from the binary's data, following the relocation of each string's
+  pointer, and refuses a field of another type. The static must be
+  located by its address (`DW_OP_addr`, as DWARF 4 writes it); a DWARF 5
+  address index fails generation:
+
+  ```rust
+  #[repr(C)]
+  pub struct Constants {
+      module_type: &'static str,
+      no_slot: u32,
+  }
+
+  pub static CONSTANTS: Constants = Constants {
+      module_type: <MyModule as Module>::NAME,
+      no_slot: NO_SLOT,
+  };
+  ```
+
+  Retain the static with the roots, as the layout target above does.
+- Explicit tagged enums expose `Tag`, raw `Payload`, per-variant tag
+  constants and `AsVariant` accessors. Set the tag before obtaining the
+  payload view. Accessors return nil for an inactive variant. A variant's
+  view spans the whole enum, its tag included, so write its fields: an
+  assignment of a whole variant value also writes the tag's bytes. The
+  caller owns synchronization and publication.
+- Niche/default enum variants are rejected. Rust unions retain raw storage;
+  interpreting their active member remains the caller's responsibility.
+  Packed fields use the existing raw-byte representation.
+
+The Rust SDK describes no layout of its own: its types are what the
+compiler made of them, and the SDK fixture's views
+(`bindings/rust/yanet-sdk-fixture-layout`) are generated this way. The
+generated views are concrete, apart from the SDK's relative pointer and
+containers, which the `shm` package mirrors. No source-language-independent
+reader can infer a custom pointer or ownership protocol from offsets alone;
+new SDK representations require an explicit, validated mapping.

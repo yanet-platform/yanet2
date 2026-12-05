@@ -300,9 +300,7 @@ macro_rules! classifiers {
         // mirror of those, so every pattern is valid; once the configuration
         // is published C rewrites only the memory contexts the LPMs embed,
         // which are opaque. Dropping is a no-op.
-        unsafe impl ShmLayout for $name {
-            c_layout!(stringify!($raw));
-        }
+        unsafe impl ShmLayout for $name {}
     )*};
 }
 

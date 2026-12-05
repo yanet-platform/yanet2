@@ -4,17 +4,19 @@ package zone_test
 
 import (
 	"fmt"
+	"math"
 	"sync/atomic"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -453,12 +455,11 @@ func Test_Generation_PinnedReadKeepsReplacedConfigurations(t *testing.T) {
 			},
 			read: func(t *testing.T, generation *zone.Generation) []string {
 				var pair []string
-				for _, name := range snapshotPair {
-					pipeline := registry.LookupPipeline(&generation.Gen.PipelineRegistry, name)
-					require.NotNil(t, pipeline, "pipeline %q", name)
-					functions := pipeline.Functions(int(pipeline.Length))
-					require.Len(t, functions, 1)
-					pair = append(pair, name+":"+shm.String(functions[0].Name[:]))
+				for _, pipeline := range generation.Pipelines() {
+					if pipeline.Name == snapshotPair[0] || pipeline.Name == snapshotPair[1] {
+						require.Len(t, pipeline.Functions, 1)
+						pair = append(pair, pipeline.Name+":"+pipeline.Functions[0])
+					}
 				}
 				return pair
 			},
@@ -492,4 +493,273 @@ func Test_Generation_PinnedReadKeepsReplacedConfigurations(t *testing.T) {
 			}
 		})
 	}
+}
+
+// publishedPipelines copies the current pipeline registry under a pin.
+func publishedPipelines(t *testing.T, instance *zone.Instance) []zone.Pipeline {
+	t.Helper()
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	return generation.Pipelines()
+}
+
+// Test_Generation_Pipelines_RegistryOrderAndIdleEntries verifies that listing
+// preserves registry and function order, including disconnected references.
+//
+// Deleted slots disappear and show their reused positions after recreation.
+func Test_Generation_Pipelines_RegistryOrderAndIdleEntries(t *testing.T) {
+	memory := newPublished(t)
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "gone"},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "gone", Functions: []string{}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance, "gone", memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "recreated", Functions: []string{"other"}},
+	}, memory.Deliver()))
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"missing", "drop"}},
+		{Name: "recreated", Functions: []string{"other"}},
+		{Name: "last", Functions: []string{"drop", "drop"}},
+	}, publishedPipelines(t, memory.Instance))
+}
+
+// Test_Generation_Pipelines_CopySurvivesRelease verifies that copied names
+// and function lists stay independent after replacement, deletion and release.
+func Test_Generation_Pipelines_CopySurvivesRelease(t *testing.T) {
+	memory := newPublished(t)
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"old", "drop"}},
+	}, memory.Deliver()))
+	generation, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	copied := generation.Pipelines()
+	require.NoError(t, cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{
+		{Name: "idle", Functions: []string{"new"}},
+	}, memory.Deliver()))
+	require.NoError(t, cpconfig.DeletePipeline(memory.Instance, "idle", memory.Deliver()))
+	require.Equal(t, copied, generation.Pipelines())
+	generation.Release()
+	require.Nil(t, generation.Pipelines())
+	require.Equal(t, []zone.Pipeline{
+		{Name: "drop", Functions: []string{"drop"}},
+		{Name: "dummy", Functions: []string{}},
+		{Name: "idle", Functions: []string{"old", "drop"}},
+	}, copied)
+	copied[0].Functions[0] = "caller-change"
+	require.Equal(t, "drop", publishedPipelines(t, memory.Instance)[0].Functions[0])
+}
+
+// Test_Generation_Pipelines_EmptyRegistry verifies that empty and absent
+// generations enumerate no pipelines.
+func Test_Generation_Pipelines_EmptyRegistry(t *testing.T) {
+	memory := newGenerationDataplane(t)
+	require.Empty(t, publishedPipelines(t, memory.Instance()))
+	generation := &zone.Generation{}
+	require.Nil(t, generation.Pipelines())
+}
+
+// agentMemoryNamed returns the detailed snapshots of the named agent.
+func agentMemoryNamed(t *testing.T, instance *zone.Instance, name string) zone.AgentMemory {
+	t.Helper()
+	for _, entry := range instance.AgentMemory() {
+		if entry.Name == name {
+			return entry
+		}
+	}
+	t.Fatalf("agent %q missing", name)
+	return zone.AgentMemory{}
+}
+
+// requireAllocatorSnapshot checks the complete class range and free totals.
+func requireAllocatorSnapshot(t *testing.T, stats zone.AllocatorStats) {
+	t.Helper()
+	require.Len(t, stats.Pools, shmalloc.PoolCount)
+	var total, largest uint64
+	for idx, pool := range stats.Pools {
+		require.Equal(t, uint64(8)<<idx, pool.BlockSizeBytes)
+		total += pool.FreeBlocks * pool.BlockSizeBytes
+		if pool.FreeBlocks != 0 {
+			largest = pool.BlockSizeBytes
+		}
+	}
+	require.Equal(t, total, stats.FreeBytes)
+	require.Equal(t, largest, stats.LargestFreeBlockBytes)
+}
+
+// Test_Instance_MemoryTopologyOwned verifies that nested and removed contexts
+// preserve DFS order and counters, including an agent backed by the zone.
+func Test_Instance_MemoryTopologyOwned(t *testing.T) {
+	for _, tc := range []string{"agent allocator", "system agent allocator"} {
+		t.Run(tc, func(t *testing.T) {
+			memory := newPublished(t)
+			owner := memory.Owner
+			if tc == "system agent allocator" {
+				var err error
+				owner, err = agent.Attach(memory.Instance, "system", uint64(agentLimit))
+				require.NoError(t, err)
+				shmalloc.ContextInitFrom(&owner.Agent.MemoryContext, &memory.Instance.Cp.MemoryContext, "system")
+				defer func() {
+					shmalloc.ContextFini(&owner.Agent.MemoryContext)
+					shmalloc.ContextInit(&owner.Agent.MemoryContext, "system", &owner.Agent.BlockAllocator)
+				}()
+			}
+			root := &owner.Agent.MemoryContext
+			contexts, ok := shmalloc.AllocArray[layout.MemoryContext](root, 4)
+			require.True(t, ok)
+			defer shmalloc.FreeArray(root, contexts)
+			shmalloc.ContextInitFrom(&contexts[0], root, "inspect-branch")
+			shmalloc.ContextInitFrom(&contexts[1], &contexts[0], "older")
+			shmalloc.ContextInitFrom(&contexts[2], &contexts[0], "newer")
+			shmalloc.ContextInitFrom(&contexts[3], &contexts[0], "removed")
+			defer shmalloc.ContextFiniMany([]*layout.MemoryContext{&contexts[0], &contexts[1], &contexts[2]})
+			shmalloc.ContextFini(&contexts[3])
+			block := shmalloc.ContextAlloc(&contexts[2], 33)
+			require.NotNil(t, block)
+			shmalloc.ContextFree(&contexts[2], block, 33)
+
+			snapshot := agentMemoryNamed(t, memory.Instance, shm.String(root.Name[:])).Instances[0]
+			require.GreaterOrEqual(t, len(snapshot.MemoryTree), 4)
+			require.Equal(t, uint32(math.MaxUint32), snapshot.MemoryTree[0].ParentIdx)
+			expected := []zone.MemoryNode{
+				{Name: "inspect-branch", ParentIdx: 0},
+				{Name: "newer", ParentIdx: 1, BAllocCount: 1, BFreeCount: 1, BAllocSize: 33, BFreeSize: 33},
+				{Name: "older", ParentIdx: 1},
+			}
+			require.Equal(t, expected, snapshot.MemoryTree[1:4])
+			requireAllocatorSnapshot(t, snapshot.Allocator)
+			require.Equal(t, snapshot.Allocator.FreeBytes, snapshot.FreeBytes)
+			require.Equal(t, uint64(shmalloc.FreeSize(&owner.Agent.BlockAllocator)), snapshot.FreeBytes)
+			if tc == "system agent allocator" {
+				require.Equal(t, uint64(agentLimit), snapshot.FreeBytes, "system tree uses the zone while its own arena stays untouched")
+				zoneMemory := memory.Instance.CPMemory()
+				require.Equal(t, "cp", zoneMemory.MemoryTree[0].Name)
+				require.Equal(t, uint32(math.MaxUint32), zoneMemory.MemoryTree[0].ParentIdx)
+				require.Equal(t, "system", zoneMemory.MemoryTree[1].Name)
+				require.Equal(t, uint32(0), zoneMemory.MemoryTree[1].ParentIdx)
+				require.Equal(t, memory.Instance.CPAllocatorStats().FreeBytes, zoneMemory.FreeBytes)
+			}
+			shmalloc.ContextFini(&contexts[2])
+			require.Equal(t, "newer", snapshot.MemoryTree[2].Name, "copied name survives removal")
+			require.Equal(t, uint64(33), snapshot.MemoryTree[2].BAllocSize)
+			snapshot.MemoryTree[1].Name = "caller-change"
+			require.Equal(t, "inspect-branch", agentMemoryNamed(t, memory.Instance, shm.String(root.Name[:])).Instances[0].MemoryTree[1].Name)
+			requireAllocatorSnapshot(t, memory.Instance.CPAllocatorStats())
+		})
+	}
+}
+
+// Test_Instance_AgentMemoryRetainedAttachments verifies that inspection keeps
+// restarted attachments ordered and distinct, even when the old one is unused
+// and the configuration lock is held.
+func Test_Instance_AgentMemoryRetainedAttachments(t *testing.T) {
+	memory := newPublished(t)
+	before := agentMemoryNamed(t, memory.Instance, "native-demo").Instances[0]
+	latest, err := agent.Attach(memory.Instance, "native-demo", uint64(2*agentLimit))
+	require.NoError(t, err)
+	loaded := atomic.SwapUint64(&memory.Owner.Agent.LoadedEntityCount, 0)
+	defer atomic.StoreUint64(&memory.Owner.Agent.LoadedEntityCount, loaded)
+	lock := shm.LockPid(&memory.Instance.Cp.ConfigLock, latest.Agent.Pid)
+	defer lock.Unlock()
+	snapshot := agentMemoryNamed(t, memory.Instance, "native-demo")
+	require.Len(t, snapshot.Instances, 2)
+	require.Equal(t, before, snapshot.Instances[1])
+	require.Equal(t, latest.Agent.Gen, snapshot.Instances[0].Generation)
+	require.NotEqual(t, before.Generation, snapshot.Instances[0].Generation)
+	require.Equal(t, uint64(2*agentLimit), snapshot.Instances[0].MemoryLimit)
+	require.Equal(t, uint64(2*agentLimit), snapshot.Instances[0].FreeBytes)
+	require.Len(t, snapshot.Instances[0].MemoryTree, 1)
+	for range 3 {
+		require.Equal(t, snapshot, agentMemoryNamed(t, memory.Instance, "native-demo"))
+	}
+}
+
+// Test_Instance_MemoryConcurrentEdits verifies that tree churn and publication
+// yield owned, bounded snapshots with valid parent indices and capacity totals.
+func Test_Instance_MemoryConcurrentEdits(t *testing.T) {
+	memory := newPublished(t)
+	system, err := agent.Attach(memory.Instance, "system", uint64(agentLimit))
+	require.NoError(t, err)
+	shmalloc.ContextInitFrom(&system.Agent.MemoryContext, &memory.Instance.Cp.MemoryContext, "system")
+	defer func() {
+		shmalloc.ContextFini(&system.Agent.MemoryContext)
+		shmalloc.ContextInit(&system.Agent.MemoryContext, "system", &system.Agent.BlockAllocator)
+	}()
+	var race readRace
+	race.Run(t, 2, func() error {
+		snapshots := memory.Instance.AgentMemory()
+		if len(snapshots) != 2 {
+			return fmt.Errorf("expected two agents, got %d", len(snapshots))
+		}
+		trees := [][]zone.MemoryNode{memory.Instance.CPMemory().MemoryTree}
+		for _, snapshot := range snapshots {
+			if len(snapshot.Instances) != 1 {
+				return fmt.Errorf("agent %q has %d attachments", snapshot.Name, len(snapshot.Instances))
+			}
+			attachment := snapshot.Instances[0]
+			if attachment.FreeBytes != attachment.Allocator.FreeBytes {
+				return fmt.Errorf("agent %q has inconsistent free capacity", snapshot.Name)
+			}
+			var free uint64
+			for _, pool := range attachment.Allocator.Pools {
+				free += pool.FreeBlocks * pool.BlockSizeBytes
+			}
+			if free != attachment.FreeBytes {
+				return fmt.Errorf("agent %q has inconsistent allocator classes", snapshot.Name)
+			}
+			trees = append(trees, attachment.MemoryTree)
+		}
+		for _, nodes := range trees {
+			if len(nodes) == 0 || nodes[0].ParentIdx != math.MaxUint32 {
+				return fmt.Errorf("memory tree has no valid root")
+			}
+			for idx, node := range nodes[1:] {
+				if node.ParentIdx >= uint32(idx+1) {
+					return fmt.Errorf("memory node %d has invalid parent %d", idx+1, node.ParentIdx)
+				}
+			}
+		}
+		return nil
+	}, func(group *errgroup.Group) {
+		group.Go(func() error {
+			for range 100 {
+				for _, root := range []*layout.MemoryContext{&memory.Owner.Agent.MemoryContext, &system.Agent.MemoryContext} {
+					child := shmalloc.AllocNode[layout.MemoryContext](root, 0)
+					if child == nil {
+						return fmt.Errorf("allocate child context")
+					}
+					shmalloc.ContextInitFrom(child, root, "transient")
+					block := shmalloc.ContextAlloc(child, 33)
+					if block == nil {
+						return fmt.Errorf("allocate context payload")
+					}
+					shmalloc.ContextFree(child, block, 33)
+					shmalloc.ContextFini(child)
+					shmalloc.FreeNode(root, child, 0)
+				}
+				if err := cpconfig.UpdatePipelines(memory.Instance, []cpconfig.PipelineConfig{{Name: "churn"}}, memory.Deliver()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
 }

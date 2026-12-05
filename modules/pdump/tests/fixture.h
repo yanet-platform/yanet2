@@ -82,7 +82,7 @@ pdump_test_gen_worker_ectx(struct pdump_test_gen *gen, uint64_t worker_idx);
 // Registry device the fixture's single placement executes on.
 #define PDUMP_TEST_FIXTURE_DEVICE_ID 9
 
-// One pdump capture harness: a fresh agent, a ring object, and a
+// One pdump capture harness: a fresh agent, a stand-in ring object, and a
 // hand-linked module_ectx resolving to it.
 //
 // Stands in for what the control plane and the ectx build normally wire up
@@ -124,7 +124,7 @@ struct pdump_test_fixture_params {
 
 // Build a fixture and commit it once, as publishing a generation does.
 //
-// It attaches the agent, creates the ring object and wires the module
+// It attaches the agent, builds the stand-in ring and wires the module
 // config to the ring and the filter. Returns TEST_SUCCESS or TEST_FAILED;
 // either way the caller must call pdump_test_fixture_destroy exactly once.
 int

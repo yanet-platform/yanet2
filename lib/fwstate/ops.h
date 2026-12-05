@@ -10,7 +10,7 @@
 #include "types.h"
 
 // Install fwstate's fwmap callbacks into the statemap registry; idempotent,
-// and run by every fwstate table creation path (see registry.c).
+// and run by the registry's constructor at startup (see registry.c).
 void
 fwstate_fwmap_registry_ensure(void);
 

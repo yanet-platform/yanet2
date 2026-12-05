@@ -181,13 +181,13 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewInspect(cfg.Gateway.InstanceID.Unwrap(), shm, instance),
+			builtin.NewInspect(instance),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewPipeline(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithPipelineLog(log)),
+			builtin.NewPipeline(instance, builtin.WithPipelineLog(log)),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewFunction(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithFunctionLog(log)),
+			builtin.NewFunction(instance, builtin.WithFunctionLog(log)),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewCounters(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithCountersLog(log)),
@@ -196,7 +196,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			builtin.NewDevice(instance, cfg.MemoryPath, deviceOwners),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewMemory(cfg.Gateway.InstanceID.Unwrap(), shm),
+			builtin.NewMemory(instance),
 		),
 		gateway.WithLog(log),
 		gateway.WithAtomicLogLevel(opts.LogLevel),

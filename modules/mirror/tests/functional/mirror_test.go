@@ -617,13 +617,12 @@ func TestMirror_MinAction(t *testing.T) {
 	dataplaneut.RequireModuleCounter(t, h, path, "ip4lose", 0, 0)
 }
 
-// TestMirror_EmptyRound verifies that a force-poll round with no packets at
-// all passes through mirror_handle_packets harmlessly.
+// TestMirror_EmptyRound verifies that an empty-front round with no packets
+// passes through the mirror handler harmlessly.
 //
-// The empty round models a force-poll tick with no traffic: the worker
-// invokes mirror_handle_packets even though the input front is empty. This
-// cannot observe any sanitizer diagnostic on its own, so it only checks that
-// the round completes cleanly and leaves the module's state untouched.
+// The first round after configuration apply invokes the handler with an
+// empty input front. This cannot observe a sanitizer diagnostic on its own,
+// so it checks that the round completes cleanly and leaves counters zero.
 func TestMirror_EmptyRound(t *testing.T) {
 	rule := mirrorshm.MirrorRule{
 		Target:  "port0",

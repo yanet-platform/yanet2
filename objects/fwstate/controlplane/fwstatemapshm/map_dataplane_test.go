@@ -92,6 +92,35 @@ func Test_Map_Free_ReplacedMap(t *testing.T) {
 	require.NoError(t, cpconfig.DeleteObject(dataplane.Instance(), "fwstate_map_v4", "state", dataplane.deliver()))
 }
 
+// Test_Map_Free_EachKindFreesOnlyItself verifies that a v4 and a v6 map
+// one agent published together are each refused while published, and once
+// deleted each free gives back its own memory alone.
+func Test_Map_Free_EachKindFreesOnlyItself(t *testing.T) {
+	dataplane := newMapDataplane(t)
+	allocator := &dataplane.owner.Agent.BlockAllocator
+	free := shmalloc.FreeSize(allocator)
+	v4Map, err := fwstatemapshm.NewMap(dataplane.owner, "m0", fwstatemapshm.KindV4, smallConfig(2))
+	require.NoError(t, err)
+	v6Map, err := fwstatemapshm.NewMap(dataplane.owner, "m1", fwstatemapshm.KindV6, smallConfig(2))
+	require.NoError(t, err)
+	dataplane.publish(t, v4Map, v6Map)
+	built := shmalloc.FreeSize(allocator)
+
+	require.ErrorIs(t, v4Map.Free(), cpconfig.ErrStillReferenced)
+	require.ErrorIs(t, v6Map.Free(), cpconfig.ErrStillReferenced)
+	require.Equal(t, built, shmalloc.FreeSize(allocator), "a refused free keeps the map's memory")
+
+	require.NoError(t, cpconfig.DeleteObject(dataplane.Instance(), "fwstate_map_v4", "m0", dataplane.deliver()))
+	require.NoError(t, cpconfig.DeleteObject(dataplane.Instance(), "fwstate_map_v6", "m1", dataplane.deliver()))
+	require.NoError(t, v6Map.Free())
+	afterV6 := shmalloc.FreeSize(allocator)
+	require.Greater(t, afterV6, built, "the v6 map gives its memory back")
+	require.Less(t, afterV6, free, "the v4 map keeps its memory")
+
+	require.NoError(t, v4Map.Free())
+	require.Equal(t, free, shmalloc.FreeSize(allocator))
+}
+
 // Test_DeleteObject_RefusesLinkedMap verifies that the delete of a map a
 // published module links is refused as linked, the map staying published.
 func Test_DeleteObject_RefusesLinkedMap(t *testing.T) {

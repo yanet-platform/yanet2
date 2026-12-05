@@ -191,7 +191,11 @@ func buildServices(
 			Name:       "pdump module",
 			Configured: modulesCfg.Pdump.Unwrap() != nil,
 			New: func() (gateway.Service, error) {
-				return pdump.NewPdumpModule(modulesCfg.Pdump.Unwrap(), pdump.WithLog(log))
+				return pdump.NewPdumpModule(
+					modulesCfg.Pdump.Unwrap(),
+					pdump.WithLog(log),
+					pdump.WithReadyDeadline(opts.ReadyDeadline),
+				)
 			},
 		},
 		{

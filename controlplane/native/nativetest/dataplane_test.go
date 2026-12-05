@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -28,6 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // faultTimeout is the reply timeout of the tests of a helper that never
@@ -229,14 +232,14 @@ func publishPipeline(t testing.TB, dataplane *nativetest.Dataplane, modules []*l
 	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
 }
 
-// newDataplane starts a dataplane of two workers with one plain device and
-// the blackhole module, and attaches an agent to it.
-func newDataplane(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
+// newDataplane starts two workers with a plain port and optional extra
+// ports, loads forward and blackhole modules, and attaches an agent.
+func newDataplane(t testing.TB, extraDevices ...string) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Workers:     2,
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
+		Devices:     append([]string{"port0"}, extraDevices...),
+		Modules:     []string{"blackhole", "forward"},
 		DeviceTypes: []string{"plain"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "native", uint64(8*datasize.MB))
@@ -262,6 +265,181 @@ func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Equal(t, [][]byte{frame, frame}, result.Drop)
+}
+
+// Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch verifies that
+// worker/device selection and head-only results survive segmented forwarding.
+//
+// Recirculation drops count the full lengths of three-segment batched frames
+// on the selected worker even though results contain only heads.
+func Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch(t *testing.T) {
+	dataplane, owner := newDataplane(t, "port1")
+	module, err := forwardshm.NewConfig(owner, "demux", []forwardshm.ForwardRule{{
+		Target:  "port0",
+		Mode:    forwardshm.ModeOut,
+		Counter: "port1",
+		Devices: filter.Devices{{Name: "port1"}},
+	}})
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name:    "forward",
+		Modules: []cpconfig.ChainModuleConfig{{Type: "forward", Name: "demux"}},
+	})
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+		Name:  "port1",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(
+		dataplane.Instance(), []*layout.CpDevice{device}, cpconfig.WithDelivery(dataplane.Deliver),
+	))
+	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	frame := udpFrame(t)
+	headLength := 14 + 20 + 8
+	head := frame[:headLength]
+	segments := [][]byte{head, frame[headLength:]}
+
+	result, err := dataplane.SegmentedRound(1, 1, segments)
+
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{head}, result.Output)
+	require.Empty(t, result.Drop)
+	workers, err := dataplane.Instance().Workers()
+	require.NoError(t, err)
+	require.Less(t, workers[0].Generation, published)
+	require.Equal(t, published, workers[1].Generation)
+
+	result, err = dataplane.SegmentedRound(1, 0, segments)
+
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.Equal(t, [][]byte{head}, result.Drop)
+
+	batchFrame := append(udpFrame(t), 0x11, 0x22, 0x33)
+	batchFrame[0] = 0x04
+	batch := [][][]byte{
+		{head, frame[headLength:50], frame[50:]},
+		{batchFrame[:headLength], batchFrame[headLength:50], batchFrame[50:]},
+	}
+	result, err = dataplane.SegmentedRound(1, 1, batch...)
+
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{head, batchFrame[:headLength]}, result.Output)
+	require.Empty(t, result.Drop)
+
+	loopModule, err := forwardshm.NewConfig(owner, "demux", []forwardshm.ForwardRule{{
+		Target:  "port1",
+		Mode:    forwardshm.ModeIn,
+		Counter: "loop",
+	}})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(
+		dataplane.Instance(), []*layout.CpModule{loopModule}, cpconfig.WithDelivery(dataplane.Deliver),
+	))
+
+	result, err = dataplane.SegmentedRound(1, 1, batch...)
+
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.Equal(t, [][]byte{head, batchFrame[:headLength]}, result.Drop)
+
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	groups, err := generation.Counters([]zone.CounterTag{
+		{Key: "device", Value: "port1"},
+		{Key: "kind", Value: "device"},
+	})
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	idx := slices.IndexFunc(groups[0].Counters, func(counter zone.Counter) bool {
+		return counter.Name == "input_recirc_drop"
+	})
+	require.NotEqual(t, -1, idx)
+	require.Equal(t,
+		[][]uint64{{0, 0}, {2, uint64(len(frame) + len(batchFrame))}},
+		groups[0].Counters[idx].Values,
+	)
+}
+
+// Test_Dataplane_SegmentedRound_InvalidIndexLeavesHelperUsable verifies that
+// out-of-range worker and device requests are refused without failing the
+// fixture or preventing a later valid round.
+func Test_Dataplane_SegmentedRound_InvalidIndexLeavesHelperUsable(t *testing.T) {
+	cases := []struct {
+		name   string
+		worker int
+		device uint16
+	}{
+		{name: "negative worker", worker: -1},
+		{name: "worker beyond topology", worker: 2},
+		{name: "device beyond topology", device: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newDataplane(t)
+			publishPipeline(t, dataplane, nil, owner)
+			frame := udpFrame(t)
+			headLength := 14 + 20 + 8
+			segments := [][]byte{frame[:headLength], frame[headLength:]}
+
+			result, err := dataplane.SegmentedRound(tc.worker, tc.device, segments)
+
+			require.Nil(t, result)
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+
+			result, err = dataplane.SegmentedRound(0, 0, segments)
+
+			require.NoError(t, err)
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{segments[0]}, result.Drop)
+		})
+	}
+}
+
+// Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch verifies that
+// failed construction releases every segment and leaves the helper usable.
+//
+// Sanitized helper teardown detects leaks from the failed chain or from
+// packets constructed before it in the same batch.
+func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
+	frame := udpFrame(t)
+	headLength := 14 + 20 + 8
+	valid := [][]byte{frame[:headLength], frame[headLength:]}
+	invalidFrame := udpFrame(t)
+	invalidFrame[14] = 0x44
+	invalid := [][]byte{invalidFrame[:headLength], invalidFrame[headLength:]}
+	oversized := make([]byte, 1<<16+len(frame)-headLength)
+	copy(oversized, frame[headLength:])
+	cases := []struct {
+		name    string
+		packets [][][]byte
+	}{
+		{name: "parse-invalid chain", packets: [][][]byte{invalid}},
+		{name: "valid prefix then parse-invalid chain", packets: [][][]byte{valid, valid, invalid}},
+		{name: "empty segment list", packets: [][][]byte{nil}},
+		{name: "valid prefix then empty segment list", packets: [][][]byte{valid, valid, nil}},
+		{name: "zero total payload", packets: [][][]byte{{{}, {}}}},
+		{name: "valid prefix then zero total payload", packets: [][][]byte{valid, valid, {{}, {}}}},
+		{name: "valid prefix then oversized segment", packets: [][][]byte{valid, {frame[:headLength], oversized}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newDataplane(t)
+			publishPipeline(t, dataplane, nil, owner)
+
+			result, err := dataplane.SegmentedRound(0, 0, tc.packets...)
+
+			require.Nil(t, result)
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+
+			result, err = dataplane.SegmentedRound(0, 0, valid)
+
+			require.NoError(t, err)
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{valid[0]}, result.Drop)
+		})
+	}
 }
 
 // Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime verifies that a
@@ -676,6 +854,54 @@ func Test_NewDataplane_AssignsWorkerQueues(t *testing.T) {
 			for idx, worker := range workers {
 				require.Equal(t, []zone.Assignment{tc.want[idx]}, worker.Assignments, "worker %d", idx)
 			}
+		})
+	}
+}
+
+// Test_NewDataplane_PacketRecircLimitReachesDataplane verifies that the
+// default and each configured redirect limit reach the shared dataplane.
+func Test_NewDataplane_PacketRecircLimitReachesDataplane(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured uint16
+		want       uint16
+	}{
+		{name: "zero selects default", configured: 0, want: 64},
+		{name: "minimum limit", configured: 4, want: 4},
+		{name: "nondefault limit", configured: 37, want: 37},
+		{name: "maximum limit", configured: 256, want: 256},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane := nativetest.NewDataplane(t, nativetest.Config{
+				PacketRecircLimit: tc.configured,
+			})
+			require.Equal(t, tc.want, dataplane.Instance().Dp.PacketRecircLimit)
+		})
+	}
+}
+
+// Test_NewDataplane_InvalidPacketRecircLimitFailsTest verifies that an
+// out-of-range limit fails startup with the helper's refusal and exit code.
+func Test_NewDataplane_InvalidPacketRecircLimitFailsTest(t *testing.T) {
+	cases := []struct {
+		name  string
+		limit uint16
+	}{
+		{name: "below minimum", limit: 3},
+		{name: "above maximum", limit: 257},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test := record(t, func(t testing.TB) {
+				nativetest.NewDataplane(t, nativetest.Config{
+					PacketRecircLimit: tc.limit,
+				})
+			})
+			failure := test.HelperFailure(t)
+			require.ErrorIs(t, failure, nativetest.ErrRefused)
+			require.NotNil(t, failure.State)
+			require.Equal(t, 1, failure.State.ExitCode())
 		})
 	}
 }

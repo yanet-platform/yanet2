@@ -13,7 +13,7 @@ use core::{
     mem::{offset_of, size_of},
 };
 
-use yanet_shm::{layout::Param, rel::ShmBox, resolve::Resolve, shm::ShmLayout};
+use yanet_shm::{rel::ShmBox, resolve::Resolve, shm::ShmLayout};
 
 use super::{Joint, LineAttr, Net4Attr, Net6Attr, PortAttr, Rule, RuleMap, RuleTable, lpm_value};
 
@@ -333,21 +333,19 @@ const _: () = {
 
 /// The shared-memory impls of the nodes that hold their inputs.
 macro_rules! holders {
-    ($($name:ident<$($param:ident),*> $kind:literal $shape:ty { $table:ident; $($edge:ident),* })*) => {$(
+    ($($name:ident<$($param:ident),*>;)*) => {$(
         // SAFETY: a `#[repr(C)]` struct of an opaque C object, which accepts
         // every pattern, and offset words, without padding (asserted above);
         // the C object leads, so the node has its alignment, and dropping is
         // a no-op.
-        unsafe impl<$($param: ShmLayout),*> ShmLayout for $name<$($param),*> {
-            edge_layout!($kind, $shape, [$table, $($edge),*], [$($param),*]);
-        }
+        unsafe impl<$($param: ShmLayout),*> ShmLayout for $name<$($param),*> {}
     )*};
 }
 
 holders! {
-    Join<L, R> "join" Join<Param<0>, Param<1>> { table; right, left }
-    Rules<L, R> "rules" Rules<Param<0>, Param<1>> { table; right, left }
-    Decode<N> "decode" Decode<Param<0>> { map; input }
+    Join<L, R>;
+    Rules<L, R>;
+    Decode<N>;
 }
 
 mod sealed {

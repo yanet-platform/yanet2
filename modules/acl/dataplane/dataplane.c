@@ -188,11 +188,8 @@ acl_handle_packets(
 						pkts = ip4_udp_packets;
 						idx = &ip4_udp_idx;
 					} else if (packet->transport_header
-								   .type ==
-							   IPPROTO_ICMP ||
-						   packet->transport_header
-								   .type ==
-							   IPPROTO_ICMPV6) {
+							   .type ==
+						   IPPROTO_ICMP) {
 						pos = ip4_icmp_pos;
 						pkts = ip4_icmp_packets;
 						idx = &ip4_icmp_idx;
@@ -224,11 +221,8 @@ acl_handle_packets(
 						pkts = ip6_udp_packets;
 						idx = &ip6_udp_idx;
 					} else if (packet->transport_header
-								   .type ==
-							   IPPROTO_ICMP ||
-						   packet->transport_header
-								   .type ==
-							   IPPROTO_ICMPV6) {
+							   .type ==
+						   IPPROTO_ICMPV6) {
 						pos = ip6_icmp_pos;
 						pkts = ip6_icmp_packets;
 						idx = &ip6_icmp_idx;
@@ -470,11 +464,8 @@ acl_handle_packets(
 						path_result = ip4_udp_result;
 						path_idx = &ip4_udp_idx;
 					} else if (packet->transport_header
-								   .type ==
-							   IPPROTO_ICMP ||
-						   packet->transport_header
-								   .type ==
-							   IPPROTO_ICMPV6) {
+							   .type ==
+						   IPPROTO_ICMP) {
 						path_result = ip4_icmp_result;
 						path_idx = &ip4_icmp_idx;
 					} else {
@@ -511,11 +502,8 @@ acl_handle_packets(
 						path_result = ip6_udp_result;
 						path_idx = &ip6_udp_idx;
 					} else if (packet->transport_header
-								   .type ==
-							   IPPROTO_ICMP ||
-						   packet->transport_header
-								   .type ==
-							   IPPROTO_ICMPV6) {
+							   .type ==
+						   IPPROTO_ICMPV6) {
 						path_result = ip6_icmp_result;
 						path_idx = &ip6_icmp_idx;
 					} else {

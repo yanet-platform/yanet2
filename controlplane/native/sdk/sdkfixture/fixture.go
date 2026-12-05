@@ -10,16 +10,13 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// fixtureType is the dataplane module a fixture configuration configures.
-const fixtureType = "fixture"
-
 // fixtureWeights is the count of the weights of a fixture configuration,
 // which hold 1, 2 and 3.
 const fixtureWeights = 3
 
 // Fixture is what a fixture configuration is built from.
 type Fixture struct {
-	// Mode is a FixtureMode constant: what the module does with a batch.
+	// Mode is what the module does with a batch.
 	Mode uint64
 	// Arg is the argument some modes read.
 	Arg uint64
@@ -45,7 +42,7 @@ func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*layout
 	build := func(config *moduleBlock[Config]) error {
 		return buildFixture(config, fixture)
 	}
-	return newModule(owner, fixtureType, name, build, destroyFixture)
+	return newModule(owner, FixtureType, name, build, destroyFixture)
 }
 
 // FreeFixtureConfig frees a fixture configuration no generation holds.
@@ -70,7 +67,7 @@ func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 	for idx := range weights {
 		weights[idx] = uint64(idx) + 1
 	}
-	body.Counter.ID, err = cpconfig.RegisterCounter(&config.Header.CounterRegistry, fixture.Counter, 1)
+	body.Counter.Id, err = cpconfig.RegisterCounter(&config.Header.CounterRegistry, fixture.Counter, 1)
 	if err != nil {
 		return fmt.Errorf("counter: %w", err)
 	}

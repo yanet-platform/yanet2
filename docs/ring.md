@@ -168,13 +168,9 @@ The writer keeps its own copy of the positions in the private line. It
 never loads the published line. After it updates its own copy, it
 release-stores the new value to the published line.
 
-The offset of the published line grows with L. So the Go reader does not
-read the struct through its own CGo view of it, because cgo may build the
-reader with another L than the C archive. It calls
-`ring_object_worker_view` in the archive, which returns the addresses of
-the published positions and the data area together with `size` and
-`mask`. Only C code built with the archive's L reads `struct ring_worker`
-directly.
+The offset of the published line grows with L. The Go reader reads
+`struct ring_worker` through the views the native control plane generates
+from the same build as the C archive, so both use the same L.
 
 The private fields mean the following:
 
@@ -222,7 +218,7 @@ producer call:
 `readable_idx` moves once per eviction chunk, not once per evicted record.
 Do not use it to count evictions.
 
-The reader (`objects/ring/bindings/go/cring`) works like this:
+The reader (`objects/ring/controlplane/ringshm`) works like this:
 
 1. It acquire-loads both published positions.
 2. It copies data up to the published `write_idx` into a private buffer.
@@ -357,8 +353,8 @@ The web dialog's blank rate omits the field, whereas an explicit zero
 disables limiting.
 
 Nonzero rates initialize fresh credit from published dataplane time. If no
-worker has published time yet, the update fails with a retryable `EAGAIN`
-and leaves the previous config intact. Retry after workers publish time;
+worker has published time yet, the update fails with the retryable status
+`Unavailable` and leaves the previous config intact. Retry after workers publish time;
 setting zero does not require worker time.
 
 Each config has one best-effort budget shared by all workers, independent

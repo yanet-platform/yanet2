@@ -1,6 +1,8 @@
 package framework
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -8,15 +10,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/yanet2/tests/functional/framework/guest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
+
+type testAddress string
+
+// Network identifies the in-memory connection used by the monitor fixture.
+func (m testAddress) Network() string { return "test" }
+
+// String names the endpoint used by the monitor fixture.
+func (m testAddress) String() string { return string(m) }
 
 // pausedStderr holds reads until the test releases them.
 type pausedStderr struct {
@@ -87,12 +100,19 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				manager.processExit = make(chan struct{})
 				release := make(chan struct{})
 				reader := &pausedStderr{ReadCloser: stderr, release: release}
-				go manager.superviseProcess(manager.Command, reader, logWriter, manager.processExit)
-				var stopError error
+				manager.processSupervisor.Go(func() { manager.superviseProcess(manager.Command, reader, logWriter, manager.processExit) })
+				var stopping errgroup.Group
+				open := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(func() {
+					open()
+					_ = manager.Command.Process.Kill()
+					manager.processSupervisor.Wait()
+					_ = stopping.Wait()
+				})
 				if tc.forceStop {
 					// Terminate before waiting: the external child must not
 					// depend on the bubble advancing to its next action.
-					go func() { stopError = manager.Stop() }()
+					stopping.Go(manager.Stop)
 				}
 				synctest.Wait()
 				prematureExit := false
@@ -101,7 +121,7 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 					prematureExit = true
 				default:
 				}
-				close(release)
+				open()
 				synctest.Wait()
 				require.False(t, prematureExit, "process completion was published before stderr was read")
 				select {
@@ -111,7 +131,7 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				}
 
 				if tc.forceStop {
-					require.NoError(t, stopError)
+					require.NoError(t, stopping.Wait())
 				} else {
 					err := manager.WaitForReady(time.Second)
 					require.ErrorContains(t, err, tc.wantStatus)
@@ -150,7 +170,9 @@ func Test_QEMUManager_AttachSerial_ReleaseWaitsForFreshPrompt(t *testing.T) {
 	require.NoError(t, attached.Close())
 
 	releaseDone := make(chan error, 1)
-	go func() { releaseDone <- release() }()
+	var tasks sync.WaitGroup
+	t.Cleanup(tasks.Wait)
+	tasks.Go(func() { releaseDone <- release() })
 	restored, err := listener.Accept()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restored.Close()) })
@@ -338,75 +360,6 @@ func Test_KVMDeviceAccessible_ReadWriteAccessAvailable(t *testing.T) {
 	require.NoError(t, device.Close())
 
 	require.True(t, isKVMDeviceAccessible(device.Name()))
-}
-
-func TestSerialBufferCapsAndRetainsTail(t *testing.T) {
-	q := &QEMUManager{}
-	marker := "MARKER-XYZ-12345"
-	// Feed enough chunks to exceed the buffer cap + margin (8 MiB + 2 MiB).
-	const chunk = 64 << 10
-	totalChunks := int((maxSerialBufferSize+serialTrimMargin)/chunk) + 10
-	for i := range totalChunks {
-		block := strings.Repeat("x", chunk)
-		if i == totalChunks-1 {
-			block = marker + block[len(marker):]
-		}
-		q.serialBuffer.WriteString(block)
-		if q.serialBuffer.Len() > maxSerialBufferSize+serialTrimMargin {
-			data := q.serialBuffer.Bytes()
-			keep := append([]byte(nil), data[len(data)-maxSerialBufferSize/2:]...)
-			q.serialBuffer.Reset()
-			q.serialBuffer.Write(keep)
-		}
-	}
-	if got := q.serialBuffer.Len(); got > maxSerialBufferSize+serialTrimMargin {
-		t.Fatalf("buffer exceeded cap+margin: got %d bytes", got)
-	}
-	if !q.serialBufferContains(marker) {
-		t.Fatal("most recently written marker not found in buffer")
-	}
-}
-
-func TestSerialBufferDiscardThrough(t *testing.T) {
-	q := &QEMUManager{}
-	q.serialBuffer.WriteString("prefix-marker-tail")
-	q.discardSerialThrough("marker")
-	got := q.serialBufferSnapshot()
-	if got != "-tail" {
-		t.Fatalf("after discard, buffer = %q, want %q", got, "-tail")
-	}
-}
-
-func TestSerialBufferContains(t *testing.T) {
-	q := &QEMUManager{}
-	q.serialBuffer.WriteString("hello world")
-	if !q.serialBufferContains("world") {
-		t.Fatal("expected contains to find marker")
-	}
-	if q.serialBufferContains("missing") {
-		t.Fatal("expected contains to miss absent marker")
-	}
-}
-
-func TestSerialCompletionMarkerRejectsCommandEcho(t *testing.T) {
-	q := &QEMUManager{}
-	q.serialBuffer.WriteString("echo \"=$?=CMD_END_TEST\"\n")
-	require.False(t, q.serialBufferContainsCompletionMarker("CMD_START_TEST", "CMD_END_TEST"))
-
-	q.serialBuffer.WriteString("=130=CMD_END_TEST\n")
-	require.True(t, q.serialBufferContainsCompletionMarker("CMD_START_TEST", "CMD_END_TEST"))
-}
-
-// Test_SerialBufferScan_FindsAndDiscardsMarkerBeyondOneMiB verifies that the
-// marker scan covers the complete tail retained after buffer trimming.
-func Test_SerialBufferScan_FindsAndDiscardsMarkerBeyondOneMiB(t *testing.T) {
-	q := &QEMUManager{}
-	marker := "distant-marker"
-	q.serialBuffer.WriteString("prefix-" + marker + strings.Repeat("x", (2<<20)))
-
-	require.True(t, q.serialBufferContains(marker))
-	q.discardSerialThrough(marker)
-	require.Equal(t, strings.Repeat("x", 2<<20), q.serialBufferSnapshot())
 }
 
 func TestNewQEMUManagerUsesProvidedProjectRoot(t *testing.T) {
@@ -614,7 +567,7 @@ func Test_QEMUManager_StopSignalsThroughPidfd(t *testing.T) {
 	})
 
 	manager.processExit = make(chan struct{})
-	go manager.superviseProcess(manager.Command, stderr, logWriter, manager.processExit)
+	manager.processSupervisor.Go(func() { manager.superviseProcess(manager.Command, stderr, logWriter, manager.processExit) })
 
 	require.NoError(t, manager.Stop())
 	require.Contains(t, manager.processExitMsg, "killed by signal 9")
@@ -796,4 +749,86 @@ func Test_QEMUManager_SendMonitorCommand_SnapshotTimeout(t *testing.T) {
 			require.False(t, deadline.After(answered.Add(tc.timeout)), "deadline %v is longer than %v", deadline.Sub(answered), tc.timeout)
 		})
 	}
+}
+
+// delayedMonitor models storage latency while retaining the monitor protocol.
+type delayedMonitor struct {
+	net.Conn
+	Delay time.Duration
+}
+
+func (m delayedMonitor) Write(data []byte) (int, error) {
+	time.Sleep(m.Delay)
+	return m.Conn.Write(data)
+}
+
+// snapshotAgent serves synchronization, freeze and thaw on two connections.
+func snapshotAgent(t *testing.T) string {
+	t.Helper()
+	directory, err := os.MkdirTemp("/tmp", "qga-snapshot-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(directory) })
+	path := filepath.Join(directory, "agent")
+	listener, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	var tasks errgroup.Group
+	t.Cleanup(func() { cancel(); _ = listener.Close(); require.NoError(t, tasks.Wait()) })
+	tasks.Go(func() error {
+		for _, expected := range []string{"guest-fsfreeze-freeze", "guest-fsfreeze-thaw"} {
+			connection, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			err = func() error {
+				defer connection.Close()
+				stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+				defer stop()
+				var delimiter [1]byte
+				if _, err := io.ReadFull(connection, delimiter[:]); err != nil {
+					return err
+				}
+				decoder, encoder := json.NewDecoder(connection), json.NewEncoder(connection)
+				var request struct {
+					Execute   string
+					Arguments struct{ ID uint64 }
+				}
+				if err := decoder.Decode(&request); err != nil {
+					return err
+				}
+				if _, err := connection.Write([]byte{0xff}); err != nil {
+					return err
+				}
+				if err := encoder.Encode(map[string]any{"return": request.Arguments.ID}); err != nil {
+					return err
+				}
+				if err := decoder.Decode(&request); err != nil {
+					return err
+				}
+				if request.Execute != expected {
+					return errors.New("unexpected guest request: " + request.Execute)
+				}
+				return encoder.Encode(map[string]any{"return": 0})
+			}()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return path
+}
+
+// Test_QEMUManager_SaveSnapshot_SlowStoragePreservesSuccess verifies that a
+// save longer than VM readiness retains its success after filesystem cleanup.
+func Test_QEMUManager_SaveSnapshot_SlowStoragePreservesSuccess(t *testing.T) {
+	path := snapshotAgent(t)
+	synctest.Test(t, func(t *testing.T) {
+		manager := &QEMUManager{
+			guest:       guest.NewClient(path),
+			monitorConn: delayedMonitor{Conn: &scriptedMonitor{}, Delay: 3 * time.Minute},
+			log:         zap.NewNop().Sugar(),
+		}
+		require.NoError(t, manager.SaveSnapshot("slow-storage"))
+	})
 }

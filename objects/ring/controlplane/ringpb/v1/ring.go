@@ -46,11 +46,11 @@ func ValidateRingName(field, name string) error {
 // Validate checks the ring name, the per-worker capacity and the publish
 // batch.
 //
-// An unset publish batch means the default. The C layer sets the upper
-// limit of the capacity, and that limit depends on the build. The service
-// reports a capacity the C layer rejects as InvalidArgument. A capacity
-// that does not fit in 32 bits is rejected here. The C API takes 32 bits,
-// so a cut value would quietly create a much smaller ring.
+// An unset publish batch means the default. The ring builder sets the
+// upper limit of the capacity, and that limit depends on the build. The
+// service reports a capacity the builder rejects as InvalidArgument. A
+// capacity that does not fit in 32 bits is rejected here. The ring object
+// holds 32 bits, so a cut value would quietly create a much smaller ring.
 func (m *CreateRingRequest) Validate() error {
 	if err := ValidateRingName("name", m.GetName()); err != nil {
 		return err

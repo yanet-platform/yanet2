@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/cache.h"
 #include "common/lpm.h"
 #include "common/network.h"
 
@@ -92,4 +93,19 @@ struct nat64_module_config {
 		 */
 		uint64_t malformed_packets;
 	} stats;
+};
+
+/**
+ * @brief Per-execution-context state of the module
+ *
+ * The identifications its unfragmented translations take: a block of the
+ * module's sequence, of which the next to hand out and the end of the
+ * block are kept. It takes a cache line of its own: every context
+ * advances its counter for each of its translations, and the counters of
+ * other contexts would share the line with it.
+ */
+struct nat64_prepared {
+	uint16_t identification;
+	uint16_t end;
+	uint8_t padding[YANET_CACHE_LINE_SIZE - 2 * sizeof(uint16_t)];
 };

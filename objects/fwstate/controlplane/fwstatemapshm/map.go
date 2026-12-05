@@ -1,8 +1,8 @@
 //go:build linux && (amd64 || arm64)
 
 // Package fwstatemapshm builds the fwstate maps in shared memory without
-// cgo, as the fwstate map object api does, grows and reclaims their layer
-// chains and reads their tables and stashes.
+// cgo, grows and reclaims their layer chains and reads their tables and
+// stashes.
 //
 // A map is a published state object of one address family: its table of
 // layers and a stash of sync records per worker, which ACL appends and
@@ -104,9 +104,9 @@ type Map struct {
 	name   string
 }
 
-// NewMap builds a map of the family in the agent's memory, as
-// _config_new and _create of the object api do: the object, then its
-// stash, slot headers before each worker's buffer, then its first layer.
+// NewMap builds a map of the family in the agent's memory: the object,
+// then its stash, slot headers before each worker's buffer, then its first
+// layer.
 //
 // A name its field cannot hold whole is refused as an invalid name, an
 // unknown family, no workers, a stash size outside MinStashSize and
@@ -165,8 +165,8 @@ func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, 
 }
 
 // layerConfig returns the configuration of a layer of the family, with
-// fwstate's defaults for the sizes left zero, as map_init_common_config
-// and the family's key initialiser do.
+// fwstate's defaults for the sizes left zero and the family's key
+// callbacks.
 //
 // The seed is drawn from the system's entropy.
 func layerConfig(kind Kind, index, extra uint32, workers uint16) statemap.Config {
@@ -207,7 +207,7 @@ func checkLayer(config statemap.Config) error {
 
 // newStash allocates a stash of zeroed slot headers, one per worker, then
 // each worker's zeroed buffer of size bytes, from the object's memory
-// context, as map_stash_create does.
+// context.
 func newStash(object *mapObject, workers uint16, size uint64) error {
 	context := &object.CpObject.Entity.MemoryContext
 	slots := (*layout.FwstateStashSlot)(stashAlloc(context, slotSize*uintptr(workers)))
@@ -244,8 +244,8 @@ func stashSlots(stash *layout.FwstateStash) iter.Seq2[int, *layout.FwstateStashS
 	}
 }
 
-// stashAlloc returns size bytes rounded up to the cache line, zeroed, as
-// fwstate_stash_zalloc does, or nil.
+// stashAlloc returns size bytes rounded up to the cache line, zeroed, or
+// nil.
 //
 // A block is aligned to its size rounded up to a power of two, so a block
 // of whole cache lines starts on one.
@@ -295,7 +295,7 @@ func (m *Map) Generation() uint64 {
 }
 
 // InsertLayer prepends a new layer to the map's table as the one workers
-// write to, as _insert_layer of the object api does.
+// write to.
 //
 // No workers and a layer the table cannot take are refused as an invalid
 // map before anything is allocated; an exhausted object fails with the
@@ -313,8 +313,8 @@ func (m *Map) InsertLayer(index, extra uint32, workers uint16) error {
 }
 
 // UnlinkStaleLayers moves the oldest layer behind the head to the stale
-// chain when it expired by that time, as _unlink_stale_layers of the
-// object api does, and counts the round in the generation.
+// chain when it expired by that time, and counts the round in the
+// generation.
 //
 // The layer stays allocated until FreeStaleLayers.
 func (m *Map) UnlinkStaleLayers(now uint64) {
@@ -342,8 +342,7 @@ func (m *Map) HasReclaimable(now uint64) bool {
 	return statemap.HasReclaimable(&m.object.Table, now)
 }
 
-// Free frees a map no generation holds, as _config_free of the object api
-// does.
+// Free frees a map no generation holds.
 //
 // One a generation holds is refused as still referenced, nothing freed and
 // the map usable for a retry. The release of the agent's hold reclaims the
@@ -364,8 +363,7 @@ func (m *Map) Free() error {
 }
 
 // destroy frees a map object's stale chain, its head chain, its stash
-// buffers and slot headers, its header and its block, as the object api's
-// finalisation does.
+// buffers and slot headers, its header and its block.
 //
 // Every free is safe on a part left zeroed, so an object whose build
 // failed part way takes the same walk.

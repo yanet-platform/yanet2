@@ -3,6 +3,7 @@
  * replacing, and deleting objects drives the same gen-swap path as
  * modules/devices/pipelines, and the refcount-based reclamation
  * releases exactly the objects retired by each installed generation.
+ * Updates naming a module or an object twice are refused here too.
  */
 
 #include "api/agent.h"
@@ -16,12 +17,11 @@
 #include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/object/object.h"
 
 #include "lib/counters/counters.h"
-
-#include "devices/plain/api/controlplane.h"
 
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
@@ -763,14 +763,17 @@ install_device_with_pipeline(
 	const char *pipeline_name,
 	yanet_error **err
 ) {
-	struct cp_device_plain_config *dev_cfg =
-		cp_device_plain_config_new(device_name, 1, 0, err);
-	if (dev_cfg == NULL) {
-		return -1;
-	}
-	cp_device_plain_config_set_input_pipeline(dev_cfg, 0, pipeline_name, 1);
-	struct cp_device *dev = cp_device_plain_new(agent, dev_cfg, err);
-	cp_device_plain_config_free(dev_cfg);
+	struct bare_device_pipeline input = {
+		.name = pipeline_name,
+		.weight = 1,
+	};
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = device_name,
+		.input_pipelines = &input,
+		.input_count = 1,
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, err);
 	if (dev == NULL) {
 		return -1;
 	}
@@ -781,7 +784,7 @@ install_device_with_pipeline(
 	// device was never registered, is dangling at zero references, and
 	// the free destroys it on the spot.
 	yanet_error *free_err = NULL;
-	int free_rc = cp_device_plain_free(dev, &free_err);
+	int free_rc = bare_device_free(dev, &free_err);
 	yanet_error_free(free_err);
 	if (rc == 0) {
 		if (!(free_rc == -1 && errno == EAGAIN)) {
@@ -944,6 +947,267 @@ test_module_object_link_ectx(struct yanet_shm *shm) {
 		"link storage must carry the object's link counter"
 	);
 	free(found);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Publishes a test object of the name, counting the link counter of the
+// name when one is given, or returns NULL.
+static struct cp_object *
+publish_linkable_object(
+	struct agent *agent, const char *name, const char *link_counter
+) {
+	yanet_error *err = NULL;
+	struct cp_object *object = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	if (object == NULL ||
+	    cp_object_init(object, agent, "test", name, &err)) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	if (link_counter != NULL &&
+	    counter_registry_register(
+		    &object->link_counter_registry, link_counter, 1, &err
+	    ) == COUNTER_INVALID) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	struct cp_object *objects[] = {object};
+	if (agent_update_objects(agent, 1, objects, &err)) {
+		yanet_error_free(err);
+		return NULL;
+	}
+	return object;
+}
+
+// Installs a decap module of the name linking the test objects of the names,
+// on a chain, function, pipeline and device of the same name, so the workers
+// build its link contexts.
+static int
+install_linking_module(
+	struct agent *agent,
+	const char *name,
+	uint64_t object_count,
+	const char *const object_names[]
+) {
+	yanet_error *err = NULL;
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	struct cp_module *module = bare_module_new(agent, "decap", name, &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	for (uint64_t idx = 0; idx < object_count; ++idx) {
+		uint64_t link_idx;
+		TEST_ASSERT_SUCCESS(
+			cp_module_link_object(
+				module,
+				"test",
+				object_names[idx],
+				&link_idx,
+				&err
+			),
+			"cp_module_link_object failed"
+		);
+	}
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const chain_types[] = {"decap"};
+	const char *const chain_names[] = {name};
+	struct cp_chain_config *chain_cfg =
+		cp_chain_config_create(name, 1, chain_types, chain_names);
+	TEST_ASSERT_NOT_NULL(chain_cfg, "chain_config_create failed");
+	struct cp_function_config *func_cfg =
+		cp_function_config_create(name, 1);
+	TEST_ASSERT_NOT_NULL(func_cfg, "function_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_function_config_set_chain(func_cfg, 0, chain_cfg, 1),
+		"set_chain failed"
+	);
+	struct cp_function_config *func_cfgs[] = {func_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_functions(
+			dp_config, cp_config, 1, func_cfgs, &err
+		),
+		"update_functions failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_function_config_free(func_cfg);
+
+	struct cp_pipeline_config *pipe_cfg =
+		cp_pipeline_config_create(name, 1);
+	TEST_ASSERT_NOT_NULL(pipe_cfg, "pipeline_config_create failed");
+	TEST_ASSERT_SUCCESS(
+		cp_pipeline_config_set_function(pipe_cfg, 0, name),
+		"set_function failed"
+	);
+	struct cp_pipeline_config *pipe_cfgs[] = {pipe_cfg};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_pipelines(
+			dp_config, cp_config, 1, pipe_cfgs, &err
+		),
+		"update_pipelines failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	cp_pipeline_config_free(pipe_cfg);
+
+	TEST_ASSERT_SUCCESS(
+		install_device_with_pipeline(
+			agent, dp_config, cp_config, name, name, &err
+		),
+		"update_devices failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	return TEST_SUCCESS;
+}
+
+// Returns how many storages worker 0's counter storage registry holds under
+// the object name, or -1 when the find fails.
+static long
+registered_object_storages(struct agent *agent, const char *object_name) {
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	struct config_gen_ectx *ectx =
+		cp_config_gen_worker_ectx(cp_config_current_gen(cp_config), 0);
+	if (ectx == NULL) {
+		return -1;
+	}
+	struct counter_tag tags[1] = {{.key = "object_name"}};
+	strtcpy(tags[0].value, object_name, sizeof(tags[0].value));
+	struct cp_counter_storage **found =
+		cp_config_counter_storage_registry_find(
+			ADDR_OF(&ectx->counter_storage_registry), tags, 1, NULL
+		);
+	if (found == NULL) {
+		return -1;
+	}
+	long count = 0;
+	while (found[count] != NULL) {
+		++count;
+	}
+	free(found);
+	return count;
+}
+
+// A module linking objects registers an object's storage only when the
+// object's own counter registry holds counters, and a link's only when the
+// object's link counter registry does. An object of no counters keeps its
+// spawned storage.
+static int
+test_module_object_link_registers_counted_storages(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"counted-link-ectx",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "counterless", NULL),
+		"publishing the object without counters failed"
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "link-counted", "lookups"),
+		"publishing the object with link counters failed"
+	);
+	const char *const names[] = {"counterless", "link-counted"};
+	TEST_ASSERT_SUCCESS(
+		install_linking_module(agent, "counted", 2, names),
+		"installing the linking module failed"
+	);
+
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counterless"),
+		0L,
+		"no storage of the object without counters may be registered"
+	);
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "link-counted"),
+		1L,
+		"only the link storage of the object with link counters may be "
+		"registered"
+	);
+	struct cp_config_gen *gen =
+		cp_config_current_gen(ADDR_OF(&agent->cp_config));
+	uint64_t idx;
+	TEST_ASSERT_SUCCESS(
+		cp_config_gen_lookup_object_index(
+			gen, "test", "counterless", &idx
+		),
+		"lookup_object_index(counterless) failed"
+	);
+	struct object_ectx *object_ectx = config_gen_ectx_get_object(
+		cp_config_gen_worker_ectx(gen, 0), idx
+	);
+	TEST_ASSERT_NOT_NULL(
+		object_ectx, "the object without counters must have a context"
+	);
+	TEST_ASSERT_NOT_NULL(
+		ADDR_OF(&object_ectx->counter_storage),
+		"the object without counters must keep its spawned storage"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// A link whose counters all left leaves the counter storage registry.
+static int
+test_module_object_link_counters_left_unregisters(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"left-link-ectx",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	TEST_ASSERT_NOT_NULL(
+		publish_linkable_object(agent, "counters-left", "lookups"),
+		"publishing the object with link counters failed"
+	);
+	const char *const names[] = {"counters-left"};
+	TEST_ASSERT_SUCCESS(
+		install_linking_module(agent, "left", 1, names),
+		"installing the linking module failed"
+	);
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counters-left"),
+		1L,
+		"the link with counters must be registered"
+	);
+
+	// A replacement carries a name it does not register for one
+	// generation, so the second one leaves the link counters empty.
+	struct cp_object *replacement = NULL;
+	for (int round = 0; round < 2; ++round) {
+		replacement =
+			publish_linkable_object(agent, "counters-left", NULL);
+		TEST_ASSERT_NOT_NULL(
+			replacement, "publishing the replacement failed"
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		(long)replacement->link_counter_registry.count,
+		0L,
+		"the link counters must have left"
+	);
+
+	TEST_ASSERT_EQUAL(
+		registered_object_storages(agent, "counters-left"),
+		0L,
+		"the link whose counters left must leave the registry"
+	);
 
 	agent_detach(agent);
 	return TEST_SUCCESS;
@@ -1226,7 +1490,7 @@ run_overlong_names_found_and_deleted_test(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(device, &err),
+		bare_device_free(device, &err),
 		"freeing the deleted device failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
@@ -1383,10 +1647,10 @@ new_object_test(void) {
 	return object;
 }
 
-// Publishes a fresh object of the test type under the name given, NULL on
-// failure.
+// Build an unpublished object of type "test" in the agent's memory, or
+// return NULL.
 static struct cp_object *
-publish_test_object(struct agent *agent, const char *name) {
+new_test_object(struct agent *agent, const char *name) {
 	yanet_error *err = NULL;
 	struct cp_object *object = (struct cp_object *)memory_balloc(
 		&agent->memory_context, sizeof(struct cp_object)
@@ -1399,11 +1663,29 @@ publish_test_object(struct agent *agent, const char *name) {
 		memory_bfree(&agent->memory_context, object, sizeof(*object));
 		return NULL;
 	}
+	return object;
+}
+
+// Finalise an unpublished object and return its block to the agent.
+static void
+free_test_object(struct agent *agent, struct cp_object *object) {
+	cp_object_fini(object);
+	memory_bfree(&agent->memory_context, object, sizeof(*object));
+}
+
+// Publishes a fresh object of the test type under the name given, NULL on
+// failure.
+static struct cp_object *
+publish_test_object(struct agent *agent, const char *name) {
+	yanet_error *err = NULL;
+	struct cp_object *object = new_test_object(agent, name);
+	if (object == NULL) {
+		return NULL;
+	}
 	struct cp_object *objects[] = {object};
 	if (agent_update_objects(agent, 1, objects, &err)) {
 		yanet_error_free(err);
-		cp_object_fini(object);
-		memory_bfree(&agent->memory_context, object, sizeof(*object));
+		free_test_object(agent, object);
 		return NULL;
 	}
 	return object;
@@ -1495,9 +1777,9 @@ run_delete_objects_in_one_generation_test(struct yanet_shm *shm) {
 }
 
 // Verifies that a delete naming one object the published generation does
-// not hold, one a published module links, or one twice, deletes none of
-// the objects and installs no generation, and that one naming no object
-// installs none either.
+// not hold, one a published module links, wherever it stands and however
+// long its name, or one twice, deletes none of the objects and installs no
+// generation, and that one naming no object installs none either.
 static int
 run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -1521,6 +1803,18 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 		publish_test_object(agent, "refused-linked"),
 		"publishing the linked object failed"
 	);
+	// A linked name filling its field, and one the field cuts to it.
+	char long_linked[CP_OBJECT_NAME_LEN];
+	char overlong_linked[CP_OBJECT_NAME_LEN + 8];
+	memset(long_linked, 'l', CP_OBJECT_NAME_LEN - 1);
+	long_linked[CP_OBJECT_NAME_LEN - 1] = '\0';
+	snprintf(
+		overlong_linked, sizeof(overlong_linked), "%sextra", long_linked
+	);
+	TEST_ASSERT_NOT_NULL(
+		publish_test_object(agent, long_linked),
+		"publishing the long linked object failed"
+	);
 	struct cp_module *module =
 		bare_module_new(agent, "decap", "decap-delete-batch", &err);
 	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
@@ -1530,6 +1824,12 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 			module, "test", "refused-linked", &link_idx, &err
 		),
 		"cp_module_link_object failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			module, "test", long_linked, &link_idx, &err
+		),
+		"cp_module_link_object(long) failed"
 	);
 	struct cp_module *modules[] = {module};
 	TEST_ASSERT_SUCCESS(
@@ -1542,17 +1842,49 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 
 	const char *const absent[] = {"refused-kept", "refused-absent"};
 	const char *const linked[] = {"refused-kept", "refused-linked"};
+	const char *const linked_first[] = {"refused-linked", "refused-kept"};
+	const char *const linked_cut[] = {"refused-kept", overlong_linked};
 	const char *const repeated[] = {"refused-kept", "refused-kept"};
+	// Two names equal in the bytes their field keeps.
+	char cut_first[CP_OBJECT_NAME_LEN + 1];
+	char cut_second[CP_OBJECT_NAME_LEN + 1];
+	memset(cut_first, 'k', CP_OBJECT_NAME_LEN - 1);
+	memcpy(cut_second, cut_first, CP_OBJECT_NAME_LEN - 1);
+	cut_first[CP_OBJECT_NAME_LEN - 1] = 'a';
+	cut_second[CP_OBJECT_NAME_LEN - 1] = 'b';
+	cut_first[CP_OBJECT_NAME_LEN] = '\0';
+	cut_second[CP_OBJECT_NAME_LEN] = '\0';
+	const char *const cut[] = {cut_first, cut_second};
 	struct {
 		const char *name;
 		const char *const *names;
 		enum yanet_error_kind kind;
+		const char *text;
 	} cases[] = {
-		{"an object not published", absent, YANET_ERROR_NOT_FOUND},
-		{"an object a module links", linked, YANET_ERROR_BUSY},
+		{"an object not published",
+		 absent,
+		 YANET_ERROR_NOT_FOUND,
+		 "object 'test:refused-absent' not found"},
+		{"an object a module links",
+		 linked,
+		 YANET_ERROR_BUSY,
+		 "is linked by module"},
+		{"a linked object named first",
+		 linked_first,
+		 YANET_ERROR_BUSY,
+		 "is linked by module"},
+		{"a linked name its field cuts",
+		 linked_cut,
+		 YANET_ERROR_BUSY,
+		 "is linked by module"},
 		{"an object named twice",
 		 repeated,
-		 YANET_ERROR_FAILED_PRECONDITION},
+		 YANET_ERROR_FAILED_PRECONDITION,
+		 "appears more than once in one delete"},
+		{"names their field cuts to one",
+		 cut,
+		 YANET_ERROR_FAILED_PRECONDITION,
+		 "appears more than once in one delete"},
 	};
 	for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
 		uint64_t gen = cp_config_current_gen(cp_config)->gen;
@@ -1573,6 +1905,12 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 			(long)cases[idx].kind,
 			"%s: the refusal's kind",
 			cases[idx].name
+		);
+		TEST_ASSERT_NOT_NULL(
+			strstr(yanet_error_message(err), cases[idx].text),
+			"%s: the refusal's text: %s",
+			cases[idx].name,
+			yanet_error_message(err)
 		);
 		yanet_error_free(err);
 		err = NULL;
@@ -1606,6 +1944,265 @@ run_delete_objects_refused_whole_test(struct yanet_shm *shm) {
 		"a delete of no objects installs no generation"
 	);
 
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a delete of several objects succeeds while a published
+// module links another object of their type, which stays.
+static int
+run_delete_objects_beside_link_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-delete-beside-link",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	TEST_ASSERT(
+		publish_test_object(agent, "beside-a") != NULL &&
+			publish_test_object(agent, "beside-b") != NULL &&
+			publish_test_object(agent, "beside-linked") != NULL,
+		"publishing the objects failed"
+	);
+	struct cp_module *module =
+		bare_module_new(agent, "decap", "decap-beside-link", &err);
+	TEST_ASSERT_NOT_NULL(module, "building the decap module failed");
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			module, "test", "beside-linked", &link_idx, &err
+		),
+		"cp_module_link_object failed"
+	);
+	struct cp_module *modules[] = {module};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_modules(
+			dp_config, cp_config, 1, modules, &err
+		),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	const char *const names[] = {"beside-a", "beside-b"};
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			dp_config, cp_config, "test", 2, names, &err
+		),
+		"delete_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_config_gen *current = cp_config_current_gen(cp_config);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "beside-a"),
+		"the first deleted object must be gone"
+	);
+	TEST_ASSERT_NULL(
+		cp_config_gen_lookup_object(current, "test", "beside-b"),
+		"the second deleted object must be gone"
+	);
+	TEST_ASSERT_NOT_NULL(
+		cp_config_gen_lookup_object(current, "test", "beside-linked"),
+		"the linked object must stay"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Names an update gives with one of them twice, in a row and apart.
+static const char *const repeated_in_a_row[] = {
+	"rep-a", "rep-a", "rep-b", "rep-c"
+};
+static const char *const repeated_apart[] = {
+	"rep-a", "rep-b", "rep-c", "rep-a"
+};
+
+#define REPEATED_COUNT                                                         \
+	(sizeof(repeated_in_a_row) / sizeof(repeated_in_a_row[0]))
+
+static const struct {
+	const char *name;
+	const char *const *names;
+} repeated_cases[] = {
+	{"named twice in a row", repeated_in_a_row},
+	{"named again after others", repeated_apart},
+};
+
+// Verifies that an update naming an object twice, in a row or apart, is
+// refused as a failed precondition, installing no generation, publishing
+// none of the objects and leaving the owner's loaded count as it was.
+static int
+run_update_repeated_object_refused_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"update-repeated-object",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	for (size_t test = 0;
+	     test < sizeof(repeated_cases) / sizeof(repeated_cases[0]);
+	     ++test) {
+		const char *name = repeated_cases[test].name;
+		struct cp_object *objects[REPEATED_COUNT];
+		for (size_t idx = 0; idx < REPEATED_COUNT; ++idx) {
+			objects[idx] = new_test_object(
+				agent, repeated_cases[test].names[idx]
+			);
+			TEST_ASSERT_NOT_NULL(
+				objects[idx], "%s: building object failed", name
+			);
+		}
+		uint64_t gen = cp_config_current_gen(cp_config)->gen;
+		uint64_t loaded = agent->loaded_entity_count;
+
+		TEST_ASSERT(
+			agent_update_objects(
+				agent, REPEATED_COUNT, objects, &err
+			) != 0,
+			"%s: the update must be refused",
+			name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)yanet_error_kind(err),
+			(long)YANET_ERROR_FAILED_PRECONDITION,
+			"%s: the refusal's kind",
+			name
+		);
+		TEST_ASSERT_NOT_NULL(
+			strstr(yanet_error_message(err),
+			       "object 'test:rep-a' appears more than once in "
+			       "one update"),
+			"%s: the refusal's text: %s",
+			name,
+			yanet_error_message(err)
+		);
+		yanet_error_free(err);
+		err = NULL;
+		struct cp_config_gen *current =
+			cp_config_current_gen(cp_config);
+		TEST_ASSERT_EQUAL(
+			(long)current->gen,
+			(long)gen,
+			"%s: no generation is installed",
+			name
+		);
+		TEST_ASSERT_NULL(
+			cp_config_gen_lookup_object(current, "test", "rep-b"),
+			"%s: no object of the update is published",
+			name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)agent->loaded_entity_count,
+			(long)loaded,
+			"%s: the update takes no object",
+			name
+		);
+
+		for (size_t idx = 0; idx < REPEATED_COUNT; ++idx) {
+			free_test_object(agent, objects[idx]);
+		}
+	}
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that an update naming a module twice, in a row or apart, is
+// refused as a failed precondition, installing no generation, publishing
+// none of the modules and leaving the owner's loaded count as it was.
+static int
+run_update_repeated_module_refused_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"update-repeated-module",
+		MODULE_OBJECT_LINK_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+
+	for (size_t test = 0;
+	     test < sizeof(repeated_cases) / sizeof(repeated_cases[0]);
+	     ++test) {
+		const char *name = repeated_cases[test].name;
+		struct cp_module *modules[REPEATED_COUNT];
+		for (size_t idx = 0; idx < REPEATED_COUNT; ++idx) {
+			modules[idx] = bare_module_new(
+				agent,
+				"decap",
+				repeated_cases[test].names[idx],
+				&err
+			);
+			TEST_ASSERT_NOT_NULL(
+				modules[idx], "%s: building module failed", name
+			);
+		}
+		uint64_t gen = cp_config_current_gen(cp_config)->gen;
+		uint64_t loaded = agent->loaded_entity_count;
+
+		TEST_ASSERT(
+			agent_update_modules(
+				agent, REPEATED_COUNT, modules, &err
+			) != 0,
+			"%s: the update must be refused",
+			name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)yanet_error_kind(err),
+			(long)YANET_ERROR_FAILED_PRECONDITION,
+			"%s: the refusal's kind",
+			name
+		);
+		TEST_ASSERT_NOT_NULL(
+			strstr(yanet_error_message(err),
+			       "module 'decap:rep-a' appears more than once in "
+			       "one update"),
+			"%s: the refusal's text: %s",
+			name,
+			yanet_error_message(err)
+		);
+		yanet_error_free(err);
+		err = NULL;
+		struct cp_config_gen *current =
+			cp_config_current_gen(cp_config);
+		TEST_ASSERT_EQUAL(
+			(long)current->gen,
+			(long)gen,
+			"%s: no generation is installed",
+			name
+		);
+		TEST_ASSERT_NULL(
+			cp_config_gen_lookup_module(current, "decap", "rep-b"),
+			"%s: no module of the update is published",
+			name
+		);
+		TEST_ASSERT_EQUAL(
+			(long)agent->loaded_entity_count,
+			(long)loaded,
+			"%s: the update takes no module",
+			name
+		);
+
+		for (size_t idx = 0; idx < REPEATED_COUNT; ++idx) {
+			TEST_ASSERT_SUCCESS(
+				bare_module_free(modules[idx], &err),
+				"%s: freeing module failed",
+				name
+			);
+		}
+	}
 	agent_detach(agent);
 	return TEST_SUCCESS;
 }
@@ -1675,6 +2272,12 @@ main(void) {
 		res = test_module_object_link_ectx(shm);
 	}
 	if (res == TEST_SUCCESS) {
+		res = test_module_object_link_registers_counted_storages(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_module_object_link_counters_left_unregisters(shm);
+	}
+	if (res == TEST_SUCCESS) {
 		res = test_module_object_link_missing_fails(shm);
 	}
 	if (res == TEST_SUCCESS) {
@@ -1693,6 +2296,15 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_delete_objects_refused_whole_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_delete_objects_beside_link_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_update_repeated_object_refused_test(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_update_repeated_module_refused_test(shm);
 	}
 
 	dataplane_ut_free(ut);

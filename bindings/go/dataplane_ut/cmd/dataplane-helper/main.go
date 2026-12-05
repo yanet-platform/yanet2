@@ -37,7 +37,11 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == holdArg {
 		hold()
 	}
-	os.Exit(run())
+	exitCode := run()
+	if exitCode == 0 {
+		prepareExit()
+	}
+	os.Exit(exitCode)
 }
 
 // hold keeps the error output it inherited open until its input, the
@@ -119,16 +123,17 @@ func open(options *helperproto.Options) (*helper, error) {
 		workers = append(workers, dataplaneut.WorkerSpec{DeviceID: assignment.DeviceID, QueueID: assignment.QueueID})
 	}
 	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      options.CPMemory,
-		DPMemory:      options.DPMemory,
-		WorkerCount:   uint64(options.Workers),
-		Devices:       options.Devices,
-		Modules:       options.Modules,
-		DevicesToLoad: options.DeviceTypes,
-		ObjectsToLoad: options.ObjectTypes,
-		PluginDir:     options.PluginDir,
-		Workers:       workers,
-		Storage:       storage,
+		CPMemory:          options.CPMemory,
+		DPMemory:          options.DPMemory,
+		WorkerCount:       uint64(options.Workers),
+		PacketRecircLimit: options.PacketRecircLimit,
+		Devices:           options.Devices,
+		Modules:           options.Modules,
+		DevicesToLoad:     options.DeviceTypes,
+		ObjectsToLoad:     options.ObjectTypes,
+		PluginDir:         options.PluginDir,
+		Workers:           workers,
+		Storage:           storage,
 	})
 	if err != nil {
 		return nil, errors.Join(err, unix.Munmap(storage))
@@ -204,6 +209,13 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	case helperproto.OpRound:
 		poison(m.storage, m.cpStart, request.Marks)
 		result, err := m.harness.HandleFramesOnDevice(request.Worker, request.Device, request.Frames...)
+		if err != nil {
+			return nil, err
+		}
+		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+	case helperproto.OpSegmentedRound:
+		poison(m.storage, m.cpStart, request.Marks)
+		result, err := m.harness.HandleSegmentedPacketsOnDevice(request.Worker, request.Device, request.Segments...)
 		if err != nil {
 			return nil, err
 		}

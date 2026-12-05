@@ -29,9 +29,7 @@ type ProtoSplit struct {
 	// range, clamped to the whole byte at the edges outside TCP: the
 	// only protocol the flags leaf discriminates.
 	TCPFlags []LineRange
-	// ICMPTypes holds the low byte sub-spans of the ICMP and the
-	// ICMPv6 covering ranges: the two protocols share the type byte
-	// semantics, so one leaf discriminates both.
+	// ICMPTypes combines the type intervals extracted from both ICMP protocols.
 	ICMPTypes []LineRange
 	// Plain holds the plain path protocol ranges of the rule, kept
 	// in the authored 16 bit encoding: every range contributes the

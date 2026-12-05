@@ -23,10 +23,8 @@
 
 #include "api/agent.h"
 #include "common/memory_address.h"
-#include "common/memory_block.h"
 #include "common/test_assert.h"
-#include "devices/vxlan/api/controlplane.h"
-#include "lib/controlplane/agent/agent.h"
+#include "devices/vxlan/dataplane/config.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/data.h"
@@ -41,7 +39,8 @@
 // The VXLAN I flag the input handler requires in the outer header.
 #define TEST_VXLAN_FLAGS 0x08
 
-static struct cp_device_vxlan_settings test_settings = {
+// The device the handlers run for, with the tunnel they read.
+static struct cp_device_vxlan test_device = {
 	.vni = 4242,
 	.dst_port = 4789,
 	.src_mac = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
@@ -145,7 +144,7 @@ build_vxlan_outer_frame(
 	struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(frame + offset);
 	memset(udp_hdr, 0, sizeof(*udp_hdr));
 	udp_hdr->src_port = rte_cpu_to_be_16(1234);
-	udp_hdr->dst_port = rte_cpu_to_be_16(test_settings.dst_port);
+	udp_hdr->dst_port = rte_cpu_to_be_16(test_device.dst_port);
 	udp_hdr->dgram_len = rte_cpu_to_be_16(dgram_len);
 	offset += sizeof(*udp_hdr);
 
@@ -153,7 +152,7 @@ build_vxlan_outer_frame(
 		(struct rte_vxlan_hdr *)(frame + offset);
 	vxlan_hdr->vx_flags =
 		rte_cpu_to_be_32((uint32_t)TEST_VXLAN_FLAGS << 24);
-	vxlan_hdr->vx_vni = rte_cpu_to_be_32((uint32_t)test_settings.vni << 8);
+	vxlan_hdr->vx_vni = rte_cpu_to_be_32((uint32_t)test_device.vni << 8);
 	offset += sizeof(*vxlan_hdr);
 
 	memcpy(frame + offset, inner, inner_len);
@@ -425,23 +424,10 @@ main(void) {
 	struct yanet_shm *shm = dataplane_ut_shm(ut);
 	TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm returned NULL");
 
-	yanet_error *err = NULL;
-	struct agent *agent =
-		agent_attach(shm, 0, "vxlan-test", 1u << 22, &err);
-	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
-
-	struct cp_device_vxlan_config *cfg =
-		cp_device_vxlan_config_new("tun0", 1, 1, &test_settings, &err);
-	TEST_ASSERT_NOT_NULL(cfg, "cp_device_vxlan_config_new returned NULL");
-
-	struct cp_device *cp_device = cp_device_vxlan_new(agent, cfg, &err);
-	TEST_ASSERT_NOT_NULL(cp_device, "cp_device_vxlan_new returned NULL");
-	cp_device_vxlan_config_free(cfg);
-
-	// The handler runs against this shared-memory configuration the
-	// same way device_ectx wiring presents it in a live generation.
+	// The handler runs against this configuration the same way a live
+	// generation presents its device context.
 	memset(&test_ectx, 0, sizeof(test_ectx));
-	SET_OFFSET_OF(&test_ectx.cp_device, cp_device);
+	SET_OFFSET_OF(&test_ectx.cp_device, &test_device.cp_device);
 
 	struct dp_config *dp_config = yanet_shm_dp_config(shm, 0);
 	uint64_t device_idx;
@@ -471,46 +457,6 @@ main(void) {
 		res = run_encap_head_overflow_drop_test(output_handler);
 	}
 
-	size_t after_create =
-		block_allocator_free_size(&agent->block_allocator);
-
-	// No generation ever registered the device, so it is dangling and
-	// the free destroys it at once: free bytes return to the
-	// pre-construction level, and repeated create/release cycles cannot
-	// exhaust the agent memory.
-	TEST_ASSERT_EQUAL(
-		cp_device_vxlan_free(cp_device, &err),
-		0,
-		"a dangling device must destroy on release"
-	);
-
-	struct cp_device_vxlan_config *reclaim_cfg =
-		cp_device_vxlan_config_new("tun1", 1, 1, &test_settings, &err);
-	TEST_ASSERT_NOT_NULL(
-		reclaim_cfg, "cp_device_vxlan_config_new returned NULL"
-	);
-	struct cp_device *reclaimed =
-		cp_device_vxlan_new(agent, reclaim_cfg, &err);
-	TEST_ASSERT_NOT_NULL(reclaimed, "cp_device_vxlan_new returned NULL");
-	cp_device_vxlan_config_free(reclaim_cfg);
-
-	size_t after_reclaim =
-		block_allocator_free_size(&agent->block_allocator);
-	TEST_ASSERT_EQUAL(
-		(long)after_reclaim,
-		(long)after_create,
-		"a released device must return every arena byte: "
-		"after_create=%zu after_reclaim=%zu",
-		after_create,
-		after_reclaim
-	);
-	TEST_ASSERT_EQUAL(
-		cp_device_vxlan_free(reclaimed, &err),
-		0,
-		"a dangling device must destroy on release"
-	);
-
-	agent_detach(agent);
 	dataplane_ut_free(ut);
 
 	return (res == TEST_SUCCESS) ? 0 : 1;

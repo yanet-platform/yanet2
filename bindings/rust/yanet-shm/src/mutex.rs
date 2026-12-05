@@ -4,14 +4,11 @@ use core::{
     cell::UnsafeCell,
     fmt,
     marker::PhantomData,
-    mem::offset_of,
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::atomic::AtomicU32,
 };
 
 use crate::{
-    layout::{Field, Kind, Node, Param},
     shm::ShmLayout,
     spinlock::{Spinlock, SpinlockGuard},
 };
@@ -113,33 +110,7 @@ unsafe impl<T> Sync for Mutex<T> where T: Copy + ShmLayout + Send {}
 // its layout accepts, and neither needs drop. C representation aligns the
 // payload; padding is never accessed as data, and the whole value has the
 // payload's permitted alignment.
-unsafe impl<T> ShmLayout for Mutex<T>
-where
-    T: Copy + ShmLayout,
-{
-    // The lock as the atomic word it is, and the payload as the type argument.
-    //
-    // The payload's offset and the mutex's size follow the payload's
-    // alignment, so each instance describes its own; the generic Go view
-    // places the payload by the alignment of the argument's view, and an
-    // instance it would place otherwise has a view of its own.
-    const LAYOUT: &'static Node = &Node::of::<Self>(Kind::Edge {
-        kind: "mutex",
-        members: &[
-            Field {
-                name: "lock",
-                offset: offset_of!(Self, lock),
-                ty: AtomicU32::LAYOUT,
-            },
-            Field {
-                name: "value",
-                offset: offset_of!(Self, value),
-                ty: <Param<0>>::LAYOUT,
-            },
-        ],
-        args: &[T::LAYOUT],
-    });
-}
+unsafe impl<T> ShmLayout for Mutex<T> where T: Copy + ShmLayout {}
 
 /// An exclusive borrow that releases the mutex when dropped.
 ///
@@ -248,10 +219,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use core::{assert_matches, cell::Cell, marker::PhantomData, mem::offset_of};
+    use core::{cell::Cell, marker::PhantomData, mem::offset_of};
 
     use super::{Mutex, MutexGuard};
-    use crate::{layout::Kind, shm::ShmLayout};
+    use crate::shm::ShmLayout;
 
     #[derive(Clone, Copy)]
     #[repr(C, align(64))]
@@ -286,34 +257,6 @@ mod tests {
         check_layout::<u32>();
         check_layout::<u64>();
         check_layout::<Wide>();
-    }
-
-    /// The offset of the payload member and the type argument a mutex's
-    /// layout description gives.
-    fn described<T: Copy + ShmLayout>() -> (usize, usize) {
-        let Kind::Edge { kind, members, args } = &<Mutex<T>>::LAYOUT.kind else {
-            panic!("a mutex is a field type");
-        };
-        assert_eq!("mutex", *kind);
-        let [lock, value] = members else {
-            panic!("a mutex has two members");
-        };
-        assert_eq!(("lock", 0, 4), (lock.name, lock.offset, lock.ty.size));
-        assert_matches!(lock.ty.kind, Kind::Int { signed: false, atomic: true });
-        assert_eq!("value", value.name);
-        assert_matches!(value.ty.kind, Kind::Param { index: 0 });
-        let [arg] = args else {
-            panic!("a mutex has one type argument");
-        };
-        (value.offset, arg.size)
-    }
-
-    #[test]
-    fn test_mutex_layout_describes_the_lock_word_and_the_payload_offset() {
-        assert_eq!((4, 1), described::<u8>());
-        assert_eq!((4, 4), described::<u32>());
-        assert_eq!((8, 8), described::<u64>());
-        assert_eq!((64, 64), described::<Wide>());
     }
 
     #[test]

@@ -10,9 +10,9 @@
 #include "api/info.h"
 
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
@@ -265,22 +265,17 @@ new_device(
 	uint64_t weight,
 	yanet_error **err
 ) {
-	struct cp_device_plain_config *config =
-		cp_device_plain_config_new(name, 1, 0, err);
-	if (config == NULL) {
-		return NULL;
-	}
-
-	if (cp_device_plain_config_set_input_pipeline(
-		    config, 0, DEVICE_LIST_PIPELINE, weight
-	    )) {
-		cp_device_plain_config_free(config);
-		return NULL;
-	}
-
-	struct cp_device *device = cp_device_plain_new(agent, config, err);
-	cp_device_plain_config_free(config);
-	return device;
+	struct bare_device_pipeline input = {
+		.name = DEVICE_LIST_PIPELINE,
+		.weight = weight,
+	};
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+		.input_pipelines = &input,
+		.input_count = 1,
+	};
+	return bare_device_new(agent, &config, err);
 }
 
 struct device_list_fixture {
@@ -490,7 +485,7 @@ snapshot_matches(void *list, enum snapshot_reader_kind kind, bool updated) {
 static bool
 release_device(struct cp_device *device) {
 	yanet_error *err = NULL;
-	bool released = cp_device_plain_free(device, &err) == 0;
+	bool released = bare_device_free(device, &err) == 0;
 	yanet_error_free(err);
 	return released;
 }
@@ -591,8 +586,7 @@ run_snapshot_generation_race(
 	if (updated) {
 		yanet_error *pin_err = NULL;
 		errno = 0;
-		int free_rc =
-			cp_device_plain_free(fixture.devices[0], &pin_err);
+		int free_rc = bare_device_free(fixture.devices[0], &pin_err);
 		pin_held = free_rc == -1 && errno == EAGAIN;
 		old_device_freed_early = free_rc == 0;
 		yanet_error_free(pin_err);

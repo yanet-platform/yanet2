@@ -59,11 +59,17 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 // modules given loaded.
 func newNAT64Harness(t *testing.T, modules ...string) (*dataplaneut.Harness, *ffi.Agent) {
 	t.Helper()
+	return newNAT64HarnessWithWorkers(t, 1, modules...)
+}
+
+// newNAT64HarnessWithWorkers is newNAT64Harness with so many workers.
+func newNAT64HarnessWithWorkers(t *testing.T, workers uint64, modules ...string) (*dataplaneut.Harness, *ffi.Agent) {
+	t.Helper()
 
 	h, err := dataplaneut.NewHarness(dataplaneut.Config{
 		CPMemory:      uint64(nat64CPSize),
 		DPMemory:      uint64(nat64DPSize),
-		WorkerCount:   1,
+		WorkerCount:   workers,
 		Devices:       []string{"port0"},
 		Modules:       append([]string{"nat64", "forward"}, modules...),
 		DevicesToLoad: []string{"plain"},
@@ -1803,14 +1809,80 @@ func requirePassedUnchanged(t *testing.T, harness *dataplaneut.Harness, frame []
 	requireTranslated(t, harness, frame, frame)
 }
 
-// requireTranslated fails unless the frame is put out as the wanted one,
-// byte for byte, and nothing is dropped.
+// requireTranslated fails unless the frame is put out as the wanted one and
+// nothing is dropped.
 func requireTranslated(t *testing.T, harness *dataplaneut.Harness, frame, want []byte) {
 	t.Helper()
 	result := runNAT64Frame(t, harness, frame)
 	require.Empty(t, result.Drop, "the frame is not dropped")
 	require.Len(t, result.Output, 1, "the frame is put out")
-	require.Equal(t, want, result.Output[0], "the frame put out")
+	requirePutOut(t, frame, want, result.Output[0])
+}
+
+// requirePutOut fails unless the frame put out for the input frame is the
+// wanted one, byte for byte, the identifications of the unfragmented
+// translations apart.
+//
+// Their identifications come from the module's counter and differ from
+// packet to packet;
+// Test_NAT64_NumbersTheIdentificationsOfUnfragmentedTranslations pins them.
+// Here the wanted frame takes the identification the frame put out carries,
+// the checksum of its header summed anew, so that every other byte and that
+// checksum are still compared. A packet whose Fragment Header follows its
+// IPv6 header directly keeps the identification of that header and is
+// compared whole.
+func requirePutOut(t *testing.T, input, want, got []byte) {
+	t.Helper()
+	require.Equal(t, adoptIdentifications(input, want, got), got, "the frame put out")
+}
+
+// adoptIdentifications returns the frame wanted for the IPv6 input frame with
+// the identifications the frame put out carries in its unfragmented IPv4
+// headers, the checksum of each summed anew: the outer one, and the one
+// quoted in an error when the quote holds its header.
+func adoptIdentifications(input, want, got []byte) []byte {
+	const linkHeader, ipv6Header, ipv4Header, icmp6Header = 14, 40, 20, 8
+	if len(input) < linkHeader+ipv6Header ||
+		binary.BigEndian.Uint16(input[12:14]) != uint16(layers.EthernetTypeIPv6) ||
+		len(want) < linkHeader+ipv4Header ||
+		binary.BigEndian.Uint16(want[12:14]) != uint16(layers.EthernetTypeIPv4) ||
+		len(got) < len(want) {
+		return want
+	}
+
+	adopted := slices.Clone(want)
+	adopt := func(header int) {
+		copy(adopted[header+4:header+6], got[header+4:header+6])
+		binary.BigEndian.PutUint16(adopted[header+10:], ipv4HeaderChecksum(adopted[header:header+ipv4Header]))
+	}
+	if input[linkHeader+6] != uint8(layers.IPProtocolIPv6Fragment) {
+		adopt(linkHeader)
+	}
+	// An error quotes a packet behind its own header, over IPv6 in the
+	// input and over IPv4 in the frames put out.
+	const quotedInput, quotedOutput = linkHeader + ipv6Header + icmp6Header, linkHeader + ipv4Header + icmp6Header
+	if len(input) >= quotedInput+ipv6Header && len(adopted) >= quotedOutput+ipv4Header &&
+		input[linkHeader+ipv6Header] < 128 &&
+		input[linkHeader+6] == uint8(layers.IPProtocolICMPv6) &&
+		input[quotedInput+6] != uint8(layers.IPProtocolIPv6Fragment) {
+		adopt(quotedOutput)
+	}
+	return adopted
+}
+
+// ipv4HeaderChecksum returns the checksum of an IPv4 header whose checksum
+// field it leaves out.
+func ipv4HeaderChecksum(header []byte) uint16 {
+	var sum uint32
+	for idx := 0; idx < len(header); idx += 2 {
+		if idx != 10 {
+			sum += uint32(binary.BigEndian.Uint16(header[idx:]))
+		}
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
 }
 
 // requireDropped fails unless the frame is dropped and nothing is put out.
@@ -2602,7 +2674,13 @@ func Test_NAT64_TranslatesPacketTooBigQuotingTheStartOfAUDPDatagram(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
 			whole6 := quotedV6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6, nil, tc.payload)
-			whole4 := quotedV4(t, layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4, tc.payload)
+			// A datagram longer than 1260 bytes is quoted with the
+			// don't-fragment flag its translation carries.
+			header := ipv4(layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4)
+			if tc.payload+8+20 > dontFragmentAbove {
+				header.Flags = layers.IPv4DontFragment
+			}
+			whole4 := serialize(t, header, udpHeader(), quotePayload(tc.payload))
 
 			requireTranslated(t, harness,
 				fromIPv6.packetTooBig(t, 1280, whole6[:tc.quoted]),

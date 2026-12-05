@@ -206,6 +206,41 @@ nat64_carry_pseudo_cksum(
 }
 
 /**
+ * @brief The identification an unfragmented translation takes
+ *
+ * A counter the module provides: identifications need to differ among the
+ * datagrams of one source, destination and protocol while a router may
+ * still be fragmenting them, and a counter differs from every earlier one
+ * until it wraps. Without a counter the identification is zero.
+ *
+ * @param ctx Translation context carrying the counter
+ * @return Identification in host byte order
+ */
+static uint16_t
+nat64_next_identification(const struct nat64_ctx *ctx) {
+	if (ctx->identification == NULL) {
+		return 0;
+	}
+	return (*ctx->identification)++;
+}
+
+/**
+ * @brief Fragmentation field of an unfragmented translation
+ *
+ * RFC7915 section 5.1: the Don't Fragment flag is set above 1260 bytes, the
+ * size an IPv6 packet of the minimum MTU translates to, so that a router
+ * unable to forward the packet has the sender learn the path MTU instead of
+ * fragmenting it; at that size and below the flag is clear.
+ *
+ * @param total_length Length of the translated IPv4 packet
+ * @return Fragmentation field in network byte order
+ */
+static rte_be16_t
+nat64_unfragmented_flags(uint16_t total_length) {
+	return total_length > 1260 ? rte_cpu_to_be_16(RTE_IPV4_HDR_DF_FLAG) : 0;
+}
+
+/**
  * @brief Types a translated packet by the transport protocol it carries
  *
  * The stages after the translator read the transport type off the packet,
@@ -945,7 +980,12 @@ icmp_v6_to_v4(
 			transport_length + sizeof(struct rte_ipv4_hdr)
 		);
 
-		// Set identification, flags, and fragment offset
+		// A quote is translated like the packet it comes from
+		//
+		// A fragment keeps the identification and the flags of its
+		// Fragment Header. An unfragmented datagram takes its
+		// identification from the counter the module provides and the
+		// Don't Fragment flag from the length it declares.
 		if (is_fragmented) {
 			// RFC7915 5.1.1: both offsets count 8-octet units
 			new_ipv4_payload_header->packet_id =
@@ -959,8 +999,14 @@ icmp_v6_to_v4(
 						 : 0)
 				);
 		} else {
-			new_ipv4_payload_header->packet_id = 0;
-			new_ipv4_payload_header->fragment_offset = 0;
+			new_ipv4_payload_header->packet_id =
+				rte_cpu_to_be_16(nat64_next_identification(ctx)
+				);
+			new_ipv4_payload_header->fragment_offset =
+				nat64_unfragmented_flags(
+					transport_length +
+					sizeof(struct rte_ipv4_hdr)
+				);
 		}
 
 		// Set TTL, protocol, and addresses
@@ -2920,18 +2966,24 @@ nat64_translate_v6_to_v4(
 		translated_payload_length + sizeof(struct rte_ipv4_hdr)
 	);
 
-	// Set packet ID and fragment offset if the packet is fragmented
+	// RFC7915 5.1 and 5.1.1: a fragment keeps the identification and
+	// the flags of its Fragment Header, Don't Fragment left clear for
+	// the IPv4 routers to fragment it further
+	//
+	// An unfragmented packet takes its identification from the counter
+	// the module provides and the Don't Fragment flag from its size.
 	if (is_fragmented) {
-		// RFC7915 5.1.1: the IPv4 identification takes the low-order
-		// 16 bits of the IPv6 one
 		new_ipv4_header->packet_id =
 			rte_cpu_to_be_16((uint16_t)frag_id);
 		new_ipv4_header->fragment_offset = rte_cpu_to_be_16(
 			frag_offset | (frag_flags ? RTE_IPV4_HDR_MF_FLAG : 0)
 		);
 	} else {
-		new_ipv4_header->packet_id = 0;
-		new_ipv4_header->fragment_offset = 0;
+		new_ipv4_header->packet_id =
+			rte_cpu_to_be_16(nat64_next_identification(ctx));
+		new_ipv4_header->fragment_offset = nat64_unfragmented_flags(
+			translated_payload_length + sizeof(struct rte_ipv4_hdr)
+		);
 	}
 	new_ipv4_header->time_to_live = ipv6_header->hop_limits;
 	new_ipv4_header->next_proto_id = next_header;
@@ -2968,6 +3020,12 @@ nat64_translate_v6_to_v4(
 				"ICMP translation failed, dropping packet\n");
 			return -1;
 		}
+		// The translation of the quote shortens the error, by the
+		// extension headers of the quote among others, and the Don't
+		// Fragment flag follows the size the error comes out with.
+		new_ipv4_header->fragment_offset = nat64_unfragmented_flags(
+			rte_be_to_cpu_16(new_ipv4_header->total_length)
+		);
 	} else if (has_transport_header && next_header == IPPROTO_UDP) {
 		// The transport header is rewritten in place: it must lie in
 		// the first segment

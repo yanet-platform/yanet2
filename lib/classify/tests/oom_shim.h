@@ -1,25 +1,16 @@
 #pragma once
 
-// Allocation-failure injector for the compiler OOM tests.
+// Allocation-failure injection for classifier compilation.
 //
-// Force-included ahead of every shimmed translation unit (see
-// classify_net6 in lib/classify/tests/meson.build) so
-// every memory_balloc call on the compile path routes through a counter
-// that can be made to fail at an exact, armed call index.
-//
-// The real header is included first, so its static inline memory_balloc
-// definition is fully parsed before the macro below exists. Dropping this
-// include would let the force-included macro rewrite that real definition
-// itself into a syntax error, which is why the redefinition stays scoped
-// to call sites rather than the definition itself.
+// Force-inclusion parses the real allocator before replacing its call sites.
+// Counters advance only while armed, leaving fixture setup unaffected.
 #include "common/memory.h"
 
 // Armed by the driver around one compile call at a time, so a fixture's
 // own setup allocations are never subject to injection.
 extern int filter_test_oom_armed;
 
-// -1 disables injection while still counting, which is how the sweep
-// driver learns how many memory_balloc calls a clean compile makes.
+// A negative failure index counts allocations without injecting failures.
 extern long filter_test_oom_fail_at;
 extern long filter_test_oom_calls;
 
@@ -38,10 +29,8 @@ filter_test_balloc(struct memory_context *context, size_t size) {
 
 #define memory_balloc(context, size) filter_test_balloc((context), (size))
 
-// The real memory_brealloc body was parsed before this header existed, so it
-// still calls the real memory_balloc directly and stays outside the counter
-// above. Shimming it here too keeps a growing realloc injectable and counted,
-// which is how mem_array_expand_exp reaches the compile path.
+// The pre-parsed resize allocator bypasses the allocation hook, so growing
+// reallocations need their own injection point.
 static inline void *
 filter_test_brealloc(
 	struct memory_context *context,
@@ -49,8 +38,7 @@ filter_test_brealloc(
 	size_t old_size,
 	size_t new_size
 ) {
-	// A zero new_size only frees or no-ops, so it never allocates and is
-	// not an injection point.
+	// Free-only calls never allocate or consume an injection point.
 	if (new_size != 0 && filter_test_oom_armed &&
 	    filter_test_oom_calls++ == filter_test_oom_fail_at) {
 		return NULL;

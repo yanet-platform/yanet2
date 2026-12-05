@@ -611,14 +611,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yanet-layout"
-version = "0.8.0"
-dependencies = [
- "yanet-sdk",
- "yanet-sdk-fixture",
-]
-
-[[package]]
 name = "yanet-packet"
 version = "0.8.0"
 dependencies = [
@@ -657,6 +649,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yanet-sdk-fixture-layout"
+version = "0.8.0"
+dependencies = [
+ "yanet-sdk",
+ "yanet-sdk-fixture",
+]
+
+[[package]]
 name = "yanet-sdk-plugin"
 version = "0.8.0"
 dependencies = [
@@ -688,6 +688,7 @@ dependencies = [
  "serde_json",
  "shlex 1.3.0",
  "yanet-packet",
+ "yanet-sdk",
  "yanet-sdk-testing",
  "yanet-shm",
 ]

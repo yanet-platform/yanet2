@@ -13,6 +13,11 @@
 
 #include "common/memory_address.h"
 
+#include "common/container_of.h"
+#include "common/memory.h"
+#include "common/strutils.h"
+
+#include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
@@ -139,6 +144,81 @@ pdump_test_gen_worker_ectx(struct pdump_test_gen *gen, uint64_t worker_idx) {
 	return &gen->ectxs[worker_idx];
 }
 
+// Build a stand-in of the ring object the control plane publishes, from
+// the agent's memory: a zeroed object of the name with one empty ring per
+// dataplane worker, each over its own zeroed data area.
+//
+// The handler reaches only the rings, so the rest of the object's header
+// stays zeroed. Returns 0, or -1 when the agent has no memory left,
+// leaving what it built for the fixture's destroy.
+static int
+pdump_test_ring_new(
+	struct pdump_test_fixture *fx,
+	const char *name,
+	uint32_t capacity,
+	uint32_t publish_batch
+) {
+	struct memory_context *ctx = &fx->agent->memory_context;
+	struct dp_config *dp_config = ADDR_OF(&fx->agent->dp_config);
+
+	struct ring_object *ring = memory_balloc(ctx, sizeof(*ring));
+	if (ring == NULL) {
+		return -1;
+	}
+	memset(ring, 0, sizeof(*ring));
+	strtcpy(ring->cp_object.name, name, sizeof(ring->cp_object.name));
+	fx->ring_object = &ring->cp_object;
+
+	// The block aligns the array to its size rounded up to a power of
+	// two, so every worker's entry starts on a cache line.
+	size_t workers_size =
+		sizeof(struct ring_worker) * dp_config->worker_count;
+	struct ring_worker *workers = memory_balloc(ctx, workers_size);
+	if (workers == NULL) {
+		return -1;
+	}
+	memset(workers, 0, workers_size);
+	SET_OFFSET_OF(&ring->workers, workers);
+	ring->capacity = capacity;
+	ring->publish_batch = publish_batch;
+	for (uint64_t idx = 0; idx < dp_config->worker_count; ++idx) {
+		uint8_t *data = memory_balloc(ctx, capacity);
+		if (data == NULL) {
+			return -1;
+		}
+		memset(data, 0, capacity);
+		ring_worker_init(&workers[idx], capacity, publish_batch);
+		SET_OFFSET_OF(&workers[idx].local.data, data);
+		ring->worker_count = (uint16_t)(idx + 1);
+	}
+	return 0;
+}
+
+// Return the stand-in ring's memory to the agent.
+static void
+pdump_test_ring_free(struct pdump_test_fixture *fx) {
+	struct ring_object *ring =
+		container_of(fx->ring_object, struct ring_object, cp_object);
+	struct memory_context *ctx = &fx->agent->memory_context;
+	struct dp_config *dp_config = ADDR_OF(&fx->agent->dp_config);
+	struct ring_worker *workers = ADDR_OF(&ring->workers);
+	if (workers != NULL) {
+		for (uint16_t idx = 0; idx < ring->worker_count; ++idx) {
+			memory_bfree(
+				ctx,
+				ADDR_OF(&workers[idx].local.data),
+				ring->capacity
+			);
+		}
+		memory_bfree(
+			ctx,
+			workers,
+			sizeof(struct ring_worker) * dp_config->worker_count
+		);
+	}
+	memory_bfree(ctx, ring, sizeof(*ring));
+}
+
 int
 pdump_test_fixture_build(
 	struct dataplane_ut *ut,
@@ -163,32 +243,23 @@ pdump_test_fixture_build(
 		err ? yanet_error_message(err) : "?"
 	);
 
-	fx->ring_object = ring_object_config_new(
-		fx->agent,
-		params->ring_name,
-		params->capacity,
-		params->publish_batch,
-		&err
-	);
-	TEST_ASSERT_NOT_NULL(
-		fx->ring_object,
-		"ring_object_config_new failed: %s",
-		err ? yanet_error_message(err) : "?"
+	TEST_ASSERT_SUCCESS(
+		pdump_test_ring_new(
+			fx,
+			params->ring_name,
+			params->capacity,
+			params->publish_batch
+		),
+		"failed to build the stand-in ring"
 	);
 
 	fx->ring = ring_object_worker(fx->ring_object, params->worker_idx);
-	fx->ring_data =
-		ring_object_worker_data(fx->ring_object, params->worker_idx);
 	TEST_ASSERT_NOT_NULL(
 		fx->ring,
 		"ring object has no worker %lu",
 		(unsigned long)params->worker_idx
 	);
-	TEST_ASSERT_NOT_NULL(
-		fx->ring_data,
-		"ring object worker %lu has no data area",
-		(unsigned long)params->worker_idx
-	);
+	fx->ring_data = ADDR_OF(&fx->ring->local.data);
 
 	fx->config.snaplen = params->snaplen;
 	fx->config.mode = PDUMP_INPUT;
@@ -275,9 +346,7 @@ pdump_test_fixture_destroy(struct pdump_test_fixture *fx) {
 		counter_registry_fini(&fx->config.cp_module.counter_registry);
 	}
 	if (fx->ring_object != NULL) {
-		yanet_error *err = NULL;
-		ring_object_config_free(fx->ring_object, &err);
-		yanet_error_free(err);
+		pdump_test_ring_free(fx);
 	}
 	if (fx->agent != NULL) {
 		agent_detach(fx->agent);

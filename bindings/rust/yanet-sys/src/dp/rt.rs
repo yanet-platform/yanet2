@@ -9,7 +9,7 @@
 //! plugin crate. Nothing outside this module names a hook, and a hook is
 //! handed out only after the export checks pass for its type.
 
-use core::mem::size_of;
+use core::{ffi::CStr, mem::size_of};
 
 use crate::{
     bindings,
@@ -20,6 +20,7 @@ use crate::{
         cx::{CommitCx, Cx, ObjectCommitCx},
         module::Module,
         object::Object,
+        open::{ClaimOverlap, check_claims},
     },
 };
 
@@ -52,6 +53,11 @@ unsafe extern "C" fn handle<M: Module>(
 /// The execution-context commit hook the descriptor of `new_module`
 /// registers.
 ///
+/// A prepared value whose claims overlap is logged with the module's name and
+/// panics here, inside an `extern "C"` frame, which aborts the dataplane, as a
+/// panic in the author's `prepare` does. Nothing else in the runtime aborts: C
+/// logs a broken configuration and skips it.
+///
 /// # Safety
 ///
 /// Must be called with the arguments the dataplane passes to a commit
@@ -61,17 +67,42 @@ unsafe extern "C" fn handle<M: Module>(
 /// every byte of the one contiguous mapping any pointer of the root is used
 /// to access (in a product, C's shared mapping).
 unsafe extern "C" fn commit_ectx<M: Module>(ectx: *mut bindings::module_ectx, cp_module: *mut bindings::cp_module) {
+    // SAFETY: the dataplane's arguments of a commit handler of M (caller
+    // contract).
+    if let Err(overlap) = unsafe { try_commit_module::<M>(ectx, cp_module) } {
+        log_claim_overlap(c"module", M::NAME);
+        panic!("{overlap}");
+    }
+}
+
+/// The commit of a module context, which the module's commit hook runs:
+/// makes the worker's prepared value, returns the overlap of one whose claims
+/// overlap, and writes any other into the context's buffer.
+///
+/// The hook panics on the overlap, which the tests observe here instead.
+///
+/// # Safety
+///
+/// As for the module's commit hook.
+pub unsafe fn try_commit_module<M: Module>(
+    ectx: *mut bindings::module_ectx,
+    cp_module: *mut bindings::cp_module,
+) -> Result<(), ClaimOverlap> {
+    const { check_module::<M>() };
     if size_of::<M::Prepared<'_>>() == 0 {
         // C allocates no buffer for a module without a prepared size.
-        return;
+        return Ok(());
     }
     // SAFETY: attach: call, mapping, binding, frozen. The callback exclusively
     // initializes the separate prepared allocation after absolutization.
     let call = unsafe { ModuleCommit::<M>::attach(ectx, cp_module) };
     let cx = CommitCx::new(&call);
+    let prepared = M::prepare(&cx);
+    check_claims(&prepared)?;
     // SAFETY: attach: align. Export checks bound alignment and exclude drop.
     // The raw output remains unborrowed until prepare has produced its value.
-    unsafe { call.out.write(M::prepare(&cx)) };
+    unsafe { call.out.write(prepared) };
+    Ok(())
 }
 
 /// Allocates the module descriptor the loader copies and frees, with the
@@ -160,6 +191,10 @@ pub fn module_hooks<M: Module>() -> (bindings::module_handler, bindings::module_
 /// The object execution-context commit hook the descriptor of `new_object`
 /// registers.
 ///
+/// A prepared value whose claims overlap is logged with the type's name and
+/// panics here, inside an `extern "C"` frame, which aborts the dataplane, as
+/// for a module.
+///
 /// # Safety
 ///
 /// Must be called with the arguments the dataplane passes to the commit
@@ -171,16 +206,51 @@ unsafe extern "C" fn commit_object_ectx<O: Object>(
     ectx: *mut bindings::object_ectx,
     cp_object: *mut bindings::cp_object,
 ) {
+    // SAFETY: the dataplane's arguments of a commit handler of O (caller
+    // contract).
+    if let Err(overlap) = unsafe { try_commit_object::<O>(ectx, cp_object) } {
+        log_claim_overlap(c"object type", O::TYPE);
+        panic!("{overlap}");
+    }
+}
+
+/// Logs through the dataplane's logger that the commit of a context of the
+/// named module or object type refuses its prepared value, before its hook
+/// aborts the dataplane.
+#[cold]
+fn log_claim_overlap(kind: &CStr, name: &str) {
+    // SAFETY: the shim reads the kind up to its terminator and the name's
+    // bytes, both live for the call.
+    unsafe { bindings::yanet_sys_dp_log_claim_overlap(kind.as_ptr(), name.as_ptr().cast(), name.len()) }
+}
+
+/// The commit of an object context, which the object type's commit hook
+/// runs: makes the worker's prepared value, returns the overlap of one whose
+/// claims overlap, and writes any other into the context's buffer.
+///
+/// The hook panics on the overlap, which the tests observe here instead.
+///
+/// # Safety
+///
+/// As for the object type's commit hook.
+pub unsafe fn try_commit_object<O: Object>(
+    ectx: *mut bindings::object_ectx,
+    cp_object: *mut bindings::cp_object,
+) -> Result<(), ClaimOverlap> {
+    const { check_object::<O>() };
     if size_of::<O::Prepared<'_>>() == 0 {
         // The descriptor of such a type registers no hook.
-        return;
+        return Ok(());
     }
     // SAFETY: attach: call, mapping, binding, frozen. As for module commit,
     // this pass exclusively initializes the separate prepared allocation.
     let call = unsafe { ObjectCommit::<O>::attach(ectx, cp_object) };
     let cx = ObjectCommitCx::new(&call);
+    let prepared = O::prepare(&cx);
+    check_claims(&prepared)?;
     // SAFETY: attach: align. The buffer is exclusive and export-checked.
-    unsafe { call.out.write(O::prepare(&cx)) };
+    unsafe { call.out.write(prepared) };
+    Ok(())
 }
 
 /// Allocates the object type descriptor the loader copies and frees, with

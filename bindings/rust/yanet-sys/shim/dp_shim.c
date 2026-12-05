@@ -14,9 +14,15 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane/pipeline/schedule.h"
+#include "lib/logging/log.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+// The dataplane's logger, which a plugin imports from the executable loading
+// it: weak, so a binary without the logger links and skips the log.
+#pragma weak log_enabled
+#pragma weak log_write
 
 // Copies the name into a zeroed field, one byte short of the field at most,
 // so the field keeps its terminator and the zeros after it.
@@ -63,6 +69,21 @@ yanet_sys_dp_object_new(
 	object->commit_ectx_handler = commit_ectx_handler;
 	object->prepared_size = prepared_size;
 	return object;
+}
+
+void
+yanet_sys_dp_log_claim_overlap(
+	const char *kind, const char *name, size_t name_len
+) {
+	if (log_enabled == NULL || log_write == NULL) {
+		return;
+	}
+	LOG(ERROR,
+	    "%s %.*s: two handles of a prepared value lend one block of "
+	    "worker memory; aborting the dataplane",
+	    kind,
+	    (int)name_len,
+	    name);
 }
 
 uint64_t

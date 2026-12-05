@@ -59,6 +59,39 @@ func UpdatePipelines(instance *zone.Instance, pipelines []PipelineConfig, option
 	})
 }
 
+// DeletePipeline publishes a generation without the named pipeline, as
+// cp_config_delete_pipeline does.
+//
+// It returns once every worker runs the generation, with no timeout, as C
+// does. A name its field cannot hold whole is refused before the instance
+// is touched, and a name the published generation does not hold before
+// the copy, so a zone with no room left still reports it as not found. A
+// pipeline a device still runs fails the contexts' build, and nothing is
+// published then.
+func DeletePipeline(instance *zone.Instance, name string, options ...UpdateOption) error {
+	if err := checkNames("pipeline", nameField{"name", name, len(layout.CpPipeline{}.Name)}); err != nil {
+		return err
+	}
+	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			if registry.LookupPipeline(&old.PipelineRegistry, name) == nil {
+				return fmt.Errorf("pipeline %q: %w", name, ErrNotFound)
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			key := registry.FieldKey(name, len(layout.CpPipeline{}.Name))
+			if !registry.Replace(
+				&m.gen.PipelineRegistry.Registry, pipelineHash, registry.HashName(key),
+				registry.PipelineMatch(key), nil, teardown.FreePipelineItem,
+			) {
+				return fmt.Errorf("failed to delete pipeline %q from registry", name)
+			}
+			return nil
+		},
+	})
+}
+
 // checkPipeline refuses a pipeline whose names its fields cannot hold
 // whole.
 func checkPipeline(pipeline PipelineConfig) error {

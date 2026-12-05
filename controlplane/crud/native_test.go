@@ -27,6 +27,7 @@ func Test_NativeError_TagsKind(t *testing.T) {
 		{name: "repeated config", refusal: cpconfig.ErrRepeated, kind: cerrors.FailedPrecondition},
 		{name: "missing linked object", refusal: cpconfig.ErrMissingObject, kind: cerrors.FailedPrecondition},
 		{name: "missing chained module", refusal: cpconfig.ErrMissingModule, kind: cerrors.FailedPrecondition},
+		{name: "missing pipeline function", refusal: cpconfig.ErrMissingFunction, kind: cerrors.FailedPrecondition},
 		{name: "missing device pipeline", refusal: cpconfig.ErrMissingPipeline, kind: cerrors.FailedPrecondition},
 		{name: "topology device", refusal: cpconfig.ErrTopologyDevice, kind: cerrors.FailedPrecondition},
 		{name: "object a published module links", refusal: cpconfig.ErrObjectLinked, kind: cerrors.Busy},

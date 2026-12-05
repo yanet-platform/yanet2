@@ -116,15 +116,56 @@ find_ip4to6(struct nat64_module_config *config, uint32_t *ip4) {
 	return &ADDR_OF(&config->mappings.list)[index];
 }
 
+// The identifications of one block.
+//
+// A context takes its identifications a block at a time: the hot path
+// touches no word another context may write, and one block lost at a
+// configuration swap, where every context's state is built anew, is all the
+// scheme costs.
+#define NAT64_IDENTIFICATION_BLOCK 64
+
+// The module's sequence of identifications, in blocks
+//
+// One sequence for the whole module, taken from a block at a time by every
+// execution context: translations of different workers and different
+// configuration generations never share an identification until the
+// sequence wraps. It outlives the configuration generations, which build
+// every context's state anew, so a new generation continues where the last
+// one stopped instead of starting over at identifications a router may
+// still hold fragments of.
+static uint32_t nat64_identification_blocks;
+
+// Leaves the context the identifications a translation may take.
+static void
+nat64_refill_identifications(struct nat64_prepared *prepared, uint16_t need) {
+	if ((uint16_t)(prepared->end - prepared->identification) >= need) {
+		return;
+	}
+	uint16_t block = (uint16_t)(__atomic_add_fetch(
+					    &nat64_identification_blocks,
+					    NAT64_IDENTIFICATION_BLOCK,
+					    __ATOMIC_RELAXED
+				    ) -
+				    NAT64_IDENTIFICATION_BLOCK);
+	prepared->identification = block;
+	prepared->end = block + NAT64_IDENTIFICATION_BLOCK;
+}
+
 /**
  * @brief Builds the translation context from the module configuration
+ *
+ * @param config Pointer to the NAT64 module configuration
+ * @param prepared Pointer to the module's state of the execution context
  */
 static struct nat64_ctx
-nat64_ctx_from_config(struct nat64_module_config *config) {
+nat64_ctx_from_config(
+	struct nat64_module_config *config, struct nat64_prepared *prepared
+) {
 	return (struct nat64_ctx){
 		.mtu_ipv4 = config->mtu.ipv4,
 		.mtu_ipv6 = config->mtu.ipv6,
 		.malformed = &config->stats.malformed_packets,
+		.identification = &prepared->identification,
 	};
 }
 
@@ -136,12 +177,15 @@ nat64_ctx_from_config(struct nat64_module_config *config) {
  * the packet to the shared translation core.
  *
  * @param nat64_config Pointer to the NAT64 module configuration
+ * @param prepared Pointer to the module's state of the execution context
  * @param packet Pointer to the packet structure containing the IPv6 header
  * @return 0 on success, -1 on failure
  */
 static int
 nat64_handle_v6(
-	struct nat64_module_config *nat64_config, struct packet *packet
+	struct nat64_module_config *nat64_config,
+	struct nat64_prepared *prepared,
+	struct packet *packet
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (!mbuf) {
@@ -190,7 +234,18 @@ nat64_handle_v6(
 		IPv6_BYTES(ipv6_header->src_addr),
 		IPv4_BYTES(RTE_BE32(new_src_addr->ip4)));
 
-	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config);
+	// An error takes two identifications, its own and the one of the
+	// datagram it quotes. Only a UDP datagram or a TCP segment directly
+	// behind the IPv6 header is known to take one: an error may hide
+	// behind any other header.
+	nat64_refill_identifications(
+		prepared,
+		(ipv6_header->proto == IPPROTO_UDP ||
+		 ipv6_header->proto == IPPROTO_TCP)
+			? 1
+			: 2
+	);
+	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config, prepared);
 	return nat64_translate_v6_to_v4(&ctx, packet, new_src_addr->ip4);
 }
 
@@ -202,12 +257,15 @@ nat64_handle_v6(
  * before handing the packet to the shared translation core.
  *
  * @param nat64_config Pointer to the NAT64 module configuration
+ * @param prepared Pointer to the module's state of the execution context
  * @param packet Pointer to the packet structure containing the IPv4 header
  * @return 0 on success, -1 on failure
  */
 static int
 nat64_handle_v4(
-	struct nat64_module_config *nat64_config, struct packet *packet
+	struct nat64_module_config *nat64_config,
+	struct nat64_prepared *prepared,
+	struct packet *packet
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (!mbuf) {
@@ -247,7 +305,7 @@ nat64_handle_v4(
 		IPv4_BYTES_LE(addr4),
 		IPv6_BYTES(entry->ip6));
 
-	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config);
+	struct nat64_ctx ctx = nat64_ctx_from_config(nat64_config, prepared);
 	return nat64_translate_v4_to_v6(
 		&ctx,
 		packet,
@@ -283,6 +341,8 @@ nat64_handle_packets(
 		cp_module
 	);
 
+	struct nat64_prepared *prepared = module_ectx->abs_module_prepared;
+
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		int result = -1; // Default to dropping unknown ether types
@@ -290,11 +350,13 @@ nat64_handle_packets(
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 			LOG_DBG(NAT64, "Start processing IPv4 packet\n");
-			result = nat64_handle_v4(nat64_config, packet);
+			result =
+				nat64_handle_v4(nat64_config, prepared, packet);
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 			LOG_DBG(NAT64, "Start processing IPv6 packet\n");
-			result = nat64_handle_v6(nat64_config, packet);
+			result =
+				nat64_handle_v6(nat64_config, prepared, packet);
 		}
 
 		if (result) {
@@ -336,6 +398,7 @@ new_module_nat64() {
 	);
 	module->module.handler = nat64_handle_packets;
 	module->module.commit_handler = nat64_module_commit;
+	module->module.prepared_size = sizeof(struct nat64_prepared);
 
 	return &module->module;
 }
