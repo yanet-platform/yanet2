@@ -75,7 +75,7 @@ func Test_FencedPairWriter(t *testing.T) {
 				if k == pb.Kind_KIND_VIRTUAL_SERVICE {
 					name = "v"
 				}
-				for idx := 0; idx < 3; idx++ {
+				for idx := range 3 {
 					grant, e := p.PrepareCreate(1, cp, &pb.PrepareCreateRequest{Kind: k.Enum(), Name: name})
 					require.NoError(t, e)
 					if idx == 0 {
@@ -153,7 +153,7 @@ func Test_FencedPairWriter(t *testing.T) {
 				}
 				require.Zero(t, binary.NativeEndian.Uint64(before[int(profile.blocks[12].offset)+40:]))
 				require.Equal(t, uint64(profile.blocks[0].offset), uint64(s.native.view.authority.catalogue.location))
-				for idx := 0; idx < 2; idx++ {
+				for range 2 {
 					require.False(t, o.recoverFencedPair(1, false))
 					require.False(t, o.TakeClosedTuple(1))
 					require.False(t, o.settleAcceptedTuple(1, false))
@@ -178,14 +178,14 @@ func Test_FencedPairWriter(t *testing.T) {
 				}
 				before := snap()
 				base := int(profile.blocks[12].offset) + createGrantOffset
-				for idx := 0; idx < 7; idx++ {
+				for idx := range 7 {
 					require.NotZero(t, binary.NativeEndian.Uint64(before[base+idx*createGrantSize:]))
 				}
 				intent := &s.native.view.authority.mutation.intent
 				id := intent.candidate.identity
 				intent.candidate.identity++
 				ambiguous := snap()
-				for idx := 0; idx < 2; idx++ {
+				for range 2 {
 					require.False(t, o.recoverFencedPair(1, false))
 					require.Equal(t, ambiguous, snap())
 				}
@@ -193,7 +193,7 @@ func Test_FencedPairWriter(t *testing.T) {
 				require.True(t, o.recoverFencedPair(1, false))
 				after := snap()
 				want := append([]byte(nil), before[base:base+7*createGrantSize]...)
-				for idx := 0; idx < 6; idx++ {
+				for idx := range 6 {
 					binary.NativeEndian.PutUint64(want[idx*createGrantSize:], 0)
 				}
 				require.Equal(t, want, after[base:base+len(want)])

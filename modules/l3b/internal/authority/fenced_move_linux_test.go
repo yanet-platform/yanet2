@@ -144,7 +144,7 @@ func Test_FencedMoveKill(t *testing.T) {
 					}
 					check := func(want MoveDiscovery) {
 						before := snapshot()
-						for idx := 0; idx < 2; idx++ {
+						for range 2 {
 							m, state := o.DiscoverMove(1)
 							require.Equal(t, want, state)
 							require.Zero(t, m)

@@ -184,7 +184,7 @@ func Test_CheckerRestartOpenHealthStream(t *testing.T) {
 				ProbeId:          witnessProbeID,
 				ProbeStartedMs:   witnessStartedMS,
 				ProbeCompletedMs: witnessCompletedMS,
-				Success:          proto.Bool(true),
+				Success:          new(true),
 			}},
 		})
 		require.NoError(t, err)

@@ -34,16 +34,19 @@ const (
 	referenceServiceExport = "0a047376633012540a01111201221a013322490a1f0a00120566697273745a0e0a050d0000010a12050d0000ffff6a040a0012000a260a0208010a02080212067365636f6e645a040a0012006a0e0a050d0000020a12050d00ffffff"
 )
 
+//go:fix inline
 func stringPtr(value string) *string {
-	return &value
+	return new(value)
 }
 
+//go:fix inline
 func uint32Ptr(value uint32) *uint32 {
-	return &value
+	return new(value)
 }
 
+//go:fix inline
 func boolPtr(value bool) *bool {
-	return &value
+	return new(value)
 }
 
 // virtualService is the descriptor of the fixture: two reals in the accepted
@@ -145,8 +148,8 @@ func checkReference(t *testing.T, name, fixture string, body []byte, err error) 
 
 func TestEncodeVirtualServiceExport(t *testing.T) {
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
-		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: boolPtr(true)},
-		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: boolPtr(false)},
+		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
+		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: new(false)},
 	})
 	checkReference(t, "virtual-service", referenceVsExport, body, err)
 }
@@ -155,7 +158,7 @@ func TestEncodeVirtualServiceExportUnknownAdmin(t *testing.T) {
 	// One real's administrative state was not recorded: the field is absent and
 	// the body is two bytes shorter than the disabled one.
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
-		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: boolPtr(true)},
+		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
 		{Real: secondReal(), ConfiguredWeight: 200},
 	})
 	checkReference(t, "virtual-service-unknown-admin", referenceVsExportUnknownAdmin, body, err)
@@ -165,8 +168,8 @@ func TestEncodeVirtualServiceExportSortsMapLikeState(t *testing.T) {
 	// The same state handed in the reverse key order must produce the same body:
 	// a map-like collection is ordered by the encoding rule, not by the caller.
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
-		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: boolPtr(false)},
-		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: boolPtr(true)},
+		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: new(false)},
+		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
 	})
 	checkReference(t, "virtual-service (reversed input)", referenceVsExport, body, err)
 }
@@ -234,13 +237,13 @@ func TestEncodeVirtualServiceExportRejectsDuplicateState(t *testing.T) {
 		states []l3bpb.AcceptedRealState
 	}{
 		{"adjacent", []l3bpb.AcceptedRealState{
-			{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: boolPtr(true)},
-			{Real: firstReal(), ConfiguredWeight: 300, AdminEnabled: boolPtr(false)},
+			{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
+			{Real: firstReal(), ConfiguredWeight: 300, AdminEnabled: new(false)},
 		}},
 		{"separated", []l3bpb.AcceptedRealState{
-			{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: boolPtr(true)},
+			{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
 			{Real: secondReal(), ConfiguredWeight: 200},
-			{Real: firstReal(), ConfiguredWeight: 300, AdminEnabled: boolPtr(false)},
+			{Real: firstReal(), ConfiguredWeight: 300, AdminEnabled: new(false)},
 		}},
 	} {
 		_, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, tc.states)
@@ -511,9 +514,9 @@ func TestEncodeVirtualServiceExportKeepsDescriptorOrder(t *testing.T) {
 	vs := virtualService(t)
 	members := vs.GetReals().GetMembers()
 	members[0].InitialWeight = uint32Ptr(11)
-	members[0].Metadata = stringPtr("weight-a")
+	members[0].Metadata = new("weight-a")
 	members[1].InitialWeight = uint32Ptr(22)
-	members[1].Metadata = stringPtr("weight-b")
+	members[1].Metadata = new("weight-b")
 	vs.Reals.Members = []*l3bpb.Real{members[1], members[0]}
 
 	body, err := l3bpb.EncodeVirtualServiceExport(vs, 4096, nil)

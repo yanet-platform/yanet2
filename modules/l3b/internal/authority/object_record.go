@@ -313,7 +313,7 @@ func ParseVirtualServicePayload(payload []byte) (VirtualServicePayload, error) {
 	if exportBytes > 0 {
 		parsed.Export = append([]byte(nil), payload[exportOffset:exportOffset+exportBytes]...)
 	}
-	for index := 0; index < rowCount; index++ {
+	for index := range rowCount {
 		at := rowOffset + index*RealStateRowBytes
 		row := RealStateRow{
 			Incarnation:      binary.NativeEndian.Uint64(payload[at : at+8]),

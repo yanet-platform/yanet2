@@ -1744,10 +1744,10 @@ func Test_Gateway_ValidationMarkerNeedsDirectRegistration(t *testing.T) {
 	t.Parallel()
 
 	probe := &recordingValidateProbeServer{}
-	declaration := &declarationOnlyValidatedService{kindProbeService: kindProbeService{
+	declaration := &declarationOnlyValidatedService{
 		name:     "declaration-only",
 		svcNames: []string{validateProbeServiceName},
-	}}
+	}
 	conn := startValidateProbeGateway(t,
 		gateway.WithBuiltinService(declaration),
 		gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}),

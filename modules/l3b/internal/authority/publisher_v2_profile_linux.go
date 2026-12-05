@@ -114,9 +114,7 @@ func NewPublisherV2Profile(
 		uint64(C.sizeof_struct_l3b_accepted_snapshot_v1) +
 		uint64(C.L3B_PUBLISHER_V2_SNAPSHOT_ROWS)*
 			uint64(C.sizeof_struct_l3b_accepted_snapshot_row)
-	if snapshotBytes < uint64(C.L3B_GUEST_BLOCK_BYTES) {
-		snapshotBytes = uint64(C.L3B_GUEST_BLOCK_BYTES)
-	}
+	snapshotBytes = max(snapshotBytes, uint64(C.L3B_GUEST_BLOCK_BYTES))
 	blocks[PublisherV2SnapshotBlockA] = snapshotBytes
 	blocks[PublisherV2SnapshotBlockB] = snapshotBytes
 	blocks[PublisherV2ReceiptBlock] = receiptBytes

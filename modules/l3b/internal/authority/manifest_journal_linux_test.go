@@ -578,7 +578,7 @@ func Test_InstanceParticipant_StagesModuleConfig(t *testing.T) {
 	require.True(t, bytes.Equal(before, readBacking()),
 		"a pre-OPEN refusal must leave head, intents, cursors and identity high-water unchanged")
 	oversized := proto.Clone(config).(*l3bpb.ModuleConfig)
-	oversized.Metadata = proto.String("does not fit the local role-5 extent")
+	oversized.Metadata = new("does not fit the local role-5 extent")
 	require.NoError(t, oversized.Validate())
 	_, err = participant.StageModuleConfig(1, sequence, root, vs, oversized)
 	require.ErrorIs(t, err, authority.ErrJournalRefused)
@@ -953,7 +953,7 @@ func Test_InstanceParticipant_RejectsUnprovedModuleConfigEffect(t *testing.T) {
 		Incarnation: binary.BigEndian.AppendUint64(nil, vsIncarnation+1),
 	}}}
 	otherBody := proto.Clone(config).(*l3bpb.ModuleConfig)
-	otherBody.Metadata = proto.String("another accepted body")
+	otherBody.Metadata = new("another accepted body")
 
 	// Another requested link: the request names an incarnation the sealed
 	// record's link does not carry.

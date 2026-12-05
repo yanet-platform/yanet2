@@ -80,7 +80,7 @@ func Test_OperationManifest_MaximumIsTheFrozenCapacity(t *testing.T) {
 		RequestKind:   1,
 		RequestDigest: manifestVectorRequestDigest(),
 	}
-	for index := 0; index < authority.OperationManifestMaxEntries; index++ {
+	for index := range authority.OperationManifestMaxEntries {
 		manifest.Reserved = append(manifest.Reserved,
 			authority.AllocationRef{Location: uint64(0x1000 + index), Identity: uint64(index + 1)})
 	}

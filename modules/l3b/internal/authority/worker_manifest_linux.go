@@ -115,7 +115,7 @@ func ParseWorkerAssignmentPrefix(prefix []byte) (*WorkerAssignmentManifest, erro
 	}
 	at := WorkerManifestPrefixBytes
 	declared := uint64(0)
-	for worker := uint32(0); worker < workers; worker++ {
+	for worker := range workers {
 		if at+workerManifestRowBytes > len(prefix) {
 			return nil, fmt.Errorf(
 				"worker assignment manifest row %d is truncated", worker,
@@ -141,7 +141,7 @@ func ParseWorkerAssignmentPrefix(prefix []byte) (*WorkerAssignmentManifest, erro
 			)
 		}
 		entries := make([]WorkerAssignment, 0, count)
-		for position := uint32(0); position < count; position++ {
+		for position := range count {
 			if at+workerManifestEntryBytes > len(prefix) {
 				return nil, fmt.Errorf(
 					"worker assignment manifest worker %d assignment %d is truncated",

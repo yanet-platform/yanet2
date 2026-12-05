@@ -186,11 +186,11 @@ func ParseOperationManifest(payload []byte) (OperationManifest, error) {
 		manifest.Dependency = make([]AllocationRef, 0, dependency)
 	}
 	at := OperationManifestHeaderBytes
-	for index := 0; index < reserved; index++ {
+	for range reserved {
 		manifest.Reserved = append(manifest.Reserved, getRef(at))
 		at += OperationManifestEntryBytes
 	}
-	for index := 0; index < dependency; index++ {
+	for range dependency {
 		manifest.Dependency = append(manifest.Dependency, getRef(at))
 		at += OperationManifestEntryBytes
 	}

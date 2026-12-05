@@ -118,7 +118,7 @@ func Test_Validate_VirtualService_RequiredParts(t *testing.T) {
 		{
 			name: "ops on a tcp-only service",
 			mutate: func(vs *l3bpb.VirtualService) {
-				vs.Ops = proto.Bool(true)
+				vs.Ops = new(true)
 			},
 			want: "ops requires UDP traffic",
 		},
@@ -276,7 +276,7 @@ func Test_Validate_CreateVirtualServiceRequest_PermitAndSlots(t *testing.T) {
 		request := &l3bpb.CreateVirtualServiceRequest{
 			Vs:                  validVirtualService(),
 			Permit:              []byte("permit"),
-			InitialSessionSlots: proto.Uint32(capacity),
+			InitialSessionSlots: new(capacity),
 		}
 		require.NoError(t, request.Validate(), "initial_session_slots=%d", capacity)
 	}
@@ -313,7 +313,7 @@ func Test_Validate_Resize_Domain(t *testing.T) {
 		return &l3bpb.ResizeVirtualServiceSessionsRequest{
 			Name:          "vs-1",
 			ExpectedToken: []byte("token"),
-			NewSlots:      proto.Uint32(slots),
+			NewSlots:      new(slots),
 		}
 	}
 
@@ -463,7 +463,7 @@ func Test_Validate_AcceptedDomains(t *testing.T) {
 	t.Run("capacity ceiling bounds", func(t *testing.T) {
 		for _, slots := range []uint32{16, 1 << 30} {
 			vs := validVirtualService()
-			vs.MaxSessionSlots = proto.Uint32(slots)
+			vs.MaxSessionSlots = new(slots)
 			require.NoError(t, vs.Validate(), "max_session_slots=%d", slots)
 		}
 	})
@@ -604,7 +604,7 @@ func Test_Validate_RPCNameBoundary(t *testing.T) {
 	prepare := &l3bpb.PrepareCreateRequest{Kind: l3bpb.Kind_KIND_SERVICE.Enum()}
 	deleteVS := &l3bpb.DeleteVirtualServiceRequest{ExpectedToken: identity}
 	state := &l3bpb.UpdateRealServerStateRequest{
-		Targets: []*l3bpb.SetState{{Real: real, Enabled: proto.Bool(true)}}, ExpectedToken: identity,
+		Targets: []*l3bpb.SetState{{Real: real, Enabled: new(true)}}, ExpectedToken: identity,
 	}
 	weight := &l3bpb.UpdateRealServerWeightRequest{
 		Targets: []*l3bpb.SetWeight{{Real: real, Weight: proto.Uint32(1)}}, ExpectedToken: identity,
@@ -821,7 +821,7 @@ func Test_Validate_UpdateRealServerTargets(t *testing.T) {
 				},
 				Incarnation: []byte("real-inc"),
 			},
-			Enabled: proto.Bool(true),
+			Enabled: new(true),
 		}
 	}
 	request := &l3bpb.UpdateRealServerStateRequest{

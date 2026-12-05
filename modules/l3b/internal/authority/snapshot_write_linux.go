@@ -1165,7 +1165,7 @@ func checkName(name string) error {
 }
 
 func putU64(target []byte, value uint64) {
-	for index := 0; index < 8; index++ {
+	for index := range 8 {
 		target[index] = byte(value >> (8 * index))
 	}
 }
