@@ -31,6 +31,8 @@ type NeighSource struct {
 	DefaultPriority uint32
 	// Cache holds the entries for this source.
 	Cache *NexthopCache
+	// Links maps observed Linux indices to logical devices in this source.
+	Links *rcucache.Cache[int, string]
 	// BuiltIn marks sources that cannot be deleted.
 	BuiltIn bool
 }
@@ -47,12 +49,11 @@ type SourceInfo struct {
 type TableOption func(*tableOptions)
 
 // WithTableOnChanged registers a callback fired after a change that
-// altered the hardware route of at least one merged nexthop.
+// altered a merged hardware route or a source's link bindings.
 //
-// A change leaving the merged hardware routes intact, such as a state
-// refresh or one in a source shadowed by a higher-priority entry, does not
-// fire it. The callback runs outside the table lock and may read the
-// table, while changing it from there recurses.
+// State refreshes and shadowed MAC updates leave forwarding unchanged and do not
+// fire it. The callback runs outside the table lock and may read the table,
+// while changing it from there recurses.
 func WithTableOnChanged(fn func()) TableOption {
 	return func(o *tableOptions) {
 		o.OnChanged = fn
@@ -80,7 +81,7 @@ type NeighTable struct {
 	sources map[string]*NeighSource
 	// merged is the final merged cache that consumers read via View().
 	merged *NexthopCache
-	// onChanged fires after a mutation changed the merged hardware routes.
+	// onChanged fires when hardware routes or source bindings change.
 	onChanged func()
 }
 
@@ -93,7 +94,7 @@ func NewNeighTable(options ...TableOption) *NeighTable {
 
 	return &NeighTable{
 		sources:   map[string]*NeighSource{},
-		merged:    rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
+		merged:    rcucache.NewEmptyCache[Key, NeighbourEntry](),
 		onChanged: opts.OnChanged,
 	}
 }
@@ -131,7 +132,8 @@ func (m *NeighTable) CreateSource(name string, defaultPriority uint32, builtIn b
 	src := &NeighSource{
 		Name:            name,
 		DefaultPriority: defaultPriority,
-		Cache:           rcucache.NewEmptyCache[netip.Addr, NeighbourEntry](),
+		Cache:           rcucache.NewEmptyCache[Key, NeighbourEntry](),
+		Links:           rcucache.NewEmptyCache[int, string](),
 		BuiltIn:         builtIn,
 	}
 
@@ -156,18 +158,18 @@ func (m *NeighTable) UpdateSource(name string, defaultPriority uint32) error {
 
 // DeleteSource removes a user-defined source and triggers a re-merge.
 func (m *NeighTable) DeleteSource(name string) error {
-	return m.update(func() error {
+	return m.update(func() (bool, error) {
 		src, ok := m.sources[name]
 		if !ok {
-			return fmt.Errorf("%w: %q", ErrSourceNotFound, name)
+			return false, fmt.Errorf("%w: %q", ErrSourceNotFound, name)
 		}
 
 		if src.BuiltIn {
-			return fmt.Errorf("%w: %q", ErrBuiltInSource, name)
+			return false, fmt.Errorf("%w: %q", ErrBuiltInSource, name)
 		}
 
 		delete(m.sources, name)
-		return nil
+		return src.Links.View().Len() != 0, nil
 	})
 }
 
@@ -200,10 +202,15 @@ func (m *NeighTable) Source(name string) (*NeighSource, bool) {
 // Add inserts or updates entries in the specified source table and
 // triggers a single re-merge.
 func (m *NeighTable) Add(table string, entries []NeighbourEntry) error {
-	return m.update(func() error {
+	for _, entry := range entries {
+		if _, err := NewKey(entry.NextHop, entry.HardwareRoute.Device); err != nil {
+			return err
+		}
+	}
+	return m.update(func() (bool, error) {
 		src, ok := m.sources[table]
 		if !ok {
-			return fmt.Errorf("%w: %q", ErrSourceNotFound, table)
+			return false, fmt.Errorf("%w: %q", ErrSourceNotFound, table)
 		}
 
 		next := maps.Collect(src.Cache.View().Iter())
@@ -211,28 +218,51 @@ func (m *NeighTable) Add(table string, entries []NeighbourEntry) error {
 			if entry.Priority == 0 {
 				entry.Priority = src.DefaultPriority
 			}
-			next[entry.NextHop] = entry
+			entry.NextHop = entry.NextHop.Unmap()
+			next[Key{Address: entry.NextHop, Device: entry.HardwareRoute.Device}] = entry
 		}
 		src.Cache.Swap(next)
-		return nil
+		return false, nil
 	})
 }
 
-// Remove deletes entries from the specified source table and triggers
-// a single re-merge.
+// Remove deletes every device-qualified entry for the given IPs in one source.
 func (m *NeighTable) Remove(table string, addrs []netip.Addr) error {
-	return m.update(func() error {
+	addresses := map[netip.Addr]bool{}
+	for _, address := range addrs {
+		addresses[address.Unmap()] = true
+	}
+	return m.update(func() (bool, error) {
 		src, ok := m.sources[table]
 		if !ok {
-			return fmt.Errorf("%w: %q", ErrSourceNotFound, table)
+			return false, fmt.Errorf("%w: %q", ErrSourceNotFound, table)
 		}
 
 		next := maps.Collect(src.Cache.View().Iter())
-		for _, addr := range addrs {
-			delete(next, addr)
+		for key := range next {
+			if addresses[key.Address] {
+				delete(next, key)
+			}
 		}
 		src.Cache.Swap(next)
-		return nil
+		return false, nil
+	})
+}
+
+// RemoveScoped deletes only the exact IP/device pairs in the named source.
+func (m *NeighTable) RemoveScoped(table string, keys []Key) error {
+	return m.update(func() (bool, error) {
+		src, ok := m.sources[table]
+		if !ok {
+			return false, fmt.Errorf("%w: %q", ErrSourceNotFound, table)
+		}
+		next := maps.Collect(src.Cache.View().Iter())
+		for _, key := range keys {
+			key.Address = key.Address.Unmap()
+			delete(next, key)
+		}
+		src.Cache.Swap(next)
+		return false, nil
 	})
 }
 
@@ -240,23 +270,25 @@ func (m *NeighTable) Remove(table string, addrs []netip.Addr) error {
 // a re-merge.
 //
 // Entries with zero priority inherit the source's default priority.
-func (m *NeighTable) SwapSource(name string, entries map[netip.Addr]NeighbourEntry) error {
-	return m.SwapSourceContext(context.Background(), name, entries)
+func (m *NeighTable) SwapSource(name string, entries map[Key]NeighbourEntry) error {
+	return m.SwapSourceContext(context.Background(), name, entries, nil)
 }
 
 // SwapSourceContext replaces a complete observation unless cancelled before
 // its serialized commit begins.
-func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries map[netip.Addr]NeighbourEntry) error {
+//
+// Entries use canonical IP/device keys. Published maps must not be modified.
+func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries map[Key]NeighbourEntry, links map[int]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return m.update(func() error {
+	return m.update(func() (bool, error) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		src, ok := m.sources[name]
 		if !ok {
-			return fmt.Errorf("%w: %q", ErrSourceNotFound, name)
+			return false, fmt.Errorf("%w: %q", ErrSourceNotFound, name)
 		}
 
 		for addr, entry := range entries {
@@ -267,15 +299,17 @@ func (m *NeighTable) SwapSourceContext(ctx context.Context, name string, entries
 		}
 
 		src.Cache.Swap(entries)
-		return nil
+		changed := !maps.Equal(maps.Collect(src.Links.View().Iter()), links)
+		src.Links.Swap(links)
+		return changed, nil
 	})
 }
 
 // update applies a change to one source, re-merges, and fires the change
-// hook once the lock is released when the merged hardware routes differ.
+// hook once the lock is released when hardware routes or source bindings differ.
 //
 // A failed change neither re-merges nor fires the hook.
-func (m *NeighTable) update(fn func() error) error {
+func (m *NeighTable) update(fn func() (bool, error)) error {
 	changed, err := m.updateAndMerge(fn)
 	if err != nil {
 		return err
@@ -289,14 +323,16 @@ func (m *NeighTable) update(fn func() error) error {
 
 // updateAndMerge holds the lock across both the change and the re-merge,
 // so the hook can fire without it.
-func (m *NeighTable) updateAndMerge(fn func() error) (bool, error) {
+func (m *NeighTable) updateAndMerge(fn func() (bool, error)) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if err := fn(); err != nil {
+	linksChanged, err := fn()
+	if err != nil {
 		return false, err
 	}
-	return m.rebuildMergedCacheLocked(), nil
+	hardwareChanged := m.rebuildMergedCacheLocked()
+	return hardwareChanged || linksChanged, nil
 }
 
 // rebuildMergedCacheLocked rebuilds the merged cache from all sources and
@@ -304,14 +340,14 @@ func (m *NeighTable) updateAndMerge(fn func() error) (bool, error) {
 //
 // Must be called with m.mu held.
 func (m *NeighTable) rebuildMergedCacheLocked() bool {
-	merged := map[netip.Addr]NeighbourEntry{}
+	merged := map[Key]NeighbourEntry{}
 
 	for _, src := range m.sources {
-		for entry := range src.Cache.View().Entries() {
+		for key, entry := range src.Cache.View().Iter() {
 			entry.Source = src.Name
-			existing, ok := merged[entry.NextHop]
+			existing, ok := merged[key]
 			if !ok || entry.Priority < existing.Priority {
-				merged[entry.NextHop] = entry
+				merged[key] = entry
 			}
 		}
 	}
@@ -321,9 +357,8 @@ func (m *NeighTable) rebuildMergedCacheLocked() bool {
 	return changed
 }
 
-// sameHardwareRoutes compares the only projection a forwarding table is
-// built from: which nexthops resolve, and to what hardware route.
-func sameHardwareRoutes(before NexthopCacheView, after map[netip.Addr]NeighbourEntry) bool {
+// sameHardwareRoutes compares merged forwarding, excluding state and timestamps.
+func sameHardwareRoutes(before NexthopCacheView, after map[Key]NeighbourEntry) bool {
 	if before.Len() != len(after) {
 		return false
 	}

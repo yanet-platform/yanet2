@@ -32,6 +32,11 @@ alternative transports to the **same** route operator, tried in order.
 Set `netlink_monitor.disabled: true` in the receiving route operator when neighbour
 discovery is delegated to the sidecar. Static neighbour tables remain separate.
 
+For scoped BIRD routes, set `discovery_sources: {route0: neighbour-sidecar}` on
+the receiver. BIRD and this publisher must share a network namespace. Linux
+indices are resolved through this source's logical device names, never through
+the receiver's namespace. Use consistent egress names across sources.
+
 ## Publication
 
 The monitor's existing full-dump, MAC filtering and event policy determine the
@@ -40,12 +45,19 @@ dumps observe removals. Publication starts after the first successful dump. The
 sidecar does not add its own neighbour filtering or discovery implementation.
 
 `SwapNeighbours` replaces the named table through the existing table implementation,
-preserving observed state, timestamp, priority and egress information. The sidecar
+preserving observed state, timestamp, priority and egress information. Its `links`
+map includes index-to-device bindings even without usable neighbour MACs, so static
+MAC entries can resolve scoped routes. The sidecar
 creates the table if it is absent. Empty snapshots clear it. The common operator
 reconciler retries transport failures and periodically republishes the latest
 observation, including after a route-operator restart. Its `reconcile` settings use
 the common operator defaults. The RPC acknowledges the table update; FIB application
 is asynchronous.
+
+Neighbour identity is canonical bare IP plus exact logical device; equal IPs on
+different devices remain independent. Upgrade the receiver, publisher and clients
+together before enabling duplicate-IP topology; old receivers do not implement
+the new fields' scope semantics.
 
 ## Readiness contract
 

@@ -65,6 +65,8 @@ message NeighbourEntry {
   string source = 6;
   uint32 priority = 7;
   string device = 8;
+  // Observed Linux interface index in the publisher's network namespace.
+  int32 ifindex = 9;
 }
 
 // CreateNeighbourTableRequest is the request to create a new neighbour
@@ -108,6 +110,8 @@ message UpdateNeighboursResponse {}
 message RemoveNeighboursRequest {
   string table = 1;
   repeated common.commonpb.v1.IPAddress next_hops = 2;
+  // Exact logical device; empty retains IP-wide deletion within the table.
+  string device = 3;
 }
 
 message RemoveNeighboursResponse {}
@@ -119,6 +123,8 @@ message RemoveNeighboursResponse {}
 message SwapNeighboursRequest {
   string table = 1;
   repeated NeighbourEntry entries = 2;
+  // Linux interface indices mapped to logical devices in this source.
+  map<int32, string> links = 3;
 }
 
 message SwapNeighboursResponse {}

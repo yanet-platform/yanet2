@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
+	"github.com/yanet-platform/yanet2/common/go/rcucache"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
@@ -22,14 +23,20 @@ type RouteSnapshot struct {
 	RIBs map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList]
 	// Neighbours is the neighbour view used to resolve route nexthops.
 	Neighbours neigh.NexthopCacheView
+	// Links selects publisher-namespace bindings for each RIB.
+	Links map[string]rcucache.CacheView[int, string]
+	// Unique contains only addresses present on exactly one logical device.
+	Unique map[netip.Addr]neigh.Key
 }
 
 // RouteSource builds the route operator's desired state: a fresh dump of
 // the RIBs and the current neighbour-table view, which each gateway
 // actuator turns into its own FIB.
 type RouteSource struct {
-	routeReader routeSnapshot
-	neighTable  *neigh.NeighTable
+	routeReader      routeSnapshot
+	neighTable       *neigh.NeighTable
+	discoverySources map[string]string
+	defaultSource    string
 
 	mu sync.Mutex
 	// built holds the change time of every RIB as the last build saw it.
@@ -41,10 +48,14 @@ type RouteSource struct {
 func NewRouteSource(
 	neighTable *neigh.NeighTable,
 	ribReader routeSnapshot,
+	discoverySources map[string]string,
+	defaultSource string,
 ) *RouteSource {
 	return &RouteSource{
-		routeReader: ribReader,
-		neighTable:  neighTable,
+		routeReader:      ribReader,
+		neighTable:       neighTable,
+		discoverySources: discoverySources,
+		defaultSource:    defaultSource,
 	}
 }
 
@@ -60,13 +71,55 @@ func (m *RouteSource) Build() RouteSnapshot {
 	// in this build and still counts as a change afterwards.
 	built := make(map[string]time.Time, len(ribs))
 	dumps := make(map[string]maptrie.MapTrie[netip.Prefix, netip.Addr, rib.RoutesList], len(ribs))
+	links := map[string]rcucache.CacheView[int, string]{}
 	for name, ribRef := range ribs {
 		built[name] = ribRef.Stats().ChangedAt
 		dumps[name] = ribRef.DumpRoutes()
+		source, ok := m.discoverySources[name]
+		if !ok {
+			source = m.defaultSource
+		}
+		if publisher, ok := m.neighTable.Source(source); ok {
+			links[name] = publisher.Links.View()
+		}
 	}
 	m.setBuilt(built)
 
-	return RouteSnapshot{RIBs: dumps, Neighbours: m.neighTable.View()}
+	neighbours := m.neighTable.View()
+	unique := map[netip.Addr]neigh.Key{}
+	for key := range neighbours.Iter() {
+		if _, ok := unique[key.Address]; ok {
+			unique[key.Address] = neigh.Key{}
+		} else {
+			unique[key.Address] = key
+		}
+	}
+	for address, key := range unique {
+		if !key.Address.IsValid() {
+			delete(unique, address)
+		}
+	}
+	return RouteSnapshot{RIBs: dumps, Neighbours: neighbours, Links: links, Unique: unique}
+}
+
+// lookupNeighbour leaves missing explicit scope and ambiguous IPs unresolved.
+func lookupNeighbour(snapshot RouteSnapshot, route rib.Route, name string) (neigh.NeighbourEntry, bool) {
+	address := route.NextHop.Unmap()
+	var key neigh.Key
+	if route.Ifindex != 0 {
+		device, ok := snapshot.Links[name].Lookup(int(route.Ifindex))
+		if !ok {
+			return neigh.NeighbourEntry{}, false
+		}
+		key = neigh.Key{Address: address, Device: device}
+	} else {
+		var ok bool
+		key, ok = snapshot.Unique[address]
+		if !ok {
+			return neigh.NeighbourEntry{}, false
+		}
+	}
+	return snapshot.Neighbours.Lookup(key)
 }
 
 // Changed reports whether a RIB changed since the last build, reported or
