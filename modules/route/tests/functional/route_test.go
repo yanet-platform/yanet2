@@ -710,7 +710,15 @@ func TestRoute_Counters(t *testing.T) {
 		require.Len(t, result.Output, 1, "expected one forwarded packet")
 		require.Empty(t, result.Drop, "expected no dropped packets")
 
-		byName := dataplaneut.ValueCounters(h.SharedMemory().DPConfig(0).PipelineCounters("port0", "test"))
+		byName := dataplaneut.ValueCounters(h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "pipeline", Value: "test"},
+				{Key: "kind", Value: "pipeline"},
+			},
+			nil,
+		))
 
 		// The route module dispatches forwarded packets to the device output
 		// queue inside the pipeline, so packet_front->output is empty at the
@@ -733,7 +741,14 @@ func TestRoute_Counters(t *testing.T) {
 		require.Equal(t, pktSize, byName["pending_output"][1], "pipeline pending_output bytes must equal packet size")
 
 		// size-2 vector: [0] = packets, [1] = bytes.
-		byDevName := dataplaneut.ValueCounters(h.SharedMemory().DPConfig(0).DeviceCounters("port0"))
+		byDevName := dataplaneut.ValueCounters(h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		))
 		require.Equal(t, uint64(1), byDevName["input_rx"][0], "device input_rx must equal 1")
 		require.Equal(t, uint64(1), byDevName["input_entry"][0], "device input_entry (handler output) must equal 1")
 		require.Equal(t, uint64(0), byDevName["input_tx"][0], "device input_tx (survived input handler) must equal 0")
@@ -785,7 +800,15 @@ func TestRoute_Counters(t *testing.T) {
 		require.Empty(t, result.Output, "expected no forwarded packets")
 		require.Len(t, result.Drop, 1, "expected one dropped packet")
 
-		byName := dataplaneut.ValueCounters(h.SharedMemory().DPConfig(0).PipelineCounters("port0", "test"))
+		byName := dataplaneut.ValueCounters(h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "pipeline", Value: "test"},
+				{Key: "kind", Value: "pipeline"},
+			},
+			nil,
+		))
 		require.Equal(t, uint64(1), byName["input"][0], "input counter must equal 1")
 		require.Equal(t, uint64(0), byName["output"][0], "output counter must equal 0")
 		require.Equal(t, uint64(1), byName["drop"][0], "drop counter must equal 1")
@@ -796,7 +819,14 @@ func TestRoute_Counters(t *testing.T) {
 		require.Equal(t, uint64(0), byName["pending_output"][0], "pipeline pending_output must equal 0")
 
 		// size-2 vector: [0] = packets, [1] = bytes.
-		byDevName := dataplaneut.ValueCounters(h.SharedMemory().DPConfig(0).DeviceCounters("port0"))
+		byDevName := dataplaneut.ValueCounters(h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		))
 		require.Equal(t, uint64(1), byDevName["input_rx"][0], "device input_rx must equal 1")
 		require.Equal(t, uint64(1), byDevName["input_entry"][0], "device input_entry (handler output) must equal 1")
 		require.Equal(t, uint64(0), byDevName["input_tx"][0], "device input_tx must equal 0")
@@ -915,7 +945,14 @@ func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(
 		t,

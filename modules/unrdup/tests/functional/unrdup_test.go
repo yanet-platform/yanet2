@@ -1383,9 +1383,19 @@ func runFrame(t *testing.T, harness *dataplaneut.Harness, frame []byte) *datapla
 
 // moduleCounters returns the values of the unrdup module counters by
 // name, as the worker counted them.
-func moduleCounters(harness *dataplaneut.Harness) map[string][]uint64 {
-	return dataplaneut.ValueCounters(harness.SharedMemory().DPConfig(0).ModuleCounters(
-		deviceName, configName, configName, configName+"_chain", "unrdup", configName, nil,
+func moduleCounters(t *testing.T, harness *dataplaneut.Harness) map[string][]uint64 {
+	t.Helper()
+	return dataplaneut.ValueCounters(harness.ModuleCounters(
+		t,
+		dataplaneut.CounterPath{
+			Device:     deviceName,
+			Pipeline:   configName,
+			Function:   configName,
+			Chain:      configName + "_chain",
+			ModuleType: "unrdup",
+			ModuleName: configName,
+		},
+		nil,
 	))
 }
 
@@ -1626,7 +1636,7 @@ func Test_Unrdup_CountsRedistributedErrors(t *testing.T) {
 	for _, clone := range result.Output {
 		cloneBytes += len(clone)
 	}
-	counters := moduleCounters(harness)
+	counters := moduleCounters(t, harness)
 	require.Equal(t, []uint64{1, uint64(len(frame))}, counters["unrdup_redistributed"], "the error")
 	require.Equal(t, []uint64{2, uint64(cloneBytes)}, counters["unrdup_clones_sent"], "one clone per peer")
 }
@@ -1638,7 +1648,7 @@ func Test_Unrdup_CountsAPeerWithoutASource(t *testing.T) {
 
 	runFrame(t, harness, servedError().frame())
 
-	counters := moduleCounters(harness)
+	counters := moduleCounters(t, harness)
 	require.Equal(t, []uint64{1}, counters["unrdup_peer_no_source"], "the peer without a source")
 	require.Equal(t, uint64(1), counters["unrdup_clones_sent"][0], "the reachable peer")
 }
@@ -1682,7 +1692,7 @@ func Test_Unrdup_CountsRejectedErrors(t *testing.T) {
 
 			runFrame(t, harness, tc.frame)
 
-			require.Equal(t, []uint64{1}, moduleCounters(harness)[tc.counter])
+			require.Equal(t, []uint64{1}, moduleCounters(t, harness)[tc.counter])
 		})
 	}
 }
@@ -1736,7 +1746,7 @@ func Test_Unrdup_PassesTunnelledClones(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			harness := errorCase{Peers: 1}.setup(t)
 			frame := tc.frame(t, harness)
-			before := moduleCounters(harness)["unrdup_tunneled_received"]
+			before := moduleCounters(t, harness)["unrdup_tunneled_received"]
 
 			result := runFrame(t, harness, frame)
 
@@ -1746,7 +1756,7 @@ func Test_Unrdup_PassesTunnelledClones(t *testing.T) {
 			if tc.count {
 				want = []uint64{before[0] + 1, before[1] + uint64(len(frame))}
 			}
-			require.Equal(t, want, moduleCounters(harness)["unrdup_tunneled_received"])
+			require.Equal(t, want, moduleCounters(t, harness)["unrdup_tunneled_received"])
 		})
 	}
 }

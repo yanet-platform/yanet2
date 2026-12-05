@@ -866,7 +866,7 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 
 	// Confirm the Workers config threaded through to the C-side dp_worker
 	// fields: without it, both workers would read back device 0.
-	workerCounters, err := shm.DPConfig(0).WorkerCounters()
+	workerCounters, err := h.NativeInstance(t).WorkerCounters()
 	require.NoError(t, err)
 	require.Len(t, workerCounters, 2)
 	assert.Equal(t, uint32(0), workerCounters[0].DeviceID)
@@ -951,8 +951,16 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	// The round ran on worker 1, so the per-rule counter lands in worker
 	// 1's slot rather than worker 0's — RequireModuleCounter always reads
 	// worker 0, so the module counters are read directly here instead.
-	counters := shm.DPConfig(0).ModuleCounters(
-		"port1", "demux", "demux", "demux_chain", "forward", "demux",
+	counters := h.ModuleCounters(
+		t,
+		CounterPath{
+			Device:     "port1",
+			Pipeline:   "demux",
+			Function:   "demux",
+			Chain:      "demux_chain",
+			ModuleType: "forward",
+			ModuleName: "demux",
+		},
 		[]string{"port1_rule"},
 	)
 	require.Len(t, counters, 1)

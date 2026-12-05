@@ -1,4 +1,4 @@
-package ffi_test
+package dataplaneut_test
 
 import (
 	"testing"
@@ -32,7 +32,7 @@ func newWorkerCountersHarness(t *testing.T, workers uint64) *dataplaneut.Harness
 func TestWorkerCountersReportsPoolGauges(t *testing.T) {
 	harness := newWorkerCountersHarness(t, 2)
 
-	dpConfig := harness.SharedMemory().DPConfig(0)
+	dpConfig := harness.NativeInstance(t)
 	workers, err := dpConfig.WorkerCounters()
 	require.NoError(t, err)
 	require.Len(t, workers, 2)
@@ -52,7 +52,7 @@ func TestWorkerCountersReportsPoolGauges(t *testing.T) {
 func TestWorkerCountersReportsAssignments(t *testing.T) {
 	harness := newWorkerCountersHarness(t, 2)
 
-	dpConfig := harness.SharedMemory().DPConfig(0)
+	dpConfig := harness.NativeInstance(t)
 	workers, err := dpConfig.WorkerCounters()
 	require.NoError(t, err)
 	require.Len(t, workers, 2)
@@ -72,7 +72,7 @@ func TestWorkerCountersRejectsZeroCapacity(t *testing.T) {
 	harness := newWorkerCountersHarness(t, 1)
 	require.NoError(t, harness.SetWorkerCounter(0, "rx_mempool_capacity", 0))
 
-	dpConfig := harness.SharedMemory().DPConfig(0)
+	dpConfig := harness.NativeInstance(t)
 	workers, err := dpConfig.WorkerCounters()
 
 	require.Nil(t, workers)
@@ -88,7 +88,7 @@ func TestWorkerCountersRejectsAvailabilityAboveCapacity(t *testing.T) {
 	harness := newWorkerCountersHarness(t, 1)
 	require.NoError(t, harness.SetWorkerCounter(0, "rx_mempool_available", 5000))
 
-	dpConfig := harness.SharedMemory().DPConfig(0)
+	dpConfig := harness.NativeInstance(t)
 	workers, err := dpConfig.WorkerCounters()
 
 	require.Nil(t, workers)
@@ -104,7 +104,7 @@ func TestWorkerCountersRejectsOversizedCapacity(t *testing.T) {
 	harness := newWorkerCountersHarness(t, 1)
 	require.NoError(t, harness.SetWorkerCounter(0, "rx_mempool_capacity", 1<<32))
 
-	dpConfig := harness.SharedMemory().DPConfig(0)
+	dpConfig := harness.NativeInstance(t)
 	workers, err := dpConfig.WorkerCounters()
 
 	require.Nil(t, workers)

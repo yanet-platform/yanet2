@@ -282,9 +282,10 @@ func requireModuleCounterPackets(
 ) {
 	t.Helper()
 
-	counters := h.SharedMemory().DPConfig(0).ModuleCounters(
-		path.Device, path.Pipeline, path.Function, path.Chain,
-		path.ModuleType, path.ModuleName, []string{counterName},
+	counters := h.ModuleCounters(
+		t,
+		path,
+		[]string{counterName},
 	)
 	byName := map[string][]uint64{}
 	for _, c := range counters {
@@ -309,9 +310,10 @@ func requireModuleCounterBytes(
 ) {
 	t.Helper()
 
-	counters := h.SharedMemory().DPConfig(0).ModuleCounters(
-		path.Device, path.Pipeline, path.Function, path.Chain,
-		path.ModuleType, path.ModuleName, []string{counterName},
+	counters := h.ModuleCounters(
+		t,
+		path,
+		[]string{counterName},
 	)
 	for _, counter := range counters {
 		if counter.Name == counterName && len(counter.Values) > 0 {
@@ -446,9 +448,10 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 
 	verdictCounters := func(config string) map[string]uint64 {
 		path := aclCounterPath("port0", config)
-		return dataplaneut.SingleValueCounters(h.SharedMemory().DPConfig(0).ModuleCounters(
-			path.Device, path.Pipeline, path.Function, path.Chain,
-			path.ModuleType, path.ModuleName, []string{"acl_action_deny", "acl_no_match"},
+		return dataplaneut.SingleValueCounters(h.ModuleCounters(
+			t,
+			path,
+			[]string{"acl_action_deny", "acl_no_match"},
 		))
 	}
 
@@ -1625,9 +1628,10 @@ func TestACL_Counters(t *testing.T) {
 		// ModuleCounters returns the predefined counters only; the
 		// rule counter is served through the runtime-kind tag query.
 		path := aclCounterPath("port0", "test")
-		moduleCounters := h.SharedMemory().DPConfig(0).ModuleCounters(
-			path.Device, path.Pipeline, path.Function, path.Chain,
-			path.ModuleType, path.ModuleName, []string{"svc_counter"},
+		moduleCounters := h.ModuleCounters(
+			t,
+			path,
+			[]string{"svc_counter"},
 		)
 		require.Empty(t, moduleCounters)
 		ruleCounters := dataplaneut.RuleCounters(t, h, path, []string{"svc_counter"})

@@ -18,7 +18,10 @@ const MaxCounterTagValueLen = 80
 const (
 	maxQueryPatterns = 64
 	maxPatternBytes  = 512
-	maxCounterTags   = 16
+	// Mirrors MAX_TAG_COUNT in lib/controlplane/config/cp_counter.h.
+	//
+	// Kept local for request validation without cgo.
+	maxCounterTags = 16
 )
 
 func (m *CountersByTagsRequest) Validate() error {
