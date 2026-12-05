@@ -36,8 +36,8 @@ const (
 )
 
 // bulkCopyHarness installs a device and bulkCopyPipelineCount empty
-// pipelines at the given worker count and returns the harness's DPConfig.
-func bulkCopyHarness(t *testing.T, workerCount uint64) *ffi.DPConfig {
+// pipelines at the given worker count and returns a reader for the C API.
+func bulkCopyHarness(t *testing.T, workerCount uint64) *counterReader {
 	t.Helper()
 
 	cfg := dataplaneut.Config{
@@ -68,7 +68,7 @@ func bulkCopyHarness(t *testing.T, workerCount uint64) *ffi.DPConfig {
 		Input: input,
 	})
 
-	return h.SharedMemory().DPConfig(0)
+	return &counterReader{instance: h.NativeInstance(t)}
 }
 
 // bulkCopyProbe measures wrapped allocations inside the C reader and returns
@@ -82,13 +82,13 @@ func bulkCopyProbe(t *testing.T, workerCount uint64) (allocs uint64, matched int
 
 	probeArmRead()
 	before := probeSnapshot()
-	groups, err := dp.CountersByTags(nil, nil)
+	groups, err := dp.read(nil, nil)
 	after := probeSnapshot()
 	requireProbeComplete(t, before, after)
 	require.Equal(t, before.outstanding, after.outstanding)
 	require.NoError(t, err)
 
-	for _, group := range groups {
+	for _, group := range groups[0] {
 		matched += len(group.Counters)
 	}
 
@@ -155,7 +155,7 @@ func TestCountersByTagsRepeatedReadsDoNotAccumulate(t *testing.T) {
 	for idx := range bulkCopyCycles {
 		probeArmRead()
 		before := probeSnapshot()
-		groups, err := dp.CountersByTags(nil, nil)
+		groups, err := dp.read(nil, nil)
 		after := probeSnapshot()
 		requireProbeComplete(t, before, after)
 		require.Equal(t, before.outstanding, after.outstanding,

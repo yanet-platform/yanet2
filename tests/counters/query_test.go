@@ -8,9 +8,11 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Memory sizes and topology for the query harness.
@@ -25,7 +27,7 @@ const (
 	queryLongListSize  = 64
 )
 
-func installQuerySurface(t *testing.T) *ffi.DPConfig {
+func installQuerySurface(t *testing.T) *counterReader {
 	t.Helper()
 
 	h, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -53,17 +55,17 @@ func installQuerySurface(t *testing.T) *ffi.DPConfig {
 		Input: input,
 	})
 
-	return h.SharedMemory().DPConfig(0)
+	return &counterReader{instance: h.NativeInstance(t)}
 }
 
-func queryNames(t *testing.T, dp *ffi.DPConfig, query []string) []string {
+func queryNames(t *testing.T, dp *counterReader, query []string) []string {
 	t.Helper()
 
-	groups, err := dp.CountersByTags(nil, query)
+	groups, err := dp.read(nil, query)
 	require.NoError(t, err)
 
 	names := make([]string, 0)
-	for _, group := range groups {
+	for _, group := range groups[0] {
 		for _, counter := range group.Counters {
 			names = append(names, counter.Name)
 		}
@@ -168,16 +170,17 @@ func Test_CountersByTags_AcceptsLongExactNameList(t *testing.T) {
 func Test_CountersByTags_FoldsStoragesIntoGroups(t *testing.T) {
 	dp := installQuerySurface(t)
 
-	groups, err := dp.CountersByTags(nil, nil)
+	groups, err := dp.read(nil, nil)
 	require.NoError(t, err)
 
-	require.Len(t, groups, queryPipelineCount+1,
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0], queryPipelineCount+1,
 		"every storage must fold into exactly one group",
 	)
 
 	pipelines := map[string]struct{}{}
 	devices := 0
-	for _, group := range groups {
+	for _, group := range groups[0] {
 		require.NotEmpty(t, group.Tags,
 			"a group must state its storage's tags",
 		)
@@ -200,7 +203,7 @@ func Test_CountersByTags_FoldsStoragesIntoGroups(t *testing.T) {
 
 // tagValue returns the value a tag set carries for key, or an empty
 // string when the key is absent.
-func tagValue(tags []ffi.CounterTag, key string) string {
+func tagValue(tags []zone.CounterTag, key string) string {
 	for _, tag := range tags {
 		if tag.Key == key {
 			return tag.Value
@@ -225,9 +228,9 @@ func TestCountersByTagsRejectsBadQuery(t *testing.T) {
 		{name: "embedded NUL", query: []string{"rx\x00*"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups, err := dp.CountersByTags(nil, tc.query)
+			groups, err := dp.read(nil, tc.query)
 			require.Error(t, err)
-			require.ErrorIs(t, err, ffi.ErrInvalidQuery)
+			require.ErrorIs(t, err, cerrors.InvalidArgument)
 			require.Nil(t, groups)
 		})
 	}
@@ -244,28 +247,28 @@ func TestCountersByTagsRejectsBadTag(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		tag  ffi.CounterTag
+		tag  zone.CounterTag
 	}{
 		{
 			name: "over-long key",
-			tag:  ffi.CounterTag{Key: strings.Repeat("k", tagFieldLen)},
+			tag:  zone.CounterTag{Key: strings.Repeat("k", tagFieldLen)},
 		},
 		{
 			name: "over-long value",
-			tag: ffi.CounterTag{
+			tag: zone.CounterTag{
 				Key:   "device",
 				Value: strings.Repeat("v", tagFieldLen),
 			},
 		},
 		{
 			name: "embedded NUL",
-			tag:  ffi.CounterTag{Key: "device", Value: "port0\x00x"},
+			tag:  zone.CounterTag{Key: "device", Value: "port0\x00x"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups, err := dp.CountersByTags([]ffi.CounterTag{tc.tag}, nil)
+			groups, err := dp.read([]zone.CounterTag{tc.tag}, nil)
 			require.Error(t, err)
-			require.ErrorIs(t, err, ffi.ErrInvalidTag)
+			require.ErrorIs(t, err, cerrors.InvalidArgument)
 			require.Nil(t, groups)
 		})
 	}

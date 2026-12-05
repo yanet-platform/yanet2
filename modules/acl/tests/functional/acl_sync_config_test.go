@@ -718,9 +718,17 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 
 	var forwarded uint64
 	for _, device := range []string{"port0", "port1"} {
-		counters := h.SharedMemory().DPConfig(0).ModuleCounters(
-			device, "shared", "shared", "shared_chain",
-			"fwstate", "shared-fwstate", []string{"fwstate_internal_forwarded"},
+		counters := h.ModuleCounters(
+			t,
+			dataplaneut.CounterPath{
+				Device:     device,
+				Pipeline:   "shared",
+				Function:   "shared",
+				Chain:      "shared_chain",
+				ModuleType: "fwstate",
+				ModuleName: "shared-fwstate",
+			},
+			[]string{"fwstate_internal_forwarded"},
 		)
 		for _, counter := range counters {
 			for _, values := range counter.Values {

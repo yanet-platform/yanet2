@@ -2,6 +2,7 @@ package ffi_test
 
 import (
 	"errors"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -13,6 +14,14 @@ import (
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 )
+
+// TestValidateDeviceName pins the two rejection classes: a name the C-side
+// buffer cannot hold and a name with an embedded NUL byte.
+func TestValidateDeviceName(t *testing.T) {
+	require.NoError(t, ffi.ValidateDeviceName(strings.Repeat("a", ffi.MaxDeviceNameLen-1)))
+	require.Error(t, ffi.ValidateDeviceName(strings.Repeat("a", ffi.MaxDeviceNameLen)))
+	require.Error(t, ffi.ValidateDeviceName("edge\x00backup"))
+}
 
 // Test_MaxModuleNameLen_MatchesC verifies that the pure-Go bound matches the
 // C module-name buffer size, including its terminating byte.
