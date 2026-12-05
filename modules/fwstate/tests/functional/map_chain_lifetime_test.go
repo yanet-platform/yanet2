@@ -11,6 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
@@ -20,10 +21,10 @@ import (
 // A config's outer structure is allocated and freed directly against this
 // root context, so its free count advances once and only once per config
 // actually torn down.
-func mapChainAgentRootMemoryNode(t *testing.T, shm *ffi.SharedMemory, name string) ffi.MemoryNode {
+func mapChainAgentRootMemoryNode(t *testing.T, instance *zone.Instance, name string) zone.MemoryNode {
 	t.Helper()
 
-	for _, agentInfo := range shm.DPConfig(0).Agents() {
+	for _, agentInfo := range instance.AgentMemory() {
 		if agentInfo.Name != name {
 			continue
 		}
@@ -38,7 +39,7 @@ func mapChainAgentRootMemoryNode(t *testing.T, shm *ffi.SharedMemory, name strin
 	}
 
 	t.Fatalf("agent %q not found in dataplane config", name)
-	return ffi.MemoryNode{}
+	return zone.MemoryNode{}
 }
 
 // newMapChainConfig builds and publishes an fwstate config under the given
@@ -72,7 +73,7 @@ func newMapChainConfig(
 // entry must still be live when the new config takes over.
 func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	h, agent := setupFWStateHarness(t)
-	shm := h.SharedMemory()
+	instance := h.NativeInstance(t)
 	const agentName = "fwstate-test"
 
 	mapV4, mapV6 := newPublishedFWStateMaps(t, h, agent, "maps", 1024)
@@ -100,7 +101,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 
 	v2 := newMapChainConfig(t, h, agent, "fw0", mapV4.Name(), mapV6.Name())
 
-	afterPublish := mapChainAgentRootMemoryNode(t, shm, agentName)
+	afterPublish := mapChainAgentRootMemoryNode(t, instance, agentName)
 
 	// Construct a module of this type on an unrelated name and free it
 	// right away. It was never published, so it is dangling: the free
@@ -109,7 +110,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	other, err := fwstateshm.NewModule(native, "fw1", nil, "", "")
 	require.NoError(t, err)
 
-	afterUnrelatedCreate := mapChainAgentRootMemoryNode(t, shm, agentName)
+	afterUnrelatedCreate := mapChainAgentRootMemoryNode(t, instance, agentName)
 	require.Equalf(
 		t, afterPublish.BFreeCount, afterUnrelatedCreate.BFreeCount,
 		"creating the unrelated config must not destroy anything by itself",
@@ -117,7 +118,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 
 	require.NoError(t, fwstateshm.FreeModule(other))
 
-	afterUnrelatedFree := mapChainAgentRootMemoryNode(t, shm, agentName)
+	afterUnrelatedFree := mapChainAgentRootMemoryNode(t, instance, agentName)
 	require.Equalf(
 		t, afterUnrelatedCreate.BFreeCount+1, afterUnrelatedFree.BFreeCount,
 		"the unrelated config is dangling, so its owner's free must destroy it",
@@ -129,7 +130,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	require.NoError(t, fwstateshm.FreeModule(v1))
 	t.Cleanup(func() { _ = fwstateshm.FreeModule(v2) })
 
-	afterV1Free := mapChainAgentRootMemoryNode(t, shm, agentName)
+	afterV1Free := mapChainAgentRootMemoryNode(t, instance, agentName)
 	require.Equalf(
 		t, afterUnrelatedFree.BFreeCount+1, afterV1Free.BFreeCount,
 		"v1 is dangling, so its owner's free must destroy it",
@@ -142,7 +143,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fwstateshm.FreeModule(other2) })
 
-	afterDrain := mapChainAgentRootMemoryNode(t, shm, agentName)
+	afterDrain := mapChainAgentRootMemoryNode(t, instance, agentName)
 	require.Equalf(
 		t, afterV1Free.BFreeCount, afterDrain.BFreeCount,
 		"a new construction must destroy nothing: every earlier config "+
