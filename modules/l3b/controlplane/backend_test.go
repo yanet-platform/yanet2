@@ -24,8 +24,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	cl3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
-	cl3bobject "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
+	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 var errFakeRing = errors.New("ring update failed")
@@ -128,7 +128,7 @@ func (m *fakeSharedMemory) CreateSessionTable(name string, workers uint16, size 
 	return table, nil
 }
 
-func (m *fakeSharedMemory) CreateVirtualService(name string, config cl3bobject.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
+func (m *fakeSharedMemory) CreateVirtualService(name string, config objectshm.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
 	if err := m.Call("create-service"); err != nil {
 		return nil, err
 	}
@@ -158,7 +158,7 @@ type fakeVirtualService struct {
 	FreeCalls    atomic.Int32
 	Refusals     atomic.Int32
 	Destructions atomic.Int32
-	Sessions     []cl3bobject.Session
+	Sessions     []objectshm.Session
 	NextCursor   uint64
 	CurrentTime  uint64
 }
@@ -185,7 +185,7 @@ func (m *fakeVirtualService) CheckMutable() error { return nil }
 func (m *fakeVirtualService) SetRealServerState(index uint32, enabled bool) error {
 	return m.Operations.Call("set-state")
 }
-func (m *fakeVirtualService) ReadSessions(cursor uint64, limit uint32) ([]cl3bobject.Session, uint64, uint64, error) {
+func (m *fakeVirtualService) ReadSessions(cursor uint64, limit uint32) ([]objectshm.Session, uint64, uint64, error) {
 	if err := m.Operations.Call("read-sessions"); err != nil {
 		return nil, 0, 0, err
 	}
@@ -213,7 +213,7 @@ func (m *fakeSessionTable) Free() error {
 type fakeModule struct{ Operations *fakeSharedMemory }
 
 func (m *fakeModule) Free() error { return m.Operations.Call("free-module") }
-func (m *fakeModule) Update(rules []cl3b.DestinationFilterRule) error {
+func (m *fakeModule) Update(rules []moduleshm.DestinationFilterRule) error {
 	return m.Operations.Call("update-module")
 }
 func (m *fakeModule) Module() *layout.CpModule { return nil }
@@ -257,18 +257,18 @@ func (m *recordingModuleOps) UpdateModules(modules []*layout.CpModule) error {
 type recordedModule struct {
 	controlplane.ModuleHandle
 	Token        unsafe.Pointer
-	Updates      [][]cl3b.DestinationFilterRule
+	Updates      [][]moduleshm.DestinationFilterRule
 	FreeCalls    int
 	FreeResults  []error
 	Destructions int
 }
 
-func (m *recordedModule) Update(rules []cl3b.DestinationFilterRule) error {
+func (m *recordedModule) Update(rules []moduleshm.DestinationFilterRule) error {
 	if err := m.ModuleHandle.Update(rules); err != nil {
 		return err
 	}
 	m.Token = unsafe.Pointer(m.Module())
-	m.Updates = append(m.Updates, append([]cl3b.DestinationFilterRule(nil), rules...))
+	m.Updates = append(m.Updates, append([]moduleshm.DestinationFilterRule(nil), rules...))
 	return nil
 }
 
@@ -312,12 +312,12 @@ type capturingServiceOps struct {
 	ConstructedEnabled []bool
 }
 
-func (m *capturingServiceOps) CreateVirtualService(name string, config cl3bobject.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
-	sharedTable, ok := table.(*cl3bobject.SessionTable)
+func (m *capturingServiceOps) CreateVirtualService(name string, config objectshm.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
+	sharedTable, ok := table.(*objectshm.SessionTable)
 	if !ok {
 		return nil, errors.New("capture adapter requires a real session table")
 	}
-	object, err := cl3bobject.NewVirtualService(m.Agent.Agent, name, config, sharedTable)
+	object, err := objectshm.NewVirtualService(m.Agent.Agent, name, config, sharedTable)
 	if err != nil {
 		return nil, err
 	}
@@ -336,9 +336,9 @@ func (m *capturingServiceOps) CreateVirtualService(name string, config cl3bobjec
 
 // capturedService publishes and reads through the same agent as its allocation.
 type capturedService struct {
-	*cl3bobject.VirtualService
+	*objectshm.VirtualService
 	Agent *testAgent
-	Table *cl3bobject.SessionTable
+	Table *objectshm.SessionTable
 	Fail  string
 }
 
@@ -365,7 +365,7 @@ func (m *capturedService) SetRealServerState(index uint32, enabled bool) error {
 	return m.VirtualService.SetRealServerState(index, enabled)
 }
 
-func (m *capturedService) ReadSessions(cursor uint64, limit uint32) ([]cl3bobject.Session, uint64, uint64, error) {
+func (m *capturedService) ReadSessions(cursor uint64, limit uint32) ([]objectshm.Session, uint64, uint64, error) {
 	return m.VirtualService.ReadSessions(m.Agent.Instance, cursor, limit)
 }
 
@@ -408,7 +408,7 @@ type stalledPublishOps struct {
 	Release chan struct{}
 }
 
-func (m *stalledPublishOps) CreateVirtualService(name string, config cl3bobject.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
+func (m *stalledPublishOps) CreateVirtualService(name string, config objectshm.VirtualServiceConfig, table controlplane.SessionTableHandle) (controlplane.VirtualServiceHandle, error) {
 	service, err := m.SharedMemoryOps.CreateVirtualService(name, config, table)
 	if err != nil {
 		return nil, err
@@ -479,6 +479,50 @@ func Test_Backend_CreateService_FilterErrorNotNested(t *testing.T) {
 	err := backend.CreateService(service)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.NotContains(t, status.Convert(err).Message(), "rpc error")
+}
+
+// Test_Backend_MaskClassAtBothEntrypoints verifies that the source filter of
+// a service and the destination rules of a module configuration refuse a mask
+// with a hole inside either IPv6 half and accept independently contiguous
+// halves.
+func Test_Backend_MaskClassAtBothEntrypoints(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		net4    *commonpb.IPv4Network
+		net6    *commonpb.IPv6Network
+		refused bool
+	}{
+		{name: "IPv4 hole", net4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/255.0.255.0")), refused: true},
+		{name: "IPv6 first half hole", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:0:ffff::")), refused: true},
+		{name: "IPv6 second half hole", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:ffff:0:0:0:ffff::")), refused: true},
+		{name: "IPv6 gap between the halves", net6: commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:ffff:0:0:ffff:ffff::"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, _, _ := newTestBackendFixture(t)
+			require.NoError(t, backend.CreateService(serviceWithRealServer("svc")))
+			var net4s []*commonpb.IPv4Network
+			if tc.net4 != nil {
+				net4s = append(net4s, tc.net4)
+			}
+			var net6s []*commonpb.IPv6Network
+			if tc.net6 != nil {
+				net6s = append(net6s, tc.net6)
+			}
+			service := serviceWithRealServer("masked")
+			service.SourceFilterRules = []*l3bpb.SourceFilterRule{{Net4S: net4s, Net6S: net6s}}
+			config := &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "svc", Net4S: net4s, Net6S: net6s}}}
+
+			errService := backend.CreateService(service)
+			errModule := backend.UpdateModuleConfig(config)
+			if tc.refused {
+				require.Equal(t, codes.InvalidArgument, status.Code(errService))
+				require.Equal(t, codes.InvalidArgument, status.Code(errModule))
+				return
+			}
+			require.NoError(t, errService)
+			require.NoError(t, errModule)
+		})
+	}
 }
 
 // Test_Backend_CreateService_SessionCapacity verifies raw forwarding and rejection
@@ -1011,7 +1055,7 @@ func Test_Backend_GetService_PreservesDescriptorsAcrossReplacement(t *testing.T)
 func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 	const expectedCursor uint64 = 0x102030405060708
 	const expectedTime uint64 = 1_723_456_789_012_345_678
-	expectedSessions := []cl3bobject.Session{
+	expectedSessions := []objectshm.Session{
 		{
 			SourceAddress: netip.MustParseAddr("203.0.113.101"),
 			SourcePort:    42319,
@@ -1035,7 +1079,7 @@ func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 	})
 	require.NoError(t, backend.CreateService(service))
 	oldService := operations.Services[0]
-	oldService.Sessions = append([]cl3bobject.Session(nil), expectedSessions...)
+	oldService.Sessions = append([]objectshm.Session(nil), expectedSessions...)
 	oldService.NextCursor = expectedCursor
 	oldService.CurrentTime = expectedTime
 	entered := make(chan struct{})
@@ -1048,7 +1092,7 @@ func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 		}
 		return nil
 	}
-	var sessions []cl3bobject.Session
+	var sessions []objectshm.Session
 	var nextCursor, currentTime uint64
 	read := workers.Run(func() error {
 		var err error
@@ -1244,6 +1288,50 @@ func Test_Backend_OverlappingSessionReaders_RetainSharedTable(t *testing.T) {
 	require.Equal(t, int32(1), table.FreeCalls.Load())
 }
 
+// Test_Backend_DeferredFree_RetriesAnyRefusal verifies that a release refused
+// for a reason other than a live generation stays owned, is retried by the
+// next mutation and completes exactly once.
+func Test_Backend_DeferredFree_RetriesAnyRefusal(t *testing.T) {
+	transient := errors.New("teardown unavailable")
+	operations := &fakeSharedMemory{}
+	backend := controlplane.NewBackendWithSharedMemory(operations)
+	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	service, table := operations.Services[0], operations.Tables[0]
+
+	var refusals atomic.Int32
+	refusals.Store(2)
+	var attempts atomic.Int32
+	operations.Hook = func(operation string) error {
+		if operation != "free-service" {
+			return nil
+		}
+		attempts.Add(1)
+		if refusals.Load() > 0 {
+			refusals.Add(-1)
+			return transient
+		}
+		return nil
+	}
+
+	require.NoError(t, backend.DeleteService("vs0"))
+	require.Equal(t, int32(1), attempts.Load())
+	require.Equal(t, int32(0), service.FreeCalls.Load())
+	require.Equal(t, int32(1), table.FreeCalls.Load())
+
+	require.NoError(t, backend.CreateService(sampleService("trigger1")))
+	require.Equal(t, int32(2), attempts.Load())
+	require.Equal(t, int32(0), service.FreeCalls.Load())
+
+	require.NoError(t, backend.CreateService(sampleService("trigger2")))
+	require.Equal(t, int32(1), service.FreeCalls.Load())
+	require.Equal(t, int32(1), service.Destructions.Load())
+
+	require.NoError(t, backend.CreateService(sampleService("trigger3")))
+	require.Equal(t, int32(3), attempts.Load())
+	require.Equal(t, int32(1), service.Destructions.Load())
+	require.Equal(t, int32(1), table.FreeCalls.Load())
+}
+
 // Test_Backend_GetService_AfterDelete verifies that inspection of a deleted
 // service reports NotFound after the deletion returns.
 func Test_Backend_GetService_AfterDelete(t *testing.T) {
@@ -1286,7 +1374,7 @@ func Test_Backend_CreateService_PublishesRealIndexMask(t *testing.T) {
 // handle reports an error before the real agent is accessed.
 func Test_Backend_RealOps_RejectWrappedTable(t *testing.T) {
 	operations := controlplane.NewSharedMemoryOps(nil)
-	_, err := operations.CreateVirtualService("vs0", cl3bobject.VirtualServiceConfig{}, &fakeSessionTable{})
+	_, err := operations.CreateVirtualService("vs0", objectshm.VirtualServiceConfig{}, &fakeSessionTable{})
 	require.ErrorContains(t, err, "invalid session table handle")
 }
 

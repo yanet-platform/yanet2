@@ -80,7 +80,9 @@ enum native_layout_allocator {
 
 // The values module configurations hold as their dataplane reads them.
 //
-// They are the action codes of an ACL target, the index of an absent fwstate
+// They are the tunnel families and real states of an l3b service with its
+// behavior, marking and scheduling flags, the action codes of an ACL target,
+// the index of an absent fwstate
 // map link, the marking modes and the mark's place in the traffic-class
 // byte of a dscp configuration, the modes of a forward and a mirror target,
 // the types of a route-mpls nexthop, the transport bits of an unrdup
@@ -92,6 +94,12 @@ enum native_layout_modules {
 	native_layout_l3b_ip6 = ip_family_ip6,
 	native_layout_l3b_real_disabled = real_state_disabled,
 	native_layout_l3b_real_enabled = real_state_enabled,
+	native_layout_l3b_flag_fix_mss = L3B_FLAG_FIX_MSS,
+	native_layout_l3b_flag_pure_l3 = L3B_FLAG_PURE_L3,
+	native_layout_l3b_dscp_mark_never = L3B_DSCP_MARK_NEVER,
+	native_layout_l3b_dscp_mark = L3B_DSCP_MARK,
+	native_layout_l3b_dscp_mark_always = L3B_DSCP_MARK_ALWAYS,
+	native_layout_l3b_scheduler_counter = L3B_SCHEDULER_COUNTER,
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
 	native_layout_acl_action_count = ACTION_COUNT,

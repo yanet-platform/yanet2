@@ -175,15 +175,21 @@ func buildDestination(config *layout.ModuleConfig, rules []DestinationFilterRule
 			stage = compiled.Stage()
 			port, joint, decoded = &config.ClassifierIp6.ProtoAttr, &config.ClassifierIp6.RootJoint, &config.ClassifierIp6.RuleMap
 		}
+		// A context name is part of its memory metric's path, so each family
+		// keeps the names the C build gave it.
+		familyName := "ip6"
+		if family {
+			familyName = "ip4"
+		}
 		compiled := classify.CompilePort(protocols)
-		if err := compiled.Commit(port, context, "destination:proto"); err != nil {
+		if err := compiled.Commit(port, context, familyName+":ipproto"); err != nil {
 			return err
 		}
-		joined, err := stage.Join(compiled.Stage(), joint, context, "destination:root_joint")
+		joined, err := stage.Join(compiled.Stage(), joint, context, familyName+":root_joint")
 		if err != nil {
 			return err
 		}
-		if err := joined.Decode(members, decoded, context, "destination:rules"); err != nil {
+		if err := joined.Decode(members, decoded, context, familyName+":rules"); err != nil {
 			return err
 		}
 	}

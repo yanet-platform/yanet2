@@ -1,6 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
-// Package l3bshm builds legacy L3B session tables in shared memory without cgo.
+// Package l3bshm builds L3B session tables and virtual services in shared
+// memory without cgo, and lists the sessions of a service.
 package l3bshm
 
 import (

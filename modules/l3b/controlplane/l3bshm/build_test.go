@@ -3,6 +3,7 @@
 package l3bshm_test
 
 import (
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -15,17 +16,25 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// Test_NewConfig_LinksAndEachAllocationFailure verifies that duplicate rules
-// share links, counter IDs come from their services, and failed prefixes free.
-func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
+// moduleOwner attaches a native owner to a helper that knows both L3B object types.
+func moduleOwner(t *testing.T) (*agent.Agent, *nativetest.Dataplane) {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"}, CPMemory: uint64(128 * datasize.MB)})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(32*datasize.MB))
 	require.NoError(t, err)
+	return owner, dataplane
+}
+
+// Test_NewConfig_LinksAndEachAllocationFailure verifies that duplicate rules
+// share links, counter IDs come from their services, and failed prefixes free.
+func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
+	owner, dataplane := moduleOwner(t)
 	table, err := objectshm.NewSessionTable(owner, "svc", 1, 16, 4)
 	require.NoError(t, err)
 	service, err := objectshm.NewVirtualService(owner, "svc", objectshm.VirtualServiceConfig{}, table)
@@ -81,4 +90,35 @@ func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, objectshm.SessionTableObjectType, "svc", options...))
 	require.NoError(t, service.Free())
 	require.NoError(t, table.Free())
+}
+
+// contextNames returns the names of a memory context's children, sorted.
+func contextNames(context *layout.MemoryContext) []string {
+	var out []string
+	for child := context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		out = append(out, shm.String(child.Name[:]))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Test_NewConfig_NamesMemoryContexts verifies that each address family holds
+// its destination classifier in memory contexts of its own, named as the C
+// build names them.
+func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
+	owner, _ := moduleOwner(t)
+	module, err := l3bshm.NewConfig(owner, "test", []l3bshm.DestinationFilterRule{{
+		VirtualService: "missing",
+		Net4s:          []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Net6s:          []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		ProtoRanges:    filter.ProtoRanges{{From: 17 << 8, To: 17<<8 | 255}},
+	}})
+	require.NoError(t, err)
+	want := []string{
+		"ip4:ipproto:line", "ip4:net4_dst:lpm", "ip4:root_joint:table", "ip4:rules",
+		"ip6:ipproto:line", "ip6:net6_dst:hi", "ip6:net6_dst:lo", "ip6:root_joint:table", "ip6:rules",
+	}
+	slices.Sort(want)
+	require.Equal(t, want, contextNames(&module.Entity.MemoryContext))
+	require.NoError(t, l3bshm.Free(module))
 }

@@ -54,15 +54,21 @@ func buildSource(value *layout.VirtualService, context *layout.MemoryContext, ru
 			stage = compiled.Stage()
 			port, joint, decoded = &value.ClassifierIp6.PortAttr, &value.ClassifierIp6.RootJoint, &value.ClassifierIp6.RuleMap
 		}
+		// A context name is part of its memory metric's path, so each family
+		// keeps the names the C build gave it.
+		familyName := "ip6"
+		if family {
+			familyName = "ip4"
+		}
 		compiled := classify.CompilePort(ports)
-		if err := compiled.Commit(port, context, "source:port"); err != nil {
+		if err := compiled.Commit(port, context, familyName+":port"); err != nil {
 			return err
 		}
-		joined, err := stage.Join(compiled.Stage(), joint, context, "source:root_joint")
+		joined, err := stage.Join(compiled.Stage(), joint, context, familyName+":root_joint")
 		if err != nil {
 			return err
 		}
-		if err := joined.Decode(members, decoded, context, "source:rules"); err != nil {
+		if err := joined.Decode(members, decoded, context, familyName+":rules"); err != nil {
 			return err
 		}
 	}

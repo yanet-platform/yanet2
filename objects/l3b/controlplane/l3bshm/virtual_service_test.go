@@ -4,6 +4,7 @@ package l3bshm_test
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
@@ -41,12 +44,24 @@ func completeService() l3bshm.VirtualServiceConfig {
 	}
 }
 
-// Test_NewVirtualService_EachAllocationFailure covers counters and both source
-// classifiers; every failed prefix leaves the borrowed table and arena intact.
+// Test_NewVirtualService_EachAllocationFailure verifies that every failed
+// allocation of the counters and of both source classifiers leaves the
+// borrowed table, its records included, and the arena intact.
 func Test_NewVirtualService_EachAllocationFailure(t *testing.T) {
 	owner, _ := serviceOwner(t)
 	table, err := l3bshm.NewSessionTable(owner, "svc", 2, 16, 4)
 	require.NoError(t, err)
+	layer := (*layout.L3bSessionTableObject)(unsafe.Pointer(table.Object())).Table.Head.Get()
+	key := layout.L3sKey{Family: 4, SrcPort: 7, SrcAddr: netip.MustParseAddr("10.0.0.1").As16()}
+	value := layout.L3sValue{Family: 4, ExpiresAt: 200, Destination: netip.MustParseAddr("192.0.2.1").As16()}
+	*(*layout.L3sKey)(statemap.Key(layer, 0)) = key
+	*(*layout.L3sValue)(statemap.Value(layer, 0)) = value
+	// recordIntact checks the record the table held before the build.
+	recordIntact := func() {
+		t.Helper()
+		require.Equal(t, key, *(*layout.L3sKey)(statemap.Key(layer, 0)), "the borrowed table's record key")
+		require.Equal(t, value, *(*layout.L3sValue)(statemap.Value(layer, 0)), "the borrowed table's record value")
+	}
 	before := snapshotOwner(owner)
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
 		expected := snapshotOwner(owner)
@@ -56,10 +71,111 @@ func Test_NewVirtualService_EachAllocationFailure(t *testing.T) {
 		} else {
 			require.NoError(t, service.Free())
 		}
+		recordIntact()
 		require.Equal(t, expected, snapshotOwner(owner))
 		return err
 	})
+	recordIntact()
 	require.Equal(t, before, snapshotOwner(owner))
+	require.NoError(t, table.Free())
+}
+
+// Test_NewVirtualService_RealServerFamilies verifies that a tunnel type must
+// agree with the address families of its endpoint before anything is
+// allocated, and that a valid endpoint is stored exactly as it was given.
+func Test_NewVirtualService_RealServerFamilies(t *testing.T) {
+	owner, _ := serviceOwner(t)
+	table, err := l3bshm.NewSessionTable(owner, "families", 1, 64, 4)
+	require.NoError(t, err)
+	before := snapshotOwner(owner)
+	destination4 := netip.MustParseAddr("198.51.100.1")
+	destination6 := netip.MustParseAddr("2001:db8:1::1")
+	mappedDestination := netip.MustParseAddr("::ffff:198.51.100.1")
+	source4 := xnetip.MustParseNetwork("192.0.2.0/24")
+	source6 := xnetip.MustParseNetwork("2001:db8::/64")
+	mappedSource := xnetip.MustParseNetwork("::ffff:192.0.2.0/120")
+	for _, tc := range []struct {
+		name        string
+		family      l3bshm.IPFamily
+		destination netip.Addr
+		source      xnetip.Network
+		valid       bool
+	}{
+		{"native IPv4", l3bshm.IPv4, destination4, source4, true},
+		{"native IPv6", l3bshm.IPv6, destination6, source6, true},
+		{"mapped IPv6", l3bshm.IPv6, mappedDestination, mappedSource, true},
+		{"mapped destination native IPv6 source", l3bshm.IPv6, mappedDestination, source6, true},
+		{"native IPv6 destination mapped source", l3bshm.IPv6, destination6, mappedSource, true},
+		{"zero IPv6 network", l3bshm.IPv6, destination6, xnetip.Network{}, true},
+		{"IPv4 zero mask", l3bshm.IPv4, destination4, xnetip.MustParseNetwork("0.0.0.0/0"), true},
+		{"IPv4 arbitrary mask", l3bshm.IPv4, destination4, xnetip.MustParseNetwork("192.0.2.0/255.0.255.0"), true},
+		{"IPv6 arbitrary mask", l3bshm.IPv6, destination6, xnetip.MustParseNetwork("2001:db8::/ffff:0:ffff::"), true},
+		{"IPv4 source IPv6 destination", l3bshm.IPv6, destination6, source4, false},
+		{"IPv6 source IPv4 destination", l3bshm.IPv4, destination4, source6, false},
+		{"IPv4 source mapped destination", l3bshm.IPv4, mappedDestination, source4, false},
+		{"mapped source IPv4 destination", l3bshm.IPv6, destination4, mappedSource, false},
+		{"IPv4 addresses IPv6 type", l3bshm.IPv6, destination4, source4, false},
+		{"IPv6 addresses IPv4 type", l3bshm.IPv4, destination6, source6, false},
+		{"unsupported type", l3bshm.IPFamily(99), destination4, source4, false},
+		{"invalid destination IPv4 source", l3bshm.IPv4, netip.Addr{}, source4, false},
+		{"invalid destination IPv6 source", l3bshm.IPv6, netip.Addr{}, source6, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, err := l3bshm.NewVirtualService(owner, "families", l3bshm.VirtualServiceConfig{RealServers: []l3bshm.RealServer{{
+				Type: tc.family, DestinationAddress: tc.destination, SourceNet: tc.source,
+			}}}, table)
+			if !tc.valid {
+				require.ErrorContains(t, err, "real server 0")
+				require.Nil(t, service)
+				require.Equal(t, before, snapshotOwner(owner))
+				return
+			}
+			require.NoError(t, err)
+			virtualService := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(service.Object())).VirtualService
+			real := unsafe.Slice(virtualService.RealServers.Get(), virtualService.RealServerCount)[0]
+			require.Equal(t, layout.IpFamily(tc.family), real.Type)
+			if tc.family == l3bshm.IPv4 {
+				require.Equal(t, tc.source.Addr().As4(), (*layout.Net4)(unsafe.Pointer(&real.SourceNet)).Addr)
+				require.Equal(t, tc.source.Mask().As4(), (*layout.Net4)(unsafe.Pointer(&real.SourceNet)).Mask)
+				require.Equal(t, tc.destination.As4(), (*layout.Net4Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
+			} else {
+				require.Equal(t, tc.source.Addr().As16(), (*layout.Net6)(unsafe.Pointer(&real.SourceNet)).Addr)
+				require.Equal(t, tc.source.Mask().As16(), (*layout.Net6)(unsafe.Pointer(&real.SourceNet)).Mask)
+				require.Equal(t, tc.destination.As16(), (*layout.Net6Addr)(unsafe.Pointer(&real.DestinationAddr)).Bytes)
+			}
+			require.NoError(t, service.Free())
+			require.Equal(t, before, snapshotOwner(owner))
+		})
+	}
+	require.NoError(t, table.Free())
+}
+
+// contextNames returns the names of a memory context's children, sorted.
+func contextNames(context *layout.MemoryContext) []string {
+	var out []string
+	for child := context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		out = append(out, shm.String(child.Name[:]))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Test_NewVirtualService_NamesMemoryContexts verifies that each address
+// family holds its source filter in memory contexts of its own, named as
+// the C build names them.
+func Test_NewVirtualService_NamesMemoryContexts(t *testing.T) {
+	owner, _ := serviceOwner(t)
+	table, err := l3bshm.NewSessionTable(owner, "svc", 2, 16, 4)
+	require.NoError(t, err)
+	service, err := l3bshm.NewVirtualService(owner, "svc", completeService(), table)
+	require.NoError(t, err)
+	want := []string{
+		"ip4:net4_src:lpm", "ip4:port:line", "ip4:root_joint:table", "ip4:rules",
+		"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:port:line", "ip6:root_joint:table", "ip6:rules",
+	}
+	slices.Sort(want)
+	require.Equal(t, want, contextNames(&service.Object().Entity.MemoryContext))
+	require.NoError(t, service.Free())
 	require.NoError(t, table.Free())
 }
 

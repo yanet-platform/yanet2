@@ -86,8 +86,9 @@ func Test_Dataplane_UseAllocatorMappingRejectsGeometry(t *testing.T) {
 	require.NoError(t, dataplane.UseAllocatorMapping(original))
 }
 
-// Test_Dataplane_UseAllocatorMappingRejectsForeignStorage preserves selection
-// after rejecting a different file with the same shared-memory geometry.
+// Test_Dataplane_UseAllocatorMappingRejectsForeignStorage verifies that storage
+// of the same geometry in a different file is refused and the selected mapping
+// stays as it was.
 func Test_Dataplane_UseAllocatorMappingRejectsForeignStorage(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
 	foreign := nativetest.NewDataplane(t, nativetest.Config{})

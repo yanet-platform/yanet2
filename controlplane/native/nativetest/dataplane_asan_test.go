@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -64,9 +65,9 @@ func Test_Dataplane_Round_SanitizerReportFailsTest(t *testing.T) {
 // forms report a sanitizer failure on retired control-plane memory.
 //
 // An undelivered publication retires the generation the workers still run.
-// The newer generation can reuse the freed blocks, so the worker may follow
-// a rewritten pointer before touching a poisoned byte and the report is not
-// always a use-after-poison.
+// The newer generation can reuse the freed blocks, so the worker either
+// touches a poisoned byte or follows a rewritten pointer first: the report
+// is a use-after-poison or a SEGV, and any other failure is a defect.
 func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -93,10 +94,18 @@ func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 				}
 			})
 
-			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer")
+			requireSanitizerReport(t, roundErr, retiredGenerationReports...)
 			require.True(t, test.Failed())
 		})
 	}
+}
+
+// retiredGenerationReports are the reports of a worker reading retired
+// control-plane memory: a poisoned byte it touched, or the address of a
+// rewritten pointer it followed first.
+var retiredGenerationReports = []string{
+	"ERROR: AddressSanitizer: use-after-poison",
+	"ERROR: AddressSanitizer: SEGV",
 }
 
 // Test_NewDataplane_PoisonsTailsOfZoneBlocks verifies that a block this
@@ -237,19 +246,19 @@ func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 	require.True(t, test.Failed())
 }
 
-// Test_Dataplane_AllocatorMappingRejectsInvalidReads requires both delivery and
-// round faults to reach the helper through the selected alias's sanitizer
-// marks. A delivery fault reads past a block tail and always reports a
-// use-after-poison; a round fault through retired memory may follow a
-// rewritten pointer first, so only the sanitizer report is required.
+// Test_Dataplane_AllocatorMappingRejectsInvalidReads verifies that both a
+// delivery fault and a round fault reach the helper through the selected
+// alias's sanitizer marks. A delivery fault reads past a block tail and always
+// reports a use-after-poison; a round fault reads retired memory, which reports
+// a use-after-poison or a SEGV.
 func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 	for _, tc := range []struct {
-		Name   string
-		Fault  helperproto.Fault
-		Report string
+		Name    string
+		Fault   helperproto.Fault
+		Reports []string
 	}{
-		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration, Report: "ERROR: AddressSanitizer: use-after-poison"},
-		{Name: "round", Report: "ERROR: AddressSanitizer"},
+		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration, Reports: []string{"ERROR: AddressSanitizer: use-after-poison"}},
+		{Name: "round", Reports: retiredGenerationReports},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
 			var roundErr error
@@ -271,7 +280,7 @@ func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 				}
 				_, roundErr = dataplane.Round(0, 0)
 			})
-			requireSanitizerReport(t, roundErr, tc.Report)
+			requireSanitizerReport(t, roundErr, tc.Reports...)
 			require.True(t, test.Failed())
 		})
 	}
@@ -279,13 +288,16 @@ func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 
 // requireSanitizerReport checks that a request failed with a helper that
 // ended abnormally, not by the kill, after writing a whole report that
-// opens with the header.
-func requireSanitizerReport(t *testing.T, err error, header string) {
+// opens with one of the headers.
+func requireSanitizerReport(t *testing.T, err error, headers ...string) {
 	t.Helper()
 	failure := helperFailure(t, err)
 	require.NotNil(t, failure.State, "the helper ended")
 	require.False(t, failure.State.Success())
 	require.NotEqual(t, syscall.SIGKILL, signalOf(failure.State), "the report ends whole")
-	require.Contains(t, failure.Stderr, header)
+	matched := slices.ContainsFunc(headers, func(header string) bool {
+		return strings.Contains(failure.Stderr, header)
+	})
+	require.True(t, matched, "the report opens with one of %v", headers)
 	require.Contains(t, failure.Stderr, "SUMMARY: AddressSanitizer")
 }
