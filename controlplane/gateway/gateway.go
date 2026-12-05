@@ -58,12 +58,6 @@ type IdentityAuthority interface {
 // authentication authority.
 type BuiltinServiceFactory func(IdentityAuthority) (Service, error)
 
-// HandlerValidatedService marks a direct service whose handlers own request
-// validation ordering.
-type HandlerValidatedService interface {
-	HandlerValidatesRequests() bool
-}
-
 // BackgroundService is an optional interface for services that need to run
 // background work while the gateway is active.
 type BackgroundService interface {
@@ -570,7 +564,6 @@ func NewGateway(cfg Config, options ...GatewayOption) (result *Gateway, resultEr
 		grpcmetrics.WithServiceFilter(serviceFilter),
 	)
 
-	validateUnary := commonxgrpc.ValidateUnaryInterceptor()
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainStreamInterceptor(
 			commonxgrpc.ResponseCompressionStreamInterceptor(),
@@ -610,28 +603,13 @@ func NewGateway(cfg Config, options ...GatewayOption) (result *Gateway, resultEr
 	// Every gRPC server shares the options, the interceptor instances and
 	// the services. Unary validation also checks that server's registrations.
 	newServer := func(options ...grpc.ServerOption) *grpc.Server {
-		handlerValidatedServices := map[string]struct{}{}
-		gatewayValidateUnary := func(
-			ctx context.Context,
-			request any,
-			info *grpc.UnaryServerInfo,
-			handler grpc.UnaryHandler,
-		) (any, error) {
-			if len(handlerValidatedServices) != 0 {
-				service, _, err := xgrpc.ParseFullMethod(info.FullMethod)
-				if _, ok := handlerValidatedServices[service]; err == nil && ok {
-					return handler(ctx, request)
-				}
-			}
-			return validateUnary(ctx, request, info, handler)
-		}
 		server := grpc.NewServer(slices.Concat(serverOpts, options, []grpc.ServerOption{
 			grpc.ChainUnaryInterceptor(
 				commonxgrpc.ResponseCompressionUnaryInterceptor(),
 				serverMetrics.UnaryServerInterceptor(),
 				auth.UnaryServerInterceptor(authManager, log),
 				xgrpc.AccessLogInterceptor(log),
-				gatewayValidateUnary,
+				commonxgrpc.ValidateUnaryInterceptor(),
 			),
 		})...)
 		ynpb.RegisterGatewayServer(server, gatewayService)
@@ -640,24 +618,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (result *Gateway, resultEr
 		ynpb.RegisterMetricsServiceServer(server, metricsService)
 		ynpb.RegisterPortMetricsServiceServer(server, portMetricsService)
 		for _, service := range builtins {
-			marked, ok := service.(HandlerValidatedService)
-			if !ok || !marked.HandlerValidatesRequests() {
-				service.RegisterService(server)
-				continue
-			}
-
-			// A declaration alone cannot opt another builtin out of validation.
-			before := server.GetServiceInfo()
 			service.RegisterService(server)
-			after := server.GetServiceInfo()
-			for _, name := range service.ServicesNames() {
-				if _, exists := before[name]; exists {
-					continue
-				}
-				if _, registered := after[name]; registered {
-					handlerValidatedServices[name] = struct{}{}
-				}
-			}
 		}
 
 		return server

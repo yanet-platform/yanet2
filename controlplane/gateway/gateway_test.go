@@ -1642,34 +1642,6 @@ func (m *validateProbeGatewayService) RegisterService(server *grpc.Server) {
 	server.RegisterService(&validateProbeServiceDesc, m.probe)
 }
 
-type handlerValidatedProbeGatewayService struct {
-	*validateProbeGatewayService
-}
-
-func (m *handlerValidatedProbeGatewayService) HandlerValidatesRequests() bool { return true }
-
-type recoveryValidateProbeServer struct {
-	recordingValidateProbeServer
-	recovered atomic.Bool
-}
-
-func (m *recoveryValidateProbeServer) Unary(ctx context.Context, request *validateProbeRequest) (*emptypb.Empty, error) {
-	m.unaryCalled.Store(true)
-	if !m.recovered.Load() {
-		return nil, status.Error(codes.Unavailable, "recovery pending")
-	}
-	if err := request.Validate(); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return &emptypb.Empty{}, nil
-}
-
-type declarationOnlyValidatedService struct {
-	kindProbeService
-}
-
-func (m *declarationOnlyValidatedService) HandlerValidatesRequests() bool { return true }
-
 // startValidateProbeGateway starts a gateway hosting the probe service
 // through the given registration option, returning a client connection.
 func startValidateProbeGateway(t *testing.T, options ...gateway.GatewayOption) *grpc.ClientConn {
@@ -1712,49 +1684,34 @@ func Test_Gateway_RejectsInvalidProbeUnary(t *testing.T) {
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 }
 
-// Test_Gateway_FactoryBuiltinChecksRecoveryBeforeValidation verifies that an
-// invalid request reaches the marked handler's recovery gate first.
-func Test_Gateway_FactoryBuiltinChecksRecoveryBeforeValidation(t *testing.T) {
-	t.Parallel()
-
-	probe := &recoveryValidateProbeServer{}
-	service := &handlerValidatedProbeGatewayService{
-		validateProbeGatewayService: &validateProbeGatewayService{probe: probe},
-	}
-	conn := startValidateProbeGateway(t, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
-		return service, nil
-	}))
-
-	method := "/" + validateProbeServiceName + "/Unary"
-	request := &wrapperspb.StringValue{}
-	err := conn.Invoke(t.Context(), method, request, &emptypb.Empty{})
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.True(t, probe.unaryCalled.Load())
-
-	probe.recovered.Store(true)
-	probe.unaryCalled.Store(false)
-	err = conn.Invoke(t.Context(), method, request, &emptypb.Empty{})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.True(t, probe.unaryCalled.Load())
-}
-
-// Test_Gateway_ValidationMarkerNeedsDirectRegistration verifies that a name
-// declaration cannot change the validation policy of another builtin.
-func Test_Gateway_ValidationMarkerNeedsDirectRegistration(t *testing.T) {
+// Test_Gateway_FactoryBuiltin_RejectsInvalidUnary verifies that an invalid
+// unary request to a builtin built by a factory never reaches the handler.
+func Test_Gateway_FactoryBuiltin_RejectsInvalidUnary(t *testing.T) {
 	t.Parallel()
 
 	probe := &recordingValidateProbeServer{}
-	declaration := &declarationOnlyValidatedService{
-		name:     "declaration-only",
-		svcNames: []string{validateProbeServiceName},
-	}
-	conn := startValidateProbeGateway(t,
-		gateway.WithBuiltinService(declaration),
-		gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}),
-	)
+	conn := startValidateProbeGateway(t, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
+		return &validateProbeGatewayService{probe: probe}, nil
+	}))
+
 	err := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.False(t, probe.unaryCalled.Load())
+	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid request to a factory builtin")
+}
+
+// Test_Gateway_FactoryBuiltin_ServesValidUnary verifies that a valid unary
+// request reaches a builtin built by a factory.
+func Test_Gateway_FactoryBuiltin_ServesValidUnary(t *testing.T) {
+	t.Parallel()
+
+	probe := &recordingValidateProbeServer{}
+	conn := startValidateProbeGateway(t, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
+		return &validateProbeGatewayService{probe: probe}, nil
+	}))
+
+	err := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", wrapperspb.String("probe"), &emptypb.Empty{})
+	require.NoError(t, err)
+	require.True(t, probe.unaryCalled.Load(), "a valid request must reach a factory builtin")
 }
 
 // Test_Gateway_RejectsInvalidProbeStream verifies that an invalid streamed
