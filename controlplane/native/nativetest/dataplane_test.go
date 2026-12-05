@@ -594,12 +594,15 @@ func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {
 // Test_Dataplane_Close_LeakedMbufFailsTest verifies that an mbuf the
 // dataplane still holds at quit fails the test.
 func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
+	var outstanding uint64
 	test := record(t, func(t testing.TB) {
 		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultLeak})
-		_, err := dataplane.Round(0, 0)
+		result, err := dataplane.Round(0, 0)
 		require.NoError(t, err)
+		outstanding = result.OutstandingMbufs
 	})
 
+	require.Equal(t, uint64(1), outstanding)
 	failure := test.HelperFailure(t)
 	require.ErrorIs(t, failure, nativetest.ErrRefused)
 	require.Equal(t, 1, failure.State.ExitCode())

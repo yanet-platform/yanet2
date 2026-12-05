@@ -212,14 +212,14 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		if err != nil {
 			return nil, err
 		}
-		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpSegmentedRound:
 		poison(m.storage, m.cpStart, request.Marks)
 		result, err := m.harness.HandleSegmentedPacketsOnDevice(request.Worker, request.Device, request.Segments...)
 		if err != nil {
 			return nil, err
 		}
-		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpStage:
 		poison(m.storage, m.cpStart, request.Marks)
 		if err := m.harness.BeginRound(request.Worker); err != nil {
@@ -230,7 +230,7 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		if err != nil {
 			return nil, err
 		}
-		return &helperproto.Reply{Output: result.Output, Drop: result.Drop}, nil
+		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpTime:
 		m.harness.SetCurrentTime(time.Unix(0, request.Time))
 		return &helperproto.Reply{}, nil
@@ -248,6 +248,11 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	default:
 		return nil, fmt.Errorf("unknown request %d", request.Op)
 	}
+}
+
+// roundReply samples the pool after the harness has disposed of the result lists.
+func (m *helper) roundReply(output, drop [][]byte) *helperproto.Reply {
+	return &helperproto.Reply{Output: output, Drop: drop, OutstandingMbufs: m.harness.OutstandingMbufs()}
 }
 
 // inject shows the fault the helper was started with, at its first
