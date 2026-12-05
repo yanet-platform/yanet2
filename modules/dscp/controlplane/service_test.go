@@ -11,10 +11,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 )
 
@@ -65,7 +65,7 @@ func (m *mockBackend) Update(name string, payload *config) (crud.Handle, error) 
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return cerrors.NotFound
+	return cpconfig.ErrNotFound
 }
 
 func newTestService(t *testing.T) *DscpService {

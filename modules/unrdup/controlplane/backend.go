@@ -47,13 +47,13 @@ func (m *backend) Update(name string, payload *ModuleConfig) (crud.Handle, error
 
 	module, err := unrdupshm.NewConfig(m.agent, name, source4, source6, payload.Services)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create module config: %w", crud.NativeError(err, unrdupshm.ErrInvalidService))
+		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}
 	handle := &moduleHandle{module: module}
 
 	err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{module}, m.options...)
 	if err != nil {
-		err = fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		err = fmt.Errorf("failed to publish module config: %w", err)
 		if freeErr := handle.Free(); freeErr != nil {
 			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
 		}
@@ -65,7 +65,7 @@ func (m *backend) Update(name string, payload *ModuleConfig) (crud.Handle, error
 
 func (m *backend) Delete(name string) error {
 	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, err)
 	}
 	return nil
 }
@@ -86,7 +86,7 @@ func (m *moduleHandle) Free() error {
 		return nil
 	}
 	if err := unrdupshm.FreeConfig(m.module); err != nil {
-		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free module config: %w", err)
 	}
 	m.module = nil
 	return nil

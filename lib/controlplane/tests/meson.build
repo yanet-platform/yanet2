@@ -390,3 +390,21 @@ benchmark(
   suite: ['lib'],
   timeout: 300,
 )
+
+counter_alloc_test = executable(
+  'counter_alloc_test',
+  ['counter_alloc_test.c', 'alloc_probe.c'],
+  c_args: ['-fno-builtin-malloc', '-fno-builtin-calloc', '-fno-builtin-strdup', '-fno-builtin-free'],
+  link_args: [
+    '-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=strdup', '-Wl,--wrap=free',
+    '-Wl,--wrap=yanet_get_counters_by_tags_per_worker',
+  ],
+  dependencies: [
+    lib_dataplane_ut_dep, lib_agent_counters_dep, lib_logging_dep, lib_errors_dep,
+    lib_agent_cp_dep, lib_config_cp_dep, lib_dev_plain_dp_dep, libdpdk_test_dep,
+    counters_lock_thread_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+
+test('counter_alloc', counter_alloc_test, suite: ['lib'])

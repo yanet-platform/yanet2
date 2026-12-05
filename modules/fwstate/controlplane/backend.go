@@ -39,7 +39,7 @@ func (m *FwStateConfig) Free() error {
 		return nil
 	}
 	if err := fwstateshm.FreeModule(m.module); err != nil {
-		return fmt.Errorf("failed to free fwstate config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free fwstate config: %w", err)
 	}
 	m.module = nil
 	return nil
@@ -152,7 +152,7 @@ func (m *backend) NewConfig(
 	settings := syncSettings(syncConfig)
 	module, err := fwstateshm.NewModule(m.agent, name, &settings, mapNameV4, mapNameV6)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build fwstate config: %w", crud.NativeError(err, fwstateshm.ErrInvalidConfig))
+		return nil, fmt.Errorf("failed to build fwstate config: %w", err)
 	}
 	return &FwStateConfig{
 		module:     module,
@@ -193,7 +193,7 @@ func syncSettings(syncConfig *fwstatepb.SyncConfig) fwstateshm.SyncConfig {
 func (m *backend) Update(name string, config *FwStateConfig) (crud.Handle, error) {
 	err := cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{config.Module()}, m.options...)
 	if err != nil {
-		err = fmt.Errorf("failed to publish fwstate config: %w", crud.NativeError(err))
+		err = fmt.Errorf("failed to publish fwstate config: %w", err)
 		if freeErr := config.Free(); freeErr != nil {
 			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
 		}
@@ -204,7 +204,7 @@ func (m *backend) Update(name string, config *FwStateConfig) (crud.Handle, error
 
 func (m *backend) Delete(name string) error {
 	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete fwstate config %q: %w", name, crud.NativeError(err))
+		return fmt.Errorf("failed to delete fwstate config %q: %w", name, err)
 	}
 	return nil
 }

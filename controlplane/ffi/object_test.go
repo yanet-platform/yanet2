@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 )
 
 // Test_ObjectConfig_Free_SuccessForgetsPointer verifies that a successful
@@ -30,7 +31,9 @@ func Test_ObjectConfig_Free_RefusedKeepsHandle(t *testing.T) {
 	handle := ffi.NewObjectConfig(fakeObject())
 	outcome := &freeOutcome{rc: -1, errno: syscall.EAGAIN}
 
-	require.ErrorIs(t, handle.Free(outcome.free), ffi.ErrStillReferenced)
+	err := handle.Free(outcome.free)
+	require.ErrorIs(t, err, ffi.ErrStillReferenced)
+	require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
 	require.NotNil(t, handle.AsRawPtr())
 
 	outcome.rc, outcome.errno = 0, nil

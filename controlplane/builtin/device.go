@@ -9,9 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
@@ -153,7 +151,7 @@ func (m *Device) Delete(
 	}
 
 	if err := cpconfig.DeleteDevice(m.instance, name, m.options...); err != nil {
-		return nil, deleteError(crud.NativeError(fmt.Errorf("failed to delete device %q: %w", name, err)))
+		return nil, deleteError(fmt.Errorf("failed to delete device %q: %w", name, err))
 	}
 
 	return &ynpb.DeleteDeviceResponse{}, nil
@@ -191,12 +189,12 @@ func (m *Device) ownerOf(name string) (DeviceOwner, bool, error) {
 // status.
 func deleteError(err error) error {
 	switch {
-	case errors.Is(err, cerrors.NotFound):
+	case errors.Is(err, cpconfig.ErrNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, cerrors.FailedPrecondition):
+	case errors.Is(err, cpconfig.ErrPrecondition):
 		// A predefined topology device cannot be deleted.
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, cerrors.InvalidArgument):
+	case errors.Is(err, cpconfig.ErrInvalidInput):
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 
