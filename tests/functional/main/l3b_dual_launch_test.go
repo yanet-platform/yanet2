@@ -16,7 +16,7 @@ import (
 // A v1 VS absent from the complete authority catalogue keeps the legacy packet
 // path, then the dataplane leaves its authority slot after quiescing.
 func Test_L3BDualRuntimeLaunch(t *testing.T) {
-	t.Skip("the l3b supervisor keeps its publisher modes closed: publisher-v2 is prepared but not enabled")
+	t.Skip("the l3b supervisor no longer has the --publisher-dp mode this test drives; its only publisher mode is publisher-v2, which is prepared but not enabled")
 	base := globalPool.Acquire()
 	t.Cleanup(func() { globalPool.Release(base) })
 	f := base.ForTest(t)
