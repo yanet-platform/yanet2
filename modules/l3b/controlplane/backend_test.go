@@ -1198,13 +1198,14 @@ func Test_Backend_SessionRead_RetainsBothHandles(t *testing.T) {
 }
 
 // Test_Backend_SessionReadError_ReleasesBothHandles verifies that a reader error
-// releases both leases and later mutations reclaim each allocation exactly once.
+// releases both leases and the next deletion reclaims both allocations.
 func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	readError := errors.New("session reader failed")
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
 	oldService, table := operations.Services[0], operations.Tables[0]
+	require.NoError(t, backend.CreateService(sampleService("trigger1")))
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	workers := newBackendWorkers(t, release)
@@ -1231,7 +1232,7 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	names := make(chan []string, 1)
 	listed := workers.Start(func() { names <- backend.ListServices() })
 	waitForBackendSignal(t, listed)
-	require.Empty(t, <-names)
+	require.Equal(t, []string{"trigger1"}, <-names)
 	require.Equal(t, int32(0), oldService.FreeCalls.Load())
 	require.Equal(t, int32(0), table.FreeCalls.Load())
 	require.Equal(t, int32(0), oldService.Destructions.Load())
@@ -1240,7 +1241,7 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	require.ErrorIs(t, waitForBackendResult(t, read), readError)
 	require.Equal(t, int32(0), oldService.FreeCalls.Load())
 	require.Equal(t, int32(0), table.FreeCalls.Load())
-	firstRetry := workers.Run(func() error { return backend.CreateService(sampleService("trigger1")) })
+	firstRetry := workers.Run(func() error { return backend.DeleteService("trigger1") })
 	require.NoError(t, waitForBackendResult(t, firstRetry))
 	require.Equal(t, int32(1), oldService.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())

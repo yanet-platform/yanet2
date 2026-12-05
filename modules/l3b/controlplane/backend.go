@@ -503,6 +503,7 @@ func (m *backend) DeleteService(name string) error {
 	delete(m.services, name)
 	delete(m.snapshots, name)
 	m.mu.Unlock()
+	m.reclaimDeferred()
 	object, table := existing.Handles()
 	m.deferOrFree(object)
 	m.deferOrFree(table)

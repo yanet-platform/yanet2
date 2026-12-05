@@ -44,13 +44,10 @@ func (m *agentOps) CreateVirtualService(name string, config objectshm.VirtualSer
 	return &agentService{VirtualService: object, operations: m, table: sharedTable, name: name}, nil
 }
 
-// DeleteVirtualService removes the service and then the table it points at
-// from the agent's registry; a generation published afterwards drops them
-// from the dataplane.
+// DeleteVirtualService publishes the service removal before removing the table.
 //
-// The service leaves first, and that order is load-bearing: it keeps the
-// table referenced for as long as any live configuration generation still
-// carries a service reaching into it.
+// If the table removal fails, the service is already absent from the dataplane.
+// Retrying resumes with the table so the service's name can be released.
 func (m *agentOps) DeleteVirtualService(name string) error {
 	if !m.deleting[name] {
 		if err := cpconfig.DeleteObject(m.Agent.Instance, objectshm.VirtualServiceObjectType, name, m.UpdateOptions...); err != nil {
@@ -58,7 +55,7 @@ func (m *agentOps) DeleteVirtualService(name string) error {
 		}
 		m.deleting[name] = true
 	}
-	if err := cpconfig.DeleteObject(m.Agent.Instance, objectshm.SessionTableObjectType, name, m.UpdateOptions...); err != nil {
+	if err := cpconfig.DeleteObject(m.Agent.Instance, objectshm.SessionTableObjectType, name, m.UpdateOptions...); err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 		return err
 	}
 	delete(m.deleting, name)

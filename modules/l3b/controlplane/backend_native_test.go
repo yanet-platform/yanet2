@@ -85,3 +85,25 @@ func Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion(t *testing.
 	require.NoError(t, table.Free())
 	require.NoError(t, cpconfig.FreeBlackhole(module))
 }
+
+// Test_Backend_DeleteService_CompletesWhenTableIsAlreadyAbsent verifies that
+// deletion releases the service name even when another publisher removes the table.
+func Test_Backend_DeleteService_CompletesWhenTableIsAlreadyAbsent(t *testing.T) {
+	backend, owner, dataplane := newTestBackendFixture(t)
+	request := serviceWithRealServer("svc")
+	require.NoError(t, backend.CreateService(request))
+	module, err := cpconfig.NewBlackhole(owner.Agent, "table-holder")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "l3b_session_table", "svc")
+	require.NoError(t, err)
+	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, options...))
+	require.Equal(t, codes.FailedPrecondition, status.Code(backend.DeleteService("svc")))
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "table-holder", options...))
+	require.NoError(t, cpconfig.FreeBlackhole(module))
+	require.NoError(t, cpconfig.DeleteObject(owner.Instance, "l3b_session_table", "svc", options...))
+	require.NoError(t, backend.DeleteService("svc"))
+	require.Empty(t, backend.ListServices())
+	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.DeleteService("svc"))
+}
