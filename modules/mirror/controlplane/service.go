@@ -113,7 +113,7 @@ func (m *MirrorService) UpdateConfig(
 	}
 
 	if err := m.core.Replace(name, RuleSet{Rules: reqRules, Compiled: rules}); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, mirrorshm.ErrInvalidRule)
 	}
 
 	return &mirrorpb.UpdateConfigResponse{}, nil

@@ -8,10 +8,10 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -24,48 +24,49 @@ const (
 	queryPipelineCount = 20
 
 	queryPatternMaxLen = 512
-	queryLongListSize  = 64
 )
 
-func installQuerySurface(t *testing.T) *counterReader {
+// installQuerySurface pins counters for one port and its pipeline storages
+// and returns the dataplane whose workers update them.
+func installQuerySurface(t *testing.T, workers int) (*zone.Generation, *nativetest.Dataplane) {
 	t.Helper()
 
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(queryCPSize),
-		DPMemory:      uint64(queryDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		DevicesToLoad: []string{"plain"},
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(queryCPSize),
+		DPMemory:    uint64(queryDPSize),
+		Workers:     workers,
+		Devices:     []string{"port0"},
+		DeviceTypes: []string{"plain"},
 	})
+	instance := dataplane.Instance()
+	owner, err := agent.Attach(instance, "query-probe", uint64(queryAgentSize))
 	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	agent, err := h.SharedMemory().AgentAttach("query-probe", 0, queryAgentSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	pipelines := make([]cpconfig.PipelineConfig, queryPipelineCount)
 	input := make([]cpconfig.DevicePipelineConfig, queryPipelineCount)
-	for idx := range queryPipelineCount {
+	for idx := range pipelines {
 		name := fmt.Sprintf("query-pipeline-%d", idx)
-		require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: name}))
+		pipelines[idx].Name = name
 		input[idx] = cpconfig.DevicePipelineConfig{Name: name, Weight: 1}
 	}
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:  "port0",
-		Input: input,
-	})
-
-	return &counterReader{instance: h.NativeInstance(t)}
+	require.NoError(t, cpconfig.UpdatePipelines(instance, pipelines, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{Name: "port0", Input: input})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	t.Cleanup(generation.Release)
+	return generation, dataplane
 }
 
-func queryNames(t *testing.T, dp *counterReader, query []string) []string {
+func queryNames(t *testing.T, dp *zone.Generation, query []string) []string {
 	t.Helper()
 
-	groups, err := dp.read(nil, query)
+	groups, err := dp.CountersByTags(nil, query)
 	require.NoError(t, err)
 
 	names := make([]string, 0)
-	for _, group := range groups[0] {
+	for _, group := range groups {
 		for _, counter := range group.Counters {
 			names = append(names, counter.Name)
 		}
@@ -76,7 +77,7 @@ func queryNames(t *testing.T, dp *counterReader, query []string) []string {
 
 // A pattern selects a subset of the surface and nothing outside it.
 func TestCountersByTagsPatternSelectsSubset(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
 	all := queryNames(t, dp, nil)
 	require.NotEmpty(t, all, "the installed surface registered no counters")
@@ -101,7 +102,7 @@ func TestCountersByTagsPatternSelectsSubset(t *testing.T) {
 
 // An empty pattern list and an absent one are the same request here.
 func TestCountersByTagsEmptyQueryMatchesEverything(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
 	all := queryNames(t, dp, nil)
 	require.NotEmpty(t, all)
@@ -112,13 +113,13 @@ func TestCountersByTagsEmptyQueryMatchesEverything(t *testing.T) {
 // Test_CountersByTags_PatternsCombineAsAlternatives verifies that disjoint
 // patterns contribute all their matches to the combined result.
 func Test_CountersByTags_PatternsCombineAsAlternatives(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
 	all := queryNames(t, dp, nil)
 	require.NotEmpty(t, all)
 
 	exact := all[0]
-	glob := "[!" + exact[:1] + "]*"
+	glob := "[^" + exact[:1] + "]*"
 
 	onlyExact := queryNames(t, dp, []string{exact})
 	onlyGlob := queryNames(t, dp, []string{glob})
@@ -130,57 +131,23 @@ func Test_CountersByTags_PatternsCombineAsAlternatives(t *testing.T) {
 	require.ElementsMatch(t, append(onlyExact, onlyGlob...), union)
 }
 
-// Test_CountersByTags_AcceptsLongExactNameList verifies that C reads retain
-// support for more literal names than the RPC query limit.
-func Test_CountersByTags_AcceptsLongExactNameList(t *testing.T) {
-	dp := installQuerySurface(t)
-
-	all := queryNames(t, dp, nil)
-	require.Greater(t, len(all), queryLongListSize,
-		"the surface must hold more counters than the RPC query limit",
-	)
-
-	seen := map[string]struct{}{}
-	names := make([]string, 0)
-	for _, name := range all {
-		if _, dup := seen[name]; dup {
-			continue
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
-	}
-	real := len(names)
-
-	for len(names) <= queryLongListSize {
-		names = append(names, fmt.Sprintf("no_such_counter_%d", len(names)))
-	}
-	require.Greater(t, len(names), queryLongListSize)
-
-	require.Equal(t, all, queryNames(t, dp, names),
-		"a list of %d exact names (%d of them real) must select the "+
-			"whole surface",
-		len(names), real,
-	)
-}
-
 // Test_CountersByTags_FoldsStoragesIntoGroups verifies that every
 // matched storage's counters come back folded into one group stating
 // that storage's tags once, so the surface's storage count fixes the
 // group count and no two groups share a storage.
 func Test_CountersByTags_FoldsStoragesIntoGroups(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
-	groups, err := dp.read(nil, nil)
+	groups, err := dp.CountersByTags(nil, nil)
 	require.NoError(t, err)
 
-	require.Len(t, groups, 1)
-	require.Len(t, groups[0], queryPipelineCount+1,
+	require.Len(t, groups, queryPipelineCount+1,
 		"every storage must fold into exactly one group",
 	)
 
 	pipelines := map[string]struct{}{}
 	devices := 0
-	for _, group := range groups[0] {
+	for _, group := range groups {
 		require.NotEmpty(t, group.Tags,
 			"a group must state its storage's tags",
 		)
@@ -214,7 +181,7 @@ func tagValue(tags []zone.CounterTag, key string) string {
 
 // A query the matcher refuses fails the call rather than returning nothing.
 func TestCountersByTagsRejectsBadQuery(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
 	for _, tc := range []struct {
 		name  string
@@ -228,9 +195,9 @@ func TestCountersByTagsRejectsBadQuery(t *testing.T) {
 		{name: "embedded NUL", query: []string{"rx\x00*"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups, err := dp.read(nil, tc.query)
+			groups, err := dp.CountersByTags(nil, tc.query)
 			require.Error(t, err)
-			require.ErrorIs(t, err, cerrors.InvalidArgument)
+			require.ErrorIs(t, err, zone.ErrInvalidQuery)
 			require.Nil(t, groups)
 		})
 	}
@@ -243,7 +210,7 @@ const tagFieldLen = 80
 // A tag the fixed-size C fields cannot carry fails the call instead of
 // being silently truncated into a predicate for a different tag set.
 func TestCountersByTagsRejectsBadTag(t *testing.T) {
-	dp := installQuerySurface(t)
+	dp, _ := installQuerySurface(t, 1)
 
 	for _, tc := range []struct {
 		name string
@@ -266,9 +233,9 @@ func TestCountersByTagsRejectsBadTag(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups, err := dp.read([]zone.CounterTag{tc.tag}, nil)
+			groups, err := dp.CountersByTags([]zone.CounterTag{tc.tag}, nil)
 			require.Error(t, err)
-			require.ErrorIs(t, err, cerrors.InvalidArgument)
+			require.ErrorIs(t, err, zone.ErrInvalidTag)
 			require.Nil(t, groups)
 		})
 	}

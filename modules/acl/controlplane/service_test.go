@@ -20,7 +20,6 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
@@ -334,7 +333,7 @@ func (m *fakeBackend) DeleteModule(name string) error {
 	}
 	if _, ok := m.modules[name]; !ok {
 		// Like the dataplane, which runs no module under the name.
-		return cerrors.NotFound
+		return cpconfig.ErrNotFound
 	}
 
 	m.deleteCalls++
@@ -650,7 +649,7 @@ func TestUpdateConfigClassifiesUpdateError(t *testing.T) {
 		svc := newTestService(b)
 		b.SetUpdateErr(fmt.Errorf(
 			"linked object 'fwstate_map_v4:missing-map' not found for module 'acl:acl0': %w",
-			cerrors.FailedPrecondition,
+			cpconfig.ErrMissingObject,
 		))
 
 		_, err := svc.UpdateConfig(t.Context(), request)
@@ -953,7 +952,7 @@ func TestDeleteConfig_Refused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'acl:acl0' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
+			err:  fmt.Errorf("module 'acl:acl0' not found in chain 'chain0': %w", cpconfig.ErrMissingModule),
 			code: codes.FailedPrecondition,
 		},
 		{

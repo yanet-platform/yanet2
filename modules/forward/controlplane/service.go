@@ -128,7 +128,7 @@ func (m *ForwardService) UpdateConfig(ctx context.Context, req *forwardpb.Update
 	}
 
 	if err := m.core.Replace(name, RuleSet{Rules: reqRules, Compiled: rules}); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, forwardshm.ErrInvalidRule)
 	}
 
 	return &forwardpb.UpdateConfigResponse{}, nil

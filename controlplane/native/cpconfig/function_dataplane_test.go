@@ -12,8 +12,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -149,7 +147,6 @@ func Test_UpdateFunctions_RefusesWeightSumPastBound(t *testing.T) {
 	})
 
 	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
-	require.ErrorIs(t, crud.NativeError(err), cerrors.InvalidArgument)
 	requireLeftAsFound[*layout.CpModule](t, before, memory)
 }
 

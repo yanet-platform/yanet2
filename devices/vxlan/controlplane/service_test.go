@@ -14,7 +14,6 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -475,13 +474,9 @@ func Test_DeviceVxlanService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 	}
 }
 
-// Test_Backend_Update_ReportsRefusedSettingsAsInvalid verifies that tunnel
-// settings the real backend refuses report an invalid argument and
-// publish nothing.
-//
-// The service checks the settings itself, so only a direct update reaches
-// the backend's refusal.
-func Test_Backend_Update_ReportsRefusedSettingsAsInvalid(t *testing.T) {
+// Test_Backend_Update_RejectsInvalidDevice verifies that an out-of-range VNI
+// returns the native invalid-device cause and leaves the tunnel unpublished.
+func Test_Backend_Update_RejectsInvalidDevice(t *testing.T) {
 	owner, backend := newVxlanBackend(t)
 	settings := vxlanshm.Settings{
 		VNI:     1 << 24,
@@ -492,6 +487,6 @@ func Test_Backend_Update_ReportsRefusedSettingsAsInvalid(t *testing.T) {
 
 	_, err := backend.Update("t0", vxlan.DeviceState{Settings: settings})
 
-	require.Equal(t, codes.InvalidArgument, status.Code(crud.PublishError("t0", err)), "error: %v", err)
+	require.ErrorIs(t, err, vxlanshm.ErrInvalidDevice)
 	require.False(t, published(t, owner, "t0"))
 }

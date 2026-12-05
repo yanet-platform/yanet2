@@ -17,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
@@ -356,7 +357,7 @@ func (m *RouteMPLSService) CreateConfig(
 	}
 
 	if err := m.core.Replace(name, config); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, routemplsshm.ErrInvalidRule, classify.ErrInvalidRule)
 	}
 
 	return &routemplspb.CreateConfigResponse{}, nil
@@ -441,7 +442,7 @@ func (m *RouteMPLSService) UpdateConfig(
 		return config, nil
 	})
 	if err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, routemplsshm.ErrInvalidRule, classify.ErrInvalidRule)
 	}
 
 	return &routemplspb.UpdateConfigResponse{}, nil

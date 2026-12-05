@@ -88,7 +88,7 @@ func (m *UnrdupService) UpdateConfig(
 	}
 
 	if err := m.core.Replace(name, updated); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, unrdupshm.ErrInvalidService)
 	}
 
 	return &unrduppb.UpdateConfigResponse{}, nil

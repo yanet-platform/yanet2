@@ -19,7 +19,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
@@ -29,6 +28,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 )
 
 // recordingBackend captures the payload of the most recent update call and,
@@ -49,7 +49,7 @@ type recordingBackend struct {
 
 func (m *recordingBackend) Delete(name string) error {
 	if !m.running[name] {
-		return cerrors.NotFound
+		return cpconfig.ErrNotFound
 	}
 	m.deletedNames = append(m.deletedNames, name)
 	if m.deleteErr != nil {
@@ -352,8 +352,13 @@ func Test_TrafgenService_RefusedWrite(t *testing.T) {
 	}{
 		{
 			name: "unresolved pipeline",
-			err:  fmt.Errorf("pipeline 'p0' not found in device entry: %w", cerrors.FailedPrecondition),
+			err:  fmt.Errorf("pipeline 'p0' not found in device entry: %w", cpconfig.ErrMissingPipeline),
 			code: codes.FailedPrecondition,
+		},
+		{
+			name: "invalid device settings",
+			err:  fmt.Errorf("frame length: %w", trafgenshm.ErrInvalidDevice),
+			code: codes.InvalidArgument,
 		},
 		{
 			name: "backend failure",
@@ -417,9 +422,9 @@ func Test_TrafgenService_DeleteDevice_RefusedDeleteKeepsConfig(t *testing.T) {
 	_, err := svc.UpdateDevice(ctx, &trafgenpb.UpdateDeviceRequest{Name: "trafgen0"})
 	require.NoError(t, err)
 
-	backend.deleteErr = cerrors.FailedPrecondition
+	backend.deleteErr = cpconfig.ErrTopologyDevice
 	err = svc.DeleteDevice("trafgen0")
-	require.ErrorIs(t, err, cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrTopologyDevice)
 
 	list, err := svc.ListConfigs(ctx, &trafgenpb.ListConfigsRequest{})
 	require.NoError(t, err)
@@ -600,8 +605,7 @@ func Test_TrafgenService_ReportsRefusalStatuses(t *testing.T) {
 }
 
 // Test_Backend_Update_ReportsRefusedFramesAsInvalid verifies that a frame
-// longer than the dataplane replays, which the real backend refuses,
-// reports an invalid argument.
+// the dataplane cannot replay retains the builder's invalid-device cause.
 //
 // The service refuses such a frame when it parses the capture, so only a
 // direct update reaches the backend's refusal.
@@ -613,5 +617,5 @@ func Test_Backend_Update_ReportsRefusedFramesAsInvalid(t *testing.T) {
 
 	_, err = backend.Update("gen0", &DeviceState{Packets: [][]byte{make([]byte, maxFrameLen+1)}})
 
-	require.Equal(t, codes.InvalidArgument, status.Code(crud.PublishError("gen0", err)), "error: %v", err)
+	require.ErrorIs(t, err, trafgenshm.ErrInvalidDevice)
 }

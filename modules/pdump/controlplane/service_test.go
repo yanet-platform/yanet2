@@ -18,7 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
@@ -342,7 +342,7 @@ type fakeModule struct {
 // Free refuses while refusals remain, then marks the module freed.
 func (m *fakeModule) Free() error {
 	if m.refusals.Add(-1) >= 0 {
-		return cerrors.ErrStillReferenced
+		return cpconfig.ErrStillReferenced
 	}
 	m.freed.Store(true)
 	return nil
@@ -1304,7 +1304,7 @@ func Test_PdumpService_DeleteConfig_Refused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'pdump:capture' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
+			err:  fmt.Errorf("module 'pdump:capture' not found in chain 'chain0': %w", cpconfig.ErrMissingModule),
 			code: codes.FailedPrecondition,
 		},
 		{
