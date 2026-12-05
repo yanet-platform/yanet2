@@ -45,9 +45,6 @@ func WithLoggingLog(log *zap.Logger) LoggingOption {
 
 // WithLoggingLevelObserver registers a function called with the new level
 // every time UpdateLevel changes it, in addition to the atomic Go level.
-//
-// This is how a runtime level change also reaches lib/logging's C gate,
-// without this package importing the cgo-based clog package.
 func WithLoggingLevelObserver(observer func(zapcore.Level)) LoggingOption {
 	return func(o *loggingOptions) {
 		o.Observer = observer

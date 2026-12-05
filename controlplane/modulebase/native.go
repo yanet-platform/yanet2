@@ -26,19 +26,11 @@ type nativeAttachment struct {
 	storage *zone.Storage
 }
 
-// attachNative maps the storage the config names and attaches the named
-// agent to its dataplane instance without cgo, as the cgo attach does
-// through C.
+// attachNative attaches the named agent once all instances in its storage
+// are ready.
 //
-// A failed attach unmaps the storage again, so an error leaves nothing
-// behind for the caller to release. A bus error on the mapping is left to
-// the process: the director's cgo attach installs a handler before any
-// module attaches, and in a daemon without cgo it is Go's fatal fault.
-//
-// The storage maps only once every instance is ready. The dataplane marks
-// its instances ready one after another once all are set up, so a module
-// attaching as soon as its director's instance is ready waits for the
-// rest, within the bound.
+// A failed attach releases the mapping. A bus fault requires a process
+// restart against the new arena.
 func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *zap.Logger) (*nativeAttachment, error) {
 	path := cfg.MemoryPath.Unwrap()
 	instanceID := cfg.InstanceID.Unwrap()
@@ -68,11 +60,8 @@ func attachNative(cfg agent.AttachConfig, name string, deadline time.Time, log *
 	return &nativeAttachment{Agent: owner, storage: storage}, nil
 }
 
-// attachReady maps the storage at path, retrying while one of its
-// instances is not ready yet, until the deadline or, without one, the
-// ready bound.
-//
-// Any other refusal of the storage fails at once.
+// attachReady waits for an empty file to be sized and for all instances
+// to publish readiness. Other errors fail immediately.
 func attachReady(path string, deadline time.Time, log *zap.Logger) (*zone.Storage, error) {
 	if deadline.IsZero() {
 		deadline = time.Now().Add(readyTimeout)
