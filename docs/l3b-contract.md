@@ -137,6 +137,10 @@ Each field carries its omitted/present/zero/empty/default/range semantics.
 Section 16 adds the per-field binary protobuf, ProtoJSON and CLI YAML
 representation and the protobuf/C consequences.
 
+F13-F18 describe the target API, not the current v1 API. In v1,
+`session_timeouts` takes seconds. Each omitted or zero field uses 60 seconds. See
+[the v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents).
+
 | ID | Field | Selected semantics |
 | --- | --- | --- |
 | F01 | Names and references | Exact case-sensitive `[A-Za-z0-9_.-]{1,255}`, 1..255 ASCII bytes; required, empty rejects; no omission, control byte, normalization, trimming or first-character restriction; no automatic aliases. ASCII FQDN spelling including a trailing dot is a string identifier, without DNS lookup or label validation. `svc.example`, `SVC.example` and `svc.example.` are distinct names. |
