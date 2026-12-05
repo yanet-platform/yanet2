@@ -6,7 +6,7 @@ endif
 
 # Test configuration
 QEMU_IMAGE := yanet-test.qcow2
-BOOTED_TEMPLATE := yanet-test-booted-v6.qcow2
+BOOTED_TEMPLATE := yanet-test-booted-v8.qcow2
 
 UBUNTU_IMAGE := ubuntu-24.04-minimal-cloudimg-amd64.img
 UBUNTU_URL := https://cloud-images.ubuntu.com/minimal/releases/noble/release/$(UBUNTU_IMAGE)
@@ -132,7 +132,7 @@ define run_qemu
 		-machine q35,kernel-irqchip=split \
 		-cpu max \
 		-smp 4 \
-		-m 1G $(QEMU_ACCEL) \
+		-m 2G $(QEMU_ACCEL) \
 		-device intel-iommu,intremap=on,device-iotlb=on \
 		-device ioh3420,id=pcie.1,chassis=1 \
 		-device ioh3420,id=pcie.2,chassis=2 \
@@ -175,7 +175,7 @@ define run_qemu_ssh
 		-machine q35,kernel-irqchip=split \
 		-cpu max \
 		-smp 4 \
-		-m 1G $(QEMU_ACCEL) \
+		-m 2G $(QEMU_ACCEL) \
 		-device intel-iommu,intremap=on,device-iotlb=on \
 		-device ioh3420,id=pcie.1,chassis=1 \
 		-device ioh3420,id=pcie.2,chassis=2 \

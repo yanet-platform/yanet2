@@ -603,6 +603,9 @@ dataplane_create_workers(
 	for (dataplane->worker_count = 0;
 	     dataplane->worker_count < config->worker_count;
 	     ++dataplane->worker_count) {
+		// The roster names a worker by its position in this flat list.
+		dataplane->workers[dataplane->worker_count].index =
+			dataplane->worker_count;
 		if (dataplane_worker_init(
 			    dataplane,
 			    dataplane->workers + dataplane->worker_count,
@@ -1330,6 +1333,23 @@ dataplane_start(struct dataplane *dataplane) {
 	return 0;
 }
 
+void
+dataplane_set_stop_on_request(
+	struct dataplane *dataplane, bool stop_on_request
+) {
+	dataplane->stop_on_request = stop_on_request;
+}
+
+void
+dataplane_bind_publisher_v2_roster(
+	struct dataplane *dataplane,
+	struct l3b_publisher_v2_roster *roster,
+	uint32_t workers
+) {
+	dataplane->publisher_v2_roster = roster;
+	dataplane->publisher_v2_workers = workers;
+}
+
 int
 dataplane_stop(struct dataplane *dataplane) {
 	for (uint32_t wrk_idx = 0; wrk_idx < dataplane->worker_count;
@@ -1337,12 +1357,11 @@ dataplane_stop(struct dataplane *dataplane) {
 		dataplane_worker_stop(dataplane->workers + wrk_idx);
 	}
 
-	// The workers are joined above while the assigners still run:
-	// this call parks the process (the worker loops never return on
-	// their own), and a join only ends once the worker's loop has
-	// ended, so the assigners must keep publishing generations for
-	// as long as workers acknowledge them. The assigners are stopped
-	// only after every worker loop has ended.
+	// The workers are joined above while the assigners still run: the
+	// stop request makes each loop leave after its current round, and the
+	// assigners must keep publishing generations for as long as workers
+	// acknowledge them. The assigners are stopped only after every worker
+	// loop has ended.
 	for (uint32_t instance_idx = 0;
 	     instance_idx < dataplane->instance_count;
 	     ++instance_idx) {

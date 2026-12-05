@@ -412,7 +412,7 @@ fn test_document_load_rejects_invalid_integer_forms_and_overflow() {
 
 #[test]
 fn test_service_load_preserves_complete_protobuf_configuration_and_defaults() {
-    let document = "real_servers:\n- destination_address: 192.0.2.1\n  source_network: 198.51.100.0/255.255.255.0\n- destination_address: '2001:db8::1'\n  source_network: '2001:db8::/64'\nsource_filter_rules:\n- net4s: [192.0.2.1]\n  net6s: ['2001:db8::/64']\n  port_ranges: [{from: 0, to: 65535}]\nsession_index_size: 4294967295\nscheduler_flags: 0\nflags: 4294967295\ndscp: {mode: onlydefault, value: 63}\nsession_timeouts: {tcp: 0, tcp_syn: 1, tcp_syn_ack: 4294967295, tcp_fin: 2, udp: 3, other: 4}\n";
+    let document = "real_servers:\n- destination_address: 192.0.2.1\n  source_network: 198.51.100.0/255.255.255.0\n- destination_address: '2001:db8::1'\n  source_network: '2001:db8::/64'\nsource_filter_rules:\n- net4s: [192.0.2.1]\n  net6s: ['2001:db8::/64']\n  port_ranges: [{from: 0, to: 65535}]\nsession_index_size: 4294967295\nscheduler_flags: 0\nflags: 4294967295\ndscp: {mode: onlydefault, value: 63}\nsession_timeouts: {tcp: 0, tcp_syn: 1, tcp_syn_ack: 4294967295, tcp_fin: 2, udp: 500, other: 4}\n";
     assert_eq!(
         l3bpb::VirtualService {
             name: "test".into(),
@@ -441,7 +441,7 @@ fn test_service_load_preserves_complete_protobuf_configuration_and_defaults() {
                 tcp_syn: 1,
                 tcp_syn_ack: u32::MAX,
                 tcp_fin: 2,
-                udp: 3,
+                udp: 500,
                 other: 4
             }),
             dscp_flags: 253,

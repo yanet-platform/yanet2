@@ -80,6 +80,9 @@ struct worker_write_ctx {
 
 struct dataplane_worker {
 	struct dataplane *dataplane;
+	// Position in the dataplane's flat worker list; the v2 roster addresses
+	// a worker by it.
+	uint32_t index;
 	// TODO: use it to attach worker to the local NUMA
 	struct dataplane_instance *instance;
 	struct dp_worker *dp_worker;
@@ -87,6 +90,10 @@ struct dataplane_worker {
 	pthread_t thread_id;
 	// Gates the join: false unless a thread was created and not yet reaped.
 	bool thread_started;
+	// Set by dataplane_worker_stop before the join: the loop leaves only on
+	// this request, so a joined thread is a stopped thread, not a killed
+	// one.
+	bool stop_requested;
 
 	uint32_t assignment_count;
 	struct worker_assignment *assignments;

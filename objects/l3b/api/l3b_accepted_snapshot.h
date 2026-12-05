@@ -1,0 +1,417 @@
+#pragma once
+
+#include "l3b_arena.h"
+
+#define L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT UINT64_C(0x534e415041520001)
+#define L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE UINT32_C(1)
+#define L3B_ACCEPTED_SNAPSHOT_FORMAT_V1 UINT32_C(0x534e5001)
+#define L3B_ACCEPTED_SNAPSHOT_SEALED UINT64_C(1)
+
+#define L3B_ACCEPTED_SNAPSHOT_BLOCK_A 0u
+#define L3B_ACCEPTED_SNAPSHOT_BLOCK_B 13u
+
+struct l3b_accepted_name {
+	uint8_t length;
+	uint8_t bytes[79];
+};
+
+struct l3b_accepted_snapshot_row {
+	struct l3b_accepted_name name;
+	struct l3b_allocation_ref record;
+	uint64_t member_revision;
+};
+
+struct l3b_accepted_snapshot_v1 {
+	struct l3b_arena_record record;
+	struct l3b_allocation_ref predecessor;
+	uint64_t checksum;
+	uint64_t service_revision;
+	uint64_t virtual_service_revision;
+	uint64_t module_config_revision;
+	uint32_t service_count;
+	uint32_t virtual_service_count;
+	uint32_t module_config_count;
+	uint32_t reserved;
+	struct l3b_accepted_snapshot_row rows[];
+};
+
+_Static_assert(
+	sizeof(struct l3b_accepted_name) == 80, "l3b accepted name size"
+);
+_Static_assert(
+	sizeof(struct l3b_accepted_snapshot_row) == 104,
+	"l3b accepted snapshot row size"
+);
+_Static_assert(
+	offsetof(struct l3b_accepted_snapshot_v1, record) == 0,
+	"l3b accepted snapshot record prefix"
+);
+_Static_assert(
+	offsetof(struct l3b_accepted_snapshot_v1, rows) == 96,
+	"l3b accepted snapshot header size"
+);
+_Static_assert(
+	sizeof(struct l3b_accepted_snapshot_v1) == 96,
+	"l3b accepted snapshot size"
+);
+
+static inline bool
+l3b_accepted_name_valid(const struct l3b_accepted_name *name) {
+	if (name == NULL || name->length == 0 ||
+	    name->length > sizeof(name->bytes)) {
+		return false;
+	}
+	for (size_t index = 0; index < sizeof(name->bytes); ++index) {
+		const uint8_t byte = name->bytes[index];
+		if (index >= name->length) {
+			if (byte != 0) {
+				return false;
+			}
+			continue;
+		}
+		if ((byte < 'A' || byte > 'Z') && (byte < 'a' || byte > 'z') &&
+		    (byte < '0' || byte > '9') && byte != '_' && byte != '-' &&
+		    byte != '.') {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline int
+l3b_accepted_name_compare(
+	const struct l3b_accepted_name *left,
+	const struct l3b_accepted_name *right
+) {
+	const size_t common =
+		left->length < right->length ? left->length : right->length;
+	const int compared = memcmp(left->bytes, right->bytes, common);
+	if (compared != 0) {
+		return compared;
+	}
+	return (left->length > right->length) - (left->length < right->length);
+}
+
+/* The checksum covers the complete sealed record with its own word cleared. */
+static inline uint64_t
+l3b_accepted_snapshot_checksum(const struct l3b_accepted_snapshot_v1 *snapshot
+) {
+	const uint8_t *bytes = (const void *)snapshot;
+	const size_t checksum_offset =
+		offsetof(struct l3b_accepted_snapshot_v1, checksum);
+	uint64_t checksum = UINT64_C(14695981039346656037);
+	for (size_t index = 0; index < snapshot->record.bytes; ++index) {
+		const uint8_t byte =
+			index >= checksum_offset &&
+					index < checksum_offset +
+							sizeof(snapshot->checksum
+							)
+				? 0
+				: bytes[index];
+		checksum = (checksum ^ byte) * UINT64_C(1099511628211);
+	}
+	return checksum;
+}
+
+static inline bool
+l3b_accepted_snapshot_rows_valid(
+	const struct l3b_accepted_snapshot_v1 *snapshot,
+	size_t first,
+	size_t count,
+	bool service
+) {
+	for (size_t index = 0; index < count; ++index) {
+		const struct l3b_accepted_snapshot_row *row =
+			&snapshot->rows[first + index];
+		if (!l3b_accepted_name_valid(&row->name) ||
+		    row->record.location == 0 || row->record.identity == 0 ||
+		    (service ? row->member_revision == 0
+			     : row->member_revision != 0) ||
+		    (index != 0 &&
+		     l3b_accepted_name_compare(
+			     &snapshot->rows[first + index - 1].name, &row->name
+		     ) >= 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+l3b_accepted_snapshot_valid(
+	const struct l3b_accepted_snapshot_v1 *snapshot,
+	struct l3b_allocation_ref ref,
+	uint64_t operation
+) {
+	if (snapshot == NULL || ref.location == 0 || ref.identity == 0) {
+		return false;
+	}
+	// The publisher writes the body first and releases the sealed state
+	// last, so a reader pairs the two with an acquire load: a visible state
+	// is a visible body.
+	const uint64_t state =
+		__atomic_load_n(&snapshot->record.state, __ATOMIC_ACQUIRE);
+	if (snapshot->record.allocation.identity != ref.identity ||
+	    snapshot->record.format != L3B_ACCEPTED_SNAPSHOT_FORMAT_V1 ||
+	    snapshot->record.bytes < sizeof(*snapshot) ||
+	    snapshot->record.operation != operation ||
+	    state != L3B_ACCEPTED_SNAPSHOT_SEALED ||
+	    snapshot->service_revision == 0 ||
+	    snapshot->virtual_service_revision == 0 ||
+	    snapshot->module_config_revision == 0 || snapshot->reserved != 0) {
+		return false;
+	}
+	const size_t service_count = snapshot->service_count;
+	const size_t virtual_service_count = snapshot->virtual_service_count;
+	const size_t module_config_count = snapshot->module_config_count;
+	if (service_count > SIZE_MAX - virtual_service_count ||
+	    service_count + virtual_service_count >
+		    SIZE_MAX - module_config_count) {
+		return false;
+	}
+	const size_t row_count =
+		service_count + virtual_service_count + module_config_count;
+	if (row_count > (SIZE_MAX - sizeof(*snapshot)) /
+				sizeof(struct l3b_accepted_snapshot_row) ||
+	    (operation == 0 &&
+	     (row_count != 0 || snapshot->predecessor.location != 0 ||
+	      snapshot->predecessor.identity != 0)) ||
+	    (operation != 0 && (snapshot->predecessor.location == 0 ||
+				snapshot->predecessor.identity == 0)) ||
+	    snapshot->record.bytes !=
+		    sizeof(*snapshot
+		    ) + row_count * sizeof(struct l3b_accepted_snapshot_row) ||
+	    snapshot->checksum != l3b_accepted_snapshot_checksum(snapshot)) {
+		return false;
+	}
+	return l3b_accepted_snapshot_rows_valid(
+		       snapshot, 0, service_count, true
+	       ) &&
+	       l3b_accepted_snapshot_rows_valid(
+		       snapshot, service_count, virtual_service_count, false
+	       ) &&
+	       l3b_accepted_snapshot_rows_valid(
+		       snapshot,
+		       service_count + virtual_service_count,
+		       module_config_count,
+		       false
+	       );
+}
+
+static inline const struct l3b_accepted_snapshot_v1 *
+l3b_accepted_snapshot_resolve_exact(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_allocation_ref ref,
+	uint64_t operation
+) {
+	if (view == NULL || profile == NULL || blocks == NULL ||
+	    ref.location == 0 || ref.identity == 0 ||
+	    profile->blocks <= L3B_ACCEPTED_SNAPSHOT_BLOCK_B) {
+		return NULL;
+	}
+	size_t block = L3B_ACCEPTED_SNAPSHOT_BLOCK_A;
+	if (ref.location < blocks[block].offset ||
+	    ref.location - blocks[block].offset >= blocks[block].bytes) {
+		block = L3B_ACCEPTED_SNAPSHOT_BLOCK_B;
+	}
+	if (ref.location < blocks[block].offset ||
+	    ref.location - blocks[block].offset >= blocks[block].bytes ||
+	    ref.location % _Alignof(struct l3b_accepted_snapshot_v1) != 0) {
+		return NULL;
+	}
+	const struct l3b_arena_record *prefix = l3b_layout_resolve(
+		view->layout,
+		L3B_LAYOUT_POOLS,
+		ref.location,
+		sizeof(*prefix),
+		_Alignof(struct l3b_accepted_snapshot_v1)
+	);
+	if (prefix == NULL) {
+		return NULL;
+	}
+	/* The published state is read before the length or the body: a record
+	 * that is not sealed is not dereferenced, so a reader never sizes a
+	 * buffer from a header the publisher has not released yet. */
+	if (__atomic_load_n(&prefix->state, __ATOMIC_ACQUIRE) !=
+	    L3B_ACCEPTED_SNAPSHOT_SEALED) {
+		return NULL;
+	}
+	if (prefix->bytes < sizeof(struct l3b_accepted_snapshot_v1)) {
+		return NULL;
+	}
+	const struct l3b_arena_record_expectation expected = {
+		.role_block = block,
+		.claim_cell = block,
+		.arena_format = L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT,
+		.arena_role = L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE,
+		.record_format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
+		.record_bytes = prefix->bytes,
+		.record_operation = operation,
+	};
+	const struct l3b_accepted_snapshot_v1 *snapshot =
+		(const void *)l3b_arena_record_resolve_exact(
+			view, profile, blocks, ref, &expected
+		);
+	return l3b_accepted_snapshot_valid(snapshot, ref, operation) ? snapshot
+								     : NULL;
+}
+
+static inline const struct l3b_accepted_snapshot_v1 *
+l3b_accepted_snapshot_resolve_guarded(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	const struct l3b_root_guard *guard,
+	struct l3b_allocation_ref ref,
+	uint64_t operation
+) {
+	if (view == NULL || view->layout == NULL ||
+	    !l3b_layout_has_guard(view->layout, guard) ||
+	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
+		    ref.location) {
+		return NULL;
+	}
+	return l3b_accepted_snapshot_resolve_exact(
+		view, profile, blocks, ref, operation
+	);
+}
+
+struct l3b_accepted_snapshot_read {
+	enum l3b_root_acquire_result result;
+	const struct l3b_accepted_snapshot_v1 *snapshot;
+	struct l3b_allocation_ref ref;
+};
+
+/* A successful authority read retains the guard and returns an exact record. */
+static inline struct l3b_accepted_snapshot_read
+l3b_accepted_snapshot_acquire_once(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_root_guard *guard
+) {
+	if (view == NULL || view->authority == NULL || view->layout == NULL ||
+	    profile == NULL || blocks == NULL ||
+	    !l3b_layout_has_guard(view->layout, guard)) {
+		return (struct l3b_accepted_snapshot_read
+		){.result = L3B_ROOT_UNAVAILABLE};
+	}
+	const enum l3b_root_acquire_result result =
+		l3b_root_acquire_once(&view->authority->catalogue, guard);
+	if (result != L3B_ROOT_ACQUIRED) {
+		return (struct l3b_accepted_snapshot_read){.result = result};
+	}
+	const uint64_t location =
+		__atomic_load_n(&guard->location, __ATOMIC_SEQ_CST);
+	const struct l3b_arena_record *prefix = l3b_layout_resolve(
+		view->layout,
+		L3B_LAYOUT_POOLS,
+		location,
+		sizeof(*prefix),
+		_Alignof(struct l3b_accepted_snapshot_v1)
+	);
+	if (prefix != NULL && prefix->allocation.identity != 0) {
+		const struct l3b_allocation_ref ref = {
+			location, prefix->allocation.identity
+		};
+		const struct l3b_accepted_snapshot_v1 *snapshot =
+			l3b_accepted_snapshot_resolve_guarded(
+				view,
+				profile,
+				blocks,
+				guard,
+				ref,
+				prefix->operation
+			);
+		if (snapshot != NULL) {
+			return (struct l3b_accepted_snapshot_read
+			){L3B_ROOT_ACQUIRED, snapshot, ref};
+		}
+	}
+	l3b_root_guard_release(guard);
+	return (struct l3b_accepted_snapshot_read
+	){.result = L3B_ROOT_UNAVAILABLE};
+}
+
+/* Publish only an exact sealed bootstrap or successor snapshot. */
+static inline bool
+l3b_arena_root_publish(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_root_guard *guard,
+	struct l3b_allocation_ref predecessor,
+	struct l3b_allocation_ref candidate
+) {
+	if (view == NULL || view->layout == NULL || view->authority == NULL ||
+	    profile == NULL || blocks == NULL || candidate.location == 0 ||
+	    candidate.identity == 0 ||
+	    ((predecessor.location == 0) != (predecessor.identity == 0)) ||
+	    (predecessor.location != 0 &&
+	     candidate.location == predecessor.location)) {
+		return false;
+	}
+	if (predecessor.location == 0) {
+		const struct l3b_accepted_snapshot_v1 *bootstrap =
+			l3b_accepted_snapshot_resolve_exact(
+				view, profile, blocks, candidate, 0
+			);
+		return bootstrap != NULL && l3b_root_publish(
+						    &view->authority->catalogue,
+						    0,
+						    candidate.location
+					    );
+	}
+	if (guard == NULL || !l3b_layout_has_guard(view->layout, guard) ||
+	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
+		    predecessor.location) {
+		return false;
+	}
+	const struct l3b_arena_record *predecessor_prefix = l3b_layout_resolve(
+		view->layout,
+		L3B_LAYOUT_POOLS,
+		predecessor.location,
+		sizeof(*predecessor_prefix),
+		_Alignof(struct l3b_accepted_snapshot_v1)
+	);
+	const struct l3b_accepted_snapshot_v1 *old =
+		predecessor_prefix == NULL
+			? NULL
+			: l3b_accepted_snapshot_resolve_guarded(
+				  view,
+				  profile,
+				  blocks,
+				  guard,
+				  predecessor,
+				  predecessor_prefix->operation
+			  );
+	const struct l3b_arena_record *candidate_prefix = l3b_layout_resolve(
+		view->layout,
+		L3B_LAYOUT_POOLS,
+		candidate.location,
+		sizeof(*candidate_prefix),
+		_Alignof(struct l3b_accepted_snapshot_v1)
+	);
+	if (old == NULL || candidate_prefix == NULL ||
+	    candidate_prefix->operation == 0) {
+		return false;
+	}
+	const struct l3b_accepted_snapshot_v1 *next =
+		l3b_accepted_snapshot_resolve_exact(
+			view,
+			profile,
+			blocks,
+			candidate,
+			candidate_prefix->operation
+		);
+	return next != NULL &&
+	       next->predecessor.location == predecessor.location &&
+	       next->predecessor.identity == predecessor.identity &&
+	       l3b_root_publish(
+		       &view->authority->catalogue,
+		       predecessor.location,
+		       candidate.location
+	       );
+}
