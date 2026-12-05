@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -18,12 +17,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -51,7 +49,7 @@ const (
 )
 
 // setupDSCPHarness publishes marking and unchanged egress for both IP families.
-func setupDSCPHarness(t *testing.T, flag, mark uint8) *dataplaneut.Harness {
+func setupDSCPHarness(t *testing.T, flag, mark uint8) *nativetest.Dataplane {
 	t.Helper()
 
 	return setupDSCPSelectionHarness(t, flag, mark, dscpSelection{
@@ -72,20 +70,18 @@ func setupDSCPSelectionHarness(
 	t *testing.T,
 	flag, mark uint8,
 	selection dscpSelection,
-) *dataplaneut.Harness {
+) *nativetest.Dataplane {
 	t.Helper()
 
-	harness, agent := newDSCPHarness(t)
-	owner := harness.NativeAgent(t, agent)
+	harness, owner := newDSCPHarness(t)
 	module, err := dscpshm.NewConfig(owner, "mark", selection.config(flag, mark))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = dscpshm.FreeConfig(module) })
 	require.NoError(t, cpconfig.UpdateModules(
 		owner.Instance,
 		[]*layout.CpModule{module},
-		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+		cpconfig.WithDelivery(harness.Deliver),
 	))
-	wireDSCPPipeline(t, harness, agent)
+	wireDSCPPipeline(t, harness, owner)
 	return harness
 }
 
@@ -112,32 +108,27 @@ func (m dscpSelection) config(flag, mark uint8) dscpshm.Config {
 
 // newDSCPHarness returns a one-worker harness of port0 loading dscp and
 // forward, with an agent attached and nothing published.
-func newDSCPHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
+func newDSCPHarness(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"dscp", "forward"},
-		DevicesToLoad: []string{"plain"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		DPMemory:    uint64(4 * datasize.MB),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     []string{"dscp", "forward"},
+		DeviceTypes: []string{"plain"},
 	})
+	owner, err := agent.Attach(harness.Instance(), "dscp-test", uint64(8*datasize.MB))
 	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	agent, err := harness.SharedMemory().AgentAttach("dscp-test", 0, 8*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
-	return harness, agent
+	return harness, owner
 }
 
 // wireDSCPPipeline runs the published dscp module mark, then a sink
 // sending every packet out of port0, on port0's input.
-func wireDSCPPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
+func wireDSCPPipeline(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent) {
 	t.Helper()
 
-	owner := harness.NativeAgent(t, agent)
 	sink, err := forwardshm.NewConfig(owner, "sink", []forwardshm.ForwardRule{{
 		Target:  "port0",
 		Mode:    forwardshm.ModeOut,
@@ -145,38 +136,36 @@ func wireDSCPPipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Age
 		Devices: filter.Devices{{Name: "port0"}},
 	}})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = forwardshm.FreeConfig(sink) })
+	deliver := cpconfig.WithDelivery(harness.Deliver)
 	require.NoError(t, cpconfig.UpdateModules(
 		owner.Instance,
 		[]*layout.CpModule{sink},
-		cpconfig.WithDelivery(harness.NativeDelivery(t)),
+		deliver,
 	))
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, cpconfig.UpdateFunctions(owner.Instance, []cpconfig.FunctionConfig{{
 		Name: "mark",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: "mark",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "dscp", Name: "mark"},
 					{Type: "forward", Name: "sink"},
 				},
 			},
 		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "input",
-		Functions: []string{"mark"},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "output"}))
-	devices := harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	}}, deliver))
+	require.NoError(t, cpconfig.UpdatePipelines(owner.Instance, []cpconfig.PipelineConfig{
+		{Name: "input", Functions: []string{"mark"}},
+		{Name: "output"},
+	}, deliver))
+	device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
 	})
-	for _, device := range devices {
-		t.Cleanup(func() { _ = cpconfig.FreePlainDevice(device) })
-	}
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, deliver))
 }
 
 // markPacket returns a copy carrying the given DSCP and ECN codepoint, with
@@ -279,21 +268,21 @@ func dscpFramesWithAddresses(
 // requireDSCPOutput checks every decoded layer after native packet reclamation.
 func requireDSCPOutput(
 	t *testing.T,
-	harness *dataplaneut.Harness,
-	result *dataplaneut.Result,
+	result *nativetest.RoundResult,
 	expected gopacket.Packet,
 ) {
 	t.Helper()
 
 	require.Len(t, result.Output, 1)
 	require.Empty(t, result.Drop)
-	require.Zero(t, harness.OutstandingMbufs())
-	actual := xpacket.ParseEtherPacket(result.Output[0].RawData)
+	require.Zero(t, result.OutstandingMbufs)
+	actual := xpacket.ParseEtherPacket(result.Output[0])
 	require.Empty(t, actual.ErrorLayer())
 	diff := cmp.Diff(expected.Layers(), actual.Layers(),
 		cmpopts.IgnoreUnexported(layers.IPv6{}, layers.ICMPv6{}),
 	)
 	require.Empty(t, diff)
+	require.Equal(t, expected.Data(), result.Output[0])
 }
 
 // Test_DSCP_MarkingPolicies verifies that marking changes only DSCP and the
@@ -329,10 +318,10 @@ func Test_DSCP_MarkingPolicies(t *testing.T) {
 			for _, frame := range frames {
 				t.Run(frame.name, func(t *testing.T) {
 					packet := markPacket(t, frame.packet, tc.from, ecnNotECT)
-					result, err := harness.HandlePackets(packet)
+					result, err := harness.Round(0, 0, packet.Data())
 					require.NoError(t, err)
 					expected := markPacket(t, frame.packet, tc.expected, ecnNotECT)
-					requireDSCPOutput(t, harness, result, expected)
+					requireDSCPOutput(t, result, expected)
 				})
 			}
 		})
@@ -380,10 +369,10 @@ func Test_DSCP_MarkingKeepsECN(t *testing.T) {
 					for _, frame := range frames {
 						t.Run(frame.name, func(t *testing.T) {
 							packet := markPacket(t, frame.packet, tc.from, codepoint.ecn)
-							result, err := harness.HandlePackets(packet)
+							result, err := harness.Round(0, 0, packet.Data())
 							require.NoError(t, err)
 							expected := markPacket(t, frame.packet, tc.expected, codepoint.ecn)
-							requireDSCPOutput(t, harness, result, expected)
+							requireDSCPOutput(t, result, expected)
 						})
 					}
 				})
@@ -399,10 +388,9 @@ func Test_DSCP_PrefixMissPreservesBytes(t *testing.T) {
 	for _, tc := range dscpFrames(t, "1.1.0.1", "1:2:3:5::abcd") {
 		t.Run(tc.name, func(t *testing.T) {
 			packet := markPacket(t, tc.packet, 7, ecnNotECT)
-			result, err := harness.HandlePackets(packet)
+			result, err := harness.Round(0, 0, packet.Data())
 			require.NoError(t, err)
-			requireDSCPOutput(t, harness, result, packet)
-			require.Equal(t, packet.Data(), result.Output[0].RawData)
+			requireDSCPOutput(t, result, packet)
 		})
 	}
 }
@@ -414,22 +402,22 @@ func Test_DSCP_ResultsSurviveNextRound(t *testing.T) {
 	for _, tc := range dscpFrames(t, "1.1.0.0", "1:2:3:4::abcd") {
 		t.Run(tc.name, func(t *testing.T) {
 			first := markPacket(t, tc.packet, 10, ecnNotECT)
-			firstResult, err := harness.HandlePackets(first)
+			firstResult, err := harness.Round(0, 0, first.Data())
 			require.NoError(t, err)
-			require.Zero(t, harness.OutstandingMbufs())
+			require.Zero(t, firstResult.OutstandingMbufs)
 
 			second := markPacket(t, tc.packet, 20, ecnNotECT)
-			secondResult, err := harness.HandlePackets(second)
+			secondResult, err := harness.Round(0, 0, second.Data())
 			require.NoError(t, err)
-			requireDSCPOutput(t, harness, secondResult, second)
-			requireDSCPOutput(t, harness, firstResult, first)
+			requireDSCPOutput(t, secondResult, second)
+			requireDSCPOutput(t, firstResult, first)
 		})
 	}
 }
 
 // setupDSCPYAMLHarness loads the generic operator's request and publishes its
 // prefix sets and marking through the native module binding.
-func setupDSCPYAMLHarness(t *testing.T, document string) *dataplaneut.Harness {
+func setupDSCPYAMLHarness(t *testing.T, document string) *nativetest.Dataplane {
 	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "dscp.yaml")
@@ -442,23 +430,12 @@ func setupDSCPYAMLHarness(t *testing.T, document string) *dataplaneut.Harness {
 	require.NoError(t, err)
 	request := message.(*dscppb.UpdateConfigRequest)
 	require.NoError(t, request.Validate())
-	config := request.GetConfig()
-	sources4, err := commonpb.PrefixesFromNetworks("source_prefixes4", config.GetSourcePrefixes4())
+	harness, owner := newDSCPHarness(t)
+	service := newDSCPService(harness, owner)
+	_, err = service.UpdateConfig(t.Context(), request)
 	require.NoError(t, err)
-	sources6, err := commonpb.PrefixesFromNetworks("source_prefixes6", config.GetSourcePrefixes6())
-	require.NoError(t, err)
-	destinations4, err := commonpb.PrefixesFromNetworks("destination_prefixes4", config.GetDestinationPrefixes4())
-	require.NoError(t, err)
-	destinations6, err := commonpb.PrefixesFromNetworks("destination_prefixes6", config.GetDestinationPrefixes6())
-	require.NoError(t, err)
-	return setupDSCPSelectionHarness(t,
-		uint8(config.GetDscpConfig().GetFlag()),
-		uint8(config.GetDscpConfig().GetMark()),
-		dscpSelection{
-			sources:      slices.Concat(sources4, sources6),
-			destinations: slices.Concat(destinations4, destinations6),
-		},
-	)
+	wireDSCPPipeline(t, harness, owner)
+	return harness
 }
 
 // Test_DSCP_ConfigWithoutSourcesMatchesOnlyDestinations verifies that legacy
@@ -550,9 +527,9 @@ func Test_DSCP_ConfigWithoutSourcesMatchesOnlyDestinations(t *testing.T) {
 								if destination.matches && marks {
 									expected = markPacket(t, frame.packet, 40, ecnCE)
 								}
-								result, err := harness.HandlePackets(packet)
+								result, err := harness.Round(0, 0, packet.Data())
 								require.NoError(t, err)
-								requireDSCPOutput(t, harness, result, expected)
+								requireDSCPOutput(t, result, expected)
 							})
 						}
 					})
@@ -640,9 +617,9 @@ func Test_DSCP_SourceSelection(t *testing.T) {
 							if marks {
 								expected = markPacket(t, frame.packet, 40, ecnECT0)
 							}
-							result, err := harness.HandlePackets(packet)
+							result, err := harness.Round(0, 0, packet.Data())
 							require.NoError(t, err)
-							requireDSCPOutput(t, harness, result, expected)
+							requireDSCPOutput(t, result, expected)
 						})
 					}
 				})
@@ -692,9 +669,9 @@ func Test_DSCP_SourceMarkingPoliciesKeepECN(t *testing.T) {
 						t.Run(frame.name, func(t *testing.T) {
 							packet := markPacket(t, frame.packet, tc.from, codepoint.ecn)
 							expected := markPacket(t, frame.packet, tc.expected, codepoint.ecn)
-							result, err := harness.HandlePackets(packet)
+							result, err := harness.Round(0, 0, packet.Data())
 							require.NoError(t, err)
-							requireDSCPOutput(t, harness, result, expected)
+							requireDSCPOutput(t, result, expected)
 						})
 					}
 				})
@@ -705,9 +682,8 @@ func Test_DSCP_SourceMarkingPoliciesKeepECN(t *testing.T) {
 
 // newDSCPService returns a dscp service publishing natively through the
 // agent, delivering each generation to the harness's workers.
-func newDSCPService(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) *dscp.DscpService {
-	t.Helper()
-	backend := dscp.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+func newDSCPService(harness *nativetest.Dataplane, owner *agent.Agent) *dscp.DscpService {
+	backend := dscp.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
 	return dscp.NewDscpService(backend)
 }
 
@@ -753,9 +729,9 @@ func Test_DSCP_RefusesInvalidUpdates(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			harness, agent := newDSCPHarness(t)
-			service := newDSCPService(t, harness, agent)
-			allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+			harness, owner := newDSCPHarness(t)
+			service := newDSCPService(harness, owner)
+			allocator := &owner.Agent.BlockAllocator
 			free := shmalloc.FreeSize(allocator)
 
 			_, err := service.UpdateConfig(t.Context(), updateRequest(t, tc.config, tc.flag, tc.mark))
@@ -772,12 +748,12 @@ func Test_DSCP_RefusesInvalidUpdates(t *testing.T) {
 // The update gives back every byte it took, and the published
 // configuration keeps marking.
 func Test_DSCP_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
-	harness, agent := newDSCPHarness(t)
-	service := newDSCPService(t, harness, agent)
+	harness, owner := newDSCPHarness(t)
+	service := newDSCPService(harness, owner)
 	_, err := service.UpdateConfig(t.Context(), updateRequest(t, "mark", uint32(dscpMarkAlways), 40))
 	require.NoError(t, err)
-	wireDSCPPipeline(t, harness, agent)
-	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+	wireDSCPPipeline(t, harness, owner)
+	allocator := &owner.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 
 	restore := nativetest.LeaveOnly(t, allocator)
@@ -788,9 +764,10 @@ func Test_DSCP_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
 	for _, frame := range dscpFrames(t, "1.1.0.0", "1:2:3:4::abcd") {
 		t.Run(frame.name, func(t *testing.T) {
-			result, err := harness.HandlePackets(markPacket(t, frame.packet, 0, ecnNotECT))
+			packet := markPacket(t, frame.packet, 0, ecnNotECT)
+			result, err := harness.Round(0, 0, packet.Data())
 			require.NoError(t, err)
-			requireDSCPOutput(t, harness, result, markPacket(t, frame.packet, 40, ecnNotECT))
+			requireDSCPOutput(t, result, markPacket(t, frame.packet, 40, ecnNotECT))
 		})
 	}
 }

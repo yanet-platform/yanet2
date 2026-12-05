@@ -626,6 +626,26 @@ func TestHandleSegmentedPacketsOnDevice_InvalidWorker(t *testing.T) {
 	require.Nil(t, result)
 }
 
+// Test_Harness_HandlePackets_ResultSurvivesNextRound verifies that the parsed
+// bytes belong to the caller after the native result lists are reclaimed.
+func Test_Harness_HandlePackets_ResultSurvivesNextRound(t *testing.T) {
+	harness := newExecutionContextHarness(t)
+	require.NoError(t, harness.InstallEmptyPipeline("drop"))
+	first := xpacket.ParseEtherPacket(udpFrame())
+	second := slices.Clone(first.Data())
+	second[0] = 0x04
+
+	firstResult, err := harness.HandlePackets(first)
+	require.NoError(t, err)
+	secondResult, err := harness.HandlePackets(xpacket.ParseEtherPacket(second))
+	require.NoError(t, err)
+
+	require.Len(t, firstResult.Drop, 1)
+	require.Len(t, secondResult.Drop, 1)
+	require.Equal(t, second, secondResult.Drop[0].RawData)
+	require.Equal(t, first.Data(), firstResult.Drop[0].RawData)
+}
+
 // TestHandlePacketsOnWorker_InvalidWorker verifies that HandlePacketsOnWorker
 // rejects a worker index at or beyond the harness's registered worker count
 // instead of indexing the C-side worker array out of bounds.
