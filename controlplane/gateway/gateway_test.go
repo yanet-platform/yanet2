@@ -75,13 +75,12 @@ func (m *closableKindProbeService) Close() error {
 	return nil
 }
 
-// TestNewGateway_DeclaredKindsWired verifies that WithBuiltinService records
-// BackendKindBuiltin and WithService records BackendKindInProcess.
+// Test_Gateway_RegistersDeclaredKinds verifies that direct and factory
+// builtins are listed as built-in, while in-process services are listed separately.
 //
-// The kind follows the registration option alone: both probes report an
-// empty endpoint, and the framework one shares the gateway's server while
-// the module one gets an in-memory server of its own.
-func TestNewGateway_DeclaredKindsWired(t *testing.T) {
+// All three probes report an empty endpoint, so only the registration option
+// distinguishes their kinds.
+func Test_Gateway_RegistersDeclaredKinds(t *testing.T) {
 	t.Parallel()
 
 	builtinSvc := &kindProbeService{
@@ -121,9 +120,7 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	// The module probe is registered by its runner after Run starts, so the
-	// listing is polled until both probes are present, not merely until the
-	// gateway answers.
+	// An answer alone does not establish that the in-process probe has registered.
 	client := ynpb.NewGatewayClient(conn)
 	kinds := map[string]ynpb.BackendKind{}
 	require.Eventually(t, func() bool {
@@ -141,9 +138,8 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 		_, factorySeen := kinds["test.FactoryService"]
 		_, inprocSeen := kinds["test.InProcessService"]
 		return builtinSeen && factorySeen && inprocSeen
-	}, 5*time.Second, 50*time.Millisecond, "gateway did not register both probes")
+	}, 5*time.Second, 50*time.Millisecond, "gateway did not register all three probes")
 
-	// Framework services registered with WithBuiltinService must be built-in.
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
 	require.NotContains(t, kinds, "controlplane.ynpb.v1.Auth", "stale Auth identity must be absent")
@@ -157,15 +153,15 @@ func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 	require.NoError(t, group.Wait())
 }
 
-// TestNewGateway_FactoryServiceUsesAuthAuthorityAndCloses verifies that a
-// deferred builtin is constructed from gateway authentication and owned by it.
-func TestNewGateway_FactoryServiceUsesAuthAuthorityAndCloses(t *testing.T) {
+// Test_Gateway_FactoryUsesDisabledAuthority verifies that the default gateway
+// supplies an authority that does not resolve accounts.
+func Test_Gateway_FactoryUsesDisabledAuthority(t *testing.T) {
 	t.Parallel()
 
-	service := &closableKindProbeService{kindProbeService: &kindProbeService{
+	service := &kindProbeService{
 		name:     "factory-builtin",
 		svcNames: []string{"test.FactoryBuiltin"},
-	}}
+	}
 	factoryCalled := false
 	gatewayInstance, err := gateway.NewGateway(
 		gateway.DefaultConfig(),
@@ -177,9 +173,8 @@ func TestNewGateway_FactoryServiceUsesAuthAuthorityAndCloses(t *testing.T) {
 		}),
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = gatewayInstance.Close() })
 	require.True(t, factoryCalled)
-	require.NoError(t, gatewayInstance.Close())
-	require.True(t, service.closed.Load())
 }
 
 // Test_Gateway_FactoryCloseOrder verifies that factory products unwind in

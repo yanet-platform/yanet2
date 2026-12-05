@@ -122,6 +122,10 @@ func WithBuiltinService(service Service) GatewayOption {
 
 // WithBuiltinServiceFactory adds a direct service constructed from the same
 // authentication authority used by the interceptor chain.
+//
+// The gateway closes successfully constructed services that support closing,
+// on shutdown or if a later setup step fails. A factory that returns an error
+// must clean up its own partial work.
 func WithBuiltinServiceFactory(factory BuiltinServiceFactory) GatewayOption {
 	return func(o *gatewayOptions) {
 		o.BuiltinServiceFactories = append(o.BuiltinServiceFactories, factory)
