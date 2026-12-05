@@ -16,13 +16,24 @@ struct acl_target {
 };
 
 // Stop at a terminal or at an action that requires native packet state.
-static inline int acl_run_stateless(const struct acl_target *target,uint64_t *i,
-    uint64_t *counters,uint64_t bytes) {
+static inline int
+acl_run_stateless(
+	const struct acl_target *target,
+	uint64_t *i,
+	uint64_t *counters,
+	uint64_t bytes
+) {
 	while (*i < target->action_count) {
-		uint64_t action=target->actions[*i];
-		if (action==ACTION_ALLOW || action==ACTION_DENY) return (int)action;
-		if (action!=ACTION_COUNT) break;
-		counters[0]++; counters[1]+=bytes; ++*i;
+		uint64_t action = target->actions[*i];
+		if (action == ACTION_ALLOW || action == ACTION_DENY) {
+			return (int)action;
+		}
+		if (action != ACTION_COUNT) {
+			break;
+		}
+		counters[0]++;
+		counters[1] += bytes;
+		++*i;
 	}
 	return -1;
 }

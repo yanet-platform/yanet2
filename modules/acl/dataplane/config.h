@@ -18,12 +18,10 @@ struct counter_value_handle;
 
 #include "actions.h"
 
-
 // Sentinel for "no object link at this slot". object_link_get_address
 // returns NULL for any index >= object_link_count, so a config with no
 // map link at this slot resolves to a NULL fwtable.
 #define ACL_OBJECT_LINK_NONE UINT64_MAX
-
 
 // Per-worker absolutes for the packet hot path, derived once per
 // module execution context by the module's execution-context commit
