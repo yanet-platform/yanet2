@@ -31,13 +31,13 @@ func TestBaselineTemplatePath(t *testing.T) {
 			name:        "default baseline",
 			qemuImage:   "/tmp/yanet-test.qcow2",
 			baselineTag: baselineSnapshotName,
-			want:        "/tmp/yanet-test-baseline-v11.qcow2",
+			want:        "/tmp/yanet-test-baseline-v12.qcow2",
 		},
 		{
 			name:        "custom baseline",
 			qemuImage:   "/tmp/yanet-test.qcow2",
 			baselineTag: "nat64",
-			want:        "/tmp/yanet-test-nat64-v11.qcow2",
+			want:        "/tmp/yanet-test-nat64-v12.qcow2",
 		},
 	}
 
@@ -55,7 +55,7 @@ func TestBaselineTemplatePath(t *testing.T) {
 }
 
 func TestBootedTemplatePath(t *testing.T) {
-	want := "/tmp/yanet-test-booted-v7.qcow2"
+	want := "/tmp/yanet-test-booted-v8.qcow2"
 	if got := BootedImagePath("/tmp/yanet-test.qcow2"); got != want {
 		t.Errorf("BootedImagePath() = %q, want %q", got, want)
 	}
@@ -67,11 +67,11 @@ func TestBootedTemplatePath(t *testing.T) {
 // The suffix sits outside the fingerprint segment that pruning wildcards,
 // while the default size keeps today's exact name.
 func Test_BaselineTemplatePathFor_SeparatesVMSizes(t *testing.T) {
-	custom := VMSize{CPUs: 4, Memory: "2G"}
+	custom := VMSize{CPUs: 4, Memory: "4G"}
 
-	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v11-c4-m2G.qcow2",
+	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v12-c4-m4G.qcow2",
 		baselineTemplatePathFor("/tmp/yanet-test.qcow2", baselineSnapshotName+"-1111111111111111", custom))
-	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v11.qcow2",
+	require.Equal(t, "/tmp/yanet-test-baseline-1111111111111111-v12.qcow2",
 		baselineTemplatePathFor("/tmp/yanet-test.qcow2", baselineSnapshotName+"-1111111111111111", DefaultVMSize()))
 }
 
