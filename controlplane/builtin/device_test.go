@@ -10,7 +10,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
@@ -305,7 +304,7 @@ func Test_Device_Delete_ReportsOwnerRefusal(t *testing.T) {
 	owner := &recordingOwner{
 		deviceType: "plain",
 		memoryPath: deviceOwnerPath,
-		err:        cerrors.FailedPrecondition,
+		err:        cpconfig.ErrTopologyDevice,
 	}
 	service := newDeviceService(t, harness, owner)
 

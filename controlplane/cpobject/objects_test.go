@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/stretchr/testify/require"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/cpobject"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 )
 
 const objectType = "test_object"
@@ -58,8 +58,8 @@ func (m *fakeAgent) DeleteModuleConfig(moduleType, configName string) error {
 // module deletion keeps retirement pending even when the object is absent.
 func Test_Objects_Retire_RetriesRefusedModuleDeletion(t *testing.T) {
 	agent := &fakeAgent{
-		moduleDeleteErr: fmt.Errorf("referenced module: %w", cerrors.Busy),
-		deleteErr:       fmt.Errorf("absent object: %w", cerrors.NotFound),
+		moduleDeleteErr: fmt.Errorf("referenced module: %w", cpconfig.ErrObjectLinked),
+		deleteErr:       fmt.Errorf("absent object: %w", cpconfig.ErrNotFound),
 	}
 	objects := cpobject.NewObjects(agent, objectType)
 	item := &fakeItem{}
@@ -70,7 +70,7 @@ func Test_Objects_Retire_RetriesRefusedModuleDeletion(t *testing.T) {
 	require.Empty(t, agent.objectDeletes)
 	require.Len(t, agent.moduleDeletes, 2)
 
-	agent.moduleDeleteErr = fmt.Errorf("absent module: %w", cerrors.NotFound)
+	agent.moduleDeleteErr = fmt.Errorf("absent module: %w", cpconfig.ErrNotFound)
 	objects.Reclaim()
 	require.False(t, objects.Pending("cfg"))
 	require.Equal(t, 1, item.freed)
@@ -87,7 +87,7 @@ func Test_Objects_ParkOrFree_RetriesRefusedFree(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"referenced", cerrors.ErrStillReferenced},
+		{"referenced", cpconfig.ErrStillReferenced},
 		{"other release failure", errors.New("release unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,7 +125,7 @@ func Test_Objects_Retire_DeletesThenFrees(t *testing.T) {
 // deletion keeps the retirement pending, without freeing, until Reclaim gets
 // the deletion through.
 func Test_Objects_Retire_RetriesRefusedDeletion(t *testing.T) {
-	agent := &fakeAgent{deleteErr: fmt.Errorf("refused: %w", cerrors.Busy)}
+	agent := &fakeAgent{deleteErr: fmt.Errorf("refused: %w", cpconfig.ErrObjectLinked)}
 	objects := cpobject.NewObjects(agent, objectType)
 	item := &fakeItem{}
 
@@ -142,7 +142,7 @@ func Test_Objects_Retire_RetriesRefusedDeletion(t *testing.T) {
 // Test_Objects_Retire_MissingObjectCountsAsDeleted verifies that an object the
 // configuration no longer carries is freed rather than retried forever.
 func Test_Objects_Retire_MissingObjectCountsAsDeleted(t *testing.T) {
-	agent := &fakeAgent{deleteErr: fmt.Errorf("gone: %w", cerrors.NotFound)}
+	agent := &fakeAgent{deleteErr: fmt.Errorf("gone: %w", cpconfig.ErrNotFound)}
 	objects := cpobject.NewObjects(agent, objectType)
 	item := &fakeItem{}
 
@@ -156,7 +156,7 @@ func Test_Objects_Retire_MissingObjectCountsAsDeleted(t *testing.T) {
 // pending retirement frees the displaced object and stops a later Reclaim
 // from deleting the fresh object published under the same name.
 func Test_Objects_Displace_DropsPendingRetirement(t *testing.T) {
-	agent := &fakeAgent{deleteErr: fmt.Errorf("refused: %w", cerrors.Busy)}
+	agent := &fakeAgent{deleteErr: fmt.Errorf("refused: %w", cpconfig.ErrObjectLinked)}
 	objects := cpobject.NewObjects(agent, objectType)
 	displaced := &fakeItem{}
 
@@ -184,11 +184,11 @@ func Test_Objects_Retire_RemembersModuleDeletion(t *testing.T) {
 		moduleError error
 	}{
 		{name: "module deletion succeeds"},
-		{name: "module is already absent", moduleError: fmt.Errorf("absent: %w", cerrors.NotFound)},
+		{name: "module is already absent", moduleError: fmt.Errorf("absent: %w", cpconfig.ErrNotFound)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent := &fakeAgent{moduleDeleteErr: tc.moduleError, deleteErr: cerrors.Busy}
+			agent := &fakeAgent{moduleDeleteErr: tc.moduleError, deleteErr: cpconfig.ErrObjectLinked}
 			objects := cpobject.NewObjects(agent, objectType)
 			item := &fakeItem{}
 			objects.Retire("cfg", item, "module")
@@ -206,7 +206,7 @@ func Test_Objects_Retire_RemembersModuleDeletion(t *testing.T) {
 // Test_Objects_Retire_CoalescesNames verifies that successful retirement of a
 // replacement leaves no older name deletion to remove a later replacement.
 func Test_Objects_Retire_CoalescesNames(t *testing.T) {
-	agent := &fakeAgent{deleteErr: cerrors.Busy}
+	agent := &fakeAgent{deleteErr: cpconfig.ErrObjectLinked}
 	objects := cpobject.NewObjects(agent, objectType)
 	first, second := &fakeItem{}, &fakeItem{}
 	objects.Retire("cfg", first, "")
@@ -237,9 +237,9 @@ func Test_Objects_Retire_PreservesPendingModules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent := &fakeAgent{moduleDeleteErr: cerrors.Busy}
+			agent := &fakeAgent{moduleDeleteErr: cpconfig.ErrObjectLinked}
 			objects := cpobject.NewObjects(agent, objectType)
-			first, second := &fakeItem{freeErr: cerrors.Busy}, &fakeItem{}
+			first, second := &fakeItem{freeErr: cpconfig.ErrObjectLinked}, &fakeItem{}
 			objects.Retire("cfg", first, "first")
 			objects.Retire("cfg", second, tc.moduleType)
 			agent.moduleDeletes = nil
@@ -258,9 +258,9 @@ func Test_Objects_Retire_PreservesPendingModules(t *testing.T) {
 // Test_Objects_Reclaim_AttemptsEachFreeOnce verifies that a newly retired
 // pinned handle waits until the next sweep before retrying its failed free.
 func Test_Objects_Reclaim_AttemptsEachFreeOnce(t *testing.T) {
-	agent := &fakeAgent{deleteErr: cerrors.Busy}
+	agent := &fakeAgent{deleteErr: cpconfig.ErrObjectLinked}
 	objects := cpobject.NewObjects(agent, objectType)
-	item := &fakeItem{freeErr: cerrors.ErrStillReferenced}
+	item := &fakeItem{freeErr: cpconfig.ErrStillReferenced}
 	objects.Retire("cfg", item, "")
 	agent.deleteErr = nil
 	objects.Reclaim()
@@ -301,13 +301,13 @@ func Test_Objects_ConcurrentIndependentNames(t *testing.T) {
 // Test_Objects_Retire_RetainsPartialModuleProgress verifies that coalesced
 // module deletions retry only stages that have not completed.
 func Test_Objects_Retire_RetainsPartialModuleProgress(t *testing.T) {
-	agent := &fakeAgent{moduleDeleteErr: cerrors.Busy}
+	agent := &fakeAgent{moduleDeleteErr: cpconfig.ErrObjectLinked}
 	objects := cpobject.NewObjects(agent, objectType)
 	first, second := &fakeItem{}, &fakeItem{}
 	objects.Retire("cfg", first, "first")
 	objects.Retire("cfg", second, "second")
 	agent.moduleDeletes = nil
-	agent.moduleErrors = map[string]error{"second": cerrors.Busy}
+	agent.moduleErrors = map[string]error{"second": cpconfig.ErrObjectLinked}
 	objects.Reclaim()
 	require.True(t, objects.Pending("cfg"))
 	require.Empty(t, agent.objectDeletes)
@@ -346,7 +346,7 @@ func Test_Objects_NoOwnedHandle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent := &fakeAgent{deleteErr: cerrors.Busy}
+			agent := &fakeAgent{deleteErr: cpconfig.ErrObjectLinked}
 			objects := cpobject.NewObjects(agent, objectType)
 			objects.Retire("cfg", nil, "module")
 			require.True(t, objects.Pending("cfg"))
@@ -376,11 +376,11 @@ func Test_Objects_Retire_IndependentModuleProgress(t *testing.T) {
 		secondError error
 	}{
 		{name: "later module deletion succeeds"},
-		{name: "later module is absent", secondError: fmt.Errorf("absent: %w", cerrors.NotFound)},
+		{name: "later module is absent", secondError: fmt.Errorf("absent: %w", cpconfig.ErrNotFound)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent := &fakeAgent{moduleErrors: map[string]error{"first": cerrors.Busy, "second": tc.secondError}}
+			agent := &fakeAgent{moduleErrors: map[string]error{"first": cpconfig.ErrObjectLinked, "second": tc.secondError}}
 			objects := cpobject.NewObjects(agent, objectType)
 			first, second := &fakeItem{}, &fakeItem{}
 			objects.Retire("cfg", first, "first")

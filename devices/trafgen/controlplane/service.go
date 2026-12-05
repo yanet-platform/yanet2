@@ -15,6 +15,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 )
 
 // maxFrameLen is the largest replay frame the dataplane can emit.
@@ -205,7 +206,7 @@ func (m *TrafgenService) publish(name string, next func(current *DeviceState, ok
 		return state, nil
 	})
 	if err != nil {
-		return crud.PublishError(name, err)
+		return crud.PublishError(name, err, trafgenshm.ErrInvalidDevice)
 	}
 
 	return nil

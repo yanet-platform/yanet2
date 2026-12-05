@@ -35,6 +35,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -249,7 +250,16 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 
 	// The funcB input counter must equal N: the single-chain fast path handed
 	// funcA's forwarded packets to funcB intact.
-	counters := h.SharedMemory().DPConfig(0).FunctionCounters("port0", pipelineAB, aclB)
+	counters := h.Counters(
+		t,
+		[]zone.CounterTag{
+			{Key: "device", Value: "port0"},
+			{Key: "pipeline", Value: pipelineAB},
+			{Key: "function", Value: aclB},
+			{Key: "kind", Value: "function"},
+		},
+		nil,
+	)
 	byName := dataplaneut.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"funcB must receive exactly the packets funcA forwarded (all N)")
@@ -375,7 +385,16 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	require.Empty(t, result.Drop,
 		"single-pipeline device must not drop any packet")
 
-	counters := h.SharedMemory().DPConfig(0).FunctionCounters("port0", configName, configName)
+	counters := h.Counters(
+		t,
+		[]zone.CounterTag{
+			{Key: "device", Value: "port0"},
+			{Key: "pipeline", Value: configName},
+			{Key: "function", Value: configName},
+			{Key: "kind", Value: "function"},
+		},
+		nil,
+	)
 	byName := dataplaneut.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"single-pipeline device dispatch must deliver every packet to the pipeline")

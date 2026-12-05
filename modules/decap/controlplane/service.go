@@ -12,6 +12,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 )
 
 // PrefixSets is the published payload: the sorted, deduplicated
@@ -97,7 +98,7 @@ func (m *DecapService) UpdateConfig(
 		Prefixes6: normalizePrefixes(prefixes6),
 	}
 	if err := m.core.Replace(name, payload); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, decapshm.ErrInvalidPrefix)
 	}
 
 	return &decappb.UpdateConfigResponse{}, nil

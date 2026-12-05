@@ -1,5 +1,5 @@
 #include "alloc_probe.h"
-#include "../../api/counter.h"
+#include "api/counter.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>

@@ -4,6 +4,7 @@ package zone
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -55,19 +56,39 @@ func (m *Instance) CurrentTime() (uint64, bool) {
 	return latest, latest != 0
 }
 
-// Counters returns the counters of every storage whose tags satisfy the
-// predicates, read from each worker's contexts of the pinned generation
-// as yanet_get_counters_by_tags_per_worker reads them, and merges a tag
-// set's storages on all workers into one group (attach: trust).
+// ErrInvalidTag reports predicates that cannot describe a counter tag set.
+var ErrInvalidTag = errors.New("invalid counter tag")
+
+// Counters returns every counter whose storage satisfies the tag predicates.
 //
-// Predicates are refused as the cgo reader refuses them: a NUL byte, a
-// key or value too long for the C tag, a key named twice, more predicates
-// than a storage has tags. An empty key is a key like any other. Counters
-// are not filtered by name: the counter-name patterns of the cgo reader's
-// query are not supported.
+// Each worker's independent registries are read under the generation pin.
+// Results own their tags, names and values and preserve first-seen order.
+// Invalid, duplicate or excessive tags are refused before reading storage.
 func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
+	return m.counters(predicates, nil, nil)
+}
+
+// CountersByTags selects whole names with glob patterns, ORed together.
+//
+// No patterns select every name. Every pattern is validated before reading
+// storage, including patterns following a catch-all. Values are copied only
+// for selected names; storages with no selected names produce no group.
+func (m *Generation) CountersByTags(predicates []CounterTag, query []string) ([]CounterGroup, error) {
+	patterns, err := validateCounterQuery(query)
+	if err != nil {
+		return nil, err
+	}
+	if len(patterns) == 0 {
+		return m.counters(predicates, nil, nil)
+	}
+	return m.counters(predicates, patterns.Match, query)
+}
+
+func (m *Generation) counters(
+	predicates []CounterTag, match func(*layout.Counter) bool, query []string,
+) ([]CounterGroup, error) {
 	if len(predicates) > len(layout.CpCounterStorage{}.Tags) {
-		return nil, fmt.Errorf("%d counter tags, more than %d", len(predicates), len(layout.CpCounterStorage{}.Tags))
+		return nil, fmt.Errorf("%w: %d counter tags, more than %d", ErrInvalidTag, len(predicates), len(layout.CpCounterStorage{}.Tags))
 	}
 	predicates = slices.Clone(predicates)
 	slices.SortFunc(predicates, func(left, right CounterTag) int { return cmp.Compare(left.Key, right.Key) })
@@ -75,13 +96,13 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 		tag := predicates[idx]
 		switch {
 		case strings.IndexByte(tag.Key, 0) >= 0 || strings.IndexByte(tag.Value, 0) >= 0:
-			return nil, fmt.Errorf("counter tag %q=%q contains a NUL byte", tag.Key, tag.Value)
+			return nil, fmt.Errorf("%w: counter tag %q=%q contains a NUL byte", ErrInvalidTag, tag.Key, tag.Value)
 		case len(tag.Key) >= len(layout.CounterTag{}.Key):
-			return nil, fmt.Errorf("counter tag key %q exceeds %d bytes", tag.Key, len(layout.CounterTag{}.Key)-1)
+			return nil, fmt.Errorf("%w: counter tag key %q exceeds %d bytes", ErrInvalidTag, tag.Key, len(layout.CounterTag{}.Key)-1)
 		case len(tag.Value) >= len(layout.CounterTag{}.Value):
-			return nil, fmt.Errorf("counter tag value %q exceeds %d bytes", tag.Value, len(layout.CounterTag{}.Value)-1)
+			return nil, fmt.Errorf("%w: counter tag value %q exceeds %d bytes", ErrInvalidTag, tag.Value, len(layout.CounterTag{}.Value)-1)
 		case idx > 0 && predicates[idx-1].Key == tag.Key:
-			return nil, fmt.Errorf("counter tag key %q appears more than once", tag.Key)
+			return nil, fmt.Errorf("%w: counter tag key %q appears more than once", ErrInvalidTag, tag.Key)
 		}
 	}
 
@@ -93,6 +114,13 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 	if dp == nil {
 		return nil, nil
 	}
+	var prepared [len(layout.CpCounterStorage{}.Tags)]counterPredicate
+	for idx, predicate := range predicates {
+		prepared[idx] = counterPredicate{Key: predicate.Key + "\x00", Value: predicate.Value}
+		if predicate.Value != "" && predicate.Value != "*" {
+			prepared[idx].Value += "\x00"
+		}
+	}
 	workerCount := int(dp.WorkerCount)
 	var roots []shm.Ptr[layout.ConfigGenEctx]
 	if first := gen.ConfigGenEctxs.Get(); first != nil {
@@ -102,6 +130,15 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 	var groups []CounterGroup
 	groupIndex := map[string]int{}
 	var counterIndex []map[string]int
+	var selectedByRegistry map[*layout.CounterRegistry][]int
+	if match != nil {
+		selectedByRegistry = map[*layout.CounterRegistry][]int{}
+	}
+	var selectionCache *counterSelectionCache
+	if len(query) != 0 {
+		selectionCache = m.counterSelections
+	}
+	selectionKey := counterSelectionKey{Generation: gen.Gen, Query: strings.Join(query, "\x00")}
 	for worker := range min(workerCount, len(roots)) {
 		root := roots[worker].Get()
 		if root == nil {
@@ -117,27 +154,63 @@ func (m *Generation) Counters(predicates []CounterTag) ([]CounterGroup, error) {
 			storage := item.Storage.Get()
 			// A storage that holds no counters makes no group, nor does
 			// one claiming more tags than it has room for.
-			if item.TagCount > uint64(len(item.Tags)) || storage == nil ||
-				storage.Registry.Get() == nil || storage.Registry.Get().Count == 0 {
+			if item.TagCount > uint64(len(item.Tags)) || storage == nil {
+				continue
+			}
+			counterRegistry := storage.Registry.Get()
+			if counterRegistry == nil || counterRegistry.Count == 0 {
 				continue
 			}
 			present := item.Tags[:item.TagCount]
-			if !tagsMatch(predicates, present) {
+			if len(predicates) != 0 && !tagsMatch(prepared[:len(predicates)], present) {
 				continue
 			}
-			// The registry refuses a second storage of a tag set, so a
-			// worker holds at most one; were there two, the later one's
-			// values would replace the earlier's, as the cgo reader's
-			// merge replaces them.
-			key := tagSetKey(present)
-			idx, found := groupIndex[key]
-			if !found {
-				idx = len(groups)
-				groupIndex[key] = idx
-				groups = append(groups, CounterGroup{Tags: tagsOf(present)})
-				counterIndex = append(counterIndex, map[string]int{})
+			if counterRegistry.Names.Get() == nil {
+				continue
 			}
-			readStorage(&groups[idx], counterIndex[idx], storage, worker, workerCount)
+			names := unsafe.Slice(counterRegistry.Names.Get(), counterRegistry.Count)
+			count := len(names)
+			var selected []int
+			if match != nil {
+				var found bool
+				selected, found = selectedByRegistry[counterRegistry]
+				if !found {
+					selectionKey.Registry = uintptr(unsafe.Pointer(counterRegistry))
+					selected = selectionCache.Select(selectionKey, names, match)
+					// Each schema is immutable while pinned. Only identical
+					// registries share selection within this read; workers'
+					// values are always copied from their own storage.
+					selectedByRegistry[counterRegistry] = selected
+				}
+				count = len(selected)
+			}
+			var handles []shm.Ptr[byte]
+			if first := storage.CounterValueHandles.Get(); first != nil {
+				handles = unsafe.Slice(first, counterRegistry.Count)
+			}
+			group := -1
+			for ordinal := range count {
+				nameIdx := ordinal
+				if match != nil {
+					nameIdx = selected[ordinal]
+				}
+				name := counterName(&names[nameIdx])
+				if group < 0 {
+					key := tagSetKey(present)
+					var found bool
+					group, found = groupIndex[key]
+					if !found {
+						group = len(groups)
+						groupIndex[key] = group
+						groups = append(groups, CounterGroup{Tags: tagsOf(present)})
+						counterIndex = append(counterIndex, map[string]int{})
+					}
+				}
+				readCounter(
+					&groups[group], counterIndex[group], handles, name,
+					nameIdx, names[nameIdx].Size, worker, workerCount,
+				)
+			}
 		}
 	}
 	for _, group := range groups {
@@ -198,70 +271,73 @@ func (m *Generation) ModuleObjectLinkCounters(position ModulePosition, objectTyp
 // pickCounters returns the counters of the names asked, every counter for
 // no names, of the storages the tags select, in their order.
 func (m *Generation) pickCounters(tags []CounterTag, names []string) ([]Counter, error) {
-	groups, err := m.Counters(tags)
+	var match func(*layout.Counter) bool
+	if len(names) != 0 {
+		match = func(counter *layout.Counter) bool { return slices.Contains(names, counterName(counter)) }
+	}
+	groups, err := m.counters(tags, match, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	var counters []Counter
 	for _, group := range groups {
-		for _, counter := range group.Counters {
-			if len(names) == 0 || slices.Contains(names, counter.Name) {
-				counters = append(counters, counter)
-			}
-		}
+		counters = append(counters, group.Counters...)
 	}
 	return counters, nil
 }
 
-// readStorage sets a worker's values of a storage's counters in the
-// group, adding the counters it does not hold yet. A counter whose values
-// cannot be reached reads as zeroes for the worker.
-func readStorage(group *CounterGroup, index map[string]int, storage *layout.CounterStorage, worker, workerCount int) {
-	registry := storage.Registry.Get()
-	if registry == nil || registry.Count == 0 || registry.Names.Get() == nil {
-		return
-	}
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
-	var handles []shm.Ptr[byte]
-	if first := storage.CounterValueHandles.Get(); first != nil {
-		handles = unsafe.Slice(first, registry.Count)
-	}
-	for idx := range names {
-		name := shm.String(names[idx].Name[:])
-		counter, found := index[name]
-		if !found {
-			counter = len(group.Counters)
-			index[name] = counter
-			group.Counters = append(group.Counters, Counter{Name: name, Values: make([][]uint64, workerCount)})
-		}
-		size := names[idx].Size
-		known := slices.IndexFunc(group.Counters[counter].Values, func(values []uint64) bool { return values != nil })
-		if known >= 0 && uint64(len(group.Counters[counter].Values[known])) != size {
-			continue
-		}
-		if size == 0 {
-			group.Counters[counter].Values[worker] = []uint64{}
-			continue
-		}
-		if handles == nil || handles[idx].Get() == nil {
-			group.Counters[counter].Values[worker] = make([]uint64, size)
-			continue
-		}
-		values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[idx].Get())), size)
-		group.Counters[counter].Values[worker] = slices.Clone(values)
-	}
+// counterName borrows an immutable name only while its generation is pinned.
+//
+// Matching does not retain its input. A name entering the owned result or
+// its index is cloned before insertion.
+func counterName(counter *layout.Counter) string {
+	name := shm.Bytes(counter.Name[:])
+	return unsafe.String(unsafe.SliceData(name), len(name))
 }
 
-// tagsMatch reports whether a storage's tags, sorted by key as they are
-// registered, satisfy the predicates, sorted by key, as check_match does.
-func tagsMatch(predicates []CounterTag, present []layout.CounterTag) bool {
+// readCounter adds a selected name and copies this worker's values.
+//
+// A missing value block reads as zeroes; a size differing from the first
+// occurrence leaves the worker's values absent for the final zero fill.
+func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[byte], name string, nameIdx int, size uint64, worker, workerCount int) {
+	counter, found := index[name]
+	if !found {
+		name = strings.Clone(name)
+		counter = len(group.Counters)
+		index[name] = counter
+		group.Counters = append(group.Counters, Counter{Name: name, Values: make([][]uint64, workerCount)})
+	}
+	known := slices.IndexFunc(group.Counters[counter].Values, func(values []uint64) bool { return values != nil })
+	if known >= 0 && uint64(len(group.Counters[counter].Values[known])) != size {
+		return
+	}
+	values := make([]uint64, size)
+	if size != 0 && handles != nil {
+		if first := handles[nameIdx].Get(); first != nil {
+			copy(values, unsafe.Slice((*uint64)(unsafe.Pointer(first)), size))
+		}
+	}
+	group.Counters[counter].Values[worker] = values
+}
+
+// counterPredicate includes the terminating NUL in keys and exact values.
+//
+// Empty and wildcard values retain their absent/present semantics. Prefix
+// comparisons through the terminator preserve full-string equality and order.
+type counterPredicate struct {
+	Key   string
+	Value string
+}
+
+// tagsMatch reports whether sorted storage tags satisfy sorted predicates.
+func tagsMatch(predicates []counterPredicate, present []layout.CounterTag) bool {
 	next := 0
 	for _, predicate := range predicates {
-		for next < len(present) && shm.String(present[next].Key[:]) < predicate.Key {
+		for next < len(present) && string(present[next].Key[:len(predicate.Key)]) < predicate.Key {
 			next++
 		}
-		found := next < len(present) && shm.String(present[next].Key[:]) == predicate.Key
+		found := next < len(present) && string(present[next].Key[:len(predicate.Key)]) == predicate.Key
 		switch predicate.Value {
 		case "":
 			if found {
@@ -272,7 +348,7 @@ func tagsMatch(predicates []CounterTag, present []layout.CounterTag) bool {
 				return false
 			}
 		default:
-			if !found || shm.String(present[next].Value[:]) != predicate.Value {
+			if !found || string(present[next].Value[:len(predicate.Value)]) != predicate.Value {
 				return false
 			}
 		}
@@ -291,9 +367,9 @@ func tagsOf(present []layout.CounterTag) []CounterTag {
 func tagSetKey(present []layout.CounterTag) string {
 	var key strings.Builder
 	for idx := range present {
-		key.WriteString(shm.String(present[idx].Key[:]))
+		key.Write(shm.Bytes(present[idx].Key[:]))
 		key.WriteByte(0)
-		key.WriteString(shm.String(present[idx].Value[:]))
+		key.Write(shm.Bytes(present[idx].Value[:]))
 		key.WriteByte(0)
 	}
 	return key.String()

@@ -813,7 +813,6 @@ func Test_RouteMPLS_WrappingWeights_Refused(t *testing.T) {
 		rule4("10.0.0.0/8", tunnel4.nexthop(1<<63), tunnel4Alt.nexthop(1<<63)),
 	})
 	require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
-	require.ErrorIs(t, err, ffi.ErrInvalidArgument)
 }
 
 // Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted verifies that a
@@ -827,7 +826,6 @@ func Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted(t *testing.T) {
 		rule4("10.0.0.0/8", tunnel4.nexthop(3_000_000)),
 	})
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
 }
 
 // Test_RouteMPLS_NothingToInstall_InvalidArgument verifies that an empty
@@ -857,7 +855,6 @@ func Test_RouteMPLS_NothingToInstall_InvalidArgument(t *testing.T) {
 
 			_, err := updateModule(t, harness, agent, tc.rules)
 			require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
-			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
 		})
 	}
 }

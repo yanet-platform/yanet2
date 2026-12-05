@@ -9,12 +9,13 @@ package crud
 
 import (
 	"errors"
+	"fmt"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 )
 
 // Handle is the shared-memory handle of a published config.
@@ -26,7 +27,7 @@ type Backend[P any] interface {
 	// dataplane, returning the handle of the published generation.
 	Update(name string, payload P) (Handle, error)
 	// Delete removes the config the dataplane runs under the name, also
-	// one an earlier process published, and reports cerrors.NotFound when
+	// one an earlier process published, and reports cpconfig.ErrNotFound when
 	// the dataplane runs none.
 	Delete(name string) error
 }
@@ -50,7 +51,7 @@ type Entry[P any] struct {
 // Free releases the shared-memory handle held by the entry.
 //
 // It is safe to call even when no handle is held. The result is the
-// handle's: nil when destroyed, cerrors.ErrStillReferenced when a live
+// handle's: nil when destroyed, cpconfig.ErrStillReferenced when a live
 // generation still references it and the caller must remember it.
 func (m *Entry[P]) Free() error {
 	if m.Handle == nil {
@@ -217,8 +218,8 @@ func (m *Core[P]) Delete(name string) error {
 		},
 		func() error {
 			err := m.backend.Delete(name)
-			if errors.Is(err, cerrors.NotFound) {
-				return configstore.ErrNotFound
+			if errors.Is(err, cpconfig.ErrNotFound) {
+				return fmt.Errorf("%w: %w", configstore.ErrNotFound, err)
 			}
 			return err
 		},
@@ -234,7 +235,7 @@ func DeleteError(name string, err error) error {
 	switch {
 	case errors.Is(err, configstore.ErrNotFound):
 		return status.Errorf(codes.NotFound, "config %q not found", name)
-	case errors.Is(err, cerrors.FailedPrecondition):
+	case errors.Is(err, cpconfig.ErrPrecondition):
 		return status.Errorf(codes.FailedPrecondition, "failed to delete config %q: %v", name, err)
 	default:
 		return status.Errorf(codes.Internal, "failed to delete config %q: %v", name, err)

@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
@@ -17,21 +16,12 @@ import (
 type Inspect struct {
 	ynpb.UnimplementedInspectServiceServer
 
-	instanceID uint32
-	shm        *ffi.SharedMemory
-	// instance is the native view of the same dataplane instance, which
-	// the devices are read from.
 	instance *zone.Instance
 }
 
-// NewInspect creates a new Inspect service of the dataplane instance, read
-// through the shared memory and the instance's native view.
-func NewInspect(instanceID uint32, shm *ffi.SharedMemory, instance *zone.Instance) *Inspect {
-	return &Inspect{
-		instanceID: instanceID,
-		shm:        shm,
-		instance:   instance,
-	}
+// NewInspect creates an Inspect service for the native dataplane instance.
+func NewInspect(instance *zone.Instance) *Inspect {
+	return &Inspect{instance: instance}
 }
 
 // Name returns the service name.
@@ -55,23 +45,24 @@ func (m *Inspect) Inspect(
 	ctx context.Context,
 	request *ynpb.InspectRequest,
 ) (*ynpb.InspectResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	devices, err := m.devices()
+	generation, err := m.instance.Pin()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	defer generation.Release()
+
 	instanceInfo := &ynpb.InstanceInfo{
-		InstanceIdx: m.instanceID,
-		NumaIdx:     m.numaIdx(dpConfig),
-		DpModules:   m.dpModules(dpConfig),
-		CpConfigs:   m.cpConfigs(dpConfig),
-		Pipelines:   m.pipelines(dpConfig),
-		Functions:   m.functions(dpConfig),
-		Agents:      m.agents(dpConfig),
-		Devices:     devices,
-		CpMemory:    m.cpMemory(dpConfig),
-		CpAllocator: allocatorInfo(dpConfig.CPAllocatorStats()),
+		InstanceIdx: uint32(m.instance.Index),
+		NumaIdx:     m.instance.Dp.NumaIdx,
+		DpModules:   m.dpModules(),
+		CpConfigs:   m.cpConfigs(generation),
+		Pipelines:   m.pipelines(generation),
+		Functions:   m.functions(generation),
+		Agents:      m.agents(),
+		Devices:     m.devices(generation),
+		CpMemory:    m.cpMemory(),
+		CpAllocator: allocatorInfo(m.instance.CPAllocatorStats()),
 	}
 
 	response := &ynpb.InspectResponse{
@@ -81,36 +72,36 @@ func (m *Inspect) Inspect(
 	return response, nil
 }
 
-func (m *Inspect) dpModules(dpConfig *ffi.DPConfig) []*ynpb.DPModuleInfo {
-	modules := dpConfig.Modules()
+func (m *Inspect) dpModules() []*ynpb.DPModuleInfo {
+	modules := m.instance.DataplaneModules()
 
 	out := make([]*ynpb.DPModuleInfo, len(modules))
 	for idx, module := range modules {
 		out[idx] = &ynpb.DPModuleInfo{
-			Name: module.Name(),
+			Name: module.Name,
 		}
 	}
 
 	return out
 }
 
-func (m *Inspect) cpConfigs(dpConfig *ffi.DPConfig) []*ynpb.CPConfigInfo {
-	configs := dpConfig.CPConfigs()
+func (m *Inspect) cpConfigs(generation *zone.Generation) []*ynpb.CPConfigInfo {
+	configs := generation.Modules()
 
 	out := make([]*ynpb.CPConfigInfo, len(configs))
 	for idx, config := range configs {
 		out[idx] = &ynpb.CPConfigInfo{
 			Type:       config.Type,
 			Name:       config.Name,
-			Generation: config.Gen,
+			Generation: config.Generation,
 		}
 	}
 
 	return out
 }
 
-func (m *Inspect) functions(dpConfig *ffi.DPConfig) []*ynpb.FunctionInfo {
-	functions := dpConfig.Functions()
+func (m *Inspect) functions(generation *zone.Generation) []*ynpb.FunctionInfo {
+	functions := generation.Functions()
 	if len(functions) == 0 {
 		return nil
 	}
@@ -143,8 +134,8 @@ func (m *Inspect) functions(dpConfig *ffi.DPConfig) []*ynpb.FunctionInfo {
 	return out
 }
 
-func (m *Inspect) pipelines(dpConfig *ffi.DPConfig) []*ynpb.PipelineInfo {
-	pipelines := dpConfig.Pipelines()
+func (m *Inspect) pipelines(generation *zone.Generation) []*ynpb.PipelineInfo {
+	pipelines := generation.Pipelines()
 
 	out := make([]*ynpb.PipelineInfo, len(pipelines))
 	for idx, pipeline := range pipelines {
@@ -160,8 +151,8 @@ func (m *Inspect) pipelines(dpConfig *ffi.DPConfig) []*ynpb.PipelineInfo {
 	return out
 }
 
-func (m *Inspect) agents(dpConfig *ffi.DPConfig) []*ynpb.AgentInfo {
-	agents := dpConfig.Agents()
+func (m *Inspect) agents() []*ynpb.AgentInfo {
+	agents := m.instance.AgentMemory()
 
 	out := make([]*ynpb.AgentInfo, len(agents))
 	for idx, agent := range agents {
@@ -172,10 +163,10 @@ func (m *Inspect) agents(dpConfig *ffi.DPConfig) []*ynpb.AgentInfo {
 
 		for instanceIdx, instance := range agent.Instances {
 			agentInfo.Instances[instanceIdx] = &ynpb.AgentInstanceInfo{
-				Pid:         instance.PID,
+				Pid:         uint32(instance.Pid),
 				MemoryLimit: instance.MemoryLimit,
 				FreeBytes:   instance.FreeBytes,
-				Generation:  instance.Gen,
+				Generation:  instance.Generation,
 				MemoryTree:  memoryTree(instance.MemoryTree),
 				Allocator:   allocatorInfo(instance.Allocator),
 			}
@@ -187,18 +178,15 @@ func (m *Inspect) agents(dpConfig *ffi.DPConfig) []*ynpb.AgentInfo {
 	return out
 }
 
-func (m *Inspect) cpMemory(dpConfig *ffi.DPConfig) *ynpb.CPMemoryInfo {
-	cp := dpConfig.CPMemory()
-	if cp == nil {
-		return nil
-	}
+func (m *Inspect) cpMemory() *ynpb.CPMemoryInfo {
+	cp := m.instance.CPMemory()
 	return &ynpb.CPMemoryInfo{
 		FreeBytes:  cp.FreeBytes,
 		MemoryTree: memoryTree(cp.MemoryTree),
 	}
 }
 
-func memoryTree(nodes []ffi.MemoryNode) []*ynpb.MemoryNode {
+func memoryTree(nodes []zone.MemoryNode) []*ynpb.MemoryNode {
 	out := make([]*ynpb.MemoryNode, len(nodes))
 	for idx, node := range nodes {
 		out[idx] = &ynpb.MemoryNode{
@@ -213,7 +201,7 @@ func memoryTree(nodes []ffi.MemoryNode) []*ynpb.MemoryNode {
 	return out
 }
 
-func allocatorInfo(stats ffi.AllocatorStats) *ynpb.AllocatorInfo {
+func allocatorInfo(stats zone.AllocatorStats) *ynpb.AllocatorInfo {
 	pools := make([]*ynpb.AllocatorPoolInfo, len(stats.Pools))
 	for idx, pool := range stats.Pools {
 		pools[idx] = &ynpb.AllocatorPoolInfo{
@@ -230,16 +218,10 @@ func allocatorInfo(stats ffi.AllocatorStats) *ynpb.AllocatorInfo {
 
 // devices returns the devices one generation publishes, with their
 // pipelines.
-func (m *Inspect) devices() ([]*ynpb.DeviceInfo, error) {
-	gen, err := m.instance.Pin()
-	if err != nil {
-		return nil, err
-	}
-	defer gen.Release()
-
-	devices := gen.Devices()
+func (m *Inspect) devices(generation *zone.Generation) []*ynpb.DeviceInfo {
+	devices := generation.Devices()
 	if len(devices) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	out := make([]*ynpb.DeviceInfo, len(devices))
@@ -253,7 +235,7 @@ func (m *Inspect) devices() ([]*ynpb.DeviceInfo, error) {
 		}
 	}
 
-	return out, nil
+	return out
 }
 
 // devicePipelineInfos renders the pipelines a device entry runs.
@@ -266,8 +248,4 @@ func devicePipelineInfos(pipelines []zone.DevicePipeline) []*ynpb.DevicePipeline
 		}
 	}
 	return out
-}
-
-func (m *Inspect) numaIdx(dpConfig *ffi.DPConfig) uint32 {
-	return dpConfig.NumaIdx()
 }

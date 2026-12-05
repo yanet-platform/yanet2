@@ -10,12 +10,12 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -37,35 +37,36 @@ func octetRanges(count int) []sdkfixture.Range4 {
 // builder refuses before it builds anything, that the control plane refuses
 // after the build has allocated a block, or that the dataplane's types do.
 var failedFixtureBuilds = []struct {
-	name     string
-	adjust   []func(*dataplaneut.Config)
-	options  fixtureOptions
-	wantKind error
+	name      string
+	adjust    []func(*dataplaneut.Config)
+	options   fixtureOptions
+	wantError error
 }{
 	{
-		name:    "unknown module type",
-		adjust:  []func(*dataplaneut.Config){withoutModules},
-		options: fixtureOf(sdkfixture.FixtureModePass),
+		name:      "unknown module type",
+		wantError: cpconfig.ErrUnknownType,
+		adjust:    []func(*dataplaneut.Config){withoutModules},
+		options:   fixtureOf(sdkfixture.FixtureModePass),
 	},
 	{
-		name:     "name with a NUL",
-		options:  fixtureOptions{name: "con\x00fig", counter: "hits", device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "name with a NUL",
+		options:   fixtureOptions{name: "con\x00fig", counter: "hits", device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "counter name with a NUL",
-		options:  fixtureOptions{name: "config", counter: "hits\x00x", device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "counter name with a NUL",
+		options:   fixtureOptions{name: "config", counter: "hits\x00x", device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "device name with a NUL",
-		options:  fixtureOptions{name: "config", counter: "hits", device: "port0\x00x"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "device name with a NUL",
+		options:   fixtureOptions{name: "config", counter: "hits", device: "port0\x00x"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "overlong counter name",
-		options:  fixtureOptions{name: "config", counter: strings.Repeat("c", 128), device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "overlong counter name",
+		options:   fixtureOptions{name: "config", counter: strings.Repeat("c", 128), device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
 		name: "overlong device name",
@@ -74,7 +75,7 @@ var failedFixtureBuilds = []struct {
 			counter: "hits",
 			device:  strings.Repeat("d", len(layout.CpModuleDevice{}.Name)),
 		},
-		wantKind: cerrors.InvalidArgument,
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
 		name: "range that ends before it starts",
@@ -84,7 +85,7 @@ var failedFixtureBuilds = []struct {
 			device:  "port0",
 			ranges:  []sdkfixture.Range4{{From: [4]byte{10, 0, 0, 2}, To: [4]byte{10, 0, 0, 1}}},
 		},
-		wantKind: cerrors.InvalidArgument,
+		wantError: sdkfixture.ErrInvalidArgument,
 	},
 }
 
@@ -137,21 +138,15 @@ func Test_FixtureConfig_Publish_LinksDeviceByName(t *testing.T) {
 	require.Equal(t, packetsAndBytes(1, 60), bed.counter(tap, "rx")[0])
 }
 
-// Test_FixtureConfig_Build_Failure_ReportsItsKind verifies that a refused
-// build reports the kind a service reports for the failure, and none for a
-// failure C tags with none.
-func Test_FixtureConfig_Build_Failure_ReportsItsKind(t *testing.T) {
+// Test_FixtureConfig_Build_Failure_PreservesCause verifies that a builder
+// reports which input or dataplane prerequisite it refused.
+func Test_FixtureConfig_Build_Failure_PreservesCause(t *testing.T) {
 	for _, tc := range failedFixtureBuilds {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t, tc.adjust...)
 
 			_, err := bed.buildFixture(tc.options)
-
-			if tc.wantKind == nil {
-				requireUntagged(t, err)
-				return
-			}
-			require.ErrorIs(t, kindOf(err), tc.wantKind)
+			require.ErrorIs(t, err, tc.wantError)
 		})
 	}
 }
@@ -189,7 +184,7 @@ func exhaustedBuild(t *testing.T) error {
 // Test_FixtureConfig_Build_MemoryExhausted_IsResourceExhausted verifies that a
 // build that runs out of the agent's memory is refused as resource exhausted.
 func Test_FixtureConfig_Build_MemoryExhausted_IsResourceExhausted(t *testing.T) {
-	require.ErrorIs(t, kindOf(exhaustedBuild(t)), cerrors.ResourceExhausted)
+	require.ErrorIs(t, exhaustedBuild(t), shmalloc.ErrNoMemory)
 }
 
 // Test_FixtureConfig_Build_EachAllocationRefused_ReturnsMemoryToBaseline

@@ -17,7 +17,12 @@ message CounterTag {
 
 message CountersByTagsRequest {
   repeated CounterTag tags = 1;
-  // Whole-name patterns in Rust regex syntax, any one of which may match.
+  // Whole-name glob patterns, any one of which may match; empty selects all.
+  //
+  // Uses Go path.Match syntax: *, ?, [a-z], [^a], and backslash escaping.
+  // Stars and question marks do not match slashes. Dots, braces and commas
+  // are literal. At most 64 patterns of 512 bytes each; invalid patterns
+  // fail the request, even after a catch-all.
   repeated string query = 2;
 }
 

@@ -121,6 +121,12 @@ type Config struct {
 type RoundResult struct {
 	Output [][]byte
 	Drop   [][]byte
+	// OutstandingMbufs counts pool allocations remaining after this round.
+	OutstandingMbufs uint64
+}
+
+func roundResult(reply *helperproto.Reply) *RoundResult {
+	return &RoundResult{Output: reply.Output, Drop: reply.Drop, OutstandingMbufs: reply.OutstandingMbufs}
 }
 
 var (
@@ -610,7 +616,7 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 	if err != nil {
 		return nil, err
 	}
-	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+	return roundResult(reply), nil
 }
 
 // SegmentedRound runs a round with each frame's segments kept as separate
@@ -632,7 +638,7 @@ func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte
 	if err != nil {
 		return nil, err
 	}
-	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+	return roundResult(reply), nil
 }
 
 // Stage is a device entry a stage runs: the worker it runs on, the
@@ -661,7 +667,7 @@ func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error
 	if err != nil {
 		return nil, err
 	}
-	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+	return roundResult(reply), nil
 }
 
 // Marks returns the ranges of the control-plane zone this process's

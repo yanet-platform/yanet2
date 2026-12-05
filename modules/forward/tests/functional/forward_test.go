@@ -27,6 +27,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -417,8 +418,10 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 	// A nil query returns every counter the module registers, including the
 	// generic rx/tx/drop/pending_*/hist_* counters from cp_module_init. None
 	// of those are empty either.
-	registered := h.SharedMemory().DPConfig(0).ModuleCounters(
-		path.Device, path.Pipeline, path.Function, path.Chain, path.ModuleType, path.ModuleName, nil,
+	registered := h.ModuleCounters(
+		t,
+		path,
+		nil,
 	)
 	require.NotEmpty(t, registered)
 	for _, counter := range registered {
@@ -542,8 +545,17 @@ func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 
 	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
 
-	registered := h.SharedMemory().DPConfig(0).ModuleCounters(
-		"port0", "test", "test", "test_chain", "forward", "test", nil,
+	registered := h.ModuleCounters(
+		t,
+		dataplaneut.CounterPath{
+			Device:     "port0",
+			Pipeline:   "test",
+			Function:   "test",
+			Chain:      "test_chain",
+			ModuleType: "forward",
+			ModuleName: "test",
+		},
+		nil,
 	)
 
 	names := make([]string, 0, len(registered))
@@ -616,7 +628,14 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
 
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port1"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port1"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(t, []uint64{0, 0}, deviceCounters["input_recirc_drop"])
 	require.Equal(t, []uint64{0, 0}, deviceCounters["output_recirc_drop"])
@@ -646,7 +665,14 @@ func Test_Forward_ModeInSelfTargetStopsAtTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(
 		t,
@@ -726,10 +752,24 @@ func Test_Forward_ModeInCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	port1Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port1"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port1"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(t, []uint64{0, 0}, port0Counters["input_recirc_drop"])
 	require.Equal(t, []uint64{0, 0}, port0Counters["output_recirc_drop"])
@@ -816,10 +856,24 @@ func Test_Forward_MixedModeLoopSharesTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	port1Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port1"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port1"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(t, []uint64{0, 0}, port0Counters["output_recirc_drop"])
 	require.Equal(t, []uint64{0, 0}, port0Counters["input_recirc_drop"])
@@ -880,7 +934,14 @@ func Test_Forward_ModeOutSelfTargetStopsAtTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(
 		t,
@@ -958,10 +1019,24 @@ func Test_Forward_ModeOutCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	port1Counters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port1"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port1"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(t, []uint64{0, 0}, port0Counters["output_recirc_drop"])
 	require.Equal(
@@ -1446,7 +1521,14 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 	require.Len(t, result.Drop, 1, "the packet must drop at the output entry terminal")
 
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("sink"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "sink"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(
 		t,

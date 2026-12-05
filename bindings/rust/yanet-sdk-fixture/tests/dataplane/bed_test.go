@@ -11,12 +11,9 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -140,12 +137,6 @@ func moduleHandle(module *layout.CpModule, err error, free func(*layout.CpModule
 		return nil, err
 	}
 	return &moduleConfig{entity: module, free: free}, nil
-}
-
-// kindOf tags a refusal of the native control plane, the fixture builders'
-// own included, with the kind a service reports for it.
-func kindOf(err error) error {
-	return crud.NativeError(err, sdkfixture.ErrInvalidArgument, classify.ErrInvalidRule)
 }
 
 // fixtureOptions describes a fixture configuration.
@@ -565,24 +556,6 @@ func withWorkers(workers uint64) func(*dataplaneut.Config) {
 // withoutModules starts a bed's harness with no module loaded.
 func withoutModules(config *dataplaneut.Config) {
 	config.Modules = nil
-}
-
-// requireUntagged asserts that the error carries none of the kinds a service
-// reports.
-func requireUntagged(t *testing.T, err error) {
-	t.Helper()
-
-	require.Error(t, err)
-	tagged := kindOf(err)
-	for _, kind := range []error{
-		cerrors.NotFound,
-		cerrors.FailedPrecondition,
-		cerrors.Busy,
-		cerrors.InvalidArgument,
-		cerrors.ResourceExhausted,
-	} {
-		require.NotErrorIs(t, tagged, kind)
-	}
 }
 
 // allocations returns how many blocks the allocator has handed out.

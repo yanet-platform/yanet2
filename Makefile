@@ -314,7 +314,10 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 
 # Include suites containing only test files in native test runs.
 NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
+	./tests/counters/... \
 	./modules/decap/tests/functional/... \
+	./modules/blackhole/tests/functional/... \
+	./modules/dscp/tests/functional/... \
 	./devices/vxlan/tests/functional/...
 
 # Builds native packages and compiles their test suites without cgo.

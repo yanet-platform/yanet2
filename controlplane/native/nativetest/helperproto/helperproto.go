@@ -153,6 +153,8 @@ type Reply struct {
 	// dropped.
 	Output [][]byte
 	Drop   [][]byte
+	// OutstandingMbufs counts pool allocations remaining after result disposal.
+	OutstandingMbufs uint64
 	// Calls are the prepare probe's recorded calls.
 	Calls []PrepareCall
 }

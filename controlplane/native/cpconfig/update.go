@@ -18,25 +18,39 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
+// A refusal preserves the specific diagnostic and its publication error category.
+type refusal struct {
+	message string
+	cause   error
+}
+
+func (m *refusal) Error() string { return m.message }
+func (m *refusal) Unwrap() error { return m.cause }
+
 var (
+	// ErrInvalidInput marks a request no configuration can satisfy.
+	ErrInvalidInput = errors.New("invalid configuration input")
+	// ErrPrecondition marks an unmet publication requirement, including
+	// the requirement that a mutation name each configuration only once.
+	ErrPrecondition = errors.New("configuration precondition failed")
 	// ErrSupersededOwner marks a configuration whose agent a later attach
 	// of the same name superseded; C refuses it as a failed precondition.
-	ErrSupersededOwner = errors.New("owned by a superseded agent")
+	ErrSupersededOwner error = &refusal{"owned by a superseded agent", ErrPrecondition}
 	// ErrRepeated marks an update or a delete that names one configuration
 	// twice; C refuses it as a failed precondition.
-	ErrRepeated = errors.New("appears more than once")
+	ErrRepeated error = &refusal{"appears more than once", ErrPrecondition}
 	// ErrMissingObject marks a module linking an object the generation
 	// does not publish; C refuses it as a failed precondition.
-	ErrMissingObject = errors.New("linked object not found")
+	ErrMissingObject error = &refusal{"linked object not found", ErrPrecondition}
 	// ErrMissingModule marks a chain running a module the generation does
 	// not publish; C refuses it as a failed precondition.
-	ErrMissingModule = errors.New("chained module not found")
+	ErrMissingModule error = &refusal{"chained module not found", ErrPrecondition}
 	// ErrMissingFunction marks a pipeline running a function the
 	// generation does not publish; C refuses it as a failed precondition.
-	ErrMissingFunction = errors.New("pipeline function not found")
+	ErrMissingFunction error = &refusal{"pipeline function not found", ErrPrecondition}
 	// ErrMissingPipeline marks a device entry running a pipeline the
 	// generation does not publish; C refuses it as a failed precondition.
-	ErrMissingPipeline = errors.New("device pipeline not found")
+	ErrMissingPipeline error = &refusal{"device pipeline not found", ErrPrecondition}
 	// ErrNeedsDelivery marks an update to a dataplane that runs worker
 	// rounds on request made without a delivery.
 	ErrNeedsDelivery = errors.New("update needs a delivery")
@@ -49,10 +63,10 @@ var (
 	// ErrInvalidWeight marks a device pipeline or a function chain
 	// weighing past the bound, alone or summed with the others of its
 	// entry or function; C refuses it without a kind.
-	ErrInvalidWeight = errors.New("invalid weight")
+	ErrInvalidWeight error = &refusal{"invalid weight", ErrInvalidInput}
 	// ErrTopologyDevice marks a delete of a device a topology port
 	// names; C refuses it as a failed precondition.
-	ErrTopologyDevice = errors.New("predefined topology device")
+	ErrTopologyDevice error = &refusal{"predefined topology device", ErrPrecondition}
 	// ErrUnknownType marks a configuration of a module, object or device
 	// type the dataplane did not load; C refuses it without a kind.
 	ErrUnknownType = errors.New("unknown type")

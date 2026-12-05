@@ -21,9 +21,6 @@ cgo_packages += {
     'libraries': [lib_errors],
   },
   'bindings/go/filter': {},
-  'common/go/logging/clog': {
-    'libraries': [lib_logging],
-  },
   'controlplane/ffi': {
     'libraries': [lib_agent_cp, lib_agent_counters],
   },
@@ -74,5 +71,4 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'tests/counters': {},
 }

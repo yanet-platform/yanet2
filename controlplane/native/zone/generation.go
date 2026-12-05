@@ -20,7 +20,8 @@ type Generation struct {
 	Gen *layout.CpConfigGen
 	// cp is the control-plane zone of the instance the generation was
 	// pinned in.
-	cp *layout.CpConfig
+	cp                *layout.CpConfig
+	counterSelections *counterSelectionCache
 }
 
 // Pin returns the generation the instance publishes now, with a reference
@@ -43,7 +44,7 @@ func (m *Instance) Pin() (*Generation, error) {
 		return nil, fmt.Errorf("instance %d: published generation lies outside the instance", m.Index)
 	}
 	atomic.AddUint64(&gen.Refcnt, 1)
-	return &Generation{Gen: gen, cp: m.Cp}, nil
+	return &Generation{Gen: gen, cp: m.Cp, counterSelections: &m.counterSelections}, nil
 }
 
 // Release drops the reference Pin took, as cp_config_gen_release does; a
