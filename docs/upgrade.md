@@ -911,5 +911,8 @@ version does not change. A control plane and a dataplane of different builds
 therefore attach to one shared memory and read one value in different units.
 Update both and restart them together: a new control plane with an old
 dataplane makes every timeout 1000 times longer, an old control plane with a
-new dataplane makes every timeout 1000 times shorter. On rollback, restore
-the values in seconds.
+new dataplane makes every timeout 1000 times shorter. Do not reuse L3B state
+that a different version published. Apply converted values only to the
+service being upgraded; the
+[v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents)
+states both conditions. On rollback, restore the values in seconds.
