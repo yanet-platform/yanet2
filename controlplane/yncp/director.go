@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"go.uber.org/zap"
@@ -13,7 +14,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xbackoff"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/bundle"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
@@ -57,9 +57,6 @@ func WithAtomicLogLevel(level *zap.AtomicLevel) DirectorOption {
 
 // WithLogLevelObserver registers a function called with the new level every
 // time the logging RPC changes it, alongside the atomic Go level.
-//
-// This is how the director drives lib/logging's C gate from a runtime
-// level change without this package depending on cgo itself.
 func WithLogLevelObserver(observer func(zapcore.Level)) DirectorOption {
 	return func(o *options) {
 		o.LogLevelObserver = observer
@@ -73,7 +70,7 @@ func WithLogLevelObserver(observer func(zapcore.Level)) DirectorOption {
 // services and run them.
 type Director struct {
 	cfg     *Config
-	shm     *ffi.SharedMemory
+	shm     *zone.Storage
 	gateway *gateway.Gateway
 	log     *zap.Logger
 }
@@ -96,40 +93,31 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 	)
 	waitCtx, cancel := context.WithTimeout(context.Background(), dataplaneReadyTimeout)
 	defer cancel()
-	var shm *ffi.SharedMemory
-	// storage is the native view of the mapping; it borrows the mapping,
-	// so it needs no release of its own.
 	var storage *zone.Storage
 	var storageErr error
 
-	// The deferred release below covers every failure return from here to
-	// the final success, so a failure path added later does not need its
-	// own copy. shm stays nil if no attach ever succeeded.
-	releaseShm := true
+	// Every constructor failure releases the mapping; success transfers
+	// ownership to the director until its services have closed.
+	releaseStorage := true
 	defer func() {
-		if releaseShm && shm != nil {
-			if err := shm.Detach(); err != nil {
-				log.Warn("failed to detach shared memory", zap.Error(err))
+		if releaseStorage && storage != nil {
+			if err := storage.Close(); err != nil {
+				log.Warn("failed to close shared memory", zap.Error(err))
 			}
 		}
 	}()
 
-	bo := xbackoff.New(100*time.Millisecond, xbackoff.WithMax(2*time.Second))
-	if err := bo.RunContext(waitCtx, func() error {
-		if shm == nil {
-			attached, err := ffi.AttachSharedMemory(cfg.MemoryPath)
-			if err != nil {
-				return fmt.Errorf("failed to attach to shared memory %q: %w", cfg.MemoryPath, err)
-			}
-			shm = attached
-		}
-		if !shm.DataplaneReady(cfg.Gateway.InstanceID.Unwrap()) {
-			return errors.New("dataplane shared memory not ready")
-		}
-		// The native view needs every instance ready, as the natively
-		// attached modules do; any other refusal of the storage is final.
-		storage, storageErr = shm.Storage()
-		if errors.Is(storageErr, zone.ErrNotReady) {
+	retry := xbackoff.New(
+		100*time.Millisecond,
+		xbackoff.WithMax(2*time.Second),
+		xbackoff.WithOnRetry(func(_ int, _ time.Duration, err error) {
+			log.Debug("waiting for dataplane instances", zap.Error(err))
+		}),
+	)
+	if err := retry.RunContext(waitCtx, func() error {
+		storage, storageErr = zone.Attach(cfg.MemoryPath)
+		_, pathError := errors.AsType[*os.PathError](storageErr)
+		if pathError || errors.Is(storageErr, zone.ErrNotReady) {
 			return storageErr
 		}
 		return nil
@@ -216,11 +204,11 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 		return nil, err
 	}
 
-	releaseShm = false
+	releaseStorage = false
 
 	return &Director{
 		cfg:     cfg,
-		shm:     shm,
+		shm:     storage,
 		gateway: gw,
 		log:     log,
 	}, nil
@@ -228,7 +216,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 
 // Close closes the YANET controlplane director.
 func (m *Director) Close() error {
-	return errors.Join(m.gateway.Close(), m.shm.Detach())
+	return errors.Join(m.gateway.Close(), m.shm.Close())
 }
 
 // Run runs the YANET controlplane director.

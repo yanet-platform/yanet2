@@ -30,6 +30,7 @@ if yanet_go_binaries
       command: [
           go,
           'build',
+          '-tags=netgo',
       ] + (b_sanitize.contains('address') ? ['-asan'] : []) + [
           '-ldflags=' + controlplane_ld_flags,
           '-buildvcs=false',

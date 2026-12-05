@@ -211,6 +211,7 @@ func Test_Storage_Attach(t *testing.T) {
 		message string
 	}{
 		{"whole storage", len(data), ""},
+		{"empty file before sizing", 0, "is empty"},
 		{"truncated inside the dataplane zone", int(unsafe.Sizeof(layout.DpConfig{})) - 1, "cannot hold a dataplane zone"},
 		{"truncated before the control-plane zone", int(unsafe.Sizeof(layout.DpConfig{})), "control-plane zone outside the storage"},
 	}
@@ -221,6 +222,9 @@ func Test_Storage_Attach(t *testing.T) {
 			storage, err := zone.Attach(path)
 			if tc.message != "" {
 				require.ErrorContains(t, err, tc.message)
+				if tc.size == 0 {
+					require.ErrorIs(t, err, zone.ErrNotReady)
+				}
 				return
 			}
 			require.NoError(t, err)

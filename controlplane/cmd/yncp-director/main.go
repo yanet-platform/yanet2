@@ -12,7 +12,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/debugserver"
 	"github.com/yanet-platform/yanet2/common/go/logging"
-	"github.com/yanet-platform/yanet2/common/go/logging/clog"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xcmd"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
@@ -69,9 +68,6 @@ func run(cmd Cmd) error {
 	}
 	defer log.Sync()
 
-	clog.Attach(log)
-	clog.SetLevel(atomicLevel.Level())
-
 	bootstrappedAuthority, err := l3b.BootstrapGuestAuthority()
 	if err != nil {
 		return fmt.Errorf("failed to attach l3b guest authority: %w", err)
@@ -84,7 +80,6 @@ func run(cmd Cmd) error {
 	director, err := yncp.NewDirector(cfg,
 		yncp.WithLog(log),
 		yncp.WithAtomicLogLevel(&atomicLevel),
-		yncp.WithLogLevelObserver(clog.SetLevel),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create director: %w", err)
