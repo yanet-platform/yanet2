@@ -282,6 +282,35 @@ func Test_Validate_CreateVirtualServiceRequest_PermitAndSlots(t *testing.T) {
 	}
 }
 
+// Test_Validate_CreateVirtualServiceRequest_RoundedCeiling verifies that an
+// explicit capacity fits after rounding and that default resolution stays deferred.
+func Test_Validate_CreateVirtualServiceRequest_RoundedCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial uint32
+		ceiling uint32
+		want    string
+	}{
+		{name: "profile default", initial: 0, ceiling: 16},
+		{name: "fits after rounding", initial: 17, ceiling: 32},
+		{name: "above ceiling", initial: 17, ceiling: 16, want: "rounded initial_session_slots exceeds max_session_slots"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := &l3bpb.CreateVirtualServiceRequest{
+				Vs:                  validVirtualService(),
+				Permit:              []byte("permit"),
+				InitialSessionSlots: new(tc.initial),
+			}
+			request.Vs.MaxSessionSlots = new(tc.ceiling)
+			if tc.want != "" {
+				require.ErrorContains(t, request.Validate(), tc.want)
+			} else {
+				require.NoError(t, request.Validate())
+			}
+		})
+	}
+}
+
 // Test_Validate_UpdateVirtualServiceRequest_CapacityRestated verifies that an
 // update without the capacity is refused, because an update never resizes.
 func Test_Validate_UpdateVirtualServiceRequest_CapacityRestated(t *testing.T) {
@@ -587,7 +616,7 @@ func Test_Validate_NameDomain(t *testing.T) {
 			want: "must match",
 		},
 		{
-			name: "80 bytes is above the domain",
+			name: "80 bytes exceeds current name storage",
 			vs:   string(makeName(80)),
 			want: "must be at most 79 bytes",
 		},
@@ -608,8 +637,9 @@ func Test_Validate_NameDomain(t *testing.T) {
 	}
 }
 
-// Test_Validate_RPCNameBoundary verifies F01 at each RPC name field in §12.1.
-func Test_Validate_RPCNameBoundary(t *testing.T) {
+// Test_Validate_RPCNameStorageLimit verifies that each RPC rejects names that
+// the current registry cannot store without truncation.
+func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	identity := []byte("id")
 	real := &l3bpb.RealRef{
 		Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,

@@ -5,12 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 )
 
-// maxNameLength is the upper bound of the v2 F01 name domain: 1..79 ASCII bytes.
+// maxNameLength matches the current native registry's name storage.
 const maxNameLength = 79
 
 // maxIdentityLength bounds tokens, incarnations, policy bytes and other
@@ -48,12 +49,12 @@ func validateUnknown(field string, message proto.Message) error {
 	return nil
 }
 
-// ValidateObjectName checks the v2 F01 domain for a direct authority call.
+// ValidateObjectName checks a name before a direct call to the authority.
 func ValidateObjectName(name string) error {
 	return validateName("name", name)
 }
 
-// validateName checks an object name against the F01 domain.
+// validateName checks the name grammar and the current storage limit.
 func validateName(field, name string) error {
 	if name == "" {
 		return errors.New(field + " is required")
@@ -435,6 +436,9 @@ func (m *SessionTimeouts) Validate() error {
 }
 
 // Validate checks the virtual service writable block.
+//
+// Source fields are checked for shape. Before publication the caller must
+// validate the generated sources for each configured outer address family.
 func (m *VirtualService) Validate() error {
 	if err := validateUnknown("vs", m); err != nil {
 		return err
@@ -766,11 +770,19 @@ func (m *CreateVirtualServiceRequest) Validate() error {
 		return err
 	}
 	if m.InitialSessionSlots != nil {
+		initial := m.GetInitialSessionSlots()
 		if err := validateCreateSessionSlots(
 			"initial_session_slots",
-			m.GetInitialSessionSlots(),
+			initial,
 		); err != nil {
 			return err
+		}
+		// A zero initial size is resolved by the publisher using its profile.
+		if ceiling := m.GetVs().GetMaxSessionSlots(); initial != 0 && ceiling != 0 {
+			rounded := max(uint32(16), uint32(1)<<bits.Len32(initial-1))
+			if rounded > ceiling {
+				return errors.New("rounded initial_session_slots exceeds max_session_slots")
+			}
 		}
 	}
 	return nil
