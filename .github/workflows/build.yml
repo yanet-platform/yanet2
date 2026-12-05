@@ -314,6 +314,7 @@ jobs:
       FUNCTIONAL_BINARIES: |
         build/dataplane/yanet-dataplane
         build/controlplane/yanet-controlplane
+        build/controlplane/l3b-supervisor
         build/operators/route/yanet-route-operator
         build/operators/generic/yanet-generic-operator
         build/operators/pipeline/yanet-pipeline-operator
@@ -631,7 +632,7 @@ jobs:
           path: target/release
 
       - name: Restore executable bits
-        run: chmod +x build/dataplane/yanet-dataplane build/controlplane/yanet-controlplane build/operators/*/yanet-* target/release/yanet-cli*
+        run: chmod +x build/dataplane/yanet-dataplane build/controlplane/yanet-controlplane build/controlplane/l3b-supervisor build/operators/*/yanet-* target/release/yanet-cli*
 
       - name: Prepare test environment
         working-directory: tests/functional
