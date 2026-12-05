@@ -36,8 +36,8 @@
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 
-#include "config.h"
 #include "../api/unconditional.h"
+#include "config.h"
 
 // The dispatcher scratch is one fixed frame per classifier: batches
 // are processed in chunks of ACL_CLASSIFY_MAX_BATCH packets, and the
@@ -372,7 +372,8 @@ acl_classify_l2(
 	// The device attribute is one class for the whole context, so the
 	// l2 projection - the device classes alone through the decoder -
 	// resolves to one rule index for every packet of the batch.
-	uint32_t result = acl_match_l2_rule(&cls->dev_attr,module_device_id,rule_map);
+	uint32_t result =
+		acl_match_l2_rule(&cls->dev_attr, module_device_id, rule_map);
 
 	for (uint32_t idx = 0; idx < packet_count; ++idx) {
 		results[idx] = result;
