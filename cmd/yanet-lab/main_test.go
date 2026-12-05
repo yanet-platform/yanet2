@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,6 +34,8 @@ type recordingManifestRuntime struct {
 	lab.ManifestRuntime
 	captureTimeout time.Duration
 	captureCalls   int
+	commandCalls   int
+	commandTimeout time.Duration
 }
 
 func (m *recordingManifestRuntime) SendPacketAndCaptureAllUnfiltered(
@@ -44,6 +47,12 @@ func (m *recordingManifestRuntime) SendPacketAndCaptureAllUnfiltered(
 	m.captureCalls++
 	m.captureTimeout = timeout
 	return nil, nil
+}
+
+func (m *recordingManifestRuntime) ExecuteCommandWithTimeout(_ string, timeout time.Duration) (string, error) {
+	m.commandCalls++
+	m.commandTimeout = timeout
+	return "", nil
 }
 
 func TestValidSessionName(t *testing.T) {
@@ -2816,4 +2825,20 @@ func Test_ApplicationRun_JSONManifestEmitsOnlyFinalResult(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Test_DeadlineManifestRuntime_CommandsShareBudget verifies that cancellation
+// between steps prevents the next command from receiving a fresh deadline.
+func Test_DeadlineManifestRuntime_CommandsShareBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recording := &recordingManifestRuntime{}
+		runtime := &deadlineManifestRuntime{ManifestRuntime: recording, deadline: time.Now().Add(time.Second)}
+		_, err := runtime.ExecuteCommandWithTimeout("first", time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, time.Second, recording.commandTimeout)
+		time.Sleep(time.Second)
+		_, err = runtime.ExecuteCommands("second", "third")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, recording.commandCalls)
+	})
 }

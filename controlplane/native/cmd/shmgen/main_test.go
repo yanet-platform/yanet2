@@ -490,12 +490,14 @@ func Test_Shmgen_FailsOnNameCollisions(t *testing.T) {
 	cases := []struct {
 		name string
 		root string
-		want string
+		want error
 	}{
-		{"accessor and field", "fixture_accessor", "struct FixtureAccessor: the accessor of a flexible array takes the field name Items"},
-		{"constant and view", "fixture_named", "enumerator constants take view names: FixtureNode"},
-		{"two enumerators", "fixture_twinned", "enum fixture_twins: enumerator fixture_twin: constant FixtureTwin is taken"},
-		{"distinct enum tags", "fixture_tag_collision", "enum FixtureTag: definitions disagree"},
+		{"accessor and field", "fixture_accessor", errNameTaken},
+		{"constant and view", "fixture_named", errNameTaken},
+		{"two enumerators", "fixture_twinned", errNameTaken},
+		// Two enumerations of one Go name meet in the frontend, which sees
+		// them as one enumeration defined two ways.
+		{"distinct enum tags", "fixture_tag_collision", errDefinitionsDisagree},
 	}
 	binary := buildFixtureWithFlags(t, []string{"-std=c2x"}, "collisions.c")
 	for _, tc := range cases {
@@ -503,7 +505,7 @@ func Test_Shmgen_FailsOnNameCollisions(t *testing.T) {
 			options := fixtureOptions(t, binary)
 
 			err := run(options, []string{tc.root})
-			require.ErrorContains(t, err, tc.want)
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }
@@ -581,7 +583,7 @@ func Test_Shmgen_ChecksForwardEnumSignedness(t *testing.T) {
 			if tc.known {
 				signs[forward] = false
 			}
-			m := generator{enums: map[string][]*dwarf.EnumType{"state": {forward, complete}}, signedEnums: signs}
+			m := cFrontend{enums: map[string][]*dwarf.EnumType{"state": {forward, complete}}, signedEnums: signs}
 
 			got, err := m.enumDefinition("state")
 			if tc.known {
@@ -614,7 +616,7 @@ func Test_Shmgen_UsesRecordedEnumSignedness(t *testing.T) {
 			explicit := *legacy
 			entries := []*dwarf.EnumType{legacy, &explicit}
 			for range 2 {
-				m := generator{signedEnums: map[*dwarf.EnumType]bool{&explicit: tc.signed}}
+				m := cFrontend{signedEnums: map[*dwarf.EnumType]bool{&explicit: tc.signed}}
 				_, err := m.reconcileEnums("", entries)
 				require.NoError(t, err)
 				require.Equal(t, tc.signed, m.enumSigned(legacy))
@@ -684,9 +686,9 @@ func externalOptions(t *testing.T, binary string, externs ...string) options {
 	options := fixtureOptions(t, binary)
 	options.PackageName = "holder"
 	options.ImportPath = "example.com/holder"
-	options.Externs = map[string]string{}
+	options.Externs = map[string]externView{}
 	for _, name := range externs {
-		options.Externs[name] = "example.com/shared/layout"
+		options.Externs[name] = externView{Package: "example.com/shared/layout"}
 	}
 	return options
 }
@@ -770,7 +772,7 @@ func Test_Shmgen_ExternalViewsBuild(t *testing.T) {
 	require.NoError(t, run(shared, []string{"fixture_header"}))
 	holder := externalOptions(t, binary, "fixture_header")
 	holder.ImportPath = module + "holder"
-	holder.Externs["fixture_header"] = module + "layout"
+	holder.Externs["fixture_header"] = externView{Package: module + "layout"}
 	require.NoError(t, run(holder, []string{"fixture_holder"}))
 
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
@@ -867,21 +869,28 @@ func Test_Shmgen_ParsesExternFlag(t *testing.T) {
 	cases := []struct {
 		name   string
 		values []string
-		want   map[string]string
+		want   map[string]externView
 		err    error
 	}{
-		{"two packages", []string{"example.com/a:one,two", "example.com/b:three"}, map[string]string{
-			"one": "example.com/a", "two": "example.com/a", "three": "example.com/b",
+		{"two packages", []string{"example.com/a:one,two", "example.com/b:three"}, map[string]externView{
+			"one":   {Package: "example.com/a"},
+			"two":   {Package: "example.com/a"},
+			"three": {Package: "example.com/b"},
+		}, nil},
+		{"go names and generic arguments", []string{"example.com/a:pkg::Pair<pkg::A, pkg::B>=Pair,pkg::One=One"}, map[string]externView{
+			"pkg::Pair<pkg::A, pkg::B>": {Package: "example.com/a", Name: "Pair"},
+			"pkg::One":                  {Package: "example.com/a", Name: "One"},
 		}, nil},
 		{"no separator", []string{"example.com/a"}, nil, errExternalPackage},
 		{"no structures", []string{"example.com/a:"}, nil, errExternalPackage},
 		{"no package", []string{":one"}, nil, errExternalPackage},
 		{"empty structure", []string{"example.com/a:one,,two"}, nil, errExternalPackage},
 		{"structure named twice", []string{"example.com/a:one", "example.com/b:one"}, nil, errExternalPackage},
+		{"unexported go name", []string{"example.com/a:pkg::One=one"}, nil, errExternalPackage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			externs := map[string]string{}
+			externs := map[string]externView{}
 			var err error
 			for _, value := range tc.values {
 				if err = addExterns(externs, value); err != nil {
@@ -894,6 +903,71 @@ func Test_Shmgen_ParsesExternFlag(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, externs)
+		})
+	}
+}
+
+// Test_Shmgen_QualifiedTypedefs verifies that qualified fields retain their
+// typedef views and enum constants.
+func Test_Shmgen_QualifiedTypedefs(t *testing.T) {
+	options := fixtureOptions(t, buildFixture(t, "qualified.c"))
+	require.NoError(t, run(options, []string{"qualified_root"}))
+	source, err := os.ReadFile(options.Output)
+	require.NoError(t, err)
+	for _, pattern := range []string{
+		`\bChoice\s+Color\b`, `\bStatus\s+Color\b`, `\bData\s+Item\b`,
+		`\bNestedChoice\s+Color\b`, `\bNestedData\s+Item\b`,
+		`\bColorRed\s+Color\s*=\s*1\b`, `\bColorBlue\s+Color\s*=\s*2\b`,
+	} {
+		require.Regexp(t, pattern, string(source))
+	}
+}
+
+// Test_Shmgen_ReconcilesTypedefSources verifies that equal storage does not
+// hide disagreement between anonymous typedef declarations.
+func Test_Shmgen_ReconcilesTypedefSources(t *testing.T) {
+	for _, qualifier := range []string{"", "const", "volatile", "_Atomic"} {
+		t.Run("qualifier="+qualifier, func(t *testing.T) {
+			binary := buildFixtureWithFlags(t, []string{"-DFIELD_QUALIFIER=" + qualifier}, "typedef_first.c", "typedef_second.c")
+			options := fixtureOptions(t, binary)
+			err := run(options, []string{"first", "second"})
+			if qualifier == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "struct Item: definitions disagree")
+				require.NoFileExists(t, options.Output)
+			}
+		})
+	}
+}
+
+// Test_Shmgen_AnonymousMembers verifies that each unnamed type a member
+// holds gets a view named after the member's field, as the field is named
+// in its structure's view, so two members never share one view.
+func Test_Shmgen_AnonymousMembers(t *testing.T) {
+	binary := buildFixture(t, "view.c")
+	cases := []struct {
+		name     string
+		root     string
+		patterns []string
+	}{
+		{"unnamed union", "fixture_anonymous_union", []string{`Anonymous8\s+FixtureAnonymousUnionAnonymous8\n`}},
+		{"members of one go name", "fixture_alike_members", []string{
+			`AB\s+FixtureAlikeMembersAB\n`,
+			`AB2\s+FixtureAlikeMembersAB2\n`,
+			`type FixtureAlikeMembersAB struct {\n\s+X\s+uint32\n`,
+			`type FixtureAlikeMembersAB2 struct {\n\s+Y\s+uint64\n`,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := fixtureOptions(t, binary)
+			require.NoError(t, run(options, []string{tc.root}))
+			source, err := os.ReadFile(options.Output)
+			require.NoError(t, err)
+			for _, pattern := range tc.patterns {
+				require.Regexp(t, pattern, string(source))
+			}
 		})
 	}
 }

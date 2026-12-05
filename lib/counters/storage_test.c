@@ -1,4 +1,5 @@
-// verifies that exhausted counter arenas fail without corrupting cleanup.
+// verifies that exhausted counter arenas fail without corrupting cleanup, and
+// that a storage of a registry whose counters all left takes no value pages.
 //
 // Poisoned single-block and zeroed multi-block sweeps reach both unsafe paths.
 
@@ -208,6 +209,82 @@ run_oom_sweep(
 	return TEST_SUCCESS;
 }
 
+// A storage of a registry whose counters all left takes no value pages,
+// neither its predecessor's nor new ones, and the predecessor keeps its own.
+static int
+run_emptied_registry_takes_no_pages(void) {
+	struct registry_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		registry_fixture_init(&fixture, SINGLE_BLOCK_COUNTER_COUNT),
+		"failed to initialize registry fixture"
+	);
+	size_t initial_free_size =
+		block_allocator_free_size(&fixture.allocator);
+	struct counter_storage *counted = counter_storage_spawn(
+		&fixture.memory_context, NULL, &fixture.registry
+	);
+	TEST_ASSERT_NOT_NULL(counted, "failed to spawn the counted storage");
+
+	// A linked registry carries a name it does not register for one link,
+	// so the second link leaves no counters.
+	yanet_error *err = NULL;
+	struct counter_registry aged;
+	struct counter_registry emptied;
+	TEST_ASSERT_SUCCESS(
+		counter_registry_init(&aged, &fixture.memory_context),
+		"failed to initialize the aged registry"
+	);
+	TEST_ASSERT_SUCCESS(
+		counter_registry_link(&aged, &fixture.registry, &err),
+		"failed to link the aged registry"
+	);
+	TEST_ASSERT_SUCCESS(
+		counter_registry_init(&emptied, &fixture.memory_context),
+		"failed to initialize the emptied registry"
+	);
+	TEST_ASSERT_SUCCESS(
+		counter_registry_link(&emptied, &aged, &err),
+		"failed to link the emptied registry"
+	);
+	TEST_ASSERT_EQUAL(emptied.count, 0, "the counters must have left");
+	TEST_ASSERT(
+		emptied.counts[COUNTER_MAX_SIZE_EXP] > 0,
+		"the emptied registry must keep its slot watermark"
+	);
+
+	struct counter_storage *storage = counter_storage_spawn(
+		&fixture.memory_context, counted, &emptied
+	);
+	TEST_ASSERT_NOT_NULL(storage, "failed to spawn the emptied storage");
+
+	for (uint64_t pool_idx = 0; pool_idx < COUNTER_POOL_SIZE; ++pool_idx) {
+		TEST_ASSERT_EQUAL(
+			storage->pools[pool_idx].block_count,
+			0,
+			"the emptied storage must take no pages of pool %lu",
+			(unsigned long)pool_idx
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		counted->pools[COUNTER_MAX_SIZE_EXP].block_count,
+		EXPECTED_SINGLE_BLOCK_COUNT,
+		"the counted storage must keep its pages"
+	);
+
+	counter_storage_free(storage);
+	counter_storage_free(counted);
+	counter_registry_fini(&emptied);
+	counter_registry_fini(&aged);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&fixture.allocator),
+		initial_free_size,
+		"the storages and registries must return their memory"
+	);
+	yanet_error_free(err);
+	registry_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
 // Isolates one sweep so a crash is reported as a test failure.
 static int
 run_oom_scenario(
@@ -249,8 +326,10 @@ main(void) {
 		ZEROED_ARENA_FILL,
 		EXPECTED_MULTI_BLOCK_COUNT
 	);
+	int emptied_registry_result = run_emptied_registry_takes_no_pages();
 	if (poisoned_single_block_result != TEST_SUCCESS ||
-	    zeroed_multi_block_result != TEST_SUCCESS) {
+	    zeroed_multi_block_result != TEST_SUCCESS ||
+	    emptied_registry_result != TEST_SUCCESS) {
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;

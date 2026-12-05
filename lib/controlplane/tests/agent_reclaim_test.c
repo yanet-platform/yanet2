@@ -26,9 +26,9 @@
 
 #include "common/memory_address.h"
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
@@ -58,17 +58,11 @@ publish_plain_device(
 	const char *name,
 	yanet_error **err
 ) {
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new(name, 0, 0, err);
-	if (cfg == NULL) {
-		LOG(ERROR,
-		    "device config new failed: %s",
-		    *err ? yanet_error_message(*err) : "?");
-		return NULL;
-	}
-
-	struct cp_device *dev = cp_device_plain_new(state->agent, cfg, err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = name,
+	};
+	struct cp_device *dev = bare_device_new(state->agent, &config, err);
 	if (dev == NULL) {
 		LOG(ERROR,
 		    "device new failed: %s",
@@ -199,7 +193,7 @@ run_deferred_destroy_reclaims_test(struct yanet_shm *shm) {
 
 	yanet_error *err = NULL;
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(stranded_dev, &err),
+		bare_device_free(stranded_dev, &err),
 		"freeing the stranded agent's device failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
@@ -260,15 +254,11 @@ run_destroy_gate_sweeps_test(struct yanet_shm *shm) {
 	TEST_ASSERT_NOT_NULL(agent_b, "failed to strand the superseded agent");
 
 	yanet_error *err = NULL;
-	struct cp_device_plain_config *cfg =
-		cp_device_plain_config_new("gate-dev", 0, 0, &err);
-	TEST_ASSERT_NOT_NULL(
-		cfg,
-		"unpublished device config new failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-	struct cp_device *dev_b = cp_device_plain_new(agent_b, cfg, &err);
-	cp_device_plain_config_free(cfg);
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = "gate-dev",
+	};
+	struct cp_device *dev_b = bare_device_new(agent_b, &config, &err);
 	TEST_ASSERT_NOT_NULL(
 		dev_b,
 		"unpublished device new failed: %s",
@@ -276,7 +266,7 @@ run_destroy_gate_sweeps_test(struct yanet_shm *shm) {
 	);
 
 	TEST_ASSERT_SUCCESS(
-		cp_device_plain_free(dev_b, &err),
+		bare_device_free(dev_b, &err),
 		"freeing the never-published device failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);

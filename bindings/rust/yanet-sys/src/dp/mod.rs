@@ -36,7 +36,7 @@
 //!   and the dataplane calls a module's handlers only with contexts of that
 //!   module, whose configuration the control plane built with the body type the
 //!   module declares. An object type is registered under its type name, and the
-//!   plugin exporting it, the layout description its objects are built to and
+//!   plugin exporting it, the layout target its Go views are generated from and
 //!   every module linking one use the one Rust type of that name, so the object
 //!   a link resolves to holds the body and prepared value that type declares.
 //! - **counters**: C builds a module context with one runtime counter storage
@@ -44,17 +44,31 @@
 //!   the registry's index, and an object context with the counter storage it
 //!   spawns from the object's registry; it builds no context it cannot give
 //!   them (`lib/controlplane/config/econtext.c`).
+//! - **per-worker**: every per-worker field holds a slot or region for each of
+//!   the dataplane's workers, as its producer sizes it from the owner's worker
+//!   count, and a prepare step's worker is one of them. C runs the commit pass
+//!   only over the dataplane's workers, on each worker's context of the
+//!   generation (`dp_config_assign_worker_ectxs`,
+//!   `lib/dataplane/config/zone.c`), so a module's context is one of its
+//!   generation's worker contexts. An object's context records the worker of
+//!   the worker context C builds it for, one per worker of the dataplane
+//!   (`object_ectx_create` and `config_gen_ectxs_create`,
+//!   `lib/controlplane/config/econtext.c`).
 //! - **frozen**: configuration bytes are frozen after publish and
 //!   execution-context bytes once the context is released to its worker; C
 //!   writes only `Opaque` bytes and atomics of configurations. Shared mutex
 //!   payloads change only through a live lock guard. The SDK also allows
 //!   per-worker state: a worker's handler writes its own slot or region,
-//!   through the handle in its prepared value, and no reference covers the slot
-//!   or region but the shared or exclusive borrows the handler takes through
-//!   that handle, never both kinds at once. No context reassignment overlaps a
-//!   callback, even an idempotent pass. Prepared output is separately
-//!   allocated, written before publication and never borrowed as an initialized
-//!   value by its own prepare callback.
+//!   through the handle in its prepared value, which only the handler's call
+//!   opens. The commit compares the handles of one prepared value with each
+//!   other and refuses a value two of whose handles lend one block, which
+//!   aborts the dataplane, so no two borrows a call takes through its handles
+//!   overlap. That check does not prove that no shared reference the
+//!   configuration or the call's context reaches, such as a shared-memory slice
+//!   or box, covers a slot or region a handle lends. No context reassignment
+//!   overlaps a callback, even an idempotent pass. Prepared output is
+//!   separately allocated, written before publication and never borrowed as an
+//!   initialized value by its own prepare callback.
 //! - **publish**: C publishes a generation with a release store, workers load
 //!   it with acquire, and the commit pass (with the prepare step) completes
 //!   before the worker's first handler call of that generation. Besides a
@@ -93,18 +107,23 @@
 
 mod attach;
 pub mod batch;
+mod chunks;
 pub mod cx;
 pub mod fields;
 pub mod module;
 pub mod object;
+mod object_slice;
+mod open;
 mod rt;
 
 pub use attach::{PhysicalPort, Rss};
 pub use batch::{
     Batch, DeviceRef, OuterDscp, Packet, PacketMeta, PacketView, ParseError, ResizeError, TunnelError, Verdict,
 };
+pub use chunks::{ChunksMut, PerWorkerChunks, WorkerChunks};
 pub use cx::{
-    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, PrepareCx, TaggedCountersRef,
+    BoundCounter, BoundTaggedCounters, CommitCx, CounterRef, Cx, ModuleCx, ObjectCommitCx, ObjectRef, PrepareCx,
+    TaggedCountersRef,
 };
 pub use fields::{
     Counter, CounterLayout, Device, Gauge, ObjectCounter, ObjectLink, PerWorker, PerWorkerSlice, TaggedCounter,
@@ -112,13 +131,20 @@ pub use fields::{
 };
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
+pub use object_slice::{AsObjectLink, ObjectSlice, ObjectsMut};
+pub use open::{Open, View};
 
 /// Items the export macros name; not part of the API.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
         bindings,
-        dp::rt::{ABI_VERSION, module_hooks, new_module, new_object, object_hook},
+        dp::{
+            open::{ClaimOverlap, check_claims_with},
+            rt::{
+                ABI_VERSION, module_hooks, new_module, new_object, object_hook, try_commit_module, try_commit_object,
+            },
+        },
     };
 
     /// Fails const evaluation when a module cannot be exported: its name does

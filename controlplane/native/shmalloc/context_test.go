@@ -5,6 +5,7 @@ package shmalloc_test
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -37,6 +38,265 @@ func Test_ContextFreeLocked_IgnoresNoBlock(t *testing.T) {
 	shmalloc.Unlock(&zones.Allocator)
 
 	require.Equal(t, want, image)
+}
+
+// contextTree is a root context with children made under it, and spare
+// contexts for grandchildren, from one allocator.
+//
+// The allocator and every context share one buffer, as in shared memory,
+// so their offset pointers never cross from one Go allocation to another.
+type contextTree struct {
+	Allocator *layout.BlockAllocator
+	Root      *layout.MemoryContext
+	Children  []layout.MemoryContext
+	Spare     []layout.MemoryContext
+}
+
+// newContextTree returns a root with count children made in index order,
+// so the last made comes first in the root's list, and spare contexts not
+// yet made.
+func newContextTree(count, spare int) *contextTree {
+	allocatorSize := (unsafe.Sizeof(layout.BlockAllocator{}) + 63) &^ 63
+	contextSize := unsafe.Sizeof(layout.MemoryContext{})
+	size := allocatorSize + uintptr(1+count+spare)*contextSize
+	base := unsafe.Pointer(unsafe.SliceData(make([]uint64, (size+7)/8)))
+	contexts := unsafe.Slice((*layout.MemoryContext)(unsafe.Add(base, allocatorSize)), 1+count+spare)
+	tree := &contextTree{
+		Allocator: (*layout.BlockAllocator)(base),
+		Root:      &contexts[0],
+		Children:  contexts[1 : 1+count],
+		Spare:     contexts[1+count:],
+	}
+	shmalloc.Init(tree.Allocator)
+	shmalloc.ContextInit(tree.Root, "root", tree.Allocator)
+	for idx := range tree.Children {
+		shmalloc.ContextInitFrom(&tree.Children[idx], tree.Root, fmt.Sprintf("child%d", idx))
+	}
+	return tree
+}
+
+// childrenOf returns the children of a context in list order.
+func childrenOf(context *layout.MemoryContext) []*layout.MemoryContext {
+	var children []*layout.MemoryContext
+	for child := context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		children = append(children, child)
+	}
+	return children
+}
+
+// isZeroed reports whether every byte of the context is zero.
+func isZeroed(context *layout.MemoryContext) bool {
+	image := unsafe.Slice((*byte)(unsafe.Pointer(context)), unsafe.Sizeof(*context))
+	return bytes.Count(image, []byte{0}) == len(image)
+}
+
+// Test_ContextFiniMany_KeepsOtherChildrenInOrder verifies that finalising
+// the first, the last and middle children of a root leaves the root's other
+// children linked to it in their order.
+func Test_ContextFiniMany_KeepsOtherChildrenInOrder(t *testing.T) {
+	tree := newContextTree(6, 0)
+	children := tree.Children
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&children[5], &children[0], &children[3], &children[2]})
+
+	require.Equal(t, []*layout.MemoryContext{&children[4], &children[1]}, childrenOf(tree.Root))
+	for _, idx := range []int{4, 1} {
+		require.Equal(t, tree.Root, children[idx].Parent.Get(), "child %d", idx)
+		require.Equal(t, tree.Allocator, children[idx].BlockAllocator.Get(), "child %d", idx)
+	}
+}
+
+// Test_ContextFiniMany_ZeroesFinalised verifies that every context
+// finalised together is left zeroed, as ContextFini leaves one.
+func Test_ContextFiniMany_ZeroesFinalised(t *testing.T) {
+	tree := newContextTree(6, 0)
+	children := tree.Children
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&children[5], &children[0], &children[3], &children[2]})
+
+	for _, idx := range []int{0, 2, 3, 5} {
+		require.True(t, isZeroed(&children[idx]), "child %d", idx)
+	}
+}
+
+// Test_ContextFiniMany_KeepsNestedParentsChildrenInOrder verifies that
+// finalising a child of a kept nested parent beside a child of the root
+// leaves the nested parent's other children in their order.
+func Test_ContextFiniMany_KeepsNestedParentsChildrenInOrder(t *testing.T) {
+	tree := newContextTree(3, 3)
+	grandchildren := tree.Spare
+	for idx := range 3 {
+		shmalloc.ContextInitFrom(&grandchildren[idx], &tree.Children[2], fmt.Sprintf("g%d", idx))
+	}
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&grandchildren[1], &tree.Children[0]})
+
+	require.Equal(t, []*layout.MemoryContext{&grandchildren[2], &grandchildren[0]}, childrenOf(&tree.Children[2]))
+	require.Equal(t, []*layout.MemoryContext{&tree.Children[2], &tree.Children[1]}, childrenOf(tree.Root))
+}
+
+// Test_ContextFiniMany_DetachesTheirChildren verifies that the children of
+// a finalised context are left without a parent or a sibling, and can be
+// finalised after it, while those of a context kept stay linked.
+func Test_ContextFiniMany_DetachesTheirChildren(t *testing.T) {
+	tree := newContextTree(2, 3)
+	grandchildren := tree.Spare
+	shmalloc.ContextInitFrom(&grandchildren[0], &tree.Children[0], "a")
+	shmalloc.ContextInitFrom(&grandchildren[1], &tree.Children[0], "b")
+	shmalloc.ContextInitFrom(&grandchildren[2], &tree.Children[1], "kept")
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&tree.Children[0]})
+
+	for idx := range 2 {
+		require.Nil(t, grandchildren[idx].Parent.Get(), "grandchild %d", idx)
+		require.Nil(t, grandchildren[idx].NextSibling.Get(), "grandchild %d", idx)
+		shmalloc.ContextFini(&grandchildren[idx])
+		require.True(t, isZeroed(&grandchildren[idx]), "grandchild %d", idx)
+	}
+	require.Equal(t, []*layout.MemoryContext{&grandchildren[2]}, childrenOf(&tree.Children[1]))
+}
+
+// Test_ContextFiniMany_FinalisesParentsWithTheirChildren verifies that
+// finalising a parent and one of its children together, in either order,
+// beside a child of another parent, unlinks and zeroes all three and
+// detaches the parent's other children.
+func Test_ContextFiniMany_FinalisesParentsWithTheirChildren(t *testing.T) {
+	cases := []struct {
+		name       string
+		childFirst bool
+	}{
+		{name: "child before its parent", childFirst: true},
+		{name: "parent before its child", childFirst: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := newContextTree(3, 3)
+			grandchildren := tree.Spare
+			for idx := range 3 {
+				shmalloc.ContextInitFrom(&grandchildren[idx], &tree.Children[1], fmt.Sprintf("g%d", idx))
+			}
+			contexts := []*layout.MemoryContext{&grandchildren[1], &tree.Children[1]}
+			if !tc.childFirst {
+				slices.Reverse(contexts)
+			}
+			contexts = append(contexts, &tree.Children[0])
+
+			shmalloc.ContextFiniMany(contexts)
+
+			require.Equal(t, []*layout.MemoryContext{&tree.Children[2]}, childrenOf(tree.Root))
+			for _, idx := range []int{0, 2} {
+				require.Nil(t, grandchildren[idx].Parent.Get(), "grandchild %d", idx)
+				require.Nil(t, grandchildren[idx].NextSibling.Get(), "grandchild %d", idx)
+			}
+			for _, context := range contexts {
+				require.True(t, isZeroed(context), context)
+			}
+		})
+	}
+}
+
+// Test_ContextFiniMany_FinalisesRoot verifies that a root finalised with
+// one of its children is zeroed with it, and its other children are
+// detached.
+func Test_ContextFiniMany_FinalisesRoot(t *testing.T) {
+	tree := newContextTree(3, 0)
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{tree.Root, &tree.Children[1]})
+
+	require.True(t, isZeroed(tree.Root))
+	require.True(t, isZeroed(&tree.Children[1]))
+	for _, idx := range []int{0, 2} {
+		require.Nil(t, tree.Children[idx].Parent.Get(), "child %d", idx)
+		require.Nil(t, tree.Children[idx].NextSibling.Get(), "child %d", idx)
+	}
+}
+
+// Test_ContextFiniMany_IgnoresEmptyBatch verifies that finalising no
+// contexts leaves the tree as it is.
+func Test_ContextFiniMany_IgnoresEmptyBatch(t *testing.T) {
+	tree := newContextTree(3, 0)
+
+	shmalloc.ContextFiniMany(nil)
+
+	require.Equal(t, []*layout.MemoryContext{&tree.Children[2], &tree.Children[1], &tree.Children[0]}, childrenOf(tree.Root))
+	require.Equal(t, tree.Allocator, tree.Root.BlockAllocator.Get())
+}
+
+// Test_ContextFiniMany_IgnoresFinalisedContext verifies that a context
+// finalised before is left as it is, and the tree with it.
+func Test_ContextFiniMany_IgnoresFinalisedContext(t *testing.T) {
+	tree := newContextTree(3, 0)
+	shmalloc.ContextFini(&tree.Children[0])
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&tree.Children[0]})
+
+	require.True(t, isZeroed(&tree.Children[0]))
+	require.Equal(t, []*layout.MemoryContext{&tree.Children[2], &tree.Children[1]}, childrenOf(tree.Root))
+}
+
+// Test_ContextFiniMany_FinalisesRepeatedContextOnce verifies that a context
+// named twice, beside one finalised before, is unlinked and zeroed once.
+func Test_ContextFiniMany_FinalisesRepeatedContextOnce(t *testing.T) {
+	tree := newContextTree(3, 0)
+	shmalloc.ContextFini(&tree.Children[0])
+
+	shmalloc.ContextFiniMany([]*layout.MemoryContext{&tree.Children[0], &tree.Children[1], &tree.Children[1]})
+
+	require.Equal(t, []*layout.MemoryContext{&tree.Children[2]}, childrenOf(tree.Root))
+	require.True(t, isZeroed(&tree.Children[1]))
+}
+
+// Test_ContextFiniMany_PanicsOnMixedAllocators verifies that contexts of
+// two allocators panic before either is touched.
+func Test_ContextFiniMany_PanicsOnMixedAllocators(t *testing.T) {
+	first := newContextTree(1, 0)
+	second := newContextTree(1, 0)
+
+	require.Panics(t, func() {
+		shmalloc.ContextFiniMany([]*layout.MemoryContext{&first.Children[0], &second.Children[0]})
+	})
+
+	require.Equal(t, []*layout.MemoryContext{&first.Children[0]}, childrenOf(first.Root))
+	require.Equal(t, []*layout.MemoryContext{&second.Children[0]}, childrenOf(second.Root))
+}
+
+// Benchmark_ContextFiniMany_ReplacedChildren measures finalising the older
+// half of a root's children, one by one and together, per context.
+//
+// The older half is made first, as the objects an update replaced are made
+// before their replacements, so each one-by-one unlink walks past every
+// newer child.
+func Benchmark_ContextFiniMany_ReplacedChildren(b *testing.B) {
+	modes := []struct {
+		name string
+		fini func(contexts []*layout.MemoryContext)
+	}{
+		{name: "one by one", fini: func(contexts []*layout.MemoryContext) {
+			for _, context := range contexts {
+				shmalloc.ContextFini(context)
+			}
+		}},
+		{name: "together", fini: shmalloc.ContextFiniMany},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 8000} {
+			b.Run(fmt.Sprintf("%s/replaced=%d", mode.name, count), func(b *testing.B) {
+				replaced := make([]*layout.MemoryContext, count)
+				rounds := 0
+				for b.Loop() {
+					b.StopTimer()
+					tree := newContextTree(2*count, 0)
+					for idx := range replaced {
+						replaced[idx] = &tree.Children[idx]
+					}
+					b.StartTimer()
+					mode.fini(replaced)
+					rounds++
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/context")
+			})
+		}
+	}
 }
 
 // contextChurn initialises transient under root and finalises it again,

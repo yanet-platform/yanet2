@@ -479,7 +479,12 @@ counter_storage_spawn(
 
 	new_counter_storage->refcnt = 1;
 
-	for (uint64_t pool_idx = 0; pool_idx < COUNTER_POOL_SIZE; ++pool_idx) {
+	// A registry of no counters gives the storage no value handles, so no
+	// worker reaches a page through it: the storage takes no pages, and
+	// the old storage's pages stay with the generations holding it.
+	uint64_t pool_count =
+		counter_registry->count > 0 ? COUNTER_POOL_SIZE : 0;
+	for (uint64_t pool_idx = 0; pool_idx < pool_count; ++pool_idx) {
 
 		uint64_t registry_size =
 			counter_registry->counts[pool_idx] * (8 << pool_idx);

@@ -18,7 +18,7 @@ import (
 )
 
 // Test_NewNativeBase_AttachesAgent verifies that a natively attached base
-// publishes through a native agent only and unmaps the storage on close.
+// publishes through a native agent and unmaps the storage on close.
 func Test_NewNativeBase_AttachesAgent(t *testing.T) {
 	path := ffitest.NewStorage(t, ffitest.StorageTypes{})
 
@@ -26,7 +26,6 @@ func Test_NewNativeBase_AttachesAgent(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotNil(t, base.NativeAgent())
-	require.Nil(t, base.Agent())
 	require.NoError(t, base.Close())
 }
 

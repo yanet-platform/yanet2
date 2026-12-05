@@ -96,15 +96,7 @@ func newRichFixture(t testing.TB) *publishedFixture {
 	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "events", "hits")))
 
 	plain := newBlackhole(t, memory, "a")
-	linked := newBlackhole(t, memory, "linked")
-	_, err := cpconfig.LinkObject(linked, "ring", "events")
-	require.NoError(t, err)
-	registerRuntimeCounter(t, linked)
-	for _, device := range []string{"port1", "virt"} {
-		_, err = cpconfig.LinkDevice(linked, device)
-		require.NoError(t, err)
-	}
-	require.NoError(t, updateModules(t, memory, plain, linked))
+	require.NoError(t, updateModules(t, memory, plain, linkedModule(t, memory, "events")))
 
 	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
 		Name:   "drop",
@@ -123,6 +115,22 @@ func newRichFixture(t testing.TB) *publishedFixture {
 	virt := newPlainDevice(t, memory.owner, "virt", 1)
 	require.NoError(t, updateDevices(t, memory, port0, port1, virt))
 	return memory
+}
+
+// linkedModule returns the rich fixture's blackhole "linked", linking the
+// ring objects of the names together, the devices port1 and virt and counting "hits"
+// in its runtime registry "rules".
+func linkedModule(t testing.TB, memory *publishedFixture, objects ...string) *layout.CpModule {
+	t.Helper()
+	module := newBlackhole(t, memory, "linked")
+	_, err := cpconfig.LinkObjects(module, "ring", objects)
+	require.NoError(t, err)
+	registerRuntimeCounter(t, module)
+	for _, device := range []string{"port1", "virt"} {
+		_, err := cpconfig.LinkDevice(module, device)
+		require.NoError(t, err)
+	}
+	return module
 }
 
 // registerRuntimeCounter registers the counter "hits" of four values in
@@ -173,7 +181,8 @@ func newWeightedFixture(t testing.TB) *publishedFixture {
 }
 
 // newObjectsFixture returns a one-worker dataplane publishing that many
-// ring objects, blackhole a and the device port0 without pipelines.
+// ring objects counting "hits", blackhole a and the device port0 without
+// pipelines.
 //
 // The agent "owner" published them.
 func newObjectsFixture(t testing.TB, count int) *publishedFixture {
@@ -185,7 +194,7 @@ func newObjectsFixture(t testing.TB, count int) *publishedFixture {
 		ObjectTypes: []string{"ring"},
 	})
 	for idx := range count {
-		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "events"+strconv.Itoa(idx))))
+		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "events"+strconv.Itoa(idx), "hits")))
 	}
 	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
 	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0"})

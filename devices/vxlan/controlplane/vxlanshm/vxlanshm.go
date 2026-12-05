@@ -1,8 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
-// Package vxlanshm builds vxlan devices in shared memory without cgo, as
-// the C vxlan api does: a device header and the tunnel its output
-// encapsulates packets into.
+// Package vxlanshm builds vxlan devices in shared memory without cgo: a
+// device header and the tunnel its output encapsulates packets into.
 package vxlanshm
 
 import (
@@ -20,8 +19,7 @@ import (
 const deviceType = "vxlan"
 
 // NewDevice builds a vxlan device in the agent's memory whose output
-// encapsulates packets into the tunnel of the settings, as
-// cp_device_vxlan_new does.
+// encapsulates packets into the tunnel of the settings.
 //
 // A name its field cannot hold whole, a pipeline weighing past the bound
 // and settings the device cannot carry are refused before anything is
@@ -56,8 +54,7 @@ func NewDevice(owner *agent.Agent, config cpconfig.DeviceConfig, settings Settin
 	return &device.CpDevice, nil
 }
 
-// FreeDevice frees a vxlan device no generation holds, as
-// cp_device_vxlan_free does.
+// FreeDevice frees a vxlan device no generation holds.
 //
 // One a generation holds is refused as still referenced, and nothing is
 // freed. The release of the agent's hold reclaims the agent when a later

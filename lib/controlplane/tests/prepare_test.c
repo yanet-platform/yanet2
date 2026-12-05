@@ -20,10 +20,10 @@
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/pipeline/econtext.h"
@@ -196,21 +196,24 @@ prepare_test_install_device(
 	const char *pipeline_name,
 	yanet_error **err
 ) {
-	struct cp_device_plain_config *dev_cfg =
-		cp_device_plain_config_new(device_name, 1, 0, err);
-	if (dev_cfg == NULL) {
-		return -1;
-	}
-	cp_device_plain_config_set_input_pipeline(dev_cfg, 0, pipeline_name, 1);
-	struct cp_device *dev = cp_device_plain_new(agent, dev_cfg, err);
-	cp_device_plain_config_free(dev_cfg);
+	struct bare_device_pipeline input = {
+		.name = pipeline_name,
+		.weight = 1,
+	};
+	struct bare_device_config config = {
+		.type = "plain",
+		.name = device_name,
+		.input_pipelines = &input,
+		.input_count = 1,
+	};
+	struct cp_device *dev = bare_device_new(agent, &config, err);
 	if (dev == NULL) {
 		return -1;
 	}
 	struct cp_device *devs[] = {dev};
 	int rc = cp_config_update_devices(dp_config, cp_config, 1, devs, err);
 	yanet_error *free_err = NULL;
-	int free_rc = cp_device_plain_free(dev, &free_err);
+	int free_rc = bare_device_free(dev, &free_err);
 	yanet_error_free(free_err);
 	if (rc == 0) {
 		if (!(free_rc == -1 && errno == EAGAIN)) {

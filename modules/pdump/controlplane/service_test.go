@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -19,13 +18,14 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
-	"github.com/yanet-platform/yanet2/modules/pdump/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // testRecordMagic mirrors PDUMP_RECORD_MAGIC (modules/pdump/dataplane/record.h).
@@ -33,7 +33,7 @@ const testRecordMagic = 0xDEADBEEF
 
 // testRingCapacity is the smallest capacity a ring may have to be bound,
 // for a test that does not care about the capacity check itself.
-const testRingCapacity = cpdump.MinRingCapacity
+const testRingCapacity = pdumpshm.MinRingCapacity
 
 // fakeRing is an in-memory fake ring source a test writes frames into
 // directly. It carries no physical wraparound, unlike a real ring,
@@ -66,7 +66,7 @@ func (m *fakeRing) CopyRange(dst []byte, start, size uint64) {
 func (m *fakeRing) writeRecord(t testing.TB, meta, payload []byte) {
 	t.Helper()
 
-	totalLen := uint32(cring.RecordFrameSize) + uint32(len(meta)) + uint32(len(payload))
+	totalLen := uint32(ringshm.RecordFrameSize) + uint32(len(meta)) + uint32(len(payload))
 	aligned := (totalLen + 3) &^ 3
 	require.LessOrEqual(t, uint64(aligned), uint64(len(m.data)), "fakeRing: record larger than the fake's capacity")
 
@@ -122,7 +122,7 @@ type fakeLease struct {
 	ringName string
 	handle   pdump.RingHandle
 	capacity uint32
-	sources  []cring.RecordSource
+	sources  []ringshm.RecordSource
 
 	entry *fakeRingEntry
 	once  sync.Once
@@ -149,14 +149,14 @@ func (m *fakeLease) Release() {
 
 func (m *fakeLease) Capacity() uint32 { return m.capacity }
 
-func (m *fakeLease) Sources() ([]cring.RecordSource, error) {
+func (m *fakeLease) Sources() ([]ringshm.RecordSource, error) {
 	if m.sourcesErr != nil {
 		return nil, m.sourcesErr
 	}
 
 	var remaining atomic.Int32
 	remaining.Store(int32(len(m.sources)))
-	wrapped := make([]cring.RecordSource, len(m.sources))
+	wrapped := make([]ringshm.RecordSource, len(m.sources))
 	for idx, src := range m.sources {
 		wrapped[idx] = &openSignalSource{
 			RecordSource: src,
@@ -183,7 +183,7 @@ func (m *fakeLease) Sources() ([]cring.RecordSource, error) {
 // starting position, so a write issued right after is guaranteed to
 // land after that position, never folded into it.
 type openSignalSource struct {
-	cring.RecordSource
+	ringshm.RecordSource
 	once        sync.Once
 	onFirstRead func()
 }
@@ -195,9 +195,7 @@ func (m *openSignalSource) Indices() (write, readable uint64) {
 }
 
 // fakeRingOwner is an in-memory fake ring owner. Each registered ring
-// has one fake source per worker that a test writes into directly:
-// pdump's C library stubs DPDK and cannot link the real ring object's
-// CGo harness.
+// has one fake source per worker that a test writes into directly.
 type fakeRingOwner struct {
 	mu         sync.Mutex
 	rings      map[string]*fakeRingEntry
@@ -275,7 +273,7 @@ func (m *fakeRingOwner) Acquire(name string, handle pdump.RingHandle) (pdump.Rin
 	entry.leases++
 	entry.mu.Unlock()
 
-	sources := make([]cring.RecordSource, len(entry.sources))
+	sources := make([]ringshm.RecordSource, len(entry.sources))
 	for idx, src := range entry.sources {
 		sources[idx] = src
 	}
@@ -344,7 +342,7 @@ type fakeModule struct {
 // Free refuses while refusals remain, then marks the module freed.
 func (m *fakeModule) Free() error {
 	if m.refusals.Add(-1) >= 0 {
-		return ffi.ErrStillReferenced
+		return cerrors.ErrStillReferenced
 	}
 	m.freed.Store(true)
 	return nil
@@ -610,7 +608,7 @@ func Test_PdumpService_SetConfig_UnchangedKeepsPublication(t *testing.T) {
 		{
 			name:    "explicit defaults equal initial defaults",
 			initial: &pdumppb.Config{RingName: new("A")},
-			update:  &pdumppb.Config{Filter: new(""), Mode: new(uint32(0)), Snaplen: new(uint32(cpdump.DefaultSnaplen)), RingName: new("A"), RatePps: new(uint64(0))},
+			update:  &pdumppb.Config{Filter: new(""), Mode: new(uint32(0)), Snaplen: new(uint32(pdumpshm.DefaultSnaplen)), RingName: new("A"), RatePps: new(uint64(0))},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -686,8 +684,8 @@ func Test_PdumpService_SetConfig_UnchangedMissingRingIsRejected(t *testing.T) {
 // repeating a positive-rate config preserves native credit and allocation,
 // even after worker time advances or becomes unavailable.
 func Test_PdumpService_SetConfig_UnchangedPreservesRateBucket(t *testing.T) {
-	backend, agent, owner := newTestBackend(t)
-	service := pdump.NewPdumpService(backend, owner)
+	fixture := newTestBackend(t)
+	service := pdump.NewPdumpService(fixture.backend, fixture.rings)
 	t.Cleanup(func() {
 		_, err := service.DeleteConfig(t.Context(), &pdumppb.DeleteConfigRequest{Name: "capture"})
 		require.NoError(t, err)
@@ -696,23 +694,65 @@ func Test_PdumpService_SetConfig_UnchangedPreservesRateBucket(t *testing.T) {
 		Name:   "capture",
 		Config: &pdumppb.Config{RingName: new("capture-ring"), RatePps: new(uint64(32001))},
 	}
-	testutils.SetWorkerTime(agent, 123_456_789)
+	fixture.setWorkerTime(t, 123_456_789)
 	_, err := service.SetConfig(t.Context(), request)
 	require.NoError(t, err)
-	published, err := testutils.ReadRate(agent, "capture")
-	require.NoError(t, err)
+	published := fixture.readRate(t, "capture")
 	require.True(t, published.HasBucket)
 	require.Equal(t, uint64(123_456_789), published.EDT)
-	allocated := agent.BlockAllocatorFreeSize()
+	allocated := shmalloc.FreeSize(&fixture.owner.Agent.BlockAllocator)
 
 	for _, timestamp := range []uint64{987_654_321, 0} {
-		testutils.SetWorkerTime(agent, timestamp)
+		fixture.setWorkerTime(t, timestamp)
 		_, err := service.SetConfig(t.Context(), request)
 		require.NoError(t, err)
-		snapshot, err := testutils.ReadRate(agent, "capture")
-		require.NoError(t, err)
-		require.Equal(t, published, snapshot)
-		require.Equal(t, allocated, agent.BlockAllocatorFreeSize())
+		require.Equal(t, published, fixture.readRate(t, "capture"))
+		require.Equal(t, allocated, shmalloc.FreeSize(&fixture.owner.Agent.BlockAllocator))
+	}
+}
+
+// Test_PdumpService_SetConfig_RefusalKeepsPublishedConfig verifies that a
+// filter the compiler refuses reports an invalid argument and an exhausted
+// agent its exhaustion, leaving the published config and its capture
+// rate as they were.
+func Test_PdumpService_SetConfig_RefusalKeepsPublishedConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  *pdumppb.Config
+		exhaust bool
+		code    codes.Code
+	}{
+		{name: "filter syntax error", config: &pdumppb.Config{Filter: new("tcp port")}, code: codes.InvalidArgument},
+		{name: "exhausted agent", config: &pdumppb.Config{Filter: new("udp")}, exhaust: true, code: codes.ResourceExhausted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newTestBackend(t)
+			service := pdump.NewPdumpService(fixture.backend, fixture.rings)
+			t.Cleanup(func() {
+				_, err := service.DeleteConfig(t.Context(), &pdumppb.DeleteConfigRequest{Name: "capture"})
+				require.NoError(t, err)
+			})
+			fixture.setWorkerTime(t, 123_456_789)
+			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
+				Name:   "capture",
+				Config: &pdumppb.Config{Filter: new("ip"), RingName: new("capture-ring"), RatePps: new(uint64(32001))},
+			})
+			require.NoError(t, err)
+			published := fixture.readRate(t, "capture")
+			if tc.exhaust {
+				restore := nativetest.LeaveOnly(t, &fixture.owner.Agent.BlockAllocator)
+				defer restore()
+			}
+
+			_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.config})
+
+			require.Equal(t, tc.code, status.Code(err))
+			show, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+			require.NoError(t, err)
+			require.Equal(t, "ip", show.GetConfig().GetFilter())
+			require.Equal(t, published, fixture.readRate(t, "capture"))
+		})
 	}
 }
 
@@ -829,7 +869,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 			config: &pdumppb.Config{RingName: new("A"), RatePps: proto.Uint64(1000)},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				owner.register("A", testRingCapacity, 1)
-				backend.updateErr = fmt.Errorf("failed to set capture rate: %w", syscall.EAGAIN)
+				backend.updateErr = fmt.Errorf("failed to create module config: %w", pdumpshm.ErrNoTime)
 			},
 			code:            codes.Unavailable,
 			updateAttempted: true,
@@ -1264,7 +1304,7 @@ func Test_PdumpService_DeleteConfig_Refused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'pdump:capture' not found in chain 'chain0': %w", ffi.ErrFailedPrecondition),
+			err:  fmt.Errorf("module 'pdump:capture' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
 			code: codes.FailedPrecondition,
 		},
 		{

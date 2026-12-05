@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -259,9 +260,6 @@ func (p *VMPool) validateBootedTemplate() error {
 		if err := valMgr.RestoreBooted(); err != nil {
 			return fmt.Errorf("cycle %d: restore failed: %w", i, err)
 		}
-		if err := valFW.thawRootFilesystem(); err != nil {
-			return fmt.Errorf("cycle %d: filesystem thaw failed: %w", i, err)
-		}
 
 		// Remount 9P and run a simple smoke command.
 		if err := valFW.Mount9P(); err != nil {
@@ -326,6 +324,12 @@ func (p *VMPool) bootstrapTemplate() error {
 		_ = vm0.fw.Stop()
 		return fmt.Errorf("VM0 not ready during bootstrap: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), VMReadyTimeout())
+	err := vm0.manager.Services().WaitBoot(ctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("guest boot before snapshot: %w", err)
+	}
 
 	// Wait for cloud-init to finish before snapshotting. It disables the guest
 	// maintenance writers during image preparation.
@@ -337,24 +341,14 @@ func (p *VMPool) bootstrapTemplate() error {
 	// Unmount 9P so savevm can proceed (QEMU blocks savevm with VirtFS active).
 	vm0.manager.Ninepmounted.Store(true)
 	if err := vm0.fw.Unmount9P(); err != nil {
-		p.log.Warnf("Failed to unmount 9P before snapshot (non-fatal): %v", err)
-	}
-
-	if err := vm0.fw.freezeRootFilesystem(); err != nil {
-		_ = vm0.fw.Stop()
-		return fmt.Errorf("failed to freeze filesystem before booted snapshot: %w", err)
+		return fmt.Errorf("unmount shares before booted snapshot: %w", err)
 	}
 
 	// Save the booted snapshot before exporting the live overlay.
-	_, err := vm0.manager.SaveBootedOverlay()
-	thawErr := vm0.fw.thawRootFilesystem()
+	_, err = vm0.manager.SaveBootedOverlay()
 	if err != nil {
 		_ = vm0.fw.Stop()
 		return fmt.Errorf("failed to save booted snapshot: %w", err)
-	}
-	if thawErr != nil {
-		_ = vm0.fw.Stop()
-		return fmt.Errorf("failed to thaw filesystem after booted snapshot: %w", thawErr)
 	}
 
 	// Cache the overlay as the canonical template before stopping VM0

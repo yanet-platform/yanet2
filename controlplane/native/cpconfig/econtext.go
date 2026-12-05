@@ -222,7 +222,7 @@ func (m *build) object(object *layout.CpObject) (_ *layout.ObjectEctx, err error
 		built.ObjectPrepared.Set(&prepared[0])
 	}
 	tags := objectTags(shm.String(object.Type[:]), shm.String(object.Name[:]))
-	if err := m.storageFor(&built.CounterStorage, tags, &object.CounterRegistry); err != nil {
+	if err := m.countedStorageFor(&built.CounterStorage, tags, &object.CounterRegistry); err != nil {
 		return nil, err
 	}
 	return built, nil
@@ -607,7 +607,7 @@ func (m *build) objectLinks(built *layout.ModuleEctx, modulePath tagSet, module 
 		}
 		tags := objectLinkTags(modulePath, shm.String(object.Type[:]), shm.String(object.Name[:]))
 		links[idx].ObjectEctx.Set(objectContext)
-		if err := m.storageFor(&links[idx].CounterStorage, tags, &object.LinkCounterRegistry); err != nil {
+		if err := m.countedStorageFor(&links[idx].CounterStorage, tags, &object.LinkCounterRegistry); err != nil {
 			return err
 		}
 	}

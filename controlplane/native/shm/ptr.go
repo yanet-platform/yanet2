@@ -3,9 +3,9 @@
 // The C structures are reached through views generated from the DWARF of
 // the dataplane's own compilation, so every field sits at the offset the C
 // compiler chose. This package holds what those views need at run time:
-// relative pointers, opaque process-local words, the spin and process-id
-// locks C takes on shared memory, and the NUL-terminated strings of its
-// character arrays.
+// relative pointers, the containers of the Rust module SDK, opaque
+// process-local words, the spin and process-id locks C takes on shared
+// memory, and the NUL-terminated strings of its character arrays.
 package shm
 
 import (

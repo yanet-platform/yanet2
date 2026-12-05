@@ -10,20 +10,21 @@ use crate::{
     dp::{
         batch::Batch,
         cx::{CommitCx, Cx},
+        open::Open,
     },
 };
 
 /// A dataplane module written in Rust.
 ///
-/// One impl feeds both the generated plugin and the layout description the
-/// Go views of the control plane are generated from, so the body the control
+/// One impl feeds both the generated plugin and the layout target the Go
+/// views of the control plane are generated from, so the body the control
 /// plane builds and the body the handler reads are one type.
 pub trait Module: Sized + 'static {
     /// Module type name, as the dataplane registers the module.
     const NAME: &'static str;
 
     /// Configuration body, frozen for a generation and shared by workers; the
-    /// control plane builds it as its [`ShmLayout`] describes it.
+    /// control plane builds it through the Go views generated from its layout.
     type Config: ShmLayout + Sync;
 
     /// Per-worker value of each placement and generation, made by the
@@ -31,22 +32,31 @@ pub trait Module: Sized + 'static {
     ///
     /// Holds plain values and the handles only the prepare context makes,
     /// which carry the lifetime `'p`, so none outlives the context that made
-    /// it. It is made on the assigner thread and read on the worker, so it is
-    /// `Send`; a value that may not change threads is refused:
+    /// it. The handler's call opens it with [`Cx::split`], as its [`Open`]
+    /// implementation says: mostly the module's view, a struct of the call's
+    /// lifetime whose `#[derive(Open)]` generates this value. It is made on the
+    /// assigner thread and read on the worker, so it is `Send`; a value that
+    /// may not change threads is refused:
     ///
     /// ```compile_fail,E0277
     /// use core::marker::PhantomData;
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
+    /// struct Local(PhantomData<*const ()>);
+    /// # unsafe impl yanet_sys::dp::Open for Local {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
     ///     type Config = u64;
-    ///     type Prepared<'p> = PhantomData<*const ()>;
+    ///     type Prepared<'p> = Local;
     ///     fn handle(_: &mut Cx<Self>, batch: &mut Batch) {
     ///         batch.dispatch(|_| Verdict::Pass);
     ///     }
-    ///     fn prepare(_: &CommitCx<'_, Self>) -> PhantomData<*const ()> {
-    ///         PhantomData
+    ///     fn prepare(_: &CommitCx<'_, Self>) -> Local {
+    ///         Local(PhantomData)
     ///     }
     /// }
     /// ```
@@ -58,6 +68,11 @@ pub trait Module: Sized + 'static {
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
     /// #[repr(align(128))]
     /// struct Wide(u64);
+    /// # unsafe impl yanet_sys::dp::Open for Wide {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -78,6 +93,11 @@ pub trait Module: Sized + 'static {
     /// ```compile_fail,E0080
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
     /// enum Never {}
+    /// # unsafe impl yanet_sys::dp::Open for Never {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -99,6 +119,11 @@ pub trait Module: Sized + 'static {
     /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, Verdict};
     /// #[repr(align(64))]
     /// struct Line(u64);
+    /// # unsafe impl yanet_sys::dp::Open for Line {
+    /// #     type Opened<'a> = &'a Self;
+    /// #     unsafe fn open(&mut self) -> &Self { self }
+    /// #     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+    /// # }
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
@@ -113,7 +138,7 @@ pub trait Module: Sized + 'static {
     /// }
     /// yanet_sys::export_module!(name = mine, module = Mine);
     /// ```
-    type Prepared<'p>: Send;
+    type Prepared<'p>: Open + Send;
 
     /// Handles one batch of packets.
     ///
@@ -131,9 +156,12 @@ pub trait Module: Sized + 'static {
     /// runs no commit hook for a context without one, so for it this is not
     /// called.
     /// It resolves what the handler would otherwise resolve per call, as a C
-    /// module's commit handler does, and must not reach a worker's memory:
-    /// the handles it makes only hold addresses. A module without a prepared
-    /// value returns the unit value.
+    /// module's commit handler does, and does not reach a worker's memory:
+    /// the handles it makes only hold addresses, which only the call opens.
+    /// A value with two handles lending one block, as a field resolved twice
+    /// or two links naming one object make, is not committed: the commit hook
+    /// logs it and panics inside its `extern "C"` frame, so the dataplane
+    /// aborts. A module without a prepared value returns the unit value.
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p>;
 }
 

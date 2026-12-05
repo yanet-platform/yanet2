@@ -123,7 +123,7 @@ func Test_StateObject_Publish_IsAccepted(t *testing.T) {
 func Test_StateObject_Build_AlignsBody(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
-	root := (*sdkfixture.ObjectConfig)(unsafe.Pointer(object.entity))
+	root := (*sdkfixture.ObjectConfigStateConfig)(unsafe.Pointer(object.entity))
 
 	require.Equal(t, 64, sdkfixture.StateConfigAlign)
 	require.Zero(t, uintptr(unsafe.Pointer(&root.Body))%sdkfixture.StateConfigAlign)

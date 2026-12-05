@@ -8,7 +8,6 @@ package pdump
 import (
 	"context"
 	"errors"
-	"syscall"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -16,8 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )
 
@@ -28,8 +27,8 @@ const moduleType = "pdump"
 // It no longer exposes rings: a stream reads its capture's binding, which
 // outlives any one module generation across a same-object update.
 type Module interface {
-	// Free releases the module config, reporting ffi.ErrStillReferenced
-	// while a live generation still holds it.
+	// Free releases the module config, reporting
+	// cerrors.ErrStillReferenced while a live generation still holds it.
 	Free() error
 }
 
@@ -228,12 +227,12 @@ func (m *PdumpService) SetConfig(
 			}
 			// A ring below the minimum could refuse a large record, and
 			// the capture would silently miss that packet.
-			if capacity := lease.Capacity(); capacity < cpdump.MinRingCapacity {
+			if capacity := lease.Capacity(); capacity < pdumpshm.MinRingCapacity {
 				lease.Release()
 				return nil, status.Errorf(
 					codes.InvalidArgument,
 					"ring %q capacity %d is below the pdump minimum %d",
-					settings.RingName, capacity, cpdump.MinRingCapacity,
+					settings.RingName, capacity, pdumpshm.MinRingCapacity,
 				)
 			}
 			b = newBinding(settings.RingName, lease, withBindingLog(m.log))
@@ -255,15 +254,12 @@ func (m *PdumpService) SetConfig(
 	}
 
 	// A status the mutation itself produced passes through; a backend
-	// failure reports by its own kind.
-	if _, ok := status.FromError(err); ok {
-		return nil, err
+	// failure reports by its own kind, a rate set before the dataplane
+	// published its time as retryable.
+	if errors.Is(err, pdumpshm.ErrNoTime) {
+		return nil, status.Errorf(codes.Unavailable, "failed to update module config %q: %v", name, err)
 	}
-	code := codes.Internal
-	if errors.Is(err, syscall.EAGAIN) {
-		code = codes.Unavailable
-	}
-	return nil, status.Errorf(code, "failed to update module config %q: %v", name, err)
+	return nil, crud.PublishError(name, err)
 }
 
 // DeleteConfig removes a packet capture configuration.
@@ -328,8 +324,8 @@ func (m *PdumpService) ReadDump(req *pdumppb.ReadDumpRequest, stream grpc.Server
 // The ring name stays unset: a config must carry one to be created.
 func defaultSettings() Settings {
 	return Settings{
-		Mode:    cpdump.DefaultMode,
-		Snaplen: cpdump.DefaultSnaplen,
+		Mode:    pdumpshm.DefaultMode,
+		Snaplen: pdumpshm.DefaultSnaplen,
 	}
 }
 
@@ -345,7 +341,7 @@ func mergeSettings(settings Settings, config *pdumppb.Config) Settings {
 	if config.Mode != nil {
 		mode := config.GetMode()
 		if mode == 0 {
-			mode = cpdump.DefaultMode
+			mode = pdumpshm.DefaultMode
 		}
 		settings.Mode = mode
 	}

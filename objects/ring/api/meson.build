@@ -1,7 +1,7 @@
-cp_dependencies = [
+# The object's layout, its worker accessor for the dataplane and its type
+# constructor; the control plane builds rings natively.
+ring_dependencies = [
   lib_common_dep,
-  lib_config_cp_dep,
-  lib_errors_dep,
 ]
 
 sources = files(
@@ -11,7 +11,7 @@ sources = files(
 lib_ring_objects = static_library(
   'ring_objects',
   sources,
-  dependencies: cp_dependencies,
+  dependencies: ring_dependencies,
   install: false,
 )
 
@@ -21,7 +21,7 @@ lib_ring_objects_dep = declare_dependency(
     '-Wl,--require-defined=new_object_ring',
     '-Wl,--export-dynamic-symbol=new_object_ring',
   ],
-  dependencies: cp_dependencies,
+  dependencies: ring_dependencies,
 )
 
 dataplane_object_deps += lib_ring_objects_dep

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -17,21 +18,55 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 
-	cpdump "github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cpdump"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
-	"github.com/yanet-platform/yanet2/objects/ring/bindings/go/cring"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Test_MaxMode_MatchesC verifies that the pure-Go mode bound matches the
 // dataplane bitmap bound.
 func Test_MaxMode_MatchesC(t *testing.T) {
-	require.Equal(t, uint32(pdumppb.MaxMode), cpdump.MaxMode)
+	require.Equal(t, uint32(pdumppb.MaxMode), pdumpshm.MaxMode)
 }
 
-// Test_MaxRatePPS_MatchesC verifies that request validation and the C setter
-// reject rates above the same maximum.
+// Test_MaxRatePPS_MatchesC verifies that request validation and the
+// configuration build reject rates above the same maximum.
 func Test_MaxRatePPS_MatchesC(t *testing.T) {
-	require.Equal(t, uint64(pdumppb.MaxRatePPS), cpdump.MaxRatePPS)
+	require.Equal(t, uint64(pdumppb.MaxRatePPS), pdumpshm.MaxRatePPS)
+}
+
+// Test_Ring_ParseRecordMeta_ReadsHeaderFields verifies that the parser's
+// fixed offsets are those of the record header's fields, read from a
+// header laid out as the dataplane writes it.
+func Test_Ring_ParseRecordMeta_ReadsHeaderFields(t *testing.T) {
+	header := layout.PdumpRecordHdr{
+		Magic:       pdumpshm.RecordMagic,
+		PacketLen:   1501,
+		Timestamp:   1_700_000_000_123_456_789,
+		WorkerIdx:   7,
+		PipelineIdx: 11,
+		RxDeviceId:  13,
+		DeviceId:    17,
+		Queue:       2,
+	}
+	payload := append(slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&header)), unsafe.Sizeof(header))), 0xaa)
+
+	meta, data, ok := parseRecordMeta(payload)
+
+	require.True(t, ok)
+	require.Equal(t, &pdumppb.RecordMeta{
+		PacketLen:   1501,
+		Timestamp:   1_700_000_000_123_456_789,
+		WorkerIdx:   7,
+		PipelineIdx: 11,
+		RxDeviceId:  13,
+		TxDeviceId:  17,
+		DeviceId:    17,
+		Queue:       2,
+		DataSize:    1,
+	}, meta)
+	require.Equal(t, []byte{0xaa}, data)
 }
 
 // stubSourceCapacity comfortably fits every test's small, non-wrapping
@@ -49,7 +84,7 @@ const stubSourceCapacity = 4096
 // never moves: readable marks the oldest position a record was evicted
 // up to, not the newest write, and this stub never evicts. The real
 // framing and wraparound rules are covered in
-// objects/ring/bindings/go/cring.
+// objects/ring/controlplane/ringshm.
 type stubSource struct {
 	data  []byte
 	write atomic.Uint64
@@ -118,7 +153,7 @@ func (m *signalingSource) waitStarted(t *testing.T) {
 // newRecordFrame builds the ring's own 8-byte frame around the given
 // metadata and payload, aligned to 4 bytes like the real writer.
 func newRecordFrame(meta, data []byte, seqno uint32) []byte {
-	totalLen := uint32(cring.RecordFrameSize) + uint32(len(meta)) + uint32(len(data))
+	totalLen := uint32(ringshm.RecordFrameSize) + uint32(len(meta)) + uint32(len(data))
 	aligned := (totalLen + 3) &^ 3
 	buf := make([]byte, aligned)
 	binary.LittleEndian.PutUint32(buf[0:4], totalLen)
@@ -131,8 +166,8 @@ func newRecordFrame(meta, data []byte, seqno uint32) []byte {
 // newRecordMeta builds the 32-byte pdump metadata block
 // (modules/pdump/dataplane/record.h) with a valid magic.
 func newRecordMeta(packetLen, workerIdx uint32) []byte {
-	buf := make([]byte, cpdump.RecordHdrSize)
-	binary.LittleEndian.PutUint32(buf[0:4], cpdump.RecordMagic)
+	buf := make([]byte, pdumpshm.RecordHdrSize)
+	binary.LittleEndian.PutUint32(buf[0:4], pdumpshm.RecordMagic)
 	binary.LittleEndian.PutUint32(buf[4:8], packetLen)
 	binary.LittleEndian.PutUint32(buf[16:20], workerIdx)
 	return buf
@@ -171,7 +206,7 @@ func Test_Ring_ParseRecordMeta_ValidRecord(t *testing.T) {
 // Test_Ring_ParseRecordMeta_ShortRecord verifies that a payload shorter
 // than the metadata block is dropped rather than read out of bounds.
 func Test_Ring_ParseRecordMeta_ShortRecord(t *testing.T) {
-	_, _, ok := parseRecordMeta(make([]byte, cpdump.RecordHdrSize-1))
+	_, _, ok := parseRecordMeta(make([]byte, pdumpshm.RecordHdrSize-1))
 	require.False(t, ok)
 }
 
@@ -191,7 +226,7 @@ func Test_Ring_ParseRecordMeta_BadMagic(t *testing.T) {
 // metadata, independently of the other worker's.
 func Test_Ring_RunReaders_TagsEachWorker(t *testing.T) {
 	sigs := []*signalingSource{newSignalingSource(), newSignalingSource()}
-	sources := make([]cring.RecordSource, len(sigs))
+	sources := make([]ringshm.RecordSource, len(sigs))
 	for idx, sig := range sigs {
 		sources[idx] = sig
 	}
@@ -230,7 +265,7 @@ func Test_Ring_RunReaders_StartsAtTailSkipsHistory(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	recordCh := make(chan *pdumppb.Record, 4)
 	var group errgroup.Group
-	group.Go(func() error { return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.NewNop(), recordCh) })
+	group.Go(func() error { return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.NewNop(), recordCh) })
 
 	sig.waitStarted(t)
 	sig.push(newRecordFrame(newRecordMeta(1, 0), []byte("after"), 0))
@@ -255,7 +290,7 @@ func Test_Ring_RunReaders_DropsMalformedRecordAndContinues(t *testing.T) {
 	recordCh := make(chan *pdumppb.Record, 4)
 	core, logs := observer.New(zapcore.WarnLevel)
 	var group errgroup.Group
-	group.Go(func() error { return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.New(core), recordCh) })
+	group.Go(func() error { return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.New(core), recordCh) })
 
 	sig.waitStarted(t)
 
@@ -334,7 +369,7 @@ func Test_Ring_RunReaders_ReportsLostRecords(t *testing.T) {
 			recordCh := make(chan *pdumppb.Record, len(tc.frames))
 			var group errgroup.Group
 			group.Go(func() error {
-				return runReaders(ctx, []cring.RecordSource{sig}, 64, zap.NewNop(), recordCh)
+				return runReaders(ctx, []ringshm.RecordSource{sig}, 64, zap.NewNop(), recordCh)
 			})
 
 			sig.waitStarted(t)
@@ -387,7 +422,7 @@ func Test_Ring_RunReaders_StopsWakerBeforeReturning(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
 	group.Go(func() error {
-		return runReaders(ctx, []cring.RecordSource{src}, 64, zap.NewNop(), make(chan *pdumppb.Record, 1))
+		return runReaders(ctx, []ringshm.RecordSource{src}, 64, zap.NewNop(), make(chan *pdumppb.Record, 1))
 	})
 
 	cancel()
@@ -432,7 +467,7 @@ func (m *pollClock) intervals() ([]time.Duration, []bool) {
 
 // startWaker runs the waker over the readers in the group and returns its
 // wake-up channels.
-func startWaker(ctx context.Context, group *errgroup.Group, readers []*cring.Reader) []chan struct{} {
+func startWaker(ctx context.Context, group *errgroup.Group, readers []*ringshm.Reader) []chan struct{} {
 	wakers := newWakers(len(readers))
 	group.Go(func() error {
 		runWaker(ctx, readers, wakers)
@@ -453,11 +488,11 @@ func Test_Ring_RunWaker_BusyReaderBacksOff(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
 		source.push(newRecordFrame(newRecordMeta(1, 0), nil, 0))
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		startWaker(ctx, &group, []*cring.Reader{reader})
+		startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(20 * wakerMaxInterval)
 		cancel()
 		require.NoError(t, group.Wait())
@@ -480,11 +515,11 @@ func Test_Ring_RunWaker_ResetsToStartIntervalAfterWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		wakers := startWaker(ctx, &group, []*cring.Reader{reader})
+		wakers := startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(5 * wakerMaxInterval)
 		source.push(newRecordFrame(newRecordMeta(1, 0), nil, 0))
 		time.Sleep(2 * wakerMaxInterval)
@@ -507,11 +542,11 @@ func Test_Ring_RunWaker_NotifiesOnlyAfterDataArrives(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		source := &pollClock{}
-		reader, err := cring.NewReader(0, 64, source)
+		reader, err := ringshm.NewReader(0, 64, source)
 		require.NoError(t, err)
 
 		var group errgroup.Group
-		wakers := startWaker(ctx, &group, []*cring.Reader{reader})
+		wakers := startWaker(ctx, &group, []*ringshm.Reader{reader})
 		time.Sleep(5 * wakerMaxInterval)
 		require.Empty(t, wakers[0], "the waker must not notify before any data exists")
 
@@ -533,7 +568,7 @@ type retiredLease struct{}
 func (retiredLease) Handle() RingHandle { return 0 }
 func (retiredLease) Release()           {}
 func (retiredLease) Capacity() uint32   { return 0 }
-func (retiredLease) Sources() ([]cring.RecordSource, error) {
+func (retiredLease) Sources() ([]ringshm.RecordSource, error) {
 	return nil, errors.New("a retired binding must not be read")
 }
 

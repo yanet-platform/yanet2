@@ -4,14 +4,12 @@ package sdkfixture
 
 import (
 	"fmt"
+	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
-
-// tallyType is the dataplane module a tally configuration configures.
-const tallyType = "tally"
 
 // parityValues is the count of values of the counter by parity of a tally
 // configuration: the packets and bytes of an even first byte, then of an
@@ -38,7 +36,12 @@ func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool
 	build := func(config *moduleBlock[TallyConfig]) error {
 		return buildTally(config, owner.Instance.Dp.WorkerCount, word, withLanes)
 	}
-	return newModule(owner, tallyType, name, build, destroyTally)
+	return newModule(owner, TallyType, name, build, destroyTally)
+}
+
+// TallyBody returns the body of a tally configuration.
+func TallyBody(module *layout.CpModule) *TallyConfig {
+	return &(*moduleBlock[TallyConfig])(unsafe.Pointer(module)).Body
 }
 
 // FreeTallyConfig frees a tally configuration no generation holds.
@@ -68,16 +71,16 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 	body := &config.Body
 	body.Word = word
 	counters := []tallyCounter{
-		{"routes", "even", countValues, &body.TaggedHeld.ID, &body.TaggedHeld.Registry},
-		{"", "held", countValues, &body.Held.ID, nil},
-		{"", "v2", countValues, &body.ByValue[2].ID, nil},
-		{"rules", "odd", trafficValues, &body.ByParity[1].ID, &body.ByParity[1].Registry},
-		{"", "v0", countValues, &body.ByValue[0].ID, nil},
-		{"", "v1", countValues, &body.ByValue[1].ID, nil},
-		{"rules", "even", trafficValues, &body.ByParity[0].ID, &body.ByParity[0].Registry},
-		{"", "traffic", trafficValues, &body.Traffic.ID, nil},
-		{"", "parity", parityValues, &body.Parity.ID, nil},
-		{"", "running", countValues, &body.Running.ID, nil},
+		{"routes", "even", countValues, &body.TaggedHeld.Id, &body.TaggedHeld.Registry},
+		{"", "held", countValues, &body.Held.Id, nil},
+		{"", "v2", countValues, &body.ByValue[2].Id, nil},
+		{"rules", "odd", trafficValues, &body.ByParity[1].Id, &body.ByParity[1].Registry},
+		{"", "v0", countValues, &body.ByValue[0].Id, nil},
+		{"", "v1", countValues, &body.ByValue[1].Id, nil},
+		{"rules", "even", trafficValues, &body.ByParity[0].Id, &body.ByParity[0].Registry},
+		{"", "traffic", trafficValues, &body.Traffic.Id, nil},
+		{"", "parity", parityValues, &body.Parity.Id, nil},
+		{"", "running", countValues, &body.Running.Id, nil},
 	}
 	for _, counter := range counters {
 		registry := &module.CounterRegistry
@@ -105,7 +108,7 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 
 // buildLanes creates the registry lanes and, with lanes, registers wide,
 // narrow and wide again in it: as many counters as distinct names.
-func buildLanes(module *layout.CpModule, field *TaggedCounters, withLanes bool) error {
+func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes bool) error {
 	registry, index, err := cpconfig.ModuleCounterRegistry(module, "lanes")
 	if err != nil {
 		return fmt.Errorf("registry lanes: %w", err)

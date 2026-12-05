@@ -6,7 +6,6 @@ counters_uaf_test = executable(
     lib_agent_counters_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -27,7 +26,6 @@ counters_lock_test = executable(
     lib_agent_counters_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -52,7 +50,6 @@ counter_workers_test = executable(
     lib_agent_counters_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_counters_dep,
@@ -71,7 +68,6 @@ loaded_counts_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -91,7 +87,6 @@ gen_pin_race_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -115,7 +110,6 @@ agent_reclaim_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -144,7 +138,6 @@ device_list_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -208,7 +201,6 @@ cp_object_gen_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_counters_dep,
@@ -228,7 +220,6 @@ prepare_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dp_zone_dep,
@@ -291,8 +282,6 @@ dangling_devices_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
-    lib_dev_vlan_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -311,8 +300,6 @@ device_update_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
-    lib_dev_vlan_api_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -323,47 +310,6 @@ device_update_test = executable(
 )
 
 test('device_update', device_update_test, suite: ['lib'])
-
-dangling_objects_test = executable(
-  'dangling_objects_test',
-  ['dangling_objects_test.c'],
-  dependencies: [
-    lib_dataplane_ut_dep,
-    lib_logging_dep,
-    lib_errors_dep,
-    lib_fwstate_objects_dep,
-    lib_agent_cp_dep,
-    lib_config_cp_dep,
-    lib_dev_plain_dp_dep,
-    libdpdk_test_dep,
-  ],
-  include_directories: yanet_rootdir,
-)
-
-test('dangling_objects', dangling_objects_test, suite: ['lib'])
-superseded_agent_test = executable(
-  'superseded_agent_test',
-  ['superseded_agent_test.c'],
-  link_args: [
-    '-Wl,-E',
-    '-Wl,--undefined=new_device_plain',
-    '-Wl,--export-dynamic-symbol=new_device_plain',
-    '-Wl,--undefined=new_module_decap',
-    '-Wl,--export-dynamic-symbol=new_module_decap',
-  ],
-  dependencies: [
-    lib_dataplane_ut_dep,
-    lib_logging_dep,
-    lib_errors_dep,
-    lib_dev_plain_api_dep,
-    lib_fwstate_objects_dep,
-    libdpdk_dep,
-  ],
-  link_with: [lib_dev_plain_dp, lib_decap_dp],
-  include_directories: yanet_rootdir,
-)
-
-test('superseded_agent', superseded_agent_test, suite: ['lib'])
 
 agent_list_race_thread_dep = dependency('threads')
 
@@ -379,7 +325,8 @@ agent_list_race_test = executable(
     lib_dataplane_ut_dep,
     lib_logging_dep,
     lib_errors_dep,
-    lib_dev_plain_api_dep,
+    lib_agent_cp_dep,
+    lib_config_cp_dep,
     libdpdk_dep,
     agent_list_race_thread_dep,
   ],
@@ -394,24 +341,6 @@ test(
   timeout: 90,
 )
 
-fwstate_map_object_test = executable(
-  'fwstate_map_object_test',
-  ['fwstate_map_object_test.c'],
-  dependencies: [
-    lib_dataplane_ut_dep,
-    lib_logging_dep,
-    lib_errors_dep,
-    lib_fwstate_objects_dep,
-    lib_agent_cp_dep,
-    lib_config_cp_dep,
-    lib_dev_plain_dp_dep,
-    libdpdk_test_dep,
-  ],
-  include_directories: yanet_rootdir,
-)
-
-test('fwstate_map_object', fwstate_map_object_test, suite: ['lib'])
-
 nat64state_map_object_test = executable(
   'nat64state_map_object_test',
   ['nat64state_map_object_test.c'],
@@ -420,6 +349,7 @@ nat64state_map_object_test = executable(
     lib_logging_dep,
     lib_errors_dep,
     lib_fwstate_objects_dep,
+    lib_fwstate_registry_dep,
     lib_agent_cp_dep,
     lib_config_cp_dep,
     lib_dev_plain_dp_dep,
@@ -446,3 +376,17 @@ zone_update_test = executable(
 )
 
 test('zone_update', zone_update_test, suite: ['lib'])
+
+repeat_check_bench = executable(
+  'repeat_check_bench',
+  ['repeat_check_bench.c'],
+  dependencies: [lib_logging_dep],
+  include_directories: yanet_rootdir,
+)
+
+benchmark(
+  'repeat_check_bench',
+  repeat_check_bench,
+  suite: ['lib'],
+  timeout: 300,
+)

@@ -448,10 +448,12 @@ module_ectx_create(
 				&object_links[link_idx].object_ectx, object_ectx
 			);
 
-			// Register the link storage under tags from both the
+			// Register the link storage, when the link counter
+			// registry holds counters, under tags from both the
 			// module's path and the linked object, so the relation
 			// counters are queryable by any combination of them.
-			if (cp_config_counter_storage_registry_insert_module_object_link(
+			if (cp_object->link_counter_registry.count > 0 &&
+			    cp_config_counter_storage_registry_insert_module_object_link(
 				    ADDR_OF(&config_gen_ectx
 						     ->counter_storage_registry
 				    ),
@@ -1499,9 +1501,10 @@ object_ectx_free(
 // object_type/object_name tags so it is reachable through the config
 // generation's counter storage registry.
 //
-// The counter_storage field is set before the registry insert so the error
-// path's object_ectx_free reaches and frees the spawned storage if the insert
-// fails, mirroring device_ectx_create.
+// A storage of no counters is left out of the registry, as a link's is: it
+// holds no values to query or to carry. The counter_storage field is set
+// before the registry insert so the error path's object_ectx_free reaches and
+// frees the spawned storage if the insert fails, mirroring device_ectx_create.
 static struct object_ectx *
 object_ectx_create(
 	struct cp_config_gen *cp_config_gen,
@@ -1580,7 +1583,8 @@ object_ectx_create(
 
 	SET_OFFSET_OF(&object_ectx->counter_storage, counter_storage);
 
-	if (cp_config_counter_storage_registry_insert_object(
+	if (cp_object->counter_registry.count > 0 &&
+	    cp_config_counter_storage_registry_insert_object(
 		    ADDR_OF(&config_gen_ectx->counter_storage_registry),
 		    cp_object->type,
 		    cp_object->name,

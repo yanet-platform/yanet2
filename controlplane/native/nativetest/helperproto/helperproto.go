@@ -17,9 +17,11 @@ const StorageFD = 3
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
-	Workers  int
-	CPMemory uint64
-	DPMemory uint64
+	// PacketRecircLimit bounds redirects; zero keeps the dataplane default.
+	PacketRecircLimit uint16
+	Workers           int
+	CPMemory          uint64
+	DPMemory          uint64
 	// Devices names the dataplane's devices, in index order.
 	Devices []string
 	// Modules, DeviceTypes and ObjectTypes are the types the dataplane
@@ -64,6 +66,8 @@ const (
 	// OpStage runs one device entry of a worker on frames, after a round
 	// that polls no entry.
 	OpStage
+	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
+	OpSegmentedRound
 )
 
 // Request is a request of the client.
@@ -72,12 +76,15 @@ type Request struct {
 	// Offset is the storage offset of the generation a delivery hands
 	// over.
 	Offset uint64
-	// Worker, Device and Frames are a round's and a stage's; Output
-	// runs a stage's output entry in place of its input one.
+	// Worker and Device select execution for either round form or a stage.
 	Worker int
 	Device uint16
+	// Frames holds contiguous frames for an ordinary round or a stage.
 	Frames [][]byte
+	// Output runs a stage's output entry in place of its input one.
 	Output bool
+	// Segments holds each frame as ordered mbuf segments.
+	Segments [][][]byte
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
 	// Module, PreparedSize and Record are a prepare probe's arguments.

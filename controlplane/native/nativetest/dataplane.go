@@ -81,6 +81,9 @@ var sanitizerOptions = []struct {
 type Config struct {
 	// Workers is the worker count; zero means one.
 	Workers int
+	// PacketRecircLimit bounds redirects across a packet lineage; zero
+	// keeps the dataplane default. Nonzero limits must be from 4 to 256.
+	PacketRecircLimit uint16
 	// CPMemory and DPMemory size the control-plane and dataplane zones;
 	// zero means 64 MB and 4 MB.
 	CPMemory uint64
@@ -272,16 +275,17 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	t.Cleanup(m.close)
 
 	_, err = m.exchange("start", helperproto.Options{
-		Workers:     config.Workers,
-		CPMemory:    config.CPMemory,
-		DPMemory:    config.DPMemory,
-		Devices:     config.Devices,
-		Modules:     config.Modules,
-		DeviceTypes: config.DeviceTypes,
-		ObjectTypes: config.ObjectTypes,
-		PluginDir:   pluginDir,
-		Assignments: config.Assignments,
-		Fault:       config.Fault,
+		Workers:           config.Workers,
+		PacketRecircLimit: config.PacketRecircLimit,
+		CPMemory:          config.CPMemory,
+		DPMemory:          config.DPMemory,
+		Devices:           config.Devices,
+		Modules:           config.Modules,
+		DeviceTypes:       config.DeviceTypes,
+		ObjectTypes:       config.ObjectTypes,
+		PluginDir:         pluginDir,
+		Assignments:       config.Assignments,
+		Fault:             config.Fault,
 	})
 	if err != nil {
 		// A helper that refused to start exits; its end and its log
@@ -513,6 +517,28 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 		Device: device,
 		Frames: frames,
 		Marks:  m.Marks(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &RoundResult{Output: reply.Output, Drop: reply.Drop}, nil
+}
+
+// SegmentedRound runs a round with each frame's segments kept as separate
+// mbufs and returns only the head segment's bytes for outputs and drops.
+//
+// Every frame is parsed during construction, before the round runs. An empty
+// segment list, a zero-length payload or a parse failure refuses the request
+// and releases the whole batch; a later valid round can still run.
+func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reply, err := m.exchangeLocked("segmented round", &helperproto.Request{
+		Op:       helperproto.OpSegmentedRound,
+		Worker:   worker,
+		Device:   device,
+		Segments: frames,
+		Marks:    m.Marks(),
 	})
 	if err != nil {
 		return nil, err

@@ -171,7 +171,7 @@ struct dp_worker {
 // hold DP_CONFIG_READY_LAYOUT: bump that counter for a layout change the
 // ABI asserts of plugin_abi_assert.h miss, such as a change to the
 // control-plane zone alone.
-#define DP_CONFIG_READY_LAYOUT 0x0011
+#define DP_CONFIG_READY_LAYOUT 0x0012
 #define DP_CONFIG_READY_MAGIC                                                  \
 	(UINT64_C(0xDEAD10CC) << 32 |                                          \
 	 (uint64_t)(YANET_MODULE_ABI_VERSION) << 16 |                          \

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -371,59 +370,6 @@ func Test_Framework_Run_Process(t *testing.T) {
 	})
 }
 
-// recordingConsole is an in-memory guest console whose shell runs every
-// command successfully, and which records each command it was given.
-type recordingConsole struct {
-	manager  *QEMUManager
-	commands []string
-}
-
-// Write records the command inside the completion markers and completes it.
-func (m *recordingConsole) Write(data []byte) (int, error) {
-	start := string(regexp.MustCompile(`CMD_START_\d+`).Find(data))
-	end := string(regexp.MustCompile(`CMD_END_\d+`).Find(data))
-	_, command, _ := strings.Cut(string(data), "echo '"+start+"'; ")
-	command, _, _ = strings.Cut(command, "; status=$?;")
-	m.commands = append(m.commands, command)
-	m.manager.serialBuffer.WriteString(start + "\n=0=" + end + "\n")
-	return len(data), nil
-}
-
-// Read reports an idle console.
-func (m *recordingConsole) Read([]byte) (int, error) {
-	return 0, io.EOF
-}
-
-// Close accepts closing the in-memory console.
-func (m *recordingConsole) Close() error {
-	return nil
-}
-
-// LocalAddr returns the in-memory console endpoint.
-func (m *recordingConsole) LocalAddr() net.Addr {
-	return testAddress("local")
-}
-
-// RemoteAddr returns the in-memory guest endpoint.
-func (m *recordingConsole) RemoteAddr() net.Addr {
-	return testAddress("guest")
-}
-
-// SetDeadline accepts deadlines for the in-memory console.
-func (m *recordingConsole) SetDeadline(time.Time) error {
-	return nil
-}
-
-// SetReadDeadline accepts read deadlines for the in-memory console.
-func (m *recordingConsole) SetReadDeadline(time.Time) error {
-	return nil
-}
-
-// SetWriteDeadline accepts write deadlines for the in-memory console.
-func (m *recordingConsole) SetWriteDeadline(time.Time) error {
-	return nil
-}
-
 // Test_TestFramework_PrepareLocalStorage_LocalModeCopiesFromShares verifies
 // that a guest already running from local copies, as one restored from a
 // snapshot, is refreshed by one command reading the 9P shares, rather than
@@ -434,13 +380,12 @@ func Test_TestFramework_PrepareLocalStorage_LocalModeCopiesFromShares(t *testing
 		Command: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}},
 		log:     zap.NewNop().Sugar(),
 	}
-	console := &recordingConsole{manager: manager}
-	manager.serialConn = console
+	runner := &recordingRunner{}
 	manager.setVMReady(true)
 	manager.Ninepmounted.Store(true)
 	framework := &TestFramework{
 		qemu:  manager,
-		cli:   &CLIManager{inner: &cliManagerInner{qemu: manager}, log: zap.NewNop().Sugar()},
+		cli:   &CLIManager{runner: runner, log: zap.NewNop().Sugar()},
 		log:   zap.NewNop().Sugar(),
 		Paths: LocalGuestPaths(),
 	}
@@ -450,7 +395,7 @@ func Test_TestFramework_PrepareLocalStorage_LocalModeCopiesFromShares(t *testing
 	require.Equal(
 		t,
 		[]string{localStorageCommand(DefaultGuestPaths(), LocalGuestPaths(), CLIBinaryNames)},
-		console.commands,
+		runner.commands,
 	)
 	require.Equal(t, LocalGuestPaths(), framework.Paths)
 }

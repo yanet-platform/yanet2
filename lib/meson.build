@@ -9,7 +9,7 @@ subdir('dataplane/config')
 subdir('controlplane/agent')
 subdir('utils')
 subdir('statemap') # generic layered hash map core
-subdir('classify') # compositional classification library
+subdir('classify')
 subdir('fwstate') # depends on the statemap lib
 subdir('l3state')
 subdir('fuzzing')

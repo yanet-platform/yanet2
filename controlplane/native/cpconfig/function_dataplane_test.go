@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -166,11 +167,12 @@ func Test_UpdateFunctions_RefusesRepeatedFunction(t *testing.T) {
 	requireLeftAsFound[*layout.CpModule](t, before, memory)
 }
 
-// buildPlace matches where a failed build of functions or pipelines
-// stopped: the worker whose contexts it built, the step of the function,
-// chain or pipeline it built, or the upsert of one.
+// buildPlace classifies failure locations in a topology build.
+//
+// It distinguishes worker roots, individual workers' contexts, function,
+// chain and pipeline construction, and registry updates.
 var buildPlace = regexp.MustCompile(
-	`worker \d+|(function|pipeline) "[^"]*": (chain "[^"]*": )?(allocate \w+|register)|` +
+	`allocate worker roots|worker \d+|(function|pipeline) "[^"]*": (chain "[^"]*": )?(allocate \w+|register)|` +
 		`upsert (function|pipeline) "[^"]*"`,
 )
 
@@ -364,4 +366,125 @@ func requireFull(t testing.TB, items *layout.Registry) {
 	}
 	require.Equal(t, uint64(8), items.Capacity)
 	require.Equal(t, 8, held)
+}
+
+// Test_DeleteFunction_InvalidNameBeforeInstance verifies that names the shared
+// field cannot represent are refused before touching shared memory.
+func Test_DeleteFunction_InvalidNameBeforeInstance(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"overlong name", strings.Repeat("x", len(layout.CpFunction{}.Name))},
+		{"embedded NUL", "idle\x00suffix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, cpconfig.DeleteFunction(nil, tc.value), cpconfig.ErrInvalidName)
+		})
+	}
+}
+
+// Test_DeleteFunction_AbsentBeforeAllocation verifies that an absent delete
+// reports not found even when the generation pool has no free blocks.
+func Test_DeleteFunction_AbsentBeforeAllocation(t *testing.T) {
+	memory := newPublishedFixture(t)
+	restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator)
+	defer restore()
+	before := sharedState(memory)
+	err := cpconfig.DeleteFunction(memory.Instance(), "absent", memory.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
+}
+
+// Test_DeleteFunction_LiveRefusalPreservesGraph verifies that deleting a
+// device-reachable function leaves its graph and packet processing intact.
+func Test_DeleteFunction_LiveRefusalPreservesGraph(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	err := cpconfig.DeleteFunction(memory.Instance(), "drop", memory.deliver())
+	require.ErrorIs(t, err, cpconfig.ErrMissingFunction)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 3)), 3)
+}
+
+// Test_DeleteFunction_PinnedReplacementDeleteRecreate verifies that pinned
+// generations retain their definitions across replacement and deletion.
+//
+// Later readers see recreation, and releasing pins reclaims their memory.
+func Test_DeleteFunction_PinnedReplacementDeleteRecreate(t *testing.T) {
+	memory := newPublishedFixture(t)
+	original := idleFunction()
+	require.NoError(t, updateFunctions(t, memory, original))
+	require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "idle", Functions: []string{"idle"}}))
+	old, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer old.Release()
+	originalSnapshot := old.Functions()
+	replacement := cpconfig.FunctionConfig{
+		Name:   "idle",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("new", 7, "missing")},
+	}
+	require.NoError(t, updateFunctions(t, memory, replacement))
+	middle, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer middle.Release()
+	replacementSnapshot := middle.Functions()
+	require.NotEqual(t, originalSnapshot, replacementSnapshot)
+	require.NoError(t, cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver()))
+	current, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	require.Nil(t, registry.LookupFunction(&current.Gen.FunctionRegistry, "idle"))
+	current.Release()
+	require.Equal(t, originalSnapshot, old.Functions())
+	require.Equal(t, replacementSnapshot, middle.Functions())
+	require.NoError(t, updateFunctions(t, memory, original))
+	current, err = memory.Instance().Pin()
+	require.NoError(t, err)
+	require.Equal(t, originalSnapshot, current.Functions())
+	current.Release()
+	free := shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator)
+	old.Release()
+	middle.Release()
+	require.Greater(t, shmalloc.FreeSize(&memory.Instance().Cp.BlockAllocator), free)
+	require.Len(t, handlePackets(t, memory, icmpPackets(t, 2)), 2)
+}
+
+// idleFunction returns a function no device runs, its one chain running
+// a module the generation does not publish.
+func idleFunction() cpconfig.FunctionConfig {
+	return cpconfig.FunctionConfig{
+		Name:   "idle",
+		Chains: []cpconfig.FunctionChainConfig{chainOf("spare", 3, "absent")},
+	}
+}
+
+// newIdleFunctionFixture returns a live topology plus a disconnected entry.
+func newIdleFunctionFixture(t testing.TB) *publishedFixture {
+	t.Helper()
+	memory := newPublishedFixture(t)
+	require.NoError(t, updateFunctions(t, memory, idleFunction()))
+	return memory
+}
+
+// Test_DeleteFunction_ExhaustedZoneFreesCandidate verifies that exhaustion
+// releases the candidate and retains the published graph and its references.
+//
+// Failures cover the generation copy and both workers' contexts.
+func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
+	t.Run("copy allocation failures", func(t *testing.T) {
+		for prefix := range 1 + 2*len(copiedRegistries) {
+			t.Run(fmt.Sprintf("first %d copy allocations", prefix), func(t *testing.T) {
+				memory := newIdleFunctionFixture(t)
+				requests := copyRequests(memory.Instance().Cp.CpConfigGen.Get())
+				restore := nativetest.LeaveOnly(t, &memory.Instance().Cp.BlockAllocator, requests[:prefix]...)
+				defer restore()
+				before := sharedState(memory)
+				err := cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver())
+				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+				requireLeftAsFound[*layout.CpModule](t, before, memory)
+			})
+		}
+	})
+	t.Run("worker context failures", func(t *testing.T) {
+		requireExhaustionLeavesAsFound(t, newIdleFunctionFixture, func(t *testing.T, memory *publishedFixture) error {
+			return cpconfig.DeleteFunction(memory.Instance(), "idle", memory.deliver())
+		}, prefixBudgets(nil, contextTails...), []string{"allocate worker roots", "worker 0", "worker 1"})
+	})
 }

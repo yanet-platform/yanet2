@@ -289,14 +289,16 @@ native-layout:
 # take and their conversion from the API, the base native modules attach
 # through and the config store their services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
-	./controlplane/crud/... ./controlplane/configstore/... \
+	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
 	./modules/blackhole/controlplane/... \
-	./modules/decap/controlplane/decapshm/... \
+	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
+	./objects/ring/controlplane/... \
+	./modules/pdump/controlplane/pdumpshm/... \
 	./objects/l3b/controlplane/l3bshm \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
@@ -309,11 +311,17 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./devices/vxlan/controlplane/... \
 	./devices/trafgen/controlplane/...
 
-# Builds every native control-plane package without cgo.
+# Include suites containing only test files in native test runs.
+NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
+	./modules/decap/tests/functional/... \
+	./devices/vxlan/tests/functional/...
+
+# Builds native packages and compiles their test suites without cgo.
 native-nocgo: native-layout
 	@set -eu; \
 	packages=$$(CGO_ENABLED=0 go list $(NATIVE_PACKAGES)); \
 	if [ -n "$$packages" ]; then CGO_ENABLED=0 go build $$packages; fi
+	CGO_ENABLED=0 go test -run='^$$' $(NATIVE_TEST_PACKAGES)
 
 cli: cli-build
 
@@ -383,7 +391,7 @@ test-only: go-test-prepare
 		printf '%s\n' 'ERROR: no Go test packages selected' >&2; exit 1; \
 	fi; \
 	go test $(GO_FIXTURE_TAGS) -count=1 $$packages
-	$(if $(GO_TEST_PACKAGES),,CGO_ENABLED=0 go test -count=1 $(NATIVE_PACKAGES))
+	$(if $(GO_TEST_PACKAGES),,CGO_ENABLED=0 go test -count=1 $(NATIVE_TEST_PACKAGES))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-asan:

@@ -30,8 +30,8 @@ cgo_packages += {
   'modules/l3b/bindings/go/cl3b': {
     'libraries': [lib_l3b_cp, lib_statemap],
   },
-  'modules/pdump/bindings/go/cpdump': {
-    'libraries': [lib_pdump_cp],
+  'modules/pdump/bindings/go/cbpf': {
+    'libraries': [lib_pdump_bpf],
     'archives': [lib_rte_bpf, lib_pcap_static],
   },
   'modules/l3b/internal/authority': {
@@ -39,9 +39,6 @@ cgo_packages += {
   },
   'objects/l3b/bindings/go/cl3bobject': {
     'libraries': [lib_l3b_objects, lib_l3state],
-  },
-  'objects/ring/bindings/go/cring': {
-    'libraries': [lib_ring_objects],
   },
 }
 
@@ -86,21 +83,11 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'modules/decap/tests/functional': {
-    'libraries': [lib_config_cp],
-  },
   'modules/l3b/internal/testutils': {
     'libraries': [lib_l3b_dp, lib_l3b_objects, lib_config_dp, lib_agent_cp],
   },
   'modules/l3b/tests/internal/probe': {
     'libraries': [lib_l3b_objects, lib_l3state],
-  },
-  'modules/pdump/internal/testutils': {
-    'libraries': [lib_pdump_dp, lib_forward_dp],
-    'archives': [lib_rte_bpf],
-  },
-  'objects/ring/tests/ringtest': {
-    'libraries': [lib_ringtest_writer, lib_ring_objects],
   },
   'tests/counters': {},
 }

@@ -33,7 +33,8 @@ const (
 // It continues the storage the previous generation had at the same place:
 // the registry that storage was built for shares it whole; another one
 // shares its value pages and adds pages for counters beyond them. A
-// failed storage frees what it built.
+// registry of no counters takes no pages. A failed storage frees what it
+// built.
 func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.CounterRegistry) (*layout.CounterStorage, error) {
 	if old != nil && old.Registry.Get() == counters {
 		atomic.AddUint64(&old.Refcnt, 1)
@@ -47,10 +48,15 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 	storage.MemoryContext.Set(context)
 	storage.Registry.Set(counters)
 	storage.Refcnt = 1
-	for pool := range storage.Pools {
-		if err := m.fillPool(storage, old, counters, pool); err != nil {
-			teardown.FreeCounterStorage(storage)
-			return nil, err
+	// A registry of no counters gives the storage no value handles, so no
+	// worker reaches a page through it: the storage takes no pages, and the
+	// old storage's pages stay with the generations holding it.
+	if counters.Count > 0 {
+		for pool := range storage.Pools {
+			if err := m.fillPool(storage, old, counters, pool); err != nil {
+				teardown.FreeCounterStorage(storage)
+				return nil, err
+			}
 		}
 	}
 
@@ -231,6 +237,24 @@ func (m *build) storageFor(slot *shm.Ptr[layout.CounterStorage], tags tagSet, co
 	if err != nil {
 		return fmt.Errorf("counter storage %s: %w", tags.String(), err)
 	}
+	return nil
+}
+
+// countedStorageFor is storageFor for an object's or a link's storage,
+// which registers only when it holds counters: a storage of none holds no
+// values to query or to carry.
+//
+// No earlier storage of a registry of no counters is registered, and it
+// would lend no pages, so such a storage spawns alone.
+func (m *build) countedStorageFor(slot *shm.Ptr[layout.CounterStorage], tags tagSet, counters *layout.CounterRegistry) error {
+	if counters.Count > 0 {
+		return m.storageFor(slot, tags, counters)
+	}
+	storage, err := m.spawnStorage(nil, counters)
+	if err != nil {
+		return fmt.Errorf("counter storage %s: %w", tags.String(), err)
+	}
+	slot.Set(storage)
 	return nil
 }
 

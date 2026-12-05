@@ -8,6 +8,7 @@
 
 #include "lib/fwstate/types.h"
 #include "common/lpm.h"
+#include "common/token_bucket.h"
 #include "common/value.h"
 #include "devices/trafgen/dataplane/config.h"
 #include "devices/vlan/dataplane/config.h"
@@ -36,12 +37,16 @@
 #include "modules/fwstate/dataplane/config.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
+#include "modules/pdump/dataplane/config.h"
+#include "modules/pdump/dataplane/record.h"
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
 #include "objects/l3b/api/l3b_session_table_object.h"
+#include "objects/ring/api/ring_object.h"
+#include "yanet_build_config.h"
 
 // The versions a native attach expects, which become typed Go constants.
 //
@@ -76,8 +81,10 @@ enum native_layout_allocator {
 // They are the action codes of an ACL target, the index of an absent fwstate
 // map link, the marking modes and the mark's place in the traffic-class
 // byte of a dscp configuration, the modes of a forward and a mirror target,
-// the types of a route-mpls nexthop and the transport bits of an unrdup
-// endpoint.
+// the types of a route-mpls nexthop, the transport bits of an unrdup
+// endpoint, the capture modes, rate bound, snapshot length, record magic,
+// smallest ring and absent ring link of a pdump configuration, and the
+// record frame, eviction chunk and publish batch bounds of a ring.
 enum native_layout_modules {
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
@@ -103,6 +110,16 @@ enum native_layout_modules {
 	native_layout_route_mpls_nexthop_type_v6 = ROUTE_MPLS_NEXTHOP_TYPE_V6,
 	native_layout_unrdup_proto_tcp_bit = UNRDUP_PROTO_TCP_BIT,
 	native_layout_unrdup_proto_udp_bit = UNRDUP_PROTO_UDP_BIT,
+	native_layout_pdump_rate_pps_max = PDUMP_RATE_PPS_MAX,
+	native_layout_pdump_record_magic = PDUMP_RECORD_MAGIC,
+	native_layout_pdump_min_ring_capacity = PDUMP_MIN_RING_CAPACITY,
+	native_layout_pdump_ring_link_none = PDUMP_RING_LINK_NONE,
+	native_layout_mbuf_max_size = MBUF_MAX_SIZE,
+	native_layout_ring_record_frame_size = RING_RECORD_FRAME_SIZE,
+	native_layout_ring_publish_batch_default = RING_PUBLISH_BATCH_DEFAULT,
+	native_layout_ring_publish_batch_max = RING_PUBLISH_BATCH_MAX,
+	native_layout_ring_evict_chunk_max = RING_EVICT_CHUNK_MAX,
+	native_layout_ring_evict_chunk_share = RING_EVICT_CHUNK_SHARE,
 };
 
 // The values of the state maps and of fwstate: the ids of the functions a

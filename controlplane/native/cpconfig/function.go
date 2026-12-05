@@ -80,6 +80,39 @@ func UpdateFunctions(instance *zone.Instance, functions []FunctionConfig, option
 	})
 }
 
+// DeleteFunction publishes a generation without the named function, as
+// cp_config_delete_function does.
+//
+// It returns once every worker runs the generation, with no timeout, as C
+// does. A name its field cannot hold whole is refused before the instance
+// is touched, and a name the published generation does not hold before
+// the copy, so a zone with no room left still reports it as not found. A
+// function a device still runs fails the contexts' build, and nothing is
+// published then.
+func DeleteFunction(instance *zone.Instance, name string, options ...UpdateOption) error {
+	if err := checkNames("function", nameField{"name", name, len(layout.CpFunction{}.Name)}); err != nil {
+		return err
+	}
+	return publish(instance, options, change{
+		Check: func(old *layout.CpConfigGen) error {
+			if registry.LookupFunction(&old.FunctionRegistry, name) == nil {
+				return fmt.Errorf("function %q: %w", name, ErrNotFound)
+			}
+			return nil
+		},
+		Put: func(m *build) error {
+			key := registry.FieldKey(name, len(layout.CpFunction{}.Name))
+			if !registry.Replace(
+				&m.gen.FunctionRegistry.Registry, functionHash, registry.HashName(key),
+				registry.FunctionMatch(key), nil, teardown.FreeFunctionItem,
+			) {
+				return fmt.Errorf("failed to delete function %q from registry", name)
+			}
+			return nil
+		},
+	})
+}
+
 // checkFunction refuses a function whose names its fields cannot hold
 // whole or whose chain weighs past the bound, as C's function
 // configuration refuses the weight.

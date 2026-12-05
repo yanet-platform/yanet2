@@ -148,6 +148,31 @@ type deadlineManifestRuntime struct {
 	deadline time.Time
 }
 
+// ExecuteCommand applies the manifest budget before launching each guest step.
+func (m *deadlineManifestRuntime) ExecuteCommand(command string) (string, error) {
+	return m.ExecuteCommandWithTimeout(command, 30*time.Second)
+}
+
+func (m *deadlineManifestRuntime) ExecuteCommandWithTimeout(command string, timeout time.Duration) (string, error) {
+	remaining := time.Until(m.deadline)
+	if remaining <= 0 {
+		return "", context.DeadlineExceeded
+	}
+	return m.ManifestRuntime.ExecuteCommandWithTimeout(command, min(timeout, remaining))
+}
+
+func (m *deadlineManifestRuntime) ExecuteCommands(commands ...string) ([]string, error) {
+	outputs := make([]string, 0, len(commands))
+	for _, command := range commands {
+		output, err := m.ExecuteCommand(command)
+		outputs = append(outputs, output)
+		if err != nil {
+			return outputs, err
+		}
+	}
+	return outputs, nil
+}
+
 func (m *deadlineManifestRuntime) SendPacketAndCaptureAllUnfiltered(
 	ingress, egress int,
 	packet []byte,
@@ -1527,7 +1552,7 @@ func handleTerminationSignal(runtime *sessionRuntime, closeListener func()) {
 		select {
 		case <-runtime.Ready:
 			if runtime.Framework != nil {
-				runtime.Framework.AbortGuestSerial()
+				runtime.Framework.AbortGuestCommands()
 			}
 		default:
 		}
@@ -1598,7 +1623,9 @@ func handleConnection(connection net.Conn, fw *framework.TestFramework, dir stri
 		deadline := time.Now().Add(supervisorManifestTimeout)
 		manifestRuntime := &deadlineManifestRuntime{ManifestRuntime: fw, deadline: deadline}
 		manifestDone := make(chan lab.RunReport, 1)
-		go func() { manifestDone <- runManifest(manifestRuntime, value.Manifest) }()
+		var manifestTask sync.WaitGroup
+		manifestTask.Go(func() { manifestDone <- runManifest(manifestRuntime, value.Manifest) })
+		defer manifestTask.Wait()
 		timer := time.NewTimer(time.Until(deadline))
 		var report lab.RunReport
 		select {
@@ -1608,15 +1635,8 @@ func handleConnection(connection net.Conn, fw *framework.TestFramework, dir stri
 			case report = <-manifestDone:
 				// Completion won the timer race; return the real report.
 			default:
-				fw.AbortGuestSerial()
+				fw.AbortGuestCommands()
 				report = <-manifestDone
-				if err := fw.RestartGuestSerial(); err != nil {
-					report.Results = append(report.Results, lab.Result{
-						Name:  "serial-restart",
-						Kind:  "error",
-						Error: "failed to restart serial after timeout: " + err.Error(),
-					})
-				}
 				report.Success = false
 				report.Results = append(report.Results, lab.Result{
 					Name:  "server-timeout",
@@ -1655,7 +1675,7 @@ func handleConnection(connection net.Conn, fw *framework.TestFramework, dir stri
 		_ = json.NewEncoder(connection).Encode(reply)
 		shutdownErr := state.ShutdownWithBeforeWaitAndResult(func() {
 			if fw != nil {
-				fw.AbortGuestSerial()
+				fw.AbortGuestCommands()
 			}
 		}, shutdown, func(shutdownErr error) {
 			if shutdownErr == nil {

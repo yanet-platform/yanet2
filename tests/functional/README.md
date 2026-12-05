@@ -209,15 +209,23 @@ processes do not hold 9P files open during `loadvm`.
 Use `fw.Paths.CLI("yanet-cli-route")` instead of hard-coding a guest CLI path.
 The framework exposes:
 
-- `ExecuteCommand(command)` for the default serial command timeout.
+- `ExecuteCommand(command)` for the default guest command timeout.
 - `ExecuteCommandWithTimeout(command, timeout)` for a bounded custom timeout.
 - `ExecuteCommands(commands...)` for fail-fast sequential commands.
 - `ExecuteCommandsSeparately(commands...)` when every command result is needed.
 - `ResetConnections()` to close stale packet sockets after a snapshot restore.
 
-Commands are executed in the guest through the serial console. They are shell
-commands inside the guest; host-side arguments should be quoted or passed
-through the manifest `argv` rules instead of interpolating untrusted input.
+Commands are executed through QEMU Guest Agent; the serial console is for
+interactive inspection. These are shell commands inside the guest; host-side
+arguments should be quoted or passed through the manifest `argv` rules instead
+of interpolating untrusted input. Long-lived processes use managed systemd
+services.
+
+For a TLS-only gateway, prepare the guest's `/etc/yanet2/cli.yaml` before
+starting YANET. The readiness CLI uses its normal `ca`, `client_cert` and
+`client_key` settings; server key pairs do not configure client trust or
+identity. A harness can stage this file and the certificates in its `Prepare`
+hook, together with the gateway configuration.
 
 ## Packet APIs
 

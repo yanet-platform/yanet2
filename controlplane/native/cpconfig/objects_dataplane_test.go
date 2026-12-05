@@ -4,11 +4,15 @@ package cpconfig_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
@@ -110,6 +114,121 @@ func freeObject(t testing.TB, object *layout.CpObject) {
 	cpconfig.DestroyReleased(owner)
 }
 
+// objectTags selects the storage of the ring object of the name.
+func objectTags(name string) []zone.CounterTag {
+	return []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "object"}}
+}
+
+// linkTags selects the storages of the module links to the ring object of
+// the name.
+func linkTags(name string) []zone.CounterTag {
+	return []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "module_object_link"}}
+}
+
+// registeredKinds returns, for each worker of the published generation,
+// the kinds of the storages its counter storage registry holds under the
+// object name.
+func registeredKinds(t testing.TB, memory *publishedFixture, name string) [][]string {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	all := make([][]string, len(roots))
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		items := registry.Slice(storages.Items.Get(), storages.Count)
+		for idx := range items {
+			item := &items[idx]
+			tags := map[string]string{}
+			for _, tag := range item.Tags[:item.TagCount] {
+				tags[shm.String(tag.Key[:])] = shm.String(tag.Value[:])
+			}
+			if tags["object_name"] == name {
+				all[worker] = append(all[worker], tags["kind"])
+			}
+		}
+	}
+	return all
+}
+
+// registrySize is the entry count and capacity of a worker's counter
+// storage registry.
+type registrySize struct {
+	Count    uint64
+	Capacity uint64
+}
+
+// registrySizes returns the size of each worker's counter storage registry
+// in the published generation.
+func registrySizes(t testing.TB, memory *publishedFixture) []registrySize {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	sizes := make([]registrySize, len(roots))
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		sizes[worker] = registrySize{Count: storages.Count, Capacity: storages.Capacity}
+	}
+	return sizes
+}
+
+// publishedGroups returns every counter group the published generation
+// shows.
+func publishedGroups(t testing.TB, memory *publishedFixture) []zone.CounterGroup {
+	t.Helper()
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	groups, err := pinned.Counters(nil)
+	require.NoError(t, err)
+	return groups
+}
+
+// linkStorage returns the storage of the rich fixture's linked module's
+// link to the ring object of the name, in the first worker's context.
+func linkStorage(t *testing.T, memory *publishedFixture, name string) *layout.CounterStorage {
+	t.Helper()
+	linked := linkedModuleContext(t, memory)
+	links := unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)
+	for idx := range links {
+		if shm.String(links[idx].ObjectEctx.Get().CpObject.Get().Name[:]) == name {
+			return links[idx].CounterStorage.Get()
+		}
+	}
+	require.Failf(t, "no link", "the linked module links no object %s", name)
+	return nil
+}
+
+// requireNoPages asserts that a counter storage holds no value pages.
+func requireNoPages(t testing.TB, storage *layout.CounterStorage, msgAndArgs ...any) {
+	t.Helper()
+	require.NotNil(t, storage, msgAndArgs...)
+	for pool := range storage.Pools {
+		require.Zero(t, storage.Pools[pool].BlockCount, msgAndArgs...)
+	}
+}
+
+// objectStorages returns the storage each worker of the published
+// generation holds for the ring object of the name.
+func objectStorages(t testing.TB, memory *publishedFixture, name string) []*layout.CounterStorage {
+	t.Helper()
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	index, ok := registry.LookupObjectIndex(&gen.ObjectRegistry, "ring", name)
+	require.True(t, ok, "object %s is published", name)
+	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
+	require.NotEmpty(t, roots)
+	storages := make([]*layout.CounterStorage, len(roots))
+	for worker := range roots {
+		objects := registry.Slice(roots[worker].Get().Objects.Get(), roots[worker].Get().ObjectCount)
+		require.Less(t, int(index), len(objects))
+		object := objects[index].Get()
+		require.NotNil(t, object, "worker %d holds the object", worker)
+		storages[worker] = object.CounterStorage.Get()
+	}
+	return storages
+}
+
 // Test_UpdateObjects_ReplacesObjects verifies that objects built and
 // published from Go replace those of their names in the generation and in
 // every worker's contexts.
@@ -140,10 +259,9 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 				replaced[name] = publishedObject(memory, name)
 				objects = append(objects, newObject(t, memory, memory.owner.Agent, name, grownCounters...))
 			}
-			linkTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "module_object_link"}}
 			var linkHits uint64
 			if replaced["events"] != nil {
-				linkHits = counterTotal(t, memory, "hits", linkTags...)
+				linkHits = counterTotal(t, memory, "hits", linkTags("events")...)
 			}
 
 			require.NoError(t, updateObjects(t, memory, objects...))
@@ -159,18 +277,177 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 					hits = 2
 					freeObject(t, replaced[name])
 				}
-				tags := []zone.CounterTag{{Key: "object_name", Value: name}, {Key: "kind", Value: "object"}}
-				require.Equal(t, hits, counterTotal(t, memory, "hits", tags...), "%q continues the hits", name)
+				require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags(name)...), "%q continues the hits", name)
 			}
 			linked := linkedModuleContext(t, memory)
 			link := &unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)[0]
 			require.Same(t, publishedObject(memory, "events"), link.ObjectEctx.Get().CpObject.Get())
 			if replaced["events"] != nil {
 				require.NotZero(t, linkHits)
-				require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags...), "the module's link continues the hits")
+				require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("events")...), "the module's link continues the hits")
 			}
 		})
 	}
+}
+
+// Test_UpdateModules_RegistersStoragesOfCountersOnly verifies that a
+// worker's counter storage registry holds an object's storage only when
+// the object's own registry holds counters, and the storage of a module's
+// link to it only when its link registry does.
+//
+// The workers hold a storage of the object without counters all the same,
+// and the counters of the object with them and of its link are queried.
+func Test_UpdateModules_RegistersStoragesOfCountersOnly(t *testing.T) {
+	memory := newRichFixture(t)
+	own := newObject(t, memory, memory.owner.Agent, "own")
+	_, err := cpconfig.RegisterCounter(&own.CounterRegistry, "hits", 2)
+	require.NoError(t, err)
+	links := newObject(t, memory, memory.owner.Agent, "links")
+	_, err = cpconfig.RegisterCounter(&links.LinkCounterRegistry, "hits", 2)
+	require.NoError(t, err)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain"), own, links))
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain", "own", "links")))
+
+	for worker, kinds := range registeredKinds(t, memory, "plain") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "own") {
+		require.Equal(t, []string{"object"}, kinds, "worker %d", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "links") {
+		require.NotEmpty(t, kinds, "worker %d", worker)
+		require.NotContains(t, kinds, "object", "worker %d", worker)
+	}
+	for worker, storage := range objectStorages(t, memory, "plain") {
+		require.NotNil(t, storage, "worker %d", worker)
+	}
+	countAll(memory)
+	require.NotZero(t, counterTotal(t, memory, "hits", objectTags("events")...))
+	require.NotZero(t, counterTotal(t, memory, "hits", linkTags("events")...))
+}
+
+// Test_UpdateModules_CounterlessObjectsTakeNoRegistryEntries verifies that
+// publishing more objects without counters, each linked by a module, than
+// any worker's counter storage registry has room left for adds no entry and
+// grows no registry.
+//
+// The published generation shows the same counter groups.
+func Test_UpdateModules_CounterlessObjectsTakeNoRegistryEntries(t *testing.T) {
+	memory := newRichFixture(t)
+	before := registrySizes(t, memory)
+	groups := publishedGroups(t, memory)
+	room := uint64(0)
+	for _, size := range before {
+		room = max(room, size.Capacity-size.Count)
+	}
+	names := []string{"events"}
+	var objects []*layout.CpObject
+	for idx := range room + 1 {
+		name := "plain" + strconv.FormatUint(idx, 10)
+		names = append(names, name)
+		objects = append(objects, newObject(t, memory, memory.owner.Agent, name))
+	}
+	require.NoError(t, updateObjects(t, memory, objects...))
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, names...)))
+
+	require.Equal(t, before, registrySizes(t, memory))
+	require.Equal(t, groups, publishedGroups(t, memory))
+}
+
+// Test_UpdateObjects_ReplacementAddingCountersKeepsThem verifies that an
+// object without counters replaced by one with them registers its storage
+// and its link's, whose counts later generations keep.
+func Test_UpdateObjects_ReplacementAddingCountersKeepsThem(t *testing.T) {
+	memory := newRichFixture(t)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain")))
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain")))
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain", "hits")))
+	countAll(memory)
+	hits := counterTotal(t, memory, "hits", objectTags("plain")...)
+	linkHits := counterTotal(t, memory, "hits", linkTags("plain")...)
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "plain")))
+
+	for worker, kinds := range registeredKinds(t, memory, "plain") {
+		require.Contains(t, kinds, "object", "worker %d", worker)
+		require.Contains(t, kinds, "module_object_link", "worker %d", worker)
+	}
+	require.NotZero(t, hits)
+	require.NotZero(t, linkHits)
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("plain")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("plain")...))
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "plain", "hits")))
+
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("plain")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("plain")...))
+}
+
+// Test_UpdateObjects_ObjectWhoseCountersLeftDropsItsPages verifies that an
+// object whose counters all left takes no registry entry for its storage
+// or its link's, and its storage no value pages.
+//
+// Counters coming back start from zero and register again.
+func Test_UpdateObjects_ObjectWhoseCountersLeftDropsItsPages(t *testing.T) {
+	memory := newRichFixture(t)
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped", "hits")))
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "dropped")))
+	countAll(memory)
+	require.NotZero(t, counterTotal(t, memory, "hits", objectTags("dropped")...))
+
+	// A replacement carries a name it does not register for one generation.
+	for range 2 {
+		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped")))
+	}
+
+	require.Zero(t, publishedObject(memory, "dropped").CounterRegistry.Count)
+	require.Zero(t, publishedObject(memory, "dropped").LinkCounterRegistry.Count)
+	for worker, kinds := range registeredKinds(t, memory, "dropped") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+	for worker, storage := range objectStorages(t, memory, "dropped") {
+		requireNoPages(t, storage, "worker %d", worker)
+	}
+	requireNoPages(t, linkStorage(t, memory, "dropped"), "the link storage")
+
+	require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "dropped", "hits")))
+
+	for worker, kinds := range registeredKinds(t, memory, "dropped") {
+		require.Contains(t, kinds, "object", "worker %d", worker)
+		require.Contains(t, kinds, "module_object_link", "worker %d", worker)
+	}
+	require.Zero(t, counterTotal(t, memory, "hits", objectTags("dropped")...))
+	require.Zero(t, counterTotal(t, memory, "hits", linkTags("dropped")...))
+}
+
+// Test_UpdateModules_RuntimeStorageWhoseCountersLeftDropsItsPages verifies
+// that a module's runtime counter storage whose counters all left holds no
+// value pages.
+func Test_UpdateModules_RuntimeStorageWhoseCountersLeftDropsItsPages(t *testing.T) {
+	memory := newRichFixture(t)
+
+	// A replacement carries a name it does not register for one generation.
+	for range 2 {
+		module := newBlackhole(t, memory, "linked")
+		_, err := cpconfig.LinkObject(module, "ring", "events")
+		require.NoError(t, err)
+		_, _, err = cpconfig.ModuleCounterRegistry(module, "rules")
+		require.NoError(t, err)
+		for _, device := range []string{"port1", "virt"} {
+			_, err = cpconfig.LinkDevice(module, device)
+			require.NoError(t, err)
+		}
+		require.NoError(t, updateModules(t, memory, module))
+	}
+
+	linked := linkedModuleContext(t, memory)
+	require.Equal(t, uint64(1), linked.RuntimeCounterStorageCount)
+	storage := unsafe.Slice(linked.RuntimeCounterStorages.Get(), 1)[0].Get()
+	require.NotNil(t, storage)
+	require.Zero(t, storage.Registry.Get().Count, "the runtime counters must have left")
+	requireNoPages(t, storage)
 }
 
 // Test_UpdateObjects_RepublishingObjectIsBarrier verifies that publishing
@@ -185,10 +462,8 @@ func Test_UpdateObjects_RepublishingObjectIsBarrier(t *testing.T) {
 	memory := newRichFixture(t)
 	object := publishedObject(memory, "events")
 	countAll(memory)
-	objectTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "object"}}
-	linkTags := []zone.CounterTag{{Key: "object_name", Value: "events"}, {Key: "kind", Value: "module_object_link"}}
-	hits := counterTotal(t, memory, "hits", objectTags...)
-	linkHits := counterTotal(t, memory, "hits", linkTags...)
+	hits := counterTotal(t, memory, "hits", objectTags("events")...)
+	linkHits := counterTotal(t, memory, "hits", linkTags("events")...)
 	before := memory.Instance().Cp.CpConfigGen.Get().Gen
 
 	require.NoError(t, updateObjects(t, memory, object))
@@ -199,8 +474,8 @@ func Test_UpdateObjects_RepublishingObjectIsBarrier(t *testing.T) {
 		require.Contains(t, held, object)
 	}
 	require.NotZero(t, hits)
-	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags...))
-	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags...))
+	require.Equal(t, hits, counterTotal(t, memory, "hits", objectTags("events")...))
+	require.Equal(t, linkHits, counterTotal(t, memory, "hits", linkTags("events")...))
 	require.ErrorIs(t, cpconfig.TryDestroyObject(object), cpconfig.ErrStillReferenced)
 }
 
@@ -255,17 +530,57 @@ func Test_UpdateObjects_RefusesSupersededOwner(t *testing.T) {
 }
 
 // Test_UpdateObjects_RefusesRepeatedObject verifies that an update naming
-// one object twice is refused, publishing nothing and taking nothing.
+// an object twice, in a row or apart, is refused whole as a repeat.
 func Test_UpdateObjects_RefusesRepeatedObject(t *testing.T) {
+	tests := []struct {
+		name  string
+		order func(first, second, other *layout.CpObject) []*layout.CpObject
+	}{
+		{name: "named twice in a row", order: func(first, second, other *layout.CpObject) []*layout.CpObject {
+			return []*layout.CpObject{first, second, other}
+		}},
+		{name: "named again after others", order: func(first, second, other *layout.CpObject) []*layout.CpObject {
+			return []*layout.CpObject{first, other, second}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			memory := newRichFixture(t)
+			before := sharedState(memory)
+			first := newObject(t, memory, memory.owner.Agent, "twice")
+			second := newObject(t, memory, memory.owner.Agent, "twice")
+			other := newObject(t, memory, memory.owner.Agent, "other")
+			objects := tt.order(first, second, other)
+
+			err := updateObjects(t, memory, objects...)
+
+			require.ErrorIs(t, err, cpconfig.ErrRepeated)
+			requireLeftAsFound(t, before, memory, objects...)
+		})
+	}
+}
+
+// Test_UpdateObjects_AcceptsOneNameOfTwoTypes verifies that an update
+// naming objects of two types by one name publishes both.
+func Test_UpdateObjects_AcceptsOneNameOfTwoTypes(t *testing.T) {
 	memory := newRichFixture(t)
-	before := sharedState(memory)
-	first := newObject(t, memory, memory.owner.Agent, "twice")
-	second := newObject(t, memory, memory.owner.Agent, "twice")
+	ring := newObject(t, memory, memory.owner.Agent, "shared")
+	other := (*layout.CpObject)(shmalloc.ContextAlloc(&memory.owner.Agent.MemoryContext, objectSize))
+	require.NotNil(t, other)
+	require.NoError(t, cpconfig.InitObject(other, memory.owner, "fwstate_map_v4", "shared"))
 
-	err := updateObjects(t, memory, first, second)
+	require.NoError(t, updateObjects(t, memory, ring, other))
 
-	require.ErrorIs(t, err, cpconfig.ErrRepeated)
-	requireLeftAsFound(t, before, memory, first, second)
+	gen := memory.Instance().Cp.CpConfigGen.Get()
+	published := map[string]*layout.CpObject{}
+	for _, item := range registry.Items(&gen.ObjectRegistry.EntityRegistry.Registry) {
+		object := (*layout.CpObject)(unsafe.Pointer(item))
+		if shm.String(object.Name[:]) == "shared" {
+			published[shm.String(object.Type[:])] = object
+		}
+	}
+	require.Same(t, ring, published["ring"])
+	require.Same(t, other, published["fwstate_map_v4"])
 }
 
 // Test_UpdateObjects_ExhaustedZoneFreesUpdate verifies that an object
@@ -382,6 +697,179 @@ func Test_UpdateObjects_CounterLinkFailureFreesCopy(t *testing.T) {
 	}
 }
 
+// Test_FiniObjects_UnlinksOnlyTheirContexts verifies that finalising
+// objects made before another unlinks their memory contexts from the
+// agent's and leaves the others in their order.
+func Test_FiniObjects_UnlinksOnlyTheirContexts(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	owner := memory.owner.Agent
+	before := agentChildren(owner)
+	replaced := newObjects(t, memory, owner, "old", 3)
+	kept := newObject(t, memory, owner, "new", "hits")
+
+	cpconfig.FiniObjects(replaced)
+
+	require.Equal(t, append([]*layout.MemoryContext{&kept.Entity.MemoryContext}, before...), agentChildren(owner))
+}
+
+// Test_FiniObjects_ClearsTheirAgent verifies that each object finalised
+// together loses its agent, as FiniObject leaves one.
+func Test_FiniObjects_ClearsTheirAgent(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	replaced := newObjects(t, memory, memory.owner.Agent, "old", 3)
+
+	cpconfig.FiniObjects(replaced)
+
+	for idx, object := range replaced {
+		require.Nil(t, object.Entity.Agent.Get(), "object %d", idx)
+	}
+}
+
+// Test_FiniObjects_ReturnsEveryByte verifies that freeing the blocks of
+// objects finalised together returns every byte they and their counters
+// took.
+func Test_FiniObjects_ReturnsEveryByte(t *testing.T) {
+	memory := newObjectsFixture(t, 0)
+	owner := memory.owner.Agent
+	free := shmalloc.FreeSize(&owner.BlockAllocator)
+	var replaced []*layout.CpObject
+	for idx := range 3 {
+		replaced = append(replaced, newObject(t, memory, owner, "old"+strconv.Itoa(idx), "hits"))
+	}
+
+	cpconfig.FiniObjects(replaced)
+	for _, object := range replaced {
+		shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+	}
+
+	require.Equal(t, free, shmalloc.FreeSize(&owner.BlockAllocator))
+}
+
+// Benchmark_FiniObjects_Replaced measures finalising the older half of an
+// agent's objects, one by one and together, per object.
+//
+// The older half is made first, as the objects an update replaced are made
+// before their replacements. Blocks are freed outside the timing.
+func Benchmark_FiniObjects_Replaced(b *testing.B) {
+	modes := []struct {
+		name string
+		fini func(objects []*layout.CpObject)
+	}{
+		{name: "one by one", fini: func(objects []*layout.CpObject) {
+			for _, object := range objects {
+				cpconfig.FiniObject(object)
+			}
+		}},
+		{name: "together", fini: cpconfig.FiniObjects},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 8000} {
+			b.Run(fmt.Sprintf("%s/replaced=%d", mode.name, count), func(b *testing.B) {
+				memory := newObjectsFixture(b, 0)
+				owner := memory.owner.Agent
+				rounds := 0
+				for b.Loop() {
+					b.StopTimer()
+					replaced := newObjects(b, memory, owner, "old", count)
+					kept := newObjects(b, memory, owner, "new", count)
+					b.StartTimer()
+					mode.fini(replaced)
+					b.StopTimer()
+					rounds++
+					for _, object := range replaced {
+						shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+					}
+					for _, object := range slices.Backward(kept) {
+						cpconfig.FiniObject(object)
+						shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+					}
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
+			})
+		}
+	}
+}
+
+// Benchmark_UpdateObjects_Distinct measures a whole update publishing
+// objects of distinct names, each replacing the objects of the last, per
+// object.
+//
+// The objects are built, and those each update replaces freed, outside
+// the timing. Every published object takes counter storage on each
+// worker, so the control-plane zone holds two updates' objects.
+func Benchmark_UpdateObjects_Distinct(b *testing.B) {
+	for _, count := range []int{1000, 8000} {
+		b.Run(fmt.Sprintf("objects=%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			memory := newFixture(b, nativetest.Config{
+				ObjectTypes: []string{"ring"},
+				CPMemory:    uint64(256 * datasize.MB),
+			})
+			owner := memory.owner.Agent
+			replaced := newObjects(b, memory, owner, "service", count)
+			require.NoError(b, updateObjects(b, memory, replaced...))
+			rounds := 0
+			for b.Loop() {
+				b.StopTimer()
+				objects := newObjects(b, memory, owner, "service", count)
+				b.StartTimer()
+				require.NoError(b, updateObjects(b, memory, objects...))
+				b.StopTimer()
+				rounds++
+				freeReplacedObjects(b, owner, replaced)
+				replaced = objects
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/object")
+		})
+	}
+}
+
+// freeReplacedObjects frees objects of the agent no generation holds.
+func freeReplacedObjects(t testing.TB, owner *layout.Agent, objects []*layout.CpObject) {
+	t.Helper()
+	for _, object := range objects {
+		require.NoError(t, cpconfig.TryDestroyObject(object))
+	}
+	cpconfig.FiniObjects(objects)
+	for _, object := range objects {
+		shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+		cpconfig.DestroyReleased(owner)
+	}
+}
+
+// newObjects builds count ring objects of the agent named prefix and their
+// index, without counters.
+func newObjects(t testing.TB, memory *publishedFixture, owner *layout.Agent, prefix string, count int) []*layout.CpObject {
+	t.Helper()
+	objects := make([]*layout.CpObject, count)
+	for idx := range objects {
+		objects[idx] = newObject(t, memory, owner, prefix+strconv.Itoa(idx))
+	}
+	return objects
+}
+
+// agentChildren returns the memory contexts of the agent's children in
+// list order.
+func agentChildren(owner *layout.Agent) []*layout.MemoryContext {
+	var children []*layout.MemoryContext
+	for child := owner.MemoryContext.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		children = append(children, child)
+	}
+	return children
+}
+
+// linkNames returns each object the module links as "type:name", in index
+// order.
+func linkNames(module *layout.CpModule) []string {
+	var names []string
+	for _, link := range registry.Slice(module.Objects.Get(), module.ObjectCount) {
+		names = append(names, shm.String(link.Type[:])+":"+shm.String(link.Name[:]))
+	}
+	return names
+}
+
 // Test_LinkObject_IndexesLinks verifies that a module linking objects
 // appends each new object to its links and returns its index, and that
 // an update publishes it with the links resolved.
@@ -401,11 +889,7 @@ func Test_LinkObject_IndexesLinks(t *testing.T) {
 	require.NoError(t, updateModules(t, memory, module))
 
 	require.Equal(t, []uint64{0, 1, 0}, indexes)
-	var names []string
-	for _, link := range registry.Slice(module.Objects.Get(), module.ObjectCount) {
-		names = append(names, shm.String(link.Type[:])+":"+shm.String(link.Name[:]))
-	}
-	require.Equal(t, []string{"ring:state", "ring:events"}, names)
+	require.Equal(t, []string{"ring:state", "ring:events"}, linkNames(module))
 	require.Same(t, module, publishedModule(t, memory.Instance().Cp.CpConfigGen.Get(), "linking"))
 }
 
@@ -426,9 +910,188 @@ func Test_LinkObject_AgentMemoryFailureKeepsLinks(t *testing.T) {
 
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 	require.Same(t, links, module.Objects.Get(), "the module keeps its links")
-	require.Equal(t, uint64(1), module.ObjectCount)
-	require.Equal(t, "state", shm.String(links.Name[:]))
+	require.Equal(t, []string{"ring:state"}, linkNames(module))
 	require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Test_LinkObjects_IndexesLinks verifies that linking objects of a type
+// together returns the first index of a name linked before or named twice,
+// and appends the others in their order.
+func Test_LinkObjects_IndexesLinks(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "ring", "state")
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{"events", "state", "extra", "events"})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 0, 2, 1}, indexes)
+	require.Equal(t, []string{"ring:state", "ring:events", "ring:extra"}, linkNames(module))
+}
+
+// Test_LinkObjects_PublishedLinksReachTheirObjects verifies that a module
+// with no links, given its objects together, publishes a context whose
+// link at each returned index reaches the object of its name.
+func Test_LinkObjects_PublishedLinksReachTheirObjects(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	module := newBlackhole(t, memory, "linked")
+	names := []string{"state", "events", "state"}
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", names)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, module))
+
+	linked := linkedModuleContext(t, memory)
+	links := unsafe.Slice(linked.ObjectLinks.Get(), linked.ObjectLinkCount)
+	for idx, name := range names {
+		object := links[indexes[idx]].ObjectEctx.Get().CpObject.Get()
+		require.Equal(t, name, shm.String(object.Name[:]), "name %d", idx)
+	}
+}
+
+// Test_LinkObjects_SameNameOfOtherTypeLinksAgain verifies that a name the
+// module links as an object of another type is appended as one of the
+// type.
+func Test_LinkObjects_SameNameOfOtherTypeLinksAgain(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "other", "events")
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{"events"})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, indexes)
+	require.Equal(t, []string{"other:events", "ring:events"}, linkNames(module))
+}
+
+// Test_LinkObjects_LongestNameLinksOnce verifies that a name as long as its
+// field holds is stored whole and found again by a later batch.
+func Test_LinkObjects_LongestNameLinksOnce(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	name := strings.Repeat("x", len(layout.CpModuleObject{}.Name)-1)
+	_, err = cpconfig.LinkObjects(module, "ring", []string{name})
+	require.NoError(t, err)
+
+	indexes, err := cpconfig.LinkObjects(module, "ring", []string{name})
+
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0}, indexes)
+	require.Equal(t, []string{"ring:" + name}, linkNames(module))
+}
+
+// Test_LinkObjects_NothingNewKeepsLinks verifies that a batch adding no
+// object returns the indexes of those it names and leaves the module's
+// links and the agent's memory as they were.
+func Test_LinkObjects_NothingNewKeepsLinks(t *testing.T) {
+	cases := []struct {
+		name    string
+		names   []string
+		indexes []uint64
+	}{
+		{name: "no names", names: nil, indexes: nil},
+		{name: "names linked before", names: []string{"state", "state"}, indexes: []uint64{0, 0}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+			require.NoError(t, err)
+			_, err = cpconfig.LinkObject(module, "ring", "state")
+			require.NoError(t, err)
+			links := module.Objects.Get()
+			free := shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator)
+
+			indexes, err := cpconfig.LinkObjects(module, "ring", tc.names)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.indexes, indexes)
+			require.Same(t, links, module.Objects.Get(), "the module keeps its links")
+			require.Equal(t, []string{"ring:state"}, linkNames(module))
+			require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+		})
+	}
+}
+
+// Test_LinkObjects_AgentMemoryFailureKeepsLinks verifies that a batch the
+// agent has memory for only in part links none of it, leaving the module's
+// links and the agent's memory as they were.
+//
+// The agent keeps one block for two links, enough to link the first new
+// name alone but not the four together.
+func Test_LinkObjects_AgentMemoryFailureKeepsLinks(t *testing.T) {
+	memory := newPublishedFixture(t)
+	module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "ring", "state")
+	require.NoError(t, err)
+	links := module.Objects.Get()
+	nativetest.LeaveOnly(t, &memory.owner.Agent.BlockAllocator, 2*unsafe.Sizeof(layout.CpModuleObject{}))
+	free := shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator)
+
+	_, err = cpconfig.LinkObjects(module, "ring", []string{"events", "extra", "more", "last"})
+
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	require.Same(t, links, module.Objects.Get(), "the module keeps its links")
+	require.Equal(t, []string{"ring:state"}, linkNames(module))
+	require.Equal(t, free, shmalloc.FreeSize(&memory.owner.Agent.BlockAllocator), "the agent's free bytes")
+}
+
+// Benchmark_LinkObjects_Names measures linking objects of one type to a
+// new module, one by one and together, per link.
+//
+// One by one compares each name with every link before it and copies the
+// links to grow them by one. The module is built and freed outside the
+// timing.
+func Benchmark_LinkObjects_Names(b *testing.B) {
+	modes := []struct {
+		name string
+		link func(module *layout.CpModule, names []string) error
+	}{
+		{name: "one by one", link: func(module *layout.CpModule, names []string) error {
+			for _, name := range names {
+				if _, err := cpconfig.LinkObject(module, "ring", name); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "together", link: func(module *layout.CpModule, names []string) error {
+			_, err := cpconfig.LinkObjects(module, "ring", names)
+			return err
+		}},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 8000} {
+			b.Run(fmt.Sprintf("%s/linked=%d", mode.name, count), func(b *testing.B) {
+				b.ReportAllocs()
+				memory := newPublishedFixture(b)
+				names := make([]string, count)
+				for idx := range names {
+					names[idx] = "object" + strconv.Itoa(idx)
+				}
+				rounds := 0
+				for b.Loop() {
+					b.StopTimer()
+					module, err := cpconfig.NewBlackhole(memory.owner, "linking")
+					require.NoError(b, err)
+					b.StartTimer()
+					require.NoError(b, mode.link(module, names))
+					b.StopTimer()
+					rounds++
+					require.NoError(b, cpconfig.FreeBlackhole(module))
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(rounds*count), "ns/link")
+			})
+		}
+	}
 }
 
 // Test_InitObject_UnknownTypeLeavesAgentAsFound verifies that an object

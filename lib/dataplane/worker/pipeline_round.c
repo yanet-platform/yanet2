@@ -85,17 +85,16 @@ worker_entry_terminal_egress(
 // pays one comparison; see pipeline_round.h for the full contract.
 void
 worker_pipeline_round_arm_due(
-	struct config_gen_ectx *config_gen_ectx,
-	struct rlist *untouched,
-	uint64_t current_time_ns
+	struct config_gen_ectx *config_gen_ectx, uint64_t current_time_ns
 ) {
 	if (current_time_ns < config_gen_ectx->nearest_deadline_ns) {
 		return;
 	}
 
+	struct rlist *home = &config_gen_ectx->entry_list;
 	uint64_t nearest = DEVICE_ENTRY_DEADLINE_NEVER;
-	struct rlist *node = rlist_first(untouched);
-	while (node != untouched) {
+	struct rlist *node = rlist_first(home);
+	while (node != home) {
 		struct rlist *next = node->next;
 		struct device_entry_ectx *device_entry_ectx = container_of(
 			node, struct device_entry_ectx, schedule_node
@@ -129,27 +128,7 @@ worker_pipeline_round(
 	// the front before the next round.
 	struct packet_front *packet_front = &config_gen_ectx->packet_front;
 
-	// The untouched list holds every entry no packet reached this
-	// round: the round drains the home list onto it at constant
-	// cost, in home-list order. Entries the receive path already
-	// scheduled sit on the ready list and miss the drain.
-	struct rlist untouched;
-	rlist_init(&untouched);
-	rlist_concat(&untouched, &config_gen_ectx->entry_list);
-
-	worker_pipeline_round_arm_due(
-		config_gen_ectx, &untouched, dp_worker->current_time
-	);
-
-	worker_pipeline_round_process_ready(
-		dp_worker, config_gen_ectx, packet_front
-	);
-
-	if (rlist_empty(&untouched)) {
-		return;
-	}
-
-	rlist_concat(&config_gen_ectx->ready_list, &untouched);
+	worker_pipeline_round_arm_due(config_gen_ectx, dp_worker->current_time);
 
 	worker_pipeline_round_process_ready(
 		dp_worker, config_gen_ectx, packet_front

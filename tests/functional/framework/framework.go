@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/yanet-platform/yanet2/tests/functional/framework/guest"
 	"go.uber.org/zap"
 )
 
@@ -58,7 +60,7 @@ const (
 // verification, PrepareLocalStorage, and test assertions to keep
 // binary lists in sync.
 var CLIBinaryNames = []string{
-	"yanet-cli",
+	"yanet-cli", "yanet-cli-ready",
 	"yanet-cli-route", "yanet-cli-route-mpls",
 	"yanet-cli-nat64", "yanet-cli-acl", "yanet-cli-blackhole",
 	"yanet-cli-fwstate", "yanet-cli-fwstatemap", "yanet-cli-ring",
@@ -882,28 +884,8 @@ func (f *TestFramework) ResetConnections() {
 	}
 }
 
-// ExecuteCommand executes a single CLI command within the QEMU virtual machine
-// via the serial console interface. This is a proxy method that delegates to the
-// underlying CLI manager.
-//
-// For test-specific frameworks (created via ForTest), commands are logged
-// with the test's unique log ID for easy debugging.
-//
-// Parameters:
-//   - command: The shell command to execute in the virtual machine
-//
-// Returns:
-//   - string: The cleaned command output (stdout/stderr combined)
-//   - error: An error if the VM is not ready, command fails, or timeout occurs
-//
-// Example:
-//
-//	fw := globalFramework.ForTest(t)
-//	fw.Run("ExecuteCommand", func(fw *TestFramework, t *testing.T) {
-//	    output, err := fw.ExecuteCommand("ls -la /etc")
-//	    require.NoError(t, err)
-//	    t.Logf("Output: %s", output)
-//	})
+// ExecuteCommand runs an independent shell command through the guest agent.
+// Output preserves stdout/stderr bytes, including terminal-looking text.
 func (f *TestFramework) ExecuteCommand(command string) (string, error) {
 	return f.cli.ExecuteCommand(f.resolveCLIPaths(command))
 }
@@ -996,41 +978,8 @@ func (f *TestFramework) getDumpFilePaths() (string, string) {
 	return inputDumpPath, outputDumpPath
 }
 
-// StartYANET initializes and launches the complete YANET network processing stack
-// within the virtual machine environment. This comprehensive method handles all
-// aspects of YANET deployment including configuration, kernel module loading,
-// network interface binding, and service startup.
-//
-// The startup process includes:
-//   - Configuration file creation and validation
-//   - YANET binary availability verification
-//   - Required kernel module loading (vfio-pci)
-//   - Network interface binding to DPDK drivers
-//   - YANET dataplane service startup with background execution
-//   - YANET controlplane service startup and readiness verification
-//   - Service health checks and log monitoring
-//
-// Parameters:
-//   - dataplaneConfig: YAML configuration content for the YANET dataplane service
-//   - controlplaneConfig: YAML configuration content for the YANET controlplane service
-//
-// Returns:
-//   - error: An error if any step of the YANET startup process fails
-//
-// Example:
-//
-//	dataplaneYAML := `
-//	interfaces:
-//	  - name: "eth0"
-//	    pci: "01:00.0"
-//	`
-//	controlplaneYAML := `
-//	modules:
-//	  - name: "forward"
-//	`
-//	if err := fw.StartYANET(dataplaneYAML, controlplaneYAML); err != nil {
-//	    log.Fatalf("YANET startup failed: %v", err)
-//	}
+// StartYANET launches managed services and waits for interface and API readiness.
+// Failures retain process state and bounded logs outside the VM work directory.
 func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) error {
 	return f.startYANET(dataplaneConfig, controlplaneConfig, false)
 }
@@ -1043,7 +992,15 @@ func (f *TestFramework) StartYANETWithL3BGuestAuthority(dataplaneConfig, control
 	return f.startYANET(dataplaneConfig, controlplaneConfig, true)
 }
 
-func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, supervised bool) error {
+func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, supervised bool) (startError error) {
+	stage := "prepare YANET"
+	var services []guest.Service
+	defer func() {
+		if startError != nil {
+			startError = f.startupFailure(stage, startError, services)
+		}
+	}()
+
 	yanetStart := time.Now()
 	f.log.Info("Starting YANET in VM...")
 
@@ -1065,6 +1022,13 @@ func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, s
 		return fmt.Errorf("dataplane configurations are required")
 	}
 
+	if err := f.StopGuestService("yanet-controlplane"); err != nil {
+		return err
+	}
+	if err := f.StopGuestService("yanet-dataplane"); err != nil {
+		return err
+	}
+
 	// Create configuration files in the mounted config directory on the host
 	f.log.Debug("Creating configuration files in mounted config directory...")
 	if err := f.createConfigFiles(dataplaneConfig, controlplaneConfig); err != nil {
@@ -1075,10 +1039,9 @@ func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, s
 
 	// Batch-check all required binaries in a single compound command.
 	f.log.Debug("Checking YANET binary availability...")
-	allBinaries := []string{
-		p.BuildDir + "/dataplane/yanet-dataplane",
-		p.BuildDir + "/controlplane/yanet-controlplane",
-	}
+	dataplaneBin := p.BuildDir + "/dataplane/yanet-dataplane"
+	controlplaneBin := p.BuildDir + "/controlplane/yanet-controlplane"
+	allBinaries := []string{dataplaneBin, controlplaneBin}
 	supervisor := p.BuildDir + "/controlplane/l3b-supervisor"
 	if supervised {
 		sharedSupervisor := DefaultGuestPaths().BuildDir + "/controlplane/l3b-supervisor"
@@ -1114,71 +1077,87 @@ func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, s
 	}
 	f.log.Debug("DPDK interfaces bound")
 
-	// Start dataplane in background
-	f.log.Debug("Starting YANET dataplane...")
-	dataplaneLog := p.LogDir + "/yanet-dataplane.log"
-	controlplaneLog := p.LogDir + "/yanet-controlplane.log"
-	dataplane := p.BuildDir + "/dataplane/yanet-dataplane"
-	controlplane := p.BuildDir + "/controlplane/yanet-controlplane"
-	dataplaneConfigPath := p.ConfigDir + "/dataplane.yaml"
-	controlplaneConfigPath := p.ConfigDir + "/controlplane.yaml"
-	dataplaneLaunch := dataplane + " " + dataplaneConfigPath
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	stage = "launch dataplane"
+	dataplaneArgs := []string{dataplaneBin, p.ConfigDir + "/dataplane.yaml"}
 	if supervised {
-		dataplaneLog = controlplaneLog
-		dataplaneLaunch = strings.Join([]string{supervisor, dataplane, dataplaneConfigPath, controlplane, controlplaneConfigPath}, " ")
+		// One unit owns both processes: its main process starts and stops
+		// the control plane and logs both into this unit's file.
+		dataplaneArgs = []string{supervisor, dataplaneBin, p.ConfigDir + "/dataplane.yaml", controlplaneBin, p.ConfigDir + "/controlplane.yaml"}
 	}
-	dataplaneCmd := fmt.Sprintf("bash -c 'nohup %s > %s 2>&1 &'", dataplaneLaunch, dataplaneLog)
-	output, err := f.cli.ExecuteCommand(dataplaneCmd)
+	dataplane, err := f.startGuestService(ctx, "yanet-dataplane", dataplaneArgs...)
+	services = append(services, dataplane)
 	if err != nil {
-		return fmt.Errorf("failed to start dataplane: %w", err)
+		return err
 	}
-	f.log.Infof("Dataplane started: %s (took %v)", output, time.Since(yanetStart).Round(time.Millisecond))
-	f.log.Infof("Wait for the kni0 device to appear")
-	dpStart := time.Now()
-	err = f.WaitOutputPresent("ip link", func(output string) bool {
-		return strings.Contains(output, "kni0")
-	}, 30*time.Second)
-	if err != nil {
-		return fmt.Errorf("failed to start dataplane: %w", err)
-	}
-	f.log.Infof("kni0 appeared after %v", time.Since(dpStart).Round(time.Millisecond))
-
-	if !supervised {
-		f.log.Debug("Starting YANET controlplane...")
-		controlplaneCmd := fmt.Sprintf("bash -c 'nohup %s -c %s > %s 2>&1 &'", controlplane, controlplaneConfigPath, controlplaneLog)
-		output, err = f.cli.ExecuteCommand(controlplaneCmd)
-		if err != nil {
-			return fmt.Errorf("failed to start controlplane: %w", err)
+	stage = "wait for dataplane interface"
+	waitContext, stop := context.WithTimeout(ctx, 30*time.Second)
+	err = f.waitGuestService(waitContext, dataplane, func(probeContext context.Context) (bool, error) {
+		result, err := f.qemu.Guest().Run(probeContext, "/usr/sbin/ip", "link", "show", "kni0")
+		if failure, ok := errors.AsType[*guest.ExitError](err); ok && failure.Result.ExitCode == 1 {
+			return false, nil
 		}
-		f.log.Infof("Controlplane started: %s (total YANET startup: %v)", output, time.Since(yanetStart).Round(time.Millisecond))
-	}
-
-	// Verify services are running
-	f.log.Debug("Verifying YANET services are running...")
-
-	err = f.WaitOutputPresent("cat "+controlplaneLog, func(output string) bool {
-		return strings.Contains(output, "all built-in modules ready") &&
-			(!supervised || (strings.Contains(output, "attached l3b guest authority") &&
-				strings.Contains(output, "attached l3b guest dataplane authority")))
-	}, 10*time.Second)
+		return result.ExitCode == 0, err
+	})
+	stop()
 	if err != nil {
-		return fmt.Errorf("failed to start controlplane: %w", err)
+		return err
 	}
 
-	checkCmds := []string{
-		"ps awux | grep [y]anet-dataplane",
-		"ps awux | grep [y]anet-controlplane",
-		"cat " + controlplaneLog,
+	stage = "launch controlplane"
+	controlplane := dataplane
+	if supervised {
+		// Tests read the owner's log by the stable controlplane name.
+		if _, err := f.qemu.Guest().Run(ctx, "/usr/bin/ln", "-sfn", dataplane.LogPath, p.LogDir+"/yanet-controlplane.log"); err != nil {
+			return err
+		}
+	} else {
+		controlplane, err = f.startGuestService(ctx, "yanet-controlplane", controlplaneBin, "-c", p.ConfigDir+"/controlplane.yaml")
+		services = append(services, controlplane)
+		if err != nil {
+			return err
+		}
 	}
-	if !supervised {
-		checkCmds = append(checkCmds, "cat "+dataplaneLog)
-	}
-
-	_, err = f.cli.ExecuteCommands(checkCmds...)
+	stage = "wait for controlplane readiness"
+	endpoint, err := controlplaneEndpoint(controlplaneConfig)
 	if err != nil {
-		return fmt.Errorf("failed to start services: %w", err)
+		return err
 	}
-
+	var lastProbeError error
+	waitContext, stop = context.WithTimeout(ctx, 10*time.Second)
+	err = f.waitGuestService(waitContext, controlplane, func(probeContext context.Context) (bool, error) {
+		state, err := f.qemu.Services().Status(probeContext, dataplane.Unit)
+		if err != nil {
+			return false, err
+		}
+		if !state.Running() {
+			return false, fmt.Errorf("dataplane exited during controlplane startup: %+v", state)
+		}
+		result, err := f.qemu.Guest().Run(probeContext, p.CLI("yanet-cli-ready"), "controlplane", "--endpoint", endpoint, "--format", "json")
+		if err != nil {
+			lastProbeError = fmt.Errorf("controlplane readiness: %w: %.8192s%.8192s", err, result.Stdout, result.Stderr)
+			if failure, ok := errors.AsType[*guest.ExitError](err); ok && (failure.Result.ExitCode == 2 || failure.Result.ExitCode == 4) {
+				return false, nil
+			}
+			return false, lastProbeError
+		}
+		return true, nil
+	})
+	stop()
+	if err != nil {
+		return errors.Join(err, lastProbeError)
+	}
+	if supervised {
+		stage = "wait for l3b guest authority"
+		err = f.WaitOutputPresent("cat "+p.LogDir+"/yanet-controlplane.log", func(output string) bool {
+			return strings.Contains(output, "attached l3b guest authority") &&
+				strings.Contains(output, "attached l3b guest dataplane authority")
+		}, 10*time.Second)
+		if err != nil {
+			return err
+		}
+	}
 	f.log.Infof("YANET services started successfully (total: %v)", time.Since(yanetStart).Round(time.Millisecond))
 	return nil
 }
@@ -1188,11 +1167,11 @@ func (f *TestFramework) RestartYANET() error {
 		return fmt.Errorf("no recorded configuration to restart from: neither StartYANET nor AdoptRunningConfig recorded one")
 	}
 
-	f.log.Info("Restarting YANET (kill + fresh start)...")
-
-	killCmd := "kill $(pidof yanet-dataplane) $(pidof yanet-controlplane) 2>/dev/null; sleep 1; kill -9 $(pidof yanet-dataplane) $(pidof yanet-controlplane) 2>/dev/null; true"
-	if _, err := f.ExecuteCommand(killCmd); err != nil {
-		f.log.Debugf("Kill command returned error (non-fatal): %v", err)
+	if err := f.StopGuestService("yanet-controlplane"); err != nil {
+		return err
+	}
+	if err := f.StopGuestService("yanet-dataplane"); err != nil {
+		return err
 	}
 
 	if _, err := f.ExecuteCommand("ip link del kni0 2>/dev/null; true"); err != nil {
@@ -1282,9 +1261,8 @@ func (f *TestFramework) CreateConfigFile(name string, config string) error {
 	return nil
 }
 
-// createGuestFile writes content to a file inside the guest VM via serial
-// console. Uses base64 encoding to avoid heredoc echo/marker confusion
-// on the serial terminal.
+// createGuestFile writes through the guest agent, encoding file contents so
+// shell quoting cannot interpret them as commands.
 func (f *TestFramework) createGuestFile(guestPath string, content string) error {
 	encoded := base64.StdEncoding.EncodeToString([]byte(content))
 	quoted := "'" + strings.ReplaceAll(guestPath, "'", "'\"'\"'") + "'"
@@ -1298,10 +1276,10 @@ func (f *TestFramework) createGuestFile(guestPath string, content string) error 
 
 // CreateForwardConfig writes forward.yaml to the path referenced by
 // f.Paths.ForwardYAML. In 9P mode this writes to the host filesystem;
-// in local mode it writes via serial console to the guest tmpfs.
+// in local mode it writes through the guest agent to the guest tmpfs.
 func (f *TestFramework) CreateForwardConfig(config string) error {
 	if f.Paths.LocalMode {
-		// Local mode: write directly into guest filesystem via serial console.
+		// Local mode: write directly into guest filesystem through the guest agent.
 		return f.createGuestFile(f.Paths.ForwardYAML, config)
 	}
 	// 9P mode: write to host filesystem, accessible via 9P mount.
@@ -1313,15 +1291,15 @@ func (f *TestFramework) WriteGuestFile(path string, contents string) error {
 	return f.createGuestFile(path, contents)
 }
 
-// AbortGuestSerial closes the guest serial connection so in-flight
-// ExecuteCommand calls fail. The caller must reconnect before issuing further
-// guest commands.
-func (f *TestFramework) AbortGuestSerial() {
-	f.qemu.AbortSerial()
+// AbortGuestCommands interrupts host waits and closes any manual console session.
+// A command already launched in the guest retains its original deadline.
+func (m *TestFramework) AbortGuestCommands() {
+	m.qemu.Guest().Abort()
+	m.qemu.AbortSerial()
 }
 
 // RestartGuestSerial reconnects the serial console and restarts the reader
-// goroutine after an AbortGuestSerial call.
+// goroutine after a manual console interruption.
 func (f *TestFramework) RestartGuestSerial() error {
 	return f.qemu.RestartSerial()
 }
@@ -1350,7 +1328,7 @@ func (f *TestFramework) createConfigFiles(dataplaneConfig string, controlplaneCo
 	f.log.Debug("Creating configuration files...")
 
 	if p.ConfigDir != "/mnt/config" {
-		// Local tmpfs mode (pool): write configs into guest via serial console.
+		// Local tmpfs mode (pool): write configs into guest through the guest agent.
 		if err := f.createGuestFile(p.ConfigDir+"/dataplane.yaml", dataplaneConfig); err != nil {
 			return err
 		}
@@ -1446,48 +1424,35 @@ var guest9PMountPoints = []string{
 // Log tailer processes (tail -f >> /mnt/logs/...) are killed first
 // because they hold open fids on /mnt/logs via write-append.
 func (f *TestFramework) Unmount9P() error {
+	for _, name := range []string{"dataplane-log-tail", "controlplane-log-tail"} {
+		if err := f.StopGuestService(name); err != nil {
+			return fmt.Errorf("stop log exporter before unmount: %w", err)
+		}
+	}
+
 	if !f.qemu.Ninepmounted.Load() {
 		f.log.Debug("9P mounts already unmounted, skipping")
 		return nil
 	}
-	// Batch all umounts into a single command to avoid six round-trips
-	// through the serial console (~600ms -> ~100ms).
+	// Unmount the shares in one guest request.
 	var cmd strings.Builder
-	cmd.WriteString("umount")
+	cmd.WriteString("for path in")
 	for _, mp := range guest9PMountPoints {
 		cmd.WriteString(" " + mp)
 	}
-	cmd.WriteString(" 2>/dev/null; true")
-	if _, err := f.ExecuteCommand(cmd.String()); err != nil {
-		f.log.Debugf("batch umount returned error (may be already unmounted): %v", err)
+	cmd.WriteString(`; do if mountpoint -q "$path"; then umount "$path" || exit; fi; done`)
+	if output, err := f.ExecuteCommand(cmd.String()); err != nil {
+		return fmt.Errorf("unmount guest shares: %w: %s", err, output)
 	}
 	f.qemu.Ninepmounted.Store(false)
 	f.log.Debug("All 9P mounts unmounted")
 	return nil
 }
 
-func (f *TestFramework) freezeRootFilesystem() error {
-	_, err := f.ExecuteCommandWithTimeout("fsfreeze -f /", 30*time.Second)
-	return err
-}
-
-// thawRootFilesystem resumes the root filesystem and verifies that it accepts
-// writes. The write probe also makes thaw a no-op for snapshots that were
-// created before filesystem freezing was added.
 func (f *TestFramework) thawRootFilesystem() error {
-	thawErr := func() error {
-		_, err := f.ExecuteCommandWithTimeout("fsfreeze -u /", 30*time.Second)
-		return err
-	}()
-
-	_, writeErr := f.ExecuteCommandWithTimeout("echo ok > /.yanet_health && rm -f /.yanet_health", 30*time.Second)
-	if writeErr != nil {
-		if thawErr != nil {
-			return fmt.Errorf("filesystem thaw failed: %v; write probe failed: %w", thawErr, writeErr)
-		}
-		return fmt.Errorf("filesystem write probe failed after thaw: %w", writeErr)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return f.qemu.Guest().Thaw(ctx)
 }
 
 // localStorageTimeout bounds mirroring a whole build into guest-local
@@ -1582,16 +1547,12 @@ func localStorageCommand(shared GuestPaths, local GuestPaths, cliNames []string)
 // visible on the host in real time. Must be called after YANET is
 // running and 9P mounts are available.
 func (f *TestFramework) StartLogTailers() error {
-	tailers := []string{
-		"bash -c 'nohup tail -f /tmp/yanet/logs/yanet-dataplane.log >> /mnt/logs/yanet-dataplane.log 2>/dev/null &'",
-		"bash -c 'nohup tail -f /tmp/yanet/logs/yanet-controlplane.log >> /mnt/logs/yanet-controlplane.log 2>/dev/null &'",
-	}
-	for _, cmd := range tailers {
-		if _, err := f.ExecuteCommand(cmd); err != nil {
-			return fmt.Errorf("failed to start log tailer: %w", err)
+	for _, name := range []string{"dataplane", "controlplane"} {
+		command := "exec tail -n +1 -F /tmp/yanet/logs/yanet-" + name + ".log >> /mnt/logs/yanet-" + name + ".log 2>&1"
+		if err := f.StartGuestService(name+"-log-tail", "/bin/sh", "-c", command); err != nil {
+			return err
 		}
 	}
-	f.log.Debug("Log tailers started (tmpfs -> 9P)")
 	return nil
 }
 
@@ -1631,17 +1592,8 @@ func (f *TestFramework) SaveSnapshot(name string) error {
 	if err := f.Unmount9P(); err != nil {
 		return fmt.Errorf("pre-savevm unmount failed: %w", err)
 	}
-	if err := f.freezeRootFilesystem(); err != nil {
-		return fmt.Errorf("pre-savevm filesystem freeze failed: %w", err)
-	}
 	if err := f.qemu.SaveSnapshot(name); err != nil {
-		_ = f.thawRootFilesystem()
-		_ = f.Mount9P()
-		return err
-	}
-	if err := f.thawRootFilesystem(); err != nil {
-		_ = f.Mount9P()
-		return fmt.Errorf("post-savevm filesystem thaw failed: %w", err)
+		return errors.Join(err, f.Mount9P())
 	}
 	if err := f.Mount9P(); err != nil {
 		return fmt.Errorf("post-savevm remount failed: %w", err)
@@ -1658,16 +1610,8 @@ func (f *TestFramework) SaveSnapshotKeepUnmounted(name string) error {
 	if err := f.Unmount9P(); err != nil {
 		return fmt.Errorf("pre-savevm unmount failed: %w", err)
 	}
-	if err := f.freezeRootFilesystem(); err != nil {
-		return fmt.Errorf("pre-savevm filesystem freeze failed: %w", err)
-	}
 	if err := f.qemu.SaveSnapshot(name); err != nil {
-		_ = f.thawRootFilesystem()
-		_ = f.Mount9P()
-		return err
-	}
-	if err := f.thawRootFilesystem(); err != nil {
-		return fmt.Errorf("post-savevm filesystem thaw failed: %w", err)
+		return errors.Join(err, f.Mount9P())
 	}
 	// The ninepmounted flag remains false — caller knows 9P is unmounted.
 	f.log.Infof("Snapshot %q saved (9P unmounted, ready for pool use)", name)
@@ -1706,8 +1650,8 @@ func exportOverlay(sendMonitorCommand func(string) (string, error), copyOverlay 
 }
 
 // restoreSnapshotCore is the shared low-level sequence for both RestoreClean
-// and RestoreAndReconnect: unmount 9P → loadvm → serial reconnect → wait for
-// shell prompt → mount 9P. It does not reset socket connections or run a
+// and RestoreAndReconnect: unmount 9P → loadvm → synchronize agent → thaw
+// filesystems → mount 9P. It does not reset socket connections or run a
 // heartbeat check — callers add that on top as needed.
 func (f *TestFramework) restoreSnapshotCore(snapshot string) error {
 	if err := f.Unmount9P(); err != nil {
@@ -1718,30 +1662,8 @@ func (f *TestFramework) restoreSnapshotCore(snapshot string) error {
 		return fmt.Errorf("failed to restore snapshot %q: %w", snapshot, err)
 	}
 
-	f.qemu.stopSerialReader()
-
-	if err := f.qemu.ReconnectSerial(); err != nil {
-		return fmt.Errorf("failed to reconnect serial after restore: %w", err)
-	}
-
-	f.qemu.setVMReady(false)
-	f.qemu.readySignal = make(chan bool, 1)
-	f.qemu.resetSerialBuffer()
-	f.qemu.startSerialReader()
-
-	stdin := f.qemu.GetStdin()
-	if stdin == nil {
-		return fmt.Errorf("serial console unavailable after restore")
-	}
-	for range 3 {
-		_, _ = stdin.Write([]byte{0x03})
-		time.Sleep(20 * time.Millisecond)
-	}
 	if err := f.qemu.WaitForReady(30 * time.Second); err != nil {
-		return fmt.Errorf("VM did not respond within 30s after restoring %q: %w", snapshot, err)
-	}
-	if err := f.thawRootFilesystem(); err != nil {
-		return fmt.Errorf("failed to thaw filesystem after restoring %q: %w", snapshot, err)
+		return fmt.Errorf("guest agent after restoring %q: %w", snapshot, err)
 	}
 
 	if err := f.Mount9P(); err != nil {
@@ -1752,7 +1674,7 @@ func (f *TestFramework) restoreSnapshotCore(snapshot string) error {
 }
 
 // RestoreClean reverts the VM to a previously saved snapshot and
-// re-establishes serial console and 9P mounts WITHOUT running the
+// re-establishes the guest agent and 9P mounts without running the
 // dataplane heartbeat check. Use this for snapshots where YANET is
 // not yet running (e.g. "preyanet") -- StartYANET will be called
 // separately after restore.
@@ -1765,23 +1687,10 @@ func (f *TestFramework) RestoreClean(snapshot string) error {
 	return nil
 }
 
-// RestoreAndReconnect reverts the VM to a previously saved snapshot and
-// re-establishes the serial console and socket connections that break
-// when the guest state is rolled back.
+// RestoreAndReconnect restores guest state and verifies packet forwarding.
 //
-// Call sequence after restore:
-//  1. Unmount 9P shares
-//  2. loadvm via QEMU monitor (monitor socket survives)
-//  3. Reconnect serial console
-//  4. Wait for shell prompts
-//  5. Mount 9P shares
-//  6. Reset socket connections (close stale connections, reconnect)
-//  7. Wait for dataplane ready (ICMP heartbeat)
-//
-// Socket connections MUST be reset before the heartbeat because loadvm
-// restores QEMU's internal stream-netdev state but the host-side UNIX
-// socket connections are stale. Without reset, Connect() short-circuits
-// on the dead net.Conn and heartbeat fails silently.
+// Host packet sockets must reconnect after rollback because their peer state
+// belongs to the restored VM. The heartbeat runs only after reconnecting.
 func (f *TestFramework) RestoreAndReconnect(snapshot string) error {
 	f.log.Infof("Restoring snapshot %q...", snapshot)
 	if err := f.restoreSnapshotCore(snapshot); err != nil {
@@ -1927,12 +1836,9 @@ func (f *TestFramework) RestoreBooted() error {
 		f.log.Debugf("Pre-restore 9P unmount (may be already unmounted): %v", err)
 	}
 
-	// Restore via monitor + serial reconnect.
+	// Restore VM state and synchronize the guest agent.
 	if err := f.qemu.RestoreBooted(); err != nil {
 		return fmt.Errorf("TestFramework.RestoreBooted: %w", err)
-	}
-	if err := f.thawRootFilesystem(); err != nil {
-		return fmt.Errorf("failed to thaw filesystem after booted restore: %w", err)
 	}
 
 	// Remount 9P for test access to binaries and config files.

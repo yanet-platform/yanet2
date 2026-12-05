@@ -14,7 +14,6 @@
 #include "api/counter.h"
 
 #include "common/test_assert.h"
-#include "devices/plain/api/controlplane.h"
 #include "lib/controlplane/agent/agent.h"
 #include "lib/controlplane/config/cp_pipeline.h"
 #include "lib/controlplane/config/zone.h"

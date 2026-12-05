@@ -1,6 +1,6 @@
 name: CI image pins
 
-# Fails when the workflows reference the CI image by anything but one digest.
+# Checks the shared image digest and its Rust compiler on both architectures.
 #
 # Every native job names the CI image by digest, and a bump has to replace
 # the old digest in all of them at once; a missed reference would keep that
@@ -28,12 +28,17 @@ permissions:
 jobs:
   pins:
     name: CI image pins agree
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Compare the image references of the workflows
         run: |
@@ -51,3 +56,7 @@ jobs:
             exit 1
           fi
           echo "every native job runs ghcr.io/yanet-platform/yanet2-ci$digests"
+
+          rustc --version >"$RUNNER_TEMP/rust-expected.txt"
+          docker run --rm "ghcr.io/yanet-platform/yanet2-ci$digests" rustc --version >"$RUNNER_TEMP/rust-actual.txt"
+          diff -u "$RUNNER_TEMP/rust-expected.txt" "$RUNNER_TEMP/rust-actual.txt"

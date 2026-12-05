@@ -1,63 +1,358 @@
 package builtin_test
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/google/go-cmp/cmp"
+	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/testing/protocmp"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
-// Test_Function_UpdateAndDelete_Concurrent verifies that overlapping update
-// and delete calls all succeed and leave the registry empty.
-//
-// Every call attaches an agent under one fixed name, and an attach reclaims
-// the shared memory of the agent it supersedes, so calls that are not
-// serialized would release an arena another call is still using.
-func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"d0"},
-		DevicesToLoad: []string{"plain"},
+// newTopologyDataplane returns an empty externally driven dataplane.
+func newTopologyDataplane(t testing.TB) *nativetest.Dataplane {
+	t.Helper()
+	return nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		DeviceTypes: []string{"plain"},
 	})
+}
+
+// topologyClient connects both services through request validation.
+func topologyClient(t *testing.T, dataplane *nativetest.Dataplane) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(int(datasize.MB))
+	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
+	builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver)).RegisterService(server)
+	builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver)).RegisterService(server)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	connection, err := grpc.NewClient("passthrough:///topology",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
 	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	return connection
+}
 
-	svc := builtin.NewFunction(0, harness.SharedMemory())
+// requireReadReleasesPin verifies that a read returns its generation pin
+// before replying, while a separate pin keeps the measured generation alive.
+func requireReadReleasesPin[Response any](
+	t *testing.T,
+	dataplane *nativetest.Dataplane,
+	read func() (Response, error),
+) (Response, error) {
+	t.Helper()
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	before := atomic.LoadUint64(&generation.Gen.Refcnt)
+	response, err := read()
+	require.Equal(t, before, atomic.LoadUint64(&generation.Gen.Refcnt), "service read retains no generation pin")
+	return response, err
+}
 
-	const callers = 32
-	const rounds = 64
+// functionDefinition returns an idle function with ordered weighted chains.
+func functionDefinition(name string) *ynpb.Function {
+	return &ynpb.Function{
+		Id: &commonpb.FunctionId{Name: name},
+		Chains: []*ynpb.FunctionChain{
+			{Weight: 3, Chain: &ynpb.Chain{Name: "first", Modules: []*commonpb.ModuleId{
+				{Type: "forward", Name: "second"}, {Type: "blackhole", Name: "first"},
+			}}},
+			{Weight: 7, Chain: &ynpb.Chain{Name: "second"}},
+			{Weight: 0, Chain: &ynpb.Chain{Name: "idle"}},
+		},
+	}
+}
 
-	// Callers open their windows together and then repeat the round, so an
-	// agent lifetime that is not serialized overlaps another one within a
-	// single run.
+// serviceTopology holds services whose published input forwards to port1.
+type serviceTopology struct {
+	Dataplane *nativetest.Dataplane
+	Function  *builtin.Function
+	Pipeline  *builtin.Pipeline
+}
+
+// newServiceTopology publishes both topology levels through their services.
+func newServiceTopology(t *testing.T) *serviceTopology {
+	t.Helper()
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(128 * datasize.MB),
+		Devices:     []string{"port0", "port1"},
+		Modules:     []string{"forward"},
+		DeviceTypes: []string{"plain"},
+	})
+	instance := dataplane.Instance()
+	owner, err := agent.Attach(instance, "forward-owner", uint64(32*datasize.MB))
+	require.NoError(t, err)
+	module, err := forwardshm.NewConfig(owner, "forward", []forwardshm.ForwardRule{{
+		Target: "port1", Mode: forwardshm.ModeOut, Counter: "forwarded",
+	}})
+	require.NoError(t, err)
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, deliver))
+	functions := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
+	pipelines := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
+	_, err = functions.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: forwardingFunction()})
+	require.NoError(t, err)
+	for _, pipeline := range []*ynpb.Pipeline{
+		{Id: &commonpb.PipelineId{Name: "live"}, Functions: []*commonpb.FunctionId{{Name: "live"}}},
+		{Id: &commonpb.PipelineId{Name: "empty"}},
+		{Id: &commonpb.PipelineId{Name: "empty_output"}},
+	} {
+		_, err := pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
+		require.NoError(t, err)
+	}
+	var devices []*layout.CpDevice
+	for _, name := range []string{"port0", "port1"} {
+		input := "empty"
+		if name == "port0" {
+			input = "live"
+		}
+		device, err := cpconfig.NewPlainDevice(owner, cpconfig.DeviceConfig{
+			Name:   name,
+			Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "empty_output", Weight: 1}},
+		})
+		require.NoError(t, err)
+		devices = append(devices, device)
+	}
+	require.NoError(t, cpconfig.UpdateDevices(instance, devices, deliver))
+	return &serviceTopology{Dataplane: dataplane, Function: functions, Pipeline: pipelines}
+}
+
+// forwardingFunction returns one weighted chain forwarding through the module.
+func forwardingFunction() *ynpb.Function {
+	return &ynpb.Function{
+		Id: &commonpb.FunctionId{Name: "live"},
+		Chains: []*ynpb.FunctionChain{{Weight: 1, Chain: &ynpb.Chain{
+			Name: "forward", Modules: []*commonpb.ModuleId{{Type: "forward", Name: "forward"}},
+		}}},
+	}
+}
+
+// requireForwarding sends one packet through the live topology and checks
+// that it leaves unchanged and that the live function and pipeline have
+// counted the given number of input packets so far.
+func requireForwarding(t *testing.T, topology *serviceTopology, inputPackets uint64) {
+	t.Helper()
+	buffer := gopacket.NewSerializeBuffer()
+	options := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	require.NoError(t, gopacket.SerializeLayers(buffer, options,
+		&layers.Ethernet{
+			SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2},
+			EthernetType: layers.EthernetTypeIPv4,
+		},
+		&layers.IPv4{
+			Version: 4, TTL: 64, Protocol: layers.IPProtocolICMPv4,
+			SrcIP: net.IPv4(192, 0, 2, 1), DstIP: net.IPv4(198, 51, 100, 1),
+		},
+		&layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0)},
+	))
+	frame := buffer.Bytes()
+	result, err := topology.Dataplane.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Empty(t, result.Drop)
+	require.Equal(t, [][]byte{frame}, result.Output)
+	generation, err := topology.Dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	for _, kind := range []string{"function", "pipeline"} {
+		groups, err := generation.Counters([]zone.CounterTag{
+			{Key: "kind", Value: kind}, {Key: kind, Value: "live"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, inputPackets, countedInputPackets(groups), "%s input counter continues", kind)
+	}
+}
+
+// countedInputPackets sums the packets the input counters of the groups
+// counted over every worker; the first value of such a counter counts
+// packets, the second bytes.
+func countedInputPackets(groups []zone.CounterGroup) uint64 {
+	var total uint64
+	for _, group := range groups {
+		for _, counter := range group.Counters {
+			if counter.Name != "input" {
+				continue
+			}
+			for _, values := range counter.Values {
+				total += values[0]
+			}
+		}
+	}
+	return total
+}
+
+// Test_Function_UpdateGet_Roundtrip verifies that a function reads back as
+// written, its chains and modules in order, including a replacement with no
+// chains, and that no read keeps a generation pinned.
+func Test_Function_UpdateGet_Roundtrip(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
+
+	for _, definition := range []*ynpb.Function{
+		functionDefinition("idle"),
+		{Id: &commonpb.FunctionId{Name: "idle"}},
+	} {
+		_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
+		require.NoError(t, err)
+		got, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetFunctionResponse, error) {
+			return client.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+		})
+		require.NoError(t, err)
+		require.Empty(t, cmp.Diff(definition, got.GetFunction(), protocmp.Transform()))
+	}
+	require.Empty(t, dataplane.Instance().Agents())
+}
+
+// Test_Function_List_ReusesDeletedSlot verifies that functions are listed in
+// registry order, a function created after a delete taking the freed slot.
+func Test_Function_List_ReusesDeletedSlot(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
+	listNames := func() []string {
+		response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.ListFunctionsResponse, error) {
+			return client.List(t.Context(), &ynpb.ListFunctionsRequest{})
+		})
+		require.NoError(t, err)
+		var names []string
+		for _, id := range response.GetIds() {
+			names = append(names, id.GetName())
+		}
+		return names
+	}
+
+	require.Empty(t, listNames())
+	for _, name := range []string{"first", "middle", "last"} {
+		_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition(name)})
+		require.NoError(t, err)
+	}
+	_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "middle"}})
+	require.NoError(t, err)
+	_, err = client.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("recreated")})
+	require.NoError(t, err)
+	require.Equal(t, []string{"first", "recreated", "last"}, listNames())
+}
+
+// Test_Function_Refusals_Statuses verifies that an absent name reports
+// NotFound and a malformed request InvalidArgument.
+func Test_Function_Refusals_Statuses(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	client := ynpb.NewFunctionServiceClient(topologyClient(t, dataplane))
+	absent := &commonpb.FunctionId{Name: "absent"}
+	cases := []struct {
+		name string
+		call func() error
+		want codes.Code
+	}{
+		{
+			name: "absent get",
+			call: func() error {
+				_, err := client.Get(t.Context(), &ynpb.GetFunctionRequest{Id: absent})
+				return err
+			},
+			want: codes.NotFound,
+		},
+		{
+			name: "absent delete",
+			call: func() error {
+				_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: absent})
+				return err
+			},
+			want: codes.NotFound,
+		},
+		{
+			name: "missing update payload",
+			call: func() error {
+				_, err := client.Update(t.Context(), &ynpb.UpdateFunctionRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "missing get identity",
+			call: func() error {
+				_, err := client.Get(t.Context(), &ynpb.GetFunctionRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "missing delete identity",
+			call: func() error {
+				_, err := client.Delete(t.Context(), &ynpb.DeleteFunctionRequest{})
+				return err
+			},
+			want: codes.InvalidArgument,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, status.Code(tc.call()))
+		})
+	}
+}
+
+// Test_Function_UpdateAndDelete_Concurrent verifies that concurrent writers
+// and readers preserve complete definitions without reserving agents.
+func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
+	const callers = 8
+	const rounds = 32
+
+	dataplane := newTopologyDataplane(t)
+	service := builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver))
+
+	// Callers open their windows together and then repeat the round, so
+	// publications that are not serialized overlap within a single run.
 	gate := make(chan struct{})
 
 	group, ctx := errgroup.WithContext(t.Context())
 	for caller := range callers {
 		group.Go(func() error {
-			id := &commonpb.FunctionId{Name: fmt.Sprintf("f%d", caller)}
-
+			definition := functionDefinition(fmt.Sprintf("entry%d", caller))
 			<-gate
-
 			for range rounds {
-				_, err := svc.Update(ctx, &ynpb.UpdateFunctionRequest{
-					Function: &ynpb.Function{Id: id},
-				})
+				if _, err := service.Update(ctx, &ynpb.UpdateFunctionRequest{Function: definition}); err != nil {
+					return err
+				}
+				got, err := service.Get(ctx, &ynpb.GetFunctionRequest{Id: definition.Id})
 				if err != nil {
 					return err
 				}
-				if _, err := svc.Delete(ctx, &ynpb.DeleteFunctionRequest{Id: id}); err != nil {
+				if diff := cmp.Diff(definition, got.GetFunction(), protocmp.Transform()); diff != "" {
+					return fmt.Errorf("incomplete definition for %q: %s", definition.Id.Name, diff)
+				}
+				if _, err := service.List(ctx, &ynpb.ListFunctionsRequest{}); err != nil {
+					return err
+				}
+				if _, err := service.Delete(ctx, &ynpb.DeleteFunctionRequest{Id: definition.Id}); err != nil {
 					return err
 				}
 			}
@@ -67,131 +362,125 @@ func Test_Function_UpdateAndDelete_Concurrent(t *testing.T) {
 	close(gate)
 	require.NoError(t, group.Wait())
 
-	response, err := svc.List(t.Context(), &ynpb.ListFunctionsRequest{})
+	response, err := service.List(t.Context(), &ynpb.ListFunctionsRequest{})
 	require.NoError(t, err)
 	require.Empty(t, response.GetIds())
+	require.Empty(t, dataplane.Instance().Agents())
 }
 
-// Test_Function_Update_LeavesArenaSpare verifies that the agent an update
-// leaves behind still reports spare room in its arena.
+// Test_Function_Exhaustion_StatusesWithoutAgents verifies that a delete of an
+// absent name reports NotFound in a zone with no room left, while an update
+// or delete the zone has no room for reports ResourceExhausted.
 //
-// Occupancy is reported as the reserved size minus what the allocator can
-// still hand back, so an arena that yields no block at all reads as
-// permanently full and puts this service at the top of the arena pressure
-// readout while no call allocates from it at all.
-func Test_Function_Update_LeavesArenaSpare(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"d0"},
-		DevicesToLoad: []string{"plain"},
-	})
+// Neither publishes anything nor reserves a service agent, and the function
+// published before keeps reading back.
+func Test_Function_Exhaustion_StatusesWithoutAgents(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	instance := dataplane.Instance()
+	service := builtin.NewFunction(instance, builtin.WithFunctionDelivery(dataplane.Deliver))
+	definition := functionDefinition("kept")
+	_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: definition})
 	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	agentRegistry := instance.Cp.AgentRegistry.Get()
+	published := instance.Cp.CpConfigGen.Get()
+	restore := nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator)
+	defer restore()
 
-	shm := harness.SharedMemory()
-	svc := builtin.NewFunction(0, shm)
-
-	_, err = svc.Update(t.Context(), &ynpb.UpdateFunctionRequest{
-		Function: &ynpb.Function{Id: &commonpb.FunctionId{Name: "spare"}},
-	})
-	require.NoError(t, err)
-
-	var attached bool
-	for _, agent := range shm.DPConfig(0).Agents() {
-		if agent.Name != "function" {
-			continue
-		}
-		attached = true
-		for _, instance := range agent.Instances {
-			require.NotZero(t, instance.FreeBytes, "arena reports no spare room")
-		}
-	}
-	require.True(t, attached, "update left no attached agent behind")
-}
-
-// Test_Function_DirectUpdate_RejectsOverBoundWeight verifies that a chain
-// weight above the documented bound and a chain weight sum above the bound
-// are both rejected when an update reaches the config layer through the
-// direct FFI path, which bypasses proto validation.
-//
-// The single-weight case is refused by the config setter, while the sum
-// case is refused only by execution-context sizing, so the sum case wires
-// the function into a device through a pipeline to reach the sizing path.
-func Test_Function_DirectUpdate_RejectsOverBoundWeight(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(datasize.MB * 32),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   1,
-		Devices:       []string{"d0"},
-		DevicesToLoad: []string{"plain"},
-	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	shm := harness.SharedMemory()
-	agent, err := shm.AgentAttach("function-weight", 0, datasize.MB*4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: "f",
-		Chains: []ffi.FunctionChainConfig{
-			{Chain: ffi.ChainConfig{Name: "c0"}, Weight: 1},
-		},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "p0",
-		Functions: []string{"f"},
-	}))
-
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:  "d0",
-		Input: []cpconfig.DevicePipelineConfig{{Name: "p0", Weight: 1}},
-	})
-
-	for _, tc := range []struct {
-		name     string
-		function string
-		chains   []ffi.FunctionChainConfig
-		message  string
+	cases := []struct {
+		name string
+		call func() error
+		want codes.Code
 	}{
 		{
-			name:     "weight above the bound",
-			function: "oversized",
-			chains: []ffi.FunctionChainConfig{
-				{Chain: ffi.ChainConfig{Name: "c0"}, Weight: 1 << 63},
+			name: "absent delete",
+			call: func() error {
+				_, err := service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "absent"}})
+				return err
 			},
-			message: "failed to create ffi function config",
+			want: codes.NotFound,
 		},
 		{
-			name:     "weight sum above the bound",
-			function: "f",
-			chains: []ffi.FunctionChainConfig{
-				{Chain: ffi.ChainConfig{Name: "c0"}, Weight: 40000},
-				{Chain: ffi.ChainConfig{Name: "c1"}, Weight: 40000},
+			name: "update without room",
+			call: func() error {
+				_, err := service.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("new")})
+				return err
 			},
-			message: "exceeds the maximum",
+			want: codes.ResourceExhausted,
 		},
-	} {
+		{
+			name: "delete without room",
+			call: func() error {
+				_, err := service.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: definition.Id})
+				return err
+			},
+			want: codes.ResourceExhausted,
+		},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorContains(
-				t,
-				agent.UpdateFunction(ffi.FunctionConfig{
-					Name:   tc.function,
-					Chains: tc.chains,
-				}),
-				tc.message,
-			)
+			require.Equal(t, tc.want, status.Code(tc.call()))
+			require.Same(t, published, instance.Cp.CpConfigGen.Get())
+			require.Empty(t, instance.Agents())
+			require.Same(t, agentRegistry, instance.Cp.AgentRegistry.Get())
+			got, err := service.Get(t.Context(), &ynpb.GetFunctionRequest{Id: definition.Id})
+			require.NoError(t, err)
+			require.Empty(t, cmp.Diff(definition, got.GetFunction(), protocmp.Transform()))
 		})
 	}
+}
 
-	// A rejected update must leave the published config untouched.
-	functions := shm.DPConfig(0).Functions()
-	require.Len(t, functions, 1)
-	require.Equal(t, "f", functions[0].Name)
-	require.Len(t, functions[0].Chains, 1)
-	require.Equal(t, "c0", functions[0].Chains[0].Name)
-	require.Equal(t, uint64(1), functions[0].Chains[0].Weight)
+// Test_Function_LiveTopology_PreservesForwarding verifies that service-created
+// functions forward packets and preserve counters on replacement.
+//
+// A missing-module update or live delete leaves the old graph forwarding.
+func Test_Function_LiveTopology_PreservesForwarding(t *testing.T) {
+	topology := newServiceTopology(t)
+	agents := topology.Dataplane.Instance().Agents()
+	requireForwarding(t, topology, 1)
+
+	replacement := forwardingFunction()
+	replacement.Chains[0].Weight = 5
+	_, err := topology.Function.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: replacement})
+	require.NoError(t, err)
+	response, err := topology.Function.Get(t.Context(), &ynpb.GetFunctionRequest{Id: replacement.Id})
+	require.NoError(t, err)
+	require.Empty(t, cmp.Diff(replacement, response.GetFunction(), protocmp.Transform()))
+	requireForwarding(t, topology, 2)
+
+	published := topology.Dataplane.Instance().Cp.CpConfigGen.Get()
+	missing := forwardingFunction()
+	missing.Chains[0].Chain.Modules[0].Name = "absent"
+	_, err = topology.Function.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: missing})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
+	requireForwarding(t, topology, 3)
+
+	_, err = topology.Function.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: replacement.Id})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
+	requireForwarding(t, topology, 4)
+	require.Equal(t, agents, topology.Dataplane.Instance().Agents())
+}
+
+// Test_Function_Delete_IdlePipelineAllowsMissingChild verifies that an idle
+// pipeline can retain a deleted function name until a device reaches it.
+func Test_Function_Delete_IdlePipelineAllowsMissingChild(t *testing.T) {
+	dataplane := newTopologyDataplane(t)
+	functions := builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver))
+	pipelines := builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver))
+	_, err := functions.Update(t.Context(), &ynpb.UpdateFunctionRequest{Function: functionDefinition("idle")})
+	require.NoError(t, err)
+	pipeline := &ynpb.Pipeline{
+		Id:        &commonpb.PipelineId{Name: "idle"},
+		Functions: []*commonpb.FunctionId{{Name: "idle"}},
+	}
+	_, err = pipelines.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipeline})
+	require.NoError(t, err)
+
+	_, err = functions.Delete(t.Context(), &ynpb.DeleteFunctionRequest{Id: &commonpb.FunctionId{Name: "idle"}})
+	require.NoError(t, err)
+	response, err := pipelines.Get(t.Context(), &ynpb.GetPipelineRequest{Id: pipeline.Id})
+	require.NoError(t, err)
+	require.Empty(t, cmp.Diff(pipeline, response.GetPipeline(), protocmp.Transform()))
+	require.Empty(t, dataplane.Instance().Agents())
 }

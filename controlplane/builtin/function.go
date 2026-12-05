@@ -3,48 +3,36 @@ package builtin
 import (
 	"context"
 	"errors"
-	"sync"
 
-	"github.com/c2h5oh/datasize"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
-
-const functionAgentName = "function"
-
-// A token reservation: attaching refuses a zero size, and an arena that can
-// hand back no block at all is reported as fully occupied.
-//
-// An update or a delete clones the touched generation from the global
-// configuration pool, so no call ever allocates from the agent's own arena.
-// The arena outlives its call — detaching releases nothing — and is
-// reclaimed only when the next attach under the same name supersedes it.
-const functionAgentMemory = 4 * datasize.KB
 
 // Function is an in-process gRPC service for managing functions.
 type Function struct {
 	ynpb.UnimplementedFunctionServiceServer
 
-	// One attach-through-mutation lifetime at a time under the fixed agent
-	// name, because a concurrent attach reclaims the agent still in use.
-	mu sync.Mutex
-
-	instanceID uint32
-	shm        *ffi.SharedMemory
-	log        *zap.Logger
+	instance *zone.Instance
+	// options reach every update and delete the service runs.
+	options []cpconfig.UpdateOption
+	log     *zap.Logger
 }
 
 // FunctionOption configures the Function constructor.
 type FunctionOption func(*functionOptions)
 
 type functionOptions struct {
-	Log *zap.Logger
+	Deliver cpconfig.Deliver
+	Log     *zap.Logger
 }
 
 func newFunctionOptions() *functionOptions {
@@ -60,17 +48,25 @@ func WithFunctionLog(log *zap.Logger) FunctionOption {
 	}
 }
 
+// WithFunctionDelivery supplies worker delivery for an externally driven
+// dataplane.
+func WithFunctionDelivery(deliver cpconfig.Deliver) FunctionOption {
+	return func(o *functionOptions) {
+		o.Deliver = deliver
+	}
+}
+
 // NewFunction creates a new Function service.
-func NewFunction(instanceID uint32, shm *ffi.SharedMemory, options ...FunctionOption) *Function {
+func NewFunction(instance *zone.Instance, options ...FunctionOption) *Function {
 	opts := newFunctionOptions()
 	for _, o := range options {
 		o(opts)
 	}
 
 	return &Function{
-		instanceID: instanceID,
-		shm:        shm,
-		log:        opts.Log,
+		instance: instance,
+		options:  []cpconfig.UpdateOption{cpconfig.WithDelivery(opts.Deliver)},
+		log:      opts.Log,
 	}
 }
 
@@ -95,9 +91,10 @@ func (m *Function) List(
 	ctx context.Context,
 	request *ynpb.ListFunctionsRequest,
 ) (*ynpb.ListFunctionsResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
-	functions := dpConfig.Functions()
+	functions, err := m.functions()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 
 	response := &ynpb.ListFunctionsResponse{
 		Ids: make([]*commonpb.FunctionId, len(functions)),
@@ -117,9 +114,10 @@ func (m *Function) Get(
 	request *ynpb.GetFunctionRequest,
 ) (*ynpb.GetFunctionResponse, error) {
 	reqId := request.GetId()
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
-	functions := dpConfig.Functions()
+	functions, err := m.functions()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	for _, function := range functions {
 		if reqId.Name == function.Name {
 			respChains := make([]*ynpb.FunctionChain, len(function.Chains))
@@ -165,45 +163,33 @@ func (m *Function) Update(
 	request *ynpb.UpdateFunctionRequest,
 ) (*ynpb.UpdateFunctionResponse, error) {
 	reqFunction := request.GetFunction()
-	function := ffi.FunctionConfig{
+	function := cpconfig.FunctionConfig{
 		Name: reqFunction.Id.Name,
 	}
 	for _, reqFunctionChain := range reqFunction.Chains {
 		reqChain := reqFunctionChain.GetChain()
 
-		modules := make([]ffi.ChainModuleConfig, 0, len(reqChain.Modules))
+		modules := make([]cpconfig.ChainModuleConfig, 0, len(reqChain.Modules))
 		for _, reqChainModule := range reqChain.Modules {
-			modules = append(modules, ffi.ChainModuleConfig{
+			modules = append(modules, cpconfig.ChainModuleConfig{
 				Type: reqChainModule.Type,
 				Name: reqChainModule.Name,
 			})
 		}
-		chain := ffi.ChainConfig{
+		chain := cpconfig.ChainConfig{
 			Name:    reqChain.Name,
 			Modules: modules,
 		}
 
-		functionChain := ffi.FunctionChainConfig{
+		functionChain := cpconfig.FunctionChainConfig{
 			Weight: reqFunctionChain.Weight,
 			Chain:  chain,
 		}
 		function.Chains = append(function.Chains, functionChain)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	agent, err := m.shm.AgentAttach(functionAgentName, m.instanceID, functionAgentMemory)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer agent.Close()
-
-	if err := agent.UpdateFunction(function); err != nil {
-		if errors.Is(err, ffi.ErrFailedPrecondition) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.UpdateFunctions(m.instance, []cpconfig.FunctionConfig{function}, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.UpdateFunctionResponse{}, nil
@@ -217,25 +203,42 @@ func (m *Function) Delete(
 	reqId := request.GetId()
 	functionName := reqId.Name
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	agent, err := m.shm.AgentAttach(functionAgentName, m.instanceID, functionAgentMemory)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer agent.Close()
-
-	if err := agent.DeleteFunction(functionName); err != nil {
-		switch {
-		case errors.Is(err, ffi.ErrNotFound):
-			return nil, status.Error(codes.NotFound, err.Error())
-		case errors.Is(err, ffi.ErrFailedPrecondition):
-			// The live configuration still runs the function.
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := cpconfig.DeleteFunction(m.instance, functionName, m.options...); err != nil {
+		return nil, topologyError(err)
 	}
 
 	return &ynpb.DeleteFunctionResponse{}, nil
+}
+
+// functions returns the functions the dataplane publishes now.
+func (m *Function) functions() ([]zone.Function, error) {
+	generation, err := m.instance.Pin()
+	if err != nil {
+		return nil, err
+	}
+	defer generation.Release()
+	return generation.Functions(), nil
+}
+
+// topologyError turns a failed function or pipeline publication into its
+// gRPC status.
+//
+// A name the published generation does not hold reports NotFound, a change
+// the live topology refuses, such as deleting what a device still reaches,
+// reports FailedPrecondition, and a generation the zone has no room for
+// reports ResourceExhausted.
+func topologyError(err error) error {
+	err = crud.NativeError(err)
+	code := codes.Internal
+	switch {
+	case errors.Is(err, cerrors.NotFound):
+		code = codes.NotFound
+	case errors.Is(err, cerrors.FailedPrecondition):
+		code = codes.FailedPrecondition
+	case errors.Is(err, cerrors.ResourceExhausted):
+		code = codes.ResourceExhausted
+	case errors.Is(err, cerrors.InvalidArgument):
+		code = codes.InvalidArgument
+	}
+	return status.Error(code, err.Error())
 }

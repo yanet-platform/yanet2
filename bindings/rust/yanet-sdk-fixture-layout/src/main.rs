@@ -1,0 +1,93 @@
+//! The layout target of the fixture modules: retains the roots whose Go views
+//! shmgen generates from this executable's DWARF, and the constants it
+//! generates beside them.
+//!
+//! The roots stay in one structure, retained with the constants by one
+//! `black_box`, which optimization keeps whole. The build uses the plugins'
+//! profile and target, with full debug info for this crate alone, so its
+//! DWARF holds the layouts the plugins were compiled with.
+
+use core::{hint::black_box, ptr};
+
+use yanet_sdk::{Module, Object, ObjectConfig, ShmLayout};
+use yanet_sdk_fixture::{
+    Config, FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET,
+    FIXTURE_MODE_FORWARD, FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER,
+    FIXTURE_MODE_RESOLVE, FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture,
+    RouteFib, Stash, StashConfig, State, StateConfig, Tally, TallyConfig,
+    assign::{Assign, AssignConfig},
+    hosts::{Hosts, HostsConfig},
+    sweep::{Sweep, SweepConfig},
+};
+
+/// The roots that live in shared memory, one field each.
+///
+/// The derive refuses a field whose type is not a shared-memory type, so no
+/// view is generated for a type that never lives there.
+#[derive(ShmLayout)]
+#[repr(C)]
+struct ShmRoots {
+    config: Config,
+    tally: TallyConfig,
+    route_fib: RouteFib,
+    assign: AssignConfig,
+    hosts: HostsConfig,
+    stash: StashConfig,
+    sweep: SweepConfig,
+    state: ObjectConfig<StateConfig>,
+}
+
+/// The values the control plane takes as Go constants, one field each.
+#[repr(C)]
+pub struct Constants {
+    fixture_type: &'static str,
+    tally_type: &'static str,
+    fib_type: &'static str,
+    assign_type: &'static str,
+    hosts_type: &'static str,
+    stash_type: &'static str,
+    sweep_type: &'static str,
+    state_type: &'static str,
+    fixture_mode_pass: u64,
+    fixture_mode_forget: u64,
+    fixture_mode_shuffle: u64,
+    fixture_mode_parity: u64,
+    fixture_mode_worker: u64,
+    fixture_mode_forward: u64,
+    fixture_mode_resolve: u64,
+    fixture_mode_resolve_input: u64,
+    fixture_mode_reenter: u64,
+    fixture_mode_emit: u64,
+    fixture_mode_clone: u64,
+    fixture_mode_alloc_prepend: u64,
+    fixture_mode_free: u64,
+}
+
+/// The constants, which shmgen reads from this executable's data.
+pub static CONSTANTS: Constants = Constants {
+    fixture_type: Fixture::NAME,
+    tally_type: Tally::NAME,
+    fib_type: Fib::NAME,
+    assign_type: Assign::NAME,
+    hosts_type: Hosts::NAME,
+    stash_type: Stash::NAME,
+    sweep_type: Sweep::NAME,
+    state_type: State::TYPE,
+    fixture_mode_pass: FIXTURE_MODE_PASS,
+    fixture_mode_forget: FIXTURE_MODE_FORGET,
+    fixture_mode_shuffle: FIXTURE_MODE_SHUFFLE,
+    fixture_mode_parity: FIXTURE_MODE_PARITY,
+    fixture_mode_worker: FIXTURE_MODE_WORKER,
+    fixture_mode_forward: FIXTURE_MODE_FORWARD,
+    fixture_mode_resolve: FIXTURE_MODE_RESOLVE,
+    fixture_mode_resolve_input: FIXTURE_MODE_RESOLVE_INPUT,
+    fixture_mode_reenter: FIXTURE_MODE_REENTER,
+    fixture_mode_emit: FIXTURE_MODE_EMIT,
+    fixture_mode_clone: FIXTURE_MODE_CLONE,
+    fixture_mode_alloc_prepend: FIXTURE_MODE_ALLOC_PREPEND,
+    fixture_mode_free: FIXTURE_MODE_FREE,
+};
+
+fn main() {
+    black_box((ptr::null::<ShmRoots>(), &CONSTANTS));
+}

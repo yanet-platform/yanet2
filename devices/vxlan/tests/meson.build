@@ -1,21 +1,8 @@
-vxlan_leak_test = executable(
-  'vxlan_leak_test',
-  'leak_test.c',
-  dependencies: [
-    lib_dev_vxlan_api_dep,
-    lib_common_dep,
-    lib_logging_dep,
-  ],
-  include_directories: yanet_rootdir,
-)
-test('vxlan_leak', vxlan_leak_test, suite: 'devices')
-
 vxlan_dataplane_test = executable(
   'vxlan_dataplane_test',
   'dataplane_test.c',
   dependencies: [
     lib_dataplane_ut_dep,
-    lib_dev_vxlan_api_dep,
     lib_lib_utils_dep,
     lib_packet_dp_dep,
     lib_logging_dep,

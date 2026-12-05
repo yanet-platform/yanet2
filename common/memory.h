@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -142,6 +143,87 @@ memory_context_fini(struct memory_context *self) {
 	spinlock_unlock(&allocator->lock);
 
 	memset(self, 0, sizeof(*self));
+}
+
+// Finalise every context in the array, as memory_context_fini does for
+// each, in time linear in the contexts and their parents' children.
+//
+// The contexts must share one allocator. A context already finalised, or
+// named twice, is left as it is, and a parent may be finalised with its
+// child in either order.
+static inline void
+memory_context_fini_many(struct memory_context *const *contexts, size_t count) {
+	struct block_allocator *allocator = NULL;
+	for (size_t idx = 0; idx < count; ++idx) {
+		struct block_allocator *own =
+			ADDR_OF(&contexts[idx]->block_allocator);
+		assert(own == NULL || allocator == NULL || own == allocator);
+		if (allocator == NULL) {
+			allocator = own;
+		}
+	}
+	if (allocator == NULL) {
+		return;
+	}
+
+	spinlock_lock(&allocator->lock);
+
+	// A cleared allocator marks a context for the sweep: no linked child
+	// lacks one. The sweep stops once every marked context that was
+	// linked is unlinked.
+	size_t linked = 0;
+	for (size_t idx = 0; idx < count; ++idx) {
+		struct memory_context *context = contexts[idx];
+		if (ADDR_OF(&context->block_allocator) == NULL) {
+			continue;
+		}
+		if (ADDR_OF(&context->parent) != NULL) {
+			++linked;
+		}
+		SET_OFFSET_OF(&context->block_allocator, NULL);
+	}
+
+	// Each parent is swept once: a child the sweep unlinks loses its
+	// parent, so a later context under the same parent skips it.
+	for (size_t idx = 0; idx < count && linked > 0; ++idx) {
+		struct memory_context *parent = ADDR_OF(&contexts[idx]->parent);
+		if (parent == NULL) {
+			continue;
+		}
+		struct memory_context **cursor = &parent->first_child;
+		while (linked > 0) {
+			struct memory_context *child = ADDR_OF(cursor);
+			if (child == NULL) {
+				break;
+			}
+			if (ADDR_OF(&child->block_allocator) == NULL) {
+				EQUATE_OFFSET(cursor, &child->next_sibling);
+				SET_OFFSET_OF(&child->parent, NULL);
+				--linked;
+			} else {
+				cursor = &child->next_sibling;
+			}
+		}
+	}
+
+	// Detach the children left, so their parent link never dangles.
+	for (size_t idx = 0; idx < count; ++idx) {
+		struct memory_context *child =
+			ADDR_OF(&contexts[idx]->first_child);
+		while (child != NULL) {
+			struct memory_context *next =
+				ADDR_OF(&child->next_sibling);
+			SET_OFFSET_OF(&child->parent, NULL);
+			SET_OFFSET_OF(&child->next_sibling, NULL);
+			child = next;
+		}
+	}
+
+	spinlock_unlock(&allocator->lock);
+
+	for (size_t idx = 0; idx < count; ++idx) {
+		memset(contexts[idx], 0, sizeof(*contexts[idx]));
+	}
 }
 
 static inline void *

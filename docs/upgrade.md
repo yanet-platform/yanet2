@@ -3,6 +3,15 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## ACL ICMP type checks
+
+ACL checks ICMP types only for ICMPv4 in IPv4 and ICMPv6 in IPv6.
+Replace type-specific DENY rules for other pairings with protocol-wide
+DENY rules to keep blocking that traffic.
+
+Republish affected ACL configurations after updating the control plane
+and dataplane.
+
 ## File identities and permissions can refresh without a restart
 
 File policies accept independent, opt-in polling intervals:

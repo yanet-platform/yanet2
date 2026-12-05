@@ -22,10 +22,8 @@
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 
-#include "devices/vlan/api/controlplane.h"
 #include "devices/vlan/dataplane/config.h"
 
-#include "lib/controlplane/agent/agent.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/device/device.h"
 #include "lib/dataplane/module/packet_front.h"
@@ -57,6 +55,9 @@
 
 // The handler from the loaded vlan device type, as a worker resolves it.
 static device_handler test_output_handler;
+// One device per output tag, with the tag the handler reads.
+static struct cp_device_vlan untagged_device = {.vlan = 0};
+static struct cp_device_vlan tagged_device = {.vlan = VLAN_TEST_VLAN};
 // One device context per output tag, wired the way a published
 // generation presents them.
 static struct device_ectx untagged_ectx;
@@ -562,37 +563,10 @@ main(void) {
 	struct yanet_shm *shm = dataplane_ut_shm(ut);
 	TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm failed");
 
-	yanet_error *err = NULL;
-	struct agent *agent = agent_attach(shm, 0, "vlan-test", 1u << 22, &err);
-	TEST_ASSERT_NOT_NULL(
-		agent,
-		"agent_attach failed: %s",
-		err ? yanet_error_message(err) : "?"
-	);
-
-	// One vlan device per output tag, created through the control-plane
-	// API so the handler sees the published configuration shape.
-	struct cp_device_vlan_config *untagged_cfg =
-		cp_device_vlan_config_new("vlan-untagged", 1, 1, 0, &err);
-	TEST_ASSERT_NOT_NULL(untagged_cfg, "untagged config new failed");
-	struct cp_device *untagged_device =
-		cp_device_vlan_new(agent, untagged_cfg, &err);
-	cp_device_vlan_config_free(untagged_cfg);
-	TEST_ASSERT_NOT_NULL(untagged_device, "untagged device new failed");
-
-	struct cp_device_vlan_config *tagged_cfg = cp_device_vlan_config_new(
-		"vlan-tagged", 1, 1, VLAN_TEST_VLAN, &err
-	);
-	TEST_ASSERT_NOT_NULL(tagged_cfg, "tagged config new failed");
-	struct cp_device *tagged_device =
-		cp_device_vlan_new(agent, tagged_cfg, &err);
-	cp_device_vlan_config_free(tagged_cfg);
-	TEST_ASSERT_NOT_NULL(tagged_device, "tagged device new failed");
-
 	memset(&untagged_ectx, 0, sizeof(untagged_ectx));
-	untagged_ectx.abs_cp_device = untagged_device;
+	untagged_ectx.abs_cp_device = &untagged_device.cp_device;
 	memset(&tagged_ectx, 0, sizeof(tagged_ectx));
-	tagged_ectx.abs_cp_device = tagged_device;
+	tagged_ectx.abs_cp_device = &tagged_device.cp_device;
 
 	struct dp_config *dp_config = yanet_shm_dp_config(shm, 0);
 	uint64_t device_idx;
@@ -633,18 +607,6 @@ main(void) {
 		res = run_strip_chained_tag_in_head_test();
 	}
 
-	TEST_ASSERT_EQUAL(
-		cp_device_vlan_free(untagged_device, &err),
-		0,
-		"a dangling untagged device must destroy on release"
-	);
-	TEST_ASSERT_EQUAL(
-		cp_device_vlan_free(tagged_device, &err),
-		0,
-		"a dangling tagged device must destroy on release"
-	);
-
-	agent_detach(agent);
 	dataplane_ut_free(ut);
 
 	return (res == TEST_SUCCESS) ? 0 : 1;

@@ -15,7 +15,8 @@ var ErrInvalidDevice = errors.New("invalid vxlan device")
 // configuration.
 //
 // VNI and DstPort carry host-order values, the addresses are IPv4, and the
-// MACs hold raw wire bytes, matching struct cp_device_vxlan_settings.
+// MACs hold raw wire bytes, matching the device's shared-memory
+// configuration.
 type Settings struct {
 	VNI     uint32
 	DstPort uint16
@@ -25,8 +26,8 @@ type Settings struct {
 	DstIP   netip.Addr
 }
 
-// Check checks the tunnel parameters against what the C settings struct
-// and the dataplane can carry.
+// Check checks the tunnel parameters against what the device's
+// shared-memory configuration and the dataplane can carry.
 func (m Settings) Check() error {
 	if m.VNI > 0xFFFFFF {
 		return fmt.Errorf("%w: vni %d exceeds the 24-bit limit", ErrInvalidDevice, m.VNI)

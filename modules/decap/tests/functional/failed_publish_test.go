@@ -3,13 +3,14 @@ package decap_test
 import (
 	"net/netip"
 	"testing"
-	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 )
 
@@ -20,40 +21,45 @@ const (
 	failedPublishAgentSize = 2 * datasize.MB
 )
 
-// TestFailedPublish_LeavesCallersModuleIntact guards a failed publish after
-// upsert, keeping the caller's handle usable afterward.
+// Test_FailedPublish_LeavesCallersModuleIntact verifies that a failed
+// upsert preserves the prior generation and the caller's usable handle.
 //
 // A module whose publish failed was never registered in a live
 // generation, so it is dangling throughout: only its owner's free may
 // destroy it, and that free succeeds immediately. The checkpoints below
 // prove the failed publish itself destroyed nothing and that the module
 // stayed a valid, usable config until its owner freed it.
-func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(failedPublishCPSize),
-		DPMemory:      uint64(failedPublishDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"decap"},
-		DevicesToLoad: []string{"plain"},
+func Test_FailedPublish_LeavesCallersModuleIntact(t *testing.T) {
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(failedPublishCPSize),
+		DPMemory:    uint64(failedPublishDPSize),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     []string{"decap"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
+	instance := harness.Instance()
 	const agentName = "cpml-failed-publish"
 
-	agent, err := shm.AgentAttach(agentName, 0, failedPublishAgentSize)
+	owner, err := agent.Attach(instance, agentName, uint64(failedPublishAgentSize))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
 
-	owner := h.NativeAgent(t, agent)
-	beforeCreate := agentRootMemoryNode(t, shm, agentName)
+	previous, err := decapshm.NewConfig(owner, "decap0", nil)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{previous}, cpconfig.WithDelivery(harness.Deliver)))
+	published, err := instance.Pin()
+	require.NoError(t, err)
+	defer published.Release()
+	require.Same(t, previous, published.LookupModule("decap", "decap0"))
+	publishedGeneration := published.Gen
+	published.Release()
+
+	beforeCreate := agentRootMemoryNode(t, owner)
 
 	mod, err := decapshm.NewConfig(owner, "decap0", []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")})
 	require.NoError(t, err)
 
-	afterCreate := agentRootMemoryNode(t, shm, agentName)
+	afterCreate := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, beforeCreate.BAllocCount+1, afterCreate.BAllocCount,
 		"module creation must allocate its config struct on the agent's root context",
@@ -61,17 +67,26 @@ func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 
 	// Zeroing the worker count fails the execution-context build
 	// deterministically, in the exact phase this test targets.
-	originalWorkerCount := zeroWorkerCount(agent.AsRawPtr())
-
-	err = agent.UpdateModules([]ffi.ModuleConfig{ffi.NewModuleConfig(unsafe.Pointer(mod))})
-	restoreWorkerCount(agent.AsRawPtr(), originalWorkerCount)
+	err = func() error {
+		originalWorkerCount := instance.Dp.WorkerCount
+		defer func() { instance.Dp.WorkerCount = originalWorkerCount }()
+		instance.Dp.WorkerCount = 0
+		return cpconfig.UpdateModules(instance, []*layout.CpModule{mod}, cpconfig.WithDelivery(harness.Deliver))
+	}()
 	require.Error(
 		t, err,
 		"a zero worker count must fail the execution-context build",
 	)
 	require.ErrorContains(t, err, "execution context")
+	current, err := instance.Pin()
+	require.NoError(t, err)
+	defer current.Release()
+	require.Same(t, publishedGeneration, current.Gen, "a failed publish must preserve the prior generation")
+	require.Same(t, previous, current.LookupModule("decap", "decap0"))
+	current.Release()
+	require.ErrorIs(t, decapshm.FreeConfig(previous), cpconfig.ErrStillReferenced)
 
-	afterFailedPublish := agentRootMemoryNode(t, shm, agentName)
+	afterFailedPublish := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, afterCreate.BFreeCount, afterFailedPublish.BFreeCount,
 		"a failed publish must not destroy the module: only its owner's free may",
@@ -82,7 +97,7 @@ func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 	other, err := decapshm.NewConfig(owner, "decap1", nil)
 	require.NoError(t, err)
 
-	afterUnrelatedCreate := agentRootMemoryNode(t, shm, agentName)
+	afterUnrelatedCreate := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, afterFailedPublish.BFreeCount, afterUnrelatedCreate.BFreeCount,
 		"creating the unrelated config must not destroy anything by itself",
@@ -90,7 +105,7 @@ func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 
 	require.NoError(t, decapshm.FreeConfig(other))
 
-	afterUnrelatedFree := agentRootMemoryNode(t, shm, agentName)
+	afterUnrelatedFree := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, afterUnrelatedCreate.BFreeCount+1, afterUnrelatedFree.BFreeCount,
 		"the unrelated config is dangling, so its owner's free must destroy it",
@@ -106,20 +121,20 @@ func TestFailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 
 	require.NoError(t, decapshm.FreeConfig(mod))
 
-	afterModFree := agentRootMemoryNode(t, shm, agentName)
+	afterModFree := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, afterUnrelatedFree.BFreeCount+1, afterModFree.BFreeCount,
 		"the failed-publish module is dangling, so its owner's free must destroy it",
 	)
 
-	// Construct decap's type once more: nothing is left for it to
-	// destroy, since each earlier config was destroyed by its own owner.
+	// Constructing another config must not destroy the live predecessor
+	// or repeat either dangling configuration's destruction.
 	_, err = decapshm.NewConfig(owner, "decap2", nil)
 	require.NoError(t, err)
 
-	afterDrain := agentRootMemoryNode(t, shm, agentName)
+	afterDrain := agentRootMemoryNode(t, owner)
 	require.Equalf(
 		t, afterModFree.BFreeCount, afterDrain.BFreeCount,
-		"a new construction must destroy nothing: every earlier config was already destroyed by its own owner",
+		"a new construction must neither destroy the live predecessor nor repeat a prior destruction",
 	)
 }

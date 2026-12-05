@@ -76,6 +76,80 @@ func ContextFini(context *layout.MemoryContext) {
 	*context = layout.MemoryContext{}
 }
 
+// ContextFiniMany finalises contexts of one allocator together, as
+// memory_context_fini_many does.
+//
+// Each is left as ContextFini leaves it, in time linear in the contexts and
+// their parents' children. A context already finalised, or named twice, is
+// left as it is, and a parent may be finalised with its child in either
+// order. Contexts of different allocators panic before any is touched.
+func ContextFiniMany(contexts []*layout.MemoryContext) {
+	var allocator *layout.BlockAllocator
+	for _, context := range contexts {
+		own := context.BlockAllocator.Get()
+		if own != nil && allocator != nil && own != allocator {
+			panic("shmalloc: finalising contexts of different allocators together")
+		}
+		if allocator == nil {
+			allocator = own
+		}
+	}
+	if allocator == nil {
+		return
+	}
+	Lock(allocator)
+	defer Unlock(allocator)
+
+	// A cleared allocator marks a context for the sweep: no linked child
+	// lacks one. The sweep stops once every marked context that was linked
+	// is unlinked.
+	linked := 0
+	for _, context := range contexts {
+		if context.BlockAllocator.Get() == nil {
+			continue
+		}
+		if context.Parent.Get() != nil {
+			linked++
+		}
+		context.BlockAllocator.Set(nil)
+	}
+
+	// Each parent is swept once: a child the sweep unlinks loses its parent,
+	// so a later context under the same parent skips it.
+	for _, context := range contexts {
+		if linked == 0 {
+			break
+		}
+		parent := context.Parent.Get()
+		if parent == nil {
+			continue
+		}
+		cursor := &parent.FirstChild
+		for child := cursor.Get(); child != nil && linked > 0; child = cursor.Get() {
+			if child.BlockAllocator.Get() == nil {
+				cursor.Set(child.NextSibling.Get())
+				child.Parent.Set(nil)
+				linked--
+			} else {
+				cursor = &child.NextSibling
+			}
+		}
+	}
+
+	// Detach the children left, so their parent link never dangles.
+	for _, context := range contexts {
+		for child := context.FirstChild.Get(); child != nil; {
+			next := child.NextSibling.Get()
+			child.Parent.Set(nil)
+			child.NextSibling.Set(nil)
+			child = next
+		}
+	}
+	for _, context := range contexts {
+		*context = layout.MemoryContext{}
+	}
+}
+
 // ContextAlloc returns a block of size bytes from the context's allocator
 // and counts it against the context, or nil as Alloc does.
 func ContextAlloc(context *layout.MemoryContext, size uintptr) unsafe.Pointer {

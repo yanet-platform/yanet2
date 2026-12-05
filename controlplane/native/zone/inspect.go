@@ -4,6 +4,7 @@ package zone
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sync/atomic"
 	"unsafe"
@@ -80,6 +81,12 @@ type FunctionChain struct {
 type ChainModule struct {
 	Type string `json:"type"`
 	Name string `json:"name"`
+}
+
+// Pipeline is a published pipeline with its function names in order.
+type Pipeline struct {
+	Name      string   `json:"name"`
+	Functions []string `json:"functions"`
 }
 
 // Device is a device a generation publishes, with the pipelines its input
@@ -279,6 +286,32 @@ func (m *Generation) Functions() []Function {
 	return functions
 }
 
+// Pipelines returns the pipelines the generation publishes, in registry
+// order, as cp_config_gen_get_pipeline reads them slot by slot (attach:
+// trust).
+//
+// A pipeline no device runs is reported too, and each one keeps the order
+// of its functions.
+func (m *Generation) Pipelines() []Pipeline {
+	if m.Gen == nil {
+		return nil
+	}
+	var pipelines []Pipeline
+	for _, item := range registry.Items(&m.Gen.PipelineRegistry.Registry) {
+		pipeline := registry.Pipeline(item)
+		functions := pipeline.Functions(int(pipeline.Length))
+		entry := Pipeline{
+			Name:      shm.String(pipeline.Name[:]),
+			Functions: make([]string, 0, len(functions)),
+		}
+		for idx := range functions {
+			entry.Functions = append(entry.Functions, shm.String(functions[idx].Name[:]))
+		}
+		pipelines = append(pipelines, entry)
+	}
+	return pipelines
+}
+
 // Devices returns the devices the generation publishes, in registry
 // order, as yanet_get_cp_device_list_info reads them slot by slot
 // (attach: trust).
@@ -359,4 +392,170 @@ func (m *Instance) Agents() []Agent {
 		agents = append(agents, entry)
 	}
 	return agents
+}
+
+// MemoryNode is an owned memory-context snapshot in depth-first order.
+//
+// The root has the maximum unsigned 32-bit parent index.
+type MemoryNode struct {
+	Name        string `json:"name"`
+	ParentIdx   uint32 `json:"parent_idx"`
+	BAllocCount uint64 `json:"balloc_count"`
+	BFreeCount  uint64 `json:"bfree_count"`
+	BAllocSize  uint64 `json:"balloc_size"`
+	BFreeSize   uint64 `json:"bfree_size"`
+}
+
+// AllocatorStats is a lock-consistent snapshot of every allocator size class.
+type AllocatorStats struct {
+	FreeBytes             uint64               `json:"free_bytes"`
+	LargestFreeBlockBytes uint64               `json:"largest_free_block_bytes"`
+	Pools                 []AllocatorPoolStats `json:"pools"`
+}
+
+// AllocatorPoolStats describes a power-of-two size class, including empty ones.
+type AllocatorPoolStats struct {
+	BlockSizeBytes uint64 `json:"block_size_bytes"`
+	FreeBlocks     uint64 `json:"free_blocks"`
+}
+
+// AgentMemory is the memory of every retained attachment, latest first.
+type AgentMemory struct {
+	Name      string                `json:"name"`
+	Instances []AgentMemoryInstance `json:"instances"`
+}
+
+// AgentMemoryInstance adds owned memory snapshots to one attachment's metadata.
+type AgentMemoryInstance struct {
+	AgentInstance
+	MemoryTree []MemoryNode   `json:"memory_tree"`
+	Allocator  AllocatorStats `json:"allocator"`
+}
+
+// CPMemory is the control-plane zone's free capacity and memory-context tree.
+type CPMemory struct {
+	FreeBytes  uint64       `json:"free_bytes"`
+	MemoryTree []MemoryNode `json:"memory_tree"`
+}
+
+// AgentMemory returns owned snapshots under the agent registry lock.
+//
+// It never sweeps retained attachments or takes the configuration lock.
+func (m *Instance) AgentMemory() []AgentMemory {
+	shm.LockSpin(&m.Cp.AgentLock.Locked)
+	defer shm.UnlockSpin(&m.Cp.AgentLock.Locked)
+
+	registry := m.Cp.AgentRegistry.Get()
+	if registry == nil {
+		return nil
+	}
+	pointers := registry.Agents(int(registry.Count))
+	agents := make([]AgentMemory, 0, len(pointers))
+	for idx := range pointers {
+		agent := pointers[idx].Get()
+		if agent == nil {
+			continue
+		}
+		entry := AgentMemory{Name: shm.String(agent.Name[:])}
+		for attachment := agent; attachment != nil; attachment = attachment.Prev.Get() {
+			stats := allocatorStats(&attachment.BlockAllocator)
+			entry.Instances = append(entry.Instances, AgentMemoryInstance{
+				Pid:         attachment.Pid,
+				MemoryLimit: attachment.MemoryLimit,
+				Generation:  attachment.Gen,
+				FreeBytes:   stats.FreeBytes,
+				MemoryTree:  memoryTree(&attachment.MemoryContext),
+				Allocator:   stats,
+			})
+		}
+		agents = append(agents, entry)
+	}
+	return agents
+}
+
+// CPMemory returns an owned snapshot rooted at the zone's bootstrap context.
+func (m *Instance) CPMemory() CPMemory {
+	return CPMemory{
+		FreeBytes:  uint64(shmalloc.FreeSize(&m.Cp.BlockAllocator)),
+		MemoryTree: memoryTree(&m.Cp.MemoryContext),
+	}
+}
+
+// CPAllocatorStats returns a lock-consistent snapshot of the zone allocator.
+func (m *Instance) CPAllocatorStats() AllocatorStats {
+	return allocatorStats(&m.Cp.BlockAllocator)
+}
+
+func allocatorStats(allocator *layout.BlockAllocator) AllocatorStats {
+	stats := AllocatorStats{Pools: make([]AllocatorPoolStats, shmalloc.PoolCount)}
+	shmalloc.Lock(allocator)
+	defer shmalloc.Unlock(allocator)
+	for idx := range allocator.Pools {
+		size := uint64(1) << (shmalloc.MinBits + idx)
+		free := allocator.Pools[idx].Free
+		stats.Pools[idx] = AllocatorPoolStats{BlockSizeBytes: size, FreeBlocks: free}
+		stats.FreeBytes += size * free
+		if free != 0 {
+			stats.LargestFreeBlockBytes = size
+		}
+	}
+	return stats
+}
+
+// memoryTree counts and copies under separate locks, with allocation between.
+//
+// Concurrent growth is capped at the counted capacity. The context's actual
+// allocator guards its tree, including system agents backed by the zone.
+func memoryTree(root *layout.MemoryContext) []MemoryNode {
+	allocator := root.BlockAllocator.Get()
+	count := func() int {
+		shmalloc.Lock(allocator)
+		defer shmalloc.Unlock(allocator)
+		return countMemoryNodes(root)
+	}()
+	snapshot := make([]memoryNodeSnapshot, count)
+	written := func() int {
+		shmalloc.Lock(allocator)
+		defer shmalloc.Unlock(allocator)
+		return fillMemoryNodes(root, snapshot, math.MaxUint32, 0)
+	}()
+	nodes := make([]MemoryNode, written)
+	for idx, node := range snapshot[:written] {
+		nodes[idx] = node.MemoryNode
+		nodes[idx].Name = shm.String(node.RawName[:])
+	}
+	return nodes
+}
+
+type memoryNodeSnapshot struct {
+	MemoryNode
+	RawName [len(layout.MemoryContext{}.Name)]byte
+}
+
+func countMemoryNodes(context *layout.MemoryContext) int {
+	count := 1
+	for child := context.FirstChild.Get(); child != nil; child = child.NextSibling.Get() {
+		count += countMemoryNodes(child)
+	}
+	return count
+}
+
+func fillMemoryNodes(context *layout.MemoryContext, nodes []memoryNodeSnapshot, parent uint32, next int) int {
+	if next == len(nodes) {
+		return next
+	}
+	idx := next
+	nodes[idx] = memoryNodeSnapshot{
+		RawName:     context.Name,
+		ParentIdx:   parent,
+		BAllocCount: atomic.LoadUint64(&context.BallocCount),
+		BFreeCount:  atomic.LoadUint64(&context.BfreeCount),
+		BAllocSize:  atomic.LoadUint64(&context.BallocSize),
+		BFreeSize:   atomic.LoadUint64(&context.BfreeSize),
+	}
+	next++
+	for child := context.FirstChild.Get(); child != nil && next < len(nodes); child = child.NextSibling.Get() {
+		next = fillMemoryNodes(child, nodes, uint32(idx), next)
+	}
+	return next
 }
