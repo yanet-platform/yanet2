@@ -190,7 +190,7 @@ func NewDirector(cfg *Config, options ...DirectorOption) (*Director, error) {
 			builtin.NewFunction(instance, builtin.WithFunctionLog(log)),
 		),
 		gateway.WithBuiltinService(
-			builtin.NewCounters(cfg.Gateway.InstanceID.Unwrap(), shm, builtin.WithCountersLog(log)),
+			builtin.NewCounters(instance, builtin.WithCountersLog(log)),
 		),
 		gateway.WithBuiltinService(
 			builtin.NewDevice(instance, cfg.MemoryPath, deviceOwners),

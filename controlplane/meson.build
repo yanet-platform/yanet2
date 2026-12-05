@@ -27,7 +27,7 @@ if yanet_go_binaries
       build_always_stale: true,
       # Every proto generator and every native library the director links
       # must be ready first; the cgo stamps take those libraries as inputs.
-      depends: go_proto_targets + cgo_controlplane_deps + librure_targets,
+      depends: go_proto_targets + cgo_controlplane_deps,
       install: true,
       install_dir: get_option('bindir'),
   )
