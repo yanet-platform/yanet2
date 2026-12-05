@@ -19,20 +19,20 @@ func TestValidateQueryRejectsNUL(t *testing.T) {
 		{name: "nil", query: nil},
 		{name: "empty", query: []string{}},
 		{name: "plain name", query: []string{"acl_no_match"}},
-		{name: "pattern", query: []string{"acl_.*", "rule [0-9]+"}},
+		{name: "pattern", query: []string{"acl_*", "rule [0-9]*"}},
 		{
 			name:    "truncates to a catch-all",
-			query:   []string{".*\x00xyz"},
+			query:   []string{"*\x00xyz"},
 			wantErr: true,
 		},
 		{
 			name:    "truncates to an exact name",
-			query:   []string{"rx\x00.*"},
+			query:   []string{"rx\x00*"},
 			wantErr: true,
 		},
 		{
 			name:    "trailing NUL",
-			query:   []string{"acl_.*", "rx\x00"},
+			query:   []string{"acl_*", "rx\x00"},
 			wantErr: true,
 		},
 	} {

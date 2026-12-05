@@ -32,7 +32,12 @@ pub struct Cmd {
 
 #[derive(Debug, Clone, clap::Args, Default)]
 pub struct ByTagsCmd {
-    /// Counter names to show, each an exact name or a Rust regex pattern.
+    /// Counter names to show, each a whole-name glob (for example 'rx*').
+    ///
+    /// Uses Go path.Match syntax: *, ?, [a-z], [^a], and backslash escaping.
+    /// Stars and question marks do not match slashes. Dots, braces and commas
+    /// are literal. Multiple patterns are ORed; no patterns selects all names.
+    /// Quote patterns in the shell.
     #[arg(value_name = "PATTERN")]
     pub names: Vec<String>,
     /// Device name to filter by.

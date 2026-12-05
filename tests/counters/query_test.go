@@ -2,7 +2,6 @@ package counters_test
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -22,8 +21,8 @@ const (
 
 	queryPipelineCount = 20
 
-	queryPatternMaxLen    = 512
-	queryPatternMaxEngine = 64
+	queryPatternMaxLen = 512
+	queryLongListSize  = 64
 )
 
 func installQuerySurface(t *testing.T) *ffi.DPConfig {
@@ -80,12 +79,12 @@ func TestCountersByTagsPatternSelectsSubset(t *testing.T) {
 	all := queryNames(t, dp, nil)
 	require.NotEmpty(t, all, "the installed surface registered no counters")
 
-	require.Equal(t, all, queryNames(t, dp, []string{".*"}),
+	require.Equal(t, all, queryNames(t, dp, []string{"*"}),
 		"the catch-all pattern must agree with imposing no constraint",
 	)
 
 	prefix := all[0][:1]
-	selected := queryNames(t, dp, []string{regexp.QuoteMeta(prefix) + ".*"})
+	selected := queryNames(t, dp, []string{prefix + "*"})
 
 	require.NotEmpty(t, selected, "prefix %q selected nothing", prefix)
 	require.Less(t, len(selected), len(all),
@@ -108,34 +107,35 @@ func TestCountersByTagsEmptyQueryMatchesEverything(t *testing.T) {
 	require.Equal(t, all, queryNames(t, dp, []string{}))
 }
 
-// Several patterns combine as alternatives rather than as a conjunction.
-func TestCountersByTagsPatternsCombineAsAlternatives(t *testing.T) {
+// Test_CountersByTags_PatternsCombineAsAlternatives verifies that disjoint
+// patterns contribute all their matches to the combined result.
+func Test_CountersByTags_PatternsCombineAsAlternatives(t *testing.T) {
 	dp := installQuerySurface(t)
 
 	all := queryNames(t, dp, nil)
 	require.NotEmpty(t, all)
 
 	exact := all[0]
-	engine := "[a-z_]+"
+	glob := "[!" + exact[:1] + "]*"
 
 	onlyExact := queryNames(t, dp, []string{exact})
-	onlyEngine := queryNames(t, dp, []string{engine})
-	union := queryNames(t, dp, []string{exact, engine})
+	onlyGlob := queryNames(t, dp, []string{glob})
+	union := queryNames(t, dp, []string{exact, glob})
 
 	require.NotEmpty(t, onlyExact, "exact name %q selected nothing", exact)
-	require.GreaterOrEqual(t, len(union), len(onlyExact))
-	require.GreaterOrEqual(t, len(union), len(onlyEngine))
-	require.LessOrEqual(t, len(union), len(onlyExact)+len(onlyEngine))
-	require.LessOrEqual(t, len(union), len(all))
+	require.NotEmpty(t, onlyGlob)
+	require.NotContains(t, onlyGlob, exact)
+	require.ElementsMatch(t, append(onlyExact, onlyGlob...), union)
 }
 
-// A long list of exact names is still read, only engine patterns being capped.
-func TestCountersByTagsAcceptsLongExactNameList(t *testing.T) {
+// Test_CountersByTags_AcceptsLongExactNameList verifies that C reads retain
+// support for more literal names than the RPC query limit.
+func Test_CountersByTags_AcceptsLongExactNameList(t *testing.T) {
 	dp := installQuerySurface(t)
 
 	all := queryNames(t, dp, nil)
-	require.Greater(t, len(all), queryPatternMaxEngine,
-		"the surface must hold more counters than the engine limit",
+	require.Greater(t, len(all), queryLongListSize,
+		"the surface must hold more counters than the RPC query limit",
 	)
 
 	seen := map[string]struct{}{}
@@ -149,10 +149,10 @@ func TestCountersByTagsAcceptsLongExactNameList(t *testing.T) {
 	}
 	real := len(names)
 
-	for len(names) <= queryPatternMaxEngine {
+	for len(names) <= queryLongListSize {
 		names = append(names, fmt.Sprintf("no_such_counter_%d", len(names)))
 	}
-	require.Greater(t, len(names), queryPatternMaxEngine)
+	require.Greater(t, len(names), queryLongListSize)
 
 	require.Equal(t, all, queryNames(t, dp, names),
 		"a list of %d exact names (%d of them real) must select the "+
@@ -213,23 +213,16 @@ func tagValue(tags []ffi.CounterTag, key string) string {
 func TestCountersByTagsRejectsBadQuery(t *testing.T) {
 	dp := installQuerySurface(t)
 
-	tooManyEngines := make([]string, queryPatternMaxEngine+1)
-	for idx := range tooManyEngines {
-		tooManyEngines[idx] = "[a-z]+_drop"
-	}
-
 	for _, tc := range []struct {
 		name  string
 		query []string
 	}{
-		{name: "unbalanced group", query: []string{"acl_(unclosed"}},
-		{name: "inverted class", query: []string{"[z-a]"}},
 		{
 			name:  "over the length limit",
 			query: []string{strings.Repeat("a", queryPatternMaxLen+1)},
 		},
-		{name: "over the engine limit", query: tooManyEngines},
-		{name: "embedded NUL", query: []string{"rx\x00.*"}},
+		{name: "overlong pattern after catch-all", query: []string{"*", strings.Repeat("a", queryPatternMaxLen+1)}},
+		{name: "embedded NUL", query: []string{"rx\x00*"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			groups, err := dp.CountersByTags(nil, tc.query)
