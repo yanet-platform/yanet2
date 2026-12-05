@@ -249,7 +249,7 @@ func (m *FWStateMapService) Metrics(tags ...*commonpb.MetricTag) ([]*commonpb.Me
 }
 
 // collectMapStats emits the gauge metric set derived from the table
-// statistics of every live map, one series set per map object.
+// statistics of every live map, one series set per table.
 func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -258,22 +258,20 @@ func (m *FWStateMapService) collectMapStats() []*commonpb.Metric {
 
 	result := make([]*commonpb.Metric, 0, len(m.maps)*8)
 	for name, fwMap := range m.maps {
-		af := "ipv4"
-		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
-			af = "ipv6"
+		// A nat64 map is one set per table, each under the address family
+		// its keys are of.
+		for _, table := range fwMap.Config().TablesStats() {
+			result = append(
+				result,
+				mapStatsGauges(name, table.Family, now, haveNow, table.Stats)...,
+			)
 		}
-		result = append(
-			result,
-			mapStatsGauges(
-				name, af, now, haveNow, fwMap.Config().Stats(),
-			)...,
-		)
 	}
 
 	return result
 }
 
-// mapStatsGauges builds the gauge metric set for one map object.
+// mapStatsGauges builds the gauge metric set for one table of a map.
 //
 // The names match the series the fwstate service exported per config
 // before the maps became standalone objects, so existing dashboards keep
@@ -327,7 +325,7 @@ func (m *FWStateMapService) mapRetention() func(metrics.MetricID) bool {
 	}
 }
 
-// CreateMap creates a new named fwstate-map for one address family and
+// CreateMap creates a new named fwstate-map for one kind of tables and
 // publishes it to the dataplane.
 func (m *FWStateMapService) CreateMap(
 	ctx context.Context,
@@ -447,7 +445,7 @@ func (m *FWStateMapService) DeleteMap(
 }
 
 // ListMaps returns the names of all registered fwstate-map objects,
-// with each map's address family alongside its name.
+// with each map's kind alongside its name.
 func (m *FWStateMapService) ListMaps(
 	ctx context.Context,
 	req *fwstatemappb.ListMapsRequest,
@@ -461,17 +459,12 @@ func (m *FWStateMapService) ListMaps(
 	}
 	for name, fwMap := range m.maps {
 		response.Maps = append(response.Maps, name)
-		if fwMap.Config().Kind() == fwstatemapshm.KindV6 {
-			response.Kinds[name] = fwstatemappb.Kind_V6
-		} else {
-			response.Kinds[name] = fwstatemappb.Kind_V4
-		}
+		response.Kinds[name] = kindToProto(fwMap.Config().Kind())
 	}
 	return response, nil
 }
 
-// GetMapStats returns statistics for the single fwtable of a named
-// fwstate-map.
+// GetMapStats returns statistics for the tables of a named fwstate-map.
 func (m *FWStateMapService) GetMapStats(
 	ctx context.Context,
 	req *fwstatemappb.GetMapStatsRequest,
@@ -486,12 +479,18 @@ func (m *FWStateMapService) GetMapStats(
 		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", name)
 	}
 
-	return &fwstatemappb.GetMapStatsResponse{
-		Stats: MapStatsToProto(fwMap.Config().Stats()),
-	}, nil
+	tables := fwMap.Config().TablesStats()
+	response := &fwstatemappb.GetMapStatsResponse{
+		Stats: MapStatsToProto(tables[0].Stats),
+	}
+	// The second table is a nat64 map's wan one.
+	if len(tables) == 2 {
+		response.WanStats = MapStatsToProto(tables[1].Stats)
+	}
+	return response, nil
 }
 
-// InsertLayer inserts a new layer into the fwtable chain of a named
+// InsertLayer inserts a new layer into every table chain of a named
 // fwstate-map.
 //
 // The insert and the stale-layer reclamation are separate routines
@@ -545,9 +544,12 @@ func (m *FWStateMapService) InsertLayer(
 }
 
 // ListEntries reads one cursor batch of entries from a named
-// fwstate-map's fwtable. The batch protocol is stateless: the request
-// carries the full cursor, and the response's index feeds the next call
-// until has_more is false.
+// fwstate-map's fwtable.
+//
+// The batch protocol is stateless: the request carries the full cursor,
+// and the response's index feeds the next call until has_more is false.
+// A nat64 map is refused as a failed precondition: its entries are
+// sessions, not firewall state.
 func (m *FWStateMapService) ListEntries(
 	ctx context.Context,
 	req *fwstatemappb.ListEntriesRequest,
@@ -560,81 +562,121 @@ func (m *FWStateMapService) ListEntries(
 		index = math.MaxInt64
 	}
 
+	batch, err := m.readEntries(req, mapName, count, backward, index)
+	if err != nil {
+		return nil, err
+	}
+
+	pbEntries := make([]*fwstatemappb.FwStateEntry, 0, len(batch.Entries))
+	for idx := range batch.Entries {
+		pbEntries = append(pbEntries, fromCursorEntry(batch.Entries[idx]))
+	}
+
+	return &fwstatemappb.ListEntriesResponse{
+		Entries:    pbEntries,
+		HasMore:    batch.HasMore,
+		Index:      batch.NewIndex,
+		Generation: batch.Generation,
+	}, nil
+}
+
+// entriesBatch is one cursor batch as a listing read it.
+type entriesBatch struct {
+	Entries  []fwstatemapshm.CursorEntry
+	NewIndex int64
+	HasMore  bool
+	// Generation is that of the chain the batch was read from.
+	Generation uint64
+}
+
+// readEntries reads one cursor batch of a firewall-state map under the
+// service lock.
+//
+// A missing map, a kind the cursor does not read, an instance without a
+// clock and a failed read come back as status errors.
+func (m *FWStateMapService) readEntries(
+	req *fwstatemappb.ListEntriesRequest,
+	mapName string,
+	count uint32,
+	backward bool,
+	index int64,
+) (entriesBatch, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// The map and its kind come first: a refusal is theirs alone, whatever
+	// the clock says.
+	fwMap, ok := m.maps[mapName]
+	if !ok {
+		return entriesBatch{}, status.Errorf(
+			codes.NotFound, "fwstate-map %q not found", mapName,
+		)
+	}
+
+	// The cursor reads firewall state. A nat64 map's entries are sessions,
+	// which it does not read.
+	if fwMap.Config().Kind() == fwstatemapshm.KindNAT64 {
+		return entriesBatch{}, status.Errorf(
+			codes.FailedPrecondition,
+			"fwstate-map %q is a nat64 session map; "+
+				"its entries are sessions, not firewall state",
+			mapName,
+		)
+	}
+
 	// Every entry the walk returns carries whether it has expired, so the
 	// read needs the clock those deadlines are on.
 	now, haveNow := m.dataplaneTime()
 	if !haveNow {
-		return nil, status.Error(
+		return entriesBatch{}, status.Error(
 			codes.Unavailable,
 			"dataplane instance has published no time yet",
 		)
 	}
 
-	m.mu.Lock()
-	fwMap, ok := m.maps[mapName]
-	if !ok {
-		m.mu.Unlock()
-		return nil, status.Errorf(codes.NotFound, "fwstate-map %q not found", mapName)
-	}
-
 	mapCfg := fwMap.Config()
-
-	var entries []fwstatemapshm.CursorEntry
-	var newIndex int64
-	var hasMore bool
+	var batch entriesBatch
 	var err error
 
 	if backward {
-		entries, newIndex, hasMore, err = mapCfg.ReadBackward(
+		batch.Entries, batch.NewIndex, batch.HasMore, err = mapCfg.ReadBackward(
 			req.GetLayerIndex(),
 			index, req.GetIncludeExpired(),
 			now, count,
 		)
 	} else {
-		entries, newIndex, hasMore, err = mapCfg.ReadForward(
+		batch.Entries, batch.NewIndex, batch.HasMore, err = mapCfg.ReadForward(
 			req.GetLayerIndex(),
 			index, req.GetIncludeExpired(),
 			now, count,
 		)
 	}
 
-	if err == nil && backward && newIndex == 0 {
+	if err == nil && backward && batch.NewIndex == 0 {
 		var tail []fwstatemapshm.CursorEntry
-		tail, newIndex, hasMore, err = mapCfg.ReadBackward(
+		tail, batch.NewIndex, batch.HasMore, err = mapCfg.ReadBackward(
 			req.GetLayerIndex(),
 			0, req.GetIncludeExpired(),
 			now, 1,
 		)
-		entries = append(entries, tail...)
+		batch.Entries = append(batch.Entries, tail...)
 	}
 
-	if backward && len(entries) == 0 {
-		hasMore = false
+	if backward && len(batch.Entries) == 0 {
+		batch.HasMore = false
 	}
 
-	// Snapshot the generation before unlocking: the label must
-	// describe the chain the batch was read from, and after the
-	// unlock a concurrent DeleteMap can free the object, making
-	// any further dereference through mapCfg a use-after-free.
-	generation := mapCfg.Generation()
-
-	m.mu.Unlock()
+	// The generation names the chain the batch was read from.
+	//
+	// It is read under the lock: a DeleteMap racing the unlock could free
+	// the object, making any further dereference through the map a
+	// use-after-free.
+	batch.Generation = mapCfg.Generation()
 
 	if err != nil {
-		return nil, mapStatus(err, "cursor read failed")
+		return entriesBatch{}, mapStatus(err, "cursor read failed")
 	}
-
-	pbEntries := make([]*fwstatemappb.FwStateEntry, 0, len(entries))
-	for idx := range entries {
-		pbEntries = append(pbEntries, fromCursorEntry(entries[idx]))
-	}
-
-	return &fwstatemappb.ListEntriesResponse{
-		Entries:    pbEntries,
-		HasMore:    hasMore,
-		Index:      newIndex,
-		Generation: generation,
-	}, nil
+	return batch, nil
 }
 
 // ReclaimStaleLayers waits out in-flight inserts, unlinks expired
@@ -861,7 +903,7 @@ func ResolveCreateWorkerCount(
 	return uint16(workerCount), nil
 }
 
-// MapStatsToProto converts a map's stats into the proto form.
+// MapStatsToProto converts one table's stats into the proto form.
 //
 // The values here describe the active head layer only (one layer is
 // walked for them; only the layer count spans the chain), so the note
@@ -882,12 +924,28 @@ func MapStatsToProto(stats mapStats) *fwstatemappb.MapStats {
 	}
 }
 
-// kindFromProto converts a validated proto Kind to the map's family.
+// kindFromProto converts a validated proto Kind to the map's kind.
 func kindFromProto(kind fwstatemappb.Kind) fwstatemapshm.Kind {
-	if kind == fwstatemappb.Kind_V6 {
+	switch kind {
+	case fwstatemappb.Kind_V6:
 		return fwstatemapshm.KindV6
+	case fwstatemappb.Kind_NAT64:
+		return fwstatemapshm.KindNAT64
+	default:
+		return fwstatemapshm.KindV4
 	}
-	return fwstatemapshm.KindV4
+}
+
+// kindToProto converts a map's kind to its wire form.
+func kindToProto(kind fwstatemapshm.Kind) fwstatemappb.Kind {
+	switch kind {
+	case fwstatemapshm.KindV6:
+		return fwstatemappb.Kind_V6
+	case fwstatemapshm.KindNAT64:
+		return fwstatemappb.Kind_NAT64
+	default:
+		return fwstatemappb.Kind_V4
+	}
 }
 
 // mapStatus returns the status a failed map operation reports: a map the
