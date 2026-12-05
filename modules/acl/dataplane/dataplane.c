@@ -533,8 +533,9 @@ acl_handle_packets(
 				for (uint64_t action_idx = 0;
 				     action_idx < target->action_count;
 				     ++action_idx) {
-					uint64_t *counters=NULL;
-					if (target->actions[action_idx]==ACTION_COUNT) {
+					uint64_t *counters = NULL;
+					if (target->actions[action_idx] ==
+					    ACTION_COUNT) {
 						counters = counter_handle_get_value(
 							ADDR_OF_NONNULL(
 								prepared->rules_handles +
@@ -542,9 +543,20 @@ acl_handle_packets(
 							)
 						);
 					}
-					int verdict=acl_run_stateless(target,&action_idx,counters,pkt_len);
-					if (verdict>=0) {allow=verdict==ACTION_ALLOW;goto apply;}
-					if (action_idx==target->action_count) break;
+					int verdict = acl_run_stateless(
+						target,
+						&action_idx,
+						counters,
+						pkt_len
+					);
+					if (verdict >= 0) {
+						allow = verdict == ACTION_ALLOW;
+						goto apply;
+					}
+					if (action_idx ==
+					    target->action_count) {
+						break;
+					}
 					switch (target->actions[action_idx]) {
 					case ACTION_CREATE_STATE: {
 						// A non-initial fragment has
