@@ -603,6 +603,7 @@ func TestUnrdup_ValidatesIPv4QuoteBeforeFanout(t *testing.T) {
 		{"first-fragment-ports-past-declared-length", func() gopacket.Packet {
 			raw := append([]byte(nil), firstFragmentRaw...)
 			binary.BigEndian.PutUint16(raw[44:46], 20+2)
+			sealCarrierIPv4(raw)
 			return packetFromBytes(raw)
 		}(), false},
 		{"quoted-remaining-route-is-opaque", withIPv4QuoteOptions(icmpError(t, net.IP(vip.AsSlice()), servicePort), remainingRoute), true},
