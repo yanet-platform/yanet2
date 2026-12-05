@@ -226,12 +226,22 @@ fwmap_key_equal_nat64state_wan(const void *a, const void *b, size_t size) {
 // == Value merge for the stateful NAT64 session tables.
 //
 // A session's identity (the pool allocation on the lan side, the original
-// IPv6 source on the wan side) is chosen once at flow creation and must
-// survive every later refresh: a refresh carries the mapping it read back
-// from the table, but a racing first packet on another worker may have
-// installed a different one — the older copy in the slot wins.
+// IPv6 source and client port on the wan side, and the NAT64 prefix the
+// session left with) is chosen once at flow creation and must survive
+// every later refresh: a refresh carries the mapping it read from the
+// table, but a racing first packet on another worker may have installed
+// a different one — the older copy in the slot wins.
 
 // In-layer update for a nat64state session entry.
+//
+// A merge leaves the entry the time and TTL of its newest packet, while the
+// table sets the slot's deadline from the insert of the refresh, whatever
+// packet it is of. The deadline is wrong for the entry when a merge moves the
+// session to another lifetime, as a client SYN's when its refresh did not know
+// the session established, a closing FIN's when its lookup found the session
+// established, or an older refresh's when it lands after a newer one. A caller
+// that needs the deadline to follow has to read the entry back under the lock
+// of its insert, release the lock, and insert again on the lifetime produced.
 static inline void
 fwmap_update_value_nat64state(
 	void *dst, const void *src, bool dst_empty, size_t size
@@ -242,27 +252,133 @@ fwmap_update_value_nat64state(
 
 	if (dst_empty) {
 		*d = *s;
+		// A first write stores the refresh as it is, a session a client
+		// SYN makes aside.
+		//
+		// It starts with none of the latches the SYN carries and on the
+		// time of its packet: the entry the SYN was built from is gone,
+		// and a refresh of that connection is to find another one.
+		if (s->reopening) {
+			d->tcp_established = false;
+			d->lan_closed = false;
+			d->wan_closed = false;
+			d->created_at = d->updated_at;
+		}
 		return;
 	}
 
 	struct nat64state_value old = *d;
 	*d = *s;
-	// The connection age is preserved across refreshes.
-	d->created_at = old.created_at;
-	// The session identity never changes after creation: the stored
-	// allocation and client address win over whatever a racing refresh
-	// carries, whatever their bytes.
+	// The session identity never changes after creation: its allocation,
+	// client port, client address and prefix win over a refresh.
+	//
+	// They win whatever their bytes, none of them read as empty.
 	d->ip4 = old.ip4;
 	d->port = old.port;
+	d->cli_port = old.cli_port;
 	memcpy(d->src6, old.src6, sizeof(d->src6));
 	memcpy(d->prefix, old.prefix, sizeof(d->prefix));
-	// Establishment latches: an ACK seen by any refresh keeps the
-	// session on the established timeout.
-	d->tcp_established = d->tcp_established || old.tcp_established;
+	// The creation time tells a refresh built before a restart from one
+	// of the connection stored: the former's latches are left out.
+	//
+	// A refresh carries the creation time of the entry it was built from,
+	// and a client SYN that restarts a session stamps the entry with the
+	// time of its packet, or one tick past the old connection where the two
+	// share a stamp. A refresh stamped before that speaks for the
+	// connection that ended: one built before the SYN, and one a packet
+	// made on finding no entry in a stamp the tick moved past. One stamped
+	// at or after the entry began is the session's own, and merges as its
+	// refresh, keeping the establishment its own answer brings.
+	d->created_at = old.created_at;
+	// Of the connection stored, a refresh speaks for the entry as it
+	// stands unless a newer packet refreshed it first.
+	//
+	// The establishment and the closing halves latch then, and a client
+	// SYN makes a session the client has closed, or one a reset ended,
+	// start over: nothing of the connection before survives it. The new
+	// connection is dated from the SYN, or a tick past the old one where
+	// both share a stamp: a refresh of the connection that ended then
+	// finds another. A reset does not latch: a refresh that carries one
+	// parks a session neither end has closed on the transitory lifetime,
+	// and the next one ends the parking unless it carries one too.
+	bool same = s->created_at >= old.created_at;
+	bool older = s->updated_at < old.updated_at;
+	if (same && !older) {
+		// A client SYN brings no latch of its own.
+		//
+		// The remote's answer establishes a session, and a FIN apart
+		// from a SYN closes a half. The second merge of the read-back
+		// above finds the connection the SYN made, and has to leave it
+		// as the first merge did.
+		bool syn = d->reopening;
+		// A session the client has closed, or one a reset ended: the
+		// reset stored or the one in the SYN's own packet.
+		bool over = old.lan_closed || old.reset || d->reset;
+		// The session a client SYN carrying a reset made at this
+		// refresh's own stamp is started over already.
+		//
+		// It is the read-back of the SYN, or a twin of its burst. The
+		// session holds nothing of a connection before it, so the SYN
+		// leaves its time alone, as the second merge of the read-back
+		// has to.
+		bool syn_parked = old.reopening && old.reset && d->reset &&
+				  old.updated_at == d->updated_at;
+		bool restarts = syn && over && !syn_parked;
+		d->tcp_established = (!syn && d->tcp_established) ||
+				     (!restarts && old.tcp_established);
+		d->lan_closed = (!syn && d->lan_closed) ||
+				(!restarts && old.lan_closed);
+		d->wan_closed = (!syn && d->wan_closed) ||
+				(!restarts && old.wan_closed);
+		if (restarts) {
+			d->created_at = d->updated_at > old.created_at
+						? d->updated_at
+						: old.created_at + 1;
+		}
+		return;
+	}
+	// A refresh of another connection leaves the connection stored
+	// alone; one older than the last refresh merges its latches only.
+	//
+	// A packet sent before cannot end what a later one began: an older
+	// refresh undoes no reset and no reopening. Its latches still count,
+	// what it saw having happened before the newer packet, but those a
+	// client SYN carries are none of the connection, as on the newest
+	// packet.
+	if (same) {
+		// An older client SYN brings no latch of its own here as well.
+		d->tcp_established = (!d->reopening && d->tcp_established) ||
+				     old.tcp_established;
+		d->lan_closed =
+			(!d->reopening && d->lan_closed) || old.lan_closed;
+		d->wan_closed =
+			(!d->reopening && d->wan_closed) || old.wan_closed;
+	} else {
+		d->tcp_established = old.tcp_established;
+		d->lan_closed = old.lan_closed;
+		d->wan_closed = old.wan_closed;
+	}
+	d->reset = old.reset;
+	d->reopening = old.reopening;
+	// Nor does an older refresh move the times back: the entry keeps
+	// the time and the TTL of its newest packet.
+	if (older) {
+		d->updated_at = old.updated_at;
+		d->last_ttl = old.last_ttl;
+	}
 }
 
-// Cross-layer promotion of a nat64state entry from a stale layer into a
-// fresh slot of the active layer, with the same identity-wins merge.
+// Cross-layer promotion of a nat64state entry into a fresh slot of the
+// active layer, merged as the update above, the slot's deadline aside.
+//
+// A stale layer holds the session as it was when the layer stopped being
+// the head, deadline included. A lifetime the newer layers cut since, as
+// a reset, a reopening or a close does, belongs to the entry that cut it:
+// once that entry is gone, a lookup and the promotion search of an insert
+// both reach the copy, and the promotion merges the longer lifetime back.
+// So a session's lifetime holds only for a table in which an expired
+// entry shadows the copies behind it for as long as they live, wherever
+// it sits.
 static inline void
 fwmap_promote_value_nat64state(
 	void *dst, const void *new_value, const void *old_value, size_t size
@@ -276,10 +392,72 @@ fwmap_promote_value_nat64state(
 		(const struct nat64state_value *)old_value;
 
 	*d = *new_v;
-	d->created_at = old_v->created_at;
 	d->ip4 = old_v->ip4;
 	d->port = old_v->port;
+	d->cli_port = old_v->cli_port;
 	memcpy(d->src6, old_v->src6, sizeof(d->src6));
 	memcpy(d->prefix, old_v->prefix, sizeof(d->prefix));
-	d->tcp_established = new_v->tcp_established || old_v->tcp_established;
+	// The refresh and the stale layer may come from two connections of
+	// the tuple, or from two packets of one. Both orders are the update's.
+	//
+	// A refresh of the connection in the stale layer, or one made on
+	// finding no entry, merges as in an update: its newest packet merges
+	// the latches, and a client SYN makes a session the client has
+	// closed, or one a reset ended, start over; an older one adds its
+	// latches alone, but those a client SYN carries are none of the
+	// connection. A refresh built before a restart leaves the stale
+	// layer's connection alone and moves no time back.
+	d->created_at = old_v->created_at;
+	bool same = new_v->created_at >= old_v->created_at;
+	bool older = new_v->updated_at < old_v->updated_at;
+	if (same && !older) {
+		// A client SYN brings no latch of its own here as well.
+		bool syn = new_v->reopening;
+		// A session the client has closed, or one a reset ended: the
+		// reset stored or the one in the SYN's own packet.
+		bool over = old_v->lan_closed || old_v->reset || new_v->reset;
+		// The session a client SYN carrying a reset made at this
+		// refresh's own stamp is started over already.
+		//
+		// It is the read-back of the SYN, or a twin of its burst. The
+		// session holds nothing of a connection before it, so the SYN
+		// leaves its time alone, as the second merge of the read-back
+		// has to.
+		bool syn_parked = old_v->reopening && old_v->reset &&
+				  new_v->reset &&
+				  old_v->updated_at == new_v->updated_at;
+		bool restarts = syn && over && !syn_parked;
+		d->tcp_established = (!syn && new_v->tcp_established) ||
+				     (!restarts && old_v->tcp_established);
+		d->lan_closed = (!syn && new_v->lan_closed) ||
+				(!restarts && old_v->lan_closed);
+		d->wan_closed = (!syn && new_v->wan_closed) ||
+				(!restarts && old_v->wan_closed);
+		if (restarts) {
+			d->created_at = new_v->updated_at > old_v->created_at
+						? new_v->updated_at
+						: old_v->created_at + 1;
+		}
+		return;
+	}
+	if (same) {
+		// An older client SYN brings no latch of its own here as well.
+		d->tcp_established =
+			(!new_v->reopening && new_v->tcp_established) ||
+			old_v->tcp_established;
+		d->lan_closed = (!new_v->reopening && new_v->lan_closed) ||
+				old_v->lan_closed;
+		d->wan_closed = (!new_v->reopening && new_v->wan_closed) ||
+				old_v->wan_closed;
+	} else {
+		d->tcp_established = old_v->tcp_established;
+		d->lan_closed = old_v->lan_closed;
+		d->wan_closed = old_v->wan_closed;
+	}
+	d->reset = old_v->reset;
+	d->reopening = old_v->reopening;
+	if (older) {
+		d->updated_at = old_v->updated_at;
+		d->last_ttl = old_v->last_ttl;
+	}
 }
