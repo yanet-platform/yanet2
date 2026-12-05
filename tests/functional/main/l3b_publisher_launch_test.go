@@ -7,9 +7,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	l3bcontrolplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
+
+// publisherCreateRegistryExtent is the block extent of the create registry in
+// the block list of a publisher owner profile.
+//
+// It repeats the create registry extent the authority package owns. That
+// extent is a sum of C structure sizes, and the functional tests are built in
+// CI from a checkout without the generated code that package needs, so the
+// value is stated here: change both together.
+const publisherCreateRegistryExtent = 5243128
 
 // Test_L3BPublisherLaunch checks a CP-only runtime in a guest with a running dataplane.
 func Test_L3BPublisherLaunch(t *testing.T) {
@@ -23,7 +31,7 @@ func Test_L3BPublisherLaunch(t *testing.T) {
   server: {endpoint: '0.0.0.0:8080'}
   auth: {mode: disabled}
 `))
-	blocks := fmt.Sprintf("[128, 256, 304, 304, 80, 512, 8388608, 512, 304, 176, 2048, 128, %d, 256]", l3bcontrolplane.PublisherCreateRegistryExtent)
+	blocks := fmt.Sprintf("[128, 256, 304, 304, 80, 512, 8388608, 512, 304, 176, 2048, 128, %d, 256]", publisherCreateRegistryExtent)
 	script := `set -eux
 d=$(mktemp -d)
 owner=
