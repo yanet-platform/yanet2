@@ -65,7 +65,8 @@ type Instance struct {
 	Dp    *layout.DpConfig
 	Cp    *layout.CpConfig
 	// memory is the instance's whole storage extent.
-	memory []byte
+	memory            []byte
+	counterSelections counterSelectionCache
 }
 
 // Attach maps the storage file at path and finds its ready instances.

@@ -1,6 +1,7 @@
 package ynpb_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -12,6 +13,10 @@ import (
 // Test_CountersByTagsRequest_Validate verifies that query and tag errors use
 // their repeated field paths before shared-memory access is possible.
 func Test_CountersByTagsRequest_Validate(t *testing.T) {
+	tags := make([]*ynpb.CounterTag, 17)
+	for idx := range tags {
+		tags[idx] = &ynpb.CounterTag{Key: fmt.Sprintf("key%d", idx)}
+	}
 	cases := []struct {
 		name    string
 		request *ynpb.CountersByTagsRequest
@@ -19,6 +24,34 @@ func Test_CountersByTagsRequest_Validate(t *testing.T) {
 	}{
 		{name: "nil request"},
 		{name: "empty request", request: &ynpb.CountersByTagsRequest{}},
+		{
+			name:    "pattern at byte limit",
+			request: &ynpb.CountersByTagsRequest{Query: []string{strings.Repeat("x", 512)}},
+		},
+		{
+			name:    "pattern over byte limit",
+			request: &ynpb.CountersByTagsRequest{Query: []string{strings.Repeat("x", 513)}},
+			message: "query[0] must not exceed 512 bytes",
+		},
+		{
+			name:    "malformed glob after catch all",
+			request: &ynpb.CountersByTagsRequest{Query: []string{"*", "["}},
+			message: "query[1]: syntax error in pattern",
+		},
+		{
+			name:    "duplicate tag keys",
+			request: &ynpb.CountersByTagsRequest{Tags: []*ynpb.CounterTag{{Key: "kind"}, {Key: "kind"}}},
+			message: "tags[1]: key \"kind\" appears more than once",
+		},
+		{
+			name:    "tags at limit",
+			request: &ynpb.CountersByTagsRequest{Tags: tags[:16]},
+		},
+		{
+			name:    "tags over limit",
+			request: &ynpb.CountersByTagsRequest{Tags: tags},
+			message: "tags carries 17 predicates, at most 16 are accepted",
+		},
 		{
 			name: "query at limit",
 			request: &ynpb.CountersByTagsRequest{
@@ -35,7 +68,7 @@ func Test_CountersByTagsRequest_Validate(t *testing.T) {
 		{
 			name: "query contains NUL at repeated index",
 			request: &ynpb.CountersByTagsRequest{
-				Query: []string{"counter_.*", "rx\x00.*"},
+				Query: []string{"counter_*", "rx\x00*"},
 			},
 			message: "query[1] must not contain NUL",
 		},

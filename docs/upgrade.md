@@ -841,7 +841,7 @@ yanet-cli-device-trafgen upload --name gen0 replay.pcap       # was --pcap
 ```
 
 `yanet-cli-counters` takes its name patterns as positional arguments
-(`yanet-cli-counters 'rx_.*' --device eth0`), `--name` is gone.
+(`yanet-cli-counters 'rx_*' --device eth0`), `--name` is gone.
 `yanet-cli-dscp set-marking --flag` takes `never`, `default` or `always`
 instead of `0`, `1`, `2`.
 
@@ -860,3 +860,40 @@ release.
 (`target`, `mode`, `counter`) and its `devices` as named objects. The
 previous flat rule form is refused, and `--format json` prints the wire
 message.
+
+## Counter name filters use glob syntax
+
+`CountersService.ByTags.query`, the positional patterns of
+`yanet-cli-counters`, and the C counter-query API now use whole-name globs
+instead of Rust regular expressions. Update regex prefixes such as `rx.*`
+to `rx*`, and `rx_.*` to `rx_*`. A dot is literal; regex anchors and grouping
+have no special meaning.
+
+The Go RPC and CLI follow `path.Match`: `*` matches a sequence of non-slash
+characters, `?` matches one non-slash Unicode character, `[a-z]` matches a
+range, `[^a]` negates a class, and backslash escapes the following character.
+Dots, braces and commas are literal; `{rx,tx}` is not an alternation.
+Multiple patterns are ORed without duplicate output; an empty query selects
+every counter. Quote shell patterns, for example
+`yanet-cli-counters 'rx*' 'tx*' --device eth0`.
+
+RPC requests accept at most 64 patterns of at most 512 bytes each. Every pattern
+is checked, including those following `*`; malformed patterns and NUL bytes
+return `InvalidArgument`. Clients requesting literal names must backslash-escape
+the glob metacharacters `*`, `?`, `[` and `]`, and backslashes themselves.
+
+Duplicate tag keys and requests exceeding the tag-count limit now return
+`InvalidArgument` instead of `Internal`, matching other invalid tag inputs.
+
+The retained C API uses libc `fnmatch` with `FNM_PATHNAME` and leaves the
+caller's locale unchanged. Character classes, ranges and multibyte matching
+therefore follow that locale. It has no pattern-count limit; the 512-byte
+bound still applies. The Rust regex library and its Cargo build dependency
+have been removed.
+
+The C and Go syntaxes intentionally differ. In C, `[!a]` negates a class,
+`[[:digit:]]` is a POSIX character class, and bracket expressions cannot
+match `/`. Go uses `[^a]`, has no POSIX named classes, and can match `/`
+with `[/]`. C leaves malformed-pattern behavior to libc (for example, an
+unclosed `[` is literal in glibc); Go rejects malformed patterns. No C
+compatibility layer translates patterns into the Go dialect.

@@ -80,7 +80,12 @@ enum yanet_counter_query_result {
 	YANET_COUNTER_QUERY_NOMEM,
 };
 
-// Compile whole-name patterns in Rust regex syntax, any of which may match.
+// Copy whole-name fnmatch patterns, ORed together.
+//
+// Matching uses FNM_PATHNAME and the calling thread's locale unchanged.
+// Patterns must be non-NULL and at most 512 bytes; libc handles malformed
+// globs. This C API uses POSIX classes and negation, unlike Go's path.Match
+// API.
 enum yanet_counter_query_result
 yanet_counter_query_compile(
 	const char *const *patterns,
