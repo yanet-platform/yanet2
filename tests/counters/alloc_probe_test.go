@@ -5,7 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Test_CountersByTags_ProbeIgnoresForeignAllocations verifies that unselected
@@ -15,7 +16,7 @@ func Test_CountersByTags_ProbeIgnoresForeignAllocations(t *testing.T) {
 	t.Cleanup(func() { require.Zero(t, probeResetControls()) })
 	probeArmRead()
 	before := probeSnapshot()
-	groups, err := config.CountersByTags(nil, nil)
+	groups, err := config.read(nil, nil)
 	after := probeSnapshot()
 	ordinary := after.allocations - before.allocations
 	requireProbeComplete(t, before, after)
@@ -23,7 +24,7 @@ func Test_CountersByTags_ProbeIgnoresForeignAllocations(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, groups)
 	require.NotZero(t, ordinary)
-	unmeasuredGroups, err := config.CountersByTags(nil, nil)
+	unmeasuredGroups, err := config.read(nil, nil)
 	unmeasured := probeSnapshot()
 	require.NoError(t, err)
 	require.Equal(t, groups, unmeasuredGroups)
@@ -32,7 +33,7 @@ func Test_CountersByTags_ProbeIgnoresForeignAllocations(t *testing.T) {
 	probeArmNoise()
 	probeArmRead()
 	before = probeSnapshot()
-	noisyGroups, err := config.CountersByTags(nil, nil)
+	noisyGroups, err := config.read(nil, nil)
 	after = probeSnapshot()
 	noisy := after.allocations - before.allocations
 	requireProbeComplete(t, before, after)
@@ -49,7 +50,7 @@ func Test_CountersByTags_ProbeUnknownFree(t *testing.T) {
 	config := bulkCopyHarness(t, 2)
 	probeArmRead()
 	before := probeSnapshot()
-	groups, err := config.CountersByTags(nil, nil)
+	groups, err := config.read(nil, nil)
 	after := probeSnapshot()
 	require.NoError(t, err)
 	require.NotEmpty(t, groups)
@@ -75,7 +76,7 @@ func Test_CountersByTags_ProbeRetainedRoot(t *testing.T) {
 	before := probeSnapshot()
 	probeArmRetention()
 	probeArmRead()
-	groups, err := config.CountersByTags(nil, nil)
+	groups, err := config.read(nil, nil)
 	retained := probeSnapshot()
 	require.NoError(t, err)
 	require.NotEmpty(t, groups)
@@ -101,13 +102,13 @@ func Test_CountersByTags_ProbeRetainedRoot(t *testing.T) {
 func Test_CountersByTags_ProbeErrorRestoresScope(t *testing.T) {
 	config := bulkCopyHarness(t, 2)
 	t.Cleanup(func() { require.Zero(t, probeResetControls()) })
-	tags := make([]ffi.CounterTag, 17)
+	tags := make([]zone.CounterTag, 17)
 	for idx := range tags {
-		tags[idx] = ffi.CounterTag{Key: fmt.Sprintf("key%d", idx), Value: "value"}
+		tags[idx] = zone.CounterTag{Key: fmt.Sprintf("key%d", idx), Value: "value"}
 	}
 	probeArmRead()
 	before := probeSnapshot()
-	_, err := config.CountersByTags(tags, nil)
+	_, err := config.read(tags, nil)
 	after := probeSnapshot()
 	require.Error(t, err)
 	requireProbeComplete(t, before, after)
@@ -117,7 +118,7 @@ func Test_CountersByTags_ProbeErrorRestoresScope(t *testing.T) {
 	probeArmNoise()
 	probeArmRead()
 	before = probeSnapshot()
-	_, err = config.CountersByTags(tags, nil)
+	_, err = config.read(tags, nil)
 	after = probeSnapshot()
 	require.Error(t, err)
 	requireProbeComplete(t, before, after)
@@ -130,7 +131,7 @@ func Test_CountersByTags_ProbeErrorRestoresScope(t *testing.T) {
 	require.Equal(t, after.allocations, foreign.allocations)
 	require.Equal(t, after.outstanding, foreign.outstanding)
 	probeArmRead()
-	groups, err := config.CountersByTags(nil, nil)
+	groups, err := config.read(nil, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, groups)
 	requireProbeComplete(t, probeSnapshot())
@@ -145,7 +146,7 @@ func Test_CountersByTags_ProbeOverflowReported(t *testing.T) {
 	requireProbeComplete(t, before)
 	probeArmOverflow()
 	probeArmRead()
-	groups, err := config.CountersByTags(nil, nil)
+	groups, err := config.read(nil, nil)
 	after := probeSnapshot()
 	require.NoError(t, err)
 	require.NotEmpty(t, groups)
@@ -153,13 +154,13 @@ func Test_CountersByTags_ProbeOverflowReported(t *testing.T) {
 	require.Zero(t, after.hookError)
 	require.Equal(t, before.outstanding, after.outstanding)
 	probeArmRead()
-	_, err = config.CountersByTags(nil, nil)
+	_, err = config.read(nil, nil)
 	require.NoError(t, err)
 	require.True(t, probeSnapshot().incomplete, "overflow must be sticky")
 	require.Zero(t, probeResetControls())
 	probeArmRead()
 	before = probeSnapshot()
-	_, err = config.CountersByTags(nil, nil)
+	_, err = config.read(nil, nil)
 	after = probeSnapshot()
 	require.NoError(t, err)
 	requireProbeComplete(t, before, after)

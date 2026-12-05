@@ -2,7 +2,6 @@ package ffi
 
 //#cgo CFLAGS: -I../../
 //#include "api/agent.h"
-//#include "api/counter.h"
 //#include "lib/controlplane/agent/agent.h"
 import "C"
 

@@ -19,6 +19,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
@@ -708,7 +709,14 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 
 	packetSize := uint64(len(packet.Data()))
 	deviceCounters := dataplaneut.ValueCounters(
-		h.SharedMemory().DPConfig(0).DeviceCounters("port0"),
+		h.Counters(
+			t,
+			[]zone.CounterTag{
+				{Key: "device", Value: "port0"},
+				{Key: "kind", Value: "device"},
+			},
+			nil,
+		),
 	)
 	require.Equal(
 		t,
