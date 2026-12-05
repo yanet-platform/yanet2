@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	l3bcontrolplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -22,7 +21,7 @@ func Test_L3BDualRuntimeLaunch(t *testing.T) {
 	t.Cleanup(func() { globalPool.Release(base) })
 	f := base.ForTest(t)
 	require.NoError(t, f.RestoreClean("preyanet"))
-	blocks := fmt.Sprintf("[128, 256, 304, 304, 80, 512, 8388608, 512, 304, 176, 2048, 128, %d, 256]", l3bcontrolplane.PublisherCreateRegistryExtent)
+	blocks := fmt.Sprintf("[128, 256, 304, 304, 80, 512, 8388608, 512, 304, 176, 2048, 128, %d, 256]", publisherCreateRegistryExtent)
 	require.NoError(t, f.WriteGuestFile("/tmp/l3b-owner.yaml", "instance: 9\nparticipants: 2\nguards: 16\nclaims_per_participant: 14\nblock_bytes: "+blocks+"\n"))
 	require.NoError(t, f.WriteGuestFile("/tmp/l3b-dp.yaml", framework.DataplaneConfig(framework.DataplaneOptions{PacketRecircLimit: testPacketRecircLimit})))
 	// Publisher writer mode must keep the ordinary modules registered: the test
