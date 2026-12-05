@@ -21,7 +21,7 @@ const publisherCreateRegistryExtent = 5243128
 
 // Test_L3BPublisherLaunch checks a CP-only runtime in a guest with a running dataplane.
 func Test_L3BPublisherLaunch(t *testing.T) {
-	t.Skip("the l3b supervisor keeps its publisher modes closed: publisher-v2 is prepared but not enabled")
+	t.Skip("the l3b supervisor no longer has the --publisher mode this test drives; its only publisher mode is publisher-v2, which is prepared but not enabled")
 	base := globalPool.Acquire()
 	t.Cleanup(func() { globalPool.Release(base) })
 	f := base.ForTest(t)
