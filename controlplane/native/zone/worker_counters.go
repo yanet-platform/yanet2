@@ -141,24 +141,28 @@ func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
 		if available > capacity {
 			return nil, fmt.Errorf("worker %d: rx mempool availability %d exceeds capacity %d", idx, available, capacity)
 		}
-		if worker.AssignmentCount == 0 {
+		assignmentCount := worker.AssignmentCount
+		if assignmentCount == 0 {
 			return nil, fmt.Errorf("worker %d: no device assignments reported", idx)
 		}
-		assignments := []WorkerAssignment{}
-		if first := worker.Assignments.Get(); first != nil {
-			raw := unsafe.Slice(first, worker.AssignmentCount)
-			assignments = make([]WorkerAssignment, len(raw))
-			for assignmentIdx := range raw {
-				assignments[assignmentIdx] = WorkerAssignment{
-					DeviceID: raw[assignmentIdx].DeviceId,
-					QueueID:  raw[assignmentIdx].QueueId,
-					Weight:   raw[assignmentIdx].Weight,
-				}
+		first := worker.Assignments.Get()
+		if first == nil {
+			return nil, fmt.Errorf("worker %d: device assignments not published", idx)
+		}
+		raw := unsafe.Slice(first, assignmentCount)
+		assignments := make([]WorkerAssignment, len(raw))
+		for assignmentIdx := range raw {
+			assignments[assignmentIdx] = WorkerAssignment{
+				DeviceID: raw[assignmentIdx].DeviceId,
+				QueueID:  raw[assignmentIdx].QueueId,
+				Weight:   raw[assignmentIdx].Weight,
 			}
 		}
 		result[idx] = WorkerCounter{
 			WorkerIdx:       uint32(idx),
 			CoreID:          worker.CoreId,
+			DeviceID:        assignments[0].DeviceID,
+			QueueID:         assignments[0].QueueID,
 			MaxBurstSize:    worker.RxBurstSize,
 			RxBursts:        slices.Clone(values[workerRxBursts]),
 			Iterations:      values[workerIterations][0],
@@ -174,10 +178,6 @@ func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
 			Disposed:        values[workerDisposed][0],
 			RxMempool:       &WorkerRxMempool{Capacity: uint32(capacity), Available: uint32(available)},
 			Assignments:     assignments,
-		}
-		if len(assignments) > 0 {
-			result[idx].DeviceID = assignments[0].DeviceID
-			result[idx].QueueID = assignments[0].QueueID
 		}
 	}
 	return result, nil

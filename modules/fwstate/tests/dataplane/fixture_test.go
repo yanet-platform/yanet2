@@ -174,7 +174,7 @@ func nextRound(worker workerRef) {
 
 // stashEvents appends local records to the real published family maps.
 func stashEvents(config *testConfig, worker workerRef, events ...localEvent) int {
-	workers, err := config.Fixture.Harness.SharedMemory().DPConfig(0).WorkerCounters()
+	workers, err := config.Fixture.Harness.NativeInstance(config.Fixture.Testing).WorkerCounters()
 	require.NoError(config.Fixture.Testing, err)
 	iteration := workers[worker.Index].Iterations
 	for _, event := range events {
@@ -308,7 +308,18 @@ func fwstateSiblingModuleConfig(first *testConfig, name string) *testConfig {
 func moduleCounter(config *testConfig, name string) uint64 {
 	var total uint64
 	for _, device := range config.Devices {
-		counters := config.Fixture.Harness.SharedMemory().DPConfig(0).ModuleCounters(fmt.Sprintf("port%d", device), config.Name, config.Name, config.Name, "fwstate", config.Name, []string{name})
+		counters := config.Fixture.Harness.ModuleCounters(
+			config.Fixture.Testing,
+			dataplaneut.CounterPath{
+				Device:     fmt.Sprintf("port%d", device),
+				Pipeline:   config.Name,
+				Function:   config.Name,
+				Chain:      config.Name,
+				ModuleType: "fwstate",
+				ModuleName: config.Name,
+			},
+			[]string{name},
+		)
 		require.Len(config.Fixture.Testing, counters, 1)
 		for _, values := range counters[0].Values {
 			total += values[0]

@@ -112,8 +112,16 @@ func newRewritingHarness(
 func matchedPackets(tb testing.TB, harness *dataplaneut.Harness) uint64 {
 	tb.Helper()
 
-	counters := harness.SharedMemory().DPConfig(0).ModuleCounters(
-		"port0", "bench", "bench", "bench_chain", "forward", "bench",
+	counters := harness.ModuleCounters(
+		tb,
+		dataplaneut.CounterPath{
+			Device:     "port0",
+			Pipeline:   "bench",
+			Function:   "bench",
+			Chain:      "bench_chain",
+			ModuleType: "forward",
+			ModuleName: "bench",
+		},
 		[]string{rewritingCounter},
 	)
 	require.Len(tb, counters, 1)

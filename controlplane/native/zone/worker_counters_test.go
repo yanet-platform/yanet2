@@ -147,17 +147,16 @@ func Test_Instance_WorkerCountersRejectInvalidSnapshots(t *testing.T) {
 	}
 }
 
-// Test_Instance_WorkerCountersNullAssignments verifies that a positive count
-// without an array remains distinct from a zero assignment count.
-func Test_Instance_WorkerCountersNullAssignments(t *testing.T) {
+// Test_Instance_WorkerCountersRejectNullAssignments verifies that a positive
+// count without an array discards the entire snapshot, including earlier workers.
+func Test_Instance_WorkerCountersRejectNullAssignments(t *testing.T) {
 	memory := &arena{memory: make([]uint64, 1<<16)}
 	instance := craftedWorkers(memory)
-	instance.Dp.Workers.Get().Get().Assignments.Set(nil)
+	pointers := unsafe.Slice(instance.Dp.Workers.Get(), instance.Dp.WorkerCount)
+	pointers[1].Get().Assignments.Set(nil)
 	workers, err := instance.WorkerCounters()
-	require.NoError(t, err)
-	require.Empty(t, workers[0].Assignments)
-	require.Zero(t, workers[0].DeviceID)
-	require.Zero(t, workers[0].QueueID)
+	require.ErrorContains(t, err, "worker 1: device assignments not published")
+	require.Nil(t, workers)
 	runtime.KeepAlive(memory)
 }
 

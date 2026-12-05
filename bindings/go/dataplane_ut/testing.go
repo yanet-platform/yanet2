@@ -86,13 +86,32 @@ func (m *Harness) UpdatePlainDevices(t testing.TB, attached *ffi.Agent, devices 
 
 // CounterPath identifies a per-module counter inside the dataplane
 // configuration tree.
-type CounterPath struct {
-	Device     string
-	Pipeline   string
-	Function   string
-	Chain      string
-	ModuleType string
-	ModuleName string
+type CounterPath = zone.ModulePosition
+
+// Counters reads a native counter snapshot and releases its generation before returning.
+func (m *Harness) Counters(tb testing.TB, tags []zone.CounterTag, query []string) []zone.Counter {
+	tb.Helper()
+	generation, err := m.NativeInstance(tb).Pin()
+	require.NoError(tb, err)
+	defer generation.Release()
+	groups, err := generation.CountersByTags(tags, query)
+	require.NoError(tb, err)
+	counters := make([]zone.Counter, 0)
+	for _, group := range groups {
+		counters = append(counters, group.Counters...)
+	}
+	return counters
+}
+
+// ModuleCounters reads a module position's native counters, selecting names exactly.
+func (m *Harness) ModuleCounters(tb testing.TB, path CounterPath, names []string) []zone.Counter {
+	tb.Helper()
+	generation, err := m.NativeInstance(tb).Pin()
+	require.NoError(tb, err)
+	defer generation.Release()
+	counters, err := generation.ModuleCounters(path, names)
+	require.NoError(tb, err)
+	return counters
 }
 
 // RequireModuleCounter asserts that the named per-module counter at the
@@ -108,13 +127,9 @@ func RequireModuleCounter(
 ) {
 	t.Helper()
 
-	counters := h.SharedMemory().DPConfig(0).ModuleCounters(
-		path.Device,
-		path.Pipeline,
-		path.Function,
-		path.Chain,
-		path.ModuleType,
-		path.ModuleName,
+	counters := h.ModuleCounters(
+		t,
+		path,
 		[]string{counterName},
 	)
 
@@ -140,25 +155,22 @@ func RuleCounters(
 	h *Harness,
 	path CounterPath,
 	names []string,
-) []ffi.CounterInfo {
+) []zone.Counter {
 	tb.Helper()
 
-	groups, err := h.SharedMemory().DPConfig(0).CountersByTags([]ffi.CounterTag{
-		{Key: "device", Value: path.Device},
-		{Key: "pipeline", Value: path.Pipeline},
-		{Key: "function", Value: path.Function},
-		{Key: "chain", Value: path.Chain},
-		{Key: "module_type", Value: path.ModuleType},
-		{Key: "module_name", Value: path.ModuleName},
-		{Key: "kind", Value: "runtime"},
-	}, names)
-	require.NoError(tb, err)
-
-	counters := make([]ffi.CounterInfo, 0)
-	for _, group := range groups {
-		counters = append(counters, group.Counters...)
-	}
-	return counters
+	return h.Counters(
+		tb,
+		[]zone.CounterTag{
+			{Key: "device", Value: path.Device},
+			{Key: "pipeline", Value: path.Pipeline},
+			{Key: "function", Value: path.Function},
+			{Key: "chain", Value: path.Chain},
+			{Key: "module_type", Value: path.ModuleType},
+			{Key: "module_name", Value: path.ModuleName},
+			{Key: "kind", Value: "runtime"},
+		},
+		names,
+	)
 }
 
 // RequireRuleCounter asserts that the named per-rule counter at the given
@@ -190,13 +202,13 @@ func RequireRuleCounter(
 	require.Equal(t, wantBytes, vals[1], "counter %q byte count mismatch", counterName)
 }
 
-// SingleValueCounters flattens a CounterInfo slice into a map of
+// SingleValueCounters flattens a native counter slice into a map of
 // counter name -> first worker's first value.
 //
 // Suitable for size-1 counters (pipeline, function, chain, device counters).
 // For multi-value counters (e.g. module counters with [packets, bytes]),
 // use RequireModuleCounter or read counters[idx].Values directly.
-func SingleValueCounters(counters []ffi.CounterInfo) map[string]uint64 {
+func SingleValueCounters(counters []zone.Counter) map[string]uint64 {
 	byName := map[string]uint64{}
 	for _, c := range counters {
 		if len(c.Values) > 0 && len(c.Values[0]) > 0 {
@@ -206,9 +218,9 @@ func SingleValueCounters(counters []ffi.CounterInfo) map[string]uint64 {
 	return byName
 }
 
-// ValueCounters flattens a CounterInfo slice into a map of
+// ValueCounters flattens a native counter slice into a map of
 // counter name -> first worker's values.
-func ValueCounters(counters []ffi.CounterInfo) map[string][]uint64 {
+func ValueCounters(counters []zone.Counter) map[string][]uint64 {
 	byName := map[string][]uint64{}
 	for _, c := range counters {
 		if len(c.Values) > 0 && len(c.Values[0]) > 0 {
