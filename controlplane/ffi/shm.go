@@ -7,9 +7,7 @@ package ffi
 import "C"
 
 import (
-	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"unsafe"
 
@@ -146,65 +144,9 @@ func (m *SharedMemory) AgentAttach(
 	return &Agent{name: name, ptr: ptr, shm: m, instanceIdx: instanceIdx}, nil
 }
 
-// ErrAgentNotFound reports that no agent is attached under the requested
-// name.
-var ErrAgentNotFound = errors.New("agent is not attached")
-
-// ExtendAgent grows the shared memory of the agent attached under the given
-// name and reports the size it holds afterwards.
-//
-// The size is a lower bound, because the allocator rounds it up to its own
-// granularity. Finding the agent and growing it happen under one hold of the
-// configuration lock, so a re-attach of the same name cannot retire the agent
-// midway. Reports ErrAgentNotFound when no agent goes by that name.
-func (m *SharedMemory) ExtendAgent(
-	instanceIdx uint32,
-	name string,
-	size datasize.ByteSize,
-) (datasize.ByteSize, error) {
-	if strings.IndexByte(name, 0) >= 0 {
-		return 0, fmt.Errorf("failed to extend agent %q: name contains NUL byte", name)
-	}
-
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	var memoryLimit C.uint64_t
-	var cErr *C.yanet_error
-	rc := C.yanet_shm_extend_agent(
-		m.ptr,
-		C.uint32_t(instanceIdx),
-		cName,
-		C.uint64_t(size),
-		&memoryLimit,
-		&cErr,
-	)
-	switch {
-	case rc > 0:
-		return 0, ErrAgentNotFound
-	case rc < 0:
-		return 0, fmt.Errorf(
-			"failed to extend agent %q by %s: %w",
-			name,
-			size,
-			cerrors.FromC(unsafe.Pointer(cErr)),
-		)
-	}
-
-	return datasize.ByteSize(memoryLimit), nil
-}
-
 // DPConfig represents a handle to dataplane configuration.
 type DPConfig struct {
 	ptr *C.struct_dp_config
-}
-
-func NewDPConfigFromRaw(ptr unsafe.Pointer) *DPConfig {
-	return &DPConfig{ptr: (*C.struct_dp_config)(ptr)}
-}
-
-func (m *DPConfig) NumaIdx() uint32 {
-	return uint32(C.dataplane_instance_numa_idx(m.ptr))
 }
 
 func (m *DPConfig) WorkerCount() uint32 {
@@ -417,61 +359,6 @@ func (m *DPConfig) Agents() []AgentInfo {
 	return out
 }
 
-// CPMemory returns the controlplane zone's own memory snapshot: the
-// allocator's free byte count and the memory-context tree holding every
-// context placed in the zone outside agent arenas.
-//
-// Nil means the snapshot could not be taken; callers stay silent rather
-// than report values a reader could mistake for an empty zone.
-func (m *DPConfig) CPMemory() *CPMemoryInfo {
-	memoryInfo := C.yanet_get_cp_memory_info(m.ptr)
-	if memoryInfo == nil {
-		return nil
-	}
-	defer C.cp_memory_info_free(memoryInfo)
-
-	nodeCount := uint64(memoryInfo.memory_node_count)
-	memoryTree := make([]MemoryNode, nodeCount)
-	if nodeCount > 0 {
-		cNodes := unsafe.Slice(
-			(*C.struct_cp_memory_node_info)(
-				unsafe.Add(
-					unsafe.Pointer(memoryInfo),
-					unsafe.Sizeof(*memoryInfo),
-				),
-			),
-			nodeCount,
-		)
-		for nodeIdx := range memoryTree {
-			n := &cNodes[nodeIdx]
-			memoryTree[nodeIdx] = MemoryNode{
-				Name:        C.GoString(&n.name[0]),
-				ParentIdx:   uint32(n.parent_idx),
-				BAllocCount: uint64(n.balloc_count),
-				BFreeCount:  uint64(n.bfree_count),
-				BAllocSize:  uint64(n.balloc_size),
-				BFreeSize:   uint64(n.bfree_size),
-			}
-		}
-	}
-
-	return &CPMemoryInfo{
-		FreeBytes:  uint64(memoryInfo.free_bytes),
-		MemoryTree: memoryTree,
-	}
-}
-
-// CPAllocatorStats returns a lock-consistent snapshot of the shared
-// control-plane allocator, including space not reserved by any agent.
-func (m *DPConfig) CPAllocatorStats() AllocatorStats {
-	var stats C.struct_cp_allocator_info
-	var pinner runtime.Pinner
-	pinner.Pin(&stats)
-	defer pinner.Unpin()
-	C.yanet_get_cp_allocator_stats(m.ptr, &stats)
-	return allocatorStats(&stats)
-}
-
 func allocatorStats(stats *C.struct_cp_allocator_info) AllocatorStats {
 	pools := make([]AllocatorPoolStats, len(stats.pools))
 	for idx := range pools {
@@ -555,22 +442,6 @@ type AgentInstanceInfo struct {
 	// memory-context tree.
 	//
 	// Index 0 is the root; each later node references its parent via
-	// ParentIdx. Best-effort: a concurrent update may make a node appear or
-	// vanish between traversal passes.
-	MemoryTree []MemoryNode
-}
-
-// CPMemoryInfo is a snapshot of the controlplane zone's own memory: the
-// allocator state and the memory-context tree rooted at the "cp" bootstrap
-// context, which holds the ectx and counter-storage contexts and every
-// context spawned outside agent arenas.
-type CPMemoryInfo struct {
-	// FreeBytes is the byte count still available in the zone's allocator.
-	FreeBytes uint64
-	// MemoryTree is a flat depth-first snapshot of the zone's
-	// memory-context tree.
-	//
-	// Index 0 is the "cp" root; each later node references its parent via
 	// ParentIdx. Best-effort: a concurrent update may make a node appear or
 	// vanish between traversal passes.
 	MemoryTree []MemoryNode

@@ -14,11 +14,9 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"syscall"
 	"unsafe"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
@@ -127,18 +125,6 @@ const MaxObjectNameLen = C.CP_OBJECT_NAME_LEN
 // including the terminating NUL.
 const MaxModuleNameLen = C.CP_MODULE_NAME_LEN
 
-// ValidateDeviceName rejects a name the C-side fixed-size device name
-// buffer cannot round-trip: one with a NUL byte, or one that does not fit.
-func ValidateDeviceName(name string) error {
-	if strings.ContainsRune(name, 0) {
-		return fmt.Errorf("name contains a NUL byte")
-	}
-	if len(name) > MaxDeviceNameLen-1 {
-		return fmt.Errorf("name is %d bytes, exceeds the %d-byte limit", len(name), MaxDeviceNameLen-1)
-	}
-	return nil
-}
-
 type Agent struct {
 	name string
 	ptr  *C.struct_agent
@@ -215,30 +201,6 @@ func (m *Agent) UpdateModules(modules []ModuleConfig) error {
 	}
 
 	return nil
-}
-
-// Extend grows the agent's shared memory by the given size.
-//
-// An agent that draws memory straight from the controlplane pool cannot be
-// grown.
-func (m *Agent) Extend(size datasize.ByteSize) error {
-	var cErr *C.yanet_error
-	rc := C.agent_extend(m.ptr, C.uint64_t(size), &cErr)
-	if rc != 0 {
-		return fmt.Errorf(
-			"failed to extend agent %q by %s: %w",
-			m.name,
-			size,
-			cerrors.FromC(unsafe.Pointer(cErr)),
-		)
-	}
-
-	return nil
-}
-
-// MemoryLimit reports the shared memory currently reserved for the agent.
-func (m *Agent) MemoryLimit() datasize.ByteSize {
-	return datasize.ByteSize(C.agent_memory_limit(m.ptr))
 }
 
 func (m *Agent) DPConfig() *DPConfig {

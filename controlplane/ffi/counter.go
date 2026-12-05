@@ -136,29 +136,11 @@ func (m *DPConfig) FunctionCounters(
 	}, nil)
 }
 
-// ChainCounters returns the chain's counters, or nil when the read
-// fails.
-func (m *DPConfig) ChainCounters(
-	deviceName string,
-	pipelineName string,
-	functionName string,
-	chainName string,
-) []CounterInfo {
-	return m.countersByTags([]CounterTag{
-		{Key: "device", Value: deviceName},
-		{Key: "pipeline", Value: pipelineName},
-		{Key: "function", Value: functionName},
-		{Key: "chain", Value: chainName},
-		{Key: "kind", Value: "chain"},
-	}, nil)
-}
-
 // ModuleCounters returns the module's predefined counters, optionally
 // filtered by name, or nil when the read fails.
 //
 // If counterQuery is nil or empty, returns all counters, a refused one
-// none. The module's per-rule counters live on runtime-kind storages;
-// read them through ModuleRuntimeCounters.
+// none. Per-rule counters use kind=runtime and can be read with CountersByTags.
 func (m *DPConfig) ModuleCounters(
 	deviceName string,
 	pipelineName string,
@@ -177,53 +159,6 @@ func (m *DPConfig) ModuleCounters(
 		{Key: "module_name", Value: moduleName},
 		{Key: "kind", Value: "module"},
 	}, counterQuery)
-}
-
-// ModuleRuntimeCounters returns the module's runtime counters — those
-// expanded from its named counter registries (per-route, per-rule, etc.) —
-// optionally filtered by name.
-//
-// If counterQuery is nil or empty, returns all runtime counters.
-func (m *DPConfig) ModuleRuntimeCounters(
-	deviceName string,
-	pipelineName string,
-	functionName string,
-	chainName string,
-	moduleType string,
-	moduleName string,
-	counterQuery []string,
-) ([]CounterInfo, error) {
-	groups, err := m.CountersByTags([]CounterTag{
-		{Key: "device", Value: deviceName},
-		{Key: "pipeline", Value: pipelineName},
-		{Key: "function", Value: functionName},
-		{Key: "chain", Value: chainName},
-		{Key: "module_type", Value: moduleType},
-		{Key: "module_name", Value: moduleName},
-		{Key: "kind", Value: "runtime"},
-	}, counterQuery)
-	if err != nil {
-		return nil, err
-	}
-
-	counters := make([]CounterInfo, 0)
-	for _, group := range groups {
-		counters = append(counters, group.Counters...)
-	}
-	return counters, nil
-}
-
-// ObjectCounters returns the counters of an object identified by its
-// type and name, or nil when the read fails.
-func (m *DPConfig) ObjectCounters(
-	objectType string,
-	objectName string,
-) []CounterInfo {
-	return m.countersByTags([]CounterTag{
-		{Key: "object_type", Value: objectType},
-		{Key: "object_name", Value: objectName},
-		{Key: "kind", Value: "object"},
-	}, nil)
 }
 
 // RawWorkerCounters returns the worker counters, or nil when they cannot be read.

@@ -263,22 +263,6 @@ func Test_SharedMemory_AgentAttach_RejectsNULName(t *testing.T) {
 	require.ErrorContains(t, err, "name contains NUL byte")
 }
 
-// Test_SharedMemory_ExtendAgent_RejectsNULName verifies that a NUL byte in an
-// agent name is rejected before crossing the C string boundary.
-func Test_SharedMemory_ExtendAgent_RejectsNULName(t *testing.T) {
-	path := ffitest.NewStorage(t, ffitest.StorageTypes{})
-	memory, err := ffi.AttachSharedMemory(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
-	agent, err := memory.AgentAttach("boundary", 0, datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.Close()) })
-
-	size, err := memory.ExtendAgent(0, "boundary\x00suffix", 2*datasize.MB)
-	require.Zero(t, size)
-	require.ErrorContains(t, err, "name contains NUL byte")
-}
-
 // Test_SharedMemory_TruncatedStorage_ExitsOnSIGBUS verifies that a fault in a
 // mapped segment terminates the process without running shared-memory cleanup.
 func Test_SharedMemory_TruncatedStorage_ExitsOnSIGBUS(t *testing.T) {
