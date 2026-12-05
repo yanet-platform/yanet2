@@ -27,23 +27,6 @@ const (
 	l3bVirtualPort = layers.UDPPort(53)
 )
 
-// l3bControlplaneConfig is the baseline control plane configuration with the
-// L3B agent attached.
-//
-// The shared baseline leaves the agent out to keep its memory budget: with
-// the L3B arena beside the default agents, the pool could no longer hold two
-// agent sets, which a control-plane restart beside a running dataplane
-// needs. The scenario restarts YANET with this configuration instead.
-func l3bControlplaneConfig(t *testing.T) string {
-	t.Helper()
-
-	const agent = "  l3b:\n    instance_id: 0\n    memory_requirements: 8MB\n"
-	baseline := framework.DefaultControlplaneConfig()
-	require.Equal(t, 1, strings.Count(baseline, "\nmodules:\n"), "the baseline template holds one modules section")
-	require.NotContains(t, baseline, "  l3b:\n", "the baseline template attaches L3B itself: drop the attachment here")
-	return strings.Replace(baseline, "\nmodules:\n", "\nmodules:\n"+agent, 1)
-}
-
 // l3bServiceDocument is the service of the scenario: one real server behind
 // a source filter that admits the tunnel network on every destination port.
 //
@@ -247,21 +230,15 @@ func Test_L3B_UDPSessionToRealServer(t *testing.T) {
 	withBootedVM(t, testL3B)
 }
 
-// testL3B restarts the VM's YANET with L3B attached, then sends an admitted
-// and a refused datagram through it.
+// testL3B sends an admitted and a refused datagram through the L3B the
+// baseline template attaches.
+//
+// The guest's YANET already runs with that agent, so the scenario only
+// configures it.
 func testL3B(testFramework *framework.TestFramework) {
-	testFramework.Run("Attach_L3B", func(testFramework *framework.TestFramework, t *testing.T) {
-		testFramework.AdoptRunningConfig(
-			framework.DataplaneConfig(framework.DataplaneOptions{
-				PacketRecircLimit: testPacketRecircLimit,
-			}),
-			l3bControlplaneConfig(t),
-		)
-		require.NoError(t, testFramework.RestartYANET())
-		require.NoError(t, testFramework.WaitForDatapathReady(15*time.Second))
-	})
-
 	testFramework.Run("Configure_L3B", func(testFramework *framework.TestFramework, t *testing.T) {
+		require.Contains(t, framework.DefaultControlplaneConfig(), "  l3b:\n",
+			"the baseline template attaches the L3B agent this scenario configures")
 		require.NoError(t, testFramework.CreateConfigFile("l3b-service.yaml", l3bServiceDocument()))
 		require.NoError(t, testFramework.CreateConfigFile("l3b-module.yaml", l3bModuleDocument()))
 		// The documents land in the shared configuration directory; the
