@@ -28,10 +28,14 @@ Service names in destination rules must be string scalars, not numbers or
 booleans implicitly converted to strings. This does not impose new service-name
 or address restrictions.
 
+In v1, `session_timeouts` accepts `tcp`, `tcp_syn`, `tcp_syn_ack`, `tcp_fin`,
+`udp` and `other`. Values are unsigned integers in seconds. Each omitted or zero
+field uses 60 seconds. Omit the container or use `{}` for all defaults. The
+container and its fields do not accept `null`.
+
 Existing optional nulls remain supported: `dscp: null` means no marking, and
-null protocol subtype endpoints select their existing defaults. In contrast,
-`session_timeouts: null` is not a valid structure; omit it or use `{}` for the
-current defaults. Imported native network semantics are unchanged.
+null protocol subtype endpoints select their existing defaults. Imported native
+network semantics are unchanged.
 
 Invalid documents produce an invalid-input failure with their source file and
 location or field path and do not send a mutation RPC. A connection may already
