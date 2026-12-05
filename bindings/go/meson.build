@@ -74,5 +74,4 @@ cgo_packages += {
       lib_l3state,
     ],
   },
-  'tests/counters': {},
 }

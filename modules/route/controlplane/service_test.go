@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
@@ -33,7 +32,7 @@ type fakeModuleHandle struct {
 	published  bool
 
 	// freeRefusals counts down on every Free call, reporting
-	// cerrors.ErrStillReferenced while it is positive.
+	// cpconfig.ErrStillReferenced while it is positive.
 	freeRefusals int
 	// freed records whether the handle was ever actually released.
 	freed bool
@@ -56,7 +55,7 @@ func (m *fakeModuleHandle) Publish() error {
 func (m *fakeModuleHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
-		return cerrors.ErrStillReferenced
+		return cpconfig.ErrStillReferenced
 	}
 	m.freed = true
 	m.freeCount++
@@ -79,7 +78,7 @@ type fakeFIBHandle struct {
 	published  bool
 
 	// freeRefusals counts down on every Free call, reporting
-	// cerrors.ErrStillReferenced while it is positive.
+	// cpconfig.ErrStillReferenced while it is positive.
 	freeRefusals int
 	// freed records whether the handle was ever actually released.
 	freed bool
@@ -118,7 +117,7 @@ func (m *fakeFIBHandle) FIBRangeCountV6() uint64 {
 func (m *fakeFIBHandle) Free() error {
 	if m.freeRefusals > 0 {
 		m.freeRefusals--
-		return cerrors.ErrStillReferenced
+		return cpconfig.ErrStillReferenced
 	}
 	m.freed = true
 	m.freeCount++
@@ -766,7 +765,7 @@ func TestDeleteConfigRefused(t *testing.T) {
 	}{
 		{
 			name: "referenced by a chain",
-			err:  fmt.Errorf("module 'route:cfg' not found in chain 'chain0': %w", cerrors.FailedPrecondition),
+			err:  fmt.Errorf("module 'route:cfg' not found in chain 'chain0': %w", cpconfig.ErrMissingModule),
 			code: codes.FailedPrecondition,
 		},
 		{

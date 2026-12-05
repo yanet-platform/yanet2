@@ -8,9 +8,9 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
@@ -41,7 +41,7 @@ type parked []crud.Handle // owner: the test itself
 func (m *parked) freeOrPark(t *testing.T, handle crud.Handle) {
 	t.Helper()
 	err := handle.Free()
-	if errors.Is(err, cerrors.ErrStillReferenced) {
+	if errors.Is(err, cpconfig.ErrStillReferenced) {
 		*m = append(*m, handle)
 		return
 	}
@@ -55,7 +55,7 @@ func (m *parked) retry(t *testing.T) {
 	kept := (*m)[:0]
 	for _, handle := range *m {
 		err := handle.Free()
-		if errors.Is(err, cerrors.ErrStillReferenced) {
+		if errors.Is(err, cpconfig.ErrStillReferenced) {
 			kept = append(kept, handle)
 		} else {
 			require.NoError(t, err)

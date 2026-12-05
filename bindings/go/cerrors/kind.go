@@ -2,18 +2,20 @@
 // lib/errors.
 //
 // It is meant to be used by FFI wrappers to convert C error chains into
-// idiomatic Go errors. The failure kinds and the refused free build without
-// cgo, so a native control plane reports them too.
+// idiomatic Go errors.
 package cerrors
 
-import "errors"
+import (
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+)
 
 // ErrStillReferenced is reported by a handle Free when a live
 // configuration generation still references the object: the object is
 // intact, the free was refused, and the owner — the module, device or
 // object control plane that knows the type — must remember the handle
 // and free it again once the generations holding it drain.
-var ErrStillReferenced = errors.New("object still referenced by a live configuration generation")
+var ErrStillReferenced = cpconfig.ErrStillReferenced
 
 // Kind is the failure category a C error chain reports, the target of
 // errors.Is the way a syscall.Errno is.
@@ -53,4 +55,20 @@ func (m Kind) Error() string {
 		return "resource exhausted"
 	}
 	return "unknown error kind"
+}
+
+// Is lets shared mutation and retirement paths recognize foreign failures.
+func (m Kind) Is(target error) bool {
+	switch m {
+	case NotFound:
+		return target == cpconfig.ErrNotFound
+	case FailedPrecondition:
+		return target == cpconfig.ErrPrecondition
+	case InvalidArgument:
+		return target == cpconfig.ErrInvalidInput
+	case ResourceExhausted:
+		return target == shmalloc.ErrNoMemory
+	default:
+		return false
+	}
 }

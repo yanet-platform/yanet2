@@ -3,7 +3,6 @@
 package cpconfig
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
@@ -91,7 +90,7 @@ func initModule(module *layout.CpModule, owner *agent.Agent, moduleType, name st
 }
 
 // ErrInvalidName marks a type or name its field cannot hold whole.
-var ErrInvalidName = errors.New("invalid name")
+var ErrInvalidName error = &refusal{"invalid name", ErrInvalidInput}
 
 // nameField is a type or name given for a C character field of that
 // size.

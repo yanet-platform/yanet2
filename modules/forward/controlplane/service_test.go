@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -42,7 +41,7 @@ func (m *mockBackend) Update(name string, payload forward.RuleSet) (crud.Handle,
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return cerrors.NotFound
+	return cpconfig.ErrNotFound
 }
 
 func (m *mockBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {

@@ -3,7 +3,6 @@ package pdump
 import (
 	"fmt"
 
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -61,7 +60,7 @@ func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
 	}
 	program, err := m.compiler.Compile(settings.Filter, snaplen)
 	if err != nil {
-		return nil, fmt.Errorf("failed to compile the filter of %q: %w", name, crud.NativeError(err, cbpf.ErrInvalidFilter))
+		return nil, fmt.Errorf("failed to compile the filter of %q: %w", name, err)
 	}
 
 	module, err := pdumpshm.NewConfig(m.agent, name, pdumpshm.Config{
@@ -72,12 +71,12 @@ func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
 		Ring:    settings.RingName,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create %q module config: %w", name, crud.NativeError(err, pdumpshm.ErrInvalidConfig))
+		return nil, fmt.Errorf("failed to create %q module config: %w", name, err)
 	}
 	handle := &shmModule{module: module}
 
 	if err := cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{module}, m.options...); err != nil {
-		err = fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		err = fmt.Errorf("failed to publish module config: %w", err)
 		if freeErr := handle.Free(); freeErr != nil {
 			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
 		}
@@ -92,7 +91,7 @@ func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
 // It never touches the ring the config was linked to.
 func (m *backend) DeleteModule(name string) error {
 	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, err)
 	}
 	return nil
 }
@@ -111,7 +110,7 @@ func (m *shmModule) Free() error {
 		return nil
 	}
 	if err := pdumpshm.FreeConfig(m.module); err != nil {
-		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free module config: %w", err)
 	}
 	m.module = nil
 	return nil

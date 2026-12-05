@@ -152,6 +152,7 @@ func Test_DeletePipeline_Missing_NotFound(t *testing.T) {
 
 	err := agent.DeletePipeline("ghost")
 	require.ErrorIs(t, err, ffi.ErrNotFound)
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
 // Test_DeleteFunction_Missing_NotFound verifies that deleting a function the
@@ -175,6 +176,7 @@ func Test_DeletePipeline_Live_FailedPrecondition(t *testing.T) {
 
 	err := agent.DeletePipeline("live")
 	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
 
 	detach(t, agent)
 	require.NoError(t, agent.DeletePipeline("live"))

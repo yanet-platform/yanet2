@@ -14,6 +14,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
+	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
 // NAT64ServiceOption configures the NAT64Service constructor.
@@ -150,7 +151,7 @@ func (m *NAT64Service) UpdateConfig(ctx context.Context, req *nat64pb.UpdateConf
 
 	name := req.GetName()
 	if err := m.core.Replace(name, config); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, nat64shm.ErrInvalidConfig)
 	}
 
 	return &nat64pb.UpdateConfigResponse{}, nil
