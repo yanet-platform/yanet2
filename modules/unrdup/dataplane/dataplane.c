@@ -706,6 +706,8 @@ unrdup_parse_offending_flow(
 	uint32_t transport_len = flow->proto == IPPROTO_TCP
 					 ? sizeof(struct rte_tcp_hdr)
 					 : sizeof(struct rte_udp_hdr);
+	// A first fragment may carry only the start of its transport header;
+	// the ports are still read inside the declared length of the datagram.
 	if (!first_fragment &&
 	    transport_offset + transport_len > declared_end) {
 		return -1;

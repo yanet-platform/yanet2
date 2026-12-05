@@ -600,6 +600,11 @@ func TestUnrdup_ValidatesIPv4QuoteBeforeFanout(t *testing.T) {
 	}{
 		{"first-fragment-with-ports", packetFromBytes(firstFragmentRaw), true},
 		{"first-fragment-without-both-ports", withShortIPv4Quote(packetFromBytes(firstFragmentRaw), 2), false},
+		{"first-fragment-ports-past-declared-length", func() gopacket.Packet {
+			raw := append([]byte(nil), firstFragmentRaw...)
+			binary.BigEndian.PutUint16(raw[44:46], 20+2)
+			return packetFromBytes(raw)
+		}(), false},
 		{"quoted-remaining-route-is-opaque", withIPv4QuoteOptions(icmpError(t, net.IP(vip.AsSlice()), servicePort), remainingRoute), true},
 		{"quoted-exhausted-route-is-opaque", withIPv4QuoteOptions(icmpError(t, net.IP(vip.AsSlice()), servicePort), exhaustedRoute), true},
 		{"malformed-visited-route", withIPv4QuoteOptions(icmpError(t, net.IP(vip.AsSlice()), servicePort), malformedRoute), false},
