@@ -41,6 +41,7 @@
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
+#include "objects/fwstate/api/fwstate_map_nat64_object.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
 #include "objects/ring/api/ring_object.h"
@@ -144,6 +145,16 @@ enum native_layout_state {
 	native_layout_fwmap_promote_value_fwstate = FWMAP_PROMOTE_VALUE_FWSTATE,
 	native_layout_fwmap_key_equal_fw4 = FWMAP_KEY_EQUAL_FW4,
 	native_layout_fwmap_key_equal_fw6 = FWMAP_KEY_EQUAL_FW6,
+	native_layout_fwmap_key_equal_nat64state_lan =
+		FWMAP_KEY_EQUAL_NAT64STATE_LAN,
+	native_layout_fwmap_key_equal_nat64state_wan =
+		FWMAP_KEY_EQUAL_NAT64STATE_WAN,
+	native_layout_fwmap_hash_nat64state_lan = FWMAP_HASH_NAT64STATE_LAN,
+	native_layout_fwmap_hash_nat64state_wan = FWMAP_HASH_NAT64STATE_WAN,
+	native_layout_fwmap_update_value_nat64state =
+		FWMAP_UPDATE_VALUE_NAT64STATE,
+	native_layout_fwmap_promote_value_nat64state =
+		FWMAP_PROMOTE_VALUE_NAT64STATE,
 	native_layout_fwmap_bucket_entries = FWMAP_BUCKET_ENTRIES,
 	native_layout_fwstate_sync_frame_size =
 		sizeof(struct fw_state_sync_frame),
