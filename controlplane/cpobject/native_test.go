@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/controlplane/cpobject"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -98,7 +97,7 @@ type refusingAgent struct {
 func (m *refusingAgent) DeleteObject(objectType, name string) error {
 	m.Deletes++
 	if m.Refuse {
-		return cerrors.Busy
+		return cpconfig.ErrObjectLinked
 	}
 	return m.Agent.DeleteObject(objectType, name)
 }
@@ -176,9 +175,9 @@ func Test_NativeAgent_RetainsLinkedObject(t *testing.T) {
 	require.Nil(t, ring.Object())
 }
 
-// Test_NativeAgent_MissingKinds verifies that absent native entries preserve
-// both the native and tracker not-found identities.
-func Test_NativeAgent_MissingKinds(t *testing.T) {
+// Test_NativeAgent_MissingEntries verifies that both deletion paths report
+// the missing entry.
+func Test_NativeAgent_MissingEntries(t *testing.T) {
 	fixture := newDataplane(t)
 	deletions := cpobject.NewNativeAgent(fixture.Instance(), fixture.deliver())
 	cases := []struct {
@@ -192,7 +191,6 @@ func Test_NativeAgent_MissingKinds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.remove()
 			require.ErrorIs(t, err, cpconfig.ErrNotFound)
-			require.ErrorIs(t, err, cerrors.NotFound)
 		})
 	}
 }

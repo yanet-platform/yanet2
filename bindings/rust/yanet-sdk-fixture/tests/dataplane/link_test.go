@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -122,7 +121,7 @@ func Test_Stash_Install_ObjectUnpublished_IsFailedPrecondition(t *testing.T) {
 
 	err := bed.updateModules(stash)
 
-	require.ErrorIs(t, kindOf(err), cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
 // Test_Stash_Install_ObjectUnpublished_ReturnsMemoryToBaseline verifies that a
@@ -150,7 +149,7 @@ func Test_Stash_Install_ObjectOfAnotherType_IsFailedPrecondition(t *testing.T) {
 
 	err := bed.updateModules(stash)
 
-	require.ErrorIs(t, kindOf(err), cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
 // Test_Stash_DeleteObject_Linked_IsBusy verifies that an object a published
@@ -505,7 +504,7 @@ func Test_Stash_PublishedSeed_Unpublished_IsNotFound(t *testing.T) {
 
 	_, err := sdkfixture.PublishedSeed(bed.instance, "stash")
 
-	require.ErrorIs(t, kindOf(err), cerrors.NotFound)
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
 // Test_Stash_PublishedValues_AfterObjectReplace_ReadsTheNewObject verifies

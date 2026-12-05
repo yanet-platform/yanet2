@@ -641,7 +641,6 @@ func Test_Unrdup_RefusesInvalidUpdates(t *testing.T) {
 			_, err := backend.Update(cmp.Or(tc.config, configName), moduleConfig(nil, tc.services))
 
 			require.ErrorIs(t, err, tc.want)
-			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
 		})
 	}
 }
@@ -670,7 +669,6 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	restore()
 
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
 	result, err := harness.HandlePackets(icmpError(t, net.IP(vip.AsSlice()), servicePort))
 	require.NoError(t, err)

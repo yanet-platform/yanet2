@@ -40,13 +40,13 @@ func (m *backend) Update(name string, payload DeviceState) (crud.Handle, error) 
 		Output: devicePipelines(payload.Output),
 	}, payload.Settings)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create device config: %w", crud.NativeError(err, vxlanshm.ErrInvalidDevice))
+		return nil, fmt.Errorf("failed to create device config: %w", err)
 	}
 	handle := &deviceHandle{device: device}
 
 	err = cpconfig.UpdateDevices(m.agent.Instance, []*layout.CpDevice{device}, m.options...)
 	if err != nil {
-		err = fmt.Errorf("failed to publish device config: %w", crud.NativeError(err))
+		err = fmt.Errorf("failed to publish device config: %w", err)
 		if freeErr := handle.Free(); freeErr != nil {
 			return nil, fmt.Errorf("%w; also failed to free the abandoned config: %w", err, freeErr)
 		}
@@ -58,7 +58,7 @@ func (m *backend) Update(name string, payload DeviceState) (crud.Handle, error) 
 
 func (m *backend) Delete(name string) error {
 	if err := cpconfig.DeleteDevice(m.agent.Instance, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete device %q: %w", name, crud.NativeError(err))
+		return fmt.Errorf("failed to delete device %q: %w", name, err)
 	}
 	return nil
 }
@@ -88,7 +88,7 @@ func (m *deviceHandle) Free() error {
 		return nil
 	}
 	if err := vxlanshm.FreeDevice(m.device); err != nil {
-		return fmt.Errorf("failed to free device config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free device config: %w", err)
 	}
 	m.device = nil
 	return nil

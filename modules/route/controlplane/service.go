@@ -501,7 +501,7 @@ func (m *RouteService) UpdateFIB(
 	}
 	if err != nil {
 		// A table the build refuses is the request's fault.
-		return nil, crud.PublishError(name, crud.NativeError(err, routeshm.ErrInvalidTable, ErrTooManyNexthops))
+		return nil, crud.PublishError(name, err, routeshm.ErrInvalidTable, ErrTooManyNexthops)
 	}
 
 	return &routepb.UpdateFIBResponse{}, nil

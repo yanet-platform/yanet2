@@ -9,9 +9,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
@@ -40,7 +40,7 @@ func (m *fakeBackend) Update(name string, payload *unrdup.ModuleConfig) (crud.Ha
 }
 
 func (m *fakeBackend) Delete(name string) error {
-	return cerrors.NotFound
+	return cpconfig.ErrNotFound
 }
 
 // ipAddr returns the address message for valid address text.

@@ -214,9 +214,9 @@ func (m *RingService) CreateRing(
 		if !errors.Is(err, ringshm.ErrInvalidRing) && !errors.Is(err, cpconfig.ErrInvalidName) {
 			m.log.Error("failed to create ring object", zap.String("ring", name), zap.Error(err))
 		}
-		return nil, crud.PublishError(name, crud.NativeError(
+		return nil, crud.PublishError(name,
 			fmt.Errorf("failed to create ring %q: %w", name, err), ringshm.ErrInvalidRing,
-		))
+		)
 	}
 
 	err = cpconfig.UpdateObjects(m.agent.Instance, []*layout.CpObject{object.Object()}, m.options...)
@@ -225,7 +225,7 @@ func (m *RingService) CreateRing(
 			m.log.Error("failed to free unpublished ring", zap.String("ring", name), zap.Error(err))
 		}
 		m.log.Error("failed to publish ring", zap.String("ring", name), zap.Error(err))
-		return nil, crud.PublishError(name, crud.NativeError(fmt.Errorf("failed to publish ring %q: %w", name, err)))
+		return nil, crud.PublishError(name, fmt.Errorf("failed to publish ring %q: %w", name, err))
 	}
 
 	m.nextHandle++

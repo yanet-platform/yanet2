@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -1085,9 +1084,9 @@ func Test_Decap_MissDoesNotRenewTotalLimit(t *testing.T) {
 	require.Equal(t, []uint64{1, packetSize}, deviceCounters["input_recirc_drop"])
 }
 
-// Test_Backend_RefusalsCarryServiceKinds verifies that native refusals
-// preserve the error kinds the service maps to its statuses.
-func Test_Backend_RefusalsCarryServiceKinds(t *testing.T) {
+// Test_Backend_RefusalsPreserveCauses verifies that native refusals
+// preserve the cause of the refused operation.
+func Test_Backend_RefusalsPreserveCauses(t *testing.T) {
 	cases := []struct {
 		name   string
 		refuse func(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, backend decap.Backend) error
@@ -1098,7 +1097,7 @@ func Test_Backend_RefusalsCarryServiceKinds(t *testing.T) {
 			refuse: func(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, backend decap.Backend) error {
 				return backend.Delete("absent")
 			},
-			kind: cerrors.NotFound,
+			kind: cpconfig.ErrNotFound,
 		},
 		{
 			name: "delete of a config a chain runs",
@@ -1106,7 +1105,7 @@ func Test_Backend_RefusalsCarryServiceKinds(t *testing.T) {
 				applyDecapConfig(t, harness, backend, owner, "chained", []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
 				return backend.Delete("chained")
 			},
-			kind: cerrors.FailedPrecondition,
+			kind: cpconfig.ErrMissingModule,
 		},
 		{
 			name: "update of a name its field cannot hold",
@@ -1114,7 +1113,7 @@ func Test_Backend_RefusalsCarryServiceKinds(t *testing.T) {
 				_, err := backend.Update(strings.Repeat("n", len(layout.CpModule{}.Name)), decap.PrefixSets{})
 				return err
 			},
-			kind: cerrors.InvalidArgument,
+			kind: cpconfig.ErrInvalidName,
 		},
 	}
 	for _, tc := range cases {

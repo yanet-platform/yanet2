@@ -17,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
@@ -352,7 +353,7 @@ func (m *ACLService) UpdateConfig(
 		}, nil
 	})
 	if err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, aclshm.ErrInvalidRule, classify.ErrInvalidRule)
 	}
 
 	return &aclpb.UpdateConfigResponse{}, nil

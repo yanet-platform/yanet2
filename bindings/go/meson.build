@@ -83,5 +83,4 @@ cgo_packages += {
   'modules/l3b/tests/internal/probe': {
     'libraries': [lib_l3b_objects, lib_l3state],
   },
-  'tests/counters': {},
 }

@@ -12,6 +12,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
+	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 )
 
 // Backend abstracts shared memory operations.
@@ -142,7 +143,7 @@ func (m *DscpService) UpdateConfig(
 		},
 	}
 	if err := m.core.Replace(name, payload); err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, dscpshm.ErrInvalidConfig)
 	}
 
 	return &dscppb.UpdateConfigResponse{}, nil

@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -234,9 +233,9 @@ func TestDeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
 	require.NoError(t, err)
 
 	err = service.DeleteDevice("d0")
-	require.ErrorIs(t, err, cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrTopologyDevice)
 	err = service.DeleteDevice("d0")
-	require.ErrorIs(t, err, cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrTopologyDevice)
 
 	_, err = service.ShowDevice(t.Context(), &plainpb.ShowDevicePlainRequest{Name: "d0"})
 	require.NoError(t, err)

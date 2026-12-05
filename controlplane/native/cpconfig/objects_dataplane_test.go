@@ -15,8 +15,6 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -523,7 +521,6 @@ func Test_UpdateObjects_RefusesSupersededOwner(t *testing.T) {
 			err := updateObjects(t, memory, objects...)
 
 			require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
-			require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 			requireLeftAsFound(t, before, memory, objects...)
 		})
 	}
