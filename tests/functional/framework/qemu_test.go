@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -587,6 +588,70 @@ func Test_QEMUManager_PidfdRequiresHandle(t *testing.T) {
 	require.Error(t, err)
 	manager.releasePidfd()
 	require.False(t, manager.pidfdCaptured())
+}
+
+// Test_QEMUManager_UnownedLaunchError_LeavesProcessRunning verifies that a
+// launch which got no process handle fails closed on a real child: the error
+// names the PID for lookup, and the child is neither signalled nor waited for.
+func Test_QEMUManager_UnownedLaunchError_LeavesProcessRunning(t *testing.T) {
+	manager := &QEMUManager{
+		Command: exec.CommandContext(t.Context(), "sleep", "300"),
+		log:     zap.NewNop().Sugar(),
+	}
+	require.NoError(t, manager.Command.Start())
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		_ = manager.Command.Wait()
+	})
+
+	err := manager.unownedLaunchError()
+
+	require.ErrorContains(t, err, "qemu launch provided no pidfd; refusing the numeric-PID fallback")
+	require.ErrorContains(t, err, fmt.Sprintf("PID %d", manager.Command.Process.Pid))
+	require.NoError(t, manager.Command.Process.Signal(unix.Signal(0)), "the child must stay alive")
+}
+
+// Test_QEMUManager_Stop_SignalFailureKeepsProcess verifies that a stop whose
+// signal did not reach the process reports it and returns: the process, its
+// handle and its work directory all stay, instead of a wait for an exit that
+// never comes.
+func Test_QEMUManager_Stop_SignalFailureKeepsProcess(t *testing.T) {
+	// The kernel refuses to signal through a descriptor that is no handle.
+	notHandle, err := unix.Open("/dev/null", unix.O_RDWR, 0)
+	require.NoError(t, err)
+
+	manager := &QEMUManager{
+		WorkDir:   t.TempDir(),
+		Command:   exec.CommandContext(t.Context(), "sleep", "300"),
+		forceStop: true,
+		log:       zap.NewNop().Sugar(),
+	}
+	stderr, err := manager.Command.StderrPipe()
+	require.NoError(t, err)
+	logWriter, err := os.Create(filepath.Join(manager.WorkDir, "qemu-output.log"))
+	require.NoError(t, err)
+	require.NoError(t, manager.Command.Start())
+	manager.processExit = make(chan struct{})
+	manager.processSupervisor.Go(func() { manager.superviseProcess(manager.Command, stderr, logWriter, manager.processExit) })
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		manager.processSupervisor.Wait()
+		_ = unix.Close(notHandle)
+	})
+	manager.pidfd = &notHandle
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		require.ErrorContains(t, err, "is left running")
+	case <-time.After(30 * time.Second):
+		t.Fatal("Stop waited for a process it could not signal")
+	}
+	require.NoError(t, manager.Command.Process.Signal(unix.Signal(0)), "the process must stay alive")
+	require.True(t, manager.pidfdCaptured(), "the handle must stay for a later stop")
+	_, err = os.Stat(manager.WorkDir)
+	require.NoError(t, err, "the work directory of a running process must stay")
 }
 
 // Test_QEMUManager_ExitReasonWaitsForPublication verifies the publication
