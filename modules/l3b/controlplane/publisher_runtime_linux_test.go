@@ -11,10 +11,10 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
-	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
 )
 
 // Test_PublisherRuntime_Lifetime passes a real backing through the supervisor
@@ -89,7 +89,7 @@ func testPublisherAttachment(t *testing.T) {
 		require.ErrorContains(t, err, tc.message)
 		checkMappings(0)
 	}
-	cfg.MemoryPath = xcfg.MustNonEmptyString(testutils.NewStorage(t))
+	cfg.MemoryPath = xcfg.MustNonEmptyString(ffitest.NewStorage(t, ffitest.StorageTypes{}))
 	module, err := l3b.NewL3BModuleWithPublisher(cfg, backing, p, 1, 1, incarnation)
 	require.NoError(t, err)
 	require.NoError(t, backing.Close())

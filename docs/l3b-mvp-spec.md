@@ -661,7 +661,8 @@ checks. If migration requires draining and recreation, document session loss.
 The exact schema and migration matrix remain technical work.
 
 The implementation inventory includes `modules/l3b/controlplane/l3bpb/v1/l3b.proto`,
-`service.go`, `backend.go`, `modules/l3b/api/`, `objects/l3b/api/`, bindings and CLI.
+`service.go`, `backend.go`, `modules/l3b/controlplane/l3bshm/`, `objects/l3b/api/`,
+`objects/l3b/controlplane/l3bshm/` and the CLI.
 Final versioned package/tags and shared layout require an explicit reviewed schema
 and migration matrix; no implicit reuse of old tags, old mutation bypass, rolling
 upgrade or transparent fallback is allowed. Record field presence, full-key and
