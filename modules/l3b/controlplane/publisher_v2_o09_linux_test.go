@@ -129,7 +129,7 @@ func Test_UpdateRealServerState_UnprovedFront(t *testing.T) {
 						Key:         &l3bpb.RealKey{DestinationAddress: tc.address},
 						Incarnation: binary.BigEndian.AppendUint64(nil, tc.incarnation),
 					},
-					Enabled: proto.Bool(tc.enabled),
+					Enabled: new(tc.enabled),
 				}},
 			})
 			require.True(t, bytes.Equal(before, readBacking(t)), "the complete backing must be unchanged")

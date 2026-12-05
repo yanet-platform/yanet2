@@ -154,7 +154,7 @@ func Test_InstanceParticipant_SealsAcceptedSnapshot(t *testing.T) {
 		// Go checks passed: the cursor does not move either.
 		oversized := snapshot
 		oversized.Services = make([]authority.SnapshotRow, 0, 300)
-		for index := 0; index < 300; index++ {
+		for index := range 300 {
 			oversized.Services = append(oversized.Services, authority.SnapshotRow{
 				Name:           fmt.Sprintf("svc%03d", index),
 				Record:         authority.AllocationRef{Location: 0x2000, Identity: uint64(index) + 1},

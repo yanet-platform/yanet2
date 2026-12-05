@@ -430,8 +430,8 @@ func NewGateway(cfg Config, options ...GatewayOption) (result *Gateway, resultEr
 		if result != nil {
 			return
 		}
-		for idx := len(factoryServices) - 1; idx >= 0; idx-- {
-			if closer, ok := factoryServices[idx].(io.Closer); ok {
+		for _, service := range slices.Backward(factoryServices) {
+			if closer, ok := service.(io.Closer); ok {
 				resultErr = errors.Join(resultErr, closer.Close())
 			}
 		}

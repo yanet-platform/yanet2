@@ -486,7 +486,7 @@ func Test_ReceiptRetained_BlocksReleaseWhileHeld(t *testing.T) {
 	require.False(t, testutils.ReceiptRetained(0, 1000, 10), "no held receipt retains anything")
 	require.False(t, testutils.ReceiptRetained(3, 0, 0), "a zero reference is never retained")
 
-	for index := uint32(0); index < 3; index++ {
+	for index := range uint32(3) {
 		location := testutils.SettlementEvidence(index, 0)
 		identity := testutils.SettlementEvidence(index, 1)
 		require.True(t, testutils.ReceiptRetained(3, location, identity),

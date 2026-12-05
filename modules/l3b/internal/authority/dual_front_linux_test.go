@@ -1016,7 +1016,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 	}
 	require.False(t, try(7, 6))
 	require.NoError(t, p.CheckSessionFront(0, 1, 2, f))
-	for idx := 0; idx < 2; idx++ {
+	for range 2 {
 		allow, err := p.ApplyPreparedPolicy(0, 1, 2, f, 7, 64, 4, [16]byte{}, [16]byte{})
 		require.NoError(t, err)
 		require.False(t, allow)

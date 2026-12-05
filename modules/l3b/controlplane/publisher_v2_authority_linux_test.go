@@ -47,7 +47,7 @@ func workerManifestBytes(t *testing.T, workers int) []byte {
 	put32(uint32(workers))
 	put32(uint32(workers))
 	put32(0)
-	for worker := 0; worker < workers; worker++ {
+	for worker := range workers {
 		put32(uint32(worker))
 		put16(uint16(worker + 1))
 		put16(0)
@@ -564,7 +564,7 @@ func Test_UpdateRealServerState_NameValidationOrder(t *testing.T) {
 					Key:         &l3bpb.RealKey{DestinationAddress: []byte{10, 0, 0, 1}},
 					Incarnation: binary.BigEndian.AppendUint64(nil, 1),
 				},
-				Enabled: proto.Bool(true),
+				Enabled: new(true),
 			}, "name must be at most 79 bytes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
