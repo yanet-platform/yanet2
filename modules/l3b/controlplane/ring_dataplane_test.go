@@ -26,8 +26,10 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// Test_L3B_RingGoWriterAndCReader requires observed concurrent replacement and
-// accepted packets, rejecting destinations possible only from mixed ring words.
+// Test_L3B_RingGoWriterAndCReader verifies that with a Go writer replacing
+// the ring under the C reader, every packet is forwarded once or dropped and
+// none reaches a real that only mixed ring words select; the run counts only
+// once replacement, drops and accepted packets were observed together.
 func Test_L3B_RingGoWriterAndCReader(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory: uint64(128 * datasize.MB), DPMemory: uint64(64 * datasize.MB),

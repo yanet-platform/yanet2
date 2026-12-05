@@ -45,9 +45,37 @@ type VirtualServiceConfig struct {
 	SourceFilterRules                 []SourceFilterRule
 	RealServers                       []RealServer
 	HashMask, IndexMask, RingCapacity uint32
-	SchedulerFlags, Flags, DSCPFlags  uint32
-	SessionTimeouts                   SessionTimeouts
+	// SchedulerFlags selects the scheduling mode; SchedulerCounter takes
+	// the ring slot from the module link's packet counter.
+	SchedulerFlags uint32
+	// Flags holds the service behavior flags; FixMSS and PureL3.
+	Flags uint32
+	// DSCPFlags holds the outer-header DSCP marking, (dscp << 2) | mode;
+	// zero inherits the inner DSCP.
+	DSCPFlags       uint32
+	SessionTimeouts SessionTimeouts
 }
+
+// FixMSS is the service flag clamping the TCP MSS option of SYN packets.
+const FixMSS = uint32(layout.L3bFlagFixMss)
+
+// PureL3 is the service flag keeping the client's ports out of the session
+// identity: every flow of one source address shares a single pin.
+const PureL3 = uint32(layout.L3bFlagPureL3)
+
+// DSCP marking modes combined with a 6-bit DSCP value into DSCPFlags.
+const (
+	// DSCPMarkNever inherits the inner DSCP into the outer header.
+	DSCPMarkNever = uint32(layout.L3bDscpMarkNever)
+	// DSCPMark marks the outer header only when the DSCP is zero.
+	DSCPMark = uint32(layout.L3bDscpMark)
+	// DSCPMarkAlways marks the outer header unconditionally.
+	DSCPMarkAlways = uint32(layout.L3bDscpMarkAlways)
+)
+
+// SchedulerCounter is the scheduling mode taking the ring slot from the
+// module link's per-worker packet counter instead of the packet hash.
+const SchedulerCounter = uint32(layout.L3bSchedulerCounter)
 
 // Session is an owned observation whose deadline uses the dataplane clock.
 type Session struct {

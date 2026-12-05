@@ -12,7 +12,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// Test_Alloc_PoisonsTailInFreshMapping preserves bounds without inherited shadow.
+// Test_Alloc_PoisonsTailInFreshMapping verifies that a block allocated in a
+// freshly mapped arena is addressable up to its end and poisoned right past
+// it, with no shadow inherited from an earlier mapping.
 func Test_Alloc_PoisonsTailInFreshMapping(t *testing.T) {
 	memory, allocator := newAllocatorRegion(t)
 	nativetest.Unpoison(unsafe.Slice((*byte)(memory.arena()), arenaSize))

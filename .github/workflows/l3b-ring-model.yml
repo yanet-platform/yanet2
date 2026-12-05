@@ -1,0 +1,83 @@
+name: L3B Ring Model
+
+# Checks the GenMC model of the L3B real-ring publication protocol on the
+# fixed ordering and on the variants that must fail.
+#
+# A negative variant passes only with a counterexample: the model checker
+# exits 42 after an assertion violation. A compile error, a timeout or a
+# crash of the tool proves nothing about the ordering.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "modules/l3b/tests/ring/**"
+      - "modules/l3b/dataplane/process.h"
+      - "objects/l3b/api/l3b_virtual_service_object.c"
+      - "objects/l3b/api/l3b_virtual_service_object.h"
+      - "objects/l3b/controlplane/l3bshm/runtime.go"
+      - ".github/workflows/l3b-ring-model.yml"
+  pull_request:
+    # A stacked pull request has a non-main base, so a main-only filter would skip it.
+    branches: ["**"]
+    paths:
+      - "modules/l3b/tests/ring/**"
+      - "modules/l3b/dataplane/process.h"
+      - "objects/l3b/api/l3b_virtual_service_object.c"
+      - "objects/l3b/api/l3b_virtual_service_object.h"
+      - "objects/l3b/controlplane/l3bshm/runtime.go"
+      - ".github/workflows/l3b-ring-model.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  genmc:
+    name: genmc
+    # The image of the model checker is linux/amd64 only.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GENMC_IMAGE: genmc/genmc@sha256:a01682f5a7ec385efc4415f536b0afcafc47523a987af036dae62169c04fa709
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pull the model checker
+        run: docker pull "$GENMC_IMAGE"
+
+      - name: Check the fixed ordering and the variants that must fail
+        run: |
+          set -euo pipefail
+          # One variant per line: its name, the compiler flags that make it
+          # and the exit code the model checker must end with.
+          failed=0
+          # shellcheck disable=SC2086
+          while IFS='|' read -r variant flags expected; do
+            status=0
+            docker run --rm --network none --read-only --tmpfs /tmp:rw,size=256m \
+              -v "$PWD/modules/l3b/tests/ring:/proof:ro" -w /proof "$GENMC_IMAGE" \
+              genmc --ra --disable-mm-detector --disable-estimation --print-error-trace -- $flags real_ring.c \
+              > genmc.log 2>&1 || status=$?
+            echo "== $variant: exit $status, expected $expected"
+            cat genmc.log
+            if [[ $status -ne $expected ]]; then
+              echo "::error::$variant ended with exit $status instead of $expected"
+              failed=1
+            elif [[ $expected -ne 0 ]] && ! grep -q 'Assertion violation' genmc.log; then
+              echo "::error::$variant ended with exit $expected without an assertion violation"
+              failed=1
+            fi
+          done <<'VARIANTS'
+          fixed C||0
+          relaxed entry ops|-DENTRY_STORE=memory_order_relaxed -DENTRY_LOAD=memory_order_relaxed|42
+          weak entry load|-DENTRY_LOAD=memory_order_relaxed|42
+          weak count load|-DCOUNT_LOAD=memory_order_relaxed|42
+          SC stores|-DENTRY_STORE=memory_order_seq_cst -DCOUNT_STORE=memory_order_seq_cst -DSEQUENCE_STORE=memory_order_seq_cst|0
+          SC stores, weak entry load|-DENTRY_STORE=memory_order_seq_cst -DCOUNT_STORE=memory_order_seq_cst -DSEQUENCE_STORE=memory_order_seq_cst -DENTRY_LOAD=memory_order_relaxed|42
+          VARIANTS
+          exit $failed

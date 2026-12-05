@@ -12,8 +12,10 @@ import (
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
 
-// Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion exercises a
-// real second-step refusal, not an injected failure of the whole operation.
+// Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion verifies that
+// with the table linked by a published module, deletion removes the service,
+// answers FailedPrecondition, holds the name and the service state, and a
+// later call completes the table step.
 func Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion(t *testing.T) {
 	backend, owner, dataplane := newTestBackendFixture(t)
 	request := serviceWithRealServer("svc")
@@ -58,10 +60,9 @@ func Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion(t *testing.
 	require.NoError(t, backend.DeleteService("svc"))
 }
 
-// Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion pins the
-// deletion-window guard on the table itself: the backend's AlreadyExists
-// check hides this path today, but the shared-memory operations must not
-// hand out a second table while the previous deletion is midway.
+// Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion verifies that
+// the shared-memory operations refuse a second table under a name whose
+// earlier deletion is midway, and admit it once that deletion completes.
 func Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion(t *testing.T) {
 	_, owner, dataplane := newTestBackendFixture(t)
 	ops := controlplane.NewSharedMemoryOps(owner.Agent, cpconfig.WithDelivery(dataplane.Deliver))

@@ -47,6 +47,11 @@ Negative variants must produce a counterexample, not a compile or
 runtime error. Without the negative variants a passing result proves
 nothing.
 
+The `.github/workflows/l3b-ring-model.yml` workflow runs the same six
+variants on every change to the model, to a writer or to the reader. A
+variant passes when the model checker exits with the expected code, and
+a negative variant must also report an assertion violation.
+
 ## Scope
 
 The model uses one writer thread, one reader thread, three mutations

@@ -6,14 +6,17 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/cpobject"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -98,22 +101,24 @@ type SharedMemoryOps interface {
 
 type retainedHandle struct {
 	handle  freeable
-	readers int
+	readers atomic.Int64
 }
 
 // Free leaves still-referenced allocations available for a later retry.
-func (m *retainedHandle) Free() error { return m.handle.Free() }
-
-// HasReaders gates destruction while a reader can still reach the allocation.
-func (m *retainedHandle) HasReaders() bool { return m.readers != 0 }
+//
+// A reader admitted before retirement keeps the allocation alive.
+func (m *retainedHandle) Free() error {
+	if m.readers.Load() != 0 {
+		return cerrors.ErrStillReferenced
+	}
+	return m.handle.Free()
+}
 
 // Admit keeps the allocation alive for a reader admitted under the view lock.
-func (m *retainedHandle) Admit() { m.readers++ }
+func (m *retainedHandle) Admit() { m.readers.Add(1) }
 
-// Release ends a reader's lease under the view lock without freeing memory.
-func (m *retainedHandle) Release() {
-	m.readers--
-}
+// Release ends a reader's lease without freeing memory.
+func (m *retainedHandle) Release() { m.readers.Add(-1) }
 
 // VirtualService requires a handle wrapping a service allocation.
 func (m *retainedHandle) VirtualService() VirtualServiceHandle {
@@ -300,7 +305,7 @@ type backend struct {
 	// Retired handles wait for both Go readers and C generations to drain.
 	//
 	// Later mutations retry reclamation; reader completion never frees memory.
-	deferred []*retainedHandle
+	objects cpobject.Objects
 }
 
 // NewBackend operates on real shared memory through the supplied agent.
@@ -327,50 +332,17 @@ func NewBackendWithSharedMemory(operations SharedMemoryOps) *backend {
 //
 // The caller holds the writer lock, and no reader lock spans a free.
 func (m *backend) reclaimDeferred() {
-	m.mu.Lock()
-	ready := make([]*retainedHandle, 0, len(m.deferred))
-	kept := m.deferred[:0]
-	for _, handle := range m.deferred {
-		if !handle.HasReaders() {
-			ready = append(ready, handle)
-		} else {
-			kept = append(kept, handle)
-		}
-	}
-	clear(m.deferred[len(kept):])
-	m.deferred = kept
-	m.mu.Unlock()
-
-	for _, handle := range ready {
-		if isStillReferenced(handle.Free()) {
-			m.mu.Lock()
-			m.deferred = append(m.deferred, handle)
-			m.mu.Unlock()
-		}
-	}
+	m.objects.Reclaim()
 }
 
-func isStillReferenced(err error) bool {
-	return errors.Is(err, cpconfig.ErrStillReferenced)
-}
-
-// deferOrFree retires a handle and attempts serialized reclamation.
+// deferOrFree releases a handle no reader can reach, or parks its refusal.
 //
 // The caller holds the writer lock.
 func (m *backend) deferOrFree(handle freeable) {
-	m.retire(&retainedHandle{handle: handle})
-	m.reclaimDeferred()
-}
-
-func (m *backend) retire(handle *retainedHandle) {
-	m.mu.Lock()
-	m.deferred = append(m.deferred, handle)
-	m.mu.Unlock()
+	m.objects.ParkOrFree(&retainedHandle{handle: handle})
 }
 
 func (m *backend) releaseSessionRead(service, table *retainedHandle) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	service.Release()
 	table.Release()
 }
@@ -463,8 +435,7 @@ func (m *backend) UpdateService(service *l3bpb.VirtualService) error {
 	oldObject := existing.Replace(&retainedHandle{handle: object}, config, weights, enabled)
 	m.snapshots[name] = existing.Snapshot()
 	m.mu.Unlock()
-	m.retire(oldObject)
-	m.reclaimDeferred()
+	m.deferOrFree(oldObject)
 	return nil
 }
 
@@ -533,9 +504,8 @@ func (m *backend) DeleteService(name string) error {
 	delete(m.snapshots, name)
 	m.mu.Unlock()
 	object, table := existing.Handles()
-	m.retire(object)
-	m.retire(table)
-	m.reclaimDeferred()
+	m.deferOrFree(object)
+	m.deferOrFree(table)
 	return nil
 }
 
