@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/bundle"
-	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
@@ -19,14 +20,15 @@ import (
 )
 
 // Test_NewBundle_ReleasedOnLaterFailure verifies that a later constructor
-// failure closes an earlier real module service and releases its mapping.
+// failure releases the mappings of both previously constructed modules.
 func Test_NewBundle_ReleasedOnLaterFailure(t *testing.T) {
+	storage := nativetest.NewAgentStorage(t, true)
 	decapConfig := decap.DefaultConfig()
 	decapConfig.InstanceID = xcfg.NewRequired(uint32(0))
-	decapConfig.MemoryPath = xcfg.MustNonEmptyString(ffitest.NewStorage(t, ffitest.StorageTypes{}))
+	decapConfig.MemoryPath = xcfg.MustNonEmptyString(storage.Path)
+	decapConfig.MemoryRequirements = xcfg.MustNonZero(datasize.MB)
 	dscpConfig := dscp.DefaultConfig()
-	dscpConfig.InstanceID = xcfg.NewRequired(uint32(0))
-	dscpConfig.MemoryPath = decapConfig.MemoryPath
+	dscpConfig.AttachConfig = decapConfig.AttachConfig
 	blackholeConfig := blackhole.DefaultConfig()
 	blackholeConfig.InstanceID = xcfg.NewRequired(uint32(0))
 	blackholeConfig.MemoryPath = xcfg.MustNonEmptyString(filepath.Join(t.TempDir(), "missing"))
@@ -39,18 +41,23 @@ func Test_NewBundle_ReleasedOnLaterFailure(t *testing.T) {
 	require.Nil(t, result)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.ErrorContains(t, err, "blackhole module")
+
+	mapping, err := zone.Attach(storage.Path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mapping.Close()) })
+	var names []string
+	for _, agent := range mapping.Instances[0].Agents() {
+		names = append(names, agent.Name)
+	}
+	require.ElementsMatch(t, []string{"decap", "dscp"}, names)
 }
 
 // Test_NewBundle_L3BHonorsReadyDeadline verifies that a later unready instance
 // stops bundle startup at the caller's deadline even if L3B's instance is ready.
 func Test_NewBundle_L3BHonorsReadyDeadline(t *testing.T) {
-	ready := uint32(1)
 	config := l3b.DefaultConfig()
 	config.InstanceID = xcfg.NewRequired(uint32(0))
-	config.MemoryPath = xcfg.MustNonEmptyString(ffitest.NewStorage(t, ffitest.StorageTypes{
-		InstanceCount:      2,
-		ReadyInstanceCount: &ready,
-	}))
+	config.MemoryPath = xcfg.MustNonEmptyString(nativetest.NewAgentStorage(t, true, false).Path)
 	deadline := time.Now().Add(100 * time.Millisecond)
 	done := make(chan error, 1)
 	go func() {

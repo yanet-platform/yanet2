@@ -261,11 +261,11 @@ func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 	require.True(t, test.Failed())
 }
 
-// Test_Dataplane_AllocatorMappingRejectsInvalidReads verifies that both a
-// delivery fault and a round fault reach the helper through the selected
-// alias's sanitizer marks. A delivery fault reads past a block tail and always
-// reports a use-after-poison; a round fault reads retired memory, which reports
-// a use-after-poison or a SEGV.
+// Test_Dataplane_AllocatorMappingRejectsInvalidReads verifies that the helper
+// fails on an overread during delivery and on a round using retired memory.
+//
+// The delivery report proves the helper received the alias's sanitizer marks.
+// The round can instead reach a rewritten pointer and report a SEGV.
 func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
 	for _, tc := range []struct {
 		Name    string
