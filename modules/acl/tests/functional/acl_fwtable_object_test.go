@@ -160,7 +160,7 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")
@@ -225,7 +225,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")
@@ -291,7 +291,7 @@ func TestACL_FWTableObjectFallbackWithoutNames(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")
@@ -330,7 +330,7 @@ func TestACL_FWTableObjectUnknownNameRejected(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "no-such-map", "",
 	)
 	require.NoError(t, err, "construction only declares the link and must succeed")
-	t.Cleanup(func() { _ = handle.Free() })
+	t.Cleanup(func() { require.NoError(t, handle.Free()) })
 
 	err = backend.UpdateModule(handle)
 	require.Error(t, err, "publishing a config that links an unknown object must fail")
@@ -356,7 +356,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "obj6",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")
@@ -369,9 +369,9 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "", "",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = unlinked.Free() })
+	h.RetainConfig(unlinked.Free)
 	require.NoError(t, backend.UpdateModule(unlinked))
-	handle.Free()
+	require.NoError(t, handle.Free())
 
 	require.NoError(t, cpconfig.DeleteObject(agent.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver))
 }
@@ -401,7 +401,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 		"acl0", []aclshm.ACLRule{checkStateDeny4Rule()}, "obj4", "",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")

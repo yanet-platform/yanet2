@@ -55,7 +55,7 @@ func (m CounterReader) ModuleCounters(tb testing.TB, path zone.ModulePosition, n
 //
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
 func (m CounterReader) RequireModuleCounter(
-	t *testing.T,
+	t testing.TB,
 	path zone.ModulePosition,
 	counterName string,
 	wantPackets, wantBytes uint64,
@@ -101,7 +101,7 @@ func (m CounterReader) RuleCounters(
 //
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
 func (m CounterReader) RequireRuleCounter(
-	t *testing.T,
+	t testing.TB,
 	path zone.ModulePosition,
 	counterName string,
 	wantPackets, wantBytes uint64,
@@ -113,7 +113,7 @@ func (m CounterReader) RequireRuleCounter(
 	requirePacketCounter(t, counters, counterName, wantPackets, wantBytes)
 }
 
-func requirePacketCounter(t *testing.T, counters []zone.Counter, name string, packets, bytes uint64) {
+func requirePacketCounter(t testing.TB, counters []zone.Counter, name string, packets, bytes uint64) {
 	t.Helper()
 	values, ok := ValueCounters(counters)[name]
 	require.True(t, ok, "counter %q not found", name)

@@ -91,7 +91,11 @@ func applyRules(
 
 	handle, err := backend.Update(name, forward.RuleSet{Compiled: rules})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	t.Cleanup(func() {
+		if err := handle.Free(); !errors.Is(err, cpconfig.ErrStillReferenced) {
+			require.NoError(t, err)
+		}
+	})
 	return handle
 }
 

@@ -1161,7 +1161,7 @@ func setupNAT64ACLHarness(t *testing.T, rules []aclshm.ACLRule) *nativetest.Data
 	backend := acl.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 	handle, err := backend.NewModule("acl-test", rules, "", "")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	harness.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 	wireNAT64Pipeline(t, harness, agent, "nat64-test", cpconfig.ChainModuleConfig{Type: "acl", Name: "acl-test"})
 	return harness

@@ -44,7 +44,7 @@ func publishFWStateMap(
 
 	fwMap, err := fwstatemapshm.NewMap(agent, name, kind, config)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = fwMap.Free() })
+	h.RetainConfig(fwMap.Free)
 	require.NoError(t, cpconfig.UpdateObjects(agent.Instance, []*layout.CpObject{fwMap.Object()}, cpconfig.WithDelivery(h.Deliver)))
 	return fwMap
 }
@@ -177,7 +177,7 @@ func Test_ACL_UpdateRules_StashesSyncRecord(t *testing.T) {
 		"sync-emit", createStateRules(), map4.Name(), map6.Name(),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 
 	require.NoError(t, backend.UpdateModule(handle))
 	wireACLPipeline(t, h, agent, "port0", "sync-emit")
@@ -211,7 +211,7 @@ func Test_ACL_UpdateRules_WithoutStateMapWritesNothing(t *testing.T) {
 		"sync-without-state", createStateRules(), "", "",
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 	wireACLPipeline(t, h, agent, "port0", "sync-without-state")
 
@@ -251,7 +251,7 @@ func Test_ACL_UpdateRules_FullStashCountsOverflow(t *testing.T) {
 				"sync-overflow", createStateRules(), map4.Name(), map6.Name(),
 			)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = handle.Free() })
+			h.RetainConfig(handle.Free)
 			require.NoError(t, backend.UpdateModule(handle))
 			wireACLPipeline(t, h, agent, "port0", "sync-overflow")
 
@@ -291,7 +291,7 @@ func Test_ACL_Fragment_IPv6NonInitialSkipsStateCreation(t *testing.T) {
 		"fragment-state6", createStateRules(), map4.Name(), map6.Name(),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 	wireACLPipeline(t, h, agent, "port0", "fragment-state6")
 
@@ -345,7 +345,7 @@ func Test_ACL_Fragment_ShortNonInitialSkipsStateCreation(t *testing.T) {
 		"fragment-state", []aclshm.ACLRule{rule}, map4.Name(), map6.Name(),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	h.RetainConfig(handle.Free)
 
 	require.NoError(t, backend.UpdateModule(handle))
 	wireACLPipeline(t, h, agent, "port0", "fragment-state")
@@ -446,7 +446,7 @@ func Test_ACL_FWState_StashedEventEmitsConfiguredDestinations(t *testing.T) {
 				"sync-acl", []aclshm.ACLRule{rule}, map4.Name(), map6.Name(),
 			)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = aclConfig.Free() })
+			h.RetainConfig(aclConfig.Free)
 			require.NoError(t, backend.UpdateModule(aclConfig))
 			wireACLFWStateSyncPipeline(t, h, agent, "sync-acl", "sync-fwstate")
 			require.NoError(t, h.SetTime(time.Unix(1, 0)))
@@ -532,7 +532,7 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 		"chain-acl", createStateRules(), map4.Name(), map6.Name(),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = aclConfig.Free() })
+	h.RetainConfig(aclConfig.Free)
 	require.NoError(t, backend.UpdateModule(aclConfig))
 	wireACLForwardFWStatePipeline(t, h, agent, "chain-acl", "fwstate-up", "fwstate-down")
 	require.NoError(t, h.SetTime(time.Unix(1, 0)))
@@ -616,7 +616,7 @@ func Test_ACL_FWState_SecondWorkerUsesItsOwnSlotAndCursor(t *testing.T) {
 
 	aclConfig, err := backend.NewModule("sync-acl", createStateRules(), map4.Name(), "")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = aclConfig.Free() })
+	h.RetainConfig(aclConfig.Free)
 	require.NoError(t, backend.UpdateModule(aclConfig))
 	wireACLFWStateSyncPipeline(t, h, agent, "sync-acl", "sync-fwstate")
 	require.NoError(t, h.SetTime(time.Unix(1, 0)))
@@ -670,7 +670,7 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 
 	aclConfig, err := backend.NewModule("shared-acl", createStateRules(), map4.Name(), map6.Name())
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = aclConfig.Free() })
+	h.RetainConfig(aclConfig.Free)
 	require.NoError(t, backend.UpdateModule(aclConfig))
 
 	sinkRules := []forwardshm.ForwardRule{

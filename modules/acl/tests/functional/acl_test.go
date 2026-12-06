@@ -3,6 +3,7 @@ package acl_test
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -124,7 +125,11 @@ func applyACLRules(
 
 	handle, err := backend.NewModule(name, rules, "", "")
 	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = handle.Free() })
+	tb.Cleanup(func() {
+		if err := handle.Free(); !errors.Is(err, cpconfig.ErrStillReferenced) {
+			require.NoError(tb, err)
+		}
+	})
 
 	require.NoError(tb, backend.UpdateModule(handle))
 	return handle
@@ -169,7 +174,7 @@ func wireACLPipeline(
 	})
 }
 
-// aclCounterPath returns the CounterPath for an ACL module in the test topology.
+// aclCounterPath locates an ACL module in the test topology.
 func aclCounterPath(device, configName string) zone.ModulePosition {
 	return zone.ModulePosition{
 		Device:     device,

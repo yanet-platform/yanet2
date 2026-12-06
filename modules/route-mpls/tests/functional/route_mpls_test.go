@@ -498,7 +498,7 @@ func deployChain(
 
 	handle, err := updateModule(t, harness, agent, rules)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	harness.RetainConfig(handle.Free)
 
 	sinkName := mplsConfigName + "-sink"
 	forwardtest.PublishSink(t, harness, agent, sinkName, sinkRules)

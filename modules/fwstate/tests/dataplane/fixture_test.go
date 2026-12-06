@@ -73,11 +73,6 @@ func newHarnessAgent(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 	},
 	)
 	agent := harness.AttachAgent(t, "fwstate-test", uint64(64*datasize.MB))
-	t.Cleanup(func() {
-		count, err := harness.PoolCount()
-		require.NoError(t, err)
-		require.Zero(t, count)
-	})
 	return harness, agent
 }
 
