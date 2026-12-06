@@ -186,6 +186,7 @@ func udpFrame(t *testing.T) []byte {
 	return udpFrameWithTTL(t, 64)
 }
 
+// udpFrameWithTTL builds a UDP frame with a chosen IPv4 hop budget.
 func udpFrameWithTTL(t *testing.T, ttl uint8) []byte {
 	t.Helper()
 	ip := &layers.IPv4{
@@ -281,7 +282,7 @@ func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) 
 		Devices: []string{"port0", "port1"}, Modules: []string{"route"},
 		DeviceTypes: []string{"plain"}, ObjectTypes: []string{"route_fib"},
 	})
-	owner := dataplane.AttachAgent("bench-test", uint64(8*datasize.MB))
+	owner := dataplane.AttachAgent(t, "bench-test", uint64(8*datasize.MB))
 	table, err := routeshm.NewFIB(owner, "route0", nil, slices.Values([]routeshm.Entry{}))
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{table}, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -290,7 +291,7 @@ func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) 
 	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
 		Name: "lookup", Modules: []cpconfig.ChainModuleConfig{{Type: "route", Name: "route0"}},
 	})
-	nativetest.UpdatePlainDevices(t, owner, dataplane.Deliver, cpconfig.DeviceConfig{
+	dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
 		Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
 	})
 	short, expired := udpFrameWithTTL(t, 2), udpFrameWithTTL(t, 1)
@@ -300,14 +301,14 @@ func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) 
 	require.NoError(t, err)
 	require.Positive(t, elapsed)
 	path := zone.ModulePosition{Device: "port1", Pipeline: "input", Function: "lookup", Chain: "lookup", ModuleType: "route", ModuleName: "route0"}
-	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_no_route_v4", 3, 3*uint64(len(short)))
+	dataplane.RequireModuleCounter(t, path, "route_drop_no_route_v4", 3, 3*uint64(len(short)))
 	config.ResetPayload = false
 	_, err = dataplane.MeasureRounds(3, frames, config)
 	require.NoError(t, err)
-	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_no_route_v4", 4, 4*uint64(len(short)))
-	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_ttl_expired_v4", 2, 2*uint64(len(short)))
+	dataplane.RequireModuleCounter(t, path, "route_drop_no_route_v4", 4, 4*uint64(len(short)))
+	dataplane.RequireModuleCounter(t, path, "route_drop_ttl_expired_v4", 2, 2*uint64(len(short)))
 	path.Device = "port0"
-	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_ttl_expired_v4", 6, 6*uint64(len(expired)))
+	dataplane.RequireModuleCounter(t, path, "route_drop_ttl_expired_v4", 6, 6*uint64(len(expired)))
 }
 
 // Test_Dataplane_SegmentedRound_ExactTailroom verifies that a non-default
@@ -362,7 +363,8 @@ func Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateDevices(
 		dataplane.Instance(), []*layout.CpDevice{device}, cpconfig.WithDelivery(dataplane.Deliver),
 	))
-	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	published, err := dataplane.Instance().PublishedGeneration()
+	require.NoError(t, err)
 	frame := udpFrame(t)
 	headLength := 14 + 20 + 8
 	head := frame[:headLength]
@@ -517,11 +519,12 @@ func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
 func Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime(t *testing.T) {
 	dataplane, owner := newDataplane(t)
 	publishPipeline(t, dataplane, nil, owner)
-	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	published, err := dataplane.Instance().PublishedGeneration()
+	require.NoError(t, err)
 	now := time.Unix(1_700_000_000, 5)
 
 	require.NoError(t, dataplane.SetTime(now))
-	_, err := dataplane.Round(1, 0)
+	_, err = dataplane.Round(1, 0)
 
 	require.NoError(t, err)
 	workers, err := dataplane.Instance().Workers()
@@ -672,6 +675,19 @@ func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {
 	require.Equal(t, 3, test.HelperFailure(t).State.ExitCode())
 }
 
+// Test_Dataplane_PoolCount_RefusalLeavesHelperUsable verifies that a subtest
+// receives a refused query as an error and its parent can still query the pool.
+func Test_Dataplane_PoolCount_RefusalLeavesHelperUsable(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultError})
+	t.Run("refused sample", func(t *testing.T) {
+		_, err := dataplane.PoolCount()
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+	})
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
 // Test_Dataplane_Close_LeakedMbufFailsTest verifies that an mbuf the
 // dataplane still holds at quit fails the test.
 func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
@@ -681,7 +697,8 @@ func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
 		result, err := dataplane.Round(0, 0)
 		require.NoError(t, err)
 		outstanding = result.OutstandingMbufs
-		poolCount = dataplane.PoolCount()
+		poolCount, err = dataplane.PoolCount()
+		require.NoError(t, err)
 	})
 
 	require.Equal(t, uint64(1), outstanding)

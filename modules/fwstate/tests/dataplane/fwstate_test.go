@@ -190,10 +190,11 @@ func Test_FWStateModule_UnconfiguredSync_AppliesLocalEventWithoutEmission(t *tes
 	limitPool(cpModule.Worker(0), 0)
 	defer unlimitPool(cpModule.Worker(0))
 
-	outstanding := poolOutstanding(cpModule.Worker(0))
+	outstanding, err := cpModule.Fixture.Harness.PoolCount()
+	require.NoError(t, err)
 	result := xerror.Unwrap(fwstateHandleLocalEvents(cpModule, pkt))
 
-	require.Equal(t, outstanding, poolOutstanding(cpModule.Worker(0)),
+	require.Equal(t, outstanding, result.OutstandingMbufs,
 		"no endpoint means no mbuf is allocated",
 	)
 	require.Empty(t, result.Output, "no endpoint means no emission")
@@ -957,14 +958,15 @@ func Test_FWState_StashEmission_AllocationFailureKeepsState(t *testing.T) {
 	nextRound(worker)
 	require.Equal(t, 2, stashEvents(cpModule, worker, v6Event(9300), v6Event(9301)))
 
-	outstanding := poolOutstanding(worker)
+	outstanding, err := worker.Fixture.Harness.PoolCount()
+	require.NoError(t, err)
 	limitPool(worker, 0)
 	t.Cleanup(func() { unlimitPool(worker) })
 	result := runConfig(cpModule, worker, false)
 
 	require.Empty(t, result.Output)
 	require.Empty(t, result.Drop)
-	require.Equal(t, outstanding, poolOutstanding(worker), "a failed batch must not hold an mbuf")
+	require.Equal(t, outstanding, result.OutstandingMbufs, "a failed batch must not hold an mbuf")
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, true, 0, 0))
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, true, 0, 1))
 	require.Equal(t, uint64(2), moduleCounter(cpModule, "fwstate_sync_v6_inserted"))
@@ -988,7 +990,8 @@ func Test_FWState_StashEmission_CloneFailureKeepsMulticastCopy(t *testing.T) {
 	events := []localEvent{v6Event(9400), v4Event(9401)}
 	require.Equal(t, 2, stashEvents(cpModule, worker, events...))
 
-	outstanding := poolOutstanding(worker)
+	outstanding, err := worker.Fixture.Harness.PoolCount()
+	require.NoError(t, err)
 	limitPool(worker, 1)
 	t.Cleanup(func() { unlimitPool(worker) })
 	result := runConfig(cpModule, worker, false)
@@ -999,7 +1002,7 @@ func Test_FWState_StashEmission_CloneFailureKeepsMulticastCopy(t *testing.T) {
 	require.Equal(t, uint16(9999), port)
 	require.Equal(t, append(append([]byte(nil), events[1].frame...), events[0].frame...), payload)
 	require.Equal(t, outstanding+1, result.HeldMbufs, "only the emitted packet holds an mbuf")
-	require.Equal(t, outstanding, poolOutstanding(worker), "disposing the result returns the emitted mbuf")
+	require.Equal(t, outstanding, result.OutstandingMbufs, "disposing the result returns the emitted mbuf")
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, true, 0, 0))
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, false, 0, 0))
 	require.Equal(t, uint64(1), moduleCounter(cpModule, "fwstate_sync_v6_inserted"))
@@ -1099,7 +1102,6 @@ func Test_FWState_StashEmission_RepeatedBatchingReturnsPoolObjects(t *testing.T)
 			require.Equal(t, uint16(2), result.OutputFlags[idx])
 		}
 		require.Equal(t, expected, actual)
-		require.Zero(t, poolOutstanding(worker))
 	}
 	require.Equal(t, uint64(18000), moduleCounter(config, "fwstate_sync_v6_inserted"))
 	require.Equal(t, uint64(1200), moduleCounter(config, "fwstate_internal_forwarded"))

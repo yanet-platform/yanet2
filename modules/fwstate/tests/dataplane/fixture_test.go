@@ -72,8 +72,12 @@ func newHarnessAgent(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	},
 	)
-	agent := harness.AttachAgent("fwstate-test", uint64(64*datasize.MB))
-	t.Cleanup(func() { require.Zero(t, harness.PoolCount()) })
+	agent := harness.AttachAgent(t, "fwstate-test", uint64(64*datasize.MB))
+	t.Cleanup(func() {
+		count, err := harness.PoolCount()
+		require.NoError(t, err)
+		require.Zero(t, count)
+	})
 	return harness, agent
 }
 
@@ -153,7 +157,7 @@ func (m *fwstateFixture) Publish() {
 			devices[idx].Output = []cpconfig.DevicePipelineConfig{{Name: "empty-out", Weight: 1}}
 		}
 	}
-	nativetest.UpdatePlainDevices(m.Testing, m.Agent, m.Harness.Deliver, devices...)
+	m.Harness.UpdatePlainDevices(m.Testing, m.Agent, devices...)
 }
 
 // Worker identifies an actual worker owned by this fixture.
@@ -314,8 +318,8 @@ func fwstateSiblingModuleConfig(first *testConfig, name string) *testConfig {
 func moduleCounter(config *testConfig, name string) uint64 {
 	var total uint64
 	for _, device := range config.Devices {
-		counters := nativetest.ModuleCounters(
-			config.Fixture.Testing, config.Fixture.Harness.Instance(),
+		counters := config.Fixture.Harness.ModuleCounters(
+			config.Fixture.Testing,
 			zone.ModulePosition{
 				Device:     fmt.Sprintf("port%d", device),
 				Pipeline:   config.Name,
@@ -403,9 +407,6 @@ func stashSlotAddr(config *testConfig, isIPv6 bool, worker uint16) uintptr {
 func stashRecordsAddr(config *testConfig, isIPv6 bool, worker uint16) uintptr {
 	return xerror.Unwrap(familyMap(config, isIPv6).StashLayout(worker)).RecordsAddress
 }
-
-// poolOutstanding reports real allocations still owned outside the pool.
-func poolOutstanding(worker workerRef) uint64 { return worker.Fixture.Harness.PoolCount() }
 
 // limitPool bounds the number of simultaneous allocations from the pool.
 func limitPool(worker workerRef, extra uint32) {

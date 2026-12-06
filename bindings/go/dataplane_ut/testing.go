@@ -71,13 +71,13 @@ type CounterPath = zone.ModulePosition
 // Counters reads a native counter snapshot and releases its generation before returning.
 func (m *Harness) Counters(tb testing.TB, tags []zone.CounterTag, query []string) []zone.Counter {
 	tb.Helper()
-	return nativetest.Counters(tb, m.NativeInstance(tb), tags, query)
+	return nativetest.NewCounterReader(m.NativeInstance(tb)).Counters(tb, tags, query)
 }
 
 // ModuleCounters reads a module position's native counters, selecting names exactly.
 func (m *Harness) ModuleCounters(tb testing.TB, path CounterPath, names []string) []zone.Counter {
 	tb.Helper()
-	return nativetest.ModuleCounters(tb, m.NativeInstance(tb), path, names)
+	return nativetest.NewCounterReader(m.NativeInstance(tb)).ModuleCounters(tb, path, names)
 }
 
 // RequireModuleCounter asserts that the named per-module counter at the
@@ -92,7 +92,7 @@ func RequireModuleCounter(
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
-	nativetest.RequireModuleCounter(t, h.NativeInstance(t), path, counterName, wantPackets, wantBytes)
+	nativetest.NewCounterReader(h.NativeInstance(t)).RequireModuleCounter(t, path, counterName, wantPackets, wantBytes)
 }
 
 // RuleCounters returns the per-rule counters at the given module position,
@@ -105,7 +105,7 @@ func RuleCounters(
 	names []string,
 ) []zone.Counter {
 	tb.Helper()
-	return nativetest.RuleCounters(tb, h.NativeInstance(tb), path, names)
+	return nativetest.NewCounterReader(h.NativeInstance(tb)).RuleCounters(tb, path, names)
 }
 
 // RequireRuleCounter asserts that the named per-rule counter at the given
@@ -120,7 +120,7 @@ func RequireRuleCounter(
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
-	nativetest.RequireRuleCounter(t, h.NativeInstance(t), path, counterName, wantPackets, wantBytes)
+	nativetest.NewCounterReader(h.NativeInstance(t)).RequireRuleCounter(t, path, counterName, wantPackets, wantBytes)
 }
 
 // SingleValueCounters flattens a native counter slice into a map of

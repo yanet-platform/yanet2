@@ -219,16 +219,16 @@ func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *nativetest.Datapla
 // mbuf behind.
 func runNAT64Segments(t *testing.T, harness *nativetest.Dataplane, tailroom uint16, segments ...[]byte) *nativetest.RoundResult {
 	t.Helper()
-	outstanding := harness.PoolCount()
+	outstanding, err := harness.PoolCount()
+	require.NoError(t, err)
 	var result *nativetest.RoundResult
-	var err error
 	if tailroom > 0 {
 		result, err = harness.SegmentedRoundWithTailroom(0, 0, []uint16{tailroom}, segments)
 	} else {
 		result, err = harness.SegmentedRound(0, 0, segments)
 	}
 	require.NoError(t, err)
-	require.Equal(t, outstanding, harness.PoolCount())
+	require.Equal(t, outstanding, result.OutstandingMbufs)
 	return result
 }
 

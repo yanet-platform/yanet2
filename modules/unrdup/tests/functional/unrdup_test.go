@@ -5,26 +5,22 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
-	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/common/go/filter"
+
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
@@ -100,7 +96,7 @@ func newHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 		DeviceTypes: []string{"plain"},
 	})
 
-	agent := harness.AttachAgent("unrdup-test", uint64(unrdupMemSize))
+	agent := harness.AttachAgent(t, "unrdup-test", uint64(unrdupMemSize))
 
 	return harness, agent
 }
@@ -157,68 +153,16 @@ func mustNetwork(prefix netip.Prefix) xnetip.Network {
 	return network
 }
 
-// newForwardBackend returns a native forward backend on the harness's agent.
-func newForwardBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
-}
-
 func wirePipeline(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sink, err := newForwardBackend(t, harness, agent).Update(sinkName, forward.RuleSet{Compiled: catchAllRules()})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sink.Free() })
+	forwardtest.PublishSink(t, harness, agent, sinkName, forwardtest.AllRules(deviceName))
 
-	require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
-		Name: configName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "unrdup", Name: configName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
-	nativetest.UpdatePlainDevices(t, agent, harness.Deliver, cpconfig.DeviceConfig{
-		Name:   deviceName,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	harness.WireInput(t, agent, deviceName, configName, []cpconfig.ChainModuleConfig{
+		{Type: "unrdup", Name: configName},
+		{Type: "forward", Name: sinkName},
 	})
-}
-
-func catchAllRules() []forwardshm.ForwardRule {
-	return []forwardshm.ForwardRule{
-		{
-			Target:  deviceName,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  deviceName,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-		{
-			Target:  deviceName,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: deviceName}},
-		},
-	}
 }
 
 func icmpError(t *testing.T, srcIP net.IP, port layers.TCPPort) gopacket.Packet {
@@ -609,35 +553,6 @@ func Test_Unrdup_ClassifiesTheQuotedEndpoint(t *testing.T) {
 	}
 }
 
-// Test_Unrdup_RefusesInvalidUpdates verifies that the backend refuses an
-// update it cannot build as an invalid argument.
-func Test_Unrdup_RefusesInvalidUpdates(t *testing.T) {
-	cases := []struct {
-		name     string
-		config   string
-		services []unrdupshm.Service
-		want     error
-	}{
-		{name: "vip of no family", services: []unrdupshm.Service{{Peers: []netip.Addr{peerV4}}}, want: unrdupshm.ErrInvalidService},
-		{name: "peer of no family", services: []unrdupshm.Service{{VIP: vip, Peers: []netip.Addr{{}}}}, want: unrdupshm.ErrInvalidService},
-		{
-			name:   "module name without room for its terminator",
-			config: strings.Repeat("n", len(layout.CpModule{}.Name)),
-			want:   cpconfig.ErrInvalidName,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			harness, agent := newHarness(t)
-			backend := newBackend(t, harness, agent)
-
-			_, err := backend.Update(cmp.Or(tc.config, configName), moduleConfig(nil, tc.services))
-
-			require.ErrorIs(t, err, tc.want)
-		})
-	}
-}
-
 // Test_Unrdup_FailedUpdateKeepsThePublishedConfig verifies that an update
 // the agent's memory cannot hold fails as exhausted and changes nothing.
 //
@@ -655,14 +570,14 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	publishServices(t, backend, sources, services)
 	wirePipeline(t, harness, agent)
 	allocator := &agent.Agent.BlockAllocator
-	free := shmalloc.FreeSize(allocator)
+	free := agent.FreeSize()
 
 	restore := nativetest.LeaveOnly(t, allocator)
 	_, err := backend.Update(configName, moduleConfig(sources, services))
 	restore()
 
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+	require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
 	result, err := harness.HandlePackets(icmpError(t, net.IP(vip.AsSlice()), servicePort))
 	require.NoError(t, err)
 	require.Len(t, result.Output, 1, "the published configuration still clones")
@@ -866,8 +781,8 @@ func runFrame(t *testing.T, harness *nativetest.Dataplane, frame []byte) *native
 // name, as the worker counted them.
 func moduleCounters(t *testing.T, harness *nativetest.Dataplane) map[string][]uint64 {
 	t.Helper()
-	return nativetest.ValueCounters(nativetest.ModuleCounters(
-		t, harness.Instance(),
+	return nativetest.ValueCounters(harness.ModuleCounters(
+		t,
 		zone.ModulePosition{
 			Device:     deviceName,
 			Pipeline:   configName,

@@ -14,11 +14,25 @@ import (
 )
 
 // AttachAgent reserves the named agent's arena in the shared instance.
-func (m *Dataplane) AttachAgent(name string, memoryLimit uint64) *agent.Agent {
-	m.t.Helper()
+func (m *Dataplane) AttachAgent(t testing.TB, name string, memoryLimit uint64) *agent.Agent {
+	t.Helper()
 	owner, err := agent.Attach(m.Instance(), name, memoryLimit)
-	require.NoError(m.t, err)
+	require.NoError(t, err)
 	return owner
+}
+
+// RetainConfig keeps a config handle until the test owning the mapping ends,
+// even when a subtest publishes it. Superseded configs are freed; live ones
+// remain in the arena until unmap. An abandoned mapping keeps its configs.
+func (m *Dataplane) RetainConfig(free func() error) {
+	m.atCleanup(func(t testing.TB) {
+		if m.abandoned.Load() {
+			return
+		}
+		if err := free(); err != nil && !errors.Is(err, cpconfig.ErrStillReferenced) {
+			t.Errorf("release dataplane configuration: %v", err)
+		}
+	})
 }
 
 // UpdateFunction publishes the chains and delivers their generation to the workers.
@@ -29,6 +43,41 @@ func (m *Dataplane) UpdateFunction(config cpconfig.FunctionConfig) error {
 // UpdatePipeline publishes the function sequence and delivers its generation.
 func (m *Dataplane) UpdatePipeline(config cpconfig.PipelineConfig) error {
 	return cpconfig.UpdatePipelines(m.Instance(), []cpconfig.PipelineConfig{config}, cpconfig.WithDelivery(m.Deliver))
+}
+
+// WireChain publishes a single-chain function and its input pipeline.
+func (m *Dataplane) WireChain(t testing.TB, pipeline, function string, modules []cpconfig.ChainModuleConfig) {
+	t.Helper()
+	require.NoError(t, m.UpdateFunction(cpconfig.FunctionConfig{
+		Name: function,
+		Chains: []cpconfig.FunctionChainConfig{{
+			Chain:  cpconfig.ChainConfig{Name: function + "_chain", Modules: modules},
+			Weight: 1,
+		}},
+	}))
+	require.NoError(t, m.UpdatePipeline(cpconfig.PipelineConfig{Name: pipeline, Functions: []string{function}}))
+}
+
+// WireInput sends one device through the named input chain and an empty
+// output pipeline. The caller owns the published device.
+func (m *Dataplane) WireInput(t testing.TB, owner *agent.Agent, device, name string, modules []cpconfig.ChainModuleConfig) []*layout.CpDevice {
+	t.Helper()
+	require.NotEqual(t, "dummy", name, "input and output pipelines must differ")
+	require.Same(t, m.Instance().Dp, owner.Instance.Dp)
+	m.WireChain(t, name, name, modules)
+	require.NoError(t, m.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	return m.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+		Name:   device,
+		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
+}
+
+// UpdatePlainDevices publishes the owner's devices to this dataplane's workers.
+func (m *Dataplane) UpdatePlainDevices(t testing.TB, owner *agent.Agent, devices ...cpconfig.DeviceConfig) []*layout.CpDevice {
+	t.Helper()
+	require.Same(t, m.Instance().Dp, owner.Instance.Dp)
+	return UpdatePlainDevices(t, owner, m.Deliver, devices...)
 }
 
 // UpdatePlainDevices builds and publishes the devices in order.

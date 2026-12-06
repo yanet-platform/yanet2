@@ -42,8 +42,8 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
+
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -51,8 +51,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
 
 type datasetRange struct {
@@ -652,7 +652,7 @@ func datasetBenchSetup(b *testing.B, devices []string) *datasetBenchState {
 		DeviceTypes: []string{"plain"},
 	}
 	harness := nativetest.NewDataplane(b, cfg)
-	agent := harness.AttachAgent(name, uint64(agentMemory))
+	agent := harness.AttachAgent(b, name, uint64(agentMemory))
 	backend := newBackend(b, harness, agent)
 
 	handle, err := backend.NewModule("dataset", rules, "", "")
@@ -767,27 +767,11 @@ func wireACLTopoPipeline(tb testing.TB, h *nativetest.Dataplane, agent *nativeag
 			Devices: filter.Devices{{Name: dev}},
 		})
 	}
-	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(tb, h, agent, sinkName, sinkRules)
 
-	require.NoError(tb, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: configName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "acl", Name: configName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
+	h.WireChain(tb, configName, configName, []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: configName}, {Type: "forward", Name: sinkName},
+	})
 	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy-in",
 	}))
@@ -811,7 +795,7 @@ func wireACLTopoPipeline(tb testing.TB, h *nativetest.Dataplane, agent *nativeag
 			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy-out", Weight: 1}},
 		})
 	}
-	nativetest.UpdatePlainDevices(tb, agent, h.Deliver, devices...)
+	h.UpdatePlainDevices(tb, agent, devices...)
 }
 
 // BenchmarkACLDatasetTopo replays the dataset traffic through the

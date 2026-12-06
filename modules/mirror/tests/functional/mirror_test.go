@@ -9,8 +9,8 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
+
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -19,10 +19,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	mirror "github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
@@ -65,16 +63,10 @@ func setupMirrorHarnessWithLimit(
 		DeviceTypes:       []string{"plain"},
 	}
 	h := nativetest.NewDataplane(t, config)
-	agent := h.AttachAgent("mir-test", uint64(mirMemSize))
+	agent := h.AttachAgent(t, "mir-test", uint64(mirMemSize))
 
 	backend := mirror.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	return h, agent, backend
-}
-
-// newForwardBackend returns a native forward backend on the harness's agent.
-func newForwardBackend(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 }
 
 // applyRules pushes the given rules via the backend.
@@ -94,138 +86,6 @@ func applyRules(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	return handle
-}
-
-// catchAllForwardRules returns forward rules with ModeOut that match every
-// packet type (IPv4, IPv6, and non-IP L2) and route them to the given device's
-// output stage.
-//
-// The input entry point is not allowed to transmit directly, so pass-through
-// packets need a catch-all ModeOut rule to reach egress via pending_output.
-func catchAllForwardRules(device string) []forwardshm.ForwardRule {
-	return []forwardshm.ForwardRule{
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: device}},
-		},
-	}
-}
-
-// wireMirrorPipeline wires a chain[mirror:configName -> forward:sink] ->
-// function -> pipeline -> plain-device topology.
-//
-// Each name in extraDevices gets its own input pipeline with a forward sink so
-// mirrored packets re-routed via ModeIn reach the output stage. Must be called
-// after applyRules.
-func wireMirrorPipeline(
-	t *testing.T,
-	h *nativetest.Dataplane,
-	agent *nativeagent.Agent,
-	primaryDevice, configName string,
-	extraDevices []string,
-) {
-	t.Helper()
-
-	fwdBackend := newForwardBackend(t, h, agent)
-
-	// Primary device sink: appended after the test module in the chain so
-	// packets that pass through (originals and ModeNone mirrors) reach the
-	// output stage.
-	primarySink := configName + "-sink"
-	primarySinkHandle, err := fwdBackend.Update(primarySink, forward.RuleSet{Compiled: catchAllForwardRules(primaryDevice)})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = primarySinkHandle.Free() })
-
-	// Extra device sinks: each gets its own input pipeline with a forward
-	// sink so mirrored packets re-routed via ModeIn reach the output stage.
-	for _, dev := range extraDevices {
-		sinkName := configName + "-sink-" + dev
-		sinkHandle, err := fwdBackend.Update(sinkName, forward.RuleSet{Compiled: catchAllForwardRules(dev)})
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = sinkHandle.Free() })
-
-		require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-			Name: sinkName,
-			Chains: []cpconfig.FunctionChainConfig{{
-				Weight: 1,
-				Chain: cpconfig.ChainConfig{
-					Name: sinkName + "_chain",
-					Modules: []cpconfig.ChainModuleConfig{
-						{Type: "forward", Name: sinkName},
-					},
-				},
-			}},
-		}))
-		require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-			Name:      "sink_in_" + dev,
-			Functions: []string{sinkName},
-		}))
-	}
-
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: configName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "mirror", Name: configName},
-					{Type: "forward", Name: primarySink},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-
-	// A dummy pipeline with no functions passes packets straight through.
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy",
-	}))
-
-	// Additional dummy output pipelines for extra devices — each output must
-	// use a distinct pipeline name to avoid counter-key collisions.
-	for _, dev := range extraDevices {
-		require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-			Name: "dummy_extra_out_" + dev,
-		}))
-	}
-
-	// Wire the primary ingress device with the mirror-module pipeline.
-	primaryCfg := cpconfig.DeviceConfig{
-		Name:   primaryDevice,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}
-
-	allDevices := []cpconfig.DeviceConfig{primaryCfg}
-	for _, dev := range extraDevices {
-		allDevices = append(allDevices, cpconfig.DeviceConfig{
-			Name:   dev,
-			Input:  []cpconfig.DevicePipelineConfig{{Name: "sink_in_" + dev, Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_extra_out_" + dev, Weight: 1}},
-		})
-	}
-
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, allDevices...)
 }
 
 // mirEtherLayers returns shared Ethernet, IPv4, IPv6, and ICMPv4 layer
@@ -276,21 +136,12 @@ func TestMirror_NoMatch(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{noMatchRule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
 	require.Len(t, result.Output, 1, "unmatched packet passes through with no mirror copy")
 	require.Empty(t, result.Drop, "unmatched packet must not be dropped")
-}
-
-// Test_MirrorBackend_UpdateWithEmptyRules verifies that an empty ruleset
-// is rejected as an invalid rule.
-func Test_MirrorBackend_UpdateWithEmptyRules(t *testing.T) {
-	_, _, backend := setupMirrorHarness(t, []string{"port0"})
-
-	_, err := backend.Update("test", mirror.RuleSet{})
-	require.ErrorIs(t, err, mirrorshm.ErrInvalidRule)
 }
 
 // TestMirror_ModeNone_IPv4 verifies that an IPv4 packet matched by an ip4
@@ -311,7 +162,7 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -326,7 +177,7 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestMirror_ModeOut_IPv4 verifies that an IPv4 packet matched by a ModeOut
@@ -347,7 +198,7 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -355,7 +206,9 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 	// port1 -> dummy output pipeline -> packet_front.output.
 	require.Len(t, result.Output, 2, "re-routed ModeOut packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "ModeOut packet with valid device must not be dropped")
-	require.Zero(t, h.PoolCount())
+	count, err := h.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
 
 	path := zone.ModulePosition{
 		Device:     "port0",
@@ -365,7 +218,7 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestMirror_ModeIn_IPv4 verifies that an IPv4 packet matched by a ModeIn
@@ -388,7 +241,7 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
 	// Port 1 gets a dummy input pipeline — the re-routed packet passes through
 	// it unchanged and ends up in packet_front.output.
-	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -405,7 +258,7 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestMirror_UnmappedDevice verifies that a rule whose target device is not
@@ -432,7 +285,7 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
 	// Only port0 is wired. "phantom" has no cp_device entry.
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -448,7 +301,7 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestMirror_IPv6_ModeOut verifies that an IPv6 packet matched by an ip6
@@ -477,7 +330,7 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -492,7 +345,7 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestMirror_NonIP verifies that a non-IP packet (ARP) is matched by a
@@ -537,7 +390,7 @@ func TestMirror_NonIP(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -552,7 +405,7 @@ func TestMirror_NonIP(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2rule", 1, pktSize)
+	h.RequireModuleCounter(t, path, "l2rule", 1, pktSize)
 }
 
 // TestMirror_MinAction verifies that when a packet matches both the L2 filter
@@ -590,7 +443,7 @@ func TestMirror_MinAction(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", rules)
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -606,8 +459,8 @@ func TestMirror_MinAction(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2win", 1, pktSize)
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "ip4lose", 0, 0)
+	h.RequireModuleCounter(t, path, "l2win", 1, pktSize)
+	h.RequireModuleCounter(t, path, "ip4lose", 0, 0)
 }
 
 // TestMirror_EmptyRound verifies that an empty-front round with no packets
@@ -627,7 +480,7 @@ func TestMirror_EmptyRound(t *testing.T) {
 
 	h, agent, backend := setupMirrorHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
-	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "mirror", "test")
 
 	path := zone.ModulePosition{
 		Device:     "port0",
@@ -642,7 +495,7 @@ func TestMirror_EmptyRound(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "empty round produces no output")
 	require.Empty(t, result.Drop, "empty round produces no drops")
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 0, 0)
+	h.RequireModuleCounter(t, path, "rule0", 0, 0)
 }
 
 // verifies that mirror clones partition one lineage budget and are
@@ -659,10 +512,7 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 	}})
-	forwardHandle, err := newForwardBackend(t, h, agent).Update(
-		"sink", forward.RuleSet{Compiled: catchAllForwardRules("port0")})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = forwardHandle.Free() })
+	forwardtest.PublishSink(t, h, agent, "sink", forwardtest.AllRules("port0"))
 
 	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: "loop",
@@ -685,24 +535,28 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 		Name:      "feeder",
 		Functions: []string{"loop"},
 	}))
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "loop", Weight: 1}},
 	})
 
-	require.Zero(t, h.PoolCount())
+	count, err := h.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
 	result, err := h.HandlePackets(packet)
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 6)
 	require.Equal(t, packet.Data(), result.Drop[0].RawData[:len(packet.Data())])
-	require.Zero(t, h.PoolCount())
+	count, err = h.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
 
 	packetSize := uint64(len(packet.Data()))
 	deviceCounters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -770,7 +624,7 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 			continue
 		}
 
-		free := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
+		free := agent.FreeSize()
 		if round == 1 {
 			baseline = free
 		} else {

@@ -251,7 +251,9 @@ func NewPacketListFromData(pinner *runtime.Pinner, data ...PacketData) (*PacketL
 
 	for idx := range data {
 		packetData := data[idx]
-		pinner.Pin(unsafe.SliceData(packetData.Payload))
+		if len(packetData.Payload) > 0 {
+			pinner.Pin(&packetData.Payload[0])
+		}
 		packet, err := NewPacketFromData(packetData)
 		if err != nil {
 			packetList.Free()

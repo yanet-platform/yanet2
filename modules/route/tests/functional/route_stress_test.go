@@ -18,7 +18,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -116,7 +115,7 @@ func stressUpdateRequest(tb testing.TB, version stressVersion) *routepb.UpdateFI
 func unwireRouteInput(tb testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent, deviceName, configName string) []*layout.CpDevice {
 	tb.Helper()
 
-	devices := nativetest.UpdatePlainDevices(tb, agent, harness.Deliver, cpconfig.DeviceConfig{Name: deviceName})
+	devices := harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{Name: deviceName})
 	require.NoError(tb, cpconfig.DeletePipeline(agent.Instance, configName, cpconfig.WithDelivery(harness.Deliver)))
 	require.NoError(tb, cpconfig.DeletePipeline(agent.Instance, "dummy", cpconfig.WithDelivery(harness.Deliver)))
 	require.NoError(tb, cpconfig.DeleteFunction(agent.Instance, configName, cpconfig.WithDelivery(harness.Deliver)))
@@ -174,7 +173,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.NoError(t, err)
 	service.ReclaimDeferred()
 	devices = freeSuperseded(devices)
-	baseline := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
+	baseline := agent.FreeSize()
 
 	_, err = service.UpdateFIB(ctx, stressUpdateRequest(t, versions[0]))
 	require.NoError(t, err)
@@ -323,7 +322,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	for range reclaimAttempts {
 		service.ReclaimDeferred()
 		devices = freeSuperseded(devices)
-		free = uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
+		free = agent.FreeSize()
 		if free == baseline {
 			break
 		}

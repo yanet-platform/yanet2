@@ -32,7 +32,7 @@ func setupACLFWStateHarness(tb testing.TB) (*nativetest.Dataplane, *nativeagent.
 		DeviceTypes: []string{"plain"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
-	agent := h.AttachAgent("acl", uint64(aclMemSize))
+	agent := h.AttachAgent(tb, "acl", uint64(aclMemSize))
 
 	backend := newBackend(tb, h, agent)
 	return h, agent, backend

@@ -24,8 +24,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
@@ -677,24 +677,12 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
-	sinkHandle, err := newForwardBackend(t, h, agent).Update("shared-sink", forward.RuleSet{Compiled: sinkRules})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sinkHandle.Free() })
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: "shared",
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: "shared_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "acl", Name: "shared-acl"},
-					{Type: "fwstate", Name: "shared-fwstate"},
-					{Type: "forward", Name: "shared-sink"},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "shared", Functions: []string{"shared"}}))
+	forwardtest.PublishSink(t, h, agent, "shared-sink", sinkRules)
+	h.WireChain(t, "shared", "shared", []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: "shared-acl"},
+		{Type: "fwstate", Name: "shared-fwstate"},
+		{Type: "forward", Name: "shared-sink"},
+	})
 	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 	var devices []cpconfig.DeviceConfig
 	for _, name := range []string{"port0", "port1"} {
@@ -704,7 +692,7 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 		})
 	}
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, devices...)
+	h.UpdatePlainDevices(t, agent, devices...)
 	require.NoError(t, h.SetTime(time.Unix(1, 0)))
 
 	packet := syncStatePacket(t)
@@ -717,8 +705,8 @@ func Test_ACL_FWState_ConfigOnTwoDevicesEmitsOnce(t *testing.T) {
 
 	var forwarded uint64
 	for _, device := range []string{"port0", "port1"} {
-		counters := nativetest.ModuleCounters(
-			t, h.Instance(),
+		counters := h.ModuleCounters(
+			t,
 			zone.ModulePosition{
 				Device:     device,
 				Pipeline:   "shared",
@@ -769,7 +757,7 @@ func setupACLFWStateSyncHarnessTopology(
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 
-	agent := h.AttachAgent("acl-fwstate-sync", uint64(aclMemSize))
+	agent := h.AttachAgent(t, "acl-fwstate-sync", uint64(aclMemSize))
 	return h, agent, newBackend(t, h, agent)
 }
 
@@ -783,30 +771,12 @@ func wireACLFWStateSyncPipeline(t *testing.T, h *nativetest.Dataplane, agent *na
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink4"},
 		{Target: "port0", Mode: forwardshm.ModeOut, Counter: "sink6"},
 	}
-	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(t, h, agent, sinkName, sinkRules)
 
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: aclName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: aclName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "acl", Name: aclName},
-					{Type: "fwstate", Name: fwstateName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: aclName, Functions: []string{aclName}}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: aclName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(t, agent, "port0", aclName, []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: aclName},
+		{Type: "fwstate", Name: fwstateName},
+		{Type: "forward", Name: sinkName},
 	})
 }
 
@@ -824,9 +794,7 @@ func wireACLForwardFWStatePipeline(t *testing.T, h *nativetest.Dataplane, agent 
 	middleName := aclName + "-middle"
 	sinkName := aclName + "-sink"
 	for _, name := range []string{middleName, sinkName} {
-		handle, err := newForwardBackend(t, h, agent).Update(name, forward.RuleSet{Compiled: sinkRules})
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = handle.Free() })
+		forwardtest.PublishSink(t, h, agent, name, sinkRules)
 	}
 
 	modules := []cpconfig.ChainModuleConfig{
@@ -837,20 +805,7 @@ func wireACLForwardFWStatePipeline(t *testing.T, h *nativetest.Dataplane, agent 
 		modules = append(modules, cpconfig.ChainModuleConfig{Type: "fwstate", Name: name})
 	}
 	modules = append(modules, cpconfig.ChainModuleConfig{Type: "forward", Name: sinkName})
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: aclName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain:  cpconfig.ChainConfig{Name: aclName + "_chain", Modules: modules},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: aclName, Functions: []string{aclName}}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: aclName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	})
+	h.WireInput(t, agent, "port0", aclName, modules)
 }
 
 // parseSyncPacket decodes the wire headers and copies the synchronization

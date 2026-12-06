@@ -18,7 +18,7 @@ const StorageFD = 3
 
 // Version identifies the request fields a helper understands. Gob otherwise
 // silently drops fields added to an existing operation.
-const Version = 1
+const Version = 2
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
@@ -73,11 +73,17 @@ const (
 	OpStage
 	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
 	OpSegmentedRound
+	// OpPacketRound runs contiguous packets with optional per-packet hashes.
 	OpPacketRound
+	// OpBeginRound starts a worker iteration without polling its entries.
 	OpBeginRound
+	// OpOpenStage runs a device entry in the current iteration.
 	OpOpenStage
+	// OpAllocationBudget limits additional live mbufs; -1 restores capacity.
 	OpAllocationBudget
+	// OpPoolCount samples live mbufs without advancing a worker.
 	OpPoolCount
+	// OpBench times repeated worker rounds over one recycled packet batch.
 	OpBench
 )
 
@@ -91,29 +97,46 @@ type Request struct {
 	Worker int
 	Device uint16
 	// Frames holds contiguous frames for an ordinary round or a stage.
-	Frames      [][]byte
-	Hashes      []uint32
-	PacketFlags uint16
-	Budget      int
-	Rounds      uint64
-	Bench       BenchConfig
-	// Output runs a stage's output entry in place of its input one.
-	Output bool
-	// Segments holds each frame as ordered mbuf segments.
-	Segments [][][]byte
-	// ExactTailroom distinguishes an exact zero from the ordinary allocation.
-	ExactTailroom bool
-	Tailroom      []uint16
+	Frames    [][]byte
+	Hashes    []uint32
+	Budget    int
+	Bench     BenchRequest
+	Stage     StageRequest
+	Segmented SegmentedRequest
+	Probe     PrepareProbe
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
-	// Module, PreparedSize and Record are a prepare probe's arguments.
-	Module       string
-	PreparedSize uint64
-	Record       bool
 	// Marks are the runs of the control-plane zone the client's sanitizer
 	// holds unaddressable, sent with deliveries, reassignments and rounds
 	// and stages in AddressSanitizer builds.
 	Marks Ranges
+}
+
+// BenchRequest selects the number of rounds and how the batch is recycled.
+type BenchRequest struct {
+	Rounds uint64
+	Config BenchConfig
+}
+
+// StageRequest selects the entry direction and initial packet flags.
+type StageRequest struct {
+	Output      bool
+	PacketFlags uint16
+}
+
+// SegmentedRequest retains the mbuf boundaries of each input frame.
+type SegmentedRequest struct {
+	Frames [][][]byte
+	// ExactTailroom distinguishes an exact zero from the ordinary allocation.
+	ExactTailroom bool
+	Tailroom      []uint16
+}
+
+// PrepareProbe configures the preparation hook of one module type.
+type PrepareProbe struct {
+	Module       string
+	PreparedSize uint64
+	Record       bool
 }
 
 // Range is a run of storage bytes from an offset of the storage.
@@ -170,22 +193,43 @@ type Reply struct {
 	// BuildOptimized describes the linked dataplane in the startup reply.
 	BuildOptimized bool
 	// Err is the text of a refusal, empty when the helper did as asked.
-	Err   string
-	Errno uint64
+	Err string
+	// Errno is the system error underlying a refusal, or zero when absent.
+	Errno     uint64
+	Round     RoundReply
+	Stage     StageReply
+	Segmented SegmentedReply
+	// Elapsed measures the worker loop alone, excluding packet setup and IPC.
+	Elapsed time.Duration
+	// Calls are the prepare probe's recorded calls.
+	Calls []PrepareCall
+}
+
+// RoundReply contains the packet lists and the pool count after disposal.
+type RoundReply struct {
 	// Output and Drop are the frames a round or a stage put out and
 	// dropped.
 	Output [][]byte
 	Drop   [][]byte
 	// OutstandingMbufs counts pool allocations remaining after result disposal.
-	OutstandingMbufs  uint64
-	HeldMbufs         uint64
-	OutputFlags       []uint16
+	OutstandingMbufs uint64
+}
+
+// StageReply samples the stage output before the result lists are disposed.
+type StageReply struct {
+	// HeldMbufs counts live pool allocations before stage result disposal.
+	HeldMbufs uint64
+	// OutputFlags are the stage packet flags in output order.
+	OutputFlags []uint16
+}
+
+// SegmentedReply describes the mbufs of the segmented inputs and results.
+type SegmentedReply struct {
+	// OutputDescriptors and DropDescriptors follow the segmented result lists.
 	OutputDescriptors []PacketDescriptor
 	DropDescriptors   []PacketDescriptor
-	InputSlack        []uint16
-	Elapsed           time.Duration
-	// Calls are the prepare probe's recorded calls.
-	Calls []PrepareCall
+	// InputSlack counts allocation bytes beyond each input head's buffer.
+	InputSlack []uint16
 }
 
 // BenchConfig selects the input devices and packet restoration between rounds.

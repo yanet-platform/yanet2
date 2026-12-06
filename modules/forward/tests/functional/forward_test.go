@@ -12,11 +12,9 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/yanet-platform/xnetip"
+	"google.golang.org/grpc"
+
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
@@ -27,11 +25,11 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
 
 // Memory sizes for the forward functional harness.
@@ -72,7 +70,7 @@ func setupForwardHarnessWithLimit(
 		DeviceTypes:       []string{"plain"},
 	}
 	h := nativetest.NewDataplane(t, config)
-	agent := h.AttachAgent("fwd-test", uint64(fwdMemSize))
+	agent := h.AttachAgent(t, "fwd-test", uint64(fwdMemSize))
 
 	backend := forward.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	return h, agent, backend
@@ -95,136 +93,6 @@ func applyRules(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	return handle
-}
-
-// catchAllForwardRules returns forward rules with ModeOut that match every
-// packet type (IPv4, IPv6, and non-IP L2) and route them to the given device's
-// output stage.
-//
-// The input entry point is not allowed to transmit directly, so pass-through
-// packets need a catch-all ModeOut rule to reach egress via pending_output.
-func catchAllForwardRules(device string) []forwardshm.ForwardRule {
-	return []forwardshm.ForwardRule{
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: device}},
-		},
-	}
-}
-
-// wireForwardPipeline wires a chain[forward:configName -> forward:sink] ->
-// function -> pipeline -> plain-device topology.
-//
-// The sinks publish through the backend. Each name in extraDevices gets
-// its own input pipeline with a forward sink so packets re-routed via
-// ModeIn reach the output stage. Must be called after applyRules.
-func wireForwardPipeline(
-	t *testing.T,
-	harness *nativetest.Dataplane,
-	agent *nativeagent.Agent,
-	fwdBackend forward.Backend,
-	primaryDevice, configName string,
-	extraDevices []string,
-) {
-	t.Helper()
-
-	// Primary device sink: appended after the test module in the chain so
-	// packets that pass through (ModeNone/NoMatch) reach the output stage.
-	primarySink := configName + "-sink"
-	primarySinkHandle, err := fwdBackend.Update(primarySink, forward.RuleSet{Compiled: catchAllForwardRules(primaryDevice)})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = primarySinkHandle.Free() })
-
-	// Extra device sinks: each gets its own input pipeline with a forward
-	// sink so packets re-routed via ModeIn reach the output stage.
-	for _, dev := range extraDevices {
-		sinkName := configName + "-sink-" + dev
-		sinkHandle, err := fwdBackend.Update(sinkName, forward.RuleSet{Compiled: catchAllForwardRules(dev)})
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = sinkHandle.Free() })
-
-		require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
-			Name: sinkName,
-			Chains: []cpconfig.FunctionChainConfig{{
-				Weight: 1,
-				Chain: cpconfig.ChainConfig{
-					Name: sinkName + "_chain",
-					Modules: []cpconfig.ChainModuleConfig{
-						{Type: "forward", Name: sinkName},
-					},
-				},
-			}},
-		}))
-		require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
-			Name:      "sink_in_" + dev,
-			Functions: []string{sinkName},
-		}))
-	}
-
-	require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
-		Name: configName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "forward", Name: configName},
-					{Type: "forward", Name: primarySink},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-
-	// A dummy pipeline with no functions passes packets straight through.
-	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy",
-	}))
-
-	// Additional dummy output pipelines for extra devices — each output must
-	// use a distinct pipeline name to avoid counter-key collisions.
-	for _, dev := range extraDevices {
-		require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
-			Name: "dummy_extra_out_" + dev,
-		}))
-	}
-
-	// Wire the primary ingress device with the forward-module pipeline.
-	primaryCfg := cpconfig.DeviceConfig{
-		Name:   primaryDevice,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	}
-
-	allDevices := []cpconfig.DeviceConfig{primaryCfg}
-	for _, dev := range extraDevices {
-		allDevices = append(allDevices, cpconfig.DeviceConfig{
-			Name:   dev,
-			Input:  []cpconfig.DevicePipelineConfig{{Name: "sink_in_" + dev, Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_extra_out_" + dev, Weight: 1}},
-		})
-	}
-
-	nativetest.UpdatePlainDevices(t, agent, harness.Deliver, allDevices...)
 }
 
 // fwdEtherLayers returns shared Ethernet, IPv4, IPv6, and ICMPv4 layer
@@ -275,7 +143,7 @@ func TestForward_NoMatch(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{noMatchRule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -301,7 +169,7 @@ func TestForward_ModeNone_IPv4(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -316,7 +184,7 @@ func TestForward_ModeNone_IPv4(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestForward_ModeOut_IPv4 verifies that an IPv4 packet matched by a ModeOut
@@ -337,7 +205,7 @@ func TestForward_ModeOut_IPv4(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -354,7 +222,7 @@ func TestForward_ModeOut_IPv4(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestForward_EmptyCounterMaterializesToTarget verifies that a rule applied
@@ -393,7 +261,7 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 
 	// The config is now applied and owned by the service. Wiring the
 	// pipeline afterward matches applyRules's own ordering requirement.
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -408,13 +276,13 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "to_port1", 1, pktSize)
+	h.RequireModuleCounter(t, path, "to_port1", 1, pktSize)
 
 	// A nil query returns every counter the module registers, including the
 	// generic rx/tx/drop/pending_*/hist_* counters from cp_module_init. None
 	// of those are empty either.
-	registered := nativetest.ModuleCounters(
-		t, h.Instance(),
+	registered := h.ModuleCounters(
+		t,
 		path,
 		nil,
 	)
@@ -452,9 +320,9 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 	// The second device runs the configuration as well.
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port1",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_extra_out_port1", Weight: 1}},
@@ -538,10 +406,10 @@ func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
-	registered := nativetest.ModuleCounters(
-		t, h.Instance(),
+	registered := h.ModuleCounters(
+		t,
 		zone.ModulePosition{
 			Device:     "port0",
 			Pipeline:   "test",
@@ -558,29 +426,6 @@ func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 		names = append(names, counter.Name)
 	}
 	require.Contains(t, names, "to_"+target)
-}
-
-// Test_Forward_TargetLongerThanDeviceNameRefused verifies that a target one
-// byte longer than the longest device name is refused as an invalid argument
-// and publishes nothing.
-//
-// Such a target can never name a device.
-func Test_Forward_TargetLongerThanDeviceNameRefused(t *testing.T) {
-	_, _, backend := setupForwardHarness(t, []string{"port0"})
-	svc := forward.NewForwardService(backend)
-
-	err := updateConfig(t, svc, &forwardpb.UpdateConfigRequest{
-		Name: "test",
-		Rules: []*forwardpb.Rule{{
-			Action: &forwardpb.Action{
-				Target: strings.Repeat("a", commonpb.MaxDeviceNameLen),
-			},
-		}},
-	})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-
-	_, err = svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "test"})
-	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // TestForward_ModeIn_IPv4 verifies that an IPv4 packet matched by a ModeIn
@@ -603,7 +448,7 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Port 1 gets a dummy input pipeline — the re-routed packet passes through
 	// it unchanged and ends up in packet_front.output.
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -620,11 +465,11 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 
 	deviceCounters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port1"},
 				{Key: "kind", Value: "device"},
@@ -652,7 +497,7 @@ func Test_Forward_ModeInSelfTargetStopsAtTotalLimit(t *testing.T) {
 
 	h, agent, backend := setupForwardHarnessWithLimit(t, []string{"port0"}, 4)
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -660,8 +505,8 @@ func Test_Forward_ModeInSelfTargetStopsAtTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	deviceCounters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -728,7 +573,7 @@ func Test_Forward_ModeInCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 		}))
 	}
 
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver,
+	h.UpdatePlainDevices(t, agent,
 		cpconfig.DeviceConfig{
 			Name:   "port0",
 			Input:  []cpconfig.DevicePipelineConfig{{Name: "loop0", Weight: 1}},
@@ -747,8 +592,8 @@ func Test_Forward_ModeInCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -757,8 +602,8 @@ func Test_Forward_ModeInCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 		),
 	)
 	port1Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port1"},
 				{Key: "kind", Value: "device"},
@@ -832,7 +677,7 @@ func Test_Forward_MixedModeLoopSharesTotalLimit(t *testing.T) {
 		Name: "dummy_out_port1",
 	}))
 
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver,
+	h.UpdatePlainDevices(t, agent,
 		cpconfig.DeviceConfig{
 			Name:   "port0",
 			Input:  []cpconfig.DevicePipelineConfig{{Name: "to_input_in", Weight: 1}},
@@ -851,8 +696,8 @@ func Test_Forward_MixedModeLoopSharesTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -861,8 +706,8 @@ func Test_Forward_MixedModeLoopSharesTotalLimit(t *testing.T) {
 		),
 	)
 	port1Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port1"},
 				{Key: "kind", Value: "device"},
@@ -894,8 +739,8 @@ func Test_Forward_ModeOutSelfTargetStopsAtTotalLimit(t *testing.T) {
 	pktSize := uint64(len(pkt.Data()))
 
 	h, agent, backend := setupForwardHarnessWithLimit(t, []string{"port0"}, 4)
-	applyRules(t, backend, "feeder", catchAllForwardRules("port0"))
-	applyRules(t, backend, "loop", catchAllForwardRules("port0"))
+	applyRules(t, backend, "feeder", forwardtest.AllRules("port0"))
+	applyRules(t, backend, "loop", forwardtest.AllRules("port0"))
 
 	for _, name := range []string{"feeder", "loop"} {
 		require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
@@ -917,7 +762,7 @@ func Test_Forward_ModeOutSelfTargetStopsAtTotalLimit(t *testing.T) {
 		}))
 	}
 
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "loop", Weight: 1}},
@@ -929,8 +774,8 @@ func Test_Forward_ModeOutSelfTargetStopsAtTotalLimit(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	deviceCounters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -995,7 +840,7 @@ func Test_Forward_ModeOutCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 			Functions: []string{route.name},
 		}))
 	}
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver,
+	h.UpdatePlainDevices(t, agent,
 		cpconfig.DeviceConfig{
 			Name:   "port0",
 			Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
@@ -1014,8 +859,8 @@ func Test_Forward_ModeOutCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 
 	port0Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -1024,8 +869,8 @@ func Test_Forward_ModeOutCrossDeviceLoopAttributesDropToTarget(t *testing.T) {
 		),
 	)
 	port1Counters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port1"},
 				{Key: "kind", Value: "device"},
@@ -1064,7 +909,7 @@ func TestForward_UnmappedDevice(t *testing.T) {
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
 	// Only port0 is wired. "phantom" has no cp_device entry.
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1080,7 +925,7 @@ func TestForward_UnmappedDevice(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestForward_IPv6_ModeOut verifies that an IPv6 packet matched by an ip6
@@ -1109,7 +954,7 @@ func TestForward_IPv6_ModeOut(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1124,7 +969,7 @@ func TestForward_IPv6_ModeOut(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
+	h.RequireModuleCounter(t, path, "rule0", 1, pktSize)
 }
 
 // TestForward_NonIP verifies that a non-IP packet (ARP) is matched by a
@@ -1169,7 +1014,7 @@ func TestForward_NonIP(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1184,7 +1029,7 @@ func TestForward_NonIP(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2rule", 1, pktSize)
+	h.RequireModuleCounter(t, path, "l2rule", 1, pktSize)
 }
 
 // TestForward_MinAction verifies that when a packet matches both the L2 filter
@@ -1222,7 +1067,7 @@ func TestForward_MinAction(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", rules)
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", nil)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1238,8 +1083,8 @@ func TestForward_MinAction(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "test",
 	}
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2win", 1, pktSize)
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "ip4lose", 0, 0)
+	h.RequireModuleCounter(t, path, "l2win", 1, pktSize)
+	h.RequireModuleCounter(t, path, "ip4lose", 0, 0)
 }
 
 // TestForwardConfigMemoryLeak verifies the block allocator returns memory once
@@ -1290,7 +1135,7 @@ func TestForwardConfigMemoryLeak(t *testing.T) {
 			continue
 		}
 
-		free := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
+		free := agent.FreeSize()
 		if round == 1 {
 			baseline = free
 		} else {
@@ -1439,7 +1284,7 @@ func Test_Forward_MultiBatchBurst(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	applyRules(t, backend, "multibatch", []forwardshm.ForwardRule{rule4, rule6, ruleL2})
-	wireForwardPipeline(t, h, agent, backend, "port0", "multibatch", []string{"port1"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "multibatch", "port1")
 
 	counts := make([]int, fwdKindCount)
 	sizes := make([]int, fwdKindCount)
@@ -1472,17 +1317,17 @@ func Test_Forward_MultiBatchBurst(t *testing.T) {
 		ModuleType: "forward",
 		ModuleName: "multibatch",
 	}
-	nativetest.RequireModuleCounter(
-		t, h.Instance(), path, "rule4",
+	h.RequireModuleCounter(
+		t, path, "rule4",
 		uint64(counts[fwdKindEcho4]), uint64(counts[fwdKindEcho4]*sizes[fwdKindEcho4]),
 	)
-	nativetest.RequireModuleCounter(
-		t, h.Instance(), path, "rule6",
+	h.RequireModuleCounter(
+		t, path, "rule6",
 		uint64(counts[fwdKindEcho6]), uint64(counts[fwdKindEcho6]*sizes[fwdKindEcho6]),
 	)
 	l2Packets := counts[fwdKindARP] + counts[fwdKindOther4]
 	l2Bytes := counts[fwdKindARP]*sizes[fwdKindARP] + counts[fwdKindOther4]*sizes[fwdKindOther4]
-	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule_l2", uint64(l2Packets), uint64(l2Bytes))
+	h.RequireModuleCounter(t, path, "rule_l2", uint64(l2Packets), uint64(l2Bytes))
 }
 
 // Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop verifies that a packet
@@ -1507,7 +1352,7 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule})
-	wireForwardPipeline(t, h, agent, backend, "port0", "test", []string{"sink"})
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "sink")
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
@@ -1515,8 +1360,8 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 	require.Len(t, result.Drop, 1, "the packet must drop at the output entry terminal")
 
 	deviceCounters := nativetest.ValueCounters(
-		nativetest.Counters(
-			t, h.Instance(),
+		h.Counters(
+			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "sink"},
 				{Key: "kind", Value: "device"},

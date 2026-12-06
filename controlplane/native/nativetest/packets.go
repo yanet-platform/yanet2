@@ -99,7 +99,10 @@ func (m *Dataplane) measureRounds(rounds uint64, frames [][]byte, config BenchCo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	reply, err := m.exchangeLocked("benchmark", &helperproto.Request{
-		Op: helperproto.OpBench, Rounds: rounds, Bench: config, Frames: frames, Marks: m.Marks(),
+		Op:     helperproto.OpBench,
+		Bench:  helperproto.BenchRequest{Rounds: rounds, Config: config},
+		Frames: frames,
+		Marks:  m.Marks(),
 	}, timeout)
 	if err != nil {
 		return 0, err
@@ -111,7 +114,7 @@ func (m *Dataplane) measureRounds(rounds uint64, frames [][]byte, config BenchCo
 // Fixed iteration counts have no time target and get a ten-minute bound.
 func benchmarkReplyTimeout() time.Duration {
 	if setting := flag.Lookup("test.benchtime"); setting != nil {
-		if duration, err := time.ParseDuration(setting.Value.String()); err == nil {
+		if duration, err := time.ParseDuration(setting.Value.String()); err == nil && duration > 0 {
 			allowance := min(duration, (math.MaxInt64-defaultReplyTimeout)/2)
 			return defaultReplyTimeout + 2*allowance
 		}
@@ -134,12 +137,14 @@ func (m *Dataplane) Bench(b *testing.B, packets []gopacket.Packet, config BenchC
 		b.Fatal(err)
 	}
 	WarnUnoptimized(b, m.buildOptimized)
-	seconds := elapsed.Seconds()
 	// The timed worker loop is entirely C. Go allocations during the
 	// exchange belong to IPC; only its wall time is used for calibration.
 	b.ReportMetric(0, "B/op")
 	b.ReportMetric(0, "allocs/op")
 	b.ReportMetric(float64(elapsed.Nanoseconds())/float64(b.N), "ns/op")
-	b.ReportMetric(float64(b.N)*float64(bytes)*8/seconds/1e9, "Gbit/s")
-	b.ReportMetric(float64(b.N)*float64(len(frames))/seconds/1e6, "Mpps")
+	if elapsed > 0 {
+		seconds := elapsed.Seconds()
+		b.ReportMetric(float64(b.N)*float64(bytes)*8/seconds/1e9, "Gbit/s")
+		b.ReportMetric(float64(b.N)*float64(len(frames))/seconds/1e6, "Mpps")
+	}
 }

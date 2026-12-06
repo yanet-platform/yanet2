@@ -10,10 +10,24 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
+// CounterReader reads snapshots from one native instance.
+type CounterReader struct {
+	instance *zone.Instance
+}
+
+// The private field promotes the reader's methods without letting a caller
+// redirect a dataplane's counter queries to a different instance.
+type counterReader = CounterReader
+
+// NewCounterReader binds counter queries to the supplied instance.
+func NewCounterReader(instance *zone.Instance) CounterReader {
+	return CounterReader{instance: instance}
+}
+
 // Counters reads a native counter snapshot and releases its generation before returning.
-func Counters(tb testing.TB, instance *zone.Instance, tags []zone.CounterTag, query []string) []zone.Counter {
+func (m CounterReader) Counters(tb testing.TB, tags []zone.CounterTag, query []string) []zone.Counter {
 	tb.Helper()
-	generation, err := instance.Pin()
+	generation, err := m.instance.Pin()
 	require.NoError(tb, err)
 	defer generation.Release()
 	groups, err := generation.CountersByTags(tags, query)
@@ -26,9 +40,9 @@ func Counters(tb testing.TB, instance *zone.Instance, tags []zone.CounterTag, qu
 }
 
 // ModuleCounters reads a module position's native counters, selecting names exactly.
-func ModuleCounters(tb testing.TB, instance *zone.Instance, path zone.ModulePosition, names []string) []zone.Counter {
+func (m CounterReader) ModuleCounters(tb testing.TB, path zone.ModulePosition, names []string) []zone.Counter {
 	tb.Helper()
-	generation, err := instance.Pin()
+	generation, err := m.instance.Pin()
 	require.NoError(tb, err)
 	defer generation.Release()
 	counters, err := generation.ModuleCounters(path, names)
@@ -40,17 +54,16 @@ func ModuleCounters(tb testing.TB, instance *zone.Instance, path zone.ModulePosi
 // given path holds wantPackets and wantBytes.
 //
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
-func RequireModuleCounter(
+func (m CounterReader) RequireModuleCounter(
 	t *testing.T,
-	instance *zone.Instance,
 	path zone.ModulePosition,
 	counterName string,
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
 
-	counters := ModuleCounters(
-		t, instance,
+	counters := m.ModuleCounters(
+		t,
 		path,
 		[]string{counterName},
 	)
@@ -61,16 +74,15 @@ func RequireModuleCounter(
 // RuleCounters returns the per-rule counters at the given module position,
 // optionally filtered by name, read from the module's runtime-kind counter
 // storages through the tag query.
-func RuleCounters(
+func (m CounterReader) RuleCounters(
 	tb testing.TB,
-	instance *zone.Instance,
 	path zone.ModulePosition,
 	names []string,
 ) []zone.Counter {
 	tb.Helper()
 
-	return Counters(
-		tb, instance,
+	return m.Counters(
+		tb,
 		[]zone.CounterTag{
 			{Key: "device", Value: path.Device},
 			{Key: "pipeline", Value: path.Pipeline},
@@ -88,16 +100,15 @@ func RuleCounters(
 // path holds wantPackets and wantBytes.
 //
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
-func RequireRuleCounter(
+func (m CounterReader) RequireRuleCounter(
 	t *testing.T,
-	instance *zone.Instance,
 	path zone.ModulePosition,
 	counterName string,
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
 
-	counters := RuleCounters(t, instance, path, []string{counterName})
+	counters := m.RuleCounters(t, path, []string{counterName})
 
 	requirePacketCounter(t, counters, counterName, wantPackets, wantBytes)
 }
@@ -119,9 +130,9 @@ func requirePacketCounter(t *testing.T, counters []zone.Counter, name string, pa
 // use RequireModuleCounter or read counters[idx].Values directly.
 func SingleValueCounters(counters []zone.Counter) map[string]uint64 {
 	byName := map[string]uint64{}
-	for _, c := range counters {
-		if len(c.Values) > 0 && len(c.Values[0]) > 0 {
-			byName[c.Name] = c.Values[0][0]
+	for _, counter := range counters {
+		if len(counter.Values) > 0 && len(counter.Values[0]) > 0 {
+			byName[counter.Name] = counter.Values[0][0]
 		}
 	}
 	return byName
@@ -131,9 +142,9 @@ func SingleValueCounters(counters []zone.Counter) map[string]uint64 {
 // counter name -> first worker's values.
 func ValueCounters(counters []zone.Counter) map[string][]uint64 {
 	byName := map[string][]uint64{}
-	for _, c := range counters {
-		if len(c.Values) > 0 && len(c.Values[0]) > 0 {
-			byName[c.Name] = c.Values[0]
+	for _, counter := range counters {
+		if len(counter.Values) > 0 && len(counter.Values[0]) > 0 {
+			byName[counter.Name] = counter.Values[0]
 		}
 	}
 	return byName

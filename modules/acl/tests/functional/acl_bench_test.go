@@ -177,7 +177,7 @@ func setupACLHarnessLarge(b *testing.B, devices []string) (*nativetest.Dataplane
 		DeviceTypes: []string{"plain"},
 	}
 	h := nativetest.NewDataplane(b, cfg)
-	agent := h.AttachAgent("acl-bench-large", uint64(largeMemSize))
+	agent := h.AttachAgent(b, "acl-bench-large", uint64(largeMemSize))
 
 	backend := newBackend(b, h, agent)
 	return h, agent, backend

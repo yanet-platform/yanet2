@@ -54,7 +54,7 @@ func setupACLFWTableHarnessSized(
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
-	agent := h.AttachAgent("acl-fwtable-test", uint64(agentMemory))
+	agent := h.AttachAgent(tb, "acl-fwtable-test", uint64(agentMemory))
 
 	backend := newBackend(tb, h, agent)
 	return h, agent, backend
@@ -94,7 +94,7 @@ func seedV4State(
 		}},
 	}))
 	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "seed", Functions: []string{"seed"}}))
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:  "port1",
 		Input: []cpconfig.DevicePipelineConfig{{Name: "seed", Weight: 1}},
 	})
@@ -389,7 +389,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 	// The fwstate agent holds two small maps at most, so a quarter of the
 	// ACL agent's arena leaves the control-plane zone room for both
 	// arenas.
-	fwstateAgent := h.AttachAgent("fwstate", uint64(aclMemSize/4))
+	fwstateAgent := h.AttachAgent(t, "fwstate", uint64(aclMemSize/4))
 
 	publishMap := func() *fwstatemapshm.Map {
 		t.Helper()

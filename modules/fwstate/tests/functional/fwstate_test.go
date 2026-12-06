@@ -2,7 +2,6 @@ package fwstate_test
 
 import (
 	"encoding/binary"
-	"github.com/yanet-platform/xnetip"
 	"net"
 	"testing"
 
@@ -11,14 +10,12 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
@@ -53,7 +50,7 @@ func setupFWStateHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agen
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(t, cfg)
-	agent := h.AttachAgent("fwstate-test", uint64(fwsMemSize))
+	agent := h.AttachAgent(t, "fwstate-test", uint64(fwsMemSize))
 
 	return h, agent
 }
@@ -140,12 +137,6 @@ func configureFWState(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.
 	t.Cleanup(func() { _ = fwstateshm.FreeModule(module) })
 }
 
-// newForwardBackend returns a native forward backend on the harness's agent.
-func newForwardBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
-}
-
 // wireFWSPipeline wires chain[fwstate:name -> forward:sink] into a pipeline
 // bound to port0.
 //
@@ -156,50 +147,11 @@ func wireFWSPipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.A
 	t.Helper()
 
 	sinkName := name + "-sink"
-	sinkRules := []forwardshm.ForwardRule{
-		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-	}
-	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(t, h, agent, sinkName, forwardtest.IPRules("port0"))
 
-	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: name,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: name + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "fwstate", Name: name},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      name,
-		Functions: []string{name},
-	}))
-	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy",
-	}))
-	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(t, agent, "port0", name, []cpconfig.ChainModuleConfig{
+		{Type: "fwstate", Name: name},
+		{Type: "forward", Name: sinkName},
 	})
 }
 
@@ -345,28 +297,6 @@ func TestFWStateSyncPacketOOBGuard(t *testing.T) {
 		require.Len(t, rawResult.Output, 1, "multi-segment external sync must be passed through post-fix")
 		require.Empty(t, rawResult.Drop, "multi-segment external sync must not be dropped post-fix")
 	})
-}
-
-// Test_FWState_ZeroPortDestinationsRejected verifies that the module
-// constructor refuses a zero port: a disabled entry is an absent entry
-// under the list contract, so nothing downstream needs to skip one.
-func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
-	_, agent := setupFWStateHarness(t)
-
-	syncConfig := fwstateTestSyncConfig()
-	syncConfig.Endpoints = append(syncConfig.Endpoints, fwstateshm.SyncEndpoint{
-		SrcAddr: syncConfig.Endpoints[0].SrcAddr,
-		DstAddr: syncConfig.Endpoints[0].DstAddr,
-	})
-	_, err := fwstateshm.NewModule(agent, "zero-port", &syncConfig, "", "")
-	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
-
-	syncConfig = fwstateTestSyncConfig()
-	syncConfig.Listeners = append(syncConfig.Listeners, fwstateshm.SyncListenEndpoint{
-		DstAddr: [16]byte{0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
-	})
-	_, err = fwstateshm.NewModule(agent, "zero-port", &syncConfig, "", "")
-	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
 }
 
 // Test_FWStateService_Metrics_LabelsCountersByPosition verifies that the

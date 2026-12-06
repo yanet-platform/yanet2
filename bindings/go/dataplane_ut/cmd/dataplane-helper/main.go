@@ -226,19 +226,19 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpSegmentedRound:
 		poison(m.storage, m.cpStart, request.Marks)
-		tailroom := request.Tailroom
-		if request.ExactTailroom && tailroom == nil {
+		tailroom := request.Segmented.Tailroom
+		if request.Segmented.ExactTailroom && tailroom == nil {
 			// Gob decodes a present but empty slice as nil.
 			tailroom = []uint16{}
 		}
-		result, err := m.harness.SegmentedFrames(request.Worker, request.Device, tailroom, request.Segments...)
+		result, err := m.harness.SegmentedFrames(request.Worker, request.Device, tailroom, request.Segmented.Frames...)
 		if err != nil {
 			return nil, err
 		}
 		reply := m.roundReply(result.Output, result.Drop)
-		reply.OutputDescriptors = result.OutputDescriptors
-		reply.DropDescriptors = result.DropDescriptors
-		reply.InputSlack = result.InputSlack
+		reply.Segmented.OutputDescriptors = result.OutputDescriptors
+		reply.Segmented.DropDescriptors = result.DropDescriptors
+		reply.Segmented.InputSlack = result.InputSlack
 		return reply, nil
 	case helperproto.OpBeginRound:
 		poison(m.storage, m.cpStart, request.Marks)
@@ -250,14 +250,19 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 				return nil, err
 			}
 		}
-		stage := dataplaneut.Stage{Worker: request.Worker, DeviceID: request.Device, Output: request.Output, PacketFlags: request.PacketFlags}
+		stage := dataplaneut.Stage{
+			Worker:      request.Worker,
+			DeviceID:    request.Device,
+			Output:      request.Stage.Output,
+			PacketFlags: request.Stage.PacketFlags,
+		}
 		result, err := m.harness.RunStage(stage, request.Frames...)
 		if err != nil {
 			return nil, err
 		}
 		reply := m.roundReply(result.Output, result.Drop)
-		reply.HeldMbufs = result.OutstandingMbufs
-		reply.OutputFlags = result.OutputFlags
+		reply.Stage.HeldMbufs = result.OutstandingMbufs
+		reply.Stage.OutputFlags = result.OutputFlags
 		return reply, nil
 	case helperproto.OpAllocationBudget:
 		return &helperproto.Reply{}, m.harness.SetAllocationBudget(request.Budget)
@@ -265,17 +270,17 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		return m.roundReply(nil, nil), nil
 	case helperproto.OpBench:
 		poison(m.storage, m.cpStart, request.Marks)
-		options := []dataplaneut.BenchOption{dataplaneut.WithDeviceIDs(request.Bench.DeviceIDs)}
-		if request.Bench.ResetPayload {
+		options := []dataplaneut.BenchOption{dataplaneut.WithDeviceIDs(request.Bench.Config.DeviceIDs)}
+		if request.Bench.Config.ResetPayload {
 			options = append(options, dataplaneut.WithPayloadReset())
 		}
-		elapsed, err := m.harness.MeasureRounds(request.Rounds, request.Frames, options...)
+		elapsed, err := m.harness.MeasureRounds(request.Bench.Rounds, request.Frames, options...)
 		return &helperproto.Reply{Elapsed: elapsed}, err
 	case helperproto.OpTime:
 		m.harness.SetCurrentTime(time.Unix(0, request.Time))
 		return &helperproto.Reply{}, nil
 	case helperproto.OpProbePrepare:
-		return &helperproto.Reply{}, m.harness.ProbePrepare(request.Module, request.PreparedSize, request.Record)
+		return &helperproto.Reply{}, m.harness.ProbePrepare(request.Probe.Module, request.Probe.PreparedSize, request.Probe.Record)
 	case helperproto.OpPrepareCalls:
 		calls, err := m.harness.PrepareCalls()
 		if err != nil {
@@ -292,7 +297,9 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 
 // roundReply samples the pool after the harness has disposed of the result lists.
 func (m *helper) roundReply(output, drop [][]byte) *helperproto.Reply {
-	return &helperproto.Reply{Output: output, Drop: drop, OutstandingMbufs: m.harness.OutstandingMbufs()}
+	return &helperproto.Reply{Round: helperproto.RoundReply{
+		Output: output, Drop: drop, OutstandingMbufs: m.harness.OutstandingMbufs(),
+	}}
 }
 
 // inject shows the fault the helper was started with, at its first

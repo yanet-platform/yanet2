@@ -162,7 +162,7 @@ func Test_Dataplane_Marks_MatchSanitizer(t *testing.T) {
 		}
 	})
 	cp := unsafe.Pointer(dataplane.Instance().Cp)
-	storage := unsafe.Add(cp, -int(dataplane.Offset(cp)))
+	storage := unsafe.Add(cp, -int(dataplane.Offset(t, cp)))
 	unaddressable := func(offset uint64) bool {
 		return nativetest.Unaddressable(unsafe.Add(storage, offset))
 	}

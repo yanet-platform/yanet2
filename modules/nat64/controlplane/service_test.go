@@ -1,8 +1,10 @@
 package nat64
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,6 +17,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 )
 
@@ -258,6 +262,44 @@ func Test_NAT64Service_UpdateConfig_InvalidKeepsPreviousConfig(t *testing.T) {
 			after, err := service.ShowConfig(t.Context(), &nat64pb.ShowConfigRequest{Name: "nat64-0"})
 			require.NoError(t, err)
 			require.True(t, proto.Equal(before, after), "a rejected update must keep the previous config")
+		})
+	}
+}
+
+// Test_NAT64_RefusesInvalidUpdates verifies that the service refuses an
+// update the build cannot take as an invalid argument, the agent keeping
+// every byte.
+//
+// The calls go to the service directly, past the request validation of
+// the gateway, so the refusals are the builder's.
+func Test_NAT64_RefusesInvalidUpdates(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		mtu    *nat64pb.MTUConfig
+	}{
+		{name: "module name without room for its terminator", config: strings.Repeat("n", len(layout.CpModule{}.Name))},
+		{name: "ipv4 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: nat64pb.MaxMTU + 1, Ipv6Mtu: 1280}},
+		{name: "ipv6 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: 1450, Ipv6Mtu: nat64pb.MaxMTU + 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := nativetest.NewModuleAgent("nat64", 8<<20)
+			service := NewNAT64Service(NewBackend(agent))
+			free := agent.FreeSize()
+			config := &nat64pb.Config{
+				Prefixes: []*commonpb.IPv6Prefix{mustIPv6Prefix(t, "2001:db8::/96")},
+				Mappings: []*nat64pb.Mapping{mustMapping("192.0.2.10", "2001:db8::10", 0)},
+				Mtu:      tc.mtu,
+			}
+
+			_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{
+				Name:   cmp.Or(tc.config, "nat64-test"),
+				Config: config,
+			})
+
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
 		})
 	}
 }

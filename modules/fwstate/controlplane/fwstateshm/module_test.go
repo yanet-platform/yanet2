@@ -319,3 +319,25 @@ func requireAgentAsFound(t *testing.T, owner *agent.Agent, free uintptr) {
 	require.True(t, owner.Agent.MemoryContext.FirstChild.IsNil(), "the agent's memory contexts")
 	require.Zero(t, owner.Agent.LoadedEntityCount, "the agent's holds")
 }
+
+// Test_FWState_ZeroPortDestinationsRejected verifies that the module
+// constructor refuses a zero port: a disabled entry is an absent entry
+// under the list contract, so nothing downstream needs to skip one.
+func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
+	agent := newOwner(1)
+
+	syncConfig := syncOf(1)
+	syncConfig.Endpoints = append(syncConfig.Endpoints, fwstateshm.SyncEndpoint{
+		SrcAddr: syncConfig.Endpoints[0].SrcAddr,
+		DstAddr: syncConfig.Endpoints[0].DstAddr,
+	})
+	_, err := fwstateshm.NewModule(agent, "zero-port", syncConfig, "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
+
+	syncConfig = syncOf(1)
+	syncConfig.Listeners = append(syncConfig.Listeners, fwstateshm.SyncListenEndpoint{
+		DstAddr: [16]byte{0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+	})
+	_, err = fwstateshm.NewModule(agent, "zero-port", syncConfig, "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
+}

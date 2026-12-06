@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -14,11 +13,11 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/xnetip"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
@@ -27,13 +26,12 @@ import (
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -102,7 +100,7 @@ func setupACLHarnessSized(
 		DeviceTypes: []string{"plain"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
-	agent := h.AttachAgent("acl-test", uint64(agentMemory))
+	agent := h.AttachAgent(tb, "acl-test", uint64(agentMemory))
 
 	backend := newBackend(tb, h, agent)
 	return h, agent, backend
@@ -112,59 +110,6 @@ func setupACLHarnessSized(
 func newBackend(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent) acl.Backend {
 	tb.Helper()
 	return acl.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
-}
-
-// newForwardBackend returns a native forward backend on the harness's agent.
-func newForwardBackend(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
-	tb.Helper()
-	return forward.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
-}
-
-// Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that
-// repeated counter registration failures leave a valid config compilable.
-func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
-	_, owner, _ := setupACLHarness(t, []string{"port0"})
-	rule := aclshm.ACLRule{
-		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-		Counter: strings.Repeat("a", 128),
-	}
-
-	for range 20 {
-		config, err := aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{rule}, "", "")
-		require.ErrorIs(t, err, cpconfig.ErrInvalidName)
-		require.Nil(t, config)
-
-		validRule := rule
-		validRule.Counter = strings.Repeat("a", 127)
-		config, err = aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{validRule}, "", "")
-		require.NoError(t, err)
-		require.NoError(t, aclshm.FreeConfig(config))
-	}
-}
-
-// Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry verifies that
-// counter allocation failures leave a smaller configuration compilable.
-func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
-	// The agent fits the recovery compiles, while the full ruleset must
-	// still exhaust counter storage.
-	_, owner, _ := setupACLHarnessSized(t, []string{"port0"}, aclCPSize, 8*datasize.MB)
-	rules := make([]aclshm.ACLRule, 16384)
-	for idx := range rules {
-		rules[idx] = aclshm.ACLRule{
-			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
-			Counter: fmt.Sprintf("counter-%d", idx),
-		}
-	}
-
-	for range 20 {
-		config, err := aclshm.NewConfig(owner, "counter-allocation", rules, "", "")
-		require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-		require.Nil(t, config)
-
-		config, err = aclshm.NewConfig(owner, "counter-allocation", rules[:1], "", "")
-		require.NoError(t, err)
-		require.NoError(t, aclshm.FreeConfig(config))
-	}
 }
 
 // applyACLRules pushes rules into a new ACL module config and publishes it to
@@ -216,34 +161,11 @@ func wireACLPipeline(
 			Counter: "sink6",
 		},
 	}
-	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(tb, h, agent, sinkName, sinkRules)
 
-	require.NoError(tb, h.UpdateFunction(cpconfig.FunctionConfig{
-		Name: configName,
-		Chains: []cpconfig.FunctionChainConfig{{
-			Weight: 1,
-			Chain: cpconfig.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []cpconfig.ChainModuleConfig{
-					{Type: "acl", Name: configName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "dummy",
-	}))
-	nativetest.UpdatePlainDevices(tb, agent, h.Deliver, cpconfig.DeviceConfig{
-		Name:   device,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(tb, agent, device, configName, []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: configName},
+		{Type: "forward", Name: sinkName},
 	})
 }
 
@@ -270,21 +192,10 @@ func requireModuleCounterPackets(
 ) {
 	t.Helper()
 
-	counters := nativetest.ModuleCounters(
-		t, h.Instance(),
-		path,
-		[]string{counterName},
-	)
-	byName := map[string][]uint64{}
-	for _, c := range counters {
-		if len(c.Values) > 0 {
-			byName[c.Name] = c.Values[0]
-		}
-	}
-	vals, ok := byName[counterName]
-	require.True(t, ok, "counter %q not found", counterName)
-	require.GreaterOrEqual(t, len(vals), 1)
-	require.Equal(t, wantPackets, vals[0], "counter %q packet count mismatch", counterName)
+	values := nativetest.SingleValueCounters(h.ModuleCounters(t, path, []string{counterName}))
+	packets, ok := values[counterName]
+	require.True(t, ok, "counter %q missing a packet count", counterName)
+	require.Equal(t, wantPackets, packets, "counter %q packet count mismatch", counterName)
 }
 
 // requireModuleCounterBytes asserts that the named size-2 module counter
@@ -298,8 +209,8 @@ func requireModuleCounterBytes(
 ) {
 	t.Helper()
 
-	counters := nativetest.ModuleCounters(
-		t, h.Instance(),
+	counters := h.ModuleCounters(
+		t,
 		path,
 		[]string{counterName},
 	)
@@ -436,8 +347,8 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 
 	verdictCounters := func(config string) map[string]uint64 {
 		path := aclCounterPath("port0", config)
-		return nativetest.SingleValueCounters(nativetest.ModuleCounters(
-			t, h.Instance(),
+		return nativetest.SingleValueCounters(h.ModuleCounters(
+			t,
 			path,
 			[]string{"acl_action_deny", "acl_no_match"},
 		))
@@ -476,7 +387,7 @@ func Test_ACLService_UpdateConfig_ConcurrentCompiles(t *testing.T) {
 			{config: "b", denies: !denyA},
 		}
 		for _, tc := range cases {
-			nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
+			h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 				Name:   "port0",
 				Input:  []cpconfig.DevicePipelineConfig{{Name: tc.config, Weight: 1}},
 				Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
@@ -942,9 +853,9 @@ func Test_ACL_PortPaths_GeneratedTrafficAndReplacement(t *testing.T) {
 				}
 				require.Len(t, seen, len(packets))
 				path := aclCounterPath("port0", "generated")
-				nativetest.RequireRuleCounter(t, harness.Instance(), path, first.Counter, counts[1], bytes[1])
-				nativetest.RequireRuleCounter(t, harness.Instance(), path, shadowed.Counter, 0, 0)
-				nativetest.RequireRuleCounter(t, harness.Instance(), path, broad.Counter, counts[2], bytes[2])
+				harness.RequireRuleCounter(t, path, first.Counter, counts[1], bytes[1])
+				harness.RequireRuleCounter(t, path, shadowed.Counter, 0, 0)
+				harness.RequireRuleCounter(t, path, broad.Counter, counts[2], bytes[2])
 			}
 			t.Log("1536 generated flows: per-flow verdicts and first-match counters verified across three configurations")
 		})
@@ -1462,7 +1373,7 @@ func TestACL_Counters(t *testing.T) {
 		}
 
 		path := aclCounterPath("port0", "test")
-		nativetest.RequireRuleCounter(t, h.Instance(), path, "acl_http", 3, 3*pktSize)
+		h.RequireRuleCounter(t, path, "acl_http", 3, 3*pktSize)
 	})
 
 	t.Run("multiple_named_counters", func(t *testing.T) {
@@ -1541,8 +1452,8 @@ func TestACL_Counters(t *testing.T) {
 		}
 
 		path := aclCounterPath("port0", "test")
-		nativetest.RequireRuleCounter(t, h.Instance(), path, "http", 3, 3*pktSize0)
-		nativetest.RequireRuleCounter(t, h.Instance(), path, "dns", 2, 2*pktSize1)
+		h.RequireRuleCounter(t, path, "http", 3, 3*pktSize0)
+		h.RequireRuleCounter(t, path, "dns", 2, 2*pktSize1)
 	})
 
 	t.Run("rules_counters_via_service", func(t *testing.T) {
@@ -1616,13 +1527,13 @@ func TestACL_Counters(t *testing.T) {
 		// ModuleCounters returns the predefined counters only; the
 		// rule counter is served through the runtime-kind tag query.
 		path := aclCounterPath("port0", "test")
-		moduleCounters := nativetest.ModuleCounters(
-			t, h.Instance(),
+		moduleCounters := h.ModuleCounters(
+			t,
 			path,
 			[]string{"svc_counter"},
 		)
 		require.Empty(t, moduleCounters)
-		ruleCounters := nativetest.RuleCounters(t, h.Instance(), path, []string{"svc_counter"})
+		ruleCounters := h.RuleCounters(t, path, []string{"svc_counter"})
 		require.Len(t, ruleCounters, 1)
 
 		collected, err := svc.Metrics(t.Context())
@@ -1747,7 +1658,7 @@ func TestACL_Counters(t *testing.T) {
 		}
 
 		path := aclCounterPath("port0", "test")
-		nativetest.RequireRuleCounter(t, h.Instance(), path, "rule 0", 2, 2*pktSize)
+		h.RequireRuleCounter(t, path, "rule 0", 2, 2*pktSize)
 	})
 
 	t.Run("named_counter_no_count_action", func(t *testing.T) {
@@ -1796,7 +1707,7 @@ func TestACL_Counters(t *testing.T) {
 		// The "unused" counter is registered but stays at zero because no
 		// ACTION_COUNT is present in the rule's action list.
 		path := aclCounterPath("port0", "test")
-		nativetest.RequireRuleCounter(t, h.Instance(), path, "unused", 0, 0)
+		h.RequireRuleCounter(t, path, "unused", 0, 0)
 		requireModuleCounterPackets(t, h, path, "acl_action_allow", 1)
 	})
 
@@ -1961,7 +1872,7 @@ func TestACL_NoTerminatingAction_Drop(t *testing.T) {
 	path := aclCounterPath("port0", "test")
 	requireModuleCounterPackets(t, h, path, "acl_action_non_term", 1)
 	requireModuleCounterPackets(t, h, path, "acl_action_deny", 1)
-	nativetest.RequireRuleCounter(t, h.Instance(), path, "acl_count_only", 1, pktSize)
+	h.RequireRuleCounter(t, path, "acl_count_only", 1, pktSize)
 }
 
 // TestACL_IPv4Fragment_FirstFragment documents the parser's behavior for the
@@ -2622,8 +2533,8 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 		{"tcp6", kindTCP6Deny},
 		{"icmp6", kindICMP6Deny},
 	} {
-		nativetest.RequireRuleCounter(
-			t, h.Instance(), path, kind.name,
+		h.RequireRuleCounter(
+			t, path, kind.name,
 			uint64(counts[kind.kind]), uint64(counts[kind.kind]*sizes[kind.kind]),
 		)
 	}
