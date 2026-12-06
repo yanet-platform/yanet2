@@ -20,13 +20,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
 
 // Memory sizes for the scheduler benchmark harness.
@@ -79,28 +79,21 @@ func benchPacket(b *testing.B) gopacket.Packet {
 func setupHarness(
 	b *testing.B,
 	devices []string,
-) (*dataplaneut.Harness, *ffi.Agent, forward.Backend) {
+) (*nativetest.Dataplane, *agent.Agent) {
 	b.Helper()
 
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(benchCPSize),
-		DPMemory:      uint64(benchDPSize),
-		WorkerCount:   1,
-		Devices:       devices,
-		Modules:       []string{"forward"},
-		DevicesToLoad: []string{"plain"},
+	cfg := nativetest.Config{
+		CPMemory:    uint64(benchCPSize),
+		DPMemory:    uint64(benchDPSize),
+		Workers:     1,
+		Devices:     devices,
+		Modules:     []string{"forward"},
+		DeviceTypes: []string{"plain"},
 	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(b, err)
-	b.Cleanup(h.Free)
+	h := nativetest.NewDataplane(b, cfg)
+	agent := h.AttachAgent(b, "sched-bench", uint64(benchMemSize))
 
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("sched-bench", 0, benchMemSize)
-	require.NoError(b, err)
-	b.Cleanup(func() { _ = agent.CleanUp() })
-
-	backend := forward.NewBackend(h.NativeAgent(b, agent), cpconfig.WithDelivery(h.NativeDelivery(b)))
-	return h, agent, backend
+	return h, agent
 }
 
 // wireRedirect installs a redirect rule on the primary ingress device that
@@ -112,9 +105,8 @@ func setupHarness(
 // non-empty: its first element is the egress target.
 func wireRedirect(
 	b *testing.B,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
-	backend forward.Backend,
+	harness *nativetest.Dataplane,
+	agent *agent.Agent,
 	primary string,
 	extra []string,
 ) {
@@ -129,33 +121,18 @@ func wireRedirect(
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
-	handle, err := backend.Update(name, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
-	require.NoError(b, err)
-	b.Cleanup(func() { _ = handle.Free() })
+	forwardtest.PublishSink(b, harness, agent, name, []forwardshm.ForwardRule{rule})
 
-	require.NoError(b, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: name,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    name + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: name}},
-			},
-		}},
-	}))
-	require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      name,
-		Functions: []string{name},
-	}))
+	harness.WireChain(b, name, name, []cpconfig.ChainModuleConfig{{Type: "forward", Name: name}})
 
 	// A pipeline with no functions passes packets straight through.
-	require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
+	require.NoError(b, harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 
 	for _, dev := range extra {
-		require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{
+		require.NoError(b, harness.UpdatePipeline(cpconfig.PipelineConfig{
 			Name: "dummy_out_" + dev,
 		}))
-		require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{
+		require.NoError(b, harness.UpdatePipeline(cpconfig.PipelineConfig{
 			Name: "dummy_in_" + dev,
 		}))
 	}
@@ -178,12 +155,12 @@ func wireRedirect(
 func buildBench(
 	b *testing.B,
 	deviceCount, batch int,
-) (*dataplaneut.Harness, []gopacket.Packet) {
+) (*nativetest.Dataplane, []gopacket.Packet) {
 	b.Helper()
 
 	ports := benchPorts(deviceCount)
-	h, agent, backend := setupHarness(b, ports)
-	wireRedirect(b, h, agent, backend, ports[0], ports[1:])
+	h, agent := setupHarness(b, ports)
+	wireRedirect(b, h, agent, ports[0], ports[1:])
 
 	pkts := make([]gopacket.Packet, batch)
 	for idx := range batch {
@@ -210,7 +187,7 @@ func BenchmarkScheduler(b *testing.B) {
 		for _, batch := range schedBatchSizes {
 			b.Run(fmt.Sprintf("devices=%d/batch=%d", devices, batch), func(b *testing.B) {
 				h, pkts := buildBench(b, devices, batch)
-				h.Bench(b, pkts)
+				h.Bench(b, pkts, nativetest.BenchConfig{})
 			})
 		}
 	}
