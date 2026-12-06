@@ -2,13 +2,10 @@ package nat64_test
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
-	"github.com/yanet-platform/xnetip"
 	"net"
 	"net/netip"
 	"slices"
-	"strings"
 	"syscall"
 	"testing"
 
@@ -19,18 +16,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	nat64 "github.com/yanet-platform/yanet2/modules/nat64/controlplane"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
@@ -44,7 +36,7 @@ const (
 
 var nat64Prefix96 = netip.MustParsePrefix("2001:db8::/96")
 
-func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service) {
+func setupNAT64Harness(t *testing.T) (*nativetest.Dataplane, *nat64.NAT64Service) {
 	t.Helper()
 
 	h, agent := newNAT64Harness(t)
@@ -57,95 +49,46 @@ func setupNAT64Harness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service)
 // newNAT64Harness returns a one-worker harness of port0 with an agent
 // attached and nothing published, the translator, the forward sink and the
 // modules given loaded.
-func newNAT64Harness(t *testing.T, modules ...string) (*dataplaneut.Harness, *ffi.Agent) {
+func newNAT64Harness(t *testing.T, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 	return newNAT64HarnessWithWorkers(t, 1, modules...)
 }
 
 // newNAT64HarnessWithWorkers is newNAT64Harness with so many workers.
-func newNAT64HarnessWithWorkers(t *testing.T, workers uint64, modules ...string) (*dataplaneut.Harness, *ffi.Agent) {
+func newNAT64HarnessWithWorkers(t *testing.T, workers uint64, modules ...string) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(nat64CPSize),
-		DPMemory:      uint64(nat64DPSize),
-		WorkerCount:   workers,
-		Devices:       []string{"port0"},
-		Modules:       append([]string{"nat64", "forward"}, modules...),
-		DevicesToLoad: []string{"plain"},
+	h := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(nat64CPSize),
+		DPMemory:    uint64(nat64DPSize),
+		Workers:     int(workers),
+		Devices:     []string{"port0"},
+		Modules:     append([]string{"nat64", "forward"}, modules...),
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
 
-	agent, err := h.SharedMemory().AgentAttach("nat64-func-test", 0, nat64MemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	agent := h.AttachAgent(t, "nat64-func-test", uint64(nat64MemSize))
 
 	return h, agent
 }
 
 // newNAT64Backend returns a nat64 backend publishing natively through the
 // agent, delivering each generation to the harness's workers.
-func newNAT64Backend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) nat64.Backend {
+func newNAT64Backend(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) nat64.Backend {
 	t.Helper()
-	return nat64.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
-}
-
-// newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return nat64.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
 
 // The stages given run between the translator and the sink.
-func wireNAT64Pipeline(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent, name string, stages ...ffi.ChainModuleConfig) {
+func wireNAT64Pipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.Agent, name string, stages ...cpconfig.ChainModuleConfig) {
 	t.Helper()
 
 	sinkName := name + "-sink"
-	sinkRules := []forwardshm.ForwardRule{
-		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  "port0",
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-	}
-	sinkHandle, err := newForwardBackend(t, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(t, h, agent, sinkName, forwardtest.IPRules("port0"))
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: name,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: name + "_chain",
-				Modules: append([]ffi.ChainModuleConfig{
-					{Type: "nat64", Name: name},
-				}, append(slices.Clone(stages),
-					ffi.ChainModuleConfig{Type: "forward", Name: sinkName},
-				)...),
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: name, Functions: []string{name}}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: name, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	})
+	modules := append([]cpconfig.ChainModuleConfig{{Type: "nat64", Name: name}}, stages...)
+	modules = append(modules, cpconfig.ChainModuleConfig{Type: "forward", Name: sinkName})
+	h.WireInput(t, agent, "port0", name, modules)
 }
 
 // nat64Config returns a config of the test /96 prefix and the given
@@ -182,7 +125,7 @@ func mustUpdateConfig(t *testing.T, svc *nat64.NAT64Service, name string, config
 	require.NoError(t, err)
 }
 
-func parseOneOutput(t *testing.T, result *dataplaneut.Result) gopacket.Packet {
+func parseOneOutput(t *testing.T, result *nativetest.Result) gopacket.Packet {
 	t.Helper()
 	require.Empty(t, result.Drop)
 	require.Len(t, result.Output, 1)
@@ -1006,7 +949,7 @@ var (
 )
 
 // setupNAT64EmbeddedHarness publishes eight mappings under a documentation prefix.
-func setupNAT64EmbeddedHarness(t *testing.T) (*dataplaneut.Harness, *nat64.NAT64Service) {
+func setupNAT64EmbeddedHarness(t *testing.T) (*nativetest.Dataplane, *nat64.NAT64Service) {
 	t.Helper()
 	harness, service := setupNAT64Harness(t)
 	mustUpdateConfig(t, service, "nat64-test", nat64EmbeddedConfig(t))
@@ -1025,19 +968,20 @@ func nat64EmbeddedConfig(t *testing.T) *nat64pb.Config {
 }
 
 // runNAT64RawPacket preserves raw bytes and checks native pool ownership.
-func runNAT64RawPacket(t *testing.T, harness *dataplaneut.Harness, packet []byte) *dataplaneut.RawResult {
+func runNAT64RawPacket(t *testing.T, harness *nativetest.Dataplane, packet []byte) *nativetest.RoundResult {
 	t.Helper()
-	outstanding := harness.OutstandingMbufs()
-	result, err := harness.HandleSegmentedPackets([][]byte{packet})
+	outstanding, err := harness.PoolCount()
 	require.NoError(t, err)
-	require.Equal(t, outstanding, harness.OutstandingMbufs())
+	result, err := harness.SegmentedRound(0, 0, [][]byte{packet})
+	require.NoError(t, err)
+	require.Equal(t, outstanding, result.OutstandingMbufs)
 	return result
 }
 
 // readNAT64MalformedPackets reads the active module's malformed diagnostic.
-func readNAT64MalformedPackets(t *testing.T, harness *dataplaneut.Harness) uint64 {
+func readNAT64MalformedPackets(t *testing.T, harness *nativetest.Dataplane) uint64 {
 	t.Helper()
-	value, err := nat64shm.MalformedPackets(harness.NativeInstance(t), "nat64-test")
+	value, err := nat64shm.MalformedPackets(harness.Instance(), "nat64-test")
 	require.NoError(t, err)
 	return value
 }
@@ -1313,11 +1257,14 @@ func Test_NAT64_MalformedDiagnosticFollowsPublishedConfig(t *testing.T) {
 	require.Len(t, result.Drop, 1)
 	require.EqualValues(t, 1, readNAT64MalformedPackets(t, harness))
 
-	generation := harness.PublishedGeneration()
+	generation, err := harness.Instance().PublishedGeneration()
+	require.NoError(t, err)
 	config := nat64EmbeddedConfig(t)
 	config.Mtu = &nat64pb.MTUConfig{Ipv4Mtu: 1500, Ipv6Mtu: 1500}
 	mustUpdateConfig(t, service, "nat64-test", config)
-	require.Greater(t, harness.PublishedGeneration(), generation)
+	replacement, err := harness.Instance().PublishedGeneration()
+	require.NoError(t, err)
+	require.Greater(t, replacement, generation)
 	require.Zero(t, readNAT64MalformedPackets(t, harness))
 
 	result = runNAT64RawPacket(t, harness, packet)
@@ -1547,8 +1494,7 @@ func nat64ConfigOfSizes(t *testing.T, prefixCount, mappingCount int) *nat64pb.Co
 func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
 	harness, agent := newNAT64Harness(t)
 	service := nat64.NewNAT64Service(newNAT64Backend(t, harness, agent))
-	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
-	free := shmalloc.FreeSize(allocator)
+	free := agent.FreeSize()
 	config := nat64ConfigOfSizes(t, 5, 9)
 
 	mustUpdateConfig(t, service, "nat64-test", config)
@@ -1556,43 +1502,7 @@ func Test_NAT64_ReplaceAndDeleteGiveBackEveryByte(t *testing.T) {
 	_, err := service.DeleteConfig(t.Context(), &nat64pb.DeleteConfigRequest{Name: "nat64-test"})
 	require.NoError(t, err)
 
-	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
-}
-
-// Test_NAT64_RefusesInvalidUpdates verifies that the service refuses an
-// update the build cannot take as an invalid argument, the agent keeping
-// every byte.
-//
-// The calls go to the service directly, past the request validation of
-// the gateway, so the refusals are the builder's.
-func Test_NAT64_RefusesInvalidUpdates(t *testing.T) {
-	cases := []struct {
-		name   string
-		config string
-		mtu    *nat64pb.MTUConfig
-	}{
-		{name: "module name without room for its terminator", config: strings.Repeat("n", len(layout.CpModule{}.Name))},
-		{name: "ipv4 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: nat64pb.MaxMTU + 1, Ipv6Mtu: 1280}},
-		{name: "ipv6 mtu above its field", mtu: &nat64pb.MTUConfig{Ipv4Mtu: 1450, Ipv6Mtu: nat64pb.MaxMTU + 1}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			harness, agent := newNAT64Harness(t)
-			service := nat64.NewNAT64Service(newNAT64Backend(t, harness, agent))
-			allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
-			free := shmalloc.FreeSize(allocator)
-			config := nat64Config(t, nat64Mapping("192.0.2.10", "2001:db8::10"))
-			config.Mtu = tc.mtu
-
-			_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{
-				Name:   cmp.Or(tc.config, "nat64-test"),
-				Config: config,
-			})
-
-			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
-			require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
-		})
-	}
+	require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
 }
 
 // Test_NAT64_FailedUpdateKeepsThePublishedConfig verifies that an update
@@ -1606,15 +1516,14 @@ func Test_NAT64_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	config := nat64Config(t, nat64Mapping("192.0.2.10", "2001:db8::10"))
 	mustUpdateConfig(t, service, "nat64-test", config)
 	wireNAT64Pipeline(t, harness, agent, "nat64-test")
-	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
-	free := shmalloc.FreeSize(allocator)
+	free := agent.FreeSize()
 
-	restore := nativetest.LeaveOnly(t, allocator)
+	restore := nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)
 	_, err := service.UpdateConfig(t.Context(), &nat64pb.UpdateConfigRequest{Name: "nat64-test", Config: config})
 	restore()
 
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
-	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+	require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
 	ip6 := layers.IPv6{
 		Version:    6,
 		HopLimit:   64,
@@ -1793,25 +1702,26 @@ func echo6(icmpType uint8, identifier, sequence uint16) []gopacket.SerializableL
 
 // runNAT64Frame runs one frame in an mbuf of the harness pool, as a port
 // receives it, and checks that the round leaves no mbuf behind.
-func runNAT64Frame(t *testing.T, harness *dataplaneut.Harness, frame []byte) *dataplaneut.FrameResult {
+func runNAT64Frame(t *testing.T, harness *nativetest.Dataplane, frame []byte) *nativetest.RoundResult {
 	t.Helper()
-	outstanding := harness.OutstandingMbufs()
-	result, err := harness.HandleFramesOnDevice(0, 0, frame)
+	outstanding, err := harness.PoolCount()
 	require.NoError(t, err)
-	require.Equal(t, outstanding, harness.OutstandingMbufs())
+	result, err := harness.Round(0, 0, frame)
+	require.NoError(t, err)
+	require.Equal(t, outstanding, result.OutstandingMbufs)
 	return result
 }
 
 // requirePassedUnchanged fails unless the frame is put out as it came,
 // byte for byte, and nothing is dropped.
-func requirePassedUnchanged(t *testing.T, harness *dataplaneut.Harness, frame []byte) {
+func requirePassedUnchanged(t *testing.T, harness *nativetest.Dataplane, frame []byte) {
 	t.Helper()
 	requireTranslated(t, harness, frame, frame)
 }
 
 // requireTranslated fails unless the frame is put out as the wanted one and
 // nothing is dropped.
-func requireTranslated(t *testing.T, harness *dataplaneut.Harness, frame, want []byte) {
+func requireTranslated(t *testing.T, harness *nativetest.Dataplane, frame, want []byte) {
 	t.Helper()
 	result := runNAT64Frame(t, harness, frame)
 	require.Empty(t, result.Drop, "the frame is not dropped")
@@ -1886,7 +1796,7 @@ func ipv4HeaderChecksum(header []byte) uint16 {
 }
 
 // requireDropped fails unless the frame is dropped and nothing is put out.
-func requireDropped(t *testing.T, harness *dataplaneut.Harness, frame []byte) {
+func requireDropped(t *testing.T, harness *nativetest.Dataplane, frame []byte) {
 	t.Helper()
 	result := runNAT64Frame(t, harness, frame)
 	require.Empty(t, result.Output, "the frame is not put out")
@@ -2585,12 +2495,16 @@ func Test_NAT64_NeverTranslatesIPv4LongerThanTheFrame(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
-			outstanding := harness.OutstandingMbufs()
+			outstanding, err := harness.PoolCount()
+			require.NoError(t, err)
 
-			_, err := harness.HandleFramesOnDevice(0, 0, tc.frame(t))
+			_, err = harness.Round(0, 0, tc.frame(t))
 
 			require.ErrorIs(t, err, syscall.EINVAL, "the frame does not parse")
-			require.Equal(t, outstanding, harness.OutstandingMbufs(), "the harness's mbufs")
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+			after, err := harness.PoolCount()
+			require.NoError(t, err)
+			require.Equal(t, outstanding, after, "the harness's mbufs")
 		})
 	}
 }

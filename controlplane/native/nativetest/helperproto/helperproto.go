@@ -10,18 +10,24 @@ package helperproto
 import (
 	"encoding/binary"
 	"errors"
+	"time"
 )
 
 // StorageFD is the helper's descriptor of the storage.
 const StorageFD = 3
 
+// Version identifies the wire protocol and shared-storage contract.
+const Version = 5
+
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
+	Version int
 	// PacketRecircLimit bounds redirects; zero keeps the dataplane default.
-	PacketRecircLimit uint16
-	Workers           int
-	CPMemory          uint64
-	DPMemory          uint64
+	PacketRecircLimit  uint16
+	ReclaimLostPackets bool
+	Workers            int
+	CPMemory           uint64
+	DPMemory           uint64
 	// Devices names the dataplane's devices, in index order.
 	Devices []string
 	// Modules, DeviceTypes and ObjectTypes are the types the dataplane
@@ -68,6 +74,18 @@ const (
 	OpStage
 	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
 	OpSegmentedRound
+	// OpPacketRound runs contiguous packets with optional per-packet hashes.
+	OpPacketRound
+	// OpBeginRound starts a worker iteration without polling its entries.
+	OpBeginRound
+	// OpOpenStage runs a device entry in the current iteration.
+	OpOpenStage
+	// OpAllocationBudget limits additional live mbufs; -1 restores capacity.
+	OpAllocationBudget
+	// OpPoolCount samples live mbufs without advancing a worker.
+	OpPoolCount
+	// OpBench times repeated worker rounds over one recycled packet batch.
+	OpBench
 )
 
 // Request is a request of the client.
@@ -80,21 +98,46 @@ type Request struct {
 	Worker int
 	Device uint16
 	// Frames holds contiguous frames for an ordinary round or a stage.
-	Frames [][]byte
-	// Output runs a stage's output entry in place of its input one.
-	Output bool
-	// Segments holds each frame as ordered mbuf segments.
-	Segments [][][]byte
+	Frames    [][]byte
+	Hashes    []uint32
+	Budget    int
+	Bench     BenchRequest
+	Stage     StageRequest
+	Segmented SegmentedRequest
+	Probe     PrepareProbe
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
-	// Module, PreparedSize and Record are a prepare probe's arguments.
-	Module       string
-	PreparedSize uint64
-	Record       bool
 	// Marks are the runs of the control-plane zone the client's sanitizer
 	// holds unaddressable, sent with deliveries, reassignments and rounds
 	// and stages in AddressSanitizer builds.
 	Marks Ranges
+}
+
+// BenchRequest selects the number of rounds and how the batch is recycled.
+type BenchRequest struct {
+	Rounds uint64
+	Config BenchConfig
+}
+
+// StageRequest selects the entry direction and initial packet flags.
+type StageRequest struct {
+	Output      bool
+	PacketFlags uint16
+}
+
+// SegmentedRequest retains the mbuf boundaries of each input frame.
+type SegmentedRequest struct {
+	Frames [][][]byte
+	// ExactTailroom distinguishes an exact zero from the ordinary allocation.
+	ExactTailroom bool
+	Tailroom      []uint16
+}
+
+// PrepareProbe configures the preparation hook of one module type.
+type PrepareProbe struct {
+	Module       string
+	PreparedSize uint64
+	Record       bool
 }
 
 // Range is a run of storage bytes from an offset of the storage.
@@ -147,14 +190,60 @@ func (m *Ranges) UnmarshalBinary(packed []byte) error {
 
 // Reply is the helper's answer to the options or a request.
 type Reply struct {
+	Version int
+	// BuildOptimized describes the linked dataplane in the startup reply.
+	BuildOptimized bool
 	// Err is the text of a refusal, empty when the helper did as asked.
 	Err string
+	// Errno is the system error underlying a refusal, or zero when absent.
+	Errno     uint64
+	Round     RoundReply
+	Stage     StageReply
+	Segmented SegmentedReply
+	// Elapsed measures the worker loop alone, excluding packet setup and IPC.
+	Elapsed time.Duration
+	// Calls are the prepare probe's recorded calls.
+	Calls []PrepareCall
+}
+
+// RoundReply contains the packet lists and the pool count after disposal.
+type RoundReply struct {
 	// Output and Drop are the frames a round or a stage put out and
 	// dropped.
 	Output [][]byte
 	Drop   [][]byte
-	// Calls are the prepare probe's recorded calls.
-	Calls []PrepareCall
+	// OutstandingMbufs counts pool allocations remaining after result disposal.
+	OutstandingMbufs uint64
+}
+
+// StageReply samples the stage output before the result lists are disposed.
+type StageReply struct {
+	// HeldMbufs counts live pool allocations before stage result disposal.
+	HeldMbufs uint64
+	// OutputFlags are the stage packet flags in output order.
+	OutputFlags []uint16
+}
+
+// SegmentedReply describes the mbufs of the segmented inputs and results.
+type SegmentedReply struct {
+	// OutputDescriptors and DropDescriptors follow the segmented result lists.
+	OutputDescriptors []PacketDescriptor
+	DropDescriptors   []PacketDescriptor
+	// InputSlack counts allocation bytes beyond each input head's buffer.
+	InputSlack []uint16
+}
+
+// BenchConfig selects the input devices and packet restoration between rounds.
+type BenchConfig struct {
+	DeviceIDs    []uint16
+	ResetPayload bool
+}
+
+// PacketDescriptor describes the head mbuf before disposal.
+type PacketDescriptor struct {
+	NetworkOffset, TransportOffset uint16
+	RecircRemaining                uint16
+	Headroom, Tailroom             uint16
 }
 
 // PrepareCall is one call of the prepare probe's recording hook: the
@@ -169,13 +258,14 @@ type PrepareCall struct {
 // Fault is a failure the client's own tests make the helper show on
 // purpose.
 //
-// The exit status strikes at quit and the read past the generation at the
-// first delivery; every other fault strikes at the first request but quit.
+// Most faults strike at the first request after startup other than quit.
 type Fault string
 
 const (
 	// FaultNone runs the helper without a fault.
 	FaultNone Fault = ""
+	// FaultOldVersion advertises the previous protocol in the startup reply.
+	FaultOldVersion Fault = "old-version"
 	// FaultCrash panics.
 	FaultCrash Fault = "crash"
 	// FaultLinger exits nonzero, leaving a process it started holding its

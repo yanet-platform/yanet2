@@ -24,6 +24,20 @@ type Generation struct {
 	counterSelections *counterSelectionCache
 }
 
+// PublishedGeneration returns the current generation number, or zero when
+// the instance has no published configuration.
+func (m *Instance) PublishedGeneration() (uint64, error) {
+	generation, err := m.Pin()
+	if err != nil {
+		return 0, err
+	}
+	defer generation.Release()
+	if generation.Gen == nil {
+		return 0, nil
+	}
+	return generation.Gen.Gen, nil
+}
+
 // Pin returns the generation the instance publishes now, with a reference
 // held.
 //

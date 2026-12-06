@@ -7,19 +7,20 @@
 # outside that pattern, as it would collide with their plugins of their own; a
 # test links it into a directory of its own. The plugins build under their own
 # profile: a no_std plugin cannot unwind.
+rust_sdk_fixture_plugin_names = [
+  'libfixture_dp.so',
+  'libtally_dp.so',
+  'libfib_dp.so',
+  'libassign_dp.so',
+  'libhosts_dp.so',
+  'libfixture_state_dp.so',
+  'libstash_dp.so',
+  'libsweep_dp.so',
+  'libstash_state_plugin.so',
+]
 rust_sdk_fixture_plugins = custom_target(
   'rust-sdk-fixture-plugins',
-  output: [
-    'libfixture_dp.so',
-    'libtally_dp.so',
-    'libfib_dp.so',
-    'libassign_dp.so',
-    'libhosts_dp.so',
-    'libfixture_state_dp.so',
-    'libstash_dp.so',
-    'libsweep_dp.so',
-    'libstash_state_plugin.so',
-  ],
+  output: rust_sdk_fixture_plugin_names,
   command: [
     'sh', '-c',
     'set -eu; "$1" build --profile plugin --locked --manifest-path "$2" ' +

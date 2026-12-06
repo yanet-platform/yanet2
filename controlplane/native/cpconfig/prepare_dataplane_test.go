@@ -114,16 +114,16 @@ func Test_Prepare_HookInvokedPerEctx(t *testing.T) {
 	require.Len(t, calls, 2, "one call per module instance in the delivery pass")
 	require.NotEqual(t, calls[0].ModuleEctx, calls[1].ModuleEctx, "each call carries its own context")
 	contexts := map[uint64]*layout.ModuleEctx{
-		memory.Offset(unsafe.Pointer(hookA)): hookA,
-		memory.Offset(unsafe.Pointer(hookB)): hookB,
+		memory.Offset(t, unsafe.Pointer(hookA)): hookA,
+		memory.Offset(t, unsafe.Pointer(hookB)): hookB,
 	}
 	for _, call := range calls {
 		context, ok := contexts[call.ModuleEctx]
 		require.True(t, ok, "a context of the probed type")
-		require.Equal(t, memory.Offset(unsafe.Pointer(context.CpModule.Get())), call.Module, "the context's own module")
+		require.Equal(t, memory.Offset(t, unsafe.Pointer(context.CpModule.Get())), call.Module, "the context's own module")
 		buffer := context.ModulePrepared.Get()
 		require.NotNil(t, buffer, "the allocated buffer")
-		require.Equal(t, memory.Offset(unsafe.Pointer(buffer)), call.Buffer, "the derived buffer is the allocated one")
+		require.Equal(t, memory.Offset(t, unsafe.Pointer(buffer)), call.Buffer, "the derived buffer is the allocated one")
 	}
 	require.NotEqual(t, calls[0].Buffer, calls[1].Buffer, "sibling module instances do not share a buffer")
 }
@@ -174,8 +174,8 @@ func Test_Prepare_NullHandlerBufferWithoutCall(t *testing.T) {
 	hookA := moduleContext(t, memory, "blackhole", "hook-a")
 	buffer := noBuffer.ModulePrepared.Get()
 	require.NotNil(t, buffer, "a module with a declared size gets a buffer")
-	module := memory.Offset(unsafe.Pointer(noBuffer.CpModule.Get()))
-	hooked := memory.Offset(unsafe.Pointer(hookA))
+	module := memory.Offset(t, unsafe.Pointer(noBuffer.CpModule.Get()))
+	hooked := memory.Offset(t, unsafe.Pointer(hookA))
 	var hookedBuffer uint64
 	for _, call := range prepareCalls(t, memory) {
 		require.NotEqual(t, module, call.Module, "no call for a module without a hook")
@@ -184,6 +184,6 @@ func Test_Prepare_NullHandlerBufferWithoutCall(t *testing.T) {
 		}
 	}
 	require.NotZero(t, hookedBuffer, "the new generation ran the hook of hook-a")
-	distance := memory.Offset(unsafe.Pointer(buffer)) - hookedBuffer
+	distance := memory.Offset(t, unsafe.Pointer(buffer)) - hookedBuffer
 	require.Equal(t, uint64(hookA.AbsModulePrepared)+distance, uint64(noBuffer.AbsModulePrepared), "the pass absolutises the buffer")
 }

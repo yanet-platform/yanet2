@@ -7,10 +7,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
@@ -50,8 +50,8 @@ func mapChainAgentRootMemoryNode(t *testing.T, instance *zone.Instance, name str
 // itself, in the same order the production update path does.
 func newMapChainConfig(
 	t *testing.T,
-	h *dataplaneut.Harness,
-	agent *ffi.Agent,
+	h *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	name, fw4MapName, fw6MapName string,
 ) *layout.CpModule {
 	t.Helper()
@@ -73,7 +73,7 @@ func newMapChainConfig(
 // entry must still be live when the new config takes over.
 func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	h, agent := setupFWStateHarness(t)
-	instance := h.NativeInstance(t)
+	instance := h.Instance()
 	const agentName = "fwstate-test"
 
 	mapV4, mapV6 := newPublishedFWStateMaps(t, h, agent, "maps", 1024)
@@ -106,8 +106,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	// Construct a module of this type on an unrelated name and free it
 	// right away. It was never published, so it is dangling: the free
 	// must destroy exactly this one config and nothing else.
-	native := h.NativeAgent(t, agent)
-	other, err := fwstateshm.NewModule(native, "fw1", nil, "", "")
+	other, err := fwstateshm.NewModule(agent, "fw1", nil, "", "")
 	require.NoError(t, err)
 
 	afterUnrelatedCreate := mapChainAgentRootMemoryNode(t, instance, agentName)
@@ -139,7 +138,7 @@ func TestFWStateUpdate_SecondUpdateKeepsLiveMaps(t *testing.T) {
 	// One more construction of this type must find nothing left to
 	// destroy: each earlier config was already destroyed by its own
 	// owner, and the linked map objects were never theirs to destroy.
-	other2, err := fwstateshm.NewModule(native, "fw2", nil, "", "")
+	other2, err := fwstateshm.NewModule(agent, "fw2", nil, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fwstateshm.FreeModule(other2) })
 

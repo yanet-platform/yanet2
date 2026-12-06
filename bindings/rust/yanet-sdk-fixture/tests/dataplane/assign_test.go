@@ -11,11 +11,11 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -405,7 +405,7 @@ func Test_Assign_Build_RefusedAfterAllocating_ReturnsMemoryToBaseline(t *testing
 			_, err := buildAssign(bed.agent, tc.rules)
 
 			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, bed.baseline, freeSize(bed.agent))
+			require.Equal(t, bed.baseline, bed.agent.FreeSize())
 		})
 	}
 }
@@ -420,7 +420,7 @@ func Test_Assign_Build_RefusedAfterAllocating_ReturnsMemoryToBaseline(t *testing
 // buddy allocator runs dry, so a failure between two small allocations of one
 // routine is out of a sweep's reach.
 func Test_Assign_Build_MemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(512 * datasize.MB)
 	})
 	rules := []assignRule{
@@ -462,10 +462,10 @@ func Test_Assign_Build_MemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
 // free, so the sweep fails the IPv6 commit while it builds its first trie,
 // where the classifier's other fields are freed whatever they hold.
 func Test_Assign_Build_EachLargeRequestRefused_ReturnsMemoryToBaseline(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(256 * datasize.MB)
 	})
-	owner := attach(t, bed.instance, "large", 128*datasize.MB)
+	owner := bed.harness.AttachAgent(t, "large", uint64(128*datasize.MB))
 	var nets6 []netip.Prefix
 	for idx := range 32 {
 		addr := [16]byte{0x20, 0x01, byte(idx), byte(idx * 7), byte(idx * 13), byte(idx * 31), 7: 1}

@@ -23,10 +23,6 @@ import (
 // fails.
 const perWorkerWorkers = 3
 
-// fixturePluginDir holds the fixture plugins, relative to the build
-// directory.
-const fixturePluginDir = "bindings/rust/plugins"
-
 // newOwner returns an agent attached to a dataplane of that many workers,
 // which knows the tally module and the state object type; both live until
 // the test ends.
@@ -38,7 +34,7 @@ func newOwner(t *testing.T, workers int) *agent.Agent {
 		Modules:     []string{"tally"},
 		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{sdkfixture.StateType},
-		PluginDir:   fixturePluginDir,
+		PluginDir:   sdkfixture.PluginDir,
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(16*datasize.MB))
 	require.NoError(t, err)
