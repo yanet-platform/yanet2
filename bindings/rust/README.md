@@ -127,6 +127,10 @@ and a test links it into a directory of its own; and, with `make native-layout`,
 the Go views. `cargo test` and Miri never build the plugins: a `no_std` cdylib
 cannot be built with unwinding, so they have a profile of their own.
 
+If you previously built the SDK fixtures in this checkout, remove the obsolete
+generated files `zz_yanet_cdeps.c` and `zz_sdk_fixture.go` from
+`bindings/rust/yanet-sdk-fixture/tests/dataplane/` once, if present.
+
 ```sh
 meson setup -Dsdk_rust_fixtures=enabled build  # or `meson configure` in place
 make native-layout
