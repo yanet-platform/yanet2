@@ -127,6 +127,17 @@ func TestFramework(t *testing.T) {
 	})
 }
 
+// Test_Framework_QEMUPidfdCapturedOnBootedVM verifies the public VM lifecycle
+// holds the kernel process handle after a full boot: the launch handed the
+// pidfd over at fork. Handle presence is what this test proves; the signal
+// routing is covered at unit level by Test_QEMUManager_PidfdLifecycle.
+func Test_Framework_QEMUPidfdCapturedOnBootedVM(t *testing.T) {
+	t.Parallel()
+	withBootedVM(t, func(fw *framework.TestFramework) {
+		require.True(t, fw.QEMUPidfdCaptured())
+	})
+}
+
 // Test_CommonConfigCommands_ReconcilesKniMACBeforeNeighbours verifies that a
 // mismatched kernel MAC is repaired without losing neighbours or restarting.
 func Test_CommonConfigCommands_ReconcilesKniMACBeforeNeighbours(t *testing.T) {

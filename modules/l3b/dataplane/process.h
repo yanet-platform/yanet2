@@ -8,6 +8,7 @@
 
 #include <rte_ether.h>
 #include <rte_icmp.h>
+#include <rte_mbuf.h>
 
 #include "lib/dataplane/packet/icmp.h"
 #include <rte_ip.h>
@@ -18,8 +19,13 @@
 
 #include "lib/l3state/lookup.h"
 
+#include "objects/l3b/api/l3b_policy_slot.h"
 #include "objects/l3b/api/l3b_session_table_object.h"
 #include "objects/l3b/api/l3b_virtual_service_object.h"
+
+#include "modules/l3b/dataplane/policy.h"
+#include "modules/l3b/dataplane/policy_match.h"
+#include "modules/l3b/internal/authority/policy_reader.h"
 
 #include "common/network.h"
 #include "lib/dataplane/packet/data.h"
@@ -30,6 +36,276 @@
 #include "lib/dataplane/pipeline/econtext.h"
 
 #include "filter_lookup.h"
+
+#define L3B_IPV6_EXTENSION_LIMIT 8
+
+static inline const uint8_t *
+l3b_mbuf_read_head(struct rte_mbuf *mbuf, uint32_t offset, uint32_t length) {
+	uint32_t head_len = rte_pktmbuf_data_len(mbuf);
+	if (offset > head_len || length > head_len - offset) {
+		return NULL;
+	}
+	return rte_pktmbuf_mtod_offset(mbuf, const uint8_t *, offset);
+}
+
+static inline bool
+l3b_transport_fits(
+	const struct packet *packet,
+	uint8_t proto,
+	uint32_t offset,
+	uint32_t end
+) {
+	if (offset > end || packet->transport_header.offset != offset ||
+	    packet->transport_header.type != proto) {
+		return false;
+	}
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (proto == IPPROTO_TCP &&
+	    end - offset >= sizeof(struct rte_tcp_hdr)) {
+		const struct rte_tcp_hdr *tcp = (const struct rte_tcp_hdr *)
+			l3b_mbuf_read_head(mbuf, offset, sizeof(*tcp));
+		if (tcp == NULL) {
+			return false;
+		}
+		uint32_t len = (tcp->data_off >> 4) * 4;
+		return len >= sizeof(*tcp) && len <= end - offset;
+	}
+	if (proto == IPPROTO_UDP &&
+	    end - offset >= sizeof(struct rte_udp_hdr)) {
+		const struct rte_udp_hdr *udp = (const struct rte_udp_hdr *)
+			l3b_mbuf_read_head(mbuf, offset, sizeof(*udp));
+		if (udp == NULL) {
+			return false;
+		}
+		uint32_t len = rte_be_to_cpu_16(udp->dgram_len);
+		return len >= sizeof(*udp) && len <= end - offset;
+	}
+	return false;
+}
+
+static inline bool
+l3b_ipv4_options_are_admissible(struct rte_mbuf *mbuf, uint32_t ip_offset) {
+	const struct rte_ipv4_hdr *ip = (const struct rte_ipv4_hdr *)
+		l3b_mbuf_read_head(mbuf, ip_offset, sizeof(*ip));
+	if (ip == NULL || (ip->version_ihl >> 4) != 4) {
+		return false;
+	}
+
+	uint32_t header_len = rte_ipv4_hdr_len(ip);
+	uint32_t total_len = rte_be_to_cpu_16(ip->total_length);
+	if (header_len < sizeof(*ip) || total_len < header_len ||
+	    (uint64_t)ip_offset + total_len > rte_pktmbuf_pkt_len(mbuf)) {
+		return false;
+	}
+
+	uint32_t options_len = header_len - sizeof(*ip);
+	if (options_len == 0) {
+		return true;
+	}
+	const uint8_t *bytes =
+		l3b_mbuf_read_head(mbuf, ip_offset + sizeof(*ip), options_len);
+	if (bytes == NULL) {
+		return false;
+	}
+
+	for (uint32_t cursor = 0; cursor < options_len;) {
+		uint8_t type = bytes[cursor];
+		if (type == 0) {
+			return true;
+		}
+		if (type == 1) {
+			cursor++;
+			continue;
+		}
+		if (options_len - cursor < 2) {
+			return false;
+		}
+
+		uint32_t option_len = bytes[cursor + 1];
+		if (option_len < 2 || option_len > options_len - cursor) {
+			return false;
+		}
+		if (type == 131 || type == 137) {
+			if (option_len < 3 ||
+			    (option_len - 3) % NET4_LEN != 0) {
+				return false;
+			}
+			uint8_t pointer = bytes[cursor + 2];
+			if (pointer < 4) {
+				return false;
+			}
+			if (pointer > option_len) {
+				// An exhausted route: RFC 791 defines pointer
+				// greater than the option length as exhausted,
+				// so the option is opaque.
+				cursor += option_len;
+				continue;
+			}
+			if ((pointer - 4) % NET4_LEN != 0 ||
+			    (uint32_t)pointer + NET4_LEN - 1 > option_len) {
+				return false;
+			}
+			// A well-formed remaining route must not dispatch.
+			return false;
+		}
+		cursor += option_len;
+	}
+	return true;
+}
+
+static inline bool
+l3b_ipv6_options_are_admissible(
+	struct rte_mbuf *mbuf, uint32_t offset, uint32_t options_len
+) {
+	for (uint32_t cursor = 0; cursor < options_len;) {
+		const uint8_t *bytes =
+			l3b_mbuf_read_head(mbuf, offset + cursor, 1);
+		if (bytes == NULL) {
+			return false;
+		}
+		uint8_t type = bytes[0];
+		if (type == 0) {
+			cursor++;
+			continue;
+		}
+		if (options_len - cursor < 2) {
+			return false;
+		}
+		bytes = l3b_mbuf_read_head(mbuf, offset + cursor, 2);
+		if (bytes == NULL) {
+			return false;
+		}
+		uint32_t option_len = 2 + bytes[1];
+		if (option_len > options_len - cursor || (type & 0xc0) != 0) {
+			return false;
+		}
+		cursor += option_len;
+	}
+	return true;
+}
+
+static inline bool
+l3b_packet_admission_is_valid(const struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf((struct packet *)packet);
+	if (packet->network_header.type ==
+	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
+		const struct rte_ipv4_hdr *ip4 =
+			(const struct rte_ipv4_hdr *)l3b_mbuf_read_head(
+				mbuf,
+				packet->network_header.offset,
+				sizeof(struct rte_ipv4_hdr)
+			);
+		if (ip4 == NULL || (ip4->version_ihl >> 4) != 4) {
+			return false;
+		}
+		if (!l3b_ipv4_options_are_admissible(
+			    mbuf, packet->network_header.offset
+		    )) {
+			return false;
+		}
+		uint32_t ip_offset = packet->network_header.offset;
+		uint32_t offset = ip_offset + rte_ipv4_hdr_len(ip4);
+		uint32_t end = ip_offset + rte_be_to_cpu_16(ip4->total_length);
+		if (ip4->next_proto_id != IPPROTO_ICMP) {
+			return l3b_transport_fits(
+				packet, ip4->next_proto_id, offset, end
+			);
+		}
+		if (packet->transport_header.type != IPPROTO_ICMP ||
+		    packet->transport_header.offset != offset ||
+		    !yanet_icmp4_checksum_valid(mbuf, ip_offset, offset, end)) {
+			return false;
+		}
+		const uint8_t *icmp = l3b_mbuf_read_head(mbuf, offset, 1);
+		return icmp != NULL &&
+		       (*icmp == ICMP_ECHO || *icmp == ICMP_DEST_UNREACH ||
+			*icmp == ICMP_TIME_EXCEEDED ||
+			*icmp == ICMP_PARAMETERPROB);
+	}
+	if (packet->network_header.type !=
+	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+		return true;
+	}
+
+	const struct rte_ipv6_hdr *ip6 =
+		(const struct rte_ipv6_hdr *)l3b_mbuf_read_head(
+			mbuf, packet->network_header.offset, sizeof(*ip6)
+		);
+	if (ip6 == NULL || (rte_be_to_cpu_32(ip6->vtc_flow) >> 28) != 6) {
+		return false;
+	}
+
+	uint32_t offset = packet->network_header.offset + sizeof(*ip6);
+	uint32_t end = offset + rte_be_to_cpu_16(ip6->payload_len);
+	if (end > rte_pktmbuf_pkt_len(mbuf)) {
+		return false;
+	}
+
+	uint8_t proto = ip6->proto;
+	uint32_t extension_count = 0;
+	while (proto == IPPROTO_HOPOPTS || proto == IPPROTO_ROUTING ||
+	       proto == IPPROTO_DSTOPTS || proto == IPPROTO_FRAGMENT) {
+		if (extension_count == L3B_IPV6_EXTENSION_LIMIT ||
+		    end - offset < 8) {
+			return false;
+		}
+		const uint8_t *ext = l3b_mbuf_read_head(
+			mbuf, offset, RTE_IPV6_FRAG_HDR_SIZE
+		);
+		if (ext == NULL) {
+			return false;
+		}
+
+		uint32_t extension_len = proto == IPPROTO_FRAGMENT
+						 ? RTE_IPV6_FRAG_HDR_SIZE
+						 : (1 + (uint32_t)ext[1]) * 8;
+		if (extension_len > end - offset) {
+			return false;
+		}
+		if (proto == IPPROTO_HOPOPTS) {
+			if (extension_count != 0) {
+				return false;
+			}
+			uint32_t options_len = extension_len - 2;
+			if (!l3b_ipv6_options_are_admissible(
+				    mbuf, offset + 2, options_len
+			    )) {
+				return false;
+			}
+		} else if (proto == IPPROTO_DSTOPTS) {
+			uint32_t options_len = extension_len - 2;
+			if (!l3b_ipv6_options_are_admissible(
+				    mbuf, offset + 2, options_len
+			    )) {
+				return false;
+			}
+		} else if (proto == IPPROTO_ROUTING && ext[3] != 0) {
+			return false;
+		} else if (proto == IPPROTO_FRAGMENT) {
+			uint16_t offset_flags =
+				((uint16_t)ext[2] << 8) | ext[3];
+			if ((offset_flags & RTE_IPV6_FRAG_USED_MASK) != 0) {
+				return false;
+			}
+		}
+
+		proto = ext[0];
+		offset += extension_len;
+		extension_count++;
+	}
+
+	if (proto != IPPROTO_ICMPV6) {
+		return l3b_transport_fits(packet, proto, offset, end);
+	}
+	if (packet->transport_header.type != proto ||
+	    packet->transport_header.offset != offset ||
+	    !yanet_icmp6_checksum_valid(mbuf, ip6, offset, end)) {
+		return false;
+	}
+	const uint8_t *icmp = l3b_mbuf_read_head(mbuf, offset, 1);
+	return icmp != NULL && (*icmp == RTE_ICMP6_ECHO_REQUEST || *icmp == 1 ||
+				*icmp == 2 || *icmp == 3 || *icmp == 4);
+}
 
 // The ICMP type byte of an initial packet, or -1 when the packet carries
 // no complete ICMP header.
@@ -81,8 +357,7 @@ l3b_packet_icmp_type(const struct packet *packet) {
 //
 // This checks base IP and fixed TCP/UDP headers, not TCP options. ICMP and
 // ICMPv6 require only the type byte for non-Echo messages, all eight header
-// bytes for Echo. Unread protocols and globally short ICMP messages stay
-// exempt: neither enters classification or Echo rewriting.
+// bytes for Echo. Admission has already required a complete ICMP message.
 static inline bool
 l3b_packet_headers_are_head_resident(const struct packet *packet) {
 	struct rte_mbuf *mbuf = packet_to_mbuf((struct packet *)packet);
@@ -205,6 +480,10 @@ l3b_icmp_echo_reply(struct packet *packet) {
 		ip->src_addr = ip->dst_addr;
 		ip->dst_addr = tmp;
 		ip->time_to_live = 65;
+		ip->fragment_offset = rte_cpu_to_be_16(
+			rte_be_to_cpu_16(ip->fragment_offset) &
+			~UINT16_C(0x8000)
+		);
 
 		ip->hdr_checksum = 0;
 		ip->hdr_checksum = rte_ipv4_cksum(ip);
@@ -304,6 +583,19 @@ l3b_module_ectx_service_counters(
 	return ADDR_OF(&object_ectx->counter_storage);
 }
 
+static inline struct l3b_policy_read_slot *
+l3b_module_ectx_policy_slot(
+	struct module_ectx *module_ectx, uint64_t link_idx
+) {
+	struct module_object_link_ectx *link =
+		object_link_get_address(module_ectx, link_idx);
+	if (link == NULL) {
+		return NULL;
+	}
+	struct object_ectx *object_ectx = ADDR_OF(&link->object_ectx);
+	return object_ectx == NULL ? NULL : object_ectx->abs_object_prepared;
+}
+
 /*
  * Add one packet to a [packets, bytes] service counter.
  */
@@ -368,11 +660,13 @@ l3b_fix_mss(struct packet *packet) {
 		return;
 	}
 
-	struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(
-		packet_to_mbuf(packet),
-		struct rte_tcp_hdr *,
-		packet->transport_header.offset
-	);
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	uint32_t offset = packet->transport_header.offset;
+	if (offset + sizeof(struct rte_tcp_hdr) > rte_pktmbuf_data_len(mbuf)) {
+		return;
+	}
+	struct rte_tcp_hdr *tcp =
+		rte_pktmbuf_mtod_offset(mbuf, struct rte_tcp_hdr *, offset);
 
 	const uint8_t syn = RTE_TCP_SYN_FLAG | RTE_TCP_RST_FLAG;
 	if ((tcp->tcp_flags & syn) != RTE_TCP_SYN_FLAG) {
@@ -384,14 +678,12 @@ l3b_fix_mss(struct packet *packet) {
 		return;
 	}
 
-	if (rte_pktmbuf_pkt_len(packet_to_mbuf(packet)) <
-	    (uint32_t)packet->transport_header.offset + data_offset) {
-		// The declared TCP header and its options extend past the
-		// frame; nothing may be read or rewritten from beyond it.
+	if (offset + data_offset > rte_pktmbuf_data_len(mbuf)) {
+		// MSS is rewritten in place only when the options fit in the
+		// head.
 		return;
 	}
 
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint16_t option_offset = sizeof(struct rte_tcp_hdr);
 	while (option_offset + 4 <= data_offset) {
 		const uint8_t *option = rte_pktmbuf_mtod_offset(
@@ -607,17 +899,22 @@ l3b_real_ring_select(
 
 		uint32_t count =
 			__atomic_load_n(&ring->count, __ATOMIC_ACQUIRE);
-		if (count == 0) {
-			return -1;
+		uint32_t candidate = 0;
+		if (count != 0) {
+			uint32_t *server_indexes =
+				ADDR_OF(&ring->server_indexes);
+			// Observing a future entry must also expose its odd
+			// version.
+			candidate = __atomic_load_n(
+				&server_indexes[value % count], __ATOMIC_ACQUIRE
+			);
 		}
-
-		uint32_t *server_indexes = ADDR_OF(&ring->server_indexes);
-		uint32_t candidate = __atomic_load_n(
-			&server_indexes[value % count], __ATOMIC_RELAXED
-		);
 
 		if (__atomic_load_n(&ring->sequence, __ATOMIC_ACQUIRE) ==
 		    sequence) {
+			if (count == 0) {
+				return -1;
+			}
 			*real_index = candidate;
 			return 0;
 		}
@@ -727,9 +1024,9 @@ l3b_packet_tcp_flags(const struct packet *packet) {
 
 /*
  * The session lifetime a packet grants its record, after the
- * first-generation policy: TCP by its flags — SYN alone shortest, established
- * flows the full TCP timeout — UDP its own value, everything else the
- * catch-all.
+ * first-generation policy: TCP by its flags, SYN before FIN, UDP its own
+ * value, everything else the catch-all. The policy is held in milliseconds
+ * and returned in nanoseconds.
  */
 static inline uint64_t
 l3b_session_ttl(
@@ -747,20 +1044,20 @@ l3b_session_ttl(
 				RTE_TCP_SYN_FLAG | RTE_TCP_ACK_FLAG;
 			if ((flags & syn_ack) == syn_ack) {
 				return (uint64_t)timeouts->tcp_syn_ack *
-				       1000000000ull;
+				       1000000ull;
 			}
-			return (uint64_t)timeouts->tcp_syn * 1000000000ull;
+			return (uint64_t)timeouts->tcp_syn * 1000000ull;
 		}
 		if (flags & RTE_TCP_FIN_FLAG) {
-			return (uint64_t)timeouts->tcp_fin * 1000000000ull;
+			return (uint64_t)timeouts->tcp_fin * 1000000ull;
 		}
-		return (uint64_t)timeouts->tcp * 1000000000ull;
+		return (uint64_t)timeouts->tcp * 1000000ull;
 	}
 
 	if (packet->transport_header.type == IPPROTO_UDP) {
-		return (uint64_t)timeouts->udp * 1000000000ull;
+		return (uint64_t)timeouts->udp * 1000000ull;
 	}
-	return (uint64_t)timeouts->other * 1000000000ull;
+	return (uint64_t)timeouts->other * 1000000ull;
 }
 
 /*
@@ -804,6 +1101,91 @@ l3b_schedule_value(
 
 	return packet->hash & virtual_service->scheduler_hash_mask &
 	       virtual_service->scheduler_index_mask;
+}
+
+static inline bool
+l3b_policy_allows(struct l3b_policy_read_slot *slot, struct packet *packet) {
+	if (slot != NULL && slot->state == L3B_POLICY_SLOT_ABSENT) {
+		return true;
+	}
+	if (slot == NULL || slot->state != L3B_POLICY_SLOT_BOUND ||
+	    slot->pool.blocks == NULL) {
+		return false;
+	}
+	const struct l3b_pool_block *vs_block =
+		l3b_pool_find_block(slot->pool, slot->vs.location);
+	if (vs_block == NULL || l3b_handle_acquire_referenced(
+					slot->pool,
+					slot->guards[0],
+					vs_block - slot->pool.blocks,
+					slot->vs,
+					L3B_CATALOGUE_VIRTUAL_SERVICE
+				) == NULL) {
+		return false;
+	}
+	struct l3b_root_guard *guards[] = {
+		slot->guards[1],
+		slot->guards[2],
+		slot->guards[3],
+		slot->guards[4],
+		slot->guards[5],
+	};
+	struct l3b_current_policy_read read = l3b_current_policy_acquire(
+		slot->pool, slot->guards[0], slot->vs, guards
+	);
+	bool allowed = read.policy.state == L3B_POLICY_ABSENT;
+	if (read.policy.state == L3B_POLICY_ABSENT) {
+		__atomic_store_n(
+			slot->adoption_receipt,
+			read.vs->candidate_token,
+			__ATOMIC_RELEASE
+		);
+	}
+	if (read.policy.state == L3B_POLICY_PRESENT) {
+		struct l3b_counter_view view;
+		if (l3b_prepared_vs_counter_view(
+			    slot->pool,
+			    read.vs,
+			    guards[4],
+			    slot->worker,
+			    &view,
+			    &read.counter
+		    )) {
+			read.counter_pin = guards[4];
+			__atomic_store_n(
+				slot->adoption_receipt,
+				read.vs->candidate_token,
+				__ATOMIC_RELEASE
+			);
+			uint32_t hit;
+			const struct acl_target *target =
+				l3b_acl_policy_match_hit(
+					read.policy.record,
+					read.policy.extent,
+					packet,
+					&hit
+				);
+			if (target == NULL) {
+				view.values[0] += 1;
+			} else {
+				allowed = l3b_policy_apply(
+					target,
+					hit,
+					packet,
+					&view,
+					read.counter->bindings,
+					read.counter->binding_count,
+					l3b_native_policy_tags(
+						read.policy.record
+					),
+					read.counter->binding_count
+				);
+			}
+		}
+	}
+	l3b_current_policy_release(&read);
+	l3b_root_guard_release(slot->guards[0]);
+	return allowed;
 }
 
 /*

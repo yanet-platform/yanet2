@@ -66,7 +66,7 @@ var CLIBinaryNames = []string{
 	"yanet-cli-fwstate", "yanet-cli-fwstatemap", "yanet-cli-ring",
 	"yanet-cli-pipeline", "yanet-cli-function",
 	"yanet-cli-device-plain", "yanet-cli-device-vlan",
-	"yanet-cli-decap", "yanet-cli-forward",
+	"yanet-cli-decap", "yanet-cli-forward", "yanet-cli-l3b",
 	"yanet-cli-common", "yanet-cli-dscp", "yanet-cli-counters",
 	"yanet-cli-pdump", "yanet-cli-inspect",
 }
@@ -894,6 +894,13 @@ func (f *TestFramework) SSHPort() int {
 	return f.qemu.SSHPort()
 }
 
+// QEMUPidfdCaptured reports whether the current QEMU launch holds the kernel
+// process handle it captured at fork. Public-path tests use it to prove the
+// handle exists while the VM runs; Stop releases it after the terminal wait.
+func (f *TestFramework) QEMUPidfdCaptured() bool {
+	return f.qemu != nil && f.qemu.pidfdCaptured()
+}
+
 // AttachSerial gives a caller exclusive access to the guest serial console.
 func (f *TestFramework) AttachSerial() (net.Conn, func() error, error) {
 	return f.qemu.AttachSerial()
@@ -972,7 +979,19 @@ func (f *TestFramework) getDumpFilePaths() (string, string) {
 
 // StartYANET launches managed services and waits for interface and API readiness.
 // Failures retain process state and bounded logs outside the VM work directory.
-func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) (startError error) {
+func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig string) error {
+	return f.startYANET(dataplaneConfig, controlplaneConfig, false)
+}
+
+// StartYANETWithL3BGuestAuthority starts both processes under a guest owner.
+//
+// Legacy packet processing is unchanged. Use a fresh or pre-YANET guest;
+// a regular restart does not preserve this bootstrap-only instance.
+func (f *TestFramework) StartYANETWithL3BGuestAuthority(dataplaneConfig, controlplaneConfig string) error {
+	return f.startYANET(dataplaneConfig, controlplaneConfig, true)
+}
+
+func (f *TestFramework) startYANET(dataplaneConfig, controlplaneConfig string, supervised bool) (startError error) {
 	stage := "prepare YANET"
 	var services []guest.Service
 	defer func() {
@@ -1019,9 +1038,18 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 
 	// Batch-check all required binaries in a single compound command.
 	f.log.Debug("Checking YANET binary availability...")
-	allBinaries := []string{
-		p.BuildDir + "/dataplane/yanet-dataplane",
-		p.BuildDir + "/controlplane/yanet-controlplane",
+	dataplaneBin := p.BuildDir + "/dataplane/yanet-dataplane"
+	controlplaneBin := p.BuildDir + "/controlplane/yanet-controlplane"
+	allBinaries := []string{dataplaneBin, controlplaneBin}
+	supervisor := p.BuildDir + "/controlplane/l3b-supervisor"
+	if supervised {
+		sharedSupervisor := DefaultGuestPaths().BuildDir + "/controlplane/l3b-supervisor"
+		if supervisor != sharedSupervisor {
+			if _, err := f.cli.ExecuteCommand("cp " + sharedSupervisor + " " + supervisor); err != nil {
+				return fmt.Errorf("copy l3b guest supervisor: %w", err)
+			}
+		}
+		allBinaries = append(allBinaries, supervisor)
 	}
 	for _, name := range CLIBinaryNames {
 		allBinaries = append(allBinaries, p.CLI(name))
@@ -1051,7 +1079,13 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	stage = "launch dataplane"
-	dataplane, err := f.startGuestService(ctx, "yanet-dataplane", p.BuildDir+"/dataplane/yanet-dataplane", p.ConfigDir+"/dataplane.yaml")
+	dataplaneArgs := []string{dataplaneBin, p.ConfigDir + "/dataplane.yaml"}
+	if supervised {
+		// One unit owns both processes: its main process starts and stops
+		// the control plane and logs both into this unit's file.
+		dataplaneArgs = []string{supervisor, dataplaneBin, p.ConfigDir + "/dataplane.yaml", controlplaneBin, p.ConfigDir + "/controlplane.yaml"}
+	}
+	dataplane, err := f.startGuestService(ctx, "yanet-dataplane", dataplaneArgs...)
 	services = append(services, dataplane)
 	if err != nil {
 		return err
@@ -1069,11 +1103,20 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	if err != nil {
 		return err
 	}
+
 	stage = "launch controlplane"
-	controlplane, err := f.startGuestService(ctx, "yanet-controlplane", p.BuildDir+"/controlplane/yanet-controlplane", "-c", p.ConfigDir+"/controlplane.yaml")
-	services = append(services, controlplane)
-	if err != nil {
-		return err
+	controlplane := dataplane
+	if supervised {
+		// Tests read the owner's log by the stable controlplane name.
+		if _, err := f.qemu.Guest().Run(ctx, "/usr/bin/ln", "-sfn", dataplane.LogPath, p.LogDir+"/yanet-controlplane.log"); err != nil {
+			return err
+		}
+	} else {
+		controlplane, err = f.startGuestService(ctx, "yanet-controlplane", controlplaneBin, "-c", p.ConfigDir+"/controlplane.yaml")
+		services = append(services, controlplane)
+		if err != nil {
+			return err
+		}
 	}
 	stage = "wait for controlplane readiness"
 	endpoint, err := controlplaneEndpoint(controlplaneConfig)
@@ -1103,6 +1146,16 @@ func (f *TestFramework) StartYANET(dataplaneConfig string, controlplaneConfig st
 	stop()
 	if err != nil {
 		return errors.Join(err, lastProbeError)
+	}
+	if supervised {
+		stage = "wait for l3b guest authority"
+		err = f.WaitOutputPresent("cat "+p.LogDir+"/yanet-controlplane.log", func(output string) bool {
+			return strings.Contains(output, "attached l3b guest authority") &&
+				strings.Contains(output, "attached l3b guest dataplane authority")
+		}, 10*time.Second)
+		if err != nil {
+			return err
+		}
 	}
 	f.log.Infof("YANET services started successfully (total: %v)", time.Since(yanetStart).Round(time.Millisecond))
 	return nil

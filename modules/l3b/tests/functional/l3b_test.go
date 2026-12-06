@@ -26,12 +26,12 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
-	"github.com/yanet-platform/yanet2/modules/l3b/bindings/go/cl3b"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	"github.com/yanet-platform/yanet2/modules/l3b/tests/internal/probe"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
+	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
@@ -52,7 +52,7 @@ func setupL3bHarness(
 	t *testing.T,
 	deviceName string,
 	configName string,
-) (*dataplaneut.Harness, *ffi.Agent) {
+) (*dataplaneut.Harness, *testAgent) {
 	t.Helper()
 
 	cfg := dataplaneut.Config{
@@ -68,16 +68,13 @@ func setupL3bHarness(
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("l3b-test", 0, l3bMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	agent := attachTestAgent(t, h, "l3b-test", l3bMemSize)
 
-	mod, err := cl3b.NewModuleConfig(agent, configName)
+	mod, err := newTestModule(agent, configName)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = mod.Free() })
 
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{mod.AsFFIModule()}))
+	require.NoError(t, agent.UpdateModules([]*layout.CpModule{mod.Module()}))
 
 	return h, agent
 }
@@ -103,13 +100,10 @@ func catchAllForwardRules(device string) []forwardshm.ForwardRule {
 	}
 }
 
-// newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+// newForwardBackend returns a native forward backend on the agent's native
+// view; it hands the workers their contexts, as the harness needs.
+func newForwardBackend(agent *testAgent) forward.Backend {
+	return forward.NewBackend(agent.Native, agent.Delivery)
 }
 
 // wirePipeline wires a chain[l3b:configName -> forward:sink] -> pipeline ->
@@ -118,13 +112,13 @@ func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Ag
 func wirePipeline(
 	t *testing.T,
 	h *dataplaneut.Harness,
-	agent *ffi.Agent,
+	agent *testAgent,
 	deviceName, configName string,
 ) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
-	sinkBackend := newForwardBackend(t, h, agent)
+	sinkBackend := newForwardBackend(agent)
 	sinkHandle, err := sinkBackend.Update(sinkName, forward.RuleSet{Compiled: catchAllForwardRules(deviceName)})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
@@ -149,18 +143,15 @@ func wirePipeline(
 	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
 		Name: "dummy",
 	}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	h.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
 		Name:   deviceName,
 		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 	})
 }
 
-// TestL3b_ForwardsShortIcmpPackets verifies that an ICMP packet whose
-// transport region holds no bytes at all passes through the module
-// unchanged: the type byte cannot be read, so the packet is not eligible
-// for load balancing, and nothing reads beyond the frame.
-func TestL3b_ForwardsShortIcmpPackets(t *testing.T) {
+// Test_L3b_DropsHeaderlessICMP verifies that an absent ICMP header is rejected.
+func Test_L3b_DropsHeaderlessICMP(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -186,9 +177,8 @@ func TestL3b_ForwardsShortIcmpPackets(t *testing.T) {
 
 	result, err := h.HandlePackets(packets...)
 	require.NoError(t, err)
-	require.Len(t, result.Output, packetCount,
-		"a headerless ICMP packet is not eligible and must pass through")
-	require.Empty(t, result.Drop)
+	require.Empty(t, result.Output)
+	require.Len(t, result.Drop, packetCount)
 }
 
 // TestL3b_ForwardsNonTcpUdpPackets verifies that packets which are neither
@@ -225,6 +215,92 @@ func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Drop, "non-TCP/UDP packets must not be dropped")
 	require.Len(t, result.Output, packetCount, "non-TCP/UDP packets must be forwarded")
+}
+
+// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
+// or unsupported packet headers drop before classification, while exhausted
+// source routes, EOL padding, and atomic fragments remain admissible.
+func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	ipv4Echo := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
+	ipv6Echo := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
+	fragment := func(flags uint16) l3bIPv6Extension {
+		header := make([]byte, 8)
+		binary.BigEndian.PutUint16(header[2:4], flags)
+		return l3bIPv6Extension{kind: 44, header: header}
+	}
+	badTLV := make([]byte, 8)
+	badTLV[2] = 0x40
+	routing := make([]byte, 8)
+	routing[3] = 1
+	optionsHeader := make([]byte, 8)
+	repeatedHBH := make([]byte, 8)
+	ah := make([]byte, 12)
+	cases := []struct {
+		name  string
+		frame []byte
+		drop  bool
+	}{
+		{"remaining-LSRR", withIPv4Options(ipv4Echo, []byte{131, 7, 4, 1, 2, 3, 4, 0}), true},
+		{"malformed-visited-SSRR", withIPv4Options(ipv4Echo, []byte{137, 7, 5, 1, 2, 3, 4, 0}), true},
+		{"malformed-option-length", withIPv4Options(ipv4Echo, []byte{130, 1, 0, 0, 0, 0, 0, 0}), true},
+		{"exhausted-route-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 7, 12, 1, 2, 3, 4, 0}), false},
+		{"EOL-stops-at-padding", withIPv4Options(ipv4Echo, []byte{0, 131, 0, 0, 4, 255, 255, 255}), false},
+		{"IPv4-unsupported-protocol", classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 99, 0, nil), true},
+		{"IPv6-atomic-fragment", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{fragment(0)}, 58), false},
+		{"IPv6-more-fragments", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{fragment(1)}, 58), true},
+		{"IPv6-misplaced-Hop-by-Hop", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 60, header: optionsHeader}, {kind: 0, header: repeatedHBH}}, 58), true},
+		{"IPv6-repeated-Hop-by-Hop", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 0, header: optionsHeader}, {kind: 0, header: repeatedHBH}}, 58), true},
+		{"IPv6-routing-Segments-Left", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 43, header: routing}}, 58), true},
+		{"IPv6-invalid-option-action", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 60, header: badTLV}}, 58), true},
+		{"IPv6-AH", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 51, header: ah}}, 58), true},
+		{"IPv6-ESP", withIPv6Extensions(ipv6Echo, nil, 50), true},
+		{"IPv6-No-Next-Header", withIPv6Extensions(ipv6Echo, nil, 59), true},
+		{"IPv6-unsupported-terminal", withIPv6Extensions(ipv6Echo, nil, 99), true},
+		{"IPv6-eight-extensions", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(8), 58), false},
+		{"IPv6-ninth-extension", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(9), 58), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := harness.HandleSegmentedPackets([][]byte{tc.frame})
+			require.NoError(t, err)
+			if tc.drop {
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{tc.frame}, result.Drop)
+			} else {
+				require.Empty(t, result.Drop)
+				require.Equal(t, [][]byte{tc.frame}, result.Output)
+			}
+		})
+	}
+}
+
+// Test_L3b_PacketAdmission_Checksum verifies that otherwise identical complete
+// ICMP packets reach the sink only with valid checksums.
+func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	ipv4 := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
+	ipv6 := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
+	for _, tc := range []struct {
+		name   string
+		frame  []byte
+		offset int
+	}{
+		{"IPv4 header checksum", ipv4, ethHeaderLen + 10},
+		{"ICMPv4 message checksum", ipv4, ethHeaderLen + 20 + 2},
+		{"ICMPv6 message checksum", ipv6, ethHeaderLen + 40 + 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := bytes.Clone(tc.frame)
+			invalid[tc.offset] ^= 1
+			result, err := harness.HandleSegmentedPackets([][]byte{tc.frame}, [][]byte{invalid})
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{tc.frame}, result.Output)
+			require.Equal(t, [][]byte{invalid}, result.Drop)
+		})
+	}
 }
 
 // TestL3b_DropsTcpWithoutVirtualService verifies that TCP packets are dropped
@@ -278,17 +354,17 @@ const ethHeaderLen = 14
 // attempts to free the service before the session table it borrows.
 func newVirtualService(
 	t *testing.T,
-	agent *ffi.Agent,
+	agent *testAgent,
 	name string,
-	config cl3bobject.VirtualServiceConfig,
-) (*cl3bobject.VirtualServiceObject, *cl3bobject.SessionTableObject) {
+	config objectshm.VirtualServiceConfig,
+) (*testService, *objectshm.SessionTable) {
 	t.Helper()
 
-	table, err := cl3bobject.CreateSessionTable(agent, name, 1, 4096)
+	table, err := createSessionTable(agent, name, 1, 4096)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = table.Free() })
 
-	service, err := cl3bobject.CreateVirtualService(agent, name, config, table)
+	service, err := createVirtualService(agent, name, config, table)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = service.Free() })
 	for idx := range config.RealServers {
@@ -304,20 +380,20 @@ func newVirtualService(
 // source from sourceNet.
 func publishVirtualService(
 	t *testing.T,
-	agent *ffi.Agent,
+	agent *testAgent,
 	name string,
 	sourceNet string,
 	realDst string,
-) *cl3bobject.VirtualServiceObject {
+) *testService {
 	t.Helper()
 
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{{
-			Type:               cl3bobject.IPv4,
+		RealServers: []objectshm.RealServer{{
+			Type:               objectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr(realDst)),
 			SourceNet:          xnetip.MustParseNetwork(sourceNet),
 		}},
@@ -328,7 +404,7 @@ func publishVirtualService(
 
 	object, _ := newVirtualService(t, agent, name, serviceConfig)
 	require.NoError(t, object.UpdateRing([]uint32{0}))
-	require.NoError(t, object.Publish(agent))
+	require.NoError(t, object.Publish())
 	return object
 }
 
@@ -336,23 +412,23 @@ func publishVirtualService(
 // routes TCP traffic to 192.168.1.0/24 to the named virtual service object.
 func publishModuleConfig(
 	t *testing.T,
-	agent *ffi.Agent,
+	agent *testAgent,
 	configName string,
 	serviceName string,
-) *cl3b.ModuleConfig {
+) *testModule {
 	t.Helper()
 
-	module, err := cl3b.NewModuleConfig(agent, configName)
+	module, err := newTestModule(agent, configName)
 	require.NoError(t, err)
 
-	rules := []cl3b.DestinationFilterRule{{
+	rules := []moduleshm.DestinationFilterRule{{
 		Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
 		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
 		VirtualService: serviceName,
 	}}
 	require.NoError(t, module.Update(rules))
 
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+	require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
 	return module
 }
 
@@ -624,6 +700,7 @@ func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	require.Len(t, result.Drop, 1, "an unmatched TCP destination must be dropped as before")
 
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	sealClassifyICMP(atomicEcho, ethHeaderLen+48, 58)
 	result2, err := h.HandleSegmentedPackets([][]byte{atomicEcho})
 	require.NoError(t, err)
 	require.Empty(t, result2.Drop, "an atomic IPv6 echo request must not be dropped")
@@ -649,6 +726,7 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 	fragment := ipv4TestFrame(false, true, 1, make([]byte, 8))
 	dfTcp := ipv4TestFrame(true, false, 0, bytes.Repeat([]byte{0x51}, 20))
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	sealClassifyICMP(atomicEcho, ethHeaderLen+48, 58)
 
 	result, err := h.HandleSegmentedPackets(
 		[][]byte{fragment}, [][]byte{dfTcp}, [][]byte{atomicEcho},
@@ -669,19 +747,19 @@ func TestL3b_SessionSticksFlowToReal(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -693,7 +771,7 @@ func TestL3b_SessionSticksFlowToReal(t *testing.T) {
 
 	service, _ := newVirtualService(t, agent, "svc", serviceConfig)
 	require.NoError(t, service.UpdateRing([]uint32{0}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -753,19 +831,19 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -777,7 +855,7 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 
 	service, table := newVirtualService(t, agent, "svc", serviceConfig)
 	require.NoError(t, service.UpdateRing([]uint32{0}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -821,14 +899,14 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 
 	// Replace the service under the same name over the live session table,
 	// retargeting the ring at real 1.
-	replacement, err := cl3bobject.CreateVirtualService(agent, "svc", serviceConfig, table)
+	replacement, err := createVirtualService(agent, "svc", serviceConfig, table)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = replacement.Free() })
 	for idx := range serviceConfig.RealServers {
 		require.NoError(t, replacement.SetRealServerState(uint32(idx), true))
 	}
 	require.NoError(t, replacement.UpdateRing([]uint32{1}))
-	require.NoError(t, replacement.Publish(agent))
+	require.NoError(t, replacement.Publish())
 	require.NoError(t, service.Free())
 
 	require.Equal(t, "172.16.0.10", outerDstOf(flowA),
@@ -847,7 +925,7 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 	require.True(t, info.RealServers[1].Enabled)
 
 	// Both pinned flows must be visible through the session listing.
-	sessions, next, _, err := replacement.ReadSessions(agent, 0, 100)
+	sessions, next, _, err := replacement.ReadSessions(0, 100)
 	require.NoError(t, err)
 	require.Zero(t, next, "the listing must be complete")
 	require.Len(t, sessions, 2)
@@ -866,27 +944,27 @@ func TestL3b_SessionSurvivesServiceUpdate(t *testing.T) {
 	// pinned backend is gone, so the flow must re-pin onto the new ring
 	// instead of landing on whatever now sits at its old position.
 	replacementConfig := serviceConfig
-	replacementConfig.RealServers = []cl3bobject.RealServer{
+	replacementConfig.RealServers = []objectshm.RealServer{
 		{
-			Type:               cl3bobject.IPv4,
+			Type:               objectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.20")),
 			SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 		},
 		{
-			Type:               cl3bobject.IPv4,
+			Type:               objectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.21")),
 			SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 		},
 	}
 
-	relisted, err := cl3bobject.CreateVirtualService(agent, "svc", replacementConfig, table)
+	relisted, err := createVirtualService(agent, "svc", replacementConfig, table)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = relisted.Free() })
 	for idx := range replacementConfig.RealServers {
 		require.NoError(t, relisted.SetRealServerState(uint32(idx), true))
 	}
 	require.NoError(t, relisted.UpdateRing([]uint32{0}))
-	require.NoError(t, relisted.Publish(agent))
+	require.NoError(t, relisted.Publish())
 	require.NoError(t, replacement.Free())
 
 	require.Equal(t, "172.16.0.20", outerDstOf(flowA),
@@ -901,19 +979,19 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -925,7 +1003,7 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 
 	service, table := newVirtualService(t, agent, "svc", serviceConfig)
 	require.NoError(t, service.UpdateRing([]uint32{0}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -970,19 +1048,19 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	// An update that fails before its candidate reaches the dataplane:
 	// the candidate borrows the live table and is then discarded exactly
 	// the way the control plane discards one.
-	candidate, err := cl3bobject.CreateVirtualService(agent, "svc", serviceConfig, table)
+	candidate, err := createVirtualService(agent, "svc", serviceConfig, table)
 	require.NoError(t, err)
 	require.NoError(t, candidate.UpdateRing([]uint32{1}))
 	require.NoError(t, candidate.Free(),
 		"a candidate no generation ever referenced must be destroyable at once")
 
-	require.ErrorIs(t, table.Free(), ffi.ErrStillReferenced,
+	require.ErrorIs(t, table.Free(), cpconfig.ErrStillReferenced,
 		"the live generation must still hold the session table")
 
 	require.Equal(t, "172.16.0.10", outerDstOf(flowA),
 		"a discarded candidate must leave the serving flow untouched")
 
-	sessions, next, _, err := service.ReadSessions(agent, 0, 100)
+	sessions, next, _, err := service.ReadSessions(0, 100)
 	require.NoError(t, err)
 	require.Zero(t, next, "the listing must be complete")
 	require.Len(t, sessions, 1)
@@ -991,14 +1069,14 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	require.Equal(t, "172.16.0.10", sessions[0].RealAddress.String())
 
 	// The retry over the surviving table, retargeting the ring at real 1.
-	replacement, err := cl3bobject.CreateVirtualService(agent, "svc", serviceConfig, table)
+	replacement, err := createVirtualService(agent, "svc", serviceConfig, table)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = replacement.Free() })
 	for idx := range serviceConfig.RealServers {
 		require.NoError(t, replacement.SetRealServerState(uint32(idx), true))
 	}
 	require.NoError(t, replacement.UpdateRing([]uint32{1}))
-	require.NoError(t, replacement.Publish(agent))
+	require.NoError(t, replacement.Publish())
 	require.NoError(t, service.Free())
 
 	require.Equal(t, "172.16.0.10", outerDstOf(flowA),
@@ -1006,7 +1084,7 @@ func TestL3b_FailedReplacementKeepsSessionTable(t *testing.T) {
 	require.Equal(t, "172.16.0.11", outerDstOf(packetOf("10.0.0.2", 54321)),
 		"a new session must follow the retried ring")
 
-	sessions, next, _, err = replacement.ReadSessions(agent, 0, 100)
+	sessions, next, _, err = replacement.ReadSessions(0, 100)
 	require.NoError(t, err)
 	require.Zero(t, next, "the listing must be complete")
 	bySource := map[string]string{}
@@ -1028,19 +1106,19 @@ func TestL3b_OnePacketSchedulingFromLinkCounter(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -1048,12 +1126,12 @@ func TestL3b_OnePacketSchedulingFromLinkCounter(t *testing.T) {
 		HashMask:       0,
 		IndexMask:      1,
 		RingCapacity:   2 * 1000,
-		SchedulerFlags: cl3bobject.SchedulerCounter,
+		SchedulerFlags: objectshm.SchedulerCounter,
 	}
 
 	service, _ := newVirtualService(t, agent, "svc", serviceConfig)
 	require.NoError(t, service.UpdateRing([]uint32{0, 1}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -1110,19 +1188,19 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 
 	// The source filter accepts only port 1000; ring [0, 1] over two
 	// reals; hash masks zero so the scheduler always picks slot 0.
-	serviceConfig := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	serviceConfig := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1000, To: 1000}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -1134,7 +1212,7 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 
 	service, _ := newVirtualService(t, agent, "svc", serviceConfig)
 	require.NoError(t, service.UpdateRing([]uint32{0, 1}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -1171,9 +1249,7 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 		_ = result
 	}
 	counter := func(name string) (uint64, uint64) {
-		ectx, err := h.PublishedExecutionContext(0)
-		require.NoError(t, err)
-		packets, bytes, err := cl3bobject.ReadServiceCounter(ectx, "svc", name)
+		packets, bytes, err := readServiceCounter(h.NativeInstance(t), "svc", name)
 		require.NoError(t, err)
 		return packets, bytes
 	}
@@ -1318,14 +1394,14 @@ func loadEchoPCAPPairs(t *testing.T, batch string) []echoPCAPPair {
 }
 
 // readEchoSessions returns every record and continuation token at a fixed time.
-func readEchoSessions(t *testing.T, agent *ffi.Agent, service *cl3bobject.VirtualServiceObject, now time.Time) ([]cl3bobject.Session, []uint64) {
+func readEchoSessions(t *testing.T, agent *testAgent, service *testService, now time.Time) ([]objectshm.Session, []uint64) {
 	t.Helper()
-	var sessions []cl3bobject.Session
+	var sessions []objectshm.Session
 	var cursors []uint64
 	seen := map[uint64]bool{}
 	var cursor uint64
 	for {
-		page, next, dataplaneNow, err := service.ReadSessions(agent, cursor, 1)
+		page, next, dataplaneNow, err := service.ReadSessions(cursor, 1)
 		require.NoError(t, err)
 		require.Equal(t, uint64(now.UnixNano()), dataplaneNow)
 		sessions = append(sessions, page...)
@@ -1381,14 +1457,14 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					harness, agent := setupL3bHarness(t, "port0", "test")
 					wirePipeline(t, harness, agent, "port0", "test")
-					reals := []cl3bobject.RealServer{
-						{Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
-						{Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.11"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
+					reals := []objectshm.RealServer{
+						{Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
+						{Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.11"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")},
 					}
 					if family == "IPv6" {
-						reals = []cl3bobject.RealServer{
-							{Type: cl3bobject.IPv6, DestinationAddress: netip.MustParseAddr("2001:db8:2::10"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")},
-							{Type: cl3bobject.IPv6, DestinationAddress: netip.MustParseAddr("2001:db8:2::11"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")},
+						reals = []objectshm.RealServer{
+							{Type: objectshm.IPv6, DestinationAddress: netip.MustParseAddr("2001:db8:2::10"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")},
+							{Type: objectshm.IPv6, DestinationAddress: netip.MustParseAddr("2001:db8:2::11"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")},
 						}
 					}
 					var pairs []echoPCAPPair
@@ -1396,40 +1472,40 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						pairs = loadEchoPCAPPairs(t, tc.legacy)
 						switch tc.legacy {
 						case "001":
-							reals = []cl3bobject.RealServer{{Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("101.0.0.1"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")}}
+							reals = []objectshm.RealServer{{Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("101.0.0.1"), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")}}
 						case "002":
-							reals = []cl3bobject.RealServer{{Type: cl3bobject.IPv6, DestinationAddress: netip.MustParseAddr("2010::2"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")}}
+							reals = []objectshm.RealServer{{Type: objectshm.IPv6, DestinationAddress: netip.MustParseAddr("2010::2"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")}}
 						case "003":
-							reals = []cl3bobject.RealServer{{Type: cl3bobject.IPv6, DestinationAddress: netip.MustParseAddr("2010::1"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")}}
+							reals = []objectshm.RealServer{{Type: objectshm.IPv6, DestinationAddress: netip.MustParseAddr("2010::1"), SourceNet: xnetip.MustParseNetwork("2001:db8:3::/64")}}
 						}
 					}
 					initialTime := time.Unix(1700000000, 0)
 					harness.SetCurrentTime(initialTime)
-					serviceConfig := cl3bobject.VirtualServiceConfig{
+					serviceConfig := objectshm.VirtualServiceConfig{
 						RealServers: reals, RingCapacity: 1000,
-						SourceFilterRules: []cl3bobject.SourceFilterRule{{
+						SourceFilterRules: []objectshm.SourceFilterRule{{
 							Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 							Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 							PortRanges: filter.PortRanges{{From: 80, To: 80}},
 						}},
-						SessionTimeouts: cl3bobject.SessionTimeouts{UDP: 600, Other: 37},
+						SessionTimeouts: objectshm.SessionTimeouts{UDP: 600_000, Other: 37_000},
 					}
 					seedService, table := newVirtualService(t, agent, "svc", serviceConfig)
 					for idx := range reals {
 						require.NoError(t, seedService.SetRealServerState(uint32(idx), true))
 					}
 					require.NoError(t, seedService.UpdateRing([]uint32{0}))
-					require.NoError(t, seedService.Publish(agent))
-					seedModule, err := cl3b.NewModuleConfig(agent, "test")
+					require.NoError(t, seedService.Publish())
+					seedModule, err := newTestModule(agent, "test")
 					require.NoError(t, err)
 					t.Cleanup(func() { _ = seedModule.Free() })
-					require.NoError(t, seedModule.Update([]cl3b.DestinationFilterRule{{
+					require.NoError(t, seedModule.Update([]moduleshm.DestinationFilterRule{{
 						Net4s:          []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 						Net6s:          []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 						ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(17, filter.AnySubtype())},
 						VirtualService: "svc",
 					}}))
-					require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{seedModule.AsFFIModule()}))
+					require.NoError(t, agent.UpdateModules([]*layout.CpModule{seedModule.Module()}))
 					// ICMP type/code aliases this UDP port if Echo reaches session lookup.
 					generatedSource := netip.MustParseAddr("10.0.0.1")
 					sourcePort := uint16(2048)
@@ -1463,7 +1539,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 					default:
 						t.Fatalf("unknown session fill mode %q", tc.sessionFill)
 					}
-					var expectedSessions []cl3bobject.Session
+					var expectedSessions []objectshm.Session
 					for _, source := range sources {
 						for _, port := range []uint16{sourcePort, sourcePort + 1} {
 							seedEthernet := layers.Ethernet{
@@ -1487,7 +1563,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							require.NoError(t, err)
 							require.Empty(t, result.Drop)
 							require.Len(t, result.Output, 1)
-							expectedSessions = append(expectedSessions, cl3bobject.Session{
+							expectedSessions = append(expectedSessions, objectshm.Session{
 								SourceAddress: source, SourcePort: port, RealAddress: reals[0].DestinationAddress,
 								ExpiresAt: uint64(initialTime.Add(600 * time.Second).UnixNano()),
 							})
@@ -1515,7 +1591,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 					} else {
 						serviceConfig.SourceFilterRules[0].PortRanges = filter.PortRanges{{From: 0, To: 65535}}
 					}
-					service, err := cl3bobject.CreateVirtualService(agent, "svc",
+					service, err := createVirtualService(agent, "svc",
 						serviceConfig, table,
 					)
 					require.NoError(t, err)
@@ -1528,7 +1604,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						ring = nil
 					}
 					require.NoError(t, service.UpdateRing(ring))
-					require.NoError(t, service.Publish(agent))
+					require.NoError(t, service.Publish())
 					require.NoError(t, seedService.Free())
 					replacementSessions, replacementCursors := readEchoSessions(t, agent, service, harness.CurrentTime())
 					require.Equal(t, seedSessions, replacementSessions)
@@ -1543,10 +1619,10 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						require.Equal(t, reals[idx].SourceNet, real.SourceNet)
 					}
 
-					module, err := cl3b.NewModuleConfig(agent, "test")
+					module, err := newTestModule(agent, "test")
 					require.NoError(t, err)
 					t.Cleanup(func() { _ = module.Free() })
-					rules := []cl3b.DestinationFilterRule{{
+					rules := []moduleshm.DestinationFilterRule{{
 						Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
 						ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 						VirtualService: "svc",
@@ -1561,20 +1637,20 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						if tc.legacy == "003" {
 							vip = "10.0.0.21/32"
 						}
-						rules = append(rules, cl3b.DestinationFilterRule{
+						rules = append(rules, moduleshm.DestinationFilterRule{
 							Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(vip)},
 							ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 							VirtualService: "svc",
 						})
 					case "002":
-						rules = append(rules, cl3b.DestinationFilterRule{
+						rules = append(rules, moduleshm.DestinationFilterRule{
 							Net6s:          []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2005:dead:beef::1/128")},
 							ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(58, filter.ExactSubtype(128))},
 							VirtualService: "svc",
 						})
 					}
 					require.NoError(t, module.Update(rules))
-					require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+					require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
 
 					if tc.legacy != "003" {
 						ethernet := layers.Ethernet{
@@ -1622,15 +1698,14 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						t.Run(pair.name, func(t *testing.T) {
 							request, reply := pair.request, pair.reply
 							original := bytes.Clone(request.Data())
-							executionContext, err := harness.PublishedExecutionContext(0)
-							require.NoError(t, err)
+							instance := harness.NativeInstance(t)
 							counterNames := []string{"incoming", "icmp_replied", "filter_rejected", "ring_empty", "real_disabled"}
 							for idx := range reals {
 								counterNames = append(counterNames, fmt.Sprintf("real/%d", idx))
 							}
 							baseline := map[string][2]uint64{}
 							for _, name := range counterNames {
-								packets, bytes, err := cl3bobject.ReadServiceCounter(executionContext, "svc", name)
+								packets, bytes, err := readServiceCounter(instance, "svc", name)
 								require.NoError(t, err)
 								baseline[name] = [2]uint64{packets, bytes}
 							}
@@ -1668,16 +1743,16 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 								require.Len(t, afterSessions, 0)
 								require.Equal(t, []uint64{0}, afterCursors)
 							}
-							incoming, incomingBytes, err := cl3bobject.ReadServiceCounter(executionContext, "svc", "incoming")
+							incoming, incomingBytes, err := readServiceCounter(instance, "svc", "incoming")
 							require.NoError(t, err)
 							require.Equal(t, tc.wantInput, incoming-baseline["incoming"][0])
 							require.Equal(t, tc.wantInput*uint64(len(original)), incomingBytes-baseline["incoming"][1])
-							replied, repliedBytes, err := cl3bobject.ReadServiceCounter(executionContext, "svc", "icmp_replied")
+							replied, repliedBytes, err := readServiceCounter(instance, "svc", "icmp_replied")
 							require.NoError(t, err)
 							require.Equal(t, tc.wantReply, replied-baseline["icmp_replied"][0])
 							require.Equal(t, tc.wantReply*uint64(len(reply.Data())), repliedBytes-baseline["icmp_replied"][1])
 							for _, name := range counterNames[2:] {
-								packets, bytes, err := cl3bobject.ReadServiceCounter(executionContext, "svc", name)
+								packets, bytes, err := readServiceCounter(instance, "svc", name)
 								require.NoError(t, err)
 								require.Equal(t, baseline[name], [2]uint64{packets, bytes}, name)
 							}
@@ -1711,24 +1786,24 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
 	harness.SetCurrentTime(time.Unix(1700000000, 0))
-	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
-		RealServers: []cl3bobject.RealServer{{
-			Type: cl3bobject.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"),
+	service, _ := newVirtualService(t, agent, "svc", objectshm.VirtualServiceConfig{
+		RealServers: []objectshm.RealServer{{
+			Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"),
 			SourceNet: xnetip.MustParseNetwork("192.0.2.0/24"),
 		}},
 		RingCapacity: 1000,
 	})
 	require.NoError(t, service.SetRealServerState(0, false))
 	require.NoError(t, service.UpdateRing(nil))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 	info, err := service.Inspect()
 	require.NoError(t, err)
 	require.Len(t, info.RealServers, 1)
 	require.False(t, info.RealServers[0].Enabled)
-	module, err := cl3b.NewModuleConfig(agent, "test")
+	module, err := newTestModule(agent, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = module.Free() })
-	require.NoError(t, module.Update([]cl3b.DestinationFilterRule{{
+	require.NoError(t, module.Update([]moduleshm.DestinationFilterRule{{
 		Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.1/32")},
 		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))},
 		VirtualService: "svc",
@@ -1737,9 +1812,8 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(58, filter.ExactSubtype(128))},
 		VirtualService: "svc",
 	}}))
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
-	executionContext, err := harness.PublishedExecutionContext(0)
-	require.NoError(t, err)
+	require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
+	instance := harness.NativeInstance(t)
 	for _, family := range []string{"IPv4", "IPv6"} {
 		for _, code := range []byte{0, 1, 255} {
 			for _, extended := range []bool{false, true} {
@@ -1778,7 +1852,8 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 							network[0], network[1], network[8] = 0x40|byte(headerLength/4), 0xab, 1
 							binary.BigEndian.PutUint16(network[2:4], uint16(len(network)))
 							binary.BigEndian.PutUint16(network[4:6], 0x9876)
-							binary.BigEndian.PutUint16(network[6:8], 0x4000)
+							binary.BigEndian.PutUint16(network[6:8], 0xc000)
+							binary.BigEndian.PutUint16(network[10:12], 0)
 							binary.BigEndian.PutUint16(network[10:12], echoChecksum(network[:headerLength]))
 						} else {
 							binary.BigEndian.PutUint32(network[:4], 0x6ab12345)
@@ -1789,6 +1864,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 							binary.BigEndian.PutUint32(pseudoHeader[32:36], uint32(len(message)))
 							pseudoHeader[39] = 58
 						}
+						binary.BigEndian.PutUint16(message[2:4], 0)
 						binary.BigEndian.PutUint16(message[2:4], echoChecksum(append(bytes.Clone(pseudoHeader), message...)))
 						for _, split := range []string{"contiguous", "inside_echo_header"} {
 							t.Run(split, func(t *testing.T) {
@@ -1797,11 +1873,11 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 									boundary := ethHeaderLen + headerLength + 7
 									segments = [][]byte{request[:boundary], request[boundary:]}
 								}
-								repliedBefore, _, err := cl3bobject.ReadServiceCounter(executionContext, "svc", "icmp_replied")
+								repliedBefore, _, err := readServiceCounter(instance, "svc", "icmp_replied")
 								require.NoError(t, err)
 								result, err := harness.HandleSegmentedPackets(segments)
 								require.NoError(t, err)
-								repliedAfter, _, err := cl3bobject.ReadServiceCounter(executionContext, "svc", "icmp_replied")
+								repliedAfter, _, err := readServiceCounter(instance, "svc", "icmp_replied")
 								require.NoError(t, err)
 								if split == "inside_echo_header" {
 									require.Empty(t, result.Output)
@@ -1818,6 +1894,8 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 									replyNetwork := reply[ethHeaderLen:]
 									if family == "IPv4" {
 										require.Zero(t, echoChecksum(replyNetwork[:headerLength]))
+										require.Zero(t, binary.BigEndian.Uint16(replyNetwork[6:8])&0x8000, "IPv4 reserved flag is cleared")
+										binary.BigEndian.PutUint16(expected[20:22], binary.BigEndian.Uint16(expected[20:22])&^0x8000)
 										expected[22] = 65
 										copy(expected[26:30], request[30:34])
 										copy(expected[30:34], request[26:30])
@@ -1838,7 +1916,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 								require.Empty(t, sessions)
 								require.Equal(t, []uint64{0}, cursors)
 								for _, counter := range []string{"real/0", "ring_empty", "real_disabled"} {
-									packets, bytes, err := cl3bobject.ReadServiceCounter(executionContext, "svc", counter)
+									packets, bytes, err := readServiceCounter(instance, "svc", counter)
 									require.NoError(t, err)
 									require.Zero(t, packets, counter)
 									require.Zero(t, bytes, counter)
@@ -1860,23 +1938,23 @@ func TestL3b_FixesMssAndAppliesSessionPolicy(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	service, _ := newVirtualService(t, agent, "svc", objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{{
-			Type:               cl3bobject.IPv4,
+		RealServers: []objectshm.RealServer{{
+			Type:               objectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 			SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 		}},
 		HashMask:     0,
 		IndexMask:    0,
 		RingCapacity: 1000,
-		Flags:        cl3bobject.FixMSS,
+		Flags:        objectshm.FixMSS,
 	})
 	require.NoError(t, service.UpdateRing([]uint32{0}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -1950,20 +2028,20 @@ func TestL3b_PureL3SharesOnePinPerSource(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	service, _ := newVirtualService(t, agent, "svc", cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	service, _ := newVirtualService(t, agent, "svc", objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			// Pure L3 classification: the full port range.
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			PortRanges: filter.PortRanges{{From: 0, To: 65535}},
 		}},
-		RealServers: []cl3bobject.RealServer{
+		RealServers: []objectshm.RealServer{
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
 			{
-				Type:               cl3bobject.IPv4,
+				Type:               objectshm.IPv4,
 				DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.11")),
 				SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 			},
@@ -1971,13 +2049,13 @@ func TestL3b_PureL3SharesOnePinPerSource(t *testing.T) {
 		HashMask:     0,
 		IndexMask:    1,
 		RingCapacity: 2 * 1000,
-		Flags:        cl3bobject.PureL3,
+		Flags:        objectshm.PureL3,
 		// One-packet scheduling rotates per packet, so only the shared
 		// session keeps both flows on one real.
-		SchedulerFlags: cl3bobject.SchedulerCounter,
+		SchedulerFlags: objectshm.SchedulerCounter,
 	})
 	require.NoError(t, service.UpdateRing([]uint32{0, 1}))
-	require.NoError(t, service.Publish(agent))
+	require.NoError(t, service.Publish())
 
 	module := publishModuleConfig(t, agent, "test", "svc")
 	t.Cleanup(func() { _ = module.Free() })
@@ -2026,6 +2104,11 @@ func TestL3b_PureL3SharesOnePinPerSource(t *testing.T) {
 		"a different source address must get its own pin")
 }
 
+// dscpFlagsOf packs a 6-bit DSCP value with an outer-header marking mode.
+func dscpFlagsOf(mode uint32, dscp uint8) uint32 {
+	return mode | uint32(dscp)<<2
+}
+
 // TestL3b_MarksOuterDscp verifies the outer-header DSCP marking modes: always
 // rewrites the outer DSCP, onlyDefault marks only a zero DSCP and the
 // default inherits the inner value.
@@ -2033,40 +2116,40 @@ func TestL3b_MarksOuterDscp(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
-	realServer := cl3bobject.RealServer{
-		Type:               cl3bobject.IPv4,
+	realServer := objectshm.RealServer{
+		Type:               objectshm.IPv4,
 		DestinationAddress: xerror.Unwrap(netip.ParseAddr("172.16.0.10")),
 		SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 	}
-	sourceRule := cl3bobject.SourceFilterRule{
+	sourceRule := objectshm.SourceFilterRule{
 		Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		PortRanges: filter.PortRanges{{From: 1, To: 65535}},
 	}
 
 	publish := func(name string, dscpFlags uint32) {
-		service, _ := newVirtualService(t, agent, name, cl3bobject.VirtualServiceConfig{
-			SourceFilterRules: []cl3bobject.SourceFilterRule{sourceRule},
-			RealServers:       []cl3bobject.RealServer{realServer},
+		service, _ := newVirtualService(t, agent, name, objectshm.VirtualServiceConfig{
+			SourceFilterRules: []objectshm.SourceFilterRule{sourceRule},
+			RealServers:       []objectshm.RealServer{realServer},
 			HashMask:          0,
 			IndexMask:         0,
 			RingCapacity:      1000,
 			DSCPFlags:         dscpFlags,
 		})
 		require.NoError(t, service.UpdateRing([]uint32{0}))
-		require.NoError(t, service.Publish(agent))
+		require.NoError(t, service.Publish())
 
 		// The chained module config is always "test"; the service it
 		// routes to is swapped by the re-publish.
-		module, err := cl3b.NewModuleConfig(agent, "test")
+		module, err := newTestModule(agent, "test")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = module.Free() })
-		rules := []cl3b.DestinationFilterRule{{
+		rules := []moduleshm.DestinationFilterRule{{
 			Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
 			ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},
 			VirtualService: name,
 		}}
 		require.NoError(t, module.Update(rules))
-		require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+		require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
 	}
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -2101,12 +2184,12 @@ func TestL3b_MarksOuterDscp(t *testing.T) {
 	// at a time: re-publishing the module swaps the active service.
 	// always: the outer DSCP is rewritten to 40 (0x28 << 2 = 0xA0)
 	// regardless of the inner value.
-	publish("always", cl3bobject.DSCPFlagsOf(cl3bobject.DSCPMarkAlways, 40))
+	publish("always", dscpFlagsOf(objectshm.DSCPMarkAlways, 40))
 	require.EqualValues(t, 0xA0, outerTOS(packetWithTOS(0x04), 1000))
 	require.EqualValues(t, 0xA0, outerTOS(packetWithTOS(0x88), 1001))
 
 	// onlyDefault: a zero inner DSCP is marked, a set one is inherited.
-	publish("default", cl3bobject.DSCPFlagsOf(cl3bobject.DSCPMark, 40))
+	publish("default", dscpFlagsOf(objectshm.DSCPMark, 40))
 	require.EqualValues(t, 0xA0, outerTOS(packetWithTOS(0x00), 2000))
 	require.EqualValues(t, 0x88, outerTOS(packetWithTOS(0x88), 2001))
 }
@@ -2115,7 +2198,7 @@ func TestL3b_MarksOuterDscp(t *testing.T) {
 // the l3b objects loaded for capacity accounting.
 //
 // Callers may publish services when checking destination links.
-func newCapacityAgent(t *testing.T) *ffi.Agent {
+func newCapacityAgent(t *testing.T) *testAgent {
 	t.Helper()
 
 	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
@@ -2128,235 +2211,7 @@ func newCapacityAgent(t *testing.T) *ffi.Agent {
 	require.NoError(t, err)
 	t.Cleanup(harness.Free)
 
-	agent, err := harness.SharedMemory().AgentAttach(
-		"l3b-capacity-test", 0, 16*datasize.MB,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	return agent
-}
-
-// Test_L3bVirtualService_RealServerFamilies verifies that tunnel types and
-// address families agree before construction, without normalizing valid inputs.
-func Test_L3bVirtualService_RealServerFamilies(t *testing.T) {
-	agent := newCapacityAgent(t)
-	table, err := cl3bobject.CreateSessionTable(agent, "families", 1, 64)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, table.Free()) })
-	source4 := xnetip.MustParseNetwork("192.0.2.0/24")
-	source6 := xnetip.MustParseNetwork("2001:db8::/64")
-	mappedSource := xnetip.MustParseNetwork("::ffff:192.0.2.0/120")
-	destination4 := netip.MustParseAddr("198.51.100.1")
-	destination6 := netip.MustParseAddr("2001:db8:1::1")
-	mappedDestination := netip.MustParseAddr("::ffff:198.51.100.1")
-	for _, tc := range []struct {
-		name        string
-		family      cl3bobject.IPFamily
-		destination netip.Addr
-		source      xnetip.Network
-		valid       bool
-	}{
-		{"native IPv4", cl3bobject.IPv4, destination4, source4, true},
-		{"native IPv6", cl3bobject.IPv6, destination6, source6, true},
-		{"mapped IPv6", cl3bobject.IPv6, mappedDestination, mappedSource, true},
-		{"mapped destination native IPv6 source", cl3bobject.IPv6, mappedDestination, source6, true},
-		{"native IPv6 destination mapped source", cl3bobject.IPv6, destination6, mappedSource, true},
-		{"zero IPv6 network", cl3bobject.IPv6, destination6, xnetip.Network{}, true},
-		{"IPv4 zero mask", cl3bobject.IPv4, destination4, xnetip.MustParseNetwork("0.0.0.0/0"), true},
-		{"IPv4 arbitrary mask", cl3bobject.IPv4, destination4, xnetip.MustParseNetwork("192.0.2.0/255.0.255.0"), true},
-		{"IPv6 arbitrary mask", cl3bobject.IPv6, destination6, xnetip.MustParseNetwork("2001:db8::/ffff:0:ffff::"), true},
-		{"IPv4 source IPv6 destination", cl3bobject.IPv6, destination6, source4, false},
-		{"IPv6 source IPv4 destination", cl3bobject.IPv4, destination4, source6, false},
-		{"IPv4 source mapped destination", cl3bobject.IPv4, mappedDestination, source4, false},
-		{"mapped source IPv4 destination", cl3bobject.IPv6, destination4, mappedSource, false},
-		{"IPv4 addresses IPv6 type", cl3bobject.IPv6, destination4, source4, false},
-		{"IPv6 addresses IPv4 type", cl3bobject.IPv4, destination6, source6, false},
-		{"unsupported type", cl3bobject.IPFamily(99), destination4, source4, false},
-		{"invalid destination IPv4 source", cl3bobject.IPv4, netip.Addr{}, source4, false},
-		{"invalid destination IPv6 source", cl3bobject.IPv6, netip.Addr{}, source6, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			config := cl3bobject.VirtualServiceConfig{RealServers: []cl3bobject.RealServer{{
-				Type: tc.family, DestinationAddress: tc.destination, SourceNet: tc.source,
-			}}}
-			capacity := agent.BlockAllocatorFreeSize()
-			var candidate *cl3bobject.VirtualServiceObject
-			var err error
-			require.NotPanics(t, func() {
-				candidate, err = cl3bobject.CreateVirtualService(agent, "families", config, table)
-			})
-			if candidate != nil {
-				t.Cleanup(func() { require.NoError(t, candidate.Free()) })
-			}
-			if !tc.valid {
-				require.ErrorContains(t, err, "real server 0")
-				require.Nil(t, candidate)
-				require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-				return
-			}
-			require.NoError(t, err)
-			info, err := candidate.Inspect()
-			require.NoError(t, err)
-			require.Equal(t, []cl3bobject.RealServerInfo{{
-				Family: tc.family, DestinationAddress: tc.destination, SourceNet: tc.source,
-			}}, info.RealServers)
-		})
-	}
-	t.Run("empty real collection", func(t *testing.T) {
-		candidate, err := cl3bobject.CreateVirtualService(agent, "empty", cl3bobject.VirtualServiceConfig{}, table)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, candidate.Free()) })
-		info, err := candidate.Inspect()
-		require.NoError(t, err)
-		require.Empty(t, info.RealServers)
-	})
-}
-
-// Test_L3bProbe_ServiceSmoke verifies that included constructors compile both
-// address families while leaving their caller-owned table intact on release.
-func Test_L3bProbe_ServiceSmoke(t *testing.T) {
-	agent := newCapacityAgent(t)
-	table, err := probe.NewTable(agent, "probe-table")
-	require.NoError(t, err)
-	require.True(t, probe.SeedTable(table))
-	service, witness, err := probe.NewService(agent, table, "probe-service", probe.Masks{}, false)
-	require.NoError(t, err)
-	require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-	require.NoError(t, probe.FreeService(&service))
-	require.True(t, probe.HasSentinel(table))
-	require.NoError(t, probe.FreeTable(&table))
-}
-
-// Test_L3bProbe_RawMasks verifies that both production entrypoints reject holes
-// inside either half while accepting independently contiguous IPv6 halves.
-func Test_L3bProbe_RawMasks(t *testing.T) {
-	cases := []struct {
-		name  string
-		masks probe.Masks
-		valid bool
-	}{
-		{name: "IPv4 hole", masks: probe.Masks{IPv4: [4]byte{0xff, 0x7f}}},
-		{name: "IPv6 first half hole", masks: probe.Masks{IPv6: [16]byte{0xff, 0x7f}}},
-		{name: "IPv6 second half hole", masks: probe.Masks{IPv6: [16]byte{8: 0xff, 9: 0x7f}}},
-		{name: "IPv6 cross boundary gap", masks: probe.Masks{IPv6: [16]byte{0xff, 0xff, 8: 0xff, 9: 0xff}}, valid: true},
-		{name: "valid first IPv4 network then invalid second", masks: probe.Masks{AdditionalIPv4: [][4]byte{{0xff, 0x7f}}}},
-		{name: "valid first IPv6 network then second with first half hole", masks: probe.Masks{AdditionalIPv6: [][16]byte{{0xff, 0x7f}}}},
-		{name: "valid first IPv6 network then second with second half hole", masks: probe.Masks{AdditionalIPv6: [][16]byte{{8: 0xff, 9: 0x7f}}}},
-		{name: "two valid IPv4 networks", masks: probe.Masks{AdditionalIPv4: [][4]byte{{0xff, 0xff}}}, valid: true},
-		{name: "two valid IPv6 networks", masks: probe.Masks{AdditionalIPv6: [][16]byte{{0xff, 0xff}}}, valid: true},
-		{name: "valid first IPv6 network then second with cross boundary gap", masks: probe.Masks{AdditionalIPv6: [][16]byte{{0xff, 0xff, 8: 0xff, 9: 0xff}}}, valid: true},
-		{name: "second rule IPv4 hole", masks: probe.Masks{InSecondRule: true, IPv4: [4]byte{0xff, 0x7f}}},
-		{name: "second rule IPv6 first half hole", masks: probe.Masks{InSecondRule: true, IPv6: [16]byte{0xff, 0x7f}}},
-		{name: "second rule IPv6 second half hole", masks: probe.Masks{InSecondRule: true, IPv6: [16]byte{8: 0xff, 9: 0x7f}}},
-		{name: "valid second rule IPv4 prefix and IPv6 cross boundary gap", masks: probe.Masks{InSecondRule: true, IPv4: [4]byte{0xff, 0xff}, IPv6: [16]byte{0xff, 0xff, 8: 0xff, 9: 0xff}}, valid: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			agent := newCapacityAgent(t)
-			table, err := probe.NewTable(agent, "raw-table")
-			require.NoError(t, err)
-			require.True(t, probe.SeedTable(table))
-			published, witness, err := probe.NewService(agent, table, "published-service", probe.Masks{}, false)
-			require.NoError(t, err)
-			require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-			require.NoError(t, agent.UpdateObjects([]ffi.ObjectConfig{published}))
-			capacity := agent.BlockAllocatorFreeSize()
-			service, witness, err := probe.NewService(agent, table, "raw-service", tc.masks, false)
-			if tc.valid {
-				require.NoError(t, err)
-				require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-				require.NoError(t, probe.FreeService(&service))
-			} else {
-				require.Error(t, err)
-				require.Nil(t, service.AsRawPtr())
-				require.Equal(t, probe.Witness{}, witness)
-			}
-			require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-			require.True(t, probe.HasSentinel(table))
-			module, err := probe.NewModule(agent, "raw-module")
-			require.NoError(t, err)
-			witness, err = probe.UpdateModule(module, "published-service", tc.masks, false)
-			if tc.valid {
-				require.NoError(t, err)
-				require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-			} else {
-				require.Error(t, err)
-				require.Equal(t, probe.Witness{}, witness)
-			}
-			// Failed preflight still owns the earlier service link allocations.
-			require.NoError(t, probe.FreeModule(&module))
-			require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-			require.True(t, probe.HasSentinel(table))
-		})
-	}
-}
-
-// Test_L3bProbe_SourceFailureRestoresCapacity verifies that a fault after IPv4
-// decode releases partial state without destroying a borrowed live table.
-func Test_L3bProbe_SourceFailureRestoresCapacity(t *testing.T) {
-	agent := newCapacityAgent(t)
-	table, err := probe.NewTable(agent, "source-table")
-	require.NoError(t, err)
-	require.True(t, probe.SeedTable(table))
-	service, witness, err := probe.NewService(agent, table, "source-service", probe.Masks{}, false)
-	require.NoError(t, err)
-	require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-	require.NoError(t, probe.FreeService(&service))
-	capacity := agent.BlockAllocatorFreeSize()
-	for range 3 {
-		service, witness, err = probe.NewService(agent, table, "source-service", probe.Masks{}, true)
-		require.Error(t, err)
-		require.Nil(t, service.AsRawPtr())
-		require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true, Faults: 1}, witness)
-		require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-		require.True(t, probe.HasSentinel(table))
-		service, witness, err = probe.NewService(agent, table, "source-service", probe.Masks{}, false)
-		require.NoError(t, err)
-		require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-		require.NoError(t, probe.FreeService(&service))
-		require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-		require.True(t, probe.HasSentinel(table))
-	}
-	require.NoError(t, probe.FreeTable(&table))
-}
-
-// Test_L3bProbe_DestinationFailureRestoresCapacity verifies that successful and
-// faulted dual-family updates release all candidate-owned classifiers and links.
-func Test_L3bProbe_DestinationFailureRestoresCapacity(t *testing.T) {
-	agent := newCapacityAgent(t)
-	table, err := probe.NewTable(agent, "destination-table")
-	require.NoError(t, err)
-	require.True(t, probe.SeedTable(table))
-	service, witness, err := probe.NewService(agent, table, "destination-service", probe.Masks{}, false)
-	require.NoError(t, err)
-	require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-	require.NoError(t, agent.UpdateObjects([]ffi.ObjectConfig{service}))
-	module, err := probe.NewModule(agent, "destination-module")
-	require.NoError(t, err)
-	witness, err = probe.UpdateModule(module, "destination-service", probe.Masks{}, false)
-	require.NoError(t, err)
-	require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-	require.NoError(t, probe.FreeModule(&module))
-	capacity := agent.BlockAllocatorFreeSize()
-	for range 3 {
-		module, err = probe.NewModule(agent, "destination-module")
-		require.NoError(t, err)
-		witness, err = probe.UpdateModule(module, "destination-service", probe.Masks{}, true)
-		require.Error(t, err)
-		require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true, Faults: 1}, witness)
-		require.NoError(t, probe.FreeModule(&module))
-		require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-		require.True(t, probe.HasSentinel(table))
-		module, err = probe.NewModule(agent, "destination-module")
-		require.NoError(t, err)
-		witness, err = probe.UpdateModule(module, "destination-service", probe.Masks{}, false)
-		require.NoError(t, err)
-		require.Equal(t, probe.Witness{IPv4Decoded: true, IPv6Entered: true}, witness)
-		require.NoError(t, probe.FreeModule(&module))
-		require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-		require.True(t, probe.HasSentinel(table))
-	}
+	return attachTestAgent(t, harness, "l3b-capacity-test", 16*datasize.MB)
 }
 
 // Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity verifies that
@@ -2366,8 +2221,8 @@ func Test_L3bProbe_DestinationFailureRestoresCapacity(t *testing.T) {
 func Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity(t *testing.T) {
 	agent := newCapacityAgent(t)
 
-	dualFamily := cl3bobject.VirtualServiceConfig{
-		SourceFilterRules: []cl3bobject.SourceFilterRule{{
+	dualFamily := objectshm.VirtualServiceConfig{
+		SourceFilterRules: []objectshm.SourceFilterRule{{
 			Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			PortRanges: filter.PortRanges{{From: 1, To: 65535}},
@@ -2375,13 +2230,13 @@ func Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity(t *testing.T) {
 		RingCapacity: 4,
 	}
 
-	createAndFree := func(config cl3bobject.VirtualServiceConfig) {
-		table, err := cl3bobject.CreateSessionTable(
+	createAndFree := func(config objectshm.VirtualServiceConfig) {
+		table, err := createSessionTable(
 			agent, "capacity", 1, 64,
 		)
 		require.NoError(t, err)
 
-		service, err := cl3bobject.CreateVirtualService(
+		service, err := createVirtualService(
 			agent, "capacity", config, table,
 		)
 		require.NoError(t, err)
@@ -2393,12 +2248,12 @@ func Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity(t *testing.T) {
 
 	// The capacity reference is measured after one compiled/rule-less warm-up round.
 	createAndFree(dualFamily)
-	createAndFree(cl3bobject.VirtualServiceConfig{})
+	createAndFree(objectshm.VirtualServiceConfig{})
 
 	base := agent.BlockAllocatorFreeSize()
 	for range 3 {
 		createAndFree(dualFamily)
-		createAndFree(cl3bobject.VirtualServiceConfig{})
+		createAndFree(objectshm.VirtualServiceConfig{})
 	}
 	require.Equal(
 		t,
@@ -2410,7 +2265,7 @@ func Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity(t *testing.T) {
 
 // classifyFrame builds an unpadded frame with declared transport and IP lengths.
 //
-// Checksums remain zero because the harness does not validate them.
+// Compute the IP and ICMP checksums that admission validates.
 func classifyFrame(
 	source, destination string,
 	sourcePort, destinationPort uint16,
@@ -2464,21 +2319,111 @@ func classifyFrame(
 	}
 	copy(frame[ethHeaderLen+networkLength:], header)
 	copy(frame[ethHeaderLen+networkLength+transportLength:], payload)
+	if protocol == 1 || protocol == 58 {
+		sealClassifyICMP(frame, ethHeaderLen+networkLength, protocol)
+	}
 	return frame
+}
+
+func sealClassifyICMP(frame []byte, offset int, protocol byte) {
+	ip := frame[ethHeaderLen:offset]
+	message := frame[offset:]
+	binary.BigEndian.PutUint16(message[2:4], 0)
+	if protocol == 1 {
+		binary.BigEndian.PutUint16(ip[10:12], 0)
+		binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
+		binary.BigEndian.PutUint16(message[2:4], echoChecksum(message))
+		return
+	}
+	pseudo := make([]byte, 40, 40+len(message))
+	copy(pseudo, ip[8:40])
+	binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(message)))
+	pseudo[39] = protocol
+	binary.BigEndian.PutUint16(message[2:4], echoChecksum(append(pseudo, message...)))
+}
+
+// withIPv4Options inserts an aligned option block into a complete Ethernet frame.
+func withIPv4Options(frame, options []byte) []byte {
+	ipOffset := ethHeaderLen
+	headerLength := 20 + len(options)
+	updated := make([]byte, len(frame)+len(options))
+	copy(updated[:ipOffset+20], frame[:ipOffset+20])
+	copy(updated[ipOffset+20:], options)
+	copy(updated[ipOffset+headerLength:], frame[ipOffset+20:])
+	updated[ipOffset] = 0x40 | byte(headerLength/4)
+	binary.BigEndian.PutUint16(
+		updated[ipOffset+2:ipOffset+4],
+		binary.BigEndian.Uint16(frame[ipOffset+2:ipOffset+4])+uint16(len(options)),
+	)
+	binary.BigEndian.PutUint16(updated[ipOffset+10:ipOffset+12], 0)
+	binary.BigEndian.PutUint16(updated[ipOffset+10:ipOffset+12], echoChecksum(updated[ipOffset:ipOffset+headerLength]))
+	return updated
+}
+
+type l3bIPv6Extension struct {
+	kind   byte
+	header []byte
+}
+
+// withIPv6Extensions adds a wire-ordered extension chain to an IPv6 frame.
+func withIPv6Extensions(
+	frame []byte,
+	extensions []l3bIPv6Extension,
+	terminal byte,
+) []byte {
+	var extensionBytes []byte
+	for idx, extension := range extensions {
+		header := append([]byte(nil), extension.header...)
+		if idx+1 == len(extensions) {
+			header[0] = terminal
+		} else {
+			header[0] = extensions[idx+1].kind
+		}
+		if extension.kind == 51 {
+			header[1] = byte(len(header)/4 - 2)
+		} else if extension.kind != 44 {
+			header[1] = byte(len(header)/8 - 1)
+		}
+		extensionBytes = append(extensionBytes, header...)
+	}
+
+	updated := make([]byte, len(frame)+len(extensionBytes))
+	copy(updated[:ethHeaderLen+40], frame[:ethHeaderLen+40])
+	copy(updated[ethHeaderLen+40:], extensionBytes)
+	copy(updated[ethHeaderLen+40+len(extensionBytes):], frame[ethHeaderLen+40:])
+	if len(extensions) == 0 {
+		updated[ethHeaderLen+6] = terminal
+	} else {
+		updated[ethHeaderLen+6] = extensions[0].kind
+	}
+	binary.BigEndian.PutUint16(
+		updated[ethHeaderLen+4:ethHeaderLen+6],
+		binary.BigEndian.Uint16(frame[ethHeaderLen+4:ethHeaderLen+6])+uint16(len(extensionBytes)),
+	)
+	return updated
+}
+
+// makeL3bIPv6Extensions returns well-formed eight-byte Destination Options headers.
+func makeL3bIPv6Extensions(count int) []l3bIPv6Extension {
+	extensions := make([]l3bIPv6Extension, count)
+	for idx := range extensions {
+		extensions[idx] = l3bIPv6Extension{kind: 60, header: make([]byte, 8)}
+	}
+	return extensions
 }
 
 // publishClassifyService publishes a service with one usable IPv4 real and ring.
 func publishClassifyService(
 	t *testing.T,
-	agent *ffi.Agent,
+	agent *testAgent,
 	name, realIP string,
-	rules []cl3bobject.SourceFilterRule,
-) *cl3bobject.VirtualServiceObject {
+	rules []objectshm.SourceFilterRule,
+) *testService {
 	t.Helper()
-	object, _ := newVirtualService(t, agent, name, cl3bobject.VirtualServiceConfig{
+	object, _ := newVirtualService(t, agent, name, objectshm.VirtualServiceConfig{
 		SourceFilterRules: rules,
-		RealServers: []cl3bobject.RealServer{{
-			Type:               cl3bobject.IPv4,
+		RealServers: []objectshm.RealServer{{
+			Type:               objectshm.IPv4,
 			DestinationAddress: xerror.Unwrap(netip.ParseAddr(realIP)),
 			SourceNet:          xnetip.MustParseNetwork("192.0.2.0/24"),
 		}},
@@ -2487,22 +2432,22 @@ func publishClassifyService(
 		RingCapacity: 1000,
 	})
 	require.NoError(t, object.UpdateRing([]uint32{0}))
-	require.NoError(t, object.Publish(agent))
+	require.NoError(t, object.Publish())
 	return object
 }
 
 // publishClassifyModule installs destination rules in the published pipeline.
 func publishClassifyModule(
 	t *testing.T,
-	agent *ffi.Agent,
+	agent *testAgent,
 	configName string,
-	rules []cl3b.DestinationFilterRule,
-) *cl3b.ModuleConfig {
+	rules []moduleshm.DestinationFilterRule,
+) *testModule {
 	t.Helper()
-	module, err := cl3b.NewModuleConfig(agent, configName)
+	module, err := newTestModule(agent, configName)
 	require.NoError(t, err)
 	require.NoError(t, module.Update(rules))
-	require.NoError(t, agent.UpdateModules([]ffi.ModuleConfig{module.AsFFIModule()}))
+	require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
 	t.Cleanup(func() { _ = module.Free() })
 	return module
 }
@@ -2510,11 +2455,48 @@ func publishClassifyModule(
 // counterOf reads a published service's packet and byte counter pair.
 func counterOf(t *testing.T, harness *dataplaneut.Harness, service, name string) (uint64, uint64) {
 	t.Helper()
-	ctx, err := harness.PublishedExecutionContext(0)
-	require.NoError(t, err)
-	packets, byteCount, err := cl3bobject.ReadServiceCounter(ctx, service, name)
+	packets, byteCount, err := readServiceCounter(harness.NativeInstance(t), service, name)
 	require.NoError(t, err)
 	return packets, byteCount
+}
+
+// Test_L3b_PacketAdmission_TransportLengths verifies that transport lengths
+// cannot extend past the declared IP extent even if a service matches.
+func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
+		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+	}})
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
+		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
+		ProtoRanges: filter.ProtoRanges{
+			filter.NewProtoRange(6, filter.AnySubtype()),
+			filter.NewProtoRange(17, filter.AnySubtype()),
+		},
+		VirtualService: "svc",
+	}})
+	const transport = ethHeaderLen + 20
+	for _, tc := range []struct {
+		name     string
+		protocol byte
+		change   func([]byte)
+	}{
+		{"TCP offset extends beyond IP", 6, func(frame []byte) { frame[transport+12] = 6 << 4 }},
+		{"UDP length extends beyond IP", 17, func(frame []byte) { binary.BigEndian.PutUint16(frame[transport+4:], 9) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, tc.protocol, 2, nil)
+			ip := valid[ethHeaderLen:transport]
+			binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
+			invalid := bytes.Clone(valid)
+			tc.change(invalid)
+			result, err := harness.HandleSegmentedPackets([][]byte{valid}, [][]byte{invalid})
+			require.NoError(t, err)
+			require.Len(t, result.Output, 1)
+			require.Equal(t, [][]byte{invalid}, result.Drop)
+		})
+	}
 }
 
 // Test_L3b_ClassifyOmittedSourcePortRanges verifies that omitted ports admit
@@ -2522,11 +2504,11 @@ func counterOf(t *testing.T, harness *dataplaneut.Harness, service, name string)
 func Test_L3b_ClassifyOmittedSourcePortRanges(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		Net6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/48")},
 	}})
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
 		Net6s: []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:2::/48")},
 		ProtoRanges: filter.ProtoRanges{
@@ -2576,12 +2558,12 @@ func Test_L3b_ClassifyRestrictedSourcePortRanges(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/protocol%d", tc.name, protocol), func(t *testing.T) {
 				harness, agent := setupL3bHarness(t, "port0", "test")
 				wirePipeline(t, harness, agent, "port0", "test")
-				publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+				publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 					Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 					Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 					PortRanges: filter.PortRanges{{From: 80, To: 80}},
 				}})
-				publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+				publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 					Net4s:          []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 					Net6s:          []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 					ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(protocol, filter.AnySubtype())},
@@ -2614,12 +2596,12 @@ func Test_L3b_DirectPathPortRanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
 			wirePipeline(t, harness, agent, "port0", "test")
-			publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+			publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 				Net4s:      []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 				Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 				PortRanges: tc.ranges,
 			}})
-			publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+			publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 				Net4s:          []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 				Net6s:          []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 				ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype()), filter.NewProtoRange(17, filter.AnySubtype())},
@@ -2654,29 +2636,29 @@ func Test_L3b_DirectPathPortRanges(t *testing.T) {
 func Test_L3b_ClassifyEmptyPredicates(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
-		sourceRules      []cl3bobject.SourceFilterRule
-		destination      cl3b.DestinationFilterRule
+		sourceRules      []objectshm.SourceFilterRule
+		destination      moduleshm.DestinationFilterRule
 		filterRejections uint64
 	}{
-		{"rule-less source service", nil, cl3b.DestinationFilterRule{
+		{"rule-less source service", nil, moduleshm.DestinationFilterRule{
 			Net4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype()), filter.NewProtoRange(17, filter.AnySubtype())},
 		}, 4},
-		{"empty destination protocols", []cl3bobject.SourceFilterRule{{
+		{"empty destination protocols", []objectshm.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		}}, cl3b.DestinationFilterRule{
+		}}, moduleshm.DestinationFilterRule{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		}, 0},
-		{"missing destination families", []cl3bobject.SourceFilterRule{{
+		{"missing destination families", []objectshm.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		}}, cl3b.DestinationFilterRule{
+		}}, moduleshm.DestinationFilterRule{
 			ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype()), filter.NewProtoRange(17, filter.AnySubtype())},
 		}, 0},
-		{"missing source families", []cl3bobject.SourceFilterRule{{PortRanges: filter.PortRanges{{From: 0, To: 65535}}}}, cl3b.DestinationFilterRule{
+		{"missing source families", []objectshm.SourceFilterRule{{PortRanges: filter.PortRanges{{From: 0, To: 65535}}}}, moduleshm.DestinationFilterRule{
 			Net4s:       []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s:       []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype()), filter.NewProtoRange(17, filter.AnySubtype())},
@@ -2687,7 +2669,7 @@ func Test_L3b_ClassifyEmptyPredicates(t *testing.T) {
 			wirePipeline(t, harness, agent, "port0", "test")
 			publishClassifyService(t, agent, "svc", "172.16.0.10", tc.sourceRules)
 			tc.destination.VirtualService = "svc"
-			publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{tc.destination})
+			publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{tc.destination})
 			for _, family := range []struct{ source, destination string }{
 				{"10.0.0.1", "192.168.1.1"}, {"2001:db8:1::1", "2001:db8:2::1"},
 			} {
@@ -2711,12 +2693,12 @@ func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
 	for _, tc := range []struct{ name, real string }{{"narrow", "172.16.0.10"}, {"broad", "172.16.0.11"}} {
-		publishClassifyService(t, agent, tc.name, tc.real, []cl3bobject.SourceFilterRule{{
+		publishClassifyService(t, agent, tc.name, tc.real, []objectshm.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		}})
 	}
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{
 		{
 			Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.1/32")},
 			Net6s:          []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:2::1/128")},
@@ -2764,12 +2746,12 @@ func Test_L3b_TCPFlagsSubtypeMatching(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
 	for _, tc := range []struct{ name, real string }{{"syn", "172.16.0.10"}, {"ack", "172.16.0.11"}} {
-		publishClassifyService(t, agent, tc.name, tc.real, []cl3bobject.SourceFilterRule{{
+		publishClassifyService(t, agent, tc.name, tc.real, []objectshm.SourceFilterRule{{
 			Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 			Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		}})
 	}
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{
 		{Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}, ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(6, filter.ExactSubtype(2))}, VirtualService: "syn"},
 		{Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}, ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(6, filter.ExactSubtype(16))}, VirtualService: "ack"},
 	})
@@ -2808,11 +2790,11 @@ func Test_L3b_TCPFlagsSubtypeMatching(t *testing.T) {
 func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 	}})
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		ProtoRanges: filter.ProtoRanges{
@@ -2897,11 +2879,11 @@ func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 	}})
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		ProtoRanges: filter.ProtoRanges{
@@ -2928,6 +2910,7 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 			transportOffset := ethHeaderLen + tc.networkLength
 			frame[transportOffset+1] = tc.code
 			binary.BigEndian.PutUint32(frame[transportOffset+4:transportOffset+8], 1280)
+			sealClassifyICMP(frame, transportOffset, tc.protocol)
 			packets := [][][]byte{}
 			for _, headBytes := range []int{1, 4, 7} {
 				splitOffset := transportOffset + headBytes
@@ -2955,20 +2938,20 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 	}
 }
 
-// Test_L3b_ClassifyExemptPacketsPassthrough verifies that globally short ICMP
-// and unread protocols pass unchanged even with a published matching service.
+// Test_L3b_RejectsShortICMP verifies that incomplete ICMP messages drop
+// before a matching service observes them.
 //
 // Admitted TCP and UDP tunnel to the real, and a readable Echo request is
 // answered locally.
-func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
+func Test_L3b_RejectsShortICMP(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 		Net4s:      []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
 		Net6s:      []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:1::/48")},
 		PortRanges: filter.PortRanges{{From: 0, To: 65535}},
 	}})
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 		ProtoRanges: filter.ProtoRanges{
@@ -2989,14 +2972,10 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 	}{
 		{"IPv4 short ICMP", "10.0.0.1", "192.168.1.1", 1, 0, 20, 0, 0},
 		{"IPv6 short ICMP", "2001:db8:1::1", "2001:db8:2::1", 58, 0, 40, 0, 0},
-		{"IPv4 truncated Echo passes through unanswered", "10.0.0.1", "192.168.1.1", 1, 8, 20, 1, 0},
-		{"IPv6 truncated Echo passes through unanswered", "2001:db8:1::1", "2001:db8:2::1", 58, 128, 40, 1, 0},
-		{"IPv4 one-byte non-Echo passes through", "10.0.0.1", "192.168.1.1", 1, 3, 20, 1, 0},
-		{"IPv6 one-byte non-Echo passes through", "2001:db8:1::1", "2001:db8:2::1", 58, 2, 40, 1, 0},
-		{"IPv4 unread protocol", "10.0.0.1", "192.168.1.1", 47, 0, 20, 0, 0},
-		{"IPv6 unread protocol", "2001:db8:1::1", "2001:db8:2::1", 47, 0, 40, 0, 0},
-		{"IPv4 unread protocol IP header split", "10.0.0.1", "192.168.1.1", 47, 0, 20, 0, 24},
-		{"IPv6 unread protocol IP header split", "2001:db8:1::1", "2001:db8:2::1", 47, 0, 40, 0, 24},
+		{"IPv4 truncated Echo", "10.0.0.1", "192.168.1.1", 1, 8, 20, 1, 0},
+		{"IPv6 truncated Echo", "2001:db8:1::1", "2001:db8:2::1", 58, 128, 40, 1, 0},
+		{"IPv4 one-byte non-Echo", "10.0.0.1", "192.168.1.1", 1, 3, 20, 1, 0},
+		{"IPv6 one-byte non-Echo", "2001:db8:1::1", "2001:db8:2::1", 58, 2, 40, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := classifyFrame(tc.source, tc.destination, 0, 0, tc.protocol, tc.subtype, nil)
@@ -3014,12 +2993,8 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			rejectedBefore, rejectedBytesBefore := counterOf(t, harness, "svc", "filter_rejected")
 			result, err := harness.HandleSegmentedPackets(input...)
 			require.NoError(t, err)
-			require.Empty(t, result.Drop)
-			require.Len(t, result.Output, len(input))
-			for idx, output := range result.Output {
-				// Only the readable head is observable for chained passthrough.
-				require.Equal(t, input[idx][0], output)
-			}
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{frame}, result.Drop)
 			incomingAfter, incomingBytesAfter := counterOf(t, harness, "svc", "incoming")
 			rejectedAfter, rejectedBytesAfter := counterOf(t, harness, "svc", "filter_rejected")
 			require.Equal(t, incomingBefore, incomingAfter)
@@ -3044,6 +3019,7 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			// Request lifetime stays below the reply value to pin a restart, not a copy.
 			if tc.protocol == 1 {
 				frame[22] = 1
+				sealClassifyICMP(frame, ethHeaderLen+20, 1)
 			} else if tc.protocol == 58 {
 				frame[21] = 1
 			}
@@ -3086,11 +3062,11 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 func Test_L3b_ClassifyMatchesByDestination(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	publishClassifyService(t, agent, "svc", "172.16.0.10", []cl3bobject.SourceFilterRule{{
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 	}})
-	publishClassifyModule(t, agent, "test", []cl3b.DestinationFilterRule{{
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
 		Net4s:          []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
 		Net6s:          []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8:2::/48")},
 		ProtoRanges:    filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())},

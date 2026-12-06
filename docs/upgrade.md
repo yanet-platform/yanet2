@@ -897,3 +897,22 @@ match `/`. Go uses `[^a]`, has no POSIX named classes, and can match `/`
 with `[/]`. C leaves malformed-pattern behavior to libc (for example, an
 unclosed `[` is literal in glibc); Go rejects malformed patterns. No C
 compatibility layer translates patterns into the Go dialect.
+
+## L3B v1 session timeouts are in milliseconds
+
+`session_timeouts` of an L3B v1 virtual service takes milliseconds and took
+seconds before. Multiply every configured nonzero value by 1000: `udp: 300`
+becomes `udp: 300000`. Each omitted or zero field uses 60000 ms. Update gRPC
+clients that send seconds as well. The largest value is 4,294,967,295 ms, and
+the deadlines the v1 API reports stay in nanoseconds.
+
+The field keeps its size and place in the shared memory, and the module ABI
+version does not change. A control plane and a dataplane of different builds
+therefore attach to one shared memory and read one value in different units.
+Update both and restart them together: a new control plane with an old
+dataplane makes every timeout 1000 times longer, an old control plane with a
+new dataplane makes every timeout 1000 times shorter. Do not reuse L3B state
+that a different version published. Apply the converted values to a
+deployment only after its control plane and dataplane are upgraded; the
+[v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents)
+states both conditions. On rollback, restore the values in seconds.

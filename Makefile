@@ -287,7 +287,8 @@ native-layout:
 # module configuration and device builders on top of it and the module and
 # device control planes that run on nothing else, the rule attributes they
 # take and their conversion from the API, the base native modules attach
-# through and the config store their services publish through.
+# through and the config store their services publish through. The l3b control
+# plane package itself is left out: its publisher runtime still links cgo.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... ./bindings/go/filterpbconv/... \
@@ -297,6 +298,8 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
+	./objects/l3b/controlplane/l3bshm \
+	./modules/l3b/controlplane/l3bshm/... \
 	./objects/ring/controlplane/... \
 	./modules/pdump/controlplane/pdumpshm/... \
 	./modules/mirror/controlplane/... \

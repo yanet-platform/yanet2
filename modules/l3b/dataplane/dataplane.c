@@ -48,6 +48,8 @@ l3b_handle_packets(
 	struct packet *ip4_packets[input_count];
 	uint32_t ip4_result[input_count];
 	uint64_t ip4_idx = 0;
+	uint8_t packet_admitted[input_count];
+	uint32_t packet_idx = 0;
 
 	struct packet *ip6_packets[input_count];
 	uint32_t ip6_result[input_count];
@@ -56,10 +58,11 @@ l3b_handle_packets(
 	for (struct packet *packet = packet_list_first(&packet_front->input);
 	     packet != NULL;
 	     packet = packet->next) {
-		// Real fragments never reach the classifiers or the virtual
-		// services: they are dropped in the consuming loop below,
-		// before any lookup.
-		if ((packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0) {
+		bool admitted =
+			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) == 0 &&
+			l3b_packet_admission_is_valid(packet);
+		packet_admitted[packet_idx++] = admitted;
+		if (!admitted) {
 			continue;
 		}
 
@@ -106,7 +109,13 @@ l3b_handle_packets(
 	ip6_idx = 0;
 
 	struct packet *packet;
+	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
+		if (!packet_admitted[packet_idx++]) {
+			packet_front_drop(packet_front, packet);
+			continue;
+		}
+
 		uint16_t type = packet->network_header.type;
 		bool fragmented =
 			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0;
@@ -191,6 +200,14 @@ l3b_handle_packets(
 				l3b_module_ectx_service_counters(
 					module_ectx, link_idx
 				);
+			struct l3b_policy_read_slot *policy_slot =
+				l3b_module_ectx_policy_slot(
+					module_ectx, link_idx
+				);
+			if (!l3b_policy_allows(policy_slot, packet)) {
+				packet_front_drop(packet_front, packet);
+				continue;
+			}
 
 			int result = l3b_virtual_service_process(
 				dp_worker,
