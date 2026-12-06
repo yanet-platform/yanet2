@@ -96,7 +96,6 @@ web/dist/
 *.pb.go
 zz_yanet_cdeps.c
 zz_yanet_cgo.go
-/bindings/rust/yanet-sdk-fixture/tests/dataplane/zz_sdk_fixture.go
 /controlplane/native/layout/layout_*.go
 /controlplane/native/layout/.layout_*
 zz_layout_*.go

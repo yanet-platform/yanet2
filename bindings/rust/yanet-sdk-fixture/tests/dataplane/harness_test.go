@@ -11,8 +11,8 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
 // startHarness starts a harness that loads the requested modules from the
@@ -45,8 +45,8 @@ func moduleNames(t *testing.T, harness *nativetest.Dataplane) []string {
 // harness is asked for is loaded from the plugin of the directory and
 // registered.
 func Test_PluginDir_RequestedModule_IsRegistered(t *testing.T) {
-	harness, err := startHarness(t, dataplane.PluginDir, "fixture")
-	require.NoError(t, err, "load fixture plugins %s", dataplane.PluginFingerprint)
+	harness, err := startHarness(t, sdkfixture.PluginDir, "fixture")
+	require.NoError(t, err, "load fixture plugins:\n%s", sdkfixture.PluginHashes)
 
 	require.Contains(t, moduleNames(t, harness), "fixture")
 }
@@ -54,7 +54,7 @@ func Test_PluginDir_RequestedModule_IsRegistered(t *testing.T) {
 // Test_PluginDir_UnrequestedModule_IsNotRegistered verifies that a plugin in
 // the directory is not loaded when its module is not asked for.
 func Test_PluginDir_UnrequestedModule_IsNotRegistered(t *testing.T) {
-	harness, err := startHarness(t, dataplane.PluginDir)
+	harness, err := startHarness(t, sdkfixture.PluginDir)
 	require.NoError(t, err)
 
 	require.NotContains(t, moduleNames(t, harness), "fixture")
@@ -81,7 +81,7 @@ func onlyJoinedPlugin(t *testing.T) func(*nativetest.Config) {
 	t.Helper()
 
 	dir := t.TempDir()
-	joined := filepath.Join(dataplane.PluginDir, "libstash_state_plugin.so")
+	joined := filepath.Join(sdkfixture.PluginDir, "libstash_state_plugin.so")
 	require.NoError(t, os.Symlink(joined, filepath.Join(dir, "libstash_dp.so")))
 	return func(config *nativetest.Config) {
 		config.PluginDir = dir

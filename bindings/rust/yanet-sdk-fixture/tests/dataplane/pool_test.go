@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
@@ -218,18 +217,18 @@ func Test_Clone_Copy_TakesTheFloorOfTheRecirculationBudget(t *testing.T) {
 // module prepends to a pool packet as many bytes as its buffer holds in front
 // of the frame beyond the descriptor that shares it.
 func Test_AllocPrepend_UpToTheHeadroomBeyondTheDescriptor_Succeeds(t *testing.T) {
-	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, uint64(dataplane.PrependRoom))
+	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, sdkfixture.PrependRoom)
 
 	result := bed.run(0, ipv4UDP())
 
-	require.Contains(t, result.Output, bytes.Repeat([]byte{0xbb}, dataplane.PrependRoom))
+	require.Contains(t, result.Output, bytes.Repeat([]byte{0xbb}, int(sdkfixture.PrependRoom)))
 }
 
 // Test_AllocPrepend_OneByteBeyondTheHeadroom_IsRefused verifies that a prepend
 // one byte past the room a pool packet's buffer has is refused, so that the
 // module drops the packet.
 func Test_AllocPrepend_OneByteBeyondTheHeadroom_IsRefused(t *testing.T) {
-	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, uint64(dataplane.PrependRoom+1))
+	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, sdkfixture.PrependRoom+1)
 
 	result := bed.run(0, ipv4UDP())
 

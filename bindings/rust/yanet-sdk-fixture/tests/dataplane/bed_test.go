@@ -11,7 +11,6 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -56,7 +55,7 @@ func newBed(t *testing.T, adjust ...func(*nativetest.Config)) *bed {
 		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep"},
 		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{sdkfixture.StateType},
-		PluginDir:   dataplane.PluginDir,
+		PluginDir:   sdkfixture.PluginDir,
 		// The fixture forgets packets on purpose and keeps none beyond a round.
 		ReclaimLostPackets: true,
 	}

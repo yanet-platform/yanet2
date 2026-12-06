@@ -19,6 +19,7 @@ use yanet_sdk_fixture::{
     hosts::{Hosts, HostsConfig},
     sweep::{Sweep, SweepConfig},
 };
+use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 
 /// The roots that live in shared memory, one field each.
 ///
@@ -40,6 +41,9 @@ struct ShmRoots {
 /// The values the control plane takes as Go constants, one field each.
 #[repr(C)]
 pub struct Constants {
+    plugin_dir: &'static str,
+    plugin_hashes: &'static str,
+    prepend_room: u64,
     fixture_type: &'static str,
     tally_type: &'static str,
     fib_type: &'static str,
@@ -65,6 +69,15 @@ pub struct Constants {
 
 /// The constants, which shmgen reads from this executable's data.
 pub static CONSTANTS: Constants = Constants {
+    plugin_dir: match option_env!("YANET_SDK_PLUGIN_DIR") {
+        Some(dir) => dir,
+        None => "",
+    },
+    plugin_hashes: match option_env!("YANET_SDK_PLUGIN_HASHES") {
+        Some(hashes) => hashes,
+        None => "",
+    },
+    prepend_room: RTE_PKTMBUF_HEADROOM as u64 - size_of::<packet>() as u64,
     fixture_type: Fixture::NAME,
     tally_type: Tally::NAME,
     fib_type: Fib::NAME,
