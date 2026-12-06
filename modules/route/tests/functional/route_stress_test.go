@@ -13,11 +13,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -112,13 +113,13 @@ func stressUpdateRequest(tb testing.TB, version stressVersion) *routepb.UpdateFI
 // chain so DeleteConfig can delete it, a module a chain still names
 // refuses to delete. Returns the device handles the caller owns from then
 // on.
-func unwireRouteInput(tb testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent, deviceName, configName string) []*layout.CpDevice {
+func unwireRouteInput(tb testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent, deviceName, configName string) []*layout.CpDevice {
 	tb.Helper()
 
-	devices := harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{Name: deviceName})
-	require.NoError(tb, agent.DeletePipeline(configName))
-	require.NoError(tb, agent.DeletePipeline("dummy"))
-	require.NoError(tb, agent.DeleteFunction(configName))
+	devices := nativetest.UpdatePlainDevices(tb, agent, harness.Deliver, cpconfig.DeviceConfig{Name: deviceName})
+	require.NoError(tb, cpconfig.DeletePipeline(agent.Instance, configName, cpconfig.WithDelivery(harness.Deliver)))
+	require.NoError(tb, cpconfig.DeletePipeline(agent.Instance, "dummy", cpconfig.WithDelivery(harness.Deliver)))
+	require.NoError(tb, cpconfig.DeleteFunction(agent.Instance, configName, cpconfig.WithDelivery(harness.Deliver)))
 	return devices
 }
 
@@ -173,7 +174,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.NoError(t, err)
 	service.ReclaimDeferred()
 	devices = freeSuperseded(devices)
-	baseline := agent.BlockAllocatorFreeSize()
+	baseline := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
 
 	_, err = service.UpdateFIB(ctx, stressUpdateRequest(t, versions[0]))
 	require.NoError(t, err)
@@ -322,7 +323,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	for range reclaimAttempts {
 		service.ReclaimDeferred()
 		devices = freeSuperseded(devices)
-		free = agent.BlockAllocatorFreeSize()
+		free = uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
 		if free == baseline {
 			break
 		}

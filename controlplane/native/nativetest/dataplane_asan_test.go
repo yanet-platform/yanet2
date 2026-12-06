@@ -21,6 +21,21 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
+// Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation verifies that
+// an empty tailroom list removes even the alignment padding after the head.
+func Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation(t *testing.T) {
+	dataplane, _ := newDataplane(t)
+	frame := udpFrame(t)
+	segments := [][]byte{frame[:42], frame[42:]}
+	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, plain.InputSlack, 1)
+	require.Positive(t, plain.InputSlack[0])
+	exact, err := dataplane.SegmentedRoundWithTailroom(0, 0, nil, segments)
+	require.NoError(t, err)
+	require.Equal(t, []uint16{0}, exact.InputSlack)
+}
+
 // Test_Dataplane_Round_SanitizerReportFailsTest verifies that a sanitizer
 // report of the helper halts it, whatever the inherited options say, and
 // fails the request and the test with an abnormal end and the whole report.

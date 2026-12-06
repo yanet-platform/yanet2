@@ -12,10 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	nat64 "github.com/yanet-platform/yanet2/modules/nat64/controlplane"
@@ -206,7 +205,7 @@ func (m errorDirection) packetTooBig(t *testing.T, mtu uint16, quoted []byte) []
 
 // setupNAT64HarnessOfMTU returns a harness of the embedded mappings under the
 // MTU limits given, zero leaving a limit unset.
-func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *dataplaneut.Harness {
+func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *nativetest.Dataplane {
 	t.Helper()
 	harness, service := setupNAT64Harness(t)
 	config := nat64EmbeddedConfig(t)
@@ -218,24 +217,24 @@ func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *dataplaneut.Harnes
 // runNAT64Segments runs one frame through the harness in the segments given,
 // its first leaving the tailroom asked, and checks that the round leaves no
 // mbuf behind.
-func runNAT64Segments(t *testing.T, harness *dataplaneut.Harness, tailroom uint16, segments ...[]byte) *dataplaneut.RawResult {
+func runNAT64Segments(t *testing.T, harness *nativetest.Dataplane, tailroom uint16, segments ...[]byte) *nativetest.RoundResult {
 	t.Helper()
-	outstanding := harness.OutstandingMbufs()
-	var result *dataplaneut.RawResult
+	outstanding := harness.PoolCount()
+	var result *nativetest.RoundResult
 	var err error
 	if tailroom > 0 {
-		result, err = harness.HandleSegmentedPacketsWithTailroom([]uint16{tailroom}, segments)
+		result, err = harness.SegmentedRoundWithTailroom(0, 0, []uint16{tailroom}, segments)
 	} else {
-		result, err = harness.HandleSegmentedPackets(segments)
+		result, err = harness.SegmentedRound(0, 0, segments)
 	}
 	require.NoError(t, err)
-	require.Equal(t, outstanding, harness.OutstandingMbufs())
+	require.Equal(t, outstanding, harness.PoolCount())
 	return result
 }
 
 // requireRawTranslated fails unless the round run on the input frame puts it
 // out as the wanted one and drops nothing.
-func requireRawTranslated(t *testing.T, input []byte, result *dataplaneut.RawResult, want []byte) {
+func requireRawTranslated(t *testing.T, input []byte, result *nativetest.RoundResult, want []byte) {
 	t.Helper()
 	require.Empty(t, result.Drop, "the frame is not dropped")
 	require.Len(t, result.Output, 1, "the frame is put out")
@@ -244,7 +243,7 @@ func requireRawTranslated(t *testing.T, input []byte, result *dataplaneut.RawRes
 
 // requireRawDroppedAsMalformed fails unless the round puts nothing out, drops
 // the frame and counts it as one malformed packet.
-func requireRawDroppedAsMalformed(t *testing.T, harness *dataplaneut.Harness, result *dataplaneut.RawResult) {
+func requireRawDroppedAsMalformed(t *testing.T, harness *nativetest.Dataplane, result *nativetest.RoundResult) {
 	t.Helper()
 	require.Empty(t, result.Output, "the frame is not put out")
 	require.Len(t, result.Drop, 1, "the frame is dropped")
@@ -1154,17 +1153,17 @@ func protocolRules(protocol uint8) []aclshm.ACLRule {
 // setupNAT64ACLHarness returns a harness of the embedded mappings whose
 // pipeline runs an ACL module of the rules between the translator and the
 // forward sink.
-func setupNAT64ACLHarness(t *testing.T, rules []aclshm.ACLRule) *dataplaneut.Harness {
+func setupNAT64ACLHarness(t *testing.T, rules []aclshm.ACLRule) *nativetest.Dataplane {
 	t.Helper()
 	harness, agent := newNAT64Harness(t, "acl")
 	mustUpdateConfig(t, nat64.NewNAT64Service(newNAT64Backend(t, harness, agent)), "nat64-test", nat64EmbeddedConfig(t))
 
-	backend := acl.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	backend := acl.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 	handle, err := backend.NewModule("acl-test", rules, "", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Free() })
 	require.NoError(t, backend.UpdateModule(handle))
-	wireNAT64Pipeline(t, harness, agent, "nat64-test", ffi.ChainModuleConfig{Type: "acl", Name: "acl-test"})
+	wireNAT64Pipeline(t, harness, agent, "nat64-test", cpconfig.ChainModuleConfig{Type: "acl", Name: "acl-test"})
 	return harness
 }
 

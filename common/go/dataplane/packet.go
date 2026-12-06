@@ -140,6 +140,9 @@ func newPacketFromSegments(
 }
 
 func NewPacketFromData(data PacketData) (*Packet, error) {
+	if len(data.Payload) == 0 || len(data.Payload) > math.MaxUint16 {
+		return nil, fmt.Errorf("invalid packet length %d", len(data.Payload))
+	}
 	packet := C.struct_packet{}
 	packetData := C.struct_packet_info{
 		data: (*C.uint8_t)(&data.Payload[0]),
@@ -248,9 +251,10 @@ func NewPacketListFromData(pinner *runtime.Pinner, data ...PacketData) (*PacketL
 
 	for idx := range data {
 		packetData := data[idx]
-		pinner.Pin(&packetData.Payload[0])
+		pinner.Pin(unsafe.SliceData(packetData.Payload))
 		packet, err := NewPacketFromData(packetData)
 		if err != nil {
+			packetList.Free()
 			return nil, fmt.Errorf("failed to create new packet from data at index %d: %v, packet_data=%v", idx, err, packetData.Payload)
 		}
 		pinner.Pin(packet)

@@ -14,15 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
@@ -60,7 +60,7 @@ func setupHarness(
 	t *testing.T,
 	sources []xnetip.Network,
 	peers []netip.Addr,
-) *dataplaneut.Harness {
+) *nativetest.Dataplane {
 	t.Helper()
 
 	return setupServices(t, sources, []unrdupshm.Service{{
@@ -76,7 +76,7 @@ func setupServices(
 	t *testing.T,
 	sources []xnetip.Network,
 	services []unrdupshm.Service,
-) *dataplaneut.Harness {
+) *nativetest.Dataplane {
 	t.Helper()
 
 	harness, agent := newHarness(t)
@@ -88,32 +88,28 @@ func setupServices(
 
 // newHarness returns a one-worker harness of port0 with an agent attached
 // and nothing published.
-func newHarness(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
+func newHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(unrdupCPSize),
-		DPMemory:      uint64(unrdupDPSize),
-		WorkerCount:   1,
-		Devices:       []string{deviceName},
-		Modules:       []string{"unrdup", "forward"},
-		DevicesToLoad: []string{"plain"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(unrdupCPSize),
+		DPMemory:    uint64(unrdupDPSize),
+		Workers:     1,
+		Devices:     []string{deviceName},
+		Modules:     []string{"unrdup", "forward"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
 
-	agent, err := harness.SharedMemory().AgentAttach("unrdup-test", 0, unrdupMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	agent := harness.AttachAgent("unrdup-test", uint64(unrdupMemSize))
 
 	return harness, agent
 }
 
 // newBackend returns an unrdup backend publishing natively through the
 // agent, delivering each generation to the harness's workers.
-func newBackend(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) unrdup.Backend {
+func newBackend(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) unrdup.Backend {
 	t.Helper()
-	return unrdup.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return unrdup.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
 
 // moduleConfig returns the configuration of the sources, each taken as
@@ -162,15 +158,12 @@ func mustNetwork(prefix netip.Prefix) xnetip.Network {
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+func newForwardBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
 	t.Helper()
-	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return forward.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
 
-func wirePipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) {
+func wirePipeline(t *testing.T, harness *nativetest.Dataplane, agent *nativeagent.Agent) {
 	t.Helper()
 
 	sinkName := configName + "-sink"
@@ -178,25 +171,25 @@ func wirePipeline(t *testing.T, harness *dataplaneut.Harness, agent *ffi.Agent) 
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sink.Free() })
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
 		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "unrdup", Name: configName},
 					{Type: "forward", Name: sinkName},
 				},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      configName,
 		Functions: []string{configName},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	nativetest.UpdatePlainDevices(t, agent, harness.Deliver, cpconfig.DeviceConfig{
 		Name:   deviceName,
 		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
@@ -661,7 +654,7 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	}}
 	publishServices(t, backend, sources, services)
 	wirePipeline(t, harness, agent)
-	allocator := &harness.NativeAgent(t, agent).Agent.BlockAllocator
+	allocator := &agent.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 
 	restore := nativetest.LeaveOnly(t, allocator)
@@ -843,7 +836,7 @@ type errorCase struct {
 }
 
 // setup returns a harness running unrdup over the case's configuration.
-func (m errorCase) setup(t *testing.T) *dataplaneut.Harness {
+func (m errorCase) setup(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
 
 	sources := []xnetip.Network{mustNetwork(netip.PrefixFrom(tunnelSource, cmp.Or(m.Bits4, 32)))}
@@ -861,21 +854,21 @@ func (m errorCase) setup(t *testing.T) *dataplaneut.Harness {
 
 // runFrame runs one round of the frame and returns what it put out and
 // dropped.
-func runFrame(t *testing.T, harness *dataplaneut.Harness, frame []byte) *dataplaneut.FrameResult {
+func runFrame(t *testing.T, harness *nativetest.Dataplane, frame []byte) *nativetest.RoundResult {
 	t.Helper()
 
-	result, err := harness.HandleFramesOnDevice(0, 0, frame)
+	result, err := harness.Round(0, 0, frame)
 	require.NoError(t, err)
 	return result
 }
 
 // moduleCounters returns the values of the unrdup module counters by
 // name, as the worker counted them.
-func moduleCounters(t *testing.T, harness *dataplaneut.Harness) map[string][]uint64 {
+func moduleCounters(t *testing.T, harness *nativetest.Dataplane) map[string][]uint64 {
 	t.Helper()
-	return dataplaneut.ValueCounters(harness.ModuleCounters(
-		t,
-		dataplaneut.CounterPath{
+	return nativetest.ValueCounters(nativetest.ModuleCounters(
+		t, harness.Instance(),
+		zone.ModulePosition{
 			Device:     deviceName,
 			Pipeline:   configName,
 			Function:   configName,
@@ -1064,7 +1057,7 @@ func Test_Unrdup_TunnelsAnIPv6ErrorToEachPeer(t *testing.T) {
 
 // cloneSource returns the outer source of the clone an error quoting a
 // packet to the client sends the IPv4 peer.
-func cloneSource(t *testing.T, harness *dataplaneut.Harness, client netip.Addr) netip.Addr {
+func cloneSource(t *testing.T, harness *nativetest.Dataplane, client netip.Addr) netip.Addr {
 	t.Helper()
 
 	frame := servedError().frame()
@@ -1175,7 +1168,7 @@ func Test_Unrdup_CountsRejectedErrors(t *testing.T) {
 
 // receivedClone returns the clone a served IPv4 error sends the IPv4 peer,
 // as the peer's own unrdup receives it: still tunnelled.
-func receivedClone(t *testing.T, harness *dataplaneut.Harness) []byte {
+func receivedClone(t *testing.T, harness *nativetest.Dataplane) []byte {
 	t.Helper()
 
 	result := runFrame(t, harness, servedError().frame())
@@ -1191,13 +1184,13 @@ func receivedClone(t *testing.T, harness *dataplaneut.Harness) []byte {
 func Test_Unrdup_PassesTunnelledClones(t *testing.T) {
 	cases := []struct {
 		name  string
-		frame func(t *testing.T, harness *dataplaneut.Harness) []byte
+		frame func(t *testing.T, harness *nativetest.Dataplane) []byte
 		count bool
 	}{
 		{name: "clone of an error", frame: receivedClone, count: true},
 		{
 			name: "clone of no error",
-			frame: func(t *testing.T, harness *dataplaneut.Harness) []byte {
+			frame: func(t *testing.T, harness *nativetest.Dataplane) []byte {
 				frame := receivedClone(t, harness)
 				frame[outer4At+2*ipv4HeaderLen] = icmpEcho
 				return frame
@@ -1205,7 +1198,7 @@ func Test_Unrdup_PassesTunnelledClones(t *testing.T) {
 		},
 		{
 			name: "ipv6 error behind an extension header",
-			frame: func(t *testing.T, harness *dataplaneut.Harness) []byte {
+			frame: func(t *testing.T, harness *nativetest.Dataplane) []byte {
 				icmp := ipv6Packet(errorRouter6, errorVIP6, protoHopOptions, []byte{
 					protoICMPv6, 0, 0, 0, 0, 0, 0, 0,
 					icmp6PacketTooBig, 0, 0, 0, 0, 0, 0, 0,

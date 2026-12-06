@@ -11,14 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	routempls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
@@ -465,7 +466,7 @@ func loopForwardRules(device string) []forwardshm.ForwardRule {
 // The chain is route-mpls followed by a forward sink, behind one function,
 // one pipeline and one plain device. All teardown is registered through
 // t.Cleanup in LIFO order.
-func deployRules(t *testing.T, rules []routemplsshm.Rule) *dataplaneut.Harness {
+func deployRules(t *testing.T, rules []routemplsshm.Rule) *nativetest.Dataplane {
 	t.Helper()
 
 	return deployChain(t, rules, catchAllForwardRules(mplsDevice), 0)
@@ -473,7 +474,7 @@ func deployRules(t *testing.T, rules []routemplsshm.Rule) *dataplaneut.Harness {
 
 // deployLoop is deployRules with the forward stage sending every IPv4 packet
 // back into the ingress device under the given redirect limit.
-func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *dataplaneut.Harness {
+func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *nativetest.Dataplane {
 	t.Helper()
 
 	return deployChain(t, rules, loopForwardRules(mplsDevice), recircLimit)
@@ -481,51 +482,43 @@ func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *da
 
 // newAgent builds a one-device harness with route-mpls and forward loaded
 // and attaches an agent to it, both released through t.Cleanup.
-func newAgent(t *testing.T, recircLimit uint16) (*dataplaneut.Harness, *ffi.Agent) {
+func newAgent(t *testing.T, recircLimit uint16) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
-	config := dataplaneut.Config{
+	config := nativetest.Config{
 		CPMemory:          uint64(mplsCPSize),
 		DPMemory:          uint64(mplsDPSize),
-		WorkerCount:       1,
+		Workers:           1,
 		PacketRecircLimit: recircLimit,
 		Devices:           []string{mplsDevice},
 		Modules:           []string{"route_mpls", "forward"},
-		DevicesToLoad:     []string{"plain"},
+		DeviceTypes:       []string{"plain"},
 	}
-	harness, err := dataplaneut.NewHarness(config)
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	harness := nativetest.NewDataplane(t, config)
 
-	agent, err := harness.SharedMemory().AgentAttach("mpls-test", 0, mplsMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	agent := harness.AttachAgent("mpls-test", uint64(mplsMemSize))
 
 	return harness, agent
 }
 
 // updateModule builds the rules as the route-mpls config and publishes it
-// natively through the agent the cgo control plane attached to the
-// harness, handing the workers their contexts as the harness needs.
+// through the attached agent and delivers the generation to the workers.
 func updateModule(
 	t *testing.T,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	harness *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	rules []routemplsshm.Rule,
 ) (crud.Handle, error) {
 	t.Helper()
 
-	backend := routempls.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	backend := routempls.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 	return backend.UpdateModule(mplsConfigName, rules)
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+func newForwardBackend(t testing.TB, harness *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
 	t.Helper()
-	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	return forward.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 }
 
 // deployChain builds the harness behind deployRules and deployLoop with the
@@ -535,7 +528,7 @@ func deployChain(
 	rules []routemplsshm.Rule,
 	sinkRules []forwardshm.ForwardRule,
 	recircLimit uint16,
-) *dataplaneut.Harness {
+) *nativetest.Dataplane {
 	t.Helper()
 
 	harness, agent := newAgent(t, recircLimit)
@@ -549,28 +542,28 @@ func deployChain(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, harness.UpdateFunction(cpconfig.FunctionConfig{
 		Name: mplsConfigName,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: mplsConfigName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "route-mpls", Name: mplsConfigName},
 					{Type: "forward", Name: sinkName},
 				},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      mplsConfigName,
 		Functions: []string{mplsConfigName},
 	}))
 	// A pipeline with no functions passes egress packets straight through.
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy",
 	}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	nativetest.UpdatePlainDevices(t, agent, harness.Deliver, cpconfig.DeviceConfig{
 		Name:   mplsDevice,
 		Input:  []cpconfig.DevicePipelineConfig{{Name: mplsConfigName, Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
@@ -580,8 +573,8 @@ func deployChain(
 }
 
 // counterPath locates the route-mpls module inside the deployed topology.
-func counterPath() dataplaneut.CounterPath {
-	return dataplaneut.CounterPath{
+func counterPath() zone.ModulePosition {
+	return zone.ModulePosition{
 		Device:     mplsDevice,
 		Pipeline:   mplsConfigName,
 		Function:   mplsConfigName,
@@ -595,13 +588,13 @@ func counterPath() dataplaneut.CounterPath {
 // wantPackets and wantBytes.
 func requireNexthopCounter(
 	t *testing.T,
-	harness *dataplaneut.Harness,
+	harness *nativetest.Dataplane,
 	name string,
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
 
-	dataplaneut.RequireRuleCounter(t, harness, counterPath(), name, wantPackets, wantBytes)
+	nativetest.RequireRuleCounter(t, harness.Instance(), counterPath(), name, wantPackets, wantBytes)
 }
 
 // Test_RouteMPLS_EncapLoop_StopsBeforeThePacketDescriptor verifies that a

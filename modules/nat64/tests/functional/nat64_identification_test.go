@@ -9,7 +9,7 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane"
 )
 
@@ -97,7 +97,7 @@ func Test_NAT64_NumbersTheIdentificationsOfQuotedDatagrams(t *testing.T) {
 		frames[idx] = input
 	}
 
-	result, err := harness.HandleFramesOnDevice(0, 0, frames...)
+	result, err := harness.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Len(t, result.Output, errors, "the errors are put out")
 
@@ -111,9 +111,9 @@ func Test_NAT64_NumbersTheIdentificationsOfQuotedDatagrams(t *testing.T) {
 
 // translatedIdentifications returns the identifications of the IPv4 headers
 // the worker puts out for the frames, in order.
-func translatedIdentifications(t *testing.T, harness *dataplaneut.Harness, worker int, frames [][]byte) []uint16 {
+func translatedIdentifications(t *testing.T, harness *nativetest.Dataplane, worker int, frames [][]byte) []uint16 {
 	t.Helper()
-	result, err := harness.HandleFramesOnDevice(worker, 0, frames...)
+	result, err := harness.Round(worker, 0, frames...)
 	require.NoError(t, err)
 	require.Len(t, result.Output, len(frames), "the packets are put out")
 
@@ -146,7 +146,7 @@ func Test_NAT64_NumbersTheIdentificationsWithinAContext(t *testing.T) {
 		frames[2*idx] = datagram
 		frames[2*idx+1] = error
 	}
-	result, err := harness.HandleFramesOnDevice(0, 0, frames...)
+	result, err := harness.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Len(t, result.Output, 2*count, "the packets are put out")
 
@@ -288,7 +288,7 @@ func Test_NAT64_NumbersTheIdentificationsOfUnfragmentedTranslations(t *testing.T
 		frames[idx] = input
 	}
 
-	result, err := harness.HandleFramesOnDevice(0, 0, frames...)
+	result, err := harness.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Len(t, result.Output, packets, "the packets are put out")
 

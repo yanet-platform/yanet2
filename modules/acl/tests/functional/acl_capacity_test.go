@@ -7,6 +7,7 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -51,14 +52,14 @@ func TestACLModuleConfig_RepeatedCompileReturnsAgentCapacity(t *testing.T) {
 			// capacity-neutral.
 			compileAndFree()
 
-			base := agent.BlockAllocatorFreeSize()
+			base := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
 			for range 3 {
 				compileAndFree()
 			}
 			require.Equal(
 				t,
 				base,
-				agent.BlockAllocatorFreeSize(),
+				uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator)),
 				"repeated create/free cycles lost agent capacity",
 			)
 		})

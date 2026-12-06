@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -76,7 +77,7 @@ func run() int {
 		return 1
 	}
 	m.decoder, m.encoder = decoder, encoder
-	if err := encoder.Encode(&helperproto.Reply{}); err != nil {
+	if err := encoder.Encode(&helperproto.Reply{Version: helperproto.Version, BuildOptimized: dataplaneut.BuildOptimized()}); err != nil {
 		report("reply: %v", err)
 		if err := m.close(); err != nil {
 			report("%v", err)
@@ -180,6 +181,9 @@ func (m *helper) serve() int {
 		reply, err := m.answer(&request)
 		if err != nil {
 			reply = &helperproto.Reply{Err: err.Error()}
+			if errno, ok := errors.AsType[syscall.Errno](err); ok {
+				reply.Errno = uint64(errno)
+			}
 		}
 		if err := m.encoder.Encode(reply); err != nil {
 			report("reply: %v", err)
@@ -213,24 +217,60 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 			return nil, err
 		}
 		return m.roundReply(result.Output, result.Drop), nil
-	case helperproto.OpSegmentedRound:
+	case helperproto.OpPacketRound:
 		poison(m.storage, m.cpStart, request.Marks)
-		result, err := m.harness.HandleSegmentedPacketsOnDevice(request.Worker, request.Device, request.Segments...)
+		result, err := m.harness.HandlePacketFrames(request.Worker, request.Hashes, request.Frames...)
 		if err != nil {
 			return nil, err
 		}
 		return m.roundReply(result.Output, result.Drop), nil
-	case helperproto.OpStage:
+	case helperproto.OpSegmentedRound:
 		poison(m.storage, m.cpStart, request.Marks)
-		if err := m.harness.BeginRound(request.Worker); err != nil {
+		tailroom := request.Tailroom
+		if request.ExactTailroom && tailroom == nil {
+			// Gob decodes a present but empty slice as nil.
+			tailroom = []uint16{}
+		}
+		result, err := m.harness.SegmentedFrames(request.Worker, request.Device, tailroom, request.Segments...)
+		if err != nil {
 			return nil, err
 		}
-		stage := dataplaneut.Stage{Worker: request.Worker, DeviceID: request.Device, Output: request.Output}
+		reply := m.roundReply(result.Output, result.Drop)
+		reply.OutputDescriptors = result.OutputDescriptors
+		reply.DropDescriptors = result.DropDescriptors
+		reply.InputSlack = result.InputSlack
+		return reply, nil
+	case helperproto.OpBeginRound:
+		poison(m.storage, m.cpStart, request.Marks)
+		return &helperproto.Reply{}, m.harness.BeginRound(request.Worker)
+	case helperproto.OpStage, helperproto.OpOpenStage:
+		poison(m.storage, m.cpStart, request.Marks)
+		if request.Op == helperproto.OpStage {
+			if err := m.harness.BeginRound(request.Worker); err != nil {
+				return nil, err
+			}
+		}
+		stage := dataplaneut.Stage{Worker: request.Worker, DeviceID: request.Device, Output: request.Output, PacketFlags: request.PacketFlags}
 		result, err := m.harness.RunStage(stage, request.Frames...)
 		if err != nil {
 			return nil, err
 		}
-		return m.roundReply(result.Output, result.Drop), nil
+		reply := m.roundReply(result.Output, result.Drop)
+		reply.HeldMbufs = result.OutstandingMbufs
+		reply.OutputFlags = result.OutputFlags
+		return reply, nil
+	case helperproto.OpAllocationBudget:
+		return &helperproto.Reply{}, m.harness.SetAllocationBudget(request.Budget)
+	case helperproto.OpPoolCount:
+		return m.roundReply(nil, nil), nil
+	case helperproto.OpBench:
+		poison(m.storage, m.cpStart, request.Marks)
+		options := []dataplaneut.BenchOption{dataplaneut.WithDeviceIDs(request.Bench.DeviceIDs)}
+		if request.Bench.ResetPayload {
+			options = append(options, dataplaneut.WithPayloadReset())
+		}
+		elapsed, err := m.harness.MeasureRounds(request.Rounds, request.Frames, options...)
+		return &helperproto.Reply{Elapsed: elapsed}, err
 	case helperproto.OpTime:
 		m.harness.SetCurrentTime(time.Unix(0, request.Time))
 		return &helperproto.Reply{}, nil

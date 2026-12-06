@@ -11,14 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -42,7 +43,7 @@ const (
 func setupMirrorHarness(
 	t *testing.T,
 	devices []string,
-) (*dataplaneut.Harness, *ffi.Agent, mirror.Backend) {
+) (*nativetest.Dataplane, *nativeagent.Agent, mirror.Backend) {
 	return setupMirrorHarnessWithLimit(t, devices, 0)
 }
 
@@ -51,38 +52,29 @@ func setupMirrorHarnessWithLimit(
 	t *testing.T,
 	devices []string,
 	packetRecircLimit uint16,
-) (*dataplaneut.Harness, *ffi.Agent, mirror.Backend) {
+) (*nativetest.Dataplane, *nativeagent.Agent, mirror.Backend) {
 	t.Helper()
 
-	config := dataplaneut.Config{
+	config := nativetest.Config{
 		CPMemory:          uint64(mirCPSize),
 		DPMemory:          uint64(mirDPSize),
-		WorkerCount:       1,
+		Workers:           1,
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           devices,
 		Modules:           []string{"mirror", "forward"},
-		DevicesToLoad:     []string{"plain"},
+		DeviceTypes:       []string{"plain"},
 	}
-	h, err := dataplaneut.NewHarness(config)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
+	h := nativetest.NewDataplane(t, config)
+	agent := h.AttachAgent("mir-test", uint64(mirMemSize))
 
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("mir-test", 0, mirMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	backend := mirror.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	backend := mirror.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	return h, agent, backend
 }
 
 // newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
+func newForwardBackend(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.Agent) forward.Backend {
 	t.Helper()
-	return forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	return forward.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 }
 
 // applyRules pushes the given rules via the backend.
@@ -143,8 +135,8 @@ func catchAllForwardRules(device string) []forwardshm.ForwardRule {
 // after applyRules.
 func wireMirrorPipeline(
 	t *testing.T,
-	h *dataplaneut.Harness,
-	agent *ffi.Agent,
+	h *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	primaryDevice, configName string,
 	extraDevices []string,
 ) {
@@ -168,51 +160,51 @@ func wireMirrorPipeline(
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = sinkHandle.Free() })
 
-		require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+		require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 			Name: sinkName,
-			Chains: []ffi.FunctionChainConfig{{
+			Chains: []cpconfig.FunctionChainConfig{{
 				Weight: 1,
-				Chain: ffi.ChainConfig{
+				Chain: cpconfig.ChainConfig{
 					Name: sinkName + "_chain",
-					Modules: []ffi.ChainModuleConfig{
+					Modules: []cpconfig.ChainModuleConfig{
 						{Type: "forward", Name: sinkName},
 					},
 				},
 			}},
 		}))
-		require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+		require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 			Name:      "sink_in_" + dev,
 			Functions: []string{sinkName},
 		}))
 	}
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "mirror", Name: configName},
 					{Type: "forward", Name: primarySink},
 				},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      configName,
 		Functions: []string{configName},
 	}))
 
 	// A dummy pipeline with no functions passes packets straight through.
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy",
 	}))
 
 	// Additional dummy output pipelines for extra devices — each output must
 	// use a distinct pipeline name to avoid counter-key collisions.
 	for _, dev := range extraDevices {
-		require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+		require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 			Name: "dummy_extra_out_" + dev,
 		}))
 	}
@@ -233,7 +225,7 @@ func wireMirrorPipeline(
 		})
 	}
 
-	h.UpdatePlainDevices(t, agent, allDevices...)
+	nativetest.UpdatePlainDevices(t, agent, h.Deliver, allDevices...)
 }
 
 // mirEtherLayers returns shared Ethernet, IPv4, IPv6, and ICMPv4 layer
@@ -326,7 +318,7 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 	require.Len(t, result.Output, 1, "ModeNone packet passes through with no mirror copy")
 	require.Empty(t, result.Drop, "ModeNone packet must not be dropped")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -334,7 +326,7 @@ func TestMirror_ModeNone_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
 }
 
 // TestMirror_ModeOut_IPv4 verifies that an IPv4 packet matched by a ModeOut
@@ -363,9 +355,9 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 	// port1 -> dummy output pipeline -> packet_front.output.
 	require.Len(t, result.Output, 2, "re-routed ModeOut packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "ModeOut packet with valid device must not be dropped")
-	require.Zero(t, h.OutstandingMbufs())
+	require.Zero(t, h.PoolCount())
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -373,7 +365,7 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
 }
 
 // TestMirror_ModeIn_IPv4 verifies that an IPv4 packet matched by a ModeIn
@@ -405,7 +397,7 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 	require.Len(t, result.Output, 2, "re-routed ModeIn packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "ModeIn packet with valid device must not be dropped")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -413,7 +405,7 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
 }
 
 // TestMirror_UnmappedDevice verifies that a rule whose target device is not
@@ -448,7 +440,7 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 	require.Empty(t, result.Drop, "original is never dropped, even when the mirror device is unmapped")
 
 	// Counter is bumped before the device translation check.
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -456,7 +448,7 @@ func TestMirror_UnmappedDevice(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
 }
 
 // TestMirror_IPv6_ModeOut verifies that an IPv6 packet matched by an ip6
@@ -492,7 +484,7 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 	require.Len(t, result.Output, 2, "IPv6 ModeOut packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "IPv6 ModeOut packet with valid device must not be dropped")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -500,7 +492,7 @@ func TestMirror_IPv6_ModeOut(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 1, pktSize)
 }
 
 // TestMirror_NonIP verifies that a non-IP packet (ARP) is matched by a
@@ -552,7 +544,7 @@ func TestMirror_NonIP(t *testing.T) {
 	require.Len(t, result.Output, 1, "ARP passthrough packet has no mirror copy")
 	require.Empty(t, result.Drop, "ARP packet must not be dropped")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -560,7 +552,7 @@ func TestMirror_NonIP(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "l2rule", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2rule", 1, pktSize)
 }
 
 // TestMirror_MinAction verifies that when a packet matches both the L2 filter
@@ -606,7 +598,7 @@ func TestMirror_MinAction(t *testing.T) {
 	require.Empty(t, result.Drop, "packet must not be dropped")
 
 	// Rule 0 counter must be 1 — rule 1 counter must be 0 (never selected).
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -614,8 +606,8 @@ func TestMirror_MinAction(t *testing.T) {
 		ModuleType: "mirror",
 		ModuleName: "test",
 	}
-	dataplaneut.RequireModuleCounter(t, h, path, "l2win", 1, pktSize)
-	dataplaneut.RequireModuleCounter(t, h, path, "ip4lose", 0, 0)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "l2win", 1, pktSize)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "ip4lose", 0, 0)
 }
 
 // TestMirror_EmptyRound verifies that an empty-front round with no packets
@@ -637,7 +629,7 @@ func TestMirror_EmptyRound(t *testing.T) {
 	applyRules(t, backend, "test", []mirrorshm.MirrorRule{rule})
 	wireMirrorPipeline(t, h, agent, "port0", "test", nil)
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device:     "port0",
 		Pipeline:   "test",
 		Function:   "test",
@@ -650,7 +642,7 @@ func TestMirror_EmptyRound(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "empty round produces no output")
 	require.Empty(t, result.Drop, "empty round produces no drops")
-	dataplaneut.RequireModuleCounter(t, h, path, "rule0", 0, 0)
+	nativetest.RequireModuleCounter(t, h.Instance(), path, "rule0", 0, 0)
 }
 
 // verifies that mirror clones partition one lineage budget and are
@@ -672,45 +664,45 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = forwardHandle.Free() })
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: "loop",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: "loop_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "mirror", Name: "loop"},
 					{Type: "forward", Name: "sink"},
 				},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      "loop",
 		Functions: []string{"loop"},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      "feeder",
 		Functions: []string{"loop"},
 	}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: "feeder", Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "loop", Weight: 1}},
 	})
 
-	require.Zero(t, h.OutstandingMbufs())
+	require.Zero(t, h.PoolCount())
 	result, err := h.HandlePackets(packet)
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 6)
 	require.Equal(t, packet.Data(), result.Drop[0].RawData[:len(packet.Data())])
-	require.Zero(t, h.OutstandingMbufs())
+	require.Zero(t, h.PoolCount())
 
 	packetSize := uint64(len(packet.Data()))
-	deviceCounters := dataplaneut.ValueCounters(
-		h.Counters(
-			t,
+	deviceCounters := nativetest.ValueCounters(
+		nativetest.Counters(
+			t, h.Instance(),
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
 				{Key: "kind", Value: "device"},
@@ -741,7 +733,6 @@ func Test_Mirror_OutputSelfLoopHasBoundedPopulation(t *testing.T) {
 // round's free byte count must match the last.
 func TestMirrorConfigMemoryLeak(t *testing.T) {
 	h, agent, _ := setupMirrorHarness(t, []string{"port0"})
-	owner := h.NativeAgent(t, agent)
 
 	rules := make([]mirrorshm.MirrorRule, 8)
 	for idx := range rules {
@@ -755,14 +746,14 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 	var parkedHandles modulePark
 	var baseline uint64
 	for round := range 4 {
-		module, err := mirrorshm.NewConfig(owner, "mirror0", rules)
+		module, err := mirrorshm.NewConfig(agent, "mirror0", rules)
 		require.NoErrorf(t, err, "round %d: build failed", round)
 		require.NoErrorf(
 			t,
 			cpconfig.UpdateModules(
-				owner.Instance,
+				agent.Instance,
 				[]*layout.CpModule{module},
-				cpconfig.WithDelivery(h.NativeDelivery(t)),
+				cpconfig.WithDelivery(h.Deliver),
 			),
 			"round %d: publish failed", round,
 		)
@@ -779,7 +770,7 @@ func TestMirrorConfigMemoryLeak(t *testing.T) {
 			continue
 		}
 
-		free := agent.BlockAllocatorFreeSize()
+		free := uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
 		if round == 1 {
 			baseline = free
 		} else {

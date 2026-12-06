@@ -10,6 +10,7 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
 
@@ -96,7 +97,7 @@ func Test_ACLModuleConfig_PortCatchAllsStayBounded(t *testing.T) {
 	handle, err := backend.NewModule("catchall", catchAllRuleset(), "", "")
 	require.NoError(t, err)
 
-	used := uint64(catchAllAgent) - agent.BlockAllocatorFreeSize()
+	used := uint64(catchAllAgent) - uint64(shmalloc.FreeSize(&agent.Agent.BlockAllocator))
 	t.Logf("compiled within %s agent: %s used", catchAllAgent, datasize.ByteSize(used))
 	require.Less(
 		t, used, uint64(catchAllAgent)*7/8,

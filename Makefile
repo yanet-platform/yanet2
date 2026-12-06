@@ -313,6 +313,15 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 # Include suites containing only test files in native test runs.
 NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./tests/counters/... \
+	./modules/acl/tests/functional/... \
+	./modules/forward/tests/functional/... \
+	./modules/fwstate/tests/functional/... \
+	./modules/mirror/tests/functional/... \
+	./modules/nat64/tests/functional/... \
+	./modules/route/tests/functional/... \
+	./modules/route-mpls/tests/functional/... \
+	./modules/unrdup/tests/functional/... \
+	./modules/fwstate/tests/dataplane/... \
 	./modules/decap/tests/functional/... \
 	./modules/blackhole/tests/functional/... \
 	./modules/dscp/tests/functional/... \

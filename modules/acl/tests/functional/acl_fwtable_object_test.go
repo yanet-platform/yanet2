@@ -12,11 +12,12 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
@@ -25,7 +26,7 @@ import (
 
 // setupACLFWTableHarness builds a harness with the fwstate-map object
 // types registered so acl configs can link them by name.
-func setupACLFWTableHarness(tb testing.TB) (*dataplaneut.Harness, *ffi.Agent, acl.Backend) {
+func setupACLFWTableHarness(tb testing.TB) (*nativetest.Dataplane, *nativeagent.Agent, acl.Backend) {
 	return setupACLFWTableHarnessSized(tb, aclMemSize)
 }
 
@@ -35,7 +36,7 @@ func setupACLFWTableHarness(tb testing.TB) (*dataplaneut.Harness, *ffi.Agent, ac
 // agent arena is carved out of it.
 func setupACLFWTableHarnessSized(
 	tb testing.TB, agentMemory datasize.ByteSize,
-) (*dataplaneut.Harness, *ffi.Agent, acl.Backend) {
+) (*nativetest.Dataplane, *nativeagent.Agent, acl.Backend) {
 	tb.Helper()
 
 	cpMemory := aclCPSize
@@ -43,23 +44,17 @@ func setupACLFWTableHarnessSized(
 		cpMemory = agentMemory * 4
 	}
 
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(cpMemory),
-		DPMemory:      uint64(aclDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0", "port1"},
-		Modules:       []string{"acl", "forward", "fwstate"},
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
+	cfg := nativetest.Config{
+		CPMemory:    uint64(cpMemory),
+		DPMemory:    uint64(aclDPSize),
+		Workers:     1,
+		Devices:     []string{"port0", "port1"},
+		Modules:     []string{"acl", "forward", "fwstate"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(tb, err)
-	tb.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("acl-fwtable-test", 0, agentMemory)
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = agent.CleanUp() })
+	h := nativetest.NewDataplane(tb, cfg)
+	agent := h.AttachAgent("acl-fwtable-test", uint64(agentMemory))
 
 	backend := newBackend(tb, h, agent)
 	return h, agent, backend
@@ -75,8 +70,8 @@ func setupACLFWTableHarnessSized(
 // packet.
 func seedV4State(
 	t *testing.T,
-	h *dataplaneut.Harness,
-	agent *ffi.Agent,
+	h *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	mapName string,
 	ttl uint64,
 	srcIP net.IP,
@@ -91,15 +86,15 @@ func seedV4State(
 	syncConfig.Udp = ttl
 	syncConfig.Listeners = []fwstateshm.SyncListenEndpoint{listener}
 	publishFWStateConfig(t, h, agent, "seed", &syncConfig, mapName, "")
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: "seed",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain:  ffi.ChainConfig{Name: "seed_chain", Modules: []ffi.ChainModuleConfig{{Type: "fwstate", Name: "seed"}}},
+			Chain:  cpconfig.ChainConfig{Name: "seed_chain", Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate", Name: "seed"}}},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "seed", Functions: []string{"seed"}}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "seed", Functions: []string{"seed"}}))
+	nativetest.UpdatePlainDevices(t, agent, h.Deliver, cpconfig.DeviceConfig{
 		Name:  "port1",
 		Input: []cpconfig.DevicePipelineConfig{{Name: "seed", Weight: 1}},
 	})
@@ -122,10 +117,10 @@ func seedV4State(
 		&layers.Dot1Q{Type: layers.EthernetTypeIPv6},
 		ip6, udp, gopacket.Payload(frame),
 	)
-	result, err := h.HandleFramesOnDevice(0, 1, packet.Data())
+	result, err := h.Round(0, 1, packet.Data())
 	require.NoError(t, err)
 	require.Len(t, result.Drop, 1, "fwstate must consume the sync frame")
-	requireModuleCounterPackets(t, h, dataplaneut.CounterPath{
+	requireModuleCounterPackets(t, h, zone.ModulePosition{
 		Device: "port1", Pipeline: "seed", Function: "seed", Chain: "seed_chain", ModuleType: "fwstate", ModuleName: "seed",
 	}, "fwstate_sync_v4_inserted", 1)
 }
@@ -171,7 +166,7 @@ func TestACL_FWTableObjectStateLookup(t *testing.T) {
 	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
-	h.SetCurrentTime(now)
+	require.NoError(t, h.SetTime(now))
 	const ttl = 60 * uint64(time.Second)
 
 	srcIP := net.ParseIP("192.0.2.1")
@@ -236,7 +231,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	wireACLPipeline(t, h, agent, "port0", "acl0")
 
 	now := time.Now()
-	h.SetCurrentTime(now)
+	require.NoError(t, h.SetTime(now))
 	const ttl = 60 * uint64(time.Second)
 
 	srcIP := net.ParseIP("192.0.2.1")
@@ -276,7 +271,7 @@ func Test_ACL_FWTableObject_FragmentStateLookupMiss(t *testing.T) {
 	fragment := rawIPv4Frame(false, false, 1, layers.IPProtocolUDP,
 		[]byte{0x30, 0x39, 0x00, 0x50})
 
-	fragmentResult, err := h.HandleSegmentedPackets([][]byte{fragment})
+	fragmentResult, err := h.SegmentedRound(0, 0, [][]byte{fragment})
 	require.NoError(t, err)
 	require.Len(t, fragmentResult.Drop, 1,
 		"a fragment must miss the state check and be denied")
@@ -366,9 +361,8 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 
 	wireACLPipeline(t, h, agent, "port0", "acl0")
 
-	native := h.NativeAgent(t, agent)
-	deliver := cpconfig.WithDelivery(h.NativeDelivery(t))
-	err = cpconfig.DeleteObject(native.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver)
+	deliver := cpconfig.WithDelivery(h.Deliver)
+	err = cpconfig.DeleteObject(agent.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver)
 	require.ErrorIs(t, err, cpconfig.ErrObjectLinked, "deleting a map a published module links must be refused")
 
 	unlinked, err := backend.NewModule(
@@ -379,7 +373,7 @@ func TestACL_FWTableObjectDeleteRefusedWhileLinked(t *testing.T) {
 	require.NoError(t, backend.UpdateModule(unlinked))
 	handle.Free()
 
-	require.NoError(t, cpconfig.DeleteObject(native.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver))
+	require.NoError(t, cpconfig.DeleteObject(agent.Instance, fwstatemapshm.KindV4.ObjectType(), "obj4", deliver))
 }
 
 // Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent verifies that an
@@ -395,9 +389,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 	// The fwstate agent holds two small maps at most, so a quarter of the
 	// ACL agent's arena leaves the control-plane zone room for both
 	// arenas.
-	fwstateAgent, err := h.SharedMemory().AgentAttach("fwstate", 0, aclMemSize/4)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = fwstateAgent.CleanUp() })
+	fwstateAgent := h.AttachAgent("fwstate", uint64(aclMemSize/4))
 
 	publishMap := func() *fwstatemapshm.Map {
 		t.Helper()
@@ -422,7 +414,7 @@ func Test_ACL_FWTableObject_FollowsMapReplacedByAnotherAgent(t *testing.T) {
 		"the replaced map must be freed once no generation holds it")
 
 	now := time.Now()
-	h.SetCurrentTime(now)
+	require.NoError(t, h.SetTime(now))
 	const ttl = 60 * uint64(time.Second)
 
 	srcIP := net.ParseIP("192.0.2.1")

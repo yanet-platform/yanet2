@@ -365,7 +365,7 @@ func Test_FWState_TrimStaleLayers(t *testing.T) {
 	require.Equal(t, uint32(2), layerCountBefore, "Should have 2 layers before trim")
 
 	// Simulate time passing (beyond TTL of old layer)
-	futureTime := uint64(cpModule.Fixture.Harness.CurrentTime().UnixNano()) + 200e9 // 200 seconds in the future
+	futureTime := cpModule.Fixture.now() + 200e9 // 200 seconds in the future
 
 	TrimStaleLayers(cpModule, futureTime)
 
@@ -489,7 +489,7 @@ func Test_FWState_MergeFromStaleLayer(t *testing.T) {
 
 	snap := GetStateValue(cpModule, layers.IPProtocolTCP, 12345, 9999, "2001:db8::1", "2001:db8::2")
 	require.True(t, snap.Found, "merged state must be visible from active layer")
-	entries, _, _, err := cpModule.Fixture.Maps[1].ReadForward(0, 0, true, uint64(cpModule.Fixture.Harness.CurrentTime().UnixNano()), 1)
+	entries, _, _, err := cpModule.Fixture.Maps[1].ReadForward(0, 0, true, cpModule.Fixture.now(), 1)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, uint64(1), entries[0].Value.PacketsForward)
@@ -998,7 +998,7 @@ func Test_FWState_StashEmission_CloneFailureKeepsMulticastCopy(t *testing.T) {
 	require.Equal(t, "ff02::1", destination.String())
 	require.Equal(t, uint16(9999), port)
 	require.Equal(t, append(append([]byte(nil), events[1].frame...), events[0].frame...), payload)
-	require.Equal(t, outstanding+1, result.OutstandingMbufs, "only the emitted packet holds an mbuf")
+	require.Equal(t, outstanding+1, result.HeldMbufs, "only the emitted packet holds an mbuf")
 	require.Equal(t, outstanding, poolOutstanding(worker), "disposing the result returns the emitted mbuf")
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, true, 0, 0))
 	require.Equal(t, recordApplied, stashRecordStatus(cpModule, false, 0, 0))
@@ -1091,7 +1091,7 @@ func Test_FWState_StashEmission_RepeatedBatchingReturnsPoolObjects(t *testing.T)
 		require.Equal(t, len(events), stashEvents(config, worker, events...))
 		result := runConfig(config, worker, false)
 		require.Len(t, result.Output, 2)
-		require.Equal(t, uint64(2), result.OutstandingMbufs)
+		require.Equal(t, uint64(2), result.HeldMbufs)
 		var actual []byte
 		for idx, raw := range result.Output {
 			_, _, payload := syncPayload(raw)

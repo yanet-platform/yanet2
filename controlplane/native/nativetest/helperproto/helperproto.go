@@ -10,10 +10,15 @@ package helperproto
 import (
 	"encoding/binary"
 	"errors"
+	"time"
 )
 
 // StorageFD is the helper's descriptor of the storage.
 const StorageFD = 3
+
+// Version identifies the request fields a helper understands. Gob otherwise
+// silently drops fields added to an existing operation.
+const Version = 1
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
@@ -68,6 +73,12 @@ const (
 	OpStage
 	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
 	OpSegmentedRound
+	OpPacketRound
+	OpBeginRound
+	OpOpenStage
+	OpAllocationBudget
+	OpPoolCount
+	OpBench
 )
 
 // Request is a request of the client.
@@ -80,11 +91,19 @@ type Request struct {
 	Worker int
 	Device uint16
 	// Frames holds contiguous frames for an ordinary round or a stage.
-	Frames [][]byte
+	Frames      [][]byte
+	Hashes      []uint32
+	PacketFlags uint16
+	Budget      int
+	Rounds      uint64
+	Bench       BenchConfig
 	// Output runs a stage's output entry in place of its input one.
 	Output bool
 	// Segments holds each frame as ordered mbuf segments.
 	Segments [][][]byte
+	// ExactTailroom distinguishes an exact zero from the ordinary allocation.
+	ExactTailroom bool
+	Tailroom      []uint16
 	// Time is the nanoseconds since the epoch a time request sets.
 	Time int64
 	// Module, PreparedSize and Record are a prepare probe's arguments.
@@ -147,16 +166,39 @@ func (m *Ranges) UnmarshalBinary(packed []byte) error {
 
 // Reply is the helper's answer to the options or a request.
 type Reply struct {
+	Version int
+	// BuildOptimized describes the linked dataplane in the startup reply.
+	BuildOptimized bool
 	// Err is the text of a refusal, empty when the helper did as asked.
-	Err string
+	Err   string
+	Errno uint64
 	// Output and Drop are the frames a round or a stage put out and
 	// dropped.
 	Output [][]byte
 	Drop   [][]byte
 	// OutstandingMbufs counts pool allocations remaining after result disposal.
-	OutstandingMbufs uint64
+	OutstandingMbufs  uint64
+	HeldMbufs         uint64
+	OutputFlags       []uint16
+	OutputDescriptors []PacketDescriptor
+	DropDescriptors   []PacketDescriptor
+	InputSlack        []uint16
+	Elapsed           time.Duration
 	// Calls are the prepare probe's recorded calls.
 	Calls []PrepareCall
+}
+
+// BenchConfig selects the input devices and packet restoration between rounds.
+type BenchConfig struct {
+	DeviceIDs    []uint16
+	ResetPayload bool
+}
+
+// PacketDescriptor describes the head mbuf before disposal.
+type PacketDescriptor struct {
+	NetworkOffset, TransportOffset uint16
+	RecircRemaining                uint16
+	Headroom, Tailroom             uint16
 }
 
 // PrepareCall is one call of the prepare probe's recording hook: the

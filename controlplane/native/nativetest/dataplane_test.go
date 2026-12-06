@@ -31,6 +31,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
 // faultTimeout is the reply timeout of the tests of a helper that never
@@ -182,9 +183,14 @@ func signalOf(state *os.ProcessState) syscall.Signal {
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
 // payload, which the dataplane parses.
 func udpFrame(t *testing.T) []byte {
+	return udpFrameWithTTL(t, 64)
+}
+
+func udpFrameWithTTL(t *testing.T, ttl uint8) []byte {
+	t.Helper()
 	ip := &layers.IPv4{
 		Version:  4,
-		TTL:      64,
+		TTL:      ttl,
 		Protocol: layers.IPProtocolUDP,
 		SrcIP:    net.IPv4(192, 0, 2, 1),
 		DstIP:    net.IPv4(198, 51, 100, 1),
@@ -265,6 +271,69 @@ func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Equal(t, [][]byte{frame, frame}, result.Drop)
+}
+
+// Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice verifies
+// that each recycled packet enters its own port and a decremented TTL
+// survives between rounds only when payload restoration is disabled.
+func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices: []string{"port0", "port1"}, Modules: []string{"route"},
+		DeviceTypes: []string{"plain"}, ObjectTypes: []string{"route_fib"},
+	})
+	owner := dataplane.AttachAgent("bench-test", uint64(8*datasize.MB))
+	table, err := routeshm.NewFIB(owner, "route0", nil, slices.Values([]routeshm.Entry{}))
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{table}, cpconfig.WithDelivery(dataplane.Deliver)))
+	module, _, err := routeshm.NewModule(owner, "route0", nil)
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "lookup", Modules: []cpconfig.ChainModuleConfig{{Type: "route", Name: "route0"}},
+	})
+	nativetest.UpdatePlainDevices(t, owner, dataplane.Deliver, cpconfig.DeviceConfig{
+		Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+	})
+	short, expired := udpFrameWithTTL(t, 2), udpFrameWithTTL(t, 1)
+	frames := [][]byte{short, expired}
+	config := nativetest.BenchConfig{DeviceIDs: []uint16{1, 0}, ResetPayload: true}
+	elapsed, err := dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	require.Positive(t, elapsed)
+	path := zone.ModulePosition{Device: "port1", Pipeline: "input", Function: "lookup", Chain: "lookup", ModuleType: "route", ModuleName: "route0"}
+	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_no_route_v4", 3, 3*uint64(len(short)))
+	config.ResetPayload = false
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_no_route_v4", 4, 4*uint64(len(short)))
+	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_ttl_expired_v4", 2, 2*uint64(len(short)))
+	path.Device = "port0"
+	nativetest.RequireModuleCounter(t, dataplane.Instance(), path, "route_drop_ttl_expired_v4", 6, 6*uint64(len(expired)))
+}
+
+// Test_Dataplane_SegmentedRound_ExactTailroom verifies that a non-default
+// tailroom, an omitted exact entry and the allocation slack survive the trip.
+func Test_Dataplane_SegmentedRound_ExactTailroom(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "drop", Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+	frame := udpFrame(t)
+	segments := [][]byte{frame[:42], frame[42:]}
+	result, err := dataplane.SegmentedRoundWithTailroom(1, 0, []uint16{19}, segments, segments)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{frame[:42], frame[:42]}, result.Drop)
+	require.Len(t, result.DropDescriptors, 2)
+	require.EqualValues(t, 19, result.DropDescriptors[0].Tailroom)
+	require.Zero(t, result.DropDescriptors[1].Tailroom)
+	require.EqualValues(t, 14, result.DropDescriptors[0].NetworkOffset)
+	require.EqualValues(t, 34, result.DropDescriptors[0].TransportOffset)
+
+	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, plain.InputSlack, 1)
+	require.Positive(t, plain.InputSlack[0])
 }
 
 // Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch verifies that
@@ -549,18 +618,30 @@ func Test_Dataplane_Round_ExitLeavingProcessFailsTestAtOnce(t *testing.T) {
 // that does not answer is killed at the reply timeout and fails the
 // request and the test.
 func Test_Dataplane_Round_HangFailsTestWithinTimeout(t *testing.T) {
-	var roundErr error
-	var start time.Time
-	test := record(t, func(t testing.TB) {
-		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultHang, ReplyTimeout: faultTimeout})
-		start = time.Now()
-		_, roundErr = dataplane.Round(0, 0)
-	})
+	for _, operation := range []string{"round", "benchmark"} {
+		t.Run(operation, func(t *testing.T) {
+			var start time.Time
+			var roundErr error
+			test := record(t, func(tb testing.TB) {
+				dataplane := nativetest.NewDataplane(tb, nativetest.Config{Fault: helperproto.FaultHang, ReplyTimeout: faultTimeout})
+				start = time.Now()
+				if operation == "benchmark" {
+					testing.Benchmark(func(b *testing.B) {
+						dataplane.Bench(b, nil, nativetest.BenchConfig{})
+					})
+				} else {
+					_, roundErr = dataplane.Round(0, 0)
+				}
+			})
 
-	require.ErrorIs(t, roundErr, os.ErrDeadlineExceeded)
-	require.Equal(t, syscall.SIGKILL, signalOf(helperFailure(t, roundErr).State))
-	require.True(t, test.FailedWith(os.ErrDeadlineExceeded))
-	require.Less(t, time.Since(start), 2*faultTimeout)
+			if operation == "round" {
+				require.ErrorIs(t, roundErr, os.ErrDeadlineExceeded)
+			}
+			require.True(t, test.FailedWith(os.ErrDeadlineExceeded))
+			require.Equal(t, syscall.SIGKILL, signalOf(test.HelperFailure(t).State))
+			require.Less(t, time.Since(start), 2*faultTimeout)
+		})
+	}
 }
 
 // Test_Dataplane_Deliver_FailureFailsTest verifies that a delivery the
@@ -594,15 +675,17 @@ func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {
 // Test_Dataplane_Close_LeakedMbufFailsTest verifies that an mbuf the
 // dataplane still holds at quit fails the test.
 func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
-	var outstanding uint64
+	var outstanding, poolCount uint64
 	test := record(t, func(t testing.TB) {
 		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultLeak})
 		result, err := dataplane.Round(0, 0)
 		require.NoError(t, err)
 		outstanding = result.OutstandingMbufs
+		poolCount = dataplane.PoolCount()
 	})
 
 	require.Equal(t, uint64(1), outstanding)
+	require.Equal(t, uint64(1), poolCount)
 	failure := test.HelperFailure(t)
 	require.ErrorIs(t, failure, nativetest.ErrRefused)
 	require.Equal(t, 1, failure.State.ExitCode())
