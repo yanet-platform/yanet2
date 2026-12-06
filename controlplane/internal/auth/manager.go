@@ -417,6 +417,14 @@ func (m *Manager) Mode() Mode {
 	return m.mode
 }
 
+// ResolvesCredentials reports whether this manager resolves a verified
+// credential to an account.
+//
+// Audit and disabled modes do not resolve accounts.
+func (m *Manager) ResolvesCredentials() bool {
+	return m != nil && m.mode == ModeEnabled && m.identityProvider != nil
+}
+
 // ClientCAs returns the authorities the x509 authenticator verifies client
 // certificates against, nil when none is configured.
 //
