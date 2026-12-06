@@ -217,7 +217,7 @@ type Dataplane struct {
 	// helper's exit status.
 	exited chan struct{}
 	waiter errgroup.Group
-	memory []byte
+	memory *helperproto.StorageMapping
 	// cpStart is the storage offset of the control-plane zone.
 	cpStart uint64
 	storage *zone.Storage
@@ -353,12 +353,12 @@ func (m *Dataplane) initialize(file *os.File, options helperproto.Options) error
 		return fmt.Errorf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
 	}
 	m.buildOptimized = reply.BuildOptimized
-	memory, err := unix.Mmap(int(file.Fd()), 0, int(options.DPMemory+options.CPMemory), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	memory, err := helperproto.MapStorage(file, options.DPMemory+options.CPMemory)
 	if err != nil {
 		return fmt.Errorf("map the dataplane storage: %w", err)
 	}
 	m.memory = memory
-	storage, err := zone.FromMemory(memory)
+	storage, err := zone.FromMemory(memory.Bytes)
 	if err != nil {
 		return fmt.Errorf("read the dataplane storage: %w", err)
 	}
@@ -367,7 +367,7 @@ func (m *Dataplane) initialize(file *os.File, options helperproto.Options) error
 	m.cpStart = options.DPMemory
 	// A fresh mapping holds every block addressable; the free ones are
 	// marked before this process takes any.
-	if err := markFreeBlocks(storage.Instances[0].Cp, memory); err != nil {
+	if err := markFreeBlocks(storage.Instances[0].Cp, memory.Bytes); err != nil {
 		return fmt.Errorf("mark the dataplane storage: %w", err)
 	}
 	return nil
@@ -557,7 +557,7 @@ func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) 
 	if dp != m.Instance().Dp {
 		return errors.New("deliver: the dataplane zone is not this dataplane's")
 	}
-	offset := uintptr(unsafe.Pointer(gen)) - uintptr(unsafe.Pointer(&m.memory[0]))
+	offset := uintptr(unsafe.Pointer(gen)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0]))
 	request := &helperproto.Request{Op: helperproto.OpDeliver, Offset: uint64(offset), Marks: m.Marks()}
 	if _, err := m.exchangeLocked("deliver", request, m.timeout); err != nil {
 		return fmt.Errorf("deliver generation %d: %w", gen.Gen, err)
@@ -678,7 +678,7 @@ func (m *Dataplane) Marks() []helperproto.Range {
 	if !sanitized {
 		return nil
 	}
-	runs := unaddressableRuns(m.memory, m.cpStart, int(m.marks.Load()))
+	runs := unaddressableRuns(m.memory.Bytes, m.cpStart, int(m.marks.Load()))
 	m.marks.Store(int64(len(runs)))
 	return runs
 }
@@ -719,8 +719,8 @@ func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
 // fails the test.
 func (m *Dataplane) Offset(t testing.TB, address unsafe.Pointer) uint64 {
 	t.Helper()
-	offset := uintptr(address) - uintptr(unsafe.Pointer(&m.memory[0]))
-	if offset >= uintptr(len(m.memory)) {
+	offset := uintptr(address) - uintptr(unsafe.Pointer(&m.memory.Bytes[0]))
+	if offset >= uintptr(len(m.memory.Bytes)) {
 		t.Fatalf("address %p lies outside the dataplane storage", address)
 	}
 	return uint64(offset)
@@ -1009,8 +1009,8 @@ func (m *Dataplane) unmap() error {
 	if m.memory != nil {
 		// The allocator of this process poisoned the free blocks it put
 		// back; a later mapping at these addresses must start clean.
-		Unpoison(m.memory)
-		err = errors.Join(err, unix.Munmap(m.memory))
+		Unpoison(m.memory.Bytes)
+		err = errors.Join(err, m.memory.Close())
 		m.memory = nil
 	}
 	return err
