@@ -121,10 +121,59 @@ route FIB) is still applied after the custom boot.
   IPv4-in-IPv4 transformation.
 - `nat64` configures an unmanaged prefix and mapping and verifies an exact
   IPv4-to-IPv6 transformation.
+- `l3b-five-reals` starts a live IPv4 HTTP VIP and five loopback servers.
 
 Run `reset` between unrelated experiments. Scenario execution is fail-fast and
 writes its latest structured report to the session runtime directory under the
 system temporary directory.
+
+### Try the L3B VIP
+
+Start a new session or stop a session that was started by an older build before
+running this scenario.
+
+```bash
+just lab --session l3b-demo scenario run l3b-five-reals
+just lab --session l3b-demo shell
+```
+
+In the guest shell, each new connection goes to the same VIP. The response
+identifies the real and its local port.
+
+```bash
+curl --noproxy '*' -fsS --max-time 5 http://198.51.100.10:18080/
+yanet-cli-l3b show-service --name l3b-demo
+yanet-cli-l3b list-sessions --name l3b-demo
+yanet-cli-counters --kind object real/{0..4}
+
+# Disable real-1 for new connections, then re-enable it.
+yanet-cli-l3b update-real-server-state --name l3b-demo --index 0
+curl --noproxy '*' -fsS --max-time 5 http://198.51.100.10:18080/
+yanet-cli-l3b update-real-server-state --name l3b-demo --index 0 --enabled
+```
+
+The host does not have a route to the VIP. To run one request without an
+interactive shell, use `just lab --session l3b-demo exec -- curl` with the
+same arguments. The real processes listen on `127.0.0.1:18081`–`:18085`
+in the guest's `l3b-reals` namespace. A request such as
+`ip netns exec l3b-reals curl http://127.0.0.1:18081/` checks the listener
+directly and bypasses L3B. The guest needs IPIP support, `iptables`,
+`ip`, `jq`, `curl`, `python3`, and `systemd-run`. If an older image lacks
+`iptables`, prepare an image at a new path so the lab does not reuse an old
+boot snapshot:
+
+```bash
+env -u YANET_QEMU_IMAGE make -C tests/functional QEMU_IMAGE=yanet-l3b.qcow2 prepare-vm
+export YANET_QEMU_IMAGE="$PWD/tests/functional/yanet-l3b.qcow2"
+```
+
+The scenario boots a custom dataplane, so `status` still checks for the
+operator profile and does not report `READY`. The scenario's own checks
+report readiness. Use `just lab --session l3b-demo report` to locate the
+runtime reports. Exit the guest shell, then use
+`just lab --session l3b-demo reset` to restore the baseline and remove the
+demo or `just lab --session l3b-demo down` to stop the VM. Reset before
+rerunning the scenario in the same session.
 
 ## Operator baseline
 

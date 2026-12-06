@@ -64,6 +64,7 @@ packages:
   - procps
   - util-linux
   - tcpdump
+  - iptables
   - vim-tiny
   - iputils-ping
   - net-tools

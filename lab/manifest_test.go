@@ -103,7 +103,7 @@ func TestParseManifestRejectsNonPositiveDurations(t *testing.T) {
 }
 
 func TestBuiltInManifestsLoad(t *testing.T) {
-	for _, name := range []string{"forward-route", "decap", "nat64", "unrdup-a7", "unrdup-a7-samepath", "l3b-options"} {
+	for _, name := range []string{"forward-route", "decap", "nat64", "unrdup-a7", "unrdup-a7-samepath", "l3b-options", "l3b-five-reals"} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := lab.LoadManifest(filepath.Join("scenarios", name, "manifest.yaml")); err != nil {
 				t.Fatal(err)

@@ -1,0 +1,5 @@
+destination_filter_rules:
+  - service: l3b-demo
+    net6s: []
+    net4s: ["198.51.100.10/32"]
+    proto_ranges: [{proto: tcp}]
