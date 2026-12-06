@@ -320,6 +320,7 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	}
 
 	err = m.initialize(file, helperproto.Options{
+		Version:            helperproto.Version,
 		Workers:            config.Workers,
 		ReclaimLostPackets: config.ReclaimLostPackets,
 		PacketRecircLimit:  config.PacketRecircLimit,

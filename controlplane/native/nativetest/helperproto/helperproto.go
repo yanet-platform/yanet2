@@ -18,10 +18,11 @@ const StorageFD = 3
 
 // Version identifies the request fields a helper understands. Gob otherwise
 // silently drops fields added to an existing operation.
-const Version = 3
+const Version = 4
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
+	Version int
 	// PacketRecircLimit bounds redirects; zero keeps the dataplane default.
 	PacketRecircLimit  uint16
 	ReclaimLostPackets bool

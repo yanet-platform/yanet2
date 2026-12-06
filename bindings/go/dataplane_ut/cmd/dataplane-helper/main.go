@@ -109,6 +109,9 @@ type helper struct {
 
 // open lays the harness out in the storage the descriptor names.
 func open(options *helperproto.Options) (*helper, error) {
+	if options.Version != helperproto.Version {
+		return nil, fmt.Errorf("dataplane client protocol version %d, want %d", options.Version, helperproto.Version)
+	}
 	file := os.NewFile(helperproto.StorageFD, "storage")
 	size := options.CPMemory + options.DPMemory
 	storage, err := mapStorage(file, size)

@@ -12,8 +12,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 )
 
-// Test_WireInput_InvalidTopologyPreservesGeneration verifies that an invalid
-// input cannot leave a function or pipeline published before it is refused.
+// Test_WireInput_InvalidTopologyPreservesGeneration verifies that a reserved
+// pipeline name or a foreign owner is refused before publication.
 func Test_WireInput_InvalidTopologyPreservesGeneration(t *testing.T) {
 	dataplane, owner := newDataplane(t)
 	_, other := newDataplane(t)

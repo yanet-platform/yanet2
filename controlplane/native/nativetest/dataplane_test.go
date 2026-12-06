@@ -3,11 +3,14 @@
 package nativetest_test
 
 import (
+	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1048,6 +1051,32 @@ func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
 			failure := test.HelperFailure(t)
 			require.ErrorIs(t, failure, nativetest.ErrRefused)
 			require.Equal(t, 1, failure.State.ExitCode())
+		})
+	}
+}
+
+// Test_Helper_RefusesIncompatibleClient verifies that a client with a missing
+// or outdated version receives a refusal before the helper needs its storage.
+func Test_Helper_RefusesIncompatibleClient(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options any
+	}{
+		{"missing version", struct{ Workers int }{Workers: 1}},
+		{"previous version", helperproto.Options{Version: helperproto.Version - 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request bytes.Buffer
+			require.NoError(t, gob.NewEncoder(&request).Encode(tc.options))
+			command := exec.CommandContext(t.Context(), builtHelper(t))
+			command.Stdin = &request
+			output, err := command.Output()
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			require.Equal(t, 1, exit.ExitCode())
+			var reply helperproto.Reply
+			require.NoError(t, gob.NewDecoder(bytes.NewReader(output)).Decode(&reply))
+			require.Contains(t, reply.Err, "client protocol version")
 		})
 	}
 }
