@@ -32,11 +32,18 @@
 #define UNRDUP_TUNNEL_TTL 64
 #define UNRDUP_IPV6_EXTENSION_LIMIT 8
 
+enum unrdup_header_status {
+	UNRDUP_HEADER_VALID,
+	UNRDUP_HEADER_MALFORMED,
+	UNRDUP_HEADER_FRAGMENT,
+	UNRDUP_HEADER_UNSUPPORTED_AH,
+};
+
 static int
 unrdup_validate_ipv4_options(
 	struct rte_mbuf *mbuf, uint32_t offset, uint32_t options_len, int quoted
 );
-static int
+static enum unrdup_header_status
 unrdup_skip_ipv6_ext(
 	struct rte_mbuf *mbuf,
 	uint32_t end,
@@ -83,7 +90,7 @@ struct unrdup_offending_flow {
 	uint32_t entropy;
 };
 
-static int
+static enum unrdup_header_status
 unrdup_outer_end(struct packet *packet, uint32_t *end) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	uint16_t offset = packet->network_header.offset;
@@ -98,25 +105,36 @@ unrdup_outer_end(struct packet *packet, uint32_t *end) {
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (outer == NULL) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		if ((outer->version_ihl >> 4) != 4 ||
 		    (outer->version_ihl & 0x0f) < 5) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		header_len = (outer->version_ihl & 0x0f) * 4;
 		declared_len = rte_be_to_cpu_16(outer->total_length);
 		if (declared_len < header_len || offset > packet_len ||
-		    declared_len > packet_len - offset ||
-		    packet->transport_header.offset != offset + header_len ||
-		    packet->transport_header.type != outer->next_proto_id ||
-		    unrdup_validate_ipv4_options(
+		    declared_len > packet_len - offset) {
+			return UNRDUP_HEADER_MALFORMED;
+		}
+		if ((rte_be_to_cpu_16(outer->fragment_offset) &
+		     (RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)) != 0) {
+			return UNRDUP_HEADER_FRAGMENT;
+		}
+		if (unrdup_validate_ipv4_options(
 			    mbuf,
 			    offset + sizeof(*outer),
 			    header_len - sizeof(*outer),
 			    0
 		    )) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
+		}
+		if (outer->next_proto_id == IPPROTO_AH) {
+			return UNRDUP_HEADER_UNSUPPORTED_AH;
+		}
+		if (packet->transport_header.offset != offset + header_len ||
+		    packet->transport_header.type != outer->next_proto_id) {
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		*end = offset + declared_len;
 	} else if (packet->network_header.type ==
@@ -126,32 +144,35 @@ unrdup_outer_end(struct packet *packet, uint32_t *end) {
 			mbuf, offset, sizeof(storage), &storage
 		);
 		if (outer == NULL) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		if ((rte_be_to_cpu_32(outer->vtc_flow) >> 28) != 6) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		header_len = sizeof(*outer);
 		declared_len =
 			header_len + rte_be_to_cpu_16(outer->payload_len);
 		if (offset > packet_len || declared_len > packet_len - offset) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		*end = offset + declared_len;
 		uint8_t proto = outer->proto;
 		uint32_t transport = offset + header_len;
-		if (unrdup_skip_ipv6_ext(
-			    mbuf, *end, &proto, &transport, NULL
-		    ) ||
-		    proto == IPPROTO_ESP || proto == IPPROTO_NONE ||
+		enum unrdup_header_status status = unrdup_skip_ipv6_ext(
+			mbuf, *end, &proto, &transport, NULL
+		);
+		if (status != UNRDUP_HEADER_VALID) {
+			return status;
+		}
+		if (proto == IPPROTO_ESP || proto == IPPROTO_NONE ||
 		    packet->transport_header.type != proto ||
 		    packet->transport_header.offset != transport) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 	} else {
-		return -1;
+		return UNRDUP_HEADER_MALFORMED;
 	}
-	return 0;
+	return UNRDUP_HEADER_VALID;
 }
 
 static int
@@ -266,7 +287,7 @@ unrdup_validate_ipv6_options(
 	return 0;
 }
 
-static int
+static enum unrdup_header_status
 unrdup_skip_ipv6_ext(
 	struct rte_mbuf *mbuf,
 	uint32_t end,
@@ -277,13 +298,15 @@ unrdup_skip_ipv6_ext(
 	bool quoted = quoted_first_fragment != NULL;
 	uint32_t extension_count = 0;
 	while (unrdup_is_ipv6_ext(*proto)) {
+		if (!quoted && *proto == IPPROTO_AH) {
+			return UNRDUP_HEADER_UNSUPPORTED_AH;
+		}
 		if (extension_count == UNRDUP_IPV6_EXTENSION_LIMIT ||
-		    *offset > end || end - *offset < 2 ||
-		    (!quoted && *proto == IPPROTO_AH)) {
-			return -1;
+		    *offset > end || end - *offset < 2) {
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		if (*proto == IPPROTO_FRAGMENT && end - *offset < 8) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 
 		uint32_t length;
@@ -296,7 +319,7 @@ unrdup_skip_ipv6_ext(
 			header
 		);
 		if (ext == NULL) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 
 		if (*proto == IPPROTO_FRAGMENT) {
@@ -306,7 +329,7 @@ unrdup_skip_ipv6_ext(
 				quoted ? RTE_IPV6_EHDR_FO_MASK
 				       : RTE_IPV6_FRAG_USED_MASK;
 			if ((fragment_offset & fragment_mask) != 0) {
-				return -1;
+				return UNRDUP_HEADER_FRAGMENT;
 			}
 			if (quoted &&
 			    (fragment_offset & RTE_IPV6_EHDR_MF_MASK)) {
@@ -320,7 +343,7 @@ unrdup_skip_ipv6_ext(
 
 			if (*proto == IPPROTO_AH) {
 				if (ext[1] < 1) {
-					return -1;
+					return UNRDUP_HEADER_MALFORMED;
 				}
 
 				length = (2 + (uint32_t)ext[1]) * 4;
@@ -330,23 +353,23 @@ unrdup_skip_ipv6_ext(
 		}
 
 		if (length > end - *offset) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		if (*proto == IPPROTO_HOPOPTS && extension_count != 0) {
-			return -1;
+			return UNRDUP_HEADER_MALFORMED;
 		}
 		if (*proto == IPPROTO_HOPOPTS || *proto == IPPROTO_DSTOPTS) {
 			if (unrdup_validate_ipv6_options(
 				    mbuf, *offset + 2, length - 2, quoted
 			    )) {
-				return -1;
+				return UNRDUP_HEADER_MALFORMED;
 			}
 		}
 		if (*proto == IPPROTO_ROUTING && !quoted) {
 			const uint8_t *routing =
 				rte_pktmbuf_read(mbuf, *offset, 4, header);
 			if (routing == NULL || routing[3] != 0) {
-				return -1;
+				return UNRDUP_HEADER_MALFORMED;
 			}
 		}
 
@@ -355,7 +378,7 @@ unrdup_skip_ipv6_ext(
 		extension_count++;
 	}
 
-	return 0;
+	return UNRDUP_HEADER_VALID;
 }
 
 static int
@@ -383,7 +406,7 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 
 		uint32_t header_len = rte_ipv4_hdr_len(inner);
 		uint32_t total_len = rte_be_to_cpu_16(inner->total_length);
-		if (total_len < header_len || total_len > outer_end - offset ||
+		if (total_len < header_len || total_len != outer_end - offset ||
 		    (rte_be_to_cpu_16(inner->fragment_offset) &
 		     (RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)) != 0 ||
 		    unrdup_validate_ipv4_options(
@@ -425,7 +448,7 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
 			return 0;
 		}
 		uint32_t payload_len = rte_be_to_cpu_16(inner->payload_len);
-		if (payload_len > outer_end - offset - sizeof(*inner)) {
+		if (payload_len != outer_end - offset - sizeof(*inner)) {
 			return 0;
 		}
 
@@ -964,16 +987,9 @@ unrdup_forward_to_peer(
 		);
 		return;
 	}
-	uint32_t limit = UINT16_MAX - (peer->family == ip_family_ip4
-					       ? sizeof(struct rte_ipv4_hdr)
-					       : 0);
-	if (inner_len > limit) {
-		unrdup_count_event(
-			fanout->counter_storage, config->encap_failed_counter_id
-		);
-		return;
-	}
 	uint32_t frame_len = packet->network_header.offset + inner_len;
+	uint16_t recirc_remaining = packet->recirc_remaining;
+	uint8_t recirc_initialized = packet->recirc_initialized;
 	struct packet *clone = worker_clone_packet_prefix(
 		fanout->dp_worker,
 		packet,
@@ -983,6 +999,19 @@ unrdup_forward_to_peer(
 	if (clone == NULL) {
 		unrdup_count_event(
 			fanout->counter_storage, config->clone_failed_counter_id
+		);
+		return;
+	}
+	uint32_t limit = UINT16_MAX - (peer->family == ip_family_ip4
+					       ? sizeof(struct rte_ipv4_hdr)
+					       : 0);
+	if (inner_len > limit) {
+		// A length-rejected copy never joins the redirect lineage.
+		packet->recirc_remaining = recirc_remaining;
+		packet->recirc_initialized = recirc_initialized;
+		worker_packet_free(clone);
+		unrdup_count_event(
+			fanout->counter_storage, config->encap_failed_counter_id
 		);
 		return;
 	}
@@ -1090,33 +1119,42 @@ unrdup_handle_packets(
 		bool malformed_or_misaddressed = false;
 
 		uint8_t protocol = packet_transport_protocol(packet);
-		bool icmp = (packet->network_header.type ==
-				     rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4) &&
-			     protocol == IPPROTO_ICMP) ||
-			    (packet->network_header.type ==
-				     rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6) &&
-			     protocol == IPPROTO_ICMPV6);
+		bool ipv4 = packet->network_header.type ==
+			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+		bool ipv6 = packet->network_header.type ==
+			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6);
+		bool icmp = (ipv4 && protocol == IPPROTO_ICMP) ||
+			    (ipv6 && protocol == IPPROTO_ICMPV6);
+		bool ipv4_ah = ipv4 && protocol == IPPROTO_AH;
 		bool tunnel =
 			protocol == IPPROTO_IPIP || protocol == IPPROTO_IPV6;
-		if (!icmp && !tunnel) {
+		// The shared parser can walk past AH before unrdup sees the
+		// packet.
+		bool ipv6_extensions =
+			ipv6 && packet->transport_header.offset >
+					packet->network_header.offset +
+						sizeof(struct rte_ipv6_hdr);
+		if (!icmp && !tunnel && protocol != IPPROTO_AH &&
+		    !ipv6_extensions) {
 			packet_front_output(packet_front, packet);
 			continue;
 		}
-		if ((packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0) {
-			if (icmp) {
-				packet_front_drop(packet_front, packet);
-			} else {
-				packet_front_output(packet_front, packet);
-			}
+		enum unrdup_header_status status =
+			unrdup_outer_end(packet, &outer_end);
+		if (status == UNRDUP_HEADER_UNSUPPORTED_AH) {
+			packet_front_drop(packet_front, packet);
 			continue;
 		}
 
-		if (unrdup_outer_end(packet, &outer_end)) {
-			if (icmp) {
-				unrdup_count_event(
-					counter_storage,
-					config->malformed_counter_id
-				);
+		if (status != UNRDUP_HEADER_VALID || (!icmp && !tunnel)) {
+			if (icmp ||
+			    (ipv4_ah && status == UNRDUP_HEADER_MALFORMED)) {
+				if (status == UNRDUP_HEADER_MALFORMED) {
+					unrdup_count_event(
+						counter_storage,
+						config->malformed_counter_id
+					);
+				}
 				packet_front_drop(packet_front, packet);
 			} else {
 				packet_front_output(packet_front, packet);
