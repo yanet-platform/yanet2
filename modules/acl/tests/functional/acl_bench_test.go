@@ -12,10 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
@@ -63,7 +63,7 @@ func BenchmarkACLAllow(b *testing.B) {
 				require.NoError(b, err)
 				pkts[idx] = pkt
 			}
-			h.Bench(b, pkts)
+			h.Bench(b, pkts, nativetest.BenchConfig{})
 		})
 	}
 }
@@ -109,7 +109,7 @@ func BenchmarkACLDeny(b *testing.B) {
 				require.NoError(b, err)
 				pkts[idx] = pkt
 			}
-			h.Bench(b, pkts)
+			h.Bench(b, pkts, nativetest.BenchConfig{})
 		})
 	}
 }
@@ -159,7 +159,7 @@ func benchDiversePacket(b *testing.B, idx int) gopacket.Packet {
 // The shared package constants (aclCPSize/aclDPSize/aclMemSize) are sized for
 // functional tests. 10 000 compiled ACL rules require a significantly larger
 // agent arena and CP region.
-func setupACLHarnessLarge(b *testing.B, devices []string) (*dataplaneut.Harness, *ffi.Agent, acl.Backend) {
+func setupACLHarnessLarge(b *testing.B, devices []string) (*nativetest.Dataplane, *nativeagent.Agent, acl.Backend) {
 	b.Helper()
 
 	const (
@@ -168,22 +168,16 @@ func setupACLHarnessLarge(b *testing.B, devices []string) (*dataplaneut.Harness,
 		largeMemSize = 128 * datasize.MB
 	)
 
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(largeCPSize),
-		DPMemory:      uint64(largeDPSize),
-		WorkerCount:   1,
-		Devices:       devices,
-		Modules:       []string{"acl", "forward"},
-		DevicesToLoad: []string{"plain"},
+	cfg := nativetest.Config{
+		CPMemory:    uint64(largeCPSize),
+		DPMemory:    uint64(largeDPSize),
+		Workers:     1,
+		Devices:     devices,
+		Modules:     []string{"acl", "forward"},
+		DeviceTypes: []string{"plain"},
 	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(b, err)
-	b.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("acl-bench-large", 0, largeMemSize)
-	require.NoError(b, err)
-	b.Cleanup(func() { _ = agent.CleanUp() })
+	h := nativetest.NewDataplane(b, cfg)
+	agent := h.AttachAgent(b, "acl-bench-large", uint64(largeMemSize))
 
 	backend := newBackend(b, h, agent)
 	return h, agent, backend
@@ -233,7 +227,7 @@ func BenchmarkACLAllowRuleScale(b *testing.B) {
 			for idx := range benchRuleScaleBatch {
 				pkts[idx] = benchDiversePacket(b, idx*n/benchRuleScaleBatch)
 			}
-			h.Bench(b, pkts)
+			h.Bench(b, pkts, nativetest.BenchConfig{})
 		})
 	}
 }
@@ -266,7 +260,7 @@ func BenchmarkACLAllowDiverseFlow(b *testing.B) {
 			for idx := range n {
 				pkts[idx] = benchDiversePacket(b, idx)
 			}
-			h.Bench(b, pkts)
+			h.Bench(b, pkts, nativetest.BenchConfig{})
 		})
 	}
 }

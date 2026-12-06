@@ -22,6 +22,21 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
+// Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation verifies that
+// an empty tailroom list removes even the alignment padding after the head.
+func Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation(t *testing.T) {
+	dataplane, _ := newDataplane(t)
+	frame := udpFrame(t)
+	segments := [][]byte{frame[:42], frame[42:]}
+	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, plain.InputSlack, 1)
+	require.Positive(t, plain.InputSlack[0])
+	exact, err := dataplane.SegmentedRoundWithTailroom(0, 0, nil, segments)
+	require.NoError(t, err)
+	require.Equal(t, []uint16{0}, exact.InputSlack)
+}
+
 // Test_Dataplane_Round_SanitizerReportFailsTest verifies that a sanitizer
 // report of the helper halts it, whatever the inherited options say, and
 // fails the request and the test with an abnormal end and the whole report.
@@ -144,12 +159,12 @@ func Test_Dataplane_AllocatorMappingPreservesShadow(t *testing.T) {
 		}
 		return false
 	}
-	require.False(t, poisoned(dataplane.Offset(unsafe.Add(block, 99))))
-	require.True(t, poisoned(dataplane.Offset(unsafe.Add(block, 100))))
-	require.False(t, poisoned(dataplane.Offset(unsafe.Add(header, headerSize-1))))
-	require.True(t, poisoned(dataplane.Offset(unsafe.Add(header, headerSize))))
+	require.False(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 99))))
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 100))))
+	require.False(t, poisoned(dataplane.Offset(t, unsafe.Add(header, headerSize-1))))
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(header, headerSize))))
 	shmalloc.ContextFree(context, block, 100)
-	require.True(t, poisoned(dataplane.Offset(unsafe.Add(block, 99))))
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 99))))
 }
 
 // Test_Dataplane_Marks_MatchSanitizer verifies that the runs the helper is
@@ -188,7 +203,7 @@ func Test_Dataplane_Marks_MatchSanitizer(t *testing.T) {
 		}
 	})
 	cp := unsafe.Pointer(dataplane.Instance().Cp)
-	storage := unsafe.Add(cp, -int(dataplane.Offset(cp)))
+	storage := unsafe.Add(cp, -int(dataplane.Offset(t, cp)))
 	unaddressable := func(offset uint64) bool {
 		return nativetest.Unaddressable(unsafe.Add(storage, offset))
 	}

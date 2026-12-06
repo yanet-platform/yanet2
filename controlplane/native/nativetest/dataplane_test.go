@@ -3,11 +3,14 @@
 package nativetest_test
 
 import (
+	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -30,9 +33,22 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
+
+// Test_Dataplane_AttachAgent_PreservesLargestBlock verifies that a full
+// block reserved from the helper's zone stays usable in the client's view.
+func Test_Dataplane_AttachAgent_PreservesLargestBlock(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{CPMemory: 2 * shmalloc.MaxSize})
+	owner := dataplane.AttachAgent(t, "largest-block", shmalloc.MaxSize)
+	allocator := &owner.Agent.BlockAllocator
+	block := shmalloc.Alloc(allocator, shmalloc.MaxSize)
+	require.NotNil(t, block)
+	shmalloc.Free(allocator, block, shmalloc.MaxSize)
+}
 
 // faultTimeout is the reply timeout of the tests of a helper that never
 // answers, long enough for the helper to start under a sanitizer.
@@ -68,7 +84,7 @@ func Test_Dataplane_UseAllocatorMapping(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(dataplane.Deliver)))
 	generation, err := owner.Instance.Pin()
 	require.NoError(t, err)
-	require.NotZero(t, dataplane.Offset(unsafe.Pointer(generation.Gen)))
+	require.NotZero(t, dataplane.Offset(t, unsafe.Pointer(generation.Gen)))
 	generation.Release()
 	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "alias-module", cpconfig.WithDelivery(dataplane.Deliver)))
 	require.NoError(t, cpconfig.FreeBlackhole(module))
@@ -244,9 +260,15 @@ func signalOf(state *os.ProcessState) syscall.Signal {
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
 // payload, which the dataplane parses.
 func udpFrame(t *testing.T) []byte {
+	return udpFrameWithTTL(t, 64)
+}
+
+// udpFrameWithTTL builds a UDP frame with a chosen IPv4 hop budget.
+func udpFrameWithTTL(t *testing.T, ttl uint8) []byte {
+	t.Helper()
 	ip := &layers.IPv4{
 		Version:  4,
-		TTL:      64,
+		TTL:      ttl,
 		Protocol: layers.IPProtocolUDP,
 		SrcIP:    net.IPv4(192, 0, 2, 1),
 		DstIP:    net.IPv4(198, 51, 100, 1),
@@ -329,6 +351,69 @@ func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
 	require.Equal(t, [][]byte{frame, frame}, result.Drop)
 }
 
+// Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice verifies
+// that each recycled packet enters its own port and a decremented TTL
+// survives between rounds only when payload restoration is disabled.
+func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices: []string{"port0", "port1"}, Modules: []string{"route"},
+		DeviceTypes: []string{"plain"}, ObjectTypes: []string{"route_fib"},
+	})
+	owner := dataplane.AttachAgent(t, "bench-test", uint64(8*datasize.MB))
+	table, err := routeshm.NewFIB(owner, "route0", nil, slices.Values([]routeshm.Entry{}))
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateObjects(owner.Instance, []*layout.CpObject{table}, cpconfig.WithDelivery(dataplane.Deliver)))
+	module, _, err := routeshm.NewModule(owner, "route0", nil)
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "lookup", Modules: []cpconfig.ChainModuleConfig{{Type: "route", Name: "route0"}},
+	})
+	dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+		Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+	})
+	short, expired := udpFrameWithTTL(t, 2), udpFrameWithTTL(t, 1)
+	frames := [][]byte{short, expired}
+	config := nativetest.BenchConfig{DeviceIDs: []uint16{1, 0}, ResetPayload: true}
+	elapsed, err := dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	require.Positive(t, elapsed)
+	path := zone.ModulePosition{Device: "port1", Pipeline: "input", Function: "lookup", Chain: "lookup", ModuleType: "route", ModuleName: "route0"}
+	dataplane.RequireModuleCounter(t, path, "route_drop_no_route_v4", 3, 3*uint64(len(short)))
+	config.ResetPayload = false
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	dataplane.RequireModuleCounter(t, path, "route_drop_no_route_v4", 4, 4*uint64(len(short)))
+	dataplane.RequireModuleCounter(t, path, "route_drop_ttl_expired_v4", 2, 2*uint64(len(short)))
+	path.Device = "port0"
+	dataplane.RequireModuleCounter(t, path, "route_drop_ttl_expired_v4", 6, 6*uint64(len(expired)))
+}
+
+// Test_Dataplane_SegmentedRound_ExactTailroom verifies that a non-default
+// tailroom, an omitted exact entry and the allocation slack survive the trip.
+func Test_Dataplane_SegmentedRound_ExactTailroom(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "drop", Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+	frame := udpFrame(t)
+	segments := [][]byte{frame[:42], frame[42:]}
+	result, err := dataplane.SegmentedRoundWithTailroom(1, 0, []uint16{19}, segments, segments)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{frame[:42], frame[:42]}, result.Drop)
+	require.Len(t, result.DropDescriptors, 2)
+	require.EqualValues(t, 19, result.DropDescriptors[0].Tailroom)
+	require.Zero(t, result.DropDescriptors[1].Tailroom)
+	require.EqualValues(t, 14, result.DropDescriptors[0].NetworkOffset)
+	require.EqualValues(t, 34, result.DropDescriptors[0].TransportOffset)
+
+	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, plain.InputSlack, 1)
+	require.Positive(t, plain.InputSlack[0])
+}
+
 // Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch verifies that
 // worker/device selection and head-only results survive segmented forwarding.
 //
@@ -355,7 +440,8 @@ func Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateDevices(
 		dataplane.Instance(), []*layout.CpDevice{device}, cpconfig.WithDelivery(dataplane.Deliver),
 	))
-	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	published, err := dataplane.Instance().PublishedGeneration()
+	require.NoError(t, err)
 	frame := udpFrame(t)
 	headLength := 14 + 20 + 8
 	head := frame[:headLength]
@@ -510,11 +596,12 @@ func Test_Dataplane_SegmentedRound_InvalidFrameReclaimsBatch(t *testing.T) {
 func Test_Dataplane_Round_EmptyAcknowledgesGenerationAndTime(t *testing.T) {
 	dataplane, owner := newDataplane(t)
 	publishPipeline(t, dataplane, nil, owner)
-	published := dataplane.Instance().Cp.CpConfigGen.Get().Gen
+	published, err := dataplane.Instance().PublishedGeneration()
+	require.NoError(t, err)
 	now := time.Unix(1_700_000_000, 5)
 
 	require.NoError(t, dataplane.SetTime(now))
-	_, err := dataplane.Round(1, 0)
+	_, err = dataplane.Round(1, 0)
 
 	require.NoError(t, err)
 	workers, err := dataplane.Instance().Workers()
@@ -611,18 +698,30 @@ func Test_Dataplane_Round_ExitLeavingProcessFailsTestAtOnce(t *testing.T) {
 // that does not answer is killed at the reply timeout and fails the
 // request and the test.
 func Test_Dataplane_Round_HangFailsTestWithinTimeout(t *testing.T) {
-	var roundErr error
-	var start time.Time
-	test := record(t, func(t testing.TB) {
-		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultHang, ReplyTimeout: faultTimeout})
-		start = time.Now()
-		_, roundErr = dataplane.Round(0, 0)
-	})
+	for _, operation := range []string{"round", "benchmark"} {
+		t.Run(operation, func(t *testing.T) {
+			var start time.Time
+			var roundErr error
+			test := record(t, func(tb testing.TB) {
+				dataplane := nativetest.NewDataplane(tb, nativetest.Config{Fault: helperproto.FaultHang, ReplyTimeout: faultTimeout})
+				start = time.Now()
+				if operation == "benchmark" {
+					testing.Benchmark(func(b *testing.B) {
+						dataplane.Bench(b, nil, nativetest.BenchConfig{})
+					})
+				} else {
+					_, roundErr = dataplane.Round(0, 0)
+				}
+			})
 
-	require.ErrorIs(t, roundErr, os.ErrDeadlineExceeded)
-	require.Equal(t, syscall.SIGKILL, signalOf(helperFailure(t, roundErr).State))
-	require.True(t, test.FailedWith(os.ErrDeadlineExceeded))
-	require.Less(t, time.Since(start), 2*faultTimeout)
+			if operation == "round" {
+				require.ErrorIs(t, roundErr, os.ErrDeadlineExceeded)
+			}
+			require.True(t, test.FailedWith(os.ErrDeadlineExceeded))
+			require.Equal(t, syscall.SIGKILL, signalOf(test.HelperFailure(t).State))
+			require.Less(t, time.Since(start), 2*faultTimeout)
+		})
+	}
 }
 
 // Test_Dataplane_Deliver_FailureFailsTest verifies that a delivery the
@@ -653,18 +752,34 @@ func Test_Dataplane_Close_NonzeroExitFailsTest(t *testing.T) {
 	require.Equal(t, 3, test.HelperFailure(t).State.ExitCode())
 }
 
+// Test_Dataplane_PoolCount_RefusalLeavesHelperUsable verifies that a subtest
+// receives a refused query as an error and its parent can still query the pool.
+func Test_Dataplane_PoolCount_RefusalLeavesHelperUsable(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultError})
+	t.Run("refused sample", func(t *testing.T) {
+		_, err := dataplane.PoolCount()
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+	})
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
 // Test_Dataplane_Close_LeakedMbufFailsTest verifies that an mbuf the
 // dataplane still holds at quit fails the test.
 func Test_Dataplane_Close_LeakedMbufFailsTest(t *testing.T) {
-	var outstanding uint64
+	var outstanding, poolCount uint64
 	test := record(t, func(t testing.TB) {
 		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultLeak})
 		result, err := dataplane.Round(0, 0)
 		require.NoError(t, err)
 		outstanding = result.OutstandingMbufs
+		poolCount, err = dataplane.PoolCount()
+		require.NoError(t, err)
 	})
 
 	require.Equal(t, uint64(1), outstanding)
+	require.Equal(t, uint64(1), poolCount)
 	failure := test.HelperFailure(t)
 	require.ErrorIs(t, failure, nativetest.ErrRefused)
 	require.Equal(t, 1, failure.State.ExitCode())
@@ -1012,6 +1127,44 @@ func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
 			require.Equal(t, 1, failure.State.ExitCode())
 		})
 	}
+}
+
+// Test_Helper_RefusesIncompatibleClient verifies that a client with a missing
+// or outdated version receives a refusal before the helper needs its storage.
+func Test_Helper_RefusesIncompatibleClient(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options any
+	}{
+		{"missing version", struct{ Workers int }{Workers: 1}},
+		{"previous version", helperproto.Options{Version: helperproto.Version - 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request bytes.Buffer
+			require.NoError(t, gob.NewEncoder(&request).Encode(tc.options))
+			command := exec.CommandContext(t.Context(), builtHelper(t))
+			command.Stdin = &request
+			output, err := command.Output()
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			require.Equal(t, 1, exit.ExitCode())
+			var reply helperproto.Reply
+			require.NoError(t, gob.NewDecoder(bytes.NewReader(output)).Decode(&reply))
+			require.Contains(t, reply.Err, "client protocol version")
+		})
+	}
+}
+
+// Test_StartDataplane_OldProtocol verifies that the incompatible helper has
+// already exited when the caller receives the version error.
+func Test_StartDataplane_OldProtocol(t *testing.T) {
+	dataplane, err := nativetest.StartDataplane(t, nativetest.Config{Fault: helperproto.FaultOldVersion})
+	require.Nil(t, dataplane)
+	require.ErrorContains(t, err, "protocol version")
+	var failure *nativetest.HelperError
+	require.ErrorAs(t, err, &failure)
+	require.NotNil(t, failure.State)
+	require.Equal(t, syscall.SIGKILL, signalOf(failure.State))
 }
 
 // Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is

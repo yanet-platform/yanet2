@@ -10,9 +10,9 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -102,7 +102,7 @@ func runRouteForwardBench(b *testing.B, shape routeForwardShape, mode routeForwa
 	wirePipeline(b, h, agent, "port0", "bench")
 
 	packets := buildRouteForwardPackets(b)
-	h.Bench(b, packets, dataplaneut.WithPayloadReset())
+	h.Bench(b, packets, nativetest.BenchConfig{ResetPayload: true})
 }
 
 // buildRouteForwardFIB assembles the FIB entries for a bench shape.

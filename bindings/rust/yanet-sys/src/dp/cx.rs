@@ -268,6 +268,9 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
 /// A counter handle bound to the worker's call: reads the worker's values of
 /// the counter and adds to them, and takes from a [`Gauge`].
 ///
+/// Host tests and benchmarks bind one to cells of their own with
+/// [`Self::new`].
+///
 /// Neither `Send` nor `Sync`: the values are this worker's.
 ///
 /// A bound handle is not sent to another thread:
@@ -394,8 +397,8 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
 /// requires::<BoundCounter<'static, [[Traffic; 3]; 0]>>();
 /// ```
 ///
-/// The view's lifetime, the split's borrow of the call context, is invariant
-/// and cannot be shortened:
+/// The view's lifetime, the split's borrow of the call context or the borrow
+/// of the caller's cells, is invariant and cannot be shortened:
 ///
 /// ```compile_fail
 /// # use yanet_sys::dp::BoundCounter;
@@ -417,8 +420,8 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
 /// ```
 pub struct BoundCounter<'id, T: CounterLayout = u64> {
     cells: &'id T::Storage,
-    // Invariant lifetime of the split's borrow of the call context, which the
-    // view does not outlive.
+    // Invariant lifetime of the split's borrow of the call context, or of the
+    // caller's cells, which the view does not outlive.
     _brand: PhantomData<fn(&'id ()) -> &'id ()>,
     // Neither Send nor Sync on purpose, independent of the pointer fields.
     _local: PhantomData<*mut ()>,
@@ -439,7 +442,41 @@ impl<T: CounterLayout> Copy for BoundCounter<'_, T> {}
 impl<T: CounterLayout> UnwindSafe for BoundCounter<'_, T> {}
 impl<T: CounterLayout> RefUnwindSafe for BoundCounter<'_, T> {}
 
-impl<T: CounterLayout> BoundCounter<'_, T> {
+impl<'id, T: CounterLayout> BoundCounter<'id, T> {
+    /// A view bound to the caller's cells, as a call binds one to its worker's
+    /// values, for host tests and benchmarks.
+    ///
+    /// The cells follow the layout: one for a count or a gauge, the packets
+    /// then the bytes of a traffic count, and an array of the value's cells
+    /// for `[T; N]`.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use core::cell::Cell;
+    ///
+    /// use yanet_sys::dp::{BoundCounter, Gauge, Traffic};
+    ///
+    /// let level = Cell::new(0);
+    /// let held = BoundCounter::<Gauge>::new(&level);
+    /// held.add(2);
+    /// held.sub(1);
+    /// assert_eq!(1, level.get());
+    ///
+    /// let cells = [[Cell::new(0), Cell::new(0)], [Cell::new(0), Cell::new(0)]];
+    /// let sizes = BoundCounter::<[Traffic; 2]>::new(&cells);
+    /// sizes.at::<1>().add(Traffic::packet(64));
+    /// assert_eq!([Traffic::default(), Traffic::packet(64)], sizes.get());
+    /// ```
+    #[inline(always)]
+    pub fn new(cells: &'id T::Storage) -> Self {
+        Self {
+            cells,
+            _brand: PhantomData,
+            _local: PhantomData,
+            _layout: PhantomData,
+        }
+    }
+
     /// Adds the value to the worker's copy of the counter.
     ///
     /// A plain add, as the `+=` of a C module: only this worker writes its
@@ -545,12 +582,7 @@ where
     #[inline(always)]
     pub fn at<const I: usize>(&self) -> BoundCounter<'id, T> {
         const { assert!(I < N, "an index past the counter's values") };
-        BoundCounter {
-            cells: &self.cells[I],
-            _brand: PhantomData,
-            _local: PhantomData,
-            _layout: PhantomData,
-        }
+        BoundCounter::new(&self.cells[I])
     }
 }
 
@@ -1519,23 +1551,12 @@ mod tests {
     use core::{
         assert_matches,
         cell::Cell,
-        marker::PhantomData,
         panic::{RefUnwindSafe, UnwindSafe},
         ptr::NonNull,
     };
 
     use super::{BoundCounter, BoundTaggedCounters, CounterRef, TaggedCountersRef, counter_cells};
     use crate::dp::{CounterLayout, Gauge, Traffic};
-
-    /// A worker-local view over owner-local test cells.
-    fn bound<T: CounterLayout>(cells: &T::Storage) -> BoundCounter<'_, T> {
-        BoundCounter {
-            cells,
-            _brand: PhantomData,
-            _local: PhantomData,
-            _layout: PhantomData,
-        }
-    }
 
     /// Pins the positive traits and pointer niches independently of cell Copy.
     fn assert_traits<T: CounterLayout>() {
@@ -1573,7 +1594,7 @@ mod tests {
     #[test]
     fn test_bound_counter_copied_gauge_wrap_and_unwind_captures() {
         let cells = Cell::new(0);
-        let gauge = bound::<Gauge>(&cells);
+        let gauge = BoundCounter::<Gauge>::new(&cells);
         let copy = gauge;
         copy.sub(1);
         assert_eq!(u64::MAX, gauge.get());
@@ -1595,7 +1616,7 @@ mod tests {
     #[test]
     fn test_bound_counter_nested_copied_views_overlap() {
         let cells = core::array::from_fn(|_| core::array::from_fn(|_| [Cell::new(0), Cell::new(0)]));
-        let pairs = bound::<[[Traffic; 2]; 3]>(&cells);
+        let pairs = BoundCounter::<[[Traffic; 2]; 3]>::new(&cells);
         let copy = pairs;
         pairs.at::<2>().at::<1>().add(Traffic::packet(7));
         copy.at::<2>()
@@ -1612,7 +1633,7 @@ mod tests {
         // SAFETY: the flat buffer holds eight initialized, aligned words,
         // local and live for the nested view, with only compatible cell access.
         let cells = unsafe { counter_cells::<[[Traffic; 2]; 2]>(slot) };
-        let pairs = bound::<[[Traffic; 2]; 2]>(cells);
+        let pairs = BoundCounter::<[[Traffic; 2]; 2]>::new(cells);
         assert_eq!(
             [
                 [Traffic { packets: 11, bytes: 12 }, Traffic { packets: 21, bytes: 22 }],
@@ -1633,7 +1654,7 @@ mod tests {
         let slot = cell.as_ptr();
         // SAFETY: the initialized cell is aligned and local for both views.
         let first = unsafe { counter_cells::<Gauge>(slot) };
-        let view = bound::<Gauge>(first);
+        let view = BoundCounter::<Gauge>::new(first);
         // SAFETY: the same live storage permits shared cells and raw word
         // accesses, without ordinary shared or exclusive references.
         let second = unsafe { counter_cells::<Gauge>(slot) };
@@ -1658,23 +1679,23 @@ mod tests {
         let slot = NonNull::<u64>::dangling().as_ptr();
         // SAFETY: a zero-sized layout needs no storage, only word alignment.
         let scalar = unsafe { counter_cells::<[u64; 0]>(slot) };
-        bound::<[u64; 0]>(scalar).add([]);
+        BoundCounter::<[u64; 0]>::new(scalar).add([]);
         // SAFETY: the same aligned dangling pointer suffices for empty traffic.
         let traffic = unsafe { counter_cells::<[Traffic; 0]>(slot) };
         assert_eq!(
             [Traffic { packets: 0, bytes: 0 }; 0],
-            bound::<[Traffic; 0]>(traffic).get()
+            BoundCounter::<[Traffic; 0]>::new(traffic).get()
         );
         // SAFETY: every row is empty, so there are no words to access.
         let nested = unsafe { counter_cells::<[[Gauge; 0]; 3]>(slot) };
-        let nested = bound::<[[Gauge; 0]; 3]>(nested);
+        let nested = BoundCounter::<[[Gauge; 0]; 3]>::new(nested);
         nested.at::<2>().add([]);
         assert_eq!([[0u64; 0]; 3], nested.get());
         // SAFETY: an empty outer array has no storage either.
         let outer = unsafe { counter_cells::<[[Traffic; 3]; 0]>(slot) };
         assert_eq!(
             [[Traffic { packets: 0, bytes: 0 }; 3]; 0],
-            bound::<[[Traffic; 3]; 0]>(outer).get()
+            BoundCounter::<[[Traffic; 3]; 0]>::new(outer).get()
         );
     }
 }

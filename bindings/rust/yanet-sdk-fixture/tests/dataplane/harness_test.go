@@ -3,6 +3,7 @@
 package dataplane_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,33 +11,29 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
 // startHarness starts a harness that loads the requested modules from the
 // plugins of the directory, and frees it when the test ends.
-func startHarness(t *testing.T, pluginDir string, modules ...string) (*dataplaneut.Harness, error) {
+func startHarness(t *testing.T, pluginDir string, modules ...string) (*nativetest.Dataplane, error) {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:    uint64(16 * datasize.MB),
-		DPMemory:    uint64(4 * datasize.MB),
-		WorkerCount: 1,
-		Modules:     modules,
-		PluginDir:   pluginDir,
+	return nativetest.StartDataplane(t, nativetest.Config{
+		CPMemory:  uint64(16 * datasize.MB),
+		DPMemory:  uint64(4 * datasize.MB),
+		Workers:   1,
+		Modules:   modules,
+		PluginDir: pluginDir,
 	})
-	if err == nil {
-		t.Cleanup(harness.Free)
-	}
-	return harness, err
 }
 
 // moduleNames returns the names of the modules the harness has registered.
-func moduleNames(t *testing.T, harness *dataplaneut.Harness) []string {
+func moduleNames(t *testing.T, harness *nativetest.Dataplane) []string {
 	t.Helper()
 
-	modules := harness.NativeInstance(t).DataplaneModules()
+	modules := harness.Instance().DataplaneModules()
 	names := make([]string, 0, len(modules))
 	for _, module := range modules {
 		names = append(names, module.Name)
@@ -48,8 +45,8 @@ func moduleNames(t *testing.T, harness *dataplaneut.Harness) []string {
 // harness is asked for is loaded from the plugin of the directory and
 // registered.
 func Test_PluginDir_RequestedModule_IsRegistered(t *testing.T) {
-	harness, err := startHarness(t, dataplane.PluginDir, "fixture")
-	require.NoError(t, err)
+	harness, err := startHarness(t, sdkfixture.PluginDir, "fixture")
+	require.NoError(t, err, "load fixture plugins:\n%s", sdkfixture.PluginHashes)
 
 	require.Contains(t, moduleNames(t, harness), "fixture")
 }
@@ -57,7 +54,7 @@ func Test_PluginDir_RequestedModule_IsRegistered(t *testing.T) {
 // Test_PluginDir_UnrequestedModule_IsNotRegistered verifies that a plugin in
 // the directory is not loaded when its module is not asked for.
 func Test_PluginDir_UnrequestedModule_IsNotRegistered(t *testing.T) {
-	harness, err := startHarness(t, dataplane.PluginDir)
+	harness, err := startHarness(t, sdkfixture.PluginDir)
 	require.NoError(t, err)
 
 	require.NotContains(t, moduleNames(t, harness), "fixture")
@@ -69,20 +66,24 @@ func Test_PluginDir_UnrequestedModule_IsNotRegistered(t *testing.T) {
 func Test_PluginDir_RequestedModuleWithoutPlugin_RefusesToStart(t *testing.T) {
 	_, err := startHarness(t, t.TempDir(), "fixture")
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	failure, ok := errors.AsType[*nativetest.HelperError](err)
+	require.True(t, ok)
+	require.Equal(t, 1, failure.State.ExitCode())
+	require.Contains(t, failure.Stderr, "fixture")
 }
 
 // onlyJoinedPlugin returns an adjust that starts a bed's harness from a
 // directory holding, as the stash module's plugin, the fixture plugin that
 // exports the stash module with the state object type, and asks it for that
 // module alone.
-func onlyJoinedPlugin(t *testing.T) func(*dataplaneut.Config) {
+func onlyJoinedPlugin(t *testing.T) func(*nativetest.Config) {
 	t.Helper()
 
 	dir := t.TempDir()
-	joined := filepath.Join(dataplane.PluginDir, "libstash_state_plugin.so")
+	joined := filepath.Join(sdkfixture.PluginDir, "libstash_state_plugin.so")
 	require.NoError(t, os.Symlink(joined, filepath.Join(dir, "libstash_dp.so")))
-	return func(config *dataplaneut.Config) {
+	return func(config *nativetest.Config) {
 		config.PluginDir = dir
 		config.Modules = []string{"stash"}
 	}
