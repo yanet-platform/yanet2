@@ -77,7 +77,11 @@ func run() int {
 		return 1
 	}
 	m.decoder, m.encoder = decoder, encoder
-	if err := encoder.Encode(&helperproto.Reply{Version: helperproto.Version, BuildOptimized: dataplaneut.BuildOptimized()}); err != nil {
+	reply := helperproto.Reply{Version: helperproto.Version, BuildOptimized: dataplaneut.BuildOptimized()}
+	if options.Fault == helperproto.FaultOldVersion {
+		reply.Version--
+	}
+	if err := encoder.Encode(&reply); err != nil {
 		report("reply: %v", err)
 		if err := m.close(); err != nil {
 			report("%v", err)

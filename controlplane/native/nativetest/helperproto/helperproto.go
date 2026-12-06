@@ -258,13 +258,14 @@ type PrepareCall struct {
 // Fault is a failure the client's own tests make the helper show on
 // purpose.
 //
-// The exit status strikes at quit and the read past the generation at the
-// first delivery; every other fault strikes at the first request but quit.
+// Most faults strike at the first request after startup other than quit.
 type Fault string
 
 const (
 	// FaultNone runs the helper without a fault.
 	FaultNone Fault = ""
+	// FaultOldVersion advertises the previous protocol in the startup reply.
+	FaultOldVersion Fault = "old-version"
 	// FaultCrash panics.
 	FaultCrash Fault = "crash"
 	// FaultLinger exits nonzero, leaving a process it started holding its

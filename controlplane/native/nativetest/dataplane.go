@@ -309,12 +309,6 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dataplane storage: %w", err)
 	}
-	// The helper and the mapping hold the storage from here on.
-	defer func() {
-		if err := file.Close(); err != nil {
-			t.Errorf("close the dataplane storage: %v", err)
-		}
-	}()
 	if kept != "" {
 		t.Logf("dataplane storage kept in %s", kept)
 	}
@@ -322,10 +316,10 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	m := &Dataplane{timeout: config.ReplyTimeout, benchTimeout: benchTimeout, exited: make(chan struct{})}
 	m.atCleanup = func(clean func(testing.TB)) { t.Cleanup(func() { clean(t) }) }
 	if err := m.start(path, file); err != nil {
-		return nil, fmt.Errorf("start the dataplane helper %s: %w", path, err)
+		return nil, fmt.Errorf("start the dataplane helper %s: %w", path, errors.Join(err, file.Close()))
 	}
 
-	reply, err := m.exchange("start", helperproto.Options{
+	err = m.initialize(file, helperproto.Options{
 		Workers:            config.Workers,
 		ReclaimLostPackets: config.ReclaimLostPackets,
 		PacketRecircLimit:  config.PacketRecircLimit,
@@ -339,36 +333,43 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		Assignments:        config.Assignments,
 		Fault:              config.Fault,
 	})
+	if err = errors.Join(err, file.Close()); err != nil {
+		failure := m.ended(errors.Join(err, m.stop()))
+		return nil, errors.Join(failure, m.unmap())
+	}
+	t.Cleanup(func() { m.close(t) })
+	return m, nil
+}
+
+func (m *Dataplane) initialize(file *os.File, options helperproto.Options) error {
+	reply, err := m.exchange("start", options)
 	if err != nil {
 		// A helper that refused to start exits; its end and its log
 		// tell why.
-		failure := m.ended(errors.Join(err, m.waitExit()))
-		m.unmap(t)
-		return nil, failure
+		return errors.Join(err, m.waitExit())
 	}
-	t.Cleanup(func() { m.close(t) })
 	if reply.Version != helperproto.Version {
-		return nil, fmt.Errorf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
+		return fmt.Errorf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
 	}
 	m.buildOptimized = reply.BuildOptimized
-	memory, err := unix.Mmap(int(file.Fd()), 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	memory, err := unix.Mmap(int(file.Fd()), 0, int(options.DPMemory+options.CPMemory), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
-		return nil, fmt.Errorf("map the dataplane storage: %w", err)
+		return fmt.Errorf("map the dataplane storage: %w", err)
 	}
 	m.memory = memory
 	storage, err := zone.FromMemory(memory)
 	if err != nil {
-		return nil, fmt.Errorf("read the dataplane storage: %w", err)
+		return fmt.Errorf("read the dataplane storage: %w", err)
 	}
 	m.storage = storage
 	m.counterReader = NewCounterReader(m.Instance())
-	m.cpStart = config.DPMemory
+	m.cpStart = options.DPMemory
 	// A fresh mapping holds every block addressable; the free ones are
 	// marked before this process takes any.
 	if err := markFreeBlocks(storage.Instances[0].Cp, memory); err != nil {
-		return nil, fmt.Errorf("mark the dataplane storage: %w", err)
+		return fmt.Errorf("mark the dataplane storage: %w", err)
 	}
-	return m, nil
+	return nil
 }
 
 // helperPath returns the helper the environment names or, without one, the
@@ -495,7 +496,7 @@ func (m *Dataplane) start(path string, storage *os.File) error {
 	err = errors.Join(err, requestsEnd.Close(), repliesEnd.Close())
 	if err != nil {
 		if command.Process != nil {
-			err = errors.Join(err, command.Process.Kill())
+			err = errors.Join(err, command.Process.Kill(), command.Wait())
 		}
 		return errors.Join(err, requests.Close(), replies.Close())
 	}
@@ -771,14 +772,13 @@ func (m *Dataplane) exchangeLocked(name string, message any, timeout time.Durati
 // roundTrip writes a message and reads its reply within the reply
 // timeout.
 func (m *Dataplane) roundTrip(message any, timeout time.Duration) (*helperproto.Reply, error) {
-	start := time.Now()
-	if err := m.requests.SetWriteDeadline(start.Add(m.timeout)); err != nil {
+	if err := m.requests.SetWriteDeadline(time.Now().Add(m.timeout)); err != nil {
 		return nil, err
 	}
 	if err := m.encoder.Encode(message); err != nil {
 		return nil, err
 	}
-	if err := m.replies.SetReadDeadline(start.Add(timeout)); err != nil {
+	if err := m.replies.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
 	reply := &helperproto.Reply{}
@@ -902,7 +902,11 @@ func (m *Dataplane) close(t testing.TB) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer m.unmap(t)
+	defer func() {
+		if err := m.unmap(); err != nil {
+			t.Errorf("close the dataplane: %v", err)
+		}
+	}()
 	failure := m.failure.Load()
 	if failure == nil {
 		if err := m.quit(); err != nil {
@@ -996,7 +1000,7 @@ func (m *Dataplane) killed() bool {
 }
 
 // unmap closes this process's ends of the pipes and unmaps the storage.
-func (m *Dataplane) unmap(t testing.TB) {
+func (m *Dataplane) unmap() error {
 	err := errors.Join(m.requests.Close(), m.replies.Close())
 	if m.storage != nil {
 		err = errors.Join(err, m.storage.Close())
@@ -1008,7 +1012,5 @@ func (m *Dataplane) unmap(t testing.TB) {
 		err = errors.Join(err, unix.Munmap(m.memory))
 		m.memory = nil
 	}
-	if err != nil {
-		t.Errorf("close the dataplane: %v", err)
-	}
+	return err
 }

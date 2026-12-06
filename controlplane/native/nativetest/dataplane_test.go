@@ -1052,6 +1052,18 @@ func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
 	}
 }
 
+// Test_StartDataplane_OldProtocol verifies that the incompatible helper has
+// already exited when the caller receives the version error.
+func Test_StartDataplane_OldProtocol(t *testing.T) {
+	dataplane, err := nativetest.StartDataplane(t, nativetest.Config{Fault: helperproto.FaultOldVersion})
+	require.Nil(t, dataplane)
+	require.ErrorContains(t, err, "protocol version")
+	var failure *nativetest.HelperError
+	require.ErrorAs(t, err, &failure)
+	require.NotNil(t, failure.State)
+	require.Equal(t, syscall.SIGKILL, signalOf(failure.State))
+}
+
 // Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is
 // not built fails the test naming the build target.
 func Test_NewDataplane_MissingHelperFailsTest(t *testing.T) {
