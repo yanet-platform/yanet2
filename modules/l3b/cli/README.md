@@ -2,8 +2,10 @@
 
 `create-service`, `update-service` and `update-module-config` retain their
 current YAML documents and `--file` option. This is not a migration to a new
-protobuf API or ProtoJSON format. Existing field names, default values, wire
-requests and native network parsing remain unchanged.
+protobuf API or ProtoJSON format. Existing field names and native network
+parsing remain unchanged. Default values and wire requests keep their shape;
+the meaning of the numbers in `session_timeouts` changes to milliseconds, see
+below.
 
 Unknown fields at L3B-owned nesting levels are ignored by default, including
 null values and entire unknown subtrees. Warnings on stderr identify their
