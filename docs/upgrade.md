@@ -12,6 +12,31 @@ DENY rules to keep blocking that traffic.
 Republish affected ACL configurations after updating the control plane
 and dataplane.
 
+## Scoped neighbours
+
+Upgrade the route receiver, neighbour publishers and clients together before
+introducing duplicate-IP egress topology. Neighbours are keyed by canonical
+bare IP and exact logical device; priority applies within each pair. Do not edit
+duplicate-IP rows with the current UI. CLI removal remains source-local IP-wide;
+use the neighbour API for exact device-qualified removal.
+
+Configure `discovery_sources: {route0: neighbour-sidecar}` on the receiver when
+BIRD's RIB uses an external publisher. BIRD and its selected publisher must share
+a network namespace and consistent logical device names. An enabled local monitor
+is the default discovery source. Linux ifindex is publisher-local metadata.
+
+Publishers send raw index-to-device bindings in `SwapNeighbours.links`, including
+links without usable neighbour MACs. Static MAC overrides do not replace these
+bindings. Explicit missing scope and ambiguous unscoped IPs remain unresolved
+before gateway filtering; normal refreshes can resolve already retained routes.
+Static routes remain unscoped and require a unique next-hop IP.
+
+`RemoveNeighbours.device` selects exact removal; empty retains IP-wide bulk
+deletion in the named table. Mixed-version duplicate-IP deployments are not
+supported. Remove duplicate topology before rolling back. Existing last-valid
+forwarding and readiness policies are unchanged; verify forwarding separately
+from an acknowledged neighbour update.
+
 ## File identities and permissions can refresh without a restart
 
 File policies accept independent, opt-in polling intervals:

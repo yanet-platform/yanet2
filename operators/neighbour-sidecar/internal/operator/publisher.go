@@ -92,10 +92,11 @@ func NewPublisher(cfg *Config, tracker *readiness.Tracker, options ...PublisherO
 // the whole snapshot also recovers from a lost response or receiver restart.
 // The first acknowledged publication makes the sidecar ready, and later
 // failures leave it so.
-func (m *Publisher) Apply(ctx context.Context, snapshot neigh.NexthopCacheView) error {
+func (m *Publisher) Apply(ctx context.Context, snapshot *operatorpb.SwapNeighboursRequest) error {
 	request := &operatorpb.SwapNeighboursRequest{
 		Table:   m.tableName,
-		Entries: neighbourEntriesToProto(snapshot),
+		Entries: snapshot.GetEntries(),
+		Links:   snapshot.GetLinks(),
 	}
 	var failures error
 	for _, target := range m.targets {
@@ -135,6 +136,7 @@ func neighbourEntriesToProto(snapshot neigh.NexthopCacheView) []*operatorpb.Neig
 				UpdatedAt:    entry.UpdatedAt.Unix(),
 				Priority:     entry.Priority,
 				Device:       entry.HardwareRoute.Device,
+				Ifindex:      int32(entry.Ifindex),
 			},
 		)
 	}
