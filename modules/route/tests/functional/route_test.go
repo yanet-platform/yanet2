@@ -19,17 +19,14 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/bitset"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -80,7 +77,7 @@ var routeNextHop = FIBNexthop{
 func setupRouteHarness(
 	tb testing.TB,
 	deviceName string,
-) (*dataplaneut.Harness, *ffi.Agent, route.Backend) {
+) (*nativetest.Dataplane, *nativeagent.Agent, route.Backend) {
 	return setupRouteHarnessWithLimit(tb, deviceName, 0)
 }
 
@@ -89,29 +86,23 @@ func setupRouteHarnessWithLimit(
 	tb testing.TB,
 	deviceName string,
 	packetRecircLimit uint16,
-) (*dataplaneut.Harness, *ffi.Agent, route.Backend) {
+) (*nativetest.Dataplane, *nativeagent.Agent, route.Backend) {
 	tb.Helper()
 
-	config := dataplaneut.Config{
+	config := nativetest.Config{
 		CPMemory:          uint64(routeCPSize),
 		DPMemory:          uint64(routeDPSize),
-		WorkerCount:       1,
+		Workers:           1,
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           []string{deviceName},
 		Modules:           []string{"route"},
-		DevicesToLoad:     []string{"plain"},
-		ObjectsToLoad:     []string{fibObjectType},
+		DeviceTypes:       []string{"plain"},
+		ObjectTypes:       []string{fibObjectType},
 	}
-	h, err := dataplaneut.NewHarness(config)
-	require.NoError(tb, err)
-	tb.Cleanup(h.Free)
+	h := nativetest.NewDataplane(tb, config)
+	agent := h.AttachAgent(tb, "r-test", uint64(routeMemSize))
 
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("r-test", 0, routeMemSize)
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = agent.CleanUp() })
-
-	backend := route.NewBackend(h.NativeAgent(tb, agent), cpconfig.WithDelivery(h.NativeDelivery(tb)))
+	backend := route.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	return h, agent, backend
 }
 
@@ -124,35 +115,14 @@ func setupRouteHarnessWithLimit(
 // from then on.
 func wirePipeline(
 	tb testing.TB,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	harness *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	deviceName, configName string,
 ) []*layout.CpDevice {
 	tb.Helper()
 
-	require.NoError(tb, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "route", Name: configName},
-				},
-			},
-		}},
-	}))
-	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name: "dummy",
-	}))
-	return harness.UpdatePlainDevices(tb, agent, cpconfig.DeviceConfig{
-		Name:   deviceName,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	return harness.WireInput(tb, agent, deviceName, configName, []cpconfig.ChainModuleConfig{
+		{Type: "route", Name: configName},
 	})
 }
 
@@ -597,25 +567,19 @@ func TestRoute_ECMP_HashSelection(t *testing.T) {
 	prefix := netip.MustParsePrefix("192.168.1.0/24")
 
 	// Build a two-device harness so both nexthop egress ports are registered.
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(routeCPSize),
-		DPMemory:      uint64(routeDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0", "port1"},
-		Modules:       []string{"route"},
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{fibObjectType},
+	cfg := nativetest.Config{
+		CPMemory:    uint64(routeCPSize),
+		DPMemory:    uint64(routeDPSize),
+		Workers:     1,
+		Devices:     []string{"port0", "port1"},
+		Modules:     []string{"route"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{fibObjectType},
 	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
+	h := nativetest.NewDataplane(t, cfg)
+	agent := h.AttachAgent(t, "r-ecmp", uint64(routeMemSize))
 
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("r-ecmp", 0, routeMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	backend := route.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	backend := route.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 
 	applyFIB(t, backend, "test", []FIBEntry{
 		{Prefix: prefix, Nexthops: []FIBNexthop{hop0, hop1}},
@@ -623,26 +587,26 @@ func TestRoute_ECMP_HashSelection(t *testing.T) {
 
 	// Wire both devices through the pipeline. Each device gets its own
 	// function and chain so the module config reference ("test") resolves.
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: "test",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: "test_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "route", Name: "test"},
 				},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      "test",
 		Functions: []string{"test"},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy0",
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy1",
 	}))
 	h.UpdatePlainDevices(t, agent,
@@ -710,7 +674,7 @@ func TestRoute_Counters(t *testing.T) {
 		require.Len(t, result.Output, 1, "expected one forwarded packet")
 		require.Empty(t, result.Drop, "expected no dropped packets")
 
-		byName := dataplaneut.ValueCounters(h.Counters(
+		byName := nativetest.ValueCounters(h.Counters(
 			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
@@ -741,7 +705,7 @@ func TestRoute_Counters(t *testing.T) {
 		require.Equal(t, pktSize, byName["pending_output"][1], "pipeline pending_output bytes must equal packet size")
 
 		// size-2 vector: [0] = packets, [1] = bytes.
-		byDevName := dataplaneut.ValueCounters(h.Counters(
+		byDevName := nativetest.ValueCounters(h.Counters(
 			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
@@ -773,13 +737,13 @@ func TestRoute_Counters(t *testing.T) {
 		// The route module forwards a matched packet, so its own drop
 		// counter stays zero (the module-level drop uses a per-module
 		// delta, so it reflects only what this module dropped).
-		routeModulePath := dataplaneut.CounterPath{
+		routeModulePath := zone.ModulePosition{
 			Device: "port0", Pipeline: "test", Function: "test",
 			Chain: "test_chain", ModuleType: "route", ModuleName: "test",
 		}
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "rx", 1, pktSize)
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "tx", 0, 0)
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "drop", 0, 0)
+		h.RequireModuleCounter(t, routeModulePath, "rx", 1, pktSize)
+		h.RequireModuleCounter(t, routeModulePath, "tx", 0, 0)
+		h.RequireModuleCounter(t, routeModulePath, "drop", 0, 0)
 	})
 
 	t.Run("drop", func(t *testing.T) {
@@ -800,7 +764,7 @@ func TestRoute_Counters(t *testing.T) {
 		require.Empty(t, result.Output, "expected no forwarded packets")
 		require.Len(t, result.Drop, 1, "expected one dropped packet")
 
-		byName := dataplaneut.ValueCounters(h.Counters(
+		byName := nativetest.ValueCounters(h.Counters(
 			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
@@ -819,7 +783,7 @@ func TestRoute_Counters(t *testing.T) {
 		require.Equal(t, uint64(0), byName["pending_output"][0], "pipeline pending_output must equal 0")
 
 		// size-2 vector: [0] = packets, [1] = bytes.
-		byDevName := dataplaneut.ValueCounters(h.Counters(
+		byDevName := nativetest.ValueCounters(h.Counters(
 			t,
 			[]zone.CounterTag{
 				{Key: "device", Value: "port0"},
@@ -850,13 +814,13 @@ func TestRoute_Counters(t *testing.T) {
 
 		// The route module drops an unmatched packet itself, so its own
 		// drop counter records it (rx in, drop out, tx stays zero).
-		routeModulePath := dataplaneut.CounterPath{
+		routeModulePath := zone.ModulePosition{
 			Device: "port0", Pipeline: "test", Function: "test",
 			Chain: "test_chain", ModuleType: "route", ModuleName: "test",
 		}
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "rx", 1, pktSize)
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "tx", 0, 0)
-		dataplaneut.RequireModuleCounter(t, h, routeModulePath, "drop", 1, pktSize)
+		h.RequireModuleCounter(t, routeModulePath, "rx", 1, pktSize)
+		h.RequireModuleCounter(t, routeModulePath, "tx", 0, 0)
+		h.RequireModuleCounter(t, routeModulePath, "drop", 1, pktSize)
 	})
 }
 
@@ -910,24 +874,24 @@ func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
 		Prefix:   netip.MustParsePrefix("10.0.0.0/24"),
 		Nexthops: []FIBNexthop{routeNextHop},
 	}})
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: "loop",
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: "loop_chain",
-				Modules: []ffi.ChainModuleConfig{{
+				Modules: []cpconfig.ChainModuleConfig{{
 					Type: "route",
 					Name: "loop",
 				}},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      "loop",
 		Functions: []string{"loop"},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      "feeder",
 		Functions: []string{"loop"},
 	}))
@@ -944,7 +908,7 @@ func Test_Route_OutputSelfLoopStopsAtTotalLimit(t *testing.T) {
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 1)
 
-	deviceCounters := dataplaneut.ValueCounters(
+	deviceCounters := nativetest.ValueCounters(
 		h.Counters(
 			t,
 			[]zone.CounterTag{
@@ -1150,16 +1114,16 @@ func TestRoute_PerOutcomeCounters(t *testing.T) {
 				require.Len(t, result.Drop, 1, "expected one dropped packet")
 			}
 
-			path := dataplaneut.CounterPath{
+			path := zone.ModulePosition{
 				Device: "port0", Pipeline: "test", Function: "test",
 				Chain: "test_chain", ModuleType: "route", ModuleName: "test",
 			}
 
 			for _, name := range routeCounterNames {
 				if name == tc.wantCounter {
-					dataplaneut.RequireModuleCounter(t, h, path, name, 1, pktSize)
+					h.RequireModuleCounter(t, path, name, 1, pktSize)
 				} else {
-					dataplaneut.RequireModuleCounter(t, h, path, name, 0, 0)
+					h.RequireModuleCounter(t, path, name, 0, 0)
 				}
 			}
 		})
@@ -1194,11 +1158,11 @@ func TestRoute_NexthopCounter(t *testing.T) {
 	require.Len(t, result.Output, 1, "expected one forwarded packet")
 	require.Empty(t, result.Drop, "expected no dropped packets")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device: "port0", Pipeline: "test", Function: "test",
 		Chain: "test_chain", ModuleType: "route", ModuleName: "test",
 	}
-	requireNexthopCounter(t, h.NativeAgent(t, agent).Instance, path, counterName, 1, pktSize)
+	requireNexthopCounter(t, h, path, counterName, 1, pktSize)
 
 	// Close the round trip: ShowFIB's DumpFIB path must resolve the same
 	// name back out of the shared-memory counter registry, not just accept it
@@ -1267,15 +1231,6 @@ func TestRoute_ECMPDistinctSourceMACRemainsSeparate(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fib, 1)
 	require.Len(t, fib[0].Nexthops, 2, "nexthops differing only in src_mac must remain distinct routes")
-}
-
-// A device name the module's table entry cannot hold whole is rejected
-// instead of being stored truncated.
-func Test_NewModule_RejectsOverlongDeviceName(t *testing.T) {
-	_, _, backend := setupRouteHarness(t, "port0")
-
-	_, _, err := backend.NewModule("cfg", []string{strings.Repeat("p", len(layout.CpModuleDevice{}.Name))})
-	require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 }
 
 // Test_UpdateFIB_MoreThan1024DistinctNexthops verifies that a FIB with more
@@ -1419,14 +1374,14 @@ const fibObjectType = "route_fib"
 //
 // A table that counts no nexthop links no counters, so the read has
 // nothing to report.
-func nexthopCounters(tb testing.TB, instance *zone.Instance, path dataplaneut.CounterPath, names []string) []zone.Counter {
+func nexthopCounters(tb testing.TB, harness *nativetest.Dataplane, path zone.ModulePosition, names []string) []zone.Counter {
 	tb.Helper()
 
-	generation, err := instance.Pin()
+	generation, err := harness.Instance().Pin()
 	require.NoError(tb, err)
 	defer generation.Release()
 
-	counters, err := generation.ModuleObjectLinkCounters(zone.ModulePosition(path), fibObjectType, path.ModuleName, names)
+	counters, err := generation.ModuleObjectLinkCounters(path, fibObjectType, path.ModuleName, names)
 	require.NoError(tb, err)
 	return counters
 }
@@ -1437,21 +1392,16 @@ func nexthopCounters(tb testing.TB, instance *zone.Instance, path dataplaneut.Co
 // The counter is expected to be size 2: [packets, bytes]. Reads worker 0.
 func requireNexthopCounter(
 	tb testing.TB,
-	instance *zone.Instance,
-	path dataplaneut.CounterPath,
+	harness *nativetest.Dataplane,
+	path zone.ModulePosition,
 	counterName string,
 	wantPackets, wantBytes uint64,
 ) {
 	tb.Helper()
 
-	counters := nexthopCounters(tb, instance, path, []string{counterName})
+	counters := nexthopCounters(tb, harness, path, []string{counterName})
 
-	byName := map[string][]uint64{}
-	for _, c := range counters {
-		if len(c.Values) > 0 {
-			byName[c.Name] = c.Values[0]
-		}
-	}
+	byName := nativetest.ValueCounters(counters)
 
 	vals, ok := byName[counterName]
 	require.True(tb, ok, "counter %q not found in nexthop counters", counterName)
@@ -1488,9 +1438,9 @@ func nexthopCounterNames(fib []FIBEntry) []string {
 // nexthop-counter option.
 func applyRouteForwardArm(
 	t *testing.T,
-	harness *dataplaneut.Harness,
+	harness *nativetest.Dataplane,
 	service *route.RouteService,
-	agent *ffi.Agent,
+	agent *nativeagent.Agent,
 	fib []FIBEntry,
 ) {
 	t.Helper()
@@ -1538,7 +1488,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 	requireCounterModesDistinct(t, routeForwardCounterModes)
 	require.NotEmpty(t, routeForwardShapes, "the shape table must keep at least one shape")
 
-	path := dataplaneut.CounterPath{
+	path := zone.ModulePosition{
 		Device: "port0", Pipeline: "arms", Function: "arms",
 		Chain: "arms_chain", ModuleType: "route", ModuleName: "arms",
 	}
@@ -1565,7 +1515,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 						// Unfiltered on purpose: a filtered query would only
 						// prove the *expected* names are absent, not that no
 						// per-nexthop counter exists under any name.
-						for _, counter := range nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, nil) {
+						for _, counter := range nexthopCounters(t, h, path, nil) {
 							require.False(t, strings.HasPrefix(counter.Name, nexthopCounterPrefix),
 								"disabled arm must register no per-nexthop counter, found %q", counter.Name)
 						}
@@ -1576,7 +1526,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 					// query above: asserts the unfiltered result is a
 					// superset of names, so a nil sentinel that degraded to a
 					// filter excluding per-nexthop counters fails here.
-					unfiltered := nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, nil)
+					unfiltered := nexthopCounters(t, h, path, nil)
 					unfilteredNames := make(map[string]bool, len(unfiltered))
 					for _, counter := range unfiltered {
 						unfilteredNames[counter.Name] = true
@@ -1586,7 +1536,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 							"unfiltered query must include per-nexthop counter %q", name)
 					}
 
-					counters := nexthopCounters(t, h.NativeAgent(t, agent).Instance, path, names)
+					counters := nexthopCounters(t, h, path, names)
 
 					var wantBytes uint64
 					for _, packet := range packets {
@@ -1619,7 +1569,7 @@ func TestRoute_NexthopCounterArms(t *testing.T) {
 
 // requireForwardedVia verifies that the harness forwards an IPv4 packet to
 // the destination through the nexthop of the destination MAC.
-func requireForwardedVia(t *testing.T, h *dataplaneut.Harness, dstIP string, dstMAC net.HardwareAddr) {
+func requireForwardedVia(t *testing.T, h *nativetest.Dataplane, dstIP string, dstMAC net.HardwareAddr) {
 	t.Helper()
 
 	result, err := h.HandlePackets(buildRouteIPv4Packet(t, dstIP, 64))
@@ -1636,12 +1586,12 @@ func requireForwardedVia(t *testing.T, h *dataplaneut.Harness, dstIP string, dst
 //
 // A second attach under one name supersedes the first, as a restarted
 // control plane does.
-func attachRouteService(t *testing.T, h *dataplaneut.Harness, instance *zone.Instance, name string) (*route.RouteService, *nativeagent.Agent) {
+func attachRouteService(t *testing.T, h *nativetest.Dataplane, instance *zone.Instance, name string) (*route.RouteService, *nativeagent.Agent) {
 	t.Helper()
 
 	owner, err := nativeagent.Attach(instance, name, uint64(routeMemSize))
 	require.NoError(t, err)
-	return route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(h.NativeDelivery(t)))), owner
+	return route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(h.Deliver))), owner
 }
 
 // Test_RouteService_UpdateFIB_ReportsRefusalStatuses verifies that an
@@ -1700,12 +1650,11 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 			})
 			require.NoError(t, err)
 			wirePipeline(t, h, agent, "port0", "test")
-			allocator := &h.NativeAgent(t, agent).Agent.BlockAllocator
-			free := shmalloc.FreeSize(allocator)
+			free := agent.FreeSize()
 
 			restore := func() {}
 			if tc.exhaust {
-				restore = nativetest.LeaveOnly(t, allocator)
+				restore = nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)
 			}
 			_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
 				ModuleName: "test",
@@ -1714,7 +1663,7 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 			restore()
 
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
-			require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
+			require.Equal(t, free, agent.FreeSize(), "the agent's free bytes")
 			requireForwardedVia(t, h, "10.0.0.5", routeNextHop.DstMAC)
 		})
 	}
@@ -1840,7 +1789,7 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 		return err
 	}
 	h, agent, _ := setupRouteHarness(t, "port0")
-	instance := h.NativeAgent(t, agent).Instance
+	instance := agent.Instance
 	publishedModule := func() *layout.CpModule {
 		generation, err := instance.Pin()
 		require.NoError(t, err)

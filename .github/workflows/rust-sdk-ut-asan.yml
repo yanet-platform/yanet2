@@ -10,9 +10,7 @@ name: Rust SDK dataplane tests (ASan)
 # change the tests are built from or link, and a C change that breaks the
 # plugins under ASan fails on main right after its merge. The job writes its
 # ccache and cargo caches from main only, since a cache written on a
-# pull-request ref is readable only from that pull request. The Go build cache
-# has profiles of its own, since the cgo package of the fixtures is not in
-# build.yml's.
+# pull-request ref is readable only from that pull request.
 
 on:
   push:

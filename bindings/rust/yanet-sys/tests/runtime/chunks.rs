@@ -150,6 +150,27 @@ fn test_per_worker_chunks_opened_values_change_in_place_across_calls() {
 }
 
 #[test]
+fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
+    let mut blocks = Vec::new();
+    // SAFETY: as above.
+    let ectx = unsafe {
+        Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
+            blocks = lay_out_chunks(arena, body, CHUNKS, LEN);
+        })
+    };
+
+    let mut claims = Vec::new();
+    ectx.prepared().claims(&mut |first, bytes| claims.push((first, bytes)));
+    assert_eq!(
+        blocks[1]
+            .iter()
+            .map(|&block| (PerWorkerChunks::<u64>::first_element(block), LEN * size_of::<u64>()))
+            .collect::<Vec<_>>(),
+        claims
+    );
+}
+
+#[test]
 fn test_per_worker_chunks_of_a_power_of_two_length_split_by_shift() {
     let mut blocks = Vec::new();
     // SAFETY: as above, with chunks of four values.

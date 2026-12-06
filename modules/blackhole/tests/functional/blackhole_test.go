@@ -12,14 +12,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
 )
@@ -32,62 +32,26 @@ const (
 
 // newBlackholeHarness returns a one-worker harness of the device loading
 // blackhole, with an agent attached and nothing published.
-func newBlackholeHarness(t *testing.T, deviceName string) (*dataplaneut.Harness, *ffi.Agent) {
+func newBlackholeHarness(t *testing.T, deviceName string) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(blackholeCPSize),
-		DPMemory:      uint64(blackholeDPSize),
-		WorkerCount:   1,
-		Devices:       []string{deviceName},
-		Modules:       []string{"blackhole"},
-		DevicesToLoad: []string{"plain"},
-	}
-	h, err := dataplaneut.NewHarness(cfg)
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(blackholeCPSize),
+		DPMemory:    uint64(blackholeDPSize),
+		Workers:     1,
+		Devices:     []string{deviceName},
+		Modules:     []string{"blackhole"},
+		DeviceTypes: []string{"plain"},
+	})
+	owner, err := agent.Attach(harness.Instance(), "bh-test", uint64(blackholeMemSize))
 	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("bh-test", 0, blackholeMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	return h, agent
-}
-
-// setupBlackholeHarness builds the harness, attaches a control-plane agent,
-// and publishes a blackhole module config into shared memory.
-//
-// Returns the harness and the agent. Cleanup is wired via t.Cleanup in
-// LIFO order. Pipeline wiring must follow after calling this function.
-func setupBlackholeHarness(
-	t *testing.T,
-	deviceName string,
-	configName string,
-) (*dataplaneut.Harness, *ffi.Agent) {
-	t.Helper()
-
-	h, agent := newBlackholeHarness(t, deviceName)
-
-	owner := h.NativeAgent(t, agent)
-	module, err := cpconfig.NewBlackhole(owner, configName)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cpconfig.FreeBlackhole(module) })
-
-	require.NoError(t, cpconfig.UpdateModules(
-		owner.Instance,
-		[]*layout.CpModule{module},
-		cpconfig.WithDelivery(h.NativeDelivery(t)),
-	))
-
-	return h, agent
+	return harness, owner
 }
 
 // newBlackholeService returns a blackhole service publishing natively
 // through the agent, delivering each generation to the harness's workers.
-func newBlackholeService(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent) *blackhole.BlackholeService {
-	t.Helper()
-	backend := blackhole.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+func newBlackholeService(harness *nativetest.Dataplane, owner *agent.Agent) *blackhole.BlackholeService {
+	backend := blackhole.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
 	return blackhole.NewBlackholeService(backend)
 }
 
@@ -95,36 +59,44 @@ func newBlackholeService(t *testing.T, h *dataplaneut.Harness, agent *ffi.Agent)
 // topology so packets injected on deviceName pass through the blackhole module.
 func wirePipeline(
 	t *testing.T,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	harness *nativetest.Dataplane,
+	owner *agent.Agent,
 	deviceName, configName string,
-) {
+) *layout.CpDevice {
 	t.Helper()
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	deliver := cpconfig.WithDelivery(harness.Deliver)
+	require.NoError(t, cpconfig.UpdateFunctions(owner.Instance, []cpconfig.FunctionConfig{{
 		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
+				Modules: []cpconfig.ChainModuleConfig{
 					{Type: "blackhole", Name: configName},
 				},
 			},
 		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name: "dummy",
-	}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+	}}, deliver))
+	require.NoError(t, cpconfig.UpdatePipelines(owner.Instance, []cpconfig.PipelineConfig{
+		{Name: configName, Functions: []string{configName}},
+		{Name: "dummy"},
+	}, deliver))
+	return updatePlainDevice(t, harness, owner, cpconfig.DeviceConfig{
 		Name:   deviceName,
 		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
 	})
+}
+
+// updatePlainDevice replaces the pipelines assigned to the ingress port.
+func updatePlainDevice(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent, config cpconfig.DeviceConfig) *layout.CpDevice {
+	t.Helper()
+	device, err := cpconfig.NewPlainDevice(owner, config)
+	require.NoError(t, err)
+	err = cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, cpconfig.WithDelivery(harness.Deliver))
+	require.NoError(t, err)
+	return device
 }
 
 // unwirePipeline undoes wirePipeline: it clears the device's pipelines,
@@ -132,20 +104,21 @@ func wirePipeline(
 // blackhole module any longer.
 func unwirePipeline(
 	t *testing.T,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	harness *nativetest.Dataplane,
+	owner *agent.Agent,
 	deviceName, configName string,
 ) {
 	t.Helper()
 
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: deviceName})
-	require.NoError(t, agent.DeletePipeline(configName))
-	require.NoError(t, agent.DeletePipeline("dummy"))
-	require.NoError(t, agent.DeleteFunction(configName))
+	updatePlainDevice(t, harness, owner, cpconfig.DeviceConfig{Name: deviceName})
+	deliver := cpconfig.WithDelivery(harness.Deliver)
+	require.NoError(t, cpconfig.DeletePipeline(owner.Instance, configName, deliver))
+	require.NoError(t, cpconfig.DeletePipeline(owner.Instance, "dummy", deliver))
+	require.NoError(t, cpconfig.DeleteFunction(owner.Instance, configName, deliver))
 }
 
 // echoRequest returns an ICMP echo request over IPv4.
-func echoRequest(t *testing.T) gopacket.Packet {
+func echoRequest(t *testing.T, sequence uint16) gopacket.Packet {
 	t.Helper()
 
 	eth := layers.Ethernet{
@@ -162,6 +135,7 @@ func echoRequest(t *testing.T) gopacket.Packet {
 	}
 	icmp := layers.ICMPv4{
 		TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0),
+		Seq:      sequence,
 	}
 
 	return xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
@@ -169,37 +143,41 @@ func echoRequest(t *testing.T) gopacket.Packet {
 
 // requireDrops verifies that the harness drops the packet unchanged and
 // emits nothing.
-func requireDrops(t *testing.T, h *dataplaneut.Harness, pkt gopacket.Packet) {
+func requireDrops(t *testing.T, h *nativetest.Dataplane, pkt gopacket.Packet) {
 	t.Helper()
 
-	result, err := h.HandlePackets(pkt)
+	result, err := h.Round(0, 0, pkt.Data())
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "blackhole must not forward any packets")
 	require.Len(t, result.Drop, 1, "blackhole must drop the packet")
-	require.Equal(t, pkt.Data(), result.Drop[0].RawData)
+	require.Equal(t, pkt.Data(), result.Drop[0])
 }
 
 // Test_Blackhole_DropsAllPackets verifies that the blackhole module drops every
 // injected packet regardless of its content.
 func Test_Blackhole_DropsAllPackets(t *testing.T) {
-	h, agent := setupBlackholeHarness(t, "port0", "test")
+	h, agent := newBlackholeHarness(t, "port0")
+	service := newBlackholeService(h, agent)
+	_, err := service.UpdateConfig(t.Context(), &blackholepb.UpdateConfigRequest{Name: "test"})
+	require.NoError(t, err)
 	wirePipeline(t, h, agent, "port0", "test")
 
-	packetCount := 3
-	pkt := echoRequest(t)
-	packets := make([]gopacket.Packet, 0, packetCount)
-	for range packetCount {
-		packets = append(packets, pkt)
-	}
-
-	result, err := h.HandlePackets(packets...)
+	frames := [][]byte{echoRequest(t, 1).Data(), echoRequest(t, 2).Data(), echoRequest(t, 3).Data()}
+	result, err := h.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "blackhole must not forward any packets")
-	require.Len(t, result.Drop, packetCount, "blackhole must drop all injected packets")
-	for idx := range packetCount {
-		require.Equal(t, pkt.Data(), result.Drop[idx].RawData,
-			"dropped packet %d must be identical to the injected packet", idx)
-	}
+	require.ElementsMatch(t, frames, result.Drop)
+
+	pinned, err := h.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	counters, err := pinned.ModuleCounters(zone.ModulePosition{
+		Device: "port0", Pipeline: "test", Function: "test", Chain: "test_chain",
+		ModuleType: "blackhole", ModuleName: "test",
+	}, []string{"drop"})
+	require.NoError(t, err)
+	require.Len(t, counters, 1)
+	require.Equal(t, [][]uint64{{3, uint64(len(frames[0]) + len(frames[1]) + len(frames[2]))}}, counters[0].Values)
 }
 
 // Test_Blackhole_RefusesOverlongName verifies that the service refuses a
@@ -209,8 +187,8 @@ func Test_Blackhole_DropsAllPackets(t *testing.T) {
 // and the refused build leaves the agent's memory as it was.
 func Test_Blackhole_RefusesOverlongName(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
-	service := newBlackholeService(t, h, agent)
-	allocator := &h.NativeAgent(t, agent).Agent.BlockAllocator
+	service := newBlackholeService(h, agent)
+	allocator := &agent.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 
 	_, err := service.UpdateConfig(t.Context(), &blackholepb.UpdateConfigRequest{
@@ -229,21 +207,23 @@ func Test_Blackhole_RefusesOverlongName(t *testing.T) {
 // configuration keeps dropping.
 func Test_Blackhole_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
-	service := newBlackholeService(t, h, agent)
+	service := newBlackholeService(h, agent)
 	request := &blackholepb.UpdateConfigRequest{Name: "test"}
 	_, err := service.UpdateConfig(t.Context(), request)
 	require.NoError(t, err)
 	wirePipeline(t, h, agent, "port0", "test")
-	allocator := &h.NativeAgent(t, agent).Agent.BlockAllocator
+	allocator := &agent.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 
+	published := h.Instance().Cp.CpConfigGen.Get().Gen
 	restore := nativetest.LeaveOnly(t, allocator)
 	_, err = service.UpdateConfig(t.Context(), request)
 	restore()
 
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	require.Equal(t, published, h.Instance().Cp.CpConfigGen.Get().Gen)
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
-	requireDrops(t, h, echoRequest(t))
+	requireDrops(t, h, echoRequest(t, 1))
 }
 
 // Test_Blackhole_ReplaceAndDeleteWhileChained verifies that a
@@ -253,28 +233,29 @@ func Test_Blackhole_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 // A replacement gives back the bytes of the configuration it replaces.
 func Test_Blackhole_ReplaceAndDeleteWhileChained(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
-	service := newBlackholeService(t, h, agent)
-	allocator := &h.NativeAgent(t, agent).Agent.BlockAllocator
+	service := newBlackholeService(h, agent)
+	allocator := &agent.Agent.BlockAllocator
 	update := &blackholepb.UpdateConfigRequest{Name: "test"}
 	show := &blackholepb.ShowConfigRequest{Name: "test"}
 	remove := &blackholepb.DeleteConfigRequest{Name: "test"}
 	_, err := service.UpdateConfig(t.Context(), update)
 	require.NoError(t, err)
-	wirePipeline(t, h, agent, "port0", "test")
+	device := wirePipeline(t, h, agent, "port0", "test")
 
 	free := shmalloc.FreeSize(allocator)
 	_, err = service.UpdateConfig(t.Context(), update)
 	require.NoError(t, err, "replace while chained")
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes after the replace")
-	requireDrops(t, h, echoRequest(t))
+	requireDrops(t, h, echoRequest(t, 1))
 
 	_, err = service.DeleteConfig(t.Context(), remove)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	_, err = service.ShowConfig(t.Context(), show)
 	require.NoError(t, err, "the refused delete keeps the configuration")
-	requireDrops(t, h, echoRequest(t))
+	requireDrops(t, h, echoRequest(t, 2))
 
 	unwirePipeline(t, h, agent, "port0", "test")
+	require.NoError(t, cpconfig.FreePlainDevice(device))
 
 	free = shmalloc.FreeSize(allocator)
 	_, err = service.UpdateConfig(t.Context(), update)

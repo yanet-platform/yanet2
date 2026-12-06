@@ -9,7 +9,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -38,7 +38,7 @@ func (m *bed) sweepInstance(name string, states []string) *instance {
 func servedSweep(t *testing.T) (*bed, *instance) {
 	t.Helper()
 
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(64 * datasize.MB)
 	})
 	names := make([]string, 0, sweptStates)

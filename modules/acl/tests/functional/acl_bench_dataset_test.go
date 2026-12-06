@@ -35,7 +35,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -43,17 +42,17 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/gopacket/gopacket/pcapgo"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
 
 type datasetRange struct {
@@ -604,100 +603,73 @@ func datasetBenchPackets(
 	return synthesizeDatasetPackets(b, rules, 4096), nil
 }
 
-// datasetBenchState holds the lazily-built harness shared by every
-// sub-benchmark in the process, so the expensive compile runs once.
+// datasetBenchState holds the harness shared by every calibrated
+// sub-benchmark in one family, so the expensive compile runs once.
 type datasetBenchState struct {
-	harness *dataplaneut.Harness
-	agent   *ffi.Agent
+	harness *nativetest.Dataplane
+	agent   *nativeagent.Agent
 	packets []gopacket.Packet
 	device  string
 }
 
-var (
-	datasetBenchOnce sync.Once
-	datasetBench     *datasetBenchState
-	datasetBenchErr  error
-)
-
-func datasetBenchSetup(b *testing.B) *datasetBenchState {
-	datasetBenchOnce.Do(func() {
-		rules, cpMemory, agentMemory, err := datasetBenchRules(b)
-		if err != nil {
-			datasetBenchErr = err
-			return
-		}
-
-		packets, err := datasetBenchPackets(b, rules)
-		if err != nil {
-			datasetBenchErr = err
-			return
-		}
-
-		// Register the harness device under the device name the rules
-		// reference most often, so device-scoped rules from real dumps
-		// stay matchable instead of falling to the catch-all.
-		device := "port0"
-		nameHits := map[string]int{}
-		for _, rule := range rules {
-			for _, ruleDevice := range rule.Devices {
-				nameHits[ruleDevice.Name]++
-				if nameHits[ruleDevice.Name] > nameHits[device] {
-					device = ruleDevice.Name
-				}
+// preferredDatasetDevice keeps rules scoped to the most common port matchable.
+func preferredDatasetDevice(rules []aclshm.ACLRule) string {
+	device := "port0"
+	nameHits := map[string]int{}
+	for _, rule := range rules {
+		for _, ruleDevice := range rule.Devices {
+			nameHits[ruleDevice.Name]++
+			if nameHits[ruleDevice.Name] > nameHits[device] {
+				device = ruleDevice.Name
 			}
 		}
+	}
+	return device
+}
 
-		cfg := dataplaneut.Config{
-			CPMemory:      uint64(cpMemory),
-			DPMemory:      uint64(64 * datasize.MB),
-			WorkerCount:   1,
-			Devices:       []string{device},
-			Modules:       []string{"acl", "forward"},
-			DevicesToLoad: []string{"plain"},
-		}
-		harness, err := dataplaneut.NewHarness(cfg)
-		if err != nil {
-			datasetBenchErr = err
-			return
-		}
-		agent, err := harness.SharedMemory().AgentAttach(
-			"acl-dataset-bench", 0, agentMemory,
-		)
-		if err != nil {
-			datasetBenchErr = err
-			return
-		}
-		backend := newBackend(b, harness, agent)
+// datasetBenchSetup compiles once on the parent benchmark so every
+// calibration and repetition of its children can use the same publication.
+func datasetBenchSetup(b *testing.B, devices []string) *datasetBenchState {
+	b.Helper()
+	rules, cpMemory, agentMemory, err := datasetBenchRules(b)
+	require.NoError(b, err)
+	name := "acl-dataset-bench"
+	if len(devices) == 0 {
+		devices = []string{preferredDatasetDevice(rules)}
+	} else {
+		name = "acl-dataset-topo"
+		assignDatasetTopoDevices(rules)
+	}
+	packets, err := datasetBenchPackets(b, rules)
+	require.NoError(b, err)
 
-		handle, err := backend.NewModule("dataset", rules, "", "")
-		if err != nil {
-			datasetBenchErr = err
-			return
-		}
-		if datasetBenchErr = backend.UpdateModule(handle); datasetBenchErr != nil {
-			return
-		}
-		datasetBench = &datasetBenchState{
-			harness: harness,
-			agent:   agent,
-			packets: packets,
-			device:  device,
-		}
-	})
-	require.NoError(b, datasetBenchErr)
-	// A require failure inside the once-guarded setup marks it done
-	// without recording an error, so later runs must not proceed on a
-	// half-built state.
-	require.NotNil(
-		b, datasetBench, "dataset setup failed in an earlier run",
-	)
-	return datasetBench
+	cfg := nativetest.Config{
+		CPMemory:    uint64(cpMemory),
+		DPMemory:    uint64(64 * datasize.MB),
+		Workers:     1,
+		Devices:     devices,
+		Modules:     []string{"acl", "forward"},
+		DeviceTypes: []string{"plain"},
+	}
+	harness := nativetest.NewDataplane(b, cfg)
+	agent := harness.AttachAgent(b, name, uint64(agentMemory))
+	backend := newBackend(b, harness, agent)
+
+	handle, err := backend.NewModule("dataset", rules, "", "")
+	require.NoError(b, err)
+	require.NoError(b, backend.UpdateModule(handle))
+	return &datasetBenchState{
+		harness: harness,
+		agent:   agent,
+		packets: packets,
+		device:  devices[0],
+	}
 }
 
 // BenchmarkACLDataset drives flow-diverse traffic through the ACL module
 // compiled from a production-shaped (or user-supplied) ruleset.
 func BenchmarkACLDataset(b *testing.B) {
-	state := datasetBenchSetup(b)
+	state := datasetBenchSetup(b, nil)
 	b.Logf("distinct flows loaded: %d", len(state.packets))
 
 	wireACLPipeline(b, state.harness, state.agent, state.device, "dataset")
@@ -707,7 +679,7 @@ func BenchmarkACLDataset(b *testing.B) {
 			continue
 		}
 		b.Run(fmt.Sprintf("batch=%d", batchSize), func(b *testing.B) {
-			state.harness.Bench(b, state.packets[:batchSize])
+			state.harness.Bench(b, state.packets[:batchSize], nativetest.BenchConfig{})
 		})
 	}
 }
@@ -730,12 +702,6 @@ var datasetTopoDevices = []string{
 // input pipeline runs ACL. The .2000 device carries the fwstate path in
 // production and bypasses ACL.
 var datasetTopoACLDevices = []uint16{0, 1, 2, 3, 5, 6}
-
-var (
-	topoBenchOnce sync.Once
-	topoBench     *datasetBenchState
-	topoBenchErr  error
-)
 
 // assignDatasetTopoDevices scopes device-less rules to the topology
 // devices with a production-like skew.
@@ -781,73 +747,13 @@ func assignDatasetTopoDevices(rules []aclshm.ACLRule) {
 	}
 }
 
-// datasetTopoBenchSetup builds the production-topology harness once per
-// process, compiling the same ruleset as the single-device benchmark.
-func datasetTopoBenchSetup(b *testing.B) *datasetBenchState {
-	topoBenchOnce.Do(func() {
-		rules, cpMemory, agentMemory, err := datasetBenchRules(b)
-		if err != nil {
-			topoBenchErr = err
-			return
-		}
-		assignDatasetTopoDevices(rules)
-
-		packets, err := datasetBenchPackets(b, rules)
-		if err != nil {
-			topoBenchErr = err
-			return
-		}
-
-		cfg := dataplaneut.Config{
-			CPMemory:      uint64(cpMemory),
-			DPMemory:      uint64(64 * datasize.MB),
-			WorkerCount:   1,
-			Devices:       datasetTopoDevices,
-			Modules:       []string{"acl", "forward"},
-			DevicesToLoad: []string{"plain"},
-		}
-		harness, err := dataplaneut.NewHarness(cfg)
-		if err != nil {
-			topoBenchErr = err
-			return
-		}
-		agent, err := harness.SharedMemory().AgentAttach(
-			"acl-dataset-topo", 0, agentMemory,
-		)
-		if err != nil {
-			topoBenchErr = err
-			return
-		}
-		backend := newBackend(b, harness, agent)
-
-		handle, err := backend.NewModule("dataset", rules, "", "")
-		if err != nil {
-			topoBenchErr = err
-			return
-		}
-		if topoBenchErr = backend.UpdateModule(handle); topoBenchErr != nil {
-			return
-		}
-		topoBench = &datasetBenchState{
-			harness: harness,
-			agent:   agent,
-			packets: packets,
-		}
-	})
-	require.NoError(b, topoBenchErr)
-	require.NotNil(
-		b, topoBench, "topology setup failed in an earlier run",
-	)
-	return topoBench
-}
-
 // wireACLTopoPipeline binds the ACL pipeline (with a forward sink) to the
 // ACL-facing topology devices and a pass-through pipeline to the rest.
 //
 // The input entry point is not allowed to transmit directly, so a forward
 // sink with per-device ModeOut rules routes allowed packets to their
 // ingress device's output stage via pending_output.
-func wireACLTopoPipeline(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent, configName string) {
+func wireACLTopoPipeline(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent, configName string) {
 	tb.Helper()
 
 	sinkName := configName + "-sink"
@@ -861,31 +767,15 @@ func wireACLTopoPipeline(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent
 			Devices: filter.Devices{{Name: dev}},
 		})
 	}
-	sinkHandle, err := newForwardBackend(tb, h, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(tb, err)
-	tb.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(tb, h, agent, sinkName, sinkRules)
 
-	require.NoError(tb, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "acl", Name: configName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
+	h.WireChain(tb, configName, configName, []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: configName}, {Type: "forward", Name: sinkName},
+	})
+	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy-in",
 	}))
-	require.NoError(tb, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(tb, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name: "dummy-out",
 	}))
 
@@ -916,7 +806,7 @@ func wireACLTopoPipeline(tb testing.TB, h *dataplaneut.Harness, agent *ffi.Agent
 // production vlan demux does, so per-device rule slices, the device
 // classifier column and batch fragmentation all behave as in production.
 func BenchmarkACLDatasetTopo(b *testing.B) {
-	state := datasetTopoBenchSetup(b)
+	state := datasetBenchSetup(b, datasetTopoDevices)
 	b.Logf("distinct flows loaded: %d", len(state.packets))
 
 	wireACLTopoPipeline(b, state.harness, state.agent, "dataset")
@@ -935,7 +825,7 @@ func BenchmarkACLDatasetTopo(b *testing.B) {
 			state.harness.Bench(
 				b,
 				state.packets[:batchSize],
-				dataplaneut.WithDeviceIDs(deviceIDs[:batchSize]),
+				nativetest.BenchConfig{DeviceIDs: deviceIDs[:batchSize]},
 			)
 		})
 	}

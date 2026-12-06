@@ -8,8 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -43,7 +43,8 @@ func Test_Emit_AllocatedPackets_EndByVerdict(t *testing.T) {
 	result := bed.run(0, source)
 
 	require.ElementsMatch(t, [][]byte{source, {0x5a}}, result.Output)
-	require.Equal(t, [][]byte{{}}, result.Drop)
+	require.Len(t, result.Drop, 1)
+	require.Empty(t, result.Drop[0])
 }
 
 // Test_Emit_AllocatedPackets_LeaveNothingOutstanding verifies that once the
@@ -51,9 +52,9 @@ func Test_Emit_AllocatedPackets_EndByVerdict(t *testing.T) {
 func Test_Emit_AllocatedPackets_LeaveNothingOutstanding(t *testing.T) {
 	bed := poolBed(t, sdkfixture.FixtureModeEmit, 0)
 
-	bed.run(0, ipv4UDP())
+	result := bed.run(0, ipv4UDP())
 
-	require.Zero(t, bed.harness.OutstandingMbufs())
+	require.Zero(t, result.OutstandingMbufs)
 }
 
 // Test_Emit_ExhaustedPool_MakesNoPacket verifies that a module finds the pool
@@ -92,7 +93,8 @@ func Test_Emit_PoolGivenBack_MakesPacketsAgain(t *testing.T) {
 	result := bed.run(0, source)
 
 	require.ElementsMatch(t, [][]byte{source, {0x5a}}, result.Output)
-	require.Equal(t, [][]byte{{}}, result.Drop)
+	require.Len(t, result.Drop, 1)
+	require.Empty(t, result.Drop[0])
 }
 
 // Test_Clone_ExhaustedPool_MakesNoCopy verifies that a module finds the pool
@@ -159,14 +161,14 @@ func Test_Clone_Source_IsLeftUnchanged(t *testing.T) {
 
 // withRecirculationLimit makes a bed's harness let a packet lineage
 // recirculate that many times.
-func withRecirculationLimit(limit uint16) func(*dataplaneut.Config) {
-	return func(config *dataplaneut.Config) {
+func withRecirculationLimit(limit uint16) func(*nativetest.Config) {
+	return func(config *nativetest.Config) {
 		config.PacketRecircLimit = limit
 	}
 }
 
 // droppedDescriptor returns the descriptor of the dropped packet of that frame.
-func droppedDescriptor(t *testing.T, result *dataplaneut.RawResult, frame []byte) dataplaneut.PacketDescriptor {
+func droppedDescriptor(t *testing.T, result *nativetest.RoundResult, frame []byte) helperproto.PacketDescriptor {
 	t.Helper()
 
 	for idx, dropped := range result.Drop {
@@ -175,14 +177,14 @@ func droppedDescriptor(t *testing.T, result *dataplaneut.RawResult, frame []byte
 		}
 	}
 	require.FailNow(t, "the frame is not on the drop list")
-	return dataplaneut.PacketDescriptor{}
+	return helperproto.PacketDescriptor{}
 }
 
 // cloneWithoutForward runs a packet through a module that copies it, on a bed
 // whose lineages may recirculate seven times.
 //
 // Nothing after the module sends a packet out, so both are on the drop list.
-func cloneWithoutForward(t *testing.T) (*dataplaneut.RawResult, []byte, []byte) {
+func cloneWithoutForward(t *testing.T) (*nativetest.RoundResult, []byte, []byte) {
 	t.Helper()
 
 	bed := newBed(t, withRecirculationLimit(7))
@@ -215,22 +217,23 @@ func Test_Clone_Copy_TakesTheFloorOfTheRecirculationBudget(t *testing.T) {
 // module prepends to a pool packet as many bytes as its buffer holds in front
 // of the frame beyond the descriptor that shares it.
 func Test_AllocPrepend_UpToTheHeadroomBeyondTheDescriptor_Succeeds(t *testing.T) {
-	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, uint64(dataplane.PrependRoom))
+	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, sdkfixture.PrependRoom)
 
 	result := bed.run(0, ipv4UDP())
 
-	require.Contains(t, result.Output, bytes.Repeat([]byte{0xbb}, dataplane.PrependRoom))
+	require.Contains(t, result.Output, bytes.Repeat([]byte{0xbb}, int(sdkfixture.PrependRoom)))
 }
 
 // Test_AllocPrepend_OneByteBeyondTheHeadroom_IsRefused verifies that a prepend
 // one byte past the room a pool packet's buffer has is refused, so that the
 // module drops the packet.
 func Test_AllocPrepend_OneByteBeyondTheHeadroom_IsRefused(t *testing.T) {
-	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, uint64(dataplane.PrependRoom+1))
+	bed := poolBed(t, sdkfixture.FixtureModeAllocPrepend, sdkfixture.PrependRoom+1)
 
 	result := bed.run(0, ipv4UDP())
 
-	require.Equal(t, [][]byte{{}}, result.Drop)
+	require.Len(t, result.Drop, 1)
+	require.Empty(t, result.Drop[0])
 }
 
 // Test_Free_FreedPackets_EndOnNoList verifies that the packets a module made
@@ -251,9 +254,9 @@ func Test_Free_FreedPackets_EndOnNoList(t *testing.T) {
 func Test_Free_FreedPackets_LeaveNothingOutstanding(t *testing.T) {
 	bed := poolBed(t, sdkfixture.FixtureModeFree, 0)
 
-	bed.run(0, ipv4UDP())
+	result := bed.run(0, ipv4UDP())
 
-	require.Zero(t, bed.harness.OutstandingMbufs())
+	require.Zero(t, result.OutstandingMbufs)
 }
 
 // Test_Free_FreedPackets_CountedByNoModuleCounter verifies that the counters of

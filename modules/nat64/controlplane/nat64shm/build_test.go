@@ -20,38 +20,13 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64shm"
 )
 
-// ownerMemory is a test agent's memory before its arena: a dataplane zone
-// header whose module table names nat64, and the agent.
-type ownerMemory struct {
-	Dp      layout.DpConfig
-	Modules [1]layout.DpModule
-	Agent   layout.Agent
-}
-
-// ownerArena is the size of a test agent's memory, enough for the trees of
-// the largest configuration of the tests.
-const ownerArena = 16 << 20
-
-// newOwner returns an agent over an arena serving a dataplane that knows
-// nat64, all in one block of Go memory the relative pointers stay within.
+// newOwner provides a builder arena large enough for the nat64 suite.
 func newOwner() *agent.Agent {
-	backing := make([]byte, ownerArena)
-	memory := (*ownerMemory)(unsafe.Pointer(&backing[0]))
-	shm.CopyString(memory.Modules[0].Name[:], "nat64")
-	memory.Dp.ModuleCount = uint64(len(memory.Modules))
-	memory.Dp.DpModules.Set(&memory.Modules[0])
-
-	memory.Agent.DpConfig.Set(&memory.Dp)
-	arena := unsafe.Sizeof(*memory)
-	shmalloc.Init(&memory.Agent.BlockAllocator)
-	shmalloc.PutArena(&memory.Agent.BlockAllocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
-	shmalloc.ContextInit(&memory.Agent.MemoryContext, "owner", &memory.Agent.BlockAllocator)
-	return &agent.Agent{Instance: &zone.Instance{Dp: &memory.Dp}, Agent: &memory.Agent}
+	return nativetest.NewModuleAgent("nat64", 16<<20)
 }
 
 // configOf returns the nat64 configuration a module header opens.
