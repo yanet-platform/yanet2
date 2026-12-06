@@ -26,6 +26,50 @@ worker_counters_test = executable(
 )
 test('worker_counters', worker_counters_test, suite: 'dataplane_ut')
 
+worker_tx_cases = {
+  'tx_pipe': [
+    'TestPushRejectedReclaimReturnsMbufToPool',
+    'TestPushAcceptedCompleteReclaimReturnsMbufToPool',
+    'TestDrainPartialAcceptWithinBurst',
+    'TestReclaimFreesPipeSlotsForReuse',
+    'TestPushRejectedMultiSegmentReclaimReturnsMbufToPool',
+    'TestPushAcceptedMultiSegmentCompleteReclaimReturnsMbufToPool',
+    'TestReclaimIsOrderIndependentAcrossSegmentReleaseOrder',
+    'TestPushRejectsMismatchOnFirstTailSegment',
+    'TestPushRejectsMismatchOnLaterTailSegment',
+    'TestPushBulkWholeBatchReclaimReturnsEveryMbufToPool',
+    'TestPushBulkMultiSegmentChainsReclaimReturnsEverySegment',
+    'TestPushBulkPartialDrainAcceptBalancesBothOutcomes',
+    'TestPushBulkRefusesMismatchedChainAloneAndPlacesTheRest',
+    'TestPushBulkMismatchedHeadDoesNotBlockTheBatch',
+    'TestPushBulkSpansRingWrap',
+    'TestPushBulkStopsWhenRingIsFull',
+    'TestPushBulkStopsWhenDeferredFreeRingIsFull',
+    'TestStageFillsBatchThenRefuses',
+    'TestFlushReturnsRejectedRemainderInOrder',
+  ],
+  'tx_stage': [
+    'TestStageHoldsPacketsUntilFlush',
+    'TestStageRoutesByDestinationDevice',
+    'TestStageSpreadsFlowsAcrossPipes',
+    'TestStageFlushesAFullPipeMidRound',
+    'TestStageRequeuesPacketsForAnUnreachableDevice',
+    'TestStageRequeuesAnOutOfRangeDeviceUncounted',
+    'TestStageRequeuesWhatAPipeRefuses',
+  ],
+}
+foreach fixture, cases : worker_tx_cases
+  worker_test = executable(
+    '@0@_test'.format(fixture),
+    '@0@_test.c'.format(fixture),
+    c_args: yanet_test_c_args,
+    dependencies: [lib_dataplane_ut_dep, libdpdk_test_dep],
+  )
+  foreach name : cases
+    test(name, worker_test, args: [name], suite: ['dataplane_ut', 'worker_tx'])
+  endforeach
+endforeach
+
 subdir('loader_plugin')
 
 loader_test = executable(

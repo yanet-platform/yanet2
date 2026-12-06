@@ -654,6 +654,7 @@ version = "0.8.0"
 dependencies = [
  "yanet-sdk",
  "yanet-sdk-fixture",
+ "yanet-sys",
 ]
 
 [[package]]

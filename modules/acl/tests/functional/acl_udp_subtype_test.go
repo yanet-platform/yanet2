@@ -92,7 +92,7 @@ func TestACL_UDPSubtypeZero(t *testing.T) {
 		applyACLRules(t, backend, "test", rules)
 		wireACLPipeline(t, h, agent, "port0", "test")
 
-		result, err := h.HandleSegmentedPackets([][]byte{frag})
+		result, err := h.SegmentedRound(0, 0, [][]byte{frag})
 		require.NoError(t, err)
 		require.Len(t, result.Output, 1, "a UDP fragment never matches a partial subtype span")
 		assert.Empty(t, result.Drop)

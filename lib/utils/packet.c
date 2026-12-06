@@ -347,17 +347,28 @@ packet_info(const struct packet *p) {
 
 int
 fill_packet_from_data(struct packet *packet, struct packet_info *data) {
+	packet->mbuf = NULL;
 	size_t buf_len = RTE_PKTMBUF_HEADROOM + data->size;
 	if (buf_len % alignof(struct rte_mbuf) != 0) {
 		size_t a = alignof(struct rte_mbuf);
 		buf_len += a - buf_len % a;
 	}
+	if (buf_len > UINT16_MAX) {
+		return -1;
+	}
 	struct rte_mbuf *mbuf = aligned_alloc(
 		alignof(struct rte_mbuf), sizeof(struct rte_mbuf) + buf_len
 	);
+	if (mbuf == NULL) {
+		return -1;
+	}
 	init_mbuf(mbuf, data, buf_len);
-	init_packet_with_mbuf(packet, mbuf, data);
-	return parse_packet(packet);
+	int rc = init_packet_with_mbuf(packet, mbuf, data);
+	if (rc != 0) {
+		free(mbuf);
+		packet->mbuf = NULL;
+	}
+	return rc;
 }
 
 // Allocate one mbuf segment, copy len bytes from src into its data area.

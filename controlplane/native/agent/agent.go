@@ -40,6 +40,11 @@ type Agent struct {
 	Agent    *layout.Agent
 }
 
+// FreeSize returns the bytes currently available in the agent's arenas.
+func (m *Agent) FreeSize() uint64 {
+	return uint64(shmalloc.FreeSize(&m.Agent.BlockAllocator))
+}
+
 // Attach registers an agent of that name in the instance, with arenas
 // totalling the memory limit, superseding an agent of the same name.
 //

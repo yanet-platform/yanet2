@@ -10,10 +10,10 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -38,14 +38,14 @@ func octetRanges(count int) []sdkfixture.Range4 {
 // after the build has allocated a block, or that the dataplane's types do.
 var failedFixtureBuilds = []struct {
 	name      string
-	adjust    []func(*dataplaneut.Config)
+	adjust    []func(*nativetest.Config)
 	options   fixtureOptions
 	wantError error
 }{
 	{
 		name:      "unknown module type",
 		wantError: cpconfig.ErrUnknownType,
-		adjust:    []func(*dataplaneut.Config){withoutModules},
+		adjust:    []func(*nativetest.Config){withoutModules},
 		options:   fixtureOf(sdkfixture.FixtureModePass),
 	},
 	{
@@ -121,7 +121,7 @@ func Test_FixtureConfig_Publish_RegistersCounterByName(t *testing.T) {
 // Test_FixtureConfig_Publish_LinksDeviceByName verifies that a configuration
 // built with the name of a device redirects to that device and no other.
 func Test_FixtureConfig_Publish_LinksDeviceByName(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.Devices = []string{"port0", "port1"}
 	})
 	options := fixtureOf(sdkfixture.FixtureModeForward)
@@ -162,7 +162,7 @@ func Test_FixtureConfig_Build_Failure_ReturnsMemoryToBaseline(t *testing.T) {
 			_, err := bed.buildFixture(tc.options)
 
 			require.Error(t, err)
-			require.Equal(t, bed.baseline, freeSize(bed.agent))
+			require.Equal(t, bed.baseline, bed.agent.FreeSize())
 		})
 	}
 }
@@ -173,7 +173,7 @@ func exhaustedBuild(t *testing.T) error {
 	t.Helper()
 
 	bed := newBed(t)
-	small := attach(t, bed.instance, "small", 64*datasize.KB)
+	small := bed.harness.AttachAgent(t, "small", uint64(64*datasize.KB))
 	options := fixtureOf(sdkfixture.FixtureModePass)
 	options.ranges = octetRanges(256)
 
@@ -232,7 +232,7 @@ func Test_FixtureConfig_Free_RangeTable_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_Unpublished_ReturnsMemoryToBaseline verifies that
@@ -243,7 +243,7 @@ func Test_FixtureConfig_Free_Unpublished_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_Unpublished_LeavesLoadedCountUnchanged verifies that
@@ -265,8 +265,8 @@ func Test_FixtureConfig_Free_Unpublished_LeavesLoadedCountUnchanged(t *testing.T
 // memory.
 func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *testing.T) {
 	bed := newBed(t)
-	other := attach(t, bed.instance, "other", datasize.MB)
-	otherFree := freeSize(other)
+	other := bed.harness.AttachAgent(t, "other", uint64(datasize.MB))
+	otherFree := other.FreeSize()
 	config := bed.fixture(fixtureOf(sdkfixture.FixtureModePass))
 
 	require.NoError(t, config.Free())
@@ -274,7 +274,7 @@ func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *te
 	require.Equal(
 		t,
 		[]uint64{bed.baseline, otherFree},
-		[]uint64{freeSize(bed.agent), freeSize(other)},
+		[]uint64{bed.agent.FreeSize(), other.FreeSize()},
 	)
 }
 
@@ -284,7 +284,7 @@ func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *te
 // memory where it was.
 func Test_FixtureConfig_Free_WithOtherAgentAttached_LeavesLoadedCountsUnchanged(t *testing.T) {
 	bed := newBed(t)
-	other := attach(t, bed.instance, "other", datasize.MB)
+	other := bed.harness.AttachAgent(t, "other", uint64(datasize.MB))
 	before := []uint64{loadedCount(bed.agent), loadedCount(other)}
 	config := bed.fixture(fixtureOf(sdkfixture.FixtureModePass))
 
@@ -388,5 +388,5 @@ func Test_FixtureConfig_Free_AfterGenerationRetired_ReturnsMemoryToBaseline(t *t
 
 	require.NoError(t, inst.config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }

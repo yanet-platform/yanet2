@@ -13,8 +13,8 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"pgregory.net/rapid"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -88,11 +88,11 @@ type lookupBed struct {
 func newLookupBed(t *testing.T) *lookupBed {
 	t.Helper()
 
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(256 * datasize.MB)
 	})
-	bed.agent = attach(t, bed.instance, "lookup", 128*datasize.MB)
-	bed.baseline = freeSize(bed.agent)
+	bed.agent = bed.harness.AttachAgent(t, "lookup", uint64(128*datasize.MB))
+	bed.baseline = bed.agent.FreeSize()
 	inst := bed.assignInstance()
 	bed.serveBeforeForward(inst)
 	return &lookupBed{bed: bed, inst: inst}
