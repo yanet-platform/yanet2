@@ -533,8 +533,15 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 	rules := make([]moduleshm.DestinationFilterRule, 0, len(config.GetDestinationFilterRules()))
 	for _, rule := range config.GetDestinationFilterRules() {
 		serviceName := rule.GetService()
-		if _, ok := m.service(serviceName); !ok {
+		service, ok := m.service(serviceName)
+		if !ok {
 			return status.Errorf(codes.NotFound, "unknown virtual service %q", serviceName)
+		}
+		if err := service.PublishTarget().CheckMutable(); err != nil {
+			if errors.Is(err, errServiceDeleting) {
+				return status.Errorf(codes.FailedPrecondition, "virtual service %q has an incomplete deletion", serviceName)
+			}
+			return fmt.Errorf("failed to check virtual service %q: %w", serviceName, err)
 		}
 
 		net6s, err := filterpbconv.ToNet6sFromNetworks(rule.GetNet6S())
