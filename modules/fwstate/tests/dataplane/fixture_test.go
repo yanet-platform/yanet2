@@ -14,12 +14,12 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm/fwstatemaptest"
@@ -39,9 +39,8 @@ const (
 
 type fwstateFixture struct {
 	Testing   *testing.T
-	Harness   *dataplaneut.Harness
-	Agent     *ffi.Agent
-	Native    *agent.Agent
+	Harness   *nativetest.Dataplane
+	Agent     *nativeagent.Agent
 	Maps      [2]*fwstatemapshm.Map
 	Configs   []*testConfig
 	Published bool
@@ -61,25 +60,19 @@ type workerRef struct {
 type localEvent struct{ frame []byte }
 
 // newHarnessAgent returns a real two-worker harness and its attached agent.
-func newHarnessAgent(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
+func newHarnessAgent(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(128 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   2,
-		Devices:       []string{"port0", "port1", "port2"},
-		Modules:       []string{"fwstate"},
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{"fwstate_map_v4", "fwstate_map_v6"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(128 * datasize.MB),
+		DPMemory:    uint64(4 * datasize.MB),
+		Workers:     2,
+		Devices:     []string{"port0", "port1", "port2"},
+		Modules:     []string{"fwstate"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	},
 	)
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-	agent, err := harness.SharedMemory().AgentAttach("fwstate-test", 0, 64*datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
-	t.Cleanup(func() { require.Zero(t, harness.OutstandingMbufs()) })
-	harness.SetCurrentTime(time.Unix(1, 0))
+	agent := harness.AttachAgent(t, "fwstate-test", uint64(64*datasize.MB))
 	return harness, agent
 }
 
@@ -88,15 +81,15 @@ func newHarnessAgent(t *testing.T) (*dataplaneut.Harness, *ffi.Agent) {
 func newFWStateFixture(t *testing.T, stashSize uint64) *testConfig {
 	t.Helper()
 	harness, agent := newHarnessAgent(t)
-	native := harness.NativeAgent(t, agent)
-	fixture := &fwstateFixture{Testing: t, Harness: harness, Agent: agent, Native: native}
+	fixture := &fwstateFixture{Testing: t, Harness: harness, Agent: agent}
+	require.NoError(t, harness.SetTime(time.Unix(1, 0)))
 	for idx, kind := range []fwstatemapshm.Kind{fwstatemapshm.KindV4, fwstatemapshm.KindV6} {
-		object, err := fwstatemapshm.NewMap(native, "fw-"+kind.String(), kind, fwstatemapshm.Config{
+		object, err := fwstatemapshm.NewMap(agent, "fw-"+kind.String(), kind, fwstatemapshm.Config{
 			IndexSize: 1024, ExtraBucketCount: 64,
 			WorkerCount: 2, StashSize: stashSize,
 		})
 		require.NoError(t, err)
-		require.NoError(t, cpconfig.UpdateObjects(native.Instance, []*layout.CpObject{object.Object()}, fixture.deliver()))
+		require.NoError(t, cpconfig.UpdateObjects(agent.Instance, []*layout.CpObject{object.Object()}, fixture.deliver()))
 		fixture.Maps[idx] = object
 	}
 	config := &testConfig{Fixture: fixture, Name: "test", Devices: []uint16{0, 1}, Sync: fwstateshm.SyncConfig{
@@ -118,7 +111,7 @@ func newFWStateFixture(t *testing.T, stashSize uint64) *testConfig {
 // deliver returns the option that hands a publication to the harness's
 // workers.
 func (m *fwstateFixture) deliver() cpconfig.UpdateOption {
-	return cpconfig.WithDelivery(m.Harness.NativeDelivery(m.Testing))
+	return cpconfig.WithDelivery(m.Harness.Deliver)
 }
 
 // Publish installs each placement as an output entry using production builders.
@@ -127,29 +120,29 @@ func (m *fwstateFixture) Publish() {
 		return
 	}
 	m.Published = true
-	require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: "empty"}))
-	require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: "empty-out"}))
+	require.NoError(m.Testing, m.Harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "empty"}))
+	require.NoError(m.Testing, m.Harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "empty-out"}))
 	devices := make([]cpconfig.DeviceConfig, 3)
 	for idx := range devices {
 		devices[idx] = cpconfig.DeviceConfig{Name: fmt.Sprintf("port%d", idx), Input: []cpconfig.DevicePipelineConfig{{Name: "empty", Weight: 1}}}
 	}
 	for _, config := range m.Configs {
-		module, err := fwstateshm.NewModule(m.Native, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
+		module, err := fwstateshm.NewModule(m.Agent, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
 		require.NoError(m.Testing, err)
-		require.NoError(m.Testing, cpconfig.UpdateModules(m.Native.Instance, []*layout.CpModule{module}, m.deliver()))
-		require.NoError(m.Testing, m.Agent.UpdateFunction(ffi.FunctionConfig{
+		require.NoError(m.Testing, cpconfig.UpdateModules(m.Agent.Instance, []*layout.CpModule{module}, m.deliver()))
+		require.NoError(m.Testing, m.Harness.UpdateFunction(cpconfig.FunctionConfig{
 			Name: config.Name,
-			Chains: []ffi.FunctionChainConfig{{
+			Chains: []cpconfig.FunctionChainConfig{{
 				Weight: 1,
-				Chain: ffi.ChainConfig{
+				Chain: cpconfig.ChainConfig{
 					Name:    config.Name,
-					Modules: []ffi.ChainModuleConfig{{Type: "fwstate", Name: config.Name}},
+					Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate", Name: config.Name}},
 				},
 			}},
 		},
 		),
 		)
-		require.NoError(m.Testing, m.Agent.UpdatePipeline(ffi.PipelineConfig{Name: config.Name, Functions: []string{config.Name}}))
+		require.NoError(m.Testing, m.Harness.UpdatePipeline(cpconfig.PipelineConfig{Name: config.Name, Functions: []string{config.Name}}))
 		for _, device := range config.Devices {
 			devices[device].Output = []cpconfig.DevicePipelineConfig{{Name: config.Name, Weight: 1}}
 		}
@@ -165,16 +158,28 @@ func (m *fwstateFixture) Publish() {
 // Worker identifies an actual worker owned by this fixture.
 func (m *testConfig) Worker(index int) workerRef { return workerRef{m.Fixture, index} }
 
+func (m *fwstateFixture) now() uint64 {
+	m.Testing.Helper()
+	now, ok := m.Harness.Instance().CurrentTime()
+	require.True(m.Testing, ok, "workers must have published their time")
+	return now
+}
+
+func (m *fwstateFixture) advanceTime(elapsed time.Duration) {
+	m.Testing.Helper()
+	require.NoError(m.Testing, m.Harness.SetTime(time.Unix(0, int64(m.now())).Add(elapsed)))
+}
+
 // nextRound advances deterministic time and opens a real worker iteration.
 func nextRound(worker workerRef) {
 	worker.Fixture.Publish()
-	worker.Fixture.Harness.AdvanceTime(time.Nanosecond)
+	worker.Fixture.advanceTime(time.Nanosecond)
 	require.NoError(worker.Fixture.Testing, worker.Fixture.Harness.BeginRound(worker.Index))
 }
 
 // stashEvents appends local records to the real published family maps.
 func stashEvents(config *testConfig, worker workerRef, events ...localEvent) int {
-	workers, err := config.Fixture.Harness.NativeInstance(config.Fixture.Testing).WorkerCounters()
+	workers, err := config.Fixture.Harness.Instance().WorkerCounters()
 	require.NoError(config.Fixture.Testing, err)
 	iteration := workers[worker.Index].Iterations
 	for _, event := range events {
@@ -188,12 +193,12 @@ func stashEvents(config *testConfig, worker workerRef, events ...localEvent) int
 }
 
 // runConfig executes the config's first published output placement.
-func runConfig(config *testConfig, worker workerRef, flagged bool, packets ...gopacket.Packet) *dataplaneut.StageResult {
+func runConfig(config *testConfig, worker workerRef, flagged bool, packets ...gopacket.Packet) *nativetest.RoundResult {
 	return runConfigPlacement(config, worker, 0, flagged, packets...)
 }
 
 // runConfigPlacement chooses a real device placement within the current round.
-func runConfigPlacement(config *testConfig, worker workerRef, context uint16, flagged bool, packets ...gopacket.Packet) *dataplaneut.StageResult {
+func runConfigPlacement(config *testConfig, worker workerRef, context uint16, flagged bool, packets ...gopacket.Packet) *nativetest.RoundResult {
 	data := make([][]byte, len(packets))
 	for idx := range packets {
 		data[idx] = packets[idx].Data()
@@ -202,18 +207,18 @@ func runConfigPlacement(config *testConfig, worker workerRef, context uint16, fl
 	if flagged {
 		flags = syncInternalPacketFlag
 	}
-	result, err := config.Fixture.Harness.RunStage(dataplaneut.Stage{
-		Worker: worker.Index, DeviceID: config.Devices[context],
+	result, err := config.Fixture.Harness.RunOpenStage(nativetest.Stage{
+		Worker: worker.Index, Device: config.Devices[context],
 		Output: true, PacketFlags: flags,
 	}, data...,
 	)
 	require.NoError(config.Fixture.Testing, err)
-	require.Zero(config.Fixture.Testing, config.Fixture.Harness.OutstandingMbufs())
+	require.Zero(config.Fixture.Testing, result.OutstandingMbufs)
 	return result
 }
 
 // fwstateHandleLocalEvents applies local records in a fresh worker round.
-func fwstateHandleLocalEvents(config *testConfig, packets ...gopacket.Packet) (*dataplaneut.StageResult, error) {
+func fwstateHandleLocalEvents(config *testConfig, packets ...gopacket.Packet) (*nativetest.RoundResult, error) {
 	worker := config.Worker(0)
 	nextRound(worker)
 	for _, packet := range packets {
@@ -223,14 +228,14 @@ func fwstateHandleLocalEvents(config *testConfig, packets ...gopacket.Packet) (*
 }
 
 // fwstateHandleWirePackets delivers ordinary packets in a fresh round.
-func fwstateHandleWirePackets(config *testConfig, packets ...gopacket.Packet) (*dataplaneut.StageResult, error) {
+func fwstateHandleWirePackets(config *testConfig, packets ...gopacket.Packet) (*nativetest.RoundResult, error) {
 	worker := config.Worker(0)
 	nextRound(worker)
 	return runConfig(config, worker, false, packets...), nil
 }
 
 // fwstateHandleFlaggedPackets delivers emissions already marked as local.
-func fwstateHandleFlaggedPackets(config *testConfig, packets ...gopacket.Packet) (*dataplaneut.StageResult, error) {
+func fwstateHandleFlaggedPackets(config *testConfig, packets ...gopacket.Packet) (*nativetest.RoundResult, error) {
 	worker := config.Worker(0)
 	nextRound(worker)
 	return runConfig(config, worker, true, packets...), nil
@@ -310,7 +315,7 @@ func moduleCounter(config *testConfig, name string) uint64 {
 	for _, device := range config.Devices {
 		counters := config.Fixture.Harness.ModuleCounters(
 			config.Fixture.Testing,
-			dataplaneut.CounterPath{
+			zone.ModulePosition{
 				Device:     fmt.Sprintf("port%d", device),
 				Pipeline:   config.Name,
 				Function:   config.Name,
@@ -397,9 +402,6 @@ func stashSlotAddr(config *testConfig, isIPv6 bool, worker uint16) uintptr {
 func stashRecordsAddr(config *testConfig, isIPv6 bool, worker uint16) uintptr {
 	return xerror.Unwrap(familyMap(config, isIPv6).StashLayout(worker)).RecordsAddress
 }
-
-// poolOutstanding reports real allocations still owned outside the pool.
-func poolOutstanding(worker workerRef) uint64 { return worker.Fixture.Harness.OutstandingMbufs() }
 
 // limitPool bounds the number of simultaneous allocations from the pool.
 func limitPool(worker workerRef, extra uint32) {

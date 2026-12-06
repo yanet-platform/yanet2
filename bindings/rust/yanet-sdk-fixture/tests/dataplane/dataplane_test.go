@@ -91,7 +91,7 @@ func Test_Fixture_WorkerMode_ReadsTheRunningWorker(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t)
-			bed.harness.SetCurrentTime(time.Unix(0, 0))
+			require.NoError(t, bed.harness.SetTime(time.Unix(0, 0)))
 			bed.serveBeforeForward(bed.fixtureInstance(fixtureOf(sdkfixture.FixtureModeWorker)))
 			frames := arpFrames(1)
 
@@ -115,7 +115,7 @@ func Test_Fixture_WorkerMode_ReadsTheRoundTime(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t)
-			bed.harness.SetCurrentTime(time.Unix(0, int64(tc.now)))
+			require.NoError(t, bed.harness.SetTime(time.Unix(0, int64(tc.now))))
 			bed.serveBeforeForward(bed.fixtureInstance(fixtureOf(sdkfixture.FixtureModeWorker)))
 			frames := arpFrames(1)
 
@@ -429,7 +429,7 @@ func Test_Tally_PerWorker_SizedByTheWorkers(t *testing.T) {
 
 		require.NoError(t, inst.config.Free())
 
-		require.Equal(t, bed.baseline, freeSize(bed.agent), "%d workers", workers)
+		require.Equal(t, bed.baseline, bed.agent.FreeSize(), "%d workers", workers)
 	}
 	require.Greater(t, used[workerCount], used[1])
 }

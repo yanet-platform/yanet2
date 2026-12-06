@@ -23,7 +23,7 @@ func Test_FWStateCursor_KeyDataCorrectness(t *testing.T) {
 	nextRound(worker)
 	stashEvents(config, worker, localEvent{frame})
 	runConfig(config, worker, false)
-	entries, _, _, err := config.Fixture.Maps[0].ReadForward(0, 0, true, uint64(config.Fixture.Harness.CurrentTime().UnixNano()), 1)
+	entries, _, _, err := config.Fixture.Maps[0].ReadForward(0, 0, true, config.Fixture.now(), 1)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	key := entries[0].Key
@@ -38,7 +38,7 @@ func Test_FWStateCursor_KeyDataCorrectness(t *testing.T) {
 	require.False(t, state.External)
 	require.Equal(t, uint32(0x02), state.Flags)
 	require.Equal(t, uint64(1), state.PacketsForward)
-	require.Equal(t, uint64(config.Fixture.Harness.CurrentTime().UnixNano())+config.Sync.TcpSyn, state.Deadline)
+	require.Equal(t, config.Fixture.now()+config.Sync.TcpSyn, state.Deadline)
 }
 
 // Test_FWStateCursor_ValueDataCorrectness verifies that real handler updates
@@ -54,7 +54,7 @@ func Test_FWStateCursor_ValueDataCorrectness(t *testing.T) {
 	nextRound(worker)
 	stashEvents(config, worker, localEvent{frame})
 	runConfig(config, worker, false)
-	now := uint64(config.Fixture.Harness.CurrentTime().UnixNano())
+	now := config.Fixture.now()
 	entries, _, _, err := config.Fixture.Maps[0].ReadForward(0, 0, true, now, 1)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
@@ -62,7 +62,7 @@ func Test_FWStateCursor_ValueDataCorrectness(t *testing.T) {
 	require.Equal(t, uint64(1), entries[0].Value.PacketsForward)
 	require.Equal(t, uint64(0), entries[0].Value.PacketsBackward)
 
-	config.Fixture.Harness.AdvanceTime(999 * time.Nanosecond)
+	config.Fixture.advanceTime(999 * time.Nanosecond)
 	nextRound(worker)
 	stashEvents(config, worker, localEvent{frame})
 	runConfig(config, worker, false)
@@ -78,6 +78,6 @@ func Test_FWStateCursor_ValueDataCorrectness(t *testing.T) {
 // Test_FWStateCursor_InvalidLayer verifies that a missing layer is rejected.
 func Test_FWStateCursor_InvalidLayer(t *testing.T) {
 	config := newFWStateFixture(t, 0)
-	_, _, _, err := config.Fixture.Maps[0].ReadForward(99, 0, true, uint64(config.Fixture.Harness.CurrentTime().UnixNano()), 10)
+	_, _, _, err := config.Fixture.Maps[0].ReadForward(99, 0, true, config.Fixture.now(), 10)
 	require.Error(t, err)
 }

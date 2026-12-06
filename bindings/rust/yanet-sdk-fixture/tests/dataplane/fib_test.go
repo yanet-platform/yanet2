@@ -12,10 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -121,7 +121,7 @@ type fibBed struct {
 func newFibBed(t *testing.T) *fibBed {
 	t.Helper()
 
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.Devices = []string{"port0", "eth0", "eth1"}
 	})
 	config, err := buildFib(bed.agent, fibInput())
@@ -154,7 +154,7 @@ func (m *fibBed) counts() fibCounts {
 
 // send runs the frame through the FIB on worker 0, and returns the result and
 // what the frame added to the counts.
-func (m *fibBed) send(frame []byte) (*dataplaneut.RawResult, fibCounts) {
+func (m *fibBed) send(frame []byte) (*nativetest.RoundResult, fibCounts) {
 	m.t.Helper()
 
 	before := m.counts()
@@ -343,7 +343,7 @@ func Test_Fib_Build_ReversedRange_ReturnsMemoryToBaseline(t *testing.T) {
 	_, err := buildFib(bed.agent, reversedFibInput())
 
 	require.Error(t, err)
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_Fib_Build_RouteOfAnAbsentDevice_IsInvalidArgument verifies that a
@@ -357,7 +357,7 @@ func Test_Fib_Build_RouteOfAnAbsentDevice_IsInvalidArgument(t *testing.T) {
 	_, err := buildFib(bed.agent, input)
 
 	require.ErrorIs(t, err, sdkfixture.ErrInvalidArgument)
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // refusedNames are the names that do not fit a name field whole.
@@ -453,7 +453,7 @@ func sweep(
 			require.Zero(t, limit, "the agent attaches at any limit but zero")
 			continue
 		}
-		baseline := freeSize(owner)
+		baseline := owner.FreeSize()
 
 		config, err := build(owner)
 		if err == nil {
@@ -462,7 +462,7 @@ func sweep(
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory, "a limit of %d bytes", limit)
 		}
 
-		require.Equal(t, baseline, freeSize(owner), "a limit of %d bytes", limit)
+		require.Equal(t, baseline, owner.FreeSize(), "a limit of %d bytes", limit)
 		if err == nil {
 			return limit
 		}
@@ -487,7 +487,7 @@ func buildTestFib(owner *agent.Agent) (*moduleConfig, error) {
 // header refuses and gives back all it took, at every limit far below the
 // first table.
 func Test_Fib_Build_NoRoomForBlocksOrHeader_ReturnsMemoryToBaseline(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(64 * datasize.MB)
 	})
 
@@ -504,7 +504,7 @@ func Test_Fib_Build_NoRoomForBlocksOrHeader_ReturnsMemoryToBaseline(t *testing.T
 // steps well below a page chunk crosses each failure point in turn: the first
 // table, its growth, and the second table after the first was written.
 func Test_Fib_Build_CMemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.CPMemory = uint64(256 * datasize.MB)
 	})
 	start := 16 << 10

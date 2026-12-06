@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 yanet-sdk = { path = "../yanet-sdk" }
 yanet-sdk-fixture = { path = "../yanet-sdk-fixture" }
+yanet-sys = { path = "../yanet-sys" }
