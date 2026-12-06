@@ -94,7 +94,7 @@ type SharedMemoryOps interface {
 	WorkerCount() uint32
 	CreateSessionTable(string, uint16, uint32) (SessionTableHandle, error)
 	CreateVirtualService(string, objectshm.VirtualServiceConfig, SessionTableHandle) (VirtualServiceHandle, error)
-	DeleteVirtualService(string) error
+	DeleteVirtualService(string, SessionTableHandle) error
 	NewModuleConfig(string) (ModuleHandle, error)
 	UpdateModules([]*layout.CpModule) error
 }
@@ -491,8 +491,8 @@ func (m *backend) DeleteService(name string) error {
 		return status.Errorf(codes.NotFound, "virtual service %q not found", name)
 	}
 
-	if err := m.operations.DeleteVirtualService(name); err != nil {
-		if errors.Is(err, cpconfig.ErrObjectLinked) {
+	if err := m.operations.DeleteVirtualService(name, existing.SessionTable()); err != nil {
+		if errors.Is(err, cpconfig.ErrObjectLinked) || errors.Is(err, cpconfig.ErrObjectReplaced) {
 			return status.Errorf(codes.FailedPrecondition, "failed to delete virtual service %q: %v", name, err)
 		}
 		return fmt.Errorf("failed to delete virtual service %q: %w", name, err)

@@ -60,6 +60,9 @@ var (
 	// ErrObjectLinked marks a delete of an object a module of the
 	// published generation links; C refuses it as busy.
 	ErrObjectLinked = errors.New("linked by a published module")
+	// ErrObjectReplaced marks a conditional delete whose expected object is
+	// no longer the one published under that name.
+	ErrObjectReplaced error = &refusal{"published object was replaced", ErrPrecondition}
 	// ErrInvalidWeight marks a device pipeline or a function chain
 	// weighing past the bound, alone or summed with the others of its
 	// entry or function; C refuses it without a kind.

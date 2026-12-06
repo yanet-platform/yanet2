@@ -47,15 +47,22 @@ func (m *agentOps) CreateVirtualService(name string, config objectshm.VirtualSer
 // DeleteVirtualService publishes the service removal before removing the table.
 //
 // If the table removal fails, the service is already absent from the dataplane.
-// Retrying resumes with the table so the service's name can be released.
-func (m *agentOps) DeleteVirtualService(name string) error {
+// A retry removes only the table belonging to the service being deleted.
+func (m *agentOps) DeleteVirtualService(name string, table SessionTableHandle) error {
+	sharedTable, ok := table.(*objectshm.SessionTable)
+	if !ok || sharedTable == nil || sharedTable.Object() == nil {
+		return fmt.Errorf("invalid session table handle for virtual service %q: %T", name, table)
+	}
 	if !m.deleting[name] {
 		if err := cpconfig.DeleteObject(m.Agent.Instance, objectshm.VirtualServiceObjectType, name, m.UpdateOptions...); err != nil {
 			return err
 		}
 		m.deleting[name] = true
 	}
-	if err := cpconfig.DeleteObject(m.Agent.Instance, objectshm.SessionTableObjectType, name, m.UpdateOptions...); err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
+	err := cpconfig.DeleteObjectIfCurrent(
+		m.Agent.Instance, objectshm.SessionTableObjectType, name, sharedTable.Object(), m.UpdateOptions...,
+	)
+	if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 		return err
 	}
 	delete(m.deleting, name)

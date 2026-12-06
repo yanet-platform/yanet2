@@ -137,7 +137,7 @@ func (m *fakeSharedMemory) CreateVirtualService(name string, config objectshm.Vi
 	return service, nil
 }
 
-func (m *fakeSharedMemory) DeleteVirtualService(name string) error {
+func (m *fakeSharedMemory) DeleteVirtualService(name string, table controlplane.SessionTableHandle) error {
 	return m.Call("delete-service")
 }
 
@@ -1376,6 +1376,37 @@ func Test_Backend_GetService_AfterDelete(t *testing.T) {
 	require.NoError(t, backend.DeleteService("vs0"))
 	_, err := backend.GetService("vs0")
 	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
+// Test_Backend_DeleteService_RetryPreservesReplacement verifies that the retry
+// leaves another publisher's table and service in the same generation.
+func Test_Backend_DeleteService_RetryPreservesReplacement(t *testing.T) {
+	backend, owner, dataplane := newTestBackendFixture(t)
+	request := serviceWithRealServer("svc")
+	require.NoError(t, backend.CreateService(request))
+	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
+	module, err := cpconfig.NewBlackhole(owner.Agent, "table-holder")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, objectshm.SessionTableObjectType, "svc")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, options...))
+	require.Equal(t, codes.FailedPrecondition, status.Code(backend.DeleteService("svc")))
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "table-holder", options...))
+	require.NoError(t, cpconfig.FreeBlackhole(module))
+
+	replacementOwner, err := agent.Attach(owner.Instance, "replacement", uint64(16*datasize.MB))
+	require.NoError(t, err)
+	replacement := controlplane.NewBackend(replacementOwner, options...)
+	require.NoError(t, replacement.CreateService(request))
+	generation := dataplane.PublishedGeneration()
+	err = backend.DeleteService("svc")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, generation, dataplane.PublishedGeneration())
+	require.Equal(t, []string{"svc"}, backend.ListServices())
+
+	require.NoError(t, replacement.DeleteService("svc"))
+	require.NoError(t, backend.DeleteService("svc"))
+	require.Empty(t, backend.ListServices())
 }
 
 // Test_Backend_GetService_ReturnsConfiguredIndexMask verifies that inspection
