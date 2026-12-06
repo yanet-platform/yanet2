@@ -297,6 +297,8 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
+	./objects/l3b/controlplane/l3bshm \
+	./modules/l3b/controlplane/... \
 	./objects/ring/controlplane/... \
 	./modules/pdump/controlplane/pdumpshm/... \
 	./modules/mirror/controlplane/... \
