@@ -22,12 +22,14 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // The gateway picks the services that report port metrics out of the ones
@@ -317,6 +319,79 @@ func Test_Counters_ByTagsRereadsValuesAndPublications(t *testing.T) {
 	require.Empty(t, read().Groups)
 	require.Equal(t, "input", first.Groups[0].Counters[0].Name)
 	require.Equal(t, uint64(1), first.Groups[0].Counters[0].Instances[0].Values[0])
+}
+
+// Test_Counters_ByTagsMarksOutdatedCounters verifies that a counter the
+// running configuration no longer registers reaches the response marked
+// outdated and still listed with the values it stopped at, while the
+// ones it registers arrive unmarked and keep counting.
+func Test_Counters_ByTagsMarksOutdatedCounters(t *testing.T) {
+	topology := newServiceTopology(t)
+	service := builtin.NewCounters(topology.Dataplane.Instance())
+	request := &ynpb.CountersByTagsRequest{Tags: []*ynpb.CounterTag{
+		{Key: "kind", Value: "module"}, {Key: "module_name", Value: "forward"},
+	}}
+	// ruleCounterRead is how a rule counter of the module reads: whether
+	// outdated, and its values per worker in index order.
+	type ruleCounterRead struct {
+		outdated bool
+		values   [][]uint64
+	}
+	// ruleCounters returns the rule counters listed, by name.
+	ruleCounters := func() map[string]ruleCounterRead {
+		response, err := requireReadReleasesPin(t, topology.Dataplane, func() (*ynpb.CountersByTagsResponse, error) {
+			return service.ByTags(t.Context(), request)
+		})
+		require.NoError(t, err)
+		require.Len(t, response.GetGroups(), 1)
+		got := map[string]ruleCounterRead{}
+		for _, counter := range response.GetGroups()[0].GetCounters() {
+			switch counter.GetName() {
+			case "forwarded", "rerouted":
+				var values [][]uint64
+				for _, instance := range counter.GetInstances() {
+					values = append(values, instance.GetValues())
+				}
+				got[counter.GetName()] = ruleCounterRead{
+					outdated: counter.GetOutdated(),
+					values:   values,
+				}
+			}
+		}
+		return got
+	}
+
+	requireForwarding(t, topology, 1)
+	before := ruleCounters()
+	counted := before["forwarded"].values
+	require.Len(
+		t,
+		counted,
+		int(topology.Dataplane.Instance().Dp.WorkerCount),
+		"the counter is listed with every worker's values",
+	)
+	require.Len(t, counted[0], 2, "a rule counter holds packets and bytes")
+	require.Equal(t, uint64(1), counted[0][0], "worker 0 counted the frame")
+	require.Positive(t, counted[0][1])
+	require.Equal(t, map[string]ruleCounterRead{"forwarded": {values: counted}}, before)
+
+	module, err := forwardshm.NewConfig(topology.Owner, "forward", []forwardshm.ForwardRule{{
+		Target: "port1", Mode: forwardshm.ModeOut, Counter: "rerouted",
+	}})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(
+		topology.Dataplane.Instance(),
+		[]*layout.CpModule{module},
+		cpconfig.WithDelivery(topology.Dataplane.Deliver),
+	))
+	requireForwarding(t, topology, 2)
+
+	// The second frame counts into the new name only: the same frame
+	// gives it the values the carried name stopped at.
+	require.Equal(t, map[string]ruleCounterRead{
+		"forwarded": {outdated: true, values: counted},
+		"rerouted":  {values: counted},
+	}, ruleCounters())
 }
 
 // Test_Counters_ByTagsReadFailureIsInternal verifies that an invalid publication

@@ -36,6 +36,14 @@ type CounterGroup struct {
 type Counter struct {
 	Name   string     `json:"name"`
 	Values [][]uint64 `json:"values"`
+	// Outdated marks a name the running configuration no longer
+	// registers.
+	//
+	// Such a name is carried from the configuration that was replaced,
+	// so that its last values stay readable: no worker counts into it,
+	// and the next replacement of its counters drops it unless a
+	// configuration registers the name again.
+	Outdated bool `json:"outdated"`
 }
 
 // CurrentTime returns the latest time, in nanoseconds, a worker of the
@@ -208,7 +216,8 @@ func (m *Generation) counters(
 				}
 				readCounter(
 					&groups[group], counterIndex[group], handles, name,
-					nameIdx, names[nameIdx].Size, worker, workerCount,
+					nameIdx, names[nameIdx].Size, names[nameIdx].Age != 0,
+					worker, workerCount,
 				)
 			}
 		}
@@ -300,13 +309,18 @@ func counterName(counter *layout.Counter) string {
 //
 // A missing value block reads as zeroes; a size differing from the first
 // occurrence leaves the worker's values absent for the final zero fill.
-func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[byte], name string, nameIdx int, size uint64, worker, workerCount int) {
+// The name is outdated only while every registry that lists it carries
+// the name: one whose configuration counts into it makes it current.
+func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[byte], name string, nameIdx int, size uint64, carried bool, worker, workerCount int) {
 	counter, found := index[name]
 	if !found {
 		name = strings.Clone(name)
 		counter = len(group.Counters)
 		index[name] = counter
-		group.Counters = append(group.Counters, Counter{Name: name, Values: make([][]uint64, workerCount)})
+		group.Counters = append(group.Counters, Counter{Name: name, Values: make([][]uint64, workerCount), Outdated: carried})
+	}
+	if !carried {
+		group.Counters[counter].Outdated = false
 	}
 	known := slices.IndexFunc(group.Counters[counter].Values, func(values []uint64) bool { return values != nil })
 	if known >= 0 && uint64(len(group.Counters[counter].Values[known])) != size {

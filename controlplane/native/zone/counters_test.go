@@ -796,6 +796,202 @@ func Test_Generation_FilteredCountersPreserveIndependentWorkers(t *testing.T) {
 	runtime.KeepAlive(memory)
 }
 
+// craftedCarriedGeneration returns a generation of as many workers as
+// ages, each listing one storage of one tag set whose only counter is
+// the name carried at the age given for that worker, of the value of the
+// worker's index plus one.
+func craftedCarriedGeneration(memory *arena, name string, ages []uint32) *layout.CpConfigGen {
+	gen := &alloc[layout.CpConfigGen](memory, 1)[0]
+	dp := &alloc[layout.DpConfig](memory, 1)[0]
+	dp.WorkerCount = uint64(len(ages))
+	gen.DpConfig.Set(dp)
+	roots := alloc[shm.Ptr[layout.ConfigGenEctx]](memory, len(ages))
+	gen.ConfigGenEctxs.Set(&roots[0])
+	gen.ConfigGenEctxCount = uint64(len(ages))
+	for worker, age := range ages {
+		root := &alloc[layout.ConfigGenEctx](memory, 1)[0]
+		roots[worker].Set(root)
+		registry := &alloc[layout.CpConfigCounterStorageRegistry](memory, 1)[0]
+		root.CounterStorageRegistry.Set(registry)
+		items := alloc[layout.CpCounterStorage](memory, 1)
+		registry.Items.Set(&items[0])
+		registry.Count = 1
+		copy(items[0].Tags[0].Key[:], "module_name")
+		copy(items[0].Tags[0].Value[:], "first")
+		items[0].TagCount = 1
+		craftedCounterStorage(memory, &items[0], name, uint64(worker+1))
+		storage := items[0].Storage.Get()
+		names := unsafe.Slice(storage.Registry.Get().Names.Get(), 1)
+		names[0].Age = age
+	}
+	return gen
+}
+
+// Test_Generation_CountersMarkCarriedNames verifies that a name reads
+// outdated while every registry that lists it carries the name from the
+// configuration it replaced, and current as soon as one registry lists
+// it as one its own configuration registers.
+func Test_Generation_CountersMarkCarriedNames(t *testing.T) {
+	cases := []struct {
+		name string
+		// ages is how far the registry of each worker carries the name.
+		ages     []uint32
+		outdated bool
+	}{
+		{"registered by its configuration", []uint32{0}, false},
+		{"carried from the replaced configuration", []uint32{1}, true},
+		{"carried by every registry listing it", []uint32{1, 1}, true},
+		{"registered by the first registry and carried by the second", []uint32{0, 1}, false},
+		{"carried by the first registry and registered by the second", []uint32{1, 0}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := &arena{memory: make([]uint64, 1<<16)}
+			values := make([][]uint64, len(tc.ages))
+			for worker := range values {
+				values[worker] = []uint64{uint64(worker + 1)}
+			}
+			generation := zone.Generation{Gen: craftedCarriedGeneration(memory, "packets", tc.ages)}
+
+			groups, err := generation.Counters(nil)
+
+			require.NoError(t, err)
+			require.Equal(t, []zone.CounterGroup{{
+				Tags:     []zone.CounterTag{{Key: "module_name", Value: "first"}},
+				Counters: []zone.Counter{{Name: "packets", Values: values, Outdated: tc.outdated}},
+			}}, groups)
+			runtime.KeepAlive(memory)
+		})
+	}
+}
+
+// counterMark is how a listed counter reads: whether outdated, and the
+// one value every worker holds.
+type counterMark struct {
+	outdated bool
+	value    uint64
+}
+
+// publishExtraCounters replaces the blackhole configuration "first" by
+// one whose extra own counters of one value are the names given.
+func publishExtraCounters(t *testing.T, memory *published, names ...string) {
+	t.Helper()
+	module, err := cpconfig.NewBlackhole(memory.Owner, "first")
+	require.NoError(t, err)
+	for _, name := range names {
+		_, err = cpconfig.RegisterCounter(&module.CounterRegistry, name, 1)
+		require.NoError(t, err)
+	}
+	require.NoError(t, cpconfig.UpdateModules(memory.Instance, []*layout.CpModule{module}, memory.Deliver()))
+}
+
+// writeOwnCounter sets the one value of a module's own counter of that
+// name in the storage of every worker of the published generation.
+func writeOwnCounter(t *testing.T, instance *zone.Instance, name string, value uint64) {
+	t.Helper()
+	generation := instance.Cp.CpConfigGen.Get()
+	roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), generation.ConfigGenEctxCount)
+	for worker := range roots {
+		storages := roots[worker].Get().CounterStorageRegistry.Get()
+		items := unsafe.Slice(storages.Items.Get(), storages.Count)
+		for idx := range items {
+			storage := items[idx].Storage.Get()
+			registry := storage.Registry.Get()
+			names := unsafe.Slice(registry.Names.Get(), registry.Count)
+			for counter, entry := range names {
+				if !shm.Equal(entry.Name[:], name) {
+					continue
+				}
+				handles := unsafe.Slice(storage.CounterValueHandles.Get(), registry.Count)
+				*(*uint64)(unsafe.Pointer(handles[counter].Get())) = value
+			}
+		}
+	}
+}
+
+// Test_Generation_CountersMarkReplacedNames verifies that the extra
+// counters a module's configuration registers read current and keep their
+// values across a replacement, that a name the replacement stops
+// registering stays listed as outdated with the value it stopped at,
+// reads current again when a later configuration registers it, and
+// leaves the listing once its carrying age runs out.
+func Test_Generation_CountersMarkReplacedNames(t *testing.T) {
+	memory := newPublished(t)
+	tags := []zone.CounterTag{{Key: "kind", Value: "module"}, {Key: "module_name", Value: "first"}}
+	extra := []string{"kept", "renamed", "added"}
+	steps := []struct {
+		name string
+		// registers are the extra counters of the configuration.
+		registers []string
+		// writes are the values given to the extra counters it registers.
+		writes map[string]uint64
+		// reads are how every extra counter listed reads, by name.
+		reads map[string]counterMark
+	}{
+		{
+			"the first configuration",
+			[]string{"kept", "renamed"},
+			map[string]uint64{"kept": 1, "renamed": 2},
+			map[string]counterMark{"kept": {value: 1}, "renamed": {value: 2}},
+		},
+		{
+			"a replacement that stops registering a name",
+			[]string{"kept", "added"},
+			map[string]uint64{"kept": 3, "added": 4},
+			map[string]counterMark{
+				"kept": {value: 3}, "added": {value: 4},
+				"renamed": {outdated: true, value: 2},
+			},
+		},
+		{
+			"a configuration that registers the name again",
+			[]string{"kept", "added", "renamed"},
+			nil,
+			map[string]counterMark{"kept": {value: 3}, "added": {value: 4}, "renamed": {value: 2}},
+		},
+		{
+			"a replacement of a configuration that carried two names",
+			[]string{"kept"},
+			nil,
+			map[string]counterMark{
+				"kept":    {value: 3},
+				"renamed": {outdated: true, value: 2},
+				"added":   {outdated: true, value: 4},
+			},
+		},
+		{
+			"a replacement of one that already carried them once",
+			[]string{"kept"},
+			nil,
+			map[string]counterMark{"kept": {value: 3}},
+		},
+	}
+	for _, tc := range steps {
+		t.Run(tc.name, func(t *testing.T) {
+			publishExtraCounters(t, memory, tc.registers...)
+			for name, value := range tc.writes {
+				writeOwnCounter(t, memory.Instance, name, value)
+			}
+
+			groups := pinnedCounters(t, memory.Instance, tags...)
+
+			require.Len(t, groups, 1)
+			got := map[string]counterMark{}
+			for _, counter := range groups[0].Counters {
+				if !slices.Contains(extra, counter.Name) {
+					continue
+				}
+				mark := counterMark{outdated: counter.Outdated, value: counter.Values[0][0]}
+				for _, values := range counter.Values {
+					require.Equal(t, mark.value, values[0], "%s reads the same on every worker", counter.Name)
+				}
+				got[counter.Name] = mark
+			}
+			require.Equal(t, tc.reads, got)
+		})
+	}
+}
+
 // Test_Generation_FilteredCountersSkipUnselectedValues verifies that rejected
 // names cannot trigger a value allocation or read with an invalid value extent.
 func Test_Generation_FilteredCountersSkipUnselectedValues(t *testing.T) {

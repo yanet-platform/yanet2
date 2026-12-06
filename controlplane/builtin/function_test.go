@@ -97,6 +97,8 @@ type serviceTopology struct {
 	Dataplane *nativetest.Dataplane
 	Function  *builtin.Function
 	Pipeline  *builtin.Pipeline
+	// Owner published the module and publishes the ones replacing it.
+	Owner *agent.Agent
 }
 
 // newServiceTopology publishes both topology levels through their services.
@@ -144,7 +146,7 @@ func newServiceTopology(t *testing.T) *serviceTopology {
 		devices = append(devices, device)
 	}
 	require.NoError(t, cpconfig.UpdateDevices(instance, devices, deliver))
-	return &serviceTopology{Dataplane: dataplane, Function: functions, Pipeline: pipelines}
+	return &serviceTopology{Dataplane: dataplane, Function: functions, Pipeline: pipelines, Owner: owner}
 }
 
 // forwardingFunction returns one weighted chain forwarding through the module.

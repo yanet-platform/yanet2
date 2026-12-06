@@ -38,6 +38,16 @@ message CounterInstanceInfo { repeated uint64 values = 1; }
 message CounterInfo {
   string name = 1;
   repeated CounterInstanceInfo instances = 2;
+  // The running configuration no longer registers this counter.
+  //
+  // It is carried from the configuration that one replaced, so no
+  // worker counts into it and its values are the final ones from
+  // before the replacement. The next replacement of its counters drops
+  // the name, or clears the mark when a configuration registers it
+  // again. A control plane from before the field existed reports every
+  // counter as current. A consumer that reports only the registered
+  // counters filters on it.
+  bool outdated = 3;
 }
 
 // Requests a snapshot of raw worker polling and traffic counters together

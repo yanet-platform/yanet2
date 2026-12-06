@@ -82,7 +82,8 @@ func (m *Counters) encodeCounters(
 
 	for _, counter := range counterValues {
 		out := &ynpb.CounterInfo{
-			Name: counter.Name,
+			Name:     counter.Name,
+			Outdated: counter.Outdated,
 		}
 
 		for iidx := range counter.Values {
