@@ -112,7 +112,7 @@ The lookups against first-match rulesets are covered from Go, through the
 The behaviour of the runtime against the real C dataplane is tested from Go,
 not from Rust. The tests are the package in `yanet-sdk-fixture/tests/dataplane`
 (cargo ignores a `tests/` subdirectory without `main.rs`), behind the build tag
-`sdk_rust_fixtures`: they start the harness of `bindings/go/dataplane_ut`, load
+`sdk_rust_fixtures`: they start the `nativetest` dataplane helper, load
 the fixture plugins, and build, publish and read the configurations through the
 native Go control plane: the fixture builders of
 `controlplane/native/sdk/sdkfixture` over the Go views of the fixture modules'

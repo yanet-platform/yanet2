@@ -294,15 +294,6 @@ if not (cc.get_id() == 'gcc' and yanet_go_cc.length() == 1
   yanet_go_env += {'CC': ' '.join(yanet_go_cc)}
 endif
 
-if get_option('sdk_rust_fixtures').enabled()
-  yanet_go_env += {
-    'CGO_CPPFLAGS': yanet_go_env['CGO_CPPFLAGS']
-      + ' "-I' + meson.project_source_root() + '"'
-      + ' "-I' + (meson.project_build_root() / 'bindings/rust') + '"'
-      + ' "-I' + (meson.global_build_root() / 'subprojects/dpdk') + '"',
-  }
-endif
-
 # The same cgo preprocessor flags for Go builds outside meson, which the
 # Makefile, the gate and direct go test runs read from this file.
 configure_file(
@@ -465,9 +456,7 @@ if not dataplane_only
   subdir('bindings/go')
 
   # The Rust SDK fixtures, off by default.
-  #
-  # Their cgo package is test-only, so the directory is entered after the
-  # production closure of the control plane is fixed.
+  native_test_deps = []
   subdir('bindings/rust')
 
   # Every generated Go view of the shared-memory layouts: make native-layout.
@@ -589,7 +578,6 @@ if not dataplane_only
   subdir('controlplane')
   subdir('operators')
   # Test-only binaries the Go tests start.
-  native_test_deps = []
   subdir('tests')
   alias_target('go-test-prepare', go_proto_targets + cgo_test_deps + native_test_deps)
 endif

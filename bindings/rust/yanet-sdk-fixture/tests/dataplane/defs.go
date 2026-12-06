@@ -1,9 +1,6 @@
-//go:build sdk_rust_fixtures
+//go:build ignore
 
-// Package dataplane holds the tests that run the SDK fixture modules as
-// plugins in the dataplane harness, over configurations the native
-// control plane builds and publishes, and what they take from C: the
-// plugin directory and the room a packet has to grow into.
+// Meson translates the configured C constants into Go before the tests run.
 package dataplane
 
 /*

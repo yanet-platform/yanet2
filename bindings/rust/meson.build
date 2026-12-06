@@ -3,15 +3,14 @@
 #
 # Off by default: only the SDK's Go tests need them, and they put cargo runs
 # into every meson build that enables them. Enabled, the targets run cargo each
-# time they are built and cargo decides whether there is work; the Go tests'
-# cgo package needs the plugins, so its marker target builds them with the
-# rest, and the alias sdk-rust-fixtures builds just them.
+# time they are built and cargo decides whether there is work. The alias
+# sdk-rust-fixtures builds just the plugins.
 sdk_rust_fixtures = get_option('sdk_rust_fixtures')
 
 if sdk_rust_fixtures.enabled()
   rust_sdk_fixture_paths = configuration_data()
   rust_sdk_fixture_paths.set_quoted('YANET_SDK_FIXTURE_PLUGIN_DIR', meson.current_build_dir() / 'plugins')
-  rust_sdk_fixture_paths_header = configure_file(
+  configure_file(
     output: 'yanet_sdk_fixture_paths.h',
     configuration: rust_sdk_fixture_paths,
   )
@@ -108,15 +107,22 @@ if sdk_rust_fixtures.enabled()
 
   alias_target('sdk-rust-fixtures', rust_sdk_fixture_plugins)
 
-  # The Go tests of the SDK, which run the plugins in the dataplane harness.
-  #
-  # Their package names the plugin directory and the packet's headroom from
-  # C headers and links nothing; the paths header and the plugins are hashed
-  # so that a change reaches Go's build.
-  cgo_packages += {
-    'bindings/rust/yanet-sdk-fixture/tests/dataplane': {
-      'build_tag': 'sdk_rust_fixtures',
-      'inputs': [rust_sdk_fixture_paths_header, rust_sdk_fixture_plugins],
-    },
-  }
+  # Resolve the C build's packet headroom and plugin directory at build time
+  # so the Go client can run the same fixtures with or without cgo.
+  fixture_test_dir = meson.current_source_dir() / 'yanet-sdk-fixture/tests/dataplane'
+  native_test_deps += custom_target(
+    'sdk-fixture-test-defs',
+    output: 'sdk-fixture-test-defs.stamp',
+    input: rust_sdk_fixture_plugins,
+    command: [
+      python3, files('../../scripts/sdk_fixture_defs.py'), go,
+      fixture_test_dir / 'defs.go', fixture_test_dir / 'zz_sdk_fixture.go', '@OUTPUT@',
+      yanet_cache_line_arg, '-I' + meson.project_source_root(),
+      '-I' + meson.current_build_dir(), '-I' + (meson.global_build_root() / 'subprojects/dpdk'),
+      '--', '@INPUT@',
+    ],
+    env: yanet_go_env,
+    build_by_default: true,
+    build_always_stale: true,
+  )
 endif

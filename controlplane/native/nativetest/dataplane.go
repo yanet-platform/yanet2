@@ -84,6 +84,9 @@ type Config struct {
 	// PacketRecircLimit bounds redirects across a packet lineage; zero
 	// keeps the dataplane default. Nonzero limits must be from 4 to 256.
 	PacketRecircLimit uint16
+	// ReclaimLostPackets frees inputs left on neither result list by a segmented
+	// round. Enable only for modules that never retain packets between rounds.
+	ReclaimLostPackets bool
 	// CPMemory and DPMemory size the control-plane and dataplane zones;
 	// zero means 64 MB and 4 MB.
 	CPMemory uint64
@@ -261,13 +264,25 @@ func (m *output) String() string {
 // helper that is missing or does not start fails the test.
 func NewDataplane(t testing.TB, config Config) *Dataplane {
 	t.Helper()
+	dataplane, err := StartDataplane(t, config)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	return dataplane
+}
+
+// StartDataplane starts the configured helper and returns its startup error,
+// including the worker log when it refused the configuration.
+// A successful dataplane is owned by the calling test.
+func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
+	t.Helper()
 	path, err := helperPath()
 	if err != nil {
-		t.Fatalf("%v", fmt.Errorf("dataplane helper: %w; build it with `meson compile -C build` or `make go-test-prepare`, or name one in %s", err, HelperEnv))
+		return nil, fmt.Errorf("dataplane helper: %w; build it with `meson compile -C build` or `make go-test-prepare`, or name one in %s", err, HelperEnv)
 	}
 	pluginDir, err := pluginPath(config.PluginDir)
 	if err != nil {
-		t.Fatalf("find the plugin directory: %v", err)
+		return nil, fmt.Errorf("find the plugin directory: %w", err)
 	}
 	if config.Workers == 0 {
 		config.Workers = 1
@@ -287,12 +302,12 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	// The shadow is read a granule at a time from the control-plane zone
 	// on.
 	if config.DPMemory%shadowGranule != 0 {
-		t.Fatalf("a dataplane zone of %d bytes is not a multiple of the %d-byte shadow granule", config.DPMemory, shadowGranule)
+		return nil, fmt.Errorf("a dataplane zone of %d bytes is not a multiple of the %d-byte shadow granule", config.DPMemory, shadowGranule)
 	}
 
 	file, kept, err := openStorage(int64(size))
 	if err != nil {
-		t.Fatalf("dataplane storage: %v", err)
+		return nil, fmt.Errorf("dataplane storage: %w", err)
 	}
 	// The helper and the mapping hold the storage from here on.
 	defer func() {
@@ -307,40 +322,43 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	m := &Dataplane{timeout: config.ReplyTimeout, benchTimeout: benchTimeout, exited: make(chan struct{})}
 	m.atCleanup = func(clean func(testing.TB)) { t.Cleanup(func() { clean(t) }) }
 	if err := m.start(path, file); err != nil {
-		t.Fatalf("start the dataplane helper %s: %v", path, err)
+		return nil, fmt.Errorf("start the dataplane helper %s: %w", path, err)
 	}
-	t.Cleanup(func() { m.close(t) })
 
 	reply, err := m.exchange("start", helperproto.Options{
-		Workers:           config.Workers,
-		PacketRecircLimit: config.PacketRecircLimit,
-		CPMemory:          config.CPMemory,
-		DPMemory:          config.DPMemory,
-		Devices:           config.Devices,
-		Modules:           config.Modules,
-		DeviceTypes:       config.DeviceTypes,
-		ObjectTypes:       config.ObjectTypes,
-		PluginDir:         pluginDir,
-		Assignments:       config.Assignments,
-		Fault:             config.Fault,
+		Workers:            config.Workers,
+		ReclaimLostPackets: config.ReclaimLostPackets,
+		PacketRecircLimit:  config.PacketRecircLimit,
+		CPMemory:           config.CPMemory,
+		DPMemory:           config.DPMemory,
+		Devices:            config.Devices,
+		Modules:            config.Modules,
+		DeviceTypes:        config.DeviceTypes,
+		ObjectTypes:        config.ObjectTypes,
+		PluginDir:          pluginDir,
+		Assignments:        config.Assignments,
+		Fault:              config.Fault,
 	})
 	if err != nil {
 		// A helper that refused to start exits; its end and its log
 		// tell why.
-		t.Fatalf("%v", m.record(m.ended(errors.Join(err, m.waitExit()))))
+		failure := m.ended(errors.Join(err, m.waitExit()))
+		m.unmap(t)
+		return nil, failure
 	}
+	t.Cleanup(func() { m.close(t) })
 	if reply.Version != helperproto.Version {
-		t.Fatalf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
+		return nil, fmt.Errorf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
 	}
 	m.buildOptimized = reply.BuildOptimized
 	memory, err := unix.Mmap(int(file.Fd()), 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
-		t.Fatalf("map the dataplane storage: %v", err)
+		return nil, fmt.Errorf("map the dataplane storage: %w", err)
 	}
 	m.memory = memory
 	storage, err := zone.FromMemory(memory)
 	if err != nil {
-		t.Fatalf("read the dataplane storage: %v", err)
+		return nil, fmt.Errorf("read the dataplane storage: %w", err)
 	}
 	m.storage = storage
 	m.counterReader = NewCounterReader(m.Instance())
@@ -348,9 +366,9 @@ func NewDataplane(t testing.TB, config Config) *Dataplane {
 	// A fresh mapping holds every block addressable; the free ones are
 	// marked before this process takes any.
 	if err := markFreeBlocks(storage.Instances[0].Cp, memory); err != nil {
-		t.Fatalf("mark the dataplane storage: %v", err)
+		return nil, fmt.Errorf("mark the dataplane storage: %w", err)
 	}
-	return m
+	return m, nil
 }
 
 // helperPath returns the helper the environment names or, without one, the
