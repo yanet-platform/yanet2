@@ -299,24 +299,47 @@ enum dataplane_ut_reset {
 	DATAPLANE_UT_RESET_GEOMETRY = 1 << 1,
 };
 
-// Run rounds pipeline rounds on worker, recycling the packets in input each
-// time without allocating or printing.
+struct dataplane_ut_batch;
+
+struct dataplane_ut_batch *
+dataplane_ut_batch_new(size_t count, int reset);
+
+void
+dataplane_ut_batch_free(struct dataplane_ut_batch *batch);
+
+// Register one packet in seed order, replacing any previous next link.
+// Each descriptor must be unique and exclusively lent until batch disposal.
+int
+dataplane_ut_batch_add(struct dataplane_ut_batch *batch, struct packet *packet);
+
+// Lend a complete list to an empty batch. Its links remain intact on failure.
+int
+dataplane_ut_batch_add_list(
+	struct dataplane_ut_batch *batch, const struct packet_list *input
+);
+
+// With payload reset, snapshot the current bytes once per call, including
+// callback edits, and restore them after each round. Discard the batch on
+// a geometry error.
+int
+dataplane_ut_batch_run(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	uint64_t rounds
+);
+
+// Run the worker repeatedly on the caller's packet list. Each round restores
+// the original metadata and links after reclaiming any newly emitted packets.
 //
-// Before the loop, every packet and its metadata are snapshotted. Each round
-// rebuilds input from those snapshot pointers and calls dataplane_ut_run. The
-// per-round result is discarded after newly emitted packets are reclaimed.
-//
-// After the loop, input is rebuilt from the snapshot so the caller's list
-// holds all packets in a consistent state for freeing. The snapshot array is
-// freed before returning.
-//
-// Mbuf geometry is snapshotted and, unless reset asks to put it back,
-// validated before every round. The payload reset also snapshots and restores
+// Mbuf geometry is validated after every round, after any requested
+// restoration. The payload reset also snapshots and restores
 // each packet's bytes, so modules that rewrite headers in place (for example
 // route decrementing TTL) see fresh input each round. The geometry reset puts
 // back the data offset and the lengths of the first segment, so modules that
 // prepend or strip headers see it too. A handler that changes the segment
-// chain or another segment stays out of scope and causes the run to fail.
+// chain or another segment is unsupported.
 //
 // Returns 0 on success, -ENOMEM when a snapshot cannot be allocated, and
 // -EINVAL when a handler changes mbuf geometry that the run does not put

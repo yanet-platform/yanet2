@@ -13,14 +13,77 @@ import (
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gopacket/gopacket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
+
+// Test_Dataplane_BenchRewriting_RefreshesMarks verifies that the helper sees
+// a block become unaddressable on the round following its callback's free.
+func Test_Dataplane_BenchRewriting_RefreshesMarks(t *testing.T) {
+	threeRounds(t)
+	for _, mapping := range []string{"original", "alias"} {
+		t.Run(mapping, func(t *testing.T) {
+			config := nativetest.Config{CPMemory: 8 << 20}
+			var dataplane *nativetest.Dataplane
+			if mapping == "alias" {
+				dataplane, _ = allocatorDataplaneWithLimit(t, config, 1<<20)
+			} else {
+				dataplane = nativetest.NewDataplane(t, config)
+			}
+			context := &dataplane.Instance().Cp.MemoryContext
+			packets := []gopacket.Packet{xpacket.ParseEtherPacket(udpFrame(t))}
+			result := testing.Benchmark(func(b *testing.B) {
+				block := shmalloc.ContextAlloc(context, 64)
+				require.NotNil(b, block)
+				offset := dataplane.Offset(b, unsafe.Add(block, 16))
+				defer func() {
+					if block != nil {
+						shmalloc.ContextFree(context, block, 64)
+					}
+				}()
+				dataplane.BenchRewriting(b, packets, func(round int, _ [][]byte) {
+					if round > 0 {
+						poisoned, err := dataplane.HelperUnaddressable(offset)
+						require.NoError(b, err)
+						require.Equal(b, block == nil, poisoned)
+					}
+					if round == 1 {
+						shmalloc.ContextFree(context, block, 64)
+						block = nil
+					}
+				}, nativetest.BenchConfig{})
+			})
+			require.Equal(t, 3, result.N)
+		})
+	}
+}
+
+// Test_Dataplane_BenchRewriting_GuardsOddSeed verifies that the callback can
+// access the last seed byte but neither neighboring byte in the mapped room.
+func Test_Dataplane_BenchRewriting_GuardsOddSeed(t *testing.T) {
+	threeRounds(t)
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	seed := append(udpFrame(t), 0x11)
+	require.Equal(t, 1, len(seed)%2)
+	result := testing.Benchmark(func(b *testing.B) {
+		dataplane.BenchRewriting(b, []gopacket.Packet{xpacket.ParseEtherPacket(seed)}, func(_ int, frames [][]byte) {
+			frame := frames[0]
+			start := unsafe.Pointer(unsafe.SliceData(frame))
+			require.True(b, nativetest.Unaddressable(unsafe.Add(start, -1)))
+			require.False(b, nativetest.Unaddressable(start))
+			require.False(b, nativetest.Unaddressable(unsafe.Add(start, len(frame)-1)))
+			require.True(b, nativetest.Unaddressable(unsafe.Add(start, len(frame))))
+		}, nativetest.BenchConfig{})
+	})
+	require.Equal(t, 3, result.N)
+}
 
 // Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation verifies that
 // an empty tailroom list removes even the alignment padding after the head.
