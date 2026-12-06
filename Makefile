@@ -312,6 +312,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 
 # Include suites containing only test files in native test runs.
 NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
+	./controlplane/tests/functional/... \
 	./tests/counters/... \
 	./modules/acl/tests/functional/... \
 	./modules/forward/tests/functional/... \
