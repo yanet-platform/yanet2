@@ -57,20 +57,46 @@ const faultTimeout = time.Second
 // allocatorDataplane uses a second file mapping for all control-plane writes.
 func allocatorDataplane(t testing.TB, config nativetest.Config) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
+	return allocatorDataplaneWithLimit(t, config, uint64(8*datasize.MB))
+}
+
+// allocatorDataplaneWithLimit keeps the helper and allocator views aligned so
+// the agent can use an entire reserved block.
+func allocatorDataplaneWithLimit(t testing.TB, config nativetest.Config, limit uint64) (*nativetest.Dataplane, *agent.Agent) {
+	t.Helper()
 	directory := t.TempDir()
 	t.Setenv(nativetest.KeepEnv, directory)
 	dataplane := nativetest.NewDataplane(t, config)
 	files, err := filepath.Glob(filepath.Join(directory, "*"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
-	alias, err := zone.Attach(files[0])
+	file, err := os.OpenFile(files[0], os.O_RDWR, 0)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, alias.Close()) })
-	require.NotSame(t, dataplane.Instance().Dp, alias.Instances[0].Dp)
-	owner, err := agent.Attach(alias.Instances[0], "alias-owner", uint64(8*datasize.MB))
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+	memory, err := helperproto.MapStorage(file, dataplane.Instance().Dp.StorageSize)
 	require.NoError(t, err)
-	require.NoError(t, dataplane.UseAllocatorMapping(alias.Instances[0]))
+	t.Cleanup(func() {
+		nativetest.Unpoison(memory.Bytes)
+		require.NoError(t, memory.Close())
+	})
+	alias, err := zone.FromMemory(memory.Bytes)
+	require.NoError(t, err)
+	instance := alias.Instances[0]
+	require.NotSame(t, dataplane.Instance().Dp, instance.Dp)
+	owner, err := agent.Attach(instance, "alias-owner", limit)
+	require.NoError(t, err)
+	require.NoError(t, dataplane.UseAllocatorMapping(instance))
 	return dataplane, owner
+}
+
+// Test_Dataplane_UseAllocatorMapping_PreservesLargestBlock verifies that a full
+// block stays usable when a second mapping owns the allocator.
+func Test_Dataplane_UseAllocatorMapping_PreservesLargestBlock(t *testing.T) {
+	_, owner := allocatorDataplaneWithLimit(t, nativetest.Config{CPMemory: 2 * shmalloc.MaxSize}, shmalloc.MaxSize)
+	allocator := &owner.Agent.BlockAllocator
+	block := shmalloc.Alloc(allocator, shmalloc.MaxSize)
+	require.NotNil(t, block)
+	shmalloc.Free(allocator, block, shmalloc.MaxSize)
 }
 
 // Test_Dataplane_UseAllocatorMapping verifies that publication and offsets use
@@ -99,6 +125,9 @@ func Test_Dataplane_UseAllocatorMappingRejectsGeometry(t *testing.T) {
 		require.Error(t, dataplane.UseAllocatorMapping(instance))
 		require.Same(t, original, dataplane.Instance())
 	}
+	invalid := &zone.Instance{Dp: original.Dp, Cp: (*layout.CpConfig)(unsafe.Add(unsafe.Pointer(original.Cp), 8))}
+	require.ErrorContains(t, dataplane.UseAllocatorMapping(invalid), "different storage geometry")
+	require.Same(t, original, dataplane.Instance())
 	require.NoError(t, dataplane.UseAllocatorMapping(original))
 }
 
