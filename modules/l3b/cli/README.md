@@ -33,6 +33,19 @@ null protocol subtype endpoints select their existing defaults. In contrast,
 `session_timeouts: null` is not a valid structure; omit it or use `{}` for the
 current defaults. Imported native network semantics are unchanged.
 
+L3B v1 `session_timeouts` values are unsigned integers in milliseconds. Each
+omitted or zero field uses 60000 ms (60 seconds). Omit the entire map or use `{}`
+to select all defaults. For example, `session_timeouts: {udp: 500}` sets the UDP
+lifetime to half a second.
+
+Multiply old nonzero values in seconds by 1000. The largest supported value is
+4,294,967,295 ms. Leave omitted and zero fields unchanged. Update gRPC clients
+that send seconds as well.
+
+Upgrade and restart the control plane and dataplane together. Do not reuse L3B
+state published by a different version. Apply converted values only to the
+upgraded service. On rollback, restore the original values in seconds.
+
 Invalid documents produce an invalid-input failure with their source file and
 location or field path and do not send a mutation RPC. A connection may already
 have been opened before parsing by an operational command.

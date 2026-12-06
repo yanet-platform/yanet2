@@ -1404,7 +1404,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							Net6s:      []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 							PortRanges: filter.PortRanges{{From: 80, To: 80}},
 						}},
-						SessionTimeouts: objectshm.SessionTimeouts{UDP: 600, Other: 37},
+						SessionTimeouts: objectshm.SessionTimeouts{UDP: 600_000, Other: 37_000},
 					}
 					seedService, table := newVirtualService(t, agent, "svc", serviceConfig)
 					for idx := range reals {

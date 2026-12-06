@@ -42,9 +42,10 @@ struct l3b_session_table_object;
 #define L3B_FIX_MSS_SIZE 1220
 
 /*
- * Session lifetime policy, in seconds, after the first generation's
- * balancer: each record's deadline follows the packet that touched it last —
- * TCP by its flags, UDP its own value, everything else the catch-all.
+ * Session lifetime policy in milliseconds, with the defaults already
+ * resolved. After the first generation's balancer each record's deadline
+ * follows the packet that touched it last: TCP by its flags, UDP its own
+ * value, everything else the catch-all.
  */
 struct l3b_session_timeouts {
 	uint32_t tcp;
