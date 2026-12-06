@@ -99,7 +99,7 @@ func report(format string, args ...any) {
 // helper is the harness running in the client's storage.
 type helper struct {
 	harness *dataplaneut.Harness
-	storage []byte
+	storage *helperproto.StorageMapping
 	fault   helperproto.Fault
 	// cpStart is the storage offset of the control-plane zone.
 	cpStart uint64
@@ -114,14 +114,14 @@ func open(options *helperproto.Options) (*helper, error) {
 	}
 	file := os.NewFile(helperproto.StorageFD, "storage")
 	size := options.CPMemory + options.DPMemory
-	storage, err := mapStorage(file, size)
+	storage, err := helperproto.MapStorage(file, size)
 	// The mapping holds the storage from here on.
 	if closeErr := file.Close(); closeErr != nil {
 		err = errors.Join(err, fmt.Errorf("close storage: %w", closeErr))
 	}
 	if err != nil {
 		if storage != nil {
-			err = errors.Join(err, unix.Munmap(storage))
+			err = errors.Join(err, storage.Close())
 		}
 		return nil, err
 	}
@@ -142,29 +142,12 @@ func open(options *helperproto.Options) (*helper, error) {
 		ObjectsToLoad:      options.ObjectTypes,
 		PluginDir:          options.PluginDir,
 		Workers:            workers,
-		Storage:            storage,
+		Storage:            storage.Bytes,
 	})
 	if err != nil {
-		return nil, errors.Join(err, unix.Munmap(storage))
+		return nil, errors.Join(err, storage.Close())
 	}
 	return &helper{harness: harness, storage: storage, fault: options.Fault, cpStart: options.DPMemory}, nil
-}
-
-// mapStorage maps the storage shared, after checking that it holds size
-// bytes.
-func mapStorage(file *os.File, size uint64) ([]byte, error) {
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("storage: %w", err)
-	}
-	if uint64(info.Size()) < size {
-		return nil, fmt.Errorf("storage of %d bytes is shorter than %d", info.Size(), size)
-	}
-	storage, err := unix.Mmap(int(file.Fd()), 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		return nil, fmt.Errorf("map storage: %w", err)
-	}
-	return storage, nil
 }
 
 // serve answers requests until quit and returns the helper's exit status.
@@ -210,30 +193,30 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	}
 	switch request.Op {
 	case helperproto.OpDeliver:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		if m.fault == helperproto.FaultReadPastGeneration {
 			m.fault = helperproto.FaultNone
-			if err := readPast(m.storage, request.Offset+dataplaneut.GenerationSize); err != nil {
+			if err := readPast(m.storage.Bytes, request.Offset+dataplaneut.GenerationSize); err != nil {
 				return nil, err
 			}
 		}
 		return &helperproto.Reply{}, m.harness.Deliver(request.Offset)
 	case helperproto.OpRound:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		result, err := m.harness.HandleFramesOnDevice(request.Worker, request.Device, request.Frames...)
 		if err != nil {
 			return nil, err
 		}
 		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpPacketRound:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		result, err := m.harness.HandlePacketFrames(request.Worker, request.Hashes, request.Frames...)
 		if err != nil {
 			return nil, err
 		}
 		return m.roundReply(result.Output, result.Drop), nil
 	case helperproto.OpSegmentedRound:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		tailroom := request.Segmented.Tailroom
 		if request.Segmented.ExactTailroom && tailroom == nil {
 			// Gob decodes a present but empty slice as nil.
@@ -249,10 +232,10 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		reply.Segmented.InputSlack = result.InputSlack
 		return reply, nil
 	case helperproto.OpBeginRound:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		return &helperproto.Reply{}, m.harness.BeginRound(request.Worker)
 	case helperproto.OpStage, helperproto.OpOpenStage:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		if request.Op == helperproto.OpStage {
 			if err := m.harness.BeginRound(request.Worker); err != nil {
 				return nil, err
@@ -277,7 +260,7 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 	case helperproto.OpPoolCount:
 		return m.roundReply(nil, nil), nil
 	case helperproto.OpBench:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		options := []dataplaneut.BenchOption{dataplaneut.WithDeviceIDs(request.Bench.Config.DeviceIDs)}
 		if request.Bench.Config.ResetPayload {
 			options = append(options, dataplaneut.WithPayloadReset())
@@ -296,7 +279,7 @@ func (m *helper) answer(request *helperproto.Request) (*helperproto.Reply, error
 		}
 		return &helperproto.Reply{Calls: calls}, nil
 	case helperproto.OpReassign:
-		poison(m.storage, m.cpStart, request.Marks)
+		poison(m.storage.Bytes, m.cpStart, request.Marks)
 		return &helperproto.Reply{}, m.harness.Reassign()
 	default:
 		return nil, fmt.Errorf("unknown request %d", request.Op)
@@ -384,7 +367,7 @@ func (m *helper) quit() int {
 // client's.
 func (m *helper) close() error {
 	m.harness.Free()
-	if err := unix.Munmap(m.storage); err != nil {
+	if err := m.storage.Close(); err != nil {
 		return fmt.Errorf("unmap storage: %w", err)
 	}
 	return nil

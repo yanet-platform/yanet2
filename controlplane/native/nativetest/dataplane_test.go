@@ -32,10 +32,22 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
+
+// Test_Dataplane_AttachAgent_PreservesLargestBlock verifies that a full
+// block reserved from the helper's zone stays usable in the client's view.
+func Test_Dataplane_AttachAgent_PreservesLargestBlock(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{CPMemory: 2 * shmalloc.MaxSize})
+	owner := dataplane.AttachAgent(t, "largest-block", shmalloc.MaxSize)
+	allocator := &owner.Agent.BlockAllocator
+	block := shmalloc.Alloc(allocator, shmalloc.MaxSize)
+	require.NotNil(t, block)
+	shmalloc.Free(allocator, block, shmalloc.MaxSize)
+}
 
 // faultTimeout is the reply timeout of the tests of a helper that never
 // answers, long enough for the helper to start under a sanitizer.

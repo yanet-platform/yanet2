@@ -16,9 +16,8 @@ import (
 // StorageFD is the helper's descriptor of the storage.
 const StorageFD = 3
 
-// Version identifies the request fields a helper understands. Gob otherwise
-// silently drops fields added to an existing operation.
-const Version = 4
+// Version identifies the wire protocol and shared-storage contract.
+const Version = 5
 
 // Options is the dataplane the helper runs on the storage.
 type Options struct {
