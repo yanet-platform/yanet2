@@ -18,7 +18,21 @@ header handling of the C packet library and grows on demand.
   unknown L3 type.
 - IPv4 and IPv6 headers as values written whole (`IpRepr`), their lengths
   and the IPv4 checksum filled, for a header built anew or translated.
-- TCP control flags use `TcpFlags`. `header.flags().contains(TcpFlags::SYN)` matches both SYN and SYN-ACK, as required for MSS clamping. `mutation.set_flags(TcpFlags::SYN | TcpFlags::ACK)` replaces the nine control bits without changing the data offset or reserved bits.
+- TCP headers written anew: `TcpHeader::init` writes one without options, and
+  `TcpHeader::init_with_options` one whose data offset counts the options it
+  writes from `TcpOptions`. The checksum is filled over the pseudo header with
+  `fill_checksum_ipv4` or `fill_checksum_ipv6`, or computed by the caller over
+  the pseudo header and the segment with the field zero and stored with
+  `set_checksum`.
+- TCP control flags use `TcpFlags`. `header.flags().contains(TcpFlags::SYN)`
+  matches both SYN and SYN-ACK, as required for MSS clamping.
+  `mutation.set_flags(TcpFlags::SYN | TcpFlags::ACK)` replaces the nine
+  control bits without changing the data offset or reserved bits.
+  `mutation.clear_reserved()` zeroes the reserved bits, as RFC 9293 requires
+  of a generated segment, and keeps the data offset and flags.
+- The VLAN tag reads its priority, drop eligible indicator and VLAN
+  identifier apart and sets the priority and VLAN identifier apart. `tci` and
+  `set_tci` read and write the whole TCI.
 - Setters keep checksums consistent incrementally where the C code does (TTL,
   DSCP, addresses, ports). Rewriting an address also requires a call to the
   L4 header to fix the pseudo-header checksum.
