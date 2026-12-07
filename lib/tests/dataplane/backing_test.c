@@ -297,20 +297,32 @@ test_backing_resolves_crossed_registration_order(void) {
 	return TEST_SUCCESS;
 }
 
-// Verifies that the output-entry terminal resolves the whole entry's
-// egress from the entry's device.
+// What a terminal scenario keeps alive on its own stack: the
+// execution context points back into all of it.
+struct backing_test_terminal_setup {
+	struct cp_config cp_config;
+	struct cp_config_gen gen;
+	struct cp_device port_b;
+	struct cp_device user_x;
+	struct cp_device port_a;
+	struct dp_worker worker;
+};
+
+// Builds the crossed three-device generation over two physical ports and
+// resolves its absolute hot-path tables, as the publishing process does.
 //
-// A port-backed entry lands every finisher in its port's bucket, and a
-// port-less entry drops its finishers on the front's drop list with the
-// entry's counters accounting them.
+// The registry slots come out in registration order — portB, userX,
+// portA — and only portA and portB answer to a port. The worker polls
+// physical port zero. The context is returned with every transmit bucket
+// empty and the caller tears the fixture down.
 static int
-test_terminal_egress_resolves_per_entry(void) {
-	struct dataplane_test_fixture fixture;
-	TEST_ASSERT_SUCCESS(
-		dataplane_test_fixture_init(&fixture, "backing_test", 2),
-		"fixture init failed"
-	);
-	struct dp_config *cfg = &fixture.dp_config;
+backing_test_terminal_context(
+	struct dataplane_test_fixture *fixture,
+	struct backing_test_terminal_setup *setup,
+	struct config_gen_ectx **ectx_out
+) {
+	memset(setup, 0, sizeof(*setup));
+	struct dp_config *cfg = &fixture->dp_config;
 
 	struct dp_port *ports = ADDR_OF(&cfg->dp_topology.devices);
 	snprintf(
@@ -326,32 +338,34 @@ test_terminal_egress_resolves_per_entry(void) {
 		"portB"
 	);
 
-	struct cp_config cp_config;
-	struct cp_config_gen gen;
-	struct cp_device port_b, user_x, port_a;
 	TEST_ASSERT_SUCCESS(
-		backing_test_cp_config_init(&fixture, &cp_config),
+		backing_test_cp_config_init(fixture, &setup->cp_config),
 		"cp_config init failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		backing_test_gen_init(cfg, &cp_config, &gen), "gen init failed"
+		backing_test_gen_init(cfg, &setup->cp_config, &setup->gen),
+		"gen init failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		backing_test_add_device(&fixture, &gen, &port_b, "portB"),
+		backing_test_add_device(
+			fixture, &setup->gen, &setup->port_b, "portB"
+		),
 		"add portB failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		backing_test_add_device(&fixture, &gen, &user_x, "userX"),
+		backing_test_add_device(
+			fixture, &setup->gen, &setup->user_x, "userX"
+		),
 		"add userX failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		backing_test_add_device(&fixture, &gen, &port_a, "portA"),
+		backing_test_add_device(
+			fixture, &setup->gen, &setup->port_a, "portA"
+		),
 		"add portA failed"
 	);
 
 	// The worker's single assignment polls physical port zero, "portA".
-	struct dp_worker worker;
-	memset(&worker, 0, sizeof(worker));
 	struct dp_worker_assignment *assignments =
 		(struct dp_worker_assignment *)memory_balloc(
 			&cfg->memory_context,
@@ -362,23 +376,48 @@ test_terminal_egress_resolves_per_entry(void) {
 		.device_id = 0,
 		.queue_id = 0,
 	};
-	worker.assignment_count = 1;
-	SET_OFFSET_OF(&worker.assignments, assignments);
+	setup->worker.assignment_count = 1;
+	SET_OFFSET_OF(&setup->worker.assignments, assignments);
 	struct dp_worker **workers = (struct dp_worker **)memory_balloc(
 		&cfg->memory_context, sizeof(struct dp_worker *)
 	);
 	TEST_ASSERT_NOT_NULL(workers, "worker array alloc failed");
-	SET_OFFSET_OF(workers, &worker);
+	SET_OFFSET_OF(workers, &setup->worker);
 	SET_OFFSET_OF(&cfg->workers, workers);
 	cfg->worker_count = 1;
 
 	yanet_error *err = NULL;
 	struct config_gen_ectx **ectxs =
-		config_gen_ectxs_create(&gen, NULL, 1, &err);
+		config_gen_ectxs_create(&setup->gen, NULL, 1, &err);
 	TEST_ASSERT_NOT_NULL(ectxs, "execution context build failed");
 	struct config_gen_ectx *ectx = ADDR_OF(ectxs);
 	ectx->abs_egress_backing = ADDR_OF(&ectx->egress_backing);
 	ectx->abs_tx_buckets = ADDR_OF(&ectx->tx_buckets);
+
+	*ectx_out = ectx;
+	return TEST_SUCCESS;
+}
+
+// Verifies that the output-entry terminal resolves the whole entry's
+// egress from the entry's device.
+//
+// A port-backed entry lands every finisher in its port's bucket, and a
+// port-less entry drops its finishers on the front's drop list with the
+// entry's counters accounting them.
+static int
+test_terminal_egress_resolves_per_entry(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "backing_test", 2),
+		"fixture init failed"
+	);
+
+	struct backing_test_terminal_setup setup;
+	struct config_gen_ectx *ectx = NULL;
+	TEST_ASSERT_SUCCESS(
+		backing_test_terminal_context(&fixture, &setup, &ectx),
+		"terminal context build failed"
+	);
 
 	struct device_ectx **device_ptrs = ADDR_OF(&ectx->device_ptrs);
 
@@ -471,6 +510,103 @@ test_terminal_egress_resolves_per_entry(void) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that the terminal reports a landed packet exactly when it
+// put one in a bucket.
+//
+// A terminal with nothing to finish and one that only drops report
+// false, so the write stage, which walks the buckets only for a round
+// whose terminals reported true, never misses a packet and an idle
+// round never pays for the walk.
+static int
+test_terminal_egress_reports_bucketed_packets(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "backing_test", 2),
+		"fixture init failed"
+	);
+
+	struct backing_test_terminal_setup setup;
+	struct config_gen_ectx *ectx = NULL;
+	TEST_ASSERT_SUCCESS(
+		backing_test_terminal_context(&fixture, &setup, &ectx),
+		"terminal context build failed"
+	);
+
+	struct device_ectx **device_ptrs = ADDR_OF(&ectx->device_ptrs);
+
+	// A port-backed entry: portA is registry slot two, physical zero.
+	struct device_entry_ectx *backed =
+		ADDR_OF(&ADDR_OF(device_ptrs + 2)->output_pipelines);
+	uint64_t backed_counters[4] = {0, 0, 0, 0};
+	backed->counter_packet_drop =
+		(struct counter_value_handle *)backed_counters;
+	backed->counter_packet_tx =
+		(struct counter_value_handle *)(backed_counters + 2);
+
+	// A port-less entry: userX is registry slot one, no port answers to
+	// its name.
+	struct device_entry_ectx *dangling =
+		ADDR_OF(&ADDR_OF(device_ptrs + 1)->output_pipelines);
+	uint64_t dangling_counters[4] = {0, 0, 0, 0};
+	dangling->counter_packet_drop =
+		(struct counter_value_handle *)dangling_counters;
+	dangling->counter_packet_tx =
+		(struct counter_value_handle *)(dangling_counters + 2);
+
+	// An entry that ran on its deadline with nothing to finish.
+	struct packet_front front;
+	packet_front_init(&front);
+	TEST_ASSERT(
+		!worker_entry_terminal_egress(ectx, backed, &front),
+		"a terminal with nothing to finish reports no packet"
+	);
+
+	// A port-less entry sends its finishers to the drop list.
+	struct packet dropped;
+	memset(&dropped, 0, sizeof(dropped));
+	dropped.data_len = 40;
+	packet_front_output(&front, &dropped);
+	TEST_ASSERT(
+		!worker_entry_terminal_egress(ectx, dangling, &front),
+		"a terminal that only drops reports no packet"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_front_drop_count(&front), 1, "the finisher drops"
+	);
+
+	// A port-backed entry lands its finishers in its port's bucket.
+	struct packet first, second;
+	memset(&first, 0, sizeof(first));
+	memset(&second, 0, sizeof(second));
+	first.data_len = 100;
+	second.data_len = 60;
+	packet_front_init(&front);
+	packet_front_output(&front, &first);
+	packet_front_output(&front, &second);
+	TEST_ASSERT(
+		worker_entry_terminal_egress(ectx, backed, &front),
+		"a terminal that lands a finisher reports it"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_first(ectx->abs_tx_buckets + 0),
+		&first,
+		"the finishers land in the entry's port bucket"
+	);
+
+	// After the write stage's walk the buckets are empty; a round that
+	// only drops still reports nothing.
+	packet_list_init(ectx->abs_tx_buckets + 0);
+	packet_front_init(&front);
+	packet_front_output(&front, &dropped);
+	TEST_ASSERT(
+		!worker_entry_terminal_egress(ectx, dangling, &front),
+		"a drop-only round after a transmit reports no packet"
+	);
+
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	if (test_backing_resolves_crossed_registration_order() !=
@@ -478,6 +614,9 @@ main(void) {
 		return 1;
 	}
 	if (test_terminal_egress_resolves_per_entry() != TEST_SUCCESS) {
+		return 1;
+	}
+	if (test_terminal_egress_reports_bucketed_packets() != TEST_SUCCESS) {
 		return 1;
 	}
 	printf("backing tests passed\n");
