@@ -62,7 +62,9 @@
 // place of its filters.
 // 57: the forward configuration resolves the core class of every VLAN in
 // the commit of a context and decodes its family root joints in place.
-#define YANET_MODULE_ABI_VERSION 58
+// 59: the acl configuration decodes its family root joints in place and
+// keeps no family rule maps.
+#define YANET_MODULE_ABI_VERSION 59
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
