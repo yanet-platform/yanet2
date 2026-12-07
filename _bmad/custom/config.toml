@@ -8,6 +8,7 @@
 
 [core]
 project_name = "yanet2"
+communication_language = "English"
 document_output_language = "English"
 output_folder = "{project-root}/_bmad-output"
 
