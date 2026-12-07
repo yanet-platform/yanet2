@@ -433,6 +433,10 @@ run_lookup_by_getter_test(struct memory_context *mctx, void *memory) {
 		&flt.dst_attr, test_net6_dst_at, packet_ptrs, from_getter, count
 	);
 	assert(memcmp(from_array, from_getter, sizeof(from_array)) == 0);
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		assert(classify_net6_lookup_addr(&flt.dst_attr, addrs[idx]) ==
+		       from_array[idx]);
+	}
 
 	classify_resolve(&flt.rule_map, from_getter, results, count);
 	assert(results[0] == 0);
@@ -443,6 +447,23 @@ run_lookup_by_getter_test(struct memory_context *mctx, void *memory) {
 		free_packet(&packets[idx]);
 	}
 	test_filter_net6_dst_free(mctx, &flt);
+}
+
+// Verifies that a batch of no address reads nothing of its classifier: the
+// one before any compile holds no page to resolve.
+static void
+run_lookup_of_no_address_test(struct memory_context *mctx, void *memory) {
+	(void)mctx;
+	(void)memory;
+
+	struct classify_attr_net6 attr = {0};
+	const uint8_t addr[NET6_LEN] = {0};
+	uint32_t results[1] = {FILTER_RULE_INVALID};
+
+	classify_net6_lookup(&attr, addr, results, 0);
+	classify_net6_lookup_by(&attr, classify_net6_addr_at, addr, results, 0);
+
+	assert(results[0] == FILTER_RULE_INVALID);
 }
 
 // Verifies that a mask spanning both halves matches exactly the addresses
@@ -1170,6 +1191,7 @@ main(void) {
 
 	run_scenario(run_mask_split_test, memory);
 	run_scenario(run_lookup_by_getter_test, memory);
+	run_scenario(run_lookup_of_no_address_test, memory);
 	run_scenario(run_shared_networks_test, memory);
 	run_scenario(run_nested_networks_test, memory);
 	run_scenario(run_src_dst_test, memory);

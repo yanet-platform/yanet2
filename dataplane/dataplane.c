@@ -201,7 +201,7 @@ dataplane_connect_refs(
 		}
 
 		struct worker_tx_connection *tx_conn =
-			from_ref->worker->write_ctx.tx_connections +
+			from_ref->worker->write_ctx.tx_table.connections +
 			to_device->device_id;
 
 		if (dataplane_worker_connect(

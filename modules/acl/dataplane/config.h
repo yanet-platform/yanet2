@@ -16,21 +16,41 @@
 
 struct counter_value_handle;
 
-#include "actions.h"
+#define ACTION_ALLOW 0
+#define ACTION_DENY 1
+#define ACTION_COUNT 2
+#define ACTION_CHECK_STATE 3
+#define ACTION_CREATE_STATE 4
+#define ACTION_LOG 5
+
+#define ACL_MAX_ACTIONS 8
 
 // Sentinel for "no object link at this slot". object_link_get_address
 // returns NULL for any index >= object_link_count, so a config with no
 // map link at this slot resolves to a NULL fwtable.
 #define ACL_OBJECT_LINK_NONE UINT64_MAX
 
-// Per-worker absolutes for the packet hot path, derived once per
-// module execution context by the module's execution-context commit
-// handler.
-//
-// The module counter addresses, the per-rule counter handle array, the
-// linked state tables and the stashes of their map objects; a family with
-// no object link has a NULL table and stash, so CHECK_STATE finds no state
-// and no sync record is written for it.
+struct acl_target {
+	// FIXME: use dynamic allocation
+	uint64_t actions[ACL_MAX_ACTIONS];
+	uint64_t action_count;
+	uint64_t counter_id;
+};
+
+/*
+ * Per-worker values for the packet hot path, derived once per module
+ * execution context by the module's execution-context commit handler.
+ *
+ * The module counter addresses, the per-rule counter handle array, the
+ * linked state tables and the stashes of their map objects; a family with
+ * no object link has a NULL table and stash, so CHECK_STATE finds no state
+ * and no sync record is written for it.
+ *
+ * Beside them the classes that hold for every packet of the context: the
+ * device attribute reads the module device id of the context, so its class
+ * is one for the whole context, and whatever resolves from that class
+ * alone resolves with it.
+ */
 struct acl_prepared {
 	uint64_t *allow_cnt;
 	uint64_t *deny_cnt;
@@ -45,9 +65,25 @@ struct acl_prepared {
 	struct counter_value_handle **rules_handles;
 	struct fwstate_map_link fw4;
 	struct fwstate_map_link fw6;
+
+	// The rule of the rules without networks, the same for every packet
+	// of the context; invalid when none of them matches its device.
+	uint32_t l2_rule;
+	// The row of each family's middle joint for the device class of the
+	// context: the network pair classes resolve through it into the
+	// middle classes.
+	const uint32_t *mid4_row;
+	const uint32_t *mid6_row;
+	// The fragment classes of each family, of a packet that is no later
+	// fragment first.
+	uint32_t frag4_classes[2];
+	uint32_t frag6_classes[2];
 };
 
-// Leaf classifier: the fragment condition alone, no joint.
+/*
+ * Leaf classifier: the fragment condition alone, no joint. The dataplane
+ * reads its two classes once per execution context, in the commit.
+ */
 struct acl_classifier_frag {
 	struct classify_attr_ipfrag frag_attr;
 };
@@ -129,8 +165,10 @@ struct acl_classifier_core6 {
 };
 
 /*
- * Final filters decode layer-2 and plain IP classes; protocol-path
- * joints carry original first-match rule indices directly.
+ * Final filters: the l2 filter decodes the device classes, the family
+ * root joints are decoded in place and carry the first-match rule
+ * indices of the plain projection directly, and protocol-path joints
+ * carry original first-match rule indices.
  */
 struct acl_filter_l2 {
 	struct vline rule_map;
@@ -140,8 +178,9 @@ struct acl_filter_ip4 {
 	// The core classes joined with the plain path protocol classes:
 	// the mid classes the root joint takes its left side from.
 	struct value_table plain_proto_joint;
+	// The mid classes joined with the fragment classes, decoded into
+	// the rules of the plain projection.
 	struct value_table root_joint;
-	struct vline rule_map;
 };
 
 struct acl_filter_ip4_tcp {
@@ -169,8 +208,9 @@ struct acl_filter_ip6 {
 	// The core classes joined with the plain path protocol classes:
 	// the mid classes the root joint takes its left side from.
 	struct value_table plain_proto_joint;
+	// The mid classes joined with the fragment classes, decoded into
+	// the rules of the plain projection.
 	struct value_table root_joint;
-	struct vline rule_map;
 };
 
 struct acl_filter_ip6_tcp {

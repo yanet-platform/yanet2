@@ -32,9 +32,6 @@ struct acl_module {
 // Link of a packet with no state family: no table and no stash.
 static const struct fwstate_map_link acl_no_state = {0};
 
-// One fixed batch of the input front processed by the handler.
-#define ACL_HANDLE_MAX_BATCH 64
-
 // Append a sync record for an allowed packet to the executing worker's
 // stash slot of the family map.
 //
@@ -69,6 +66,22 @@ acl_stash_sync_record(
 	prepared->sync_cnt[1] += sizeof(struct fw_state_sync_frame);
 }
 
+/*
+ * The state link of a packet by its address family: the linked map of the
+ * family, an empty link for a non-IP packet.
+ */
+static inline const struct fwstate_map_link *
+acl_family_state(const struct acl_prepared *prepared, uint8_t family) {
+	switch (family) {
+	case ACL_FAMILY_IPV4:
+		return &prepared->fw4;
+	case ACL_FAMILY_IPV6:
+		return &prepared->fw6;
+	default:
+		return &acl_no_state;
+	}
+}
+
 static void
 acl_handle_packets(
 	struct dp_worker *dp_worker,
@@ -81,442 +94,176 @@ acl_handle_packets(
 
 	// Everything the burst loop needs that does not depend on the
 	// packets themselves — the module counters, the per-rule counter
-	// handle array and the linked state tables — is derived per
-	// worker by the execution-context commit handler.
+	// handle array, the linked state tables and the classes of the
+	// device of the context — is derived per worker by the
+	// execution-context commit handler.
 	struct acl_prepared *prepared = module_ectx->abs_module_prepared;
 
 	// Time in nanoseconds is sufficient for keeping state up to 500 years
 	uint64_t now = dp_worker->current_time;
 
 	/*
-	 * There are two major options:
-	 *  - process packets one by one
-	 *  - process stages one by one
-	 * For the second option we have to split v4 and v6 processing.
+	 * The burst is processed batch by batch: each batch is classified,
+	 * then its verdict places exactly the packets the classification
+	 * covered, and the remainder of the input list stays listed for the
+	 * next batch.
+	 *
+	 * The scratch holds one batch: the packets with the rule each family
+	 * filter resolves for them, the batches of the two address families
+	 * and the batch of the protocol path in progress.
 	 */
-
-	// The scratch holds one fixed batch of the input front.
-	//
-	// A front handed to the handler has no size ceiling: routed fronts
-	// accumulate packets from other entries and cloning modules grow
-	// them further. The burst is processed batch by batch: each batch
-	// is classified, then its verdict consumes exactly the packets the
-	// classification covered, so the remainder of the input list stays
-	// listed for the next iteration. The l2 stage runs over the batch
-	// itself and needs no separate pointer array.
 	struct packet *packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t l2_result[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip4_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_result[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip4_tcp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_tcp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_tcp_pos[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip4_udp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_udp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_udp_pos[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip4_icmp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_icmp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip4_icmp_pos[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip6_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_result[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip6_tcp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_tcp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_tcp_pos[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip6_udp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_udp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_udp_pos[ACL_HANDLE_MAX_BATCH];
-
-	struct packet *ip6_icmp_packets[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_icmp_result[ACL_HANDLE_MAX_BATCH];
-	uint32_t ip6_icmp_pos[ACL_HANDLE_MAX_BATCH];
-
-	uint32_t core4_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t frag4_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t plain4_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t core4_path_classes[ACL_HANDLE_MAX_BATCH];
-
-	uint32_t core6_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t frag6_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t plain6_classes[ACL_HANDLE_MAX_BATCH];
-	uint32_t core6_path_classes[ACL_HANDLE_MAX_BATCH];
+	uint32_t rules[ACL_HANDLE_MAX_BATCH];
+	uint8_t family_of[ACL_HANDLE_MAX_BATCH];
+	struct acl_family_batch ip4;
+	struct acl_family_batch ip6;
+	struct acl_path_batch paths;
 
 	struct packet *packet;
 	uint32_t count;
-	while ((count = packet_front_collect_input(
+	while ((count = packet_front_dequeue_input(
 			packet_front, packets, ACL_HANDLE_MAX_BATCH
 		)) != 0) {
-		uint32_t ip4_idx = 0;
-		uint32_t ip4_tcp_idx = 0;
-		uint32_t ip4_udp_idx = 0;
-		uint32_t ip4_icmp_idx = 0;
-		uint32_t ip6_idx = 0;
-		uint32_t ip6_tcp_idx = 0;
-		uint32_t ip6_udp_idx = 0;
-		uint32_t ip6_icmp_idx = 0;
-
+		// Every packet of the batch lands in the batch of its address
+		// family with the protocol path it takes there, and starts as
+		// matched by no rule of the family filters.
+		ip4.count = 0;
+		ip6.count = 0;
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			packet = packets[idx];
+			rules[idx] = CLASSIFY_RULE_INVALID;
 
+			// The ICMP protocol of the family of the packet: its
+			// ICMP path reads that protocol's type alone.
+			uint8_t icmp_proto = 0;
+			struct acl_family_batch *family = NULL;
 			if (packet->network_header.type ==
 			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-				ip4_packets[ip4_idx++] = packet;
-
-				if (packet->fragment_offset == 0) {
-					// The position of the path packet
-					// inside the family batch: the shared
-					// core classes are gathered through
-					// it.
-					uint32_t *pos;
-					struct packet **pkts;
-					uint32_t *idx;
-					if (packet->transport_header.type ==
-					    IPPROTO_TCP) {
-						pos = ip4_tcp_pos;
-						pkts = ip4_tcp_packets;
-						idx = &ip4_tcp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_UDP) {
-						pos = ip4_udp_pos;
-						pkts = ip4_udp_packets;
-						idx = &ip4_udp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_ICMP) {
-						pos = ip4_icmp_pos;
-						pkts = ip4_icmp_packets;
-						idx = &ip4_icmp_idx;
-					} else {
-						continue;
-					}
-					pos[*idx] = ip4_idx - 1;
-					pkts[(*idx)++] = packet;
-				}
+				family_of[idx] = ACL_FAMILY_IPV4;
+				family = &ip4;
+				icmp_proto = IPPROTO_ICMP;
+			} else if (packet->network_header.type ==
+				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+				family_of[idx] = ACL_FAMILY_IPV6;
+				family = &ip6;
+				icmp_proto = IPPROTO_ICMPV6;
+			} else {
+				family_of[idx] = ACL_FAMILY_NONE;
 			}
 
-			if (packet->network_header.type ==
-			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-				ip6_packets[ip6_idx++] = packet;
-
-				if (packet->fragment_offset == 0) {
-					uint32_t *pos;
-					struct packet **pkts;
-					uint32_t *idx;
-					if (packet->transport_header.type ==
-					    IPPROTO_TCP) {
-						pos = ip6_tcp_pos;
-						pkts = ip6_tcp_packets;
-						idx = &ip6_tcp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_UDP) {
-						pos = ip6_udp_pos;
-						pkts = ip6_udp_packets;
-						idx = &ip6_udp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_ICMPV6) {
-						pos = ip6_icmp_pos;
-						pkts = ip6_icmp_packets;
-						idx = &ip6_icmp_idx;
-					} else {
-						continue;
-					}
-					pos[*idx] = ip6_idx - 1;
-					pkts[(*idx)++] = packet;
-				}
+			if (family == NULL) {
+				continue;
 			}
+			family->packets[family->count] = packet;
+			family->at[family->count] = idx;
+			family->path[family->count] =
+				acl_packet_path(packet, icmp_proto);
+			++family->count;
 		}
-
-		// The l2 filter sees the whole batch: a rule without networks
-		// matches every packet of its devices regardless of the
-		// protocol family, so its result is the base the family
-		// results merge into.
-		acl_classify_l2(
-			&acl_config->classifier_l2,
-			module_ectx->module_device_id,
-			&acl_config->filter_l2.rule_map,
-			l2_result,
-			count
-		);
 
 		// The family filters share their core classification: the core
 		// classes are computed once per family batch, the plain
 		// protocol and fragment suffixes are evaluated on their own
 		// and combined with the core classes through the joints of the
-		// final filters.
-		acl_classify_core4(
-			&acl_config->classifier_core4,
-			module_ectx->module_device_id,
-			(const struct packet **)ip4_packets,
-			core4_classes,
-			ip4_idx
-		);
-
-		acl_classify_frag(
-			&acl_config->classifier_frag4,
-			(const struct packet **)ip4_packets,
-			frag4_classes,
-			ip4_idx
-		);
-
-		// The plain filter joins the plain protocol classes onto the
-		// core classes first and the fragment classes close the root:
-		// the mid classes chain in place through the plain classes,
-		// and the path packets below keep reading the core classes.
-		acl_classify_plain(
-			&acl_config->classifier_plain4,
-			(const struct packet **)ip4_packets,
-			plain4_classes,
-			ip4_idx
-		);
-
-		classify_joint_lookup(
-			&acl_config->filter_ip4.plain_proto_joint,
-			core4_classes,
-			plain4_classes,
-			plain4_classes,
-			ip4_idx
-		);
-
-		classify_combine(
-			&acl_config->filter_ip4.root_joint,
-			&acl_config->filter_ip4.rule_map,
-			plain4_classes,
-			frag4_classes,
-			ip4_result,
-			ip4_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip4_tcp_idx; ++idx) {
-			core4_path_classes[idx] =
-				core4_classes[ip4_tcp_pos[idx]];
+		// final filters. The protocol paths combine the classes of
+		// their transport attributes with the core classes the same
+		// way.
+		if (ip4.count != 0) {
+			acl_classify_core4(
+				&acl_config->classifier_core4,
+				prepared->mid4_row,
+				&ip4
+			);
+			acl_classify_plain(
+				&acl_config->classifier_plain4,
+				&acl_config->filter_ip4.plain_proto_joint,
+				&acl_config->filter_ip4.root_joint,
+				prepared->frag4_classes,
+				&ip4,
+				rules
+			);
+			acl_classify_tcp(
+				&acl_config->classifier_ports4,
+				&acl_config->classifier_tcp4,
+				&acl_config->filter_ip4_tcp.root_joint,
+				&acl_config->filter_ip4_tcp.vac_joint,
+				&ip4,
+				&paths,
+				rules
+			);
+			acl_classify_udp(
+				&acl_config->classifier_ports4,
+				&acl_config->filter_ip4_udp.root_joint,
+				&acl_config->filter_ip4_udp.vac_rule_map,
+				&ip4,
+				&paths,
+				rules
+			);
+			acl_classify_icmp(
+				&acl_config->classifier_icmp4,
+				&acl_config->filter_ip4_icmp.root_joint,
+				&ip4,
+				&paths,
+				rules
+			);
 		}
-		acl_classify_tcp4(
-			&acl_config->classifier_ports4,
-			&acl_config->classifier_tcp4,
-			&acl_config->filter_ip4_tcp,
-			core4_path_classes,
-			(const struct packet **)ip4_tcp_packets,
-			ip4_tcp_result,
-			ip4_tcp_idx
-		);
 
-		for (uint32_t idx = 0; idx < ip4_udp_idx; ++idx) {
-			core4_path_classes[idx] =
-				core4_classes[ip4_udp_pos[idx]];
+		if (ip6.count != 0) {
+			acl_classify_core6(
+				&acl_config->classifier_core6,
+				prepared->mid6_row,
+				&ip6
+			);
+			acl_classify_plain(
+				&acl_config->classifier_plain6,
+				&acl_config->filter_ip6.plain_proto_joint,
+				&acl_config->filter_ip6.root_joint,
+				prepared->frag6_classes,
+				&ip6,
+				rules
+			);
+			acl_classify_tcp(
+				&acl_config->classifier_ports6,
+				&acl_config->classifier_tcp6,
+				&acl_config->filter_ip6_tcp.root_joint,
+				&acl_config->filter_ip6_tcp.vac_joint,
+				&ip6,
+				&paths,
+				rules
+			);
+			acl_classify_udp(
+				&acl_config->classifier_ports6,
+				&acl_config->filter_ip6_udp.root_joint,
+				&acl_config->filter_ip6_udp.vac_rule_map,
+				&ip6,
+				&paths,
+				rules
+			);
+			acl_classify_icmp(
+				&acl_config->classifier_icmp6,
+				&acl_config->filter_ip6_icmp.root_joint,
+				&ip6,
+				&paths,
+				rules
+			);
 		}
-		acl_classify_udp4(
-			&acl_config->classifier_ports4,
-			&acl_config->filter_ip4_udp,
-			core4_path_classes,
-			(const struct packet **)ip4_udp_packets,
-			ip4_udp_result,
-			ip4_udp_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip4_icmp_idx; ++idx) {
-			core4_path_classes[idx] =
-				core4_classes[ip4_icmp_pos[idx]];
-		}
-		acl_classify_icmp4(
-			&acl_config->classifier_icmp4,
-			&acl_config->filter_ip4_icmp,
-			core4_path_classes,
-			(const struct packet **)ip4_icmp_packets,
-			ip4_icmp_result,
-			ip4_icmp_idx
-		);
-
-		acl_classify_core6(
-			&acl_config->classifier_core6,
-			module_ectx->module_device_id,
-			(const struct packet **)ip6_packets,
-			core6_classes,
-			ip6_idx
-		);
-
-		acl_classify_frag(
-			&acl_config->classifier_frag6,
-			(const struct packet **)ip6_packets,
-			frag6_classes,
-			ip6_idx
-		);
-
-		// The plain filter joins the plain protocol classes onto the
-		// core classes first and the fragment classes close the root:
-		// the mid classes chain in place through the plain classes,
-		// and the path packets below keep reading the core classes.
-		acl_classify_plain(
-			&acl_config->classifier_plain6,
-			(const struct packet **)ip6_packets,
-			plain6_classes,
-			ip6_idx
-		);
-
-		classify_joint_lookup(
-			&acl_config->filter_ip6.plain_proto_joint,
-			core6_classes,
-			plain6_classes,
-			plain6_classes,
-			ip6_idx
-		);
-
-		classify_combine(
-			&acl_config->filter_ip6.root_joint,
-			&acl_config->filter_ip6.rule_map,
-			plain6_classes,
-			frag6_classes,
-			ip6_result,
-			ip6_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip6_tcp_idx; ++idx) {
-			core6_path_classes[idx] =
-				core6_classes[ip6_tcp_pos[idx]];
-		}
-		acl_classify_tcp6(
-			&acl_config->classifier_ports6,
-			&acl_config->classifier_tcp6,
-			&acl_config->filter_ip6_tcp,
-			core6_path_classes,
-			(const struct packet **)ip6_tcp_packets,
-			ip6_tcp_result,
-			ip6_tcp_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip6_udp_idx; ++idx) {
-			core6_path_classes[idx] =
-				core6_classes[ip6_udp_pos[idx]];
-		}
-		acl_classify_udp6(
-			&acl_config->classifier_ports6,
-			&acl_config->filter_ip6_udp,
-			core6_path_classes,
-			(const struct packet **)ip6_udp_packets,
-			ip6_udp_result,
-			ip6_udp_idx
-		);
-
-		for (uint32_t idx = 0; idx < ip6_icmp_idx; ++idx) {
-			core6_path_classes[idx] =
-				core6_classes[ip6_icmp_pos[idx]];
-		}
-		acl_classify_icmp6(
-			&acl_config->classifier_icmp6,
-			&acl_config->filter_ip6_icmp,
-			core6_path_classes,
-			(const struct packet **)ip6_icmp_packets,
-			ip6_icmp_result,
-			ip6_icmp_idx
-		);
-
-		ip4_idx = 0;
-		ip4_tcp_idx = 0;
-		ip4_udp_idx = 0;
-		ip4_icmp_idx = 0;
-		ip6_idx = 0;
-		ip6_tcp_idx = 0;
-		ip6_udp_idx = 0;
-		ip6_icmp_idx = 0;
 
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			packet = packet_list_pop(&packet_front->input);
+			packet = packets[idx];
 			struct acl_target *target = NULL;
 
-			// The action resolves to the first matching rule
-			// across the l2 filter and the family filters of the
-			// packet.
-			uint32_t action = l2_result[idx];
-
-			// State table and stash for this packet: the linked
-			// map of the packet's family, an empty link for a
-			// non-IP packet.
-			const struct fwstate_map_link *state = &acl_no_state;
-
-			if (packet->network_header.type ==
-			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-				state = &prepared->fw4;
-
-				if (ip4_result[ip4_idx] < action) {
-					action = ip4_result[ip4_idx];
-				}
-
-				++ip4_idx;
-
-				if (packet->fragment_offset == 0) {
-					const uint32_t *path_result;
-					uint32_t *path_idx;
-					if (packet->transport_header.type ==
-					    IPPROTO_TCP) {
-						path_result = ip4_tcp_result;
-						path_idx = &ip4_tcp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_UDP) {
-						path_result = ip4_udp_result;
-						path_idx = &ip4_udp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_ICMP) {
-						path_result = ip4_icmp_result;
-						path_idx = &ip4_icmp_idx;
-					} else {
-						path_idx = NULL;
-					}
-					if (path_idx != NULL &&
-					    path_result[*path_idx] < action) {
-						action = path_result[*path_idx];
-					}
-					if (path_idx != NULL) {
-						++(*path_idx);
-					}
-				}
-			} else if (packet->network_header.type ==
-				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
-				state = &prepared->fw6;
-
-				if (ip6_result[ip6_idx] < action) {
-					action = ip6_result[ip6_idx];
-				}
-
-				++ip6_idx;
-
-				if (packet->fragment_offset == 0) {
-					const uint32_t *path_result;
-					uint32_t *path_idx;
-					if (packet->transport_header.type ==
-					    IPPROTO_TCP) {
-						path_result = ip6_tcp_result;
-						path_idx = &ip6_tcp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_UDP) {
-						path_result = ip6_udp_result;
-						path_idx = &ip6_udp_idx;
-					} else if (packet->transport_header
-							   .type ==
-						   IPPROTO_ICMPV6) {
-						path_result = ip6_icmp_result;
-						path_idx = &ip6_icmp_idx;
-					} else {
-						path_idx = NULL;
-					}
-					if (path_idx != NULL &&
-					    path_result[*path_idx] < action) {
-						action = path_result[*path_idx];
-					}
-					if (path_idx != NULL) {
-						++(*path_idx);
-					}
-				}
+			// The action resolves to the first matching rule across
+			// the l2 filter and the family filters of the packet.
+			//
+			// A rule without networks matches every packet of its
+			// devices regardless of the protocol family, so its
+			// rule is one for the whole context. Every family
+			// filter left the first rule of its own projection in
+			// the slot of the packet, so the first match is the
+			// smallest of them.
+			uint32_t action = rules[idx];
+			if (prepared->l2_rule < action) {
+				action = prepared->l2_rule;
 			}
 
 			if (action != CLASSIFY_RULE_INVALID) {
@@ -533,31 +280,26 @@ acl_handle_packets(
 				for (uint64_t action_idx = 0;
 				     action_idx < target->action_count;
 				     ++action_idx) {
-					uint64_t *counters = NULL;
-					if (target->actions[action_idx] ==
-					    ACTION_COUNT) {
-						counters = counter_handle_get_value(
+					switch (target->actions[action_idx]) {
+					case ACTION_ALLOW: {
+						allow = true;
+						goto apply;
+					}
+					case ACTION_DENY: {
+						goto apply;
+					}
+					case ACTION_COUNT: {
+						uint64_t *counters = counter_handle_get_value(
 							ADDR_OF_NONNULL(
 								prepared->rules_handles +
 								target->counter_id
 							)
 						);
-					}
-					int verdict = acl_run_stateless(
-						target,
-						&action_idx,
-						counters,
-						pkt_len
-					);
-					if (verdict >= 0) {
-						allow = verdict == ACTION_ALLOW;
-						goto apply;
-					}
-					if (action_idx ==
-					    target->action_count) {
+						counters[0] += 1;
+						counters[1] += pkt_len;
+
 						break;
 					}
-					switch (target->actions[action_idx]) {
 					case ACTION_CREATE_STATE: {
 						// A non-initial fragment has
 						// no transport header to
@@ -580,7 +322,12 @@ acl_handle_packets(
 						// no state.
 						bool state_found =
 							fwstate_check_state_table(
-								state->table,
+								acl_family_state(
+									prepared,
+									family_of
+										[idx]
+								)
+									->table,
 								packet,
 								now,
 								&push_sync_packet
@@ -634,7 +381,11 @@ acl_handle_packets(
 					acl_stash_sync_record(
 						dp_worker,
 						prepared,
-						&state->stash,
+						&acl_family_state(
+							 prepared,
+							 family_of[idx]
+						)
+							 ->stash,
 						packet,
 						push_sync_packet
 					);
@@ -649,8 +400,9 @@ acl_handle_packets(
 }
 
 // Fill the execution context's prepared buffer for the worker that runs
-// the context. An unknown worker links no stash, so no sync record is
-// written on that context.
+// the context: the counters, the state table links and the classes that
+// hold for every packet of the context. An unknown worker links no
+// stash, so no sync record is written on that context.
 static void
 acl_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -734,6 +486,45 @@ acl_module_commit_ectx(
 	}
 	fwstate_map_v4_object_link(fw4object, worker_idx, &prepared->fw4);
 	fwstate_map_v6_object_link(fw6object, worker_idx, &prepared->fw6);
+
+	// The device attribute is one class for the whole context, so the
+	// filters read everything that resolves from it alone once here:
+	// the rule of the rules without networks, the row of the middle
+	// joint of each family core, and the fragment classes of each
+	// family, which no attribute of the context varies.
+	uint32_t device_id = module_ectx->module_device_id;
+	prepared->l2_rule = vline_get(
+		(struct vline *)&acl_config->filter_l2.rule_map,
+		acl_lookup_device(
+			&acl_config->classifier_l2.dev_attr, device_id
+		)
+	);
+	prepared->mid4_row = value_table_get_ptr(
+		&acl_config->classifier_core4.mid_joint,
+		acl_lookup_device(
+			&acl_config->classifier_core4.dev_attr, device_id
+		),
+		0
+	);
+	prepared->mid6_row = value_table_get_ptr(
+		&acl_config->classifier_core6.mid_joint,
+		acl_lookup_device(
+			&acl_config->classifier_core6.dev_attr, device_id
+		),
+		0
+	);
+	for (uint32_t fragment = 0; fragment < 2; ++fragment) {
+		prepared->frag4_classes[fragment] = value_table_get(
+			&acl_config->classifier_frag4.frag_attr.value_table,
+			0,
+			fragment
+		);
+		prepared->frag6_classes[fragment] = value_table_get(
+			&acl_config->classifier_frag6.frag_attr.value_table,
+			0,
+			fragment
+		);
+	}
 }
 
 static void
