@@ -5,12 +5,9 @@ package authority
 #include "objects/l3b/api/l3b_instance_profile.h"
 #include "objects/l3b/api/l3b_catalogue.h"
 #include "session_front.h"
-#include "policy_reader.h"
 
 // Only the FD3 test binary links this stop point. No hook state lives in backing.
 extern void l3b_test_unsealed(unsigned block) __attribute__((weak));
-
-struct prepared_packet { uint64_t worker,bytes; uint8_t family,src[16],dst[16],verdict; };
 
 struct reserved_tuple_entry {
 	struct l3b_allocation_header allocation;
@@ -20,6 +17,18 @@ struct reserved_tuple_entry {
 	uint64_t adopted,cp_drop;
 };
 _Static_assert(sizeof(struct reserved_tuple_entry)==120,"tuple entry must fit block 11");
+
+// One immutable descriptor of the pair's virtual service.
+struct prepared_vs_descriptor {
+	struct l3b_handle_descriptor base;
+	struct l3b_allocation_ref front, back, counters;
+	uint64_t candidate_token;
+	uint32_t slots, ceiling;
+};
+_Static_assert(
+	sizeof(struct prepared_vs_descriptor) == 120,
+	"prepared VS descriptor layout"
+);
 
 // The authority outlives every entry. A dead holder cannot be displaced by a timeout.
 struct tuple_domain {struct l3b_allocation_header allocation;uint64_t format,epoch,operation,owner;};
@@ -154,9 +163,7 @@ static bool published_descriptors_match(struct l3b_pool_view pool,struct l3b_roo
 	const struct l3b_handle *service=l3b_handle_acquire_referenced(pool,g+2,2,m->owned[1],L3B_CATALOGUE_SERVICE);
 	if(!service)return false;
 	struct l3b_descriptor_read sd=l3b_handle_acquire_descriptor(pool,g+2,m->owned[1],g+3);
-	struct empty_policy_program service_program={0};
 	bool ok=sd.result==L3B_ROOT_ACQUIRED && !memcmp(&sd.ref,m->owned+3,sizeof(sd.ref));
-	if(ok)service_program=((const struct prepared_service_descriptor*)sd.header)->program;
 	if(sd.result==L3B_ROOT_ACQUIRED)l3b_root_guard_release(g+3);
 	l3b_root_guard_release(g+2);if(!ok)return false;
 	const struct l3b_handle *vs=l3b_handle_acquire_referenced(pool,g+2,3,m->owned[2],L3B_CATALOGUE_VIRTUAL_SERVICE);
@@ -167,16 +174,8 @@ static bool published_descriptors_match(struct l3b_pool_view pool,struct l3b_roo
 		bool initial=!memcmp(&vd.ref,m->owned+4,sizeof(vd.ref)) && !d->base.header.predecessor.location && !d->base.header.predecessor.identity;
 		bool successor=!memcmp(&vd.ref,m->owned+8,sizeof(vd.ref)) && !memcmp(&d->base.header.predecessor,m->owned+4,sizeof(d->base.header.predecessor));
 		ok=(initial || successor) && !memcmp(&d->base.handle,m->owned+2,sizeof(d->base.handle)) && !memcmp(&d->front,m->owned+5,sizeof(d->front)) && !d->back.location && !d->back.identity && !memcmp(&d->counters,m->owned+9,sizeof(d->counters)) && d->candidate_token==vd.ref.identity;
-		struct prepared_vs_descriptor descriptor=*d;
 		l3b_root_guard_release(g+2);
-		if(ok){
-			struct l3b_policy_read policy=l3b_policy_acquire(pool,g+3,vd.ref,descriptor.policy,g+2);
-			ok=(policy.state==L3B_POLICY_ABSENT && !service_program.binding.location && !service_program.binding.identity && !service_program.no_match_action && !service_program.counter_words_per_worker) || (policy.state==L3B_POLICY_PRESENT && !memcmp(&service_program.binding,&descriptor.policy,sizeof(descriptor.policy)));
-			if(ok && policy.state==L3B_POLICY_PRESENT){struct empty_policy_program compiled;ok=compile_empty_policy(policy.record,policy.extent,descriptor.policy,&compiled) && !memcmp(&compiled,&service_program,sizeof(compiled));}
-			l3b_policy_release(&policy);
-			if(ok && service_program.counter_words_per_worker){struct l3b_counter_view view;struct prepared_counter_extent *counter=NULL;bool held=l3b_prepared_vs_counter_view(pool,&descriptor,g+2,descriptor.counter_roster.identity+2,&view,&counter);ok=held && view.value_count==service_program.counter_words_per_worker;if(held)l3b_root_guard_release(g+2);}
-			if(ok && current)*current=vd.ref;
-		}
+		if(ok && current)*current=vd.ref;
 		l3b_root_guard_release(g+3);
 		return ok;
 	}else ok=false;
@@ -370,7 +369,7 @@ static int replace_probe_real(const struct l3b_instance_view *v,const struct l3b
 		__atomic_store_n(&prepared->incarnation,id,__ATOMIC_RELEASE);
 	}else{
 		const struct prepared_vs_descriptor *candidate=next,*source=(const void*)current.header;
-		if(candidate->base.header.operation!=d->operation || memcmp(&candidate->base.header.predecessor,&current.ref,sizeof(current.ref)) || candidate->candidate_token!=m->owned[8].identity || memcmp(&candidate->base.handle,&source->base.handle,sizeof(candidate->base.handle)) || memcmp(&candidate->front,&source->front,sizeof(candidate->front)) || memcmp(&candidate->back,&source->back,sizeof(candidate->back)) || memcmp(&candidate->policy,&source->policy,sizeof(candidate->policy)) || memcmp(&candidate->counters,&source->counters,sizeof(candidate->counters)) || candidate->slots!=source->slots || candidate->ceiling!=source->ceiling || memcmp(&candidate->counter_roster,&source->counter_roster,sizeof(candidate->counter_roster))){l3b_root_guard_release(g+3);l3b_root_guard_release(g+2);return -1;}
+		if(candidate->base.header.operation!=d->operation || memcmp(&candidate->base.header.predecessor,&current.ref,sizeof(current.ref)) || candidate->candidate_token!=m->owned[8].identity || memcmp(&candidate->base.handle,&source->base.handle,sizeof(candidate->base.handle)) || memcmp(&candidate->front,&source->front,sizeof(candidate->front)) || memcmp(&candidate->back,&source->back,sizeof(candidate->back)) || memcmp(&candidate->counters,&source->counters,sizeof(candidate->counters)) || candidate->slots!=source->slots || candidate->ceiling!=source->ceiling){l3b_root_guard_release(g+3);l3b_root_guard_release(g+2);return -1;}
 	}
 	l3b_root_guard_release(g+3);
 	struct l3b_root_intent intent={current.ref,m->owned[8],d->operation};
@@ -517,7 +516,7 @@ static bool first_tuple_inventory(const struct l3b_instance_profile *p,struct l3
 }
 
 static bool tuple_entry(const struct l3b_instance_view *v,const struct l3b_instance_profile *p,
-    struct l3b_pool_view pool,struct l3b_instance_claim_attempt a,struct l3b_pool_claim policy,
+    struct l3b_pool_view pool,struct l3b_instance_claim_attempt a,struct l3b_pool_claim binding,
     struct l3b_allocation_ref predecessor,const struct l3b_allocation_ref refs[4],struct l3b_allocation_ref *entry,bool reserve){
 	const size_t i=11;
 	if(pool.count<=i || p->claims_per_participant<=i || pool.blocks[i].storage.bytes<sizeof(struct reserved_tuple_entry)) return false;
@@ -525,7 +524,7 @@ static bool tuple_entry(const struct l3b_instance_view *v,const struct l3b_insta
 	struct l3b_pool_claim *c=(void*)l3b_pool_claim_record(pool,token);
 	if(!token || !c) return false;
 	uint64_t current=__atomic_load_n(&pool.blocks[i].claim,__ATOMIC_ACQUIRE);
-	struct reserved_tuple_entry expected={.reserved_format=UINT64_C(0x5253565455500001),.epoch=a.epoch,.binding=policy,.predecessor=predecessor,.service=refs[0],.descriptor=refs[2]};
+	struct reserved_tuple_entry expected={.reserved_format=UINT64_C(0x5253565455500001),.epoch=a.epoch,.binding=binding,.predecessor=predecessor,.service=refs[0],.descriptor=refs[2]};
 	if(reserve){
 		if(current || c->operation || c->participant || c->allocation.location || c->allocation.identity) return false;
 		uint64_t id=l3b_allocation_reserve_ids(&v->authority->identity_high_water,1);if(!id)return false;
@@ -549,49 +548,14 @@ static bool seal_slots_free(const struct l3b_instance_profile *p,struct l3b_pool
 	return true;
 }
 
-// Private preparation exercise only. The caller holds both the exact policy claim
-// and the VS descriptor guard; there is no published worker traffic on this root.
-static bool apply_prepared(const struct policy_record *p,const struct empty_policy_program *program,
-    struct l3b_pool_view pool,struct prepared_vs_descriptor *d,struct l3b_root_guard *guard,struct prepared_packet *q) {
-	struct l3b_counter_view view;
-	struct prepared_counter_extent *counter=NULL;
-	if ((q->family!=4 && q->family!=6) ||
-	    !l3b_prepared_vs_counter_view(pool,d,guard,q->worker,&view,&counter) ||
-	    view.value_count!=program->counter_words_per_worker) return false;
-	uint64_t *row=view.values;
-	q->verdict=ACTION_DENY;
-	if(program->counter_words_per_worker==1){row[0]++;l3b_root_guard_release(guard);return true;}
-	const struct native_policy_arena *a=(const void*)p;
-	uint32_t hit=a->networks.has4 || a->networks.has6 ? acl_match_addresses(&a->networks,q->family==6,q->src,q->dst) : acl_match_l2_rule(&a->compiled.device,0,&a->compiled.rules);
-	if(hit==UINT32_MAX){row[0]++;l3b_root_guard_release(guard);return true;}
-	if(hit>=a->rule_count){l3b_root_guard_release(guard);return false;}
-	const struct acl_target *targets=(const void*)((const uint8_t*)a+a->actions_offset), *t=targets+hit;
-	if(t->counter_id!=hit || t->action_count>ACL_MAX_ACTIONS){l3b_root_guard_release(guard);return false;}
-	uint64_t idx=0;q->verdict=l3b_policy_run_stateless(t,&idx,row+1+2*(size_t)hit,q->bytes)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
-	l3b_root_guard_release(guard);
-	return true;
-}
-
-static bool prepared_vs_counter_layout_fits(size_t extent,const struct empty_policy_program *program,
-    const struct policy_record *policy,const struct l3b_roster_ref *roster) {
-	uint32_t bindings=0;
-	if(policy->tag==UINT32_C(0x50544c33)) bindings=((const struct native_policy_arena*)policy)->rule_count;
-	if(program->counter_words_per_worker!=1+2*bindings || extent<sizeof(struct prepared_counter_extent))return false;
-	size_t available=extent-sizeof(struct prepared_counter_extent);
-	if(bindings>available/sizeof(struct l3b_counter_binding))return false;
-	available-=bindings*sizeof(struct l3b_counter_binding);
-	return program->counter_words_per_worker<=available/sizeof(uint64_t) &&
-	       roster->count<=available/sizeof(uint64_t)/program->counter_words_per_worker;
-}
-
-// Blocks/cells 0 and 1 are the initial catalogue and policy reservation.
+// Blocks/cells 0 and 1 are the initial catalogue and the first claim.
 // The remaining four private claims stay held even after a partial failure.
 static bool prepare_handles(const struct l3b_instance_view *v,
     const struct l3b_instance_profile *p, const struct l3b_layout_extent *blocks,
-    uint32_t slot,uint64_t epoch,uint64_t owner,struct l3b_pool_claim policy,
+    uint32_t slot,uint64_t epoch,uint64_t owner,struct l3b_pool_claim binding,
     struct l3b_allocation_ref predecessor,struct l3b_allocation_ref refs[4],
     const uint8_t *service,size_t ns,const uint8_t *vs,size_t nv,bool check,
-    uint32_t slots,uint32_t ceiling,struct l3b_allocation_ref *front,bool verify_front,struct prepared_packet *packet,struct l3b_allocation_ref *successor,struct l3b_allocation_ref *counters,struct l3b_allocation_ref *adoption,const uint8_t *frame,size_t bytes,struct l3b_allocation_ref *entry,bool reserve,bool standalone) {
+    uint32_t slots,uint32_t ceiling,struct l3b_allocation_ref *front,bool verify_front,struct l3b_allocation_ref *successor,struct l3b_allocation_ref *counters,struct l3b_allocation_ref *adoption,struct l3b_allocation_ref *entry,bool reserve,bool standalone) {
 	const size_t vh=3, vd=5, vf=6;
 	if ((p->participants != 1 && p->participants != 2) || slot != 0 || p->blocks < 6 || p->claims_per_participant < 6 ||
 	    p->layout.roster.bytes < 3*sizeof(struct l3b_root_guard)) return false;
@@ -599,7 +563,7 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 	if (!check && (!l3b_name_set(names,service,ns) || !l3b_name_set(names+1,vs,nv))) return false;
 	bool outer=entry && !reserve;
 	struct tuple_domain *d=outer?domain(v,p,blocks):NULL;
-	if (outer && (!d || d->operation!=policy.operation || __atomic_load_n(&d->owner,__ATOMIC_SEQ_CST)!=owner || !l3b_catalogue_mutation_enrolled(v,slot,epoch,owner)))return false;
+	if (outer && (!d || d->operation!=binding.operation || __atomic_load_n(&d->owner,__ATOMIC_SEQ_CST)!=owner || !l3b_catalogue_mutation_enrolled(v,slot,epoch,owner)))return false;
 	struct l3b_enrollment_slot *held=outer?v->slots+slot:l3b_instance_enter(v,slot,epoch,owner);
 	if (!held) return false;
 	bool ok=false;
@@ -608,42 +572,27 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 	struct l3b_pool_view pool=l3b_instance_profile_attach_pool(v->layout,p,blocks);
 	const struct l3b_catalogue_mutation *m=&v->authority->mutation;
 	uint64_t token=l3b_instance_claim_location(p,slot,1);
-	if (!pool.blocks || policy.participant != owner || !policy.operation ||
+	if (!pool.blocks || binding.participant != owner || !binding.operation ||
 	    __atomic_load_n(&m->phase,__ATOMIC_SEQ_CST)!=L3B_CATALOGUE_PREPARING ||
 	    __atomic_load_n(&m->owner,__ATOMIC_SEQ_CST)!=owner || m->epoch!=epoch ||
-	    m->intent.operation!=policy.operation || __atomic_load_n(&pool.blocks[1].claim,__ATOMIC_SEQ_CST)!=token) goto leave;
+	    m->intent.operation!=binding.operation || __atomic_load_n(&pool.blocks[1].claim,__ATOMIC_SEQ_CST)!=token) goto leave;
 	const struct l3b_pool_claim *record=l3b_pool_claim_record(pool,token);
-	const struct l3b_allocation_header *payload=l3b_pool_claim_payload(pool,pool.blocks+1,token,policy.allocation);
-	if (!record || record->participant!=owner || record->operation!=policy.operation || !payload || payload->identity!=policy.allocation.identity) goto leave;
+	const struct l3b_allocation_header *payload=l3b_pool_claim_payload(pool,pool.blocks+1,token,binding.allocation);
+	if (!record || record->participant!=owner || record->operation!=binding.operation || !payload || payload->identity!=binding.allocation.identity) goto leave;
 	struct l3b_root_guard *guards=l3b_layout_resolve(v->layout,L3B_LAYOUT_ROSTER,p->layout.roster.offset,
 	    (p->participants==2?4:3)*sizeof(*guards),_Alignof(struct l3b_root_guard));
 	if (!guards) goto leave;
 	struct l3b_catalogue_read root=l3b_catalogue_acquire_once(pool,&v->authority->catalogue,guards);
 	if (root.result!=L3B_ROOT_ACQUIRED) goto leave;
 	if (root.catalogue->count || root.ref.location!=predecessor.location || root.ref.identity!=predecessor.identity) goto release;
-	struct l3b_instance_claim_attempt attempt={.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation};
-	struct empty_policy_program program;
-	if (standalone && (!check || packet || entry || blocks[vd].bytes>=sizeof(struct prepared_vs_descriptor))) goto release;
+	struct l3b_instance_claim_attempt attempt={.slot=slot,.epoch=epoch,.incarnation=owner,.operation=binding.operation};
+	if (standalone && (!check || entry || blocks[vd].bytes>=sizeof(struct prepared_vs_descriptor))) goto release;
 	bool linked=front && !standalone;
 	if(linked && p->blocks!=14)goto release;
-	if(entry){
-		if(!linked || !check || !verify_front || !frame || blocks[1].bytes<sizeof(struct policy_record))goto release;
-		const struct policy_record *pr=(const void*)payload;
-		if(pr->bytes!=bytes || bytes>blocks[1].bytes-sizeof(*pr))goto release;
-		const uint8_t *input=pr->data;
-		if(pr->tag==UINT32_C(0x50544c33)){
-			const struct native_policy_arena *na=(const void*)payload;
-			if(blocks[1].bytes<sizeof(*na) || na->input_offset<sizeof(*na) || na->input_offset>blocks[1].bytes-bytes)goto release;
-			input=(const uint8_t*)na+na->input_offset;
-		}
-		if(memcmp(frame,input,bytes))goto release;
-	}
-	if (linked && (p->participants!=2 || p->blocks<=10 || blocks[4].bytes<sizeof(struct prepared_service_descriptor) ||
+	if (linked && (p->participants!=2 || p->blocks<=10 ||
 	    blocks[vd].bytes<sizeof(struct prepared_vs_descriptor) ||
 	    blocks[8].bytes<sizeof(struct l3b_adoption_extent)+roster.count*sizeof(uint64_t) ||
-	    blocks[9].bytes<sizeof(struct prepared_vs_descriptor) ||
-	    !compile_empty_policy((const void*)payload,blocks[1].bytes,policy.allocation,&program) ||
-	    !prepared_vs_counter_layout_fits(blocks[10].bytes,&program,(const void*)payload,&roster))) goto release;
+	    blocks[9].bytes<sizeof(struct prepared_vs_descriptor))) goto release;
 	size_t aux=p->participants==2?2:1;
 	struct l3b_root_guard *work[]={guards+aux,guards+aux+1};
 	struct l3b_allocation_ref seen[2];
@@ -662,19 +611,18 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 		for (size_t i=0;i<4;i++) {
 			size_t index=i+2;
 			refs[i]=(struct l3b_allocation_ref){blocks[index].offset,id+i};
-			*cells[i]=(struct l3b_pool_claim){refs[i],owner,policy.operation};
-			struct l3b_instance_claim_attempt a={.block=index,.cell=index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=refs[i]};
+			*cells[i]=(struct l3b_pool_claim){refs[i],owner,binding.operation};
+			struct l3b_instance_claim_attempt a={.block=index,.cell=index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=binding.operation,.allocation=refs[i]};
 			objects[i]=l3b_instance_claim_block(v,p,pool,&a); if (!objects[i]) goto release;
 		}
-		struct prepared_counter_extent *counter=NULL;
 		if(linked){
 			const size_t adoption_index=8;uint64_t adoption_token=l3b_instance_claim_location(p,slot,adoption_index);
 			struct l3b_pool_claim *adoption_cell=(void*)l3b_pool_claim_record(pool,adoption_token);
 			if(!adoption_cell || __atomic_load_n(&pool.blocks[adoption_index].claim,__ATOMIC_SEQ_CST) || adoption_cell->allocation.location || adoption_cell->allocation.identity || adoption_cell->operation || adoption_cell->participant)goto release;
 			uint64_t adoption_id=l3b_allocation_reserve_ids(&v->authority->identity_high_water,1);if(!adoption_id)goto release;
 			*adoption=(struct l3b_allocation_ref){blocks[adoption_index].offset,adoption_id};
-			*adoption_cell=(struct l3b_pool_claim){*adoption,owner,policy.operation};
-			struct l3b_instance_claim_attempt adoption_attempt={.block=adoption_index,.cell=adoption_index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=*adoption};
+			*adoption_cell=(struct l3b_pool_claim){*adoption,owner,binding.operation};
+			struct l3b_instance_claim_attempt adoption_attempt={.block=adoption_index,.cell=adoption_index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=binding.operation,.allocation=*adoption};
 			struct l3b_adoption_extent *adoption_extent=(void*)l3b_instance_claim_block(v,p,pool,&adoption_attempt);if(!adoption_extent)goto release;
 			adoption_extent->format=L3B_ADOPTION_FORMAT;adoption_extent->roster=roster;adoption_extent->vs=refs[1];
 			memset(adoption_extent->receipts,0,roster.count*sizeof(uint64_t));
@@ -683,110 +631,125 @@ static bool prepare_handles(const struct l3b_instance_view *v,
 			if(!successor_cell || __atomic_load_n(&pool.blocks[successor_index].claim,__ATOMIC_SEQ_CST) || successor_cell->allocation.location || successor_cell->allocation.identity || successor_cell->operation || successor_cell->participant)goto release;
 			uint64_t successor_id=l3b_allocation_reserve_ids(&v->authority->identity_high_water,1);if(!successor_id)goto release;
 			*successor=(struct l3b_allocation_ref){blocks[successor_index].offset,successor_id};
-			*successor_cell=(struct l3b_pool_claim){*successor,owner,policy.operation};
-			struct l3b_instance_claim_attempt successor_attempt={.block=successor_index,.cell=successor_index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=*successor};
+			*successor_cell=(struct l3b_pool_claim){*successor,owner,binding.operation};
+			struct l3b_instance_claim_attempt successor_attempt={.block=successor_index,.cell=successor_index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=binding.operation,.allocation=*successor};
 			if(!l3b_instance_claim_block(v,p,pool,&successor_attempt))goto release;
 			const size_t index=10;uint64_t token=l3b_instance_claim_location(p,slot,index);
 			struct l3b_pool_claim *cell=(void*)l3b_pool_claim_record(pool,token);
 			if(!cell || __atomic_load_n(&pool.blocks[index].claim,__ATOMIC_SEQ_CST) || cell->allocation.location || cell->allocation.identity || cell->operation || cell->participant)goto release;
 			uint64_t counter_id=l3b_allocation_reserve_ids(&v->authority->identity_high_water,1);if(!counter_id)goto release;
 			*counters=(struct l3b_allocation_ref){blocks[index].offset,counter_id};
-			*cell=(struct l3b_pool_claim){*counters,owner,policy.operation};
-			struct l3b_instance_claim_attempt a={.block=index,.cell=index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=policy.operation,.allocation=*counters};
-			counter=(void*)l3b_instance_claim_block(v,p,pool,&a);if(!counter)goto release;
-			counter->format=L3B_COUNTER_EXTENT_FORMAT;counter->accumulation_id=counter_id;counter->vs=refs[1];counter->policy=policy.allocation;counter->roster=roster;
-			counter->words_per_worker=program.counter_words_per_worker;
-			counter->binding_count=((const struct policy_record*)payload)->tag==UINT32_C(0x50544c33)?((const struct native_policy_arena*)payload)->rule_count:0;
-			if(counter->binding_count){
-				const struct l3b_policy_tag *tags=l3b_native_policy_tags((const void*)payload);
-				for(uint32_t j=0;j<counter->binding_count;j++){
-					memcpy(counter->bindings[j].tag,tags[j].value,COUNTER_NAME_LEN);
-					counter->bindings[j].counter_id=j;
-					counter->bindings[j].generation=counter->accumulation_id;
-					counter->bindings[j].offset=1+2*(uint64_t)j;
-					counter->bindings[j].size=2;
-				}
-			}
-			memset(l3b_prepared_counter_values(counter),0,roster.count*program.counter_words_per_worker*sizeof(uint64_t));
+			*cell=(struct l3b_pool_claim){*counters,owner,binding.operation};
+			struct l3b_instance_claim_attempt a={.block=index,.cell=index,.slot=slot,.epoch=epoch,.incarnation=owner,.operation=binding.operation,.allocation=*counters};
+			if(!l3b_instance_claim_block(v,p,pool,&a))goto release;
 		}
 		for(size_t i=0;i<2;i++) {
 			struct l3b_handle *h=objects[i];struct l3b_handle_descriptor *d=objects[2+i];
 			h->kind=i?L3B_CATALOGUE_VIRTUAL_SERVICE:L3B_CATALOGUE_SERVICE;h->tag=L3B_HANDLE_TAG;h->name=names[i];
 			h->parent=i?refs[0]:(struct l3b_allocation_ref){0};
-			d->header.operation=policy.operation;d->header.predecessor=(struct l3b_allocation_ref){0};
+			d->header.operation=binding.operation;d->header.predecessor=(struct l3b_allocation_ref){0};
 			d->tag=L3B_HANDLE_DESCRIPTOR_TAG;d->kind=h->kind;d->handle=refs[i];
-			if (i==0 && front) ((struct prepared_service_descriptor*)d)->program=program;
 			if (i==1 && front) {
 				if (!front_storage(v,p,blocks,pool,attempt,refs[1],slots,ceiling,false,front,vf)) goto release;
 				struct prepared_vs_descriptor *vsd=objects[3];
-				vsd->front=*front;vsd->policy=policy.allocation;vsd->counters=*counters;vsd->slots=slots;vsd->ceiling=ceiling;
+				vsd->front=*front;vsd->counters=*counters;vsd->slots=slots;vsd->ceiling=ceiling;
 				// The immutable candidate allocation supplies a non-reused, instance-local version.
 				vsd->candidate_token=refs[3].identity;
-				vsd->counter_roster=roster;
 			}
 			if (!l3b_root_publish(&h->descriptor,0,refs[2+i].location)) goto release;
 		}
 	}
-	ok=l3b_catalogue_initial_pair_matches(pool,work,refs[0],refs[1],owner,policy.operation,seen) &&
+	ok=l3b_catalogue_initial_pair_matches(pool,work,refs[0],refs[1],owner,binding.operation,seen) &&
 	    seen[0].location==refs[2].location && seen[0].identity==refs[2].identity &&
 	    seen[1].location==refs[3].location && seen[1].identity==refs[3].identity;
 	if (ok && linked) {
 		ok=false;
 		if (!l3b_handle_acquire_referenced(pool,work[0],2,refs[0],L3B_CATALOGUE_SERVICE)) goto release;
 		struct l3b_descriptor_read svc=l3b_handle_acquire_descriptor(pool,work[0],refs[0],work[1]);
-		bool compiled=false;
+		bool published=false;
 		if (svc.result==L3B_ROOT_ACQUIRED) {
-			const struct prepared_service_descriptor *sd=(const void*)svc.header;
-			compiled=svc.block==pool.blocks+4 && !memcmp(&svc.ref,&refs[2],sizeof(svc.ref)) && !memcmp(&sd->program,&program,sizeof(program));
+			published=svc.block==pool.blocks+4 && !memcmp(&svc.ref,&refs[2],sizeof(svc.ref));
 			l3b_root_guard_release(work[1]);
 		}
 		l3b_root_guard_release(work[0]);
-		if (!compiled) goto release;
+		if (!published) goto release;
 		if (!l3b_handle_acquire_referenced(pool,work[0],vh,refs[1],L3B_CATALOGUE_VIRTUAL_SERVICE)) goto release;
 		struct l3b_descriptor_read read=l3b_handle_acquire_descriptor(pool,work[0],refs[1],work[1]);
 		if (read.result==L3B_ROOT_ACQUIRED) {
 			const struct prepared_vs_descriptor *d=(const void*)read.header;
 			if (read.block==pool.blocks+vd && !memcmp(&read.ref,&refs[3],sizeof(read.ref)) &&
-			    !memcmp(&d->counter_roster,&roster,sizeof(roster)) &&
-			    d->candidate_token==read.ref.identity && !memcmp(&d->policy,&policy.allocation,sizeof(d->policy)) &&
+			    d->candidate_token==read.ref.identity &&
 			    !memcmp(&d->counters,counters,sizeof(*counters)) &&
-			    !memcmp(&d->front,front,sizeof(*front)) && d->slots==slots && d->ceiling==ceiling &&
-			    prepared_vs_counter_layout_fits(blocks[10].bytes,&program,(const void*)payload,&roster)) {
+			    !memcmp(&d->front,front,sizeof(*front)) && d->slots==slots && d->ceiling==ceiling) {
 				struct l3b_allocation_ref retained=d->front;
 				ok=front_storage(v,p,blocks,pool,attempt,refs[1],d->slots,d->ceiling,true,&retained,vf);
-				// Preparation requires pristine no-match rows; packet accounting accumulates them.
-				for (size_t i=0; ok && !packet && i<roster.count; ++i){
-					struct l3b_counter_view view;struct prepared_counter_extent *resolved=NULL;
-					bool held=l3b_prepared_vs_counter_view(pool,(void*)d,guards+1,roster.identity+2+2*i,&view,&resolved);
-					ok=held && view.values[0]==0;
-					if (held) {
-						l3b_root_guard_release(guards+1);
-					}
-				}
-				if(ok && packet){
-					// Transfer the handle scratch cell; the descriptor still has its own guard.
-					l3b_root_guard_release(work[0]);
-					struct l3b_policy_read pin=l3b_policy_acquire(pool,work[1],read.ref,policy.allocation,work[0]);
-					ok=pin.state==L3B_POLICY_PRESENT && apply_prepared(pin.record,&program,pool,(void*)d,guards+1,packet);
-					l3b_policy_release(&pin);
-				}
 				if(ok && entry && reserve && p->blocks==14)
-					ok=seal_slots_free(p,pool) && blocks[12].bytes>=sizeof(struct tuple_domain)+sizeof(struct pair_manifest) && blocks[13].bytes>=sizeof(struct l3b_catalogue)+2*sizeof(struct l3b_catalogue_entry) && first_tuple_inventory(p,pool,&attempt,predecessor,policy.allocation,refs,*front,(struct l3b_allocation_ref){0},*successor,*counters,*adoption,guards);
-				if(ok && entry)ok=tuple_entry(v,p,pool,attempt,policy,predecessor,refs,entry,reserve);
+					ok=seal_slots_free(p,pool) && blocks[12].bytes>=sizeof(struct tuple_domain)+sizeof(struct pair_manifest) && blocks[13].bytes>=sizeof(struct l3b_catalogue)+2*sizeof(struct l3b_catalogue_entry) && first_tuple_inventory(p,pool,&attempt,predecessor,binding.allocation,refs,*front,(struct l3b_allocation_ref){0},*successor,*counters,*adoption,guards);
+				if(ok && entry)ok=tuple_entry(v,p,pool,attempt,binding,predecessor,refs,entry,reserve);
 				if(ok && entry && reserve && p->blocks==14 && l3b_test_unsealed)l3b_test_unsealed(11);
 				if(ok && entry && reserve && (p->blocks==13 || p->blocks==14))ok=reserve_domain(v,p,pool,attempt);
-				if(ok && entry && reserve && p->blocks==14)ok=seal_pair_manifest(v,p,blocks,pool,attempt,predecessor,policy.allocation,refs,*front,*entry,*successor,*counters,*adoption);
-				if(ok && entry && !reserve && p->blocks==14){const struct pair_manifest *m=(const void*)(domain(v,p,blocks)+1);ok=__atomic_load_n(&m->sealed,__ATOMIC_ACQUIRE)==policy.operation && !memcmp(&m->predecessor,&predecessor,sizeof(predecessor)) && manifest_matches(p,pool,m,owner,policy.operation);}
-				if(ok && entry && !reserve)ok=first_tuple_inventory(p,pool,&attempt,predecessor,policy.allocation,refs,*front,*entry,*successor,*counters,*adoption,guards);
+				if(ok && entry && reserve && p->blocks==14)ok=seal_pair_manifest(v,p,blocks,pool,attempt,predecessor,binding.allocation,refs,*front,*entry,*successor,*counters,*adoption);
+				if(ok && entry && !reserve && p->blocks==14){const struct pair_manifest *m=(const void*)(domain(v,p,blocks)+1);ok=__atomic_load_n(&m->sealed,__ATOMIC_ACQUIRE)==binding.operation && !memcmp(&m->predecessor,&predecessor,sizeof(predecessor)) && manifest_matches(p,pool,m,owner,binding.operation);}
+				if(ok && entry && !reserve)ok=first_tuple_inventory(p,pool,&attempt,predecessor,binding.allocation,refs,*front,*entry,*successor,*counters,*adoption,guards);
 			}
 			l3b_root_guard_release(work[1]);
 		}
 		l3b_root_guard_release(work[0]);
-	} else if (ok && front) ok=!packet && front_storage(v,p,blocks,pool,attempt,refs[1],slots,ceiling,verify_front,front,vf);
+	} else if (ok && front) ok=front_storage(v,p,blocks,pool,attempt,refs[1],slots,ceiling,verify_front,front,vf);
 release:
 	l3b_root_guard_release(guards);
 leave:
 	if(!outer)l3b_enrollment_leave(held);return ok;
+}
+
+// The first claim of one pair preparation: it opens the catalogue mutation and
+// holds block 1 until instance discard. Nothing is stored in the block.
+static bool pair_reservation(const struct l3b_instance_view *view,
+    const struct l3b_instance_profile *profile, const struct l3b_layout_extent *blocks,
+    uint32_t slot, uint64_t epoch, uint64_t owner, struct l3b_pool_claim *receipt, bool verify, bool *index_busy) {
+	if (slot != 0 || (profile->participants != 1 && profile->participants != 2) || profile->blocks < 2 ||
+	    profile->claims_per_participant < 2)
+		return false;
+	struct l3b_enrollment_slot *held = l3b_instance_enter(view, slot, epoch, owner);
+	if (!held) return false;
+	bool ok = false;
+	struct l3b_roster_ref roster;
+	if (profile->participants==2 && !l3b_read_launch_roster(view,profile,blocks,&roster)) goto done;
+	struct l3b_pool_view pool = l3b_instance_profile_attach_pool(view->layout,profile,blocks);
+	if (!verify && pool.blocks && profile->blocks>11 && __atomic_load_n(&pool.blocks[11].claim,__ATOMIC_ACQUIRE)) {
+		*index_busy=true;goto done;
+	}
+	uint64_t token = l3b_instance_claim_location(profile,slot,1);
+	struct l3b_pool_claim *claim = (void *)l3b_pool_claim_record(pool,token);
+	if (!claim) goto done;
+	uint64_t current = __atomic_load_n(&pool.blocks[1].claim,__ATOMIC_SEQ_CST);
+	if (verify) {
+		const struct l3b_catalogue_mutation *intent = &view->authority->mutation;
+		if (__atomic_load_n(&intent->owner,__ATOMIC_SEQ_CST) != owner || intent->epoch != epoch ||
+		    __atomic_load_n(&intent->intent.operation,__ATOMIC_SEQ_CST) != receipt->operation ||
+		    __atomic_load_n(&intent->phase,__ATOMIC_SEQ_CST) != L3B_CATALOGUE_PREPARING) goto done;
+		if (current != token || receipt->participant != owner || receipt->operation == 0 ||
+		    claim->operation != receipt->operation || claim->participant != owner) goto done;
+		const struct l3b_allocation_header *record =
+			l3b_pool_claim_payload(pool,&pool.blocks[1],token,receipt->allocation);
+		if (!record || record->identity != receipt->allocation.identity) goto done;
+		ok = true;
+	} else {
+		if (current || claim->allocation.location || claim->allocation.identity || claim->operation || claim->participant) goto done;
+		uint64_t operation = l3b_catalogue_mutation_begin(view,slot,epoch,owner);
+		if (!operation) goto done;
+		uint64_t id = l3b_allocation_reserve_ids(&view->authority->identity_high_water,1);
+		if (!id) goto done;
+		struct l3b_instance_claim_attempt a = {.slot=slot,.cell=1,.block=1,.epoch=epoch,.incarnation=owner,
+		    .operation=operation,.allocation={blocks[1].offset,id}};
+		*claim = (struct l3b_pool_claim){a.allocation,owner,a.operation};
+		if (!l3b_instance_claim_block(view,profile,pool,&a)) goto done;
+		*receipt = *claim;
+		ok = true;
+	}
+done:
+	l3b_enrollment_leave(held);
+	return ok;
 }
 */
 import "C"
@@ -807,14 +770,66 @@ import (
 )
 
 type PreparedPair struct {
-	reservation PolicyReservation
+	reservation PairReservation
 	predecessor CatalogueHeader
 	refs        [4]C.struct_l3b_allocation_ref
 }
 
+// PairReservation is the first claim of one pair preparation: it opens the
+// catalogue mutation and holds block 1 until instance discard.
+type PairReservation struct {
+	state *instanceParticipantState
+	claim C.struct_l3b_pool_claim
+}
+
+// ErrTupleIndexOccupied answers a reservation made while a reserved tuple entry exists.
+var ErrTupleIndexOccupied = errors.New("tuple index entry occupied")
+
+// ReservePair opens the catalogue mutation and claims block 1 for the first pair.
+//
+// This is preparation, not catalogue acceptance: nothing is published here.
+func (m *InstanceParticipant) ReservePair(slot uint32, epoch, owner uint64) (PairReservation, error) {
+	return m.pairReservation(slot, epoch, owner, nil)
+}
+
+// CheckPairReservation proves that the reservation is still the held first claim.
+func (m *InstanceParticipant) CheckPairReservation(slot uint32, epoch, owner uint64, reservation PairReservation) error {
+	_, err := m.pairReservation(slot, epoch, owner, &reservation)
+	return err
+}
+
+func (m *InstanceParticipant) pairReservation(slot uint32, epoch, owner uint64, expected *PairReservation) (PairReservation, error) {
+	s := m.state
+	if s == nil || expected != nil && expected.state != s {
+		return PairReservation{}, errors.New("invalid pair reservation")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.view.layout == nil || s.slot != nil || len(s.profile.blocks) < 2 {
+		return PairReservation{}, errors.New("pair reservation unavailable")
+	}
+	var claim C.struct_l3b_pool_claim
+	if expected != nil {
+		claim = expected.claim
+	}
+	var pins runtime.Pinner
+	pins.Pin(&s.view)
+	pins.Pin(&s.profile.native)
+	pins.Pin(&s.profile.blocks[0])
+	defer pins.Unpin()
+	var busy C.bool
+	if !C.pair_reservation(&s.view, &s.profile.native, &s.profile.blocks[0], C.uint32_t(slot), C.uint64_t(epoch), C.uint64_t(owner), &claim, C.bool(expected != nil), &busy) {
+		if busy {
+			return PairReservation{}, ErrTupleIndexOccupied
+		}
+		return PairReservation{}, errors.New("pair reservation refused")
+	}
+	return PairReservation{s, claim}, nil
+}
+
 // PreparePair reserves private typed handles and initial descriptor headers.
 // It does not seal the intent or publish a catalogue. Discard on partial failure.
-func (m *InstanceParticipant) PreparePair(slot uint32, epoch, owner uint64, r PolicyReservation, root CatalogueHeader, service, vs string) (PreparedPair, error) {
+func (m *InstanceParticipant) PreparePair(slot uint32, epoch, owner uint64, r PairReservation, root CatalogueHeader, service, vs string) (PreparedPair, error) {
 	if len(service) == 0 || len(vs) == 0 || len(service) > 255 || len(vs) > 255 {
 		return PreparedPair{}, errors.New("invalid pair name")
 	}
@@ -1351,7 +1366,7 @@ func (m *InstanceParticipant) CreateLinkedConfig(epoch, owner uint64, req *pb.Cr
 }
 
 // PrepareInitialFront installs the private VS descriptor only after its front exists.
-func (m *InstanceParticipant) PrepareInitialFront(slot uint32, epoch, owner uint64, r PolicyReservation, root CatalogueHeader, service, vs string, slots, ceiling uint32) (SessionFront, error) {
+func (m *InstanceParticipant) PrepareInitialFront(slot uint32, epoch, owner uint64, r PairReservation, root CatalogueHeader, service, vs string, slots, ceiling uint32) (SessionFront, error) {
 	f := SessionFront{pair: PreparedPair{reservation: r, predecessor: root}, slots: slots, ceiling: ceiling}
 	if err := m.pairFront(slot, epoch, owner, &f.pair, service, vs, false, &f, false); err != nil {
 		return SessionFront{}, err
@@ -1371,8 +1386,8 @@ func (m *InstanceParticipant) CheckSessionFront(slot uint32, epoch, owner uint64
 	return m.pairFront(slot, epoch, owner, &f.pair, "", "", true, &f, true)
 }
 
-func (m *InstanceParticipant) pairFront(slot uint32, epoch, owner uint64, p *PreparedPair, service, vs string, check bool, front *SessionFront, verify bool, query ...*C.struct_prepared_packet) error {
-	return m.checkPreparation(slot, epoch, owner, p, service, vs, check, front, verify, nil, nil, false, query...)
+func (m *InstanceParticipant) pairFront(slot uint32, epoch, owner uint64, p *PreparedPair, service, vs string, check bool, front *SessionFront, verify bool) error {
+	return m.checkPreparation(slot, epoch, owner, p, service, vs, check, front, verify, nil, false)
 }
 
 type TupleReservation struct {
@@ -1541,12 +1556,9 @@ func (m *InstanceParticipant) TryFinalTupleRelease(slot uint32, epoch, owner uin
 	return ErrTupleInventoryUnavailable
 }
 
-func (m *InstanceParticipant) ReserveTuple(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding) (TupleReservation, error) {
+func (m *InstanceParticipant) ReserveTuple(slot uint32, epoch, owner uint64, f SessionFront) (TupleReservation, error) {
 	entry := TupleReservation{state: m.state}
-	frame, err := canonicalPolicyFrame(policy)
-	if err == nil {
-		err = m.checkPreparation(slot, epoch, owner, &f.pair, "", "", true, &f, true, frame, &entry.ref, true)
-	}
+	err := m.checkPreparation(slot, epoch, owner, &f.pair, "", "", true, &f, true, &entry.ref, true)
 	return entry, err
 }
 
@@ -1579,22 +1591,22 @@ func (m *InstanceParticipant) RecordTupleCPDrop(epoch, owner uint64, entry Tuple
 	}
 	return result == 1, nil
 }
-func (m *InstanceParticipant) CheckTuple(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation) error {
-	return m.withCheckedTuple(slot, epoch, owner, f, policy, entry, nil)
+func (m *InstanceParticipant) CheckTuple(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation) error {
+	return m.withCheckedTuple(slot, epoch, owner, f, entry, nil)
 }
-func (m *InstanceParticipant) withCheckedTuple(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation, after func()) error {
-	return m.finishTuple(slot, epoch, owner, f, policy, entry, false, after, nil)
+func (m *InstanceParticipant) withCheckedTuple(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation, after func()) error {
+	return m.finishTuple(slot, epoch, owner, f, entry, false, after, nil)
 }
 
 // OfferTupleForAbort leaves a validated private operation exclusively for closed settlement.
-func (m *InstanceParticipant) OfferTupleForAbort(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation) error {
-	return m.finishTuple(slot, epoch, owner, f, policy, entry, true, nil, nil)
+func (m *InstanceParticipant) OfferTupleForAbort(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation) error {
+	return m.finishTuple(slot, epoch, owner, f, entry, true, nil, nil)
 }
 
 // StageFirstPair seals the real candidate and hands the decision to the closed
 // owner. Publishing uses the same checked path with the root CAS enabled.
-func (m *InstanceParticipant) StageFirstPair(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation, publish bool) error {
-	return m.finishTuple(slot, epoch, owner, f, policy, entry, true, nil, nil, publish)
+func (m *InstanceParticipant) StageFirstPair(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation, publish bool) error {
+	return m.finishTuple(slot, epoch, owner, f, entry, true, nil, nil, publish)
 }
 
 func (m *InstanceParticipant) ReadPublishedPair(slot uint32, epoch, owner uint64, f SessionFront) (CatalogueHeader, error) {
@@ -1638,10 +1650,10 @@ func (m *InstanceParticipant) ReadPublicationAdoption(slot uint32, epoch, owner 
 	return adoption, nil
 }
 
-func (m *InstanceParticipant) finishTuple(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation, offer bool, after, transitioned func(), stage ...bool) (result error) {
-	return m.finishTuplePermits(slot, epoch, owner, f, policy, entry, offer, after, transitioned, nil, stage...)
+func (m *InstanceParticipant) finishTuple(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation, offer bool, after, transitioned func(), stage ...bool) (result error) {
+	return m.finishTuplePermits(slot, epoch, owner, f, entry, offer, after, transitioned, nil, stage...)
 }
-func (m *InstanceParticipant) PublishPermittedPair(epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation, svc, vs []byte) error {
+func (m *InstanceParticipant) PublishPermittedPair(epoch, owner uint64, f SessionFront, entry TupleReservation, svc, vs []byte) error {
 	var tokens [64]byte
 	if len(svc) == 32 {
 		copy(tokens[:32], svc)
@@ -1649,7 +1661,7 @@ func (m *InstanceParticipant) PublishPermittedPair(epoch, owner uint64, f Sessio
 	if len(vs) == 32 {
 		copy(tokens[32:], vs)
 	}
-	return m.finishTuplePermits(0, epoch, owner, f, policy, entry, true, nil, nil, &tokens, true)
+	return m.finishTuplePermits(0, epoch, owner, f, entry, true, nil, nil, &tokens, true)
 }
 
 // CheckedTuple owns a validated section until one completion consumes it.
@@ -1670,11 +1682,7 @@ func (m CheckedTuple) complete(offer bool, after, transitioned func(), permits *
 	return m.finish(offer, after, transitioned, permits, stage...)
 }
 
-func (m *InstanceParticipant) AcquireCheckedTuple(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation) (CheckedTuple, error) {
-	frame, err := canonicalPolicyFrame(policy)
-	if err != nil {
-		return CheckedTuple{}, err
-	}
+func (m *InstanceParticipant) AcquireCheckedTuple(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation) (CheckedTuple, error) {
 	s := m.state
 	if s == nil || entry.state != s {
 		return CheckedTuple{}, ErrTupleInventoryUnavailable
@@ -1744,20 +1752,20 @@ func (m *InstanceParticipant) AcquireCheckedTuple(slot uint32, epoch, owner uint
 		}
 		return nil
 	}}
-	if err := m.checkPreparation(slot, epoch, owner, &f.pair, "", "", true, &f, true, frame, &entry.ref, false); err != nil {
+	if err := m.checkPreparation(slot, epoch, owner, &f.pair, "", "", true, &f, true, &entry.ref, false); err != nil {
 		return CheckedTuple{}, errors.Join(ErrTupleInventoryUnavailable, err, checked.Release())
 	}
 	return checked, nil
 }
-func (m *InstanceParticipant) finishTuplePermits(slot uint32, epoch, owner uint64, f SessionFront, policy *pb.PolicyBinding, entry TupleReservation, offer bool, after, transitioned func(), permits *[64]byte, stage ...bool) error {
-	checked, err := m.AcquireCheckedTuple(slot, epoch, owner, f, policy, entry)
+func (m *InstanceParticipant) finishTuplePermits(slot uint32, epoch, owner uint64, f SessionFront, entry TupleReservation, offer bool, after, transitioned func(), permits *[64]byte, stage ...bool) error {
+	checked, err := m.AcquireCheckedTuple(slot, epoch, owner, f, entry)
 	if err != nil {
 		return err
 	}
 	defer checked.Release()
 	return checked.complete(offer, after, transitioned, permits, stage...)
 }
-func (m *InstanceParticipant) checkPreparation(slot uint32, epoch, owner uint64, p *PreparedPair, service, vs string, check bool, front *SessionFront, verify bool, frame []byte, entry *C.struct_l3b_allocation_ref, reserve bool, query ...*C.struct_prepared_packet) error {
+func (m *InstanceParticipant) checkPreparation(slot uint32, epoch, owner uint64, p *PreparedPair, service, vs string, check bool, front *SessionFront, verify bool, entry *C.struct_l3b_allocation_ref, reserve bool) error {
 	s := m.state
 	if s == nil || p.reservation.state != s || p.predecessor.attachment != s {
 		return errors.New("foreign or missing pair reservation")
@@ -1783,10 +1791,6 @@ func (m *InstanceParticipant) checkPreparation(slot uint32, epoch, owner uint64,
 		ptr = &ref
 		slots, ceiling = front.slots, front.ceiling
 	}
-	var packet *C.struct_prepared_packet
-	if len(query) == 1 {
-		packet = query[0]
-	}
 	var counters C.struct_l3b_allocation_ref
 	var successor C.struct_l3b_allocation_ref
 	var adoption C.struct_l3b_allocation_ref
@@ -1795,7 +1799,7 @@ func (m *InstanceParticipant) checkPreparation(slot uint32, epoch, owner uint64,
 		successor = front.successor
 		adoption = front.adoption
 	}
-	ok := C.prepare_handles(&s.view, &s.profile.native, &s.profile.blocks[0], C.uint32_t(slot), C.uint64_t(epoch), C.uint64_t(owner), p.reservation.claim, C.struct_l3b_allocation_ref{location: C.uint64_t(p.predecessor.Location), identity: C.uint64_t(p.predecessor.Identity)}, &refs[0], (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(service))), C.size_t(len(service)), (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(vs))), C.size_t(len(vs)), C.bool(check), C.uint32_t(slots), C.uint32_t(ceiling), ptr, C.bool(verify), packet, &successor, &counters, &adoption, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(frame))), C.size_t(len(frame)), entry, C.bool(reserve), C.bool(front != nil && front.standalone))
+	ok := C.prepare_handles(&s.view, &s.profile.native, &s.profile.blocks[0], C.uint32_t(slot), C.uint64_t(epoch), C.uint64_t(owner), p.reservation.claim, C.struct_l3b_allocation_ref{location: C.uint64_t(p.predecessor.Location), identity: C.uint64_t(p.predecessor.Identity)}, &refs[0], (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(service))), C.size_t(len(service)), (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(vs))), C.size_t(len(vs)), C.bool(check), C.uint32_t(slots), C.uint32_t(ceiling), ptr, C.bool(verify), &successor, &counters, &adoption, entry, C.bool(reserve), C.bool(front != nil && front.standalone))
 	if !ok {
 		return errors.New("prepared pair refused")
 	}
@@ -1809,14 +1813,4 @@ func (m *InstanceParticipant) checkPreparation(slot uint32, epoch, owner uint64,
 		}
 	}
 	return nil
-}
-
-func (m *InstanceParticipant) ApplyPreparedPolicy(slot uint32, epoch, owner uint64, f SessionFront, worker, length uint64, family uint8, src, dst [16]byte) (bool, error) {
-	q := C.struct_prepared_packet{worker: C.uint64_t(worker), bytes: C.uint64_t(length), family: C.uint8_t(family)}
-	for idx := range src {
-		q.src[idx] = C.uint8_t(src[idx])
-		q.dst[idx] = C.uint8_t(dst[idx])
-	}
-	err := m.pairFront(slot, epoch, owner, &f.pair, "", "", true, &f, true, &q)
-	return err == nil && q.verdict == C.ACTION_ALLOW, err
 }

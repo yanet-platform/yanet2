@@ -16,7 +16,6 @@
 #include "objects/l3b/api/l3b_publisher_v2_local_profile.h"
 #include "objects/l3b/api/l3b_publisher_v2_ready.h"
 #include "objects/l3b/api/l3b_receipts.h"
-#include "objects/l3b/api/l3b_service_policy.h"
 #include "objects/l3b/api/l3b_session_front_v2.h"
 #include "objects/l3b/api/l3b_writer.h"
 
@@ -177,9 +176,6 @@ l3b_publisher_v2_profile(
 			bytes = L3B_MODULE_CONFIG_LOCAL_BLOCK_BYTES;
 		} else if (index == L3B_SESSION_FRONT_BLOCK) {
 			bytes = front_bytes;
-		} else if (index == L3B_SERVICE_POLICY_BLOCK ||
-			   index == L3B_POLICY_COUNTERS_BLOCK) {
-			bytes = L3B_SERVICE_POLICY_BLOCK_BYTES;
 		}
 		if (payload_bytes > UINT64_MAX - bytes) {
 			return false;
@@ -225,9 +221,6 @@ l3b_publisher_v2_profile(
 			bytes = L3B_MODULE_CONFIG_LOCAL_BLOCK_BYTES;
 		} else if (index == L3B_SESSION_FRONT_BLOCK) {
 			bytes = front_bytes;
-		} else if (index == L3B_SERVICE_POLICY_BLOCK ||
-			   index == L3B_POLICY_COUNTERS_BLOCK) {
-			bytes = L3B_SERVICE_POLICY_BLOCK_BYTES;
 		}
 		blocks[index] = (struct l3b_layout_extent){
 			.offset = offset,

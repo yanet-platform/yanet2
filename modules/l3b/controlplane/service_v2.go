@@ -248,14 +248,6 @@ func (m *ServiceV2) CreateService(
 	return m.backend.CreateService(ctx, request)
 }
 
-// UpdateService hands the replacement to the backend.
-func (m *ServiceV2) UpdateService(
-	ctx context.Context,
-	request *l3bpb.UpdateServiceRequest,
-) (*l3bpb.UpdateServiceResponse, error) {
-	return m.backend.UpdateService(ctx, request)
-}
-
 // DeleteService hands the deletion to the backend.
 func (m *ServiceV2) DeleteService(
 	ctx context.Context,

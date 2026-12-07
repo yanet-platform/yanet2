@@ -517,9 +517,7 @@ l3b_vs_payload_write(
 
 /* The service record: the stable parent every virtual service names.
  *
- * It is immutable after sealing. The policy references are whole pairs: both
- * are absent or both are present, because a service without a policy is a fact
- * and a service with half of one is not. The export is the version-1 body of
+ * It is immutable after sealing. The export is the version-1 body of
  * EncodeServiceExport, byte for byte, and it is never empty: a service that
  * cannot be read back is not an accepted service. */
 struct l3b_service_record_v1 {
@@ -528,14 +526,12 @@ struct l3b_service_record_v1 {
 	uint64_t checksum;
 	uint64_t incarnation;
 	struct l3b_accepted_name name;
-	struct l3b_allocation_ref compiled_policy;
-	struct l3b_allocation_ref policy_counters;
 	uint32_t export_offset;
 	uint32_t export_bytes;
 };
 
 _Static_assert(
-	sizeof(struct l3b_service_record_v1) == 184, "service record size"
+	sizeof(struct l3b_service_record_v1) == 152, "service record size"
 );
 _Static_assert(
 	offsetof(struct l3b_service_record_v1, predecessor) == 32,
@@ -554,19 +550,11 @@ _Static_assert(
 	"service name offset"
 );
 _Static_assert(
-	offsetof(struct l3b_service_record_v1, compiled_policy) == 144,
-	"service compiled policy offset"
-);
-_Static_assert(
-	offsetof(struct l3b_service_record_v1, policy_counters) == 160,
-	"service policy counters offset"
-);
-_Static_assert(
-	offsetof(struct l3b_service_record_v1, export_offset) == 176,
+	offsetof(struct l3b_service_record_v1, export_offset) == 144,
 	"service export offset"
 );
 _Static_assert(
-	offsetof(struct l3b_service_record_v1, export_bytes) == 180,
+	offsetof(struct l3b_service_record_v1, export_bytes) == 148,
 	"service export bytes offset"
 );
 
@@ -627,13 +615,7 @@ l3b_service_record_valid(const struct l3b_service_record_v1 *service) {
 		    L3B_OBJECT_SEALED ||
 	    service->record.allocation.identity == 0 ||
 	    service->record.operation == 0 || service->incarnation == 0 ||
-	    !l3b_accepted_name_valid(&service->name) ||
-	    (service->compiled_policy.location == 0) !=
-		    (service->compiled_policy.identity == 0) ||
-	    (service->policy_counters.location == 0) !=
-		    (service->policy_counters.identity == 0) ||
-	    (service->compiled_policy.location == 0) !=
-		    (service->policy_counters.location == 0)) {
+	    !l3b_accepted_name_valid(&service->name)) {
 		return false;
 	}
 	const uint8_t *bytes = (const void *)service;
@@ -654,8 +636,6 @@ struct l3b_service_record_fields {
 	uint64_t incarnation;
 	const char *name;
 	uint64_t name_bytes;
-	struct l3b_allocation_ref compiled_policy;
-	struct l3b_allocation_ref policy_counters;
 	const uint8_t *export_data;
 	uint64_t export_length;
 };
@@ -697,8 +677,6 @@ l3b_service_record_write(
 	record->record.operation = fields->operation;
 	record->predecessor = fields->predecessor;
 	record->incarnation = fields->incarnation;
-	record->compiled_policy = fields->compiled_policy;
-	record->policy_counters = fields->policy_counters;
 	record->export_offset = (uint32_t)sizeof(*record);
 	record->export_bytes = (uint32_t)fields->export_length;
 	memcpy(bytes + record->export_offset,

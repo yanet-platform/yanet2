@@ -30,6 +30,6 @@ enum {
 				 sizeof(struct l3b_vs_real_state_row)),
 };
 
-_Static_assert(L3B_V2_LOCAL_SERVICE_BYTES == 248, "local Service extent");
+_Static_assert(L3B_V2_LOCAL_SERVICE_BYTES == 216, "local Service extent");
 _Static_assert(L3B_V2_LOCAL_VS_BYTES == 632, "local VS extent");
 _Static_assert(L3B_V2_LOCAL_PAYLOAD_BYTES == 424, "local payload extent");

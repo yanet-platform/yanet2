@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils/sealcut"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func Test_FencedPairWriter(t *testing.T) {
@@ -54,8 +53,7 @@ func Test_FencedPairWriter(t *testing.T) {
 		write(offset, 3, 1, 1, 1, 0x524f535445520002, 5, 6)
 		root, err := p.PublishInitialCatalogue(0, 1, cp)
 		require.NoError(t, err)
-		binding := &pb.PolicyBinding{Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"), Policy: &pb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}}}
-		r, err := p.ReservePolicy(0, 1, cp, binding)
+		r, err := p.ReservePair(0, 1, cp)
 		require.NoError(t, err)
 		f, err := p.PrepareInitialFront(0, 1, cp, r, root, "s", "v", 16, 32)
 		require.NoError(t, err)
@@ -65,7 +63,7 @@ func Test_FencedPairWriter(t *testing.T) {
 		case "unsealed-candidate":
 			sealcut.Arm(13)
 		}
-		entry, err := p.ReserveTuple(0, 1, cp, f, binding)
+		entry, err := p.ReserveTuple(0, 1, cp, f)
 		require.NoError(t, err)
 		var tokens *[64]byte
 		if cut == "permits" {
@@ -90,7 +88,7 @@ func Test_FencedPairWriter(t *testing.T) {
 			_, e := p.PrepareCreate(1, cp, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: "other"})
 			require.NoError(t, e)
 		}
-		err = p.finishTuplePermits(0, 1, cp, f, binding, entry, true, func() {
+		err = p.finishTuplePermits(0, 1, cp, f, entry, true, func() {
 			fmt.Println("cut")
 			for {
 				time.Sleep(time.Hour)

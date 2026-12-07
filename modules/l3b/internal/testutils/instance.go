@@ -253,30 +253,6 @@ static bool l3b_reopen_fixture_force_partial_roster_cleanup(
 	return valid;
 }
 
-static bool fixture_counter_roster(int fd, struct l3b_fixture_digest digest, uint64_t policy_bytes, uint64_t counter_bytes, uint64_t *offset, uint64_t *counter) {
-	uint64_t sizes[] = {128, policy_bytes, 304, 304, 80, 176, 2048, 512, 304, 176, counter_bytes, 128, 256, 256};
-	struct l3b_instance_profile profile;
-	uint64_t total = 0;
-	for (size_t i = 0; i < 14; ++i) total += sizes[i];
-	if (!l3b_instance_profile_make(&profile, 19, digest.bytes, (struct l3b_instance_capacity){.participants=2,.guards=4,.blocks=14,.payload_bytes=total,.claims_per_participant=14})) return false;
-	struct l3b_layout_extent blocks[14];
-	uint64_t pos = profile.layout.pools.offset;
-	for (size_t i = 0; i < 14; ++i) { blocks[i]=(struct l3b_layout_extent){pos,sizes[i]}; pos+=sizes[i]; }
-        struct l3b_instance_view v = l3b_instance_attach_profiled(fd,&profile,blocks);
-        if (!v.layout) return false;
-        struct l3b_pool_view pool=l3b_instance_profile_attach_pool(v.layout,&profile,blocks);
-        uint64_t token=l3b_instance_claim_location(&profile,1,0);
-        struct l3b_pool_claim *claim=(void*)l3b_pool_claim_record(pool,token);
-        struct l3b_launch_roster *r=(void*)((char*)v.layout+blocks[7].offset);
-        if (!claim || !pool.blocks || v.slots[0].incarnation!=2 || v.slots[1].incarnation!=1) { munmap((void*)v.layout,profile.mapping_bytes); return false; }
-        v.authority->identity_high_water=20;
-        *claim=(struct l3b_pool_claim){{blocks[7].offset,3},1,4};pool.blocks[7].claim=token;
-        r->allocation.identity=3; r->dp_incarnation=1; r->expected_count=2; r->format=L3B_ROSTER_FORMAT;
-        r->entries[0]=(struct l3b_worker_launch){5,6};r->entries[1]=(struct l3b_worker_launch){7,8};
-	*offset=blocks[7].offset+offsetof(struct l3b_launch_roster,ready_count);*counter=blocks[10].offset;
-        return munmap((void*)v.layout,profile.mapping_bytes)==0;
-}
-
 static struct l3b_instance_owner l3b_unsealed_fixture_create(struct l3b_fixture_digest digest, size_t *bytes) {
 	struct l3b_unsealed_fixture_profile fixture;
 	if (!l3b_unsealed_fixture_profile(&fixture, digest.bytes)) {
@@ -1794,11 +1770,4 @@ func CatalogueSnapshot(file *os.File) (uint64, uint64, error) {
 		return 0, 0, io.ErrUnexpectedEOF
 	}
 	return uint64(location), uint64(phase), nil
-}
-
-// PrepareCounterRoster installs two worker rows without marking the roster ready.
-func PrepareCounterRoster(file *os.File, policyBytes, counterBytes uint64) (readyOffset, descriptorOffset int64, ok bool) {
-	var ready, descriptor C.uint64_t
-	ok = bool(C.fixture_counter_roster(C.int(file.Fd()), fixtureBootstrapDigest(), C.uint64_t(policyBytes), C.uint64_t(counterBytes), &ready, &descriptor))
-	return int64(ready), int64(descriptor), ok
 }

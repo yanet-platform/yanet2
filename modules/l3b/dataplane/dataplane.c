@@ -209,15 +209,6 @@ l3b_handle_packets(
 				l3b_module_ectx_service_counters(
 					module_ectx, link_idx
 				);
-			struct l3b_policy_read_slot *policy_slot =
-				l3b_module_ectx_policy_slot(
-					module_ectx, link_idx
-				);
-			if (!l3b_policy_allows(policy_slot, packet)) {
-				packet_front_drop(packet_front, packet);
-				continue;
-			}
-
 			int result = l3b_virtual_service_process(
 				dp_worker,
 				virtual_service,

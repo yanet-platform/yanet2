@@ -62,7 +62,6 @@ type BackendV2 interface {
 	ListSessions(ctx context.Context, request *l3bpb.ListSessionsRequest) (*l3bpb.ListSessionsResponse, error)
 
 	CreateService(ctx context.Context, request *l3bpb.CreateServiceRequest) (*l3bpb.CreateServiceResponse, error)
-	UpdateService(ctx context.Context, request *l3bpb.UpdateServiceRequest) (*l3bpb.UpdateServiceResponse, error)
 	DeleteService(ctx context.Context, request *l3bpb.DeleteServiceRequest) (*l3bpb.DeleteServiceResponse, error)
 	ListServices(ctx context.Context, request *l3bpb.ListServicesRequest) (*l3bpb.ListServicesResponse, error)
 	GetService(ctx context.Context, request *l3bpb.GetServiceRequest) (*l3bpb.GetServiceResponse, error)

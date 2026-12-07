@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func Test_FencedMoveKill(t *testing.T) {
@@ -53,7 +51,7 @@ func Test_FencedMoveKill(t *testing.T) {
 		write(file, offset, 3, dp, 1, 1, 0x524f535445520002, 5, 6)
 		root, err := p.PublishInitialCatalogue(0, 1, 1)
 		require.NoError(t, err)
-		r, err := p.ReservePolicy(0, 1, 1, &pb.PolicyBinding{Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"), Policy: &pb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}}})
+		r, err := p.ReservePair(0, 1, 1)
 		require.NoError(t, err)
 		pair, err := p.PreparePair(0, 1, 1, r, root, "s", "v")
 		require.NoError(t, err)

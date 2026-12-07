@@ -190,7 +190,7 @@ func Test_PublisherV2Authority_StopIsZeroBeforeLeave(t *testing.T) {
 		require.Equal(t, codes.Unavailable, status.Code(err))
 		_, err = live.UpdateRealServerState(nil)
 		require.Equal(t, codes.Unavailable, status.Code(err))
-		_, err = live.ReadAcceptedServicePolicy(t.Context(), "svc")
+		_, err = live.ReadAcceptedService(t.Context(), "svc")
 		require.Equal(t, codes.Unavailable, status.Code(err))
 		word, ok := testutils.ReadWriterDomainAdmission(profile, uintptr(backingFD), launch.Epoch, incarnation)
 		require.True(t, ok, "the domain is still readable through the kept descriptor")

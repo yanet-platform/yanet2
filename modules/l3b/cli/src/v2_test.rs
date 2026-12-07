@@ -7,14 +7,14 @@ use prost::Message;
 
 use super::v2::{
     AcceptedReal, EncapsulationDocument, ListCmd, ListVirtualServicesCmd, ModuleConfigDocument, ModuleConfigStatusCmd,
-    SchedulerDocument, ServiceDocument, ServiceExport, ServiceStatusCmd, SessionsCmd, SnapshotChain,
-    StateTargetsDocument, TransportDocument, V2Cmd, VirtualServiceDocument, VirtualServiceStatusCmd, VsExport,
-    WeightTargetsDocument, address_text, cleanup_text, comment_text, continuation, cursor, decode_bytes, encode_bytes,
-    inventory, inventory_hint, inventory_rows, list_hint, list_module_configs_request, list_services_request,
+    SchedulerDocument, ServiceExport, ServiceStatusCmd, SessionsCmd, SnapshotChain, StateTargetsDocument,
+    TransportDocument, V2Cmd, VirtualServiceDocument, VirtualServiceStatusCmd, VsExport, WeightTargetsDocument,
+    address_text, cleanup_text, comment_text, continuation, cursor, decode_bytes, encode_bytes, inventory,
+    inventory_hint, inventory_rows, list_hint, list_module_configs_request, list_services_request,
     list_virtual_services_request, module_config_status_request, name_identity, page_object, parent_filter, port_text,
-    publication_status, publication_text, read_document, request_identity, request_name, retained_cleanup,
-    runtime_text, service_status_request, session_clock, session_hint, session_page_identity, session_record_identity,
-    session_row, session_row_text, session_rows, sessions, sessions_request, status_continuation, status_hint,
+    publication_status, read_document, request_identity, request_name, retained_cleanup, runtime_text,
+    service_status_request, session_clock, session_hint, session_page_identity, session_record_identity, session_row,
+    session_row_text, session_rows, sessions, sessions_request, status_continuation, status_hint,
     virtual_service_status, virtual_service_status_request,
 };
 use crate::{document, l3bpb_v2 as pb};
@@ -123,30 +123,6 @@ metadata: fixture
     assert_eq!(members.len(), 2);
     assert_eq!(members[1].incarnation, vec![0x0c]);
     assert_eq!(message.metadata.as_deref(), Some("fixture"));
-}
-
-#[test]
-fn test_service_policy_selects_one_branch() {
-    let (deny, _) =
-        document::parse::<ServiceDocument>("source: AP8=\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false).unwrap();
-    let policy = deny.into_message().unwrap();
-    assert_eq!(policy.source, vec![0x00, 0xff]);
-    assert_eq!(policy.key, vec![0x0a]);
-    assert_eq!(policy.revision, vec![0x02]);
-    assert!(matches!(
-        policy.policy,
-        Some(crate::l3bpb_v2::policy_binding::Policy::DenyAll(()))
-    ));
-
-    let (rules, _) = document::parse::<ServiceDocument>("source: AA==\nkey: Cg==\nrevision: Ag==\n", false).unwrap();
-    let error = rules.into_message().unwrap_err();
-    assert!(error.contains("deny_all"), "{error}");
-
-    let (malformed, _) =
-        document::parse::<ServiceDocument>("source: zzzzz\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false)
-            .unwrap();
-    let error = malformed.into_message().unwrap_err();
-    assert!(error.contains("source must be base64 encoded"), "{error}");
 }
 
 #[test]
@@ -470,19 +446,11 @@ fn test_snapshot_chain_bounds_the_page_count() {
 
 #[test]
 fn test_snapshot_chain_refuses_a_noncanonical_payload() {
-    let policy = pb::PolicyBinding {
-        source: vec![1],
-        key: vec![2],
-        revision: vec![3],
-        policy: Some(pb::policy_binding::Policy::DenyAll(())),
-    };
+    // Two bodies in one chain read as one duplicated name field: last-wins on
+    // decode and one field on re-encode.
     let out_of_order = [
-        ServiceExport {
-            name: String::new(),
-            policy: Some(policy),
-        }
-        .encode_to_vec(),
-        ServiceExport { name: "svc".to_owned(), policy: None }.encode_to_vec(),
+        ServiceExport { name: "first".to_owned() }.encode_to_vec(),
+        ServiceExport { name: "svc".to_owned() }.encode_to_vec(),
     ]
     .concat();
 
@@ -496,13 +464,13 @@ fn test_snapshot_chain_refuses_a_noncanonical_payload() {
     let error = chain.finish::<ServiceExport>("export").unwrap_err();
     assert!(error.contains("canonically"), "{error}");
 
-    let mut unknown = ServiceExport { name: "svc".to_owned(), policy: None }.encode_to_vec();
+    let mut unknown = ServiceExport { name: "svc".to_owned() }.encode_to_vec();
     unknown.extend_from_slice(&[0x50, 0x00]);
 
     // A duplicated field decodes last-wins and re-encodes once.
     let duplicated = [
-        ServiceExport { name: "a".to_owned(), policy: None }.encode_to_vec(),
-        ServiceExport { name: "b".to_owned(), policy: None }.encode_to_vec(),
+        ServiceExport { name: "a".to_owned() }.encode_to_vec(),
+        ServiceExport { name: "b".to_owned() }.encode_to_vec(),
     ]
     .concat();
 
@@ -566,29 +534,6 @@ metadata: fixture
 
     let (strict, _) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
     assert_eq!(strict.into_message("cfg").unwrap(), message);
-}
-
-#[test]
-fn test_service_descriptor_round_trips_empty_policy() {
-    let (parsed, _) =
-        document::parse::<ServiceDocument>("source: AP8=\nkey: Cg==\nrevision: Ag==\ndeny_all: true\n", false).unwrap();
-    let policy = parsed.into_message().unwrap();
-
-    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    assert_eq!(rebuilt.into_message().unwrap(), policy);
-
-    let (strict, _) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
-    assert_eq!(strict.into_message().unwrap(), policy);
-
-    let rules = pb::PolicyBinding {
-        source: Vec::new(),
-        key: Vec::new(),
-        revision: Vec::new(),
-        policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules::default())),
-    };
-    let error = ServiceDocument::from_message(rules).unwrap_err();
-    assert!(error.contains("rules"), "{error}");
 }
 
 #[test]
@@ -729,347 +674,6 @@ fn test_write_input_rejects_a_read_only_field() {
     assert!(read_document::<VirtualServiceDocument>(valid.path()).is_ok());
 }
 
-/// A service document with both policy branches exercised: an IPv4 host rule
-/// with a counter and a port interval, and an IPv6 catch-all pass rule.
-const SERVICE_RULES: &str = "\
-source: AP8=
-key: Cg==
-revision: Ag==
-rules:
-  - counter: web
-    actions:
-      - kind: ACTION_KIND_COUNT
-      - kind: ACTION_KIND_PASS
-    sources4: [10.0.0.0/8]
-    destinations4: [0.0.0.0/0]
-    proto_ranges: [{from: 6, to: 6}]
-    dst_port_ranges: [{from: 80, to: 80}]
-  - counter: v6-any
-    actions: [{}]
-    sources6: ['2001:db8::/32']
-    destinations6: ['::/0']
-";
-
-#[test]
-fn test_service_rules_round_trip_without_loss() {
-    let (parsed, _) = document::parse::<ServiceDocument>(SERVICE_RULES, true).unwrap();
-    let policy = parsed.into_message().unwrap();
-
-    let rules = match policy.policy.as_ref() {
-        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
-        other => panic!("not a rules policy: {other:?}"),
-    };
-    assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0].counter, "web");
-    assert_eq!(rules[0].actions.len(), 2);
-    // Native networks keep their masked form and family.
-    assert_eq!(rules[0].sources4[0].to_string(), "10.0.0.0/8");
-    assert_eq!(rules[1].sources6[0].to_string(), "2001:db8::/32");
-    assert_eq!(rules[1].actions.len(), 1);
-    assert_eq!(rules[1].actions[0].kind, 0);
-
-    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(strict.into_message().unwrap(), policy);
-}
-
-#[test]
-fn test_service_rules_reject_content_outside_the_subset() {
-    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
-    let cases: &[(&str, &str, &str)] = &[
-        ("an empty list", "rules: []", "rules must not be empty"),
-        (
-            "a missing counter",
-            "rules:\n  - actions: [{}]",
-            "counter must be 1..127 bytes without NUL",
-        ),
-        (
-            "a repeated counter",
-            "rules:\n  - counter: a\n    actions: [{}]\n  - counter: a\n    actions: [{}]",
-            "repeats an earlier rule",
-        ),
-        (
-            "an unsupported action",
-            "rules:\n  - counter: a\n    actions: [{kind: ACTION_KIND_LOG}]",
-            "is not part of a service policy",
-        ),
-        (
-            "an unsupported action by number",
-            "rules:\n  - counter: a\n    actions: [{kind: 4}]",
-            "is not part of a service policy",
-        ),
-        (
-            "a device set",
-            "rules:\n  - counter: a\n    actions: [{}]\n    devices: [{name: eth0}]",
-            "devices is not part of a service policy",
-        ),
-        (
-            "a vlan range",
-            "rules:\n  - counter: a\n    actions: [{}]\n    vlan_ranges: [{from: 1, to: 2}]",
-            "vlan_ranges is not part of a service policy",
-        ),
-        (
-            "one family side",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]",
-            "sources4 and destinations4 are either both empty or both stated",
-        ),
-        (
-            "restrictions without networks",
-            "rules:\n  - counter: a\n    actions: [{}]\n    proto_ranges: [{from: 6, to: 6}]",
-            "a rule without networks cannot carry",
-        ),
-        (
-            "an unknown fragment kind",
-            "rules:\n  - counter: a\n    actions: [{}]\n    fragment: {kind: 9}",
-            "fragment kind 9 is not Any, None or Frag",
-        ),
-        (
-            "a reversed port interval",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    dst_port_ranges: [{from: 90, to: 80}]",
-            "dst_port_ranges[0] is not an ordered 0..65535 interval",
-        ),
-        (
-            "a port range above the domain",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    src_port_ranges: [{from: 1, to: 70000}]",
-            "src_port_ranges[0] is not an ordered 0..65535 interval",
-        ),
-        (
-            "a reversed protocol interval",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.0.0.0/8]\n    destinations4: [0.0.0.0/0]\n    proto_ranges: [{from: 17, to: 6}]",
-            "proto_ranges[0] is not an ordered 0..65535 interval",
-        ),
-        (
-            "port restrictions without networks",
-            "rules:\n  - counter: a\n    actions: [{}]\n    dst_port_ranges: [{from: 80, to: 80}]",
-            "a rule without networks cannot carry",
-        ),
-        (
-            "fragment restrictions without networks",
-            "rules:\n  - counter: a\n    actions: [{}]\n    fragment: {kind: 1}",
-            "a rule without networks cannot carry",
-        ),
-        (
-            "one IPv6 family side",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources6: ['2001:db8::/32']",
-            "sources6 and destinations6 are either both empty or both stated",
-        ),
-        (
-            "a non-contiguous IPv4 mask",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources4: [10.1.2.3/255.0.255.0]\n    destinations4: [0.0.0.0/0]",
-            "an IPv4 mask is not a contiguous prefix",
-        ),
-        (
-            "a holey IPv6 mask",
-            "rules:\n  - counter: a\n    actions: [{}]\n    sources6: ['2001:db8::/ffff:0:ffff::']\n    destinations6: ['::/0']",
-            "an IPv6 mask is not a bi-contiguous prefix",
-        ),
-        (
-            "nine actions",
-            "rules:\n  - counter: a\n    actions: [{}, {}, {}, {}, {}, {}, {}, {}, {}]",
-            "at most 8 actions",
-        ),
-        (
-            "both policy branches",
-            "deny_all: true\nrules: [{counter: a, actions: [{}]}]",
-            "selects one branch",
-        ),
-        ("deny_all false", "deny_all: false", "false is not a policy choice"),
-    ];
-
-    for (name, body, want) in cases {
-        let text = format!("{head}{body}\n");
-        let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap_or_else(|err| panic!("{name}: {err}"));
-        let error = parsed.into_message().unwrap_err();
-        assert!(error.contains(want), "{name}: {error}");
-    }
-}
-
-#[test]
-fn test_service_rules_counter_bounds() {
-    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
-    let counter = |length: usize| {
-        format!(
-            "{head}rules:\n  - counter: {}\n    actions: [{{}}]\n",
-            "a".repeat(length)
-        )
-    };
-
-    let (parsed, _) = document::parse::<ServiceDocument>(&counter(127), true).unwrap();
-    assert!(parsed.into_message().is_ok());
-
-    let (parsed, _) = document::parse::<ServiceDocument>(&counter(128), true).unwrap();
-    let error = parsed.into_message().unwrap_err();
-    assert!(error.contains("counter must be 1..127 bytes without NUL"), "{error}");
-
-    // A NUL inside the counter is rejected even though the length fits.
-    let text = format!("{head}rules:\n  - counter: \"a\\0b\"\n    actions: [{{}}]\n");
-    let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap();
-    let error = parsed.into_message().unwrap_err();
-    assert!(error.contains("counter must be 1..127 bytes without NUL"), "{error}");
-}
-
-#[test]
-fn test_service_rules_accept_their_whole_subset() {
-    // The accept side, where over-strictness would be as wrong as
-    // over-acceptance: null lists, `actions: [{kind: null}]`, an explicit
-    // Any fragment, a bi-contiguous IPv6 mask that is not a global prefix,
-    // and a complete family with a constrained port side.
-    let text = "\
-source: AA==
-key: Cg==
-revision: Ag==
-rules:
-  - counter: a
-    actions: null
-    sources4: [10.0.0.0/8]
-    destinations4: [0.0.0.0/0]
-    dst_port_ranges: [{from: 80, to: 80}]
-    fragment: {kind: 0}
-  - counter: b
-    actions: [{kind: null}]
-    sources6: ['2001:db8::/ffff:ffff:0:0:ffff:ffff:0:0']
-    destinations6: ['::/0']
-";
-    let (parsed, _) = document::parse::<ServiceDocument>(text, true).unwrap();
-    let policy = parsed.into_message().unwrap();
-    let rules = match policy.policy.as_ref() {
-        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
-        other => panic!("not a rules policy: {other:?}"),
-    };
-    assert!(rules[0].actions.is_empty());
-    assert_eq!(rules[0].fragment.as_ref().map(|fragment| fragment.kind), Some(0));
-    assert_eq!(rules[1].actions[0].kind, 0);
-
-    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(strict.into_message().unwrap(), policy);
-}
-
-#[test]
-fn test_service_rules_accept_explicit_null_everywhere() {
-    // Section 14 normalizes absent, null and `[]` alike for every list and for
-    // `fragment`, and reads a null range endpoint as 0. The strict parser is
-    // the production input path, so this is the writer's real entry.
-    let text = "\
-source: AA==
-key: Cg==
-revision: Ag==
-rules:
-  - counter: lists
-    actions: null
-    devices: null
-    vlan_ranges: null
-    sources4: null
-    sources6: null
-    destinations4: null
-    destinations6: null
-    proto_ranges: null
-    src_port_ranges: null
-    dst_port_ranges: null
-    fragment: null
-  - counter: endpoints
-    actions: [{kind: null}]
-    sources4: [10.0.0.0/8]
-    destinations4: [0.0.0.0/0]
-    proto_ranges: [{from: null, to: null}]
-    dst_port_ranges: [{from: null, to: null}]
-    fragment: {kind: null}
-";
-    let (parsed, warnings) = document::parse::<ServiceDocument>(text, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let policy = parsed.into_message().unwrap();
-    let rules = match policy.policy.as_ref() {
-        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
-        other => panic!("not a rules policy: {other:?}"),
-    };
-
-    let lists = &rules[0];
-    assert!(lists.actions.is_empty());
-    assert!(lists.devices.is_empty());
-    assert!(lists.vlan_ranges.is_empty());
-    assert!(lists.sources4.is_empty() && lists.destinations4.is_empty());
-    assert!(lists.sources6.is_empty() && lists.destinations6.is_empty());
-    assert!(lists.proto_ranges.is_empty());
-    assert!(lists.src_port_ranges.is_empty() && lists.dst_port_ranges.is_empty());
-    assert!(lists.fragment.is_none());
-
-    let endpoints = &rules[1];
-    assert_eq!(endpoints.actions[0].kind, 0);
-    assert_eq!(endpoints.proto_ranges[0].from, 0);
-    assert_eq!(endpoints.proto_ranges[0].to, 0);
-    assert_eq!(endpoints.dst_port_ranges[0].from, 0);
-    assert_eq!(endpoints.dst_port_ranges[0].to, 0);
-    assert_eq!(endpoints.fragment.as_ref().map(|fragment| fragment.kind), Some(0));
-
-    // A null list is empty on the wire, so the export drops it and re-reading
-    // restores the same message rather than a different one.
-    let rebuilt = ServiceDocument::from_message(policy.clone()).unwrap();
-    let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    let (strict, warnings) = document::parse::<ServiceDocument>(&yaml, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(strict.into_message().unwrap(), policy);
-}
-
-#[test]
-fn test_service_rules_reject_a_null_counter() {
-    // Section 14: a missing, null or empty counter rejects. Only the null
-    // literal is new here; the name stays expressible when quoted.
-    let head = "source: AA==\nkey: Cg==\nrevision: Ag==\n";
-    for body in [
-        "counter: null",
-        "counter: Null",
-        "counter: NULL",
-        "counter: ~",
-        "counter:",
-    ] {
-        let text = format!("{head}rules:\n  - {body}\n    actions: [{{}}]\n");
-        let error = document::parse::<ServiceDocument>(&text, true).unwrap_err();
-        assert!(error.contains("a required string must not be null"), "{body}: {error}");
-    }
-
-    let text = format!("{head}rules:\n  - counter: \"null\"\n    actions: [{{}}]\n");
-    let (parsed, _) = document::parse::<ServiceDocument>(&text, true).unwrap();
-    let policy = parsed.into_message().unwrap();
-    let rules = match policy.policy.as_ref() {
-        Some(crate::l3bpb_v2::policy_binding::Policy::Rules(native)) => &native.rules,
-        other => panic!("not a rules policy: {other:?}"),
-    };
-    assert_eq!(rules[0].counter, "null");
-}
-
-#[test]
-fn test_service_identities_reject_a_null_literal() {
-    // Section 14 rejects a null identity. Quoted, `null` stays the name it is,
-    // and its base64 is a real identity rather than a decoding accident.
-    for field in ["source", "key", "revision"] {
-        let mut lines = Vec::new();
-        for name in ["source", "key", "revision"] {
-            lines.push(if name == field {
-                format!("{name}: null")
-            } else {
-                format!("{name}: AA==")
-            });
-        }
-        lines.push("deny_all: true".to_owned());
-        let document = lines.join("\n") + "\n";
-        let error = document::parse::<ServiceDocument>(&document, true).unwrap_err();
-        assert!(error.contains("a required string must not be null"), "{field}: {error}");
-    }
-
-    let text = "source: \"null\"\nkey: \"null\"\nrevision: \"null\"\ndeny_all: true\n";
-    let (parsed, warnings) = document::parse::<ServiceDocument>(text, true).unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let policy = parsed.into_message().unwrap();
-    let quoted = vec![0x9e, 0xe9, 0x65];
-    assert_eq!(policy.source, quoted);
-    assert_eq!(policy.key, quoted);
-    assert_eq!(policy.revision, quoted);
-}
-
 #[test]
 fn test_pagination_refuses_an_unusable_continuation() {
     assert_eq!(continuation(true, b"", "session"), Ok(None));
@@ -1193,110 +797,6 @@ fn test_references_reject_a_null_identity() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(parsed.parent.name, "null");
     assert_eq!(parsed.parent.incarnation, "AA==");
-}
-
-#[test]
-fn test_service_rules_reject_an_empty_network() {
-    // A network without address or mask is not a wildcard, and the contract
-    // requires both nested messages.
-    let text = "\
-source: AA==
-key: Cg==
-revision: Ag==
-rules:
-  - counter: a
-    actions: [{}]
-    sources4: [{}]
-    destinations4: [0.0.0.0/0]
-";
-    // The compact native grammar is a string, so an empty map never reaches
-    // the mask checks: it is refused while the document is decoded.
-    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
-    assert!(error.contains("sources4[0]"), "{error}");
-}
-
-#[test]
-fn test_service_export_refuses_a_network_it_cannot_render() {
-    // A rule accepted elsewhere may carry a network without a mask; the
-    // shared adapter would render it as the literal `invalid`, so the export
-    // refuses instead of emitting a document this CLI cannot read back.
-    let rule = crate::aclpb_v1::Rule {
-        counter: "a".to_owned(),
-        actions: vec![crate::aclpb_v1::Action { kind: 0 }],
-        sources4: vec![commonpb::pb::IPv4Network {
-            addr: Some(commonpb::pb::IPv4Address { addr: 0x0a00_0001 }),
-            mask: None,
-        }],
-        destinations4: vec![commonpb::pb::IPv4Network {
-            addr: Some(commonpb::pb::IPv4Address { addr: 0 }),
-            mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
-        }],
-        ..Default::default()
-    };
-    let policy = pb::PolicyBinding {
-        source: vec![0x01],
-        key: vec![0x02],
-        revision: vec![0x03],
-        policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules { rules: vec![rule] })),
-    };
-
-    let error = ServiceDocument::from_message(policy).unwrap_err();
-    assert!(error.contains("cannot be rendered and read back"), "{error}");
-
-    // The same refusal for an address-less network and for IPv6.
-    let zero4 = || commonpb::pb::IPv4Network {
-        addr: Some(commonpb::pb::IPv4Address { addr: 0 }),
-        mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
-    };
-    let zero6 = || commonpb::pb::IPv6Network {
-        addr: Some(commonpb::pb::IPv6Address { hi: 0, lo: 0 }),
-        mask: Some(commonpb::pb::IPv6Address { hi: 0, lo: 0 }),
-    };
-    let cases = [
-        crate::aclpb_v1::Rule {
-            counter: "a".to_owned(),
-            actions: vec![crate::aclpb_v1::Action { kind: 0 }],
-            sources4: vec![commonpb::pb::IPv4Network {
-                addr: None,
-                mask: Some(commonpb::pb::IPv4Address { addr: 0 }),
-            }],
-            destinations4: vec![zero4()],
-            ..Default::default()
-        },
-        crate::aclpb_v1::Rule {
-            counter: "a".to_owned(),
-            actions: vec![crate::aclpb_v1::Action { kind: 0 }],
-            sources6: vec![commonpb::pb::IPv6Network {
-                addr: Some(commonpb::pb::IPv6Address { hi: 0, lo: 1 }),
-                mask: None,
-            }],
-            destinations6: vec![zero6()],
-            ..Default::default()
-        },
-    ];
-    for rule in cases {
-        let policy = pb::PolicyBinding {
-            source: vec![0x01],
-            key: vec![0x02],
-            revision: vec![0x03],
-            policy: Some(pb::policy_binding::Policy::Rules(pb::NativeRules { rules: vec![rule] })),
-        };
-        let error = ServiceDocument::from_message(policy).unwrap_err();
-        assert!(error.contains("cannot be rendered and read back"), "{error}");
-    }
-}
-
-#[test]
-fn test_service_rules_reject_unknown_rule_keys() {
-    let text = "source: AA==\nkey: Cg==\nrevision: Ag==\n\
-rules:\n  - counter: a\n    actions: [{}]\n    fwtable_name_v4: state\n";
-    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
-    assert!(error.contains("unknown field"), "{error}");
-
-    // A textual key rejects even when its value is null.
-    let text = "source: AA==\nkey: Cg==\nrevision: Ag==\n\nrules:\n  - counter: a\n    actions: [{}]\n    fwtable_name_v4: null\n";
-    let error = document::parse::<ServiceDocument>(text, true).unwrap_err();
-    assert!(error.contains("unknown field"), "{error}");
 }
 
 #[test]
@@ -2538,19 +2038,6 @@ fn test_runtime_text_separates_unknown_from_zero() {
         runtime_text(Some(&cleanup_only), true),
         "readiness=- front_slots=- back_slots=-"
     );
-}
-
-#[test]
-fn test_an_absent_policy_observation_is_not_the_token() {
-    // The observed publication has no presence on the wire, so an empty value
-    // reports that no observation was made. Filling it with the accepted token
-    // would answer a different question.
-    assert_eq!(publication_text(&[]), "-");
-    assert_eq!(publication_text(&[5]), "BQ==");
-    // No width bound is invented for an observation the contract leaves
-    // unbounded, so a long publication is reported as it is.
-    let long = vec![7u8; 300];
-    assert_eq!(publication_text(&long), encode_bytes(&long));
 }
 
 #[test]

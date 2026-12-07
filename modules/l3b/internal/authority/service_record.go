@@ -7,24 +7,21 @@ import (
 
 // ServiceRecordBytes is the fixed part of one sealed service record; the F30
 // service export follows it as the record's only tail.
-const ServiceRecordBytes = 184
+const ServiceRecordBytes = 152
 
 // ServiceRecordFormat is the sealed format word of a service record.
 const ServiceRecordFormat uint32 = 0x53564301
 
 // ServiceRecord is one immutable version of a service.
 //
-// The policy references are a whole pair: both are absent or both are present.
 // The export is the version-1 body of the service read, kept byte for byte.
 type ServiceRecord struct {
-	Allocation     uint64
-	Operation      uint64
-	Predecessor    AllocationRef
-	Incarnation    uint64
-	Name           string
-	CompiledPolicy AllocationRef
-	PolicyCounters AllocationRef
-	Export         []byte
+	Allocation  uint64
+	Operation   uint64
+	Predecessor AllocationRef
+	Incarnation uint64
+	Name        string
+	Export      []byte
 }
 
 // ServiceRecordSize returns the exact length of a service record with this export.
@@ -63,10 +60,8 @@ func ParseServiceRecord(payload []byte) (ServiceRecord, error) {
 		return record, errors.New("service record name is not canonical")
 	}
 	record.Name = string(payload[65 : 65+length])
-	record.CompiledPolicy = getRef(payload, 144)
-	record.PolicyCounters = getRef(payload, 160)
-	exportOffset := binary.NativeEndian.Uint32(payload[176:180])
-	exportBytes := binary.NativeEndian.Uint32(payload[180:184])
+	exportOffset := binary.NativeEndian.Uint32(payload[144:148])
+	exportBytes := binary.NativeEndian.Uint32(payload[148:152])
 	if exportOffset != ServiceRecordBytes || exportBytes == 0 ||
 		uint64(exportOffset)+uint64(exportBytes) > uint64(len(payload)) {
 		return record, errors.New("service record export is not the canonical tail")

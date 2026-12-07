@@ -1,7 +1,6 @@
 package l3b
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -241,13 +240,6 @@ func (m *PublisherV2Authority) CreateService(
 	if err := checkCatalogueName(name); err != nil {
 		return accepted, err
 	}
-	binding := request.GetPolicy()
-	if binding == nil {
-		return accepted, errors.New("a service create carries no policy")
-	}
-	if err := binding.Validate(); err != nil {
-		return accepted, fmt.Errorf("invalid policy: %w", err)
-	}
 	permit := request.GetPermit()
 	if len(permit) != authority.PermitTokenBytes {
 		return accepted, fmt.Errorf(
@@ -257,32 +249,18 @@ func (m *PublisherV2Authority) CreateService(
 	}
 	// The export is the accepted form of this service, built by the codec that
 	// owns it, so the record and every later read describe the same bytes.
-	export, err := l3bpb.EncodeServiceExport(name, binding)
+	export, err := l3bpb.EncodeServiceExport(name)
 	if err != nil {
 		return accepted, err
 	}
-	// The policy the record will name is the one this exact export carries: the body
-	// is decoded back and its binding is what the frame is built from, so a frame is
-	// never derived from the request while the export says something else.
-	exportedName, exportedPolicy, err := l3bpb.DecodeServiceExport(export)
+	// The export is decoded back, so the record and every later read name the
+	// same service.
+	exportedName, err := l3bpb.DecodeServiceExport(export)
 	if err != nil {
 		return accepted, err
 	}
 	if exportedName != name {
 		return accepted, errors.New("the service export names another service")
-	}
-	frame, err := canonicalPolicyFrame(exportedPolicy)
-	if err != nil {
-		return accepted, err
-	}
-	requestFrame, err := canonicalPolicyFrame(binding)
-	if err != nil {
-		return accepted, err
-	}
-	if !bytes.Equal(frame, requestFrame) {
-		return accepted, errors.New(
-			"the policy frame of the export is not the frame of the request",
-		)
 	}
 	recordBytes, ok := authority.ServiceRecordSize(uint64(len(export)))
 	if !ok {
@@ -299,18 +277,6 @@ func (m *PublisherV2Authority) CreateService(
 	}
 	if _, exists := findSnapshotRow(root.Services, name); exists {
 		return accepted, ErrPublisherV2AlreadyExists
-	}
-	// The pair this record names is built by this create itself: the compiled
-	// policy is the canonical frame of the exact F30 the record publishes, and the
-	// counter catalogue is bound to that policy and to the roster the launch proved.
-	// A pair of references from outside the operation is not this create's pair, so
-	// none is accepted.
-	if !authority.IsEmptyPolicyFrame(frame) {
-		return accepted, authority.ErrPolicyFrameNotEmpty
-	}
-	policyBytes, ok := authority.ServicePolicyRecordSize(len(frame))
-	if !ok {
-		return accepted, errors.New("the policy frame has no exact record size")
 	}
 	// Admission is proved first and spends nothing: a create that cannot be
 	// admitted must not move the journal, the identities or the plan.
@@ -333,33 +299,9 @@ func (m *PublisherV2Authority) CreateService(
 		return accepted, err
 	}
 	operation := index + 1
-	// The roster is the one the launch composed for its dataplane participant: its
-	// worker and journal pairs are what the catalogue names, and a roster that does
-	// not prove them refuses the create here — before PlanObjectAppends, so before
-	// the first intent is opened and before any identity is spent.
-	roster, err := m.participant.RosterSnapshot(epoch)
-	if err != nil {
-		return accepted, authority.ErrRosterUnproven
-	}
-	countersBytes, ok := authority.PolicyCountersRecordSize(len(roster.Rows))
-	if !ok {
-		return accepted, authority.ErrRosterUnproven
-	}
 	plan := []authority.ObjectAppend{
 		{
 			Reference: 0,
-			Block:     authority.ServicePolicyBlock,
-			Bytes:     policyBytes,
-			TailBytes: uint64(len(frame)),
-		},
-		{
-			Reference: 1,
-			Block:     authority.PolicyCountersBlock,
-			Bytes:     countersBytes,
-			Rows:      uint64(len(roster.Rows)),
-		},
-		{
-			Reference: 2,
 			Block:     authority.ServiceBlock,
 			Bytes:     recordBytes,
 			TailBytes: uint64(len(export)),
@@ -368,15 +310,14 @@ func (m *PublisherV2Authority) CreateService(
 	// The whole reservation is proved under one lock before anything is spent: the
 	// candidate's room in its own arena, the exact length, the room, the cell and the
 	// chain of every object record, and the identity budget this operation needs.
-	// The budget is the object incarnation, the service record, the compiled policy,
-	// the counter catalogue, the candidate and the manifest, D1 and D2 cells: eight
-	// identities. The journal slot costs none, because its identity is its own
-	// sequence number.
+	// The budget is the object incarnation, the service record, the candidate and
+	// the manifest, D1 and D2 cells: six identities. The journal slot costs none,
+	// because its identity is its own sequence number.
 	planRanges, snapshotRange, err := m.participant.PlanObjectAppends(
 		epoch, index, operation, root.Ref, 0,
 		authority.AcceptedSnapshotBlockA,
 		len(root.Services)+1, len(root.VirtualServices), len(root.ModuleConfigs),
-		8, plan,
+		6, plan,
 	)
 	if err != nil {
 		return accepted, err
@@ -387,28 +328,13 @@ func (m *PublisherV2Authority) CreateService(
 	if err != nil {
 		return accepted, err
 	}
-	policyRef, err := m.participant.AppendServicePolicy(
-		epoch, index, operation, 0, incarnation, frame, planRanges[0],
-	)
-	if err != nil {
-		return accepted, err
-	}
-	countersRef, err := m.participant.AppendPolicyCounters(
-		epoch, index, operation, 1, incarnation, policyRef, roster,
-		planRanges[1],
-	)
-	if err != nil {
-		return accepted, err
-	}
 	recordRef, err := m.participant.AppendServiceRecord(
-		epoch, index, operation, 2, authority.ServiceRecord{
-			Incarnation:    incarnation,
-			Name:           name,
-			CompiledPolicy: policyRef,
-			PolicyCounters: countersRef,
-			Export:         export,
+		epoch, index, operation, 0, authority.ServiceRecord{
+			Incarnation: incarnation,
+			Name:        name,
+			Export:      export,
 		},
-		planRanges[2],
+		planRanges[0],
 	)
 	if err != nil {
 		return accepted, err
@@ -448,7 +374,7 @@ func (m *PublisherV2Authority) CreateService(
 	if err != nil {
 		return accepted, err
 	}
-	reserved := []authority.AllocationRef{recordRef, policyRef, countersRef}
+	reserved := []authority.AllocationRef{recordRef}
 	requestKind := PublisherV2RequestKindCreateService
 	if err := m.participant.JournalAppendAt(epoch, index, authority.JournalRequest{
 		Operation:   operation,
@@ -1260,35 +1186,6 @@ func authoredExportProbe(authored *l3bpb.VirtualService, slots uint32) []byte {
 	}
 
 	return probe
-}
-
-// canonicalPolicyFrame is the frozen F22 frame of one policy binding.
-//
-// It is the three tuple components in their order, each with a big-endian sixteen
-// bit length in 1..256, followed by the canonical content of the policy itself. The
-// algorithm is the reference one from the prepared-policy path; the numbers are the
-// frozen contract, not this file's invention.
-func canonicalPolicyFrame(binding *l3bpb.PolicyBinding) ([]byte, error) {
-	if binding == nil {
-		return nil, errors.New("a policy frame needs a binding")
-	}
-	content, err := binding.CanonicalContent()
-	if err != nil {
-		return nil, err
-	}
-	frame := make([]byte, 0, len(binding.GetSource())+len(binding.GetKey())+
-		len(binding.GetRevision())+len(content)+6)
-	for _, part := range [][]byte{
-		binding.GetSource(), binding.GetKey(), binding.GetRevision(),
-	} {
-		if len(part) == 0 || len(part) > 256 {
-			return nil, errors.New("a policy tuple component is out of range")
-		}
-		frame = binary.BigEndian.AppendUint16(frame, uint16(len(part)))
-		frame = append(frame, part...)
-	}
-
-	return append(frame, content...), nil
 }
 
 func checkCatalogueName(name string) error {

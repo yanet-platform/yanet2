@@ -281,8 +281,6 @@ struct VsStatusPage {
     accepted_token: Vec<u8>,
     #[prost(message, optional, tag = "3")]
     parent: Option<ObjectRef>,
-    #[prost(bytes = "vec", tag = "4")]
-    observed_policy_publication: Vec<u8>,
     #[prost(message, optional, tag = "5")]
     vs_state: Option<VsRuntime>,
     #[prost(message, optional, tag = "8")]
@@ -420,7 +418,6 @@ fn status_page_of(complete: bool, next_cursor: Vec<u8>) -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![5],
             }),
-            observed_policy_publication: Vec::new(),
             vs_state: Some(VsRuntime {
                 publication: Vec::new(),
                 // AVAILABLE and EXPIRY: observed retained work.
@@ -455,7 +452,6 @@ fn live_status_page() -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![5],
             }),
-            observed_policy_publication: Vec::new(),
             vs_state: Some(VsRuntime {
                 publication: Vec::new(),
                 cleanup: Some(CleanupStatus {
@@ -504,10 +500,9 @@ async fn test_a_live_status_page_keeps_its_runtime_observations() {
     }
 }
 
-/// A page whose three reported contexts all differ: the VS incarnation, the
-/// parent incarnation and the observed policy publication. Any substitution
-/// between them changes the line.
-fn three_contexts_status_page(publication: Vec<u8>) -> Vec<u8> {
+/// A page whose reported contexts all differ: the VS incarnation and the parent
+/// incarnation. Any substitution between them changes the line.
+fn distinct_contexts_status_page() -> Vec<u8> {
     use prost::Message as _;
 
     GetVirtualServiceStatusResponse {
@@ -521,11 +516,7 @@ fn three_contexts_status_page(publication: Vec<u8>) -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![4],
             }),
-            observed_policy_publication: publication,
             vs_state: Some(VsRuntime {
-                // A different publication on the runtime: the line must report
-                // the page-level observation, never this one.
-                publication: vec![9],
                 front_slots: 5,
                 back_slots: Some(0),
                 ..Default::default()
@@ -541,7 +532,7 @@ fn three_contexts_status_page(publication: Vec<u8>) -> Vec<u8> {
 
 /// A retained page that states the work it retains. `retained_bytes` is an
 /// explicit zero here: the wire distinguishes it from an absent value.
-fn phase_status_page(phase: u32, publication: Vec<u8>) -> Vec<u8> {
+fn phase_status_page(phase: u32) -> Vec<u8> {
     use prost::Message as _;
 
     GetVirtualServiceStatusResponse {
@@ -555,7 +546,6 @@ fn phase_status_page(phase: u32, publication: Vec<u8>) -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![5],
             }),
-            observed_policy_publication: publication,
             vs_state: Some(VsRuntime {
                 publication: Vec::new(),
                 cleanup: Some(CleanupStatus {
@@ -592,7 +582,6 @@ fn unavailable_cleanup_status_page() -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![5],
             }),
-            observed_policy_publication: Vec::new(),
             vs_state: Some(VsRuntime {
                 publication: Vec::new(),
                 cleanup: Some(CleanupStatus {
@@ -618,7 +607,7 @@ async fn test_a_retained_page_reports_its_retained_bytes_through_the_binary() {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     let server = Server::builder()
-        .add_service(Page(Arc::new(phase_status_page(1, vec![8]))))
+        .add_service(Page(Arc::new(phase_status_page(1))))
         .serve_with_incoming(incoming);
 
     let directory = tempfile::tempdir().unwrap();
@@ -637,14 +626,10 @@ async fn test_a_retained_page_reports_its_retained_bytes_through_the_binary() {
         assert!(!report.contains("retained_bytes=-"), "{report}");
         // The runtime is still blanked: the page reports retained work.
         assert!(report.contains("front_slots=-"), "{report}");
-        // The retained page still names the deleted incarnation, its historical
-        // parent and the policy publication it observed. The page carries no
-        // token, so the publication cannot have come from it.
+        // The retained page still names the deleted incarnation and its
+        // historical parent. The page carries no token.
         assert!(
-            report.contains(
-                "vs_incarnation=BA== parent=parent parent_incarnation=BQ== \
-                 observed_policy_publication=CA=="
-            ),
+            report.contains("vs_incarnation=BA== parent=parent parent_incarnation=BQ== "),
             "{report}"
         );
         assert!(report.contains("accepted_token= "), "{report}");
@@ -660,7 +645,6 @@ async fn test_a_retained_page_reports_its_retained_bytes_through_the_binary() {
             "vs_incarnation=",
             "parent=parent ",
             "parent_incarnation=",
-            "observed_policy_publication=",
             "reals=0 ",
             "front_slots=-",
             "cleanup=",
@@ -733,7 +717,6 @@ fn token_status_page(phase: u32) -> Vec<u8> {
                 name: "parent".to_owned(),
                 incarnation: vec![5],
             }),
-            observed_policy_publication: Vec::new(),
             vs_state: Some(VsRuntime {
                 publication: Vec::new(),
                 cleanup: Some(CleanupStatus {
@@ -1018,49 +1001,26 @@ async fn status_report(page: Vec<u8>, extra: &[&str]) -> (String, Option<i32>) {
 }
 
 #[tokio::test]
-async fn test_the_three_contexts_are_reported_separately_through_the_binary() {
-    // O16 requires the page to distinguish the VS incarnation, the parent
-    // incarnation and the observed policy publication. The three byte values
-    // are all different here, so printing one in another's field fails.
-    let (report, code) = status_report(three_contexts_status_page(vec![7]), &[]).await;
+async fn test_the_contexts_are_reported_separately_through_the_binary() {
+    // O16 requires the page to distinguish the VS incarnation and the parent
+    // incarnation. The two byte values differ here, so printing one in the
+    // other's field fails.
+    let (report, code) = status_report(distinct_contexts_status_page(), &[]).await;
     assert_eq!(Some(0), code, "{report}");
     for expected in [
+        "accepted_token=BQ==",
         "vs_incarnation=AQ==",
         "parent=parent parent_incarnation=BA==",
-        "observed_policy_publication=Bw==",
     ] {
         assert!(report.contains(expected), "{expected} is missing: {report}");
     }
-    // The runtime carries its own publication; reporting that one instead of
-    // the page observation fails here.
-    assert!(!report.contains("observed_policy_publication=CQ=="), "{report}");
-
-    // No width bound is invented for the observation: 300 bytes keep their
-    // 400 base64 characters on the line, so a truncation at a made-up limit
-    // fails here and not only on the helper.
-    let (report, code) = status_report(three_contexts_status_page(vec![9u8; 300]), &[]).await;
-    assert_eq!(Some(0), code, "{report}");
-    let printed = report
-        .split("observed_policy_publication=")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no publication field: {report}"));
-    assert_eq!(400, printed.len(), "{report}");
-
-    // An absent observation is reported as absent; the accepted token of this
-    // page is BQ== and must not appear in the publication field.
-    let (report, code) = status_report(three_contexts_status_page(Vec::new()), &[]).await;
-    assert_eq!(Some(0), code, "{report}");
-    assert!(report.contains("observed_policy_publication=-"), "{report}");
-    assert!(!report.contains("observed_policy_publication=BQ=="), "{report}");
-    assert!(report.contains("accepted_token=BQ=="), "{report}");
 }
 
 #[tokio::test]
 async fn test_every_pending_phase_is_named_through_the_binary() {
     // Section 6: the surface tells expiry, reader-safety and reclamation apart.
     for (phase, name) in [(1u32, "expiry"), (2, "reader-safety"), (3, "reclamation")] {
-        let (report, code) = status_report(phase_status_page(phase, Vec::new()), &["--incarnation", "BA=="]).await;
+        let (report, code) = status_report(phase_status_page(phase), &["--incarnation", "BA=="]).await;
         assert_eq!(Some(0), code, "{name}: {report}");
         assert!(report.contains(&format!("cleanup_phase={name}")), "{name}: {report}");
         assert!(report.contains("retained_bytes=0"), "{name}: {report}");
@@ -1175,23 +1135,16 @@ async fn test_every_operation_reaches_its_own_rpc() {
         "key:\n  vip: 192.0.2.10\nparent:\n  name: parent\n  incarnation: AQ==\n",
     )
     .unwrap();
-    let policy_document = directory.path().join("policy.yaml");
-    fs::write(
-        &policy_document,
-        "source: AQ==\nkey: AQ==\nrevision: AQ==\ndeny_all: true\n",
-    )
-    .unwrap();
     let bindings_document = directory.path().join("bindings.yaml");
     fs::write(&bindings_document, "bindings: []\n").unwrap();
     let targets_document = directory.path().join("targets.yaml");
     fs::write(&targets_document, "targets: []\n").unwrap();
 
     let vs = vs_document.to_str().expect("a vs document path").to_owned();
-    let policy = policy_document.to_str().expect("a policy path").to_owned();
     let bindings = bindings_document.to_str().expect("a bindings path").to_owned();
     let targets = targets_document.to_str().expect("a targets path").to_owned();
 
-    let cases: [(&[&str], &str); 23] = [
+    let cases: [(&[&str], &str); 22] = [
         (&["prepare-create", "virtual-service", "vs0"], "PrepareCreate"),
         (
             &["vs", "create", "--name", "vs0", "--file", &vs, "--permit", "AQ=="],
@@ -1291,23 +1244,8 @@ async fn test_every_operation_reaches_its_own_rpc() {
         (&["module-config", "get", "--name", "mc0"], "GetModuleConfig"),
         (&["module-config", "status", "--name", "mc0"], "GetModuleConfigStatus"),
         (
-            &[
-                "service", "create", "--name", "svc0", "--file", &policy, "--permit", "AQ==",
-            ],
+            &["service", "create", "--name", "svc0", "--permit", "AQ=="],
             "CreateService",
-        ),
-        (
-            &[
-                "service",
-                "update",
-                "--name",
-                "svc0",
-                "--file",
-                &policy,
-                "--expected-token",
-                "AQ==",
-            ],
-            "UpdateService",
         ),
         (
             &["service", "delete", "--name", "svc0", "--expected-token", "AQ=="],
@@ -1331,7 +1269,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        assert_eq!(23, paths.lock().expect("the path recorder").len());
+        assert_eq!(22, paths.lock().expect("the path recorder").len());
     };
 
     tokio::select! {

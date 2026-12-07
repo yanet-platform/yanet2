@@ -37,14 +37,10 @@ const (
 )
 
 const (
-	// ServicePolicyBlock claims the immutable compiled policy of a service.
-	ServicePolicyBlock = 1
 	// ServiceBlock claims the record arena of a service.
 	ServiceBlock = 2
 	// VirtualServiceBlock claims the record arena of a virtual service.
 	VirtualServiceBlock = 3
-	// PolicyCountersBlock claims the counter catalogue of a service policy.
-	PolicyCountersBlock = 10
 	// VirtualServicePayloadBlock claims the arena of the export and real state.
 	VirtualServicePayloadBlock = 4
 	// VirtualServiceRecordBytes is the exact size of one virtual service record.
