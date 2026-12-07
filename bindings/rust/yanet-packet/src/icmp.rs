@@ -231,7 +231,11 @@ mod tests {
     use proptest::{collection::vec, prelude::*};
 
     use super::*;
-    use crate::{IPPROTO_ICMPV6, checksum, testing};
+    use crate::{
+        IPPROTO_ICMPV6,
+        csum::{self, InternetChecksum},
+        testing,
+    };
 
     /// An ICMPv4 echo request carrying the payload, and its length.
     fn echo(payload: &[u8]) -> ([u8; 32], usize) {
@@ -241,7 +245,7 @@ mod tests {
         buf[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         buf[6..8].copy_from_slice(&7u16.to_be_bytes());
         buf[8..total].copy_from_slice(payload);
-        let sum = !checksum::sum(&buf[..total]);
+        let sum = !csum::sum(&buf[..total]);
         buf[2..4].copy_from_slice(&sum.to_be_bytes());
         (buf, total)
     }
@@ -312,7 +316,7 @@ mod tests {
     fn checksummed_message() -> impl Strategy<Value = Vec<u8>> {
         message().prop_map(|mut buf| {
             buf[2..4].fill(0);
-            let sum = !checksum::sum(&buf);
+            let sum = !csum::sum(&buf);
             buf[2..4].copy_from_slice(&sum.to_be_bytes());
             buf
         })
@@ -448,7 +452,7 @@ mod tests {
                 let mutation = ops.iter().fold(header.mutate(), |mutation, op| apply_v4(mutation, op, &mut model));
                 mutation.finish();
             }
-            prop_assert_eq!(0xffff, checksum::sum(&buf));
+            prop_assert_eq!(0xffff, csum::sum(&buf));
         }
 
         #[test]
@@ -485,7 +489,9 @@ mod tests {
         ) {
             let mut buf = buf;
             buf[2..4].fill(0);
-            let sum = checksum::l4_checksum_ipv6(Ipv6Addr::from(src), Ipv6Addr::from(dst), IPPROTO_ICMPV6, &buf);
+            let sum = InternetChecksum::new6(Ipv6Addr::from(src), Ipv6Addr::from(dst), IPPROTO_ICMPV6, buf.len())
+                .write(&buf)
+                .finish();
             buf[2..4].copy_from_slice(&sum.to_be_bytes());
             let (header, _) = Icmpv6Header::parse(&buf).unwrap();
             let mut model = read_v6(header);
@@ -497,7 +503,10 @@ mod tests {
                     .fold(header.mutate(), |mutation, op| apply_v6(mutation, op, &mut model, &mut src));
                 mutation.finish();
             }
-            prop_assert!(checksum::l4_is_valid_ipv6(src, Ipv6Addr::from(dst), IPPROTO_ICMPV6, &buf));
+            let valid = InternetChecksum::new6(src, Ipv6Addr::from(dst), IPPROTO_ICMPV6, buf.len())
+                .write(&buf)
+                .is_valid();
+            prop_assert!(valid);
         }
     }
 }

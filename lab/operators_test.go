@@ -17,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/lab"
 	"github.com/yanet-platform/yanet2/lab/internal/operatorwait"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
+	"gopkg.in/yaml.v3"
 )
 
 func TestMatchesForwardingProbe(t *testing.T) {
@@ -86,6 +87,20 @@ func TestRequiredArtifacts(t *testing.T) {
 		expected = append(expected, filepath.Join(root, "target", "release", name))
 	}
 	require.Equal(t, expected, artifacts)
+}
+
+// Test_ControlplaneConfig_AddsL3BToTheDefault verifies that the lab control
+// plane configuration differs from the shared default by the l3b agent only.
+func Test_ControlplaneConfig_AddsL3BToTheDefault(t *testing.T) {
+	var shared, labConfig map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(framework.DefaultControlplaneConfig()), &shared))
+	require.NoError(t, yaml.Unmarshal([]byte(lab.ControlplaneConfig()), &labConfig))
+
+	modules, ok := labConfig["modules"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"instance_id": 0, "memory_requirements": "8MB"}, modules["l3b"])
+	delete(modules, "l3b")
+	require.Equal(t, shared, labConfig)
 }
 
 // Test_OperatorFingerprintFiles_IncludesListenerWait verifies that readiness

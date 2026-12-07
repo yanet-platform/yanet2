@@ -2,8 +2,8 @@
 # tests.
 #
 # The Go client in controlplane/native/nativetest starts it on storage it
-# creates and drives it over a pipe, so those tests need no cgo. The helper
-# is a cgo Go program over the harness's binding, test-only: built here,
+# creates and drives it through a shared mailbox, so those tests need no cgo.
+# The helper is a cgo Go program over the harness's binding, built here,
 # never installed, and only where the native layouts are generated. An
 # AddressSanitizer build instruments its Go side as well, as the asan suite
 # builds the tests that start it.

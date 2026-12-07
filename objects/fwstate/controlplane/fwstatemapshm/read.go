@@ -35,17 +35,57 @@ type Stats struct {
 	StaleLayerCount uint32
 }
 
-// Stats reports the map's head layer, zero for a map without one, and its
-// stale layer count.
+// Stats reports the head layer of the map's first table, zero for a map
+// without one, and that table's layers parked awaiting a release.
 //
-// The workers' counters are read as they left them.
+// Of a nat64 map these describe the lan table alone; TablesStats reports
+// the wan table's beside them. The workers' counters are read as they
+// left them.
 func (m *Map) Stats() Stats {
-	var stats Stats
-	if head := m.object.Table.Head.Get(); head != nil {
-		stats.Stats = statemap.LayerStats(head)
+	return m.TablesStats()[0].Stats
+}
+
+// TableStats is what one table of a map reports, named by the address
+// family its keys are of.
+type TableStats struct {
+	// Family is "ipv4" or "ipv6": the lan table of a nat64 map is keyed
+	// by the original IPv6 flow and its wan table by the translated IPv4
+	// one.
+	Family string
+	Stats
+}
+
+// TablesStats reports each table of the map in its order: the one of a
+// map of an address family, the lan and the wan one of a nat64 map.
+//
+// Each entry describes its table's head layer and counts that table's
+// layers parked awaiting a release.
+func (m *Map) TablesStats() []TableStats {
+	tables := m.tables()
+	result := make([]TableStats, 0, len(tables))
+	for idx, table := range tables {
+		var stats Stats
+		if head := table.Head.Get(); head != nil {
+			stats.Stats = statemap.LayerStats(head)
+		}
+		stats.StaleLayerCount = statemap.StaleCount(table)
+		result = append(result, TableStats{Family: m.tableFamily(idx), Stats: stats})
 	}
-	stats.StaleLayerCount = m.StaleLayerCount()
-	return stats
+	return result
+}
+
+// tableFamily names the address family of the table at the place.
+func (m *Map) tableFamily(idx int) string {
+	switch {
+	case m.kind == KindNAT64 && idx == 0:
+		return "ipv6"
+	case m.kind == KindNAT64:
+		return "ipv4"
+	case m.kind == KindV6:
+		return "ipv6"
+	default:
+		return "ipv4"
+	}
 }
 
 // StateKey is a state's key with its addresses copied: four bytes each
@@ -93,7 +133,8 @@ type CursorEntry struct {
 // may follow. The read stops at the slots the workers have taken, skips
 // slots never written and, unless asked for, expired states; count is
 // capped at MaxCursorBatch. A layer the table does not have is an invalid
-// map. The slots are read as the workers left them.
+// map, and a nat64 map is refused: its entries are sessions. The slots are
+// read as the workers left them.
 func (m *Map) ReadForward(layer uint32, index int64, includeExpired bool, now uint64, count uint32) ([]CursorEntry, int64, bool, error) {
 	return m.read(layer, index, includeExpired, now, count, false)
 }
@@ -114,7 +155,12 @@ func (m *Map) read(
 	count uint32,
 	backward bool,
 ) ([]CursorEntry, int64, bool, error) {
-	layer := m.object.Table.Head.Get()
+	// The cursor reads firewall state. The entries of a nat64 map are
+	// sessions, which it does not read.
+	if m.kind == KindNAT64 {
+		return nil, 0, false, ErrNoFirewallState
+	}
+	layer := m.Table().Head.Get()
 	for idx := uint32(0); layer != nil && idx < layerIndex; idx++ {
 		layer = layer.Next.Get()
 	}
@@ -219,9 +265,12 @@ type StashRecord struct {
 //
 // A worker reuses its slot every round, so the copy means something only
 // while the worker is idle. A worker the stash has no slot for is an
-// invalid map.
+// invalid map, and a nat64 map holds no firewall state to sync.
 func (m *Map) StashRecords(worker uint16) ([]StashRecord, error) {
-	slot, err := stashSlot(&m.object.Stash, worker)
+	if m.kind == KindNAT64 {
+		return nil, ErrNoFirewallState
+	}
+	slot, err := stashSlot(m.stash(), worker)
 	if err != nil {
 		return nil, err
 	}
@@ -245,15 +294,20 @@ type StashLayout struct {
 }
 
 // StashLayout reads where a worker's stash slot and buffer lie; a worker
-// the stash has no slot for is an invalid map.
+// the stash has no slot for is an invalid map, and a nat64 map holds no
+// firewall state to sync.
 func (m *Map) StashLayout(worker uint16) (StashLayout, error) {
-	slot, err := stashSlot(&m.object.Stash, worker)
+	if m.kind == KindNAT64 {
+		return StashLayout{}, ErrNoFirewallState
+	}
+	stash := m.stash()
+	slot, err := stashSlot(stash, worker)
 	if err != nil {
 		return StashLayout{}, err
 	}
 	return StashLayout{
 		SlotAddress:    uintptr(unsafe.Pointer(slot)),
 		RecordsAddress: uintptr(unsafe.Pointer(slot.Buffer.Get())),
-		StashSize:      m.object.Stash.Size,
+		StashSize:      stash.Size,
 	}, nil
 }

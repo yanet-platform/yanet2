@@ -599,6 +599,136 @@ run_join_heap_failure_cleanup_test(void) {
 	join_arena_close(&arena);
 }
 
+// Joins the pair classifier with the left stage into a fresh joint,
+// requiring success.
+static void
+join_pair_with_left(
+	struct memory_context *ctx,
+	const char *name,
+	struct classifier *pairs,
+	struct classifier *left,
+	struct value_table *table,
+	struct classifier *out
+) {
+	assert(classify_join(ctx, name, pairs, left, 2, table, out) == 0);
+}
+
+// Verifies that a joint decoded in place yields the rules its decoder
+// line yields, cell by cell, and that a decode out of heap memory
+// leaves the joint as it found it.
+static void
+run_joint_decoded_in_place_test(void) {
+	struct join_arena arena;
+	join_arena_open(&arena, 1 << 20);
+	struct memory_context *ctx = &arena.ctx;
+	struct classifier a = {0}, b = {0};
+	stage_init(&a, ctx, (uint32_t[]){0, 1}, 2);
+	stage_init(&b, ctx, (uint32_t[]){0, 1}, 2);
+	add_group(&a, (uint32_t[]){0}, 1);
+	add_group(&a, (uint32_t[]){1}, 1);
+	add_group(&b, (uint32_t[]){0}, 1);
+	add_group(&b, (uint32_t[]){1}, 1);
+
+	// The pairs land on the diagonal only: rule 0 on value 0, rule 1
+	// on value 1.
+	struct classifier pair_out = {0};
+	struct value_table pairs;
+	assert(classify_join(ctx, "pairs", &a, &b, 2, &pairs, &pair_out) == 0);
+
+	struct classifier out = {0}, decoded_out = {0}, starved_out = {0};
+	struct value_table table, decoded, starved;
+	join_pair_with_left(ctx, "final", &pair_out, &a, &table, &out);
+	join_pair_with_left(
+		ctx, "decoded", &pair_out, &a, &decoded, &decoded_out
+	);
+	join_pair_with_left(
+		ctx, "starved", &pair_out, &a, &starved, &starved_out
+	);
+
+	// The final joint keys by the class of the address pair and the
+	// left value: three pair classes by the two values, six cells. The
+	// pairs on the diagonal are two classes of their own and hold their
+	// rule on the left value of their row; the class of every other
+	// pair holds none. Every cell is read.
+	uint32_t pairs_of[] = {0, 0, 1, 1}, value_of[] = {0, 1, 0, 1};
+	uint32_t classes[4];
+	classify_joint_lookup(&pairs, pairs_of, value_of, classes, 4);
+	assert(classes[0] == 0);
+	uint32_t off_diagonal = classes[1], second_pair = classes[3];
+	assert(off_diagonal != 0 && second_pair != 0 &&
+	       off_diagonal != second_pair);
+	assert(decoded.v_dim == 3 && decoded.h_dim == 2);
+	uint32_t lhs[] = {
+		0, 0, off_diagonal, off_diagonal, second_pair, second_pair
+	};
+	uint32_t suffix[] = {0, 1, 0, 1, 0, 1};
+	const uint32_t expected[] = {
+		0,
+		FILTER_RULE_INVALID,
+		FILTER_RULE_INVALID,
+		FILTER_RULE_INVALID,
+		FILTER_RULE_INVALID,
+		1,
+	};
+	uint32_t results[6], in_place[6], starved_classes[6];
+	struct classifier_rule dummy = {};
+	const struct classifier_rule *rules[] = {&dummy, &dummy};
+	struct vline decoder;
+	assert(classify_decode(ctx, "decode", &out, rules, 2, &decoder) == 0);
+	classify_combine(&table, &decoder, lhs, suffix, results, 6);
+	assert(memcmp(results, expected, sizeof(expected)) == 0);
+
+	malloc_calls = 0;
+	malloc_fail_at = 0;
+	int rc = classify_decode_joint(&starved_out, rules, 2, &starved);
+	malloc_fail_at = -1;
+	assert(rc == -1 && malloc_calls == 1);
+
+	// The starved joint still holds the classes it was built with.
+	classify_joint_lookup(&decoded, lhs, suffix, results, 6);
+	classify_joint_lookup(&starved, lhs, suffix, starved_classes, 6);
+	assert(memcmp(results, starved_classes, sizeof(results)) == 0);
+
+	assert(classify_decode_joint(&decoded_out, rules, 2, &decoded) == 0);
+	classify_joint_lookup(&decoded, lhs, suffix, in_place, 6);
+	assert(memcmp(in_place, expected, sizeof(expected)) == 0);
+
+	// A joint holding a class the stage has none of is refused as it
+	// was: the planted cell aside, every cell still holds its class.
+	// With the class back in range the same joint decodes.
+	struct classifier foreign_out = {0};
+	struct value_table foreign;
+	join_pair_with_left(
+		ctx, "foreign", &pair_out, &a, &foreign, &foreign_out
+	);
+	uint32_t *beyond = value_table_get_ptr(&foreign, off_diagonal, 1);
+	const uint32_t in_range = *beyond;
+	*beyond = value_registry_capacity(&decoded_out.registry);
+	assert(classify_decode_joint(&decoded_out, rules, 2, &foreign) == -1);
+	classify_joint_lookup(&foreign, lhs, suffix, in_place, 6);
+	in_place[3] = in_range;
+	assert(memcmp(in_place, results, sizeof(results)) == 0);
+	*beyond = in_range;
+	assert(classify_decode_joint(&decoded_out, rules, 2, &foreign) == 0);
+	classify_joint_lookup(&foreign, lhs, suffix, in_place, 6);
+	assert(memcmp(in_place, expected, sizeof(expected)) == 0);
+
+	vline_free(&decoder);
+	value_table_free(&foreign);
+	value_table_free(&table);
+	value_table_free(&decoded);
+	value_table_free(&starved);
+	classifier_fini(&foreign_out, ctx, 2);
+	classifier_fini(&out, ctx, 2);
+	classifier_fini(&decoded_out, ctx, 2);
+	classifier_fini(&starved_out, ctx, 2);
+	value_table_free(&pairs);
+	classifier_fini(&pair_out, ctx, 2);
+	classifier_fini(&b, ctx, 2);
+	classifier_fini(&a, ctx, 2);
+	join_arena_close(&arena);
+}
+
 // Verifies that a join failing in its arena leaves the stage zeroed, the
 // table released and the arena as it found it.
 static void
@@ -721,6 +851,7 @@ main(void) {
 	run_coverage_map_test();
 	run_zero_class_consumers_test();
 	run_join_heap_failure_cleanup_test();
+	run_joint_decoded_in_place_test();
 	run_join_failure_cleanup_test();
 	run_join_random_test();
 	puts("first-match/projection, duplicate rows, failed-build cleanup "

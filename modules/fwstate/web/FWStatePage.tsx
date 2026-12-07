@@ -1129,7 +1129,7 @@ interface MapNameFieldProps {
     value: string;
     /** Names of this field's family only, feeding the suggestions. */
     familyMapNames: string[];
-    /** Every known map's family keyed by name, scoping existence checks. */
+    /** Every known map's kind keyed by name, scoping existence checks. */
     mapKinds: Record<string, MapKind>;
     busy: boolean;
     error?: string;
@@ -1144,9 +1144,10 @@ interface MapNameFieldProps {
 
 // One family's map-name field: free-text input with this family's map
 // names as datalist suggestions, plus the create and delete affordances.
-// Existence is scoped to the field's family: a name registered for the
-// other family neither enables delete here nor allows creating a same
-// name (the registry's namespace spans both families).
+//
+// Existence is scoped to the field's family: a name registered for a
+// map of another kind neither enables delete here nor allows creating a
+// same name (the registry's namespace spans every kind).
 const MapNameField: React.FC<MapNameFieldProps> = ({
     label,
     kind,
@@ -1168,19 +1169,34 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
     const stashSizeError = isValidStashSizeInput(stashSize) ? undefined : 'a byte count';
     const knownKind = trimmed !== '' ? mapKinds[trimmed] : undefined;
     const exists = knownKind === kind;
-    const existsOtherFamily = knownKind !== undefined && knownKind !== kind;
-    const familyLabel = kind === MapKind.V4 ? 'IPv6' : 'IPv4';
+    const existsOtherKind = knownKind !== undefined && knownKind !== kind;
+    // How the titles name the map of another kind that holds the name,
+    // and where the reader manages that map.
+    //
+    // The page creates and deletes a map only from the field of its own
+    // family, so a nat64 session map, or one of a kind this page does
+    // not know, is left to the CLI.
+    const heldAs = knownKind === MapKind.V4
+        ? 'an IPv4 map'
+        : knownKind === MapKind.V6
+            ? 'an IPv6 map'
+            : knownKind === MapKind.NAT64
+                ? 'a nat64 session map'
+                : 'a map of a kind this page does not know';
+    const managed = knownKind === MapKind.V4 || knownKind === MapKind.V6
+        ? "beside that family's field"
+        : 'with yanet-cli-fwstatemap';
     const createTitle = trimmed === ''
         ? 'Type a map name to create it'
-        : existsOtherFamily
-            ? `Name "${trimmed}" is already used by a ${familyLabel} map`
+        : existsOtherKind
+            ? `Name "${trimmed}" is already used by ${heldAs}`
             : exists
                 ? `Map "${trimmed}" already exists`
                 : `Create map "${trimmed}" with default sizing`;
     const deleteTitle = trimmed === ''
         ? 'Enter the name of an existing map'
-        : existsOtherFamily
-            ? `Map "${trimmed}" belongs to the ${familyLabel} family; manage it beside that family's field`
+        : existsOtherKind
+            ? `Map "${trimmed}" is ${heldAs}; manage it ${managed}`
             : exists
                 ? `Delete map "${trimmed}"`
                 : `No map named "${trimmed}" exists`;
@@ -1263,7 +1279,7 @@ const FWStatePage: React.FC = () => {
     const [addConfigOpen, setAddConfigOpen] = useState(false);
     const [deleteConfigOpen, setDeleteConfigOpen] = useState(false);
     // Names of every standalone map the service knows, with each name's
-    // family: the per-family views feed the two name fields' suggestions
+    // kind: the per-family views feed the two name fields' suggestions
     // and family-scoped existence checks.
     const [mapNames, setMapNames] = useState<string[]>([]);
     const [mapKinds, setMapKinds] = useState<Record<string, MapKind>>({});

@@ -285,7 +285,7 @@ enum DSCPMarkMode {
     Always,
 }
 
-/// Session lifetime policy in milliseconds.
+/// Session lifetime policy, in milliseconds.
 #[derive(Debug, Default, Deserialize)]
 struct SessionTimeoutsDoc {
     /// Established TCP flows.

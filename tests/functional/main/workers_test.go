@@ -63,11 +63,11 @@ func multiAssignmentDataplaneConfig() string {
 	return `
 dataplane:
   storage: /dev/hugepages/yanet
-  dpdk_memory: 64
+  dpdk_memory: 128
   loglevel: trace
   instances:
-    - dp_memory: 64 MiB
-      cp_memory: 240 MiB
+    - dp_memory: 96 MiB
+      cp_memory: 128 MiB
       numa_id: 0
   devices:
     - port_name: 01:00.0

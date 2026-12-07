@@ -9,11 +9,8 @@ option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l
 
 // L3bService is the second generation of the l3b control protocol.
 //
-// It replaces the v1 service wholesale: object names carry incarnations,
-// every mutation is guarded by an explicit expectation, and reads return
-// bounded pages instead of complete inventories. The v1 package stays
-// unregistered so an old client receives Unimplemented rather than a
-// differently interpreted answer.
+// Object names carry incarnations, mutations require explicit expectations,
+// and reads return bounded pages.
 service L3bService {
   // PrepareCreate issues a permit for a create that does not exist yet.
   rpc PrepareCreate(PrepareCreateRequest) returns (PrepareCreateResponse);

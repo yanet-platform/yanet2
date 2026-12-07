@@ -146,7 +146,9 @@ func checkReference(t *testing.T, name, fixture string, body []byte, err error) 
 	t.Fatalf("%s: the body differs from the fixture\n got: %x\nwant: %x", name, body, want)
 }
 
-func TestEncodeVirtualServiceExport(t *testing.T) {
+// Test_VirtualServiceExport_Reference verifies that the accepted descriptor
+// and real state match the reference bytes.
+func Test_VirtualServiceExport_Reference(t *testing.T) {
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
 		{Real: firstReal(), ConfiguredWeight: 100, AdminEnabled: new(true)},
 		{Real: secondReal(), ConfiguredWeight: 200, AdminEnabled: new(false)},
@@ -154,7 +156,9 @@ func TestEncodeVirtualServiceExport(t *testing.T) {
 	checkReference(t, "virtual-service", referenceVsExport, body, err)
 }
 
-func TestEncodeVirtualServiceExportUnknownAdmin(t *testing.T) {
+// Test_VirtualServiceExport_OmitsUnknownAdmin verifies that an unrecorded
+// administrative state stays absent instead of encoding disabled.
+func Test_VirtualServiceExport_OmitsUnknownAdmin(t *testing.T) {
 	// One real's administrative state was not recorded: the field is absent and
 	// the body is two bytes shorter than the disabled one.
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
@@ -164,7 +168,9 @@ func TestEncodeVirtualServiceExportUnknownAdmin(t *testing.T) {
 	checkReference(t, "virtual-service-unknown-admin", referenceVsExportUnknownAdmin, body, err)
 }
 
-func TestEncodeVirtualServiceExportSortsMapLikeState(t *testing.T) {
+// Test_VirtualServiceExport_SortsObservedState verifies that reversing the
+// observed real states leaves the exported bytes unchanged.
+func Test_VirtualServiceExport_SortsObservedState(t *testing.T) {
 	// The same state handed in the reverse key order must produce the same body:
 	// a map-like collection is ordered by the encoding rule, not by the caller.
 	body, err := l3bpb.EncodeVirtualServiceExport(virtualService(t), 4096, []l3bpb.AcceptedRealState{
@@ -174,7 +180,9 @@ func TestEncodeVirtualServiceExportSortsMapLikeState(t *testing.T) {
 	checkReference(t, "virtual-service (reversed input)", referenceVsExport, body, err)
 }
 
-func TestEncodeVirtualServiceExportOrdersByIncarnation(t *testing.T) {
+// Test_VirtualServiceExport_OrdersByIncarnation verifies that one address and
+// port can carry multiple observations, ordered by incarnation length and bytes.
+func Test_VirtualServiceExport_OrdersByIncarnation(t *testing.T) {
 	// One destination observed under several incarnations is several elements, not a
 	// duplicate: the incarnation is part of the key and orders after the address and
 	// the port. The same address carries an absent port and a present one, so the
@@ -227,7 +235,9 @@ func TestEncodeVirtualServiceExportOrdersByIncarnation(t *testing.T) {
 	}
 }
 
-func TestEncodeVirtualServiceExportRejectsDuplicateState(t *testing.T) {
+// Test_VirtualServiceExport_RejectsDuplicateState verifies that two weights
+// for the same real identity are rejected even when the entries are separated.
+func Test_VirtualServiceExport_RejectsDuplicateState(t *testing.T) {
 	// Two observations of one identity can carry different weights, so the encoder
 	// refuses them rather than picking one. The pair need not be adjacent in the
 	// caller's slice: the identity is the sorted key, not the neighbouring element.
@@ -256,7 +266,9 @@ func TestEncodeVirtualServiceExportRejectsDuplicateState(t *testing.T) {
 	}
 }
 
-func TestEncodeVirtualServiceExportOrdersByKey(t *testing.T) {
+// Test_VirtualServiceExport_OrdersByKey verifies that address width and port
+// presence sort before the incarnation.
+func Test_VirtualServiceExport_OrdersByKey(t *testing.T) {
 	// The comparator has four rules that plain byte order does not give: a shorter
 	// address comes first whatever its bytes, an absent port comes before a present
 	// one, present ports ascend by value, and the port outranks the incarnation. One
@@ -303,7 +315,9 @@ func TestEncodeVirtualServiceExportOrdersByKey(t *testing.T) {
 	}
 }
 
-func TestEncodeRefusesIncompleteInput(t *testing.T) {
+// Test_Export_RejectsIncompleteInput verifies that missing descriptors or real
+// identities cannot produce accepted-state bodies.
+func Test_Export_RejectsIncompleteInput(t *testing.T) {
 	// Four of the refusals the exported functions make for input that has no body at
 	// all; the nil policy and the empty name have their own tests below.
 	if _, err := l3bpb.EncodeVirtualServiceExport(nil, 0, nil); err == nil {
@@ -322,7 +336,9 @@ func TestEncodeRefusesIncompleteInput(t *testing.T) {
 	}
 }
 
-func TestEncodeVirtualServiceExportOmitsDefaults(t *testing.T) {
+// Test_VirtualServiceExport_OmitsDefaults verifies that zero slots, zero
+// configured weights and an empty observation list add no wire fields.
+func Test_VirtualServiceExport_OmitsDefaults(t *testing.T) {
 	// actual_slots == 0 and a configured weight of 0 are proto3 defaults, so the
 	// format writes them as absent. Only a test that asks for a zero value can
 	// show the branches do not simply copy what the struct holds.
@@ -441,12 +457,16 @@ func equalNumbers(left, right []protowire.Number) bool {
 	return true
 }
 
-func TestEncodeModuleConfigExport(t *testing.T) {
+// Test_ModuleConfigExport_Reference verifies that the ordered binding list
+// and module descriptor match the reference bytes.
+func Test_ModuleConfigExport_Reference(t *testing.T) {
 	body, err := l3bpb.EncodeModuleConfigExport(moduleConfig())
 	checkReference(t, "module-config", referenceModuleConfigExport, body, err)
 }
 
-func TestEncodeModuleConfigExportKeepsBindingOrder(t *testing.T) {
+// Test_ModuleConfigExport_KeepsBindingOrder verifies that reversing the input
+// bindings reverses their order in the exported descriptor.
+func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
 	// The binding list is not map-like: F23 makes its order part of accepted
 	// equality, so the encoder must publish the order it was given. The fixture is
 	// already ascending, which is why this test reverses it: an encoder that sorted
@@ -478,12 +498,16 @@ func TestEncodeModuleConfigExportKeepsBindingOrder(t *testing.T) {
 	}
 }
 
-func TestEncodeServiceExport(t *testing.T) {
+// Test_ServiceExport_Reference verifies that the service name and native
+// policy match the reference bytes.
+func Test_ServiceExport_Reference(t *testing.T) {
 	body, err := l3bpb.EncodeServiceExport("svc0", servicePolicy(false))
 	checkReference(t, "service", referenceServiceExport, body, err)
 }
 
-func TestEncodeServiceExportKeepsAclOrder(t *testing.T) {
+// Test_ServiceExport_KeepsACLOrder verifies that reversing the rules changes
+// the exported bytes because evaluation order belongs to the policy.
+func Test_ServiceExport_KeepsACLOrder(t *testing.T) {
 	// The rule table says the ACL order is the policy. Reversing it must change
 	// the body, or the collection would be sorted and the policy lost.
 	forward, err := l3bpb.EncodeServiceExport("svc0", servicePolicy(false))
@@ -506,7 +530,9 @@ func TestEncodeServiceExportKeepsAclOrder(t *testing.T) {
 	}
 }
 
-func TestEncodeVirtualServiceExportKeepsDescriptorOrder(t *testing.T) {
+// Test_VirtualServiceExport_KeepsDescriptorOrder verifies that the export
+// preserves configured real order with each real's weight and metadata.
+func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	// The descriptor's member list is not map-like: the write path sends it back
 	// in the order it was accepted in, so the encoder must publish that order and
 	// not impose one of its own. Both members carry distinct weights and metadata,
@@ -541,7 +567,9 @@ func TestEncodeVirtualServiceExportKeepsDescriptorOrder(t *testing.T) {
 	}
 }
 
-func TestEncodeServiceExportRefusesAMissingPolicy(t *testing.T) {
+// Test_ServiceExport_RejectsMissingPolicy verifies that the envelope cannot
+// represent an accepted service without its policy.
+func Test_ServiceExport_RejectsMissingPolicy(t *testing.T) {
 	// A service export without a policy has nothing to write in field 2, so the
 	// encoder refuses it rather than publishing a body without a policy.
 	_, err := l3bpb.EncodeServiceExport("svc0", nil)
@@ -550,7 +578,9 @@ func TestEncodeServiceExportRefusesAMissingPolicy(t *testing.T) {
 	}
 }
 
-func TestEncodeServiceExportRefusesAMissingName(t *testing.T) {
+// Test_ServiceExport_RejectsMissingName verifies that an accepted policy
+// cannot be exported without its service identity.
+func Test_ServiceExport_RejectsMissingName(t *testing.T) {
 	// The name identifies the policy a page carries, so it cannot be empty.
 	_, err := l3bpb.EncodeServiceExport("", servicePolicy(false))
 	if err == nil {
@@ -595,10 +625,9 @@ func fieldBytes(t *testing.T, body []byte, want protowire.Number) []byte {
 	return nil
 }
 
-// TestEncodeServiceExportAddresses reads the networks back out of the fixture:
-// the fixed32 fields must decode to the addresses the format names, not merely
-// repeat the bytes of some encoder.
-func TestEncodeServiceExportAddresses(t *testing.T) {
+// Test_ServiceExport_ReferenceAddresses verifies that reference IPv4 networks
+// decode to the specified source and destination addresses and masks.
+func Test_ServiceExport_ReferenceAddresses(t *testing.T) {
 	want, err := hex.DecodeString(referenceServiceExport)
 	if err != nil {
 		t.Fatalf("the fixture is not hex: %v", err)

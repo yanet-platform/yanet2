@@ -15,11 +15,9 @@ import (
 
 // ReadSessions preserves v1's best-effort physical-slot listing.
 //
-// The caller holds service and table leases. Each record is copied twice and
-// kept only when both copies agree: a record a writer changes in between
-// yields the old or the new one, never a torn mix, and is skipped this pass.
-// The listing is not a snapshot across records, and this operation never
-// rotates or frees layers.
+// The caller holds service and table leases. Comparing two copies can detect
+// concurrent changes but does not guarantee a consistent record or snapshot.
+// Listing never rotates or frees layers.
 func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, limit uint32) ([]Session, uint64, uint64, error) {
 	if limit == 0 {
 		limit = 1

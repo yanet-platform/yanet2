@@ -16,6 +16,14 @@ import (
 // without a policy runtime sends a matched v1 SYN to its configured real.
 func Test_L3BLegacy_NoRuntimeForwardsToReal(t *testing.T) {
 	withBootedVM(t, func(guest *framework.TestFramework) {
+		// The baseline template leaves the l3b agent out, so the test attaches
+		// it the way the D92 scenario does.
+		guest.AdoptRunningConfig(
+			framework.DataplaneConfig(framework.DataplaneOptions{PacketRecircLimit: testPacketRecircLimit}),
+			l3bControlplaneConfig(t),
+		)
+		require.NoError(t, guest.RestartYANET())
+		require.NoError(t, guest.WaitForDatapathReady(15*time.Second))
 		const servicePath = "/tmp/l3b-legacy-service.yaml"
 		const modulePath = "/tmp/l3b-legacy-module.yaml"
 		require.NoError(t, guest.WriteGuestFile(servicePath, `real_servers:

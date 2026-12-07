@@ -94,7 +94,7 @@ type SharedMemoryOps interface {
 	WorkerCount() uint32
 	CreateSessionTable(string, uint16, uint32) (SessionTableHandle, error)
 	CreateVirtualService(string, objectshm.VirtualServiceConfig, SessionTableHandle) (VirtualServiceHandle, error)
-	DeleteVirtualService(string) error
+	DeleteVirtualService(string, SessionTableHandle) error
 	NewModuleConfig(string) (ModuleHandle, error)
 	UpdateModules([]*layout.CpModule) error
 }
@@ -491,8 +491,8 @@ func (m *backend) DeleteService(name string) error {
 		return status.Errorf(codes.NotFound, "virtual service %q not found", name)
 	}
 
-	if err := m.operations.DeleteVirtualService(name); err != nil {
-		if errors.Is(err, cpconfig.ErrObjectLinked) {
+	if err := m.operations.DeleteVirtualService(name, existing.SessionTable()); err != nil {
+		if errors.Is(err, cpconfig.ErrObjectLinked) || errors.Is(err, cpconfig.ErrObjectReplaced) {
 			return status.Errorf(codes.FailedPrecondition, "failed to delete virtual service %q: %v", name, err)
 		}
 		return fmt.Errorf("failed to delete virtual service %q: %w", name, err)
@@ -503,6 +503,7 @@ func (m *backend) DeleteService(name string) error {
 	delete(m.services, name)
 	delete(m.snapshots, name)
 	m.mu.Unlock()
+	m.reclaimDeferred()
 	object, table := existing.Handles()
 	m.deferOrFree(object)
 	m.deferOrFree(table)
@@ -532,8 +533,15 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 	rules := make([]moduleshm.DestinationFilterRule, 0, len(config.GetDestinationFilterRules()))
 	for _, rule := range config.GetDestinationFilterRules() {
 		serviceName := rule.GetService()
-		if _, ok := m.service(serviceName); !ok {
+		service, ok := m.service(serviceName)
+		if !ok {
 			return status.Errorf(codes.NotFound, "unknown virtual service %q", serviceName)
+		}
+		if err := service.PublishTarget().CheckMutable(); err != nil {
+			if errors.Is(err, errServiceDeleting) {
+				return status.Errorf(codes.FailedPrecondition, "virtual service %q has an incomplete deletion", serviceName)
+			}
+			return fmt.Errorf("failed to check virtual service %q: %w", serviceName, err)
 		}
 
 		net6s, err := filterpbconv.ToNet6sFromNetworks(rule.GetNet6S())

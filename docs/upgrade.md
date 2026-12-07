@@ -3,6 +3,24 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## fwstate-map objects gain a nat64 kind for NAT64 sessions
+
+A stateful NAT64 instance records its sessions in two tables, the lan one
+keyed by the original IPv6 flow and the wan one keyed by the translated
+IPv4 flow. The two live together in one `fwstate-map` object of the
+`nat64` kind:
+
+```bash
+yanet-cli-fwstatemap create --name sessions --kind nat64
+```
+
+The kind exists ahead of the module that links such a map: no bundled
+module config references one yet. `list` names the kind, `stats` prints
+both tables, `insert-layer` prepends a layer to both at once, and `entries`
+is refused — the entries are sessions, not firewall state. A map of the
+default sizing takes about 240 MiB of its agent's zone: size the `fwstate`
+module's `memory_requirements` for the maps it will hold.
+
 ## ACL ICMP type checks
 
 ACL checks ICMP types only for ICMPv4 in IPv4 and ICMPv6 in IPv6.
@@ -911,8 +929,5 @@ version does not change. A control plane and a dataplane of different builds
 therefore attach to one shared memory and read one value in different units.
 Update both and restart them together: a new control plane with an old
 dataplane makes every timeout 1000 times longer, an old control plane with a
-new dataplane makes every timeout 1000 times shorter. Do not reuse L3B state
-that a different version published. Apply the converted values to a
-deployment only after its control plane and dataplane are upgraded; the
-[v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents)
-states both conditions. On rollback, restore the values in seconds.
+new dataplane makes every timeout 1000 times shorter. On rollback, restore
+the values in seconds.

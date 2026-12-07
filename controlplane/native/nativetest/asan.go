@@ -106,9 +106,24 @@ func Unaddressable(address unsafe.Pointer) bool {
 	return C.__asan_address_is_poisoned(address) != 0
 }
 
+// HelperUnaddressable samples the helper's current shadow at a control-plane
+// offset without sending fresh marks or accessing the byte.
+func (m *Dataplane) HelperUnaddressable(offset uint64) (bool, error) {
+	var poisoned bool
+	err := m.call("inspect sanitizer mark", helperproto.InspectMark.Bind(helperproto.Scalar(offset), helperproto.Receive(&poisoned)))
+	return poisoned, err
+}
+
 // Unpoison marks memory addressable to AddressSanitizer again.
 func Unpoison(memory []byte) {
-	C.__asan_unpoison_memory_region(unsafe.Pointer(&memory[0]), C.size_t(len(memory)))
+	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
+}
+
+func guardSeeds(mapping *helperproto.FrameMapping) {
+	C.__asan_poison_memory_region(unsafe.Pointer(unsafe.SliceData(mapping.PacketSlots)), C.size_t(len(mapping.PacketSlots)))
+	for _, frame := range mapping.Frames {
+		Unpoison(frame)
+	}
 }
 
 // markFreeBlocks marks the free blocks of the control-plane zone's
@@ -164,24 +179,25 @@ func markFreeBlocks(cp *layout.CpConfig, memory []byte) error {
 // Room for the expected count of runs spares a scan that only counts
 // them; a few more absorb the marks a publication adds.
 func unaddressableRuns(memory []byte, from uint64, expected int) []helperproto.Range {
-	zone := memory[from:]
-	runs := make([]C.uint64_t, 2*(expected+expected/8+64))
+	runs := make([]helperproto.Range, expected+expected/8+64)
 	for {
-		count := int(C.nativetest_unaddressable_runs(
-			C.uintptr_t(uintptr(unsafe.Pointer(&zone[0]))),
-			C.size_t(len(zone)),
-			unsafe.SliceData(runs),
-			C.size_t(len(runs)/2),
-		))
+		count := scanRuns(memory, from, runs)
 		// The shadow may change between scans; a larger buffer is retried.
-		if count > len(runs)/2 {
-			runs = make([]C.uint64_t, 2*count)
-			continue
+		if count <= len(runs) {
+			return runs[:count]
 		}
-		ranges := make([]helperproto.Range, count)
-		for idx := range ranges {
-			ranges[idx] = helperproto.Range{Offset: from + uint64(runs[2*idx]), Size: uint64(runs[2*idx+1])}
-		}
-		return ranges
+		runs = make([]helperproto.Range, count)
 	}
+}
+
+func scanRuns(memory []byte, from uint64, runs []helperproto.Range) int {
+	zone := memory[from:]
+	count := int(C.nativetest_unaddressable_runs(
+		C.uintptr_t(uintptr(unsafe.Pointer(&zone[0]))), C.size_t(len(zone)),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(runs))), C.size_t(len(runs)),
+	))
+	for idx := range min(count, len(runs)) {
+		runs[idx].Offset += from
+	}
+	return count
 }

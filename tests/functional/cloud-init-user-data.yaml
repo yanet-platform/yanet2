@@ -173,7 +173,7 @@ runcmd:
     systemctl disable getty.target
     systemctl enable serial-getty@ttyS0.service
   # Configure hugepages
-  - echo 'vm.nr_hugepages = 384' >> /etc/sysctl.conf
+  - echo 'vm.nr_hugepages = 256' >> /etc/sysctl.conf
   - sysctl -p
   - mkdir -p /dev/hugepages
   - mount -t hugetlbfs nodev /dev/hugepages

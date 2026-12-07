@@ -1,48 +1,18 @@
 // Package helperproto is the protocol between the native control plane's
 // tests and the dataplane test helper.
 //
-// Both ends speak encoding/gob over the helper's input and output: the
-// client sends the options, the helper replies ready, and then the client
-// sends one request at a time and reads its reply. Both sides import this
-// package, so it needs no cgo.
+// The mailbox and benchmark data rooms live in anonymous files inherited
+// at startup. Neither mapping is part of the dataplane's storage.
 package helperproto
-
-import (
-	"encoding/binary"
-	"errors"
-	"time"
-)
 
 // StorageFD is the helper's descriptor of the storage.
 const StorageFD = 3
 
-// Version identifies the wire protocol and shared-storage contract.
-const Version = 5
+// The lifetime pipes signal peer exit independently of standard I/O.
+const MailboxFD, FramesFD, HelperLifetimeFD, ClientLifetimeFD = 4, 5, 6, 7
 
-// Options is the dataplane the helper runs on the storage.
-type Options struct {
-	Version int
-	// PacketRecircLimit bounds redirects; zero keeps the dataplane default.
-	PacketRecircLimit  uint16
-	ReclaimLostPackets bool
-	Workers            int
-	CPMemory           uint64
-	DPMemory           uint64
-	// Devices names the dataplane's devices, in index order.
-	Devices []string
-	// Modules, DeviceTypes and ObjectTypes are the types the dataplane
-	// loads.
-	Modules     []string
-	DeviceTypes []string
-	ObjectTypes []string
-	// PluginDir is the directory scanned for plugins providing any of
-	// those types; empty loads only the helper's built-in types.
-	PluginDir string
-	// Assignments holds each worker's device queue, in worker order;
-	// empty leaves every worker on device 0 at the queue of its index.
-	Assignments []Assignment
-	Fault       Fault
-}
+// Version identifies the wire protocol and shared-storage contract.
+const Version = 6
 
 // Assignment is the device queue a worker polls.
 type Assignment struct {
@@ -55,8 +25,10 @@ type Assignment struct {
 type Op uint8
 
 const (
+	// OpStart negotiates the version before creating the harness.
+	OpStart Op = iota
 	// OpDeliver hands a generation the client published to the workers.
-	OpDeliver Op = iota + 1
+	OpDeliver
 	// OpRound runs one round of frames on a worker and device.
 	OpRound
 	// OpTime sets the time the next rounds run at.
@@ -86,58 +58,29 @@ const (
 	OpPoolCount
 	// OpBench times repeated worker rounds over one recycled packet batch.
 	OpBench
+	// OpBenchReserve allocates writable rooms for the client's seeds.
+	OpBenchReserve
+	// OpBenchPrepare parses the seeds at their final addresses.
+	OpBenchPrepare
+	// OpBenchRelease frees the prepared batch.
+	OpBenchRelease
+	// OpInspectMark samples one byte's current sanitizer shadow by storage offset.
+	OpInspectMark
+	// The scalar handoff has no request body. Only its refusal uses a record.
+	opRewrittenRound
+	opUnknown Op = 255
 )
 
-// Request is a request of the client.
-type Request struct {
-	Op Op
-	// Offset is the storage offset of the generation a delivery hands
-	// over.
-	Offset uint64
-	// Worker and Device select execution for either round form or a stage.
-	Worker int
-	Device uint16
-	// Frames holds contiguous frames for an ordinary round or a stage.
-	Frames    [][]byte
-	Hashes    []uint32
-	Budget    int
-	Bench     BenchRequest
-	Stage     StageRequest
-	Segmented SegmentedRequest
-	Probe     PrepareProbe
-	// Time is the nanoseconds since the epoch a time request sets.
-	Time int64
-	// Marks are the runs of the control-plane zone the client's sanitizer
-	// holds unaddressable, sent with deliveries, reassignments and rounds
-	// and stages in AddressSanitizer builds.
-	Marks Ranges
-}
-
-// BenchRequest selects the number of rounds and how the batch is recycled.
-type BenchRequest struct {
-	Rounds uint64
-	Config BenchConfig
-}
-
-// StageRequest selects the entry direction and initial packet flags.
-type StageRequest struct {
-	Output      bool
-	PacketFlags uint16
-}
-
-// SegmentedRequest retains the mbuf boundaries of each input frame.
-type SegmentedRequest struct {
-	Frames [][][]byte
-	// ExactTailroom distinguishes an exact zero from the ordinary allocation.
-	ExactTailroom bool
-	Tailroom      []uint16
-}
-
-// PrepareProbe configures the preparation hook of one module type.
-type PrepareProbe struct {
-	Module       string
-	PreparedSize uint64
-	Record       bool
+// RefreshesMarks identifies ordinary operations that run against the
+// client's current sanitizer shadow. An empty publication clears old marks.
+func (m Op) RefreshesMarks() bool {
+	switch m {
+	case OpDeliver, OpReassign, OpBench, OpBeginRound, OpRound,
+		OpPacketRound, OpSegmentedRound, OpStage, OpOpenStage:
+		return true
+	default:
+		return false
+	}
 }
 
 // Range is a run of storage bytes from an offset of the storage.
@@ -146,97 +89,11 @@ type Range struct {
 	Size   uint64
 }
 
-// rangeBytes is the size of one packed range: its offset, then its size,
-// each eight bytes little-endian.
-const rangeBytes = 16
-
-// errPackedRanges marks packed ranges that are not a whole count of
-// ranges.
-var errPackedRanges = errors.New("packed ranges are not a whole count of ranges")
-
-// Ranges are runs of storage bytes that travel packed in one byte string.
-//
-// The sanitizer marks of a zone run to thousands of ranges, sent with most
-// requests; packed, they cost each side one copy, quick in sanitizer builds
-// too.
-type Ranges []Range
-
-// MarshalBinary packs the ranges in order.
-func (m Ranges) MarshalBinary() ([]byte, error) {
-	packed := make([]byte, 0, rangeBytes*len(m))
-	for _, run := range m {
-		packed = binary.LittleEndian.AppendUint64(packed, run.Offset)
-		packed = binary.LittleEndian.AppendUint64(packed, run.Size)
-	}
-	return packed, nil
-}
-
-// UnmarshalBinary unpacks ranges MarshalBinary packed.
-func (m *Ranges) UnmarshalBinary(packed []byte) error {
-	if len(packed)%rangeBytes != 0 {
-		return errPackedRanges
-	}
-	ranges := make(Ranges, len(packed)/rangeBytes)
-	for idx := range ranges {
-		run := packed[rangeBytes*idx:]
-		ranges[idx] = Range{
-			Offset: binary.LittleEndian.Uint64(run),
-			Size:   binary.LittleEndian.Uint64(run[8:]),
-		}
-	}
-	*m = ranges
-	return nil
-}
-
-// Reply is the helper's answer to the options or a request.
-type Reply struct {
-	Version int
-	// BuildOptimized describes the linked dataplane in the startup reply.
-	BuildOptimized bool
-	// Err is the text of a refusal, empty when the helper did as asked.
-	Err string
-	// Errno is the system error underlying a refusal, or zero when absent.
-	Errno     uint64
-	Round     RoundReply
-	Stage     StageReply
-	Segmented SegmentedReply
-	// Elapsed measures the worker loop alone, excluding packet setup and IPC.
-	Elapsed time.Duration
-	// Calls are the prepare probe's recorded calls.
-	Calls []PrepareCall
-}
-
-// RoundReply contains the packet lists and the pool count after disposal.
-type RoundReply struct {
-	// Output and Drop are the frames a round or a stage put out and
-	// dropped.
-	Output [][]byte
-	Drop   [][]byte
-	// OutstandingMbufs counts pool allocations remaining after result disposal.
-	OutstandingMbufs uint64
-}
-
-// StageReply samples the stage output before the result lists are disposed.
-type StageReply struct {
-	// HeldMbufs counts live pool allocations before stage result disposal.
-	HeldMbufs uint64
-	// OutputFlags are the stage packet flags in output order.
-	OutputFlags []uint16
-}
-
-// SegmentedReply describes the mbufs of the segmented inputs and results.
-type SegmentedReply struct {
-	// OutputDescriptors and DropDescriptors follow the segmented result lists.
-	OutputDescriptors []PacketDescriptor
-	DropDescriptors   []PacketDescriptor
-	// InputSlack counts allocation bytes beyond each input head's buffer.
-	InputSlack []uint16
-}
-
 // BenchConfig selects the input devices and packet restoration between rounds.
 type BenchConfig struct {
-	DeviceIDs    []uint16
-	ResetPayload bool
+	DeviceIDs     []uint16
+	ResetPayload  bool
+	ResetGeometry bool
 }
 
 // PacketDescriptor describes the head mbuf before disposal.
@@ -266,6 +123,8 @@ const (
 	FaultNone Fault = ""
 	// FaultOldVersion advertises the previous protocol in the startup reply.
 	FaultOldVersion Fault = "old-version"
+	// FaultRefuseVersion requires the previous client version at startup.
+	FaultRefuseVersion Fault = "refuse-version"
 	// FaultCrash panics.
 	FaultCrash Fault = "crash"
 	// FaultLinger exits nonzero, leaving a process it started holding its

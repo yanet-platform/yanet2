@@ -15,7 +15,9 @@ struct acl_target {
 	uint64_t counter_id;
 };
 
-// Stop at a terminal or at an action that requires native packet state.
+// Consume consecutive counts and return a terminal verdict if one follows.
+//
+// Otherwise return -1 and leave the cursor on the next action or at the end.
 static inline int
 acl_run_stateless(
 	const struct acl_target *target,

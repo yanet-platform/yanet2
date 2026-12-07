@@ -7,7 +7,8 @@ use zerocopy::{
 };
 
 use crate::{
-    Adjusted, IPPROTO_TCP, Mode, ParseError, Unadjusted, checksum,
+    Adjusted, IPPROTO_TCP, Mode, ParseError, Unadjusted,
+    csum::InternetChecksum,
     mutation::{self, Sealed},
     split_header, split_header_mut,
 };
@@ -270,7 +271,9 @@ impl TcpHeader {
     #[inline]
     pub fn fill_checksum_ipv4(segment: &mut [u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<(), ParseError> {
         split_header_mut::<Self>(segment)?.0.checksum = U16::ZERO;
-        let sum = checksum::l4_checksum_ipv4(src, dst, IPPROTO_TCP, segment);
+        let sum = InternetChecksum::new4(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
         split_header_mut::<Self>(segment)?.0.checksum.set(sum);
         Ok(())
     }
@@ -284,7 +287,9 @@ impl TcpHeader {
     #[inline]
     pub fn fill_checksum_ipv6(segment: &mut [u8], src: Ipv6Addr, dst: Ipv6Addr) -> Result<(), ParseError> {
         split_header_mut::<Self>(segment)?.0.checksum = U16::ZERO;
-        let sum = checksum::l4_checksum_ipv6(src, dst, IPPROTO_TCP, segment);
+        let sum = InternetChecksum::new6(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
         split_header_mut::<Self>(segment)?.0.checksum.set(sum);
         Ok(())
     }
@@ -295,8 +300,8 @@ impl TcpHeader {
     /// The caller computes it over the pseudo header and the segment with
     /// this field zero, as [`TcpHeader::fill_checksum_ipv4`] and
     /// [`TcpHeader::fill_checksum_ipv6`] compute theirs.
-    /// [`checksum::l4_checksum_ipv4`] and [`checksum::l4_checksum_ipv6`]
-    /// return the matching value.
+    /// [`InternetChecksum::finish`] returns the matching value of a checksum
+    /// started with [`InternetChecksum::new4`] or [`InternetChecksum::new6`].
     #[inline]
     pub fn set_checksum(&mut self, checksum: u16) {
         self.checksum.set(checksum);
@@ -573,7 +578,9 @@ mod tests {
             *b = (i as u8).wrapping_mul(11).wrapping_add(3);
         }
         buf[hlen..total].copy_from_slice(payload);
-        let sum = checksum::l4_checksum_ipv4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_TCP, &buf[..total]);
+        let sum = InternetChecksum::new4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_TCP, total)
+            .write(&buf[..total])
+            .finish();
         buf[16..18].copy_from_slice(&sum.to_be_bytes());
         (buf, total)
     }
@@ -659,7 +666,9 @@ mod tests {
         let (mut buf, total) = build(src.octets(), dst.octets(), 1, &[7, 7, 7]);
         let segment = &mut buf[..total];
         segment[16..18].fill(0);
-        let sum = checksum::l4_checksum_ipv4(src, dst, IPPROTO_TCP, segment);
+        let sum = InternetChecksum::new4(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
         let mut expected = segment.to_vec();
         expected[16..18].copy_from_slice(&sum.to_be_bytes());
         let mut filled = segment.to_vec();
@@ -871,7 +880,10 @@ mod tests {
 
             assert_eq!([0, 0], segment[16..18], "{family:?}");
             assert!(
-                family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &segment),
+                family
+                    .checksum(addrs.0, addrs.1, IPPROTO_TCP, segment.len())
+                    .write(&segment)
+                    .is_valid(),
                 "{family:?}"
             );
         }
@@ -1118,7 +1130,10 @@ mod tests {
     ) -> Result<(), TestCaseError> {
         let start = Fields { checksum: 0, ..start };
         let mut buf = start.to_bytes(payload);
-        let sum = family.l4_checksum(addrs.0, addrs.1, IPPROTO_TCP, &buf);
+        let sum = family
+            .checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len())
+            .write(&buf)
+            .finish();
         buf[16..18].copy_from_slice(&sum.to_be_bytes());
         let mut addrs = addrs;
         for ops in mutations {
@@ -1127,7 +1142,12 @@ mod tests {
                 .fold(header.mutate(), |mutation, op| apply(mutation, family, op, &mut addrs))
                 .finish();
         }
-        prop_assert!(family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &buf));
+        prop_assert!(
+            family
+                .checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len())
+                .write(&buf)
+                .is_valid()
+        );
         Ok(())
     }
 
@@ -1388,7 +1408,7 @@ mod tests {
             let mut buf = Fields { checksum: 0, ..start }.to_bytes(&payload);
             let mut filled = buf.clone();
             fill(&mut filled, family, addrs).unwrap();
-            let sum = family.l4_checksum(addrs.0, addrs.1, IPPROTO_TCP, &buf);
+            let sum = family.checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len()).write(&buf).finish();
 
             TcpPacketMut::parse(&mut buf).unwrap().header.set_checksum(sum);
 
@@ -1404,7 +1424,7 @@ mod tests {
         ) {
             let mut buf = start.to_bytes(&payload);
             fill(&mut buf, family, addrs).unwrap();
-            prop_assert!(family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &buf));
+            prop_assert!(family.checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len()).write(&buf).is_valid());
         }
     }
 }

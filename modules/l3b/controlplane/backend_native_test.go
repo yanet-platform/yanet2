@@ -10,12 +10,11 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 )
 
 // Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion verifies that
-// with the table linked by a published module, deletion removes the service,
-// answers FailedPrecondition, holds the name and the service state, and a
-// later call completes the table step.
+// a linked table holds the name and blocks writes and new bindings until retry.
 func Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion(t *testing.T) {
 	backend, owner, dataplane := newTestBackendFixture(t)
 	request := serviceWithRealServer("svc")
@@ -48,6 +47,18 @@ func Test_Backend_DeleteService_RetriesOnlyTableAfterPartialDeletion(t *testing.
 	require.ErrorContains(t, backend.UpdateService(request), "incomplete deletion")
 	require.Equal(t, codes.FailedPrecondition, status.Code(backend.UpdateService(request)))
 	require.Equal(t, codes.AlreadyExists, status.Code(backend.CreateService(request)))
+	config := &l3bpb.ModuleConfig{
+		Name:                   "test",
+		DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "svc"}},
+	}
+	generation := dataplane.PublishedGeneration()
+	err = backend.UpdateModuleConfig(config)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "incomplete deletion")
+	config.DestinationFilterRules[0].Service = "unknown"
+	require.Equal(t, codes.NotFound, status.Code(backend.UpdateModuleConfig(config)))
+	require.Equal(t, generation, dataplane.PublishedGeneration())
+	require.Empty(t, backend.ListModuleConfigs())
 	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "table-holder", options...))
 	require.NoError(t, backend.DeleteService("svc"))
 	require.Empty(t, backend.ListServices())
@@ -84,4 +95,26 @@ func Test_Backend_CreateSessionTable_RefusesDuringIncompleteDeletion(t *testing.
 	require.NoError(t, err)
 	require.NoError(t, table.Free())
 	require.NoError(t, cpconfig.FreeBlackhole(module))
+}
+
+// Test_Backend_DeleteService_CompletesWhenTableIsAlreadyAbsent verifies that
+// deletion releases the service name even when another publisher removes the table.
+func Test_Backend_DeleteService_CompletesWhenTableIsAlreadyAbsent(t *testing.T) {
+	backend, owner, dataplane := newTestBackendFixture(t)
+	request := serviceWithRealServer("svc")
+	require.NoError(t, backend.CreateService(request))
+	module, err := cpconfig.NewBlackhole(owner.Agent, "table-holder")
+	require.NoError(t, err)
+	_, err = cpconfig.LinkObject(module, "l3b_session_table", "svc")
+	require.NoError(t, err)
+	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, options...))
+	require.Equal(t, codes.FailedPrecondition, status.Code(backend.DeleteService("svc")))
+	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "blackhole", "table-holder", options...))
+	require.NoError(t, cpconfig.FreeBlackhole(module))
+	require.NoError(t, cpconfig.DeleteObject(owner.Instance, "l3b_session_table", "svc", options...))
+	require.NoError(t, backend.DeleteService("svc"))
+	require.Empty(t, backend.ListServices())
+	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.DeleteService("svc"))
 }
