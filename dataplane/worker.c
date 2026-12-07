@@ -838,8 +838,8 @@ dataplane_worker_init(
 	dp_worker->rx_mempool = worker->assignments[0].rx_mempool;
 
 	// Allocate connection data for each dataplane device. The table starts
-	// out with nothing outstanding and no pipe owing a free, as no pipe
-	// carries an mbuf yet.
+	// out with nothing staged or outstanding and no pipe owing a free, as
+	// no pipe carries an mbuf yet.
 	struct worker_tx_table *tx_table = &worker->write_ctx.tx_table;
 	tx_table->connections = (struct worker_tx_connection *)malloc(
 		sizeof(struct worker_tx_connection) * dataplane->device_count
@@ -853,6 +853,7 @@ dataplane_worker_init(
 	       sizeof(struct worker_tx_connection) * dataplane->device_count);
 	tx_table->device_count = dataplane->device_count;
 	tx_table->dp_worker = dp_worker;
+	tx_table->staged = 0;
 	tx_table->outstanding = 0;
 	tx_table->unfreed = 0;
 

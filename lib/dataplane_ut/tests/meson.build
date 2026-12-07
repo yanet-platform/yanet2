@@ -56,6 +56,8 @@ worker_tx_cases = {
     'TestStageRequeuesPacketsForAnUnreachableDevice',
     'TestStageRequeuesAnOutOfRangeDeviceUncounted',
     'TestStageRequeuesWhatAPipeRefuses',
+    'TestStageFlushTracksTheWaitingBatches',
+    'TestStageFlushWithNothingStagedChangesNothing',
     'TestStageReclaimCountsWhatThePipesHold',
     'TestStageReclaimHoldsUntilTheConsumerCompletes',
     'TestStageReclaimLeavesNoSlotBehindWhenItGoesIdle',

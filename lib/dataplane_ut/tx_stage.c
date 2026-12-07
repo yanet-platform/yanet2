@@ -260,6 +260,11 @@ dataplane_ut_tx_stage_complete(struct dataplane_ut_tx_stage *fixture) {
 }
 
 uint64_t
+dataplane_ut_tx_stage_staged(struct dataplane_ut_tx_stage *fixture) {
+	return fixture->table.staged;
+}
+
+uint64_t
 dataplane_ut_tx_stage_outstanding(struct dataplane_ut_tx_stage *fixture) {
 	return fixture->table.outstanding;
 }

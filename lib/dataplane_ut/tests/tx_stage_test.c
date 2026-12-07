@@ -2,12 +2,15 @@
 //
 // A refusal must return the original packet to the failure list in order,
 // whether the destination is unreachable or its pipe has filled. The table
-// behind the staging counts the mbufs its pipes hold for their consumers and
-// the pipes that hold none yet still owe a free, so the reclaim walk is
-// skipped while there are neither. A reclaim that runs releases nothing early,
-// and a consumer that completes before it publishes its read keeps the walk
-// going until a reclaim frees the slots of it.
+// behind the staging counts the mbufs waiting in its pipe batches, the ones
+// its pipes hold for their consumers and the pipes that hold none yet still
+// owe a free, so the flush and the reclaim walks are each skipped while
+// there is nothing to hand over and nothing to release or free. A reclaim
+// that runs releases nothing early, and a consumer that completes before it
+// publishes its read keeps the walk going until a reclaim frees the slots
+// of it.
 
+#include "lib/dataplane/worker/tx_pipe.h"
 #include "lib/dataplane_ut/tx_stage.h"
 
 #include <assert.h>
@@ -87,6 +90,8 @@ run_unreachable_device_test(struct dataplane_ut_tx_stage *stage) {
 	assert(dataplane_ut_tx_stage_tx_drops(stage) == 2);
 	assert(dataplane_ut_tx_stage_tx_count(stage) == 0);
 	assert(dataplane_ut_tx_stage_outstanding(stage) == 0);
+	// A packet with nowhere to go joins no batch.
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
 }
 
 static void
@@ -99,6 +104,8 @@ run_unknown_device_test(struct dataplane_ut_tx_stage *stage) {
 	assert(dataplane_ut_tx_stage_failed_at(stage, 1) == well_past);
 	assert(dataplane_ut_tx_stage_tx_drops(stage) == 0);
 	assert(dataplane_ut_tx_stage_outstanding(stage) == 0);
+	// A packet with nowhere to go joins no batch.
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
 }
 
 static void
@@ -109,6 +116,9 @@ run_full_pipe_refusal_test(struct dataplane_ut_tx_stage *stage) {
 		packets[idx] = offer(stage, 0, 0);
 	}
 	dataplane_ut_tx_stage_flush(stage);
+
+	// A refused packet leaves the batch with the rest, or the count sticks.
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
 
 	size_t failed = dataplane_ut_tx_stage_failed_count(stage);
 	assert(failed > 0 && failed <= offered);
@@ -123,6 +133,72 @@ run_full_pipe_refusal_test(struct dataplane_ut_tx_stage *stage) {
 
 	// Only what entered a pipe counts as held for a consumer.
 	assert(dataplane_ut_tx_stage_outstanding(stage) == offered - failed);
+}
+
+// The staged count follows the batches: it rises with every staged packet,
+// drops by a whole batch flushed mid-round and reaches zero once everything
+// has crossed.
+static void
+run_flush_tracks_the_waiting_batches_test(struct dataplane_ut_tx_stage *stage) {
+	enum { batch = WORKER_TX_BATCH_SIZE };
+	for (size_t idx = 0; idx < batch; ++idx) {
+		offer(stage, 0, 0);
+	}
+	assert(dataplane_ut_tx_stage_staged(stage) == batch);
+
+	// One more packet sends the full batch and lands in the emptied one.
+	offer(stage, 0, 0);
+	assert(dataplane_ut_tx_stage_staged(stage) == 1);
+	assert(dataplane_ut_tx_stage_placed(stage, 0, 0) == batch);
+
+	offer(stage, 1, 0);
+	assert(dataplane_ut_tx_stage_staged(stage) == 2);
+
+	dataplane_ut_tx_stage_flush(stage);
+
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
+	assert(dataplane_ut_tx_stage_held(stage, 0, 0) == 0);
+	assert(dataplane_ut_tx_stage_held(stage, 1, 0) == 0);
+	assert(dataplane_ut_tx_stage_tx_count(stage) == batch + 2);
+	assert(dataplane_ut_tx_stage_failed_count(stage) == 0);
+}
+
+// A flush on an idle table leaves the counters, the failure list and what a
+// pipe holds for its consumer untouched, and a later flush still hands a
+// staged batch over.
+static void
+run_flush_with_nothing_staged_changes_nothing_test(
+	struct dataplane_ut_tx_stage *stage
+) {
+	enum { devices = 2 };
+	// A packet with nowhere to go and one a pipe holds for its consumer
+	// are what an idle flush has to leave alone.
+	offer(stage, devices, 0);
+	offer(stage, 0, 0);
+	dataplane_ut_tx_stage_flush(stage);
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
+	assert(dataplane_ut_tx_stage_failed_count(stage) == 1);
+	assert(dataplane_ut_tx_stage_outstanding(stage) == 1);
+
+	// Idle rounds: nothing is staged and the walk is skipped.
+	for (size_t idx = 0; idx < 3; ++idx) {
+		dataplane_ut_tx_stage_flush(stage);
+	}
+	assert(dataplane_ut_tx_stage_tx_count(stage) == 1);
+	assert(dataplane_ut_tx_stage_tx_drops(stage) == 0);
+	assert(dataplane_ut_tx_stage_failed_count(stage) == 1);
+	assert(dataplane_ut_tx_stage_outstanding(stage) == 1);
+
+	// The refused packet waits in the failure list, the other with its
+	// consumer.
+	assert(dataplane_ut_tx_stage_pool_outstanding(stage) == 2);
+
+	offer(stage, 0, 0);
+	dataplane_ut_tx_stage_flush(stage);
+	assert(dataplane_ut_tx_stage_tx_count(stage) == 2);
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
+	assert(dataplane_ut_tx_stage_outstanding(stage) == 2);
+	assert(dataplane_ut_tx_stage_failed_count(stage) == 1);
 }
 
 // Hands a count of packets to the first pipe of the first device, a batch at
@@ -385,6 +461,14 @@ main(int argc, char **argv) {
 		 1,
 		 1,
 		 run_full_pipe_refusal_test},
+		{"TestStageFlushTracksTheWaitingBatches",
+		 2,
+		 1,
+		 run_flush_tracks_the_waiting_batches_test},
+		{"TestStageFlushWithNothingStagedChangesNothing",
+		 2,
+		 1,
+		 run_flush_with_nothing_staged_changes_nothing_test},
 		{"TestStageReclaimCountsWhatThePipesHold",
 		 2,
 		 2,
