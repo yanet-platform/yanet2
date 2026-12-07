@@ -14,7 +14,7 @@ import (
 // maxNameLength matches the current native registry's name storage.
 const maxNameLength = 79
 
-// maxIdentityLength bounds tokens, incarnations, policy bytes and other
+// maxIdentityLength bounds tokens, incarnations and other
 // opaque identities at the published 256-byte width.
 const maxIdentityLength = 256
 
@@ -540,61 +540,6 @@ func (m *ModuleConfig) Validate() error {
 	return validateMetadata("metadata", m.GetMetadata())
 }
 
-// Validate checks that the native rules belong to the Service policy subset.
-func (m *NativeRules) Validate() error {
-	if err := validateUnknown("rules", m); err != nil {
-		return err
-	}
-	if len(m.GetRules()) == 0 {
-		return errors.New("rules must not be empty")
-	}
-	counters := map[string]struct{}{}
-	for idx, rule := range m.GetRules() {
-		if rule == nil {
-			return fmt.Errorf("rules[%d] is required", idx)
-		}
-		if err := validateServiceRule(rule); err != nil {
-			return fmt.Errorf("rules[%d]: %w", idx, err)
-		}
-		counter := rule.GetCounter()
-		if _, ok := counters[counter]; ok {
-			return fmt.Errorf("rules[%d]: counter duplicates an earlier rule", idx)
-		}
-		counters[counter] = struct{}{}
-	}
-	return nil
-}
-
-// Validate checks the policy binding and its single policy variant.
-func (m *PolicyBinding) Validate() error {
-	if err := validateUnknown("policy", m); err != nil {
-		return err
-	}
-	if err := validateIdentity("source", m.GetSource()); err != nil {
-		return err
-	}
-	if err := validateIdentity("key", m.GetKey()); err != nil {
-		return err
-	}
-	if err := validateIdentity("revision", m.GetRevision()); err != nil {
-		return err
-	}
-	switch policy := m.GetPolicy().(type) {
-	case *PolicyBinding_Rules:
-		if policy == nil || policy.Rules == nil {
-			return errors.New("rules is required")
-		}
-		return policy.Rules.Validate()
-	case *PolicyBinding_DenyAll:
-		if policy == nil || policy.DenyAll == nil {
-			return errors.New("deny_all is required")
-		}
-		return validateUnknown("deny_all", policy.DenyAll)
-	default:
-		return errors.New("exactly one of rules or deny_all is required")
-	}
-}
-
 // Validate checks the real server state change and its operation value.
 func (m *SetState) Validate() error {
 	if err := validateUnknown("target", m); err != nil {
@@ -1031,30 +976,7 @@ func (m *CreateServiceRequest) Validate() error {
 	if err := validateName("name", m.GetName()); err != nil {
 		return err
 	}
-	if m.GetPolicy() == nil {
-		return errors.New("policy is required")
-	}
-	if err := m.GetPolicy().Validate(); err != nil {
-		return fmt.Errorf("policy: %w", err)
-	}
 	return validateIdentity("permit", m.GetPermit())
-}
-
-// Validate checks the update request and its expected token.
-func (m *UpdateServiceRequest) Validate() error {
-	if err := validateUnknown("update_service", m); err != nil {
-		return err
-	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if m.GetPolicy() == nil {
-		return errors.New("policy is required")
-	}
-	if err := m.GetPolicy().Validate(); err != nil {
-		return fmt.Errorf("policy: %w", err)
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
 }
 
 // Validate checks the delete request and its expected token.
