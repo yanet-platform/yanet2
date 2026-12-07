@@ -99,6 +99,107 @@ func Test_Decode_ExhaustedLeavesLineZeroed(t *testing.T) {
 	}
 }
 
+// decodedPair is two joins of the same stages: one the rule map of a
+// decode line reads, the other decoded in place.
+type decodedPair struct {
+	Line    layout.Vline
+	Decoded layout.ValueTable
+	InPlace layout.ValueTable
+}
+
+// Test_DecodeJoint_YieldsWhatTheDecodeLineYields verifies that a joint
+// decoded in place yields, cell by cell, the rule its decode line gives
+// the class the cell held.
+func Test_DecodeJoint_YieldsWhatTheDecodeLineYields(t *testing.T) {
+	for seed := range uint64(32) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			random := rand.New(rand.NewPCG(seed, 31))
+			// Both sides group the same rules, as a join requires.
+			count := 1 + random.IntN(40)
+			left, err := classify.CompileLine(randomLineRules(seed, count, 0x100), 0x100)
+			require.NoError(t, err)
+			right, err := classify.CompileLine(randomLineRules(seed+100, count, 0x100), 0x100)
+			require.NoError(t, err)
+			members := make([]bool, count)
+			for rule := range members {
+				members[rule] = random.IntN(4) != 0
+			}
+			memory := layOut(make([]byte, memorySize))
+			holder := alloc[decodedPair](memory)
+			byLine, err := left.Stage().Join(right.Stage(), &holder.Decoded, &memory.Context, "by_line")
+			require.NoError(t, err)
+			inPlace, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Context, "in_place")
+			require.NoError(t, err)
+			require.NoError(t, byLine.Decode(members, &holder.Line, &memory.Context, "rules"))
+			classes := classifytest.Table(&holder.InPlace)
+			for row := range classes {
+				classes[row] = slices.Clone(classes[row])
+			}
+
+			require.NoError(t, inPlace.DecodeJoint(members, &holder.InPlace))
+
+			ruleMap := classifytest.Values(&holder.Line)
+			decoded := classifytest.Table(&holder.InPlace)
+			require.Len(t, decoded, len(classes))
+			for row := range classes {
+				for column, class := range classes[row] {
+					require.Equal(t, ruleMap[class], decoded[row][column], "the rule of the cell %d,%d", row, column)
+				}
+			}
+		})
+	}
+}
+
+// Test_DecodeJoint_RefusesMembersOfOtherRuleCount verifies that members
+// of another count of rules than the stage groups are refused as
+// invalid and leave the joint as it was.
+func Test_DecodeJoint_RefusesMembersOfOtherRuleCount(t *testing.T) {
+	left, err := classify.CompileLine(randomLineRules(1, 4, 0x100), 0x100)
+	require.NoError(t, err)
+	right, err := classify.CompileLine(randomLineRules(2, 4, 0x100), 0x100)
+	require.NoError(t, err)
+	memory := layOut(make([]byte, memorySize))
+	holder := alloc[decodedPair](memory)
+	stage, err := left.Stage().Join(right.Stage(), &holder.InPlace, &memory.Context, "joint")
+	require.NoError(t, err)
+	classes := classifytest.Table(&holder.InPlace)
+	for row := range classes {
+		classes[row] = slices.Clone(classes[row])
+	}
+
+	err = stage.DecodeJoint(make([]bool, 3), &holder.InPlace)
+
+	require.ErrorIs(t, err, classify.ErrInvalidRule)
+	require.Equal(t, classes, classifytest.Table(&holder.InPlace), "the joint is as it was")
+}
+
+// Test_DecodeJoint_RefusesTheJointOfAnotherStage verifies that a joint
+// whose cells hold classes beyond the stage's is refused as invalid and
+// left as it was.
+func Test_DecodeJoint_RefusesTheJointOfAnotherStage(t *testing.T) {
+	devices, err := classify.CompileDevice(randomDeviceRules(1, 2))
+	require.NoError(t, err)
+	lines, err := classify.CompileLine(randomLineRules(3, 24, 0x100), 0x100)
+	require.NoError(t, err)
+	other, err := classify.CompileLine(randomLineRules(4, 24, 0x100), 0x100)
+	require.NoError(t, err)
+	memory := layOut(make([]byte, memorySize))
+	holder := alloc[decodedPair](memory)
+	_, err = lines.Stage().Join(other.Stage(), &holder.InPlace, &memory.Context, "joint")
+	require.NoError(t, err)
+	classes := classifytest.Table(&holder.InPlace)
+	largest := slices.Max(slices.Concat(classes...))
+	require.Greater(t, largest, devices.Stage().MaxValue(), "the joint holds classes beyond the stage")
+	for row := range classes {
+		classes[row] = slices.Clone(classes[row])
+	}
+
+	err = devices.Stage().DecodeJoint([]bool{true, true}, &holder.InPlace)
+
+	require.ErrorIs(t, err, classify.ErrInvalidRule)
+	require.Equal(t, classes, classifytest.Table(&holder.InPlace), "the joint is as it was")
+}
+
 // forwardRule is a rule of a forward-shaped ruleset; one without networks
 // is an L2 rule, one with source and destination networks an IPv6 rule,
 // any other in neither projection.
@@ -142,8 +243,9 @@ func randomForwardRules(seed uint64, count int) []forwardRule {
 // forwardShaped is what a forward-shaped composition commits: the device
 // and VLAN attributes joined into the core, the IPv6 source and
 // destination attributes joined into the networks, the core and the
-// networks joined into the root, and the rule maps of the L2 projection
-// over the core and of the IPv6 one over the root.
+// networks joined into the root, and the rule map of the L2 projection
+// over the core; a rule map over the root takes the line decode of the
+// IPv6 projection, which a test asks for on its own.
 type forwardShaped struct {
 	Device      layout.ClassifyAttrDevice
 	Vlan        layout.ClassifyAttrLine
@@ -156,9 +258,11 @@ type forwardShaped struct {
 	IP6Rules    layout.Vline
 }
 
-// commitForwardShaped compiles the rules as the forward module does and
-// commits the composition into a holder carved from the memory.
-func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) *forwardShaped {
+// commitForwardShaped compiles the rules as the forward module does,
+// leaving the root for the caller to decode, and commits the composition
+// into a holder carved from the memory; it returns the holder and the
+// root stage.
+func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) (*forwardShaped, *classify.Stage) {
 	t.Helper()
 	deviceRules := make([]classify.DeviceRule, len(rules))
 	vlanRules := make([]classify.LineRule, len(rules))
@@ -196,8 +300,39 @@ func commitForwardShaped(t *testing.T, rules []forwardRule, memory *testMemory) 
 	require.NoError(t, err)
 
 	require.NoError(t, core.Decode(l2, &holder.L2Rules, context, "l2:rules"))
-	require.NoError(t, root.Decode(ip6, &holder.IP6Rules, context, "ip6:rules"))
-	return holder
+	return holder, root
+}
+
+// forwardIP6 marks the rules of the IPv6 projection of a forward-shaped
+// composition.
+func forwardIP6(rules []forwardRule) []bool {
+	ip6 := make([]bool, len(rules))
+	for idx, rule := range rules {
+		ip6[idx] = rule.IP6()
+	}
+	return ip6
+}
+
+// forwardRulesOf returns the rules the two projections of a
+// forward-shaped composition resolve a packet to: the first L2 rule and
+// the first IPv6 rule matching it, the invalid rule where none does.
+func forwardRulesOf(rules []forwardRule, packet forwardPacket) (l2, ip6 uint32) {
+	l2, ip6 = classify.InvalidRule, classify.InvalidRule
+	for idx, rule := range slices.Backward(rules) {
+		if !classifytest.DeviceMatches(classify.DeviceRule{IDs: rule.Devices}, packet.Device) ||
+			!classifytest.LineMatches(classify.LineRule{Ranges: rule.Vlans}, packet.Vlan) {
+			continue
+		}
+		if rule.L2() {
+			l2 = uint32(idx)
+		}
+		if rule.IP6() &&
+			classifytest.Net6Matches(classify.Net6Rule{Networks: rule.Sources}, packet.Source) &&
+			classifytest.Net6Matches(classify.Net6Rule{Networks: rule.Destinations}, packet.Destination) {
+			ip6 = uint32(idx)
+		}
+	}
+	return l2, ip6
 }
 
 // forwardPacket is what a forward-shaped classifier reads of a packet.
@@ -255,7 +390,8 @@ func Test_Decode_ForwardShapedResolvesFirstMatch(t *testing.T) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			rules := randomForwardRules(seed, 24)
 			memory := layOut(make([]byte, memorySize))
-			holder := commitForwardShaped(t, rules, memory)
+			holder, stage := commitForwardShaped(t, rules, memory)
+			require.NoError(t, stage.Decode(forwardIP6(rules), &holder.IP6Rules, &memory.Context, "ip6:rules"))
 
 			deviceClasses := classifytest.Values(&holder.Device.Line)
 			vlanClasses := classifytest.Values(&holder.Vlan.Line)
@@ -266,23 +402,36 @@ func Test_Decode_ForwardShapedResolvesFirstMatch(t *testing.T) {
 			for _, packet := range randomForwardPackets(seed, 2000, rules, uint32(len(deviceClasses))) {
 				coreClass := core[deviceClasses[packet.Device]][vlanClasses[packet.Vlan]]
 				netsClass := nets[sources.Class(packet.Source)][destinations.Class(packet.Destination)]
-				wantL2, wantIP6 := classify.InvalidRule, classify.InvalidRule
-				for idx, rule := range slices.Backward(rules) {
-					if !classifytest.DeviceMatches(classify.DeviceRule{IDs: rule.Devices}, packet.Device) ||
-						!classifytest.LineMatches(classify.LineRule{Ranges: rule.Vlans}, packet.Vlan) {
-						continue
-					}
-					if rule.L2() {
-						wantL2 = uint32(idx)
-					}
-					if rule.IP6() &&
-						classifytest.Net6Matches(classify.Net6Rule{Networks: rule.Sources}, packet.Source) &&
-						classifytest.Net6Matches(classify.Net6Rule{Networks: rule.Destinations}, packet.Destination) {
-						wantIP6 = uint32(idx)
-					}
-				}
+				wantL2, wantIP6 := forwardRulesOf(rules, packet)
 				require.Equal(t, wantL2, l2Rules[coreClass], "the L2 rule of %+v", packet)
 				require.Equal(t, wantIP6, ip6Rules[root[coreClass][netsClass]], "the IPv6 rule of %+v", packet)
+			}
+		})
+	}
+}
+
+// Test_DecodeJoint_ForwardShapedResolvesFirstMatch verifies that a root
+// joint of a forward-shaped composition decoded in place yields, for
+// every packet, the first rule of the IPv6 projection matching it.
+func Test_DecodeJoint_ForwardShapedResolvesFirstMatch(t *testing.T) {
+	for seed := range uint64(16) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			rules := randomForwardRules(seed, 24)
+			memory := layOut(make([]byte, memorySize))
+			holder, root := commitForwardShaped(t, rules, memory)
+
+			require.NoError(t, root.DecodeJoint(forwardIP6(rules), &holder.Root))
+
+			deviceClasses := classifytest.Values(&holder.Device.Line)
+			vlanClasses := classifytest.Values(&holder.Vlan.Line)
+			core := classifytest.Table(&holder.Core)
+			sources, destinations := classifytest.ReadNet6(&holder.Source), classifytest.ReadNet6(&holder.Destination)
+			nets, decoded := classifytest.Table(&holder.Nets), classifytest.Table(&holder.Root)
+			for _, packet := range randomForwardPackets(seed, 2000, rules, uint32(len(deviceClasses))) {
+				coreClass := core[deviceClasses[packet.Device]][vlanClasses[packet.Vlan]]
+				netsClass := nets[sources.Class(packet.Source)][destinations.Class(packet.Destination)]
+				_, want := forwardRulesOf(rules, packet)
+				require.Equal(t, want, decoded[coreClass][netsClass], "the IPv6 rule of %+v", packet)
 			}
 		})
 	}

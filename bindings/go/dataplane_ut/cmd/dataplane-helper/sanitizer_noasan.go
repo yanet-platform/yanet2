@@ -11,6 +11,8 @@ import (
 // errNoSanitizer refuses a sanitizer fault in a build without one.
 var errNoSanitizer = errors.New("a sanitizer report needs an AddressSanitizer build")
 
+func unaddressable(*byte) bool { return false }
+
 // readPoisonedFromC refuses: no sanitizer reports the read.
 func readPoisonedFromC() error {
 	return errNoSanitizer

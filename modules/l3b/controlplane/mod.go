@@ -3,6 +3,7 @@ package l3b
 
 import (
 	"errors"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -24,6 +25,13 @@ type moduleOptions struct {
 func WithLog(log *zap.Logger) Option {
 	return func(o *moduleOptions) {
 		o.Base = append(o.Base, modulebase.WithLog(log))
+	}
+}
+
+// WithReadyDeadline bounds the wait for all dataplane instances to be ready.
+func WithReadyDeadline(deadline time.Time) Option {
+	return func(o *moduleOptions) {
+		o.Base = append(o.Base, modulebase.WithReadyDeadline(deadline))
 	}
 }
 

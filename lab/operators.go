@@ -216,6 +216,18 @@ var forwardingExpected = []byte{
 	0x79, 0x61, 0x6e, 0x65, 0x74, 0x32, 0x2d, 0x6c, 0x61, 0x62,
 }
 
+// ControlplaneConfig returns the control plane configuration of the lab.
+//
+// It is the shared default with the l3b agent added, so that a scenario can
+// put an l3b module into the lab extension function. The shared default
+// leaves the agent out: functional tests that need it attach it themselves.
+func ControlplaneConfig() string {
+	const agent = "  l3b:\n    instance_id: 0\n    memory_requirements: 8MB\n"
+	return strings.Replace(
+		framework.DefaultControlplaneConfig(), "\nmodules:\n", "\nmodules:\n"+agent, 1,
+	)
+}
+
 // OperatorFingerprintFiles lists source files that invalidate the lab operator snapshot.
 func OperatorFingerprintFiles() []string {
 	files := append([]string{"lab/operators.go", "lab/internal/operatorwait/bird.go"}, operatorArtifacts...)

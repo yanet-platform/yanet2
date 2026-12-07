@@ -60,6 +60,17 @@ struct classifier {
 	uint32_t *rule_groups;
 };
 
+/*
+ * Yields the key bytes of the item at an index of a batch.
+ *
+ * The longest prefix match batch lookups of the network classifiers take
+ * one, so a consumer classifies straight out of where its addresses lie
+ * instead of gathering them into an array first. The library stays
+ * ignorant of the items: the keys are whatever the consumer's getter
+ * reads them from.
+ */
+typedef const uint8_t *(*classify_key_get)(const void *keys, uint32_t idx);
+
 // Releases a stage; safe on a zeroed one, and idempotent.
 static inline void
 classifier_fini(

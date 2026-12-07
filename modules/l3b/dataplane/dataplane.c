@@ -27,6 +27,12 @@ l3b_packet_has_transport(const struct packet *packet) {
 	       l3b_packet_is_icmp_echo(packet);
 }
 
+static bool
+l3b_packet_is_ip_in_ip(const struct packet *packet) {
+	return packet->transport_header.type == IPPROTO_IPIP ||
+	       packet->transport_header.type == IPPROTO_IPV6;
+}
+
 static void
 l3b_handle_packets(
 	struct dp_worker *dp_worker,
@@ -58,9 +64,12 @@ l3b_handle_packets(
 	for (struct packet *packet = packet_list_first(&packet_front->input);
 	     packet != NULL;
 	     packet = packet->next) {
+		// An IP packet inside an IP packet is not service traffic. The
+		// decap module unwraps the tunnels it knows; the rest pass on.
 		bool admitted =
 			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) == 0 &&
-			l3b_packet_admission_is_valid(packet);
+			(l3b_packet_is_ip_in_ip(packet) ||
+			 l3b_packet_admission_is_valid(packet));
 		packet_admitted[packet_idx++] = admitted;
 		if (!admitted) {
 			continue;

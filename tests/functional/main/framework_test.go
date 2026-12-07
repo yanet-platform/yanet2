@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,9 @@ func TestFramework(t *testing.T) {
 // routing is covered at unit level by Test_QEMUManager_PidfdLifecycle.
 func Test_Framework_QEMUPidfdCapturedOnBootedVM(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("pidfd is available only on Linux")
+	}
 	withBootedVM(t, func(fw *framework.TestFramework) {
 		require.True(t, fw.QEMUPidfdCaptured())
 	})

@@ -1362,13 +1362,17 @@ func reportThroughput(b *testing.B, totalBytes int64, packets int) {
 
 // benchOptions configures a Bench run.
 type benchOptions struct {
+	DeviceIDs     []uint16
 	ResetPayload  bool
 	ResetGeometry bool
-	DeviceIDs     []uint16
 }
 
-func newBenchOptions() *benchOptions {
-	return &benchOptions{}
+func newBenchOptions(options ...BenchOption) *benchOptions {
+	opts := &benchOptions{}
+	for _, option := range options {
+		option(opts)
+	}
+	return opts
 }
 
 // reset returns what the rounds of the run put back into every packet.
@@ -1445,17 +1449,6 @@ func (m *Harness) packetDevices(ids []uint16, count int) ([]uint16, error) {
 	return devices, nil
 }
 
-// benchDevices returns the executing device id of each of count packets,
-// as packetDevices does, failing the benchmark on a refused id.
-func (m *Harness) benchDevices(b *testing.B, opts *benchOptions, count int) []uint16 {
-	b.Helper()
-	devices, err := m.packetDevices(opts.DeviceIDs, count)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return devices
-}
-
 // Bench runs b.N pipeline rounds over the given packets on worker 0,
 // timing only the C-side loop.
 //
@@ -1493,36 +1486,17 @@ func (m *Harness) MeasureRounds(rounds uint64, frames [][]byte, options ...Bench
 }
 
 func (m *Harness) benchFrames(rounds uint64, frames [][]byte, start, stop func(), options ...BenchOption) error {
-	opts := newBenchOptions()
-	for _, option := range options {
-		option(opts)
-	}
-	devices, err := m.packetDevices(opts.DeviceIDs, len(frames))
+	batch, err := m.newBenchBatch(frames, options)
 	if err != nil {
 		return err
 	}
-	data, err := packetData(frames)
-	if err != nil {
-		return err
-	}
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	packetList, err := dataplane.NewPacketListFromData(&pinner, data...)
-	if err != nil {
-		return err
-	}
-	defer packetList.Free()
-	var devicesPtr *C.uint16_t
-	if len(devices) != 0 {
-		devicesPtr = (*C.uint16_t)(&devices[0])
-	}
+	defer batch.Free()
 	start()
-	rc := C.dataplane_ut_run_rounds(m.ptr, 0, devicesPtr, (*C.struct_packet_list)(unsafe.Pointer(packetList)), C.uint64_t(rounds), opts.reset())
-	stop()
-	if rc != 0 {
-		return fmt.Errorf("failed to recycle benchmark packets: rc=%d", rc)
+	if len(frames) != 0 {
+		err = batch.run(rounds)
 	}
-	return nil
+	stop()
+	return err
 }
 
 // RunRounds runs rounds pipeline rounds on worker 0 over packets of the
@@ -1534,10 +1508,7 @@ func (m *Harness) benchFrames(rounds uint64, frames [][]byte, start, stop func()
 // syscall.EINVAL; the packet set comes back then too. The packets are
 // freed before return.
 func (m *Harness) RunRounds(rounds uint64, frames [][]byte, options ...BenchOption) ([][]byte, error) {
-	opts := newBenchOptions()
-	for _, o := range options {
-		o(opts)
-	}
+	opts := newBenchOptions(options...)
 	// One spare device keeps the first address valid for no frames.
 	devices, err := m.packetDevices(opts.DeviceIDs, len(frames)+1)
 	if err != nil {

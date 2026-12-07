@@ -99,8 +99,8 @@ func Test_VMSize_MachineSuffix(t *testing.T) {
 		want string
 	}{
 		{"default size", DefaultVMSize(), ""},
-		{"custom CPUs only", VMSize{CPUs: 4, Memory: defaultVMMemory}, "-c4-m2G"},
-		{"custom memory only", VMSize{CPUs: defaultVMCPUs, Memory: "4G"}, "-c2-m4G"},
+		{"custom CPUs only", VMSize{CPUs: 4, Memory: defaultVMMemory}, "-c4-m1G"},
+		{"custom memory only", VMSize{CPUs: defaultVMCPUs, Memory: "2G"}, "-c2-m2G"},
 	}
 
 	for _, tc := range cases {
@@ -116,7 +116,7 @@ func Test_MachineArgs_UsesSize(t *testing.T) {
 	args := machineArgs("vm", VMSize{CPUs: 8, Memory: "16G"})
 
 	require.Equal(t, []string{"-name", "vm", "-smp", "8", "-m", "16G"}, args[:6])
-	require.Equal(t, []string{"-smp", "2", "-m", "2G"}, machineArgs("vm", DefaultVMSize())[2:6])
+	require.Equal(t, []string{"-smp", "2", "-m", "1G"}, machineArgs("vm", DefaultVMSize())[2:6])
 }
 
 // Test_BootedImagePathFor_SeparatesVMSizes verifies that a non-default
@@ -127,7 +127,7 @@ func Test_MachineArgs_UsesSize(t *testing.T) {
 func Test_BootedImagePathFor_SeparatesVMSizes(t *testing.T) {
 	custom := VMSize{CPUs: 4, Memory: "8G"}
 
-	require.Equal(t, "/tmp/yanet-test-booted-v8-c4-m8G.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", custom))
-	require.Equal(t, "/tmp/yanet-test-booted-v8.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
+	require.Equal(t, "/tmp/yanet-test-booted-v6-c4-m8G.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", custom))
+	require.Equal(t, "/tmp/yanet-test-booted-v6.qcow2", BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
 	require.Equal(t, BootedImagePath("/tmp/yanet-test.qcow2"), BootedImagePathFor("/tmp/yanet-test.qcow2", DefaultVMSize()))
 }

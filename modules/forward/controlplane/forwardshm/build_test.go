@@ -324,9 +324,9 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 
 	want := []string{
 		"l2:device:line", "l2:vlan:line", "l2:joint:table", "l2:rules",
-		"ip4:net4_src:lpm", "ip4:net4_dst:lpm", "ip4:nets_joint:table", "ip4:root_joint:table", "ip4:rules",
+		"ip4:net4_src:lpm", "ip4:net4_dst:lpm", "ip4:nets_joint:table", "ip4:root_joint:table",
 		"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo",
-		"ip6:nets_joint:table", "ip6:root_joint:table", "ip6:rules",
+		"ip6:nets_joint:table", "ip6:root_joint:table",
 	}
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))

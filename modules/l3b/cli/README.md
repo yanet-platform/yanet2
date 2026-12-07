@@ -2,8 +2,10 @@
 
 `create-service`, `update-service` and `update-module-config` retain their
 current YAML documents and `--file` option. This is not a migration to a new
-protobuf API or ProtoJSON format. Existing field names, default values, wire
-requests and native network parsing remain unchanged.
+protobuf API or ProtoJSON format. Existing field names and native network
+parsing remain unchanged. Default values and wire requests keep their shape;
+the meaning of the numbers in `session_timeouts` changes to milliseconds, see
+below.
 
 Unknown fields at L3B-owned nesting levels are ignored by default, including
 null values and entire unknown subtrees. Warnings on stderr identify their
@@ -29,8 +31,9 @@ booleans implicitly converted to strings. This does not impose new service-name
 or address restrictions.
 
 Existing optional nulls remain supported: `dscp: null` means no marking, and
-null protocol subtype endpoints select their existing defaults. Imported native
-network semantics are unchanged.
+null protocol subtype endpoints select their existing defaults. In contrast,
+`session_timeouts: null` is not a valid structure; omit it or use `{}` for the
+current defaults. Imported native network semantics are unchanged.
 
 L3B v1 `session_timeouts` values are unsigned integers in milliseconds. Each
 omitted or zero field uses 60000 ms (60 seconds). Omit the entire map or use `{}`
@@ -56,9 +59,9 @@ no such field and rejects it. The v1 commands above are stricter: their
 `session_timeouts` container may be absent or `{}`, but not `null` — an older v1
 rule that F18 does not share.
 
-Invalid documents produce an invalid-input failure that names the field path or
-location and do not send a mutation RPC. A connection may already have been
-opened before parsing by an operational command.
+Invalid documents produce an invalid-input failure with their source file and
+location or field path and do not send a mutation RPC. A connection may already
+have been opened before parsing by an operational command.
 
 ## Paged v2 Reads
 

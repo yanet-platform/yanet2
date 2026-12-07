@@ -1458,6 +1458,7 @@ func (m *application) serve() (err error) {
 		PoolName:         "lab-" + filepath.Base(filepath.Dir(dir)) + "-" + m.session,
 		PoolSize:         1,
 		BaselineTag:      "lab-operators",
+		Controlplane:     lab.ControlplaneConfig(),
 		ProjectRoot:      root,
 		EnableSSHForward: true,
 		ForceStop:        true,

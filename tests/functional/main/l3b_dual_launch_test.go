@@ -27,8 +27,8 @@ func Test_L3BDualRuntimeLaunch(t *testing.T) {
 	// Publisher writer mode must keep the ordinary modules registered: the test
 	// applies forward, route and function configs after the dual runtime starts.
 	cpConfig := strings.Replace(
-		framework.DefaultControlplaneConfig(),
-		"  l3b:\n    instance_id: 0\n    memory_requirements: 64MB",
+		l3bControlplaneConfig(t),
+		"  l3b:\n    instance_id: 0\n    memory_requirements: 8MB",
 		"  l3b:\n    instance_id: 0\n    memory_requirements: 8MB\n"+
 			"    publisher:\n"+
 			"      initialize_catalogue: true\n"+

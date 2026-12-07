@@ -21,10 +21,8 @@ const (
 )
 
 const (
-	defaultVMCPUs = 2
-	// The baseline reserves 384 hugepages for the l3b control plane, and a
-	// 1 GiB guest keeps too little memory beside them to start that plane.
-	defaultVMMemory = "2G"
+	defaultVMCPUs   = 2
+	defaultVMMemory = "1G"
 	maxVMCPUs       = 256
 )
 

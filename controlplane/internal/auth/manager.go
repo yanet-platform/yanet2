@@ -420,15 +420,7 @@ func (m *Manager) Mode() Mode {
 // ResolvesCredentials reports whether this manager resolves a verified
 // credential to an account.
 //
-// Only the enabled path does. Audit builds the principal from the
-// authenticator's subject without the account lookup, so an x509 audit
-// principal carries the certificate subject and looks like a resolved account
-// from the outside. Disabled mode installs only the none authenticator and
-// admits every caller anonymously, which is a different principal but no more
-// resolved. The mode and the provider are checked together because they are
-// set in different places and a caller that takes them from configuration
-// instead of from this manager can pair a mode with a provider that never
-// ran. A nil manager resolves nothing.
+// Audit and disabled modes do not resolve accounts.
 func (m *Manager) ResolvesCredentials() bool {
 	return m != nil && m.mode == ModeEnabled && m.identityProvider != nil
 }
