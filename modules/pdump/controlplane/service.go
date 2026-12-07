@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"

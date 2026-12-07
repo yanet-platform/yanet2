@@ -1,6 +1,7 @@
 package cbpf_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,11 +9,35 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
 )
 
 // exit is the opcode of the instruction that ends an eBPF program.
 const exit = 0x95
+
+// Test_Compiler_ConcurrentCalls verifies that overlapping compiles return
+// their own instructions and send their diagnostics to the calling logger.
+func Test_Compiler_ConcurrentCalls(t *testing.T) {
+	cbpftest.Preload(t)
+	for _, filter := range []string{"tcp", "icmp6", "arp", "ip6 and src net 2001:db8::/32"} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
+			core, logs := observer.New(zap.InfoLevel)
+			program, err := cbpf.NewCompiler(cbpf.WithLog(zap.New(core))).Compile(filter, 64)
+			require.NoError(t, err)
+			summary := logs.FilterLevelExact(zap.InfoLevel).All()
+			require.Len(t, summary, 1)
+			require.Contains(t, summary[0].ContextMap()["line"],
+				fmt.Sprintf("filter '%s' compiles to %d instructions", filter, len(program)),
+			)
+
+			again, err := cbpf.NewCompiler().Compile(filter, 64)
+			require.NoError(t, err)
+			require.Equal(t, again, program)
+		})
+	}
+}
 
 // Test_Compiler_Compile_AcceptsFilterCorpus verifies that the filters the
 // web UI offers, the one the VM suite captures with and the empty filter
@@ -22,6 +47,7 @@ const exit = 0x95
 // Port and IPv4 network filters stay out: DPDK's verifier shifts past 64
 // bits on them, which the sanitized builds abort on.
 func Test_Compiler_Compile_AcceptsFilterCorpus(t *testing.T) {
+	cbpftest.Preload(t)
 	filters := []string{
 		"",
 		"tcp", "udp", "icmp", "icmp6", "ip", "ip6", "ether host 02:00:00:00:00:01", "arp",
@@ -48,6 +74,7 @@ func Test_Compiler_Compile_AcceptsFilterCorpus(t *testing.T) {
 // it: load the packet into the context registers, return the snapshot
 // length.
 func Test_Compiler_Compile_EmptyFilterReturnsSnapshotLength(t *testing.T) {
+	cbpftest.Preload(t)
 	cases := []struct {
 		snaplen uint32
 		program []uint64
@@ -67,6 +94,7 @@ func Test_Compiler_Compile_EmptyFilterReturnsSnapshotLength(t *testing.T) {
 // libpcap does not compile, a zero snapshot length and a NUL byte are
 // refused as an invalid filter.
 func Test_Compiler_Compile_RefusesInvalidFilter(t *testing.T) {
+	cbpftest.Preload(t)
 	cases := []struct {
 		name    string
 		filter  string
@@ -92,6 +120,7 @@ func Test_Compiler_Compile_RefusesInvalidFilter(t *testing.T) {
 // filter's error carries the reason libpcap gave, and that the compile
 // logs it as an error.
 func Test_Compiler_Compile_RefusalCarriesPcapReason(t *testing.T) {
+	cbpftest.Preload(t)
 	core, logs := observer.New(zapcore.DebugLevel)
 
 	_, err := cbpf.NewCompiler(cbpf.WithLog(zap.New(core))).Compile("tcp port", 64)
@@ -105,6 +134,7 @@ func Test_Compiler_Compile_RefusalCarriesPcapReason(t *testing.T) {
 // lines of DPDK's converter and verifier reach the logger only when asked
 // for, while the compiler's own summary always does.
 func Test_Compiler_Compile_DebugLinesFollowDebugEBPF(t *testing.T) {
+	cbpftest.Preload(t)
 	for _, debugEBPF := range []bool{false, true} {
 		core, logs := observer.New(zapcore.DebugLevel)
 		compiler := cbpf.NewCompiler(cbpf.WithLog(zap.New(core)), cbpf.WithDebugEBPF(debugEBPF))

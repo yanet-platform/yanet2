@@ -140,7 +140,6 @@ func newQEMUManager(name string, imagePath string, logger *zap.SugaredLogger, pr
 			return nil, fmt.Errorf("failed to determine project root directory: %w", err)
 		}
 	}
-	buildDir := filepath.Join(projectRoot, "build")
 	targetDir := filepath.Join(projectRoot, "target")
 
 	qemuLog := logger.Named("QEMU")
@@ -151,7 +150,7 @@ func newQEMUManager(name string, imagePath string, logger *zap.SugaredLogger, pr
 		WorkDir:     workDir,
 		LogsDir:     filepath.Join(workDir, "logs"),
 		ConfigDir:   filepath.Join(workDir, "config"),
-		BuildDir:    buildDir,
+		BuildDir:    hostBuildDir(projectRoot),
 		TargetDir:   targetDir,
 		ProjectDir:  projectRoot,
 		readySignal: make(chan bool, 1),

@@ -576,8 +576,8 @@ if not dataplane_only
   subdir('operators/route/operatorpb')
   subdir('controlplane')
   subdir('operators')
-  # Test-only binaries the Go tests start.
-  native_test_deps = []
+  # Test-only binaries the Go tests start and the filter compiler they load.
+  native_test_deps = [lib_pdump_bpf]
   subdir('tests')
   alias_target('go-test-prepare', go_proto_targets + cgo_test_deps + native_test_deps)
 endif

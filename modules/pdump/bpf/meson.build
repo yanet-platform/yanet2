@@ -1,7 +1,3 @@
-# The capture filter compiler: libpcap's compiler, DPDK's converter from
-# classic BPF and DPDK's verifier, over stand-ins of the EAL parts they
-# call, for the control plane's cgo package.
-
 # DPDK builds its converter only when it finds the system's libpcap, and
 # swaps in a stub that refuses every filter otherwise.
 if not libdpdk.get_variable('dpdk_conf').has('RTE_HAS_LIBPCAP')
@@ -13,6 +9,7 @@ cmake = import('cmake')
 pcap_opts = cmake.subproject_options()
 pcap_opts.add_cmake_defines({
   'BUILD_SHARED_LIBS': 'OFF',
+  'CMAKE_POSITION_INDEPENDENT_CODE': 'ON',
   'DISABLE_BLUETOOTH': 'ON',
   'DISABLE_NETMAP': 'ON',
   'DISABLE_DPDK': 'ON',
@@ -32,11 +29,5 @@ pcap_opts.set_override_option('werror', 'false')
 pcap_opts.set_override_option('warning_level', '0')
 libpcap_project = cmake.subproject('libpcap', options: pcap_opts)
 libpcap_dep = libpcap_project.dependency('pcap_static')
-lib_pcap_static = libpcap_project.target('pcap_static')
-
-lib_pdump_bpf = static_library(
-  'pdump_bpf',
-  files('compile.c'),
-  dependencies: [libdpdk_inc_dep, libpcap_dep],
-  install: false,
-)
+# The control plane builds the compiler beside its director.
+pdump_bpf_sources = files('compile.c')
