@@ -1,7 +1,7 @@
 package l3b
 
 /*
-#include "../../../objects/l3b/api/l3b_guest_profile.h"
+#include "../../../modules/l3b/dataplane/l3b_guest_profile.h"
 */
 import "C"
 

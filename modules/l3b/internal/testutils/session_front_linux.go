@@ -3,7 +3,7 @@ package testutils
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
-#include "objects/l3b/api/l3b_session_front_v2.h"
+#include "modules/l3b/dataplane/l3b_session_front_v2.h"
 
 // Test the native copy, independently of target, roster and guard acquisition.
 static bool copy_front_row(const uint8_t *addresses, uint64_t key) {

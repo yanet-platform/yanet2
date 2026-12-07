@@ -2,8 +2,8 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_instance.h"
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_instance.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
 
 // Claim block 7 for the dataplane participant of this launch.
 //

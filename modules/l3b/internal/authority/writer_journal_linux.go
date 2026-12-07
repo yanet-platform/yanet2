@@ -3,11 +3,11 @@ package authority
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
-#include "objects/l3b/api/l3b_catalogue.h"
-#include "objects/l3b/api/l3b_module_config_v2.h"
-#include "objects/l3b/api/l3b_receipts.h"
-#include "objects/l3b/api/l3b_journal.h"
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_module_config_v2.h"
+#include "modules/l3b/dataplane/l3b_receipts.h"
+#include "modules/l3b/dataplane/l3b_journal.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
 #include "writer_domain.h"
 // D1 adoption request built in Go and passed to go_journal_adopt_d1. The
 // caller sets incarnation to 0; the receipt and cohort checks decide.

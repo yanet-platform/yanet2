@@ -1,8 +1,8 @@
 #pragma once
 
-#include "objects/l3b/api/l3b_flow_key.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_launch_roster.h"
+#include "modules/l3b/dataplane/l3b_flow_key.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_launch_roster.h"
 
 // Private record storage, not the worker index, journal or session chain root.
 struct l3b_front_record {

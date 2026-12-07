@@ -8,10 +8,10 @@ package testutils
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "objects/l3b/api/l3b_backing_linux.h"
-#include "objects/l3b/api/l3b_instance.h"
-#include "objects/l3b/api/l3b_layout.h"
-#include "objects/l3b/api/l3b_writer.h"
+#include "modules/l3b/dataplane/l3b_backing_linux.h"
+#include "modules/l3b/dataplane/l3b_instance.h"
+#include "modules/l3b/dataplane/l3b_layout.h"
+#include "modules/l3b/dataplane/l3b_writer.h"
 
 // Map the file again and hand back the base and its length.
 static void *

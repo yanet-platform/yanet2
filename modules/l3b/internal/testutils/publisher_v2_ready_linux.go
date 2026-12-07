@@ -8,9 +8,9 @@ package testutils
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "objects/l3b/api/l3b_backing_linux.h"
-#include "objects/l3b/api/l3b_layout.h"
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_backing_linux.h"
+#include "modules/l3b/dataplane/l3b_layout.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
 
 // Write the rows a live composition would write into an already claimed
 // roster.

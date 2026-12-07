@@ -2,8 +2,8 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_instance.h"
-#include "objects/l3b/api/l3b_receipts.h"
+#include "modules/l3b/dataplane/l3b_instance.h"
+#include "modules/l3b/dataplane/l3b_receipts.h"
 
 // Resolve the two blocks of one closed-epoch walk from the attached pool.
 //

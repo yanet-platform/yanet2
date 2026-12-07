@@ -6,12 +6,12 @@ package authority
 #include <stdlib.h>
 #include <string.h>
 
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_module_config_v2.h"
-#include "objects/l3b/api/l3b_object_records.h"
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
-#include "objects/l3b/api/l3b_receipts.h"
-#include "objects/l3b/api/l3b_session_front_v2.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_module_config_v2.h"
+#include "modules/l3b/dataplane/l3b_object_records.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_receipts.h"
+#include "modules/l3b/dataplane/l3b_session_front_v2.h"
 #include "modules/l3b/internal/authority/writer_domain.h"
 
 // go_object_open_intent is called above its definition: declare it here.

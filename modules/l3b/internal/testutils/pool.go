@@ -2,7 +2,7 @@ package testutils
 
 /*
 #cgo CFLAGS: -I../../../../
-#include "objects/l3b/api/l3b_pool.h"
+#include "modules/l3b/dataplane/l3b_pool.h"
 
 struct l3b_pool_fixture {
 	struct l3b_layout_header layout;
