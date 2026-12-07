@@ -4,6 +4,7 @@ package nativetest_test
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -113,4 +114,13 @@ func Test_Dataplane_UpdatePlainDevices_PublishesDevices(t *testing.T) {
 			Output: []zone.DevicePipeline{},
 		},
 	}, pinned.Devices())
+	workers := unsafe.Slice(instance.Dp.Workers.Get(), instance.Dp.WorkerCount)
+	contexts := unsafe.Slice(pinned.Gen.ConfigGenEctxs.Get(), pinned.Gen.ConfigGenEctxCount)
+	require.Len(t, workers, 2)
+	require.Len(t, contexts, len(workers))
+	for idx := range workers {
+		published := contexts[idx].Get()
+		require.NotNil(t, published)
+		require.Same(t, published, workers[idx].Get().ConfigGenEctx.Load(), "worker %d", idx)
+	}
 }

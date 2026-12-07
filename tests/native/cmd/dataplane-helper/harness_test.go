@@ -3,6 +3,7 @@
 package main
 
 import (
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -424,6 +425,25 @@ func Test_NewHarness_RefusesShortStorage(t *testing.T) {
 	require.Nil(t, harness)
 }
 
+// Test_NewHarness_RefusesOversizedArena verifies that neither summing the
+// zones nor rounding an owned allocation can wrap to a smaller buffer.
+func Test_NewHarness_RefusesOversizedArena(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config Config
+	}{
+		{"owned zone sum wraps", Config{CPMemory: math.MaxUint64, DPMemory: 2, WorkerCount: 1}},
+		{"owned aligned size wraps", Config{CPMemory: math.MaxUint64 - 1, DPMemory: 1, WorkerCount: 1}},
+		{"mapped zone sum wraps", Config{CPMemory: math.MaxUint64, DPMemory: 2, WorkerCount: 1, Storage: []byte{0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, err := NewHarness(tc.config)
+			require.ErrorIs(t, err, ErrInvalidArgument)
+			require.Nil(t, harness)
+		})
+	}
+}
+
 // Test_Harness_Deliver_RefusesOffsetOutsideControlPlaneZone verifies that
 // a generation offset in the dataplane zone or past the storage is refused.
 func Test_Harness_Deliver_RefusesOffsetOutsideControlPlaneZone(t *testing.T) {
@@ -520,11 +540,9 @@ func TestNewHarness_WorkerDeviceIDOutOfRange(t *testing.T) {
 	require.Nil(t, h)
 }
 
-// TestHandleSegmentedPacketsOnDevice_InvalidDeviceID verifies that
-// HandleSegmentedPacketsOnDevice rejects a deviceID at or beyond the
-// harness's registered device count instead of stamping a packet that
-// would index the C-side per-device scheduling arrays out of bounds.
-func TestHandleSegmentedPacketsOnDevice_InvalidDeviceID(t *testing.T) {
+// Test_SegmentedFrames_InvalidDevice verifies that a packet cannot select
+// a device outside the registered topology.
+func Test_SegmentedFrames_InvalidDevice(t *testing.T) {
 	cfg := Config{
 		CPMemory:    uint64(datasize.MB * 32),
 		DPMemory:    uint64(datasize.MB * 4),
@@ -541,11 +559,9 @@ func TestHandleSegmentedPacketsOnDevice_InvalidDeviceID(t *testing.T) {
 	require.Nil(t, result)
 }
 
-// TestHandleSegmentedPacketsOnDevice_InvalidWorker verifies that
-// HandleSegmentedPacketsOnDevice rejects a worker index at or beyond the
-// harness's registered worker count instead of indexing the C-side worker
-// array out of bounds.
-func TestHandleSegmentedPacketsOnDevice_InvalidWorker(t *testing.T) {
+// Test_SegmentedFrames_InvalidWorker verifies that a round cannot select
+// a worker outside the registered topology.
+func Test_SegmentedFrames_InvalidWorker(t *testing.T) {
 	cfg := Config{
 		CPMemory:    uint64(datasize.MB * 32),
 		DPMemory:    uint64(datasize.MB * 4),
@@ -562,10 +578,10 @@ func TestHandleSegmentedPacketsOnDevice_InvalidWorker(t *testing.T) {
 	require.Nil(t, result)
 }
 
-// Test_HandleSegmentedPackets_ReportsParsedOffsets verifies that a result
+// Test_SegmentedFrames_ReportsParsedOffsets verifies that a result
 // reports, beside the bytes of each packet, the header offsets the parser set
 // on it.
-func Test_HandleSegmentedPackets_ReportsParsedOffsets(t *testing.T) {
+func Test_SegmentedFrames_ReportsParsedOffsets(t *testing.T) {
 	h, err := NewHarness(Config{
 		CPMemory:    uint64(datasize.MB * 32),
 		DPMemory:    uint64(datasize.MB * 4),
@@ -601,10 +617,10 @@ func Test_HandleSegmentedPackets_ReportsParsedOffsets(t *testing.T) {
 	require.Equal(t, uint16(34), result.DropDescriptors[0].TransportOffset)
 }
 
-// Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom verifies that
+// Test_SegmentedFrames_LeavesAskedTailroom verifies that
 // a packet enters the round with the tailroom asked for it and its bytes
 // intact, and that a packet without an entry gets none.
-func Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom(t *testing.T) {
+func Test_SegmentedFrames_LeavesAskedTailroom(t *testing.T) {
 	h, err := NewHarness(Config{
 		CPMemory:    uint64(datasize.MB * 32),
 		DPMemory:    uint64(datasize.MB * 4),
@@ -632,9 +648,9 @@ func Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom(t *testing.T) {
 	require.Equal(t, []uint16{0, 40, 0}, tailroom)
 }
 
-// Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom verifies
+// Test_SegmentedFrames_RejectsInvalidTailroom verifies
 // that a round is refused when more tailroom entries than packets are given.
-func Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom(t *testing.T) {
+func Test_SegmentedFrames_RejectsInvalidTailroom(t *testing.T) {
 	h, err := NewHarness(Config{
 		CPMemory:    uint64(datasize.MB * 32),
 		DPMemory:    uint64(datasize.MB * 4),
@@ -651,10 +667,10 @@ func Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom(t *testing.T
 	require.Nil(t, result)
 }
 
-// Test_HandleSegmentedPackets_ReclaimLostPackets_KeepsListedPackets verifies
+// Test_SegmentedFrames_ReclaimLostPackets_KeepsListedPackets verifies
 // that a round which reclaims the packets it left on no list still returns,
 // and does not free, the packets it left on a list.
-func Test_HandleSegmentedPackets_ReclaimLostPackets_KeepsListedPackets(t *testing.T) {
+func Test_SegmentedFrames_ReclaimLostPackets_KeepsListedPackets(t *testing.T) {
 	h, err := NewHarness(Config{
 		CPMemory:           uint64(datasize.MB * 32),
 		DPMemory:           uint64(datasize.MB * 4),

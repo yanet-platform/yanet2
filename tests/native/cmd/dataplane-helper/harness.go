@@ -256,6 +256,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"syscall"
@@ -403,7 +404,12 @@ func NewHarness(cfg Config) (*Harness, error) {
 	}
 
 	storageSize := cfg.CPMemory + cfg.DPMemory
-	if cfg.Storage != nil && (storageSize < cfg.DPMemory || uint64(len(cfg.Storage)) < storageSize) {
+	// The arena must fit a Go slice. This also leaves room in size_t
+	// to round an owned allocation up to its alignment.
+	if storageSize < cfg.DPMemory || storageSize > math.MaxInt {
+		return nil, fmt.Errorf("%w: zone sizes %d and %d exceed addressable storage", ErrInvalidArgument, cfg.DPMemory, cfg.CPMemory)
+	}
+	if cfg.Storage != nil && uint64(len(cfg.Storage)) < storageSize {
 		return nil, fmt.Errorf(
 			"%w: storage of %d bytes is shorter than %d",
 			ErrInvalidArgument,
@@ -412,9 +418,7 @@ func NewHarness(cfg Config) (*Harness, error) {
 		)
 	}
 
-	// The dp_worker->device_id field feeds the same per-device scheduling arrays
-	// as packet->device_id in the real  An id outside the registered
-	// topology would corrupt memory on the C side.
+	// Workers and packets index the same per-device scheduling arrays.
 	for idx, worker := range cfg.Workers {
 		if int(worker.DeviceID) >= deviceCount {
 			return nil, fmt.Errorf(

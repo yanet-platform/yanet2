@@ -91,8 +91,8 @@ func Test_DataplaneStages_RoundAndGenerationValidation(t *testing.T) {
 	require.Zero(t, count)
 }
 
-// Test_DataplaneStages_AllocationBudgetBounds verifies that pool limits reject
-// values outside their native capacity and can be restored after exhaustion.
+// Test_DataplaneStages_AllocationBudgetBounds verifies that the worker accepts
+// zero and unlimited budgets and refuses values outside the supported range.
 func Test_DataplaneStages_AllocationBudgetBounds(t *testing.T) {
 	harness, _ := newStageHarness(t)
 	for _, budget := range []int{-2, 1025, int(^uint(0) >> 1)} {
