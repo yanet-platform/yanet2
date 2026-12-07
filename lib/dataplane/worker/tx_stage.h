@@ -19,13 +19,18 @@ struct worker_tx_connection {
 // One worker's transmit pipes, toward the devices every other worker owns.
 //
 // The connections are indexed by destination device. Alongside them the
-// table counts the mbufs its pipes hold for their consumers and the pipes
-// that hold none yet still owe a free, so the reclaim walk over every pipe
-// is skipped while there are neither.
+// table counts the mbufs waiting in its pipe batches, the ones its pipes
+// hold for their consumers and the pipes that hold none yet still owe a
+// free. The end-of-round flush is skipped while no batch waits, and the
+// reclaim walk over every pipe while no pipe holds an mbuf and none owes
+// a free.
 struct worker_tx_table {
 	struct worker_tx_connection *connections;
 	uint32_t device_count;
 	struct dp_worker *dp_worker;
+
+	// Mbufs accumulated in the pipe batches since their last flush.
+	uint64_t staged;
 
 	// Mbufs that entered a pipe and whose consumer-side transmit has not
 	// yet completed on every segment.
@@ -55,7 +60,9 @@ worker_tx_stage(
 // Hand every pipe's held packets to their consumers.
 //
 // Must run before the round ends, or packets staged during it would wait for
-// traffic that may never come.
+// traffic that may never come. While the table counts nothing staged no pipe
+// holds a batch, so the walk over every pipe is skipped and an idle round
+// pays one comparison.
 void
 worker_tx_flush_all(struct worker_tx_table *table, struct packet_list *failed);
 
