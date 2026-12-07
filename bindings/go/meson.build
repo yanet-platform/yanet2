@@ -24,10 +24,6 @@ cgo_packages += {
   'controlplane/ffi': {
     'libraries': [lib_agent_cp, lib_agent_counters],
   },
-  'modules/pdump/bindings/go/cbpf': {
-    'libraries': [lib_pdump_bpf],
-    'archives': [lib_rte_bpf, lib_pcap_static],
-  },
   'modules/l3b/internal/authority': {
     'libraries': [lib_classify_compiler],
   },

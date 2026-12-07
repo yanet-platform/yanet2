@@ -12,7 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )

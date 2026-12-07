@@ -239,11 +239,7 @@ func OperatorFingerprintFiles() []string {
 
 // RequiredArtifacts lists host files needed to prepare the operator baseline.
 func RequiredArtifacts(root string) []string {
-	paths := []string{
-		filepath.Join(root, "build", "dataplane", "yanet-dataplane"),
-		filepath.Join(root, "build", "controlplane", "yanet-controlplane"),
-		filepath.Join(root, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
-	}
+	paths := framework.CoreGuestArtifacts(root)
 	for _, path := range operatorArtifacts {
 		if filepath.IsAbs(path) {
 			paths = append(paths, path)

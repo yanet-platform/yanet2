@@ -22,6 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -184,6 +185,7 @@ func (m *moduleDataplane) published(t *testing.T, name string) bool {
 // reservation, on every restart, the ring and capture the previous
 // module's services published included.
 func Test_PdumpModule_StartupClearsPredecessors(t *testing.T) {
+	cbpftest.Preload(t)
 	dataplane := newModuleDataplane(t)
 	for _, name := range []string{"manual", "operator"} {
 		old := dataplane.attach(t, "pdump", moduleArena)

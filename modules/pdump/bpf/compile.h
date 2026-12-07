@@ -36,11 +36,11 @@ struct pdump_bpf_result {
 // verifier. The snapshot length is the capture's. Returns 0, -EINVAL for
 // a filter refused at any step, or -ENOMEM. The result is filled either
 // way and must be freed.
-int
+__attribute__((visibility("default"))) int
 pdump_bpf_compile(
 	const char *filter, uint32_t snaplen, struct pdump_bpf_result *result
 );
 
 // Release what a compile left in the result.
-void
+__attribute__((visibility("default"))) void
 pdump_bpf_result_free(struct pdump_bpf_result *result);
