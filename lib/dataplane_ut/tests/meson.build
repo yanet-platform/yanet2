@@ -56,6 +56,12 @@ worker_tx_cases = {
     'TestStageRequeuesPacketsForAnUnreachableDevice',
     'TestStageRequeuesAnOutOfRangeDeviceUncounted',
     'TestStageRequeuesWhatAPipeRefuses',
+    'TestStageReclaimCountsWhatThePipesHold',
+    'TestStageReclaimHoldsUntilTheConsumerCompletes',
+    'TestStageReclaimLeavesNoSlotBehindWhenItGoesIdle',
+    'TestStageReclaimFreesAWrappedReadRunWhenItGoesIdle',
+    'TestStageReclaimCountsAcrossThePipes',
+    'TestStageReclaimWaitsForAConsumerToPublishItsRead',
   ],
 }
 foreach fixture, cases : worker_tx_cases

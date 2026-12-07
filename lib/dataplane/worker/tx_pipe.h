@@ -95,8 +95,28 @@ worker_tx_pipe_push_bulk(
 
 // Reclaim consumed pipe slots and release mbufs whose consumer-side NIC tx
 // has completed.
-void
+//
+// Every slot the consumer published as read is freed, the tail of a run
+// wrapping the ring included. Returns how many mbufs it released.
+size_t
 worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe);
+
+// True while a pipe holds no mbuf for its consumer yet still has a slot to
+// free. Asked right after a reclaim of the pipe.
+//
+// A consumer may complete the transmit of what it read before it publishes
+// the read: a reclaim then releases those mbufs and frees none of their
+// slots. The pipe owes a free until a reclaim runs after the publication.
+static inline bool
+worker_tx_pipe_owed_free(const struct worker_tx_pipe *tx_pipe) {
+	return tx_pipe->pending_start == tx_pipe->pending_stop &&
+	       atomic_load_explicit(
+		       tx_pipe->pipe.f_pos, memory_order_relaxed
+	       ) !=
+		       atomic_load_explicit(
+			       tx_pipe->pipe.w_pos, memory_order_relaxed
+		       );
+}
 
 // Caller-supplied transmit callback for worker_tx_pipe_drain().
 //
