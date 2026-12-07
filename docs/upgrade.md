@@ -3,6 +3,24 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## fwstate-map objects gain a nat64 kind for NAT64 sessions
+
+A stateful NAT64 instance records its sessions in two tables, the lan one
+keyed by the original IPv6 flow and the wan one keyed by the translated
+IPv4 flow. The two live together in one `fwstate-map` object of the
+`nat64` kind:
+
+```bash
+yanet-cli-fwstatemap create --name sessions --kind nat64
+```
+
+The kind exists ahead of the module that links such a map: no bundled
+module config references one yet. `list` names the kind, `stats` prints
+both tables, `insert-layer` prepends a layer to both at once, and `entries`
+is refused — the entries are sessions, not firewall state. A map of the
+default sizing takes about 240 MiB of its agent's zone: size the `fwstate`
+module's `memory_requirements` for the maps it will hold.
+
 ## ACL ICMP type checks
 
 ACL checks ICMP types only for ICMPv4 in IPv4 and ICMPv6 in IPv6.

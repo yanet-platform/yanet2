@@ -8,35 +8,42 @@ option go_package = "github.com/yanet-platform/yanet2/objects/fwstate/controlpla
 
 // FWStateMapService manages standalone named fwstate-map objects.
 //
-// Each fwstate-map is a pure data container holding a single fwtable for one
-// address family (v4 or v6). It has no dataplane module of its own; module
-// configs (fwstate sync, ACL) reference fwtables by name and the
-// controlplane resolves the names to concrete table addresses at publish
-// time. A consumer that needs both families references two named objects.
+// Each fwstate-map is a pure data container: one holds a single fwtable for
+// one address family (v4 or v6), and a nat64 one holds the lan and the wan
+// session tables of one stateful NAT64 instance. No map has a dataplane
+// module of its own: a module config references the tables it uses by name
+// and the controlplane resolves the names to concrete table addresses at
+// publish time. Fwstate sync and ACL reference the tables of one address
+// family, so a consumer that needs both families references two named
+// objects.
 service FWStateMapService {
-  // CreateMap creates a new named fwstate-map for one address family.
+  // CreateMap creates a new named fwstate-map for one kind of tables.
   rpc CreateMap(CreateMapRequest) returns (CreateMapResponse);
   // DeleteMap removes a named fwstate-map.
   rpc DeleteMap(DeleteMapRequest) returns (DeleteMapResponse);
-  // ListMaps returns the names of all registered fwstate-map objects.
+  // ListMaps returns the names of all registered fwstate-map objects,
+  // each with its kind.
   rpc ListMaps(ListMapsRequest) returns (ListMapsResponse);
-  // GetMapStats returns statistics for the single fwtable of a named
-  // fwstate-map.
+  // GetMapStats returns statistics for the tables of a named fwstate-map.
   rpc GetMapStats(GetMapStatsRequest) returns (GetMapStatsResponse);
-  // InsertLayer inserts a new layer into the fwtable chain of a named
+  // InsertLayer inserts a new layer into every table chain of a named
   // fwstate-map.
   rpc InsertLayer(InsertLayerRequest) returns (InsertLayerResponse);
-  // ListEntries reads one batch of entries from a named fwstate-map's
-  // fwtable via cursor. The request carries the full cursor, so a dump
-  // is a plain sequence of calls; a response's index feeds the next
-  // request until has_more is false.
+  // ListEntries reads one batch of entries from a named v4 or v6
+  // fwstate-map's fwtable via cursor.
+  //
+  // The request carries the full cursor, so a dump is a plain sequence of
+  // calls; a response's index feeds the next request until has_more is
+  // false. A nat64 map is refused with FailedPrecondition: its entries
+  // are sessions, not firewall state.
   rpc ListEntries(ListEntriesRequest) returns (ListEntriesResponse);
 }
 
-// Kind identifies the address family of a standalone fwstate-map object.
+// Kind identifies the tables a standalone fwstate-map object holds.
 enum Kind {
   V4 = 0;
   V6 = 1;
+  NAT64 = 2;
 }
 
 enum Direction {
@@ -82,7 +89,7 @@ message FwStateEntry {
 
 message CreateMapRequest {
   string name = 1;
-  // kind selects the address family of the fwtable this map owns.
+  // kind selects the tables this map owns.
   Kind kind = 2;
   uint32 index_size = 3;
   uint32 extra_bucket_count = 4;
@@ -102,9 +109,11 @@ message DeleteMapResponse {}
 
 message ListMapsRequest {}
 
-// maps lists every registered map name; kinds additionally names each
-// map's address family, so a caller can scope a name to a family without
-// a per-map lookup. The two fields describe the same set of maps.
+// ListMapsResponse lists every registered map by name, and names each
+// map's kind beside.
+//
+// A caller scopes a name to a kind without a per-map lookup: the two
+// fields describe the same set of maps.
 message ListMapsResponse {
   repeated string maps = 1;
   map<string, Kind> kinds = 2;
@@ -112,11 +121,20 @@ message ListMapsResponse {
 
 message GetMapStatsRequest { string name = 1; }
 
-message GetMapStatsResponse { MapStats stats = 1; }
+// GetMapStatsResponse carries a map's statistics, those of a nat64 map's
+// two tables as a pair.
+//
+// stats describes its lan table, keyed by the original IPv6 flow, and
+// wan_stats its wan table, keyed by the translated IPv4 one. A map of one
+// address family leaves wan_stats unset.
+message GetMapStatsResponse {
+  MapStats stats = 1;
+  MapStats wan_stats = 2;
+}
 
 message InsertLayerRequest {
   string name = 1;
-  // kind is the address family of the map (redundant with the stored kind
+  // kind is the kind of the map (redundant with the stored kind
   // but kept for request symmetry with CreateMap).
   Kind kind = 2;
   uint32 index_size = 3;

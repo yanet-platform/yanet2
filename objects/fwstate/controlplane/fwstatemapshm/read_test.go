@@ -258,3 +258,98 @@ func Test_Map_StashLayout_SeparatesWorkers(t *testing.T) {
 	_, err = fwMap.StashRecords(2)
 	require.ErrorIs(t, err, fwstatemapshm.ErrInvalidMap)
 }
+
+// Test_Map_TablesStats_ReportsEachTableOfANAT64Map verifies that a nat64 map
+// reports its two tables, each under the address family its keys are of,
+// that an attached layer lands in both and that each table counts the
+// layers parked awaiting their release.
+func Test_Map_TablesStats_ReportsEachTableOfANAT64Map(t *testing.T) {
+	fwMap := newMap(t, newOwner(16*datasize.MB), "sessions", fwstatemapshm.KindNAT64, smallConfig(1))
+
+	// The lan table is keyed by the original IPv6 flow and comes first;
+	// the wan table by the translated IPv4 one.
+	tables := fwMap.TablesStats()
+	require.Len(t, tables, 2)
+	require.Equal(t, "ipv6", tables[0].Family)
+	require.Equal(t, "ipv4", tables[1].Family)
+	for idx, table := range tables {
+		require.Equal(t, uint32(1024), table.IndexSize, "table %d", idx)
+		require.Equal(t, uint32(1), table.LayerCount, "table %d", idx)
+		require.Equal(t, uint32(0), table.StaleLayerCount, "table %d", idx)
+	}
+	require.Greater(t, tables[0].MemoryUsed, tables[1].MemoryUsed, "the lan key is the larger")
+
+	require.NoError(t, fwMap.InsertLayer(2048, 128, 1))
+	tables = fwMap.TablesStats()
+	for idx, table := range tables {
+		require.Equal(t, uint32(2048), table.IndexSize, "table %d", idx)
+		require.Equal(t, uint32(2), table.LayerCount, "table %d", idx)
+		require.Equal(t, uint32(0), table.StaleLayerCount, "table %d", idx)
+	}
+	// Each table counts the layers parked awaiting their release.
+	fwMap.UnlinkStaleLayers(1 << 62)
+	tables = fwMap.TablesStats()
+	for idx, table := range tables {
+		require.Equal(t, uint32(1), table.StaleLayerCount, "table %d", idx)
+		require.Equal(t, uint32(1), table.LayerCount, "table %d", idx)
+	}
+}
+
+// Test_Map_TablesStats_ReportsOneTableOfAFamilyMap verifies that a map of one
+// address family reports its one table under that family.
+func Test_Map_TablesStats_ReportsOneTableOfAFamilyMap(t *testing.T) {
+	for _, tc := range []struct {
+		kind   fwstatemapshm.Kind
+		family string
+	}{
+		{kind: fwstatemapshm.KindV4, family: "ipv4"},
+		{kind: fwstatemapshm.KindV6, family: "ipv6"},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			fwMap := newMap(t, newOwner(16*datasize.MB), "state", tc.kind, smallConfig(1))
+
+			tables := fwMap.TablesStats()
+			require.Len(t, tables, 1)
+			require.Equal(t, tc.family, tables[0].Family)
+			require.Equal(t, uint32(1024), tables[0].IndexSize, "the head of the one table")
+		})
+	}
+}
+
+// Test_Map_Stats_ReportsTheFirstTableOfANAT64MapAlone verifies that the
+// statistics of a nat64 map describe its lan table alone, the layers
+// parked in that table counted, while the stale layer count of the whole
+// map counts the layers parked in both.
+func Test_Map_Stats_ReportsTheFirstTableOfANAT64MapAlone(t *testing.T) {
+	fwMap := newMap(t, newOwner(16*datasize.MB), "sessions", fwstatemapshm.KindNAT64, smallConfig(1))
+	require.NoError(t, fwMap.InsertLayer(1024, 64, 1))
+	// A layer parked in each table.
+	fwMap.UnlinkStaleLayers(1 << 62)
+
+	stats := fwMap.Stats()
+	require.Equal(t, uint32(1024), stats.IndexSize, "the head of the lan table")
+	require.Equal(t, uint32(1), stats.LayerCount, "the live layers of the lan table")
+	require.Equal(t, uint32(1), stats.StaleLayerCount, "the lan table's parked layer alone")
+	require.Equal(t, uint32(2), fwMap.StaleLayerCount(), "every table's parked layers")
+	// The lan key is the larger, so the size tells the two tables apart.
+	require.Greater(
+		t, stats.MemoryUsed, fwMap.TablesStats()[1].MemoryUsed,
+		"the lan table's memory alone",
+	)
+}
+
+// Test_Map_FirewallStateReads_RefuseANAT64Map verifies that the cursor
+// reads and the stash reads of the firewall-state tables refuse a nat64
+// map: its tables hold sessions, which none of them reads.
+func Test_Map_FirewallStateReads_RefuseANAT64Map(t *testing.T) {
+	fwMap := newMap(t, newOwner(16*datasize.MB), "sessions", fwstatemapshm.KindNAT64, smallConfig(1))
+
+	_, _, _, err := fwMap.ReadForward(0, 0, true, 0, 1)
+	require.ErrorIs(t, err, fwstatemapshm.ErrNoFirewallState)
+	_, _, _, err = fwMap.ReadBackward(0, 0, true, 0, 1)
+	require.ErrorIs(t, err, fwstatemapshm.ErrNoFirewallState)
+	_, err = fwMap.StashRecords(0)
+	require.ErrorIs(t, err, fwstatemapshm.ErrNoFirewallState)
+	_, err = fwMap.StashLayout(0)
+	require.ErrorIs(t, err, fwstatemapshm.ErrNoFirewallState)
+}
