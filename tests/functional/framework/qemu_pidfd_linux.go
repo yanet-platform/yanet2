@@ -24,6 +24,7 @@ func checkQEMUProcessSupport() error {
 }
 
 // armPidfdAtLaunch binds process identity at fork rather than reopening a PID.
+// The caller holds the lifecycle lock: the launch then writes the handle.
 func (q *QEMUManager) armPidfdAtLaunch(command *exec.Cmd) {
 	fd := -1
 	q.pidfd = &fd
@@ -33,10 +34,24 @@ func (q *QEMUManager) armPidfdAtLaunch(command *exec.Cmd) {
 	command.SysProcAttr.PidFD = q.pidfd
 }
 
+// startProcess arms the launch handle and starts the command under the
+// lifecycle lock, so no stop or observation reads the handle while the launch
+// writes it.
+func (q *QEMUManager) startProcess(command *exec.Cmd) error {
+	q.pidfdMu.Lock()
+	defer q.pidfdMu.Unlock()
+	q.armPidfdAtLaunch(command)
+	return command.Start()
+}
+
 func (q *QEMUManager) killQEMUProcess() error { return q.signalPidfd(unix.SIGKILL) }
 
+// signalPidfd holds the lifecycle lock until the signal is sent, so a
+// concurrent release cannot close the handle under the signal.
 func (q *QEMUManager) signalPidfd(sig unix.Signal) error {
-	if !q.pidfdCaptured() {
+	q.pidfdMu.Lock()
+	defer q.pidfdMu.Unlock()
+	if !q.holdsPidfd() {
 		return errors.New("no launch pidfd to signal")
 	}
 	return unix.PidfdSendSignal(*q.pidfd, sig, nil, 0)
@@ -51,7 +66,9 @@ func pidfdPollVerdict(count int, revents int16) (bool, error) {
 }
 
 func (q *QEMUManager) pidfdExited() (bool, error) {
-	if !q.pidfdCaptured() {
+	q.pidfdMu.Lock()
+	defer q.pidfdMu.Unlock()
+	if !q.holdsPidfd() {
 		return false, errors.New("no launch pidfd to poll")
 	}
 	fds := []unix.PollFd{{Fd: int32(*q.pidfd), Events: unix.POLLIN}}
@@ -68,8 +85,12 @@ func (q *QEMUManager) pidfdExited() (bool, error) {
 }
 
 // releasePidfd runs after the terminal wait so a pending stop can still signal.
+// The lifecycle lock hands the handle to one closer; a concurrent release
+// finds none and leaves the descriptor alone.
 func (q *QEMUManager) releasePidfd() {
-	if q.pidfdCaptured() {
+	q.pidfdMu.Lock()
+	defer q.pidfdMu.Unlock()
+	if q.holdsPidfd() {
 		_ = unix.Close(*q.pidfd)
 		*q.pidfd = -1
 	}

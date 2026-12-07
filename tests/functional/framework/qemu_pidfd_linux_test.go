@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,6 +80,40 @@ func Test_QEMUManager_Stop_ReapsChildAndReleasesHandle(t *testing.T) {
 	require.NoError(t, manager.Stop())
 	require.Contains(t, manager.processExitMsg, "killed by signal 9")
 	require.False(t, manager.pidfdCaptured(), "Stop must release the launch handle after the terminal wait")
+}
+
+// Test_QEMUManager_PidfdConcurrentStop verifies that concurrent stops share
+// one handle safely: the signal reaches the child, every later stop finds the
+// handle released, and the release is one. The race detector is what checks
+// the ownership of the handle.
+func Test_QEMUManager_PidfdConcurrentStop(t *testing.T) {
+	manager := &QEMUManager{
+		Command: exec.CommandContext(t.Context(), "sleep", "300"),
+		log:     zap.NewNop().Sugar(),
+	}
+	require.NoError(t, manager.startProcess(manager.Command))
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		_, _ = manager.Command.Process.Wait()
+	})
+
+	// The signal goes out before the stops race, so the death of the child
+	// does not depend on which stop wins.
+	require.NoError(t, manager.signalPidfd(unix.SIGKILL))
+
+	var stops sync.WaitGroup
+	for range 8 {
+		stops.Go(func() {
+			_ = manager.signalPidfd(unix.SIGKILL)
+			_, _ = manager.pidfdExited()
+			manager.releasePidfd()
+			_ = manager.pidfdCaptured()
+		})
+	}
+	stops.Wait()
+
+	require.Contains(t, classifyProcessExit(manager.Command, manager.Command.Wait()), "killed by signal 9")
+	require.False(t, manager.pidfdCaptured(), "the handle must release exactly once")
 }
 
 // Test_QEMUManager_PidfdRequiresHandle verifies the fail-closed rule at unit

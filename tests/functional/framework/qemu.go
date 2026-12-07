@@ -82,6 +82,9 @@ type QEMUManager struct {
 	// A nil handle means no launch happened, so every construction path,
 	// including zero-value literals, fails closed.
 	pidfd *int
+	// pidfdMu gives the handle one user at a time: the launch that fills it,
+	// an observation that reads it or the release that closes it.
+	pidfdMu sync.Mutex
 	// TemplateOverlay is an optional path to a qcow2 overlay that already
 	// contains a reusable VM snapshot. When set, Start() copies it instead
 	// of creating a blank overlay, then boots with -loadvm TemplateSnapshotName.
@@ -366,14 +369,11 @@ func (q *QEMUManager) Start() (bool, error) {
 	// can fail without starting a process has succeeded.
 	q.processExit = make(chan struct{})
 	q.processExitMsg = ""
-	// The kernel fixes the process identity at fork and hands its handle to
-	// this launch; no later path may re-derive the identity from the numeric
-	// PID.
-	q.armPidfdAtLaunch(q.Command)
-
-	// Start QEMU process
+	// Start QEMU process. The kernel fixes the process identity at fork and
+	// hands its handle to this launch; no later path may re-derive the
+	// identity from the numeric PID.
 	exitCh := q.processExit
-	if err := q.Command.Start(); err != nil {
+	if err := q.startProcess(q.Command); err != nil {
 		_ = stderr.Close()
 		_ = logWriter.Close()
 		q.processExitMsg = fmt.Sprintf("start failed: %v", err)
@@ -798,9 +798,17 @@ func classifyProcessExit(cmd *exec.Cmd, waitErr error) string {
 	return waitErr.Error()
 }
 
+// holdsPidfd reports whether the launch holds the kernel process handle.
+// The caller holds pidfdMu.
+func (q *QEMUManager) holdsPidfd() bool {
+	return q.pidfd != nil && *q.pidfd >= 0
+}
+
 // pidfdCaptured reports whether the launch holds the kernel process handle.
 func (q *QEMUManager) pidfdCaptured() bool {
-	return q.pidfd != nil && *q.pidfd >= 0
+	q.pidfdMu.Lock()
+	defer q.pidfdMu.Unlock()
+	return q.holdsPidfd()
 }
 
 // exitReason returns the supervisor's classified exit reason once its
