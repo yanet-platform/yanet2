@@ -1,6 +1,6 @@
 #pragma once
 #include "modules/acl/api/unconditional.h"
-#include "modules/acl/dataplane/actions.h"
+#include "modules/acl/dataplane/config.h"
 #include "modules/l3b/dataplane/policy_counter.h"
 
 struct native_policy_arena {
@@ -90,4 +90,29 @@ compile_empty_policy(
 	}
 	*out = (struct empty_policy_program){binding, ACTION_DENY, 1};
 	return true;
+}
+
+// Consume consecutive counts and return a terminal verdict if one follows.
+//
+// Otherwise return -1 and leave the cursor on the next action or at the end.
+static inline int
+l3b_policy_run_stateless(
+	const struct acl_target *target,
+	uint64_t *i,
+	uint64_t *counters,
+	uint64_t bytes
+) {
+	while (*i < target->action_count) {
+		uint64_t action = target->actions[*i];
+		if (action == ACTION_ALLOW || action == ACTION_DENY) {
+			return (int)action;
+		}
+		if (action != ACTION_COUNT) {
+			break;
+		}
+		counters[0]++;
+		counters[1] += bytes;
+		++*i;
+	}
+	return -1;
 }

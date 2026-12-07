@@ -224,15 +224,22 @@ worker_pending_mbuf_ready(struct rte_mbuf *mbuf, uint64_t ref_cnt) {
 	return true;
 }
 
-void
+size_t
 worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe) {
 	// Reclaim consumed pipe slots (producer free phase).
-	data_pipe_item_free(&tx_pipe->pipe, worker_connection_free_cb, NULL);
+	//
+	// A read run that wraps the ring takes a second round trip to free
+	// its tail, since only the slots before the boundary are offered.
+	while (data_pipe_item_free(
+		&tx_pipe->pipe, worker_connection_free_cb, NULL
+	)) {
+	}
 
 	// Release mbufs whose consumer-side NIC tx has completed on every
 	// segment. A single pipe feeds one rx worker and one NIC tx queue,
 	// so completion is FIFO: drain from the head and stop at the first
 	// mbuf still held.
+	size_t released = 0;
 	while (tx_pipe->pending_start < tx_pipe->pending_stop) {
 		uint32_t ofs = tx_pipe->pending_start & tx_pipe->pending_mask;
 		struct worker_pending_mbuf *pending =
@@ -246,7 +253,10 @@ worker_tx_pipe_reclaim(struct worker_tx_pipe *tx_pipe) {
 
 		rte_pktmbuf_free(pending->mbuf);
 		++tx_pipe->pending_start;
+		++released;
 	}
+
+	return released;
 }
 
 struct worker_tx_pipe_drain_ctx {

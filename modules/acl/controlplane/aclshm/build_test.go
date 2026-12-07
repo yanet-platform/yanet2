@@ -395,7 +395,7 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	for _, family := range []string{"ip4", "ip6"} {
 		for _, role := range []string{
 			"device:line", "ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
-			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table", "rules",
+			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
 			"src_port:line", "dst_port:line", "ports_joint:table", "udp_root_joint",
 			"tcp_flags:line", "flags_joint:table", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
 			"tcp_vac_joint", "udp_vac_rules",

@@ -575,7 +575,6 @@ func buildIP4(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 		PlainProto: &config.ClassifierPlain4.IpprotoAttr,
 		PlainMid:   &config.FilterIp4.PlainProtoJoint,
 		Root:       &config.FilterIp4.RootJoint,
-		RuleMap:    &config.FilterIp4.RuleMap,
 		PlainCount: &config.FilterRuleCountIp4,
 	})
 }
@@ -617,7 +616,6 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) (*classify.Stage, er
 		PlainProto: &config.ClassifierPlain6.IpprotoAttr,
 		PlainMid:   &config.FilterIp6.PlainProtoJoint,
 		Root:       &config.FilterIp6.RootJoint,
-		RuleMap:    &config.FilterIp6.RuleMap,
 		PlainCount: &config.FilterRuleCountIp6,
 	})
 }
@@ -634,7 +632,6 @@ type coreTables struct {
 	PlainProto *layout.ClassifyAttrLine
 	PlainMid   *layout.ValueTable
 	Root       *layout.ValueTable
-	RuleMap    *layout.Vline
 	PlainCount *uint64
 }
 
@@ -643,8 +640,8 @@ type coreTables struct {
 //
 // The core joins the devices, the networks and the protocols. The plain
 // rules' whole byte protocols join onto it, the fragment attribute of the
-// plain rules onto that into the plain filter's root, whose rule map is
-// decoded.
+// plain rules onto that into the plain filter's root, which is decoded in
+// place over the plain rules, so a lookup of the root yields the rule.
 func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *classify.Stage, tables coreTables) (*classify.Stage, error) {
 	nets, err := src.Join(dst, tables.Nets, context, tables.Prefix+":nets_joint")
 	if err != nil {
@@ -689,7 +686,7 @@ func buildCore(context *layout.MemoryContext, set *ruleset, device, src, dst *cl
 		return nil, err
 	}
 	*tables.PlainCount = set.Plain.Count
-	if err := root.Decode(set.Plain.Members, tables.RuleMap, context, tables.Prefix+":rules"); err != nil {
+	if err := root.DecodeJoint(set.Plain.Members, tables.Root); err != nil {
 		return nil, err
 	}
 	return core, nil

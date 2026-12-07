@@ -567,7 +567,7 @@ static bool apply_prepared(const struct policy_record *p,const struct empty_poli
 	if(hit>=a->rule_count){l3b_root_guard_release(guard);return false;}
 	const struct acl_target *targets=(const void*)((const uint8_t*)a+a->actions_offset), *t=targets+hit;
 	if(t->counter_id!=hit || t->action_count>ACL_MAX_ACTIONS){l3b_root_guard_release(guard);return false;}
-	uint64_t idx=0;q->verdict=acl_run_stateless(t,&idx,row+1+2*(size_t)hit,q->bytes)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
+	uint64_t idx=0;q->verdict=l3b_policy_run_stateless(t,&idx,row+1+2*(size_t)hit,q->bytes)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
 	l3b_root_guard_release(guard);
 	return true;
 }

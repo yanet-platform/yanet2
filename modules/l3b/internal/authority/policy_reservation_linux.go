@@ -90,11 +90,11 @@ static bool policy_reservation(const struct l3b_instance_view *view,
 			if (!nets) {
 				uint32_t hit=acl_match_l2_rule(&arena->compiled.device,0,&arena->compiled.rules);
 				if(hit>=count) goto done;
-				uint64_t idx=0,scratch[2]={0};*observed=acl_run_stateless(targets+hit,&idx,scratch,0)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
+				uint64_t idx=0,scratch[2]={0};*observed=l3b_policy_run_stateless(targets+hit,&idx,scratch,0)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
 			} else for(size_t i=0;i<query_count;i++) {
 				uint8_t *q=queries+34*i;
 				uint32_t hit=acl_match_addresses(&arena->networks,q[0]==6,q+1,q+17);
-				uint64_t idx=0,scratch[2]={0};q[33]=hit<count && acl_run_stateless(targets+hit,&idx,scratch,0)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
+				uint64_t idx=0,scratch[2]={0};q[33]=hit<count && l3b_policy_run_stateless(targets+hit,&idx,scratch,0)==ACTION_ALLOW?ACTION_ALLOW:ACTION_DENY;
 			}
 		}
 		memcpy(input,bytes,n); p->bytes = n; p->tag = tag;
