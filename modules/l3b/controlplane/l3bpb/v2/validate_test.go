@@ -7,9 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/known/emptypb"
 
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
@@ -374,98 +372,6 @@ func Test_Validate_ModuleConfigBindings_Unique(t *testing.T) {
 	require.NoError(t, config.Validate())
 }
 
-// Test_Validate_PolicyBinding_NativeRuleContent verifies that the native ACL
-// rules inside a policy are validated, not just checked for unknown fields.
-func Test_Validate_PolicyBinding_NativeRuleContent(t *testing.T) {
-	policy := &l3bpb.PolicyBinding{
-		Source:   []byte("source"),
-		Key:      []byte("key"),
-		Revision: []byte("revision"),
-		Policy: &l3bpb.PolicyBinding_Rules{
-			Rules: &l3bpb.NativeRules{
-				Rules: []*aclpb.Rule{
-					{
-						Actions: []*aclpb.Action{
-							{Kind: aclpb.ActionKind(99)},
-						},
-					},
-				},
-			},
-		},
-	}
-	require.ErrorContains(t, policy.Validate(), "kind unknown value")
-}
-
-// Test_Validate_PolicyBinding_SingleVariant verifies that a binding without a
-// policy variant, or with a malformed variant, is refused.
-func Test_Validate_PolicyBinding_SingleVariant(t *testing.T) {
-	unknownDenyAll := &emptypb.Empty{}
-	unknownDenyAll.ProtoReflect().SetUnknown([]byte{0x08, 0x01})
-	cases := []struct {
-		name   string
-		policy *l3bpb.PolicyBinding
-		want   string
-	}{
-		{
-			name: "no variant",
-			policy: &l3bpb.PolicyBinding{
-				Source:   []byte("source"),
-				Key:      []byte("key"),
-				Revision: []byte("revision"),
-			},
-			want: "exactly one of rules or deny_all",
-		},
-		{
-			name: "empty native rules",
-			policy: &l3bpb.PolicyBinding{
-				Source:   []byte("source"),
-				Key:      []byte("key"),
-				Revision: []byte("revision"),
-				Policy: &l3bpb.PolicyBinding_Rules{
-					Rules: &l3bpb.NativeRules{},
-				},
-			},
-			want: "rules must not be empty",
-		},
-		{
-			name: "nil rules wrapper",
-			policy: &l3bpb.PolicyBinding{
-				Source:   []byte("source"),
-				Key:      []byte("key"),
-				Revision: []byte("revision"),
-				Policy:   (*l3bpb.PolicyBinding_Rules)(nil),
-			},
-			want: "rules is required",
-		},
-		{
-			name: "nil deny-all message",
-			policy: &l3bpb.PolicyBinding{
-				Source:   []byte("source"),
-				Key:      []byte("key"),
-				Revision: []byte("revision"),
-				Policy:   &l3bpb.PolicyBinding_DenyAll{},
-			},
-			want: "deny_all is required",
-		},
-		{
-			name: "unknown deny-all fields",
-			policy: &l3bpb.PolicyBinding{
-				Source:   []byte("source"),
-				Key:      []byte("key"),
-				Revision: []byte("revision"),
-				Policy:   &l3bpb.PolicyBinding_DenyAll{DenyAll: unknownDenyAll},
-			},
-			want: "deny_all carries unknown fields",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorContains(t, tc.policy.Validate(), tc.want)
-		})
-	}
-}
-
 // Test_Validate_ListSessions_LimitBound verifies that the record limit is
 // bounded rather than clamped.
 func Test_Validate_ListSessions_LimitBound(t *testing.T) {
@@ -644,10 +550,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	real := &l3bpb.RealRef{
 		Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 1}}, Incarnation: identity,
 	}
-	policy := &l3bpb.PolicyBinding{
-		Source: identity, Key: identity, Revision: identity,
-		Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
-	}
 	type validator interface{ Validate() error }
 	check := func(label, fieldError string, request validator, name *string) {
 		t.Run(label, func(t *testing.T) {
@@ -678,8 +580,7 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	deleteConfig := &l3bpb.DeleteModuleConfigRequest{ExpectedToken: identity}
 	statusVS := &l3bpb.GetVirtualServiceStatusRequest{}
 	statusConfig := &l3bpb.GetModuleConfigStatusRequest{}
-	createService := &l3bpb.CreateServiceRequest{Permit: identity, Policy: policy}
-	updateService := &l3bpb.UpdateServiceRequest{ExpectedToken: identity, Policy: policy}
+	createService := &l3bpb.CreateServiceRequest{Permit: identity}
 	deleteService := &l3bpb.DeleteServiceRequest{ExpectedToken: identity}
 	getService := &l3bpb.GetServiceRequest{}
 	statusService := &l3bpb.GetServiceStatusRequest{}
@@ -700,7 +601,6 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 		{"GetVirtualServiceStatus", statusVS, &statusVS.Name},
 		{"GetModuleConfigStatus", statusConfig, &statusConfig.Name},
 		{"CreateService", createService, &createService.Name},
-		{"UpdateService", updateService, &updateService.Name},
 		{"DeleteService", deleteService, &deleteService.Name},
 		{"GetService", getService, &getService.Name},
 		{"GetServiceStatus", statusService, &statusService.Name},
@@ -1029,7 +929,6 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bpb.GetVirtualServiceStatusRequest{},
 		&l3bpb.GetModuleConfigStatusRequest{},
 		&l3bpb.CreateServiceRequest{},
-		&l3bpb.UpdateServiceRequest{},
 		&l3bpb.DeleteServiceRequest{},
 		&l3bpb.ListServicesRequest{},
 		&l3bpb.GetServiceRequest{},
@@ -1040,7 +939,7 @@ func Test_Validate_RequestsImplementValidator(t *testing.T) {
 		&l3bpb.HeartbeatHealthRequest{},
 		&l3bpb.GetHealthOutcomeRequest{},
 	}
-	require.Len(t, requests, 28)
+	require.Len(t, requests, 27)
 }
 
 // Test_Validate_RealDestination_DestSet verifies that a real outside DestSet is

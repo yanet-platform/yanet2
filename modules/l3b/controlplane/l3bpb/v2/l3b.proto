@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package modules.l3b.controlplane.l3bpb.v2;
 
-import "google/protobuf/empty.proto";
-import "modules/acl/controlplane/aclpb/v1/acl.proto";
 
 option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2;l3bpb";
 
@@ -68,9 +66,6 @@ service L3bService {
 
   // CreateService creates a service under a permit.
   rpc CreateService(CreateServiceRequest) returns (CreateServiceResponse);
-
-  // UpdateService replaces the policy binding of a service.
-  rpc UpdateService(UpdateServiceRequest) returns (UpdateServiceResponse);
 
   // DeleteService removes a service; adoption and reclamation stay separate.
   rpc DeleteService(DeleteServiceRequest) returns (DeleteServiceResponse);
@@ -296,24 +291,6 @@ message ModuleConfig {
   optional string metadata = 19;
 }
 
-// NativeRules wraps the ordered native ACL rules of a policy binding.
-message NativeRules {
-  repeated modules.acl.controlplane.aclpb.v1.Rule rules = 1;
-}
-
-// PolicyBinding is the service policy revision exactly as the source
-// published it.
-message PolicyBinding {
-  bytes source = 1;
-  bytes key = 2;
-  bytes revision = 3;
-
-  oneof policy {
-    NativeRules rules = 4;
-    google.protobuf.Empty deny_all = 5;
-  }
-}
-
 // SetState is one requested administrative state change of a real.
 message SetState {
   RealRef real = 1;
@@ -476,7 +453,6 @@ message VsStatusPage {
   ObjectRef vs = 1;
   bytes accepted_token = 2;
   ObjectRef parent = 3;
-  bytes observed_policy_publication = 4;
   VsRuntime vs_state = 5;
   repeated RealRuntime reals = 6;
   repeated CounterGroup groups = 7;
@@ -697,27 +673,11 @@ message CreateServiceRequest {
   reserved 1 to 16;
   reserved "service";
   string name = 17;
-  PolicyBinding policy = 18;
   bytes permit = 19;
 }
 
 // CreateServiceResponse returns the accepted version.
 message CreateServiceResponse {
-  reserved 1 to 16;
-  AcceptedVersion accepted = 17;
-}
-
-// UpdateServiceRequest replaces the policy binding under its token.
-message UpdateServiceRequest {
-  reserved 1 to 16;
-  reserved "service";
-  string name = 17;
-  PolicyBinding policy = 18;
-  bytes expected_token = 19;
-}
-
-// UpdateServiceResponse returns the accepted version.
-message UpdateServiceResponse {
   reserved 1 to 16;
   AcceptedVersion accepted = 17;
 }
