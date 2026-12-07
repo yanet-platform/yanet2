@@ -16,11 +16,6 @@ struct l3b_session_table_object;
 // Shared-memory object type under which virtual services are registered.
 #define L3B_VIRTUAL_SERVICE_OBJECT_TYPE "l3b_virtual_service"
 
-// Name of the per-link packets counter every service object registers in its
-// link counter registry: one value per worker, describing the relation
-// between the service object and each module configuration linking it.
-#define L3B_LINK_COUNTER_PACKETS "packets"
-
 // Service flag: clamp the TCP MSS option on SYN packets to
 // L3B_FIX_MSS_SIZE, so tunnels over small MTUs do not blackhole flows.
 #define L3B_FLAG_FIX_MSS (1u << 0)
@@ -61,16 +56,6 @@ struct l3b_session_timeouts {
 // scheduler masks then select counter bits.
 #define L3B_SCHEDULER_COUNTER (1u << 0)
 
-// Object-scoped counter names, every one a [packets, bytes] pair on the
-// service object's own per-worker storages.
-#define L3B_COUNTER_INCOMING "incoming"
-#define L3B_COUNTER_FILTER_REJECTED "filter_rejected"
-#define L3B_COUNTER_RING_EMPTY "ring_empty"
-#define L3B_COUNTER_REAL_DISABLED "real_disabled"
-// Generated ICMP echo replies on behalf of the service address.
-#define L3B_COUNTER_ICMP_REPLIED "icmp_replied"
-// Per-real throughput counters, "<name>/<real index>".
-
 enum real_state {
 	real_state_disabled = 0,
 	real_state_enabled = 1,
@@ -91,24 +76,6 @@ struct real_server {
 	struct net_addr destination_addr;
 	// Whether the server is eligible to receive traffic.
 	enum real_state state;
-};
-
-/*
- * Source-side classification criteria of a virtual service.
- *
- * Each array is a relative pointer into object shared memory and is paired
- * with a matching count field. A packet matches when it falls into any of the
- * listed networks and port ranges.
- */
-struct source_filter {
-	uint32_t net6_count;
-	struct net6 *net6s;
-
-	uint32_t net4_count;
-	struct net4 *net4s;
-
-	uint32_t port_range_count;
-	struct filter_port_range *port_ranges;
 };
 
 /*

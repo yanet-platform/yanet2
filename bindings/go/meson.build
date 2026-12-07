@@ -38,7 +38,6 @@ cgo_packages += {
       lib_dscp_dp,
       lib_acl_dp,
       lib_fwstate_dp,
-      lib_l3b_objects,
       lib_forward_dp,
       lib_mirror_dp,
       lib_route_dp,
