@@ -183,7 +183,7 @@ mod tests {
     use super::*;
     use crate::{
         IPPROTO_UDP,
-        checksum::InternetChecksum,
+        csum::InternetChecksum,
         testing::{self, L4Op},
     };
 

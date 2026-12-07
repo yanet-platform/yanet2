@@ -8,7 +8,7 @@ use zerocopy::{
 
 use crate::{
     Adjusted, IPPROTO_TCP, Mode, ParseError, Unadjusted,
-    checksum::InternetChecksum,
+    csum::InternetChecksum,
     mutation::{self, Sealed},
     split_header, split_header_mut,
 };

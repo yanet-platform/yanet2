@@ -10,7 +10,7 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
-use yanet_packet::checksum::InternetChecksum;
+use yanet_packet::csum::InternetChecksum;
 
 use super::*;
 use crate::dp::attach::test_batch;
@@ -737,7 +737,7 @@ fn test_resize_refuses_what_memory_safety_rules_out() {
 fn seal_ipv4(frame: &mut [u8], network: usize) {
     let header = (usize::from(frame[network] & 0xf)) * 4;
     frame[network + 10..network + 12].fill(0);
-    let sum = yanet_packet::checksum::sum(&frame[network..network + header]);
+    let sum = yanet_packet::csum::sum(&frame[network..network + header]);
     frame[network + 10..network + 12].copy_from_slice(&(!sum).to_be_bytes());
 }
 
@@ -846,7 +846,7 @@ fn inconsistency(
     let (ipv4, network_end, protocol) = match frame[network] >> 4 {
         4 => {
             let header = usize::from(frame[network] & 0xf) * 4;
-            if yanet_packet::checksum::sum(&frame[network..network + header]) != 0xffff {
+            if yanet_packet::csum::sum(&frame[network..network + header]) != 0xffff {
                 return Some("ipv4 header checksum");
             }
             (true, network + word(network + 2), frame[network + 9])

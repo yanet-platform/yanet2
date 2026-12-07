@@ -233,7 +233,7 @@ mod tests {
     use super::*;
     use crate::{
         IPPROTO_ICMPV6,
-        checksum::{self, InternetChecksum},
+        csum::{self, InternetChecksum},
         testing,
     };
 
@@ -245,7 +245,7 @@ mod tests {
         buf[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         buf[6..8].copy_from_slice(&7u16.to_be_bytes());
         buf[8..total].copy_from_slice(payload);
-        let sum = !checksum::sum(&buf[..total]);
+        let sum = !csum::sum(&buf[..total]);
         buf[2..4].copy_from_slice(&sum.to_be_bytes());
         (buf, total)
     }
@@ -316,7 +316,7 @@ mod tests {
     fn checksummed_message() -> impl Strategy<Value = Vec<u8>> {
         message().prop_map(|mut buf| {
             buf[2..4].fill(0);
-            let sum = !checksum::sum(&buf);
+            let sum = !csum::sum(&buf);
             buf[2..4].copy_from_slice(&sum.to_be_bytes());
             buf
         })
@@ -452,7 +452,7 @@ mod tests {
                 let mutation = ops.iter().fold(header.mutate(), |mutation, op| apply_v4(mutation, op, &mut model));
                 mutation.finish();
             }
-            prop_assert_eq!(0xffff, checksum::sum(&buf));
+            prop_assert_eq!(0xffff, csum::sum(&buf));
         }
 
         #[test]

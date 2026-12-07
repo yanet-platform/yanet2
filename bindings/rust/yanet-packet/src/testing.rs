@@ -4,7 +4,7 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 
 use proptest::{collection::vec, option, prelude::*, sample::Index};
 
-use crate::{ParseError, checksum::InternetChecksum};
+use crate::{ParseError, csum::InternetChecksum};
 
 /// Run configuration without a failure file in the source tree.
 ///
