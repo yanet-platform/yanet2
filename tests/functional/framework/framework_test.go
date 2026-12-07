@@ -442,6 +442,7 @@ func newLocalStorageFixture(t *testing.T) *localStorageFixture {
 	fixture.copies = map[string]string{
 		shared.BuildDir + "/dataplane/yanet-dataplane":                     local.BuildDir + "/dataplane/yanet-dataplane",
 		shared.BuildDir + "/controlplane/yanet-controlplane":               local.BuildDir + "/controlplane/yanet-controlplane",
+		shared.BuildDir + "/controlplane/libyanet_pdump_bpf.so.1":          local.BuildDir + "/controlplane/libyanet_pdump_bpf.so.1",
 		shared.BuildDir + "/dataplane/libasan.so.8":                        local.BuildDir + "/dataplane/libasan.so.8",
 		shared.DPDKDevbindDir + "/dpdk-devbind.py":                         local.DPDKDevbindDir + "/dpdk-devbind.py",
 		shared.BuildDir + "/modules/route/dataplane/libroute_dp_plugin.so": local.PluginDir + "/libroute_dp.so",
@@ -452,6 +453,7 @@ func newLocalStorageFixture(t *testing.T) *localStorageFixture {
 		require.NoError(t, os.MkdirAll(filepath.Dir(source), 0o755))
 		require.NoError(t, os.WriteFile(source, []byte("build 1 of "+filepath.Base(source)), 0o644))
 	}
+	require.NoError(t, os.Mkdir(shared.BuildDir+"/controlplane/libyanet_pdump_bpf.so.1.p", 0o755))
 	return fixture
 }
 

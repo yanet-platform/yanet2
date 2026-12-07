@@ -9,6 +9,11 @@ import (
 	"github.com/yanet-platform/xnetip"
 )
 
+// hostBuildDir is the host directory mounted at /mnt/build in the guest.
+func hostBuildDir(projectRoot string) string {
+	return filepath.Join(projectRoot, "build")
+}
+
 // findProjectRoot locates the YANET project root directory by traversing up the
 // directory tree from the current working directory and searching for project
 // markers. This function is essential for establishing proper filesystem paths
@@ -35,7 +40,7 @@ import (
 //	if err != nil {
 //	    log.Fatalf("Cannot locate project root: %v", err)
 //	}
-//	buildDir := filepath.Join(projectRoot, "build")
+//	buildDir := hostBuildDir(projectRoot)
 func findProjectRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -45,7 +50,7 @@ func findProjectRoot() (string, error) {
 	// Walk up the directory tree looking for meson.build and build directory
 	for {
 		mesonFile := filepath.Join(dir, "meson.build")
-		buildDir := filepath.Join(dir, "build")
+		buildDir := hostBuildDir(dir)
 
 		// Check if both meson.build and build directory exist
 		if _, err := os.Stat(mesonFile); err == nil {
