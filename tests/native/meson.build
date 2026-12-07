@@ -17,7 +17,7 @@ if yanet_go_binaries and native_layout_enabled
       '-buildvcs=false',
     ] + (b_sanitize.contains('address') ? ['-asan'] : []) + [
       '-o', '@OUTPUT@',
-      meson.project_source_root() / 'bindings/go/dataplane_ut/cmd/dataplane-helper',
+      meson.current_source_dir() / 'cmd/dataplane-helper',
     ],
     env: yanet_go_env,
     build_by_default: true,

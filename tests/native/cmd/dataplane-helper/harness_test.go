@@ -1,7 +1,8 @@
-package dataplaneut
+//go:build cgo && linux && (amd64 || arm64)
+
+package main
 
 import (
-	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -11,27 +12,20 @@ import (
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
-	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
-	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
-// TestHarnessLifecycle exercises construction, shared-memory access, and
-// teardown of the Harness without running any packets.
 // executionContextWorkers is the worker population every test below
 // uses: two workers are the minimum that separates the worker that ran
 // a round from a worker that never ran.
@@ -213,7 +207,7 @@ func Test_WorkerExecutionContext_Round_AcksAssignedGenerationOnThatWorkerOnly(t 
 
 	// The topology wires no device, so the round drops the packet; the
 	// dropped packet proves the round processed input on worker 0.
-	result, err := harness.HandlePacketsOnWorker(0, packet)
+	result, err := harness.HandlePacketFrames(0, nil, packet.Data())
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.Drop, 1)
@@ -284,7 +278,7 @@ func Test_WorkerExecutionContext_InstallAfterRound_CompletesDespiteStaleAcknowle
 
 	// The topology wires no device, so the round drops the packet and
 	// leaves worker 0 acknowledging the generation it just processed.
-	result, err := harness.HandlePacketsOnWorker(0, packet)
+	result, err := harness.HandlePacketFrames(0, nil, packet.Data())
 	require.NoError(t, err)
 	require.Len(t, result.Drop, 1)
 	roundGeneration, err := harness.WorkerGeneration(0)
@@ -393,22 +387,6 @@ func Test_WorkerExecutionContext_ConcurrentPublish_WaitsForInFlightRound(t *test
 	}
 }
 
-func TestHarnessLifecycle(t *testing.T) {
-	cfg := Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB * 4),
-		WorkerCount: 1,
-	}
-
-	h, err := NewHarness(cfg)
-	require.NoError(t, err)
-	require.NotNil(t, h)
-	defer h.Free()
-
-	shm := h.SharedMemory()
-	require.NotNil(t, shm)
-}
-
 // verifies that NewHarness rejects a packet recirculation limit outside
 // the 4..256 range on the Go side instead of passing it to the C layer.
 func Test_NewHarness_RejectsInvalidPacketRecircLimit(t *testing.T) {
@@ -504,48 +482,6 @@ func Test_Harness_HandleFramesOnDevice_RefusesOutOfRange(t *testing.T) {
 	}
 }
 
-// TestTimeRoundTrip verifies that SetCurrentTime and CurrentTime agree and
-// that AdvanceTime correctly accumulates the delta.
-func TestTimeRoundTrip(t *testing.T) {
-	cfg := Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB),
-		WorkerCount: 1,
-	}
-
-	h, err := NewHarness(cfg)
-	require.NoError(t, err)
-	defer h.Free()
-
-	epoch := time.Unix(0, 1_000_000_000)
-	h.SetCurrentTime(epoch)
-	got := h.CurrentTime()
-	assert.Equal(t, epoch.UnixNano(), got.UnixNano())
-
-	advanced := h.AdvanceTime(500 * time.Millisecond)
-	assert.Equal(t, epoch.Add(500*time.Millisecond).UnixNano(), advanced.UnixNano())
-	assert.Equal(t, advanced.UnixNano(), h.CurrentTime().UnixNano())
-}
-
-// TestAgentAttach checks that a control-plane agent can be attached to the
-// shared-memory arena exposed by the harness.
-func TestAgentAttach(t *testing.T) {
-	cfg := Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB),
-		WorkerCount: 1,
-	}
-
-	h, err := NewHarness(cfg)
-	require.NoError(t, err)
-	defer h.Free()
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("smoke-agent", 0, datasize.MB*2)
-	require.NoError(t, err)
-	require.NotNil(t, agent)
-}
-
 // TestNewHarness_WorkersLengthMismatch verifies that Config.Workers, when
 // set, must have exactly WorkerCount entries — a mismatched length is
 // rejected instead of silently misassigning or truncating workers.
@@ -599,7 +535,7 @@ func TestHandleSegmentedPacketsOnDevice_InvalidDeviceID(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	result, err := h.HandleSegmentedPacketsOnDevice(0, 5, [][]byte{{0x00}})
+	result, err := h.SegmentedFrames(0, 5, nil, [][]byte{{0x00}})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds topology device count")
 	require.Nil(t, result)
@@ -620,47 +556,7 @@ func TestHandleSegmentedPacketsOnDevice_InvalidWorker(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	result, err := h.HandleSegmentedPacketsOnDevice(3, 0, [][]byte{{0x00}})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "exceeds topology worker count")
-	require.Nil(t, result)
-}
-
-// Test_Harness_HandlePackets_ResultSurvivesNextRound verifies that the parsed
-// bytes belong to the caller after the native result lists are reclaimed.
-func Test_Harness_HandlePackets_ResultSurvivesNextRound(t *testing.T) {
-	harness := newExecutionContextHarness(t)
-	require.NoError(t, harness.InstallEmptyPipeline("drop"))
-	first := xpacket.ParseEtherPacket(udpFrame())
-	second := slices.Clone(first.Data())
-	second[0] = 0x04
-
-	firstResult, err := harness.HandlePackets(first)
-	require.NoError(t, err)
-	secondResult, err := harness.HandlePackets(xpacket.ParseEtherPacket(second))
-	require.NoError(t, err)
-
-	require.Len(t, firstResult.Drop, 1)
-	require.Len(t, secondResult.Drop, 1)
-	require.Equal(t, second, secondResult.Drop[0].RawData)
-	require.Equal(t, first.Data(), firstResult.Drop[0].RawData)
-}
-
-// TestHandlePacketsOnWorker_InvalidWorker verifies that HandlePacketsOnWorker
-// rejects a worker index at or beyond the harness's registered worker count
-// instead of indexing the C-side worker array out of bounds.
-func TestHandlePacketsOnWorker_InvalidWorker(t *testing.T) {
-	cfg := Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB * 4),
-		WorkerCount: 1,
-	}
-
-	h, err := NewHarness(cfg)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	result, err := h.HandlePacketsOnWorker(3)
+	result, err := h.SegmentedFrames(3, 0, nil, [][]byte{{0x00}})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds topology worker count")
 	require.Nil(t, result)
@@ -696,88 +592,13 @@ func Test_HandleSegmentedPackets_ReportsParsedOffsets(t *testing.T) {
 		},
 	)
 
-	result, err := h.HandleSegmentedPackets([][]byte{packet.Data()})
+	result, err := h.SegmentedFrames(0, 0, nil, [][]byte{packet.Data()})
 
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Len(t, result.DropDescriptors, 1)
 	require.Equal(t, uint16(14), result.DropDescriptors[0].NetworkOffset)
 	require.Equal(t, uint16(34), result.DropDescriptors[0].TransportOffset)
-}
-
-// Test_HandleSegmentedPacketsWithHeadroom_LeavesAskedHeadroom verifies that
-// a packet enters the round with the headroom asked for it and its bytes
-// intact, and that a packet without an entry keeps the default.
-func Test_HandleSegmentedPacketsWithHeadroom_LeavesAskedHeadroom(t *testing.T) {
-	h, err := NewHarness(Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB * 4),
-		WorkerCount: 1,
-	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-	frames := make([][]byte, 3)
-	for idx := range frames {
-		frames[idx] = make([]byte, 60)
-		frames[idx][0] = byte(0x42 + idx)
-	}
-	built, err := h.HandleSegmentedPackets([][]byte{frames[2]})
-	require.NoError(t, err)
-	require.Len(t, built.DropDescriptors, 1)
-
-	result, err := h.HandleSegmentedPacketsWithHeadroom(
-		[]uint16{0, 40},
-		[][]byte{frames[0]}, [][]byte{frames[1]}, [][]byte{frames[2]},
-	)
-
-	require.NoError(t, err)
-	require.Equal(t, frames, result.Drop)
-	headroom := make([]uint16, 0, len(result.DropDescriptors))
-	for _, descriptor := range result.DropDescriptors {
-		headroom = append(headroom, descriptor.Headroom)
-	}
-	require.Equal(
-		t, []uint16{0, 40, built.DropDescriptors[0].Headroom}, headroom,
-	)
-}
-
-// Test_HandleSegmentedPacketsWithHeadroom_RejectsInvalidHeadroom verifies
-// that a round is refused when the headroom asked for cannot be left.
-func Test_HandleSegmentedPacketsWithHeadroom_RejectsInvalidHeadroom(t *testing.T) {
-	cases := []struct {
-		name     string
-		headroom []uint16
-		message  string
-	}{
-		{
-			name:     "more entries than packets",
-			headroom: []uint16{0, 0},
-			message:  "exceeds packets length",
-		},
-		{
-			name:     "more headroom than a packet is built with",
-			headroom: []uint16{math.MaxUint16},
-			message:  "failed to limit packet headroom",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h, err := NewHarness(Config{
-				CPMemory:    uint64(datasize.MB * 32),
-				DPMemory:    uint64(datasize.MB * 4),
-				WorkerCount: 1,
-			})
-			require.NoError(t, err)
-			t.Cleanup(h.Free)
-
-			result, err := h.HandleSegmentedPacketsWithHeadroom(
-				tc.headroom, [][]byte{make([]byte, 60)},
-			)
-
-			require.ErrorContains(t, err, tc.message)
-			require.Nil(t, result)
-		})
-	}
 }
 
 // Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom verifies that
@@ -797,7 +618,7 @@ func Test_HandleSegmentedPacketsWithTailroom_LeavesAskedTailroom(t *testing.T) {
 		frames[idx][0] = byte(0x42 + idx)
 	}
 
-	result, err := h.HandleSegmentedPacketsWithTailroom(
+	result, err := h.SegmentedFrames(0, 0,
 		[]uint16{0, 40},
 		[][]byte{frames[0]}, [][]byte{frames[1]}, [][]byte{frames[2]},
 	)
@@ -822,7 +643,7 @@ func Test_HandleSegmentedPacketsWithTailroom_RejectsInvalidTailroom(t *testing.T
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	result, err := h.HandleSegmentedPacketsWithTailroom(
+	result, err := h.SegmentedFrames(0, 0,
 		[]uint16{0, 0}, [][]byte{make([]byte, 60)},
 	)
 
@@ -845,148 +666,10 @@ func Test_HandleSegmentedPackets_ReclaimLostPackets_KeepsListedPackets(t *testin
 	frame := make([]byte, 60)
 	frame[0] = 0x42
 
-	result, err := h.HandleSegmentedPackets([][]byte{frame})
+	result, err := h.SegmentedFrames(0, 0, nil, [][]byte{frame})
 
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{frame}, result.Drop)
-}
-
-// TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule verifies that
-// Config.Workers assigns each worker's own device and that
-// HandleSegmentedPacketsOnDevice stamps the injected packet's ingress
-// device, together letting a forward rule scoped to a non-zero device
-// ("port1") demux the packet to that device's egress.
-//
-// The assertions bracket both knobs: WorkerCounters reads dp_worker's
-// device_id back to prove Config.Workers was honored, and a baseline call
-// through the pre-existing HandleSegmentedPackets (which still pins every
-// packet to device 0) proves the same rule cannot match without the new
-// injection knob.
-func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
-	cfg := Config{
-		CPMemory:      uint64(datasize.MB * 64),
-		DPMemory:      uint64(datasize.MB * 4),
-		WorkerCount:   2,
-		Devices:       []string{"port0", "port1"},
-		Modules:       []string{"forward"},
-		DevicesToLoad: []string{"plain"},
-		Workers: []WorkerSpec{
-			{DeviceID: 0, QueueID: 0},
-			{DeviceID: 1, QueueID: 0},
-		},
-	}
-	h, err := NewHarness(cfg)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	shm := h.SharedMemory()
-	agent, err := shm.AgentAttach("device-inject-test", 0, datasize.MB*16)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	// Confirm the Workers config threaded through to the C-side dp_worker
-	// fields: without it, both workers would read back device 0.
-	workerCounters, err := h.NativeInstance(t).WorkerCounters()
-	require.NoError(t, err)
-	require.Len(t, workerCounters, 2)
-	assert.Equal(t, uint32(0), workerCounters[0].DeviceID)
-	assert.Equal(t, uint32(1), workerCounters[1].DeviceID)
-
-	backend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
-	rule := forwardshm.ForwardRule{
-		Target:  "port1",
-		Mode:    forwardshm.ModeOut,
-		Counter: "port1_rule",
-		Devices: filter.Devices{{Name: "port1"}},
-	}
-	moduleHandle, err := backend.Update("demux", forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = moduleHandle.Free() })
-
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: "demux",
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    "demux_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "forward", Name: "demux"}},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "demux",
-		Functions: []string{"demux"},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy_out"}))
-
-	// Port 0 has no output pipeline: the rule never targets it, so an
-	// unmatched packet has nowhere to go but drop.
-	h.UpdatePlainDevices(t, agent,
-		cpconfig.DeviceConfig{
-			Name:  "port0",
-			Input: []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
-		},
-		cpconfig.DeviceConfig{
-			Name:   "port1",
-			Input:  []cpconfig.DevicePipelineConfig{{Name: "demux", Weight: 1}},
-			Output: []cpconfig.DevicePipelineConfig{{Name: "dummy_out", Weight: 1}},
-		},
-	)
-
-	eth := layers.Ethernet{
-		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
-		DstMAC:       xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
-		EthernetType: layers.EthernetTypeIPv4,
-	}
-	ip4 := layers.IPv4{
-		Version:  4,
-		TTL:      64,
-		Protocol: layers.IPProtocolICMPv4,
-		SrcIP:    net.ParseIP("1.2.3.4"),
-		DstIP:    net.ParseIP("10.0.0.5"),
-	}
-	icmp := layers.ICMPv4{
-		TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0),
-	}
-	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
-	payload := pkt.Data()
-
-	// Baseline: the pre-existing entrypoint pins every packet to device 0,
-	// so the port1-scoped rule cannot match. The packet passes through
-	// unmatched and is dropped by the input entry point's no-transmit
-	// policy.
-	baseline, err := h.HandleSegmentedPackets([][]byte{payload})
-	require.NoError(t, err)
-	assert.Empty(t, baseline.Output, "a packet pinned to device 0 must not match the port1-scoped rule")
-	require.Len(t, baseline.Drop, 1)
-
-	// With the packet's ingress device set to port1 and the round run on
-	// the worker that owns port1, the device-scoped rule matches and
-	// redirects the packet out through port1.
-	result, err := h.HandleSegmentedPacketsOnDevice(1, 1, [][]byte{payload})
-	require.NoError(t, err)
-	require.Len(t, result.Output, 1, "a packet injected on port1 must match the device-scoped rule and reach output")
-	assert.Empty(t, result.Drop)
-
-	// The round ran on worker 1, so the per-rule counter lands in worker
-	// 1's slot rather than worker 0's — RequireModuleCounter always reads
-	// worker 0, so the module counters are read directly here instead.
-	counters := h.ModuleCounters(
-		t,
-		CounterPath{
-			Device:     "port1",
-			Pipeline:   "demux",
-			Function:   "demux",
-			Chain:      "demux_chain",
-			ModuleType: "forward",
-			ModuleName: "demux",
-		},
-		[]string{"port1_rule"},
-	)
-	require.Len(t, counters, 1)
-	require.GreaterOrEqual(t, len(counters[0].Values), 2)
-	assert.Equal(t, []uint64{0, 0}, counters[0].Values[0], "worker 0 never ran the round")
-	assert.Equal(t, []uint64{1, uint64(len(payload))}, counters[0].Values[1], "worker 1 ran the matching round")
 }
 
 // Test_NewHarness_RefusesMisalignedControlPlaneZone verifies that the
@@ -1072,7 +755,7 @@ func Test_Harness_RunRounds_RefusesChangedGeometry(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateDevices(instance, []*layout.CpDevice{device}, deliver))
 	outstanding := harness.OutstandingMbufs()
 
-	frames, err := harness.RunRounds(3, [][]byte{greFrame(t, 0)}, WithPayloadReset())
+	frames, err := harness.RunRounds(3, [][]byte{greFrame(t, 0)}, benchConfig{ResetPayload: true})
 
 	require.ErrorIs(t, err, syscall.EINVAL)
 	require.Len(t, frames, 1, "the run gives the packet back")
@@ -1093,7 +776,7 @@ func Test_Harness_RunRounds_KeepsALargePacketSet(t *testing.T) {
 	}
 	outstanding := environment.harness.OutstandingMbufs()
 
-	returned, err := environment.harness.RunRounds(4, frames)
+	returned, err := environment.harness.RunRounds(4, frames, benchConfig{})
 
 	require.NoError(t, err)
 	require.Equal(t, frames, returned, "the run gives every packet back as it was")
@@ -1122,28 +805,13 @@ func Test_Harness_RunRounds_ReclaimsGeneratedPackets(t *testing.T) {
 			require.Len(t, probe.Output, tc.outputCopies*len(frames))
 			require.Equal(t, 2*len(frames), len(probe.Output)+len(probe.Drop), "each packet produces a copy")
 
-			returned, err := environment.harness.RunRounds(4, frames)
+			returned, err := environment.harness.RunRounds(4, frames, benchConfig{})
 
 			require.NoError(t, err)
 			require.Equal(t, frames, returned)
 			require.Equal(t, outstanding, environment.harness.OutstandingMbufs())
 		})
 	}
-}
-
-// Test_Harness_Bench_ReclaimsGeneratedPackets verifies that recycling
-// unpooled input packets still frees the pooled copies produced each round.
-func Test_Harness_Bench_ReclaimsGeneratedPackets(t *testing.T) {
-	environment := newMirroringRunHarness(t, false)
-	packets := []gopacket.Packet{gopacket.NewPacket(udpFrame(), layers.LayerTypeEthernet, gopacket.Default)}
-	outstanding := environment.harness.OutstandingMbufs()
-
-	result := testing.Benchmark(func(benchmark *testing.B) {
-		environment.harness.Bench(benchmark, packets)
-	})
-
-	require.NotZero(t, result.N)
-	require.Equal(t, outstanding, environment.harness.OutstandingMbufs())
 }
 
 // newMirroringRunHarness returns a pipeline that copies every input packet

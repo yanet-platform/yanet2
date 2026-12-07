@@ -1,4 +1,6 @@
-package dataplane
+//go:build cgo && linux && (amd64 || arm64)
+
+package main
 
 import (
 	"bytes"
@@ -50,10 +52,8 @@ func TestPacket(t *testing.T) {
 	gopacketData := gopacket.Data()
 	pinner.Pin(&gopacketData[0])
 
-	data := PacketData{
-		Payload: gopacketData,
-	}
-	packet, err := NewPacketFromData(data)
+	data := gopacketData
+	packet, err := newPacket(data)
 	require.NoError(t, err, "failed to create new packet from data")
 
 	packetData := packet.Data()
@@ -99,9 +99,7 @@ func genPackets(t *testing.T, pinner *runtime.Pinner, count uint64) []*Packet {
 		data := xpacket.LayersToPacket(t, eth, ip, tcp, payload).Data()
 		pinner.Pin(&data[0])
 
-		packet, err := NewPacketFromData(PacketData{
-			Payload: data,
-		})
+		packet, err := newPacket(data)
 
 		require.NoError(t, err)
 
@@ -129,20 +127,6 @@ func TestPacketList(t *testing.T) {
 		assert.Equal(t, packet, packets[idx])
 		packet = packet.Next()
 	}
-}
-
-func TestPacketFront(t *testing.T) {
-	pinner := runtime.Pinner{}
-	defer pinner.Unpin()
-
-	packets := genPackets(t, &pinner, 2)
-
-	packetList := NewPacketList(&pinner, packets)
-
-	pf := NewPacketFront(&pinner, packetList, nil, nil)
-	defer pf.Free()
-
-	assert.Equal(t, pf.InputList(), packetList)
 }
 
 // ipProtoTCP is the IP protocol number the transport header records for a
@@ -226,7 +210,7 @@ func newFragmentPacket(t *testing.T, pinner *runtime.Pinner, frame []byte) *Pack
 
 	pinner.Pin(&frame[0])
 
-	packet, err := NewPacketFromData(PacketData{Payload: frame})
+	packet, err := newPacket(frame)
 	require.NoError(t, err, "the raw fragment frame must parse")
 	pinner.Pin(packet)
 	t.Cleanup(packet.Free)
@@ -375,7 +359,7 @@ func TestPacket_IPv6ExtChainAdvanceOverflowRejected(t *testing.T) {
 	defer pinner.Unpin()
 	pinner.Pin(&frame[0])
 
-	_, err := NewPacketFromData(PacketData{Payload: frame})
+	_, err := newPacket(frame)
 	require.Error(t, err,
 		"an extension chain advancing past 65535 bytes must be rejected")
 }
@@ -407,7 +391,7 @@ func TestPacket_IPv6ExtAdvancePastDeclaredPayloadRejected(t *testing.T) {
 	defer pinner.Unpin()
 	pinner.Pin(&frame[0])
 
-	_, err := NewPacketFromData(PacketData{Payload: frame})
+	_, err := newPacket(frame)
 	require.Error(t, err,
 		"an advance past the declared payload length must be rejected")
 }
@@ -422,7 +406,7 @@ func TestPacket_IPv6ShortExtChainAccepted(t *testing.T) {
 	defer pinner.Unpin()
 	pinner.Pin(&frame[0])
 
-	packet, err := NewPacketFromData(PacketData{Payload: frame})
+	packet, err := newPacket(frame)
 	require.NoError(t, err, "a short valid extension chain must parse")
 	t.Cleanup(packet.Free)
 

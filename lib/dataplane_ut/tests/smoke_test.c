@@ -250,6 +250,59 @@ run_frame_packet_test(struct dataplane_ut *ut) {
 	return TEST_SUCCESS;
 }
 
+// A headroom limit moves only the selected frames and preserves their bytes.
+static int
+run_limit_headroom_test(struct dataplane_ut *ut) {
+	struct dataplane_ut_round_result result;
+	packet_list_init(&result.output);
+	packet_list_init(&result.drop);
+	struct packet *packets[3];
+	for (size_t idx = 0; idx < 3; ++idx) {
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_frame_packet(
+				ut, frame, sizeof(frame), &packets[idx]
+			),
+			"build frame"
+		);
+		packet_list_add(&result.output, packets[idx]);
+	}
+	uint16_t original = dataplane_ut_headroom(packets[2]);
+	uint16_t limits[] = {0, 40, UINT16_MAX};
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_limit_headroom(&result.output, limits, 3),
+		-EINVAL,
+		"unavailable headroom"
+	);
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_headroom(packets[0]), original, "partial change"
+	);
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_limit_headroom(&result.output, limits, 2),
+		"limit two of three frames"
+	);
+	limits[2] = original;
+	for (size_t idx = 0; idx < 3; ++idx) {
+		uint8_t copied[sizeof(frame)];
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_headroom(packets[idx]),
+			limits[idx],
+			"headroom"
+		);
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_packet_copy(
+				packets[idx], copied, sizeof(copied)
+			),
+			sizeof(frame),
+			"length"
+		);
+		TEST_ASSERT_EQUAL(
+			memcmp(copied, frame, sizeof(frame)), 0, "frame bytes"
+		);
+	}
+	dataplane_ut_round_result_free(&result);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -282,6 +335,7 @@ main(void) {
 	TEST_ASSERT_SUCCESS(
 		run_frame_packet_test(ut), "frame packet test failed"
 	);
+	TEST_ASSERT_SUCCESS(run_limit_headroom_test(ut), "headroom limits");
 	TEST_ASSERT_SUCCESS(
 		run_batch_registration_test(ut), "batch registration failed"
 	);

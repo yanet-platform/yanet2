@@ -10,6 +10,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Test_WireInput_InvalidTopologyPreservesGeneration verifies that a reserved
@@ -66,4 +68,49 @@ func Test_RetainConfig_SubtestReplacement(t *testing.T) {
 		dataplane.RetainConfig(func() error { return cpconfig.FreeBlackhole(current) })
 	})
 	require.True(t, released)
+}
+
+// Test_Dataplane_UpdatePlainDevices_PublishesDevices verifies that the plain
+// devices the harness builds for an attached agent are published to its
+// workers with their pipelines, returned in the order given.
+func Test_Dataplane_UpdatePlainDevices_PublishesDevices(t *testing.T) {
+	harness, owner := newDataplane(t)
+	instance := harness.Instance()
+	err := cpconfig.UpdatePipelines(
+		instance,
+		[]cpconfig.PipelineConfig{{Name: "in"}, {Name: "out"}},
+		cpconfig.WithDelivery(harness.Deliver),
+	)
+	require.NoError(t, err)
+
+	devices := harness.UpdatePlainDevices(t, owner,
+		cpconfig.DeviceConfig{
+			Name:   "port0",
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 2}},
+			Output: []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}},
+		},
+		cpconfig.DeviceConfig{Name: "virt", Input: []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 1}}},
+	)
+
+	require.Len(t, devices, 2)
+	require.Equal(t, "port0", shm.String(devices[0].Name[:]))
+	require.Equal(t, "virt", shm.String(devices[1].Name[:]))
+	pinned, err := instance.Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	require.Equal(t, []zone.Device{
+		{
+			Type:   "plain",
+			Name:   "port0",
+			Input:  []zone.DevicePipeline{{Name: "in", Weight: 2}},
+			Output: []zone.DevicePipeline{{Name: "out", Weight: 1}},
+		},
+		{
+			Type:   "plain",
+			Name:   "virt",
+			Index:  1,
+			Input:  []zone.DevicePipeline{{Name: "in", Weight: 1}},
+			Output: []zone.DevicePipeline{},
+		},
+	}, pinned.Devices())
 }

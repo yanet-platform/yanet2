@@ -34,6 +34,24 @@ import (
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
+// Test_Dataplane_HandlePackets_ResultSurvivesNextRound verifies that frames
+// decoded from a reply remain owned by the caller when the mailbox is reused.
+func Test_Dataplane_HandlePackets_ResultSurvivesNextRound(t *testing.T) {
+	dataplane, _ := newDataplane(t)
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "drop"}))
+	first := udpFrame(t)
+	second := bytes.Clone(first)
+	second[0] = 0x04
+	firstResult, err := dataplane.HandlePackets(xpacket.ParseEtherPacket(first))
+	require.NoError(t, err)
+	secondResult, err := dataplane.HandlePackets(xpacket.ParseEtherPacket(second))
+	require.NoError(t, err)
+	require.Len(t, firstResult.Drop, 1)
+	require.Len(t, secondResult.Drop, 1)
+	require.Equal(t, second, secondResult.Drop[0].RawData)
+	require.Equal(t, first, firstResult.Drop[0].RawData)
+}
+
 // threeRounds exercises the first round and two handoffs without calibration.
 func threeRounds(t *testing.T) {
 	t.Helper()
