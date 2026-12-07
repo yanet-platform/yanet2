@@ -167,17 +167,24 @@ dataplane_ut_run_stage(
 		packet->flags |= stage->packet_flags;
 		packet_front_input(front, packet);
 	}
-	worker_run_entry(worker, context, entry, &context->packet_front);
-	worker_pipeline_round_process_ready(
+	bool tx_buckets_filled = worker_run_entry(
+		worker, context, entry, &context->packet_front
+	);
+	tx_buckets_filled |= worker_pipeline_round_process_ready(
 		worker, context, &context->packet_front
 	);
 	packet_list_concat(&result->output, &context->packet_front.output);
 	packet_list_concat(&result->drop, &context->packet_front.drop);
 	packet_front_init(&context->packet_front);
-	for (uint32_t idx = 0; idx < context->tx_bucket_count; ++idx) {
-		packet_list_concat(
-			&result->output, context->abs_tx_buckets + idx
-		);
+	// The write stage is absent here, so its bucket walk is mirrored:
+	// only a round whose terminals landed a packet has anything in the
+	// buckets.
+	if (tx_buckets_filled) {
+		for (uint32_t idx = 0; idx < context->tx_bucket_count; ++idx) {
+			packet_list_concat(
+				&result->output, context->abs_tx_buckets + idx
+			);
+		}
 	}
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 	return 0;
