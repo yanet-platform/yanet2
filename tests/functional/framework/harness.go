@@ -749,8 +749,7 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 		_, _ = io.WriteString(hash, value)
 		_, _ = io.WriteString(hash, "\x00")
 	}
-	// The default size adds nothing, so default fingerprints stay as they
-	// were before the size became configurable.
+	// The default VM size adds no bytes to the baseline fingerprint.
 	if sizeFingerprint := vmSize.fingerprint(); sizeFingerprint != "" {
 		_, _ = io.WriteString(hash, "vmSize\x00"+sizeFingerprint+"\x00")
 	}

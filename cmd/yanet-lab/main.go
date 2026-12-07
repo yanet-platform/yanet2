@@ -654,7 +654,7 @@ func collectDoctorReport(config doctorConfig) doctorReport {
 			relative = path
 		}
 		name := "artifact:" + filepath.ToSlash(relative)
-		if err := readableExecutableFile(path); err != nil {
+		if err := validateGuestArtifact(path); err != nil {
 			checks = append(checks, doctorCheck{
 				Name:   name,
 				Status: doctorStatusFailed,
@@ -725,7 +725,7 @@ func validateQEMUImage(path string) error {
 	return nil
 }
 
-func readableExecutableFile(path string) error {
+func validateGuestArtifact(path string) error {
 	if err := readableRegularFile(path); err != nil {
 		return err
 	}
@@ -733,12 +733,13 @@ func readableExecutableFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("cannot inspect file: %w", err)
 	}
-	if info.Mode().Perm()&0o111 == 0 {
+	library := strings.Contains(filepath.Base(path), ".so.")
+	if !library && info.Mode().Perm()&0o111 == 0 {
 		return errors.New("file is not executable")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("cannot inspect executable: %w", err)
+		return fmt.Errorf("cannot inspect artifact: %w", err)
 	}
 	defer file.Close()
 	if filepath.Ext(path) == ".py" {
@@ -757,16 +758,19 @@ func readableExecutableFile(path string) error {
 	}
 	binary, err := elf.NewFile(file)
 	if err != nil {
-		return fmt.Errorf("file is not an ELF executable: %w", err)
+		return fmt.Errorf("file is not ELF: %w", err)
 	}
 	if binary.Class != elf.ELFCLASS64 {
-		return errors.New("file is not a 64-bit ELF executable")
+		return errors.New("file is not a 64-bit ELF binary")
 	}
 	if binary.Machine != elf.EM_X86_64 {
-		return errors.New("file is not an x86_64 ELF executable")
+		return errors.New("file is not an x86_64 ELF binary")
 	}
 	if binary.Data != elf.ELFDATA2LSB {
-		return errors.New("file is not a little-endian ELF executable")
+		return errors.New("file is not a little-endian ELF binary")
+	}
+	if library && binary.Type != elf.ET_DYN {
+		return errors.New("file is not an ELF shared object")
 	}
 	if binary.Type != elf.ET_EXEC && binary.Type != elf.ET_DYN {
 		return errors.New("file is not a runnable ELF executable")

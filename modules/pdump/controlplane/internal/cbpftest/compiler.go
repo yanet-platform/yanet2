@@ -11,9 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Preload loads the compiler from build/ at the root of the Go module
-// holding the working directory, so the compiler's lookup by soname finds
-// it already loaded.
+// Preload makes lookups by soname use the checkout's compiler.
 func Preload(t testing.TB) {
 	t.Helper()
 	dir, err := os.Getwd()

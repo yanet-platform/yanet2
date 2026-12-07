@@ -193,13 +193,8 @@ func Test_InvalidateFingerprint_MakesCachedBaselineInvalid(t *testing.T) {
 	require.NoError(t, invalidateFingerprint(baselineTemplate))
 }
 
-// Test_BaselineFingerprint_IncludesVMSize verifies that a non-default VM
-// size changes the baseline fingerprint.
-//
-// The lab must never reuse a cached baseline snapshot taken on a machine of
-// a different shape; a caller that never set a VM size override must still
-// see the same fingerprint it saw before the override existed, checked
-// against a hash computed with no VM size input at all.
+// Test_BaselineFingerprint_IncludesVMSize verifies that, for the same
+// baseline inputs, only a non-default VM size changes the fingerprint.
 func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
 	root := t.TempDir()
 	image := filepath.Join(root, "image.qcow2")
@@ -229,13 +224,7 @@ func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
 	require.NotEqual(t, legacyFingerprint, fingerprint(VMSize{CPUs: 8, Memory: "16G"}))
 }
 
-// legacyBaselineFingerprint reproduces baselineFingerprint's hash with no
-// VM size input at all, exactly as it was before the size became
-// configurable.
-//
-// Test_BaselineFingerprint_IncludesVMSize pins the default size to this,
-// since a diverging hash would silently invalidate every cache key a
-// caller relied on before the override existed.
+// legacyBaselineFingerprint hashes the baseline inputs without a VM size.
 func legacyBaselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route string, extraFiles []string, skipCommonConfig bool) (string, error) {
 	hash := sha256.New()
 	for _, value := range []string{"dataplane", dataplane, "controlplane", controlplane, "forward", forward, "route", route, "skipCommonConfig", strconv.FormatBool(skipCommonConfig)} {

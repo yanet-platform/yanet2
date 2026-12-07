@@ -291,6 +291,7 @@ func TestCollectDoctorReportChecksRequiredToolsSeparately(t *testing.T) {
 	require.Equal(t, doctorStatusFailed, doctorCheckStatus(report, "tool:qemu-system-x86_64"))
 	require.Equal(t, doctorStatusOK, doctorCheckStatus(report, "tool:qemu-img"))
 	require.Equal(t, doctorStatusOK, doctorCheckStatus(report, "qemu-image"))
+	require.Equal(t, doctorStatusOK, doctorCheckStatus(report, "artifact:build/controlplane/libyanet_pdump_bpf.so.1"))
 	kvm := doctorCheckFor(report, "kvm")
 	require.Equal(t, doctorStatusWarning, kvm.Status)
 	require.Contains(t, kvm.Reason, "TCG fallback")
@@ -300,6 +301,8 @@ func TestCollectDoctorReportReportsImageAndArtifactFailures(t *testing.T) {
 	root := prepareDoctorFiles(t)
 	image := filepath.Join(root, "yanet-test.qcow2")
 	require.NoError(t, os.Chmod(image, 0o000))
+	compiler := filepath.Join(root, "build", "controlplane", "libyanet_pdump_bpf.so.1")
+	require.NoError(t, os.Remove(compiler))
 	operatorArtifact := filepath.Join(root, "build", "operators", "route", "yanet-route-operator")
 	operatorCLI := filepath.Join(root, "target", "release", "yanet-cli-ready")
 	emptyArtifact := filepath.Join(root, "target", "release", "yanet-cli")
@@ -320,12 +323,13 @@ func TestCollectDoctorReportReportsImageAndArtifactFailures(t *testing.T) {
 	imageCheck := doctorCheckFor(report, "qemu-image")
 	require.Equal(t, doctorStatusFailed, imageCheck.Status)
 	require.Contains(t, imageCheck.Reason, image)
+	require.Equal(t, doctorStatusFailed, doctorCheckStatus(report, "artifact:build/controlplane/libyanet_pdump_bpf.so.1"))
 	operatorCheck := doctorCheckFor(report, "artifact:build/operators/route/yanet-route-operator")
 	require.Equal(t, doctorStatusFailed, operatorCheck.Status)
 	require.Contains(t, operatorCheck.Reason, "candidate source: build/operators/")
 	cliCheck := doctorCheckFor(report, "artifact:target/release/yanet-cli-ready")
 	require.Equal(t, doctorStatusFailed, cliCheck.Status)
-	require.Contains(t, cliCheck.Reason, "file is not an ELF executable")
+	require.Contains(t, cliCheck.Reason, "file is not ELF")
 	emptyCheck := doctorCheckFor(report, "artifact:target/release/yanet-cli")
 	require.Equal(t, doctorStatusFailed, emptyCheck.Status)
 	require.Contains(t, emptyCheck.Reason, "file is empty")
@@ -345,30 +349,34 @@ func TestValidateQEMUImageIncludesCommandDiagnostics(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid image metadata")
 }
 
-func TestReadableExecutableFileRequiresGuestArchitecture(t *testing.T) {
+func TestValidateGuestArtifactRequiresGuestArchitecture(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "artifact")
 	header := validELFHeader()
 	header[4] = byte(elf.ELFCLASS32)
 	require.NoError(t, os.WriteFile(path, header, 0o755))
-	err := readableExecutableFile(path)
+	err := validateGuestArtifact(path)
 	require.ErrorContains(t, err, "64-bit")
 
 	header = validELFHeader()
 	binary.LittleEndian.PutUint16(header[18:], uint16(elf.EM_AARCH64))
 	require.NoError(t, os.WriteFile(path, header, 0o755))
-	err = readableExecutableFile(path)
+	err = validateGuestArtifact(path)
 	require.ErrorContains(t, err, "x86_64")
 
 	header = validELFHeader()
 	binary.LittleEndian.PutUint16(header[16:], uint16(elf.ET_REL))
 	require.NoError(t, os.WriteFile(path, header, 0o755))
-	err = readableExecutableFile(path)
+	err = validateGuestArtifact(path)
 	require.ErrorContains(t, err, "runnable")
 
 	header = validELFHeader()
 	binary.LittleEndian.PutUint16(header[16:], uint16(elf.ET_DYN))
 	require.NoError(t, os.WriteFile(path, header, 0o755))
-	require.NoError(t, readableExecutableFile(path))
+	require.NoError(t, validateGuestArtifact(path))
+
+	libraryPath := filepath.Join(t.TempDir(), "libexample.so.1")
+	require.NoError(t, os.WriteFile(libraryPath, validELFHeader(), 0o644))
+	require.ErrorContains(t, validateGuestArtifact(libraryPath), "shared object")
 
 	header = validELFHeader()
 	header[5] = byte(elf.ELFDATA2MSB)
@@ -376,12 +384,12 @@ func TestReadableExecutableFileRequiresGuestArchitecture(t *testing.T) {
 	binary.BigEndian.PutUint16(header[18:], uint16(elf.EM_X86_64))
 	binary.BigEndian.PutUint32(header[20:], uint32(elf.EV_CURRENT))
 	require.NoError(t, os.WriteFile(path, header, 0o755))
-	err = readableExecutableFile(path)
+	err = validateGuestArtifact(path)
 	require.ErrorContains(t, err, "little-endian")
 
 	scriptPath := filepath.Join(t.TempDir(), "dpdk-devbind.py")
 	require.NoError(t, os.WriteFile(scriptPath, []byte("#!\n"), 0o755))
-	err = readableExecutableFile(scriptPath)
+	err = validateGuestArtifact(scriptPath)
 	require.ErrorContains(t, err, "no interpreter")
 }
 
@@ -420,10 +428,14 @@ func prepareDoctorFiles(t *testing.T) string {
 	for _, path := range lab.RequiredArtifacts(root) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		contents := validELFHeader()
+		mode := os.FileMode(0o755)
 		if strings.HasSuffix(path, ".py") {
 			contents = []byte("#!/u")
+		} else if strings.Contains(filepath.Base(path), ".so.") {
+			binary.LittleEndian.PutUint16(contents[16:], uint16(elf.ET_DYN))
+			mode = 0o644
 		}
-		require.NoError(t, os.WriteFile(path, contents, 0o755))
+		require.NoError(t, os.WriteFile(path, contents, mode))
 	}
 	return root
 }
