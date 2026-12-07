@@ -45,6 +45,19 @@ fill_packet(
 void
 free_packet(struct packet *packet);
 
+// A slot includes the native descriptor, room and sanitizer redzones.
+struct mapped_packet_slot {
+	size_t size;
+	uint16_t frame_offset;
+	uint16_t room;
+};
+
+struct mapped_packet_slot
+mapped_packet_slot(uint16_t length);
+
+struct packet *
+init_mapped_packet(uint8_t *frame, uint16_t length);
+
 struct packet_info {
 	const uint8_t *data;
 	uint16_t size;

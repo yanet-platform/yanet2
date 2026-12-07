@@ -6,20 +6,99 @@ import (
 	"cmp"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/gopacket/gopacket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
+
+// Test_Dataplane_BenchRewriting_RefreshesMarks verifies that the helper sees
+// a block become unaddressable on the round following its callback's free.
+func Test_Dataplane_BenchRewriting_RefreshesMarks(t *testing.T) {
+	threeRounds(t)
+	for _, mapping := range []string{"original", "alias"} {
+		t.Run(mapping, func(t *testing.T) {
+			config := nativetest.Config{CPMemory: 8 << 20}
+			var dataplane *nativetest.Dataplane
+			if mapping == "alias" {
+				dataplane, _ = allocatorDataplaneWithLimit(t, config, 1<<20)
+			} else {
+				dataplane = nativetest.NewDataplane(t, config)
+			}
+			context := &dataplane.Instance().Cp.MemoryContext
+			packets := []gopacket.Packet{xpacket.ParseEtherPacket(udpFrame(t))}
+			result := testing.Benchmark(func(b *testing.B) {
+				block := shmalloc.ContextAlloc(context, 64)
+				require.NotNil(b, block)
+				offset := dataplane.Offset(b, unsafe.Add(block, 16))
+				defer func() {
+					if block != nil {
+						shmalloc.ContextFree(context, block, 64)
+					}
+				}()
+				dataplane.BenchRewriting(b, packets, func(round int, _ [][]byte) {
+					if round > 0 {
+						poisoned, err := dataplane.HelperUnaddressable(offset)
+						require.NoError(b, err)
+						require.Equal(b, block == nil, poisoned)
+					}
+					if round == 1 {
+						shmalloc.ContextFree(context, block, 64)
+						block = nil
+					}
+				}, nativetest.BenchConfig{})
+			})
+			require.Equal(t, 3, result.N)
+		})
+	}
+}
+
+// Test_Dataplane_BenchRewriting_GuardsOddSeed verifies that the callback can
+// access the last seed byte but neither neighboring byte in the mapped room.
+func Test_Dataplane_BenchRewriting_GuardsOddSeed(t *testing.T) {
+	threeRounds(t)
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	seed := append(udpFrame(t), 0x11)
+	require.Equal(t, 1, len(seed)%2)
+	result := testing.Benchmark(func(b *testing.B) {
+		dataplane.BenchRewriting(b, []gopacket.Packet{xpacket.ParseEtherPacket(seed)}, func(_ int, frames [][]byte) {
+			frame := frames[0]
+			start := unsafe.Pointer(unsafe.SliceData(frame))
+			require.True(b, nativetest.Unaddressable(unsafe.Add(start, -1)))
+			require.False(b, nativetest.Unaddressable(start))
+			require.False(b, nativetest.Unaddressable(unsafe.Add(start, len(frame)-1)))
+			require.True(b, nativetest.Unaddressable(unsafe.Add(start, len(frame))))
+		}, nativetest.BenchConfig{})
+	})
+	require.Equal(t, 3, result.N)
+}
+
+// Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation verifies that
+// an empty tailroom list removes even the alignment padding after the head.
+func Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation(t *testing.T) {
+	dataplane, _ := newDataplane(t)
+	frame := udpFrame(t)
+	segments := [][]byte{frame[:42], frame[42:]}
+	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, plain.InputSlack, 1)
+	require.Positive(t, plain.InputSlack[0])
+	exact, err := dataplane.SegmentedRoundWithTailroom(0, 0, nil, segments)
+	require.NoError(t, err)
+	require.Equal(t, []uint16{0}, exact.InputSlack)
+}
 
 // Test_Dataplane_Round_SanitizerReportFailsTest verifies that a sanitizer
 // report of the helper halts it, whatever the inherited options say, and
@@ -64,6 +143,9 @@ func Test_Dataplane_Round_SanitizerReportFailsTest(t *testing.T) {
 // forms report a sanitizer failure on retired control-plane memory.
 //
 // An undelivered publication retires the generation the workers still run.
+// The newer generation can reuse the freed blocks, so the worker either
+// touches a poisoned byte or follows a rewritten pointer first: the report
+// is a use-after-poison or a SEGV, and any other failure is a defect.
 func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -90,10 +172,18 @@ func Test_Dataplane_Round_ReadOfFreedBlockFailsTest(t *testing.T) {
 				}
 			})
 
-			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
+			requireSanitizerReport(t, roundErr, retiredGenerationReports...)
 			require.True(t, test.Failed())
 		})
 	}
+}
+
+// retiredGenerationReports are the reports of a worker reading retired
+// control-plane memory: a poisoned byte it touched, or the address of a
+// rewritten pointer it followed first.
+var retiredGenerationReports = []string{
+	"ERROR: AddressSanitizer: use-after-poison",
+	"ERROR: AddressSanitizer: SEGV",
 }
 
 // Test_NewDataplane_PoisonsTailsOfZoneBlocks verifies that a block this
@@ -109,6 +199,35 @@ func Test_NewDataplane_PoisonsTailsOfZoneBlocks(t *testing.T) {
 	require.False(t, nativetest.Unaddressable(block), "the block's first byte")
 	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)), "the block's last byte")
 	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)), "the tail past the request")
+}
+
+// Test_Dataplane_AllocatorMappingPreservesShadow verifies that helper marks
+// follow allocation tails and frees in the second mapping, not stale shadow.
+func Test_Dataplane_AllocatorMappingPreservesShadow(t *testing.T) {
+	dataplane, owner := allocatorDataplane(t, nativetest.Config{})
+	header := unsafe.Pointer(owner.Agent)
+	headerSize := unsafe.Sizeof(*owner.Agent)
+	require.False(t, nativetest.Unaddressable(unsafe.Add(header, headerSize-1)))
+	require.True(t, nativetest.Unaddressable(unsafe.Add(header, headerSize)))
+	context := &owner.Agent.MemoryContext
+	block := shmalloc.ContextAlloc(context, 100)
+	require.NotNil(t, block)
+	require.False(t, nativetest.Unaddressable(unsafe.Add(block, 99)))
+	require.True(t, nativetest.Unaddressable(unsafe.Add(block, 100)))
+	poisoned := func(offset uint64) bool {
+		for _, region := range dataplane.Marks() {
+			if offset >= region.Offset && offset-region.Offset < region.Size {
+				return true
+			}
+		}
+		return false
+	}
+	require.False(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 99))))
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 100))))
+	require.False(t, poisoned(dataplane.Offset(t, unsafe.Add(header, headerSize-1))))
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(header, headerSize))))
+	shmalloc.ContextFree(context, block, 100)
+	require.True(t, poisoned(dataplane.Offset(t, unsafe.Add(block, 99))))
 }
 
 // Test_Dataplane_Marks_MatchSanitizer verifies that the runs the helper is
@@ -147,7 +266,7 @@ func Test_Dataplane_Marks_MatchSanitizer(t *testing.T) {
 		}
 	})
 	cp := unsafe.Pointer(dataplane.Instance().Cp)
-	storage := unsafe.Add(cp, -int(dataplane.Offset(cp)))
+	storage := unsafe.Add(cp, -int(dataplane.Offset(t, cp)))
 	unaddressable := func(offset uint64) bool {
 		return nativetest.Unaddressable(unsafe.Add(storage, offset))
 	}
@@ -205,15 +324,58 @@ func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
 	require.True(t, test.Failed())
 }
 
+// Test_Dataplane_AllocatorMappingRejectsInvalidReads verifies that the helper
+// fails on an overread during delivery and on a round using retired memory.
+//
+// The delivery report proves the helper received the alias's sanitizer marks.
+// The round can instead reach a rewritten pointer and report a SEGV.
+func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
+	for _, tc := range []struct {
+		Name    string
+		Fault   helperproto.Fault
+		Reports []string
+	}{
+		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration, Reports: []string{"ERROR: AddressSanitizer: use-after-poison"}},
+		{Name: "round", Reports: retiredGenerationReports},
+	} {
+		t.Run(tc.Name, func(t *testing.T) {
+			var roundErr error
+			test := record(t, func(t testing.TB) {
+				dataplane, owner := allocatorDataplane(t, nativetest.Config{
+					Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Fault: tc.Fault,
+				})
+				if tc.Fault == helperproto.FaultReadPastGeneration {
+					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+						{Name: "input"},
+					}, cpconfig.WithDelivery(dataplane.Deliver)))
+				} else {
+					publishPipeline(t, dataplane, nil, owner)
+					_, err := dataplane.Round(0, 0)
+					require.NoError(t, err)
+					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
+						{Name: "input"}, {Name: "output"},
+					}, cpconfig.WithDelivery(func(*layout.DpConfig, *layout.CpConfigGen) {})))
+				}
+				_, roundErr = dataplane.Round(0, 0)
+			})
+			requireSanitizerReport(t, roundErr, tc.Reports...)
+			require.True(t, test.Failed())
+		})
+	}
+}
+
 // requireSanitizerReport checks that a request failed with a helper that
 // ended abnormally, not by the kill, after writing a whole report that
-// opens with the header.
-func requireSanitizerReport(t *testing.T, err error, header string) {
+// opens with one of the headers.
+func requireSanitizerReport(t *testing.T, err error, headers ...string) {
 	t.Helper()
 	failure := helperFailure(t, err)
 	require.NotNil(t, failure.State, "the helper ended")
 	require.False(t, failure.State.Success())
 	require.NotEqual(t, syscall.SIGKILL, signalOf(failure.State), "the report ends whole")
-	require.Contains(t, failure.Stderr, header)
+	matched := slices.ContainsFunc(headers, func(header string) bool {
+		return strings.Contains(failure.Stderr, header)
+	})
+	require.True(t, matched, "the report opens with one of %v", headers)
 	require.Contains(t, failure.Stderr, "SUMMARY: AddressSanitizer")
 }

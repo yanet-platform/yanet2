@@ -73,6 +73,7 @@ func TestRequiredArtifacts(t *testing.T) {
 	expected := []string{
 		filepath.Join(root, "build", "dataplane", "yanet-dataplane"),
 		filepath.Join(root, "build", "controlplane", "yanet-controlplane"),
+		filepath.Join(root, "build", "controlplane", "libyanet_pdump_bpf.so.1"),
 		filepath.Join(root, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
 		filepath.Join(root, "build", "operators", "route", "yanet-route-operator"),
 		filepath.Join(root, "build", "operators", "generic", "yanet-generic-operator"),

@@ -18,20 +18,21 @@ import (
 )
 
 // ownerMemory is a test agent's memory before its arena: a dataplane zone
-// header whose object table names both map types, and the agent.
+// header whose object table names every map type, and the agent.
 type ownerMemory struct {
 	Dp      layout.DpConfig
-	Objects [2]layout.DpObject
+	Objects [3]layout.DpObject
 	Agent   layout.Agent
 }
 
 // newOwner returns an agent over a 4 MiB arena serving a dataplane that
-// knows both map types, all in one block of Go memory.
+// knows every map type, all in one block of Go memory.
 func newOwner() *agent.Agent {
 	backing := make([]byte, 4<<20)
 	memory := (*ownerMemory)(unsafe.Pointer(&backing[0]))
 	shm.CopyString(memory.Objects[0].Name[:], "fwstate_map_v4")
 	shm.CopyString(memory.Objects[1].Name[:], "fwstate_map_v6")
+	shm.CopyString(memory.Objects[2].Name[:], "nat64state_map")
 	memory.Dp.ObjectCount = uint64(len(memory.Objects))
 	memory.Dp.DpObjects.Set(&memory.Objects[0])
 	memory.Agent.DpConfig.Set(&memory.Dp)
@@ -101,4 +102,47 @@ func records(t *testing.T, fwMap *fwstatemapshm.Map, worker uint16) []fwstatemap
 	got, err := fwMap.StashRecords(worker)
 	require.NoError(t, err)
 	return got
+}
+
+// Test_AppendLocalEvents_RefusesANAT64Map verifies that an append to a
+// nat64 map's stash is refused before it touches a slot.
+func Test_AppendLocalEvents_RefusesANAT64Map(t *testing.T) {
+	fwMap, err := fwstatemapshm.NewMap(newOwner(), "sessions", fwstatemapshm.KindNAT64, fwstatemapshm.Config{
+		IndexSize: 16, ExtraBucketCount: 4, WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fwMap.Free()) })
+
+	// A frame of the family a nat64 map would pass for: only its kind
+	// refuses it.
+	const familyOffset = unsafe.Offsetof(layout.FwStateSyncFrame{}.AddrType)
+	frame := make([]byte, fwstatemapshm.SyncFrameSize)
+	frame[familyOffset] = byte(layout.FwStateAddrTypeIp4)
+	require.ErrorIs(
+		t,
+		fwstatemaptest.AppendLocalEvents(fwMap, 0, 1, frame),
+		fwstatemapshm.ErrNoFirewallState,
+	)
+
+	slot := &unsafe.Slice(fwMap.Stash().Slots.Get(), 1)[0]
+	require.Zero(t, slot.Iteration, "the round is not marked")
+	require.Zero(t, slot.Count, "no record is counted")
+}
+
+// Test_LookupState_RefusesANAT64Map verifies that a lookup in a nat64 map
+// is refused by its kind and not by the size of the key: the key here is
+// of the IPv6 address size, which the map would refuse under another
+// error were the refusal of the kind gone.
+func Test_LookupState_RefusesANAT64Map(t *testing.T) {
+	fwMap, err := fwstatemapshm.NewMap(newOwner(), "sessions", fwstatemapshm.KindNAT64, fwstatemapshm.Config{
+		IndexSize: 16, ExtraBucketCount: 4, WorkerCount: 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fwMap.Free()) })
+
+	_, err = fwstatemaptest.LookupState(fwMap, fwstatemapshm.StateKey{
+		SrcAddr: make([]byte, 16),
+		DstAddr: make([]byte, 16),
+	})
+	require.ErrorIs(t, err, fwstatemapshm.ErrNoFirewallState)
 }

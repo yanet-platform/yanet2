@@ -129,9 +129,9 @@ func Test_CreateMapRequest_Validate(t *testing.T) {
 			name: "unknown kind",
 			request: &fwstatemappb.CreateMapRequest{
 				Name: "map",
-				Kind: fwstatemappb.Kind(2),
+				Kind: fwstatemappb.Kind(3),
 			},
-			message: "kind unknown value 2",
+			message: "kind unknown value 3",
 		},
 		{
 			name:    "stash size below one record",
@@ -176,6 +176,10 @@ func Test_CreateMapRequest_Validate(t *testing.T) {
 		{
 			name:    "valid IPv6 request",
 			request: &fwstatemappb.CreateMapRequest{Name: "map", Kind: fwstatemappb.Kind_V6},
+		},
+		{
+			name:    "valid NAT64 request",
+			request: &fwstatemappb.CreateMapRequest{Name: "map", Kind: fwstatemappb.Kind_NAT64},
 		},
 		{name: "nil request", request: nil, message: "name is required"},
 	}

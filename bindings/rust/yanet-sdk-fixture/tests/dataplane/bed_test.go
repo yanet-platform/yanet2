@@ -11,8 +11,6 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/bindings/rust/yanet-sdk-fixture/tests/dataplane"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -34,7 +32,7 @@ const (
 // size of that agent before it built anything.
 type bed struct {
 	t        *testing.T
-	harness  *dataplaneut.Harness
+	harness  *nativetest.Dataplane
 	instance *zone.Instance
 	agent    *agent.Agent
 	baseline uint64
@@ -46,46 +44,27 @@ type bed struct {
 //
 // Each adjust may change the harness configuration before it starts. The
 // harness is freed when the test ends, after everything built over the agent.
-func newBed(t *testing.T, adjust ...func(*dataplaneut.Config)) *bed {
+func newBed(t *testing.T, adjust ...func(*nativetest.Config)) *bed {
 	t.Helper()
 
-	config := dataplaneut.Config{
-		CPMemory:      uint64(16 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   workerCount,
-		Devices:       []string{"port0"},
-		Modules:       []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep"},
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{sdkfixture.StateType},
-		PluginDir:     dataplane.PluginDir,
+	config := nativetest.Config{
+		CPMemory:    uint64(16 * datasize.MB),
+		DPMemory:    uint64(4 * datasize.MB),
+		Workers:     workerCount,
+		Devices:     []string{"port0"},
+		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{sdkfixture.StateType},
+		PluginDir:   sdkfixture.PluginDir,
 		// The fixture forgets packets on purpose and keeps none beyond a round.
 		ReclaimLostPackets: true,
 	}
 	for _, apply := range adjust {
 		apply(&config)
 	}
-	harness, err := dataplaneut.NewHarness(config)
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	instance := harness.NativeInstance(t)
-	owner := attach(t, instance, "fixture", agentMemory)
-	return &bed{t: t, harness: harness, instance: instance, agent: owner, baseline: freeSize(owner)}
-}
-
-// attach attaches an agent of that name and memory to the instance; the
-// agent lives as long as the harness.
-func attach(t *testing.T, instance *zone.Instance, name string, memory datasize.ByteSize) *agent.Agent {
-	t.Helper()
-
-	owner, err := agent.Attach(instance, name, uint64(memory))
-	require.NoError(t, err)
-	return owner
-}
-
-// freeSize returns the free bytes of the agent's memory.
-func freeSize(owner *agent.Agent) uint64 {
-	return uint64(shmalloc.FreeSize(&owner.Agent.BlockAllocator))
+	harness := nativetest.NewDataplane(t, config)
+	owner := harness.AttachAgent(t, "fixture", uint64(agentMemory))
+	return &bed{t: t, harness: harness, instance: harness.Instance(), agent: owner, baseline: owner.FreeSize()}
 }
 
 // loadedCount returns how many references to the agent's entities live
@@ -96,13 +75,13 @@ func loadedCount(owner *agent.Agent) uint64 {
 
 // used returns the bytes of the bed's agent memory taken since the bed started.
 func (m *bed) used() uint64 {
-	return m.baseline - freeSize(m.agent)
+	return m.baseline - m.agent.FreeSize()
 }
 
 // deliver returns the option that hands the harness's workers what an update
 // publishes.
 func (m *bed) deliver() cpconfig.UpdateOption {
-	return cpconfig.WithDelivery(m.harness.NativeDelivery(m.t))
+	return cpconfig.WithDelivery(m.harness.Deliver)
 }
 
 // handle is a configuration a native builder made and the free of its kind.
@@ -358,21 +337,21 @@ func (m *bed) serveBeforeForward(inst *instance) {
 
 // run runs the frames through one round on the worker, as received on
 // port0.
-func (m *bed) run(worker int, frames ...[]byte) *dataplaneut.RawResult {
+func (m *bed) run(worker int, frames ...[]byte) *nativetest.RoundResult {
 	m.t.Helper()
 
 	packets := make([][][]byte, 0, len(frames))
 	for _, frame := range frames {
 		packets = append(packets, [][]byte{frame})
 	}
-	result, err := m.harness.HandleSegmentedPacketsOnDevice(worker, 0, packets...)
+	result, err := m.harness.SegmentedRound(worker, 0, packets...)
 	require.NoError(m.t, err)
 	return result
 }
 
 // runFixture publishes a fixture of that mode before a forwarding instance
 // and runs the frames through them on worker 0.
-func (m *bed) runFixture(mode uint64, frames ...[]byte) *dataplaneut.RawResult {
+func (m *bed) runFixture(mode uint64, frames ...[]byte) *nativetest.RoundResult {
 	m.t.Helper()
 
 	m.serveBeforeForward(m.fixtureInstance(fixtureOf(mode)))
@@ -496,7 +475,7 @@ const (
 
 // fatesOf returns the fate of each frame, found by its bytes in the lists of
 // the result, so the frames must differ and no module may change them.
-func fatesOf(result *dataplaneut.RawResult, frames [][]byte) []fate {
+func fatesOf(result *nativetest.RoundResult, frames [][]byte) []fate {
 	contains := func(list [][]byte, frame []byte) bool {
 		return slices.ContainsFunc(list, func(other []byte) bool { return bytes.Equal(other, frame) })
 	}
@@ -549,12 +528,12 @@ func packetsAndBytes(packets, size int) []uint64 {
 
 // withWorkers returns an adjust that starts a bed's harness with that many
 // workers.
-func withWorkers(workers uint64) func(*dataplaneut.Config) {
-	return func(config *dataplaneut.Config) { config.WorkerCount = workers }
+func withWorkers(workers uint64) func(*nativetest.Config) {
+	return func(config *nativetest.Config) { config.Workers = int(workers) }
 }
 
 // withoutModules starts a bed's harness with no module loaded.
-func withoutModules(config *dataplaneut.Config) {
+func withoutModules(config *nativetest.Config) {
 	config.Modules = nil
 }
 
@@ -577,7 +556,7 @@ func keptBuild(t *testing.T, owner *agent.Agent, build func(*agent.Agent) (func(
 	t.Helper()
 
 	allocator := &owner.Agent.BlockAllocator
-	free := freeSize(owner)
+	free := owner.FreeSize()
 	restore := nativetest.LeaveOnly(t, allocator, kept...)
 	before := allocations(allocator)
 	release, err := build(owner)
@@ -587,7 +566,7 @@ func keptBuild(t *testing.T, owner *agent.Agent, build func(*agent.Agent) (func(
 	}
 	restore()
 
-	require.Equal(t, free, freeSize(owner), "a build given %v", kept)
+	require.Equal(t, free, owner.FreeSize(), "a build given %v", kept)
 	return taken, err
 }
 

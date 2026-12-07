@@ -70,3 +70,20 @@ classify_decode(
 	uint32_t rule_count,
 	struct vline *rule_map
 );
+
+/*
+ * Decodes the classes a joint holds into the rules of its decode, in
+ * place: a lookup of the joint yields the rule directly.
+ *
+ * The joint must be the table of the stage the decode reads, so every
+ * one of its values is a class of the stage; a joint holding a class the
+ * stage has none of is refused. The rule map lives on the heap for the
+ * decode only; a failed decode leaves the joint as it was.
+ */
+int
+classify_decode_joint(
+	const struct classifier *cls,
+	const struct classifier_rule *const *rules,
+	uint32_t rule_count,
+	struct value_table *joint
+);

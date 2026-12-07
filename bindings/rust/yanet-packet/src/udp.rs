@@ -182,7 +182,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        IPPROTO_UDP, checksum,
+        IPPROTO_UDP,
+        csum::InternetChecksum,
         testing::{self, L4Op},
     };
 
@@ -196,7 +197,9 @@ mod tests {
         buf[4..6].copy_from_slice(&(total as u16).to_be_bytes());
         buf[8..total].copy_from_slice(payload);
         if with_checksum {
-            let sum = checksum::l4_checksum_ipv4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_UDP, &buf[..total]);
+            let sum = InternetChecksum::new4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_UDP, total)
+                .write(&buf[..total])
+                .finish();
             let sum = if sum == 0 { 0xffff } else { sum };
             buf[6..8].copy_from_slice(&sum.to_be_bytes());
         }
@@ -481,7 +484,7 @@ mod tests {
             let start = Fields { src_port, dst_port, checksum: 0 };
             let mut buf = start.to_bytes(&payload);
             if has_checksum {
-                let sum = family.l4_checksum(addrs.0, addrs.1, IPPROTO_UDP, &buf);
+                let sum = family.checksum(addrs.0, addrs.1, IPPROTO_UDP, buf.len()).write(&buf).finish();
                 buf[6..8].copy_from_slice(&if sum == 0 { 0xffff } else { sum }.to_be_bytes());
             }
             let mut addrs = addrs;
@@ -493,7 +496,7 @@ mod tests {
                 prop_assert_eq!(has_checksum, !mutation.finish().has_no_checksum());
             }
             if has_checksum {
-                prop_assert!(family.l4_is_valid(addrs.0, addrs.1, IPPROTO_UDP, &buf));
+                prop_assert!(family.checksum(addrs.0, addrs.1, IPPROTO_UDP, buf.len()).write(&buf).is_valid());
             }
         }
     }

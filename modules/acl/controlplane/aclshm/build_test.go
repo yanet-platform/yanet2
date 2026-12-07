@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
@@ -20,7 +21,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
@@ -101,35 +101,9 @@ func mixedRules() []aclshm.ACLRule {
 	}
 }
 
-// ownerMemory is what the memory of a test's agent holds before its
-// arena: a dataplane zone header whose module table names acl, and the
-// agent.
-type ownerMemory struct {
-	Dp      layout.DpConfig
-	Modules [1]layout.DpModule
-	Agent   layout.Agent
-}
-
-// ownerArena is the size of a test agent's memory, enough for the tests'
-// rulesets.
-const ownerArena = 16 << 20
-
-// newOwner returns an agent over an arena serving a dataplane that knows
-// the acl module, all in one block of Go memory that the relative pointers
-// stay within.
+// newOwner provides a builder arena large enough for the acl suite.
 func newOwner() *agent.Agent {
-	backing := make([]byte, ownerArena)
-	memory := (*ownerMemory)(unsafe.Pointer(&backing[0]))
-	shm.CopyString(memory.Modules[0].Name[:], "acl")
-	memory.Dp.ModuleCount = uint64(len(memory.Modules))
-	memory.Dp.DpModules.Set(&memory.Modules[0])
-
-	memory.Agent.DpConfig.Set(&memory.Dp)
-	arena := unsafe.Sizeof(*memory)
-	shmalloc.Init(&memory.Agent.BlockAllocator)
-	shmalloc.PutArena(&memory.Agent.BlockAllocator, unsafe.Pointer(&backing[arena]), uintptr(len(backing))-arena)
-	shmalloc.ContextInit(&memory.Agent.MemoryContext, "owner", &memory.Agent.BlockAllocator)
-	return &agent.Agent{Instance: &zone.Instance{Dp: &memory.Dp}, Agent: &memory.Agent}
+	return nativetest.NewModuleAgent("acl", 16<<20)
 }
 
 // configOf returns the ACL configuration a module header opens.
@@ -421,7 +395,7 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	for _, family := range []string{"ip4", "ip6"} {
 		for _, role := range []string{
 			"device:line", "ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
-			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table", "rules",
+			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
 			"src_port:line", "dst_port:line", "ports_joint:table", "udp_root_joint",
 			"tcp_flags:line", "flags_joint:table", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
 			"tcp_vac_joint", "udp_vac_rules",
@@ -433,4 +407,158 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	want = append(want, "ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo")
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))
+}
+
+// Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry verifies that
+// repeated counter registration failures leave a valid config compilable.
+func Test_ACLModuleConfig_OverlongCounterReturnsErrorAndAllowsRetry(t *testing.T) {
+	owner := nativetest.NewModuleAgent("acl", 8<<20)
+	rule := aclshm.ACLRule{
+		Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+		Counter: strings.Repeat("a", 128),
+	}
+
+	for range 20 {
+		config, err := aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{rule}, "", "")
+		require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+		require.Nil(t, config)
+
+		validRule := rule
+		validRule.Counter = strings.Repeat("a", 127)
+		config, err = aclshm.NewConfig(owner, "counter-boundary", []aclshm.ACLRule{validRule}, "", "")
+		require.NoError(t, err)
+		require.NoError(t, aclshm.FreeConfig(config))
+	}
+}
+
+// Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry verifies that
+// counter allocation failures leave a smaller configuration compilable.
+func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
+	// The agent fits the recovery compiles, while the full ruleset must
+	// still exhaust counter storage.
+	owner := nativetest.NewModuleAgent("acl", 8<<20)
+	rules := make([]aclshm.ACLRule, 16384)
+	for idx := range rules {
+		rules[idx] = aclshm.ACLRule{
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+			Counter: fmt.Sprintf("counter-%d", idx),
+		}
+	}
+
+	for range 20 {
+		config, err := aclshm.NewConfig(owner, "counter-allocation", rules, "", "")
+		require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+		require.Nil(t, config)
+
+		config, err = aclshm.NewConfig(owner, "counter-allocation", rules[:1], "", "")
+		require.NoError(t, err)
+		require.NoError(t, aclshm.FreeConfig(config))
+	}
+}
+
+// Full-range port catch-alls resolve on the plain
+// path, yet their networks split the network core the port paths share.
+//
+// The root joint of a port path joins the core classes with the port
+// classes of the port restricted rules. It spans only the core classes
+// those rules tell apart, so the catch-alls share one row; a joint over
+// the whole core grows with the product of both class spaces instead of
+// the ruleset.
+const (
+	// Each catch-all owns a core class and each restricted rule a port
+	// class; the restricted rules of a path share one core footprint.
+	catchAllVacuous    = 2048
+	catchAllRestricted = 2048
+
+	// The agent holds the compile peak with a third to spare; the joints
+	// over the whole core need more than three times the agent.
+	catchAllAgent = 16 * datasize.MB
+)
+
+var allPorts = filter.PortRanges{{From: 0, To: 65535}}
+
+// catchAllProto alternates the rules between TCP and UDP, so the port
+// restricted rules give both transport paths a root joint to pin.
+func catchAllProto(idx int) filter.ProtoRanges {
+	if idx%2 == 0 {
+		return protocol(protoTCP)
+	}
+	return protocol(protoUDP)
+}
+
+// catchAllRuleset builds the port restricted rules followed by the
+// full-range port catch-alls.
+//
+// Each restricted rule takes one destination port over one shared
+// network, each catch-all one network inside it.
+func catchAllRuleset() []aclshm.ACLRule {
+	shared := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("3fff::/20")}
+	anyNetwork := []xnetip.BiContiguous{xnetip.MustParseBiContiguous("::/0")}
+	devices := filter.Devices{{Name: "port0"}}
+
+	rules := make([]aclshm.ACLRule, 0, catchAllRestricted+catchAllVacuous)
+	for idx := range catchAllRestricted {
+		port := uint16(1024 + idx)
+		rules = append(rules, aclshm.ACLRule{
+			Devices:       devices,
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+			ProtoRanges:   catchAllProto(idx),
+			SrcPortRanges: allPorts,
+			DstPortRanges: filter.PortRanges{{From: port, To: port}},
+			Src6s:         shared,
+			Dst6s:         anyNetwork,
+		})
+	}
+	for idx := range catchAllVacuous {
+		network := xnetip.MustParseBiContiguous(
+			fmt.Sprintf("3fff:0:%x::/48", idx),
+		)
+		rules = append(rules, aclshm.ACLRule{
+			Devices:       devices,
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+			ProtoRanges:   catchAllProto(idx),
+			SrcPortRanges: allPorts,
+			DstPortRanges: allPorts,
+			Src6s:         []xnetip.BiContiguous{network},
+			Dst6s:         anyNetwork,
+		})
+	}
+	return rules
+}
+
+// Test_ACLModuleConfig_PortCatchAllsStayBounded verifies that full-range
+// port catch-alls splitting the network core compile within a small agent.
+//
+// No root joint may span the core classes only the catch-alls tell apart.
+func Test_ACLModuleConfig_PortCatchAllsStayBounded(t *testing.T) {
+	agent := nativetest.NewModuleAgent("acl", int(catchAllAgent))
+
+	module, err := aclshm.NewConfig(agent, "catchall", catchAllRuleset(), "", "")
+	require.NoError(t, err)
+
+	used := uint64(catchAllAgent) - agent.FreeSize()
+	t.Logf("compiled within %s agent: %s used", catchAllAgent, datasize.ByteSize(used))
+	require.Less(
+		t, used, uint64(catchAllAgent)*7/8,
+		"the catch-all ruleset must stay well below the agent budget",
+	)
+
+	require.NoError(t, aclshm.FreeConfig(module))
+}
+
+// Test_CatchAllRuleset_DistinctClasses verifies that every catch-all lists
+// its own network and every port restricted rule its own destination port.
+func Test_CatchAllRuleset_DistinctClasses(t *testing.T) {
+	networks := map[xnetip.BiContiguous]struct{}{}
+	ports := map[filter.PortRange]struct{}{}
+	for _, rule := range catchAllRuleset() {
+		if slices.Equal(rule.DstPortRanges, allPorts) {
+			networks[rule.Src6s[0]] = struct{}{}
+			continue
+		}
+		ports[rule.DstPortRanges[0]] = struct{}{}
+	}
+
+	require.Len(t, networks, catchAllVacuous)
+	require.Len(t, ports, catchAllRestricted)
 }

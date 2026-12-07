@@ -297,8 +297,10 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
+	./objects/l3b/controlplane/l3bshm \
+	./modules/l3b/controlplane/... \
 	./objects/ring/controlplane/... \
-	./modules/pdump/controlplane/pdumpshm/... \
+	./modules/pdump/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/nat64/controlplane/... \
@@ -312,7 +314,18 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 
 # Include suites containing only test files in native test runs.
 NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
+	./controlplane/tests/functional/... \
+	./tests/pipeline/... \
 	./tests/counters/... \
+	./modules/acl/tests/functional/... \
+	./modules/forward/tests/functional/... \
+	./modules/fwstate/tests/functional/... \
+	./modules/mirror/tests/functional/... \
+	./modules/nat64/tests/functional/... \
+	./modules/route/tests/functional/... \
+	./modules/route-mpls/tests/functional/... \
+	./modules/unrdup/tests/functional/... \
+	./modules/fwstate/tests/dataplane/... \
 	./modules/decap/tests/functional/... \
 	./modules/blackhole/tests/functional/... \
 	./modules/dscp/tests/functional/... \

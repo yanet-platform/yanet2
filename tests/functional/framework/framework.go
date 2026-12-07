@@ -66,7 +66,7 @@ var CLIBinaryNames = []string{
 	"yanet-cli-fwstate", "yanet-cli-fwstatemap", "yanet-cli-ring",
 	"yanet-cli-pipeline", "yanet-cli-function",
 	"yanet-cli-device-plain", "yanet-cli-device-vlan",
-	"yanet-cli-decap", "yanet-cli-forward",
+	"yanet-cli-decap", "yanet-cli-forward", "yanet-cli-l3b",
 	"yanet-cli-common", "yanet-cli-dscp", "yanet-cli-counters",
 	"yanet-cli-pdump", "yanet-cli-inspect",
 }
@@ -1472,10 +1472,10 @@ func localStorageCommand(shared GuestPaths, local GuestPaths, cliNames []string)
 		"mkdir -p " + strings.Join(directories, " ") + " || exit 1",
 		"mirror " + shared.BuildDir + "/dataplane/yanet-dataplane " + local.BuildDir + "/dataplane/yanet-dataplane",
 		"mirror " + shared.BuildDir + "/controlplane/yanet-controlplane " + local.BuildDir + "/controlplane/yanet-controlplane",
-		// A sanitizer build ships its runtime libraries beside each binary,
-		// which finds them through an $ORIGIN rpath; a release build has none.
+		// The director's compiler and any sanitizer runtimes are loaded
+		// relative to the binaries after the shared mounts go away.
 		"for file in " + shared.BuildDir + "/dataplane/*.so.* " + shared.BuildDir + "/controlplane/*.so.*; do " +
-			`[ -e "$file" ] || continue; ` +
+			`[ -f "$file" ] || continue; ` +
 			`mirror "$file" "` + local.BuildDir + `/$(basename "$(dirname "$file")")/$(basename "$file")"; done`,
 		"mirror " + shared.DPDKDevbindDir + "/dpdk-devbind.py " + local.DPDKDevbindDir + "/dpdk-devbind.py",
 		"for file in " + shared.BuildDir + "/modules/*/dataplane/*_dp_plugin.so; do " +

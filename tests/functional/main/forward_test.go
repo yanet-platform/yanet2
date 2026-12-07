@@ -32,8 +32,25 @@ func deviceCounterValues(
 	output, err := testFramework.ExecuteCommand(command.String())
 	require.NoError(t, err)
 
+	return counterValues(t, output, nil, names...)
+}
+
+// counterValues sums the counters of the selected groups across their worker
+// instances; a nil selector keeps every group.
+func counterValues(
+	t *testing.T,
+	output string,
+	selectGroup func(tags map[string]string) bool,
+	names ...string,
+) map[string][]uint64 {
+	t.Helper()
+
 	var response struct {
 		Groups []struct {
+			Tags []struct {
+				Key   string `json:"key"`
+				Value string `json:"value"`
+			} `json:"tags"`
 			Counters []struct {
 				Name      string `json:"name"`
 				Instances []struct {
@@ -42,10 +59,17 @@ func deviceCounterValues(
 			} `json:"counters"`
 		} `json:"groups"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(output), &response))
+	require.NoError(t, json.Unmarshal([]byte(output), &response), "counters output: %q", output)
 
 	valuesByName := map[string][]uint64{}
 	for _, group := range response.Groups {
+		tags := map[string]string{}
+		for _, tag := range group.Tags {
+			tags[tag.Key] = tag.Value
+		}
+		if selectGroup != nil && !selectGroup(tags) {
+			continue
+		}
 		for _, counter := range group.Counters {
 			values := valuesByName[counter.Name]
 			for _, instance := range counter.Instances {
@@ -61,7 +85,7 @@ func deviceCounterValues(
 		}
 	}
 	for _, name := range names {
-		require.Contains(t, valuesByName, name)
+		require.Contains(t, valuesByName, name, "counters output: %q", output)
 	}
 	return valuesByName
 }

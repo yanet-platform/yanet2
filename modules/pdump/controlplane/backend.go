@@ -6,7 +6,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 )
 
@@ -23,11 +22,14 @@ type Settings struct {
 	RatePPS  uint64
 }
 
-// backend is the production Backend implementation backed by shared memory,
-// which it builds and publishes without cgo but for the filter compiler.
+type filterCompiler interface {
+	Compile(filter string, snaplen uint32) ([]uint64, error)
+}
+
+// backend builds and publishes capture configurations in shared memory.
 type backend struct {
 	agent    *agent.Agent
-	compiler *cbpf.Compiler
+	compiler filterCompiler
 	options  []cpconfig.UpdateOption
 }
 
@@ -36,7 +38,7 @@ type backend struct {
 //
 // The update options reach every publication and delete; a dataplane
 // whose workers take their contexts themselves needs none.
-func NewBackend(owner *agent.Agent, compiler *cbpf.Compiler, options ...cpconfig.UpdateOption) Backend {
+func NewBackend(owner *agent.Agent, compiler filterCompiler, options ...cpconfig.UpdateOption) Backend {
 	return &backend{
 		agent:    owner,
 		compiler: compiler,

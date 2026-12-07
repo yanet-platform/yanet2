@@ -30,6 +30,10 @@ import (
 // read keeps a byte read only for its report.
 var read byte
 
+func unaddressable(address *byte) bool {
+	return C.__asan_address_is_poisoned(unsafe.Pointer(address)) != 0
+}
+
 // readPoisonedFromC makes C read memory marked unaddressable, which the
 // sanitizer reports.
 func readPoisonedFromC() error {

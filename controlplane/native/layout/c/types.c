@@ -28,12 +28,16 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/fwstate/sync.h"
+#include "lib/l3state/l3state.h"
 #include "lib/statemap/fwmap.h"
 #include "modules/acl/dataplane/config.h"
 #include "modules/decap/dataplane/config.h"
 #include "modules/dscp/dataplane/config.h"
 #include "modules/forward/dataplane/config.h"
 #include "modules/fwstate/dataplane/config.h"
+#include "modules/l3b/dataplane/config.h"
+#include "modules/l3b/dataplane/session_table.h"
+#include "modules/l3b/dataplane/virtual_service.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
 #include "modules/pdump/dataplane/config.h"
@@ -41,6 +45,7 @@
 #include "modules/route-mpls/dataplane/config.h"
 #include "modules/route/dataplane/config.h"
 #include "modules/unrdup/dataplane/config.h"
+#include "objects/fwstate/api/fwstate_map_nat64_object.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
 #include "objects/ring/api/ring_object.h"
@@ -76,7 +81,9 @@ enum native_layout_allocator {
 
 // The values module configurations hold as their dataplane reads them.
 //
-// They are the action codes of an ACL target, the index of an absent fwstate
+// They are the tunnel families and real states of an l3b service with its
+// behavior, marking and scheduling flags, the action codes of an ACL target,
+// the index of an absent fwstate
 // map link, the marking modes and the mark's place in the traffic-class
 // byte of a dscp configuration, the modes of a forward and a mirror target,
 // the types of a route-mpls nexthop, the transport bits of an unrdup
@@ -84,6 +91,16 @@ enum native_layout_allocator {
 // smallest ring and absent ring link of a pdump configuration, and the
 // record frame, eviction chunk and publish batch bounds of a ring.
 enum native_layout_modules {
+	native_layout_l3b_ip4 = ip_family_ip4,
+	native_layout_l3b_ip6 = ip_family_ip6,
+	native_layout_l3b_real_disabled = real_state_disabled,
+	native_layout_l3b_real_enabled = real_state_enabled,
+	native_layout_l3b_flag_fix_mss = L3B_FLAG_FIX_MSS,
+	native_layout_l3b_flag_pure_l3 = L3B_FLAG_PURE_L3,
+	native_layout_l3b_dscp_mark_never = L3B_DSCP_MARK_NEVER,
+	native_layout_l3b_dscp_mark = L3B_DSCP_MARK,
+	native_layout_l3b_dscp_mark_always = L3B_DSCP_MARK_ALWAYS,
+	native_layout_l3b_scheduler_counter = L3B_SCHEDULER_COUNTER,
 	native_layout_acl_action_allow = ACTION_ALLOW,
 	native_layout_acl_action_deny = ACTION_DENY,
 	native_layout_acl_action_count = ACTION_COUNT,
@@ -130,6 +147,17 @@ enum native_layout_modules {
 // A sync record packs its frame and status to 57 bytes, which no Go view
 // can take, so its geometry and statuses come as values instead.
 enum native_layout_state {
+	native_layout_l3s_index_size = L3S_INDEX_SIZE,
+	native_layout_l3s_extra_buckets = L3S_EXTRA_BUCKETS,
+	native_layout_fwmap_promote_value_keep_old =
+		FWMAP_PROMOTE_VALUE_KEEP_OLD,
+	native_layout_l3b_session_table_object_align =
+		_Alignof(struct l3b_session_table_object),
+	native_layout_l3s_key_align = _Alignof(struct l3s_key),
+	native_layout_l3s_value_align = _Alignof(struct l3s_value),
+	native_layout_fwmap_align = _Alignof(fwmap_t),
+	native_layout_fwmap_bucket_align = _Alignof(fwmap_bucket_t),
+	native_layout_fwmap_counter_align = _Alignof(fwmap_counter_t),
 	native_layout_fwmap_uninitialized = FWMAP_UNINITIALIZED,
 	native_layout_fwmap_hash_fnv1a = FWMAP_HASH_FNV1A,
 	native_layout_fwmap_key_equal_default = FWMAP_KEY_EQUAL_DEFAULT,
@@ -144,6 +172,16 @@ enum native_layout_state {
 	native_layout_fwmap_promote_value_fwstate = FWMAP_PROMOTE_VALUE_FWSTATE,
 	native_layout_fwmap_key_equal_fw4 = FWMAP_KEY_EQUAL_FW4,
 	native_layout_fwmap_key_equal_fw6 = FWMAP_KEY_EQUAL_FW6,
+	native_layout_fwmap_key_equal_nat64state_lan =
+		FWMAP_KEY_EQUAL_NAT64STATE_LAN,
+	native_layout_fwmap_key_equal_nat64state_wan =
+		FWMAP_KEY_EQUAL_NAT64STATE_WAN,
+	native_layout_fwmap_hash_nat64state_lan = FWMAP_HASH_NAT64STATE_LAN,
+	native_layout_fwmap_hash_nat64state_wan = FWMAP_HASH_NAT64STATE_WAN,
+	native_layout_fwmap_update_value_nat64state =
+		FWMAP_UPDATE_VALUE_NAT64STATE,
+	native_layout_fwmap_promote_value_nat64state =
+		FWMAP_PROMOTE_VALUE_NAT64STATE,
 	native_layout_fwmap_bucket_entries = FWMAP_BUCKET_ENTRIES,
 	native_layout_fwstate_sync_frame_size =
 		sizeof(struct fw_state_sync_frame),

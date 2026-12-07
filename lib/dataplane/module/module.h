@@ -60,7 +60,11 @@
 // classifiers with rule maps in place of its filters.
 // 56: the unrdup configuration carries per-family endpoint classifiers in
 // place of its filters.
-#define YANET_MODULE_ABI_VERSION 56
+// 57: the forward configuration resolves the core class of every VLAN in
+// the commit of a context and decodes its family root joints in place.
+// 59: the acl configuration decodes its family root joints in place and
+// keeps no family rule maps.
+#define YANET_MODULE_ABI_VERSION 59
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

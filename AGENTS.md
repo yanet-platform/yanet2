@@ -50,7 +50,7 @@ modules/<name>/
   tests/  fuzzing/  [internal/]
 ```
 
-Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy cgo shape (`api/` C library, `bindings/go/` wrapper): modules not yet native. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
+Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy cgo shape (`api/` C library, `bindings/go/` wrapper): modules not yet native. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
 Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Legacy cgo modules write through their C api via `ffi.SharedMemory`, Go memory pinned by `runtime.Pinner`. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
 

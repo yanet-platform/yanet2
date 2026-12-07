@@ -303,10 +303,16 @@ lpm_insert(
 	return lpm_insert_page(&range, lpm_page(lpm, 0), 0, true, true);
 }
 
+/*
+ * Resolves the value of a key from a page of the trie on.
+ *
+ * A lookup over many keys of one trie resolves its root page once and
+ * reads every key from that page: the root is the same for all of them,
+ * and a walk that starts at the trie for each key loads it once per key.
+ */
 static inline uint32_t
-lpm_lookup(const struct lpm *lpm, uint8_t key_size, const uint8_t *key) {
+lpm_lookup_page(struct lpm_page *page, uint8_t key_size, const uint8_t *key) {
 	union lpm_value *value = NULL;
-	struct lpm_page *page = lpm_page(lpm, 0);
 
 	for (uint8_t hop = 0; hop < key_size; ++hop) {
 		value = page->values + key[hop];
@@ -319,6 +325,11 @@ lpm_lookup(const struct lpm *lpm, uint8_t key_size, const uint8_t *key) {
 	}
 
 	return LPM_VALUE_GET(value->value);
+}
+
+static inline uint32_t
+lpm_lookup(const struct lpm *lpm, uint8_t key_size, const uint8_t *key) {
+	return lpm_lookup_page(lpm_page(lpm, 0), key_size, key);
 }
 
 static inline size_t

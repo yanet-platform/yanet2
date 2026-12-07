@@ -15,6 +15,7 @@
 #include <rte_build_config.h>
 #include <string.h>
 
+#include "common/asan.h"
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 #include "yanet_build_config.h"
@@ -261,19 +262,14 @@ alloc_mbuf(uint16_t headroom, uint16_t pkt_len, uint16_t tailroom) {
 	return mbuf;
 }
 
-void
-init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
-	// Callers hand in a plain malloc'd buffer, so every field this
-	// function does not set below is allocator residue. Some of them are
-	// read further down the pipeline -- an uninitialized ol_flags, for
-	// one, reads as a hardware checksum verdict.
+static void
+init_mbuf_header(struct rte_mbuf *m, uint16_t size, uint16_t buf_len) {
+	// Fresh and reused descriptor storage may both contain stale flags
+	// that the pipeline would interpret as a hardware checksum verdict.
 	memset(m, 0, sizeof(*m));
 	m->priv_size = 0;
 	m->buf_len = buf_len;
-	uint32_t mbuf_size = sizeof(struct rte_mbuf) + m->priv_size;
-
-	/* start of buffer is after mbuf structure and priv data */
-	m->buf_addr = (char *)m + mbuf_size;
+	m->buf_addr = m + 1;
 
 	/* keep some headroom between start of buffer and data */
 	m->data_off = RTE_MIN(RTE_PKTMBUF_HEADROOM, m->buf_len);
@@ -286,9 +282,14 @@ init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
 	m->next = NULL;
 
 	// Initialize mbuf data
-	m->data_len = data->size;
+	m->data_len = size;
 	// TODO: multisegment packets
-	m->pkt_len = (uint32_t)data->size;
+	m->pkt_len = size;
+}
+
+void
+init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
+	init_mbuf_header(m, data->size, buf_len);
 	memcpy(rte_pktmbuf_mtod(m, uint8_t *), data->data, data->size);
 }
 
@@ -345,19 +346,67 @@ packet_info(const struct packet *p) {
 	return (struct packet_info){data, size};
 }
 
+static size_t
+packet_room_size(uint16_t size) {
+	return RTE_ALIGN_CEIL(
+		(size_t)RTE_PKTMBUF_HEADROOM + size, alignof(struct rte_mbuf)
+	);
+}
+
 int
 fill_packet_from_data(struct packet *packet, struct packet_info *data) {
-	size_t buf_len = RTE_PKTMBUF_HEADROOM + data->size;
-	if (buf_len % alignof(struct rte_mbuf) != 0) {
-		size_t a = alignof(struct rte_mbuf);
-		buf_len += a - buf_len % a;
+	packet->mbuf = NULL;
+	size_t buf_len = packet_room_size(data->size);
+	if (buf_len > UINT16_MAX) {
+		return -1;
 	}
 	struct rte_mbuf *mbuf = aligned_alloc(
 		alignof(struct rte_mbuf), sizeof(struct rte_mbuf) + buf_len
 	);
+	if (mbuf == NULL) {
+		return -1;
+	}
 	init_mbuf(mbuf, data, buf_len);
-	init_packet_with_mbuf(packet, mbuf, data);
-	return parse_packet(packet);
+	int rc = init_packet_with_mbuf(packet, mbuf, data);
+	if (rc != 0) {
+		free(mbuf);
+		packet->mbuf = NULL;
+	}
+	return rc;
+}
+
+#ifdef HAVE_ASAN
+#define PACKET_GUARD alignof(struct rte_mbuf)
+#else
+#define PACKET_GUARD 0
+#endif
+
+struct mapped_packet_slot
+mapped_packet_slot(uint16_t length) {
+	size_t room = packet_room_size(length);
+	if (length == 0 || room > UINT16_MAX) {
+		return (struct mapped_packet_slot){0};
+	}
+	return (struct mapped_packet_slot){
+		.size = 2 * PACKET_GUARD + sizeof(struct rte_mbuf) + room,
+		.frame_offset = PACKET_GUARD + sizeof(struct rte_mbuf) +
+				RTE_PKTMBUF_HEADROOM,
+		.room = room,
+	};
+}
+
+struct packet *
+init_mapped_packet(uint8_t *frame, uint16_t length) {
+	uint16_t room = mapped_packet_slot(length).room;
+	if (room == 0) {
+		return NULL;
+	}
+	struct packet *packet = (void *)(frame - RTE_PKTMBUF_HEADROOM);
+	struct rte_mbuf *mbuf = (void *)((uint8_t *)packet - sizeof(*mbuf));
+	asan_poison_memory_region((uint8_t *)mbuf - PACKET_GUARD, PACKET_GUARD);
+	asan_poison_memory_region((uint8_t *)packet + room, PACKET_GUARD);
+	init_mbuf_header(mbuf, length, room);
+	return init_packet_with_mbuf(packet, mbuf, NULL) == 0 ? packet : NULL;
 }
 
 // Allocate one mbuf segment, copy len bytes from src into its data area.
