@@ -607,17 +607,22 @@ l3b_real_ring_select(
 
 		uint32_t count =
 			__atomic_load_n(&ring->count, __ATOMIC_ACQUIRE);
-		if (count == 0) {
-			return -1;
+		uint32_t candidate = 0;
+		if (count != 0) {
+			uint32_t *server_indexes =
+				ADDR_OF(&ring->server_indexes);
+			// Observing a future entry must also expose its odd
+			// version.
+			candidate = __atomic_load_n(
+				&server_indexes[value % count], __ATOMIC_ACQUIRE
+			);
 		}
-
-		uint32_t *server_indexes = ADDR_OF(&ring->server_indexes);
-		uint32_t candidate = __atomic_load_n(
-			&server_indexes[value % count], __ATOMIC_RELAXED
-		);
 
 		if (__atomic_load_n(&ring->sequence, __ATOMIC_ACQUIRE) ==
 		    sequence) {
+			if (count == 0) {
+				return -1;
+			}
 			*real_index = candidate;
 			return 0;
 		}

@@ -293,6 +293,18 @@ func DeleteObject(instance *zone.Instance, objectType, name string, options ...U
 	return DeleteObjects(instance, objectType, []string{name}, options...)
 }
 
+// DeleteObjectIfCurrent removes an object only if the published entry still
+// refers to the expected allocation.
+//
+// The caller keeps the expected object alive in the instance's mapping.
+// The check and the removal run under the same configuration lock.
+func DeleteObjectIfCurrent(instance *zone.Instance, objectType, name string, expected *layout.CpObject, options ...UpdateOption) error {
+	if expected == nil {
+		return fmt.Errorf("missing expected object: %w", ErrInvalidInput)
+	}
+	return deleteObjects(instance, objectType, []string{name}, expected, options...)
+}
+
 // DeleteObjects publishes one generation without the objects of a type and
 // the names given, as cp_config_delete_objects does.
 //
@@ -303,6 +315,10 @@ func DeleteObject(instance *zone.Instance, objectType, name string, options ...U
 // published module links as linked, before anything is built. A refusal
 // deletes none of the objects.
 func DeleteObjects(instance *zone.Instance, objectType string, names []string, options ...UpdateOption) error {
+	return deleteObjects(instance, objectType, names, nil, options...)
+}
+
+func deleteObjects(instance *zone.Instance, objectType string, names []string, expected *layout.CpObject, options ...UpdateOption) error {
 	if len(names) == 0 {
 		return nil
 	}
@@ -319,8 +335,12 @@ func DeleteObjects(instance *zone.Instance, objectType string, names []string, o
 	return publish(instance, options, change{
 		Check: func(old *layout.CpConfigGen) error {
 			for _, name := range names {
-				if _, found := registry.LookupObjectIndex(&old.ObjectRegistry, objectType, name); !found {
+				current := registry.LookupObject(&old.ObjectRegistry, objectType, name)
+				if current == nil {
 					return fmt.Errorf("object %s:%s: %w", objectType, name, ErrNotFound)
+				}
+				if expected != nil && current != expected {
+					return fmt.Errorf("object %s:%s: %w", objectType, name, ErrObjectReplaced)
 				}
 			}
 			if module, name := linkingModule(old, objectType, deleted); module != nil {
