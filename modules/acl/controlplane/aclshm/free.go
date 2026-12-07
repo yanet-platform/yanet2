@@ -49,7 +49,6 @@ func destroy(config *layout.AclModuleConfig) {
 
 	classify.FreeJoin(&config.FilterIp4.RootJoint)
 	classify.FreeJoin(&config.FilterIp4.PlainProtoJoint)
-	classify.FreeDecode(&config.FilterIp4.RuleMap)
 	classify.FreeRuleTable(&config.FilterIp4Tcp.RootJoint)
 	classify.FreeRuleTable(&config.FilterIp4Tcp.VacJoint)
 	classify.FreeRuleTable(&config.FilterIp4Udp.RootJoint)
@@ -58,7 +57,6 @@ func destroy(config *layout.AclModuleConfig) {
 
 	classify.FreeJoin(&config.FilterIp6.RootJoint)
 	classify.FreeJoin(&config.FilterIp6.PlainProtoJoint)
-	classify.FreeDecode(&config.FilterIp6.RuleMap)
 	classify.FreeRuleTable(&config.FilterIp6Tcp.RootJoint)
 	classify.FreeRuleTable(&config.FilterIp6Tcp.VacJoint)
 	classify.FreeRuleTable(&config.FilterIp6Udp.RootJoint)
