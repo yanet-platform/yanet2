@@ -16,12 +16,26 @@
 
 struct counter_value_handle;
 
-#include "actions.h"
+#define ACTION_ALLOW 0
+#define ACTION_DENY 1
+#define ACTION_COUNT 2
+#define ACTION_CHECK_STATE 3
+#define ACTION_CREATE_STATE 4
+#define ACTION_LOG 5
+
+#define ACL_MAX_ACTIONS 8
 
 // Sentinel for "no object link at this slot". object_link_get_address
 // returns NULL for any index >= object_link_count, so a config with no
 // map link at this slot resolves to a NULL fwtable.
 #define ACL_OBJECT_LINK_NONE UINT64_MAX
+
+struct acl_target {
+	// FIXME: use dynamic allocation
+	uint64_t actions[ACL_MAX_ACTIONS];
+	uint64_t action_count;
+	uint64_t counter_id;
+};
 
 // Per-worker absolutes for the packet hot path, derived once per
 // module execution context by the module's execution-context commit
