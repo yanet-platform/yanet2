@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct dp_worker;
@@ -14,8 +15,9 @@ struct packet_front;
 // finisher lands in that port's transmit bucket. A device with no port
 // has its finishers join the front's drop list, counted against the
 // entry's drop counter, instead of travelling namelessly to the write
-// stage.
-void
+// stage. Returns true once it has landed a packet in a bucket: the
+// write stage walks the buckets only for a round whose terminals did.
+bool
 worker_entry_terminal_egress(
 	struct config_gen_ectx *config_gen_ectx,
 	struct device_entry_ectx *entry_ectx,
@@ -42,7 +44,9 @@ worker_pipeline_round_arm_due(
 // idle entries stay on the home list untouched. On return the context's
 // scratch front holds the round's output and rejected packets, every entry
 // schedule is empty, and the caller drains the front before the next round.
-void
+// Returns true when a terminal landed a packet in a transmit bucket, so
+// the caller can leave the buckets alone for a round that did not.
+bool
 worker_pipeline_round(
 	struct dp_worker *dp_worker,
 	struct cp_config_gen *cp_config_gen,
