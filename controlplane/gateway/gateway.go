@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -49,15 +48,6 @@ type Service interface {
 	RegisterService(server *grpc.Server)
 }
 
-// IdentityAuthority reports whether admission resolves credentials to accounts.
-type IdentityAuthority interface {
-	ResolvesCredentials() bool
-}
-
-// BuiltinServiceFactory constructs a direct service from the enforcing
-// authentication authority.
-type BuiltinServiceFactory func(IdentityAuthority) (Service, error)
-
 // BackgroundService is an optional interface for services that need to run
 // background work while the gateway is active.
 type BackgroundService interface {
@@ -89,14 +79,13 @@ const errorReasonMetadataKey = "x-yanet-error-reason"
 const errorReasonServiceUnregistered = "service-unregistered"
 
 type gatewayOptions struct {
-	Services                []serviceEntry
-	BuiltinServiceFactories []BuiltinServiceFactory
-	Log                     *zap.Logger
-	LogLevel                *zap.AtomicLevel
-	Listener                net.Listener
-	TLSListener             net.Listener
-	HTTPListener            net.Listener
-	HTTPSListener           net.Listener
+	Services      []serviceEntry
+	Log           *zap.Logger
+	LogLevel      *zap.AtomicLevel
+	Listener      net.Listener
+	TLSListener   net.Listener
+	HTTPListener  net.Listener
+	HTTPSListener net.Listener
 }
 
 func newGatewayOptions() *gatewayOptions {
@@ -117,18 +106,6 @@ func WithService(service Service) GatewayOption {
 func WithBuiltinService(service Service) GatewayOption {
 	return func(o *gatewayOptions) {
 		o.Services = append(o.Services, serviceEntry{Service: service, Kind: BackendKindBuiltin})
-	}
-}
-
-// WithBuiltinServiceFactory adds a direct service constructed from the same
-// authentication authority used by the interceptor chain.
-//
-// The gateway closes successfully constructed services that support closing,
-// on shutdown or if a later setup step fails. A factory that returns an error
-// must clean up its own partial work.
-func WithBuiltinServiceFactory(factory BuiltinServiceFactory) GatewayOption {
-	return func(o *gatewayOptions) {
-		o.BuiltinServiceFactories = append(o.BuiltinServiceFactories, factory)
 	}
 }
 
@@ -423,17 +400,6 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		)
 	}
 
-	factoryServices, err := constructBuiltinServices(opts.BuiltinServiceFactories, authManager)
-	if err != nil {
-		return nil, err
-	}
-	for _, service := range factoryServices {
-		opts.Services = append(opts.Services, serviceEntry{
-			Service: service,
-			Kind:    BackendKindBuiltin,
-		})
-	}
-
 	authService := NewAuthService(authManager)
 
 	director := func(ctx context.Context, fullMethodName string) (proxy.Mode, []proxy.Backend, error) {
@@ -551,6 +517,13 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	)
 
 	serverOpts := []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(
+			commonxgrpc.ResponseCompressionUnaryInterceptor(),
+			serverMetrics.UnaryServerInterceptor(),
+			auth.UnaryServerInterceptor(authManager, log),
+			xgrpc.AccessLogInterceptor(log),
+			commonxgrpc.ValidateUnaryInterceptor(),
+		),
 		grpc.ChainStreamInterceptor(
 			commonxgrpc.ResponseCompressionStreamInterceptor(),
 			serverMetrics.StreamServerInterceptor(),
@@ -586,17 +559,10 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		}
 	}
 
-	// Each listener admits and validates requests through the same chain.
+	// Every gRPC server shares the options, the interceptor instances and
+	// the services, and adds only transport options of its own.
 	newServer := func(options ...grpc.ServerOption) *grpc.Server {
-		server := grpc.NewServer(slices.Concat(serverOpts, options, []grpc.ServerOption{
-			grpc.ChainUnaryInterceptor(
-				commonxgrpc.ResponseCompressionUnaryInterceptor(),
-				serverMetrics.UnaryServerInterceptor(),
-				auth.UnaryServerInterceptor(authManager, log),
-				xgrpc.AccessLogInterceptor(log),
-				commonxgrpc.ValidateUnaryInterceptor(),
-			),
-		})...)
+		server := grpc.NewServer(slices.Concat(serverOpts, options)...)
 		ynpb.RegisterGatewayServer(server, gatewayService)
 		ynpb.RegisterAuthServiceServer(server, authService)
 		ynpb.RegisterReadinessServiceServer(server, readinessSvc)
@@ -681,7 +647,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 	memoryListener := newMemoryListener()
 	loopback, err := dialMemoryBackend(endpoint, memoryListener, insecure.NewCredentials())
 	if err != nil {
-		return nil, closeBuiltinServices(factoryServices, fmt.Errorf("failed to create loopback backend for gateway-hosted services: %w", err))
+		return nil, fmt.Errorf("failed to create loopback backend for gateway-hosted services: %w", err)
 	}
 
 	for _, service := range []string{
@@ -692,7 +658,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		ynpb.PortMetricsService_ServiceDesc.ServiceName,
 	} {
 		if _, err := registry.RegisterBackend(service, loopback, BackendKindBuiltin); err != nil {
-			return nil, closeBuiltinServices(factoryServices, fmt.Errorf("failed to register builtin service %q: %w", service, err))
+			return nil, fmt.Errorf("failed to register builtin service %q: %w", service, err)
 		}
 		log.Info("registered service in registry",
 			zap.String("service", service),
@@ -713,7 +679,7 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 			// above, every service name points at the shared loopback backend.
 			for _, name := range entry.Service.ServicesNames() {
 				if _, err := registry.RegisterBackend(name, loopback, entry.Kind); err != nil {
-					return nil, closeBuiltinServices(factoryServices, fmt.Errorf("failed to register builtin service %q: %w", name, err))
+					return nil, fmt.Errorf("failed to register builtin service %q: %w", name, err)
 				}
 				log.Info("registered service in registry",
 					zap.String("service", name),
@@ -725,14 +691,11 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		case BackendKindInProcess:
 			runners = append(runners, NewInProcessServiceRunner(entry.Service, registry, endpoint, WithInProcessServiceRunnerLog(log)))
 		case BackendKindExternal:
-			return nil, closeBuiltinServices(factoryServices, fmt.Errorf("service %q is external and cannot be hosted inside the gateway", entry.Service.Name()))
+			return nil, fmt.Errorf("service %q is external and cannot be hosted inside the gateway", entry.Service.Name())
 		default:
-			return nil, closeBuiltinServices(factoryServices, fmt.Errorf("service %q has unknown backend kind %s", entry.Service.Name(), entry.Kind))
+			return nil, fmt.Errorf("service %q has unknown backend kind %s", entry.Service.Name(), entry.Kind)
 		}
 	}
-
-	// Unwind factory dependencies in reverse creation order on shutdown too.
-	slices.Reverse(runners[len(runners)-len(factoryServices):])
 
 	return &Gateway{
 		cfg:               cfg,
@@ -757,40 +720,6 @@ func NewGateway(cfg Config, options ...GatewayOption) (*Gateway, error) {
 		readinessTracker:  rdTracker,
 		log:               log,
 	}, nil
-}
-
-// constructBuiltinServices calls the factories in order under the gateway
-// authentication authority.
-//
-// A failing factory closes every service made before it, newest first, and
-// the close errors join the construction error.
-func constructBuiltinServices(factories []BuiltinServiceFactory, authority IdentityAuthority) ([]Service, error) {
-	services := make([]Service, 0, len(factories))
-	for idx, factory := range factories {
-		if factory == nil {
-			return nil, closeBuiltinServices(services, fmt.Errorf("builtin service factory %d is nil", idx))
-		}
-		service, err := factory(authority)
-		if err != nil {
-			return nil, closeBuiltinServices(services, fmt.Errorf("construct builtin service %d: %w", idx, err))
-		}
-		if service == nil {
-			return nil, closeBuiltinServices(services, fmt.Errorf("builtin service factory %d returned nil", idx))
-		}
-		services = append(services, service)
-	}
-	return services, nil
-}
-
-// closeBuiltinServices closes the factory services newest first, as a
-// dependency unwinds, and joins their close errors to err.
-func closeBuiltinServices(services []Service, err error) error {
-	for _, service := range slices.Backward(services) {
-		if closer, ok := service.(io.Closer); ok {
-			err = errors.Join(err, closer.Close())
-		}
-	}
-	return err
 }
 
 // Close closes the gateway API.
