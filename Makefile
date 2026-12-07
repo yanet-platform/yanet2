@@ -300,7 +300,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./objects/l3b/controlplane/l3bshm \
 	./modules/l3b/controlplane/... \
 	./objects/ring/controlplane/... \
-	./modules/pdump/controlplane/pdumpshm/... \
+	./modules/pdump/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/nat64/controlplane/... \

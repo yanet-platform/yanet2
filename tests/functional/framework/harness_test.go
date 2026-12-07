@@ -207,6 +207,7 @@ func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
 		image,
 		filepath.Join(root, "build", "dataplane", "yanet-dataplane"),
 		filepath.Join(root, "build", "controlplane", "yanet-controlplane"),
+		filepath.Join(root, "build", "controlplane", "libyanet_pdump_bpf.so.1"),
 		filepath.Join(root, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
 	} {
 		writeFingerprintTestFile(t, path)
@@ -219,7 +220,9 @@ func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
 		require.NoError(t, err)
 		return value
 	}
-	legacyFingerprint, err := legacyBaselineFingerprint(root, image, "dp", "cp", "fwd", "route", nil, false)
+	legacyFingerprint, err := legacyBaselineFingerprint(root, image, "dp", "cp", "fwd", "route",
+		[]string{"build/controlplane/libyanet_pdump_bpf.so.1"}, false,
+	)
 	require.NoError(t, err)
 
 	require.Equal(t, legacyFingerprint, fingerprint(DefaultVMSize()))

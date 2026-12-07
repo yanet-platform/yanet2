@@ -1,26 +1,23 @@
 // Package cbpf compiles pcap capture filters into the verified eBPF
 // programs pdump's dataplane runs.
 //
-// It is the one cgo part of pdump's control plane: libpcap compiles the
-// filter, and DPDK converts it from classic BPF and verifies it, all in
-// process.
+// The first compile loads the packaged libpcap and DPDK compiler.
 package cbpf
-
-//#cgo CFLAGS: -I../../../../../
-//
-//#include <errno.h>
-//#include <stdlib.h>
-//#include "modules/pdump/bpf/compile.h"
-import "C"
 
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
+	"structs"
+	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 // ErrInvalidFilter marks a filter the compiler refuses.
@@ -28,6 +25,70 @@ var ErrInvalidFilter = errors.New("invalid pdump filter")
 
 // debugPrefix opens the debug lines of DPDK's converter and verifier.
 const debugPrefix = "BPF: "
+
+// These structures mirror the compiler ABI in modules/pdump/bpf/compile.h.
+type compileResult struct {
+	_            structs.HostLayout
+	Instructions *uint64
+	Count        uint32
+	Reason       *byte
+	Lines        *logLine
+	LineCount    uintptr
+	LineCapacity uintptr
+}
+
+type logLine struct {
+	_        structs.HostLayout
+	Severity uint32
+	Message  *byte
+}
+
+const (
+	severityError = iota
+	severityWarning
+	severityInfo
+)
+
+type compilerLibrary struct {
+	Compile func(string, uint32, *compileResult) int32
+	Free    func(*compileResult)
+}
+
+var (
+	libraryMu     sync.Mutex
+	loadedLibrary *compilerLibrary
+)
+
+// Keep a successfully bound library loaded for the life of the process.
+func loadLibrary() (*compilerLibrary, error) {
+	libraryMu.Lock()
+	defer libraryMu.Unlock()
+	if loadedLibrary != nil {
+		return loadedLibrary, nil
+	}
+
+	// Loader diagnostics belong to the OS thread that looked up the symbol.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	handle, err := purego.Dlopen("libyanet_pdump_bpf.so.1", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, fmt.Errorf("load pdump compiler: %w", err)
+	}
+	library := &compilerLibrary{}
+	for symbol, target := range map[string]any{
+		"pdump_bpf_compile":     &library.Compile,
+		"pdump_bpf_result_free": &library.Free,
+	} {
+		address, err := purego.Dlsym(handle, symbol)
+		if err != nil {
+			_ = purego.Dlclose(handle)
+			return nil, fmt.Errorf("load pdump compiler symbol %s: %w", symbol, err)
+		}
+		purego.RegisterFunc(target, address)
+	}
+	loadedLibrary = library
+	return library, nil
+}
 
 // Option configures a Compiler.
 type Option func(*options)
@@ -88,41 +149,40 @@ func (m *Compiler) Compile(filter string, snaplen uint32) ([]uint64, error) {
 	if strings.IndexByte(filter, 0) >= 0 {
 		return nil, fmt.Errorf("%w %q: contains a NUL byte", ErrInvalidFilter, filter)
 	}
-	cFilter := C.CString(filter)
-	defer C.free(unsafe.Pointer(cFilter))
-
-	var result C.struct_pdump_bpf_result
-	defer C.pdump_bpf_result_free(&result)
-	rc := C.pdump_bpf_compile(cFilter, C.uint32_t(snaplen), &result)
+	library, err := loadLibrary()
+	if err != nil {
+		return nil, err
+	}
+	var result compileResult
+	var pinned runtime.Pinner
+	pinned.Pin(&result)
+	defer pinned.Unpin()
+	rc := library.Compile(filter, snaplen, &result)
+	defer library.Free(&result)
 	m.logLines(&result)
-	switch {
-	case rc == 0:
-	case rc == -C.EINVAL:
-		return nil, fmt.Errorf("%w %q: %s", ErrInvalidFilter, filter, strings.TrimSpace(C.GoString(result.reason)))
+	switch rc {
+	case 0:
+		return slices.Clone(unsafe.Slice(result.Instructions, result.Count)), nil
+	case -int32(syscall.EINVAL):
+		reason := strings.TrimSpace(unix.BytePtrToString(result.Reason))
+		return nil, fmt.Errorf("%w %q: %s", ErrInvalidFilter, filter, reason)
 	default:
 		return nil, fmt.Errorf("compile filter %q: %w", filter, syscall.Errno(-rc))
 	}
-
-	program := make([]uint64, result.ins_count)
-	copy(program, unsafe.Slice((*uint64)(unsafe.Pointer(result.ins)), result.ins_count))
-	return program, nil
 }
 
 // logLines passes the lines a compile logged to the logger, the debug
 // lines of DPDK's converter and verifier only when asked to.
-func (m *Compiler) logLines(result *C.struct_pdump_bpf_result) {
-	if result.line_count == 0 {
-		return
-	}
-	for _, line := range unsafe.Slice(result.lines, result.line_count) {
-		message := strings.TrimSpace(C.GoString(line.message))
+func (m *Compiler) logLines(result *compileResult) {
+	for _, line := range unsafe.Slice(result.Lines, result.LineCount) {
+		message := strings.TrimSpace(unix.BytePtrToString(line.Message))
 		field := zap.String("line", message)
-		switch line.severity {
-		case C.PDUMP_BPF_ERROR:
+		switch line.Severity {
+		case severityError:
 			m.log.Error("filter compiler reported an error", field)
-		case C.PDUMP_BPF_WARNING:
+		case severityWarning:
 			m.log.Warn("filter compiler reported a warning", field)
-		case C.PDUMP_BPF_INFO:
+		case severityInfo:
 			m.log.Info("filter compiler reported", field)
 		default:
 			if strings.HasPrefix(message, debugPrefix) && !m.debugEBPF {

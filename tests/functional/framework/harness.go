@@ -769,6 +769,7 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 	paths := []string{
 		filepath.Join(projectRoot, "build", "dataplane", "yanet-dataplane"),
 		filepath.Join(projectRoot, "build", "controlplane", "yanet-controlplane"),
+		filepath.Join(projectRoot, "build", "controlplane", "libyanet_pdump_bpf.so.1"),
 		filepath.Join(projectRoot, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
 	}
 	for _, path := range extraFiles {
