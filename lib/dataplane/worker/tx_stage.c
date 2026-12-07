@@ -27,6 +27,10 @@ worker_tx_flush_pipe(
 	*(dp_worker->remote_tx_count) += pushed;
 	*(dp_worker->remote_tx_drops) += rejected_count;
 
+	// Every mbuf that entered the pipe stays this worker's to release
+	// until its consumer's transmit has completed.
+	table->outstanding += pushed;
+
 	for (size_t idx = 0; idx < rejected_count; ++idx) {
 		packet_list_add(failed, mbuf_to_packet(rejected[idx]));
 	}
@@ -87,4 +91,32 @@ worker_tx_flush_all(struct worker_tx_table *table, struct packet_list *failed) {
 			);
 		}
 	}
+}
+
+void
+worker_tx_reclaim(struct worker_tx_table *table) {
+	// With nothing outstanding and no pipe owing a free, the walk would
+	// free and release nothing.
+	if (table->outstanding == 0 && table->unfreed == 0) {
+		return;
+	}
+
+	uint32_t unfreed = 0;
+	for (uint32_t conn_idx = 0; conn_idx < table->device_count;
+	     ++conn_idx) {
+		struct worker_tx_connection *connection =
+			table->connections + conn_idx;
+
+		for (uint32_t pipe_idx = 0; pipe_idx < connection->count;
+		     ++pipe_idx) {
+			struct worker_tx_pipe *tx_pipe =
+				connection->pipes + pipe_idx;
+
+			table->outstanding -= worker_tx_pipe_reclaim(tx_pipe);
+			if (worker_tx_pipe_owed_free(tx_pipe)) {
+				++unfreed;
+			}
+		}
+	}
+	table->unfreed = unfreed;
 }
