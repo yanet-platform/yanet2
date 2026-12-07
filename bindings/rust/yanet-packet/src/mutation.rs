@@ -140,7 +140,7 @@ mod tests {
     use proptest::{collection::vec, prelude::*};
 
     use super::*;
-    use crate::{checksum, testing};
+    use crate::{csum, testing};
 
     /// Adjusts a checksum stored as its numeric value by the changes of
     /// numeric 16-bit words, through the mode.
@@ -177,7 +177,7 @@ mod tests {
         mode.add32(0, u32::MAX);
         mode.add16(u16::MAX, 1);
         let new = u16::from_be_bytes(1u16.to_ne_bytes());
-        let chained = checksum::update(checksum::update_bytes(0xffff, &[0; 4], &[0xff; 4]), 0xffff, new);
+        let chained = csum::update(csum::update_bytes(0xffff, &[0; 4], &[0xff; 4]), 0xffff, new);
         let once = adjust(U16::new(0xffff), mode).get();
         assert!(
             testing::same_checksum(chained, once),
@@ -195,7 +195,7 @@ mod tests {
             cksum in any::<u16>(),
             changes in vec(any::<(u16, u16)>(), 0..=24),
         ) {
-            let chained = changes.iter().fold(cksum, |cksum, &(old, new)| checksum::update(cksum, old, new));
+            let chained = changes.iter().fold(cksum, |cksum, &(old, new)| csum::update(cksum, old, new));
             let once = adjust_words(adjust, cksum, &changes);
             prop_assert!(testing::same_checksum(chained, once));
         }
@@ -210,7 +210,7 @@ mod tests {
         ) {
             let chained = changes
                 .iter()
-                .fold(cksum, |cksum, &(old, new)| checksum::update_no_zero(cksum, old, new));
+                .fold(cksum, |cksum, &(old, new)| csum::update_no_zero(cksum, old, new));
             prop_assert_eq!(chained, adjust_words(adjust_no_zero, cksum, &changes));
         }
 

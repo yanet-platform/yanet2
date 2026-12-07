@@ -1,6 +1,8 @@
 #include "pipeline_round.h"
 #include "pipeline_ready.h"
 
+#include <stdbool.h>
+
 #include "common/container_of.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
@@ -25,7 +27,7 @@ counter_add_packets_bytes(
 	values[1] += bytes;
 }
 
-void
+bool
 worker_entry_terminal_egress(
 	struct config_gen_ectx *config_gen_ectx,
 	struct device_entry_ectx *entry_ectx,
@@ -34,6 +36,7 @@ worker_entry_terminal_egress(
 	struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
 	uint64_t dropped_packets = 0;
 	uint64_t dropped_bytes = 0;
+	bool landed = false;
 
 	// The whole entry shares one egress: its device resolves through the
 	// backing table once, and every packet finishing here is bound for
@@ -55,6 +58,7 @@ worker_entry_terminal_egress(
 			dropped_bytes += packet->data_len;
 		} else {
 			packet_list_add(bucket, packet);
+			landed = true;
 		}
 	}
 
@@ -79,6 +83,8 @@ worker_entry_terminal_egress(
 			-(int64_t)dropped_bytes
 		);
 	}
+
+	return landed;
 }
 
 // Runs only when the cached earliest deadline is due, so an idle round
@@ -114,7 +120,7 @@ worker_pipeline_round_arm_due(
 	config_gen_ectx->nearest_deadline_ns = nearest;
 }
 
-void
+bool
 worker_pipeline_round(
 	struct dp_worker *dp_worker,
 	struct cp_config_gen *cp_config_gen,
@@ -130,7 +136,7 @@ worker_pipeline_round(
 
 	worker_pipeline_round_arm_due(config_gen_ectx, dp_worker->current_time);
 
-	worker_pipeline_round_process_ready(
+	return worker_pipeline_round_process_ready(
 		dp_worker, config_gen_ectx, packet_front
 	);
 }

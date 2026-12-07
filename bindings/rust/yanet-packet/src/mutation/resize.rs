@@ -14,9 +14,7 @@ use core::ops::Range;
 use zerocopy::byteorder::network_endian::U16;
 
 use super::{Adjusted, Sealed, adjust, adjusted};
-use crate::{
-    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IPPROTO_TCP, IPPROTO_UDP, TcpHeader, UdpHeader, checksum, split_header_mut,
-};
+use crate::{ETHERTYPE_IPV4, ETHERTYPE_IPV6, IPPROTO_TCP, IPPROTO_UDP, TcpHeader, UdpHeader, csum, split_header_mut};
 
 /// The longest TCP header: fifteen 32-bit words.
 const TCP_HEADER_MAX: usize = 60;
@@ -139,7 +137,7 @@ fn replace(delta: &mut Adjusted, old: u16, new: u16) {
 /// the other half of its word (RFC 1071, section 2).
 #[inline]
 fn run_sum(bytes: &[u8], segment_offset: usize) -> u16 {
-    let sum = stored(checksum::sum(bytes));
+    let sum = stored(csum::sum(bytes));
     if segment_offset.is_multiple_of(2) {
         sum
     } else {
