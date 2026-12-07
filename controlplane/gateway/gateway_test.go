@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -61,26 +60,13 @@ func (m *kindProbeService) Endpoint() string               { return "" }
 func (m *kindProbeService) ServicesNames() []string        { return m.svcNames }
 func (m *kindProbeService) RegisterService(_ *grpc.Server) {}
 
-type closableKindProbeService struct {
-	*kindProbeService
-	closed  atomic.Bool
-	onClose func() error
-}
-
-func (m *closableKindProbeService) Close() error {
-	m.closed.Store(true)
-	if m.onClose != nil {
-		return m.onClose()
-	}
-	return nil
-}
-
-// Test_Gateway_RegistersDeclaredKinds verifies that direct and factory
-// builtins are listed as built-in, while in-process services are listed separately.
+// TestNewGateway_DeclaredKindsWired verifies that WithBuiltinService records
+// BackendKindBuiltin and WithService records BackendKindInProcess.
 //
-// All three probes report an empty endpoint, so only the registration option
-// distinguishes their kinds.
-func Test_Gateway_RegistersDeclaredKinds(t *testing.T) {
+// The kind follows the registration option alone: both probes report an
+// empty endpoint, and the framework one shares the gateway's server while
+// the module one gets an in-memory server of its own.
+func TestNewGateway_DeclaredKindsWired(t *testing.T) {
 	t.Parallel()
 
 	builtinSvc := &kindProbeService{
@@ -91,18 +77,11 @@ func Test_Gateway_RegistersDeclaredKinds(t *testing.T) {
 		name:     "inproc-module",
 		svcNames: []string{"test.InProcessService"},
 	}
-	factorySvc := &kindProbeService{
-		name:     "factory-framework",
-		svcNames: []string{"test.FactoryService"},
-	}
 
 	cfg := gateway.DefaultConfig()
 	listener := NewTestListener(t)
 	gw, err := gateway.NewGateway(cfg, gateway.WithListener(listener),
 		gateway.WithBuiltinService(builtinSvc),
-		gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
-			return factorySvc, nil
-		}),
 		gateway.WithService(inprocSvc),
 	)
 	require.NoError(t, err)
@@ -120,7 +99,9 @@ func Test_Gateway_RegistersDeclaredKinds(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	// An answer alone does not establish that the in-process probe has registered.
+	// The module probe is registered by its runner after Run starts, so the
+	// listing is polled until both probes are present, not merely until the
+	// gateway answers.
 	client := ynpb.NewGatewayClient(conn)
 	kinds := map[string]ynpb.BackendKind{}
 	require.Eventually(t, func() bool {
@@ -135,99 +116,21 @@ func Test_Gateway_RegistersDeclaredKinds(t *testing.T) {
 		}
 
 		_, builtinSeen := kinds["test.BuiltinService"]
-		_, factorySeen := kinds["test.FactoryService"]
 		_, inprocSeen := kinds["test.InProcessService"]
-		return builtinSeen && factorySeen && inprocSeen
-	}, 5*time.Second, 50*time.Millisecond, "gateway did not register all three probes")
+		return builtinSeen && inprocSeen
+	}, 5*time.Second, 50*time.Millisecond, "gateway did not register both probes")
 
+	// Framework services registered with WithBuiltinService must be built-in.
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.Gateway_ServiceDesc.ServiceName], "Gateway must be built-in")
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds[ynpb.AuthService_ServiceDesc.ServiceName], "AuthService must be built-in")
 	require.NotContains(t, kinds, "controlplane.ynpb.v1.Auth", "stale Auth identity must be absent")
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds["test.BuiltinService"], "WithBuiltinService must yield built-in kind")
-	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_BUILTIN, kinds["test.FactoryService"], "WithBuiltinServiceFactory must yield built-in kind")
 
 	// Module/device services registered with WithService must be in-process.
 	require.Equal(t, ynpb.BackendKind_BACKEND_KIND_IN_PROCESS, kinds["test.InProcessService"], "WithService must yield in-process kind")
 
 	cancel()
 	require.NoError(t, group.Wait())
-}
-
-// Test_Gateway_FactoryUsesDisabledAuthority verifies that the default gateway
-// supplies an authority that does not resolve accounts.
-func Test_Gateway_FactoryUsesDisabledAuthority(t *testing.T) {
-	t.Parallel()
-
-	service := &kindProbeService{
-		name:     "factory-builtin",
-		svcNames: []string{"test.FactoryBuiltin"},
-	}
-	factoryCalled := false
-	gatewayInstance, err := gateway.NewGateway(
-		gateway.DefaultConfig(),
-		gateway.WithListener(NewTestListener(t)),
-		gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
-			factoryCalled = true
-			require.False(t, authority.ResolvesCredentials())
-			return service, nil
-		}),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = gatewayInstance.Close() })
-	require.True(t, factoryCalled)
-}
-
-// Test_Gateway_FactoryCloseOrder verifies that factory products unwind in
-// dependency order, even when one product fails to close.
-func Test_Gateway_FactoryCloseOrder(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		name             string
-		failConstruction bool
-	}{
-		{name: "later factory fails", failConstruction: true},
-		{name: "gateway closes"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var closed []string
-			constructionError := errors.New("factory failed")
-			closeError := errors.New("close failed")
-			factory := func(name string, err error) gateway.GatewayOption {
-				return gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
-					return &closableKindProbeService{
-						kindProbeService: &kindProbeService{name: name},
-						onClose: func() error {
-							closed = append(closed, name)
-							return err
-						},
-					}, nil
-				})
-			}
-			options := []gateway.GatewayOption{
-				gateway.WithListener(NewTestListener(t)),
-				factory("first", nil),
-				factory("second", closeError),
-			}
-			if tc.failConstruction {
-				options = append(options, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
-					return nil, constructionError
-				}))
-			}
-			gatewayInstance, err := gateway.NewGateway(gateway.DefaultConfig(), options...)
-			if tc.failConstruction {
-				require.Nil(t, gatewayInstance)
-				require.ErrorIs(t, err, constructionError)
-				require.ErrorContains(t, err, "construct builtin service 2")
-			} else {
-				require.NoError(t, err)
-				require.Empty(t, closed)
-				err = gatewayInstance.Close()
-			}
-			require.ErrorIs(t, err, closeError)
-			require.Equal(t, []string{"second", "first"}, closed)
-		})
-	}
 }
 
 // newFreeAddress returns a loopback address that was free when checked, for
@@ -1623,7 +1526,7 @@ func hasService(services []*ynpb.RegisteredBackend, name string) bool {
 //
 // It exercises the gateway's own validate interceptor chain.
 type validateProbeGatewayService struct {
-	probe validateProbeServer
+	probe *recordingValidateProbeServer
 }
 
 func (m *validateProbeGatewayService) Name() string     { return "validate-probe-builtin" }
@@ -1639,11 +1542,11 @@ func (m *validateProbeGatewayService) RegisterService(server *grpc.Server) {
 
 // startValidateProbeGateway starts a gateway hosting the probe service
 // through the given registration option, returning a client connection.
-func startValidateProbeGateway(t *testing.T, options ...gateway.GatewayOption) *grpc.ClientConn {
+func startValidateProbeGateway(t *testing.T, serviceOption gateway.GatewayOption) *grpc.ClientConn {
 	t.Helper()
 
 	listener := NewTestListener(t)
-	gw, err := gateway.NewGateway(gateway.DefaultConfig(), append(options, gateway.WithListener(listener))...)
+	gw, err := gateway.NewGateway(gateway.DefaultConfig(), gateway.WithListener(listener), serviceOption)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = gw.Close() })
 
@@ -1677,53 +1580,6 @@ func Test_Gateway_RejectsInvalidProbeUnary(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
 	require.Equal(t, "value is required", statusErr.Message())
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
-}
-
-// Test_Gateway_FactoryBuiltin_RejectsInvalidUnary verifies that an invalid
-// unary request to a builtin built by a factory never reaches the handler.
-func Test_Gateway_FactoryBuiltin_RejectsInvalidUnary(t *testing.T) {
-	t.Parallel()
-
-	probe := &recordingValidateProbeServer{}
-	conn := startValidateProbeGateway(t, gateway.WithBuiltinServiceFactory(func(gateway.IdentityAuthority) (gateway.Service, error) {
-		return &validateProbeGatewayService{probe: probe}, nil
-	}))
-
-	err := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid request to a factory builtin")
-}
-
-// Test_Gateway_FactoryBuiltin_UsesEnabledAuthority verifies that the factory
-// sees account resolution enabled and its handler runs only for an admitted caller.
-func Test_Gateway_FactoryBuiltin_UsesEnabledAuthority(t *testing.T) {
-	t.Parallel()
-
-	ca := tlscert.NewCA(t)
-	cfg := gateway.DefaultConfig()
-	cfg.Auth = newX509AuthConfig(t, ca)
-	probe := &recordingValidateProbeServer{}
-	address := startX509Gateway(t, ca, cfg, gateway.WithBuiltinServiceFactory(func(authority gateway.IdentityAuthority) (gateway.Service, error) {
-		require.True(t, authority.ResolvesCredentials())
-		return &validateProbeGatewayService{probe: probe}, nil
-	}))
-
-	call := func(certs ...tls.Certificate) error {
-		conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-			RootCAs:      ca.Pool(),
-			Certificates: certs,
-			MinVersion:   tls.VersionTLS12,
-		})))
-		require.NoError(t, err)
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		return conn.Invoke(ctx, "/"+validateProbeServiceName+"/Unary", wrapperspb.String("probe"), &emptypb.Empty{})
-	}
-	require.Equal(t, codes.PermissionDenied, status.Code(call()))
-	require.False(t, probe.unaryCalled.Load())
-	require.NoError(t, call(ca.IssueClient(t, "route-operator").Certificate))
-	require.True(t, probe.unaryCalled.Load())
 }
 
 // Test_Gateway_RejectsInvalidProbeStream verifies that an invalid streamed
