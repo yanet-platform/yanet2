@@ -2,8 +2,8 @@ package testutils
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_backing.h"
-#include "objects/l3b/api/l3b_intent.h"
+#include "modules/l3b/dataplane/l3b_backing.h"
+#include "modules/l3b/dataplane/l3b_intent.h"
 
 struct l3b_intent_fixture {
 	struct l3b_layout_header layout;

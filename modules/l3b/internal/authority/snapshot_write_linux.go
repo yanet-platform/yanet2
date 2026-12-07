@@ -10,11 +10,11 @@ package authority
 #include <stdlib.h>
 #include <string.h>
 
-#include "objects/l3b/api/l3b_accepted_snapshot.h"
-#include "objects/l3b/api/l3b_arena.h"
-#include "objects/l3b/api/l3b_instance.h"
-#include "objects/l3b/api/l3b_journal.h"
-#include "objects/l3b/api/l3b_pool.h"
+#include "modules/l3b/dataplane/l3b_accepted_snapshot.h"
+#include "modules/l3b/dataplane/l3b_arena.h"
+#include "modules/l3b/dataplane/l3b_instance.h"
+#include "modules/l3b/dataplane/l3b_journal.h"
+#include "modules/l3b/dataplane/l3b_pool.h"
 #include "writer_domain.h"
 
 // This participant's own roster record: it survives both closures and is

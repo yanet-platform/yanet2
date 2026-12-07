@@ -2,8 +2,8 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
 #include "session_front.h"
 
 // Only the FD3 test binary links this stop point. No hook state lives in backing.

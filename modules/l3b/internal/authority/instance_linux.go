@@ -2,7 +2,7 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
 */
 import "C"
 

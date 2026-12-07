@@ -4,7 +4,7 @@ package testutils
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
 
-#include "objects/l3b/api/l3b_arena.h"
+#include "modules/l3b/dataplane/l3b_arena.h"
 
 enum l3b_arena_test_mutation {
 	L3B_ARENA_VALID,

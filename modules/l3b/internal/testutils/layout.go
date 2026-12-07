@@ -2,8 +2,8 @@ package testutils
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_allocation.h"
-#include "objects/l3b/api/l3b_backing.h"
+#include "modules/l3b/dataplane/l3b_allocation.h"
+#include "modules/l3b/dataplane/l3b_backing.h"
 
 static uint32_t l3b_test_layout(void) {
 	struct layout_fixture {

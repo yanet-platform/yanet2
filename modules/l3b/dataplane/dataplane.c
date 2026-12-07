@@ -6,9 +6,11 @@
 #include <rte_ether.h>
 
 #include "common/container_of.h"
+#include "common/strutils.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
+#include "lib/dataplane/object/object.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/pipeline.h"
 
@@ -253,4 +255,23 @@ new_module_l3b() {
 	module->commit_handler = l3b_module_commit;
 
 	return module;
+}
+
+static struct object *
+l3b_object(const char *name) {
+	struct object *object = calloc(1, sizeof(*object));
+	if (object != NULL) {
+		strtcpy(object->name, name, sizeof(object->name));
+	}
+	return object;
+}
+
+struct object *
+new_object_l3b_virtual_service(void) {
+	return l3b_object(L3B_VIRTUAL_SERVICE_OBJECT_TYPE);
+}
+
+struct object *
+new_object_l3b_session_table(void) {
+	return l3b_object(L3B_SESSION_TABLE_OBJECT_TYPE);
 }

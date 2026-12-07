@@ -2,10 +2,10 @@ package testutils
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_catalogue.h"
-#include "objects/l3b/api/l3b_launch_roster.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_name.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_launch_roster.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_name.h"
 #include "modules/l3b/internal/authority/guest_catalogue.h"
 
 static int l3b_snapshot_catalogue(int fd, uint64_t *location, uint64_t *phase) {

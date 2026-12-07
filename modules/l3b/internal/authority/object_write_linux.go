@@ -4,7 +4,7 @@ package authority
 #include <stdint.h>
 #include <string.h>
 
-#include "objects/l3b/api/l3b_object_records.h"
+#include "modules/l3b/dataplane/l3b_object_records.h"
 
 // The shared layout is written here, in C, and nowhere else.
 //

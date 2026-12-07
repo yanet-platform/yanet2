@@ -3,7 +3,7 @@ package authority
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
-#include "objects/l3b/api/l3b_writer.h"
+#include "modules/l3b/dataplane/l3b_writer.h"
 
 static struct l3b_role_arena *go_role_arena(void *storage) {
 	return storage;

@@ -2,7 +2,7 @@ package testutils
 
 /*
 #cgo CFLAGS: -I../../../../
-#include "objects/l3b/api/l3b_root.h"
+#include "modules/l3b/dataplane/l3b_root.h"
 
 static uint32_t l3b_test_root_transition(void) {
 	struct l3b_root root = {0};

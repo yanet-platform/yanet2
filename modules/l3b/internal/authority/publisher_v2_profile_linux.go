@@ -2,11 +2,11 @@ package authority
 
 /*
 #cgo CFLAGS: -I../../../../
-#include "objects/l3b/api/l3b_guest_profile.h"
-#include "objects/l3b/api/l3b_module_config_v2.h"
-#include "objects/l3b/api/l3b_publisher_v2_local_profile.h"
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
-#include "objects/l3b/api/l3b_session_front_v2.h"
+#include "modules/l3b/dataplane/l3b_guest_profile.h"
+#include "modules/l3b/dataplane/l3b_module_config_v2.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_local_profile.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_session_front_v2.h"
 */
 import "C"
 

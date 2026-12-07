@@ -2,8 +2,8 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_catalogue.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
 
 static enum l3b_root_acquire_result read_catalogue_header(
 	const struct l3b_instance_view *view, const struct l3b_instance_profile *profile,

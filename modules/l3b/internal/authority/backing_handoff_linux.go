@@ -2,7 +2,7 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_backing_linux.h"
+#include "modules/l3b/dataplane/l3b_backing_linux.h"
 */
 import "C"
 

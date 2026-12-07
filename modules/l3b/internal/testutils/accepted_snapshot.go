@@ -4,8 +4,8 @@ package testutils
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
 
-#include "objects/l3b/api/l3b_accepted_snapshot.h"
-#include "objects/l3b/api/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_accepted_snapshot.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
 
 enum l3b_accepted_fixture_mutation {
 	L3B_ACCEPTED_FIXTURE_VALID_BOOTSTRAP,

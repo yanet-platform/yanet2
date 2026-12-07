@@ -6,10 +6,10 @@
 
 #include "l3b_dataplane_layout_digest.h"
 #include "lib/logging/log.h"
-#include "objects/l3b/api/l3b_backing_linux.h"
-#include "objects/l3b/api/l3b_catalogue.h"
-#include "objects/l3b/api/l3b_guest_profile.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_backing_linux.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_guest_profile.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
 
 static inline uint64_t
 l3b_guest_parse_id(const char *value) {

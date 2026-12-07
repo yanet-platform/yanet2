@@ -2,7 +2,7 @@ package testutils
 
 /*
 #cgo CFLAGS: -I../../../../
-#include "objects/l3b/api/l3b_flow_key.h"
+#include "modules/l3b/dataplane/l3b_flow_key.h"
 */
 import "C"
 

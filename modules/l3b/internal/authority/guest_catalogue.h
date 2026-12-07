@@ -1,9 +1,9 @@
 #pragma once
 
-#include "objects/l3b/api/l3b_catalogue.h"
-#include "objects/l3b/api/l3b_guest_profile.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_launch_roster.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_guest_profile.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_launch_roster.h"
 
 /* Publish only once in a fresh, discard-on-failure bootstrap instance. */
 static inline bool

@@ -3,7 +3,7 @@ package authority
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include "session_front.h"
-#include "objects/l3b/api/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_catalogue.h"
 
 struct discovered_move { uint64_t worker,journal,serial,phase; struct l3b_allocation_ref front,vs; uint64_t op,version; uint32_t old_slot,new_slot; struct l3b_flow_key key; };
 

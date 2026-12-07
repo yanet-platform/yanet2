@@ -2,7 +2,7 @@ package testutils
 
 /*
 #cgo CFLAGS: -I../../../../
-#include "objects/l3b/api/l3b_enrollment.h"
+#include "modules/l3b/dataplane/l3b_enrollment.h"
 
 static bool l3b_test_enrollment_drain(void) {
 	struct l3b_domain_gate gate = {.state = 7};

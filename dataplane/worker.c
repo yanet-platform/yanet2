@@ -61,7 +61,7 @@
 
 #include "lib/logging/log.h"
 
-#include "objects/l3b/api/l3b_publisher_v2_ready.h"
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
 
 #include <rte_errno.h>
 #include <rte_ethdev.h>

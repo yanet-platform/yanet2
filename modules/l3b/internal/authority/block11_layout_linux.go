@@ -2,7 +2,7 @@ package authority
 
 /*
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
-#include "objects/l3b/api/l3b_receipts.h"
+#include "modules/l3b/dataplane/l3b_receipts.h"
 
 static unsigned long block11_intent_bytes(void) {
 	return sizeof(struct l3b_journal_intent_v1);

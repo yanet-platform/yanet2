@@ -1,9 +1,9 @@
 #pragma once
 
-#include "objects/l3b/api/l3b_guest_profile.h"
-#include "objects/l3b/api/l3b_instance.h"
-#include "objects/l3b/api/l3b_instance_profile.h"
-#include "objects/l3b/api/l3b_writer.h"
+#include "modules/l3b/dataplane/l3b_guest_profile.h"
+#include "modules/l3b/dataplane/l3b_instance.h"
+#include "modules/l3b/dataplane/l3b_instance_profile.h"
+#include "modules/l3b/dataplane/l3b_writer.h"
 
 /* Block index and block count the v2 profile reserves. */
 #define L3B_WRITER_DOMAIN_BLOCK 12
