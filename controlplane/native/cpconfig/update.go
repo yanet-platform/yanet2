@@ -84,7 +84,8 @@ type Deliver func(dp *layout.DpConfig, gen *layout.CpConfigGen)
 type UpdateOption func(*updateOptions)
 
 type updateOptions struct {
-	Deliver Deliver
+	Deliver         Deliver
+	GenerationCheck GenerationCheck
 }
 
 // WithDelivery hands the workers' contexts to a dataplane that runs
@@ -96,6 +97,31 @@ type updateOptions struct {
 func WithDelivery(deliver Deliver) UpdateOption {
 	return func(m *updateOptions) {
 		m.Deliver = deliver
+	}
+}
+
+// GenerationCheck refuses a generation an update or a delete built
+// before it is installed.
+//
+// It runs under the configuration lock once the copy carries the change
+// and the worker contexts built for it. That lock waits without a
+// timeout, so a check must not publish to the instance nor take it
+// again. The generation published stays live and read-only to it: the
+// workers keep running it. Its error returns from the update or the
+// delete as it is: the copy is freed and nothing is published.
+type GenerationCheck func(published, built *layout.CpConfigGen) error
+
+// WithGenerationCheck runs a check against the generation an update
+// built, before it is installed.
+//
+// A check reads a configuration together with what it links, as the
+// whole stands once built: a module with the object it names. A refusal
+// publishes nothing, so the configuration the caller built is the
+// caller's to free, as after any failed update. A delete runs the check
+// too, on a generation that lacks what it deletes.
+func WithGenerationCheck(check GenerationCheck) UpdateOption {
+	return func(m *updateOptions) {
+		m.GenerationCheck = check
 	}
 }
 
@@ -178,10 +204,11 @@ type change struct {
 //
 // Under the configuration lock it holds the agents of an update's
 // configurations, checks the change, copies the published generation,
-// puts the change into the copy, builds the workers' contexts and
-// installs the result. A failed step frees the generation it built and
-// publishes nothing. Like every hold of the configuration lock in C, it
-// sweeps the superseded agents before leaving, failed builds included.
+// puts the change into the copy, builds the workers' contexts and checks
+// the result, then installs it. A failed step frees the generation it
+// built and publishes nothing. Like every hold of the configuration lock
+// in C, it sweeps the superseded agents before leaving, failed builds
+// included.
 func publish(instance *zone.Instance, options []UpdateOption, update change) error {
 	var opts updateOptions
 	for _, option := range options {
@@ -215,6 +242,13 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	if err := m.generation(update.Put); err != nil {
 		releaseOwners(owners)
 		return err
+	}
+	if opts.GenerationCheck != nil {
+		if err := opts.GenerationCheck(old, m.gen); err != nil {
+			teardown.FreeGeneration(cp, m.gen)
+			releaseOwners(owners)
+			return err
+		}
 	}
 	// The holds outlive the build's own counts but not the install, as in
 	// C: a displaced owner whose hold was its last reference drains here,
