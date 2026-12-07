@@ -21,7 +21,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -218,7 +217,7 @@ func NewFWStateMapService(
 func (m *FWStateMapService) publishGeneration(fwMap *fwstatemapshm.Map) error {
 	err := cpconfig.UpdateObjects(m.agent.Instance, []*layout.CpObject{fwMap.Object()}, m.options...)
 	if err != nil {
-		return fmt.Errorf("publish fwstate-map %q: %w", fwMap.Name(), crud.NativeError(err))
+		return fmt.Errorf("publish fwstate-map %q: %w", fwMap.Name(), err)
 	}
 	return nil
 }
@@ -953,17 +952,7 @@ func kindToProto(kind fwstatemapshm.Kind) fwstatemappb.Kind {
 // ResourceExhausted, a publication the dataplane refuses in its current
 // state FailedPrecondition and anything else Internal.
 func mapStatus(err error, message string) error {
-	err = crud.NativeError(err, fwstatemapshm.ErrInvalidMap)
-	code := codes.Internal
-	switch {
-	case errors.Is(err, cerrors.InvalidArgument):
-		code = codes.InvalidArgument
-	case errors.Is(err, cerrors.ResourceExhausted):
-		code = codes.ResourceExhausted
-	case errors.Is(err, cerrors.FailedPrecondition):
-		code = codes.FailedPrecondition
-	}
-	return status.Errorf(code, "%s: %v", message, err)
+	return status.Errorf(crud.PublishCode(err, fwstatemapshm.ErrInvalidMap), "%s: %v", message, err)
 }
 
 // NewFWStateMapServiceForTest creates an FWStateMapService without a live

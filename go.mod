@@ -11,6 +11,7 @@ require (
 	github.com/gopacket/gopacket v1.6.1
 	github.com/klauspost/compress v1.18.6
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
+	github.com/scalalang2/golang-fifo v1.2.0
 	github.com/siderolabs/grpc-proxy v0.5.2
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1

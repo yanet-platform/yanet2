@@ -1,6 +1,7 @@
 package forward_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,13 +11,14 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -42,7 +44,7 @@ func (m *mockBackend) Update(name string, payload forward.RuleSet) (crud.Handle,
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return cerrors.NotFound
+	return cpconfig.ErrNotFound
 }
 
 func (m *mockBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
@@ -491,4 +493,29 @@ func Test_ForwardService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 			require.Equal(t, codes.NotFound, status.Code(err), "a refused update publishes nothing")
 		})
 	}
+}
+
+// Test_Forward_TargetLongerThanDeviceNameRefused verifies that a target one
+// byte longer than the longest device name is refused as an invalid argument
+// and publishes nothing.
+//
+// Such a target can never name a device.
+func Test_Forward_TargetLongerThanDeviceNameRefused(t *testing.T) {
+	svc := forward.NewForwardService(&mockBackend{})
+
+	request := &forwardpb.UpdateConfigRequest{
+		Name: "test",
+		Rules: []*forwardpb.Rule{{
+			Action: &forwardpb.Action{
+				Target: strings.Repeat("a", commonpb.MaxDeviceNameLen),
+			},
+		}},
+	}
+	_, err := xgrpc.ValidateUnaryInterceptor()(t.Context(), request, &grpc.UnaryServerInfo{}, func(ctx context.Context, message any) (any, error) {
+		return svc.UpdateConfig(ctx, message.(*forwardpb.UpdateConfigRequest))
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	_, err = svc.ShowConfig(t.Context(), &forwardpb.ShowConfigRequest{Name: "test"})
+	require.Equal(t, codes.NotFound, status.Code(err))
 }

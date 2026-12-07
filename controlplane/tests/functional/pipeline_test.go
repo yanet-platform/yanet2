@@ -15,10 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 )
@@ -31,12 +31,11 @@ const (
 	agentMemory = 128 * datasize.MB
 )
 
-// testAgent is an agent the cgo control plane attached to a harness, with
-// an ACL backend building and publishing natively through it.
+// testAgent publishes the graph and its ACL into the same worker instance.
 type testAgent struct {
-	*ffi.Agent
-	ACL     acl.Backend
-	Harness *dataplaneut.Harness
+	*nativetest.Dataplane
+	Owner *agent.Agent
+	ACL   acl.Backend
 }
 
 // newAgent starts a single-worker harness with the acl module and the plain
@@ -44,25 +43,19 @@ type testAgent struct {
 func newAgent(t *testing.T, name string) *testAgent {
 	t.Helper()
 
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(cpMemory),
-		DPMemory:      uint64(dpMemory),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"acl"},
-		DevicesToLoad: []string{"plain"},
+	h := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(cpMemory),
+		DPMemory:    uint64(dpMemory),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     []string{"acl"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
-
-	agent, err := h.SharedMemory().AgentAttach(name, 0, agentMemory)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
+	owner := h.AttachAgent(t, name, uint64(agentMemory))
 	return &testAgent{
-		Agent:   agent,
-		ACL:     acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t))),
-		Harness: h,
+		Dataplane: h,
+		Owner:     owner,
+		ACL:       acl.NewBackend(owner, cpconfig.WithDelivery(h.Deliver)),
 	}
 }
 
@@ -88,20 +81,20 @@ func publishACL(t *testing.T, agent *testAgent, name string) {
 	}
 	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	agent.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 }
 
 // singleChainFunction returns a single-chain function config running the
 // named acl module.
-func singleChainFunction(function, module string) ffi.FunctionConfig {
-	return ffi.FunctionConfig{
+func singleChainFunction(function, module string) cpconfig.FunctionConfig {
+	return cpconfig.FunctionConfig{
 		Name: function,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name:    function + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "acl", Name: module}},
+				Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: module}},
 			},
 		}},
 	}
@@ -113,11 +106,7 @@ func publishGraph(t *testing.T, agent *testAgent, name string) {
 	t.Helper()
 
 	publishACL(t, agent, name)
-	require.NoError(t, agent.UpdateFunction(singleChainFunction(name, name)))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      name,
-		Functions: []string{name},
-	}))
+	agent.WireChain(t, name, name, []cpconfig.ChainModuleConfig{{Type: "acl", Name: name}})
 }
 
 // attach publishes port0 running the named pipeline on its input side and
@@ -125,8 +114,8 @@ func publishGraph(t *testing.T, agent *testAgent, name string) {
 func attach(t *testing.T, agent *testAgent, input string) {
 	t.Helper()
 
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "egress"}))
-	agent.Harness.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
+	require.NoError(t, agent.UpdatePipeline(cpconfig.PipelineConfig{Name: "egress"}))
+	agent.UpdatePlainDevices(t, agent.Owner, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
 		Output: []cpconfig.DevicePipelineConfig{{Name: "egress", Weight: 1}},
@@ -141,7 +130,7 @@ func attach(t *testing.T, agent *testAgent, input string) {
 func detach(t *testing.T, agent *testAgent) {
 	t.Helper()
 
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "idle"}))
+	require.NoError(t, agent.UpdatePipeline(cpconfig.PipelineConfig{Name: "idle"}))
 	attach(t, agent, "idle")
 }
 
@@ -150,8 +139,8 @@ func detach(t *testing.T, agent *testAgent) {
 func Test_DeletePipeline_Missing_NotFound(t *testing.T) {
 	agent := newAgent(t, "pipeline-missing")
 
-	err := agent.DeletePipeline("ghost")
-	require.ErrorIs(t, err, ffi.ErrNotFound)
+	err := cpconfig.DeletePipeline(agent.Instance(), "ghost", cpconfig.WithDelivery(agent.Deliver))
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
 // Test_DeleteFunction_Missing_NotFound verifies that deleting a function the
@@ -159,8 +148,8 @@ func Test_DeletePipeline_Missing_NotFound(t *testing.T) {
 func Test_DeleteFunction_Missing_NotFound(t *testing.T) {
 	agent := newAgent(t, "function-missing")
 
-	err := agent.DeleteFunction("ghost")
-	require.ErrorIs(t, err, ffi.ErrNotFound)
+	err := cpconfig.DeleteFunction(agent.Instance(), "ghost", cpconfig.WithDelivery(agent.Deliver))
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
 // Test_DeletePipeline_Live_FailedPrecondition verifies that deleting a
@@ -173,11 +162,11 @@ func Test_DeletePipeline_Live_FailedPrecondition(t *testing.T) {
 	publishGraph(t, agent, "live")
 	attach(t, agent, "live")
 
-	err := agent.DeletePipeline("live")
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	err := cpconfig.DeletePipeline(agent.Instance(), "live", cpconfig.WithDelivery(agent.Deliver))
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
 
 	detach(t, agent)
-	require.NoError(t, agent.DeletePipeline("live"))
+	require.NoError(t, cpconfig.DeletePipeline(agent.Instance(), "live", cpconfig.WithDelivery(agent.Deliver)))
 }
 
 // Test_DeleteFunction_Live_FailedPrecondition verifies that deleting a
@@ -190,11 +179,11 @@ func Test_DeleteFunction_Live_FailedPrecondition(t *testing.T) {
 	publishGraph(t, agent, "live")
 	attach(t, agent, "live")
 
-	err := agent.DeleteFunction("live")
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	err := cpconfig.DeleteFunction(agent.Instance(), "live", cpconfig.WithDelivery(agent.Deliver))
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
 
 	detach(t, agent)
-	require.NoError(t, agent.DeleteFunction("live"))
+	require.NoError(t, cpconfig.DeleteFunction(agent.Instance(), "live", cpconfig.WithDelivery(agent.Deliver)))
 }
 
 // Test_UpdatePipeline_Live_MissingFunction_FailedPrecondition verifies that
@@ -206,9 +195,9 @@ func Test_UpdatePipeline_Live_MissingFunction_FailedPrecondition(t *testing.T) {
 	publishGraph(t, agent, "live")
 	attach(t, agent, "live")
 
-	dangling := ffi.PipelineConfig{Name: "live", Functions: []string{"ghost"}}
+	dangling := cpconfig.PipelineConfig{Name: "live", Functions: []string{"ghost"}}
 	err := agent.UpdatePipeline(dangling)
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
 
 	detach(t, agent)
 	require.NoError(t, agent.UpdatePipeline(dangling))
@@ -225,7 +214,7 @@ func Test_UpdateFunction_Live_MissingModule_FailedPrecondition(t *testing.T) {
 
 	dangling := singleChainFunction("live", "ghost")
 	err := agent.UpdateFunction(dangling)
-	require.ErrorIs(t, err, ffi.ErrFailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrPrecondition)
 
 	detach(t, agent)
 	require.NoError(t, agent.UpdateFunction(dangling))

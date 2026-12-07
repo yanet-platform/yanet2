@@ -22,6 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 // Test_Generation_CountersRefusesPredicates verifies that predicates the
@@ -51,6 +52,11 @@ func Test_Generation_CountersRefusesPredicates(t *testing.T) {
 			var generation zone.Generation
 			_, err := generation.Counters(tc.predicates)
 			require.ErrorContains(t, err, tc.message)
+			request := &ynpb.CountersByTagsRequest{}
+			for _, tag := range tc.predicates {
+				request.Tags = append(request.Tags, &ynpb.CounterTag{Key: tag.Key, Value: tag.Value})
+			}
+			require.Error(t, request.Validate())
 		})
 	}
 }
@@ -64,6 +70,19 @@ func Test_Generation_CountersAcceptsLongestTags(t *testing.T) {
 		Value: strings.Repeat("v", len(layout.CounterTag{}.Value)-1),
 	}})
 	require.NoError(t, err)
+}
+
+// Test_Generation_CounterTagLimitsMatchRequest verifies that the RPC accepts
+// every tag slot and the usable bytes in each native tag field.
+func Test_Generation_CounterTagLimitsMatchRequest(t *testing.T) {
+	request := &ynpb.CountersByTagsRequest{}
+	for idx := range len(layout.CpCounterStorage{}.Tags) {
+		request.Tags = append(request.Tags, &ynpb.CounterTag{
+			Key:   strings.Repeat(string(rune('a'+idx)), len(layout.CounterTag{}.Key)-1),
+			Value: strings.Repeat("v", len(layout.CounterTag{}.Value)-1),
+		})
+	}
+	require.NoError(t, request.Validate())
 }
 
 // arena is Go memory laid out as a crafted shared-memory image: relative
@@ -327,6 +346,10 @@ func Test_Generation_CountersSelectsByTags(t *testing.T) {
 		{"storages with a key at any value", []zone.CounterTag{{Key: "chain", Value: "*"}}, []string{"chain", "module"}},
 		{"storages without a key", []zone.CounterTag{{Key: "pipeline", Value: ""}}, []string{"device"}},
 		{"a value no storage has", []zone.CounterTag{{Key: "module_name", Value: "missing"}}, nil},
+		{"key prefix is not an exact key", []zone.CounterTag{{Key: "module", Value: "*"}}, nil},
+		{"longer key is not an exact key", []zone.CounterTag{{Key: "module_name_more", Value: "*"}}, nil},
+		{"value prefix is not exact", []zone.CounterTag{{Key: "module_name", Value: "fir"}}, nil},
+		{"longer value is not exact", []zone.CounterTag{{Key: "module_name", Value: "first_more"}}, nil},
 		{"an empty key absent", []zone.CounterTag{{Key: "", Value: ""}}, every},
 		{"an empty key with a value", []zone.CounterTag{{Key: "", Value: "module"}}, nil},
 		{"an object without counters", []zone.CounterTag{{Key: "kind", Value: "object"}}, nil},
@@ -675,5 +698,114 @@ func Test_Generation_Counters_StorageOfOneWorker(t *testing.T) {
 		Tags:     []zone.CounterTag{{Key: "kind", Value: "object"}, {Key: "object_name", Value: "w1"}, {Key: "object_type", Value: "extra"}},
 		Counters: []zone.Counter{{Name: "w1_only", Values: [][]uint64{{0, 0}, {0xaa, 0xbb}}}},
 	}}, groups)
+	runtime.KeepAlive(memory)
+}
+
+// craftedCounterValues lays out an independently ordered schema and its values.
+func craftedCounterValues(memory *arena, registry *layout.CounterRegistry, storage *layout.CounterStorage, counters []zone.Counter) {
+	names := alloc[layout.Counter](memory, len(counters))
+	handles := alloc[shm.Ptr[byte]](memory, len(counters))
+	for idx, counter := range counters {
+		copy(names[idx].Name[:], counter.Name)
+		values := counter.Values[0]
+		names[idx].Size = uint64(len(values))
+		if len(values) > 0 {
+			block := alloc[uint64](memory, len(values))
+			copy(block, values)
+			handles[idx].Set((*byte)(unsafe.Pointer(&block[0])))
+		}
+	}
+	registry.Count = uint64(len(counters))
+	if len(counters) > 0 {
+		registry.Names.Set(&names[0])
+		storage.CounterValueHandles.Set(&handles[0])
+	}
+	storage.Registry.Set(registry)
+}
+
+// Test_Generation_FilteredCountersPreserveIndependentWorkers verifies that
+// filtered snapshots own current values, preserve first-seen ordering and sizes,
+// and fill missing workers with zeroes.
+func Test_Generation_FilteredCountersPreserveIndependentWorkers(t *testing.T) {
+	memory := &arena{memory: make([]uint64, 1<<16)}
+	generation, items := craftedGeneration(memory, 1)
+	generation.DpConfig.Get().WorkerCount = 3
+	roots := alloc[shm.Ptr[layout.ConfigGenEctx]](memory, 3)
+	roots[0].Set(generation.ConfigGenEctxs.Get().Get())
+	generation.ConfigGenEctxs.Set(&roots[0])
+	generation.ConfigGenEctxCount = 3
+	storage := &alloc[layout.CounterStorage](memory, 1)[0]
+	registry := &alloc[layout.CounterRegistry](memory, 1)[0]
+	craftedCounterValues(memory, registry, storage, []zone.Counter{
+		{Name: "keep_first", Values: [][]uint64{{11, 12}}},
+		{Name: "skip", Values: [][]uint64{{99}}},
+		{Name: "keep_last", Values: [][]uint64{{13}}},
+	})
+	items[0].Storage.Set(storage)
+	root := &alloc[layout.ConfigGenEctx](memory, 1)[0]
+	roots[2].Set(root)
+	storages := &alloc[layout.CpConfigCounterStorageRegistry](memory, 1)[0]
+	root.CounterStorageRegistry.Set(storages)
+	otherItems := alloc[layout.CpCounterStorage](memory, 2)
+	storages.Count = 2
+	storages.Items.Set(&otherItems[0])
+	otherItems[0].TagCount = 1
+	copy(otherItems[0].Tags[0].Key[:], "module_name")
+	copy(otherItems[0].Tags[0].Value[:], "first")
+	otherStorage := &alloc[layout.CounterStorage](memory, 1)[0]
+	otherRegistry := &alloc[layout.CounterRegistry](memory, 1)[0]
+	craftedCounterValues(memory, otherRegistry, otherStorage, []zone.Counter{
+		{Name: "keep_last", Values: [][]uint64{{23}}},
+		{Name: "keep_first", Values: [][]uint64{{21}}},
+		{Name: "keep_added", Values: [][]uint64{{24, 25}}},
+	})
+	otherItems[0].Storage.Set(otherStorage)
+	otherItems[1].TagCount = 1
+	copy(otherItems[1].Tags[0].Key[:], "module_name")
+	copy(otherItems[1].Tags[0].Value[:], "second")
+	craftedCounterStorage(memory, &otherItems[1], "keep_second", 31)
+	pinned := zone.Generation{Gen: generation}
+	tags := []zone.CounterTag{{Key: "module_name", Value: "*"}, {Key: "absent", Value: ""}}
+	beforeTags := slices.Clone(tags)
+	groups, err := pinned.CountersByTags(tags, []string{"keep_*"})
+	require.NoError(t, err)
+	require.Equal(t, beforeTags, tags)
+	require.Equal(t, []zone.CounterGroup{
+		{
+			Tags: []zone.CounterTag{{Key: "module_name", Value: "first"}},
+			Counters: []zone.Counter{
+				{Name: "keep_first", Values: [][]uint64{{11, 12}, {0, 0}, {0, 0}}},
+				{Name: "keep_last", Values: [][]uint64{{13}, {0}, {23}}},
+				{Name: "keep_added", Values: [][]uint64{{0, 0}, {0, 0}, {24, 25}}},
+			},
+		},
+		{
+			Tags:     []zone.CounterTag{{Key: "module_name", Value: "second"}},
+			Counters: []zone.Counter{{Name: "keep_second", Values: [][]uint64{{0}, {0}, {31}}}},
+		},
+	}, groups)
+	*(*uint64)(unsafe.Pointer(storage.CounterValueHandles.Get().Get())) = 101
+	fresh, err := pinned.CountersByTags(tags, []string{"keep_first"})
+	require.NoError(t, err)
+	require.Equal(t, uint64(101), fresh[0].Counters[0].Values[0][0])
+	require.Equal(t, uint64(11), groups[0].Counters[0].Values[0][0])
+	clear(memory.memory)
+	require.Equal(t, "keep_first", groups[0].Counters[0].Name)
+	require.Equal(t, "first", groups[0].Tags[0].Value)
+	require.Equal(t, []uint64{11, 12}, groups[0].Counters[0].Values[0])
+	runtime.KeepAlive(memory)
+}
+
+// Test_Generation_FilteredCountersSkipUnselectedValues verifies that rejected
+// names cannot trigger a value allocation or read with an invalid value extent.
+func Test_Generation_FilteredCountersSkipUnselectedValues(t *testing.T) {
+	memory := &arena{memory: make([]uint64, 1<<16)}
+	generation, items := craftedGeneration(memory, 1)
+	craftedCounterStorage(memory, &items[0], "unselected", 17)
+	items[0].Storage.Get().Registry.Get().Names.Get().Size = ^uint64(0)
+	pinned := zone.Generation{Gen: generation}
+	groups, err := pinned.CountersByTags(nil, []string{"selected"})
+	require.NoError(t, err)
+	require.Empty(t, groups)
 	runtime.KeepAlive(memory)
 }

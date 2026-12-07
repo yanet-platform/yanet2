@@ -3,7 +3,9 @@
 package cpconfig_test
 
 import (
+	"errors"
 	"net"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,10 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -257,7 +257,6 @@ func Test_UpdateModules_RefusesSupersededOwner(t *testing.T) {
 	err := updateModules(t, memory, module)
 
 	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
-	require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 	requireLeftAsFound(t, before, memory, module)
 }
 
@@ -810,6 +809,54 @@ func Test_UpdateModules_AgentMemoryFailureFreesCopy(t *testing.T) {
 	}
 }
 
+// Test_UpdateModules_GenerationCheckSeesBuiltGeneration verifies that a
+// check runs under the configuration lock on the generation just built.
+//
+// It runs once, after the change and the worker contexts are in the copy
+// and before the install, with the generation published at hand.
+func Test_UpdateModules_GenerationCheckSeesBuiltGeneration(t *testing.T) {
+	memory := newPublishedFixture(t)
+	instance := memory.Instance()
+	published := instance.Cp.CpConfigGen.Get()
+	module := newBlackhole(t, memory, "late")
+	calls := 0
+	var seen *layout.CpConfigGen
+	check := cpconfig.WithGenerationCheck(func(old, built *layout.CpConfigGen) error {
+		calls++
+		require.EqualValues(t, os.Getpid(), atomic.LoadInt32(&instance.Cp.ConfigLock), "the check runs under the configuration lock")
+		require.Same(t, published, old, "the check sees the generation published")
+		require.Same(t, published, instance.Cp.CpConfigGen.Get(), "the check runs before the install")
+		require.Equal(t, published.Gen+1, built.Gen, "the built generation carries the number of its install")
+		publishedModule(t, built, "late")
+		require.Equal(t, instance.Dp.WorkerCount, built.ConfigGenEctxCount, "the built generation carries a context per worker")
+		seen = built
+		return nil
+	})
+
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, memory.deliver(), check))
+
+	require.Equal(t, 1, calls, "the check runs once")
+	require.Same(t, seen, instance.Cp.CpConfigGen.Get(), "the generation the check saw is the one installed")
+}
+
+// Test_UpdateModules_GenerationCheckRefusalFreesCopy verifies that a
+// check's error returns from the update as it is and frees the copy.
+//
+// The generation built goes with its worker contexts and references,
+// leaving the published generation and the owner's holds as they were.
+func Test_UpdateModules_GenerationCheckRefusalFreesCopy(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	module := newBlackhole(t, memory, "late")
+	refusal := errors.New("the linked map holds sessions")
+	refuse := func(*layout.CpConfigGen, *layout.CpConfigGen) error { return refusal }
+
+	err := cpconfig.UpdateModules(memory.Instance(), []*layout.CpModule{module}, memory.deliver(), cpconfig.WithGenerationCheck(refuse))
+
+	require.Same(t, refusal, err)
+	requireLeftAsFound(t, before, memory, module)
+}
+
 // newBlackhole returns a blackhole configuration of the name with extra
 // own counters of one value each.
 func newBlackhole(t testing.TB, memory *publishedFixture, name string, extra ...string) *layout.CpModule {
@@ -887,6 +934,20 @@ func Test_DeleteModule_FailureFreesCopy(t *testing.T) {
 			requireLeftAsFound[*layout.CpModule](t, before, memory)
 		})
 	}
+}
+
+// Test_DeleteModule_GenerationCheckRefusalKeepsModule verifies that a
+// delete returns its check's refusal as it is and publishes nothing.
+func Test_DeleteModule_GenerationCheckRefusalKeepsModule(t *testing.T) {
+	memory := newPublishedFixture(t)
+	before := sharedState(memory)
+	refusal := errors.New("sessions still drain")
+	refuse := func(*layout.CpConfigGen, *layout.CpConfigGen) error { return refusal }
+
+	err := cpconfig.DeleteModule(memory.Instance(), "blackhole", "b", memory.deliver(), cpconfig.WithGenerationCheck(refuse))
+
+	require.Same(t, refusal, err)
+	requireLeftAsFound[*layout.CpModule](t, before, memory)
 }
 
 // Test_DeleteModule_FreeRepublishAndDeleteAgain verifies that a module

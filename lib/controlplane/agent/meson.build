@@ -22,9 +22,7 @@ lib_agent_cp_dep = declare_dependency(
   include_directories: yanet_rootdir,
 )
 
-# The counter read is a separate library because it is the only part of the
-# agent API that needs the name matcher, and through it a Rust toolchain.
-# Keeping it apart is what lets a dataplane-only build skip both.
+# Dataplane-only builds do not need control-plane counter snapshots.
 if not dataplane_only
   agent_counters_deps = [
     lib_common_dep,

@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
@@ -22,9 +22,8 @@ import (
 type Counters struct {
 	ynpb.UnimplementedCountersServiceServer
 
-	instanceID uint32
-	shm        *ffi.SharedMemory
-	log        *zap.Logger
+	instance *zone.Instance
+	log      *zap.Logger
 }
 
 // CountersOption configures the Counters constructor.
@@ -47,17 +46,16 @@ func WithCountersLog(log *zap.Logger) CountersOption {
 	}
 }
 
-// NewCounters creates a new Counters service.
-func NewCounters(instanceID uint32, shm *ffi.SharedMemory, options ...CountersOption) *Counters {
+// NewCounters serves snapshots from a validated dataplane instance.
+func NewCounters(instance *zone.Instance, options ...CountersOption) *Counters {
 	opts := newCountersOptions()
 	for _, o := range options {
 		o(opts)
 	}
 
 	return &Counters{
-		instanceID: instanceID,
-		shm:        shm,
-		log:        opts.Log,
+		instance: instance,
+		log:      opts.Log,
 	}
 }
 
@@ -78,7 +76,7 @@ func (m *Counters) RegisterService(server *grpc.Server) {
 }
 
 func (m *Counters) encodeCounters(
-	counterValues []ffi.CounterInfo,
+	counterValues []zone.Counter,
 ) []*ynpb.CounterInfo {
 	res := make([]*ynpb.CounterInfo, 0, len(counterValues))
 
@@ -109,19 +107,23 @@ func (m *Counters) ByTags(
 	request *ynpb.CountersByTagsRequest,
 ) (*ynpb.CountersByTagsResponse, error) {
 	reqTags := request.GetTags()
-	tags := make([]ffi.CounterTag, len(reqTags))
+	tags := make([]zone.CounterTag, len(reqTags))
 	for idx, tag := range reqTags {
-		tags[idx] = ffi.CounterTag{
+		tags[idx] = zone.CounterTag{
 			Key:   tag.GetKey(),
 			Value: tag.GetValue(),
 		}
 	}
 
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	groups, err := dpConfig.CountersByTags(tags, request.GetQuery())
+	generation, err := m.instance.Pin()
 	if err != nil {
-		if errors.Is(err, ffi.ErrInvalidQuery) ||
-			errors.Is(err, ffi.ErrInvalidTag) {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	defer generation.Release()
+	groups, err := generation.CountersByTags(tags, request.GetQuery())
+	if err != nil {
+		if errors.Is(err, zone.ErrInvalidQuery) ||
+			errors.Is(err, zone.ErrInvalidTag) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		return nil, status.Error(codes.Internal, err.Error())
@@ -153,8 +155,7 @@ func (m *Counters) Workers(
 	ctx context.Context,
 	request *ynpb.WorkerCountersRequest,
 ) (*ynpb.WorkerCountersResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	workers, err := dpConfig.WorkerCounters()
+	workers, err := m.instance.WorkerCounters()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -210,8 +211,7 @@ func (m *Counters) Ports(
 	ctx context.Context,
 	request *ynpb.PortCountersRequest,
 ) (*ynpb.PortCountersResponse, error) {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-	counters, err := dpConfig.PortCounters()
+	counters, err := m.instance.PortCounters()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -242,12 +242,10 @@ func (m *Counters) Ports(
 // A family that fails to collect is omitted from the snapshot, so a
 // consumer sees a gap for that scrape rather than stale values.
 func (m *Counters) Collect() []*commonpb.Metric {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
 	metrics := make([]*commonpb.Metric, 0)
 
-	if workers, err := dpConfig.WorkerCounters(); err == nil {
-		metrics = append(metrics, workerMetrics(workers, m.instanceID)...)
+	if workers, err := m.instance.WorkerCounters(); err == nil {
+		metrics = append(metrics, workerMetrics(workers, uint32(m.instance.Index))...)
 	} else {
 		m.log.Warn("failed to collect worker counters", zap.Error(err))
 	}
@@ -262,11 +260,9 @@ func (m *Counters) Collect() []*commonpb.Metric {
 // A snapshot that fails to collect comes back empty, so a consumer sees a
 // gap for that scrape rather than stale values.
 func (m *Counters) CollectPortMetrics() []*commonpb.Metric {
-	dpConfig := m.shm.DPConfig(m.instanceID)
-
 	metrics := make([]*commonpb.Metric, 0)
 
-	if ports, err := dpConfig.PortCounters(); err == nil {
+	if ports, err := m.instance.PortCounters(); err == nil {
 		metrics = append(metrics, PortMetrics(ports)...)
 	} else {
 		m.log.Warn("failed to collect port counters", zap.Error(err))
@@ -276,7 +272,7 @@ func (m *Counters) CollectPortMetrics() []*commonpb.Metric {
 }
 
 // PortMetrics converts a port counter snapshot into cumulative counters.
-func PortMetrics(ports []ffi.PortGroup) []*commonpb.Metric {
+func PortMetrics(ports []zone.PortGroup) []*commonpb.Metric {
 	metrics := make([]*commonpb.Metric, 0)
 	for _, port := range ports {
 		portID := strconv.FormatUint(uint64(port.PortID), 10)
@@ -299,7 +295,7 @@ func PortMetrics(ports []ffi.PortGroup) []*commonpb.Metric {
 // labels so existing time series are not recreated. A worker polling
 // several queues has no single device or queue to name: its aggregates
 // carry an assignments label listing every polled pair instead.
-func workerMetricLabels(worker ffi.WorkerCounter) []*commonpb.Label {
+func workerMetricLabels(worker zone.WorkerCounter) []*commonpb.Label {
 	labels := []*commonpb.Label{
 		{Name: "worker_idx", Value: strconv.FormatUint(uint64(worker.WorkerIdx), 10)},
 		{Name: "core_id", Value: strconv.FormatUint(uint64(worker.CoreID), 10)},
@@ -323,7 +319,7 @@ func workerMetricLabels(worker ffi.WorkerCounter) []*commonpb.Label {
 	return labels
 }
 
-func workerMetrics(workers []ffi.WorkerCounter, instanceID uint32) []*commonpb.Metric {
+func workerMetrics(workers []zone.WorkerCounter, instanceID uint32) []*commonpb.Metric {
 	metrics := make([]*commonpb.Metric, 0)
 	instance := strconv.FormatUint(uint64(instanceID), 10)
 	for _, worker := range workers {

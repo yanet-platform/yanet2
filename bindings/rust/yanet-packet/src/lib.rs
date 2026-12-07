@@ -13,7 +13,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-pub mod checksum;
+pub mod csum;
 mod error;
 mod ethernet;
 mod icmp;

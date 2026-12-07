@@ -9,7 +9,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -228,17 +227,9 @@ func (m *Function) functions() ([]zone.Function, error) {
 // reports FailedPrecondition, and a generation the zone has no room for
 // reports ResourceExhausted.
 func topologyError(err error) error {
-	err = crud.NativeError(err)
-	code := codes.Internal
-	switch {
-	case errors.Is(err, cerrors.NotFound):
+	code := crud.PublishCode(err)
+	if errors.Is(err, cpconfig.ErrNotFound) {
 		code = codes.NotFound
-	case errors.Is(err, cerrors.FailedPrecondition):
-		code = codes.FailedPrecondition
-	case errors.Is(err, cerrors.ResourceExhausted):
-		code = codes.ResourceExhausted
-	case errors.Is(err, cerrors.InvalidArgument):
-		code = codes.InvalidArgument
 	}
 	return status.Error(code, err.Error())
 }

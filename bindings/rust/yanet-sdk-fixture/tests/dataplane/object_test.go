@@ -10,11 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -22,8 +21,8 @@ import (
 const stateSlots = 4
 
 // withoutObjects starts a bed's harness with no object type loaded.
-func withoutObjects(config *dataplaneut.Config) {
-	config.ObjectsToLoad = nil
+func withoutObjects(config *nativetest.Config) {
+	config.ObjectTypes = nil
 }
 
 // stateObject is a state object a native builder made.
@@ -98,13 +97,13 @@ func slots(t *testing.T, object *stateObject) []uint64 {
 // failedStateBuilds are the builds of a state object that the builder refuses
 // before it builds anything, or that the dataplane's types refuse.
 var failedStateBuilds = []struct {
-	name     string
-	adjust   []func(*dataplaneut.Config)
-	object   string
-	wantKind error
+	name      string
+	adjust    []func(*nativetest.Config)
+	object    string
+	wantError error
 }{
-	{name: "type not loaded", adjust: []func(*dataplaneut.Config){withoutObjects}, object: "state"},
-	{name: "overlong name", object: strings.Repeat("s", 128), wantKind: cerrors.InvalidArgument},
+	{name: "type not loaded", adjust: []func(*nativetest.Config){withoutObjects}, object: "state", wantError: cpconfig.ErrUnknownType},
+	{name: "overlong name", object: strings.Repeat("s", 128), wantError: cpconfig.ErrInvalidName},
 }
 
 // Test_StateObject_Publish_IsAccepted verifies that a built object is published
@@ -130,21 +129,15 @@ func Test_StateObject_Build_AlignsBody(t *testing.T) {
 	require.Equal(t, uint64(10), root.Body.Seed)
 }
 
-// Test_StateObject_Build_Failure_ReportsItsKind verifies that a refused build
-// reports the kind a service reports for the failure, and none for a failure
-// C tags with none.
-func Test_StateObject_Build_Failure_ReportsItsKind(t *testing.T) {
+// Test_StateObject_Build_Failure_PreservesCause verifies that a builder
+// reports which input or dataplane prerequisite it refused.
+func Test_StateObject_Build_Failure_PreservesCause(t *testing.T) {
 	for _, tc := range failedStateBuilds {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t, tc.adjust...)
 
 			_, err := buildState(bed.agent, tc.object, 10, stateSlots)
-
-			if tc.wantKind == nil {
-				requireUntagged(t, err)
-				return
-			}
-			require.ErrorIs(t, kindOf(err), tc.wantKind)
+			require.ErrorIs(t, err, tc.wantError)
 		})
 	}
 }
@@ -159,7 +152,7 @@ func Test_StateObject_Build_Failure_ReturnsMemoryToBaseline(t *testing.T) {
 			_, err := buildState(bed.agent, tc.object, 10, stateSlots)
 
 			require.Error(t, err)
-			require.Equal(t, bed.baseline, freeSize(bed.agent))
+			require.Equal(t, bed.baseline, bed.agent.FreeSize())
 		})
 	}
 }
@@ -248,7 +241,7 @@ func Test_StateObject_Free_Unpublished_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, object.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_StateObject_PerWorker_SizedByTheWorkers verifies that the slot per
@@ -265,7 +258,7 @@ func Test_StateObject_PerWorker_SizedByTheWorkers(t *testing.T) {
 
 		require.NoError(t, object.Free())
 
-		require.Equal(t, bed.baseline, freeSize(bed.agent), "%d workers", workers)
+		require.Equal(t, bed.baseline, bed.agent.FreeSize(), "%d workers", workers)
 	}
 	require.Greater(t, used[workerCount], used[1])
 }
@@ -367,7 +360,7 @@ func Test_StateObject_Free_AfterDelete_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, object.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_StateObject_Free_AfterReplaceAndDelete_ReturnsMemoryToBaseline verifies
@@ -381,7 +374,7 @@ func Test_StateObject_Free_AfterReplaceAndDelete_ReturnsMemoryToBaseline(t *test
 	require.NoError(t, old.Free())
 	require.NoError(t, replacement.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_StateObject_Seed_ReadsTheSeed verifies that a query reads the seed the

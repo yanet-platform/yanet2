@@ -9,18 +9,18 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
-
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
+
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 	routempls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
@@ -417,36 +417,6 @@ func requirePassthrough(t *testing.T, raw []byte, input gopacket.Packet) {
 	require.Equal(t, input.Data(), raw, "frame must pass through unchanged")
 }
 
-// catchAllForwardRules returns forward rules that send every packet type
-// (IPv4, IPv6 and non-IP L2) to the given device's output stage.
-//
-// The input entry point is not allowed to transmit directly, so route-mpls
-// output needs a catch-all egress rule behind it to reach the output stage.
-func catchAllForwardRules(device string) []forwardshm.ForwardRule {
-	return []forwardshm.ForwardRule{
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink4",
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink6",
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-		},
-		{
-			Target:  device,
-			Mode:    forwardshm.ModeOut,
-			Counter: "sink_l2",
-			Devices: filter.Devices{{Name: device}},
-		},
-	}
-}
-
 // loopForwardRules returns one forward rule that sends every IPv4 packet back
 // into the device's input stage, so the chain runs on it again.
 func loopForwardRules(device string) []forwardshm.ForwardRule {
@@ -465,15 +435,15 @@ func loopForwardRules(device string) []forwardshm.ForwardRule {
 // The chain is route-mpls followed by a forward sink, behind one function,
 // one pipeline and one plain device. All teardown is registered through
 // t.Cleanup in LIFO order.
-func deployRules(t *testing.T, rules []routemplsshm.Rule) *dataplaneut.Harness {
+func deployRules(t *testing.T, rules []routemplsshm.Rule) *nativetest.Dataplane {
 	t.Helper()
 
-	return deployChain(t, rules, catchAllForwardRules(mplsDevice), 0)
+	return deployChain(t, rules, forwardtest.AllRules(mplsDevice), 0)
 }
 
 // deployLoop is deployRules with the forward stage sending every IPv4 packet
 // back into the ingress device under the given redirect limit.
-func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *dataplaneut.Harness {
+func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *nativetest.Dataplane {
 	t.Helper()
 
 	return deployChain(t, rules, loopForwardRules(mplsDevice), recircLimit)
@@ -481,51 +451,37 @@ func deployLoop(t *testing.T, rules []routemplsshm.Rule, recircLimit uint16) *da
 
 // newAgent builds a one-device harness with route-mpls and forward loaded
 // and attaches an agent to it, both released through t.Cleanup.
-func newAgent(t *testing.T, recircLimit uint16) (*dataplaneut.Harness, *ffi.Agent) {
+func newAgent(t *testing.T, recircLimit uint16) (*nativetest.Dataplane, *nativeagent.Agent) {
 	t.Helper()
 
-	config := dataplaneut.Config{
+	config := nativetest.Config{
 		CPMemory:          uint64(mplsCPSize),
 		DPMemory:          uint64(mplsDPSize),
-		WorkerCount:       1,
+		Workers:           1,
 		PacketRecircLimit: recircLimit,
 		Devices:           []string{mplsDevice},
 		Modules:           []string{"route_mpls", "forward"},
-		DevicesToLoad:     []string{"plain"},
+		DeviceTypes:       []string{"plain"},
 	}
-	harness, err := dataplaneut.NewHarness(config)
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
+	harness := nativetest.NewDataplane(t, config)
 
-	agent, err := harness.SharedMemory().AgentAttach("mpls-test", 0, mplsMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
+	agent := harness.AttachAgent(t, "mpls-test", uint64(mplsMemSize))
 
 	return harness, agent
 }
 
 // updateModule builds the rules as the route-mpls config and publishes it
-// natively through the agent the cgo control plane attached to the
-// harness, handing the workers their contexts as the harness needs.
+// through the attached agent and delivers the generation to the workers.
 func updateModule(
 	t *testing.T,
-	harness *dataplaneut.Harness,
-	agent *ffi.Agent,
+	harness *nativetest.Dataplane,
+	agent *nativeagent.Agent,
 	rules []routemplsshm.Rule,
 ) (crud.Handle, error) {
 	t.Helper()
 
-	backend := routempls.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	backend := routempls.NewBackend(agent, cpconfig.WithDelivery(harness.Deliver))
 	return backend.UpdateModule(mplsConfigName, rules)
-}
-
-// newForwardBackend returns a native forward backend on the harness's agent.
-//
-// It publishes through the agent the cgo control plane attached and hands
-// the workers their contexts, as the harness needs.
-func newForwardBackend(t testing.TB, harness *dataplaneut.Harness, agent *ffi.Agent) forward.Backend {
-	t.Helper()
-	return forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
 }
 
 // deployChain builds the harness behind deployRules and deployLoop with the
@@ -535,53 +491,29 @@ func deployChain(
 	rules []routemplsshm.Rule,
 	sinkRules []forwardshm.ForwardRule,
 	recircLimit uint16,
-) *dataplaneut.Harness {
+) *nativetest.Dataplane {
 	t.Helper()
 
 	harness, agent := newAgent(t, recircLimit)
 
 	handle, err := updateModule(t, harness, agent, rules)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	harness.RetainConfig(handle.Free)
 
 	sinkName := mplsConfigName + "-sink"
-	sinkHandle, err := newForwardBackend(t, harness, agent).Update(sinkName, forward.RuleSet{Compiled: sinkRules})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sinkHandle.Free() })
+	forwardtest.PublishSink(t, harness, agent, sinkName, sinkRules)
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: mplsConfigName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: mplsConfigName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "route-mpls", Name: mplsConfigName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      mplsConfigName,
-		Functions: []string{mplsConfigName},
-	}))
-	// A pipeline with no functions passes egress packets straight through.
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name: "dummy",
-	}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:   mplsDevice,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: mplsConfigName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	harness.WireInput(t, agent, mplsDevice, mplsConfigName, []cpconfig.ChainModuleConfig{
+		{Type: "route-mpls", Name: mplsConfigName},
+		{Type: "forward", Name: sinkName},
 	})
 
 	return harness
 }
 
 // counterPath locates the route-mpls module inside the deployed topology.
-func counterPath() dataplaneut.CounterPath {
-	return dataplaneut.CounterPath{
+func counterPath() zone.ModulePosition {
+	return zone.ModulePosition{
 		Device:     mplsDevice,
 		Pipeline:   mplsConfigName,
 		Function:   mplsConfigName,
@@ -595,13 +527,13 @@ func counterPath() dataplaneut.CounterPath {
 // wantPackets and wantBytes.
 func requireNexthopCounter(
 	t *testing.T,
-	harness *dataplaneut.Harness,
+	harness *nativetest.Dataplane,
 	name string,
 	wantPackets, wantBytes uint64,
 ) {
 	t.Helper()
 
-	dataplaneut.RequireRuleCounter(t, harness, counterPath(), name, wantPackets, wantBytes)
+	harness.RequireRuleCounter(t, counterPath(), name, wantPackets, wantBytes)
 }
 
 // Test_RouteMPLS_EncapLoop_StopsBeforeThePacketDescriptor verifies that a
@@ -798,68 +730,6 @@ func Test_RouteMPLS_ZeroWeightNexthops_PassThrough(t *testing.T) {
 	requirePassthrough(t, result.Output[0].RawData, frame.packet)
 	requireNexthopCounter(t, harness, tunnel4.counter, 0, 0)
 	requireNexthopCounter(t, harness, tunnel4Alt.counter, 0, 0)
-}
-
-// Test_RouteMPLS_WrappingWeights_Refused verifies that a rule whose nexthop
-// weights sum past 64 bits is refused without a crash.
-//
-// The selection map takes one slot per unit of weight, so a wrapped sum
-// would size it at no slots while the fill wrote every slot of the real sum.
-// The refusal comes before the build allocates anything.
-func Test_RouteMPLS_WrappingWeights_Refused(t *testing.T) {
-	harness, agent := newAgent(t, 0)
-
-	_, err := updateModule(t, harness, agent, []routemplsshm.Rule{
-		rule4("10.0.0.0/8", tunnel4.nexthop(1<<63), tunnel4Alt.nexthop(1<<63)),
-	})
-	require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
-	require.ErrorIs(t, err, ffi.ErrInvalidArgument)
-}
-
-// Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted verifies that a
-// selection map larger than the agent's memory is refused as exhausted.
-func Test_RouteMPLS_OversizedSelectionMap_ResourceExhausted(t *testing.T) {
-	harness, agent := newAgent(t, 0)
-
-	// Three million slots take 24 MB, above the 16 MB agent but within one
-	// allocator block.
-	_, err := updateModule(t, harness, agent, []routemplsshm.Rule{
-		rule4("10.0.0.0/8", tunnel4.nexthop(3_000_000)),
-	})
-	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
-	require.ErrorIs(t, err, ffi.ErrResourceExhausted)
-}
-
-// Test_RouteMPLS_NothingToInstall_InvalidArgument verifies that an empty
-// ruleset and a rule without nexthops are refused as invalid, not as
-// exhausted memory.
-func Test_RouteMPLS_NothingToInstall_InvalidArgument(t *testing.T) {
-	cases := []struct {
-		name  string
-		rules []routemplsshm.Rule
-	}{
-		{
-			name:  "empty ruleset",
-			rules: []routemplsshm.Rule{},
-		},
-		{
-			name: "rule without nexthops after a valid one",
-			rules: []routemplsshm.Rule{
-				rule4("10.0.0.0/8", tunnel4.nexthop(1)),
-				rule6("2001:db8::/32"),
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			harness, agent := newAgent(t, 0)
-
-			_, err := updateModule(t, harness, agent, tc.rules)
-			require.ErrorIs(t, err, routemplsshm.ErrInvalidRule)
-			require.ErrorIs(t, err, ffi.ErrInvalidArgument)
-		})
-	}
 }
 
 // Test_RouteMPLS_ECMP_SelectsByWeightedHash verifies that the packet hash

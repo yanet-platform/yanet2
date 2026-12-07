@@ -10,9 +10,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 )
 
@@ -71,7 +71,7 @@ func (m *mockBackend) Update(name string, payload PrefixSets) (crud.Handle, erro
 }
 
 func (m *mockBackend) Delete(name string) error {
-	return cerrors.NotFound
+	return cpconfig.ErrNotFound
 }
 
 func newTestService(t *testing.T) *DecapService {

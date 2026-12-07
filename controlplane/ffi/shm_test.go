@@ -156,8 +156,10 @@ func Test_SharedMemory_AgentAttach_InstanceBounds(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, memory.Detach()) })
 			require.True(t, memory.DataplaneReady(1))
-			agents0 := memory.DPConfig(0).Agents()
-			agents1 := memory.DPConfig(1).Agents()
+			storage, err := memory.Storage()
+			require.NoError(t, err)
+			agents0 := storage.Instances[0].AgentMemory()
+			agents1 := storage.Instances[1].AgentMemory()
 			agent, err := memory.AgentAttach("boundary", tc.instance, 64*datasize.MB)
 			if agent != nil {
 				t.Cleanup(func() { require.NoError(t, agent.Close()) })
@@ -165,16 +167,16 @@ func Test_SharedMemory_AgentAttach_InstanceBounds(t *testing.T) {
 			if tc.valid {
 				require.NoError(t, err)
 				require.NotNil(t, agent)
-				require.Equal(t, agents0, memory.DPConfig(0).Agents())
-				attached := memory.DPConfig(1).Agents()
+				require.Equal(t, agents0, storage.Instances[0].AgentMemory())
+				attached := storage.Instances[1].AgentMemory()
 				require.Len(t, attached, 1)
 				require.Equal(t, "boundary", attached[0].Name)
 				return
 			}
 			require.Nil(t, agent)
 			require.ErrorContains(t, err, "out of range [0, 2)")
-			require.Equal(t, agents0, memory.DPConfig(0).Agents())
-			require.Equal(t, agents1, memory.DPConfig(1).Agents())
+			require.Equal(t, agents0, storage.Instances[0].AgentMemory())
+			require.Equal(t, agents1, storage.Instances[1].AgentMemory())
 		})
 	}
 }
@@ -234,8 +236,6 @@ func Test_SharedMemory_AgentAttach_RejectsUnreadyTarget(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
 	require.True(t, memory.DataplaneReady(0))
 	require.False(t, memory.DataplaneReady(1))
-	agents0 := memory.DPConfig(0).Agents()
-	agents1 := memory.DPConfig(1).Agents()
 
 	agent, err := memory.AgentAttach("unready-target", 1, 64*datasize.MB)
 	if agent != nil {
@@ -243,8 +243,14 @@ func Test_SharedMemory_AgentAttach_RejectsUnreadyTarget(t *testing.T) {
 	}
 	require.Nil(t, agent)
 	require.ErrorContains(t, err, "not yet initialised")
-	require.Equal(t, agents0, memory.DPConfig(0).Agents())
-	require.Equal(t, agents1, memory.DPConfig(1).Agents())
+	// Native attach requires both instances ready; publish the fixture only
+	// after the refused call, then verify neither registry gained an agent.
+	require.NoError(t, ffitest.MarkInstanceReady(memory, 1))
+	storage, err := memory.Storage()
+	require.NoError(t, err)
+	for _, instance := range storage.Instances {
+		require.Empty(t, instance.AgentMemory())
+	}
 }
 
 // Test_SharedMemory_AgentAttach_RejectsNULName verifies that a NUL byte in the
@@ -260,22 +266,6 @@ func Test_SharedMemory_AgentAttach_RejectsNULName(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, agent.Close()) })
 	}
 	require.Nil(t, agent)
-	require.ErrorContains(t, err, "name contains NUL byte")
-}
-
-// Test_SharedMemory_ExtendAgent_RejectsNULName verifies that a NUL byte in an
-// agent name is rejected before crossing the C string boundary.
-func Test_SharedMemory_ExtendAgent_RejectsNULName(t *testing.T) {
-	path := ffitest.NewStorage(t, ffitest.StorageTypes{})
-	memory, err := ffi.AttachSharedMemory(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, memory.Detach()) })
-	agent, err := memory.AgentAttach("boundary", 0, datasize.MB)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.Close()) })
-
-	size, err := memory.ExtendAgent(0, "boundary\x00suffix", 2*datasize.MB)
-	require.Zero(t, size)
 	require.ErrorContains(t, err, "name contains NUL byte")
 }
 

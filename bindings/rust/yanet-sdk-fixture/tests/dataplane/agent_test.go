@@ -10,12 +10,12 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -37,35 +37,36 @@ func octetRanges(count int) []sdkfixture.Range4 {
 // builder refuses before it builds anything, that the control plane refuses
 // after the build has allocated a block, or that the dataplane's types do.
 var failedFixtureBuilds = []struct {
-	name     string
-	adjust   []func(*dataplaneut.Config)
-	options  fixtureOptions
-	wantKind error
+	name      string
+	adjust    []func(*nativetest.Config)
+	options   fixtureOptions
+	wantError error
 }{
 	{
-		name:    "unknown module type",
-		adjust:  []func(*dataplaneut.Config){withoutModules},
-		options: fixtureOf(sdkfixture.FixtureModePass),
+		name:      "unknown module type",
+		wantError: cpconfig.ErrUnknownType,
+		adjust:    []func(*nativetest.Config){withoutModules},
+		options:   fixtureOf(sdkfixture.FixtureModePass),
 	},
 	{
-		name:     "name with a NUL",
-		options:  fixtureOptions{name: "con\x00fig", counter: "hits", device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "name with a NUL",
+		options:   fixtureOptions{name: "con\x00fig", counter: "hits", device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "counter name with a NUL",
-		options:  fixtureOptions{name: "config", counter: "hits\x00x", device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "counter name with a NUL",
+		options:   fixtureOptions{name: "config", counter: "hits\x00x", device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "device name with a NUL",
-		options:  fixtureOptions{name: "config", counter: "hits", device: "port0\x00x"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "device name with a NUL",
+		options:   fixtureOptions{name: "config", counter: "hits", device: "port0\x00x"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
-		name:     "overlong counter name",
-		options:  fixtureOptions{name: "config", counter: strings.Repeat("c", 128), device: "port0"},
-		wantKind: cerrors.InvalidArgument,
+		name:      "overlong counter name",
+		options:   fixtureOptions{name: "config", counter: strings.Repeat("c", 128), device: "port0"},
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
 		name: "overlong device name",
@@ -74,7 +75,7 @@ var failedFixtureBuilds = []struct {
 			counter: "hits",
 			device:  strings.Repeat("d", len(layout.CpModuleDevice{}.Name)),
 		},
-		wantKind: cerrors.InvalidArgument,
+		wantError: cpconfig.ErrInvalidName,
 	},
 	{
 		name: "range that ends before it starts",
@@ -84,7 +85,7 @@ var failedFixtureBuilds = []struct {
 			device:  "port0",
 			ranges:  []sdkfixture.Range4{{From: [4]byte{10, 0, 0, 2}, To: [4]byte{10, 0, 0, 1}}},
 		},
-		wantKind: cerrors.InvalidArgument,
+		wantError: sdkfixture.ErrInvalidArgument,
 	},
 }
 
@@ -120,7 +121,7 @@ func Test_FixtureConfig_Publish_RegistersCounterByName(t *testing.T) {
 // Test_FixtureConfig_Publish_LinksDeviceByName verifies that a configuration
 // built with the name of a device redirects to that device and no other.
 func Test_FixtureConfig_Publish_LinksDeviceByName(t *testing.T) {
-	bed := newBed(t, func(config *dataplaneut.Config) {
+	bed := newBed(t, func(config *nativetest.Config) {
 		config.Devices = []string{"port0", "port1"}
 	})
 	options := fixtureOf(sdkfixture.FixtureModeForward)
@@ -137,21 +138,15 @@ func Test_FixtureConfig_Publish_LinksDeviceByName(t *testing.T) {
 	require.Equal(t, packetsAndBytes(1, 60), bed.counter(tap, "rx")[0])
 }
 
-// Test_FixtureConfig_Build_Failure_ReportsItsKind verifies that a refused
-// build reports the kind a service reports for the failure, and none for a
-// failure C tags with none.
-func Test_FixtureConfig_Build_Failure_ReportsItsKind(t *testing.T) {
+// Test_FixtureConfig_Build_Failure_PreservesCause verifies that a builder
+// reports which input or dataplane prerequisite it refused.
+func Test_FixtureConfig_Build_Failure_PreservesCause(t *testing.T) {
 	for _, tc := range failedFixtureBuilds {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t, tc.adjust...)
 
 			_, err := bed.buildFixture(tc.options)
-
-			if tc.wantKind == nil {
-				requireUntagged(t, err)
-				return
-			}
-			require.ErrorIs(t, kindOf(err), tc.wantKind)
+			require.ErrorIs(t, err, tc.wantError)
 		})
 	}
 }
@@ -167,7 +162,7 @@ func Test_FixtureConfig_Build_Failure_ReturnsMemoryToBaseline(t *testing.T) {
 			_, err := bed.buildFixture(tc.options)
 
 			require.Error(t, err)
-			require.Equal(t, bed.baseline, freeSize(bed.agent))
+			require.Equal(t, bed.baseline, bed.agent.FreeSize())
 		})
 	}
 }
@@ -178,7 +173,7 @@ func exhaustedBuild(t *testing.T) error {
 	t.Helper()
 
 	bed := newBed(t)
-	small := attach(t, bed.instance, "small", 64*datasize.KB)
+	small := bed.harness.AttachAgent(t, "small", uint64(64*datasize.KB))
 	options := fixtureOf(sdkfixture.FixtureModePass)
 	options.ranges = octetRanges(256)
 
@@ -189,7 +184,7 @@ func exhaustedBuild(t *testing.T) error {
 // Test_FixtureConfig_Build_MemoryExhausted_IsResourceExhausted verifies that a
 // build that runs out of the agent's memory is refused as resource exhausted.
 func Test_FixtureConfig_Build_MemoryExhausted_IsResourceExhausted(t *testing.T) {
-	require.ErrorIs(t, kindOf(exhaustedBuild(t)), cerrors.ResourceExhausted)
+	require.ErrorIs(t, exhaustedBuild(t), shmalloc.ErrNoMemory)
 }
 
 // Test_FixtureConfig_Build_EachAllocationRefused_ReturnsMemoryToBaseline
@@ -237,7 +232,7 @@ func Test_FixtureConfig_Free_RangeTable_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_Unpublished_ReturnsMemoryToBaseline verifies that
@@ -248,7 +243,7 @@ func Test_FixtureConfig_Free_Unpublished_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_Unpublished_LeavesLoadedCountUnchanged verifies that
@@ -270,8 +265,8 @@ func Test_FixtureConfig_Free_Unpublished_LeavesLoadedCountUnchanged(t *testing.T
 // memory.
 func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *testing.T) {
 	bed := newBed(t)
-	other := attach(t, bed.instance, "other", datasize.MB)
-	otherFree := freeSize(other)
+	other := bed.harness.AttachAgent(t, "other", uint64(datasize.MB))
+	otherFree := other.FreeSize()
 	config := bed.fixture(fixtureOf(sdkfixture.FixtureModePass))
 
 	require.NoError(t, config.Free())
@@ -279,7 +274,7 @@ func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *te
 	require.Equal(
 		t,
 		[]uint64{bed.baseline, otherFree},
-		[]uint64{freeSize(bed.agent), freeSize(other)},
+		[]uint64{bed.agent.FreeSize(), other.FreeSize()},
 	)
 }
 
@@ -289,7 +284,7 @@ func Test_FixtureConfig_Free_WithOtherAgentAttached_ReturnsMemoryToBuilder(t *te
 // memory where it was.
 func Test_FixtureConfig_Free_WithOtherAgentAttached_LeavesLoadedCountsUnchanged(t *testing.T) {
 	bed := newBed(t)
-	other := attach(t, bed.instance, "other", datasize.MB)
+	other := bed.harness.AttachAgent(t, "other", uint64(datasize.MB))
 	before := []uint64{loadedCount(bed.agent), loadedCount(other)}
 	config := bed.fixture(fixtureOf(sdkfixture.FixtureModePass))
 
@@ -393,5 +388,5 @@ func Test_FixtureConfig_Free_AfterGenerationRetired_ReturnsMemoryToBaseline(t *t
 
 	require.NoError(t, inst.config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }

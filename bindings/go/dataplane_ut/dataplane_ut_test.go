@@ -626,6 +626,26 @@ func TestHandleSegmentedPacketsOnDevice_InvalidWorker(t *testing.T) {
 	require.Nil(t, result)
 }
 
+// Test_Harness_HandlePackets_ResultSurvivesNextRound verifies that the parsed
+// bytes belong to the caller after the native result lists are reclaimed.
+func Test_Harness_HandlePackets_ResultSurvivesNextRound(t *testing.T) {
+	harness := newExecutionContextHarness(t)
+	require.NoError(t, harness.InstallEmptyPipeline("drop"))
+	first := xpacket.ParseEtherPacket(udpFrame())
+	second := slices.Clone(first.Data())
+	second[0] = 0x04
+
+	firstResult, err := harness.HandlePackets(first)
+	require.NoError(t, err)
+	secondResult, err := harness.HandlePackets(xpacket.ParseEtherPacket(second))
+	require.NoError(t, err)
+
+	require.Len(t, firstResult.Drop, 1)
+	require.Len(t, secondResult.Drop, 1)
+	require.Equal(t, second, secondResult.Drop[0].RawData)
+	require.Equal(t, first.Data(), firstResult.Drop[0].RawData)
+}
+
 // TestHandlePacketsOnWorker_InvalidWorker verifies that HandlePacketsOnWorker
 // rejects a worker index at or beyond the harness's registered worker count
 // instead of indexing the C-side worker array out of bounds.
@@ -866,7 +886,7 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 
 	// Confirm the Workers config threaded through to the C-side dp_worker
 	// fields: without it, both workers would read back device 0.
-	workerCounters, err := shm.DPConfig(0).WorkerCounters()
+	workerCounters, err := h.NativeInstance(t).WorkerCounters()
 	require.NoError(t, err)
 	require.Len(t, workerCounters, 2)
 	assert.Equal(t, uint32(0), workerCounters[0].DeviceID)
@@ -951,8 +971,16 @@ func TestHandleSegmentedPacketsOnDevice_ForwardDeviceScopedRule(t *testing.T) {
 	// The round ran on worker 1, so the per-rule counter lands in worker
 	// 1's slot rather than worker 0's — RequireModuleCounter always reads
 	// worker 0, so the module counters are read directly here instead.
-	counters := shm.DPConfig(0).ModuleCounters(
-		"port1", "demux", "demux", "demux_chain", "forward", "demux",
+	counters := h.ModuleCounters(
+		t,
+		CounterPath{
+			Device:     "port1",
+			Pipeline:   "demux",
+			Function:   "demux",
+			Chain:      "demux_chain",
+			ModuleType: "forward",
+			ModuleName: "demux",
+		},
 		[]string{"port1_rule"},
 	)
 	require.Len(t, counters, 1)

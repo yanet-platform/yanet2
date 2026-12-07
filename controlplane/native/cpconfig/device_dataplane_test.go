@@ -13,8 +13,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -155,7 +153,6 @@ func Test_UpdateDevices_RefusesSupersededOwner(t *testing.T) {
 	err := updateDevices(t, memory, device)
 
 	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
-	require.ErrorIs(t, crud.NativeError(err), cerrors.FailedPrecondition)
 	requireLeftAsFound(t, before, memory, device)
 	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, successor, "port0", 1)))
 }
@@ -486,7 +483,6 @@ func Test_UpdateDevices_RefusesWeightSumPastBound(t *testing.T) {
 	err = updateDevices(t, memory, device)
 
 	require.ErrorIs(t, err, cpconfig.ErrInvalidWeight)
-	require.ErrorIs(t, crud.NativeError(err), cerrors.InvalidArgument)
 	requireLeftAsFound(t, before, memory, device)
 }
 

@@ -3,9 +3,7 @@ package acl
 import (
 	"fmt"
 
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
-	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -38,10 +36,7 @@ func (m *backend) NewModule(
 ) (ModuleHandle, error) {
 	module, err := aclshm.NewConfig(m.agent, name, rules, fw4MapName, fw6MapName)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to create module config: %w",
-			crud.NativeError(err, aclshm.ErrInvalidRule, classify.ErrInvalidRule),
-		)
+		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}
 
 	return &moduleHandle{module: module}, nil
@@ -50,14 +45,14 @@ func (m *backend) NewModule(
 func (m *backend) UpdateModule(handle ModuleHandle) error {
 	err := cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{handle.Module()}, m.options...)
 	if err != nil {
-		return fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to publish module config: %w", err)
 	}
 	return nil
 }
 
 func (m *backend) DeleteModule(name string) error {
 	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, crud.NativeError(err))
+		return fmt.Errorf("failed to delete module config type %q name %q: %w", moduleType, name, err)
 	}
 	return nil
 }
@@ -82,7 +77,7 @@ func (m *moduleHandle) Free() error {
 		return nil
 	}
 	if err := aclshm.FreeConfig(m.module); err != nil {
-		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free module config: %w", err)
 	}
 	m.module = nil
 	return nil

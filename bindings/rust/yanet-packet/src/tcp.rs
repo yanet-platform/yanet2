@@ -7,15 +7,22 @@ use zerocopy::{
 };
 
 use crate::{
-    Adjusted, IPPROTO_TCP, Mode, ParseError, Unadjusted, checksum,
+    Adjusted, IPPROTO_TCP, Mode, ParseError, Unadjusted,
+    csum::InternetChecksum,
     mutation::{self, Sealed},
     split_header, split_header_mut,
 };
 
 pub mod options;
 
+use self::options::TcpOptions;
+
 /// The bits of the data offset and flags word that hold the nine flags.
 const FLAG_BITS: u16 = 0x01ff;
+
+/// The bits of the data offset and flags word that are reserved, between
+/// the data offset and the Accurate ECN flag.
+const RESERVED_BITS: u16 = 0x0e00;
 
 bitflags! {
     /// TCP control flags in host byte order (RFC 9293, section 3.1).
@@ -49,7 +56,8 @@ bitflags! {
 ///
 /// The fields change through a mutation, which keeps the checksum valid and
 /// stores the value a full computation gives, or stores the fields alone for
-/// a checksum filled over the pseudo header and the segment after it.
+/// a checksum filled over the pseudo header and the segment after it. A
+/// checksum computed outside the crate is stored as given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 pub struct TcpHeader {
@@ -141,18 +149,66 @@ impl TcpHeader {
     #[inline]
     pub fn init(buf: &mut [u8]) -> Result<TcpMutation<'_, Unadjusted>, ParseError> {
         let (header, _) = split_header_mut::<Self>(buf)?;
-        *header = Self {
+        *header = Self::empty(Self::MIN_LEN);
+        Ok(header.mutate_unadjusted())
+    }
+
+    /// Writes a header with options at the start of the buffer and starts an
+    /// unadjusted mutation of both: the data offset counting the options,
+    /// every other field zero.
+    ///
+    /// The options follow the fixed header as [`TcpOptions::write`] writes
+    /// them, and the mutation edits them in place as one started from a
+    /// parsed segment does. Empty options write what [`TcpHeader::init`]
+    /// writes. The bytes the header and options cover are not read.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::LengthBeyondField`] for options longer than
+    /// [`TcpOptions::MAX_LEN`], more than the data offset can count, which
+    /// [`TcpOptions::fit_to_header`] makes fit. Otherwise
+    /// [`ParseError::Truncated`] when the buffer is shorter than the header
+    /// and options. Nothing is written then.
+    #[inline]
+    pub fn init_with_options<'a>(
+        buf: &'a mut [u8],
+        options: &TcpOptions,
+    ) -> Result<TcpMutation<'a, Unadjusted>, ParseError> {
+        let header_len = Self::MIN_LEN + options.len();
+        if header_len > Self::MIN_LEN + TcpOptions::MAX_LEN {
+            return Err(ParseError::LengthBeyondField {
+                length: header_len,
+                max: Self::MIN_LEN + TcpOptions::MAX_LEN,
+            });
+        }
+        let available = buf.len();
+        let buf = buf
+            .get_mut(..header_len)
+            .ok_or(ParseError::Truncated { needed: header_len, available })?;
+        let (header, area) = split_header_mut::<Self>(buf)?;
+        options.write(area)?;
+        *header = Self::empty(header_len);
+        Ok(TcpMutation {
+            header,
+            options: area,
+            mode: Unadjusted,
+        })
+    }
+
+    /// A header of the given length in bytes, every other field zero.
+    #[inline]
+    fn empty(header_len: usize) -> Self {
+        Self {
             src_port: U16::ZERO,
             dst_port: U16::ZERO,
             seq: U32::ZERO,
             ack: U32::ZERO,
-            offset: ((Self::MIN_LEN / 4) as u8) << 4,
+            offset: ((header_len / 4) as u8) << 4,
             flags: 0,
             window: U16::ZERO,
             checksum: U16::ZERO,
             urgent: U16::ZERO,
-        };
-        Ok(header.mutate_unadjusted())
+        }
     }
 
     /// The fixed header at the start of the input and the bytes after it,
@@ -215,7 +271,9 @@ impl TcpHeader {
     #[inline]
     pub fn fill_checksum_ipv4(segment: &mut [u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<(), ParseError> {
         split_header_mut::<Self>(segment)?.0.checksum = U16::ZERO;
-        let sum = checksum::l4_checksum_ipv4(src, dst, IPPROTO_TCP, segment);
+        let sum = InternetChecksum::new4(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
         split_header_mut::<Self>(segment)?.0.checksum.set(sum);
         Ok(())
     }
@@ -229,9 +287,24 @@ impl TcpHeader {
     #[inline]
     pub fn fill_checksum_ipv6(segment: &mut [u8], src: Ipv6Addr, dst: Ipv6Addr) -> Result<(), ParseError> {
         split_header_mut::<Self>(segment)?.0.checksum = U16::ZERO;
-        let sum = checksum::l4_checksum_ipv6(src, dst, IPPROTO_TCP, segment);
+        let sum = InternetChecksum::new6(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
         split_header_mut::<Self>(segment)?.0.checksum.set(sum);
         Ok(())
+    }
+
+    /// Stores a checksum computed outside the crate, in host byte order, as
+    /// given.
+    ///
+    /// The caller computes it over the pseudo header and the segment with
+    /// this field zero, as [`TcpHeader::fill_checksum_ipv4`] and
+    /// [`TcpHeader::fill_checksum_ipv6`] compute theirs.
+    /// [`InternetChecksum::finish`] returns the matching value of a checksum
+    /// started with [`InternetChecksum::new4`] or [`InternetChecksum::new6`].
+    #[inline]
+    pub fn set_checksum(&mut self, checksum: u16) {
+        self.checksum.set(checksum);
     }
 }
 
@@ -240,10 +313,11 @@ impl TcpHeader {
 /// An adjusting mutation ends with [`TcpMutation::finish`], adjusting the
 /// checksum once for every change; an unadjusted one stores the fields alone
 /// and ends with [`TcpMutation::finish_unadjusted`], the checksum filled
-/// anew after it. One started from a [`TcpPacketMut`] also edits options in
-/// place under the same adjustment. Setters chain, and a chain left without
-/// its finish is an unused value the compiler warns about, though an early
-/// return between the start and the finish goes unseen.
+/// anew after it. One started from a [`TcpPacketMut`] or by
+/// [`TcpHeader::init_with_options`] also edits options in place in the same
+/// mode. Setters chain, and a chain left without its finish is an unused
+/// value the compiler warns about, though an early return between the start
+/// and the finish goes unseen.
 #[must_use = "a mutation ends with finish or finish_unadjusted"]
 #[derive(Debug)]
 pub struct TcpMutation<'a, M = Adjusted> {
@@ -301,6 +375,20 @@ where
         let word = (old & !FLAG_BITS) | (flags.bits() & FLAG_BITS);
         self.header.offset = (word >> 8) as u8;
         self.header.flags = word as u8;
+        self.mode.add16(old.to_be(), word.to_be());
+        self
+    }
+
+    /// Zeroes the three reserved bits, keeping the data offset and the nine
+    /// control flags.
+    ///
+    /// A segment a sender generates carries them zero (RFC 9293, section
+    /// 3.1).
+    #[inline]
+    pub fn clear_reserved(mut self) -> Self {
+        let old = self.header.offset_flags();
+        let word = old & !RESERVED_BITS;
+        self.header.offset = (word >> 8) as u8;
         self.mode.add16(old.to_be(), word.to_be());
         self
     }
@@ -464,9 +552,12 @@ impl<'a> TcpPacketMut<'a> {
 #[cfg(test)]
 mod tests {
 
-    use proptest::{collection::vec, prelude::*};
+    use proptest::{collection::vec, option, prelude::*};
 
-    use super::*;
+    use super::{
+        options::{SackBlock, Timestamps},
+        *,
+    };
     use crate::testing::{self, Family, L4Op};
 
     /// Builds a segment with the given number of option words and a valid
@@ -487,7 +578,9 @@ mod tests {
             *b = (i as u8).wrapping_mul(11).wrapping_add(3);
         }
         buf[hlen..total].copy_from_slice(payload);
-        let sum = checksum::l4_checksum_ipv4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_TCP, &buf[..total]);
+        let sum = InternetChecksum::new4(Ipv4Addr::from(src), Ipv4Addr::from(dst), IPPROTO_TCP, total)
+            .write(&buf[..total])
+            .finish();
         buf[16..18].copy_from_slice(&sum.to_be_bytes());
         (buf, total)
     }
@@ -535,6 +628,56 @@ mod tests {
 
         assert_eq!(TcpFlags::AE | TcpFlags::SYN, flags);
         assert_eq!(expected, segment);
+    }
+
+    /// verifies that clearing the reserved bits keeps the data offset and the
+    /// flags, AE included, and stores the checksum a full computation stores.
+    #[test]
+    fn test_tcp_clear_reserved_keeps_neighboring_bits_and_full_checksum() {
+        let (src, dst) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        for (case, word, cleared) in [
+            ("every reserved bit set", [0x6e, 0x12], [0x60, 0x12]),
+            ("reserved bits beside AE", [0x6f, 0x12], [0x61, 0x12]),
+            ("no reserved bit set", [0x50, 0x12], [0x50, 0x12]),
+        ] {
+            let mut segment = [0; 24];
+            segment[12..14].copy_from_slice(&word);
+            TcpHeader::fill_checksum_ipv4(&mut segment, src, dst).unwrap();
+            let mut expected = segment;
+            expected[12..14].copy_from_slice(&cleared);
+            TcpHeader::fill_checksum_ipv4(&mut expected, src, dst).unwrap();
+
+            TcpPacketMut::parse(&mut segment)
+                .unwrap()
+                .header
+                .mutate()
+                .clear_reserved()
+                .finish();
+
+            assert_eq!(expected, segment, "{case}");
+        }
+    }
+
+    /// verifies that a checksum computed over the segment with a zero field
+    /// lands in its two bytes as a fill stores it, nothing else changed.
+    #[test]
+    fn test_tcp_set_checksum_stores_what_fill_stores() {
+        let (src, dst) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let (mut buf, total) = build(src.octets(), dst.octets(), 1, &[7, 7, 7]);
+        let segment = &mut buf[..total];
+        segment[16..18].fill(0);
+        let sum = InternetChecksum::new4(src, dst, IPPROTO_TCP, segment.len())
+            .write(segment)
+            .finish();
+        let mut expected = segment.to_vec();
+        expected[16..18].copy_from_slice(&sum.to_be_bytes());
+        let mut filled = segment.to_vec();
+        TcpHeader::fill_checksum_ipv4(&mut filled, src, dst).unwrap();
+
+        TcpPacketMut::parse(segment).unwrap().header.set_checksum(sum);
+
+        assert_eq!(expected, segment);
+        assert_eq!(filled, segment);
     }
 
     #[test]
@@ -620,6 +763,96 @@ mod tests {
     }
 
     #[test]
+    fn test_tcp_init_with_options_writes_mss_option_over_junk() {
+        let mut buf = [0xee; 24];
+
+        TcpHeader::init_with_options(&mut buf, &TcpOptions::default().with_mss(Some(1460)))
+            .unwrap()
+            .finish_unadjusted();
+
+        let mut expected = [0; 24];
+        expected[12] = 0x60;
+        expected[20..24].copy_from_slice(&[2, 4, 0x05, 0xb4]);
+        assert_eq!(expected, buf);
+    }
+
+    #[test]
+    fn test_tcp_init_with_options_refuses_short_buffer_writing_nothing() {
+        let options = TcpOptions::default().with_mss(Some(1460));
+        let mut buf = [0xee; 24];
+        for len in 0..24 {
+            let expected = ParseError::Truncated { needed: 24, available: len };
+            let error = TcpHeader::init_with_options(&mut buf[..len], &options).unwrap_err();
+            assert_eq!(expected, error, "len {len}");
+            assert_eq!([0xee; 24], buf, "len {len}");
+        }
+    }
+
+    /// Options with the maximum segment size and four SACK blocks: forty
+    /// bytes, as many as the data offset counts.
+    fn mss_and_four_sack_blocks() -> TcpOptions {
+        let mut options = TcpOptions::default().with_mss(Some(1460));
+        for (start, end) in [(1, 2), (3, 4), (5, 6), (7, 8)] {
+            options.sack_mut().push(SackBlock { start, end });
+        }
+        options
+    }
+
+    #[test]
+    fn test_tcp_init_with_options_accepts_forty_bytes_of_options() {
+        let options = mss_and_four_sack_blocks();
+        let mut buf = [0xee; 60];
+
+        TcpHeader::init_with_options(&mut buf, &options)
+            .unwrap()
+            .finish_unadjusted();
+
+        let packet = TcpPacket::parse(&buf).unwrap();
+        assert_eq!(15, packet.header.data_offset());
+        assert_eq!(Ok(options), TcpOptions::parse(packet.options));
+    }
+
+    /// verifies that options longer than the data offset counts are refused
+    /// before anything is written, before the buffer length is checked.
+    #[test]
+    fn test_tcp_init_with_options_refuses_options_beyond_data_offset() {
+        let options = mss_and_four_sack_blocks()
+            .with_window_scale(Some(7))
+            .with_sack_permitted(true)
+            .with_timestamps(Some(Timestamps { value: 1, echo: 2 }));
+        for (case, len) in [("a buffer holding them", 96), ("a buffer too short for them", 24)] {
+            let mut buf = [0xee; 96];
+
+            let error = TcpHeader::init_with_options(&mut buf[..len], &options).unwrap_err();
+
+            assert_eq!(ParseError::LengthBeyondField { length: 76, max: 60 }, error, "{case}");
+            assert_eq!([0xee; 96], buf, "{case}");
+        }
+    }
+
+    /// verifies that the mutation a start with options begins edits those
+    /// options in place, as a sender clamps the segment size its SYN offers.
+    #[test]
+    fn test_tcp_init_with_options_mutation_edits_its_options() {
+        // An MSS lookalike right after the options lies outside the area.
+        let mut buf = [0; 28];
+        buf[24..28].copy_from_slice(&[2, 4, 0xff, 0xff]);
+
+        TcpHeader::init_with_options(&mut buf, &TcpOptions::default().with_mss(Some(1460)))
+            .unwrap()
+            .set_flags(TcpFlags::SYN)
+            .clamp_mss(1400)
+            .finish_unadjusted();
+
+        let packet = TcpPacket::parse(&buf).unwrap();
+        assert_eq!(
+            Ok(Some(1400)),
+            TcpOptions::parse(packet.options).map(|options| options.mss())
+        );
+        assert_eq!([2, 4, 0xff, 0xff], buf[24..28]);
+    }
+
+    #[test]
     fn test_tcp_fill_checksum_refuses_short_segment() {
         let mut buf = [0u8; 20];
         let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
@@ -647,7 +880,10 @@ mod tests {
 
             assert_eq!([0, 0], segment[16..18], "{family:?}");
             assert!(
-                family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &segment),
+                family
+                    .checksum(addrs.0, addrs.1, IPPROTO_TCP, segment.len())
+                    .write(&segment)
+                    .is_valid(),
                 "{family:?}"
             );
         }
@@ -674,6 +910,8 @@ mod tests {
         dst_port: u16,
         seq: u32,
         ack: u32,
+        /// The reserved bits, in place in the data offset and flags word.
+        reserved: u16,
         flags: u16,
         window: u16,
         checksum: u16,
@@ -683,7 +921,7 @@ mod tests {
 
     impl Fields {
         fn to_bytes(&self, payload: &[u8]) -> Vec<u8> {
-            let offset_flags = ((5 + self.options.len() / 4) as u16) << 12 | self.flags;
+            let offset_flags = ((5 + self.options.len() / 4) as u16) << 12 | self.reserved | self.flags;
             [
                 &self.src_port.to_be_bytes()[..],
                 &self.dst_port.to_be_bytes(),
@@ -706,6 +944,7 @@ mod tests {
                 dst_port: header.dst_port(),
                 seq: header.seq(),
                 ack: header.ack(),
+                reserved: header.offset_flags() & RESERVED_BITS,
                 flags: header.flags().bits(),
                 window: header.window(),
                 checksum: header.checksum(),
@@ -715,21 +954,23 @@ mod tests {
         }
     }
 
-    /// Random TCP header fields with up to ten option words.
+    /// Random TCP header fields with any reserved bits and up to ten option
+    /// words.
     fn fields() -> impl Strategy<Value = Fields> {
         (
             any::<(u16, u16)>(),
             any::<(u32, u32)>(),
-            0u16..0x200,
+            (0u16..8, 0u16..0x200),
             any::<(u16, u16, u16)>(),
             vec(any::<[u8; 4]>(), 0..=10),
         )
             .prop_map(
-                |((src_port, dst_port), (seq, ack), flags, (window, checksum, urgent), options)| Fields {
+                |((src_port, dst_port), (seq, ack), (reserved, flags), (window, checksum, urgent), options)| Fields {
                     src_port,
                     dst_port,
                     seq,
                     ack,
+                    reserved: reserved << 9,
                     flags,
                     window,
                     checksum,
@@ -737,6 +978,46 @@ mod tests {
                     options: options.concat(),
                 },
             )
+    }
+
+    /// Random options that fit a header, the latest SACK blocks dropped for
+    /// room.
+    fn tcp_options() -> impl Strategy<Value = TcpOptions> {
+        (
+            option::of(any::<u16>()),
+            option::of(any::<u8>()),
+            any::<bool>(),
+            vec(any::<(u32, u32)>(), 0..=options::SACK_BLOCKS_MAX),
+            option::of(any::<(u32, u32)>()),
+        )
+            .prop_map(|(mss, shift, sack_permitted, blocks, timestamps)| {
+                let mut options = TcpOptions::default()
+                    .with_mss(mss)
+                    .with_window_scale(shift)
+                    .with_sack_permitted(sack_permitted)
+                    .with_timestamps(timestamps.map(|(value, echo)| Timestamps { value, echo }));
+                for (start, end) in blocks {
+                    options.sack_mut().push(SackBlock { start, end });
+                }
+                options.fit_to_header();
+                options
+            })
+    }
+
+    /// Sets the fixed fields but the reserved bits and the checksum, as a
+    /// sender fills a header.
+    fn set_fields<'a, M>(mutation: TcpMutation<'a, M>, fields: &Fields) -> TcpMutation<'a, M>
+    where
+        M: Mode,
+    {
+        mutation
+            .set_src_port(fields.src_port)
+            .set_dst_port(fields.dst_port)
+            .set_seq(fields.seq)
+            .set_ack(fields.ack)
+            .set_flags(TcpFlags::from_bits_retain(fields.flags))
+            .set_window(fields.window)
+            .set_urgent(fields.urgent)
     }
 
     /// Offsets the property inputs may lie at: the data offset byte.
@@ -767,6 +1048,7 @@ mod tests {
         Seq(u32),
         Ack(u32),
         Flags(u16),
+        ClearReserved,
         Window(u16),
         Urgent(u16),
     }
@@ -775,10 +1057,11 @@ mod tests {
     /// TCP ones together.
     fn tcp_mutations() -> impl Strategy<Value = Vec<Vec<TcpOp>>> {
         testing::mutations(prop_oneof![
-            5 => testing::l4_op().prop_map(TcpOp::L4),
+            6 => testing::l4_op().prop_map(TcpOp::L4),
             1 => any::<u32>().prop_map(TcpOp::Seq),
             1 => any::<u32>().prop_map(TcpOp::Ack),
             1 => any::<u16>().prop_map(TcpOp::Flags),
+            1 => Just(TcpOp::ClearReserved),
             1 => any::<u16>().prop_map(TcpOp::Window),
             1 => any::<u16>().prop_map(TcpOp::Urgent),
         ])
@@ -797,6 +1080,7 @@ mod tests {
             TcpOp::Seq(seq) => mutation.set_seq(seq),
             TcpOp::Ack(ack) => mutation.set_ack(ack),
             TcpOp::Flags(flags) => mutation.set_flags(TcpFlags::from_bits_retain(flags)),
+            TcpOp::ClearReserved => mutation.clear_reserved(),
             TcpOp::Window(window) => mutation.set_window(window),
             TcpOp::Urgent(urgent) => mutation.set_urgent(urgent),
         }
@@ -846,7 +1130,10 @@ mod tests {
     ) -> Result<(), TestCaseError> {
         let start = Fields { checksum: 0, ..start };
         let mut buf = start.to_bytes(payload);
-        let sum = family.l4_checksum(addrs.0, addrs.1, IPPROTO_TCP, &buf);
+        let sum = family
+            .checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len())
+            .write(&buf)
+            .finish();
         buf[16..18].copy_from_slice(&sum.to_be_bytes());
         let mut addrs = addrs;
         for ops in mutations {
@@ -855,7 +1142,12 @@ mod tests {
                 .fold(header.mutate(), |mutation, op| apply(mutation, family, op, &mut addrs))
                 .finish();
         }
-        prop_assert!(family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &buf));
+        prop_assert!(
+            family
+                .checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len())
+                .write(&buf)
+                .is_valid()
+        );
         Ok(())
     }
 
@@ -868,6 +1160,7 @@ mod tests {
             dst_port: 32710,
             seq: 1236140320,
             ack: 2071860142,
+            reserved: 0,
             flags: 171,
             window: 33001,
             checksum: 0,
@@ -971,6 +1264,7 @@ mod tests {
                         TcpOp::Seq(seq) => model.seq = seq,
                         TcpOp::Ack(ack) => model.ack = ack,
                         TcpOp::Flags(flags) => model.flags = flags & 0x01ff,
+                        TcpOp::ClearReserved => model.reserved = 0,
                         TcpOp::Window(window) => model.window = window,
                         TcpOp::Urgent(urgent) => model.urgent = urgent,
                     }
@@ -994,30 +1288,22 @@ mod tests {
         }
 
         /// verifies that unadjusted writes preserve the original checksum,
-        /// options and payload.
+        /// options and payload, and the reserved bits unless cleared.
         #[test]
         fn test_tcp_unadjusted_mutation_stores_fields_alone(
             start in fields(),
             new in fields(),
+            clear in any::<bool>(),
             payload in vec(any::<u8>(), 0..=32),
         ) {
             let mut buf = start.to_bytes(&payload);
 
-            TcpPacketMut::parse(&mut buf)
-                .unwrap()
-                .header
-                .mutate_unadjusted()
-                .set_src_port(new.src_port)
-                .set_dst_port(new.dst_port)
-                .set_seq(new.seq)
-                .set_ack(new.ack)
-                .set_flags(TcpFlags::from_bits_retain(new.flags))
-                .set_window(new.window)
-                .set_urgent(new.urgent)
-                .finish_unadjusted();
+            let mutation = set_fields(TcpPacketMut::parse(&mut buf).unwrap().header.mutate_unadjusted(), &new);
+            if clear { mutation.clear_reserved() } else { mutation }.finish_unadjusted();
 
             let packet = TcpPacket::parse(&buf).unwrap();
-            let expected = Fields { checksum: start.checksum, options: start.options.clone(), ..new };
+            let reserved = if clear { 0 } else { start.reserved };
+            let expected = Fields { reserved, checksum: start.checksum, options: start.options.clone(), ..new };
             prop_assert_eq!(expected, Fields::read(&packet));
             prop_assert_eq!(&payload[..], packet.payload);
         }
@@ -1032,6 +1318,7 @@ mod tests {
                 dst_port: 0,
                 seq: 0,
                 ack: 0,
+                reserved: 0,
                 flags: 0,
                 window: 0,
                 checksum: 0,
@@ -1047,19 +1334,85 @@ mod tests {
         fn test_tcp_init_and_setters_read_back_fields(fields in fields(), junk in any::<[u8; 20]>()) {
             let mut buf = junk;
 
-            TcpHeader::init(&mut buf)
-                .unwrap()
-                .set_src_port(fields.src_port)
-                .set_dst_port(fields.dst_port)
-                .set_seq(fields.seq)
-                .set_ack(fields.ack)
-                .set_flags(TcpFlags::from_bits_retain(fields.flags))
-                .set_window(fields.window)
-                .set_urgent(fields.urgent)
-                .finish_unadjusted();
+            set_fields(TcpHeader::init(&mut buf).unwrap(), &fields).finish_unadjusted();
 
             let packet = TcpPacket::parse(&buf).unwrap();
-            prop_assert_eq!(bare(Fields { checksum: 0, ..fields }), Fields::read(&packet));
+            prop_assert_eq!(bare(Fields { reserved: 0, checksum: 0, ..fields }), Fields::read(&packet));
+        }
+
+        #[test]
+        fn test_tcp_init_with_empty_options_writes_what_init_writes(junk in any::<[u8; 24]>()) {
+            let (mut started, mut expected) = (junk, junk);
+
+            TcpHeader::init_with_options(&mut started, &TcpOptions::default())
+                .unwrap()
+                .finish_unadjusted();
+
+            TcpHeader::init(&mut expected).unwrap().finish_unadjusted();
+            prop_assert_eq!(expected, started);
+        }
+
+        /// verifies that a header started with options that fit and set over
+        /// any prior bytes reads back its fields and options, the bytes past
+        /// them untouched.
+        #[test]
+        fn test_tcp_init_with_options_and_setters_read_back_fields(
+            fields in fields(),
+            options in tcp_options(),
+            junk in any::<[u8; 64]>(),
+        ) {
+            let mut buf = junk;
+
+            set_fields(TcpHeader::init_with_options(&mut buf, &options).unwrap(), &fields).finish_unadjusted();
+
+            let mut area = [0; TcpOptions::MAX_LEN];
+            let len = options.write(&mut area).unwrap();
+            let packet = TcpPacket::parse(&buf).unwrap();
+            let expected = Fields { reserved: 0, checksum: 0, options: area[..len].to_vec(), ..fields };
+            prop_assert_eq!(expected, Fields::read(&packet));
+            prop_assert_eq!(Ok(options), TcpOptions::parse(packet.options));
+            prop_assert_eq!(&junk[TcpHeader::MIN_LEN + len..], packet.payload);
+        }
+
+        /// verifies that a start with the maximum segment size alone writes
+        /// what a start without options writes, its data offset six words
+        /// and the option behind the fixed header.
+        #[test]
+        fn test_tcp_init_with_mss_equals_init_with_option_appended(
+            fields in fields(),
+            mss in any::<u16>(),
+            junk in any::<[u8; 24]>(),
+        ) {
+            let (mut started, mut expected) = (junk, junk);
+            let options = TcpOptions::default().with_mss(Some(mss));
+
+            set_fields(TcpHeader::init_with_options(&mut started, &options).unwrap(), &fields).finish_unadjusted();
+
+            set_fields(TcpHeader::init(&mut expected).unwrap(), &fields).finish_unadjusted();
+            // The data offset counts the option word, and the AE flag stays.
+            expected[12] = 0x60 | (expected[12] & 0x01);
+            let [high, low] = mss.to_be_bytes();
+            expected[20..24].copy_from_slice(&[2, 4, high, low]);
+            prop_assert_eq!(expected, started);
+        }
+
+        /// verifies that a checksum computed outside the crate over either
+        /// pseudo header leaves the segment a fill leaves.
+        #[test]
+        fn test_tcp_set_checksum_matches_fill_over_pseudo_header(
+            start in fields(),
+            payload in vec(any::<u8>(), 0..=32),
+            family in testing::family(),
+            addrs in any::<([u8; 16], [u8; 16])>(),
+        ) {
+            let mut buf = Fields { checksum: 0, ..start }.to_bytes(&payload);
+            let mut filled = buf.clone();
+            fill(&mut filled, family, addrs).unwrap();
+            let sum = family.checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len()).write(&buf).finish();
+
+            TcpPacketMut::parse(&mut buf).unwrap().header.set_checksum(sum);
+
+            prop_assert_eq!(filled, buf);
         }
 
         #[test]
@@ -1071,7 +1424,7 @@ mod tests {
         ) {
             let mut buf = start.to_bytes(&payload);
             fill(&mut buf, family, addrs).unwrap();
-            prop_assert!(family.l4_is_valid(addrs.0, addrs.1, IPPROTO_TCP, &buf));
+            prop_assert!(family.checksum(addrs.0, addrs.1, IPPROTO_TCP, buf.len()).write(&buf).is_valid());
         }
     }
 }

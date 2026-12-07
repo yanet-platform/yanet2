@@ -29,16 +29,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/xnetip"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
-	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
 
 // Memory sizes for the dispatch regression harness.
@@ -79,35 +80,28 @@ func setupACLBackend(
 	t *testing.T,
 	agentName string,
 	extraModules ...string,
-) (*dataplaneut.Harness, *ffi.Agent, acl.Backend) {
+) (*nativetest.Dataplane, *agent.Agent, acl.Backend) {
 	t.Helper()
 
 	modules := append([]string{"acl"}, extraModules...)
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(dispatchCPSize),
-		DPMemory:      uint64(dispatchDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       modules,
-		DevicesToLoad: []string{"plain"},
+	cfg := nativetest.Config{
+		CPMemory:    uint64(dispatchCPSize),
+		DPMemory:    uint64(dispatchDPSize),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     modules,
+		DeviceTypes: []string{"plain"},
 	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
+	h := nativetest.NewDataplane(t, cfg)
+	agent := h.AttachAgent(t, agentName, uint64(dispatchMemSize))
 
-	agent, err := h.SharedMemory().AgentAttach(agentName, 0, dispatchMemSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = agent.CleanUp() })
-
-	backend := acl.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
+	backend := acl.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	return h, agent, backend
 }
 
 // publishMatchAllACL creates an ACL module whose single rule matches every
 // IPv4 UDP packet with the given action and publishes it to shared memory.
-//
-// The created handle is freed via t.Cleanup.
-func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action uint32) {
+func publishMatchAllACL(t *testing.T, harness *nativetest.Dataplane, backend acl.Backend, name string, action uint32) {
 	t.Helper()
 
 	rule := aclshm.ACLRule{
@@ -126,7 +120,7 @@ func publishMatchAllACL(t *testing.T, backend acl.Backend, name string, action u
 	}
 	handle, err := backend.NewModule(name, []aclshm.ACLRule{rule}, "", "")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	harness.RetainConfig(handle.Free)
 	require.NoError(t, backend.UpdateModule(handle))
 }
 
@@ -140,25 +134,25 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 	const configName = "zw-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-test")
-	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, configName, aclshm.ActionAllow)
 
 	// Register an ACL function whose single chain has weight 0, which the
 	// dataplane treats as fully disabled.
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
 		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
+		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 0,
-			Chain: ffi.ChainConfig{
+			Chain: cpconfig.ChainConfig{
 				Name:    configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "acl", Name: configName}},
+				Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: configName}},
 			},
 		}},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      configName,
 		Functions: []string{configName},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
@@ -199,35 +193,26 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 
 	// The funcA function allows every matching UDP IPv4 packet.
 	// The funcB function then drops them all.
-	publishMatchAllACL(t, backend, aclA, aclshm.ActionAllow)
-	publishMatchAllACL(t, backend, aclB, aclshm.ActionDeny)
+	publishMatchAllACL(t, h, backend, aclA, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, aclB, aclshm.ActionDeny)
 
 	// Wire both single-chain functions into one pipeline in order.
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: aclA,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    aclA + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "acl", Name: aclA}},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: aclB,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    aclB + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "acl", Name: aclB}},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
+	for _, name := range []string{aclA, aclB} {
+		require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+			Name: name, Chains: []cpconfig.FunctionChainConfig{{
+				Weight: 1,
+				Chain: cpconfig.ChainConfig{
+					Name:    name + "_chain",
+					Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: name}},
+				},
+			}},
+		}))
+	}
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
 		Name:      pipelineAB,
 		Functions: []string{aclA, aclB},
 	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: pipelineAB, Weight: 1}},
@@ -249,8 +234,17 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 
 	// The funcB input counter must equal N: the single-chain fast path handed
 	// funcA's forwarded packets to funcB intact.
-	counters := h.SharedMemory().DPConfig(0).FunctionCounters("port0", pipelineAB, aclB)
-	byName := dataplaneut.SingleValueCounters(counters)
+	counters := h.Counters(
+		t,
+		[]zone.CounterTag{
+			{Key: "device", Value: "port0"},
+			{Key: "pipeline", Value: pipelineAB},
+			{Key: "function", Value: aclB},
+			{Key: "kind", Value: "function"},
+		},
+		nil,
+	)
+	byName := nativetest.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"funcB must receive exactly the packets funcA forwarded (all N)")
 }
@@ -267,23 +261,10 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 	const configName = "zw-dev-acl"
 
 	h, agent, backend := setupACLBackend(t, "zw-dev-test")
-	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, configName, aclshm.ActionAllow)
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{{Type: "acl", Name: configName}},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
+	h.WireChain(t, configName, configName, []cpconfig.ChainModuleConfig{{Type: "acl", Name: configName}})
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 
 	// Bind the input pipeline with weight 0, which leaves the device entry's
 	// pipeline-map size at 0, so every packet is unroutable.
@@ -322,9 +303,8 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	const forwardName = configName + "-fwd"
 
 	h, agent, backend := setupACLBackend(t, "sp-dev-test", "forward")
-	publishMatchAllACL(t, backend, configName, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, configName, aclshm.ActionAllow)
 
-	forwardBackend := forward.NewBackend(h.NativeAgent(t, agent), cpconfig.WithDelivery(h.NativeDelivery(t)))
 	rule := forwardshm.ForwardRule{
 		Target:  "port0",
 		Mode:    forwardshm.ModeOut,
@@ -332,34 +312,11 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
 		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/8")},
 	}
-	handle, err := forwardBackend.Update(
-		forwardName, forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	forwardtest.PublishSink(t, h, agent, forwardName, []forwardshm.ForwardRule{rule})
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "acl", Name: configName},
-					{Type: "forward", Name: forwardName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(t, agent, "port0", configName, []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: configName},
+		{Type: "forward", Name: forwardName},
 	})
 
 	const packetCount = 5
@@ -375,8 +332,17 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	require.Empty(t, result.Drop,
 		"single-pipeline device must not drop any packet")
 
-	counters := h.SharedMemory().DPConfig(0).FunctionCounters("port0", configName, configName)
-	byName := dataplaneut.SingleValueCounters(counters)
+	counters := h.Counters(
+		t,
+		[]zone.CounterTag{
+			{Key: "device", Value: "port0"},
+			{Key: "pipeline", Value: configName},
+			{Key: "function", Value: configName},
+			{Key: "kind", Value: "function"},
+		},
+		nil,
+	)
+	byName := nativetest.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"single-pipeline device dispatch must deliver every packet to the pipeline")
 }
@@ -390,7 +356,7 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 func TestEmptyPipelineDeviceDropsAllPackets(t *testing.T) {
 	h, agent, _ := setupACLBackend(t, "empty-dev-test")
 
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
 	// The device input binds no pipeline at all, so the entry has nothing to
 	// dispatch to.
 	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{

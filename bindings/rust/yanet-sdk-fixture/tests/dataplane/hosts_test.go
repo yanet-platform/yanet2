@@ -154,5 +154,5 @@ func Test_Hosts_Free_Unpublished_ReturnsMemoryToBaseline(t *testing.T) {
 
 	require.NoError(t, config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }

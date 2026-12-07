@@ -2,14 +2,11 @@ package ffi
 
 //#cgo CFLAGS: -I../../
 //#include "api/agent.h"
-//#include "api/counter.h"
 //#include "lib/controlplane/agent/agent.h"
 import "C"
 
 import (
-	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"unsafe"
 
@@ -146,54 +143,6 @@ func (m *SharedMemory) AgentAttach(
 	return &Agent{name: name, ptr: ptr, shm: m, instanceIdx: instanceIdx}, nil
 }
 
-// ErrAgentNotFound reports that no agent is attached under the requested
-// name.
-var ErrAgentNotFound = errors.New("agent is not attached")
-
-// ExtendAgent grows the shared memory of the agent attached under the given
-// name and reports the size it holds afterwards.
-//
-// The size is a lower bound, because the allocator rounds it up to its own
-// granularity. Finding the agent and growing it happen under one hold of the
-// configuration lock, so a re-attach of the same name cannot retire the agent
-// midway. Reports ErrAgentNotFound when no agent goes by that name.
-func (m *SharedMemory) ExtendAgent(
-	instanceIdx uint32,
-	name string,
-	size datasize.ByteSize,
-) (datasize.ByteSize, error) {
-	if strings.IndexByte(name, 0) >= 0 {
-		return 0, fmt.Errorf("failed to extend agent %q: name contains NUL byte", name)
-	}
-
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	var memoryLimit C.uint64_t
-	var cErr *C.yanet_error
-	rc := C.yanet_shm_extend_agent(
-		m.ptr,
-		C.uint32_t(instanceIdx),
-		cName,
-		C.uint64_t(size),
-		&memoryLimit,
-		&cErr,
-	)
-	switch {
-	case rc > 0:
-		return 0, ErrAgentNotFound
-	case rc < 0:
-		return 0, fmt.Errorf(
-			"failed to extend agent %q by %s: %w",
-			name,
-			size,
-			cerrors.FromC(unsafe.Pointer(cErr)),
-		)
-	}
-
-	return datasize.ByteSize(memoryLimit), nil
-}
-
 // DPConfig represents a handle to dataplane configuration.
 type DPConfig struct {
 	ptr *C.struct_dp_config
@@ -201,10 +150,6 @@ type DPConfig struct {
 
 func NewDPConfigFromRaw(ptr unsafe.Pointer) *DPConfig {
 	return &DPConfig{ptr: (*C.struct_dp_config)(ptr)}
-}
-
-func (m *DPConfig) NumaIdx() uint32 {
-	return uint32(C.dataplane_instance_numa_idx(m.ptr))
 }
 
 func (m *DPConfig) WorkerCount() uint32 {
@@ -345,165 +290,6 @@ func (m *DPConfig) Pipelines() []Pipeline {
 	return out
 }
 
-// Agents returns all agent information from the dataplane.
-func (m *DPConfig) Agents() []AgentInfo {
-	agentListInfo := C.yanet_get_cp_agent_list_info(m.ptr)
-	if agentListInfo == nil {
-		return nil
-	}
-	defer C.cp_agent_list_info_free(agentListInfo)
-
-	out := make([]AgentInfo, agentListInfo.count)
-	for idx := C.uint64_t(0); idx < agentListInfo.count; idx++ {
-		var agentInfo *C.struct_cp_agent_info
-		rc := C.yanet_get_cp_agent_info(agentListInfo, idx, &agentInfo)
-		if rc != 0 {
-			panic("FFI corruption: agent index became invalid")
-		}
-
-		instances := make([]AgentInstanceInfo, agentInfo.instance_count)
-		for instIdx := C.uint64_t(0); instIdx < agentInfo.instance_count; instIdx++ {
-			var instanceInfo *C.struct_cp_agent_instance_info
-			rc := C.yanet_get_cp_agent_instance_info(
-				agentInfo,
-				instIdx,
-				&instanceInfo,
-			)
-			if rc != 0 {
-				panic("FFI corruption: agent instance index became invalid")
-			}
-
-			nodeCount := uint64(instanceInfo.memory_node_count)
-			memoryTree := make([]MemoryNode, nodeCount)
-			if nodeCount > 0 {
-				cNodes := unsafe.Slice(
-					(*C.struct_cp_memory_node_info)(
-						unsafe.Add(
-							unsafe.Pointer(instanceInfo),
-							unsafe.Sizeof(*instanceInfo),
-						),
-					),
-					nodeCount,
-				)
-				for nodeIdx := range memoryTree {
-					n := &cNodes[nodeIdx]
-					memoryTree[nodeIdx] = MemoryNode{
-						Name:        C.GoString(&n.name[0]),
-						ParentIdx:   uint32(n.parent_idx),
-						BAllocCount: uint64(n.balloc_count),
-						BFreeCount:  uint64(n.bfree_count),
-						BAllocSize:  uint64(n.balloc_size),
-						BFreeSize:   uint64(n.bfree_size),
-					}
-				}
-			}
-
-			instances[instIdx] = AgentInstanceInfo{
-				PID:         uint32(instanceInfo.pid),
-				MemoryLimit: uint64(instanceInfo.memory_limit),
-				FreeBytes:   uint64(instanceInfo.free_bytes),
-				Allocator:   allocatorStats(&instanceInfo.allocator),
-				Gen:         uint64(instanceInfo.gen),
-				MemoryTree:  memoryTree,
-			}
-		}
-
-		out[idx] = AgentInfo{
-			Name:      C.GoString(&agentInfo.name[0]),
-			Instances: instances,
-		}
-	}
-
-	return out
-}
-
-// CPMemory returns the controlplane zone's own memory snapshot: the
-// allocator's free byte count and the memory-context tree holding every
-// context placed in the zone outside agent arenas.
-//
-// Nil means the snapshot could not be taken; callers stay silent rather
-// than report values a reader could mistake for an empty zone.
-func (m *DPConfig) CPMemory() *CPMemoryInfo {
-	memoryInfo := C.yanet_get_cp_memory_info(m.ptr)
-	if memoryInfo == nil {
-		return nil
-	}
-	defer C.cp_memory_info_free(memoryInfo)
-
-	nodeCount := uint64(memoryInfo.memory_node_count)
-	memoryTree := make([]MemoryNode, nodeCount)
-	if nodeCount > 0 {
-		cNodes := unsafe.Slice(
-			(*C.struct_cp_memory_node_info)(
-				unsafe.Add(
-					unsafe.Pointer(memoryInfo),
-					unsafe.Sizeof(*memoryInfo),
-				),
-			),
-			nodeCount,
-		)
-		for nodeIdx := range memoryTree {
-			n := &cNodes[nodeIdx]
-			memoryTree[nodeIdx] = MemoryNode{
-				Name:        C.GoString(&n.name[0]),
-				ParentIdx:   uint32(n.parent_idx),
-				BAllocCount: uint64(n.balloc_count),
-				BFreeCount:  uint64(n.bfree_count),
-				BAllocSize:  uint64(n.balloc_size),
-				BFreeSize:   uint64(n.bfree_size),
-			}
-		}
-	}
-
-	return &CPMemoryInfo{
-		FreeBytes:  uint64(memoryInfo.free_bytes),
-		MemoryTree: memoryTree,
-	}
-}
-
-// CPAllocatorStats returns a lock-consistent snapshot of the shared
-// control-plane allocator, including space not reserved by any agent.
-func (m *DPConfig) CPAllocatorStats() AllocatorStats {
-	var stats C.struct_cp_allocator_info
-	var pinner runtime.Pinner
-	pinner.Pin(&stats)
-	defer pinner.Unpin()
-	C.yanet_get_cp_allocator_stats(m.ptr, &stats)
-	return allocatorStats(&stats)
-}
-
-func allocatorStats(stats *C.struct_cp_allocator_info) AllocatorStats {
-	pools := make([]AllocatorPoolStats, len(stats.pools))
-	for idx := range pools {
-		pools[idx] = AllocatorPoolStats{
-			BlockSizeBytes: uint64(stats.pools[idx].block_size_bytes),
-			FreeBlocks:     uint64(stats.pools[idx].free_blocks),
-		}
-	}
-	return AllocatorStats{
-		FreeBytes:             uint64(stats.free_bytes),
-		LargestFreeBlockBytes: uint64(stats.largest_free_block_bytes),
-		Pools:                 pools,
-	}
-}
-
-// AllocatorStats is a consistent free-capacity snapshot of one allocator.
-//
-// Sizes are block sizes: the largest free block serves any request up to its
-// size.
-type AllocatorStats struct {
-	FreeBytes             uint64
-	LargestFreeBlockBytes uint64
-	Pools                 []AllocatorPoolStats
-}
-
-// AllocatorPoolStats describes one power-of-two size class, including empty
-// classes so monitoring can distinguish zero capacity from missing data.
-type AllocatorPoolStats struct {
-	BlockSizeBytes uint64
-	FreeBlocks     uint64
-}
-
 // DPModule represents a dataplane module in the YANET configuration.
 type DPModule struct {
 	name string
@@ -522,58 +308,6 @@ type Pipeline struct {
 	Name string
 	// Functions is the list of functions in the pipeline
 	Functions []string
-}
-
-// AgentInfo represents information about a control plane agent.
-type AgentInfo struct {
-	Name      string
-	Instances []AgentInstanceInfo
-}
-
-// MemoryNode is one entry in a flat depth-first snapshot of a
-// memory-context tree.
-//
-// Copied from shared memory by the C info API; the caller never accesses
-// shared memory directly through this type.
-type MemoryNode struct {
-	Name        string
-	ParentIdx   uint32
-	BAllocCount uint64
-	BFreeCount  uint64
-	BAllocSize  uint64
-	BFreeSize   uint64
-}
-
-// AgentInstanceInfo contains details about a specific agent instance.
-type AgentInstanceInfo struct {
-	PID         uint32
-	MemoryLimit uint64
-	FreeBytes   uint64
-	Allocator   AllocatorStats
-	Gen         uint64
-	// MemoryTree is a flat depth-first snapshot of the agent's
-	// memory-context tree.
-	//
-	// Index 0 is the root; each later node references its parent via
-	// ParentIdx. Best-effort: a concurrent update may make a node appear or
-	// vanish between traversal passes.
-	MemoryTree []MemoryNode
-}
-
-// CPMemoryInfo is a snapshot of the controlplane zone's own memory: the
-// allocator state and the memory-context tree rooted at the "cp" bootstrap
-// context, which holds the ectx and counter-storage contexts and every
-// context spawned outside agent arenas.
-type CPMemoryInfo struct {
-	// FreeBytes is the byte count still available in the zone's allocator.
-	FreeBytes uint64
-	// MemoryTree is a flat depth-first snapshot of the zone's
-	// memory-context tree.
-	//
-	// Index 0 is the "cp" root; each later node references its parent via
-	// ParentIdx. Best-effort: a concurrent update may make a node appear or
-	// vanish between traversal passes.
-	MemoryTree []MemoryNode
 }
 
 // Name returns the name of the dataplane module.

@@ -5,7 +5,6 @@ import (
 	"iter"
 	"slices"
 
-	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -183,14 +182,14 @@ func tableEntries(entries []*routepb.FIBEntry) iter.Seq[routeshm.Entry] {
 
 func (m *backend) DeleteModule(name string) error {
 	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
-		return fmt.Errorf("route module %q: %w", name, crud.NativeError(err))
+		return fmt.Errorf("route module %q: %w", name, err)
 	}
 	return nil
 }
 
 func (m *backend) DeleteFIB(name string) error {
 	if err := cpconfig.DeleteObject(m.agent.Instance, fibObjectType, name, m.options...); err != nil {
-		return fmt.Errorf("route table %q: %w", name, crud.NativeError(err))
+		return fmt.Errorf("route table %q: %w", name, err)
 	}
 	return nil
 }
@@ -255,7 +254,7 @@ type moduleHandle struct {
 
 func (m *moduleHandle) Publish() error {
 	if err := cpconfig.UpdateModules(m.instance, []*layout.CpModule{m.module}, m.options...); err != nil {
-		return fmt.Errorf("failed to publish module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to publish module config: %w", err)
 	}
 	return nil
 }
@@ -269,7 +268,7 @@ func (m *moduleHandle) Free() error {
 		return nil
 	}
 	if err := routeshm.FreeModule(m.module); err != nil {
-		return fmt.Errorf("failed to free module config: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free module config: %w", err)
 	}
 	m.module = nil
 	return nil
@@ -286,7 +285,7 @@ type fibHandle struct {
 
 func (m *fibHandle) Publish() error {
 	if err := cpconfig.UpdateObjects(m.instance, []*layout.CpObject{m.object}, m.options...); err != nil {
-		return fmt.Errorf("failed to publish fib object: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to publish fib object: %w", err)
 	}
 	return nil
 }
@@ -316,7 +315,7 @@ func (m *fibHandle) Free() error {
 		return nil
 	}
 	if err := routeshm.FreeFIB(m.object); err != nil {
-		return fmt.Errorf("failed to free fib object: %w", crud.NativeError(err))
+		return fmt.Errorf("failed to free fib object: %w", err)
 	}
 	m.object = nil
 	return nil

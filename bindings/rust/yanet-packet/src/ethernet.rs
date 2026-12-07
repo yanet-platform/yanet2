@@ -130,6 +130,12 @@ impl VlanTag {
         self.tci.get() & 0x0fff
     }
 
+    /// Tag control information: the priority code point, the drop eligible
+    /// indicator and the VLAN identifier as one 16-bit field.
+    pub fn tci(&self) -> u16 {
+        self.tci.get()
+    }
+
     /// Ethertype of the payload that follows the tag.
     pub fn ethertype(&self) -> u16 {
         self.ethertype.get()
@@ -144,6 +150,12 @@ impl VlanTag {
     pub fn set_priority(&mut self, priority: u8) {
         self.tci
             .set((self.tci.get() & 0x1fff) | (u16::from(priority & 7) << 13));
+    }
+
+    /// Sets the priority code point, the drop eligible indicator and the
+    /// VLAN identifier at once, as one 16-bit field.
+    pub fn set_tci(&mut self, tci: u16) {
+        self.tci.set(tci);
     }
 
     /// Sets the ethertype of the payload that follows the tag.
@@ -222,6 +234,7 @@ mod tests {
         assert_eq!(5, vlan.priority());
         assert!(!vlan.drop_eligible());
         assert_eq!(0x123, vlan.vlan_id());
+        assert_eq!(0xa123, vlan.tci());
         assert_eq!(ETHERTYPE_IPV4, vlan.ethertype());
         assert_eq!([0xde, 0xad, 0xbe, 0xef], rest);
     }
@@ -248,6 +261,18 @@ mod tests {
         assert_eq!(7, vlan.priority());
         assert_eq!(0x001, vlan.vlan_id());
         assert!(!vlan.drop_eligible());
+    }
+
+    #[test]
+    fn test_vlan_set_tci_writes_tag_bytes() {
+        let mut frame = FRAME;
+        let (vlan, _) = VlanTag::parse_mut(&mut frame[14..]).unwrap();
+
+        vlan.set_tci(0x3abc);
+
+        let mut expected = FRAME;
+        expected[14..16].copy_from_slice(&[0x3a, 0xbc]);
+        assert_eq!(expected, frame);
     }
 
     /// Ethernet header fields as built and read back.
@@ -281,19 +306,27 @@ mod tests {
         })
     }
 
-    /// VLAN tag fields as built and read back.
+    /// VLAN tag fields as built and read back, the TCI packing the three
+    /// before it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct VlanFields {
         priority: u8,
         drop_eligible: bool,
         vlan_id: u16,
+        tci: u16,
         ethertype: u16,
     }
 
     impl VlanFields {
-        fn to_bytes(&self, payload: &[u8]) -> Vec<u8> {
+        /// The fields with the TCI packed from the priority, the drop
+        /// eligible indicator and the VLAN identifier.
+        fn packed(self) -> Self {
             let tci = u16::from(self.priority) << 13 | u16::from(self.drop_eligible) << 12 | self.vlan_id;
-            [&tci.to_be_bytes()[..], &self.ethertype.to_be_bytes(), payload].concat()
+            Self { tci, ..self }
+        }
+
+        fn to_bytes(&self, payload: &[u8]) -> Vec<u8> {
+            [&self.tci.to_be_bytes()[..], &self.ethertype.to_be_bytes(), payload].concat()
         }
 
         fn read(tag: &VlanTag) -> Self {
@@ -301,20 +334,23 @@ mod tests {
                 priority: tag.priority(),
                 drop_eligible: tag.drop_eligible(),
                 vlan_id: tag.vlan_id(),
+                tci: tag.tci(),
                 ethertype: tag.ethertype(),
             }
         }
     }
 
-    /// Random VLAN tag fields.
+    /// Random VLAN tag fields, the TCI packed from the others.
     fn vlan_fields() -> impl Strategy<Value = VlanFields> {
         (0u8..8, any::<bool>(), 0u16..4096, any::<u16>()).prop_map(|(priority, drop_eligible, vlan_id, ethertype)| {
             VlanFields {
                 priority,
                 drop_eligible,
                 vlan_id,
+                tci: 0,
                 ethertype,
             }
+            .packed()
         })
     }
 
@@ -374,18 +410,21 @@ mod tests {
         #[test]
         fn test_vlan_setters_change_only_their_field(
             start in vlan_fields(),
+            tagged in vlan_fields(),
             vlan_id in any::<u16>(),
             priority in any::<u8>(),
             ethertype in any::<u16>(),
         ) {
             let mut buf = start.to_bytes(&[]);
             let (tag, _) = VlanTag::parse_mut(&mut buf).unwrap();
-            let mut model = start.clone();
+            tag.set_tci(tagged.tci);
+            let mut model = VlanFields { ethertype: start.ethertype, ..tagged };
+            prop_assert_eq!(&model, &VlanFields::read(tag));
             tag.set_vlan_id(vlan_id);
-            model.vlan_id = vlan_id & 0x0fff;
+            model = VlanFields { vlan_id: vlan_id & 0x0fff, ..model }.packed();
             prop_assert_eq!(&model, &VlanFields::read(tag));
             tag.set_priority(priority);
-            model.priority = priority & 7;
+            model = VlanFields { priority: priority & 7, ..model }.packed();
             prop_assert_eq!(&model, &VlanFields::read(tag));
             tag.set_ethertype(ethertype);
             model.ethertype = ethertype;

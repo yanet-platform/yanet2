@@ -34,11 +34,12 @@ func (m Error) Error() string {
 	return m.msg
 }
 
-// Is reports whether the C chain carried the target kind. An untagged
-// chain matches nothing.
-func (m Error) Is(target error) bool {
-	kind, ok := target.(Kind)
-	return ok && kind != 0 && kind == m.kind
+// Unwrap exposes the category of a tagged C chain.
+func (m Error) Unwrap() error {
+	if m.kind == 0 {
+		return nil
+	}
+	return m.kind
 }
 
 // FromC converts a *C.yanet_error returned from C code into a Go error and

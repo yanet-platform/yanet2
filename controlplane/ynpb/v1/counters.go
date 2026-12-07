@@ -3,6 +3,7 @@ package ynpb
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 )
 
@@ -14,7 +15,14 @@ const MaxCounterTagKeyLen = 80
 // including its terminating NUL.
 const MaxCounterTagValueLen = 80
 
-const maxQueryPatterns = 64
+const (
+	maxQueryPatterns = 64
+	maxPatternBytes  = 512
+	// Mirrors MAX_TAG_COUNT in lib/controlplane/config/cp_counter.h.
+	//
+	// Kept local for request validation without cgo.
+	maxCounterTags = 16
+)
 
 func (m *CountersByTagsRequest) Validate() error {
 	if len(m.GetQuery()) > maxQueryPatterns {
@@ -29,11 +37,25 @@ func (m *CountersByTagsRequest) Validate() error {
 		if strings.IndexByte(pattern, 0) != -1 {
 			return fmt.Errorf("query[%d] must not contain NUL", idx)
 		}
+		if len(pattern) > maxPatternBytes {
+			return fmt.Errorf("query[%d] must not exceed %d bytes", idx, maxPatternBytes)
+		}
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("query[%d]: %w", idx, err)
+		}
 	}
 
+	if len(m.GetTags()) > maxCounterTags {
+		return fmt.Errorf("tags carries %d predicates, at most %d are accepted", len(m.GetTags()), maxCounterTags)
+	}
 	for idx, tag := range m.GetTags() {
 		if err := tag.Validate(); err != nil {
 			return fmt.Errorf("tags[%d]: %w", idx, err)
+		}
+		for _, previous := range m.GetTags()[:idx] {
+			if previous.GetKey() == tag.GetKey() {
+				return fmt.Errorf("tags[%d]: key %q appears more than once", idx, tag.GetKey())
+			}
 		}
 	}
 

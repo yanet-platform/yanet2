@@ -13,7 +13,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 )
 
 // Freer is a shared-memory configuration or object released after use.
@@ -28,7 +28,7 @@ type Freer interface {
 // configuration.
 //
 // Deletion of an absent entry returns nil or an error matching
-// cerrors.NotFound through errors.Is. Every other error is retried.
+// cpconfig.ErrNotFound through errors.Is. Every other error is retried.
 type Agent interface {
 	DeleteObject(objectType, objectName string) error
 	DeleteModuleConfig(moduleType, configName string) error
@@ -181,7 +181,7 @@ func (m *Objects) step(retirement *retirement) bool {
 	kept := retirement.ModuleTypes[:0]
 	for _, moduleType := range retirement.ModuleTypes {
 		err := m.agent.DeleteModuleConfig(moduleType, retirement.Name)
-		if err != nil && !errors.Is(err, cerrors.NotFound) {
+		if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 			kept = append(kept, moduleType)
 		}
 	}
@@ -192,7 +192,7 @@ func (m *Objects) step(retirement *retirement) bool {
 	}
 
 	err := m.agent.DeleteObject(m.objectType, retirement.Name)
-	if err != nil && !errors.Is(err, cerrors.NotFound) {
+	if err != nil && !errors.Is(err, cpconfig.ErrNotFound) {
 		return false
 	}
 

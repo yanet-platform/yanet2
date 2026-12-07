@@ -176,6 +176,8 @@ func AllocLocked(allocator *layout.BlockAllocator, size uintptr) unsafe.Pointer 
 		borrow(allocator, parent)
 	}
 	memory := take(allocator, pool)
+	// A fresh mapping may not inherit the free block's sanitizer shadow.
+	poison(memory, poolSize(pool))
 	unpoison(memory, size)
 	return memory
 }

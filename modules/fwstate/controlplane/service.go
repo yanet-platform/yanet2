@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
 // Option configures an FWStateService.
@@ -201,7 +202,7 @@ func (m *FWStateService) UpdateConfig(
 		return m.prepareUpdate(name, current, req)
 	})
 	if err != nil {
-		return nil, crud.PublishError(name, err)
+		return nil, crud.PublishError(name, err, fwstateshm.ErrInvalidConfig)
 	}
 
 	m.log.Info("successfully updated FWState module", zap.String("config", name))

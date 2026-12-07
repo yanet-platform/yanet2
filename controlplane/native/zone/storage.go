@@ -40,8 +40,8 @@ const (
 	versionMask    = 0xffff
 )
 
-// ErrNotReady reports a storage whose dataplane has not marked an
-// instance ready.
+// ErrNotReady reports an empty storage file or a dataplane instance
+// whose initialization is not yet published.
 var ErrNotReady = errors.New("dataplane instance is not ready")
 
 // ErrVersionMismatch reports a ready instance whose dataplane was built
@@ -65,7 +65,8 @@ type Instance struct {
 	Dp    *layout.DpConfig
 	Cp    *layout.CpConfig
 	// memory is the instance's whole storage extent.
-	memory []byte
+	memory            []byte
+	counterSelections counterSelectionCache
 }
 
 // Attach maps the storage file at path and finds its ready instances.
@@ -79,6 +80,10 @@ func Attach(path string) (*Storage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The dataplane creates the file before sizing and initializing it.
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%w: %s is empty", ErrNotReady, path)
+	}
 	if info.Size() < int64(unsafe.Sizeof(layout.DpConfig{})) {
 		return nil, fmt.Errorf("%s: %d bytes cannot hold a dataplane zone", path, info.Size())
 	}
@@ -87,7 +92,7 @@ func Attach(path string) (*Storage, error) {
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("map %s: %w", path, err)
+		return nil, &os.PathError{Op: "map", Path: path, Err: err}
 	}
 	m := &Storage{data: data}
 	if err := m.findInstances(); err != nil {

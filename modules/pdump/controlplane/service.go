@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/controlplane/crud"
+	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
@@ -28,7 +29,7 @@ const moduleType = "pdump"
 // outlives any one module generation across a same-object update.
 type Module interface {
 	// Free releases the module config, reporting
-	// cerrors.ErrStillReferenced while a live generation still holds it.
+	// cpconfig.ErrStillReferenced while a live generation still holds it.
 	Free() error
 }
 
@@ -259,7 +260,7 @@ func (m *PdumpService) SetConfig(
 	if errors.Is(err, pdumpshm.ErrNoTime) {
 		return nil, status.Errorf(codes.Unavailable, "failed to update module config %q: %v", name, err)
 	}
-	return nil, crud.PublishError(name, err)
+	return nil, crud.PublishError(name, err, cbpf.ErrInvalidFilter, pdumpshm.ErrInvalidConfig)
 }
 
 // DeleteConfig removes a packet capture configuration.

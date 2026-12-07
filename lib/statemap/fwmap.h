@@ -178,6 +178,8 @@ typedef struct fwmap_entry {
 	void *value;
 	uint32_t idx;
 	bool empty;
+	// The slot already held this key, at or past its deadline.
+	bool expired;
 } fwmap_entry_t;
 
 // Default Functions
@@ -903,8 +905,19 @@ fail:
 	return NULL;
 }
 
+// What one layer answers for a key it holds at or past its deadline.
+//
+// Absent to a reader of that layer, and the end of the search to a
+// table of layers.
+#define FWMAP_KEY_EXPIRED -2
+
+// Find a key in one layer.
+//
+// Returns the key index on a hit, FWMAP_KEY_EXPIRED when the layer holds
+// the key at or past its deadline, and -1 when it does not hold the key.
+// The bucket read-lock, when asked for, is left held in every case.
 static inline int64_t
-fwmap_get_value_and_deadline(
+fwmap_find_value_and_deadline(
 	fwmap_t *map,
 	uint64_t now,
 	const void *key,
@@ -941,11 +954,13 @@ fwmap_get_value_and_deadline(
 
 	while (bucket) {
 		for (size_t i = 0; i < FWMAP_BUCKET_ENTRIES; i++) {
-			if (bucket->sig[i] == sig &&
-			    bucket->deadline[i] > now) {
+			if (bucket->sig[i] == sig) {
 				uint32_t key_idx = bucket->idx[i];
 				uint8_t *other = fwmap_get_key(map, key_idx);
 				if (key_equal_fn(key, other, map->key_size)) {
+					if (bucket->deadline[i] <= now) {
+						return FWMAP_KEY_EXPIRED;
+					}
 					if (value != NULL) {
 						*value = fwmap_get_value(
 							map, key_idx
@@ -967,6 +982,23 @@ fwmap_get_value_and_deadline(
 		bucket = bucket->next ? &extra[bucket->next] : NULL;
 	}
 	return -1;
+}
+
+// Find a live key in one layer: its index, or -1 when the layer does not
+// hold it or holds it at or past its deadline.
+static inline int64_t
+fwmap_get_value_and_deadline(
+	fwmap_t *map,
+	uint64_t now,
+	const void *key,
+	void **value,
+	rwlock_t **lock,
+	uint64_t *deadline
+) {
+	int64_t result = fwmap_find_value_and_deadline(
+		map, now, key, value, lock, deadline
+	);
+	return result == FWMAP_KEY_EXPIRED ? -1 : result;
 }
 
 static inline int64_t
@@ -1104,6 +1136,7 @@ fwmap_entry_commit(
 			.key = discovery.key,
 			.value = fwmap_get_value(map, idx),
 			.empty = empty,
+			.expired = empty,
 		};
 	}
 

@@ -150,17 +150,17 @@ fwtable_unlink_stale_cp(fwtable_t *table, uint64_t now) {
 	return 0;
 }
 
-// Search a layer chain newest-to-oldest for key.
+// Search a layer chain newest-to-oldest for key, as far as the first
+// layer that holds it.
 //
-// start is the first layer to examine (the table head for a top-level
-// lookup, or the second layer when called from fwtable_insert which
-// has already probed the active layer).
-//
-// If the key lives in the first (potentially read-write) layer the
-// bucket read-lock is returned through *lock.  Entries past their
-// deadline are treated as absent.  Returns the key index on hit or -1
-// on miss.  When deadline is non-NULL it receives the entry's expiry.
-// *from_stale is false for a hit in start itself, true for a deeper layer.
+// The search starts at the table head, or at the second layer for an
+// insert, which has already probed the active one. The first layer
+// holding the key decides, live or expired: an expired entry hides
+// every copy behind it until another key takes its slot. A hit in
+// either of the first two layers probed returns that layer's bucket
+// read-lock through *lock, a deeper one returns without. Returns the
+// key index on hit or -1 on miss, *from_stale being false for a hit in
+// start itself. When deadline is non-NULL it receives the entry's expiry.
 static inline int64_t
 fwtable_lookup_internal(
 	fwmap_t *start,
@@ -171,7 +171,7 @@ fwtable_lookup_internal(
 	uint64_t *deadline,
 	bool *from_stale
 ) {
-	int64_t result = fwmap_get_value_and_deadline(
+	int64_t result = fwmap_find_value_and_deadline(
 		start, now, key, value, lock, deadline
 	);
 	if (result >= 0) {
@@ -190,12 +190,24 @@ fwtable_lookup_internal(
 		*lock = NULL;
 	}
 
+	// The layer that holds the key, at or past its deadline or not, is
+	// newer than the copies behind it and decides for them.
+	//
+	// A lifetime can shrink in the active layer, as a closed
+	// connection's does, while a copy in a stale layer keeps the longer
+	// deadline it was frozen with and so outlives the state the newer
+	// layer ended. The shadow lasts only until another key takes the
+	// expired slot.
+	if (result == FWMAP_KEY_EXPIRED) {
+		return -1;
+	}
+
 	*from_stale = true;
 	fwmap_t *layer = (fwmap_t *)ATOMIC_ADDR_OF(&start->next);
 	if (!layer) {
 		return -1;
 	}
-	result = fwmap_get_value_and_deadline(
+	result = fwmap_find_value_and_deadline(
 		layer, now, key, value, lock, deadline
 	);
 	if (result >= 0) {
@@ -208,19 +220,24 @@ fwtable_lookup_internal(
 		*lock = NULL;
 	}
 
+	if (result == FWMAP_KEY_EXPIRED) {
+		return -1;
+	}
+
 	while (true) {
 		fwmap_t *next = (fwmap_t *)ATOMIC_ADDR_OF(&layer->next);
 		if (!next) {
 			break;
 		}
 		layer = next;
-		// Every layer is probed under its own bucket read-lock: even
-		// below the head, another thread may still be working with the
-		// layer's buckets. The lock is dropped before advancing, and a
-		// deep hit returns without one, matching the documented
-		// first-layer-only contract for *lock.
+		// Every layer is probed under its own bucket read-lock, even
+		// below the head.
+		//
+		// Another thread may still be working with the layer's
+		// buckets. The lock is dropped before advancing, and a deep
+		// hit returns without one, as the doc above says.
 		rwlock_t *layer_lock = NULL;
-		result = fwmap_get_value_and_deadline(
+		result = fwmap_find_value_and_deadline(
 			layer, now, key, value, &layer_lock, deadline
 		);
 		if (layer_lock) {
@@ -228,6 +245,9 @@ fwtable_lookup_internal(
 		}
 		if (result >= 0) {
 			return result;
+		}
+		if (result == FWMAP_KEY_EXPIRED) {
+			return -1;
 		}
 	}
 
@@ -238,8 +258,9 @@ fwtable_lookup_internal(
 //
 // Returns the key index on hit or -1 on miss.  *from_stale is false
 // when the hit is in the active layer, true when it comes from a stale
-// layer.  When lock is non-NULL a read-lock on the active-layer bucket
-// is returned and the caller must release it.
+// layer.  When lock is non-NULL, a hit in either of the two newest
+// layers returns that layer's bucket read-lock, which the caller must
+// release.
 static inline int64_t
 fwtable_lookup(
 	fwtable_t *table,
@@ -288,11 +309,11 @@ fwtable_lookup_with_deadline(
 //
 // Locates the key in the head layer (allocating a new slot if needed),
 // then, for a fresh slot, searches lower layers for a prior value to
-// merge via the promote_value callback.  The value is then written
-// through the update_value callback.
-//
-// Returns the key index on success or -1 if the active layer is full
-// or the table is empty.
+// merge via the promote_value callback.  A slot whose key has expired
+// hides the lower layers, as a lookup does, until another key takes it:
+// nothing is promoted into it.  The value is written through the
+// update_value callback.  Returns the key index on success, or -1 when
+// the active layer is full or the table is empty.
 static inline int64_t
 fwtable_insert(
 	fwtable_t *table,
@@ -324,8 +345,10 @@ fwtable_insert(
 	if (entry.empty) {
 		copy_key_fn(entry.key, key, active->key_size);
 
+		// A key that expired in this slot hides the stale layers from
+		// the insert as it does from a lookup.
 		fwmap_t *next_layer = (fwmap_t *)ATOMIC_ADDR_OF(&active->next);
-		if (next_layer) {
+		if (next_layer && !entry.expired) {
 			rwlock_t *read_lock = NULL;
 			void *old_value = NULL;
 			bool from_stale = false;

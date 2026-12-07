@@ -1,7 +1,7 @@
 //! Per-worker state of many blocks: chunks of values per worker, each a block
 //! of its own, opened together in a call.
 
-use core::marker::PhantomData;
+use core::{marker::PhantomData, ptr::NonNull};
 
 use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
 
@@ -139,6 +139,7 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
             .wrapping_add((worker as usize).wrapping_mul(count).wrapping_mul(size_of::<isize>()));
         Chunks {
             root,
+            table: root,
             row,
             count,
             chunk_len,
@@ -231,7 +232,12 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
         let bytes = chunks.chunk_len.saturating_mul(size_of::<T>());
         for chunk in 0..chunks.count {
             // SAFETY: a chunk of the handle's worker, below the field's count.
-            claim(unsafe { chunks.first(chunk) }, bytes);
+            let first = unsafe { chunks.first(chunk) };
+            debug_assert!(
+                size_of::<T>() == 0 || first.is_multiple_of(128),
+                "per-worker chunk off a 128-byte line"
+            );
+            claim(first, bytes);
         }
     }
 }
@@ -241,8 +247,11 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
 ///
 /// What it gives borrows it, mutably for [`Self::get_mut`], so a value is not
 /// given twice at once. It finds the chunk of a value at each access: one read
-/// of the frozen table and a multiply, or a shift when a chunk's length is a
-/// power of two.
+/// of the table and a multiply, or a shift when a chunk's length is a power of
+/// two.
+///
+/// Host tests and benchmarks build the same view over memory of their own with
+/// [`Self::new`]. Its chunks are then aligned for `T` only.
 ///
 /// A value it gives lives no longer than the view:
 ///
@@ -256,18 +265,93 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
 /// ```
 pub struct ChunksMut<'a, T> {
     chunks: Chunks<T>,
-    // The worker's chunks, lent to the view for the call.
+    // The worker's chunks, lent to the view for the call, or the caller's
+    // values and table, lent for the view's life.
     _values: PhantomData<&'a mut [T]>,
 }
 
-// SAFETY: the view lends its values as `&mut [T]` would; the table it reads
-// is frozen configuration.
+// SAFETY: the view lends its values as `&mut [T]` would. The table it reads
+// is frozen configuration, or the caller's table, which the view borrows
+// mutably and only reads.
 unsafe impl<T: Send> Send for ChunksMut<'_, T> {}
 
-// SAFETY: as above, shared access gives shared values only.
+// SAFETY: as above, shared access gives shared values only and reads the
+// table only.
 unsafe impl<T: Sync> Sync for ChunksMut<'_, T> {}
 
-impl<T> ChunksMut<'_, T> {
+impl<'a, T> ChunksMut<'a, T> {
+    /// A view over the caller's values, split evenly into as many chunks as
+    /// the table has entries, `None` when they do not split evenly.
+    ///
+    /// The view borrows both for its life. It fills the table with what it
+    /// needs to find each chunk and reads it at each access, and the table's
+    /// contents are unspecified. An empty table gives an empty view for no
+    /// values and none for any other.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use yanet_sys::dp::ChunksMut;
+    ///
+    /// let mut values = [0u64; 12];
+    /// let mut table = [0isize; 3];
+    /// let mut view = ChunksMut::new(&mut values, &mut table).expect("three chunks of four");
+    /// *view.get_mut(5).expect("a value of the second chunk") += 1;
+    /// assert_eq!(None, view.get(12));
+    /// assert_eq!(1, values[5]);
+    ///
+    /// assert!(ChunksMut::new(&mut [0u64; 10], &mut [0isize; 3]).is_none());
+    /// ```
+    ///
+    /// The table stays borrowed while the view lives:
+    ///
+    /// ```compile_fail,E0506
+    /// # use yanet_sys::dp::ChunksMut;
+    /// let mut values = [0u64; 4];
+    /// let mut table = [0isize; 2];
+    /// let view = ChunksMut::new(&mut values, &mut table).expect("two chunks of two");
+    /// table[0] = 0;
+    /// drop(view);
+    /// ```
+    ///
+    /// So do the values:
+    ///
+    /// ```compile_fail,E0503
+    /// # use yanet_sys::dp::ChunksMut;
+    /// let mut values = [0u64; 4];
+    /// let mut table = [0isize; 2];
+    /// let view = ChunksMut::new(&mut values, &mut table).expect("two chunks of two");
+    /// let first = values[0];
+    /// drop((view, first));
+    /// ```
+    pub fn new(values: &'a mut [T], table: &'a mut [isize]) -> Option<Self> {
+        let count = table.len();
+        let len = values.len();
+        if !len.is_multiple_of(count) {
+            return None;
+        }
+        let chunk_len = len.checked_div(count).unwrap_or(0);
+        let values = NonNull::from(values).cast::<u8>();
+        let stride = chunk_len * size_of::<T>();
+        for (chunk, entry) in table.iter_mut().enumerate() {
+            let first = values.addr().get() + chunk * stride;
+            *entry = first.wrapping_sub(core::ptr::from_ref(entry).addr()).cast_signed();
+        }
+        let table = NonNull::from(table).cast::<u8>();
+        Some(Self {
+            chunks: Chunks {
+                root: ShmRoot::from_mapping(values),
+                table: ShmRoot::from_mapping(table),
+                row: table.addr().get(),
+                count,
+                chunk_len,
+                len,
+                split: Split::new(chunk_len, len),
+                _element: PhantomData,
+            },
+            _values: PhantomData,
+        })
+    }
+
     /// Number of values in all chunks.
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -287,7 +371,8 @@ impl<T> ChunksMut<'_, T> {
         // SAFETY: the view's value, under its shared borrow. The handle that
         // opened the view claimed its chunk, which the commit gave this call
         // alone, written whole by the build and aligned for `T` (attach:
-        // per-worker, frozen, reclaim).
+        // per-worker, frozen, reclaim). A view over caller memory borrows the
+        // caller's initialized values mutably for its life instead.
         Some(unsafe { &*value })
     }
 
@@ -308,11 +393,14 @@ impl<T> View for ChunksMut<'_, T> {
         Self: 'p;
 }
 
-/// The addresses of a worker's chunks: its row of the table and how an index
-/// splits into a chunk and a place in it.
+/// The addresses of a worker's chunks, or of a caller's: its row of the table
+/// and how an index splits into a chunk and a place in it.
 struct Chunks<T> {
+    // Provenance of the values.
     root: ShmRoot,
-    // The worker's first table entry.
+    // Provenance of the table, the values' own for a field's chunks.
+    table: ShmRoot,
+    // The worker's first table entry, or the first entry of a caller's table.
     row: usize,
     count: usize,
     chunk_len: usize,
@@ -337,21 +425,19 @@ impl<T> Chunks<T> {
     ///
     /// # Safety
     ///
-    /// The chunk is below the field's count, of a field with a table.
+    /// The chunk is below the count, of a field with a table or of a caller's
+    /// table.
     #[inline(always)]
     unsafe fn first(&self, chunk: usize) -> usize {
         let entry = self.row.wrapping_add(chunk.wrapping_mul(size_of::<isize>()));
         // SAFETY: attach: per-worker, frozen. The table holds an entry per
         // chunk of every worker of the dataplane, the handle's included,
         // written whole by the build, aligned, and frozen with the
-        // configuration (caller contract for the chunk).
-        let offset = unsafe { self.root.ptr::<isize>(entry).read() };
-        let first = entry.wrapping_add_signed(offset);
-        debug_assert!(
-            size_of::<T>() == 0 || first.is_multiple_of(128),
-            "per-worker chunk off a 128-byte line"
-        );
-        first
+        // configuration (caller contract for the chunk). A caller's table
+        // holds an entry per chunk, written by the view's constructor and
+        // borrowed by the view for its life.
+        let offset = unsafe { self.table.ptr::<isize>(entry).read() };
+        entry.wrapping_add_signed(offset)
     }
 
     /// Pointer to the value at the index, `None` past the values.
@@ -371,14 +457,15 @@ impl<T> Chunks<T> {
             .root
             .ptr::<T>(first.wrapping_add(place.wrapping_mul(size_of::<T>())));
         debug_assert!(value.is_aligned(), "misaligned per-worker chunk value");
-        // A value of the chunk, not at address zero (attach: per-worker).
+        // A value of the chunk, not at address zero (attach: per-worker), or
+        // of the caller's values.
         Some(value)
     }
 }
 
 /// How an index of a value splits into its chunk and its place there,
 /// chosen once for the chunks' length.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Split {
     /// A power-of-two length: the chunk is the index shifted right by the
     /// length's bits.
@@ -442,7 +529,9 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use super::Split;
+    use core::assert_matches;
+
+    use super::{ChunksMut, Split};
 
     /// Chunk lengths of every kind: powers of two, small odd and even ones,
     /// the counts of 104- and 152-byte values in a 64 MiB block, and the
@@ -493,5 +582,80 @@ mod tests {
                 assert_eq!((idx / len, idx % len), split.locate(idx, len));
             }
         }
+    }
+
+    /// Asserts that each index of a view over `len` values at `base` reaches
+    /// the value of that index, and that the index past them reaches none.
+    fn assert_reaches(view: &mut ChunksMut<'_, u64>, base: usize, len: usize) {
+        assert_eq!(len, view.len());
+        for idx in 0..len {
+            let value = view.get_mut(idx).map(|value| core::ptr::from_mut(value).addr());
+            assert_eq!(Some(base + idx * size_of::<u64>()), value, "index {idx}");
+        }
+        assert_eq!(None, view.get_mut(len));
+    }
+
+    #[test]
+    fn test_chunks_mut_new_splits_twelve_values_into_three_chunks_by_shift() {
+        let mut values = [0u64; 12];
+        let base = values.as_ptr().addr();
+        let mut table = [0; 3];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        assert_matches!(
+            (view.chunks.count, view.chunks.chunk_len, view.chunks.split),
+            (3, 4, Split::Shift(2))
+        );
+        assert_reaches(&mut view, base, 12);
+    }
+
+    #[test]
+    fn test_chunks_mut_new_splits_nine_values_into_three_chunks_by_reciprocal() {
+        let mut values = [0u64; 9];
+        let base = values.as_ptr().addr();
+        let mut table = [0; 3];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        assert_matches!(
+            (view.chunks.count, view.chunks.chunk_len, view.chunks.split),
+            (3, 3, Split::Reciprocal(_))
+        );
+        assert_reaches(&mut view, base, 9);
+    }
+
+    #[test]
+    fn test_chunks_mut_new_one_entry_holds_every_value_in_one_chunk() {
+        let mut values = [0u64; 5];
+        let base = values.as_ptr().addr();
+        let mut table = [0; 1];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        assert_matches!((view.chunks.count, view.chunks.chunk_len), (1, 5));
+        assert_reaches(&mut view, base, 5);
+    }
+
+    #[test]
+    fn test_chunks_mut_new_no_values_and_no_entries_give_an_empty_view() {
+        let view = ChunksMut::<u64>::new(&mut [], &mut []).expect("an empty split");
+        assert_eq!(0, view.len());
+        assert_eq!(None, view.get(0));
+    }
+
+    #[test]
+    fn test_chunks_mut_new_refuses_values_that_do_not_split_evenly() {
+        assert_matches!(ChunksMut::new(&mut [0u64; 10], &mut [0; 3]).map(drop), None);
+    }
+
+    #[test]
+    fn test_chunks_mut_new_refuses_values_without_table_entries() {
+        assert_matches!(ChunksMut::new(&mut [0u64; 2], &mut []).map(drop), None);
+    }
+
+    #[test]
+    fn test_chunks_mut_writes_reach_the_caller_values() {
+        let mut values = [0u64; 9];
+        let mut table = [0; 3];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        for idx in 0..9 {
+            *view.get_mut(idx).expect("a value") = 10 * idx as u64 + 1;
+        }
+        assert_eq!([1, 11, 21, 31, 41, 51, 61, 71, 81], values);
     }
 }

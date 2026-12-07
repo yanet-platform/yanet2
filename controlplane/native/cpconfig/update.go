@@ -18,25 +18,39 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
+// A refusal preserves the specific diagnostic and its publication error category.
+type refusal struct {
+	message string
+	cause   error
+}
+
+func (m *refusal) Error() string { return m.message }
+func (m *refusal) Unwrap() error { return m.cause }
+
 var (
+	// ErrInvalidInput marks a request no configuration can satisfy.
+	ErrInvalidInput = errors.New("invalid configuration input")
+	// ErrPrecondition marks an unmet publication requirement, including
+	// the requirement that a mutation name each configuration only once.
+	ErrPrecondition = errors.New("configuration precondition failed")
 	// ErrSupersededOwner marks a configuration whose agent a later attach
 	// of the same name superseded; C refuses it as a failed precondition.
-	ErrSupersededOwner = errors.New("owned by a superseded agent")
+	ErrSupersededOwner error = &refusal{"owned by a superseded agent", ErrPrecondition}
 	// ErrRepeated marks an update or a delete that names one configuration
 	// twice; C refuses it as a failed precondition.
-	ErrRepeated = errors.New("appears more than once")
+	ErrRepeated error = &refusal{"appears more than once", ErrPrecondition}
 	// ErrMissingObject marks a module linking an object the generation
 	// does not publish; C refuses it as a failed precondition.
-	ErrMissingObject = errors.New("linked object not found")
+	ErrMissingObject error = &refusal{"linked object not found", ErrPrecondition}
 	// ErrMissingModule marks a chain running a module the generation does
 	// not publish; C refuses it as a failed precondition.
-	ErrMissingModule = errors.New("chained module not found")
+	ErrMissingModule error = &refusal{"chained module not found", ErrPrecondition}
 	// ErrMissingFunction marks a pipeline running a function the
 	// generation does not publish; C refuses it as a failed precondition.
-	ErrMissingFunction = errors.New("pipeline function not found")
+	ErrMissingFunction error = &refusal{"pipeline function not found", ErrPrecondition}
 	// ErrMissingPipeline marks a device entry running a pipeline the
 	// generation does not publish; C refuses it as a failed precondition.
-	ErrMissingPipeline = errors.New("device pipeline not found")
+	ErrMissingPipeline error = &refusal{"device pipeline not found", ErrPrecondition}
 	// ErrNeedsDelivery marks an update to a dataplane that runs worker
 	// rounds on request made without a delivery.
 	ErrNeedsDelivery = errors.New("update needs a delivery")
@@ -46,13 +60,16 @@ var (
 	// ErrObjectLinked marks a delete of an object a module of the
 	// published generation links; C refuses it as busy.
 	ErrObjectLinked = errors.New("linked by a published module")
+	// ErrObjectReplaced marks a conditional delete whose expected object is
+	// no longer the one published under that name.
+	ErrObjectReplaced error = &refusal{"published object was replaced", ErrPrecondition}
 	// ErrInvalidWeight marks a device pipeline or a function chain
 	// weighing past the bound, alone or summed with the others of its
 	// entry or function; C refuses it without a kind.
-	ErrInvalidWeight = errors.New("invalid weight")
+	ErrInvalidWeight error = &refusal{"invalid weight", ErrInvalidInput}
 	// ErrTopologyDevice marks a delete of a device a topology port
 	// names; C refuses it as a failed precondition.
-	ErrTopologyDevice = errors.New("predefined topology device")
+	ErrTopologyDevice error = &refusal{"predefined topology device", ErrPrecondition}
 	// ErrUnknownType marks a configuration of a module, object or device
 	// type the dataplane did not load; C refuses it without a kind.
 	ErrUnknownType = errors.New("unknown type")
@@ -70,7 +87,8 @@ type Deliver func(dp *layout.DpConfig, gen *layout.CpConfigGen)
 type UpdateOption func(*updateOptions)
 
 type updateOptions struct {
-	Deliver Deliver
+	Deliver         Deliver
+	GenerationCheck GenerationCheck
 }
 
 // WithDelivery hands the workers' contexts to a dataplane that runs
@@ -82,6 +100,31 @@ type updateOptions struct {
 func WithDelivery(deliver Deliver) UpdateOption {
 	return func(m *updateOptions) {
 		m.Deliver = deliver
+	}
+}
+
+// GenerationCheck refuses a generation an update or a delete built
+// before it is installed.
+//
+// It runs under the configuration lock once the copy carries the change
+// and the worker contexts built for it. That lock waits without a
+// timeout, so a check must not publish to the instance nor take it
+// again. The generation published stays live and read-only to it: the
+// workers keep running it. Its error returns from the update or the
+// delete as it is: the copy is freed and nothing is published.
+type GenerationCheck func(published, built *layout.CpConfigGen) error
+
+// WithGenerationCheck runs a check against the generation an update
+// built, before it is installed.
+//
+// A check reads a configuration together with what it links, as the
+// whole stands once built: a module with the object it names. A refusal
+// publishes nothing, so the configuration the caller built is the
+// caller's to free, as after any failed update. A delete runs the check
+// too, on a generation that lacks what it deletes.
+func WithGenerationCheck(check GenerationCheck) UpdateOption {
+	return func(m *updateOptions) {
+		m.GenerationCheck = check
 	}
 }
 
@@ -164,10 +207,11 @@ type change struct {
 //
 // Under the configuration lock it holds the agents of an update's
 // configurations, checks the change, copies the published generation,
-// puts the change into the copy, builds the workers' contexts and
-// installs the result. A failed step frees the generation it built and
-// publishes nothing. Like every hold of the configuration lock in C, it
-// sweeps the superseded agents before leaving, failed builds included.
+// puts the change into the copy, builds the workers' contexts and checks
+// the result, then installs it. A failed step frees the generation it
+// built and publishes nothing. Like every hold of the configuration lock
+// in C, it sweeps the superseded agents before leaving, failed builds
+// included.
 func publish(instance *zone.Instance, options []UpdateOption, update change) error {
 	var opts updateOptions
 	for _, option := range options {
@@ -201,6 +245,13 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	if err := m.generation(update.Put); err != nil {
 		releaseOwners(owners)
 		return err
+	}
+	if opts.GenerationCheck != nil {
+		if err := opts.GenerationCheck(old, m.gen); err != nil {
+			teardown.FreeGeneration(cp, m.gen)
+			releaseOwners(owners)
+			return err
+		}
 	}
 	// The holds outlive the build's own counts but not the install, as in
 	// C: a displaced owner whose hold was its last reference drains here,

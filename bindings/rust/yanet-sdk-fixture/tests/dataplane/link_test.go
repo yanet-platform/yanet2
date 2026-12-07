@@ -10,11 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -24,8 +23,8 @@ import (
 const ringType = "ring"
 
 // withRing also loads the ring object type.
-func withRing(config *dataplaneut.Config) {
-	config.ObjectsToLoad = append(config.ObjectsToLoad, ringType)
+func withRing(config *nativetest.Config) {
+	config.ObjectTypes = append(config.ObjectTypes, ringType)
 }
 
 // buildStash builds a stash configuration named name linking the state object
@@ -85,7 +84,7 @@ func Test_Stash_Build_OverlongStateName_ReturnsMemoryToBaseline(t *testing.T) {
 	_, err := buildStash(bed.agent, "stash", strings.Repeat("s", len(layout.CpObject{}.Name)))
 
 	require.Error(t, err)
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_Stash_Build_LongestStateName_IsAccepted verifies that a link to an
@@ -122,7 +121,7 @@ func Test_Stash_Install_ObjectUnpublished_IsFailedPrecondition(t *testing.T) {
 
 	err := bed.updateModules(stash)
 
-	require.ErrorIs(t, kindOf(err), cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
 // Test_Stash_Install_ObjectUnpublished_ReturnsMemoryToBaseline verifies that a
@@ -134,7 +133,7 @@ func Test_Stash_Install_ObjectUnpublished_ReturnsMemoryToBaseline(t *testing.T) 
 
 	require.NoError(t, stash.config.Free())
 
-	require.Equal(t, bed.baseline, freeSize(bed.agent))
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_Stash_Install_ObjectOfAnotherType_IsFailedPrecondition verifies that a
@@ -150,7 +149,7 @@ func Test_Stash_Install_ObjectOfAnotherType_IsFailedPrecondition(t *testing.T) {
 
 	err := bed.updateModules(stash)
 
-	require.ErrorIs(t, kindOf(err), cerrors.FailedPrecondition)
+	require.ErrorIs(t, err, cpconfig.ErrMissingObject)
 }
 
 // Test_Stash_DeleteObject_Linked_IsBusy verifies that an object a published
@@ -240,7 +239,7 @@ func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
 		<-start
 		for overlapped := false; rounds < minRounds || !overlapped; rounds++ {
 			overlapped = adds.Load() > 0
-			if _, err := bed.harness.HandleSegmentedPacketsOnDevice(rounds%workerCount, 0, frames...); err != nil {
+			if _, err := bed.harness.SegmentedRound(rounds%workerCount, 0, frames...); err != nil {
 				return err
 			}
 		}
@@ -505,7 +504,7 @@ func Test_Stash_PublishedSeed_Unpublished_IsNotFound(t *testing.T) {
 
 	_, err := sdkfixture.PublishedSeed(bed.instance, "stash")
 
-	require.ErrorIs(t, kindOf(err), cerrors.NotFound)
+	require.ErrorIs(t, err, cpconfig.ErrNotFound)
 }
 
 // Test_Stash_PublishedValues_AfterObjectReplace_ReadsTheNewObject verifies
