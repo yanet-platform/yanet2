@@ -19,6 +19,7 @@ use crate::{fold, no_zero};
 /// word. The 32-bit words halve the additions and fold to the same value as
 /// 16-bit ones, as 2^16 is 1 modulo 0xffff. The 64-bit accumulator cannot
 /// overflow below 16 GiB of data, unlike the 32-bit C one.
+#[inline]
 fn partial_sum(data: &[u8]) -> u64 {
     let (chunks, remainder) = data.as_chunks::<4>();
     let mut acc: u64 = chunks.iter().map(|&chunk| u64::from(u32::from_ne_bytes(chunk))).sum();
@@ -34,29 +35,9 @@ fn partial_sum(data: &[u8]) -> u64 {
 /// Folded one's-complement sum of the bytes, not complemented.
 ///
 /// Equals the C sum of the same bytes up to a byte swap of the result.
+#[inline]
 pub fn sum(data: &[u8]) -> u16 {
     u16::from_be(fold(partial_sum(data)))
-}
-
-/// Unfolded one's-complement sum of the slices' bytes taken in order as one
-/// run, as native-order words, and the length of the run.
-///
-/// The run's words start at its even bytes, so a slice that starts at an odd
-/// byte holds each byte in the other half of a word than its own sum reads it
-/// in: that sum is the byte swap of the slice's share (RFC 1071, section 2).
-/// The slices that start at odd bytes are summed together, and their sum is
-/// folded before the swap, which keeps its carries.
-fn run_sum<'a>(slices: impl IntoIterator<Item = &'a [u8]>) -> (u64, usize) {
-    let (mut even, mut odd, mut len) = (0, 0, 0);
-    for slice in slices {
-        if len % 2 == 0 {
-            even += partial_sum(slice);
-        } else {
-            odd += partial_sum(slice);
-        }
-        len += slice.len();
-    }
-    (even + u64::from(fold(odd).swap_bytes()), len)
 }
 
 /// Folded one's-complement sum of the slices' bytes taken in order as one
@@ -65,7 +46,11 @@ fn run_sum<'a>(slices: impl IntoIterator<Item = &'a [u8]>) -> (u64, usize) {
 /// Sums a run that lies in several buffers, such as the segments of a chained
 /// packet.
 pub fn sum_slices<'a>(slices: impl IntoIterator<Item = &'a [u8]>) -> u16 {
-    u16::from_be(fold(run_sum(slices).0))
+    let mut checksum = InternetChecksum::new();
+    for slice in slices {
+        checksum.write(slice);
+    }
+    u16::from_be(checksum.folded())
 }
 
 /// One's-complement addition with end-around carry.
@@ -124,6 +109,7 @@ pub fn update_bytes_no_zero(cksum: u16, old: &[u8], new: &[u8]) -> u16 {
 /// [`fold`] is meaningful.
 ///
 /// The protocol and the length enter as their words in network byte order.
+#[inline]
 fn pseudo_sum_ipv4(src: [u8; 4], dst: [u8; 4], protocol: u8, l4_len: u16) -> u64 {
     partial_sum(&src) + partial_sum(&dst) + u64::from(u16::from(protocol).to_be()) + u64::from(l4_len.to_be())
 }
@@ -133,94 +119,113 @@ fn pseudo_sum_ipv4(src: [u8; 4], dst: [u8; 4], protocol: u8, l4_len: u16) -> u64
 ///
 /// The length and the next header enter as their 32-bit words in network
 /// byte order.
+#[inline]
 fn pseudo_sum_ipv6(src: [u8; 16], dst: [u8; 16], next_header: u8, l4_len: u32) -> u64 {
     partial_sum(&src) + partial_sum(&dst) + u64::from(l4_len.to_be()) + u64::from(u32::from(next_header).to_be())
 }
 
-#[inline]
-fn l4_checksum(pseudo: u64, segment: &[u8]) -> u16 {
-    !u16::from_be(fold(pseudo + partial_sum(segment)))
-}
-
-/// Whether the pseudo header's and the segment's unfolded sums add up to an
-/// all-ones sum, which reads the same in either byte order.
-fn l4_is_valid(pseudo: u64, segment: u64) -> bool {
-    fold(pseudo + segment) == 0xffff
-}
-
-/// Full L4 checksum over IPv4 of a segment whose checksum field is zero.
+/// Streaming Internet checksum of the bytes written, taken in order as one
+/// run, after an optional IPv4 or IPv6 pseudo header.
 ///
-/// The pseudo-header length is the low 16 bits of the segment length: a
-/// segment longer than 65535 bytes cannot be an IPv4 one. A UDP checksum that
-/// computes to zero is sent as `0xffff`: zero in the UDP field means no
-/// checksum (RFC 768); the caller maps it.
-#[inline]
-pub fn l4_checksum_ipv4(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]) -> u16 {
-    l4_checksum(
-        pseudo_sum_ipv4(src.octets(), dst.octets(), protocol, segment.len() as u16),
-        segment,
-    )
+/// The run's words start at its even bytes, so a write that starts at an odd
+/// byte holds each byte in the other half of a word than its own sum reads it
+/// in: that sum is the byte swap of the write's share (RFC 1071, section 2).
+/// The writes that start at odd bytes are summed together, and their sum is
+/// folded before the one swap, which keeps its carries. The value holds no
+/// bytes, and its sums cannot overflow below 16 GiB of writes.
+#[derive(Clone, Debug, Default)]
+pub struct InternetChecksum {
+    /// Unfolded sum of the pseudo header and of the writes that start at even
+    /// bytes of the run.
+    even: u64,
+    /// Unfolded sum of the writes that start at odd bytes, as their own sums
+    /// read them.
+    odd: u64,
+    /// Whether the run written so far is odd in length.
+    odd_len: bool,
 }
 
-/// Full L4 checksum over IPv6 of a segment, as [`l4_checksum_ipv4`].
-///
-/// The protocol number is the upper-layer one, which follows any extension
-/// headers, not the next header field of the fixed header.
-#[inline]
-pub fn l4_checksum_ipv6(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, segment: &[u8]) -> u16 {
-    l4_checksum(
-        pseudo_sum_ipv6(src.octets(), dst.octets(), next_header, segment.len() as u32),
-        segment,
-    )
-}
+impl InternetChecksum {
+    /// Starts an empty run without a pseudo header.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { even: 0, odd: 0, odd_len: false }
+    }
 
-/// Verifies over IPv4 an L4 segment that includes its checksum field.
-///
-/// The pseudo-header length is taken as in [`l4_checksum_ipv4`].
-pub fn l4_is_valid_ipv4(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]) -> bool {
-    l4_is_valid(
-        pseudo_sum_ipv4(src.octets(), dst.octets(), protocol, segment.len() as u16),
-        partial_sum(segment),
-    )
-}
+    /// Starts a run with the IPv4 pseudo header of an upper-layer segment of
+    /// the length.
+    ///
+    /// The length is the upper-layer length the pseudo header carries,
+    /// normally the total of the writes that follow. A run whose writes add
+    /// up to another total is summed against the length as given. The length
+    /// contributes its low 16 bits: a segment longer than 65535 bytes cannot
+    /// be an IPv4 one.
+    #[inline]
+    pub fn new4(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, len: usize) -> Self {
+        Self {
+            even: pseudo_sum_ipv4(src.octets(), dst.octets(), protocol, len as u16),
+            ..Self::new()
+        }
+    }
 
-/// Verifies over IPv6 an L4 segment that includes its checksum field.
-///
-/// The protocol is the upper-layer one, as in [`l4_checksum_ipv6`].
-pub fn l4_is_valid_ipv6(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, segment: &[u8]) -> bool {
-    l4_is_valid(
-        pseudo_sum_ipv6(src.octets(), dst.octets(), next_header, segment.len() as u32),
-        partial_sum(segment),
-    )
-}
+    /// Starts a run with the IPv6 pseudo header of an upper-layer segment of
+    /// the length.
+    ///
+    /// The length is the upper-layer length the pseudo header carries,
+    /// normally the total of the writes that follow. A run whose writes add
+    /// up to another total is summed against the length as given. The length
+    /// contributes its low 32 bits. The protocol is the upper-layer one, which
+    /// follows any extension headers, not the next header field of the fixed
+    /// header.
+    #[inline]
+    pub fn new6(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, len: usize) -> Self {
+        Self {
+            even: pseudo_sum_ipv6(src.octets(), dst.octets(), protocol, len as u32),
+            ..Self::new()
+        }
+    }
 
-/// Verifies over IPv4 an L4 segment that includes its checksum field and lies
-/// in several slices, taken in order as one run: [`l4_is_valid_ipv4`] of their
-/// concatenation, without copying it.
-pub fn l4_is_valid_ipv4_slices<'a>(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    protocol: u8,
-    segment: impl IntoIterator<Item = &'a [u8]>,
-) -> bool {
-    let (sum, len) = run_sum(segment);
-    l4_is_valid(pseudo_sum_ipv4(src.octets(), dst.octets(), protocol, len as u16), sum)
-}
+    /// Appends the bytes to the run, whatever the parity of its length.
+    ///
+    /// Returns the accumulator itself, so that writes chain into one
+    /// expression.
+    #[inline]
+    pub fn write(&mut self, bytes: &[u8]) -> &mut Self {
+        let sum = partial_sum(bytes);
+        if self.odd_len {
+            self.odd += sum;
+        } else {
+            self.even += sum;
+        }
+        self.odd_len ^= !bytes.len().is_multiple_of(2);
+        self
+    }
 
-/// Verifies over IPv6 an L4 segment that lies in several slices, as
-/// [`l4_is_valid_ipv4_slices`] does over IPv4: [`l4_is_valid_ipv6`] of their
-/// concatenation.
-pub fn l4_is_valid_ipv6_slices<'a>(
-    src: Ipv6Addr,
-    dst: Ipv6Addr,
-    next_header: u8,
-    segment: impl IntoIterator<Item = &'a [u8]>,
-) -> bool {
-    let (sum, len) = run_sum(segment);
-    l4_is_valid(
-        pseudo_sum_ipv6(src.octets(), dst.octets(), next_header, len as u32),
-        sum,
-    )
+    /// The numeric checksum of a run written with its checksum field zero,
+    /// which the field stores in network byte order.
+    ///
+    /// A UDP checksum that computes to zero is sent as `0xffff`, as zero in
+    /// the UDP field means no checksum (RFC 768). The caller maps it.
+    #[inline]
+    pub fn finish(&self) -> u16 {
+        !u16::from_be(self.folded())
+    }
+
+    /// Whether a run written with its received checksum field verifies.
+    ///
+    /// It does when the run and the pseudo header sum to all-ones, which
+    /// reads the same in either byte order.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.folded() == 0xffff
+    }
+
+    /// The folded sum of the run as native-order words, the share of the
+    /// writes at odd bytes swapped into place.
+    #[inline]
+    fn folded(&self) -> u16 {
+        fold(self.even + u64::from(fold(self.odd).swap_bytes()))
+    }
 }
 
 #[cfg(test)]
@@ -409,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn test_l4_checksum_matches_explicit_pseudo_header() {
+    fn test_internet_checksum_matches_explicit_pseudo_header() {
         let segment = [0x12, 0x34, 0x00, 0x35, 0x00, 0x0b, 0x00, 0x00, 1, 2, 3];
         let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(192, 168, 1, 2));
         let mut bytes = [0u8; 12 + 11];
@@ -418,7 +423,10 @@ mod tests {
         bytes[9] = 17;
         bytes[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
         bytes[12..].copy_from_slice(&segment);
-        assert_eq!(!sum(&bytes), l4_checksum_ipv4(src, dst, 17, &segment));
+        let cksum = InternetChecksum::new4(src, dst, 17, segment.len())
+            .write(&segment)
+            .finish();
+        assert_eq!(!sum(&bytes), cksum);
 
         let (src, dst) = (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), Ipv6Addr::LOCALHOST);
         let mut bytes = [0u8; 40 + 11];
@@ -427,7 +435,10 @@ mod tests {
         bytes[32..36].copy_from_slice(&(segment.len() as u32).to_be_bytes());
         bytes[39] = 17;
         bytes[40..].copy_from_slice(&segment);
-        assert_eq!(!sum(&bytes), l4_checksum_ipv6(src, dst, 17, &segment));
+        let cksum = InternetChecksum::new6(src, dst, 17, segment.len())
+            .write(&segment)
+            .finish();
+        assert_eq!(!sum(&bytes), cksum);
     }
 
     #[test]
@@ -446,29 +457,97 @@ mod tests {
     }
 
     #[test]
-    fn test_l4_checksum_ipv4_known_tcp_segment() {
+    fn test_internet_checksum_new4_known_tcp_segment() {
         let (src, dst, segment, cksum) = known_tcp_ipv4();
-        assert_eq!(cksum, l4_checksum_ipv4(src, dst, 6, &segment));
+        assert_eq!(
+            cksum,
+            InternetChecksum::new4(src, dst, 6, segment.len())
+                .write(&segment)
+                .finish()
+        );
     }
 
     #[test]
-    fn test_l4_checksum_ipv6_known_udp_datagram() {
+    fn test_internet_checksum_new6_known_udp_datagram() {
         let (src, dst, segment, cksum) = known_udp_ipv6();
-        assert_eq!(cksum, l4_checksum_ipv6(src, dst, 17, &segment));
+        assert_eq!(
+            cksum,
+            InternetChecksum::new6(src, dst, 17, segment.len())
+                .write(&segment)
+                .finish()
+        );
     }
 
     #[test]
-    fn test_l4_is_valid_ipv4_known_tcp_segment() {
+    fn test_internet_checksum_new4_is_valid_known_tcp_segment() {
         let (src, dst, mut segment, cksum) = known_tcp_ipv4();
         segment[16..18].copy_from_slice(&cksum.to_be_bytes());
-        assert!(l4_is_valid_ipv4(src, dst, 6, &segment));
+        assert!(
+            InternetChecksum::new4(src, dst, 6, segment.len())
+                .write(&segment)
+                .is_valid()
+        );
+
+        segment[25] ^= 1;
+        assert!(
+            !InternetChecksum::new4(src, dst, 6, segment.len())
+                .write(&segment)
+                .is_valid()
+        );
     }
 
     #[test]
-    fn test_l4_is_valid_ipv6_known_udp_datagram() {
+    fn test_internet_checksum_new6_is_valid_known_udp_datagram() {
         let (src, dst, mut segment, cksum) = known_udp_ipv6();
         segment[6..8].copy_from_slice(&cksum.to_be_bytes());
-        assert!(l4_is_valid_ipv6(src, dst, 17, &segment));
+        assert!(
+            InternetChecksum::new6(src, dst, 17, segment.len())
+                .write(&segment)
+                .is_valid()
+        );
+
+        assert!(
+            !InternetChecksum::new6(Ipv6Addr::LOCALHOST, dst, 17, segment.len())
+                .write(&segment)
+                .is_valid()
+        );
+    }
+
+    /// verifies that RFC 1071's numerical example (section 3) written in two
+    /// parts, split at any byte and with an empty write between them, gives
+    /// the complement of its result.
+    #[test]
+    fn test_internet_checksum_rfc1071_example_split_at_every_byte() {
+        let bytes = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        for at in 0..=bytes.len() {
+            let (head, tail) = bytes.split_at(at);
+
+            let cksum = InternetChecksum::new().write(head).write(&[]).write(tail).finish();
+
+            assert_eq!(!0xddf2, cksum, "split at {at}");
+        }
+    }
+
+    /// verifies that a run of carry-heavy bytes as long as a full segment,
+    /// written in chunks of mostly odd widths, gives the checksum of one
+    /// write.
+    ///
+    /// The all-ones bytes make the sums of the chunks at odd offsets carry
+    /// past 16 bits.
+    #[test]
+    fn test_internet_checksum_odd_chunks_keep_carries() {
+        let mut run = [0xffu8; 1421];
+        run[0] = 0;
+        let whole = InternetChecksum::new().write(&run).finish();
+        for width in [1, 3, 7, 31, 127, 129, 535, 1420] {
+            let mut chunked = InternetChecksum::new();
+
+            for chunk in run.chunks(width) {
+                chunked.write(chunk);
+            }
+
+            assert_eq!(whole, chunked.finish(), "chunk width {width}");
+        }
     }
 
     proptest! {
@@ -487,8 +566,10 @@ mod tests {
             prop_assert_eq!(sum(&data), sum_slices(split(&data, &cuts)));
         }
 
+        /// verifies that a segment over either family, written in slices cut
+        /// anywhere, verifies as one write of it does.
         #[test]
-        fn test_l4_is_valid_slices_equals_contiguous(
+        fn test_internet_checksum_split_writes_verify_as_one_write(
             family in testing::family(),
             addrs in any::<([u8; 16], [u8; 16])>(),
             protocol in any::<u8>(),
@@ -497,15 +578,25 @@ mod tests {
             cuts in vec(any::<Index>(), 0..=8),
         ) {
             let ((src, dst), mut data) = (addrs, data);
+            let start = family.checksum(src, dst, protocol, data.len());
             if checksummed {
                 // UDP's checksum field; any word of the segment would do.
                 data[6..8].fill(0);
-                let cksum = family.l4_checksum(src, dst, protocol, &data);
+                let cksum = start.clone().write(&data).finish();
                 data[6..8].copy_from_slice(&cksum.to_be_bytes());
             }
-            let valid = family.l4_is_valid(src, dst, protocol, &data);
+            let mut one_write = start.clone();
+            one_write.write(&data);
+            let valid = one_write.is_valid();
+            let mut split_writes = start;
+
+            for part in split(&data, &cuts) {
+                split_writes.write(part);
+            }
+
             prop_assert!(valid || !checksummed);
-            prop_assert_eq!(valid, family.l4_is_valid_slices(src, dst, protocol, split(&data, &cuts)));
+            prop_assert_eq!(valid, split_writes.is_valid());
+            prop_assert_eq!(one_write.finish(), split_writes.finish());
         }
 
         #[test]
@@ -563,9 +654,10 @@ mod tests {
                 Family::V4 => 4,
                 Family::V6 => 16,
             };
-            let full = family.l4_checksum(src, dst, protocol, &segment);
+            let full = family.checksum(src, dst, protocol, segment.len()).write(&segment).finish();
             let updated = update_bytes(full, &src[..len], &new[..len]);
-            prop_assert!(testing::same_checksum(family.l4_checksum(new, dst, protocol, &segment), updated));
+            let recomputed = family.checksum(new, dst, protocol, segment.len()).write(&segment).finish();
+            prop_assert!(testing::same_checksum(recomputed, updated));
         }
 
         #[test]

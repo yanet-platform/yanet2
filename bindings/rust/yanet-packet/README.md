@@ -8,8 +8,10 @@ header handling of the C packet library and grows on demand.
 - Ethernet, 802.1Q VLAN tag, IPv4 (options aware), IPv6 fixed header, TCP,
   UDP, ICMPv4, ICMPv6.
 - RFC 1624 incremental checksum update with the exact semantics of the C
-  checksum helpers, plus full one's-complement and L4 checksums over the IPv4
-  and IPv6 pseudo headers.
+  checksum helpers, plus full one's-complement sums. The streaming
+  `InternetChecksum` sums bytes written in any number of parts, split at odd
+  offsets too, after an optional IPv4 or IPv6 pseudo header. It returns the
+  L4 checksum to store or verifies a received one.
 - Typed in-place views over `&[u8]` / `&mut [u8]`. A view is built at the
   offset where a header starts and refuses short or malformed input by
   returning a `ParseError` that says why. Two checks differ from the C
