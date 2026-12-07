@@ -3,6 +3,14 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## ACL ICMP type checks
+
+The dataplane reads the ICMP type of a packet only when the ICMP protocol
+is the one of its IP version: a packet carrying ICMPv6 over IPv4 or
+ICMPv4 over IPv6 takes no rule of an ICMP type. Replace type-specific DENY
+rules for these pairings with protocol-wide DENY rules to keep blocking
+that traffic.
+
 ## File identities and permissions can refresh without a restart
 
 File policies accept independent, opt-in polling intervals:
