@@ -35,11 +35,12 @@ pub struct V2Cmd {
 
 /// Top level of the v2 command surface.
 ///
-/// The published surface is grouped by object, not by operation: `vs`,
-/// `service` and `module-config` each carry `create`, `update`, `delete`,
-/// `list`, `get` and `status`, and the real-server operations live under `vs`
-/// because they change one virtual service. A flat alias is not offered, so a
-/// script cannot silently keep working with an operation that moved.
+/// The published surface is grouped by object, not by operation: `vs` and
+/// `module-config` each carry `create`, `update`, `delete`, `list`, `get` and
+/// `status`, `service` carries the same without `update`, and the real-server
+/// operations live under `vs` because they change one virtual service. A flat
+/// alias is not offered, so a script cannot silently keep working with an
+/// operation that moved.
 #[derive(Debug, Clone, Parser)]
 pub enum Surface {
     /// Ask for a permit before creating a name that does not exist yet.
@@ -85,8 +86,6 @@ pub enum VsSurface {
 pub enum ServiceSurface {
     /// Create a service under a permit.
     Create(CreateServiceCmd),
-    /// Replace the policy binding of a service.
-    Update(UpdateServiceCmd),
     /// Delete a service.
     Delete(TokenNameCmd),
     /// Page through the service names.
@@ -138,7 +137,6 @@ enum Operation {
     UpdateRealServerState(StateCmd),
     UpdateRealServerWeight(WeightCmd),
     CreateService(CreateServiceCmd),
-    UpdateService(UpdateServiceCmd),
     DeleteService(TokenNameCmd),
     ListServices(ListCmd),
     GetService(ReadCmd),
@@ -173,7 +171,6 @@ impl Surface {
             },
             Self::Service(cmd) => match cmd {
                 ServiceSurface::Create(cmd) => Operation::CreateService(cmd),
-                ServiceSurface::Update(cmd) => Operation::UpdateService(cmd),
                 ServiceSurface::Delete(cmd) => Operation::DeleteService(cmd),
                 ServiceSurface::List(cmd) => Operation::ListServices(cmd),
                 ServiceSurface::Get(cmd) => Operation::GetService(cmd),
@@ -212,7 +209,6 @@ impl ServiceSurface {
     fn action(&self) -> &'static str {
         match self {
             Self::Create(..) => "create-service",
-            Self::Update(..) => "update-service",
             Self::Delete(..) => "delete-service",
             Self::List(..) => "list-services",
             Self::Get(..) => "get-service",
@@ -445,25 +441,9 @@ pub struct CreateServiceCmd {
     /// Service name.
     #[arg(long, short = 'n')]
     pub name: String,
-    /// YAML document with the policy binding.
-    #[arg(long, value_name = "PATH")]
-    pub file: std::path::PathBuf,
     /// Permit issued by `prepare-create`, base64 encoded.
     #[arg(long)]
     pub permit: String,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub struct UpdateServiceCmd {
-    /// Service name.
-    #[arg(long, short = 'n')]
-    pub name: String,
-    /// YAML document with the policy binding.
-    #[arg(long, value_name = "PATH")]
-    pub file: std::path::PathBuf,
-    /// Accepted token of the version being replaced, base64 encoded.
-    #[arg(long)]
-    pub expected_token: String,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -598,29 +578,6 @@ pub struct ModuleConfigDocument {
     pub bindings: Vec<ObjectRefDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
-}
-
-/// Policy binding of a service.
-///
-/// Exactly one policy branch is written: `deny_all: true` for the explicit
-/// empty policy, or a nonempty `rules` list in the native ACL grammar of the
-/// contract's section 14. Both are refused together, and neither one is
-/// inferred from the other.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-pub struct ServiceDocument {
-    // The identity fields are required strings: an unquoted null must reject
-    // rather than become base64 of the text `null`, which is a valid but
-    // different identity.
-    #[serde(deserialize_with = "crate::deserialize_required_string")]
-    pub source: String,
-    #[serde(deserialize_with = "crate::deserialize_required_string")]
-    pub key: String,
-    #[serde(deserialize_with = "crate::deserialize_required_string")]
-    pub revision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deny_all: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rules: Option<Vec<crate::aclpb_v1::Rule>>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -865,177 +822,6 @@ impl ModuleConfigDocument {
     }
 }
 
-impl ServiceDocument {
-    /// Builds the policy binding of the service.
-    pub fn into_message(self) -> Result<pb::PolicyBinding, String> {
-        let policy = match (self.deny_all, self.rules) {
-            (Some(true), None) => pb::policy_binding::Policy::DenyAll(()),
-            (None, Some(rules)) => {
-                validate_rules(&rules)?;
-                pb::policy_binding::Policy::Rules(pb::NativeRules { rules })
-            }
-            (Some(true), Some(_)) => {
-                return Err("a service policy selects one branch: deny_all or rules, not both".to_owned());
-            }
-            (Some(false), _) => {
-                return Err("deny_all is the explicit empty policy; false is not a policy choice".to_owned());
-            }
-            (None, None) => {
-                return Err("a service policy needs deny_all: true or a nonempty rules list".to_owned());
-            }
-        };
-        Ok(pb::PolicyBinding {
-            source: decode_bytes("source", &self.source)?,
-            key: decode_bytes("key", &self.key)?,
-            revision: decode_bytes("revision", &self.revision)?,
-            policy: Some(policy),
-        })
-    }
-}
-
-/// Reports whether a textual adapter renders a value its own parser accepts.
-fn renders_back<T: core::fmt::Display + core::str::FromStr>(value: &T) -> bool {
-    value.to_string().parse::<T>().is_ok()
-}
-
-/// Reports whether a 32-bit mask is a contiguous prefix.
-fn is_prefix_mask32(mask: u32) -> bool {
-    let host = !mask;
-    host & host.wrapping_add(1) == 0
-}
-
-/// Reports whether a 64-bit mask half is a contiguous prefix.
-fn is_prefix_mask64(mask: u64) -> bool {
-    let host = !mask;
-    host & host.wrapping_add(1) == 0
-}
-
-/// Checks the native rule sequence against the accepted Service policy subset.
-///
-/// The gateway owns acceptance; this check exists so the CLI cannot write a
-/// document it would later refuse to read back, and so a rejected document
-/// fails before the RPC instead of after a partial edit. Section 14 rows:
-/// only PASS, DENY and COUNT are accepted, `counter` is required and unique in
-/// the binding, device and VLAN intent is not part of a service policy, a
-/// network family is either paired or absent, and the all-empty rule is the
-/// unconditional catch-all only.
-fn validate_rules(rules: &[crate::aclpb_v1::Rule]) -> Result<(), String> {
-    if rules.is_empty() {
-        return Err("rules must not be empty; use deny_all: true for the empty policy".to_owned());
-    }
-    let mut counters: Vec<&str> = Vec::with_capacity(rules.len());
-    for (idx, rule) in rules.iter().enumerate() {
-        if rule.actions.len() > 8 {
-            return Err(format!("rules[{idx}]: at most 8 actions"));
-        }
-        for action in &rule.actions {
-            if !(0..=2).contains(&action.kind) {
-                let other = action.kind;
-                return Err(format!(
-                    "rules[{idx}]: action kind {other} is not part of a service policy (PASS, DENY, COUNT)"
-                ));
-            }
-        }
-        if rule.counter.is_empty() || rule.counter.len() > 127 || rule.counter.contains('\0') {
-            return Err(format!("rules[{idx}]: counter must be 1..127 bytes without NUL"));
-        }
-        if counters.contains(&rule.counter.as_str()) {
-            return Err(format!(
-                "rules[{idx}]: counter {:?} repeats an earlier rule",
-                rule.counter
-            ));
-        }
-        counters.push(&rule.counter);
-        if !rule.devices.is_empty() {
-            return Err(format!("rules[{idx}]: devices is not part of a service policy"));
-        }
-        if !rule.vlan_ranges.is_empty() {
-            return Err(format!("rules[{idx}]: vlan_ranges is not part of a service policy"));
-        }
-        if let Some(fragment) = &rule.fragment
-            && !(0..=2).contains(&fragment.kind)
-        {
-            return Err(format!(
-                "rules[{idx}]: fragment kind {} is not Any, None or Frag",
-                fragment.kind
-            ));
-        }
-        for (range_idx, range) in rule.proto_ranges.iter().enumerate() {
-            if range.from > range.to || range.to > 65535 {
-                return Err(format!(
-                    "rules[{idx}]: proto_ranges[{range_idx}] is not an ordered 0..65535 interval"
-                ));
-            }
-        }
-        for (name, ranges) in [
-            ("src_port_ranges", &rule.src_port_ranges),
-            ("dst_port_ranges", &rule.dst_port_ranges),
-        ] {
-            for (range_idx, range) in ranges.iter().enumerate() {
-                if range.from > range.to || range.to > 65535 {
-                    return Err(format!(
-                        "rules[{idx}]: {name}[{range_idx}] is not an ordered 0..65535 interval"
-                    ));
-                }
-            }
-        }
-        // A network the shared adapter cannot render — a missing address or
-        // mask renders as the literal `invalid` — would come out as a document
-        // this CLI refuses to read back, so it is refused here instead. The
-        // adapter's own round trip is the test: it renders and re-parses.
-        for network in rule.sources4.iter().chain(rule.destinations4.iter()) {
-            if !renders_back(network) {
-                return Err(format!(
-                    "rules[{idx}]: an IPv4 network cannot be rendered and read back"
-                ));
-            }
-            // The shared adapter accepts any mask bit pattern; a service
-            // policy accepts a contiguous IPv4 prefix only.
-            if !network.mask.as_ref().is_some_and(|mask| is_prefix_mask32(mask.addr)) {
-                return Err(format!("rules[{idx}]: an IPv4 mask is not a contiguous prefix"));
-            }
-        }
-        for network in rule.sources6.iter().chain(rule.destinations6.iter()) {
-            if !renders_back(network) {
-                return Err(format!(
-                    "rules[{idx}]: an IPv6 network cannot be rendered and read back"
-                ));
-            }
-            // IPv6 allows an independent prefix in each 64-bit half, not an
-            // arbitrary holey mask.
-            let bi_contiguous = network
-                .mask
-                .as_ref()
-                .is_some_and(|mask| is_prefix_mask64(mask.hi) && is_prefix_mask64(mask.lo));
-            if !bi_contiguous {
-                return Err(format!("rules[{idx}]: an IPv6 mask is not a bi-contiguous prefix"));
-            }
-        }
-        if rule.sources4.is_empty() != rule.destinations4.is_empty() {
-            return Err(format!(
-                "rules[{idx}]: sources4 and destinations4 are either both empty or both stated"
-            ));
-        }
-        if rule.sources6.is_empty() != rule.destinations6.is_empty() {
-            return Err(format!(
-                "rules[{idx}]: sources6 and destinations6 are either both empty or both stated"
-            ));
-        }
-        let any_network = !rule.sources4.is_empty() || !rule.sources6.is_empty();
-        if !any_network
-            && (!rule.proto_ranges.is_empty()
-                || !rule.src_port_ranges.is_empty()
-                || !rule.dst_port_ranges.is_empty()
-                || rule.fragment.as_ref().is_some_and(|fragment| fragment.kind != 0))
-        {
-            return Err(format!(
-                "rules[{idx}]: a rule without networks cannot carry protocol, port or fragment restrictions"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The version 1 payload of a virtual service snapshot.
 ///
 /// F30 keeps the writable replacement descriptor and the read-only
@@ -1083,8 +869,6 @@ pub struct ModuleConfigExport {
 pub struct ServiceExport {
     #[prost(string, tag = "1")]
     pub name: String,
-    #[prost(message, optional, tag = "2")]
-    pub policy: Option<pb::PolicyBinding>,
 }
 
 /// One accepted export assembled from its pages.
@@ -1302,7 +1086,6 @@ struct ModuleConfigDescriptor<'a> {
 struct ServiceDescriptor<'a> {
     name: &'a str,
     accepted: &'a AcceptedIdentity,
-    document: &'a ServiceDocument,
 }
 
 /// Renders a host address as text, as the contract requires for YAML and
@@ -1552,31 +1335,6 @@ impl ModuleConfigDocument {
     }
 }
 
-impl ServiceDocument {
-    /// Rebuilds the policy binding from an accepted export.
-    ///
-    /// A rule the accepted subset does not cover is an error, not something to
-    /// rewrite: rendering it in a narrower grammar would silently change the
-    /// policy the export carries.
-    pub fn from_message(policy: pb::PolicyBinding) -> Result<Self, String> {
-        let (deny_all, rules) = match policy.policy {
-            Some(pb::policy_binding::Policy::DenyAll(())) => (Some(true), None),
-            Some(pb::policy_binding::Policy::Rules(native)) => {
-                validate_rules(&native.rules)?;
-                (None, Some(native.rules))
-            }
-            None => return Err("the accepted service has no policy".to_owned()),
-        };
-        Ok(Self {
-            source: encode_bytes(&policy.source),
-            key: encode_bytes(&policy.key),
-            revision: encode_bytes(&policy.revision),
-            deny_all,
-            rules,
-        })
-    }
-}
-
 /// Checks one returned identity of an accepted export.
 ///
 /// F28 gives a returned identity 1..256 bytes; an empty or over-long value is a
@@ -1640,13 +1398,12 @@ fn render_module_config(name: &str, accepted: &AcceptedIdentity, yaml: &str) {
     print!("{yaml}");
 }
 
-fn render_service(name: &str, accepted: &AcceptedIdentity, yaml: &str) {
+fn render_service(name: &str, accepted: &AcceptedIdentity) {
     println!("# {}", comment_text(name));
     println!(
         "# accepted incarnation={} token={}",
         accepted.incarnation, accepted.token
     );
-    print!("{yaml}");
 }
 
 pub(crate) fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, String> {
@@ -2087,10 +1844,8 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             accepted(action, response.accepted);
         }
         Operation::CreateService(cmd) => {
-            let document = read_document::<ServiceDocument>(&cmd.file).map_err(|err| service.invalid(action, err))?;
             let request = pb::CreateServiceRequest {
                 name: cmd.name.clone(),
-                policy: Some(document.into_message().map_err(|err| service.invalid(action, err))?),
                 permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
             };
             log::trace!("create service request: {request:?}");
@@ -2098,24 +1853,6 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                 .service
                 .client()
                 .create_service(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted);
-        }
-        Operation::UpdateService(cmd) => {
-            let document = read_document::<ServiceDocument>(&cmd.file).map_err(|err| service.invalid(action, err))?;
-            let request = pb::UpdateServiceRequest {
-                name: cmd.name.clone(),
-                policy: Some(document.into_message().map_err(|err| service.invalid(action, err))?),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
-            };
-            log::trace!("update service request: {request:?}");
-            let response = service
-                .service
-                .client()
-                .update_service(request)
                 .await
                 .map_err(service.service.status(action))?
                 .into_inner();
@@ -2176,21 +1913,11 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             if export.name != cmd.name {
                 return Err(service.invalid(action, format!("the export names {}, not {}", export.name, cmd.name)));
             }
-            let policy = export
-                .policy
-                .ok_or_else(|| service.invalid(action, "the export carries no policy".to_owned()))?;
-            let document = ServiceDocument::from_message(policy).map_err(|err| service.invalid(action, err))?;
             let accepted = accepted_identity(&chain).map_err(|err| service.invalid(action, err))?;
-            let yaml = serde_yaml::to_string(&document)
-                .map_err(|err| service.invalid(action, format!("cannot render the descriptor: {err}")))?;
 
             output::data(
-                || ServiceDescriptor {
-                    name: &cmd.name,
-                    accepted: &accepted,
-                    document: &document,
-                },
-                || render_service(&cmd.name, &accepted, &yaml),
+                || ServiceDescriptor { name: &cmd.name, accepted: &accepted },
+                || render_service(&cmd.name, &accepted),
             );
         }
         Operation::GetServiceStatus(cmd) => {
@@ -2582,19 +2309,6 @@ pub(crate) fn runtime_text(state: Option<&pb::VsRuntime>, retained: bool) -> Str
     format!("readiness={readiness} front_slots={front} back_slots={back}")
 }
 
-/// Renders one observed policy publication.
-///
-/// The field has no presence on the wire, so an empty value reports that no
-/// observation was made. It is never replaced with the accepted token: the two
-/// answer different questions.
-pub(crate) fn publication_text(publication: &[u8]) -> String {
-    if publication.is_empty() {
-        "-".to_owned()
-    } else {
-        encode_bytes(publication)
-    }
-}
-
 /// Renders the cleanup observation of a status page.
 ///
 /// The cleanup group is an observation like the readiness groups: its
@@ -2858,13 +2572,11 @@ pub(crate) fn virtual_service_status(
         .ok_or("the virtual service status page carries no parent")?;
     name_identity(&parent.name, "virtual service status page parent")?;
     page_identity("parent incarnation", &parent.incarnation, "virtual service status")?;
-    // O16 requires the page to distinguish the three contexts it reports: the
-    // VS incarnation and the parent incarnation are taken from the page that
+    // O16 requires the page to distinguish the contexts it reports: the VS
+    // incarnation and the parent incarnation are taken from the page that
     // passed the checks above, never from the request or a later lookup, so a
     // retained page still names the deleted incarnation and its historical
-    // parent. The observed policy publication is a page-level observation and
-    // has no presence on the wire, so an empty value is reported as absent
-    // rather than replaced with another identity from the same line.
+    // parent.
     //
     // O16: each returned real group carries its full key and incarnation. The
     // list may be empty, but a group that is present must be whole.
@@ -2896,13 +2608,11 @@ pub(crate) fn virtual_service_status(
     output::success(
         action,
         format_args!(
-            "accepted_token={} vs_incarnation={} parent={} parent_incarnation={} \
-             observed_policy_publication={} reals={} {} {} complete={}",
+            "accepted_token={} vs_incarnation={} parent={} parent_incarnation={} reals={} {} {} complete={}",
             encode_bytes(&page.accepted_token),
             encode_bytes(&object.incarnation),
             parent.name,
             encode_bytes(&parent.incarnation),
-            publication_text(&page.observed_policy_publication),
             page.reals.len(),
             runtime_text(page.vs_state.as_ref(), retained),
             cleanup_text(page.vs_state.as_ref()),

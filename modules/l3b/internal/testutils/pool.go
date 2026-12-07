@@ -3,7 +3,6 @@ package testutils
 /*
 #cgo CFLAGS: -I../../../../
 #include "objects/l3b/api/l3b_pool.h"
-#include "modules/l3b/internal/authority/policy_reader.h"
 
 struct l3b_pool_fixture {
 	struct l3b_layout_header layout;
@@ -16,7 +15,7 @@ struct l3b_pool_fixture {
 	union {uint64_t identity; uint64_t words[32];} payloads[3];
 };
 
-static uint32_t l3b_test_pool_retirement(bool policy) {
+static uint32_t l3b_test_pool_retirement(void) {
 	struct l3b_pool_fixture fixture = {0};
 	const uint64_t roster = offsetof(struct l3b_pool_fixture, guards);
 	const uint64_t pools = offsetof(struct l3b_pool_fixture, payloads);
@@ -32,7 +31,7 @@ static uint32_t l3b_test_pool_retirement(bool policy) {
 		return 1;
 	}
 	const size_t payload_bytes = sizeof(fixture.payloads[0]);
-	const size_t count = policy ? 3 : 2;
+	const size_t count = 2;
 	const size_t first_block = 3 - count;
 	struct l3b_pool_block *blocks = &fixture.blocks[first_block];
 	const uint64_t table = offsetof(struct l3b_pool_fixture, blocks) + first_block * sizeof(*blocks);
@@ -95,32 +94,6 @@ static uint32_t l3b_test_pool_retirement(bool policy) {
 		return 7;
 	}
 	fixture.claims[0].operation = 1;
-	if (policy) {
-		struct prepared_vs_descriptor *vs=(void*)l3b_pool_claim_block(pool,0,locators[0],original);
-		struct policy_record *p=(void*)l3b_pool_claim_block(pool,1,locators[1],alternate);
-		if (!vs || !p) return 20;
-		vs->base.header.operation=1; vs->base.kind=L3B_CATALOGUE_VIRTUAL_SERVICE;
-		vs->base.tag=L3B_HANDLE_DESCRIPTOR_TAG; vs->candidate_token=original.identity; vs->policy=alternate;
-		const uint8_t empty[]={0,1,'s',0,1,'k',0,1,'r',1,0};
-		p->tag=0x50544c31; p->bytes=sizeof(empty); memcpy(p->data,empty,sizeof(empty));
-		if (!l3b_root_publish(&fixture.root,0,original.location) || l3b_root_acquire_once(&fixture.root,guard)!=L3B_ROOT_ACQUIRED) return 21;
-		struct l3b_root_guard *scratch=&fixture.guards[0];
-		struct l3b_allocation_ref stale={alternate.location,original.identity};
-		struct l3b_policy_read read=l3b_policy_acquire(pool,guard,original,stale,scratch);
-		if (read.state!=L3B_POLICY_UNKNOWN || read.record || read.pin || scratch->location) return 22;
-		read=l3b_policy_acquire(pool,guard,original,alternate,scratch);
-		if (read.state!=L3B_POLICY_PRESENT || read.record!=p || read.pin!=scratch) return 23;
-		fixture.claims[2].allocation.location=geometry[2].offset;
-		struct prepared_vs_descriptor *next=(void*)l3b_pool_claim_block(pool,2,locators[2],fixture.claims[2].allocation);
-		if (!next) return 24;
-		next->base.header.operation=3;next->base.kind=vs->base.kind;next->base.tag=vs->base.tag;next->candidate_token=fixture.claims[2].allocation.identity;
-		if (!l3b_root_publish(&fixture.root,original.location,geometry[2].offset)) return 24;
-		struct l3b_pool_fixture before=fixture;
-		if (l3b_pool_release_retired(pool,1,locators[1],alternate) || memcmp(&before,&fixture,sizeof(before)) || memcmp(read.record->data,empty,sizeof(empty))) return 25;
-		l3b_policy_release(&read); l3b_root_guard_release(guard);
-		if (read.record || read.pin || scratch->location || !l3b_pool_release_retired(pool,1,locators[1],alternate) || blocks[1].claim || l3b_pool_release_retired(pool,1,locators[1],alternate)) return 26;
-		return 0;
-	}
 	if (l3b_pool_claim_block(pool, 2, locators[0], original) != NULL ||
 	    l3b_pool_claim_block(pool, 0, locators[0], original) != (void *)&fixture.payloads[0] ||
 	    l3b_pool_claim_block(pool, 1, locators[1], alternate) != (void *)&fixture.payloads[1] ||
@@ -173,7 +146,5 @@ import "C"
 
 // PoolRetirementFailure returns the failed retirement checkpoint, or zero.
 func PoolRetirementFailure() uint32 {
-	return uint32(C.l3b_test_pool_retirement(false))
+	return uint32(C.l3b_test_pool_retirement())
 }
-
-func PolicyRetirementFailure() uint32 { return uint32(C.l3b_test_pool_retirement(true)) }

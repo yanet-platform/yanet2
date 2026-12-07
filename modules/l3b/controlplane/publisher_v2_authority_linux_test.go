@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
@@ -326,21 +325,17 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 			return raw
 		}
 
-		// One Service with the one-byte policy tuple and an explicit deny_all.
+		// One Service.
 		servicePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
 			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
 		})
 		require.NoError(t, err)
 		_, err = live.CreateService(&l3bpb.CreateServiceRequest{
-			Name: "s",
-			Policy: &l3bpb.PolicyBinding{
-				Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"),
-				Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
-			},
+			Name:   "s",
 			Permit: servicePermit,
 		})
 		require.NoError(t, err)
-		service, err := live.ReadAcceptedServicePolicy(t.Context(), "s")
+		service, err := live.ReadAcceptedService(t.Context(), "s")
 		require.NoError(t, err)
 		require.NotZero(t, service.Incarnation)
 

@@ -37,8 +37,6 @@ struct l3b_accepted_service_v1 {
 	uint64_t checksum;
 	uint64_t incarnation;
 	struct l3b_accepted_name name;
-	struct l3b_allocation_ref compiled_policy;
-	struct l3b_allocation_ref policy_counters;
 	uint32_t export_offset;
 	uint32_t export_bytes;
 };
@@ -106,7 +104,7 @@ struct l3b_accepted_module_link_v1 {
 		offsetof(struct type, member) == (value), #type " " #member    \
 	)
 
-_Static_assert(sizeof(struct l3b_accepted_service_v1) == 184, "service size");
+_Static_assert(sizeof(struct l3b_accepted_service_v1) == 152, "service size");
 _Static_assert(
 	_Alignof(struct l3b_accepted_service_v1) ==
 		L3B_ACCEPTED_RECORD_ALIGNMENT,
@@ -117,10 +115,8 @@ L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, predecessor, 32);
 L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, checksum, 48);
 L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, incarnation, 56);
 L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, name, 64);
-L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, compiled_policy, 144);
-L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, policy_counters, 160);
-L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, export_offset, 176);
-L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, export_bytes, 180);
+L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, export_offset, 144);
+L3B_ACCEPTED_OFFSET_ASSERT(l3b_accepted_service_v1, export_bytes, 148);
 
 _Static_assert(
 	sizeof(struct l3b_accepted_virtual_service_v1) == 296,
@@ -422,10 +418,6 @@ l3b_accepted_service_valid(
 	    service->incarnation == 0 ||
 	    !l3b_accepted_name_valid(&service->name) ||
 	    !l3b_accepted_ref_whole(service->predecessor) ||
-	    !l3b_accepted_ref_whole(service->compiled_policy) ||
-	    !l3b_accepted_ref_whole(service->policy_counters) ||
-	    (l3b_accepted_ref_present(service->compiled_policy) !=
-	     l3b_accepted_ref_present(service->policy_counters)) ||
 	    service->export_offset != sizeof(*service) ||
 	    service->export_bytes == 0 ||
 	    !l3b_accepted_u32_add(

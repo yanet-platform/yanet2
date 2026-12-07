@@ -83,13 +83,13 @@ _Static_assert(
 /* The guard extent of a v2 launch, Design 3.1: a fixed control area plus one
  * per-worker area. The launch names the composition, so the extent is checked
  * exactly instead of only being nonzero. */
-#define L3B_POLICY_CONTROL_GUARDS 4u
-#define L3B_POLICY_GUARDS_PER_WORKER 6u
+#define L3B_PUBLISHER_V2_CONTROL_GUARDS 4u
+#define L3B_PUBLISHER_V2_GUARDS_PER_WORKER 6u
 
 static inline uint32_t
 l3b_publisher_v2_guards(uint32_t workers) {
-	return L3B_POLICY_CONTROL_GUARDS +
-	       L3B_POLICY_GUARDS_PER_WORKER * workers;
+	return L3B_PUBLISHER_V2_CONTROL_GUARDS +
+	       L3B_PUBLISHER_V2_GUARDS_PER_WORKER * workers;
 }
 
 /* Bytes the roster needs for the given composition. */

@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/stretchr/testify/require"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 	"net"
 	"net/netip"
 	"os"
@@ -22,94 +20,85 @@ import (
 
 // Faults are applied only to this test-owned, quiescent memfd. QEMU exercises
 // the real producer; here each damaged field must independently block reuse.
-const (
-	nativeRuleCounterExtent = 296
-	nativeRuleCounterOffset = 248
-	nativeSuccessorExtent   = 160
-	denyAllCounterExtent    = 104
-)
+const nativeSuccessorExtent = 120
 
 func Test_DualFrontRejectsStaleRoster(t *testing.T) {
 	for _, extent := range []uint64{2048, 1856, 2056} {
-		t.Run(fmt.Sprint(extent), func(t *testing.T) { testPrivateStripeCapacity(t, extent, denyAllCounterExtent) })
+		t.Run(fmt.Sprint(extent), func(t *testing.T) { testPrivateStripeCapacity(t, extent) })
 	}
 }
 
 func Test_SuccessorDescriptorReserved(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent)
 }
 func Test_ShortSuccessorDescriptor(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent-8)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent-8)
 }
 
 func Test_PrivateTupleReservation(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128)
 }
 func Test_TupleLeaveCloseOrder(t *testing.T) {
 	for idx, name := range []string{"before", "between", "after", "read-only"} {
 		t.Run(name, func(t *testing.T) {
-			testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, uint64(idx))
+			testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, uint64(idx))
 		})
 	}
 }
 func Test_PrivateTupleShortEntry(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 64)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 64)
 }
 func Test_SealedPairManifest(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, 256)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, 256)
 }
 
 func Test_ManifestReadyCuts(t *testing.T) {
 	for idx, name := range []string{"before", "after"} {
 		t.Run(name, func(t *testing.T) {
-			testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, 256, uint64(idx))
+			testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, 256, uint64(idx))
 		})
 	}
 }
 
 func Test_FirstPairCreatePermits(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, 8<<20, 1, 1)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, 8<<20, 1, 1)
 }
 
 func Test_ConfigBindingBlocksRemoval(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, linkedConfigExtent, 1, 1, 1)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, linkedConfigExtent, 1, 1, 1)
 }
 
 func Test_StaleHealthActivation(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, realExtent, 1, 1, 1)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, realExtent, 1, 1, 1)
 }
 
 func Test_HealthExtentWithoutRealInventory(t *testing.T) {
-	testPrivateStripeCapacity(t, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, healthExtent, 1, 1, 1)
+	testPrivateStripeCapacity(t, 2048, nativeSuccessorExtent, 128, 2, healthExtent, 1, 1, 1)
 }
 
-func testPrivateStripeCapacity(t *testing.T, extent, counterExtent uint64, memberExtent ...uint64) {
-	testPrivateStripeOrder(t, "", extent, counterExtent, memberExtent...)
+func testPrivateStripeCapacity(t *testing.T, extent uint64, memberExtent ...uint64) {
+	testPrivateStripeOrder(t, "", extent, memberExtent...)
 }
 
 func Test_FirstPairReservationOrder(t *testing.T) {
 	for _, order := range []string{"seal-first", "worker-guards", "never-published", "never-published-fenced"} {
 		t.Run(order, func(t *testing.T) {
-			testPrivateStripeOrder(t, order, 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, 256)
+			testPrivateStripeOrder(t, order, 2048, nativeSuccessorExtent, 128, 2, 256)
 		})
 	}
 }
 
-func testPrivateStripeOrder(t *testing.T, order string, extent, counterExtent uint64, memberExtent ...uint64) {
-	testStripeWithHealth(t, nil, order, extent, counterExtent, memberExtent...)
+func testPrivateStripeOrder(t *testing.T, order string, extent uint64, memberExtent ...uint64) {
+	testStripeWithHealth(t, nil, order, extent, memberExtent...)
 }
 
 type healthFixture func(*os.File, []uint64, uint64, *pb.OpenHealthStreamRequest, ProbeTarget)
 
 func WithAcceptedHealthForTest(t *testing.T, run healthFixture) {
-	testStripeWithHealth(t, run, "", 2048, nativeRuleCounterExtent, nativeSuccessorExtent, 128, 2, realExtent, 1, 1, 1)
+	testStripeWithHealth(t, run, "", 2048, nativeSuccessorExtent, 128, 2, realExtent, 1, 1, 1)
 }
 
-func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent, counterExtent uint64, memberExtent ...uint64) {
-	policyExtent := uint64(256)
-	if counterExtent == nativeRuleCounterExtent {
-		policyExtent = 1 << 20
-	}
+func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent uint64, memberExtent ...uint64) {
 	successorExtent, tupleExtent, domainExtent := uint64(nativeSuccessorExtent), uint64(128), uint64(256)
 	if len(memberExtent) > 0 {
 		successorExtent = memberExtent[0]
@@ -120,7 +109,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 	if len(memberExtent) >= 4 {
 		domainExtent = memberExtent[3]
 	}
-	blocks := []uint64{128, policyExtent, 304, 304, 80, nativeSuccessorExtent, extent, 512, 304, successorExtent, counterExtent, tupleExtent, domainExtent, 256}
+	blocks := []uint64{128, 256, 304, 304, 80, nativeSuccessorExtent, extent, 512, 304, successorExtent, 128, tupleExtent, domainExtent, 256}
 	guardCount := uint32(4)
 	if order == "worker-guards" {
 		guardCount = 12
@@ -177,15 +166,10 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 	write(offset+16, 2)
 	root, err := p.PublishInitialCatalogue(0, 1, 2)
 	require.NoError(t, err)
-	binding := &pb.PolicyBinding{Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"), Policy: &pb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}}}
-	if counterExtent == nativeRuleCounterExtent {
-		count := &aclpb.Action{Kind: aclpb.ActionKind_ACTION_KIND_COUNT}
-		binding.Policy = &pb.PolicyBinding_Rules{Rules: &pb.NativeRules{Rules: []*aclpb.Rule{{Counter: "hits", Actions: []*aclpb.Action{count, count, {}, count}}}}}
-	}
-	r, err := p.ReservePolicy(0, 1, 2, binding)
+	r, err := p.ReservePair(0, 1, 2)
 	require.NoError(t, err)
 	f, err := p.PrepareInitialFront(0, 1, 2, r, root, "s", "v", 16, 32)
-	if extent == 1856 || counterExtent == 88 || len(memberExtent) > 0 && memberExtent[0] < nativeSuccessorExtent {
+	if extent == 1856 || len(memberExtent) > 0 && memberExtent[0] < nativeSuccessorExtent {
 		require.Error(t, err)
 		seen, err := p.ReadCatalogue(0, 1, 2, &root)
 		require.NoError(t, err)
@@ -206,16 +190,16 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				offset := int64(profile.native.layout.roster.offset) + int64(idx*8)
 				write(offset, root.Location)
 				before := image()
-				_, err := p.ReserveTuple(0, 1, 2, f, binding)
+				_, err := p.ReserveTuple(0, 1, 2, f)
 				require.Error(t, err)
 				require.Equal(t, before, image())
 				write(offset, 0)
 			}
 		}
-		entry, e := p.ReserveTuple(0, 1, 2, f, binding)
+		entry, e := p.ReserveTuple(0, 1, 2, f)
 		require.NoError(t, e)
 		if order == "never-published" || order == "never-published-fenced" {
-			require.NoError(t, p.StageFirstPair(0, 1, 2, f, binding, entry, false))
+			require.NoError(t, p.StageFirstPair(0, 1, 2, f, entry, false))
 			adopted, err := p.RecordTupleCPDrop(1, 2, entry)
 			require.NoError(t, err)
 			require.False(t, adopted)
@@ -235,8 +219,8 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 			require.True(t, o.SettlePublisherPair(1, fenced))
 			return
 		}
-		require.NoError(t, p.CheckTuple(0, 1, 2, f, binding, entry))
-		require.NoError(t, p.StageFirstPair(0, 1, 2, f, binding, entry, true))
+		require.NoError(t, p.CheckTuple(0, 1, 2, f, entry))
+		require.NoError(t, p.StageFirstPair(0, 1, 2, f, entry, true))
 		foreign := entry
 		foreign.ref.identity++
 		_, e = p.RecordTupleCPDrop(1, 2, foreign)
@@ -299,14 +283,13 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 		require.True(t, o.SettlePublisherPair(1, false))
 		return
 	}
-	desc := int64(profile.blocks[10].offset)
 	if len(memberExtent) >= 2 {
-		entry, err := p.ReserveTuple(0, 1, 2, f, binding)
+		entry, err := p.ReserveTuple(0, 1, 2, f)
 		if memberExtent[1] == 64 {
 			require.Error(t, err)
 		} else {
 			require.NoError(t, err)
-			require.NoError(t, p.CheckTuple(0, 1, 2, f, binding, entry))
+			require.NoError(t, p.CheckTuple(0, 1, 2, f, entry))
 			snapshot := func(i int) []byte {
 				b := make([]byte, blocks[i])
 				_, e := s.file.ReadAt(b, int64(profile.blocks[i].offset))
@@ -343,7 +326,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				configPermitOffset := bytes.Index(snapshot(12), permit) - createGrantTokenOffset
 				require.GreaterOrEqual(t, configPermitOffset, 0)
 				sg, vg := issue(pb.Kind_KIND_SERVICE, "s"), issue(pb.Kind_KIND_VIRTUAL_SERVICE, "v")
-				require.NoError(t, p.PublishPermittedPair(1, 2, f, binding, entry, sg, vg))
+				require.NoError(t, p.PublishPermittedPair(1, 2, f, entry, sg, vg))
 				alias, e := AttachParticipant(s.file, profile)
 				require.NoError(t, e)
 				defer alias.Close()
@@ -486,7 +469,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				require.Len(t, vgrant.Permit, 32)
 				require.Equal(t, uint32(1), binary.NativeEndian.Uint32(vgrant.Permit[:4]))
 				require.Equal(t, CreatePermitLifetimeMS, vgrant.ValidForMs)
-				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, binding, entry, old.Permit, vgrant.Permit)))
+				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, entry, old.Permit, vgrant.Permit)))
 				require.Equal(t, before, snapshot(11))
 				var grant *pb.PrepareCreateResponse
 				for idx := 1; idx < 16384; idx++ {
@@ -500,21 +483,21 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				_, e = alias.PrepareCreate(1, 2, vs)
 				require.Equal(t, codes.ResourceExhausted, status.Code(e))
 				prior := snapshot(12)
-				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, binding, entry, []byte{1}, vgrant.Permit)))
+				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, entry, []byte{1}, vgrant.Permit)))
 				require.Equal(t, prior, snapshot(12))
 				grantOffset := bytes.Index(prior, grant.Permit) - createGrantTokenOffset
 				require.GreaterOrEqual(t, grantOffset, 0)
 				grantAddress := int64(profile.blocks[12].offset) + int64(grantOffset)
 				write(grantAddress+createGrantEpochOffset, 2)
-				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, binding, entry, grant.Permit, vgrant.Permit)))
+				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, entry, grant.Permit, vgrant.Permit)))
 				write(grantAddress+createGrantEpochOffset, 1)
 				write(grantAddress+createGrantOwnerOffset, 3)
-				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, binding, entry, grant.Permit, vgrant.Permit)))
+				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, entry, grant.Permit, vgrant.Permit)))
 				write(grantAddress+createGrantOwnerOffset, 2)
 				require.Equal(t, prior, snapshot(12))
 				tampered := append([]byte(nil), grant.Permit...)
 				tampered[31] ^= 1
-				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, binding, entry, tampered, vgrant.Permit)))
+				require.Equal(t, codes.Aborted, status.Code(p.PublishPermittedPair(1, 2, f, entry, tampered, vgrant.Permit)))
 				require.Equal(t, prior, snapshot(12))
 				var offsets []int
 				for _, token := range [][]byte{grant.Permit, vgrant.Permit} {
@@ -525,7 +508,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 					require.Equal(t, uint64(2), binary.NativeEndian.Uint64(prior[off+createGrantOwnerOffset:]))
 					offsets = append(offsets, off)
 				}
-				require.NoError(t, p.PublishPermittedPair(1, 2, f, binding, entry, grant.Permit, vgrant.Permit))
+				require.NoError(t, p.PublishPermittedPair(1, 2, f, entry, grant.Permit, vgrant.Permit))
 				after := snapshot(12)
 				for _, off := range offsets {
 					require.Zero(t, binary.NativeEndian.Uint64(after[off:]))
@@ -542,7 +525,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 					require.Equal(t, want, got)
 				}
 				checkTarget(pb.Kind_KIND_SERVICE, "s", false)
-				require.NoError(t, p.StageFirstPair(0, 1, 2, f, binding, entry, published))
+				require.NoError(t, p.StageFirstPair(0, 1, 2, f, entry, published))
 				beforeSettlement := snapshot(11)
 				checkTarget(pb.Kind_KIND_SERVICE, "s", published)
 				checkTarget(pb.Kind_KIND_VIRTUAL_SERVICE, "v", published)
@@ -640,7 +623,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				value uint64
 			}{{orphan, uint64(f.pair.refs[2].location)}, {guard, uint64(f.pair.refs[2].location)}} {
 				write(fault.off, fault.value)
-				require.ErrorIs(t, p.CheckTuple(0, 1, 2, f, binding, entry), ErrTupleInventoryUnavailable)
+				require.ErrorIs(t, p.CheckTuple(0, 1, 2, f, entry), ErrTupleInventoryUnavailable)
 				require.Equal(t, before, snapshot(11))
 				require.Equal(t, catalogue, snapshot(0))
 				write(fault.off, 0)
@@ -653,7 +636,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 			injected := errors.New("cancelled before staging")
 			var alias CheckedTuple
 			err = func() error {
-				checked, err := p.AcquireCheckedTuple(0, 1, 2, f, binding, entry)
+				checked, err := p.AcquireCheckedTuple(0, 1, 2, f, entry)
 				if err != nil {
 					return err
 				}
@@ -674,7 +657,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 					go func() {
 						defer close(done)
 						defer func() { recovered = recover() }()
-						checked, err := p.AcquireCheckedTuple(0, 1, 2, f, binding, entry)
+						checked, err := p.AcquireCheckedTuple(0, 1, 2, f, entry)
 						acquireErr = err
 						if err != nil {
 							return
@@ -699,7 +682,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 					require.Zero(t, uint64(slots[0].held_epoch))
 					require.Equal(t, before, snapshot(11))
 					require.Equal(t, catalogue, snapshot(0))
-					checked, err := p.AcquireCheckedTuple(0, 1, 2, f, binding, entry)
+					checked, err := p.AcquireCheckedTuple(0, 1, 2, f, entry)
 					require.NoError(t, err)
 					defer checked.Release()
 					require.ErrorIs(t, alias.Release(), ErrTupleInventoryUnavailable)
@@ -711,29 +694,27 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 				})
 			}
 			var withReader error
-			_, err = other.withCatalogue(1, 1, 1, nil, func() { withReader = p.CheckTuple(0, 1, 2, f, binding, entry) })
+			_, err = other.withCatalogue(1, 1, 1, nil, func() { withReader = p.CheckTuple(0, 1, 2, f, entry) })
 			require.NoError(t, err)
 			require.ErrorIs(t, withReader, ErrTupleInventoryUnavailable)
-			require.NoError(t, p.CheckTuple(0, 1, 2, f, binding, entry))
+			require.NoError(t, p.CheckTuple(0, 1, 2, f, entry))
 			require.Equal(t, before, snapshot(11))
 			require.Equal(t, catalogue, snapshot(0))
 			ch := make(chan error, 1)
-			conflict := &pb.PolicyBinding{Source: binding.Source, Key: binding.Key, Revision: binding.Revision, Policy: &pb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}}}
-			go func() { _, e := other.ReservePolicy(0, 1, 2, conflict); ch <- e }()
+			go func() { _, e := other.ReservePair(0, 1, 2); ch <- e }()
 			require.ErrorIs(t, <-ch, ErrTupleIndexOccupied)
-			require.Error(t, p.CheckTuple(0, 1, 2, f, conflict, entry))
 			bad := entry
 			bad.ref.identity++
-			require.Error(t, p.CheckTuple(0, 1, 2, f, binding, bad))
+			require.Error(t, p.CheckTuple(0, 1, 2, f, bad))
 			altered := f
 			altered.pair.predecessor.Identity++
-			require.Error(t, p.CheckTuple(0, 1, 2, altered, binding, entry))
+			require.Error(t, p.CheckTuple(0, 1, 2, altered, entry))
 			altered = f
 			altered.pair.reservation.claim.operation++
-			require.Error(t, p.CheckTuple(0, 1, 2, altered, binding, entry))
+			require.Error(t, p.CheckTuple(0, 1, 2, altered, entry))
 			require.Equal(t, before, snapshot(11))
 			require.Equal(t, catalogue, snapshot(0))
-			require.NoError(t, p.CheckTuple(0, 1, 2, f, binding, entry))
+			require.NoError(t, p.CheckTuple(0, 1, 2, f, entry))
 			closeAt := 0
 			if len(memberExtent) > 2 {
 				closeAt = int(memberExtent[2])
@@ -745,7 +726,7 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 					require.False(t, o.TakeClosedTuple(1))
 				}
 			}
-			require.NoError(t, p.finishTuple(0, 1, 2, f, binding, entry, offer, func() { require.ErrorIs(t, other.TryFinalTupleRelease(1, 1, 1, entry), ErrTupleSectionBusy); cut(0) }, func() {
+			require.NoError(t, p.finishTuple(0, 1, 2, f, entry, offer, func() { require.ErrorIs(t, other.TryFinalTupleRelease(1, 1, 1, entry), ErrTupleSectionBusy); cut(0) }, func() {
 				if closeAt > 0 && offer {
 					require.ErrorIs(t, other.TryFinalTupleRelease(1, 1, 1, entry), ErrTupleSectionBusy)
 				}
@@ -817,47 +798,6 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 		require.Equal(t, root, seen)
 		return
 	}
-	if counterExtent == nativeRuleCounterExtent {
-		for _, packet := range []struct{ worker, length uint64 }{{5, 64}, {7, 100}, {6, 999}} {
-			allow, err := p.ApplyPreparedPolicy(0, 1, 2, f, packet.worker, packet.length, 4, [16]byte{}, [16]byte{})
-			if packet.worker == 6 {
-				require.Error(t, err)
-				continue
-			}
-			require.NoError(t, err)
-			require.True(t, allow)
-		}
-		var rows [48]byte
-		_, err = s.file.ReadAt(rows[:], desc+nativeRuleCounterOffset)
-		require.NoError(t, err)
-		for idx, want := range []uint64{0, 2, 128, 0, 2, 200} {
-			require.Equal(t, want, binary.NativeEndian.Uint64(rows[8*idx:]))
-		}
-		return
-	}
-	var words [8]byte
-	_, err = s.file.ReadAt(words[:], int64(profile.blocks[4].offset)+72)
-	require.NoError(t, err)
-	require.Equal(t, uint32(1), binary.NativeEndian.Uint32(words[:4])) // native ACL deny
-	require.Equal(t, uint32(1), binary.NativeEndian.Uint32(words[4:])) // no-match words per worker
-	var counters [16]byte
-	_, err = s.file.ReadAt(counters[:], desc+88)
-	require.NoError(t, err)
-	require.Equal(t, [16]byte{}, counters)
-	write(desc+96, 1) // second worker's no_match, before packet use
-	require.Error(t, p.CheckSessionFront(0, 1, 2, f))
-	write(desc+96, 0)
-	require.NoError(t, p.CheckSessionFront(0, 1, 2, f))
-	write(desc+32, uint64(f.pair.refs[1].identity)+1)
-	require.Error(t, p.CheckSessionFront(0, 1, 2, f))
-	write(desc+32, uint64(f.pair.refs[1].identity))
-	write(desc+48, uint64(r.claim.allocation.identity)+1)
-	require.Error(t, p.CheckSessionFront(0, 1, 2, f))
-	write(desc+48, uint64(r.claim.allocation.identity))
-	write(desc+72, 3)
-	require.Error(t, p.CheckSessionFront(0, 1, 2, f))
-	write(desc+72, 2)
-	require.NoError(t, p.CheckSessionFront(0, 1, 2, f))
 	seen, err := p.ReadCatalogue(0, 1, 2, &root)
 	require.NoError(t, err)
 	require.Equal(t, root, seen)
@@ -1016,14 +956,6 @@ func testStripeWithHealth(t *testing.T, run healthFixture, order string, extent,
 	}
 	require.False(t, try(7, 6))
 	require.NoError(t, p.CheckSessionFront(0, 1, 2, f))
-	for range 2 {
-		allow, err := p.ApplyPreparedPolicy(0, 1, 2, f, 7, 64, 4, [16]byte{}, [16]byte{})
-		require.NoError(t, err)
-		require.False(t, allow)
-	}
-	_, err = s.file.ReadAt(counters[:], desc+88)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), binary.NativeEndian.Uint64(counters[8:]))
 	start := make(chan struct{})
 	results := make(chan bool, 2)
 	for _, w := range []uint64{5, 7} {

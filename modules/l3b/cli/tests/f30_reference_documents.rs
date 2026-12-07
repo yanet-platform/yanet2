@@ -42,8 +42,8 @@ const VS_EXPORT_UNKNOWN_ADMIN: &str = "0a3f8a01037673309201060a04c000020a9a010b0
 /// `ModuleConfigExport`: two bindings.
 const MODULE_CONFIG_EXPORT: &str = "0a1e8a01036d63309201150a080a037673301201010a090a0376733112020202";
 
-/// `ServiceExport`: two rules.
-const SERVICE_EXPORT: &str = "0a047376633012540a01111201221a013322490a1f0a00120566697273745a0e0a050d0000010a12050d0000ffff6a040a0012000a260a0208010a02080212067365636f6e645a040a0012006a0e0a050d0000020a12050d00ffffff";
+/// `ServiceExport`: the name.
+const SERVICE_EXPORT: &str = "0a0473766330";
 
 /// One response body: the framed message, then the status trailers.
 struct GrpcBody {
@@ -154,43 +154,6 @@ fn page_bytes(body: &[u8], encoding_version: u64) -> Vec<u8> {
     page.extend(bytes_field(5, body));
     page.extend(varint_field(6, 1));
     page
-}
-
-/// One `IPv4Address`: the address bytes read big-endian into the number, the
-/// number written little-endian on the wire, as protobuf fixed32 requires.
-///
-/// A zero address is an empty message: proto3 omits a scalar equal to its
-/// default, so the explicit /0 network is `{addr:{},mask:{}}`.
-fn ipv4(address: [u8; 4]) -> Vec<u8> {
-    let value = u32::from_be_bytes(address);
-    if value == 0 {
-        return Vec::new();
-    }
-    field(1, 5, &value.to_le_bytes())
-}
-
-/// One `IPv4Network`: an address and a mask, both required.
-fn ipv4_network(address: [u8; 4], mask: [u8; 4]) -> Vec<u8> {
-    let mut out = bytes_field(1, &ipv4(address));
-    out.extend(bytes_field(2, &ipv4(mask)));
-    out
-}
-
-/// One service policy with a single rule that states only the source side of
-/// the IPv4 family.
-fn unpaired_service_export() -> Vec<u8> {
-    let mut rule = bytes_field(1, &[]);
-    rule.extend(bytes_field(2, b"first"));
-    rule.extend(bytes_field(11, &ipv4_network([10, 1, 0, 0], [255, 255, 0, 0])));
-
-    let mut policy = bytes_field(1, &[0x11]);
-    policy.extend(bytes_field(2, &[0x22]));
-    policy.extend(bytes_field(3, &[0x33]));
-    policy.extend(bytes_field(4, &bytes_field(1, &rule)));
-
-    let mut export = bytes_field(1, b"svc0");
-    export.extend(bytes_field(2, &policy));
-    export
 }
 
 /// One `AcceptedReal`, encoded by hand: a real reference, its weight and, when
@@ -344,12 +307,8 @@ async fn test_the_reference_service_export_reads_back_through_the_binary() {
     assert_eq!(Some(0), output.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    for expected in ["first", "second"] {
-        assert!(stdout.contains(expected), "{expected} is missing from {stdout}");
-    }
-    let first = stdout.find("first").expect("the first rule");
-    let second = stdout.find("second").expect("the second rule");
-    assert!(first < second, "the rules came out of order: {stdout}");
+    assert!(stdout.contains("# svc0"), "the service name is missing from {stdout}");
+    assert!(stdout.contains("# accepted incarnation="), "{stdout}");
 }
 
 #[tokio::test]
@@ -388,31 +347,6 @@ async fn test_an_unknown_administrative_state_is_not_rendered_as_disabled() {
     );
 }
 
-/// One nonempty side of a family is a contract violation, not an inert family:
-/// a source-only restriction must be written as an explicit destination
-/// `0.0.0.0/0`. The reader holds the accepted export to the same rule as the
-/// writer and refuses it before printing anything.
-#[tokio::test]
-async fn test_a_rule_stating_one_side_of_a_family_is_refused() {
-    announce_binary();
-    let output = serve_and_run(
-        response(17, &page_bytes(&unpaired_service_export(), 1)),
-        &["service", "get", "--name", "svc0"],
-    )
-    .await;
-    assert_ne!(Some(0), output.status.code(), "the unpaired rule was accepted");
-    assert!(
-        output.stdout.is_empty(),
-        "the refused export wrote {} bytes to stdout",
-        output.stdout.len()
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("sources4 and destinations4 are either both empty or both stated"),
-        "{stderr}"
-    );
-}
-/// One real identity appears once. Two elements of the same identity may carry
 /// different weights, and a client that picked one of them would report a
 /// snapshot the export does not describe. The refusal comes before any output.
 #[tokio::test]

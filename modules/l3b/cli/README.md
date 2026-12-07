@@ -144,14 +144,11 @@ context is not established, and the unpinned case as a page that carries an
 empty accepted token. The phase chooses the retention rule; it is not a reading
 of the caller's context.
 
-The status line reports the three contexts the contract makes the page carry:
-`vs_incarnation=<base64>`, the parent as `parent=<name>` with
-`parent_incarnation=<base64>`, and `observed_policy_publication=<base64|->`. The
-incarnations come from the page that passed the checks, never from the request
-or a later lookup, so a retained page still names the deleted incarnation and its
-historical parent. The observed publication is a page observation with no
-presence on the wire, so an absent one prints `-`; it is never filled with the
-accepted token.
+The status line reports the two contexts the contract makes the page carry:
+`vs_incarnation=<base64>` and the parent as `parent=<name>` with
+`parent_incarnation=<base64>`. The incarnations come from the page that passed
+the checks, never from the request or a later lookup, so a retained page still
+names the deleted incarnation and its historical parent.
 
 The same status line reports the cleanup observation next to the runtime one:
 `cleanup=<availability>`, `cleanup_phase=<phase>`, `retained_bytes=<size>` and
@@ -177,8 +174,7 @@ retained page still counts the groups it carries.
 The runtime part reports three of the seven fields `VsRuntime` carries; its
 cleanup group is reported beside this part rather than inside it, and the
 runtime's own `publication`, its WLC and its occupied front slots are not on this
-line. That `publication` is not the page-level `observed_policy_publication` of
-the object context: the two are different fields with different meanings.
+line.
 `readiness=<count>` is the number of readiness groups the page reported, and `-`
 when it reported none; it is a cardinality, not an observation of the groups
 themselves. `front_slots=<n>` is a plain wire count with no presence, so the line

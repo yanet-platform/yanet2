@@ -237,15 +237,6 @@ func BootstrapPublisherV2Authority(cfg *Config) (*PublisherV2Authority, error) {
 	if err := participant.ClaimModuleConfigArena(launch.Epoch); err != nil {
 		return nil, errors.Join(err, participant.Close())
 	}
-	// The Service policy pair is claimed here as well: a create reserves both
-	// records, and a launch that cannot place them refuses before any operation
-	// exists rather than after a reservation.
-	if err := participant.ClaimServicePolicyArena(launch.Epoch); err != nil {
-		return nil, errors.Join(err, participant.Close())
-	}
-	if err := participant.ClaimPolicyCountersArena(launch.Epoch); err != nil {
-		return nil, errors.Join(err, participant.Close())
-	}
 	if err := backend.BindWriterDomain(participant); err != nil {
 		return nil, errors.Join(err, participant.Close())
 	}

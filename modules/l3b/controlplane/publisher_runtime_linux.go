@@ -9,7 +9,6 @@ import (
 	"errors"
 	"os"
 
-	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
@@ -56,7 +55,6 @@ func (m PublisherProfile) Checked() (*authority.InstanceProfile, error) {
 type publisherRuntime struct {
 	tuple              *authority.TupleReservation
 	front              *authority.SessionFront
-	policy             *pb.PolicyBinding
 	published          bool
 	initial            *PublisherCatalogueHeader
 	participant        *authority.InstanceParticipant
@@ -93,13 +91,12 @@ func (m *publisherRuntime) Close() error {
 		if err == nil && m.published && !adopted {
 			result = errors.Join(result, authority.ErrTupleInventoryUnavailable)
 		}
-		if err == nil && !m.published && m.front != nil && m.policy != nil {
+		if err == nil && !m.published && m.front != nil {
 			err = m.participant.StageFirstPair(
 				m.slot,
 				m.epoch,
 				m.incarnation,
 				*m.front,
-				m.policy,
 				*m.tuple,
 				false,
 			)

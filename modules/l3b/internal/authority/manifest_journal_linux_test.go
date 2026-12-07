@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
@@ -1350,12 +1349,12 @@ func prepareFixtureJournalEntry(
 	return index, token
 }
 
-// Test_ReadAcceptedServicePolicy_ExactMappedPair verifies that a sealed counters
-// record cannot substitute a different policy of the same owner and operation.
-func Test_ReadAcceptedServicePolicy_ExactMappedPair(t *testing.T) {
-	const readerMarker = "l3b-service-policy-reader"
-	const writerMarker = "l3b-service-policy-writer"
-	const done = "l3b accepted service policy read\n"
+// Test_ReadAcceptedService verifies that the accepted reader answers the exact
+// record of each named service and nothing for an absent name.
+func Test_ReadAcceptedService(t *testing.T) {
+	const readerMarker = "l3b-service-reader"
+	const writerMarker = "l3b-service-writer"
+	const done = "l3b accepted service read\n"
 	const epoch, sequence, operation = 1, 0, 1
 	profile, receipts, capacity := publisherV2TestLaunch(t)
 	switch os.Args[len(os.Args)-1] {
@@ -1367,48 +1366,20 @@ func Test_ReadAcceptedServicePolicy_ExactMappedPair(t *testing.T) {
 		runPublisherV2Launch(t, profile, writerMarker, readerMarker, done)
 		return
 	}
-	participant, predecessor, backing := preparePublisherV2Controlplane(t, profile, receipts, capacity)
+	participant, predecessor, _ := preparePublisherV2Controlplane(t, profile, receipts, capacity)
 	publisher, err := authority.ParticipantIncarnation()
 	require.NoError(t, err)
 	require.NoError(t, participant.ClaimServiceArena(epoch))
-	require.NoError(t, participant.ClaimServicePolicyArena(epoch))
-	require.NoError(t, participant.ClaimPolicyCountersArena(epoch))
-	cohort, err := participant.WorkingCohort(epoch)
-	require.NoError(t, err)
-	var dpIncarnation [8]byte
-	const rosterIncarnationOffset = 24
-	_, err = backing.ReadAt(dpIncarnation[:], int64(cohort.Location)+rosterIncarnationOffset)
-	require.NoError(t, err)
-	// Only the roster claim is needed for this fixture: there is no started
-	// worker or journal assignment to report.
-	roster := authority.RosterSnapshot{
-		Roster: cohort, Epoch: epoch, Incarnation: binary.NativeEndian.Uint64(dpIncarnation[:]),
-		Rows: []authority.PolicyCounterRow{{}},
-	}
-	frame := []byte{0, 1, 's', 0, 1, 'k', 0, 1, 'r', 1, 0}
-	policyBytes, ok := authority.ServicePolicyRecordSize(len(frame))
-	require.True(t, ok)
-	countersBytes, ok := authority.PolicyCountersRecordSize(len(roster.Rows))
-	require.True(t, ok)
 	names := []string{"alpha", "bravo"}
-	export := [2][]byte{}
-	plan := []authority.ObjectAppend{
-		{Block: authority.ServicePolicyBlock, Bytes: policyBytes, TailBytes: uint64(len(frame))},
-		{Block: authority.ServicePolicyBlock, Bytes: policyBytes, TailBytes: uint64(len(frame))},
-		{Block: authority.ServicePolicyBlock, Bytes: policyBytes, TailBytes: uint64(len(frame))},
-		{Block: authority.PolicyCountersBlock, Bytes: countersBytes, Rows: 1},
-		{Block: authority.PolicyCountersBlock, Bytes: countersBytes, Rows: 1},
-	}
+	exports := make([][]byte, len(names))
+	plan := make([]authority.ObjectAppend, 0, len(names))
 	for idx, name := range names {
-		export[idx], err = l3bpb.EncodeServiceExport(name, &l3bpb.PolicyBinding{
-			Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"),
-			Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
-		})
+		exports[idx], err = l3bpb.EncodeServiceExport(name)
 		require.NoError(t, err)
-		serviceBytes, ok := authority.ServiceRecordSize(uint64(len(export[idx])))
+		serviceBytes, ok := authority.ServiceRecordSize(uint64(len(exports[idx])))
 		require.True(t, ok)
 		plan = append(plan, authority.ObjectAppend{
-			Block: authority.ServiceBlock, Bytes: serviceBytes, TailBytes: uint64(len(export[idx])),
+			Block: authority.ServiceBlock, Bytes: serviceBytes, TailBytes: uint64(len(exports[idx])),
 		})
 	}
 	var recordBytes uint32
@@ -1421,34 +1392,19 @@ func Test_ReadAcceptedServicePolicy_ExactMappedPair(t *testing.T) {
 		len(names), 0, 0, uint64(len(plan)+len(names)+4), plan,
 	)
 	require.NoError(t, err)
-	incarnations := [2]uint64{}
-	for idx := range incarnations {
+	rows := make([]authority.SnapshotRow, len(names))
+	records := make([]authority.AllocationRef, len(names))
+	incarnations := make([]uint64, len(names))
+	for idx, name := range names {
 		incarnations[idx], err = participant.ReserveObjectIdentity()
 		require.NoError(t, err)
-	}
-	refs := make([]authority.AllocationRef, len(plan))
-	for idx, owner := range []uint64{incarnations[0], incarnations[1], incarnations[1]} {
-		refs[idx], err = participant.AppendServicePolicy(epoch, sequence, operation, uint64(idx), owner, frame, ranges[idx])
-		require.NoError(t, err)
-	}
-	rows := make([]authority.SnapshotRow, len(names))
-	for idx, name := range names {
-		// The second catalogue points to a different sealed policy, but the
-		// owner, operation, record geometry and checksum remain valid.
-		counterIndex, serviceIndex := 3+idx, 5+idx
-		refs[counterIndex], err = participant.AppendPolicyCounters(
-			epoch, sequence, operation, uint64(counterIndex), incarnations[idx],
-			refs[2*idx], roster, ranges[counterIndex],
+		records[idx], err = participant.AppendServiceRecord(
+			epoch, sequence, operation, uint64(idx), authority.ServiceRecord{
+				Name: name, Incarnation: incarnations[idx], Export: exports[idx],
+			}, ranges[idx],
 		)
 		require.NoError(t, err)
-		refs[serviceIndex], err = participant.AppendServiceRecord(
-			epoch, sequence, operation, uint64(serviceIndex), authority.ServiceRecord{
-				Name: name, Incarnation: incarnations[idx], Export: export[idx],
-				CompiledPolicy: refs[idx], PolicyCounters: refs[counterIndex],
-			}, ranges[serviceIndex],
-		)
-		require.NoError(t, err)
-		rows[idx] = authority.SnapshotRow{Name: name, Record: refs[serviceIndex], MemberRevision: 1}
+		rows[idx] = authority.SnapshotRow{Name: name, Record: records[idx], MemberRevision: 1}
 	}
 	candidate, err := participant.SealAcceptedSnapshot(epoch, operation, authority.AcceptedSnapshot{
 		Predecessor: predecessor, Services: rows,
@@ -1456,7 +1412,7 @@ func Test_ReadAcceptedServicePolicy_ExactMappedPair(t *testing.T) {
 	}, authority.AcceptedSnapshotBlockA, snapshotPlan)
 	require.NoError(t, err)
 	index, token := prepareFixtureJournalEntry(
-		t, participant, epoch, operation, publisher, predecessor, candidate, refs[5].Identity, refs, recordBytes,
+		t, participant, epoch, operation, publisher, predecessor, candidate, records[0].Identity, records, recordBytes,
 	)
 	require.Equal(t, uint64(sequence), index)
 	require.NoError(t, participant.JournalAcceptMutation(epoch, index, operation, publisherV2TestRequest, token, nil))
@@ -1464,19 +1420,15 @@ func Test_ReadAcceptedServicePolicy_ExactMappedPair(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, candidate, root.Ref)
 	require.Equal(t, rows, root.Services)
-
-	accepted, found, err := participant.ReadAcceptedServicePolicy(epoch, names[0])
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, authority.AcceptedServicePolicy{
-		Incarnation: incarnations[0], Token: authority.MutationToken{Epoch: epoch, Identity: refs[5].Identity},
-		Policy: refs[0], Counters: refs[3],
-	}, accepted)
-	refused, found, err := participant.ReadAcceptedServicePolicy(epoch, names[1])
-	require.ErrorIs(t, err, authority.ErrJournalRefused)
-	require.False(t, found)
-	require.Zero(t, refused)
-	absent, found, err := participant.ReadAcceptedServicePolicy(epoch, "absent")
+	for idx, name := range names {
+		accepted, found, err := participant.ReadAcceptedService(epoch, name)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, authority.AcceptedService{
+			Incarnation: incarnations[idx], Token: authority.MutationToken{Epoch: epoch, Identity: records[idx].Identity},
+		}, accepted)
+	}
+	absent, found, err := participant.ReadAcceptedService(epoch, "absent")
 	require.NoError(t, err)
 	require.False(t, found)
 	require.Zero(t, absent)

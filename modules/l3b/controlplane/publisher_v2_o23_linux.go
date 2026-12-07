@@ -10,37 +10,37 @@ import (
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
 )
 
-// AcceptedServicePolicy is control-plane evidence, not dataplane publication status.
-type AcceptedServicePolicy = authority.AcceptedServicePolicy
+// AcceptedService is control-plane evidence, not dataplane publication status.
+type AcceptedService = authority.AcceptedService
 
-// ReadAcceptedServicePolicy reads the exact Service and its native policy pair.
+// ReadAcceptedService reads the exact Service the accepted snapshot names.
 //
-// Only absence in a proved snapshot is NotFound. An unproved snapshot or pair
+// Only absence in a proved snapshot is NotFound. An unproved snapshot or record
 // is Unavailable; success does not imply worker acknowledgement.
-func (m *PublisherV2Authority) ReadAcceptedServicePolicy(ctx context.Context, name string) (AcceptedServicePolicy, error) {
+func (m *PublisherV2Authority) ReadAcceptedService(ctx context.Context, name string) (AcceptedService, error) {
 	if err := ctx.Err(); err != nil {
-		return AcceptedServicePolicy{}, status.FromContextError(err).Err()
+		return AcceptedService{}, status.FromContextError(err).Err()
 	}
 	if err := (&l3bpb.GetServiceStatusRequest{Name: name}).Validate(); err != nil {
-		return AcceptedServicePolicy{}, status.Error(codes.InvalidArgument, err.Error())
+		return AcceptedService{}, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if m == nil {
-		return AcceptedServicePolicy{}, errPublisherV2Detached
+		return AcceptedService{}, errPublisherV2Detached
 	}
 	m.mutation.Lock()
 	defer m.mutation.Unlock()
 	if err := ctx.Err(); err != nil {
-		return AcceptedServicePolicy{}, status.FromContextError(err).Err()
+		return AcceptedService{}, status.FromContextError(err).Err()
 	}
 	if m.backend == nil || m.participant == nil {
-		return AcceptedServicePolicy{}, errPublisherV2Detached
+		return AcceptedService{}, errPublisherV2Detached
 	}
-	result, found, err := m.participant.ReadAcceptedServicePolicy(m.backend.Epoch(), name)
+	result, found, err := m.participant.ReadAcceptedService(m.backend.Epoch(), name)
 	if err != nil {
-		return AcceptedServicePolicy{}, status.Error(codes.Unavailable, "accepted Service policy is unproved")
+		return AcceptedService{}, status.Error(codes.Unavailable, "the accepted Service is unproved")
 	}
 	if !found {
-		return AcceptedServicePolicy{}, status.Error(codes.NotFound, "Service is absent from the accepted snapshot")
+		return AcceptedService{}, status.Error(codes.NotFound, "Service is absent from the accepted snapshot")
 	}
 	return result, nil
 }

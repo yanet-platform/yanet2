@@ -10,7 +10,6 @@ package authority
 #include "objects/l3b/api/l3b_module_config_v2.h"
 #include "objects/l3b/api/l3b_object_records.h"
 #include "objects/l3b/api/l3b_publisher_v2_ready.h"
-#include "objects/l3b/api/l3b_service_policy.h"
 #include "objects/l3b/api/l3b_receipts.h"
 #include "objects/l3b/api/l3b_session_front_v2.h"
 #include "modules/l3b/internal/authority/writer_domain.h"
@@ -129,9 +128,7 @@ go_object_arena_claim(
 	    (block != L3B_SERVICE_BLOCK && block != L3B_VS_BLOCK &&
 	     block != L3B_VS_PAYLOAD_BLOCK &&
 	     block != L3B_MODULE_CONFIG_BLOCK &&
-	     block != L3B_SESSION_FRONT_BLOCK &&
-	     block != L3B_SERVICE_POLICY_BLOCK &&
-	     block != L3B_POLICY_COUNTERS_BLOCK) ||
+	     block != L3B_SESSION_FRONT_BLOCK) ||
 	    block >= profile->blocks || role == 0 || format == 0 ||
 	    !go_object_slot_held(view, slot, epoch, incarnation) ||
 	    !go_object_gate_open(view, epoch) ||
@@ -302,6 +299,15 @@ go_vs_record_append(
 // a refused composition spends no identity and moves no cursor. Only then is the
 // room proved, the identity spent, the cell zeroed and the record written there
 // by the same C writer that owns the layout.
+// One row of the dataplane roster: the worker and the journal it serves.
+struct l3b_roster_row {
+	uint64_t worker;
+	uint64_t journal;
+};
+
+// The rows one roster snapshot holds; a larger roster is refused, never cut.
+#define L3B_ROSTER_MAX_ROWS 45u
+
 // Read the exact roster of the dataplane participant of this epoch.
 //
 // The rows are the pairs the launch composed, in its order, and a row is only
@@ -316,7 +322,7 @@ go_roster_snapshot(
 	const struct l3b_instance_profile *profile,
 	const struct l3b_layout_extent *blocks,
 	uint64_t epoch,
-	struct l3b_policy_counter_row *rows,
+	struct l3b_roster_row *rows,
 	uint64_t capacity,
 	uint64_t *incarnation_out,
 	uint64_t *epoch_out,
@@ -383,215 +389,6 @@ go_roster_snapshot(
 	return roster_out->identity != 0 ? workers : 0;
 }
 
-// Append one compiled empty policy under its own reservation.
-//
-// The record is built and proved in a private buffer first, so a refused
-// composition spends no identity and moves no cursor.
-static uint64_t
-go_service_policy_append(
-	const struct l3b_instance_view *view,
-	const struct l3b_instance_profile *profile,
-	const struct l3b_layout_extent *blocks,
-	const struct l3b_block11_capacity *capacity,
-	uint64_t epoch,
-	uint64_t incarnation,
-	uint64_t index,
-	uint64_t operation,
-	uint64_t reference,
-	uint64_t service_incarnation,
-	const uint8_t *frame,
-	uint64_t frame_bytes,
-	uint64_t expected_start,
-	uint64_t expected_end,
-	uint64_t *location,
-	uint64_t *identity
-) {
-	if (view == NULL || profile == NULL || blocks == NULL ||
-	    capacity == NULL || frame == NULL || location == NULL ||
-	    identity == NULL || epoch == 0 || incarnation == 0 ||
-	    operation == 0 || service_incarnation == 0 ||
-	    !go_object_slot_held(view, 0, epoch, incarnation) ||
-	    !go_object_writer_ready(view, profile, blocks, epoch, incarnation)) {
-		return 0;
-	}
-	uint64_t bytes = 0;
-	if (!l3b_service_policy_geometry(frame_bytes, &bytes)) {
-		return 0;
-	}
-	const struct l3b_service_policy_fields fields = {
-		.allocation = 1,
-		.operation = operation,
-		.service_incarnation = service_incarnation,
-		.frame = frame,
-		.frame_bytes = frame_bytes,
-	};
-	struct l3b_service_policy_v1 *probe = malloc(bytes);
-	if (probe == NULL) {
-		return 0;
-	}
-	memset(probe, 0, bytes);
-	if (!l3b_service_policy_write(probe, bytes, &fields)) {
-		free(probe);
-
-		return 0;
-	}
-	free(probe);
-	struct l3b_role_arena *arena = l3b_role_arena_resolve(
-		view, profile, blocks, L3B_SERVICE_POLICY_BLOCK,
-		L3B_SERVICE_POLICY_ROLE, L3B_SERVICE_POLICY_ARENA_FORMAT
-	);
-	if (arena == NULL || !go_object_room(arena, bytes)) {
-		return 0;
-	}
-	uint64_t planned_start = 0;
-	struct l3b_journal_intent_v1 *intent = go_object_open_intent(
-		view, profile, blocks, capacity, epoch, incarnation, index,
-		operation, reference, L3B_SERVICE_POLICY_BLOCK, arena,
-		&planned_start
-	);
-	if (intent == NULL) {
-		return 0;
-	}
-	if (expected_start != planned_start || expected_end <= expected_start ||
-	    expected_end > arena->bytes ||
-	    bytes != expected_end - expected_start) {
-		return 0;
-	}
-	const uint64_t reserved =
-		l3b_allocation_reserve_ids(&view->authority->identity_high_water, 1);
-	if (reserved == 0) {
-		return 0;
-	}
-	const uint64_t offset = l3b_role_arena_append(arena, bytes);
-	if (offset != expected_start ||
-	    __atomic_load_n(&arena->append_offset, __ATOMIC_SEQ_CST) !=
-		    expected_end) {
-		return 0;
-	}
-	struct l3b_service_policy_v1 *record =
-		(void *)((uint8_t *)arena + offset);
-	memset(record, 0, bytes);
-	struct l3b_service_policy_fields written = fields;
-	written.allocation = reserved;
-	if (!l3b_service_policy_write(record, bytes, &written)) {
-		return 0;
-	}
-	*location = blocks[L3B_SERVICE_POLICY_BLOCK].offset + offset;
-	*identity = reserved;
-	if (!l3b_intent_complete(intent, *location, *identity)) {
-		return 0;
-	}
-
-	return 1;
-}
-
-// Append one counter catalogue that binds the policy to one roster.
-static uint64_t
-go_policy_counters_append(
-	const struct l3b_instance_view *view,
-	const struct l3b_instance_profile *profile,
-	const struct l3b_layout_extent *blocks,
-	const struct l3b_block11_capacity *capacity,
-	uint64_t epoch,
-	uint64_t incarnation,
-	uint64_t index,
-	uint64_t operation,
-	uint64_t reference,
-	uint64_t service_incarnation,
-	struct l3b_allocation_ref policy,
-	struct l3b_allocation_ref roster,
-	uint64_t dp_incarnation,
-	uint64_t roster_epoch,
-	const struct l3b_policy_counter_row *rows,
-	uint64_t row_count,
-	uint64_t expected_start,
-	uint64_t expected_end,
-	uint64_t *location,
-	uint64_t *identity
-) {
-	if (view == NULL || profile == NULL || blocks == NULL ||
-	    capacity == NULL || rows == NULL || location == NULL ||
-	    identity == NULL || epoch == 0 || incarnation == 0 ||
-	    operation == 0 || service_incarnation == 0 || row_count == 0 ||
-	    !go_object_slot_held(view, 0, epoch, incarnation) ||
-	    !go_object_writer_ready(view, profile, blocks, epoch, incarnation)) {
-		return 0;
-	}
-	uint64_t bytes = 0;
-	if (!l3b_policy_counters_geometry(row_count, &bytes)) {
-		return 0;
-	}
-	const struct l3b_policy_counters_fields fields = {
-		.allocation = 1,
-		.operation = operation,
-		.service_incarnation = service_incarnation,
-		.policy = policy,
-		.roster = roster,
-		.dp_incarnation = dp_incarnation,
-		.epoch = roster_epoch,
-		.rows = rows,
-		.worker_count = row_count,
-	};
-	struct l3b_policy_counters_v1 *probe = malloc(bytes);
-	if (probe == NULL) {
-		return 0;
-	}
-	memset(probe, 0, bytes);
-	if (!l3b_policy_counters_write(probe, bytes, &fields)) {
-		free(probe);
-
-		return 0;
-	}
-	free(probe);
-	struct l3b_role_arena *arena = l3b_role_arena_resolve(
-		view, profile, blocks, L3B_POLICY_COUNTERS_BLOCK,
-		L3B_POLICY_COUNTERS_ROLE, L3B_POLICY_COUNTERS_ARENA_FORMAT
-	);
-	if (arena == NULL || !go_object_room(arena, bytes)) {
-		return 0;
-	}
-	uint64_t planned_start = 0;
-	struct l3b_journal_intent_v1 *intent = go_object_open_intent(
-		view, profile, blocks, capacity, epoch, incarnation, index,
-		operation, reference, L3B_POLICY_COUNTERS_BLOCK, arena,
-		&planned_start
-	);
-	if (intent == NULL) {
-		return 0;
-	}
-	if (expected_start != planned_start || expected_end <= expected_start ||
-	    expected_end > arena->bytes ||
-	    bytes != expected_end - expected_start) {
-		return 0;
-	}
-	const uint64_t reserved =
-		l3b_allocation_reserve_ids(&view->authority->identity_high_water, 1);
-	if (reserved == 0) {
-		return 0;
-	}
-	const uint64_t offset = l3b_role_arena_append(arena, bytes);
-	if (offset != expected_start ||
-	    __atomic_load_n(&arena->append_offset, __ATOMIC_SEQ_CST) !=
-		    expected_end) {
-		return 0;
-	}
-	struct l3b_policy_counters_v1 *record =
-		(void *)((uint8_t *)arena + offset);
-	memset(record, 0, bytes);
-	struct l3b_policy_counters_fields written = fields;
-	written.allocation = reserved;
-	if (!l3b_policy_counters_write(record, bytes, &written)) {
-		return 0;
-	}
-	*location = blocks[L3B_POLICY_COUNTERS_BLOCK].offset + offset;
-	*identity = reserved;
-	if (!l3b_intent_complete(intent, *location, *identity)) {
-		return 0;
-	}
-
-	return 1;
-}
-
 static int
 go_service_append(
 	const struct l3b_instance_view *view,
@@ -607,8 +404,6 @@ go_service_append(
 	uint64_t record_incarnation,
 	const char *name,
 	uint64_t name_bytes,
-	struct l3b_allocation_ref compiled_policy,
-	struct l3b_allocation_ref policy_counters,
 	const uint8_t *export_data,
 	uint64_t export_length,
 	uint64_t expected_start,
@@ -637,8 +432,6 @@ go_service_append(
 		.incarnation = record_incarnation,
 		.name = name,
 		.name_bytes = name_bytes,
-		.compiled_policy = compiled_policy,
-		.policy_counters = policy_counters,
 		.export_data = export_data,
 		.export_length = export_length,
 	};
@@ -946,19 +739,6 @@ go_object_area(
 			L3B_VS_PAYLOAD_ROLE, L3B_VS_PAYLOAD_ARENA_FORMAT
 		);
 	}
-	if (area == L3B_SERVICE_POLICY_BLOCK) {
-		return l3b_role_arena_resolve(
-			view, profile, blocks, L3B_SERVICE_POLICY_BLOCK,
-			L3B_SERVICE_POLICY_ROLE, L3B_SERVICE_POLICY_ARENA_FORMAT
-		);
-	}
-	if (area == L3B_POLICY_COUNTERS_BLOCK) {
-		return l3b_role_arena_resolve(
-			view, profile, blocks, L3B_POLICY_COUNTERS_BLOCK,
-			L3B_POLICY_COUNTERS_ROLE,
-			L3B_POLICY_COUNTERS_ARENA_FORMAT
-		);
-	}
 	if (area == L3B_SESSION_FRONT_BLOCK) {
 		return l3b_role_arena_resolve(view, profile, blocks, area, area,
 			L3B_SESSION_FRONT_ARENA_FORMAT);
@@ -1151,8 +931,8 @@ go_object_plan(
 	// Only the arenas the plan really names are resolved: a plan of one virtual
 	// service does not need the service arena, and a launch that has not claimed
 	// one is still able to run the plans that do not touch it.
-	struct l3b_role_arena *arenas[L3B_POLICY_COUNTERS_BLOCK + 1] = {0};
-	uint64_t cursors[L3B_POLICY_COUNTERS_BLOCK + 1] = {0};
+	struct l3b_role_arena *arenas[L3B_SESSION_FRONT_BLOCK + 1] = {0};
+	uint64_t cursors[L3B_SESSION_FRONT_BLOCK + 1] = {0};
 	if (base == NULL) {
 		return 0;
 	}
@@ -1160,7 +940,7 @@ go_object_plan(
 	// Prove the whole plan without touching a shared word.
 	for (uint64_t step = 0; step < count; ++step) {
 		const struct go_object_append *entry = &plan[step];
-		if (entry->block > L3B_POLICY_COUNTERS_BLOCK ||
+		if (entry->block > L3B_SESSION_FRONT_BLOCK ||
 		    entry->reference >= L3B_MUTATION_REF_CAPACITY ||
 		    entry->bytes == 0 || entry->bytes % alignment != 0) {
 			return 0;
@@ -1184,24 +964,6 @@ go_object_plan(
 		if (which == L3B_VS_BLOCK &&
 		    entry->bytes != sizeof(struct l3b_vs_record_v1)) {
 			return 0;
-		}
-		if (which == L3B_SERVICE_POLICY_BLOCK) {
-			uint64_t expected = 0;
-			if (!l3b_service_policy_geometry(
-				    entry->tail_bytes, &expected
-			    ) ||
-			    expected != entry->bytes) {
-				return 0;
-			}
-		}
-		if (which == L3B_POLICY_COUNTERS_BLOCK) {
-			uint64_t expected = 0;
-			if (!l3b_policy_counters_geometry(
-				    entry->rows, &expected
-			    ) ||
-			    expected != entry->bytes) {
-				return 0;
-			}
 		}
 		if (which == L3B_SESSION_FRONT_BLOCK) {
 			struct l3b_session_front_cohort cohort;
@@ -1294,8 +1056,8 @@ go_object_plan(
 	}
 	// The plan fits and every cell is free, so each step is published with the
 	// cursor its own step starts at.
-	uint64_t starts[L3B_POLICY_COUNTERS_BLOCK + 1] = {0};
-	for (size_t index = 0; index <= L3B_POLICY_COUNTERS_BLOCK; ++index) {
+	uint64_t starts[L3B_SESSION_FRONT_BLOCK + 1] = {0};
+	for (size_t index = 0; index <= L3B_SESSION_FRONT_BLOCK; ++index) {
 		if (arenas[index] == NULL) {
 			continue;
 		}
@@ -1975,136 +1737,104 @@ go_service_resolve(
 	return 1;
 }
 
-struct go_accepted_service_policy {
+// The accepted Service one reader proves: its incarnation and record identity.
+struct go_accepted_service {
 	uint64_t incarnation;
 	uint64_t identity;
-	struct l3b_allocation_ref policy;
-	struct l3b_allocation_ref counters;
 };
 
-enum go_service_policy_read_result {
-	GO_SERVICE_POLICY_UNAVAILABLE,
-	GO_SERVICE_POLICY_ABSENT,
-	GO_SERVICE_POLICY_FOUND,
+enum go_service_read_result {
+	GO_SERVICE_UNAVAILABLE,
+	GO_SERVICE_ABSENT,
+	GO_SERVICE_FOUND,
 };
 
-static const struct l3b_arena_record *
-go_service_policy_record(
-	const struct l3b_instance_view *view,
-	const struct l3b_instance_profile *profile,
-	const struct l3b_layout_extent *blocks,
-	struct l3b_allocation_ref ref,
-	struct l3b_arena_record_expectation expected
-) {
-	const struct l3b_role_arena *arena = go_object_area(
-		view, profile, blocks, expected.role_block
-	);
-	if (arena == NULL || ref.location < blocks[expected.role_block].offset) {
-		return NULL;
-	}
-	const uint64_t offset = ref.location - blocks[expected.role_block].offset;
-	const uint64_t end = __atomic_load_n(&arena->append_offset, __ATOMIC_SEQ_CST);
-	if (end > arena->bytes || offset > end ||
-	    offset < __atomic_load_n(&arena->retirement_offset, __ATOMIC_SEQ_CST) ||
-	    sizeof(struct l3b_arena_record) > end - offset) {
-		return NULL;
-	}
-	const struct l3b_arena_record *prefix = go_object_prefix(view, ref.location);
-	if (prefix == NULL || prefix->bytes < expected.record_bytes || prefix->operation == 0) {
-		return NULL;
-	}
-	expected.record_bytes = prefix->bytes;
-	expected.record_operation = prefix->operation;
-	return l3b_arena_record_resolve_exact(view, profile, blocks, ref, &expected);
-}
-
+// Read the accepted Service one snapshot row names.
+//
+// The prefix is read before the length, so the exact resolver proves the
+// identity, the format, the length and the operation of a sealed record.
 static bool
-go_service_policy_pair(
+go_accepted_service_record(
 	const struct l3b_instance_view *view,
 	const struct l3b_instance_profile *profile,
 	const struct l3b_layout_extent *blocks,
-	uint64_t epoch,
 	const struct l3b_accepted_snapshot_row *row,
-	struct go_accepted_service_policy *out
+	struct go_accepted_service *out
 ) {
-	const struct l3b_service_record_v1 *service = (const void *)go_service_policy_record(
-		view, profile, blocks, row->record, (struct l3b_arena_record_expectation){
-			L3B_SERVICE_BLOCK, L3B_SERVICE_CLAIM, L3B_SERVICE_ARENA_FORMAT,
-			L3B_SERVICE_ROLE, L3B_SERVICE_RECORD_FORMAT, sizeof(*service), 0,
-		}
+	const struct l3b_arena_record *prefix =
+		go_object_prefix(view, row->record.location);
+	if (prefix == NULL ||
+	    prefix->format != L3B_SERVICE_RECORD_FORMAT ||
+	    prefix->bytes <= sizeof(struct l3b_service_record_v1) ||
+	    prefix->operation == 0) {
+		return false;
+	}
+	const struct l3b_arena_record_expectation expected = {
+		.role_block = L3B_SERVICE_BLOCK,
+		.claim_cell = L3B_SERVICE_CLAIM,
+		.arena_format = L3B_SERVICE_ARENA_FORMAT,
+		.arena_role = L3B_SERVICE_ROLE,
+		.record_format = L3B_SERVICE_RECORD_FORMAT,
+		.record_bytes = prefix->bytes,
+		.record_operation = prefix->operation,
+	};
+	const struct l3b_service_record_v1 *service = (const void *)l3b_arena_record_resolve_exact(
+		view, profile, blocks, row->record, &expected
 	);
 	if (!l3b_service_record_valid(service) ||
 	    l3b_accepted_name_compare(&service->name, &row->name) != 0) {
 		return false;
 	}
-	const struct l3b_service_policy_v1 *policy = (const void *)go_service_policy_record(
-		view, profile, blocks, service->compiled_policy, (struct l3b_arena_record_expectation){
-			L3B_SERVICE_POLICY_BLOCK, L3B_SERVICE_POLICY_CLAIM, L3B_SERVICE_POLICY_ARENA_FORMAT,
-			L3B_SERVICE_POLICY_ROLE, L3B_SERVICE_POLICY_RECORD_FORMAT, sizeof(*policy), 0,
-		}
-	);
-	const struct l3b_policy_counters_v1 *counters = (const void *)go_service_policy_record(
-		view, profile, blocks, service->policy_counters, (struct l3b_arena_record_expectation){
-			L3B_POLICY_COUNTERS_BLOCK, L3B_POLICY_COUNTERS_CLAIM, L3B_POLICY_COUNTERS_ARENA_FORMAT,
-			L3B_POLICY_COUNTERS_ROLE, L3B_POLICY_COUNTERS_RECORD_FORMAT, sizeof(*counters), 0,
-		}
-	);
-	uint64_t policy_bytes = 0;
-	if (policy == NULL || counters == NULL ||
-	    !l3b_service_policy_geometry(policy->frame_bytes, &policy_bytes) ||
-	    policy_bytes != policy->record.bytes ||
-	    !l3b_service_policy_valid(policy, service->compiled_policy, policy->record.operation) ||
-	    !l3b_policy_counters_valid(counters, service->policy_counters, policy->record.operation) ||
-	    policy->service_incarnation != service->incarnation ||
-	    counters->service_incarnation != service->incarnation || counters->epoch != epoch ||
-	    counters->policy.location != service->compiled_policy.location ||
-	    counters->policy.identity != service->compiled_policy.identity) {
-		return false;
-	}
-	*out = (struct go_accepted_service_policy){
-		service->incarnation, row->record.identity, service->compiled_policy, service->policy_counters,
-	};
+	*out = (struct go_accepted_service){service->incarnation, row->record.identity};
+
 	return true;
 }
 
-static enum go_service_policy_read_result
-go_accepted_service_policy_read(
+// Read one accepted Service by name on the enrolled guarded boundary.
+//
+// The current root is acquired under one guard, the row is selected by name in
+// the service segment, and the exact role-2 record is proved under that same
+// guard, so a root another publisher moved cannot split the row from the record
+// it names. The sealed record's own name must equal the row's. Absence is only
+// answered on a resolved snapshot.
+static enum go_service_read_result
+go_accepted_service_read(
 	const struct l3b_instance_view *view,
 	const struct l3b_instance_profile *profile,
 	const struct l3b_layout_extent *blocks,
 	uint64_t epoch, uint64_t incarnation,
-	const struct l3b_accepted_name *name, struct go_accepted_service_policy *out
+	const struct l3b_accepted_name *name, struct go_accepted_service *out
 ) {
 	if (!l3b_accepted_name_valid(name) ||
 	    !go_object_slot_held(view, 0, epoch, incarnation) ||
 	    !go_object_gate_open(view, epoch)) {
-		return GO_SERVICE_POLICY_UNAVAILABLE;
+		return GO_SERVICE_UNAVAILABLE;
 	}
 	size_t count = 0;
 	struct l3b_root_guard *guard = (void *)l3b_layout_guards(view->layout, &count);
 	if (guard == NULL || count == 0) {
-		return GO_SERVICE_POLICY_UNAVAILABLE;
+		return GO_SERVICE_UNAVAILABLE;
 	}
 	const struct l3b_accepted_snapshot_read read = l3b_accepted_snapshot_acquire_once(
 		view, profile, blocks, guard
 	);
 	if (read.result != L3B_ROOT_ACQUIRED) {
-		return GO_SERVICE_POLICY_UNAVAILABLE;
+		return GO_SERVICE_UNAVAILABLE;
 	}
-	enum go_service_policy_read_result result = GO_SERVICE_POLICY_ABSENT;
+	enum go_service_read_result result = GO_SERVICE_ABSENT;
 	for (uint32_t index = 0; index < read.snapshot->service_count; ++index) {
 		const struct l3b_accepted_snapshot_row *row = &read.snapshot->rows[index];
 		const int order = l3b_accepted_name_compare(&row->name, name);
 		if (order >= 0) {
 			if (order == 0) {
-				result = go_service_policy_pair(view, profile, blocks, epoch, row, out) ?
-					GO_SERVICE_POLICY_FOUND : GO_SERVICE_POLICY_UNAVAILABLE;
+				result = go_accepted_service_record(view, profile, blocks, row, out) ?
+					GO_SERVICE_FOUND : GO_SERVICE_UNAVAILABLE;
 			}
 			break;
 		}
 	}
 	l3b_root_guard_release(guard);
-	return go_object_gate_open(view, epoch) ? result : GO_SERVICE_POLICY_UNAVAILABLE;
+	return go_object_gate_open(view, epoch) ? result : GO_SERVICE_UNAVAILABLE;
 }
 
 struct go_accepted_module_config {
@@ -3089,13 +2819,16 @@ func VirtualServicePayloadArenaBytes(shapes []VirtualServicePayloadShape) (uint6
 	return total, true
 }
 
-// PolicyCounterRow is one worker and journal pair a counter catalogue names.
-type PolicyCounterRow struct {
+// RosterRow is one worker and journal pair of the dataplane roster.
+type RosterRow struct {
 	Worker  uint64
 	Journal uint64
 }
 
-// RosterSnapshot is the exact dataplane roster a counter catalogue is bound to.
+// ErrRosterUnproven answers a create whose dataplane roster could not be proved.
+var ErrRosterUnproven = errors.New("the dataplane roster does not prove its worker and journal pairs")
+
+// RosterSnapshot is the exact dataplane roster a session front is sized for.
 //
 // The rows are the pairs the launch composed, in its order, and the reference is
 // the permanent claim of block 7. A roster whose rows are not complete is refused
@@ -3108,7 +2841,7 @@ type RosterSnapshot struct {
 	Roster      AllocationRef
 	Incarnation uint64
 	Epoch       uint64
-	Rows        []PolicyCounterRow
+	Rows        []RosterRow
 }
 
 // RosterSnapshot reads the roster of the dataplane participant of this epoch.
@@ -3116,7 +2849,7 @@ func (m *InstanceParticipant) RosterSnapshot(
 	epoch uint64,
 ) (RosterSnapshot, error) {
 	var snapshot RosterSnapshot
-	rows := make([]C.struct_l3b_policy_counter_row, C.L3B_POLICY_COUNTERS_MAX_WORKERS)
+	rows := make([]C.struct_l3b_roster_row, C.L3B_ROSTER_MAX_ROWS)
 	var incarnation, rosterEpoch C.uint64_t
 	var roster C.struct_l3b_allocation_ref
 	var pins runtime.Pinner
@@ -3147,123 +2880,16 @@ func (m *InstanceParticipant) RosterSnapshot(
 		Roster:      AllocationRef{Location: uint64(roster.location), Identity: uint64(roster.identity)},
 		Incarnation: uint64(incarnation),
 		Epoch:       uint64(rosterEpoch),
-		Rows:        make([]PolicyCounterRow, count),
+		Rows:        make([]RosterRow, count),
 	}
 	for at := uint64(0); at < count; at++ {
-		snapshot.Rows[at] = PolicyCounterRow{
+		snapshot.Rows[at] = RosterRow{
 			Worker:  uint64(rows[at].worker),
 			Journal: uint64(rows[at].journal),
 		}
 	}
 
 	return snapshot, nil
-}
-
-// ClaimServicePolicyArena claims block 1 once for this instance.
-func (m *InstanceParticipant) ClaimServicePolicyArena(epoch uint64) error {
-	return m.claimObjectArena(epoch, C.size_t(C.L3B_SERVICE_POLICY_BLOCK),
-		C.size_t(C.L3B_SERVICE_POLICY_ROLE),
-		C.uint64_t(C.L3B_SERVICE_POLICY_ARENA_FORMAT))
-}
-
-// ClaimPolicyCountersArena claims block 10 once for this instance.
-func (m *InstanceParticipant) ClaimPolicyCountersArena(epoch uint64) error {
-	return m.claimObjectArena(epoch, C.size_t(C.L3B_POLICY_COUNTERS_BLOCK),
-		C.size_t(C.L3B_POLICY_COUNTERS_ROLE),
-		C.uint64_t(C.L3B_POLICY_COUNTERS_ARENA_FORMAT))
-}
-
-// AppendServicePolicy appends one compiled empty policy under its reservation.
-//
-// The frame is the canonical frame of the exact F30 the service record will name,
-// already compared with it; this call writes it as the immutable policy of the
-// given service incarnation.
-func (m *InstanceParticipant) AppendServicePolicy(
-	epoch, index, operation, reference, incarnation uint64,
-	frame []byte, expected ObjectRange,
-) (AllocationRef, error) {
-	var ref AllocationRef
-	if len(frame) == 0 {
-		return ref, ErrJournalRefused
-	}
-	if !IsEmptyPolicyFrame(frame) {
-		return ref, ErrPolicyFrameNotEmpty
-	}
-	var location, identity C.uint64_t
-	var pins runtime.Pinner
-	pins.Pin(&frame[0])
-	pins.Pin(&location)
-	pins.Pin(&identity)
-	defer pins.Unpin()
-	appended := m.withJournalMapping(func(
-		view *C.struct_l3b_instance_view,
-		profile *C.struct_l3b_instance_profile,
-		blocks *C.struct_l3b_layout_extent,
-		capacity *C.struct_l3b_block11_capacity,
-		native C.uint64_t,
-	) bool {
-		return C.go_service_policy_append(
-			view, profile, blocks, capacity, C.uint64_t(epoch), native,
-			C.uint64_t(index), C.uint64_t(operation),
-			C.uint64_t(reference), C.uint64_t(incarnation),
-			(*C.uint8_t)(unsafe.Pointer(&frame[0])),
-			C.uint64_t(len(frame)),
-			C.uint64_t(expected.Start), C.uint64_t(expected.End),
-			&location, &identity,
-		) != 0
-	})
-	if !appended {
-		return ref, ErrJournalRefused
-	}
-	ref = AllocationRef{Location: uint64(location), Identity: uint64(identity)}
-
-	return ref, nil
-}
-
-// AppendPolicyCounters appends the catalogue that binds one policy to one roster.
-func (m *InstanceParticipant) AppendPolicyCounters(
-	epoch, index, operation, reference, incarnation uint64,
-	policy AllocationRef, roster RosterSnapshot, expected ObjectRange,
-) (AllocationRef, error) {
-	var ref AllocationRef
-	if len(roster.Rows) == 0 || roster.Roster.Identity == 0 {
-		return ref, ErrRosterUnproven
-	}
-	rows := make([]C.struct_l3b_policy_counter_row, len(roster.Rows))
-	for at, row := range roster.Rows {
-		rows[at].worker = C.uint64_t(row.Worker)
-		rows[at].journal = C.uint64_t(row.Journal)
-	}
-	var location, identity C.uint64_t
-	var pins runtime.Pinner
-	pins.Pin(&rows[0])
-	pins.Pin(&location)
-	pins.Pin(&identity)
-	defer pins.Unpin()
-	appended := m.withJournalMapping(func(
-		view *C.struct_l3b_instance_view,
-		profile *C.struct_l3b_instance_profile,
-		blocks *C.struct_l3b_layout_extent,
-		capacity *C.struct_l3b_block11_capacity,
-		native C.uint64_t,
-	) bool {
-		return C.go_policy_counters_append(
-			view, profile, blocks, capacity, C.uint64_t(epoch), native,
-			C.uint64_t(index), C.uint64_t(operation),
-			C.uint64_t(reference), C.uint64_t(incarnation),
-			nativeRef(policy), nativeRef(roster.Roster),
-			C.uint64_t(roster.Incarnation), C.uint64_t(roster.Epoch),
-			&rows[0], C.uint64_t(len(rows)),
-			C.uint64_t(expected.Start), C.uint64_t(expected.End),
-			&location, &identity,
-		) != 0
-	})
-	if !appended {
-		return ref, ErrJournalRefused
-	}
-	ref = AllocationRef{Location: uint64(location), Identity: uint64(identity)}
-
-	return ref, nil
 }
 
 // ClaimServiceArena claims block 2 once for this instance.
@@ -3316,8 +2942,6 @@ func (m *InstanceParticipant) AppendServiceRecord(
 			C.uint64_t(reference), nativeRef(record.Predecessor),
 			C.uint64_t(record.Incarnation),
 			(*C.char)(unsafe.Pointer(&name[0])), C.uint64_t(len(name)),
-			nativeRef(record.CompiledPolicy),
-			nativeRef(record.PolicyCounters),
 			(*C.uint8_t)(unsafe.Pointer(&record.Export[0])),
 			C.uint64_t(len(record.Export)),
 			C.uint64_t(expected.Start), C.uint64_t(expected.End),
@@ -3332,28 +2956,26 @@ func (m *InstanceParticipant) AppendServiceRecord(
 	return ref, nil
 }
 
-// AcceptedServicePolicy contains only copied identities and references.
-type AcceptedServicePolicy struct {
+// AcceptedService contains only copied identities.
+type AcceptedService struct {
 	Incarnation uint64
 	Token       MutationToken
-	Policy      AllocationRef
-	Counters    AllocationRef
 }
 
-// ReadAcceptedServicePolicy proves the native policy pair of one accepted Service.
+// ReadAcceptedService proves the accepted record of one Service by name.
 //
 // A false found result without an error means the sealed inventory lacks the name.
-func (m *InstanceParticipant) ReadAcceptedServicePolicy(epoch uint64, name string) (AcceptedServicePolicy, bool, error) {
+func (m *InstanceParticipant) ReadAcceptedService(epoch uint64, name string) (AcceptedService, bool, error) {
 	var nativeName C.struct_l3b_accepted_name
 	if len(name) == 0 || len(name) > len(nativeName.bytes) {
-		return AcceptedServicePolicy{}, false, ErrJournalRefused
+		return AcceptedService{}, false, ErrJournalRefused
 	}
 	nativeName.length = C.uint8_t(len(name))
 	for idx := range len(name) {
 		nativeName.bytes[idx] = C.uint8_t(name[idx])
 	}
-	var result C.struct_go_accepted_service_policy
-	var status C.enum_go_service_policy_read_result
+	var result C.struct_go_accepted_service
+	var status C.enum_go_service_read_result
 	var pins runtime.Pinner
 	pins.Pin(&nativeName)
 	pins.Pin(&result)
@@ -3362,24 +2984,22 @@ func (m *InstanceParticipant) ReadAcceptedServicePolicy(epoch uint64, name strin
 		view *C.struct_l3b_instance_view, profile *C.struct_l3b_instance_profile,
 		blocks *C.struct_l3b_layout_extent, incarnation C.uint64_t,
 	) bool {
-		status = C.go_accepted_service_policy_read(view, profile, blocks,
+		status = C.go_accepted_service_read(view, profile, blocks,
 			C.uint64_t(epoch), incarnation, &nativeName, &result,
 		)
 		return true
-	}) || status == C.GO_SERVICE_POLICY_UNAVAILABLE {
-		return AcceptedServicePolicy{}, false, ErrJournalRefused
+	}) || status == C.GO_SERVICE_UNAVAILABLE {
+		return AcceptedService{}, false, ErrJournalRefused
 	}
-	if status == C.GO_SERVICE_POLICY_ABSENT {
-		return AcceptedServicePolicy{}, false, nil
+	if status == C.GO_SERVICE_ABSENT {
+		return AcceptedService{}, false, nil
 	}
-	if status != C.GO_SERVICE_POLICY_FOUND {
-		return AcceptedServicePolicy{}, false, ErrJournalRefused
+	if status != C.GO_SERVICE_FOUND {
+		return AcceptedService{}, false, ErrJournalRefused
 	}
-	return AcceptedServicePolicy{
+	return AcceptedService{
 		Incarnation: uint64(result.incarnation),
 		Token:       MutationToken{Epoch: epoch, Identity: uint64(result.identity)},
-		Policy:      allocationRef(result.policy),
-		Counters:    allocationRef(result.counters),
 	}, true, nil
 }
 

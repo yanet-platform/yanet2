@@ -14,7 +14,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
@@ -208,10 +207,7 @@ func acceptUnprovedFrontFixture(
 	t.Helper()
 	const epoch, sequence, operation = 1, 0, 1
 	const slots = 16
-	serviceExport, err := l3bpb.EncodeServiceExport("svc", &l3bpb.PolicyBinding{
-		Source: []byte("s"), Key: []byte("k"), Revision: []byte("r"),
-		Policy: &l3bpb.PolicyBinding_DenyAll{DenyAll: &emptypb.Empty{}},
-	})
+	serviceExport, err := l3bpb.EncodeServiceExport("svc")
 	require.NoError(t, err)
 	serviceBytes, ok := authority.ServiceRecordSize(uint64(len(serviceExport)))
 	require.True(t, ok)

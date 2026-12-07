@@ -38,42 +38,9 @@ pub mod l3bpb {
     tonic::include_proto!("modules.l3b.controlplane.l3bpb.v1");
 }
 
-/// The v2 messages, whose policy binding carries ACL rules.
-///
-/// The v2 build maps the ACL package to [`aclpb_v1`], so the two generated
-/// halves of one message graph still live in this crate.
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod l3bpb_v2 {
     tonic::include_proto!("modules.l3b.controlplane.l3bpb.v2");
-}
-
-/// The generated ACL package the v2 policy binding refers to.
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod aclpb_v1 {
-    tonic::include_proto!("modules.acl.controlplane.aclpb.v1");
-}
-
-/// Serializes an action kind as its declared name, an undeclared number as the
-/// number itself.
-fn serialize_action_kind<S: serde::Serializer>(kind: &i32, serializer: S) -> Result<S::Ok, S::Error> {
-    commonpb::serde_with::declared_name(kind, serializer, aclpb_v1::ActionKind::as_str_name)
-}
-
-/// Deserializes an action kind from its declared name in any case or its
-/// number; null is PASS, as the native mapping says. Whether the kind is one
-/// the Service policy accepts is checked with the whole rule.
-fn deserialize_action_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    commonpb::serde_with::from_declared_name(deserializer, aclpb_v1::ActionKind::from_str_name)
-}
-
-/// Deserializes a native repeated field, whose absent, null and empty forms all
-/// mean empty, so `actions: null` is the same authored rule as no actions.
-fn deserialize_null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Deserializes a required string. An unquoted null and an empty value are

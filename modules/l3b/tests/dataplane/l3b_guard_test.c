@@ -1,5 +1,5 @@
 // Verifies that classification and in-place rewriting stay within readable
-// headers and declared options, and that policy-slot decisions fail closed.
+// headers and declared options.
 //
 // Required headers outside the head are rejected, while globally short ICMP
 // messages remain exempt from classification and rewriting.
@@ -252,28 +252,6 @@ test_headers_resident_accepts_non_ip(void) {
 	return TEST_SUCCESS;
 }
 
-static int
-test_policy_slot_unknown_denies(void) {
-	struct l3b_policy_read_slot slot = {
-		.state = L3B_POLICY_SLOT_UNKNOWN,
-	};
-	TEST_ASSERT(
-		!l3b_policy_allows(&slot, NULL), "unknown policy slot allowed"
-	);
-	return TEST_SUCCESS;
-}
-
-static int
-test_policy_slot_absent_continues(void) {
-	struct l3b_policy_read_slot slot = {
-		.state = L3B_POLICY_SLOT_ABSENT,
-	};
-	TEST_ASSERT(
-		l3b_policy_allows(&slot, NULL), "absent policy slot denied"
-	);
-	return TEST_SUCCESS;
-}
-
 // Verifies that the MSS clamp never walks TCP options declared beyond the
 // frame: a SYN with data_off 0xF on a frame carrying a thirty-byte transport
 // region must be left untouched, and no option byte may be read past the
@@ -366,9 +344,6 @@ main(void) {
 		 test_headers_resident_refuses_short_transport},
 		{"headers_resident_accepts_non_ip",
 		 test_headers_resident_accepts_non_ip},
-		{"policy_slot_unknown_denies", test_policy_slot_unknown_denies},
-		{"policy_slot_absent_continues",
-		 test_policy_slot_absent_continues},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

@@ -6,7 +6,6 @@ package authority
 #include "objects/l3b/api/l3b_module_config_v2.h"
 #include "objects/l3b/api/l3b_publisher_v2_local_profile.h"
 #include "objects/l3b/api/l3b_publisher_v2_ready.h"
-#include "objects/l3b/api/l3b_service_policy.h"
 #include "objects/l3b/api/l3b_session_front_v2.h"
 */
 import "C"
@@ -16,7 +15,10 @@ import "errors"
 // PublisherV2Blocks is the block count the v2 profile identity requires.
 //
 // It is also the number of claims each participant owns: the identity refuses a
-// profile where the two differ (instance_linux.go).
+// profile where the two differ (instance_linux.go). Blocks 1 and 10 stay in the
+// count at the guest base size.
+// shortcut: two unused blocks stay in the profile, drop them when the profile
+// identity is versioned.
 const PublisherV2Blocks = 14
 
 // Block indices the v2 profile reserves for the sealed records.
@@ -122,14 +124,6 @@ func NewPublisherV2Profile(
 	// The exact roster bytes, the same expression the dataplane builds: a floor
 	// here would silently differ from the C builder for some composition.
 	blocks[PublisherV2ReadyBlock] = PublisherV2RosterBytes(workers)
-	// Blocks 1 and 10 carry the Service policy pair. Each extent is one role arena
-	// header plus the frozen maximum of one record of that role, because a policy
-	// record is not the guest base: the pair would otherwise be claimed and could
-	// never be written.
-	policyPairBytes := uint64(C.L3B_SERVICE_POLICY_BLOCK_BYTES)
-	blocks[ServicePolicyBlock] = policyPairBytes
-	blocks[PolicyCountersBlock] = policyPairBytes
-
 	return NewInstanceProfile(
 		instance, participants, guards, PublisherV2Blocks, blocks,
 	)
