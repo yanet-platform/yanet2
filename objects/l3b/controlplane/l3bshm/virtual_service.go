@@ -77,7 +77,7 @@ func NewVirtualService(owner *agent.Agent, name string, config VirtualServiceCon
 	}
 	for _, timeout := range []*uint32{&value.SessionTimeouts.Tcp, &value.SessionTimeouts.TcpSyn, &value.SessionTimeouts.TcpSynAck, &value.SessionTimeouts.TcpFin, &value.SessionTimeouts.Udp, &value.SessionTimeouts.Other} {
 		if *timeout == 0 {
-			*timeout = 60
+			*timeout = 60_000
 		}
 	}
 	if _, err := cpconfig.RegisterCounter(&object.CpObject.LinkCounterRegistry, "packets", 1); err != nil {

@@ -115,6 +115,8 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		if family == "6" {
 			request.RealServers[0].DestinationAddress = net.ParseIP("2001:db8:2::1").To16()
 			request.RealServers[0].SourceNetwork = commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:3::/64"))
+		} else {
+			request.SessionTimeouts = &l3bpb.SessionTimeouts{Udp: 500}
 		}
 		_, err := client.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: request})
 		require.NoError(t, err)
@@ -143,6 +145,10 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			source, destination = "2001:db8::1", "2001:db8:ffff::1"
 			outsideSource, outsideDestination = "2001:db9::1", "2001:db8:1::1"
 		}
+		udpLifetime := 60 * time.Second
+		if !ipv6 {
+			udpLifetime = 500 * time.Millisecond
+		}
 		instance := dataplane.Instance()
 		admitted := nativeFrame(t, ipv6, layers.IPProtocolUDP, source, destination, 12345, 80)
 		result, err := dataplane.Round(0, 0, admitted)
@@ -156,7 +162,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.Len(t, page.Sessions, 1)
 		require.EqualValues(t, 12345, page.Sessions[0].SourcePort)
 		require.Equal(t, request.RealServers[0].DestinationAddress, page.Sessions[0].RealAddress)
-		require.Greater(t, page.Sessions[0].ExpiresAt, page.NowNs)
+		require.Equal(t, page.NowNs+uint64(udpLifetime), page.Sessions[0].ExpiresAt)
 		counts := nativeServiceCounts(t, instance, request.Name)
 		require.EqualValues(t, 1, counts["incoming"])
 		require.EqualValues(t, 1, counts["real/0"])
@@ -228,8 +234,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 				[2]uint64{amounts[0] - sent[name][0], amounts[1] - sent[name][1]}, name)
 		}
 
-		// Both pins are listed a page at a time, each one default lifetime
-		// ahead of the dataplane clock.
+		// Page through both pins and check their deadlines against the clock.
 		first, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 1})
 		require.NoError(t, err)
 		require.Len(t, first.Sessions, 1)
@@ -244,9 +249,8 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.Zero(t, last.NextCursor)
 		pinned := byPort(first.Sessions, second.Sessions)
 		require.Equal(t, []uint32{12345, 54321}, []uint32{pinned[0].SourcePort, pinned[1].SourcePort})
-		for _, session := range pinned {
-			require.Equal(t, first.NowNs+60_000_000_000, session.ExpiresAt)
-		}
+		require.Equal(t, first.NowNs+uint64(udpLifetime), pinned[0].ExpiresAt)
+		require.Equal(t, first.NowNs+uint64(60*time.Second), pinned[1].ExpiresAt)
 
 		// The replacement keeps the table: the pins, their counters and the
 		// pinned traffic survive it.
@@ -262,6 +266,18 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)
+
+		if !ipv6 {
+			deadline := time.Unix(0, int64(pinned[0].ExpiresAt))
+			require.NoError(t, dataplane.SetTime(deadline.Add(-time.Nanosecond)))
+			beforeDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+			require.NoError(t, err)
+			require.Equal(t, pinned, byPort(beforeDeadline.Sessions))
+			require.NoError(t, dataplane.SetTime(deadline))
+			atDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+			require.NoError(t, err)
+			require.Equal(t, pinned[1:], atDeadline.Sessions)
+		}
 
 		// Past its deadline a session leaves the listing.
 		require.NoError(t, dataplane.SetTime(time.Unix(0, int64(first.NowNs)).Add(61*time.Second)))
