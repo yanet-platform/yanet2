@@ -4,7 +4,7 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 
 use proptest::{collection::vec, option, prelude::*, sample::Index};
 
-use crate::{ParseError, checksum};
+use crate::{ParseError, checksum::InternetChecksum};
 
 /// Run configuration without a failure file in the source tree.
 ///
@@ -95,28 +95,12 @@ impl Family {
         Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3])
     }
 
-    /// Full L4 checksum of a segment whose checksum field is zero.
-    pub fn l4_checksum(self, src: [u8; 16], dst: [u8; 16], protocol: u8, segment: &[u8]) -> u16 {
+    /// A checksum started with the family's pseudo header of a segment of
+    /// the length, before any of its bytes.
+    pub fn checksum(self, src: [u8; 16], dst: [u8; 16], protocol: u8, len: usize) -> InternetChecksum {
         match self {
-            Self::V4 => checksum::l4_checksum_ipv4(Self::v4(src), Self::v4(dst), protocol, segment),
-            Self::V6 => checksum::l4_checksum_ipv6(Ipv6Addr::from(src), Ipv6Addr::from(dst), protocol, segment),
-        }
-    }
-
-    /// Whether the segment's checksum verifies over the pseudo header.
-    pub fn l4_is_valid(self, src: [u8; 16], dst: [u8; 16], protocol: u8, segment: &[u8]) -> bool {
-        match self {
-            Self::V4 => checksum::l4_is_valid_ipv4(Self::v4(src), Self::v4(dst), protocol, segment),
-            Self::V6 => checksum::l4_is_valid_ipv6(Ipv6Addr::from(src), Ipv6Addr::from(dst), protocol, segment),
-        }
-    }
-
-    /// Whether the checksum of a segment split into slices verifies over the
-    /// pseudo header.
-    pub fn l4_is_valid_slices(self, src: [u8; 16], dst: [u8; 16], protocol: u8, segment: Vec<&[u8]>) -> bool {
-        match self {
-            Self::V4 => checksum::l4_is_valid_ipv4_slices(Self::v4(src), Self::v4(dst), protocol, segment),
-            Self::V6 => checksum::l4_is_valid_ipv6_slices(Ipv6Addr::from(src), Ipv6Addr::from(dst), protocol, segment),
+            Self::V4 => InternetChecksum::new4(Self::v4(src), Self::v4(dst), protocol, len),
+            Self::V6 => InternetChecksum::new6(Ipv6Addr::from(src), Ipv6Addr::from(dst), protocol, len),
         }
     }
 }

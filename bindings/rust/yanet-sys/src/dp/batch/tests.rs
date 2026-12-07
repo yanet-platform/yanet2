@@ -10,6 +10,8 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
+use yanet_packet::checksum::InternetChecksum;
+
 use super::*;
 use crate::dp::attach::test_batch;
 
@@ -763,10 +765,14 @@ fn seal_transport(frame: &mut [u8], transport: usize) {
     let segment = &frame[transport..];
     let checksum = if ipv4 {
         let address = |at: usize| Ipv4Addr::from(<[u8; 4]>::try_from(&frame[at..at + 4]).expect("an address"));
-        yanet_packet::checksum::l4_checksum_ipv4(address(26), address(30), protocol, segment)
+        InternetChecksum::new4(address(26), address(30), protocol, segment.len())
+            .write(segment)
+            .finish()
     } else {
         let address = |at: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[at..at + 16]).expect("an address"));
-        yanet_packet::checksum::l4_checksum_ipv6(address(22), address(38), protocol, segment)
+        InternetChecksum::new6(address(22), address(38), protocol, segment.len())
+            .write(segment)
+            .finish()
     };
     let checksum = if checksum == 0 && protocol == 17 {
         0xffff
@@ -861,10 +867,14 @@ fn inconsistency(
     let segment = &frame[transport..covered_end];
     let valid = if ipv4 {
         let address = |at: usize| Ipv4Addr::from(<[u8; 4]>::try_from(&frame[at..at + 4]).expect("an address"));
-        yanet_packet::checksum::l4_is_valid_ipv4(address(network + 12), address(network + 16), protocol, segment)
+        InternetChecksum::new4(address(network + 12), address(network + 16), protocol, segment.len())
+            .write(segment)
+            .is_valid()
     } else {
         let address = |at: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[at..at + 16]).expect("an address"));
-        yanet_packet::checksum::l4_is_valid_ipv6(address(network + 8), address(network + 24), protocol, segment)
+        InternetChecksum::new6(address(network + 8), address(network + 24), protocol, segment.len())
+            .write(segment)
+            .is_valid()
     };
     (transport_kept && !valid).then_some("transport checksum")
 }
