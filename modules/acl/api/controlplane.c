@@ -49,7 +49,6 @@ acl_module_config_destroy(struct cp_module *cp_module) {
 
 	value_table_free(&config->filter_ip4.root_joint);
 	value_table_free(&config->filter_ip4.plain_proto_joint);
-	vline_free(&config->filter_ip4.rule_map);
 	memset(&config->filter_ip4, 0, sizeof(config->filter_ip4));
 
 	rule_table_free(&config->filter_ip4_tcp.root_joint);
@@ -65,7 +64,6 @@ acl_module_config_destroy(struct cp_module *cp_module) {
 
 	value_table_free(&config->filter_ip6.root_joint);
 	value_table_free(&config->filter_ip6.plain_proto_joint);
-	vline_free(&config->filter_ip6.rule_map);
 	memset(&config->filter_ip6, 0, sizeof(config->filter_ip6));
 
 	rule_table_free(&config->filter_ip6_tcp.root_joint);
@@ -740,7 +738,8 @@ acl_module_derive_l2(
  * union of the plain and the port scoped projections of the family,
  * the fragment suffix over the plain projection alone, and the plain
  * family filter joining the suffix classes onto the core classes
- * through its root joint and decoding over the plain projection.
+ * through its root joint, which the derivation decodes over the plain
+ * projection.
  *
  * The core groups come from the union projection while the fragment
  * groups come from the plain one, so a rule absent from either side
@@ -935,9 +934,10 @@ error:
 }
 
 /*
- * Derives the plain ip4 family filter decoder: the rule count and
- * the rule map of the family projection resolved out of the root
- * classes of the build. The stage argument is the root stage the build
+ * Decodes the plain ip4 family filter: the rule count of the family
+ * projection, and the rules of the projection resolved out of the root
+ * classes of the build into the root joint itself, so a lookup of the
+ * joint yields the rule. The stage argument is the root stage the build
  * handed out; the derivation consumes it, so it is released here.
  */
 static int
@@ -962,13 +962,11 @@ acl_module_derive_ip4(
 	config->filter_rule_count_ip4 = project_acl_rules(
 		acl_rules, acl_rule_count, rule_ptrs, check_acl_rule_plain
 	);
-	if (classify_decode(
-		    memory_context,
-		    "ip4:rules",
+	if (classify_decode_joint(
 		    plain_stage,
 		    rule_ptrs,
 		    acl_rule_count,
-		    &config->filter_ip4.rule_map
+		    &config->filter_ip4.root_joint
 	    )) {
 		free(rule_ptrs);
 		classifier_fini(plain_stage, memory_context, acl_rule_count);
@@ -1162,10 +1160,9 @@ error:
 }
 
 /*
- * Derives the plain ip6 family filter decoder: the rule count and
- * the rule map of the family projection resolved out of the root
- * classes of the build. The stage argument is the root stage the build
- * handed out; the derivation consumes it, so it is released here.
+ * Decodes the plain ip6 family filter as the ip4 one is decoded. The
+ * stage argument is the root stage the build handed out; the derivation
+ * consumes it, so it is released here.
  */
 static int
 acl_module_derive_ip6(
@@ -1188,13 +1185,11 @@ acl_module_derive_ip6(
 	config->filter_rule_count_ip6 = project_acl_rules(
 		acl_rules, acl_rule_count, rule_ptrs, check_acl_rule_plain
 	);
-	if (classify_decode(
-		    memory_context,
-		    "ip6:rules",
+	if (classify_decode_joint(
 		    plain_stage,
 		    rule_ptrs,
 		    acl_rule_count,
-		    &config->filter_ip6.rule_map
+		    &config->filter_ip6.root_joint
 	    )) {
 		free(rule_ptrs);
 		classifier_fini(plain_stage, memory_context, acl_rule_count);

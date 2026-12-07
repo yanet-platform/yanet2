@@ -561,6 +561,32 @@ make_packet(
 }
 
 /*
+ * The row of the middle joint of a core classifier for the device class
+ * of an execution context: what the commit of the module resolves once
+ * per context, as the test resolves it per call.
+ */
+static const uint32_t *
+core6_mid_row(
+	const struct acl_classifier_core6 *core, uint32_t module_device_id
+) {
+	return value_table_get_ptr(
+		&core->mid_joint,
+		acl_lookup_device(&core->dev_attr, module_device_id),
+		0
+	);
+}
+
+// A family batch of one IPv6 packet, as the handler of the module fills
+// it for a batch of one.
+static void
+family_batch_fill(struct acl_family_batch *batch, const struct packet *packet) {
+	batch->packets[0] = packet;
+	batch->at[0] = 0;
+	batch->path[0] = acl_packet_path(packet, IPPROTO_ICMPV6);
+	batch->count = 1;
+}
+
+/*
  * Classifies one synthetic packet through the ip6 filter: the core
  * dispatcher yields the core classes, the decoder resolves them into
  * the rules of the ip6 projection.
@@ -577,28 +603,25 @@ classify_ip6(
 ) {
 	struct packet packet;
 	make_packet(&packet, src, dst, sport, dport);
-	struct packet *packet_ptr = &packet;
 
-	uint32_t classes[1];
+	struct acl_family_batch batch;
+	family_batch_fill(&batch, &packet);
 	uint32_t results[1];
-	acl_classify_core6(
-		core,
-		module_device_id,
-		(const struct packet **)&packet_ptr,
-		classes,
-		1
-	);
-	classify_resolve(&flt->rule_map, classes, results, 1);
+	acl_classify_core6(core, core6_mid_row(core, module_device_id), &batch);
+	classify_resolve(&flt->rule_map, batch.core, results, 1);
 
 	free_packet(&packet);
 	return results[0];
 }
 
 /*
- * Classifies one synthetic packet through the port scoped filter: the
- * core dispatcher yields the shared core classes once, the ports
- * dispatcher yields the ports classes, and the family root joint
- * resolves both into the rules of the port scoped projection.
+ * Classifies one synthetic packet through the port scoped filter, by
+ * the udp path of the module: the core dispatcher yields the shared
+ * core classes once, the path resolves its ports classes, and the
+ * family root joint resolves both into the rules of the port scoped
+ * projection. Every rule of the test restricts a port side, so the
+ * path meets no rule of vacuous ports and takes no without-ports
+ * decoding.
  */
 static uint32_t
 classify_ip6_port(
@@ -613,27 +636,20 @@ classify_ip6_port(
 ) {
 	struct packet packet;
 	make_packet(&packet, src, dst, sport, dport);
-	struct packet *packet_ptr = &packet;
 
-	uint32_t core_classes[1];
-	uint32_t port_classes[1];
-	uint32_t results[1];
-	acl_classify_core6(
-		core,
-		module_device_id,
-		(const struct packet **)&packet_ptr,
-		core_classes,
-		1
-	);
-	acl_classify_ports(
-		ports, (const struct packet **)&packet_ptr, port_classes, 1
-	);
-	classify_rule_table_lookup(
-		&flt->root_joint, core_classes, port_classes, results, 1
+	struct acl_family_batch batch;
+	family_batch_fill(&batch, &packet);
+	acl_classify_core6(core, core6_mid_row(core, module_device_id), &batch);
+
+	const struct vline no_vac_rules = {0};
+	struct acl_path_batch paths;
+	uint32_t rules[1] = {CLASSIFY_RULE_INVALID};
+	acl_classify_udp(
+		ports, &flt->root_joint, &no_vac_rules, &batch, &paths, rules
 	);
 
 	free_packet(&packet);
-	return results[0];
+	return rules[0];
 }
 
 /*
@@ -662,14 +678,15 @@ classify_flat(
 	uint32_t ipproto[1];
 	uint32_t psrc[1];
 	uint32_t pdst[1];
-	uint8_t addrs6[1][NET6_LEN];
 
 	uint32_t dev_class =
 		acl_lookup_device(&cls->dev_attr, module_device_id);
-	acl_packet_get_net6_src_batch(batch, addrs6[0], 1);
-	classify_net6_lookup(&cls->net6_src_attr, addrs6[0], n6s, 1);
-	acl_packet_get_net6_dst_batch(batch, addrs6[0], 1);
-	classify_net6_lookup(&cls->net6_dst_attr, addrs6[0], n6d, 1);
+	classify_net6_lookup_by(
+		&cls->net6_src_attr, acl_packet_net6_src, batch, n6s, 1
+	);
+	classify_net6_lookup_by(
+		&cls->net6_dst_attr, acl_packet_net6_dst, batch, n6d, 1
+	);
 	acl_lookup_ipproto(&cls->ipproto_attr, batch, ipproto, 1);
 	acl_lookup_ports(
 		&cls->port_src_attr, &cls->port_dst_attr, batch, psrc, pdst, 1
