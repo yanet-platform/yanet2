@@ -1106,8 +1106,8 @@ func Test_Unrdup_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	require.Len(t, result.Drop, 1, "the published configuration still consumes the error")
 }
 
-// Test_Unrdup_EmptyUpdateClearsPublishedServices pins replacement of a live
-// service set, not just construction of an initially empty configuration.
+// Test_Unrdup_EmptyUpdateClearsPublishedServices verifies that an empty update
+// replaces a live service set, not just an initially empty configuration.
 func Test_Unrdup_EmptyUpdateClearsPublishedServices(t *testing.T) {
 	harness, agent := newHarness(t)
 	backend := newBackend(t, harness, agent)
@@ -1373,8 +1373,9 @@ func Test_Unrdup_ConsumesServedErrors(t *testing.T) {
 	}
 }
 
-// Test_Unrdup_HandlesNonRedistributedPackets distinguishes unserved traffic
-// from malformed or misaddressed errors, which the accepted policy consumes.
+// Test_Unrdup_HandlesNonRedistributedPackets verifies that unserved traffic is
+// told apart from malformed or misaddressed errors, which the accepted policy
+// consumes.
 func Test_Unrdup_HandlesNonRedistributedPackets(t *testing.T) {
 	// with returns the error with a change made to it.
 	with := func(quoted quotedError, change func(*quotedError)) quotedError {
