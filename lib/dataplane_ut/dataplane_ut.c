@@ -665,7 +665,9 @@ dataplane_ut_run(
 		);
 	}
 
-	worker_pipeline_round(dp_worker, cp_config_gen, config_gen_ectx);
+	bool tx_buckets_filled = worker_pipeline_round(
+		dp_worker, cp_config_gen, config_gen_ectx
+	);
 
 	packet_list_concat(&result->output, &packet_front->output);
 	packet_list_concat(&result->drop, &packet_front->drop);
@@ -674,12 +676,18 @@ dataplane_ut_run(
 	// The write stage a real worker runs is absent here, so the
 	// transmit buckets the output-entry terminals filled are the
 	// egress set: every bucket's packets would be written out, and
-	// they become the result's output in bucket order.
-	struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
-	for (uint32_t bucket_idx = 0;
-	     bucket_idx < config_gen_ectx->tx_bucket_count;
-	     ++bucket_idx) {
-		packet_list_concat(&result->output, buckets + bucket_idx);
+	// they become the result's output in bucket order. Its walk is
+	// mirrored the same way: only for a round whose terminals landed
+	// a packet.
+	if (tx_buckets_filled) {
+		struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
+		for (uint32_t bucket_idx = 0;
+		     bucket_idx < config_gen_ectx->tx_bucket_count;
+		     ++bucket_idx) {
+			packet_list_concat(
+				&result->output, buckets + bucket_idx
+			);
+		}
 	}
 
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
