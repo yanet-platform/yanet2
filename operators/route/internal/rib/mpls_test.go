@@ -26,6 +26,45 @@ func Test_MPLSRIB_Update_LabelChange(t *testing.T) {
 	require.Equal(t, stamped(session, relabeled), mplsRib.Best())
 }
 
+// Test_MPLSRIB_Update_NexthopChangeReplacesPath verifies that a peer
+// re-announcing a path under the same GlobalID through a new nexthop
+// replaces the tunnel to the old one.
+func Test_MPLSRIB_Update_NexthopChangeReplacesPath(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	route := mplsRoute("2001:db8:1::/48", "2001:db8::1", 100)
+	route.Peer = netip.MustParseAddr("198.51.100.1")
+	route.GlobalID = 7
+
+	update(t, mplsRib, session, route)
+	moved := route
+	moved.NextHop = netip.MustParseAddr("2001:db8::2")
+	update(t, mplsRib, session, moved)
+
+	require.Equal(t, stamped(session, moved), mplsRib.Best())
+}
+
+// Test_MPLSRIB_Update_AddPathKeepsPeerPaths verifies that two paths of one
+// peer with distinct GlobalIDs through one nexthop both reach the ECMP set
+// under their own labels, and that a withdraw of one leaves the other.
+func Test_MPLSRIB_Update_AddPathKeepsPeerPaths(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	first := mplsRoute("2001:db8:1::/48", "2001:db8::1", 100)
+	first.Peer = netip.MustParseAddr("198.51.100.1")
+	first.GlobalID = 1
+	second := mplsRoute("2001:db8:1::/48", "2001:db8::1", 200)
+	second.Peer = first.Peer
+	second.GlobalID = 2
+
+	update(t, mplsRib, session, first)
+	update(t, mplsRib, session, second)
+	require.Equal(t, stamped(session, first, second), mplsRib.Best())
+
+	withdrawn := first
+	withdrawn.ToRemove = true
+	update(t, mplsRib, session, withdrawn)
+	require.Equal(t, stamped(session, second), mplsRib.Best())
+}
+
 // Test_MPLSRIB_Best_MergesTunnelAcrossRDs verifies that the routes of two
 // RDs reaching one tunnel publish it once, with the latest weight of the
 // route with the lower RD.
@@ -40,8 +79,8 @@ func Test_MPLSRIB_Best_MergesTunnelAcrossRDs(t *testing.T) {
 }
 
 // Test_MPLSRIB_Best_TiedRoutes verifies that the ECMP set of a prefix holds
-// the routes of every (nexthop, RD) that tie for best, ordered by nexthop and
-// RD, and leaves out a less preferred one.
+// every path that ties for best, ordered by nexthop, and leaves out a less
+// preferred one.
 func Test_MPLSRIB_Best_TiedRoutes(t *testing.T) {
 	mplsRib, session := newMPLSRIB()
 	second := mplsRoute("2001:db8:1::/48", "2001:db8::2", 100)
@@ -196,12 +235,12 @@ func Test_MPLSRIB_CleanupTask_Quit(t *testing.T) {
 // announcements and withdraws the ECMP sets equal those a direct selection
 // over the surviving announcements gives.
 //
-// The reference keeps the latest announcement of every (prefix, nexthop, RD,
-// peer), takes the best rank of each (nexthop, RD), keeps the (nexthop, RD)
-// pairs whose rank ties for best within the prefix, and of the pairs
-// reaching one tunnel keeps the lowest RD. A route's label and weight follow
-// from its rank, so peers that tie publish the same tunnel and the
-// comparison does not depend on which of them wins.
+// The reference keeps the latest announcement of every (prefix, RD, peer,
+// GlobalID) path whatever its nexthop, keeps the paths whose rank ties for
+// best within the prefix, and of the paths reaching one tunnel keeps the
+// lowest RD. A route's label and weight follow from its rank, so paths that
+// tie publish the same tunnel and the comparison does not depend on which
+// of them wins.
 func Test_MPLSRIB_Best_MatchesReference(t *testing.T) {
 	prefixes := []string{"10.0.0.0/24", "10.0.1.0/24", "2001:db8:1::/48"}
 	nexthops := []string{"2001:db8::1", "2001:db8::2", "2001:db8::3"}
@@ -218,6 +257,7 @@ func Test_MPLSRIB_Best_MatchesReference(t *testing.T) {
 				NextHop:   netip.MustParseAddr(nexthops[random.IntN(len(nexthops))]),
 				Peer:      netip.MustParseAddr(peers[random.IntN(len(peers))]),
 				RD:        uint64(random.IntN(3) + 1),
+				GlobalID:  uint32(random.IntN(2) + 1),
 				Pref:      uint32(100 * (random.IntN(2) + 1)),
 				ASPathLen: uint8(random.IntN(2) + 1),
 				Med:       uint32(10 * random.IntN(2)),
@@ -227,7 +267,7 @@ func Test_MPLSRIB_Best_MatchesReference(t *testing.T) {
 			route.LargeCommunities = []rib.LargeCommunity{{GlobalAdministrator: 13238, LocalDataPart1: 1, LocalDataPart2: rank % 7}}
 			route.ToRemove = random.IntN(4) == 0
 
-			key := referenceKey{prefix: route.Prefix, nexthop: route.NextHop, rd: route.RD, peer: route.Peer}
+			key := referenceKey{prefix: route.Prefix, rd: route.RD, peer: route.Peer, globalID: route.GlobalID}
 			if route.ToRemove {
 				delete(reference, key)
 			} else {
@@ -292,13 +332,12 @@ func peerRoute(peer string, pref uint32, weight uint32) rib.Route {
 	return route
 }
 
-// referenceKey identifies one peer's announcement of a (nexthop, RD) within
-// a prefix.
+// referenceKey identifies one BGP path within a prefix.
 type referenceKey struct {
-	prefix  netip.Prefix
-	nexthop netip.Addr
-	rd      uint64
-	peer    netip.Addr
+	prefix   netip.Prefix
+	rd       uint64
+	peer     netip.Addr
+	globalID uint32
 }
 
 // publishedTunnel is what a best route contributes to the route-mpls table.
@@ -310,24 +349,11 @@ type publishedTunnel struct {
 	weight  uint64
 }
 
-// referenceBest selects the ECMP sets of the announcements directly and
-// returns their tunnels in publishedTunnels order.
-func referenceBest(announcements map[referenceKey]rib.Route) []publishedTunnel {
-	type group struct {
-		prefix  netip.Prefix
-		nexthop netip.Addr
-		rd      uint64
-	}
-	groupBest := map[group]rib.Route{}
-	for key, route := range announcements {
-		groupKey := group{prefix: key.prefix, nexthop: key.nexthop, rd: key.rd}
-		if best, ok := groupBest[groupKey]; !ok || rankOf(route) > rankOf(best) {
-			groupBest[groupKey] = route
-		}
-	}
-
+// referenceBest selects the ECMP sets of the paths directly and returns
+// their tunnels in publishedTunnels order.
+func referenceBest(paths map[referenceKey]rib.Route) []publishedTunnel {
 	prefixBest := map[netip.Prefix]uint32{}
-	for key, route := range groupBest {
+	for key, route := range paths {
 		prefixBest[key.prefix] = max(prefixBest[key.prefix], rankOf(route))
 	}
 
@@ -337,11 +363,11 @@ func referenceBest(announcements map[referenceKey]rib.Route) []publishedTunnel {
 		label   uint32
 	}
 	tunnels := map[tunnel]rib.Route{}
-	for key, route := range groupBest {
+	for key, route := range paths {
 		if rankOf(route) != prefixBest[key.prefix] {
 			continue
 		}
-		tunnelKey := tunnel{prefix: key.prefix, nexthop: key.nexthop, label: route.MplsLabelStack[0]}
+		tunnelKey := tunnel{prefix: key.prefix, nexthop: route.NextHop, label: route.MplsLabelStack[0]}
 		if kept, ok := tunnels[tunnelKey]; !ok || route.RD < kept.RD {
 			tunnels[tunnelKey] = route
 		}

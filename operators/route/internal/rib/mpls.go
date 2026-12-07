@@ -13,16 +13,28 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
 )
 
-// mplsRouteKey identifies an MPLS route within a prefix.
-type mplsRouteKey struct {
-	destination netip.Addr
-	rd          uint64
+// mplsPathKey identifies a BGP path within a prefix.
+//
+// A peer re-announcing a path keeps its GlobalID, so a new nexthop or label
+// replaces the path instead of adding one. The RD is part of the VPN
+// network a path belongs to.
+type mplsPathKey struct {
+	rd       uint64
+	peer     netip.Addr
+	globalID uint32
 }
 
-// mplsPeerRouteList holds the routes of one prefix: every peer's
-// announcement of each (nexthop, RD), best first.
-type mplsPeerRouteList struct {
-	routes map[mplsRouteKey][]Route
+func newMPLSPathKey(route Route) mplsPathKey {
+	return mplsPathKey{
+		rd:       route.RD,
+		peer:     route.Peer,
+		globalID: route.GlobalID,
+	}
+}
+
+// mplsPathList holds the paths of one prefix.
+type mplsPathList struct {
+	paths map[mplsPathKey]Route
 }
 
 // MPLSRIB is the operator's MPLS routing table.
@@ -31,8 +43,8 @@ type mplsPeerRouteList struct {
 // resolution. The ECMP set of a prefix is selected when the table is read,
 // not stored. Feed sessions work as in the plain RIB.
 type MPLSRIB struct {
-	mu         sync.RWMutex
-	peerRoutes maptrie.MapTrie[netip.Prefix, netip.Addr, mplsPeerRouteList]
+	mu       sync.RWMutex
+	prefixes maptrie.MapTrie[netip.Prefix, netip.Addr, mplsPathList]
 	// changedAt is the last change to the best routes in Unix nanoseconds,
 	// zero before the first one.
 	changedAt atomic.Int64
@@ -49,116 +61,65 @@ func NewMPLSRIB(options ...Option) *MPLSRIB {
 	}
 
 	return &MPLSRIB{
-		peerRoutes: maptrie.NewMapTrie[netip.Prefix, netip.Addr, mplsPeerRouteList](0),
-		log:        opts.Log,
+		prefixes: maptrie.NewMapTrie[netip.Prefix, netip.Addr, mplsPathList](0),
+		log:      opts.Log,
 	}
 }
 
-// sameBest reports whether two best routes of one (nexthop, RD) publish the
-// same rule and rank the same.
-//
-// The peer and the bookkeeping fields do not reach route-mpls, so a change
-// to them alone is no change.
-func sameBest(first Route, second Route) bool {
-	return first.NextHop == second.NextHop &&
-		first.RD == second.RD &&
-		slices.Equal(first.MplsLabelStack, second.MplsLabelStack) &&
-		first.Weight() == second.Weight() &&
-		routeCompare(first, second) == 0
-}
-
-// Withdraw drops the peer's announcement and reports whether the best route
-// of its (nexthop, RD) changed.
-func (m mplsPeerRouteList) Withdraw(route Route) (mplsPeerRouteList, bool) {
-	key := mplsRouteKey{
-		destination: route.NextHop,
-		rd:          route.RD,
-	}
-
-	items := m.routes[key]
+// Withdraw drops the path and reports whether the published tunnels of the
+// prefix changed.
+func (m mplsPathList) Withdraw(route Route) (mplsPathList, bool) {
+	key := newMPLSPathKey(route)
 	// BGP may send a withdraw without any preceding update.
-	idx := slices.IndexFunc(items, func(known Route) bool { return known.Peer == route.Peer })
-	if idx == -1 {
+	if _, ok := m.paths[key]; !ok {
 		return m, false
 	}
 
-	previous := items[0]
-	items = slices.Delete(items, idx, idx+1)
-	if len(items) == 0 {
-		delete(m.routes, key)
-		return m, true
-	}
-
-	m.routes[key] = items
-	return m, idx == 0 && !sameBest(previous, items[0])
+	before := m.AppendBest(nil)
+	delete(m.paths, key)
+	return m, !samePublished(before, m.AppendBest(nil))
 }
 
-// Stale returns the routes stored by sessionID and older sessions.
-func (m mplsPeerRouteList) Stale(sessionID uint64) []Route {
+// Stale returns the paths stored by sessionID and older sessions.
+func (m mplsPathList) Stale(sessionID uint64) []Route {
 	var stale []Route
-	for _, routes := range m.routes {
-		for _, route := range routes {
-			if route.SessionID <= sessionID {
-				stale = append(stale, route)
-			}
+	for _, route := range m.paths {
+		if route.SessionID <= sessionID {
+			stale = append(stale, route)
 		}
 	}
 	return stale
 }
 
-// Update records the peer's announcement and reports whether the best route
-// of its (nexthop, RD) changed.
-func (m mplsPeerRouteList) Update(route Route) (mplsPeerRouteList, bool) {
-	key := mplsRouteKey{
-		destination: route.NextHop,
-		rd:          route.RD,
-	}
-
-	items, ok := m.routes[key]
-	if !ok {
-		m.routes[key] = []Route{route}
-		return m, true
-	}
-	previous := items[0]
-
-	idx := slices.IndexFunc(items, func(known Route) bool { return known.Peer == route.Peer })
-	if idx == -1 {
-		items = append(items, route)
-	} else {
-		items[idx] = route
-	}
-
-	// A stable sort keeps the best of equally preferred routes in place.
-	slices.SortStableFunc(items, routeCompareRev)
-
-	m.routes[key] = items
-	return m, !sameBest(previous, items[0])
+// Update records the path, replacing an earlier version of it, and reports
+// whether the published tunnels of the prefix changed.
+func (m mplsPathList) Update(route Route) (mplsPathList, bool) {
+	before := m.AppendBest(nil)
+	m.paths[newMPLSPathKey(route)] = route
+	return m, !samePublished(before, m.AppendBest(nil))
 }
 
 // AppendBest appends the prefix's ECMP set to routes, one route per
-// tunnel, ordered by destination, label and RD.
+// tunnel, ordered by destination and label.
 //
-// The set holds the best route of each (nexthop, RD) that ties for the best
-// of the prefix. route-mpls tells tunnels apart by destination and label
-// only, so of several RDs reaching one tunnel the lowest RD is kept.
+// The set holds every path that ties for the best of the prefix. route-mpls
+// tells tunnels apart by destination and label only, so of several paths
+// reaching one tunnel the one with the lowest RD, then peer and GlobalID is
+// kept.
 //
 // The appended routes share their slices with the RIB, which replaces a
 // stored route whole and never writes into them.
-func (m mplsPeerRouteList) AppendBest(routes []Route) []Route {
+func (m mplsPathList) AppendBest(routes []Route) []Route {
 	var best *Route
-	for _, items := range m.routes {
-		if best == nil || routeCompare(items[0], *best) > 0 {
-			best = &items[0]
-		}
-	}
-	if best == nil {
-		return routes
-	}
-
-	tied := make([]*Route, 0, len(m.routes))
-	for _, items := range m.routes {
-		if routeCompare(items[0], *best) == 0 {
-			tied = append(tied, &items[0])
+	tied := make([]*Route, 0, len(m.paths))
+	for key := range m.paths {
+		route := m.paths[key]
+		switch {
+		case best == nil || routeCompare(route, *best) > 0:
+			best = &route
+			tied = append(tied[:0], &route)
+		case routeCompare(route, *best) == 0:
+			tied = append(tied, &route)
 		}
 	}
 	slices.SortFunc(tied, compareTunnelRoutes)
@@ -172,6 +133,14 @@ func (m mplsPeerRouteList) AppendBest(routes []Route) []Route {
 	return routes
 }
 
+// samePublished reports whether two ECMP sets of a prefix publish the same
+// route-mpls rules.
+func samePublished(first []Route, second []Route) bool {
+	return slices.EqualFunc(first, second, func(first Route, second Route) bool {
+		return sameTunnel(&first, &second) && first.Weight() == second.Weight()
+	})
+}
+
 // sameTunnel reports whether two routes reach the same route-mpls tunnel.
 // An IPv4-mapped destination matches its IPv4 one.
 func sameTunnel(first *Route, second *Route) bool {
@@ -179,12 +148,15 @@ func sameTunnel(first *Route, second *Route) bool {
 		first.Label() == second.Label()
 }
 
-// compareTunnelRoutes orders routes by destination, label and RD.
+// compareTunnelRoutes orders routes by destination and label, then by the
+// RD, peer and GlobalID that pick one path of a tunnel.
 func compareTunnelRoutes(first *Route, second *Route) int {
 	return cmp.Or(
 		first.NextHop.Unmap().Compare(second.NextHop.Unmap()),
 		cmp.Compare(first.Label(), second.Label()),
 		cmp.Compare(first.RD, second.RD),
+		first.Peer.Compare(second.Peer),
+		cmp.Compare(first.GlobalID, second.GlobalID),
 	)
 }
 
@@ -194,8 +166,8 @@ func (m *MPLSRIB) Best() []Route {
 	defer m.mu.RUnlock()
 
 	var routes []Route
-	for idx := range m.peerRoutes {
-		for _, list := range m.peerRoutes[idx] {
+	for idx := range m.prefixes {
+		for _, list := range m.prefixes[idx] {
 			routes = list.AppendBest(routes)
 		}
 	}
@@ -271,8 +243,8 @@ func (m *MPLSRIB) CleanupTask(sessionID uint64, quit chan bool, ttl time.Duratio
 
 	// Collect first, so the pass never walks the structure it rewrites.
 	var stale []Route
-	for idx := range m.peerRoutes {
-		for _, list := range m.peerRoutes[idx] {
+	for idx := range m.prefixes {
+		for _, list := range m.prefixes[idx] {
 			stale = append(stale, list.Stale(sessionID)...)
 		}
 	}
@@ -306,33 +278,31 @@ func (m *MPLSRIB) CleanupTask(sessionID uint64, quit chan bool, ttl time.Duratio
 	)
 }
 
-// apply records or withdraws one route and reports whether the best route
-// of its (nexthop, RD) changed. The caller holds the write lock.
+// apply records or withdraws one path and reports whether the published
+// tunnels of its prefix changed. The caller holds the write lock.
 func (m *MPLSRIB) apply(route Route) bool {
 	changed := false
 
 	if route.ToRemove {
-		m.peerRoutes.UpdateOrDelete(
+		m.prefixes.UpdateOrDelete(
 			route.Prefix,
-			func(m mplsPeerRouteList) (mplsPeerRouteList, bool) {
+			func(m mplsPathList) (mplsPathList, bool) {
 				m, changed = m.Withdraw(route)
-				return m, len(m.routes) == 0
+				return m, len(m.paths) == 0
 			},
 		)
 		return changed
 	}
 
-	m.peerRoutes.InsertOrUpdate(
+	m.prefixes.InsertOrUpdate(
 		route.Prefix,
-		func() mplsPeerRouteList {
+		func() mplsPathList {
 			changed = true
-			return mplsPeerRouteList{
-				routes: map[mplsRouteKey][]Route{
-					{destination: route.NextHop, rd: route.RD}: {route},
-				},
+			return mplsPathList{
+				paths: map[mplsPathKey]Route{newMPLSPathKey(route): route},
 			}
 		},
-		func(m mplsPeerRouteList) mplsPeerRouteList {
+		func(m mplsPathList) mplsPathList {
 			m, changed = m.Update(route)
 			return m
 		},
