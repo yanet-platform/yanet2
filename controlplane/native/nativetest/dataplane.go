@@ -4,11 +4,11 @@ package nativetest
 
 import (
 	"bytes"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +28,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -135,33 +136,24 @@ type RoundResult struct {
 	InputSlack        []uint16
 }
 
-func roundResult(reply *helperproto.Reply) *RoundResult {
+func roundResult(reply *helperproto.Message, result *helperproto.RoundOutput) *RoundResult {
 	return &RoundResult{
-		Output:            reply.Round.Output,
-		Drop:              reply.Round.Drop,
-		OutstandingMbufs:  reply.Round.OutstandingMbufs,
-		HeldMbufs:         reply.Stage.HeldMbufs,
-		OutputFlags:       reply.Stage.OutputFlags,
-		OutputDescriptors: reply.Segmented.OutputDescriptors,
-		DropDescriptors:   reply.Segmented.DropDescriptors,
-		InputSlack:        reply.Segmented.InputSlack,
+		Output:            reply.FrameBytes(&result.Output, true),
+		Drop:              reply.FrameBytes(&result.Drop, true),
+		OutstandingMbufs:  result.OutstandingMbufs,
+		HeldMbufs:         result.HeldMbufs,
+		OutputFlags:       slices.Clone(helperproto.Get(reply, &result.OutputFlags)),
+		OutputDescriptors: slices.Clone(helperproto.Get(reply, &result.OutputDescriptors)),
+		DropDescriptors:   slices.Clone(helperproto.Get(reply, &result.DropDescriptors)),
+		InputSlack:        slices.Clone(helperproto.Get(reply, &result.InputSlack)),
 	}
 }
 
 var (
 	// ErrRefused marks a request the helper answered with an error; the
 	// error carries the helper's text.
-	ErrRefused = errors.New("dataplane helper refused the request")
+	ErrRefused = helperproto.ErrRefused
 )
-
-// refusedErrno retains the helper's diagnostic and its underlying errno.
-type refusedErrno struct {
-	message string
-	errno   syscall.Errno
-}
-
-func (m refusedErrno) Error() string { return m.message }
-func (m refusedErrno) Unwrap() error { return m.errno }
 
 // HelperError is a failure of the helper process: what broke, how the
 // helper ended and what it wrote to its error output.
@@ -207,13 +199,14 @@ type Dataplane struct {
 	benchTimeout   time.Duration
 	buildOptimized bool
 	command        *exec.Cmd
-	// requests and replies are this process's ends of the helper's input
-	// and output.
-	requests *os.File
-	replies  *os.File
-	// encoder and decoder speak the protocol on those ends.
-	encoder *gob.Encoder
-	decoder *gob.Decoder
+	mailbox        *helperproto.Mailbox
+	frameFile      *os.File
+	pendingRooms   *helperproto.FrameMapping
+	benchMu        sync.Mutex
+	// Lifetime pipes signal peer exit even if a descendant holds stderr.
+	clientLifetime *os.File
+	helperLifetime *os.File
+	observerDone   chan struct{}
 	// stderr is the helper's error output, complete once it exited.
 	stderr output
 	// exited closes when the helper exited and was waited for; the
@@ -229,7 +222,7 @@ type Dataplane struct {
 	abandoned atomic.Bool
 	// marks is the count of runs the last scan of the sanitizer's marks
 	// found, which the next scan makes room for.
-	marks atomic.Int64
+	marks int
 
 	// mu orders the requests, one at a time.
 	mu sync.Mutex
@@ -303,6 +296,9 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		benchTimeout = benchmarkReplyTimeout()
 	}
 	size := config.CPMemory + config.DPMemory
+	if size < config.DPMemory || size > math.MaxInt64 {
+		return nil, errors.New("dataplane storage exceeds address space")
+	}
 	// The shadow is read a granule at a time from the control-plane zone
 	// on.
 	if config.DPMemory%shadowGranule != 0 {
@@ -323,21 +319,8 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		return nil, fmt.Errorf("start the dataplane helper %s: %w", path, errors.Join(err, file.Close()))
 	}
 
-	err = m.initialize(file, helperproto.Options{
-		Version:            helperproto.Version,
-		Workers:            config.Workers,
-		ReclaimLostPackets: config.ReclaimLostPackets,
-		PacketRecircLimit:  config.PacketRecircLimit,
-		CPMemory:           config.CPMemory,
-		DPMemory:           config.DPMemory,
-		Devices:            config.Devices,
-		Modules:            config.Modules,
-		DeviceTypes:        config.DeviceTypes,
-		ObjectTypes:        config.ObjectTypes,
-		PluginDir:          pluginDir,
-		Assignments:        config.Assignments,
-		Fault:              config.Fault,
-	})
+	config.PluginDir = pluginDir
+	err = m.initialize(file, &config)
 	if err = errors.Join(err, file.Close()); err != nil {
 		failure := m.ended(errors.Join(err, m.stop()))
 		return nil, errors.Join(failure, m.unmap())
@@ -346,18 +329,35 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	return m, nil
 }
 
-func (m *Dataplane) initialize(file *os.File, options helperproto.Options) error {
-	reply, err := m.exchange("start", options)
-	if err != nil {
-		// A helper that refused to start exits; its end and its log
-		// tell why.
-		return errors.Join(err, m.waitExit())
+func (m *Dataplane) initialize(file *os.File, options *Config) error {
+	const rebuildHint = "rebuild with meson compile -C build dataplane-helper"
+	request := helperproto.Start.Bind(func(writer *helperproto.Message, startup *helperproto.Startup) {
+		startup.Workers = options.Workers
+		startup.CPMemory, startup.DPMemory = options.CPMemory, options.DPMemory
+		startup.ReclaimLostPackets, startup.PacketRecircLimit = options.ReclaimLostPackets, options.PacketRecircLimit
+		writer.Strings(&startup.Devices, options.Devices)
+		writer.Strings(&startup.Modules, options.Modules)
+		writer.Strings(&startup.DeviceTypes, options.DeviceTypes)
+		writer.Strings(&startup.ObjectTypes, options.ObjectTypes)
+		writer.String(&startup.PluginDir, options.PluginDir)
+		writer.String(&startup.Fault, string(options.Fault))
+		helperproto.Put(writer, &startup.Assignments, options.Assignments)
+	}, helperproto.Receive(&m.buildOptimized))
+	if err := m.mailbox.Call(request, nil, m.timeout); err != nil {
+		if !errors.Is(err, ErrRefused) {
+			// A stdin-based helper exits with the initial handoff status
+			// without ever publishing a mailbox version.
+			if errors.Is(err, io.EOF) && m.awaitExit(m.timeout) && m.state().ExitCode() == 2 {
+				err = fmt.Errorf("could not negotiate protocol version %d: %w: %w", helperproto.Version, syscall.EPROTONOSUPPORT, err)
+			}
+			return fmt.Errorf("startup handshake: %w; %s", err, rebuildHint)
+		}
+		if errors.Is(err, syscall.EPROTONOSUPPORT) {
+			err = fmt.Errorf("%w; %s", err, rebuildHint)
+		}
+		return errors.Join(fmt.Errorf("start: %w", err), m.waitExit())
 	}
-	if reply.Version != helperproto.Version {
-		return fmt.Errorf("dataplane helper protocol version %d, want %d; rebuild with meson compile -C build dataplane-helper", reply.Version, helperproto.Version)
-	}
-	m.buildOptimized = reply.BuildOptimized
-	memory, err := helperproto.MapStorage(file, options.DPMemory+options.CPMemory)
+	memory, err := helperproto.MapStorage(file, options.DPMemory+options.CPMemory, shmalloc.MaxAlign)
 	if err != nil {
 		return fmt.Errorf("map the dataplane storage: %w", err)
 	}
@@ -469,28 +469,41 @@ func openStorage(size int64) (*os.File, string, error) {
 	return file, kept, nil
 }
 
-// start starts the helper on the storage, its descriptor 3, with pipes for
-// its input and output.
+// start passes the dataplane, mailbox and benchmark files to the helper.
 func (m *Dataplane) start(path string, storage *os.File) error {
-	requestsEnd, requests, err := os.Pipe()
+	mailbox, err := helperproto.NewMailbox()
 	if err != nil {
 		return err
 	}
-	replies, repliesEnd, err := os.Pipe()
+	frames, err := helperproto.NewFile("yanet-helper-frames")
 	if err != nil {
-		return errors.Join(err, requestsEnd.Close(), requests.Close())
+		return errors.Join(err, mailbox.Close())
+	}
+	if err := m.launch(path, storage, mailbox, frames); err != nil {
+		return errors.Join(err, mailbox.Close(), frames.Close())
+	}
+	m.mailbox, m.frameFile = mailbox, frames
+	return nil
+}
+
+func (m *Dataplane) launch(path string, storage *os.File, mailbox *helperproto.Mailbox, frames *os.File) error {
+	clientExit, clientAlive, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	helperExit, helperAlive, err := os.Pipe()
+	if err != nil {
+		return errors.Join(err, clientExit.Close(), clientAlive.Close())
 	}
 	command := exec.Command(path)
-	command.Stdin = requestsEnd
-	command.Stdout = repliesEnd
 	command.Stderr = &m.stderr
-	command.ExtraFiles = []*os.File{storage}
+	command.ExtraFiles = []*os.File{storage, mailbox.File(), frames, helperAlive, clientExit}
 	command.Env = helperEnviron()
 	// The helper dies with the thread that starts it and leads a process
 	// group of its own, so a kill reaches a symbolizer it started too.
 	//
 	// The parent-death signal follows that thread, which may end before
-	// this process does; the end of the helper's input when this process
+	// this process does; EOF on the client's lifetime pipe when this process
 	// exits is the backstop. The wait gives up on the helper's error output
 	// a while after it exited, keeping what arrived, should a process it
 	// started still hold that output.
@@ -498,15 +511,20 @@ func (m *Dataplane) start(path string, storage *os.File) error {
 	command.WaitDelay = m.timeout
 	err = command.Start()
 	// The helper holds its own copies of its ends.
-	err = errors.Join(err, requestsEnd.Close(), repliesEnd.Close())
+	err = errors.Join(err, clientExit.Close(), helperAlive.Close())
 	if err != nil {
 		if command.Process != nil {
 			err = errors.Join(err, command.Process.Kill(), command.Wait())
 		}
-		return errors.Join(err, requests.Close(), replies.Close())
+		return errors.Join(err, clientAlive.Close(), helperExit.Close())
 	}
-	m.command, m.requests, m.replies = command, requests, replies
-	m.encoder, m.decoder = gob.NewEncoder(requests), gob.NewDecoder(replies)
+	m.command, m.clientLifetime, m.helperLifetime = command, clientAlive, helperExit
+	m.observerDone = make(chan struct{})
+	go func() {
+		defer close(m.observerDone)
+		_, _ = io.Copy(io.Discard, helperExit)
+		mailbox.HelperExited()
+	}()
 	m.waiter.Go(func() error {
 		defer close(m.exited)
 		// The exit status is the process state's; only another failure
@@ -641,6 +659,9 @@ func (m *Dataplane) Deliver(dp *layout.DpConfig, gen *layout.CpConfigGen) {
 
 // deliverLocked is the delivery for a caller holding the request lock.
 func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+	if err := m.requestError(); err != nil {
+		return err
+	}
 	if dp != m.Instance().Dp {
 		return errors.New("deliver: the dataplane zone is not this dataplane's")
 	}
@@ -649,8 +670,7 @@ func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) 
 	if offset < uintptr(m.cpStart) || offset > uintptr(len(memory)) || unsafe.Sizeof(*gen) > uintptr(len(memory))-offset {
 		return errors.New("deliver: generation lies outside the control-plane zone")
 	}
-	request := &helperproto.Request{Op: helperproto.OpDeliver, Offset: uint64(offset), Marks: m.Marks()}
-	if _, err := m.exchangeLocked("deliver", request, m.timeout); err != nil {
+	if err := m.callLocked("deliver", helperproto.Deliver.Bind(helperproto.Scalar(uint64(offset)), nil), m.timeout); err != nil {
 		return fmt.Errorf("deliver generation %d: %w", gen.Gen, err)
 	}
 	return nil
@@ -662,11 +682,9 @@ func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) 
 // A round without frames lets the workers acknowledge the published
 // generation and publish the time.
 func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundResult, error) {
-	return m.runRound("round", &helperproto.Request{
-		Op:     helperproto.OpRound,
-		Worker: worker,
-		Device: device,
-		Frames: frames,
+	return m.runRound("round", helperproto.Round, func(writer *helperproto.Message, input *helperproto.Packets) {
+		input.Worker, input.Device = worker, device
+		writer.Frames(&input.Input, frames)
 	})
 }
 
@@ -677,20 +695,20 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 // segment list, a zero-length payload or a parse failure refuses the request
 // and releases the whole batch; a later valid round can still run.
 func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.runRound("segmented round", &helperproto.Request{
-		Op:        helperproto.OpSegmentedRound,
-		Worker:    worker,
-		Device:    device,
-		Segmented: helperproto.SegmentedRequest{Frames: frames},
-	})
+	return m.segmentedRound(worker, device, false, nil, frames)
 }
 
 // SegmentedRoundWithTailroom leaves each first mbuf exactly the specified
 // room to grow. Omitted entries leave zero bytes.
 func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailroom []uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.runRound("segmented round", &helperproto.Request{
-		Op: helperproto.OpSegmentedRound, Worker: worker, Device: device,
-		Segmented: helperproto.SegmentedRequest{Frames: frames, ExactTailroom: true, Tailroom: tailroom},
+	return m.segmentedRound(worker, device, true, tailroom, frames)
+}
+
+func (m *Dataplane) segmentedRound(worker int, device uint16, exact bool, tailroom []uint16, frames [][][]byte) (*RoundResult, error) {
+	return m.runRound("segmented round", helperproto.SegmentedRound, func(writer *helperproto.Message, input *helperproto.Packets) {
+		input.Worker, input.Device, input.ExactTailroom = worker, device, exact
+		helperproto.Put(writer, &input.Tailroom, tailroom)
+		writer.Segmented(&input.Segments, frames)
 	})
 }
 
@@ -708,55 +726,47 @@ type Stage struct {
 // its modules route them to, after a round that polls no entry, and
 // returns the frames it put out and dropped.
 func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
-	return m.runStage(helperproto.OpStage, stage, frames)
+	return m.runStage(helperproto.Stage, stage, frames)
 }
 
 // BeginRound opens one worker iteration without polling its entries.
 func (m *Dataplane) BeginRound(worker int) error {
-	_, err := m.runRound("begin round", &helperproto.Request{Op: helperproto.OpBeginRound, Worker: worker})
-	return err
+	return m.call("begin round", helperproto.BeginRound.Bind(helperproto.Scalar(worker), nil))
 }
 
 // RunOpenStage executes a placement in the worker's current iteration.
 func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
-	return m.runStage(helperproto.OpOpenStage, stage, frames)
+	return m.runStage(helperproto.OpenStage, stage, frames)
 }
 
-func (m *Dataplane) runStage(op helperproto.Op, stage Stage, frames [][]byte) (*RoundResult, error) {
-	return m.runRound("stage", &helperproto.Request{
-		Op:     op,
-		Worker: stage.Worker,
-		Device: stage.Device,
-		Stage:  helperproto.StageRequest{Output: stage.Output, PacketFlags: stage.PacketFlags},
-		Frames: frames,
+func (m *Dataplane) runStage(command helperproto.PacketCommand, stage Stage, frames [][]byte) (*RoundResult, error) {
+	return m.runRound("stage", command, func(writer *helperproto.Message, input *helperproto.Packets) {
+		input.Worker, input.Device = stage.Worker, stage.Device
+		input.Egress, input.PacketFlags = stage.Output, stage.PacketFlags
+		writer.Frames(&input.Input, frames)
 	})
 }
 
-func (m *Dataplane) runRound(name string, request *helperproto.Request) (*RoundResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	request.Marks = m.Marks()
-	reply, err := m.exchangeLocked(name, request, m.timeout)
+func (m *Dataplane) runRound(name string, command helperproto.PacketCommand, fill func(*helperproto.Message, *helperproto.Packets)) (*RoundResult, error) {
+	var result *RoundResult
+	err := m.call(name, command.Bind(fill, func(reply *helperproto.Message, output *helperproto.RoundOutput) { result = roundResult(reply, output) }))
 	if err != nil {
 		return nil, err
 	}
-	return roundResult(reply), nil
+	return result, nil
 }
 
 // SetAllocationBudget limits additional live pool allocations; -1 removes
 // the limit.
 func (m *Dataplane) SetAllocationBudget(budget int) error {
-	_, err := m.exchange("allocation budget", &helperproto.Request{Op: helperproto.OpAllocationBudget, Budget: budget})
-	return err
+	return m.call("allocation budget", helperproto.AllocationBudget.Bind(helperproto.Scalar(budget), nil))
 }
 
 // PoolCount samples live mbufs without running another worker iteration.
 func (m *Dataplane) PoolCount() (uint64, error) {
-	reply, err := m.exchange("pool count", &helperproto.Request{Op: helperproto.OpPoolCount})
-	if err != nil {
-		return 0, err
-	}
-	return reply.Round.OutstandingMbufs, nil
+	var count uint64
+	err := m.call("pool count", helperproto.PoolCount.Bind(nil, helperproto.Receive(&count)))
+	return count, err
 }
 
 // Marks returns the ranges of the control-plane zone this process's
@@ -766,11 +776,20 @@ func (m *Dataplane) PoolCount() (uint64, error) {
 // dataplane's reads of this process's free blocks and of the bytes of its
 // blocks past their requests are reported.
 func (m *Dataplane) Marks() []helperproto.Range {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.requestError() != nil {
+		return nil
+	}
+	return m.marksLocked()
+}
+
+func (m *Dataplane) marksLocked() []helperproto.Range {
 	if !sanitized {
 		return nil
 	}
-	runs := unaddressableRuns(m.allocationMemory(), m.cpStart, int(m.marks.Load()))
-	m.marks.Store(int64(len(runs)))
+	runs := unaddressableRuns(m.allocationMemory(), m.cpStart, m.marks)
+	m.marks = len(runs)
 	return runs
 }
 
@@ -781,28 +800,26 @@ func (m *Dataplane) SetTime(now time.Time) error {
 	if ns < 0 {
 		return fmt.Errorf("time: %v precedes the epoch", now)
 	}
-	_, err := m.exchange("time", &helperproto.Request{Op: helperproto.OpTime, Time: ns})
-	return err
+	return m.call("time", helperproto.SetTime.Bind(helperproto.Scalar(ns), nil))
 }
 
 // ProbePrepare runs the helper harness's ProbePrepare; a refusal comes
 // back as the helper's error.
 func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool) error {
-	_, err := m.exchange("probe prepare", &helperproto.Request{
-		Op:    helperproto.OpProbePrepare,
-		Probe: helperproto.PrepareProbe{Module: module, PreparedSize: preparedSize, Record: record},
-	})
-	return err
+	return m.call("probe prepare", helperproto.ProbePrepare.Bind(func(writer *helperproto.Message, probe *helperproto.Probe) {
+		probe.PreparedSize, probe.Record = preparedSize, record
+		writer.String(&probe.Module, module)
+	}, nil))
 }
 
 // PrepareCalls returns the helper harness's PrepareCalls, the offsets
 // Offset gives for this process's addresses.
 func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
-	reply, err := m.exchange("prepare calls", &helperproto.Request{Op: helperproto.OpPrepareCalls})
-	if err != nil {
-		return nil, err
-	}
-	return reply.Calls, nil
+	var calls []helperproto.PrepareCall
+	err := m.call("prepare calls", helperproto.PrepareCalls.Bind(nil, func(reply *helperproto.Message, output *helperproto.Calls) {
+		calls = slices.Clone(helperproto.Get(reply, output))
+	}))
+	return calls, err
 }
 
 // Offset returns the storage offset of an address in this process's
@@ -820,10 +837,7 @@ func (m *Dataplane) Offset(t testing.TB, address unsafe.Pointer) uint64 {
 
 // Reassign runs the helper harness's Reassign.
 func (m *Dataplane) Reassign() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, err := m.exchangeLocked("reassign", &helperproto.Request{Op: helperproto.OpReassign, Marks: m.Marks()}, m.timeout)
-	return err
+	return m.call("reassign", helperproto.Reassign.Bind(nil, nil))
 }
 
 // Abandon keeps the storage mapped past the end of the test, for a test
@@ -833,52 +847,43 @@ func (m *Dataplane) Abandon() {
 	m.abandoned.Store(true)
 }
 
-// exchange sends the options or a request and returns the reply.
-//
-// An error reply is returned with the helper's text. A helper that breaks
-// the exchange is killed and its failure, with its exit status and error
-// output, kept and returned.
-func (m *Dataplane) exchange(name string, message any) (*helperproto.Reply, error) {
+func (m *Dataplane) call(name string, request helperproto.Request) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.exchangeLocked(name, message, m.timeout)
+	return m.callLocked(name, request, m.timeout)
 }
 
-// exchangeLocked is the exchange for a caller holding the request lock.
-func (m *Dataplane) exchangeLocked(name string, message any, timeout time.Duration) (*helperproto.Reply, error) {
+func (m *Dataplane) requestError() error {
 	if failure := m.failure.Load(); failure != nil {
-		return nil, *failure
+		return *failure
 	}
-	reply, err := m.roundTrip(message, timeout)
-	if err != nil {
-		return nil, m.record(m.describe(fmt.Errorf("%s: %w", name, err)))
+	if m.mailbox == nil {
+		return os.ErrClosed
 	}
-	if reply.Err != "" {
-		if reply.Errno != 0 {
-			return nil, fmt.Errorf("%s: %w: %w", name, ErrRefused, refusedErrno{reply.Err, syscall.Errno(reply.Errno)})
-		}
-		return nil, fmt.Errorf("%s: %w: %s", name, ErrRefused, reply.Err)
-	}
-	return reply, nil
+	return nil
 }
 
-// roundTrip writes a message and reads its reply within the reply
-// timeout.
-func (m *Dataplane) roundTrip(message any, timeout time.Duration) (*helperproto.Reply, error) {
-	if err := m.requests.SetWriteDeadline(time.Now().Add(m.timeout)); err != nil {
-		return nil, err
+// callLocked consumes the borrowed reply before another request can reuse it.
+func (m *Dataplane) callLocked(name string, request helperproto.Request, timeout time.Duration) error {
+	if err := m.requestError(); err != nil {
+		return err
 	}
-	if err := m.encoder.Encode(message); err != nil {
-		return nil, err
+	var marks []helperproto.Range
+	if request.Opcode().RefreshesMarks() {
+		marks = m.marksLocked()
 	}
-	if err := m.replies.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return nil, err
+	return m.exchangeResult(name, m.mailbox.Call(request, marks, timeout))
+}
+
+func (m *Dataplane) exchangeResult(name string, err error) error {
+	if err == nil {
+		return nil
 	}
-	reply := &helperproto.Reply{}
-	if err := m.decoder.Decode(reply); err != nil {
-		return nil, fmt.Errorf("no reply: %w", err)
+	err = fmt.Errorf("%s: %w", name, err)
+	if errors.Is(err, ErrRefused) {
+		return err
 	}
-	return reply, nil
+	return m.record(m.describe(err))
 }
 
 // record keeps a failure unless one is kept already and returns the
@@ -1018,13 +1023,13 @@ func (m *Dataplane) close(t testing.TB) {
 
 // quit asks the helper to quit and returns the failure of an unclean end.
 func (m *Dataplane) quit() error {
-	reply, err := m.roundTrip(&helperproto.Request{Op: helperproto.OpQuit}, m.timeout)
-	if err != nil {
+	err := m.mailbox.Call(helperproto.Quit.Bind(nil, nil), nil, m.timeout)
+	if err != nil && !errors.Is(err, ErrRefused) {
 		return m.describe(fmt.Errorf("quit: %w", err))
 	}
 	var failures []error
-	if reply.Err != "" {
-		failures = append(failures, fmt.Errorf("quit: %w: %s", ErrRefused, reply.Err))
+	if err != nil {
+		failures = append(failures, fmt.Errorf("quit: %w", err))
 	}
 	if err := m.waitExit(); err != nil {
 		failures = append(failures, err)
@@ -1065,7 +1070,7 @@ func (m *Dataplane) closeAbandoned(t testing.TB) {
 	case m.hasExited() && !m.killed():
 		t.Errorf("abandoned dataplane: %v", m.helperError(errors.New("ended before the kill")))
 	}
-	if err := errors.Join(m.requests.Close(), m.replies.Close()); err != nil {
+	if err := m.closeTransport(); err != nil {
 		t.Errorf("close the abandoned dataplane: %v", err)
 	}
 }
@@ -1092,9 +1097,20 @@ func (m *Dataplane) killed() bool {
 	return ok && status.Signaled() && status.Signal() == syscall.SIGKILL
 }
 
-// unmap closes this process's ends of the pipes and unmaps the storage.
+func (m *Dataplane) closeTransport() error {
+	err := errors.Join(m.clientLifetime.Close(), m.helperLifetime.Close())
+	<-m.observerDone
+	err = errors.Join(err, m.mailbox.Close(), m.frameFile.Close())
+	if m.pendingRooms != nil {
+		err = errors.Join(err, m.pendingRooms.Close())
+	}
+	m.mailbox = nil
+	return err
+}
+
+// unmap closes the transport and releases the dataplane storage.
 func (m *Dataplane) unmap() error {
-	err := errors.Join(m.requests.Close(), m.replies.Close())
+	err := m.closeTransport()
 	if m.storage != nil {
 		err = errors.Join(err, m.storage.Close())
 	}

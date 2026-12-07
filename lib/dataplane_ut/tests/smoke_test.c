@@ -1,4 +1,5 @@
 #include "api/agent.h"
+#include "common/asan.h"
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 #include "lib/controlplane/config/zone.h"
@@ -6,6 +7,7 @@
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/dataplane_ut/mempool.h"
+#include "lib/utils/packet.h"
 
 #include <errno.h>
 #include <string.h>
@@ -76,17 +78,127 @@ run_caller_storage_test(void) {
 	return TEST_SUCCESS;
 }
 
+static const uint8_t frame[] = {
+	0x02, 0, 0,   0,  0,   0x01, 0x02, 0,	 0,  0,	 0, 0x02, 0x08, 0x00,
+	0x45, 0, 0,   28, 0,   0,    0,	   0,	 64, 17, 0, 0,	  192,	0,
+	2,    1, 198, 51, 100, 1,    0x30, 0x39, 0,  53, 0, 8,	  0,	0,
+};
+
+// A refused append leaves the slot available; a full batch takes no more.
+static int
+run_batch_registration_test(struct dataplane_ut *ut) {
+	struct mapped_packet_slot slot = mapped_packet_slot(sizeof(frame));
+	TEST_ASSERT(slot.size != 0, "no room for seed");
+	_Alignas(struct rte_mbuf) uint8_t bytes[2 * slot.size];
+	uint8_t *seed = bytes + slot.frame_offset;
+	memcpy(seed, frame, sizeof(frame));
+	struct packet *packet = init_mapped_packet(seed, sizeof(frame));
+	TEST_ASSERT_NOT_NULL(packet, "seed did not parse");
+	uint8_t *next_seed = seed + slot.size;
+	memcpy(next_seed, frame, sizeof(frame));
+	struct packet *tail = init_mapped_packet(next_seed, sizeof(frame));
+	TEST_ASSERT_NOT_NULL(tail, "tail did not parse");
+#ifdef HAVE_ASAN
+	uint8_t *mbuf = (void *)packet_to_mbuf(packet);
+	TEST_ASSERT(
+		__asan_address_is_poisoned(mbuf - 1), "unguarded descriptor"
+	);
+	TEST_ASSERT(!__asan_address_is_poisoned(mbuf), "poisoned descriptor");
+	uint8_t *end = (uint8_t *)packet + slot.room;
+	TEST_ASSERT(!__asan_address_is_poisoned(end - 1), "poisoned tailroom");
+	TEST_ASSERT(__asan_address_is_poisoned(end), "unguarded data room");
+#endif
+	for (int reset = 0; reset <= DATAPLANE_UT_RESET_PAYLOAD; ++reset) {
+		struct dataplane_ut_batch *batch =
+			dataplane_ut_batch_new(1, reset);
+		TEST_ASSERT_NOT_NULL(batch, "batch allocation");
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_batch_add(batch, NULL),
+			-EINVAL,
+			"missing packet"
+		);
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_batch_run(ut, batch, 0, NULL, 1),
+			-EINVAL,
+			"unfinished batch"
+		);
+		packet->next = tail;
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_batch_add(batch, packet),
+			"first registration after refusal"
+		);
+		TEST_ASSERT(
+			packet->next == NULL, "dispatched an unregistered tail"
+		);
+		uint16_t device = 0;
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_batch_run(ut, batch, 0, &device, 1),
+			"run registered packet"
+		);
+		TEST_ASSERT(
+			packet->next == NULL, "restored an unregistered tail"
+		);
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_batch_add(batch, packet),
+			-EINVAL,
+			"batch capacity exceeded"
+		);
+		dataplane_ut_batch_free(batch);
+	}
+	struct packet_list list;
+	packet_list_init(&list);
+	packet_list_add(&list, packet);
+	packet_list_add(&list, tail);
+	struct dataplane_ut_batch *batch =
+		dataplane_ut_batch_new(1, DATAPLANE_UT_RESET_PAYLOAD);
+	TEST_ASSERT_NOT_NULL(batch, "batch allocation");
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_batch_add_list(batch, &list),
+		-EINVAL,
+		"over-capacity list"
+	);
+	TEST_ASSERT_EQUAL(
+		dataplane_ut_batch_run(ut, batch, 0, NULL, 0),
+		-EINVAL,
+		"partial list is not runnable"
+	);
+	dataplane_ut_batch_free(batch);
+	TEST_ASSERT(
+		list.first == packet && packet->next == tail &&
+			tail->next == NULL,
+		"caller lost its list"
+	);
+	asan_unpoison_memory_region(bytes, sizeof(bytes));
+	return TEST_SUCCESS;
+}
+
+// Verifies the frame length boundary after native room alignment.
+static int
+run_mapped_room_limit_test(void) {
+	uint16_t limit =
+		RTE_ALIGN_FLOOR(UINT16_MAX, _Alignof(struct rte_mbuf)) -
+		RTE_PKTMBUF_HEADROOM;
+	struct mapped_packet_slot slot = mapped_packet_slot(limit);
+	TEST_ASSERT(slot.size != 0, "last aligned room refused");
+	TEST_ASSERT(mapped_packet_slot(limit + 1).size == 0, "oversize room");
+	_Alignas(struct rte_mbuf) uint8_t bytes[slot.size];
+	uint8_t *seed = bytes + slot.frame_offset;
+	memcpy(seed, frame, sizeof(frame));
+	TEST_ASSERT_NOT_NULL(
+		init_mapped_packet(seed, limit), "last frame refused"
+	);
+	TEST_ASSERT(
+		init_mapped_packet(seed, limit + 1) == NULL, "oversize frame"
+	);
+	asan_unpoison_memory_region(bytes, slot.size);
+	return TEST_SUCCESS;
+}
+
 // Verifies that a frame becomes a parsed packet in an mbuf of the harness
 // pool whose bytes copy back whole, and that a frame the harness cannot
 // take is refused without holding an mbuf.
 static int
 run_frame_packet_test(struct dataplane_ut *ut) {
-	const uint8_t frame[] = {
-		0x02, 0,    0,	  0,	0,   0x01, 0x02, 0, 0,	 0,  0,
-		0x02, 0x08, 0x00, 0x45, 0,   0,	   28,	 0, 0,	 0,  0,
-		64,   17,   0,	  0,	192, 0,	   2,	 1, 198, 51, 100,
-		1,    0x30, 0x39, 0,	53,  0,	   8,	 0, 0,
-	};
 	size_t outstanding = dataplane_ut_mempool_outstanding(ut);
 
 	struct packet *packet = NULL;
@@ -170,6 +282,10 @@ main(void) {
 	TEST_ASSERT_SUCCESS(
 		run_frame_packet_test(ut), "frame packet test failed"
 	);
+	TEST_ASSERT_SUCCESS(
+		run_batch_registration_test(ut), "batch registration failed"
+	);
+	TEST_ASSERT_SUCCESS(run_mapped_room_limit_test(), "mapped room limit");
 
 	struct yanet_shm *shm = dataplane_ut_shm(ut);
 	TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm returned NULL");
@@ -227,6 +343,23 @@ main(void) {
 			(long)cp_config_gen->gen,
 			"harness round must publish its generation"
 		);
+		for (int reset = 0; reset <= DATAPLANE_UT_RESET_PAYLOAD;
+		     ++reset) {
+			struct dataplane_ut_batch *batch =
+				dataplane_ut_batch_new(0, reset);
+			TEST_ASSERT_NOT_NULL(batch, "empty benchmark batch");
+			uint64_t before = *dp_worker->iterations;
+			TEST_ASSERT_SUCCESS(
+				dataplane_ut_batch_run(ut, batch, 0, NULL, 3),
+				"run empty prepared batch"
+			);
+			dataplane_ut_batch_free(batch);
+			TEST_ASSERT_EQUAL(
+				(long)*dp_worker->iterations,
+				(long)(before + 3),
+				"each empty benchmark round must run the worker"
+			);
+		}
 
 		// Mbuf factory yields a usable mbuf.
 		struct rte_mbuf *mbuf = dataplane_ut_alloc_mbuf(ut);

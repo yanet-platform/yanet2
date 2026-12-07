@@ -4,9 +4,10 @@ package nativetest_test
 
 import (
 	"bytes"
-	"encoding/gob"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -73,7 +75,7 @@ func allocatorDataplaneWithLimit(t testing.TB, config nativetest.Config, limit u
 	file, err := os.OpenFile(files[0], os.O_RDWR, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
-	memory, err := helperproto.MapStorage(file, dataplane.Instance().Dp.StorageSize)
+	memory, err := helperproto.MapStorage(file, dataplane.Instance().Dp.StorageSize, shmalloc.MaxAlign)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		nativetest.Unpoison(memory.Bytes)
@@ -436,11 +438,14 @@ func Test_Dataplane_SegmentedRound_ExactTailroom(t *testing.T) {
 	require.Zero(t, result.DropDescriptors[1].Tailroom)
 	require.EqualValues(t, 14, result.DropDescriptors[0].NetworkOffset)
 	require.EqualValues(t, 34, result.DropDescriptors[0].TransportOffset)
+	descriptors := slices.Clone(result.DropDescriptors)
 
-	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	plain, err := dataplane.SegmentedRound(0, 0, segments, segments)
 	require.NoError(t, err)
-	require.Len(t, plain.InputSlack, 1)
+	require.Len(t, plain.InputSlack, 2)
 	require.Positive(t, plain.InputSlack[0])
+	require.NotEqual(t, descriptors, plain.DropDescriptors)
+	require.Equal(t, descriptors, result.DropDescriptors)
 }
 
 // Test_Dataplane_SegmentedRound_PreservesSegmentsAndDispatch verifies that
@@ -826,6 +831,7 @@ func Test_NewDataplane_UnknownModuleFailsTestWithLog(t *testing.T) {
 	require.ErrorIs(t, failure, nativetest.ErrRefused)
 	require.Equal(t, 1, failure.State.ExitCode())
 	require.Contains(t, failure.Stderr, "no-such-module")
+	require.NotContains(t, failure.Error(), "rebuild")
 }
 
 // loaderPluginDir holds the plugin of the harness's loader test, relative
@@ -1163,37 +1169,218 @@ func Test_NewDataplane_InvalidAssignmentsFailTest(t *testing.T) {
 func Test_Helper_RefusesIncompatibleClient(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		options any
+		version int
 	}{
-		{"missing version", struct{ Workers int }{Workers: 1}},
-		{"previous version", helperproto.Options{Version: helperproto.Version - 1}},
+		{"missing version", 0},
+		{"previous version", helperproto.Version - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var request bytes.Buffer
-			require.NoError(t, gob.NewEncoder(&request).Encode(tc.options))
-			command := exec.CommandContext(t.Context(), builtHelper(t))
-			command.Stdin = &request
-			output, err := command.Output()
-			var exit *exec.ExitError
-			require.ErrorAs(t, err, &exit)
-			require.Equal(t, 1, exit.ExitCode())
-			var reply helperproto.Reply
-			require.NoError(t, gob.NewDecoder(bytes.NewReader(output)).Decode(&reply))
-			require.Contains(t, reply.Err, "client protocol version")
+			err := helperWithoutQuit(t, tc.version, nil)
+			require.ErrorIs(t, err, nativetest.ErrRefused)
+			require.ErrorIs(t, err, syscall.EPROTONOSUPPORT)
 		})
 	}
+}
+
+// helperWithoutQuit runs a raw client that can end its lifetime while its
+// frame views are still mapped. An incompatible version is refused at startup.
+func helperWithoutQuit(t *testing.T, version int, ready func(*helperproto.Mailbox, *os.File, func())) error {
+	t.Helper()
+	mailbox, err := helperproto.NewMailbox()
+	require.NoError(t, err)
+	defer mailbox.Close()
+	storage, err := helperproto.NewFile("dataplane-test")
+	require.NoError(t, err)
+	defer storage.Close()
+	require.NoError(t, storage.Truncate(12<<20))
+	frames, err := helperproto.NewFile("frame-test")
+	require.NoError(t, err)
+	defer frames.Close()
+	clientExit, clientAlive, err := os.Pipe()
+	require.NoError(t, err)
+	defer clientExit.Close()
+	endClient := sync.OnceValue(clientAlive.Close)
+	defer endClient()
+	helperExit, helperAlive, err := os.Pipe()
+	require.NoError(t, err)
+	defer helperAlive.Close()
+	defer helperExit.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, builtHelper(t))
+	command.ExtraFiles = []*os.File{storage, mailbox.File(), frames, helperAlive, clientExit}
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	require.NoError(t, command.Start())
+	require.NoError(t, helperAlive.Close())
+	wait := sync.OnceValue(command.Wait)
+	defer func() {
+		cancel()
+		_ = wait()
+	}()
+	startupErr := mailbox.Call(helperproto.Start.Bind(func(writer *helperproto.Message, options *helperproto.Startup) {
+		writer.Version = version
+		options.Workers = 1
+		options.DPMemory = 4 << 20
+		options.CPMemory = 8 << 20
+	}, nil), nil, faultTimeout)
+	disconnect := sync.OnceFunc(func() {
+		if ready != nil {
+			// Only the helper holds the write end. It must still be alive
+			// immediately before the client closes its lifetime pipe.
+			readyFDs, err := unix.Poll([]unix.PollFd{{Fd: int32(helperExit.Fd()), Events: unix.POLLIN}}, 0)
+			require.NoError(t, err)
+			require.Zero(t, readyFDs)
+		}
+		require.NoError(t, endClient())
+		var exit *exec.ExitError
+		require.ErrorAs(t, wait(), &exit)
+		require.Equal(t, 1, exit.ExitCode(), stderr.String())
+		require.NoError(t, ctx.Err())
+	})
+	if ready != nil {
+		require.NoError(t, startupErr)
+		ready(mailbox, frames, disconnect)
+	}
+	disconnect()
+	return startupErr
+}
+
+// Test_Helper_InvalidDeviceBeforeReservation verifies that even a surplus
+// invalid ID is refused before changing the file size. Valid surplus IDs
+// are ignored once the packet slots have all been assigned.
+func Test_Helper_InvalidDeviceBeforeReservation(t *testing.T) {
+	require.NoError(t, helperWithoutQuit(t, helperproto.Version, func(mailbox *helperproto.Mailbox, file *os.File, _ func()) {
+		reserve := func(extra uint16) error {
+			return mailbox.Call(helperproto.BenchReserve.Bind(func(writer *helperproto.Message, bench *helperproto.Benchmark) {
+				helperproto.Put(writer, &bench.Lengths, []uint16{64})
+				helperproto.Put(writer, &bench.DeviceIDs, []uint16{0, extra})
+			}, nil), nil, faultTimeout)
+		}
+		require.ErrorIs(t, reserve(65535), helperproto.ErrRefused)
+		info, err := file.Stat()
+		require.NoError(t, err)
+		require.Zero(t, info.Size())
+		require.NoError(t, reserve(0))
+		require.NoError(t, mailbox.Call(helperproto.BenchRelease.Bind(nil, nil), nil, faultTimeout))
+	}))
+}
+
+// reserveSeeds maps the worker's slots and fills them without preparing them.
+func reserveSeeds(t *testing.T, mailbox *helperproto.Mailbox, file *os.File, seeds ...[]byte) (*helperproto.FrameMapping, int64) {
+	t.Helper()
+	lengths := make([]uint16, len(seeds))
+	for idx, seed := range seeds {
+		lengths[idx] = uint16(len(seed))
+	}
+	var layout *helperproto.FrameLayout
+	err := mailbox.Call(helperproto.BenchReserve.Bind(func(writer *helperproto.Message, bench *helperproto.Benchmark) {
+		bench.ResetPayload = true
+		helperproto.Put(writer, &bench.Lengths, lengths)
+	}, func(reply *helperproto.Message, plan *helperproto.FrameLocations) {
+		offsets := helperproto.Get(reply, &plan.Offsets)
+		require.NoError(t, reply.Err)
+		var err error
+		layout, err = helperproto.NewFrameLayout(offsets, lengths, plan.MarkOffset, 0)
+		require.NoError(t, err)
+	}), nil, faultTimeout)
+	require.NoError(t, err)
+	mapping, err := layout.Map(file)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mapping.Close()) })
+	for idx, seed := range seeds {
+		copy(mapping.Frames[idx], seed)
+	}
+	return mapping, layout.Size()
+}
+
+// Test_Helper_ClientLifetimeEOF verifies that a ready helper exits when the
+// client drops its lifetime pipe without publishing quit.
+func Test_Helper_ClientLifetimeEOF(t *testing.T) {
+	require.NoError(t, helperWithoutQuit(t, helperproto.Version, func(mailbox *helperproto.Mailbox, file *os.File, disconnect func()) {
+		seed := udpFrame(t)
+		mapping, size := reserveSeeds(t, mailbox, file, seed)
+		require.NoError(t, mailbox.Call(helperproto.BenchPrepare.Bind(nil, nil), nil, faultTimeout))
+		disconnect()
+		info, err := file.Stat()
+		require.NoError(t, err)
+		require.Equal(t, size, info.Size())
+		require.Equal(t, seed, mapping.Frames[0])
+	}))
+}
+
+// Test_Helper_RefusedSeedRetainsExtent verifies that only the client's
+// release acknowledgement permits shrinking a partially prepared batch.
+func Test_Helper_RefusedSeedRetainsExtent(t *testing.T) {
+	require.NoError(t, helperWithoutQuit(t, helperproto.Version, func(mailbox *helperproto.Mailbox, file *os.File, _ func()) {
+		seed := udpFrame(t)
+		invalid := bytes.Clone(seed)
+		invalid[14] = 0x44
+		mapping, size := reserveSeeds(t, mailbox, file, seed, invalid)
+		require.ErrorIs(t, mailbox.Call(helperproto.BenchPrepare.Bind(nil, nil), nil, faultTimeout), syscall.EINVAL)
+		info, err := file.Stat()
+		require.NoError(t, err)
+		require.Equal(t, size, info.Size())
+		require.Equal(t, seed, mapping.Frames[0])
+		require.NoError(t, mapping.Close())
+		require.NoError(t, mailbox.Call(helperproto.BenchRelease.Bind(nil, nil), nil, faultTimeout))
+		info, err = file.Stat()
+		require.NoError(t, err)
+		require.Zero(t, info.Size())
+	}))
+}
+
+// Test_StartDataplane_StdinProtocol verifies that a helper expecting options
+// on stdin gets EOF and its diagnostic survives alongside the rebuild hint.
+func Test_StartDataplane_StdinProtocol(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stdin-helper")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nread -r options || { echo 'read options: EOF' >&2; exit 2; }\n"), 0700))
+	t.Setenv(nativetest.HelperEnv, path)
+	_, err := nativetest.StartDataplane(t, nativetest.Config{ReplyTimeout: faultTimeout})
+	require.ErrorIs(t, err, syscall.EPROTONOSUPPORT)
+	require.ErrorContains(t, err, "rebuild")
+	failure := helperFailure(t, err)
+	require.NotNil(t, failure.State)
+	require.Equal(t, 2, failure.State.ExitCode())
+	require.Contains(t, failure.Stderr, "read options: EOF")
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+}
+
+// Test_StartDataplane_UnreadableMailbox verifies that a current helper's
+// setup failure keeps its diagnostic and is not classified as a v5 peer.
+func Test_StartDataplane_UnreadableMailbox(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "without-mailbox")
+	t.Setenv("HELPER_BINARY", builtHelper(t))
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nexec \"$HELPER_BINARY\" 4<&-\n"), 0700))
+	t.Setenv(nativetest.HelperEnv, path)
+	_, err := nativetest.StartDataplane(t, nativetest.Config{ReplyTimeout: faultTimeout})
+	require.ErrorIs(t, err, io.EOF)
+	require.NotErrorIs(t, err, syscall.EPROTONOSUPPORT)
+	failure := helperFailure(t, err)
+	require.NotEmpty(t, failure.Stderr)
+	require.Equal(t, 1, failure.State.ExitCode())
 }
 
 // Test_StartDataplane_OldProtocol verifies that the incompatible helper has
 // already exited when the caller receives the version error.
 func Test_StartDataplane_OldProtocol(t *testing.T) {
-	dataplane, err := nativetest.StartDataplane(t, nativetest.Config{Fault: helperproto.FaultOldVersion})
-	require.Nil(t, dataplane)
-	require.ErrorContains(t, err, "protocol version")
-	var failure *nativetest.HelperError
-	require.ErrorAs(t, err, &failure)
-	require.NotNil(t, failure.State)
-	require.Equal(t, syscall.SIGKILL, signalOf(failure.State))
+	for _, fault := range []helperproto.Fault{helperproto.FaultOldVersion, helperproto.FaultRefuseVersion} {
+		t.Run(string(fault), func(t *testing.T) {
+			dataplane, err := nativetest.StartDataplane(t, nativetest.Config{Fault: fault})
+			require.Nil(t, dataplane)
+			require.ErrorIs(t, err, syscall.EPROTONOSUPPORT)
+			require.ErrorContains(t, err, "rebuild with meson compile -C build dataplane-helper")
+			failure := helperFailure(t, err)
+			require.NotNil(t, failure.State)
+			if fault == helperproto.FaultRefuseVersion {
+				require.ErrorIs(t, err, nativetest.ErrRefused)
+				require.Equal(t, 1, failure.State.ExitCode())
+			} else {
+				require.Equal(t, syscall.SIGKILL, signalOf(failure.State))
+			}
+		})
+	}
 }
 
 // Test_NewDataplane_MissingHelperFailsTest verifies that a helper that is
@@ -1221,6 +1408,8 @@ func Test_Dataplane_Abandon_KeepsStorageMapped(t *testing.T) {
 
 	require.False(t, test.Failed(), test.Failures())
 	require.Equal(t, uint64(3), dataplane.Instance().Dp.WorkerCount)
+	_, err := dataplane.Round(0, 0)
+	require.ErrorIs(t, err, os.ErrClosed)
 }
 
 // Test_Dataplane_Abandon_CrashFailsTest verifies that an abandoned
@@ -1296,7 +1485,7 @@ func Test_Dataplane_Abandon_RequestInFlightEndsByKill(t *testing.T) {
 
 // anonymousStorage counts the descriptors and mappings of anonymous
 // dataplane storage this process holds.
-func anonymousStorage(t testing.TB) int {
+func anonymousStorage(t testing.TB, name string) int {
 	t.Helper()
 	count := 0
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -1304,29 +1493,37 @@ func anonymousStorage(t testing.TB) int {
 	for _, entry := range entries {
 		// A descriptor closed since the listing has no link left.
 		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
-		if err == nil && strings.Contains(target, "memfd:"+nativetest.MemfdName) {
+		if err == nil && strings.Contains(target, "memfd:"+name) {
 			count++
 		}
 	}
 	maps, err := os.ReadFile("/proc/self/maps")
 	require.NoError(t, err)
-	return count + strings.Count(string(maps), "memfd:"+nativetest.MemfdName)
+	return count + strings.Count(string(maps), "memfd:"+name)
 }
 
 // Test_NewDataplane_LeavesNoAnonymousStorage verifies that the storage is
 // mapped while the dataplane runs and that neither a descriptor nor a
 // mapping of it is left when the test ends.
 func Test_NewDataplane_LeavesNoAnonymousStorage(t *testing.T) {
-	before := anonymousStorage(t)
+	before := anonymousStorage(t, nativetest.MemfdName)
+	beforeTransport := anonymousStorage(t, "yanet-helper-")
 	var during int
+	var dataplane *nativetest.Dataplane
 	test := record(t, func(t testing.TB) {
-		nativetest.NewDataplane(t, nativetest.Config{})
-		during = anonymousStorage(t)
+		dataplane = nativetest.NewDataplane(t, nativetest.Config{})
+		during = anonymousStorage(t, nativetest.MemfdName)
+		require.Greater(t, anonymousStorage(t, "yanet-helper-"), beforeTransport)
 	})
 
 	require.False(t, test.Failed(), test.Failures())
 	require.Equal(t, before+1, during, "the storage is mapped once and its descriptor closed")
-	require.Equal(t, before, anonymousStorage(t))
+	require.Equal(t, before, anonymousStorage(t, nativetest.MemfdName))
+	require.Equal(t, beforeTransport, anonymousStorage(t, "yanet-helper-"))
+	_, err := dataplane.Round(0, 0)
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.ErrorIs(t, dataplane.Reassign(), os.ErrClosed)
+	require.Empty(t, dataplane.Marks())
 }
 
 // Test_NewDataplane_KeepsNamedStorage verifies that storage the

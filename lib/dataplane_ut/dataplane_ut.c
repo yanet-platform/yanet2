@@ -866,10 +866,8 @@ dataplane_ut_run(
 		    worker_idx,
 		    ut->dp_config->worker_count);
 
-		// Mirror the config_gen_ectx == NULL branch below: a caller
-		// must still get a well-formed result (output/drop initialized)
-		// and input must end up drained, so packets are neither leaked
-		// nor re-added to a non-empty list by dataplane_ut_run_rounds.
+		// Even a rejected dispatch transfers every input packet to a
+		// result list. The caller can reclaim or recycle it there.
 		packet_list_init(&result->output);
 		packet_list_init(&result->drop);
 
@@ -1145,7 +1143,7 @@ dataplane_ut_run_module(
 	return 0;
 }
 
-// Saved per-packet state used by dataplane_ut_run_rounds.
+// Metadata to restore after dispatch, with optional storage for payload reset.
 struct saved_packet {
 	struct packet *pkt;
 	struct packet state;
@@ -1155,6 +1153,129 @@ struct saved_packet {
 	uint16_t first_data_off;
 	uint16_t first_data_len;
 };
+
+struct dataplane_ut_batch {
+	struct packet_list original;
+	size_t count;
+	size_t registered;
+	int reset;
+	bool failed;
+	struct saved_packet saved[];
+};
+
+struct dataplane_ut_batch *
+dataplane_ut_batch_new(size_t count, int reset) {
+	if (count > (SIZE_MAX - sizeof(struct dataplane_ut_batch)) /
+			    sizeof(struct saved_packet)) {
+		return NULL;
+	}
+	struct dataplane_ut_batch *batch =
+		calloc(1, sizeof(*batch) + count * sizeof(*batch->saved));
+	if (batch != NULL) {
+		batch->count = count;
+		batch->reset = reset;
+	}
+	return batch;
+}
+
+void
+dataplane_ut_batch_free(struct dataplane_ut_batch *batch) {
+	for (size_t idx = 0; idx < batch->registered; ++idx) {
+		free(batch->saved[idx].data);
+	}
+	free(batch);
+}
+
+static void
+saved_packet_capture(struct saved_packet *saved, struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	*saved = (struct saved_packet){
+		.pkt = packet,
+		.state = *packet,
+		.data_len = rte_pktmbuf_pkt_len(mbuf),
+		.segment_count = mbuf->nb_segs,
+		.first_data_off = mbuf->data_off,
+		.first_data_len = mbuf->data_len,
+	};
+}
+
+static int
+segment_lengths_match(const struct rte_mbuf *mbuf, uint32_t length) {
+	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
+	     segment = segment->next) {
+		if (segment->data_len > length) {
+			return 0;
+		}
+		length -= segment->data_len;
+	}
+	return length == 0;
+}
+
+static int
+batch_capture(struct dataplane_ut_batch *batch, struct packet *packet) {
+	size_t idx = batch->registered;
+	if (batch->failed || idx >= batch->count || packet == NULL) {
+		return -EINVAL;
+	}
+	struct saved_packet *saved = &batch->saved[idx];
+	saved_packet_capture(saved, packet);
+	if ((batch->reset & DATAPLANE_UT_RESET_GEOMETRY) &&
+	    !segment_lengths_match(packet_to_mbuf(packet), saved->data_len)) {
+		return -EINVAL;
+	}
+	if (batch->reset & DATAPLANE_UT_RESET_PAYLOAD) {
+		saved->data = malloc(saved->data_len);
+		if (saved->data == NULL) {
+			return -ENOMEM;
+		}
+	}
+	++batch->registered;
+	return 0;
+}
+
+int
+dataplane_ut_batch_add(
+	struct dataplane_ut_batch *batch, struct packet *packet
+) {
+	size_t idx = batch->registered;
+	int rc = batch_capture(batch, packet);
+	if (rc != 0) {
+		return rc;
+	}
+	packet_list_add(&batch->original, packet);
+	// Restoration must rebuild the registered order, including links
+	// established after the preceding packet was captured.
+	batch->saved[idx].state.next = NULL;
+	if (idx != 0) {
+		batch->saved[idx - 1].state.next = packet;
+	}
+	return 0;
+}
+
+int
+dataplane_ut_batch_add_list(
+	struct dataplane_ut_batch *batch, const struct packet_list *input
+) {
+	if (batch->registered != 0 || batch->failed) {
+		return -EINVAL;
+	}
+	// Borrow the complete list as-is. A failed capture must leave every
+	// link intact for the caller's cleanup.
+	for (struct packet *packet = input->first; packet != NULL;
+	     packet = packet->next) {
+		int rc = batch_capture(batch, packet);
+		if (rc != 0) {
+			batch->failed = true;
+			return rc;
+		}
+	}
+	if (batch->registered != batch->count) {
+		batch->failed = true;
+		return -EINVAL;
+	}
+	batch->original = *input;
+	return 0;
+}
 
 static void
 saved_packet_list_free_extra(struct packet_list *list) {
@@ -1176,7 +1297,6 @@ saved_packet_list_free_extra(struct packet_list *list) {
 static int
 saved_packet_restore(struct saved_packet *saved, int reset) {
 	*saved->pkt = saved->state;
-	saved->pkt->next = NULL;
 
 	struct rte_mbuf *mbuf = packet_to_mbuf(saved->pkt);
 	if (reset & DATAPLANE_UT_RESET_GEOMETRY) {
@@ -1186,12 +1306,7 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 
 		// Only the first segment is put back, so the chain must still
 		// add up to the captured length.
-		uint32_t chain_len = 0;
-		for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-		     segment = segment->next) {
-			chain_len += segment->data_len;
-		}
-		if (chain_len != saved->data_len) {
+		if (!segment_lengths_match(mbuf, saved->data_len)) {
 			return -EINVAL;
 		}
 	}
@@ -1219,22 +1334,78 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 	return offset == saved->data_len ? 0 : -EINVAL;
 }
 
-static int
-saved_packets_rebuild(
+static void
+dispose_benchmark_result(
+	struct dataplane_ut_round_result *result,
 	struct saved_packet *saved,
-	size_t count,
-	struct packet_list *input,
-	int reset
+	size_t count
 ) {
-	packet_list_init(input);
-	int result = 0;
+	// Mark the original descriptors only while disposing of emitted
+	// packets. Their snapshots restore both the buffer and the original
+	// list links.
 	for (size_t idx = 0; idx < count; ++idx) {
-		int rc = saved_packet_restore(&saved[idx], reset);
-		if (result == 0 && rc != 0) {
-			result = rc;
-		}
-		packet_list_add(input, saved[idx].pkt);
+		saved[idx].pkt->mbuf = NULL;
 	}
+	saved_packet_list_free_extra(&result->output);
+	saved_packet_list_free_extra(&result->drop);
+}
+
+static int
+snapshot_payload(struct saved_packet *saved) {
+	uint32_t offset = 0;
+	for (const struct rte_mbuf *segment = packet_to_mbuf(saved->pkt);
+	     segment != NULL;
+	     segment = segment->next) {
+		if (segment->data_len > saved->data_len - offset) {
+			return -EINVAL;
+		}
+		memcpy(saved->data + offset,
+		       rte_pktmbuf_mtod(segment, const void *),
+		       segment->data_len);
+		offset += segment->data_len;
+	}
+	return offset == saved->data_len ? 0 : -EINVAL;
+}
+
+int
+dataplane_ut_batch_run(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	uint64_t rounds
+) {
+	if (batch->failed || batch->registered != batch->count) {
+		return -EINVAL;
+	}
+	if (rounds == 0) {
+		return 0;
+	}
+	if (batch->reset & DATAPLANE_UT_RESET_PAYLOAD) {
+		for (size_t idx = 0; idx < batch->count; ++idx) {
+			int rc = snapshot_payload(&batch->saved[idx]);
+			if (rc != 0) {
+				batch->failed = true;
+				return rc;
+			}
+		}
+	}
+	int result = 0;
+	for (uint64_t round = 0; round < rounds && result == 0; ++round) {
+		struct packet_list input = batch->original;
+		struct dataplane_ut_round_result output;
+		dataplane_ut_run(ut, worker, device_ids, &input, &output);
+		dispose_benchmark_result(&output, batch->saved, batch->count);
+		for (size_t idx = 0; idx < batch->count; ++idx) {
+			int rc = saved_packet_restore(
+				&batch->saved[idx], batch->reset
+			);
+			if (result == 0) {
+				result = rc;
+			}
+		}
+	}
+	batch->failed = result != 0;
 	return result;
 }
 
@@ -1247,98 +1418,21 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 ) {
-	size_t count = (size_t)packet_list_count(input);
+	size_t count = packet_list_count(input);
 	if (rounds == 0 || count == 0) {
 		return 0;
 	}
-
-	struct saved_packet *saved = calloc(count, sizeof(struct saved_packet));
-	if (saved == NULL) {
+	struct dataplane_ut_batch *batch = dataplane_ut_batch_new(count, reset);
+	if (batch == NULL) {
 		return -ENOMEM;
 	}
-
-	int result = 0;
-	int captured = 0;
-	size_t snapshot_count = 0;
-
-	// Capture before draining input so allocation failures leave it intact.
-	struct packet *pkt = packet_list_first(input);
-	for (size_t idx = 0; idx < count; ++idx) {
-		saved[idx].pkt = pkt;
-		saved[idx].state = *pkt;
-		snapshot_count = idx + 1;
-		struct rte_mbuf *mbuf = packet_to_mbuf(pkt);
-		saved[idx].data_len = rte_pktmbuf_pkt_len(mbuf);
-		saved[idx].segment_count = mbuf->nb_segs;
-		saved[idx].first_data_off = mbuf->data_off;
-		saved[idx].first_data_len = mbuf->data_len;
-		if (reset & DATAPLANE_UT_RESET_PAYLOAD) {
-			saved[idx].data = malloc(saved[idx].data_len);
-			if (saved[idx].data == NULL) {
-				result = -ENOMEM;
-				goto cleanup;
-			}
-
-			uint32_t offset = 0;
-			for (struct rte_mbuf *segment = mbuf; segment != NULL;
-			     segment = segment->next) {
-				if (segment->data_len >
-				    saved[idx].data_len - offset) {
-					result = -EINVAL;
-					goto cleanup;
-				}
-				memcpy(saved[idx].data + offset,
-				       rte_pktmbuf_mtod(segment, void *),
-				       segment->data_len);
-				offset += segment->data_len;
-			}
-			if (offset != saved[idx].data_len) {
-				result = -EINVAL;
-				goto cleanup;
-			}
-		}
-		pkt = pkt->next;
+	int result = dataplane_ut_batch_add_list(batch, input);
+	if (result == 0) {
+		result = dataplane_ut_batch_run(
+			ut, batch, worker, device_ids, rounds
+		);
 	}
-	captured = 1;
-
-	// The saved packet set must remain allocated and each round must return
-	// every saved packet through output or drop. Newly emitted packets are
-	// reclaimed below.
-	for (uint64_t round = 0; round < rounds; ++round) {
-		result = saved_packets_rebuild(saved, count, input, reset);
-		if (result != 0) {
-			break;
-		}
-
-		struct dataplane_ut_round_result round_result;
-		dataplane_ut_run(ut, worker, device_ids, input, &round_result);
-		// Mark saved descriptors only while draining the completed
-		// round.
-		//
-		// Newly emitted packets still name their buffers and are freed.
-		// The snapshots restore every saved buffer pointer before the
-		// next handler call or return, including error returns.
-		for (size_t idx = 0; idx < count; ++idx) {
-			saved[idx].pkt->mbuf = NULL;
-		}
-		saved_packet_list_free_extra(&round_result.output);
-		saved_packet_list_free_extra(&round_result.drop);
-	}
-
-	// Leave input holding all packets so the caller can free them.
-cleanup:
-	if (captured) {
-		int restore_result =
-			saved_packets_rebuild(saved, count, input, reset);
-		if (result == 0) {
-			result = restore_result;
-		}
-	}
-	for (size_t idx = 0; idx < snapshot_count; ++idx) {
-		free(saved[idx].data);
-	}
-
-	free(saved);
+	dataplane_ut_batch_free(batch);
 	return result;
 }
 
