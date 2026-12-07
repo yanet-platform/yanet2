@@ -8,8 +8,8 @@ current YANET1. The contracts below own the full rules.
 ## Configuration objects
 
 A virtual service(VS) has a VIP,protocol/port selector and real servers with
-weights and administrative state. A Service groups VSes under one shared access
-policy. Each VS has exactly one Service for its incarnation; moving requires
+weights and administrative state. A Service groups VSes.
+Each VS has exactly one Service for its incarnation; moving requires
 delete/recreate and does not migrate sessions. Absent VS port means every port
 of the selected protocols; explicit0 means only port0.
 
@@ -33,15 +33,12 @@ identifier,not DNS lookup: case and trailing dot distinguish names.
 flowchart LR
     M["Management system"] --> A["l3b adapter"]
     A -->|"atomic single-writer publication"| D[("Local desired snapshot")]
-    D -->|"VS / reals / Service to policyRef"| O["l3b operator"]
-    D -->|"Service to policyRef"| X["ACL operator"]
-    F["ACL Adapter"] -->|"firewall rules"| X
-    X -->|"candidate: atomic publication"| R[("ACL result snapshot")]
-    R -->|"prepared policy and binding"| O
+    D -->|"VS / reals / parent Services"| O["l3b operator"]
+    D -->|"Service"| X["ACL operator"]
     O -->|"check membership"| H["Monalive"]
     H -->|"results, failure history, freshness"| O
     O -->|"VS / reals / ModuleConfig / health / resize"| G["Gateway"]
-    X -->|"Service and ACL"| G
+    X -->|"Service"| G
     G -->|"readback / publication confirmation"| O
     G --> C["l3b control plane"]
     C -->|"configuration and effective state"| S[("Shared memory")]
@@ -58,10 +55,9 @@ flowchart LR
 | --- | --- |
 | Management system | External desired Service/VS/real configuration |
 | l3b adapter | Sole writer of complete,durable,versioned local desired snapshots for both operators |
-| ACL Adapter | Separately assembles and atomically publishes firewall rules; does not manage CP Service objects |
-| ACL operator | Consumes desired Service/policyRef and rule publication; validates/translates rules; owns Service/ACL create,update,delete and rule revisions; publishes a separate durable result snapshot |
+| ACL operator | Consumes desired Service inventory; owns Service create,delete |
 | Monalive | Checks reals,keeps failure history,sends results/freshness; operator controls check membership. No authoritative Q/H decision or direct Gateway/shared-memory access |
-| l3b operator | Owns VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Matches ACL intent/result and confirms CP publication; does not mutate Service/ACL |
+| l3b operator | Owns VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Confirms CP publication; does not mutate Service |
 | Gateway | API entry and platform authorization,not health owner |
 | l3b CP | Validates configuration/freshness,combines admin AND health; sole configuration/effective-state publisher |
 | Dataplane | Processes packets and session writes; workers check health expiry before forwarding |
@@ -69,8 +65,8 @@ flowchart LR
 
 Adapter and both operators are node-local. No mandatory mutual operator RPC is
 introduced; each independently reads durable publications. Operators and Monalive
-do not write shared memory. External common ACL precedes l3b; internal ACL belongs
-to Service. Ready polling is an existing announcer pattern.
+do not write shared memory. External common ACL precedes l3b. Ready polling is
+an existing announcer pattern.
 
 l3b operator manages Monalive configuration,not only membership. Reconcile check
 settings and membership while preserving applicable checks for surviving reals.
@@ -78,21 +74,16 @@ Monalive restart starts health-disabled until fresh trusted results are accepted
 Checker-configuration provenance and CP ownership of expiry/effective publication
 remain unchanged. This selects no new configuration transport or message schema.
 
-### ACL intent and result delivery
+### Desired snapshot delivery
 
-Desired snapshots contain the full managed inventory. `policyRef` is source
-namespace/key,not native payload or a pinned rule revision; ACL operator selects
-and tracks revisions. CP,not adapter,assigns Service incarnation on creation.
+Desired snapshots contain the full managed inventory.
+CP,not adapter,assigns Service incarnation on creation.
 Both operators reread snapshots on start and reconcile accepted CP state.
 GetService/ListServices are not desired inventory. Atomic snapshot publication
 does not imply simultaneous application. A read failure is not empty inventory
 or deletion. At startup, absent usable retained state or an eligible source, wait.
 
-ACL operator atomically publishes a durable result with
-processed intent revision,Service/policyRef,rule revision,Service incarnation/
-policy token,and required-policy versus protective-deny outcome. l3b operator
-matches current intent and confirms that exact policy via CP. A result file is
-not active-state proof. For removal,l3b operator unlinks/deletes VSes first and
+For removal,l3b operator unlinks/deletes VSes first and
 ACL operator deletes the empty Service. CP's live-member guard does not solve
 stale reconcile versus new intent returning a Service.
 
@@ -104,10 +95,9 @@ the last valid configuration. Repeated matching reads do not prove coherence
 without a source guarantee. A boot fallback does not resume after the primary
 source has been accepted, including after restart. Do not merge sources.
 
-Use the same intent generation for acceptance and result publication. A late
-result must not become current or open Ready after intent changes. Recover by
-reconciling current intent and accepted CP state. Snapshot encoding, fencing
-and recovery details remain technical work. No age-only snapshot TTL is chosen.
+Recover by reconciling current intent and accepted CP state.
+Snapshot encoding, fencing and recovery details remain technical work.
+No age-only snapshot TTL is chosen.
 This split replaces a single-process preparation/reload arrangement with two
 independent consumers; it is target integration,not delivered code.
 
@@ -136,8 +126,7 @@ flowchart TB
     P["TCP/UDP to VIP"] --> A["External common ACL"]
     A --> M["Optional set_mss: TCP/IPv6 only"]
     M --> V["VS classification: IP, protocol, port"]
-    V --> S["Parent Service ACL"]
-    S --> B{"Branch"}
+    V --> B{"Branch"}
     B -->|"initial SYN"| N["New selection without lookup; write required"]
     B -->|"UDP OPS"| O["New selection without sessions"]
     B -->|"other"| L["Stateful lookup or selection"]
@@ -158,20 +147,18 @@ these paths. Publish a planned block before withdrawal. Emergency withdrawal
 does not wait for CP. Approve and verify a reader-lag bound before activation.
 Only a new complete, valid snapshot that includes the VIP can trigger
 reinstatement. While the block remains, confirm current local publication,
-fresh health and quorum, an eligible real for each contributing VS, and `ADOPTED` for the
-required ACL, including idle relevant workers. Do not rely on traffic through
+fresh health and quorum, an eligible real for each contributing VS. Do not rely on traffic through
 the VIP or on an advertised route. Publish removal of the block only while
 the same intent generation and all prerequisite evidence are still current
 at the publication decision. Otherwise keep the block.
 Workers may process direct traffic after applying that admission. Confirm
 adoption and recheck current readiness before setting Ready and announcing.
 The restart and failure recovery barrier for BIRD removal and export still applies.
-The gate is not a second filter inside Service ACL. Native destination matching remains.
 
 l3b itself answers Echo for a configured, non-excluded VIP if a linked VS has at least one configured
 real,even disabled/unhealthy/zero-weight. All-empty or unclaimed VIP gets no reply.
-Echo is not health. Echo and supported ICMP errors bypass ordinary Service ACL;
-errors use an existing-session delivery path without new real selection. External
+Echo is not health. Echo and supported ICMP errors use an existing-session
+delivery path without new real selection. External
 ACL may filter first. A matched empty VS drops at selection,not lookup of another VS.
 
 Forwarding uses IPIP(default if absent) or GRE; invalid/unknown mode and NAT reject.
@@ -231,7 +218,7 @@ not inherit each other. Global tcp=60000,tcp_syn=5000 plus VS tcp=10000 yields
 10000 ms for all three TCP classes. VS tcp_syn=0 changes only syn. UDP and
 other independently default to 60000 ms.
 Resolve at create/full replacement; global changes alone rewrite neither accepted
-VS nor old deadlines. Front/back share one VS policy,not parent Service ACL policy.
+VS nor old deadlines. Front/back share one VS policy.
 
 On permitted writes set deadline=now+timeout. Any SYN chooses syn; otherwise
 FIN/RST chooses time_wait; otherwise established. ACK with60000ms refreshes from
@@ -304,29 +291,18 @@ compare available l3b capacity against Q again. For example,Q10 with ten healthy
 quorum-weight1 reals and only one admin-enabled l3b real can remain ready; disabling
 that last eligible real withdraws despite quorum. This does not promise capacity Q.
 
-First and repeated announcements require the **required ACL**,matched to current
-intent,policyRef,Service incarnation and current relevant cohort including idle
-workers, in current `ADOPTED` state. VS creation/linking requires confirmation
-for changed membership. A
-successful install RPC,old Ready or empty-Service NOT_APPLICABLE is insufficient;
-ADOPTED protective deny is not required-policy readiness.
-Rule delivery/validation failure alone retains independently confirmed agreed
-ACL/readiness if all other gates hold; no age-only rule TTL. Confirmed missing
-section in a valid full publication installs protective deny without deleting
-Service/VS. Intentional valid deny policy differs. ACL operator outage alone
-need not withdraw with independently confirmed current agreed policy; changed/
-unknown policy or incarnation cannot use old results. New changes wait for ACL.
+VS creation/linking requires confirmation for changed membership.
 
 Announcer polls final operator Ready and applies its own route policy/hysteresis,
 without another Q/H calculation. Normal disable publishes before withdrawal;
 emergency withdrawal/permit expiry never waits for CP or disable publication,
-whose obligation remains. Recovery requires publication,serving readiness and ACL.
+whose obligation remains. Recovery requires publication and serving readiness.
 Monalive,operator or announcer crash/hang/restart withdraws **all managed VIPs**.
 BIRD protocol monalive requests state and receives announcer confirmations over
 Unix datagrams,independently removing unconfirmed routes. No separate watchdog
 is required; include-only does not suffice. Fast restart before expiry still
 requires fencing and confirmed withdraw before reannounce,not merely a timer.
-Unknown withdrawal outcome blocks recovery; fresh health/serving/ACL are required.
+Unknown withdrawal outcome blocks recovery; fresh health/serving are required.
 
 Permit expiry,BIRD removal and peer application differ. The online barrier is
 confirmed managed-table removal/export to all dependent peers,with withdraw
@@ -348,7 +324,7 @@ All operator→CP calls go through Gateway. Confirmation arrows may represent
 separate status queries,not synchronous all-worker application. Completed probe
 results,including unchanged successes,are needed for freshness. Initial snapshots
 precede deltas and every observation uses current identities. In all four paths
-operator computes Q/H for current membership and combines l3b/ACL gates. Management
+operator computes Q/H for current membership and combines l3b gates. Management
 changes arrive through adapter desired snapshots. These are normal paths,not a
 crash-protocol implementation. Any Monalive/operator/announcer crash/hang/restart
 interrupts permission and requires independent withdrawal of all managed VIPs before recovery.
@@ -372,25 +348,19 @@ sequenceDiagram
     participant M as Management
     participant A as l3b adapter
     participant D as Desired snapshot
-    participant F as ACL Adapter
     participant X as ACL operator
-    participant R as ACL result snapshot
     participant O as l3b operator
     participant H as Monalive
     participant C as l3b CP via Gateway
     participant N as yanet-announcer
     M->>A: Desired Service, VS, reals
-    A->>D: Atomically publish Service/policyRef and VS/reals
-    D-->>X: Complete desired Service/policyRef inventory
+    A->>D: Atomically publish Service and VS/reals
+    D-->>X: Complete desired Service inventory
     D-->>O: VS/reals and parent Services
-    F->>X: Complete rule publication
-    X->>X: Validate, translate, choose revision
-    X->>C: Create Service with full ACL
-    C-->>X: Accepted incarnation and policy token
-    X->>R: Atomically publish intent/policy result
-    R-->>O: Prepared policy and incarnation/token
-    O->>C: Verify accepted Service and policy
-    C-->>O: Current binding confirmed
+    X->>C: Create Service
+    C-->>X: Accepted incarnation and token
+    O->>C: Verify accepted Service
+    C-->>O: Current Service confirmed
     O->>C: Create VS with parent incarnation, reals disabled
     C-->>O: Accepted VS incarnation and token
     O->>C: Link VS in ModuleConfig
@@ -404,8 +374,8 @@ sequenceDiagram
         O->>C: Initial health for current incarnations
         C-->>O: Accepted, publication not yet proved
         O->>C: Administratively enable reals
-        O->>C: Confirm publications, required ACL and cohort
-        C-->>O: Publications, ACL and serving readiness confirmed
+        O->>C: Confirm publications and cohort
+        C-->>O: Publications and serving readiness confirmed
         N->>O: Poll Ready
         alt Whole contributing prefix ready and permission fresh
             O-->>N: Ready
@@ -508,8 +478,6 @@ sequenceDiagram
             O->>C: Current C/D health, initial view before deltas
             C-->>O: Observations accepted
             O->>C: Administratively enable C/D
-            O->>C: Confirm current Service/cohort required ACL
-            C-->>O: Publications, ACL and serving readiness confirmed
             N->>O: Poll Ready
             alt Whole prefix ready and permission fresh
                 O-->>N: Ready
@@ -561,8 +529,6 @@ sequenceDiagram
     O->>C: Deliver health observation
     alt All required checkers eligible and admin enabled
         C->>W: Publish recovery
-        O->>C: Confirm required ACL for current Service/cohort
-        C-->>O: Publication, ACL and serving readiness confirmed
         N->>O: Poll Ready
         alt Whole prefix ready and permission fresh
             O-->>N: Ready
