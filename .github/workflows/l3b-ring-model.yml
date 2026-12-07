@@ -12,8 +12,7 @@ on:
     paths:
       - "modules/l3b/tests/ring/**"
       - "modules/l3b/dataplane/process.h"
-      - "objects/l3b/api/l3b_virtual_service_object.c"
-      - "objects/l3b/api/l3b_virtual_service_object.h"
+      - "modules/l3b/dataplane/virtual_service.h"
       - "objects/l3b/controlplane/l3bshm/runtime.go"
       - ".github/workflows/l3b-ring-model.yml"
   pull_request:
@@ -22,8 +21,7 @@ on:
     paths:
       - "modules/l3b/tests/ring/**"
       - "modules/l3b/dataplane/process.h"
-      - "objects/l3b/api/l3b_virtual_service_object.c"
-      - "objects/l3b/api/l3b_virtual_service_object.h"
+      - "modules/l3b/dataplane/virtual_service.h"
       - "objects/l3b/controlplane/l3bshm/runtime.go"
       - ".github/workflows/l3b-ring-model.yml"
 

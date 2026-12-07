@@ -23,6 +23,10 @@ lib_l3b_dp_dep = declare_dependency(
   link_args: [
     '-Wl,--require-defined=new_module_l3b',
     '-Wl,--export-dynamic-symbol=new_module_l3b',
+    '-Wl,--require-defined=new_object_l3b_virtual_service',
+    '-Wl,--export-dynamic-symbol=new_object_l3b_virtual_service',
+    '-Wl,--require-defined=new_object_l3b_session_table',
+    '-Wl,--export-dynamic-symbol=new_object_l3b_session_table',
   ],
 )
 

@@ -36,6 +36,8 @@
 #include "modules/forward/dataplane/config.h"
 #include "modules/fwstate/dataplane/config.h"
 #include "modules/l3b/dataplane/config.h"
+#include "modules/l3b/dataplane/session_table.h"
+#include "modules/l3b/dataplane/virtual_service.h"
 #include "modules/mirror/dataplane/config.h"
 #include "modules/nat64/dataplane/config.h"
 #include "modules/pdump/dataplane/config.h"
@@ -46,8 +48,6 @@
 #include "objects/fwstate/api/fwstate_map_nat64_object.h"
 #include "objects/fwstate/api/fwstate_map_v4_object.h"
 #include "objects/fwstate/api/fwstate_map_v6_object.h"
-#include "objects/l3b/api/l3b_session_table_object.h"
-#include "objects/l3b/api/l3b_virtual_service_object.h"
 #include "objects/ring/api/ring_object.h"
 #include "yanet_build_config.h"
 

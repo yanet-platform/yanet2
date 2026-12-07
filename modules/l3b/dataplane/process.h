@@ -18,8 +18,8 @@
 
 #include "lib/l3state/lookup.h"
 
-#include "objects/l3b/api/l3b_session_table_object.h"
-#include "objects/l3b/api/l3b_virtual_service_object.h"
+#include "session_table.h"
+#include "virtual_service.h"
 
 #include "common/network.h"
 #include "lib/dataplane/packet/data.h"
