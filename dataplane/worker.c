@@ -243,19 +243,6 @@ worker_tx_transmit_cb(struct rte_mbuf **mbufs, size_t count, void *data) {
 }
 
 static void
-worker_collect_from_port(struct dataplane_worker *worker) {
-	for (uint32_t conn_idx = 0; conn_idx < worker->dataplane->device_count;
-	     ++conn_idx) {
-		struct worker_tx_connection *tx_conn =
-			worker->write_ctx.tx_table.connections + conn_idx;
-		for (uint32_t pipe_idx = 0; pipe_idx < tx_conn->count;
-		     ++pipe_idx) {
-			worker_tx_pipe_reclaim(tx_conn->pipes + pipe_idx);
-		}
-	}
-}
-
-static void
 worker_submit_burst(
 	struct dataplane_worker *worker,
 	struct worker_assignment *assignment,
@@ -292,8 +279,9 @@ worker_write(
 	struct worker_write_ctx *ctx = &worker->write_ctx;
 	struct rte_mbuf *mbufs[ctx->write_size];
 
-	// Free all ready mbufs from tx write channels
-	worker_collect_from_port(worker);
+	// Free all ready mbufs from tx write channels; the table knows whether
+	// any pipe holds one or owes a free, so an idle round skips the walk.
+	worker_tx_reclaim(&worker->write_ctx.tx_table);
 
 	uint16_t to_write = 0;
 	// The assignment the pending burst accumulates for: a burst must not
@@ -852,7 +840,8 @@ dataplane_worker_init(
 	dp_worker->rx_mempool = worker->assignments[0].rx_mempool;
 
 	// Allocate connection data for each dataplane device. The table starts
-	// out with nothing staged: no pipe holds a batch yet.
+	// out with nothing staged or outstanding and no pipe owing a free, as
+	// no pipe carries an mbuf yet.
 	struct worker_tx_table *tx_table = &worker->write_ctx.tx_table;
 	tx_table->connections = (struct worker_tx_connection *)malloc(
 		sizeof(struct worker_tx_connection) * dataplane->device_count
@@ -867,6 +856,8 @@ dataplane_worker_init(
 	tx_table->device_count = dataplane->device_count;
 	tx_table->dp_worker = dp_worker;
 	tx_table->staged = 0;
+	tx_table->outstanding = 0;
+	tx_table->unfreed = 0;
 
 	// Initialize zero rx connections
 	worker->write_ctx.rx_pipe_count = 0;
