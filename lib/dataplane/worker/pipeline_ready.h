@@ -18,8 +18,9 @@
 // including a packet-driven one before the deadline — and the entry
 // becomes the generation's current entry for the duration of the run,
 // so the handlers it dispatches can arm exactly the entry that
-// invoked them.
-static inline void
+// invoked them. Returns true when the entry's terminal landed a packet
+// in a transmit bucket; an input entry never does.
+static inline bool
 worker_run_entry(
 	struct dp_worker *dp_worker,
 	struct config_gen_ectx *config_gen_ectx,
@@ -37,12 +38,14 @@ worker_run_entry(
 	struct packet_front active = *schedule;
 	packet_front_init(schedule);
 
+	bool landed = false;
+
 	if (device_entry_ectx->direction == device_entry_direction_input) {
 		device_ectx_process_input(dp_worker, device_ectx, &active);
 		packet_front_drop_output(&active);
 	} else {
 		device_ectx_process_output(dp_worker, device_ectx, &active);
-		worker_entry_terminal_egress(
+		landed = worker_entry_terminal_egress(
 			config_gen_ectx, device_entry_ectx, &active
 		);
 	}
@@ -50,9 +53,14 @@ worker_run_entry(
 	config_gen_ectx->current_entry = previous_entry;
 
 	packet_front_merge(packet_front, &active);
+
+	return landed;
 }
 
-static inline void
+// Drain the ready list, entry by entry.
+//
+// Returns true when any of them landed a packet in a transmit bucket.
+static inline bool
 worker_pipeline_round_process_ready(
 	struct dp_worker *dp_worker,
 	struct config_gen_ectx *config_gen_ectx,
@@ -66,6 +74,7 @@ worker_pipeline_round_process_ready(
 	 * the tail of ready and it runs again within the same
 	 * round.
 	 */
+	bool landed = false;
 	while (!rlist_empty(&config_gen_ectx->ready_list)) {
 		struct rlist *node = rlist_first(&config_gen_ectx->ready_list);
 		rlist_remove(node);
@@ -76,11 +85,13 @@ worker_pipeline_round_process_ready(
 		rlist_add(&config_gen_ectx->entry_list, node);
 		device_entry_ectx->schedule_list = device_entry_schedule_home;
 
-		worker_run_entry(
+		landed |= worker_run_entry(
 			dp_worker,
 			config_gen_ectx,
 			device_entry_ectx,
 			packet_front
 		);
 	}
+
+	return landed;
 }
