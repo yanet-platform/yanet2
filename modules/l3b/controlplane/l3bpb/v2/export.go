@@ -18,11 +18,11 @@ package l3bpb
 // envelopes, which no proto declares, are written here with the wire primitives.
 //
 // What is refused is only what the encoder needs to write a body at all: a
-// missing descriptor, policy, module configuration, observation state or real
-// key, a service export without a name, and one diagnostic identity twice.
-// Everything else belongs to the accepting side: descriptor members, bindings, the descriptor's own name and
-// the policy variant are checked by their validators, and the encoder does not
-// restate those rules.
+// missing descriptor, module configuration, observation state or real key, a
+// service export without a name, and one diagnostic identity twice.
+// Everything else belongs to the accepting side: descriptor members, bindings
+// and the descriptor's own name are checked by their validators, and the
+// encoder does not restate those rules.
 //
 // The caller therefore passes the accepted state, which the accepting side has
 // already validated, including its refusal of unknown fields.
@@ -113,22 +113,11 @@ func EncodeModuleConfigExport(config *ModuleConfig) ([]byte, error) {
 }
 
 // EncodeServiceExport returns the version 1 body for one accepted service.
-//
-// The rule list keeps the order it was accepted in, because the native ACL is
-// first-match: sorting it would change the policy rather than normalise it.
-func EncodeServiceExport(name string, policy *PolicyBinding) ([]byte, error) {
+func EncodeServiceExport(name string) ([]byte, error) {
 	if name == "" {
 		return nil, errors.New("the service export carries no name")
 	}
-	if policy == nil {
-		return nil, errors.New("the service export carries no policy")
-	}
-	raw, err := proto.Marshal(policy)
-	if err != nil {
-		return nil, fmt.Errorf("marshal the service policy: %w", err)
-	}
-	body := appendBytes(nil, 1, []byte(name))
-	return appendBytes(body, 2, raw), nil
+	return appendBytes(nil, 1, []byte(name)), nil
 }
 
 // encodedReal is one accepted real with the identity it is ordered by.

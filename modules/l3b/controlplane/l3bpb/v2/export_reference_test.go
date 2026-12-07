@@ -20,7 +20,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	aclpb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1"
 )
 
 // Reference bodies, from the F30 format's reference-bytes.json.
@@ -31,7 +30,8 @@ const (
 
 	referenceModuleConfigExport = "0a1e8a01036d63309201150a080a037673301201010a090a0376733112020202"
 
-	referenceServiceExport = "0a047376633012540a01111201221a013322490a1f0a00120566697273745a0e0a050d0000010a12050d0000ffff6a040a0012000a260a0208010a02080212067365636f6e645a040a0012006a0e0a050d0000020a12050d00ffffff"
+	// A service export carries its name only: field 1 holds the name.
+	referenceServiceExport = "0a0473766330"
 )
 
 //go:fix inline
@@ -92,38 +92,6 @@ func ipv4Network(address, mask [4]byte) *commonpb.IPv4Network {
 	return &commonpb.IPv4Network{
 		Addr: commonpb.NewIPv4Address(address),
 		Mask: commonpb.NewIPv4Address(mask),
-	}
-}
-
-// servicePolicy is the fixture policy: two rules whose order is the policy.
-// With reversed set, the two rules are handed over in the other order.
-func servicePolicy(reversed bool) *l3bpb.PolicyBinding {
-	// The contract pairs the two sides of one family: a source-only restriction
-	// is written as an explicit destination 0.0.0.0/0, never as an absent one.
-	first := &aclpb.Rule{
-		Actions:       []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}},
-		Counter:       "first",
-		Sources4:      []*commonpb.IPv4Network{ipv4Network([4]byte{10, 1, 0, 0}, [4]byte{255, 255, 0, 0})},
-		Destinations4: []*commonpb.IPv4Network{ipv4Network([4]byte{0, 0, 0, 0}, [4]byte{0, 0, 0, 0})},
-	}
-	second := &aclpb.Rule{
-		Actions: []*aclpb.Action{
-			{Kind: aclpb.ActionKind_ACTION_KIND_DENY},
-			{Kind: aclpb.ActionKind_ACTION_KIND_COUNT},
-		},
-		Counter:       "second",
-		Sources4:      []*commonpb.IPv4Network{ipv4Network([4]byte{0, 0, 0, 0}, [4]byte{0, 0, 0, 0})},
-		Destinations4: []*commonpb.IPv4Network{ipv4Network([4]byte{10, 2, 0, 0}, [4]byte{255, 255, 255, 0})},
-	}
-	rules := []*aclpb.Rule{first, second}
-	if reversed {
-		rules = []*aclpb.Rule{second, first}
-	}
-	return &l3bpb.PolicyBinding{
-		Source:   []byte{0x11},
-		Key:      []byte{0x22},
-		Revision: []byte{0x33},
-		Policy:   &l3bpb.PolicyBinding_Rules{Rules: &l3bpb.NativeRules{Rules: rules}},
 	}
 }
 
@@ -319,7 +287,7 @@ func Test_VirtualServiceExport_OrdersByKey(t *testing.T) {
 // identities cannot produce accepted-state bodies.
 func Test_Export_RejectsIncompleteInput(t *testing.T) {
 	// Four of the refusals the exported functions make for input that has no body at
-	// all; the nil policy and the empty name have their own tests below.
+	// all; the empty service name has its own test below.
 	if _, err := l3bpb.EncodeVirtualServiceExport(nil, 0, nil); err == nil {
 		t.Fatal("the encoder accepted a nil descriptor")
 	}
@@ -498,36 +466,11 @@ func Test_ModuleConfigExport_KeepsBindingOrder(t *testing.T) {
 	}
 }
 
-// Test_ServiceExport_Reference verifies that the service name and native
-// policy match the reference bytes.
+// Test_ServiceExport_Reference verifies that the service export carries the
+// service name and nothing else.
 func Test_ServiceExport_Reference(t *testing.T) {
-	body, err := l3bpb.EncodeServiceExport("svc0", servicePolicy(false))
+	body, err := l3bpb.EncodeServiceExport("svc0")
 	checkReference(t, "service", referenceServiceExport, body, err)
-}
-
-// Test_ServiceExport_KeepsACLOrder verifies that reversing the rules changes
-// the exported bytes because evaluation order belongs to the policy.
-func Test_ServiceExport_KeepsACLOrder(t *testing.T) {
-	// The rule table says the ACL order is the policy. Reversing it must change
-	// the body, or the collection would be sorted and the policy lost.
-	forward, err := l3bpb.EncodeServiceExport("svc0", servicePolicy(false))
-	if err != nil {
-		t.Fatalf("the encoder refused the fixture policy: %v", err)
-	}
-	backward, err := l3bpb.EncodeServiceExport("svc0", servicePolicy(true))
-	if err != nil {
-		t.Fatalf("the encoder refused the reversed policy: %v", err)
-	}
-	if bytes.Equal(forward, backward) {
-		t.Fatal("the body did not change, so the ACL order is not observable")
-	}
-	want, decodeErr := hex.DecodeString(referenceServiceExport)
-	if decodeErr != nil {
-		t.Fatalf("the fixture is not hex: %v", decodeErr)
-	}
-	if !bytes.Equal(forward, want) {
-		t.Fatalf("the forward body is not the fixture:\n got: %x\nwant: %x", forward, want)
-	}
 }
 
 // Test_VirtualServiceExport_KeepsDescriptorOrder verifies that the export
@@ -567,36 +510,14 @@ func Test_VirtualServiceExport_KeepsDescriptorOrder(t *testing.T) {
 	}
 }
 
-// Test_ServiceExport_RejectsMissingPolicy verifies that the envelope cannot
-// represent an accepted service without its policy.
-func Test_ServiceExport_RejectsMissingPolicy(t *testing.T) {
-	// A service export without a policy has nothing to write in field 2, so the
-	// encoder refuses it rather than publishing a body without a policy.
-	_, err := l3bpb.EncodeServiceExport("svc0", nil)
-	if err == nil {
-		t.Fatal("the encoder accepted a service export without a policy")
-	}
-}
-
-// Test_ServiceExport_RejectsMissingName verifies that an accepted policy
-// cannot be exported without its service identity.
+// Test_ServiceExport_RejectsMissingName verifies that an accepted service
+// cannot be exported without its name.
 func Test_ServiceExport_RejectsMissingName(t *testing.T) {
-	// The name identifies the policy a page carries, so it cannot be empty.
-	_, err := l3bpb.EncodeServiceExport("", servicePolicy(false))
+	// The name identifies the service a page carries, so it cannot be empty.
+	_, err := l3bpb.EncodeServiceExport("")
 	if err == nil {
 		t.Fatal("the encoder accepted a service export without a name")
 	}
-}
-
-// decodeServicePolicy strips the envelope so the fixture is checked as a
-// message and not only as bytes.
-func decodeServicePolicy(t *testing.T, body []byte) *l3bpb.PolicyBinding {
-	t.Helper()
-	policy := &l3bpb.PolicyBinding{}
-	if err := proto.Unmarshal(fieldBytes(t, body, 2), policy); err != nil {
-		t.Fatalf("unmarshal the policy: %v", err)
-	}
-	return policy
 }
 
 // fieldBytes returns the payload of one length-delimited field of a body.
@@ -623,48 +544,4 @@ func fieldBytes(t *testing.T, body []byte, want protowire.Number) []byte {
 	}
 	t.Fatalf("the body carries no field %d", want)
 	return nil
-}
-
-// Test_ServiceExport_ReferenceAddresses verifies that reference IPv4 networks
-// decode to the specified source and destination addresses and masks.
-func Test_ServiceExport_ReferenceAddresses(t *testing.T) {
-	want, err := hex.DecodeString(referenceServiceExport)
-	if err != nil {
-		t.Fatalf("the fixture is not hex: %v", err)
-	}
-	rules := decodeServicePolicy(t, want).GetRules().GetRules()
-	if len(rules) != 2 {
-		t.Fatalf("the fixture carries %d rules, expected 2", len(rules))
-	}
-	for _, tc := range []struct {
-		rule               int
-		sourceAddress      string
-		sourceMask         string
-		destinationAddress string
-		destinationMask    string
-	}{
-		{0, "10.1.0.0", "255.255.0.0", "0.0.0.0", "0.0.0.0"},
-		{1, "0.0.0.0", "0.0.0.0", "10.2.0.0", "255.255.255.0"},
-	} {
-		// Both sides of the family are stated, so both are read back.
-		for _, side := range []struct {
-			name     string
-			networks []*commonpb.IPv4Network
-			address  string
-			mask     string
-		}{
-			{"sources4", rules[tc.rule].GetSources4(), tc.sourceAddress, tc.sourceMask},
-			{"destinations4", rules[tc.rule].GetDestinations4(), tc.destinationAddress, tc.destinationMask},
-		} {
-			if len(side.networks) != 1 {
-				t.Fatalf("rule %d %s carries %d networks, expected 1", tc.rule, side.name, len(side.networks))
-			}
-			if got := side.networks[0].GetAddr().ToAddr().String(); got != side.address {
-				t.Fatalf("rule %d %s address is %s, expected %s", tc.rule, side.name, got, side.address)
-			}
-			if got := side.networks[0].GetMask().ToAddr().String(); got != side.mask {
-				t.Fatalf("rule %d %s mask is %s, expected %s", tc.rule, side.name, got, side.mask)
-			}
-		}
-	}
 }
