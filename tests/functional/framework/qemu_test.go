@@ -64,6 +64,14 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				forceStop: true,
 				log:       zap.New(core).Sugar(),
 			}
+			// The stop path signals through the launch handle, so this
+			// manager must be armed exactly like a real QEMU launch. The
+			// handle belongs to the test, not to Go's internal process
+			// state, so release it even in the cases that never call Stop;
+			// releasePidfd is idempotent, so the forced-stop overlap is
+			// safe.
+			manager.armPidfdAtLaunch(manager.Command)
+			t.Cleanup(func() { manager.releasePidfd() })
 			stderr, err := manager.Command.StderrPipe()
 			require.NoError(t, err)
 			logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
