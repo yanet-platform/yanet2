@@ -397,19 +397,6 @@ func fileIdentity(info os.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
-// sameBacking reports whether info names the descriptor this state was
-// attached from.
-func (m *instanceParticipantState) sameBacking(info os.FileInfo) bool {
-	dev, ino := fileIdentity(info)
-	return m.backingDev == dev && m.backingIno == ino
-}
-
-// sameBackingState reports whether another state was attached from the same
-// descriptor.
-func (m *instanceParticipantState) sameBackingState(other *instanceParticipantState) bool {
-	return m.backingDev == other.backingDev && m.backingIno == other.backingIno
-}
-
 // Enter takes the assigned enrollment slot only in the exact open epoch.
 func (m *InstanceParticipant) Enter(slot uint32, epoch, incarnation uint64) error {
 	state := m.state
