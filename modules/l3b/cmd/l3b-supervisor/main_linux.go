@@ -119,8 +119,12 @@ func run(ctx context.Context, dataplane, dataplaneConfig, controlplane, controlp
 		select {
 		case outcome := <-exited:
 			err = errors.Join(err, outcome.Err)
-			if outcome.State != nil && !outcome.State.Success() {
-				err = errors.Join(err, fmt.Errorf("%s: %s", started[outcome.Process], outcome.State))
+			// A child ended by the stop signal it was sent left as designed.
+
+			// The v1 children have no stop handler and are stopped from outside,
+			// so their death by that signal is the stop, not a failure.
+			if state := outcome.State; state != nil && !state.Success() && !endedByStopSignal(state) {
+				err = errors.Join(err, fmt.Errorf("%s: %s", started[outcome.Process], state))
 			}
 			delete(started, outcome.Process)
 		case <-deadline:
@@ -138,4 +142,11 @@ func run(ctx context.Context, dataplane, dataplaneConfig, controlplane, controlp
 		return errors.Join(err, errors.New("l3b guest instance did not drain; discard without reuse"))
 	}
 	return err
+}
+
+// endedByStopSignal reports whether a child was ended by the stop signal the
+// supervisor sent it.
+func endedByStopSignal(state *os.ProcessState) bool {
+	status, ok := state.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == syscall.SIGTERM
 }
