@@ -4,7 +4,9 @@
 //
 // A pass confirms packets bound for another worker reach the pipe their flow
 // hashes to, cross in bursts, and that anything a pipe cannot take rejoins the
-// caller's failure list, which the round discards.
+// caller's failure list, which the round discards. The walk of the flush over
+// every pipe runs only while a batch waits for it, so a pass also confirms the
+// count it follows is exact.
 package worker_test
 
 import (
@@ -132,6 +134,7 @@ func TestStageRequeuesPacketsForAnUnreachableDevice(t *testing.T) {
 	require.True(t, failed[1].Same(second))
 	require.Equal(t, 2, fixture.TxDrops())
 	require.Equal(t, 0, fixture.TxCount())
+	require.Equal(t, 0, fixture.Staged(), "a packet with nowhere to go joins no batch")
 }
 
 // TestStageRequeuesAnOutOfRangeDeviceUncounted verifies that a packet
@@ -155,6 +158,7 @@ func TestStageRequeuesAnOutOfRangeDeviceUncounted(t *testing.T) {
 		"the first id past the end must be refused")
 	require.True(t, failed[1].Same(wellPast))
 	require.Equal(t, 0, fixture.TxDrops(), "an unknown device is not a transmit drop")
+	require.Equal(t, 0, fixture.Staged(), "a packet with nowhere to go joins no batch")
 }
 
 // TestStageRequeuesWhatAPipeRefuses verifies that packets a full pipe cannot
@@ -172,6 +176,9 @@ func TestStageRequeuesWhatAPipeRefuses(t *testing.T) {
 	}
 	fixture.Flush()
 
+	require.Equal(t, 0, fixture.Staged(),
+		"a refused packet leaves the batch with the rest, or the count sticks")
+
 	failed := fixture.Failed()
 	require.NotEmpty(t, failed, "a pipe that ran out of room must send packets back")
 	require.Equal(t, offered, fixture.TxCount()+fixture.TxDrops(),
@@ -184,4 +191,62 @@ func TestStageRequeuesWhatAPipeRefuses(t *testing.T) {
 		require.True(t, packet.Same(packets[first+idx]),
 			"refused packet %d is out of order", idx)
 	}
+}
+
+// TestStageFlushTracksTheWaitingBatches verifies that the staged count follows
+// the batches: it rises with every staged packet, drops by a whole batch
+// flushed mid-round and by that batch alone, and reaches zero once everything
+// has crossed.
+func TestStageFlushTracksTheWaitingBatches(t *testing.T) {
+	fixture := newTxStageFixture(t, 2, 1)
+
+	// A packet of the other device waits through the flush below.
+	offer(t, fixture, 1, 0)
+
+	batch := dataplaneut.TxPipeBatchSize
+	for range batch {
+		offer(t, fixture, 0, 0)
+	}
+	require.Equal(t, batch+1, fixture.Staged(),
+		"a full batch still waits for the round to end")
+
+	// One more packet sends the full batch and lands in the emptied one.
+	offer(t, fixture, 0, 0)
+	require.Equal(t, 2, fixture.Staged(),
+		"only the flushed batch leaves the count")
+	require.Equal(t, batch, fixture.Placed(0, 0))
+
+	fixture.Flush()
+
+	require.Equal(t, 0, fixture.Staged())
+	require.Equal(t, 0, fixture.Held(0, 0))
+	require.Equal(t, 0, fixture.Held(1, 0))
+	require.Equal(t, batch+2, fixture.TxCount())
+	require.Empty(t, fixture.Failed())
+}
+
+// TestStageFlushWithNothingStagedChangesNothing verifies that a flush on an
+// idle table leaves the counters untouched, and that a later flush still
+// hands a staged batch over.
+func TestStageFlushWithNothingStagedChangesNothing(t *testing.T) {
+	fixture := newTxStageFixture(t, 2, 1)
+
+	// Idle rounds: nothing is staged and the walk is skipped.
+	for range 3 {
+		fixture.Flush()
+	}
+	require.Equal(t, 0, fixture.TxCount())
+	require.Equal(t, 0, fixture.TxDrops())
+	require.Empty(t, fixture.Failed())
+
+	offer(t, fixture, 1, 0)
+	fixture.Flush()
+	fixture.Flush()
+	require.Equal(t, 1, fixture.TxCount(), "an idle flush must not count a transmit")
+
+	offer(t, fixture, 1, 0)
+	fixture.Flush()
+	require.Equal(t, 2, fixture.TxCount(),
+		"a flush after an idle one must still hand the batch over")
+	require.Equal(t, 0, fixture.Staged())
 }

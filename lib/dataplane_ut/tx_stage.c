@@ -14,9 +14,8 @@
 struct dataplane_ut_tx_stage {
 	struct rte_mempool *mempool;
 
-	struct worker_tx_connection *connections;
+	struct worker_tx_table table;
 	struct worker_tx_pipe *pipes;
-	uint32_t device_count;
 	uint32_t pipes_per_device;
 
 	struct dp_worker dp_worker;
@@ -41,35 +40,37 @@ dataplane_ut_tx_stage_new(uint32_t device_count, uint32_t pipes_per_device) {
 		return NULL;
 	}
 
-	fixture->device_count = device_count;
 	fixture->pipes_per_device = pipes_per_device;
-	fixture->connections = (struct worker_tx_connection *)calloc(
+	fixture->table.connections = (struct worker_tx_connection *)calloc(
 		device_count, sizeof(struct worker_tx_connection)
 	);
 	fixture->pipes = (struct worker_tx_pipe *)calloc(
 		(size_t)device_count * pipes_per_device + 1,
 		sizeof(struct worker_tx_pipe)
 	);
-	if (fixture->connections == NULL || fixture->pipes == NULL) {
+	if (fixture->table.connections == NULL || fixture->pipes == NULL) {
 		dataplane_ut_tx_stage_free(fixture);
 		return NULL;
 	}
 
+	fixture->table.device_count = device_count;
+	fixture->table.dp_worker = &fixture->dp_worker;
+
 	// Count pipes as they come up, never before: a failed pipe leaves its
 	// own storage released, so teardown must not visit it.
 	for (uint32_t device = 0; device < device_count; ++device) {
-		fixture->connections[device].count = 0;
-		fixture->connections[device].pipes =
+		struct worker_tx_connection *connection =
+			fixture->table.connections + device;
+		connection->count = 0;
+		connection->pipes =
 			fixture->pipes + (size_t)device * pipes_per_device;
 
 		for (uint32_t pipe = 0; pipe < pipes_per_device; ++pipe) {
-			if (worker_tx_pipe_init(
-				    fixture->connections[device].pipes + pipe
-			    )) {
+			if (worker_tx_pipe_init(connection->pipes + pipe)) {
 				dataplane_ut_tx_stage_free(fixture);
 				return NULL;
 			}
-			++fixture->connections[device].count;
+			++connection->count;
 		}
 	}
 
@@ -86,22 +87,20 @@ dataplane_ut_tx_stage_free(struct dataplane_ut_tx_stage *fixture) {
 		return;
 	}
 
-	if (fixture->pipes != NULL && fixture->connections != NULL) {
-		for (uint32_t device = 0; device < fixture->device_count;
+	if (fixture->pipes != NULL && fixture->table.connections != NULL) {
+		for (uint32_t device = 0; device < fixture->table.device_count;
 		     ++device) {
-			for (uint32_t pipe = 0;
-			     pipe < fixture->connections[device].count;
+			struct worker_tx_connection *connection =
+				fixture->table.connections + device;
+			for (uint32_t pipe = 0; pipe < connection->count;
 			     ++pipe) {
-				worker_tx_pipe_fini(
-					fixture->connections[device].pipes +
-					pipe
-				);
+				worker_tx_pipe_fini(connection->pipes + pipe);
 			}
 		}
 	}
 
 	free(fixture->pipes);
-	free(fixture->connections);
+	free(fixture->table.connections);
 	if (fixture->mempool != NULL) {
 		test_mempool_free(fixture->mempool);
 	}
@@ -131,38 +130,31 @@ dataplane_ut_tx_stage_offer(
 	struct packet *packet,
 	uint16_t device_id
 ) {
-	worker_tx_stage(
-		fixture->connections,
-		fixture->device_count,
-		&fixture->dp_worker,
-		packet,
-		device_id,
-		&fixture->failed
-	);
+	worker_tx_stage(&fixture->table, packet, device_id, &fixture->failed);
 }
 
 void
 dataplane_ut_tx_stage_flush(struct dataplane_ut_tx_stage *fixture) {
-	worker_tx_flush_all(
-		fixture->connections,
-		fixture->device_count,
-		&fixture->dp_worker,
-		&fixture->failed
-	);
+	worker_tx_flush_all(&fixture->table, &fixture->failed);
+}
+
+uint64_t
+dataplane_ut_tx_stage_staged(struct dataplane_ut_tx_stage *fixture) {
+	return fixture->table.staged;
 }
 
 uint32_t
 dataplane_ut_tx_stage_held(
 	struct dataplane_ut_tx_stage *fixture, uint32_t device, uint32_t pipe
 ) {
-	return fixture->connections[device].pipes[pipe].batch_count;
+	return fixture->table.connections[device].pipes[pipe].batch_count;
 }
 
 uint64_t
 dataplane_ut_tx_stage_placed(
 	struct dataplane_ut_tx_stage *fixture, uint32_t device, uint32_t pipe
 ) {
-	return fixture->connections[device].pipes[pipe].pending_stop;
+	return fixture->table.connections[device].pipes[pipe].pending_stop;
 }
 
 uint64_t

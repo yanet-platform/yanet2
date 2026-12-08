@@ -71,7 +71,7 @@ struct worker_write_ctx {
 	uint16_t write_size;
 
 	// pipes to send to another workers
-	struct worker_tx_connection *tx_connections;
+	struct worker_tx_table tx_table;
 
 	// pipes to read from another workers
 	uint32_t rx_pipe_count;

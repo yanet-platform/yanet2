@@ -89,6 +89,12 @@ func (m *TxStageFixture) Flush() {
 	C.dataplane_ut_tx_stage_flush(m.ptr)
 }
 
+// Staged reports how many mbufs wait in the pipe batches, as the staging
+// path counts them.
+func (m *TxStageFixture) Staged() int {
+	return int(C.dataplane_ut_tx_stage_staged(m.ptr))
+}
+
 // checkPipe rejects coordinates outside the table before they reach C, where
 // they would index the connection array unchecked.
 func (m *TxStageFixture) checkPipe(device, pipe int) {
