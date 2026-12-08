@@ -121,8 +121,8 @@ func run(ctx context.Context, dataplane, dataplaneConfig, controlplane, controlp
 			err = errors.Join(err, outcome.Err)
 			// A child ended by the stop signal it was sent left as designed.
 
-			// The v1 children have no stop handler and are stopped from outside,
-			// so their death by that signal is the stop, not a failure.
+			// The v1 dataplane has no stop handler and is stopped from outside, so
+			// its death by that signal is the stop, not a failure.
 			if state := outcome.State; state != nil && !state.Success() && !endedByStopSignal(state) {
 				err = errors.Join(err, fmt.Errorf("%s: %s", started[outcome.Process], state))
 			}
@@ -144,8 +144,8 @@ func run(ctx context.Context, dataplane, dataplaneConfig, controlplane, controlp
 	return err
 }
 
-// endedByStopSignal reports whether a child was ended by the stop signal the
-// supervisor sent it.
+// endedByStopSignal reports whether a child was ended by SIGTERM, the signal
+// the supervisor sends on stop.
 func endedByStopSignal(state *os.ProcessState) bool {
 	status, ok := state.Sys().(syscall.WaitStatus)
 	return ok && status.Signaled() && status.Signal() == syscall.SIGTERM
