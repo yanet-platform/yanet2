@@ -47,6 +47,7 @@ type Packets struct {
 	Segments              shm.Slice[Frames]
 	Hashes                shm.Slice[uint32]
 	Tailroom              shm.Slice[uint16]
+	Headroom              shm.Slice[uint16]
 }
 
 // Benchmark carries the inputs and restoration settings of a benchmark.
@@ -100,7 +101,7 @@ type Message struct {
 }
 
 type body interface {
-	Startup | Packets | Benchmark | FrameLocations | RoundOutput | Probe | Calls | Empty | scalar
+	Startup | Packets | Benchmark | FrameLocations | RoundOutput | Probe | Calls | Frames | Bytes | Empty | scalar
 }
 
 type scalar interface {
@@ -154,6 +155,7 @@ var (
 	BenchPrepare     = define[Empty, Empty](OpBenchPrepare)
 	BenchRelease     = define[Empty, Empty](OpBenchRelease)
 	InspectMark      = define[uint64, bool](OpInspectMark)
+	ParseFrames      = define[Frames, Bytes](OpParseFrames)
 )
 
 // Request fills a publication and consumes its borrowed reply before return.

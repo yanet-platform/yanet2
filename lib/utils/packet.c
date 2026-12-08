@@ -9,6 +9,7 @@
 #include <rte_udp.h>
 
 #include <assert.h>
+#include <errno.h>
 #include <stdalign.h>
 #include <stdlib.h>
 
@@ -476,7 +477,9 @@ fill_packet_segments(
 	uint16_t head_tailroom,
 	bool first_buffer_at_end
 ) {
+	packet->mbuf = NULL;
 	if (seg_count == 0) {
+		errno = EINVAL;
 		return -1;
 	}
 
@@ -486,6 +489,7 @@ fill_packet_segments(
 		total += seg_sizes[i];
 	}
 	if (total != data->size) {
+		errno = EINVAL;
 		return -1;
 	}
 
@@ -508,6 +512,7 @@ fill_packet_segments(
 			// The first segment is refused when its headroom, bytes
 			// and tailroom do not fit it: nothing is allocated yet.
 			if (buf_len > UINT16_MAX) {
+				errno = EINVAL;
 				return -1;
 			}
 			data_off =
@@ -534,6 +539,7 @@ fill_packet_segments(
 				free(s);
 				s = next;
 			}
+			errno = ENOMEM;
 			return -1;
 		}
 

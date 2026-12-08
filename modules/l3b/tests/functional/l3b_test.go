@@ -401,6 +401,39 @@ func publishModuleConfig(
 	return module
 }
 
+// Test_L3b_PerFrameHeadroom verifies that a one-byte shortage drops the
+// original frame while exact and default headroom allow encapsulation.
+func Test_L3b_PerFrameHeadroom(t *testing.T) {
+	harness, owner := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, owner, "port0", "test")
+	publishVirtualService(t, owner, "svc", "192.0.2.0/24", "172.16.0.10")
+	module := publishModuleConfig(t, owner, "test", "svc")
+	t.Cleanup(func() { _ = module.Free() })
+	frame := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, 6, 2, nil)
+	segments := [][]byte{frame}
+	for _, invalid := range [][]uint16{{19, 65535}, {19, 20, 21}} {
+		result, err := harness.SegmentedRoundWithHeadroom(0, 0, invalid, segments, segments)
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+		require.Nil(t, result)
+	}
+	control, err := harness.SegmentedRound(0, 0, segments)
+	require.NoError(t, err)
+	require.Len(t, control.Output, 1)
+	require.Len(t, control.Output[0], len(frame)+20)
+	require.Equal(t, frame[14:], control.Output[0][34:])
+	result, err := harness.SegmentedRoundWithHeadroom(0, 0, []uint16{19, 20}, segments, segments, segments)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{frame}, result.Drop)
+	require.Equal(t, [][]byte{control.Output[0], control.Output[0]}, result.Output)
+	require.Len(t, result.DropDescriptors, 1)
+	require.EqualValues(t, 19, result.DropDescriptors[0].Headroom)
+	require.Len(t, result.OutputDescriptors, 2)
+	require.Zero(t, result.OutputDescriptors[0].Headroom)
+	require.Equal(t, control.OutputDescriptors[0], result.OutputDescriptors[1])
+	harness.RequireModuleCounter(t, l3bTestCounterPath, "rx", 4, uint64(4*len(frame)))
+	harness.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, uint64(len(frame)))
+}
+
 // TestL3b_EncapsulatesTcpIntoIpip verifies the full object-linked path: a TCP
 // packet matched by the module destination filter reaches the linked virtual
 // service object and is encapsulated towards the real server with the derived
