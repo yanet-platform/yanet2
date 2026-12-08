@@ -33,12 +33,10 @@ identifier,not DNS lookup: case and trailing dot distinguish names.
 flowchart LR
     M["Management system"] --> A["l3b adapter"]
     A -->|"atomic single-writer publication"| D[("Local desired snapshot")]
-    D -->|"VS / reals / parent Services"| O["l3b operator"]
-    D -->|"Service"| X["ACL operator"]
+    D -->|"Service / VS / reals"| O["l3b operator"]
     O -->|"check membership"| H["Monalive"]
     H -->|"results, failure history, freshness"| O
-    O -->|"VS / reals / ModuleConfig / health / resize"| G["Gateway"]
-    X -->|"Service"| G
+    O -->|"Service / VS / reals / ModuleConfig / health / resize"| G["Gateway"]
     G -->|"readback / publication confirmation"| O
     G --> C["l3b control plane"]
     C -->|"configuration and effective state"| S[("Shared memory")]
@@ -54,19 +52,17 @@ flowchart LR
 | Component | Responsibility |
 | --- | --- |
 | Management system | External desired Service/VS/real configuration |
-| l3b adapter | Sole writer of complete,durable,versioned local desired snapshots for both operators |
-| ACL operator | Consumes desired Service inventory; owns Service create,delete |
+| l3b adapter | Sole writer of complete,durable,versioned local desired snapshots for the l3b operator |
 | Monalive | Checks reals,keeps failure history,sends results/freshness; operator controls check membership. No authoritative Q/H decision or direct Gateway/shared-memory access |
-| l3b operator | Owns VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Confirms CP publication; does not mutate Service |
+| l3b operator | Owns Service create,delete,VS/reals/ModuleConfig,health integration,autogrow,Q/H,hysteresis,contributing ports/VS and final readiness. Confirms CP publication |
 | Gateway | API entry and platform authorization,not health owner |
 | l3b CP | Validates configuration/freshness,combines admin AND health; sole configuration/effective-state publisher |
 | Dataplane | Processes packets and session writes; workers check health expiry before forwarding |
 | yanet-announcer | Polls operator Ready,applies its routing policy/hysteresis and confirms VIPs to BIRD; BIRD independently expires unconfirmed routes. Existing no-op/include behavior is not proof of this not-yet-delivered integration |
 
-Adapter and both operators are node-local. No mandatory mutual operator RPC is
-introduced; each independently reads durable publications. Operators and Monalive
-do not write shared memory. External common ACL precedes l3b. Ready polling is
-an existing announcer pattern.
+Adapter and operator are node-local. The operator reads durable publications.
+Operators and Monalive do not write shared memory. External common ACL precedes
+l3b. Ready polling is an existing announcer pattern.
 
 l3b operator manages Monalive configuration,not only membership. Reconcile check
 settings and membership while preserving applicable checks for surviving reals.
@@ -78,13 +74,13 @@ remain unchanged. This selects no new configuration transport or message schema.
 
 Desired snapshots contain the full managed inventory.
 CP,not adapter,assigns Service incarnation on creation.
-Both operators reread snapshots on start and reconcile accepted CP state.
+The operator rereads snapshots on start and reconciles accepted CP state.
 GetService/ListServices are not desired inventory. Atomic snapshot publication
 does not imply simultaneous application. A read failure is not empty inventory
 or deletion. At startup, absent usable retained state or an eligible source, wait.
 
 For removal,l3b operator unlinks/deletes VSes first and
-ACL operator deletes the empty Service. CP's live-member guard does not solve
+deletes the empty Service. CP's live-member guard does not solve
 stale reconcile versus new intent returning a Service.
 
 Use the deployment’s designated primary source. Allow a configured fallback
@@ -348,17 +344,15 @@ sequenceDiagram
     participant M as Management
     participant A as l3b adapter
     participant D as Desired snapshot
-    participant X as ACL operator
     participant O as l3b operator
     participant H as Monalive
     participant C as l3b CP via Gateway
     participant N as yanet-announcer
     M->>A: Desired Service, VS, reals
     A->>D: Atomically publish Service and VS/reals
-    D-->>X: Complete desired Service inventory
-    D-->>O: VS/reals and parent Services
-    X->>C: Create Service
-    C-->>X: Accepted incarnation and token
+    D-->>O: Service, VS/reals and parent Services
+    O->>C: Create Service
+    C-->>O: Accepted incarnation and token
     O->>C: Verify accepted Service
     C-->>O: Current Service confirmed
     O->>C: Create VS with parent incarnation, reals disabled
