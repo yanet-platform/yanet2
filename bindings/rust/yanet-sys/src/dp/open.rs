@@ -146,15 +146,14 @@ unsafe impl<T: ?Sized> Open for &T {
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
-/// A value the prepared value keeps and lends to each call without copying
-/// it: the prepare step stores a `Lend<T>`, and a view's field of
-/// `Lend<&'cx T>` opens to a reference to it.
+/// A value the prepared value keeps and lends to each call without copying it.
 ///
-/// It keeps a value a prepare step resolves once a generation, such as a view
-/// of an object's tables, which a field of the value's own type would copy at
-/// each call; a field of `&'cx T` refers to a value kept elsewhere. A value
-/// with a lifetime is kept at the prepared value's and lent at the call's, so
-/// it must be covariant in that lifetime.
+/// The prepare step stores a `Lend<T>`, and a view's field of `Lend<&'cx T>`
+/// opens to a reference to it. It keeps a value a prepare step resolves once a
+/// generation, such as a view of an object's tables, which a field of the
+/// value's own type would copy at each call; a field of `&'cx T` refers to a
+/// value kept elsewhere. A value with a lifetime is kept at the prepared
+/// value's and lent at the call's, so it must be covariant in that lifetime.
 ///
 /// ```
 /// use core::ptr;
@@ -227,9 +226,10 @@ impl<T> View for Lend<&T> {
         Self: 'p;
 }
 
-// SAFETY: lends the kept value shared and claims nothing. Through `&T` no
-// handle in it opens, as opening takes `&mut self`, and none reaches its
-// blocks, as no handle lends through `&self`.
+// SAFETY: lends the kept value shared and claims nothing. A handle in it
+// reaches its blocks only through `Open::open`, which is unsafe, never
+// through `&self`, and the SDK opens only the prepared value's own fields,
+// never a lent value, so the call reaches no block through the value.
 unsafe impl<T> Open for Lend<T> {
     type Opened<'a>
         = Lend<&'a T>
