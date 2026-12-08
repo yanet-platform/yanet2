@@ -40,11 +40,11 @@ traffic-share, progress or churn guarantees.
 | M02 | Atomic structural publication, last-valid state, recoverable ownership and reader-safe retirement. Given failure before acceptance, no candidate becomes authoritative; after acceptance, recovery settles that same outcome without a second publication. | #2723–#2727, #2729/#2730, #3243 |
 | M03 | VS-owned sessions,complete transport-aware keys,concurrent authority,grow-only front/back,no resurrection and bounded inspection. l3b operator initiates autogrow through O14 with CAS/admission/back limits; parameters remain open. Front supersession followed by expiry/reuse never restores old back authority. | #2724/#2728,#2743–#2747,#2623 |
 | M04 | WRR/HASH/WLC, zero-weight and health eligibility, complete all-worker WLC samples and guarded publication/confirmation. Given one missing required worker, no partial sample is published. | #2762–#2765; reuse calculator #3125 |
-| M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. ACL operator owns Service create,delete. | #2736–#2740 |
+| M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. l3b operator owns Service create,delete. | #2736–#2740 |
 | M06 | Ordinary packets,sources,IPIP/GRE,Echo/ICMP,safe buffers,lengths,metadata and explicit RFC deviations. Separate set_mss before l3b clamps an existing TCP/IPv6 MSS(default1220),never inserts. Preparation failure writes no session. | #2742/#2748/#2749/#2750–#2755/#2760/#2761 |
 | M07 | Read-only ownership query, unique ingress/service association and bounded unrdup fanout. Given indeterminate ownership, no clone or token spend occurs. | #2756–#2759; shared #2011 |
 | M08 | Accepted readback versus live status,all-worker adoption,counter identity/arithmetic and cleanup visibility. An idle lagging relevant worker prevents ADOPTED. | #2731–#2734/#2746/#3121 |
-| M09 | Actual-hop authorization,health fencing/freshness,operator lifecycle and announcement/withdrawal. Both operators consume l3b adapter desired snapshots. Delayed A→B→A input cannot certify later A. | #2735/#2775/#2776 |
+| M09 | Actual-hop authorization,health fencing/freshness,operator lifecycle and announcement/withdrawal. The l3b operator consumes l3b adapter desired snapshots. Delayed A→B→A input cannot certify later A. | #2735/#2775/#2776 |
 | M10 | Installed CLI and versioned incompatible migration, not merely a workspace build. Given a packaged installation, the l3b command is discoverable and rejects unsupported legacy input. | #2719/#2720/#2771–#2773 |
 | M11 | Reusable Lab reports, protected scenario, reset/cleanup and authorized stand/load automation. Given failed preparation, cleanup releases only resources owned by that run and produces a failure artifact. | #2716/#2766–#2769/#2717 |
 | M12 | Full compatibility/source-assertion mapping, predeclared qualification and accountable launch verdict. Given missing evidence or an unapproved metric, launch remains unqualified. | #2770–#2774/#2717 |
@@ -673,22 +673,18 @@ delivery and the external distributor's projected-service budget identity.
 
 The selected local integration has one writer: l3b adapter atomically publishes
 a complete,durable,versioned desired snapshot containing Service,
-VS/reals and balancing settings for two independent readers.
+VS/reals and balancing settings for one reader, the l3b operator.
 CP assigns incarnation on CreateService.
-Both readers consume whole snapshots but apply independently,without a shared
-transaction.
 
-ACL operator owns O18/O20(Service creation,
-deletion). l3b operator
-obtains the created parent incarnation and owns VS/reals/ModuleConfig,health,
-table growth and final readiness. It unlinks/deletes VSes before ACL operator
+l3b operator owns O18/O20(Service creation,
+deletion), obtains the created parent incarnation and owns VS/reals/ModuleConfig,
+health,table growth and final readiness. It unlinks/deletes VSes before it
 deletes an unwanted empty Service. O20's live-member prohibition does not solve
 every new-intent race.
 
-Both operators reread desired snapshots on startup and reconcile CP readback.
+The l3b operator rereads desired snapshots on startup and reconciles CP readback.
 O21/O22 are accepted state,not desired inventory. Source read failure is not an
-empty set or deletion; cold start without publication waits. No mandatory mutual
-operator RPC is introduced.
+empty set or deletion; cold start without publication waits.
 
 l3b operator owns Q/H,hysteresis state,contributing ports/VS and final VIP readiness.
 Monalive supplies check results,failure history and freshness; a legacy quorum
