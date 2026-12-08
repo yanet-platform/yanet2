@@ -290,7 +290,7 @@ native-layout:
 # through and the config store their services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
-	./common/go/filter/... ./bindings/go/filterpbconv/... \
+	./common/go/filter/... ./common/go/filterpbconv/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \

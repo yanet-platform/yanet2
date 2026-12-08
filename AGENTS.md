@@ -33,7 +33,7 @@ make fuzz [MODULE=<name>]
 - `controlplane/` — `gateway/`, built-in services (`builtin/`), native shm readers and builders (`native/`), published-config store (`configstore/`), root protos (`ynpb/`), `yncp/`, entrypoint `cmd/yncp-director`.
 - `modules/` — packet-processing modules; `devices/` — device adapters (`plain`, `vlan`, `trafgen`, `vxlan`), same layout.
 - `operators/` — Go daemons above the gateway: `pipeline`, `route` (`cmd/` + `internal/` + `operatorpb/` + `cli/`), `generic`, `bird-adapter`, `neighbour-sidecar`, `neighbours` (web only here).
-- `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/` — `go/` (filter protobuf conversion), `rust/` (Rust module SDK, own workspace).
+- `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/rust/` — Rust module SDK (own workspace).
 - `common/` — shared code: `go/` (`xcfg`, `xcmd`, `xerror`, `xgrpc`, `logging`, …), `rust/`, `commonpb/`, `filterpb/`, C headers (`lpm.h`, `hash.h`, `memory*.h`).
 - `cli/` — Rust CLI workspace: `core/` (crate `yanet-cli`, aliased `ync`), `modules/{inspect,pipeline,function,counters,common}`.
 - `lint/` — repo linters (`style`, `commit`, `protobuf`); `docs/`, `deploy/`, `debian/`, `subprojects/dpdk/`.
