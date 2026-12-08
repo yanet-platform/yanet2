@@ -132,7 +132,7 @@ pub use fields::{
 pub use module::{Module, ModuleConfig};
 pub use object::{Object, ObjectConfig};
 pub use object_slice::{AsObjectLink, ObjectSlice, ObjectsMut};
-pub use open::{Open, View};
+pub use open::{Lend, Open, View};
 
 /// Items the export macros name; not part of the API.
 #[doc(hidden)]

@@ -155,7 +155,7 @@ pub use yanet_sys::{
     },
     dp::{
         AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, ChunksMut, CommitCx, Counter, CounterLayout,
-        CounterRef, Cx, Device, DeviceRef, Gauge, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig,
+        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig,
         ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView,
         ParseError, PerWorker, PerWorkerChunks, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss,
         TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice,
