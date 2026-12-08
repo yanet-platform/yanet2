@@ -74,7 +74,10 @@ enum __attribute__((packed)) dataplane_helper_reply_kind {
 	dataplane_helper_reply_elapsed = 2,
 };
 
-// One word one end publishes and the other waits on, alone on its line.
+// One word one end publishes and the other waits on.
+//
+// The mailbox puts the request and the reply doorbells on separate lines;
+// each shares its line with the fields its writer sets beside it.
 struct dataplane_helper_doorbell {
 	uint32_t word;
 };

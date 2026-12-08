@@ -572,9 +572,10 @@ func (m *cFrontend) checkSlices() error {
 // slice of its element, after checking it holds that slice's two words: a
 // relative pointer to the elements, then their count.
 //
-// Each word is checked by its name, offset and type, so a structure that
-// keeps a byte length or a signed count instead fails rather than taking a
-// view that reads it as a count of elements.
+// Each word is checked by its name, offset and type: the first must be a
+// pointer named data, the second an unsigned 8-byte word named count. A
+// structure of another shape fails rather than taking a slice view; what
+// the count means is the header's contract.
 func (m *cFrontend) slice(typ *dwarf.StructType) (storageType, error) {
 	name := typ.StructName
 	m.sliced[name] = true
