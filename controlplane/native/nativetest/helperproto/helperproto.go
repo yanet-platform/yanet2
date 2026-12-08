@@ -12,7 +12,7 @@ const StorageFD = 3
 const MailboxFD, FramesFD, HelperLifetimeFD, ClientLifetimeFD = 4, 5, 6, 7
 
 // Version identifies the wire protocol and shared-storage contract.
-const Version = 6
+const Version = 7
 
 // Assignment is the device queue a worker polls.
 type Assignment struct {
@@ -68,6 +68,8 @@ const (
 	OpInspectMark
 	// The scalar handoff has no request body. Only its refusal uses a record.
 	opRewrittenRound
+	// OpParseFrames checks each contiguous frame without running a worker.
+	OpParseFrames
 	opUnknown Op = 255
 )
 

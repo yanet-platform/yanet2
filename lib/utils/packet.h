@@ -114,9 +114,10 @@ fill_packet_from_data(struct packet *packet, struct packet_info *data);
 // pkt_len (the total size); each segment carries its own data_len and the
 // next-pointer chain. Runs parse_packet on the head.
 //
-// Returns parse_packet's result, or -1 on allocation failure, when the
-// segment sizes do not sum to data->size, or when the headroom and the first
-// segment do not fit the sixteen-bit length of an mbuf buffer.
+// For a constructed chain, return the parser's result. The caller owns the
+// chain even when the parser rejects it.
+// Construction failure leaves a null mbuf and returns -1 with errno set to
+// EINVAL for invalid geometry or ENOMEM for allocation failure.
 int
 fill_packet_from_segments(
 	struct packet *packet,
