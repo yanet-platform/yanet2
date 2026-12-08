@@ -444,9 +444,13 @@ func runPublisherV2Launch(
 	watchdog := time.AfterFunc(10*time.Second, func() { _ = cp.Kill() })
 	defer watchdog.Stop()
 	require.NoError(t, output.Close())
-	marker, err := bufio.NewReader(ready).ReadString('\n')
+	markerLines := bufio.NewReader(ready)
+	marker, err := markerLines.ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, done, marker)
+	if marker != done {
+		remainder, _ := io.ReadAll(markerLines)
+		t.Fatalf("control plane child failed before it finished: %s%s", marker, remainder)
+	}
 	exit, err := cp.Wait()
 	require.NoError(t, err)
 	require.True(t, exit.Success())

@@ -48,8 +48,7 @@ var (
 // otherwise plan against the same sequence.
 func (m *PublisherV2Authority) UpdateRealServerState(
 	request *l3bpb.UpdateRealServerStateRequest,
-) (authority.MutationToken, error) {
-	var accepted authority.MutationToken
+) (accepted authority.MutationToken, err error) {
 	if m == nil {
 		return accepted, errPublisherV2Detached
 	}
@@ -198,6 +197,21 @@ func (m *PublisherV2Authority) UpdateRealServerState(
 	if err != nil {
 		return accepted, err
 	}
+	// Until the journal slot exists nothing can name this plan: a failure below
+	// releases it, so the same index is plannable again and an idle stop is clean.
+	planned := true
+	defer func() {
+		if planned {
+			err = errors.Join(err, m.participant.CancelObjectAppends(
+				epoch, index, operation, plan,
+			))
+		}
+	}()
+	if publisherV2AfterPlanFault != nil {
+		if err := publisherV2AfterPlanFault(); err != nil {
+			return accepted, err
+		}
+	}
 	payloadRef, err := m.participant.AppendVirtualServicePayload(
 		epoch, index, operation, 0, root.Ref, version.Record.Identity,
 		authority.VirtualServicePayload{
@@ -263,6 +277,9 @@ func (m *PublisherV2Authority) UpdateRealServerState(
 	}); err != nil {
 		return accepted, err
 	}
+	// The journal now names this composition; from here the slot owns it and the
+	// stop path drops it, so the plan must not be released.
+	planned = false
 	// Every receipt cell is claimed while the record is still reserved, and only
 	// then sealed: a claim against a phase the operation already left would be a
 	// write to a prepared receipt.
