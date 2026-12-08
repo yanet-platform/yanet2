@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,23 +19,22 @@ import (
 // supervisorChildEntry marks the test process that is to run as the supervisor.
 const supervisorChildEntry = "YANET_L3B_SUPERVISOR_TEST_CHILD"
 
-// sleeperScript is a stand-in child: it records its process id next to its
-// script, then becomes a sleep that only a signal ends.
-const sleeperScript = "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\nexec sleep 60\n"
+// pidRecord makes a stand-in record its process id next to its script.
+const pidRecord = "printf '%s' \"$$\" > \"$0.pid\"\n"
+
+// sleeperScript is a stand-in child: it records its process id, then becomes a
+// sleep of one minute.
+const sleeperScript = "#!/bin/sh\n" + pidRecord + "exec sleep 60\n"
 
 // runAsSupervisor turns the test process into the supervisor when the parent
 // test asks for it, and exits with the status of that run.
 func runAsSupervisor() {
-	if os.Getenv(supervisorChildEntry) != "1" {
+	marker := slices.Index(os.Args, "--")
+	if os.Getenv(supervisorChildEntry) != "1" || marker < 0 {
 		return
 	}
-	for idx, argument := range os.Args {
-		if argument == "--" {
-			os.Args = append([]string{"l3b-supervisor"}, os.Args[idx+1:]...)
-			break
-		}
-	}
-	// A returning main is a clean exit: the failure exit is taken inside it.
+	os.Args = append([]string{"l3b-supervisor"}, os.Args[marker+1:]...)
+	// A returning entry point is a clean exit: the failure exit is taken inside it.
 	main()
 	os.Exit(0)
 }
@@ -45,7 +45,7 @@ func Test_Main_StopRequestExitsCleanly(t *testing.T) {
 	runAsSupervisor()
 
 	children := newStandInChildren(t, sleeperScript)
-	output, command := startSupervisor(t, "Test_Main_StopRequestExitsCleanly", children.arguments...)
+	output, command := startSupervisor(t, children.arguments...)
 	processIDs := children.waitForStart(t)
 	require.NoError(t, command.Process.Signal(syscall.SIGTERM))
 	err := command.Wait()
@@ -56,17 +56,37 @@ func Test_Main_StopRequestExitsCleanly(t *testing.T) {
 }
 
 // Test_Main_ChildExitIsFailure verifies that a child that leaves on its own
-// makes the supervisor exit with status 1 and names that child.
+// makes the supervisor exit with status 1 and names that child and its status.
 func Test_Main_ChildExitIsFailure(t *testing.T) {
 	runAsSupervisor()
 
 	children := newStandInChildren(t, "#!/bin/sh\nexit 3\n")
-	output, command := startSupervisor(t, "Test_Main_ChildExitIsFailure", children.arguments...)
+	output, command := startSupervisor(t, children.arguments...)
 	err := command.Wait()
 	var exitError *exec.ExitError
 	require.ErrorAs(t, err, &exitError, "supervisor output:\n%s", output.String())
 	require.Equal(t, 1, exitError.ExitCode())
-	require.Contains(t, output.String(), children.controlplane+" exited: exit status 3")
+	require.Contains(t, output.String(), children.controlplane)
+	require.Contains(t, output.String(), "exit status 3")
+}
+
+// Test_Main_ChildStatusAfterStopIsFailure verifies that a child which handles
+// the stop signal but leaves with a non-zero status is still a failure.
+func Test_Main_ChildStatusAfterStopIsFailure(t *testing.T) {
+	runAsSupervisor()
+
+	// The shell leaves only after its current one-second wait, so the
+	// supervisor sees a status and not the signal.
+	children := newStandInChildren(t,
+		"#!/bin/sh\n"+pidRecord+"trap 'exit 7' TERM\nwhile :; do sleep 1; done\n")
+	output, command := startSupervisor(t, children.arguments...)
+	children.waitForStart(t)
+	require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+	err := command.Wait()
+	var exitError *exec.ExitError
+	require.ErrorAs(t, err, &exitError, "supervisor output:\n%s", output.String())
+	require.Equal(t, 1, exitError.ExitCode())
+	require.Contains(t, output.String(), "exit status 7")
 }
 
 // Test_Main_PublisherV2RefusedBeforeChildren verifies that the prepared mode is
@@ -74,10 +94,6 @@ func Test_Main_ChildExitIsFailure(t *testing.T) {
 func Test_Main_PublisherV2RefusedBeforeChildren(t *testing.T) {
 	runAsSupervisor()
 
-	directory := t.TempDir()
-	dataplane := filepath.Join(directory, "dataplane")
-	controlplane := filepath.Join(directory, "controlplane")
-	config := filepath.Join(directory, "config.yaml")
 	for _, tc := range []struct {
 		name      string
 		arguments []string
@@ -85,21 +101,23 @@ func Test_Main_PublisherV2RefusedBeforeChildren(t *testing.T) {
 		message   string
 	}{
 		{
-			name:      "complete command",
-			arguments: []string{"publisher-v2", dataplane, config, controlplane, config},
-			status:    1,
+			name: "complete command",
+			arguments: []string{
+				"publisher-v2", "dataplane", "dataplane.yaml", "controlplane", "controlplane.yaml",
+			},
+			status: 1,
 			message: "l3b-supervisor: publisher-v2 is prepared but not enabled: " +
 				"the v2 service registration and the publish path are still missing",
 		},
 		{
 			name:      "missing arguments",
-			arguments: []string{"publisher-v2", dataplane},
+			arguments: []string{"publisher-v2", "dataplane"},
 			status:    2,
 			message:   "usage: l3b-supervisor publisher-v2 DATAPLANE DATAPLANE_CONFIG CONTROLPLANE CONTROLPLANE_CONFIG",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			output, command := startSupervisor(t, "Test_Main_PublisherV2RefusedBeforeChildren", tc.arguments...)
+			output, command := startSupervisor(t, tc.arguments...)
 			err := command.Wait()
 			var exitError *exec.ExitError
 			require.ErrorAs(t, err, &exitError)
@@ -170,15 +188,15 @@ func readProcessID(path string) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(string(content)))
 }
 
-// startSupervisor runs the test binary as the supervisor under the named test
+// startSupervisor runs the test binary as the supervisor of the calling test
 // and collects its output; the caller stops it and waits.
-func startSupervisor(t *testing.T, test string, arguments ...string) (*bytes.Buffer, *exec.Cmd) {
+func startSupervisor(t *testing.T, arguments ...string) (*bytes.Buffer, *exec.Cmd) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	output := &bytes.Buffer{}
-	marker := []string{"-test.run=^" + test + "$", "--"}
+	marker := []string{"-test.run=^" + t.Name() + "$", "--"}
 	command := exec.CommandContext(ctx, os.Args[0], append(marker, arguments...)...)
 	command.Env = append(os.Environ(), supervisorChildEntry+"=1")
 	command.Stdout = output
