@@ -553,7 +553,7 @@ func Test_SegmentedFrames_InvalidDevice(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	result, err := h.SegmentedFrames(0, 5, nil, [][]byte{{0x00}})
+	result, err := h.SegmentedFrames(0, 5, nil, nil, [][]byte{{0x00}})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds topology device count")
 	require.Nil(t, result)
@@ -572,7 +572,7 @@ func Test_SegmentedFrames_InvalidWorker(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(h.Free)
 
-	result, err := h.SegmentedFrames(3, 0, nil, [][]byte{{0x00}})
+	result, err := h.SegmentedFrames(3, 0, nil, nil, [][]byte{{0x00}})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds topology worker count")
 	require.Nil(t, result)
@@ -608,7 +608,7 @@ func Test_SegmentedFrames_ReportsParsedOffsets(t *testing.T) {
 		},
 	)
 
-	result, err := h.SegmentedFrames(0, 0, nil, [][]byte{packet.Data()})
+	result, err := h.SegmentedFrames(0, 0, nil, nil, [][]byte{packet.Data()})
 
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
@@ -635,7 +635,7 @@ func Test_SegmentedFrames_LeavesAskedTailroom(t *testing.T) {
 	}
 
 	result, err := h.SegmentedFrames(0, 0,
-		[]uint16{0, 40},
+		[]uint16{0, 40}, nil,
 		[][]byte{frames[0]}, [][]byte{frames[1]}, [][]byte{frames[2]},
 	)
 
@@ -660,7 +660,7 @@ func Test_SegmentedFrames_RejectsInvalidTailroom(t *testing.T) {
 	t.Cleanup(h.Free)
 
 	result, err := h.SegmentedFrames(0, 0,
-		[]uint16{0, 0}, [][]byte{make([]byte, 60)},
+		[]uint16{0, 0}, nil, [][]byte{make([]byte, 60)},
 	)
 
 	require.ErrorContains(t, err, "exceeds packets length")
@@ -682,7 +682,7 @@ func Test_SegmentedFrames_ReclaimLostPackets_KeepsListedPackets(t *testing.T) {
 	frame := make([]byte, 60)
 	frame[0] = 0x42
 
-	result, err := h.SegmentedFrames(0, 0, nil, [][]byte{frame})
+	result, err := h.SegmentedFrames(0, 0, nil, nil, [][]byte{frame})
 
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{frame}, result.Drop)

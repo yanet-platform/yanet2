@@ -695,21 +695,63 @@ func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundRe
 // segment list, a zero-length payload or a parse failure refuses the request
 // and releases the whole batch; a later valid round can still run.
 func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.segmentedRound(worker, device, false, nil, frames)
+	return m.segmentedRound(worker, device, false, nil, nil, frames)
 }
 
 // SegmentedRoundWithTailroom leaves each first mbuf exactly the specified
 // room to grow. Omitted entries leave zero bytes.
 func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailroom []uint16, frames ...[][]byte) (*RoundResult, error) {
-	return m.segmentedRound(worker, device, true, tailroom, frames)
+	return m.segmentedRound(worker, device, true, tailroom, nil, frames)
 }
 
-func (m *Dataplane) segmentedRound(worker int, device uint16, exact bool, tailroom []uint16, frames [][][]byte) (*RoundResult, error) {
+// SegmentedRoundWithHeadroom limits the prepend space of the leading frames.
+//
+// Omitted entries keep their default headroom. A limit larger than the
+// available space or more limits than frames refuses the entire round.
+func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headroom []uint16, frames ...[][]byte) (*RoundResult, error) {
+	return m.segmentedRound(worker, device, false, nil, headroom, frames)
+}
+
+func (m *Dataplane) segmentedRound(worker int, device uint16, exact bool, tailroom, headroom []uint16, frames [][][]byte) (*RoundResult, error) {
 	return m.runRound("segmented round", helperproto.SegmentedRound, func(writer *helperproto.Message, input *helperproto.Packets) {
 		input.Worker, input.Device, input.ExactTailroom = worker, device, exact
 		helperproto.Put(writer, &input.Tailroom, tailroom)
+		helperproto.Put(writer, &input.Headroom, headroom)
 		writer.Segmented(&input.Segments, frames)
 	})
+}
+
+// ParseFrames reports whether the dataplane parser accepts each contiguous
+// frame, in input order, without dispatching it.
+//
+// Invalid geometry, allocation failures and transport failures return an
+// error and no verdicts.
+func (m *Dataplane) ParseFrames(frames ...[]byte) ([]bool, error) {
+	var accepted []bool
+	err := m.call("parse frames", helperproto.ParseFrames.Bind(func(writer *helperproto.Message, input *helperproto.Frames) {
+		writer.Frames(input, frames)
+	}, func(reply *helperproto.Message, output *helperproto.Bytes) {
+		verdicts := helperproto.Get(reply, output)
+		if reply.Err != nil {
+			return
+		}
+		if len(verdicts) != len(frames) {
+			reply.Err = errors.New("parse verdict count differs from frame count")
+			return
+		}
+		accepted = make([]bool, len(frames))
+		for idx, verdict := range verdicts {
+			if verdict > 1 {
+				reply.Err = fmt.Errorf("invalid parse verdict %d", verdict)
+				return
+			}
+			accepted[idx] = verdict == 1
+		}
+	}))
+	if err != nil {
+		return nil, err
+	}
+	return accepted, nil
 }
 
 // Stage is a device entry a stage runs: the worker it runs on, the

@@ -924,7 +924,7 @@ func freeLostPackets(packets []*Packet, lists ...*PacketList) {
 
 // SegmentedFrames preserves mbuf boundaries on the selected ingress. A
 // non-nil tailroom slice selects an exact first allocation for every packet.
-func (m *Harness) SegmentedFrames(worker int, deviceID uint16, tailroomEntries []uint16, packets ...[][]byte) (*RawResult, error) {
+func (m *Harness) SegmentedFrames(worker int, deviceID uint16, tailroomEntries, headroom []uint16, packets ...[][]byte) (*RawResult, error) {
 	if len(tailroomEntries) > len(packets) {
 		return nil, fmt.Errorf("tailroom length %d exceeds packets length %d", len(tailroomEntries), len(packets))
 	}
@@ -978,6 +978,17 @@ func (m *Harness) SegmentedFrames(worker int, deviceID uint16, tailroomEntries [
 	}
 
 	packetList := NewPacketList(&pinner, builtPackets)
+	if len(headroom) != 0 {
+		rc := C.dataplane_ut_limit_headroom(
+			(*C.struct_packet_list)(unsafe.Pointer(packetList)),
+			(*C.uint16_t)(&headroom[0]),
+			C.size_t(len(headroom)),
+		)
+		if rc != 0 {
+			packetList.Free()
+			return nil, fmt.Errorf("limit headroom: %w", syscall.Errno(-rc))
+		}
+	}
 
 	pinner.Pin(m)
 
