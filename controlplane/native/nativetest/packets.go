@@ -72,7 +72,7 @@ func (m *Dataplane) HandlePacketsWithHashes(hashes []uint32, packets ...gopacket
 func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.Packet) (*Result, error) {
 	frames := xpacket.PacketsGoPayload(packets...)
 	result, err := m.runRound("packet round", helperproto.PacketRound, func(writer *helperproto.Message, input *helperproto.Packets) {
-		input.Worker = worker
+		input.Worker = int64(worker)
 		helperproto.Put(writer, &input.Hashes, hashes)
 		writer.Frames(&input.Input, frames)
 	})
@@ -117,7 +117,7 @@ func (m *Dataplane) measureRounds(rounds uint64, frames [][]byte, config BenchCo
 
 func writeBenchConfig(writer *helperproto.Message, bench *helperproto.Benchmark, config BenchConfig) {
 	bench.ResetPayload, bench.ResetGeometry = config.ResetPayload, config.ResetGeometry
-	helperproto.Put(writer, &bench.DeviceIDs, config.DeviceIDs)
+	helperproto.Put(writer, &bench.DeviceIds, config.DeviceIDs)
 }
 
 // benchmarkReplyTimeout allows calibration to overshoot the requested time.

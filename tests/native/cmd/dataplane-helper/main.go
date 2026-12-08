@@ -58,16 +58,16 @@ func hold() {
 // startup identifies a legacy helper reading its options from stdin.
 func run() int {
 	// A subprocess must not keep the transport alive after the helper exits.
-	for descriptor := helperproto.StorageFD; descriptor <= helperproto.ClientLifetimeFD; descriptor++ {
+	for descriptor := int(helperproto.StorageFD); descriptor <= int(helperproto.ClientLifetimeFD); descriptor++ {
 		unix.CloseOnExec(descriptor)
 	}
-	mailbox, err := helperproto.OpenMailbox(os.NewFile(helperproto.MailboxFD, "helper mailbox"))
+	mailbox, err := helperproto.OpenMailbox(os.NewFile(uintptr(helperproto.MailboxFD), "helper mailbox"))
 	if err != nil {
 		report("open mailbox: %v", err)
 		return 1
 	}
 	// Both the mailbox and the lifetime observer live until process exit.
-	clientLifetime := os.NewFile(helperproto.ClientLifetimeFD, "client lifetime")
+	clientLifetime := os.NewFile(uintptr(helperproto.ClientLifetimeFD), "client lifetime")
 	go func() {
 		_, _ = io.Copy(io.Discard, clientLifetime)
 		mailbox.ClientExited()
@@ -87,7 +87,7 @@ func run() int {
 	}
 	m.mailbox = mailbox
 	m.clientLifetime = clientLifetime
-	m.frameFile = os.NewFile(helperproto.FramesFD, "helper frames")
+	m.frameFile = os.NewFile(uintptr(helperproto.FramesFD), "helper frames")
 	version := helperproto.Version
 	if m.fault == helperproto.FaultOldVersion {
 		version--
@@ -139,9 +139,9 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 	if fault == helperproto.FaultRefuseVersion {
 		return nil, fmt.Errorf("dataplane client protocol version %d, want %d: %w", message.Version, helperproto.Version-1, syscall.EPROTONOSUPPORT)
 	}
-	file := os.NewFile(helperproto.StorageFD, "storage")
-	size := options.CPMemory + options.DPMemory
-	if size < options.DPMemory {
+	file := os.NewFile(uintptr(helperproto.StorageFD), "storage")
+	size := options.CpMemory + options.DpMemory
+	if size < options.DpMemory {
 		return nil, errors.Join(errors.New("dataplane storage size overflows"), file.Close())
 	}
 	storage, err := helperproto.MapStorage(file, size, shmalloc.MaxAlign)
@@ -158,11 +158,11 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 
 	var workers []WorkerSpec
 	for _, assignment := range helperproto.Get(message, &options.Assignments) {
-		workers = append(workers, WorkerSpec{DeviceID: assignment.DeviceID, QueueID: assignment.QueueID})
+		workers = append(workers, WorkerSpec{DeviceID: assignment.DeviceId, QueueID: assignment.QueueId})
 	}
 	config := Config{
-		CPMemory:           options.CPMemory,
-		DPMemory:           options.DPMemory,
+		CPMemory:           options.CpMemory,
+		DPMemory:           options.DpMemory,
 		WorkerCount:        uint64(options.Workers),
 		ReclaimLostPackets: options.ReclaimLostPackets,
 		PacketRecircLimit:  options.PacketRecircLimit,
@@ -181,7 +181,7 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 	if err != nil {
 		return nil, errors.Join(err, storage.Close())
 	}
-	return &helper{harness: harness, storage: storage, fault: fault, cpStart: options.DPMemory}, nil
+	return &helper{harness: harness, storage: storage, fault: fault, cpStart: options.DpMemory}, nil
 }
 
 // serve answers requests until quit and returns the helper's exit status.
@@ -418,7 +418,7 @@ func (m *helper) packets(request *helperproto.Message, command helperproto.Packe
 		if err := m.begin(request); err != nil {
 			return nil, err
 		}
-		result, err := m.harness.SegmentedFrames(input.Worker, input.Device, tailroom, headroom, segments...)
+		result, err := m.harness.SegmentedFrames(int(input.Worker), input.Device, tailroom, headroom, segments...)
 		if err != nil {
 			return nil, err
 		}
@@ -438,17 +438,17 @@ func (m *helper) packets(request *helperproto.Message, command helperproto.Packe
 	var err error
 	switch request.Opcode() {
 	case helperproto.OpRound:
-		result, err = m.harness.HandleFramesOnDevice(input.Worker, input.Device, frames...)
+		result, err = m.harness.HandleFramesOnDevice(int(input.Worker), input.Device, frames...)
 	case helperproto.OpPacketRound:
-		result, err = m.harness.HandlePacketFrames(input.Worker, hashes, frames...)
+		result, err = m.harness.HandlePacketFrames(int(input.Worker), hashes, frames...)
 	default:
 		if request.Opcode() == helperproto.OpStage {
-			if err := m.harness.BeginRound(input.Worker); err != nil {
+			if err := m.harness.BeginRound(int(input.Worker)); err != nil {
 				return nil, err
 			}
 		}
 		stage := Stage{
-			Worker: input.Worker, DeviceID: input.Device,
+			Worker: int(input.Worker), DeviceID: input.Device,
 			Output: input.Egress, PacketFlags: input.PacketFlags,
 		}
 		result, err := m.harness.RunStage(stage, frames...)
@@ -503,7 +503,7 @@ func (m *helper) runRewritten() (time.Duration, error) {
 
 func benchOptions(request *helperproto.Message, bench *helperproto.Benchmark) benchConfig {
 	return benchConfig{
-		DeviceIDs:     helperproto.Get(request, &bench.DeviceIDs),
+		DeviceIDs:     helperproto.Get(request, &bench.DeviceIds),
 		ResetPayload:  bench.ResetPayload,
 		ResetGeometry: bench.ResetGeometry,
 	}

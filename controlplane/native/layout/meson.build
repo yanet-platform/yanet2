@@ -6,6 +6,9 @@
 # define them. The build directories of one checkout share the generated
 # files, so only build/ in the top-level source tree writes them, as the cgo
 # flags are written; other build directories and architectures write none.
+#
+# The same target generates the views of the dataplane test helper's
+# protocol records from their header, into the client's protocol package.
 
 native_layout_archs = {'x86_64': 'amd64', 'aarch64': 'arm64'}
 native_layout_gen = []
@@ -148,27 +151,82 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
   native_layout_constants = ['native_layout_u64', 'native_layout_u32', 'native_layout_allocator', 'native_layout_modules', 'native_layout_state', 'native_layout_counters']
   native_layout_dir = meson.current_source_dir()
 
+  native_layout_helperproto_types = executable(
+    'native-layout-helperproto-types',
+    files('../nativetest/helperproto/c/types.c'),
+    include_directories: include_directories('../../..'),
+    c_args: ['-g', '-fno-eliminate-unused-debug-types'],
+    build_by_default: false,
+  )
+  # The helper protocol's slices, records and values. The prepare calls
+  # reply is a slice no record holds, so its element is a root instead.
+  native_layout_helperproto_slices = [
+    'dataplane_helper_bytes',
+    'dataplane_helper_frames',
+    'dataplane_helper_segments',
+    'dataplane_helper_u16s',
+    'dataplane_helper_u32s',
+    'dataplane_helper_u64s',
+    'dataplane_helper_ranges',
+    'dataplane_helper_assignments',
+    'dataplane_helper_packet_descriptors',
+  ]
+  native_layout_helperproto_roots = [
+    'dataplane_helper_mailbox',
+    'dataplane_helper_message',
+    'dataplane_helper_startup',
+    'dataplane_helper_packets',
+    'dataplane_helper_benchmark',
+    'dataplane_helper_frame_locations',
+    'dataplane_helper_round_output',
+    'dataplane_helper_probe',
+    'dataplane_helper_prepare_call',
+  ]
+  native_layout_helperproto_constants = ['dataplane_helper_version', 'dataplane_helper_fd', 'dataplane_helper_bits', 'dataplane_helper_body_size']
+  native_layout_helperproto_dir = meson.current_source_dir() / '../nativetest/helperproto'
+  native_layout_args = [
+    '-binary', native_layout_types.full_path(),
+    '-package', 'layout',
+    '-import', 'github.com/yanet-platform/yanet2/controlplane/native/layout',
+    '-out', native_layout_dir / 'layout_' + native_layout_arch + '.go',
+    '-test', native_layout_dir / 'layout_' + native_layout_arch + '_test.go',
+    '-local', ','.join(native_layout_locals),
+    '-relative', ','.join(native_layout_relatives),
+    '-constants', ','.join(native_layout_constants),
+  ] + native_layout_roots
+  native_layout_helperproto_args = [
+    '-binary', native_layout_helperproto_types.full_path(),
+    '-package', 'helperproto',
+    '-import', 'github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto',
+    '-out', native_layout_helperproto_dir / 'zz_layout_' + native_layout_arch + '.go',
+    '-test', native_layout_helperproto_dir / 'zz_layout_' + native_layout_arch + '_test.go',
+    '-slice', ','.join(native_layout_helperproto_slices),
+    '-constants', ','.join(native_layout_helperproto_constants),
+  ] + native_layout_helperproto_roots
+
   # Always stale: shmgen's own sources and the generated files are outside
   # the build graph, and shmgen leaves a file that holds its output alone.
+  #
+  # The first count arguments after the stamp are the layout run's, the
+  # rest the helper protocol run's: the function keeps the first count of
+  # its arguments by moving each behind the others or dropping it.
   native_layout_gen = custom_target(
     'native-layout',
-    input: native_layout_types,
+    input: [native_layout_types, native_layout_helperproto_types],
     output: 'native-layout.stamp',
     command: [
-      'sh', '-c', 'go="$1" root="$2" stamp="$3"; shift 3; "$go" -C "$root" run ./controlplane/native/cmd/shmgen "$@" && touch "$stamp"',
+      'sh', '-c', '; '.join([
+        'go="$1" root="$2" stamp="$3" count="$4"; shift 4',
+        'shmgen() { "$go" -C "$root" run ./controlplane/native/cmd/shmgen "$@"; }',
+        'first() { idx=0; for argument do shift; if [ "$idx" -lt "$count" ]; then set -- "$@" "$argument"; fi; idx=$((idx + 1)); done; shmgen "$@"; }',
+        'first "$@" && shift "$count" && shmgen "$@" && touch "$stamp"',
+      ]),
       'native-layout',
       go.full_path(),
       meson.project_source_root(),
       '@OUTPUT@',
-      '-binary', native_layout_types.full_path(),
-      '-package', 'layout',
-      '-import', 'github.com/yanet-platform/yanet2/controlplane/native/layout',
-      '-out', native_layout_dir / 'layout_' + native_layout_arch + '.go',
-      '-test', native_layout_dir / 'layout_' + native_layout_arch + '_test.go',
-      '-local', ','.join(native_layout_locals),
-      '-relative', ','.join(native_layout_relatives),
-      '-constants', ','.join(native_layout_constants),
-    ] + native_layout_roots,
+      native_layout_args.length().to_string(),
+    ] + native_layout_args + native_layout_helperproto_args,
     # shmgen is pure Go.
     env: yanet_go_nocgo_env,
     build_always_stale: true,
