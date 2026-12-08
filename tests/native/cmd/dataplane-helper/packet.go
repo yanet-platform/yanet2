@@ -6,13 +6,17 @@ package main
 //#include "lib/utils/packet.h"
 import "C"
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
+	"syscall"
 	"unsafe"
 )
 
 type Packet C.struct_packet
+
+var errParseRefused = errors.New("dataplane parser refused the frame")
 
 // NewPacketFromSegments builds a chained (multi-segment) packet from the given
 // segments, each copied into an mbuf segment of its own.
@@ -50,22 +54,22 @@ func newPacketFromSegments(
 	bufferAtEnd bool,
 ) (*Packet, error) {
 	if len(segments) == 0 {
-		return nil, fmt.Errorf("failed to create segmented packet: no segments provided")
+		return nil, fmt.Errorf("no segments provided: %w", syscall.EINVAL)
 	}
 	if len(segments) > math.MaxUint16 {
-		return nil, fmt.Errorf("failed to create segmented packet: more than %d segments", math.MaxUint16)
+		return nil, fmt.Errorf("more than %d segments: %w", math.MaxUint16, syscall.EINVAL)
 	}
 
 	// Concatenate all segments into one contiguous payload buffer.
 	total := 0
 	for idx := range segments {
 		if len(segments[idx]) > math.MaxUint16-total {
-			return nil, fmt.Errorf("failed to create segmented packet: payload exceeds %d bytes", math.MaxUint16)
+			return nil, fmt.Errorf("payload exceeds %d bytes: %w", math.MaxUint16, syscall.EINVAL)
 		}
 		total += len(segments[idx])
 	}
 	if total == 0 {
-		return nil, fmt.Errorf("failed to create segmented packet: total payload size is zero")
+		return nil, fmt.Errorf("total payload size is zero: %w", syscall.EINVAL)
 	}
 
 	payload := make([]byte, 0, total)
@@ -91,8 +95,9 @@ func newPacketFromSegments(
 	}
 
 	var rc C.int
+	var err error
 	if bufferAtEnd {
-		rc = C.fill_packet_from_segments_with_tailroom(
+		rc, err = C.fill_packet_from_segments_with_tailroom(
 			&packet,
 			&packetInfo,
 			(*C.uint16_t)(&segSizes[0]),
@@ -100,7 +105,7 @@ func newPacketFromSegments(
 			C.uint16_t(tailroom),
 		)
 	} else {
-		rc = C.fill_packet_from_segments(
+		rc, err = C.fill_packet_from_segments(
 			&packet,
 			&packetInfo,
 			(*C.uint16_t)(&segSizes[0]),
@@ -108,11 +113,31 @@ func newPacketFromSegments(
 		)
 	}
 	if rc != 0 {
-		C.free_packet(&packet)
-		return nil, fmt.Errorf("failed to create segmented packet: rc=%d", rc)
+		// Only the parser receives a fully constructed chain.
+		if packet.mbuf != nil {
+			C.free_packet(&packet)
+			return nil, errParseRefused
+		}
+		return nil, fmt.Errorf("create segmented packet: %w", err)
 	}
 
 	return (*Packet)(&packet), nil
+}
+
+func parseFrames(frames [][]byte) ([]byte, error) {
+	accepted := make([]byte, len(frames))
+	for idx, frame := range frames {
+		packet, err := NewPacketFromSegments([][]byte{frame})
+		if errors.Is(err, errParseRefused) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("frame %d: %w", idx, err)
+		}
+		packet.Free()
+		accepted[idx] = 1
+	}
+	return accepted, nil
 }
 
 func newPacket(frame []byte) (*Packet, error) {

@@ -419,6 +419,41 @@ func Test_Dataplane_MeasureRounds_RestoresPayloadOnSelectedDevice(t *testing.T) 
 	dataplane.RequireModuleCounter(t, path, "route_drop_ttl_expired_v4", 6, 6*uint64(len(expired)))
 }
 
+// Test_Dataplane_ParseFrames_OrderedVerdictsWithoutDispatch verifies that
+// a parser refusal leaves the other verdicts in order and workers idle.
+func Test_Dataplane_ParseFrames_OrderedVerdictsWithoutDispatch(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishPipeline(t, dataplane, nil, owner)
+	before, err := dataplane.Instance().Workers()
+	require.NoError(t, err)
+	counters, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	valid := udpFrame(t)
+	rejected := slices.Clone(valid)
+	rejected[14] = 0x44 // IPv4 header length below the five-word minimum.
+	for _, invalid := range [][]byte{nil, make([]byte, 65535)} {
+		verdicts, err := dataplane.ParseFrames(valid, rejected, invalid)
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+		require.ErrorIs(t, err, syscall.EINVAL)
+		require.Nil(t, verdicts)
+	}
+	verdicts, err := dataplane.ParseFrames(valid, rejected, rejected, valid, rejected)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, false, false, true, false}, verdicts)
+	empty, err := dataplane.ParseFrames()
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	after, err := dataplane.Instance().Workers()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	current, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, counters, current)
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
+
 // Test_Dataplane_SegmentedRound_ExactTailroom verifies that a non-default
 // tailroom, an omitted exact entry and the allocation slack survive the trip.
 func Test_Dataplane_SegmentedRound_ExactTailroom(t *testing.T) {

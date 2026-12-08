@@ -274,6 +274,18 @@ func (m *helper) answer(request *helperproto.Message) (func(*helperproto.Message
 		return m.packets(request, helperproto.OpenStage)
 	case helperproto.OpSegmentedRound:
 		return m.packets(request, helperproto.SegmentedRound)
+	case helperproto.OpParseFrames:
+		frames := request.FrameBytes(helperproto.ParseFrames.Input(request), false)
+		if err := m.begin(request); err != nil {
+			return nil, err
+		}
+		accepted, err := parseFrames(frames)
+		if err != nil {
+			return nil, err
+		}
+		return helperproto.ParseFrames.Result(func(reply *helperproto.Message, output *helperproto.Bytes) {
+			helperproto.Put(reply, output, accepted)
+		}), nil
 	case helperproto.OpBeginRound:
 		worker := *helperproto.BeginRound.Input(request)
 		if err := m.begin(request); err != nil {
@@ -399,13 +411,14 @@ func (m *helper) packets(request *helperproto.Message, command helperproto.Packe
 	if request.Opcode() == helperproto.OpSegmentedRound {
 		segments := request.Segments(&input.Segments)
 		tailroom := helperproto.Get(request, &input.Tailroom)
+		headroom := helperproto.Get(request, &input.Headroom)
 		if input.ExactTailroom && tailroom == nil {
 			tailroom = []uint16{}
 		}
 		if err := m.begin(request); err != nil {
 			return nil, err
 		}
-		result, err := m.harness.SegmentedFrames(input.Worker, input.Device, tailroom, segments...)
+		result, err := m.harness.SegmentedFrames(input.Worker, input.Device, tailroom, headroom, segments...)
 		if err != nil {
 			return nil, err
 		}
