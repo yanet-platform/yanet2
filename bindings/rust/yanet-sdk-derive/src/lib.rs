@@ -97,7 +97,8 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// the handle of its chunks, a bound counter as the counter's handle,
 /// `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the objects a slice of links
 /// names, `&'cx T` as itself, and `Option`, an array or another view part by
-/// part; a field marked `#[object(O)]` as a handle on the linked object `O`,
+/// part; a field `&'cx T` marked `#[owned]` as the `T` itself, lent at each
+/// call; a field marked `#[object(O)]` as a handle on the linked object `O`,
 /// whose own view it opens to, or, for an `Option` of that view, as an optional
 /// handle; any other field as it is, copied at each call. A view of copied
 /// values only names the call's lifetime in a `PhantomData<&'cx ()>` field. The
@@ -204,7 +205,57 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 ///     sessions: Slab<'cx, u64>,
 /// }
 /// ```
-#[proc_macro_derive(Open, attributes(object, open))]
+///
+/// A value a prepare step resolves once a generation, such as a view of an
+/// object's tables, is kept by a field marked `#[owned]`, spelled as the call's
+/// shared reference to it. The prepared value holds the value, and each call
+/// lends it without copying it and claims nothing. A value with a lifetime is
+/// kept at the prepared value's and lent at the call's, so it must be
+/// covariant in that lifetime: the compiler refuses one that is not. Unmarked,
+/// `&'cx T` stays a reference to a value kept elsewhere.
+///
+/// ```
+/// use core::ptr;
+///
+/// use yanet_sdk::Open;
+///
+/// pub struct Tables<'p, F> {
+///     routes: &'p [u32],
+///     family: F,
+/// }
+///
+/// pub struct Limits {
+///     max: [u64; 32],
+/// }
+///
+/// #[derive(Open)]
+/// pub struct View<'cx, F> {
+///     #[owned]
+///     tables: &'cx Tables<'cx, F>,
+///     #[owned]
+///     limits: &'cx Limits,
+/// }
+///
+/// let routes = [10, 20, 30];
+/// let mut prepared = ViewPrepared {
+///     tables: Tables { routes: &routes, family: 4_u8 },
+///     limits: Limits { max: [7; 32] },
+/// };
+/// let mut claimed = 0;
+/// prepared.claims(&mut |_, _| claimed += 1);
+/// assert_eq!(0, claimed);
+///
+/// let kept: *const Tables<'_, u8> = &prepared.tables;
+/// // SAFETY: nothing else reaches the value, which lends no worker memory.
+/// let view = unsafe { prepared.open() };
+/// assert!(ptr::eq(kept, view.tables));
+/// assert_eq!(
+///     (&[10, 20, 30][..], 4),
+///     (view.tables.routes, view.tables.family)
+/// );
+/// assert_eq!(7, view.limits.max[31]);
+/// ```
+#[proc_macro_derive(Open, attributes(object, open, owned))]
 pub fn derive_open(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     open::expand(&input)
@@ -268,6 +319,63 @@ mod doctests {
     /// prepared::<ViewPrepared<'static>>();
     /// ```
     struct ReferenceAndCopyAccepted;
+
+    /// An owned value is kept, and a shared reference unmarked stays one to a
+    /// value kept elsewhere.
+    ///
+    /// ```
+    /// struct Tables<'p>(&'p u64);
+    ///
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     #[owned]
+    ///     tables: &'cx Tables<'cx>,
+    ///     shared: &'cx u64,
+    /// }
+    ///
+    /// let value = 7;
+    /// let _ = ViewPrepared {
+    ///     tables: Tables(&value),
+    ///     shared: &value,
+    /// };
+    /// ```
+    struct OwnedAndSharedAccepted;
+
+    /// An owned value whose lifetime cannot shorten to the call's is refused.
+    ///
+    /// ```compile_fail
+    /// struct Tables<'p>(core::cell::Cell<&'p u64>);
+    ///
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     #[owned]
+    ///     tables: &'cx Tables<'cx>,
+    /// }
+    /// ```
+    struct InvariantOwnedRefused;
+
+    /// Only a shared reference of the call keeps an owned value.
+    ///
+    /// ```compile_fail
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     #[owned]
+    ///     tables: &'cx mut u64,
+    /// }
+    /// ```
+    struct OwnedOfMutableRefused;
+
+    /// A field is either an owned value or a linked object.
+    ///
+    /// ```compile_fail
+    /// #[derive(yanet_sdk::Open)]
+    /// struct View<'cx> {
+    ///     #[owned]
+    ///     #[object(u64)]
+    ///     tables: &'cx u64,
+    /// }
+    /// ```
+    struct OwnedObjectRefused;
 
     /// A view without the call's lifetime is refused.
     ///

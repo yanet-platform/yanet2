@@ -170,6 +170,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut opens = Vec::new();
     let mut claims = Vec::new();
     let mut bindings = Vec::new();
+    let mut lends = Vec::new();
     for (index, field) in data.fields.iter().enumerate() {
         let docs: Vec<_> = field.attrs.iter().filter(|attr| attr.path().is_ident("doc")).collect();
         let object: Option<Type> = field
@@ -178,6 +179,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             .find(|attr| attr.path().is_ident("object"))
             .map(|attr| attr.parse_args::<Type>())
             .transpose()?;
+        let owned = field.attrs.iter().find(|attr| attr.path().is_ident("owned"));
+        if let Some(owned) = owned {
+            owned.meta.require_path_only()?;
+            if object.is_some() {
+                return Err(syn::Error::new(
+                    owned.span(),
+                    "#[owned] keeps a value, #[object(...)] a linked object: a field takes one",
+                ));
+            }
+        }
         let mut ty = field.ty.clone();
         Rename { from: call, to: &p }.visit_type_mut(&mut ty);
         let span = field.ty.span();
@@ -192,6 +203,36 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let viewed = match &field.ident {
             Some(ident) => format!("`{name}::{ident}`"),
             None => format!("`{name}.{index}`"),
+        };
+        // A value the prepared value owns is kept in it and opens to a
+        // reference to it, by an ordinary reborrow to the field's type, so
+        // the compiler checks, at the field, that the value's lifetime may
+        // shorten to the call's. It claims nothing.
+        let kept = match (owned, &field.ty, &ty) {
+            (None, ..) => None,
+            (Some(_), Type::Reference(reference), Type::Reference(stored))
+                if reference.mutability.is_none()
+                    && reference
+                        .lifetime
+                        .as_ref()
+                        .is_some_and(|lifetime| lifetime.ident == call.ident) =>
+            {
+                let kept = &stored.elem;
+                let mut lent = field.ty.clone();
+                Rename { from: call, to: &a }.visit_type_mut(&mut lent);
+                lends.push(quote_spanned!(span=> let #binding: #lent = &self.#member;));
+                Some((
+                    quote!(#kept),
+                    quote!(#binding),
+                    format!("Kept here, and lent to {viewed} at each call."),
+                ))
+            }
+            (Some(_), ..) => {
+                return Err(syn::Error::new(
+                    span,
+                    "#[owned] keeps the value of a field of the call's shared reference, `&'cx T`",
+                ));
+            }
         };
         // A linked object is kept by its handle, an optional one by an
         // optional handle, a type of the call by what opens to it, and any
@@ -215,15 +256,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             )),
             None => None,
         };
-        let (stored, value, about) = match handle {
-            Some((stored, about)) => {
+        let (stored, value, about) = match (kept, handle) {
+            (Some(kept), _) => kept,
+            (None, Some((stored, about))) => {
                 if object.is_none() {
                     bound_payloads(&ty, &sdk, &mut generics);
                 }
                 claims.push(quote!(#private::Open::claims(&self.#member, claim);));
                 (stored, quote!(unsafe { #private::Open::open(#binding) }), about)
             }
-            None => {
+            (None, None) => {
                 let bound: WherePredicate = syn::parse_quote!(#ty: ::core::marker::Copy);
                 generics.make_where_clause().predicates.push(bound);
                 (
@@ -238,7 +280,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let prefix = field.ident.as_ref().map(|ident| quote!(#ident:));
         stored_fields.push(quote!(#[doc = #about] #separator #(#docs)* #field_vis #prefix #stored));
         opens.push(quote!(#prefix #value));
-        bindings.push(quote!(#member: #binding));
+        bindings.push(match owned {
+            Some(_) => quote!(#member: _),
+            None => quote!(#member: #binding),
+        });
     }
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
@@ -268,13 +313,18 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Prepared<#p> = #prepared #ty_generics where Self: #p;
         }
 
-        // SAFETY: each field opens under its exclusive reborrow. Claims
-        // report every worker-memory block those fields lend.
+        // SAFETY: each field but an owned one opens under its exclusive
+        // reborrow. Claims report every worker-memory block those fields
+        // lend. An owned field lends its value shared, claiming nothing: through a shared
+        // reference no handle in the value opens, as opening takes
+        // `&mut self`, nor reaches its blocks, which no handle lends through
+        // `&self`.
         unsafe impl #impl_generics #private::Open for #prepared #ty_generics #where_clause {
             type Opened<#a> = #name #opened_generics where Self: #a;
 
             #[inline(always)]
             unsafe fn open<#a>(&#a mut self) -> Self::Opened<#a> {
+                #(#lends)*
                 let #prepared { #(#bindings,)* } = self;
                 #construct
             }

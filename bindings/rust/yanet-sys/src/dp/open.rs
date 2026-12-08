@@ -31,6 +31,10 @@ use crate::dp::{
 /// [`Open::claims`] reports every block of worker memory that
 /// [`Open::open`] lends exclusively, and what `open` returns borrows nothing
 /// beyond the worker memory it reports, its counters and `self`.
+///
+/// A value reaches the memory it lends only through `open`, never through
+/// `&self`, so a shared reference to it lends nothing: a view keeps an owned
+/// value, handles in it included, and lends it shared without a claim.
 pub unsafe trait Open {
     /// What the value opens to for a call that borrows it for `'a`.
     type Opened<'a>
