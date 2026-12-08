@@ -606,14 +606,7 @@ func (q *QEMUManager) Stop() error {
 			q.log.Infof("SSH: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost -p %d", q.sshPort)
 		}
 	} else {
-		alreadyExited := false
-		if q.processExit != nil {
-			select {
-			case <-q.processExit:
-				alreadyExited = true
-			default:
-			}
-		}
+		alreadyExited := q.processExited()
 		// The kill goes through the launch handle, so it reaches the identity
 		// the kernel fixed at fork; a reused numeric PID can never receive it.
 		//
@@ -621,7 +614,13 @@ func (q *QEMUManager) Stop() error {
 		// supervisor never finishes and its files stay in use. The stop then
 		// reports the process, the handle and the work directory as kept.
 		if !alreadyExited && q.processExit != nil {
-			if err := q.killQEMUProcess(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+			// A stop that saw the process alive can still find no handle:
+			// another stop has killed the process and released it.
+			//
+			// The closed exit channel then tells the outcome, so the stop
+			// succeeds instead of reporting a process that is gone.
+			err := q.killQEMUProcess()
+			if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) && !q.processExited() {
 				errs = append(errs, fmt.Errorf("failed to kill QEMU process: %w", err))
 				return fmt.Errorf("errors during cleanup, QEMU process PID %d is left running with its work directory: %v", q.Command.Process.Pid, errs)
 			}
@@ -808,6 +807,20 @@ func (q *QEMUManager) pidfdCaptured() bool {
 	q.pidfdMu.Lock()
 	defer q.pidfdMu.Unlock()
 	return q.holdsPidfd()
+}
+
+// The exit channel closes only after the terminal wait, so it proves the
+// process is gone.
+func (q *QEMUManager) processExited() bool {
+	if q.processExit == nil {
+		return false
+	}
+	select {
+	case <-q.processExit:
+		return true
+	default:
+		return false
+	}
 }
 
 // exitReason returns the supervisor's classified exit reason once its

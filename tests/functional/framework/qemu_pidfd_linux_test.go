@@ -2,6 +2,8 @@ package framework
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,6 +195,60 @@ func Test_QEMUManager_Stop_SignalFailureKeepsProcess(t *testing.T) {
 	require.True(t, manager.pidfdCaptured(), "the handle must stay for a later stop")
 	_, err = os.Stat(manager.WorkDir)
 	require.NoError(t, err, "the work directory of a running process must stay")
+}
+
+// Test_QEMUManager_Stop_OtherStopFinishesFirst verifies that a stop which saw
+// the process alive still succeeds when another stop finishes the process.
+//
+// The other stop kills the process and releases the handle before the first
+// one signals: the closed exit channel then tells the outcome, so no stop
+// reports a finished process as left running.
+func Test_QEMUManager_Stop_OtherStopFinishesFirst(t *testing.T) {
+	manager := &QEMUManager{
+		WorkDir: t.TempDir(),
+		Command: exec.CommandContext(t.Context(), "sleep", "300"),
+		log:     zap.NewNop().Sugar(),
+	}
+	stderr, err := manager.Command.StderrPipe()
+	require.NoError(t, err)
+	logWriter, err := os.Create(filepath.Join(manager.WorkDir, "qemu-output.log"))
+	require.NoError(t, err)
+	manager.processExit = make(chan struct{})
+	require.NoError(t, manager.startProcess(manager.Command))
+	manager.processSupervisor.Go(func() { manager.superviseProcess(manager.Command, stderr, logWriter, manager.processExit) })
+	t.Cleanup(func() {
+		_ = manager.Command.Process.Kill()
+		manager.processSupervisor.Wait()
+		manager.releasePidfd()
+	})
+
+	// The first stop closes the monitor connection before it checks the exit,
+	// and the held lifecycle lock then keeps it at its signal. The pipe thus
+	// places it between the two, where the other end of the race belongs.
+	monitor, monitorPeer := net.Pipe()
+	defer monitorPeer.Close()
+	manager.monitorConn = monitor
+	manager.pidfdMu.Lock()
+	first := make(chan error, 1)
+	go func() { first <- manager.Stop() }()
+	_, err = monitorPeer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+
+	// The work of the other stop: the process dies, the supervisor publishes
+	// the exit, and the handle is released as that stop does after its wait.
+	require.NoError(t, manager.Command.Process.Kill())
+	<-manager.processExit
+	require.NoError(t, unix.Close(*manager.pidfd))
+	*manager.pidfd = -1
+	manager.pidfdMu.Unlock()
+
+	select {
+	case err := <-first:
+		require.NoError(t, err, "a stop that raced a finished stop must succeed")
+	case <-time.After(30 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+	require.False(t, manager.pidfdCaptured(), "the handle must stay released")
 }
 
 // Test_QEMUManager_ExitReasonWaitsForPublication verifies the publication
