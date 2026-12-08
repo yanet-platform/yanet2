@@ -51,11 +51,6 @@ type CatalogueHeader struct {
 	Count              uint32
 }
 
-// ReadCatalogue checks the current protected root, optionally against a previous
-// observation. The shared participant lock also excludes Leave and Close on aliases.
-func (m *InstanceParticipant) ReadCatalogue(slot uint32, epoch, incarnation uint64, expected *CatalogueHeader) (CatalogueHeader, error) {
-	return m.withCatalogue(slot, epoch, incarnation, expected, nil)
-}
 func (m *InstanceParticipant) withCatalogue(slot uint32, epoch, incarnation uint64, expected *CatalogueHeader, whileHeld func()) (CatalogueHeader, error) {
 	s := m.state
 	if s == nil {

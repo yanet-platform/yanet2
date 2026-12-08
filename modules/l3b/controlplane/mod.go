@@ -47,7 +47,6 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 // L3BModule serves the unchanged v1 API through the native control plane.
 type L3BModule struct {
 	*modulebase.Base
-	publisher *publisherRuntime
 }
 
 func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
@@ -71,8 +70,5 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 
 // Close closes the module.
 func (m *L3BModule) Close() error {
-	if m.publisher == nil {
-		return m.Base.Close()
-	}
-	return errors.Join(m.publisher.Close(), m.Base.Close())
+	return m.Base.Close()
 }
