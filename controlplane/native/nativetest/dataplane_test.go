@@ -1266,8 +1266,8 @@ func helperWithoutQuit(t *testing.T, version int, ready func(*helperproto.Mailbo
 	startupErr := mailbox.Call(helperproto.Start.Bind(func(writer *helperproto.Message, options *helperproto.Startup) {
 		writer.Version = version
 		options.Workers = 1
-		options.DPMemory = 4 << 20
-		options.CPMemory = 8 << 20
+		options.DpMemory = 4 << 20
+		options.CpMemory = 8 << 20
 	}, nil), nil, faultTimeout)
 	disconnect := sync.OnceFunc(func() {
 		if ready != nil {
@@ -1299,7 +1299,7 @@ func Test_Helper_InvalidDeviceBeforeReservation(t *testing.T) {
 		reserve := func(extra uint16) error {
 			return mailbox.Call(helperproto.BenchReserve.Bind(func(writer *helperproto.Message, bench *helperproto.Benchmark) {
 				helperproto.Put(writer, &bench.Lengths, []uint16{64})
-				helperproto.Put(writer, &bench.DeviceIDs, []uint16{0, extra})
+				helperproto.Put(writer, &bench.DeviceIds, []uint16{0, extra})
 			}, nil), nil, faultTimeout)
 		}
 		require.ErrorIs(t, reserve(65535), helperproto.ErrRefused)

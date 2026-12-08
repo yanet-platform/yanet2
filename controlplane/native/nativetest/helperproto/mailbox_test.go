@@ -211,7 +211,7 @@ func Test_Mailbox_MalformedRefusalEndsExchange(t *testing.T) {
 			reply.ErrorText.Len = length
 		}
 	}
-	errnoOnly := func(reply *helperproto.Message) { reply.Errno = 22 }
+	errnoOnly := func(reply *helperproto.Message) { reply.ErrorNumber = 22 }
 	for _, tc := range []struct {
 		name   string
 		inline bool

@@ -27,22 +27,17 @@ func NewFile(name string) (*os.File, error) {
 }
 
 const (
-	futexWait           = 0
-	futexWake           = 1
-	sleeping     uint32 = 1 << 31
-	closed       uint32 = 1 << 30
-	sequenceMask        = closed - 1
+	futexWait = 0
+	futexWake = 1
 )
 
-type doorbell struct {
-	word uint32
-}
+type doorbell = DataplaneHelperDoorbell
 
 func (m *doorbell) Publish(sequence uint32) {
 	for {
-		word := atomic.LoadUint32(&m.word)
-		if atomic.CompareAndSwapUint32(&m.word, word, sequence|word&closed) {
-			if word&sleeping != 0 {
+		word := atomic.LoadUint32(&m.Word)
+		if atomic.CompareAndSwapUint32(&m.Word, word, sequence|word&DoorbellClosed) {
+			if word&DoorbellSleeper != 0 {
 				m.wake()
 			}
 			return
@@ -51,15 +46,15 @@ func (m *doorbell) Publish(sequence uint32) {
 }
 
 func (m *doorbell) Disconnect() {
-	if atomic.OrUint32(&m.word, closed)&sleeping != 0 {
+	if atomic.OrUint32(&m.Word, DoorbellClosed)&DoorbellSleeper != 0 {
 		m.wake()
 	}
 }
 
-func (m *doorbell) Closed() bool { return atomic.LoadUint32(&m.word)&closed != 0 }
+func (m *doorbell) Closed() bool { return atomic.LoadUint32(&m.Word)&DoorbellClosed != 0 }
 
 func (m *doorbell) wake() {
-	unix.RawSyscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(&m.word)), futexWake, 1, 0, 0, 0)
+	unix.RawSyscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(&m.Word)), futexWake, 1, 0, 0, 0)
 }
 
 // Wait registers the sleeper in the same word as the sequence. A racing
@@ -75,19 +70,19 @@ func (m *doorbell) Wait(sequence uint32, deadline time.Time, prepared bool) erro
 		spinLoads = 0
 	}
 	for range spinLoads {
-		if atomic.LoadUint32(&m.word)&sequenceMask == sequence {
+		if atomic.LoadUint32(&m.Word)&DoorbellSequence == sequence {
 			return nil
 		}
 	}
 	for {
-		word := atomic.LoadUint32(&m.word)
+		word := atomic.LoadUint32(&m.Word)
 		switch {
-		case word&sequenceMask == sequence:
+		case word&DoorbellSequence == sequence:
 			return nil
-		case word&closed != 0:
+		case word&DoorbellClosed != 0:
 			return io.EOF
 		}
-		if !atomic.CompareAndSwapUint32(&m.word, word, word|sleeping) {
+		if !atomic.CompareAndSwapUint32(&m.Word, word, word|DoorbellSleeper) {
 			continue
 		}
 		var timeout *unix.Timespec
@@ -100,8 +95,8 @@ func (m *doorbell) Wait(sequence uint32, deadline time.Time, prepared bool) erro
 			timeout = &value
 		}
 		_, _, errno := unix.Syscall6(
-			unix.SYS_FUTEX, uintptr(unsafe.Pointer(&m.word)), futexWait,
-			uintptr(word|sleeping), uintptr(unsafe.Pointer(timeout)), 0, 0,
+			unix.SYS_FUTEX, uintptr(unsafe.Pointer(&m.Word)), futexWait,
+			uintptr(word|DoorbellSleeper), uintptr(unsafe.Pointer(timeout)), 0, 0,
 		)
 		switch errno {
 		case 0, unix.EAGAIN, unix.EINTR:
@@ -126,27 +121,7 @@ type Mailbox struct {
 	terminal error
 }
 
-type mailboxHeader struct {
-	// Each publisher writes its scalar command or result beside its sequence.
-	Request     doorbell
-	InlineRound bool
-	_           [59]byte
-	Reply       doorbell
-	ReplyKind   replyKind
-	Elapsed     int64
-	// Written only by the helper, in space unused by legacy peers.
-	HelperVersion int
-	_             [40]byte
-	Size          uint64
-	ClientVersion int
-}
-
-type replyKind uint8
-
-const (
-	recordReply replyKind = iota + 1
-	elapsedReply
-)
+type mailboxHeader = DataplaneHelperMailbox
 
 // NewMailbox creates the client's command and reply area.
 func NewMailbox() (*Mailbox, error) {
@@ -222,7 +197,7 @@ func (m *Mailbox) ClientExited() { m.header.Request.Disconnect() }
 func (m *Mailbox) HelperExited() { m.header.Reply.Disconnect() }
 
 func (m *Mailbox) next() uint32 {
-	m.sequence = (m.sequence + 1) & sequenceMask
+	m.sequence = (m.sequence + 1) & DoorbellSequence
 	return m.sequence
 }
 
@@ -273,9 +248,9 @@ func (m *Mailbox) write(op Op, reply bool, fill func(*Message)) error {
 		if size <= len(m.payload) {
 			m.header.Size = uint64(size)
 			if reply {
-				m.header.HelperVersion = version
+				m.header.HelperVersion = int64(version)
 			} else {
-				m.header.ClientVersion = version
+				m.header.ClientVersion = int64(version)
 			}
 			return nil
 		}
@@ -290,8 +265,8 @@ func fillMessage(data []byte, op Op, reply bool, fill func(*Message)) (int, int,
 		messageHeader: (*messageHeader)(unsafe.Pointer(&data[0])),
 		data:          data, end: end, Version: Version,
 	}
-	m.op = op
-	m.reply = reply
+	m.Op = op
+	m.Reply = reply
 	if fill != nil {
 		fill(&m)
 	}
@@ -339,7 +314,7 @@ func (m *Mailbox) read(reply bool) (*Message, error) {
 	}
 	return &Message{
 		messageHeader: header,
-		Version:       version,
+		Version:       int(version),
 		data:          m.payload[:size], end: end, remaining: uintptr(size) - uintptr(end),
 	}, nil
 }
@@ -350,7 +325,7 @@ func (m *Mailbox) RewrittenRound(timeout time.Duration) (time.Duration, error) {
 	if err := m.exchange(true, timeout); err != nil {
 		return 0, err
 	}
-	if m.header.ReplyKind == elapsedReply {
+	if m.header.ReplyKind == DataplaneHelperReplyElapsed {
 		if elapsed := m.header.Elapsed; elapsed >= 0 {
 			return time.Duration(elapsed), nil
 		}
@@ -380,10 +355,10 @@ func (m refusal) Unwrap() error {
 // Refuse retains the diagnostic and underlying errno on the wire.
 func Refuse(err error) func(*Message) {
 	return func(m *Message) {
-		m.refused = true
+		m.Refused = true
 		m.String(&m.ErrorText, err.Error())
 		if errno, ok := errors.AsType[syscall.Errno](err); ok {
-			m.Errno = uint64(errno)
+			m.ErrorNumber = uint64(errno)
 		}
 	}
 }
@@ -402,9 +377,9 @@ func (m *Message) DecodeReply(request *Request) error {
 	switch {
 	case m.Err != nil:
 		return m.Err
-	case m.refused && text != "":
-		return refusal{text, syscall.Errno(m.Errno)}
-	case request == nil || m.refused || text != "" || m.Errno != 0:
+	case m.Refused && text != "":
+		return refusal{text, syscall.Errno(m.ErrorNumber)}
+	case request == nil || m.Refused || text != "" || m.ErrorNumber != 0:
 		return errors.New("invalid refusal record")
 	default:
 		request.Consume(m)
@@ -415,11 +390,11 @@ func (m *Message) DecodeReply(request *Request) error {
 // Decode the refusal once, while the client owns the publication. A malformed
 // reply ends the exchange; a well-formed refusal leaves the helper usable.
 func (m *Mailbox) readReply(request *Request) error {
-	if request != nil && request.Opcode() == OpStart && m.header.HelperVersion != Version {
+	if request != nil && request.Opcode() == OpStart && m.header.HelperVersion != int64(Version) {
 		m.terminal = fmt.Errorf("dataplane helper protocol version %d, want %d: %w", m.header.HelperVersion, Version, syscall.EPROTONOSUPPORT)
 		return m.terminal
 	}
-	if m.header.ReplyKind != recordReply {
+	if m.header.ReplyKind != DataplaneHelperReplyRecord {
 		m.terminal = errors.New("expected a shared reply record")
 		return m.terminal
 	}
@@ -461,7 +436,7 @@ func (m *Mailbox) ReadStartup() (*Message, error) {
 		m.op = opUnknown
 		return nil, errors.New("expected startup request")
 	}
-	if version := m.header.ClientVersion; version != Version {
+	if version := m.header.ClientVersion; version != int64(Version) {
 		m.op = OpStart
 		return nil, fmt.Errorf("dataplane client protocol version %d, want %d: %w", version, Version, syscall.EPROTONOSUPPORT)
 	}
@@ -486,7 +461,7 @@ func (m *Mailbox) WaitRequest(prepared bool) (bool, error) {
 
 // RespondElapsed completes a successful inline round.
 func (m *Mailbox) RespondElapsed(elapsed time.Duration) {
-	m.header.ReplyKind = elapsedReply
+	m.header.ReplyKind = DataplaneHelperReplyElapsed
 	m.header.Elapsed = int64(elapsed)
 	m.header.Reply.Publish(m.sequence)
 }
@@ -502,7 +477,7 @@ func (m *Mailbox) Respond(fill func(*Message)) error {
 	if err := m.write(m.op, true, fill); err != nil {
 		return err
 	}
-	m.header.ReplyKind = recordReply
+	m.header.ReplyKind = DataplaneHelperReplyRecord
 	m.header.Reply.Publish(m.sequence)
 	return nil
 }

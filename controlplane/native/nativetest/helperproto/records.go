@@ -4,6 +4,7 @@ package helperproto
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -28,66 +29,25 @@ type Calls = shm.Slice[PrepareCall]
 // assignments, workers poll device zero on queues numbered by worker index.
 // An empty plugin directory loads only built-ins; a zero redirect limit
 // selects the dataplane default.
-type Startup struct {
-	Workers                                    int
-	CPMemory, DPMemory                         uint64
-	PacketRecircLimit                          uint16
-	ReclaimLostPackets                         bool
-	Devices, Modules, DeviceTypes, ObjectTypes Frames
-	PluginDir, Fault                           Bytes
-	Assignments                                shm.Slice[Assignment]
-}
+type Startup = DataplaneHelperStartup
 
 // Packets describes a worker invocation, including segmented input or hashes.
-type Packets struct {
-	Worker                int
-	Device, PacketFlags   uint16
-	Egress, ExactTailroom bool
-	Input                 Frames
-	Segments              shm.Slice[Frames]
-	Hashes                shm.Slice[uint32]
-	Tailroom              shm.Slice[uint16]
-	Headroom              shm.Slice[uint16]
-}
+type Packets = DataplaneHelperPackets
 
 // Benchmark carries the inputs and restoration settings of a benchmark.
-type Benchmark struct {
-	Rounds, MarkCapacity        uint64
-	ResetPayload, ResetGeometry bool
-	DeviceIDs, Lengths          shm.Slice[uint16]
-	Input                       Frames
-}
+type Benchmark = DataplaneHelperBenchmark
 
 // FrameLocations locates the seeds and the end of the native packet slots.
-type FrameLocations struct {
-	Offsets    shm.Slice[uint64]
-	MarkOffset uint64
-}
+type FrameLocations = DataplaneHelperFrameLocations
 
 // RoundOutput describes both result lists and their descriptor observations.
-type RoundOutput struct {
-	OutstandingMbufs, HeldMbufs        uint64
-	Output, Drop                       Frames
-	OutputFlags, InputSlack            shm.Slice[uint16]
-	OutputDescriptors, DropDescriptors shm.Slice[PacketDescriptor]
-}
+type RoundOutput = DataplaneHelperRoundOutput
 
 // Probe selects a prepare hook and its optional recording buffer.
-type Probe struct {
-	Module       Bytes
-	PreparedSize uint64
-	Record       bool
-}
+type Probe = DataplaneHelperProbe
 
 // The operation's typed fields immediately follow the common header.
-type messageHeader struct {
-	op        Op
-	reply     bool
-	refused   bool
-	ErrorText Bytes
-	Errno     uint64
-	Marks     shm.Slice[Range]
-}
+type messageHeader = DataplaneHelperMessage
 
 // Message borrows a publication in this endpoint's mapping. A failed field
 // read yields no data and records the error before the operation can run.
@@ -126,36 +86,45 @@ type commandDefinition struct {
 
 var commands [256]commandDefinition
 
-func define[Input, Output body](opcode Op) command[Input, Output] {
+// define binds an operation to its request and reply bodies.
+//
+// The protocol header gives each operation's body sizes; bodies of other
+// sizes panic while the package loads, before either end reads them.
+func define[Input, Output body](opcode Op, inputSize, outputSize uint32) command[Input, Output] {
 	var input Input
 	var output Output
+	if unsafe.Sizeof(input) != uintptr(inputSize) || unsafe.Sizeof(output) != uintptr(outputSize) {
+		panic(fmt.Sprintf("helper operation %d has bodies of %d and %d bytes, the protocol header %d and %d",
+			opcode, unsafe.Sizeof(input), unsafe.Sizeof(output), inputSize, outputSize,
+		))
+	}
 	commands[opcode] = commandDefinition{opcode, int(unsafe.Sizeof(input)), int(unsafe.Sizeof(output))}
 	return command[Input, Output]{definition: &commands[opcode]}
 }
 
 // Each handoff uses the same definition on both sides of the mailbox.
 var (
-	Start            = define[Startup, bool](OpStart)
-	Deliver          = define[uint64, Empty](OpDeliver)
-	Round            = define[Packets, RoundOutput](OpRound)
-	SetTime          = define[int64, Empty](OpTime)
-	Quit             = define[Empty, Empty](OpQuit)
-	ProbePrepare     = define[Probe, Empty](OpProbePrepare)
-	PrepareCalls     = define[Empty, Calls](OpPrepareCalls)
-	Reassign         = define[Empty, Empty](OpReassign)
-	Stage            = define[Packets, RoundOutput](OpStage)
-	SegmentedRound   = define[Packets, RoundOutput](OpSegmentedRound)
-	PacketRound      = define[Packets, RoundOutput](OpPacketRound)
-	BeginRound       = define[int, Empty](OpBeginRound)
-	OpenStage        = define[Packets, RoundOutput](OpOpenStage)
-	AllocationBudget = define[int, Empty](OpAllocationBudget)
-	PoolCount        = define[Empty, uint64](OpPoolCount)
-	Bench            = define[Benchmark, time.Duration](OpBench)
-	BenchReserve     = define[Benchmark, FrameLocations](OpBenchReserve)
-	BenchPrepare     = define[Empty, Empty](OpBenchPrepare)
-	BenchRelease     = define[Empty, Empty](OpBenchRelease)
-	InspectMark      = define[uint64, bool](OpInspectMark)
-	ParseFrames      = define[Frames, Bytes](OpParseFrames)
+	Start            = define[Startup, bool](OpStart, StartInputSize, StartOutputSize)
+	Deliver          = define[uint64, Empty](OpDeliver, DeliverInputSize, DeliverOutputSize)
+	Round            = define[Packets, RoundOutput](OpRound, RoundInputSize, RoundOutputSize)
+	SetTime          = define[int64, Empty](OpTime, TimeInputSize, TimeOutputSize)
+	Quit             = define[Empty, Empty](OpQuit, QuitInputSize, QuitOutputSize)
+	ProbePrepare     = define[Probe, Empty](OpProbePrepare, ProbePrepareInputSize, ProbePrepareOutputSize)
+	PrepareCalls     = define[Empty, Calls](OpPrepareCalls, PrepareCallsInputSize, PrepareCallsOutputSize)
+	Reassign         = define[Empty, Empty](OpReassign, ReassignInputSize, ReassignOutputSize)
+	Stage            = define[Packets, RoundOutput](OpStage, StageInputSize, StageOutputSize)
+	SegmentedRound   = define[Packets, RoundOutput](OpSegmentedRound, SegmentedRoundInputSize, SegmentedRoundOutputSize)
+	PacketRound      = define[Packets, RoundOutput](OpPacketRound, PacketRoundInputSize, PacketRoundOutputSize)
+	BeginRound       = define[int, Empty](OpBeginRound, BeginRoundInputSize, BeginRoundOutputSize)
+	OpenStage        = define[Packets, RoundOutput](OpOpenStage, OpenStageInputSize, OpenStageOutputSize)
+	AllocationBudget = define[int, Empty](OpAllocationBudget, AllocationBudgetInputSize, AllocationBudgetOutputSize)
+	PoolCount        = define[Empty, uint64](OpPoolCount, PoolCountInputSize, PoolCountOutputSize)
+	Bench            = define[Benchmark, time.Duration](OpBench, BenchInputSize, BenchOutputSize)
+	BenchReserve     = define[Benchmark, FrameLocations](OpBenchReserve, BenchReserveInputSize, BenchReserveOutputSize)
+	BenchPrepare     = define[Empty, Empty](OpBenchPrepare, BenchPrepareInputSize, BenchPrepareOutputSize)
+	BenchRelease     = define[Empty, Empty](OpBenchRelease, BenchReleaseInputSize, BenchReleaseOutputSize)
+	InspectMark      = define[uint64, bool](OpInspectMark, InspectMarkInputSize, InspectMarkOutputSize)
+	ParseFrames      = define[Frames, Bytes](OpParseFrames, ParseFramesInputSize, ParseFramesOutputSize)
 )
 
 // Request fills a publication and consumes its borrowed reply before return.
@@ -242,25 +211,25 @@ func fields[T body](m *Message) *T {
 }
 
 // Matches reports whether a body belongs to this publication and direction.
-func (m *Message) Matches(opcode Op, reply bool) bool { return m.op == opcode && m.reply == reply }
+func (m *Message) Matches(opcode Op, reply bool) bool { return m.Op == opcode && m.Reply == reply }
 
 // Opcode identifies the request being dispatched.
-func (m *messageHeader) Opcode() Op { return m.op }
+func (m *messageHeader) Opcode() Op { return m.Op }
 
 // requestOpcode identifies the command before checking its status or body,
 // so the helper can address a refusal only when it has read a request.
 func requestOpcode(m *messageHeader) (Op, error) {
-	if m.reply || commands[m.op].Opcode != m.op {
+	if m.Reply || commands[m.Op].Opcode != m.Op {
 		return opUnknown, errors.New("unidentified shared request")
 	}
-	if m.refused || m.Errno != 0 || m.ErrorText.Len != 0 || !m.ErrorText.Ptr.IsNil() {
-		return m.op, errors.New("request carries a reply status")
+	if m.Refused || m.ErrorNumber != 0 || m.ErrorText.Len != 0 || !m.ErrorText.Ptr.IsNil() {
+		return m.Op, errors.New("request carries a reply status")
 	}
-	return m.op, nil
+	return m.Op, nil
 }
 
 type value interface {
-	byte | uint16 | uint32 | uint64 | Range | Assignment | PacketDescriptor | PrepareCall
+	byte | uint16 | uint32 | uint64 | Range | DataplaneHelperAssignment | PacketDescriptor | PrepareCall
 }
 
 type element interface {
@@ -291,6 +260,15 @@ func allocate[T element](m *Message, field *shm.Slice[T], count int) []T {
 // Put copies values into the publication and sets their relative slice.
 func Put[T value](writer *Message, field *shm.Slice[T], values []T) {
 	copy(allocate(writer, field, len(values)), values)
+}
+
+// Assignments copies the device queues into the publication as its
+// records.
+func (m *Message) Assignments(field *shm.Slice[DataplaneHelperAssignment], values []Assignment) {
+	table := allocate(m, field, len(values))
+	for idx := range table {
+		table[idx] = DataplaneHelperAssignment{DeviceId: values[idx].DeviceID, QueueId: values[idx].QueueID}
+	}
 }
 
 // String copies the bytes of text without a terminator.

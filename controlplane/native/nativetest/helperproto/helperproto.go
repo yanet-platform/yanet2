@@ -1,18 +1,22 @@
+//go:build linux && (amd64 || arm64)
+
 // Package helperproto is the protocol between the native control plane's
 // tests and the dataplane test helper.
 //
 // The mailbox and benchmark data rooms live in anonymous files inherited
 // at startup. Neither mapping is part of the dataplane's storage.
+//
+// The protocol's records and values are defined once, in the helper's C
+// header tests/native/dataplane_helper/protocol.h. The meson target
+// native-layout generates their views from it with shmgen into
+// zz_layout_<arch>.go, with a test of their sizes and offsets, as it
+// generates the layout package; neither file is committed. The descriptor
+// numbers, the doorbell bits and each command's body sizes come from
+// there too.
 package helperproto
 
-// StorageFD is the helper's descriptor of the storage.
-const StorageFD = 3
-
-// The lifetime pipes signal peer exit independently of standard I/O.
-const MailboxFD, FramesFD, HelperLifetimeFD, ClientLifetimeFD = 4, 5, 6, 7
-
 // Version identifies the wire protocol and shared-storage contract.
-const Version = 7
+const Version = int(ProtocolVersion)
 
 // Assignment is the device queue a worker polls.
 type Assignment struct {
@@ -22,55 +26,55 @@ type Assignment struct {
 }
 
 // Op is a request the helper answers.
-type Op uint8
+type Op = DataplaneHelperOp
 
 const (
 	// OpStart negotiates the version before creating the harness.
-	OpStart Op = iota
+	OpStart = DataplaneHelperOpStart
 	// OpDeliver hands a generation the client published to the workers.
-	OpDeliver
+	OpDeliver = DataplaneHelperOpDeliver
 	// OpRound runs one round of frames on a worker and device.
-	OpRound
+	OpRound = DataplaneHelperOpRound
 	// OpTime sets the time the next rounds run at.
-	OpTime
+	OpTime = DataplaneHelperOpTime
 	// OpQuit frees the harness and ends the helper.
-	OpQuit
+	OpQuit = DataplaneHelperOpQuit
 	// OpProbePrepare runs the harness's ProbePrepare.
-	OpProbePrepare
+	OpProbePrepare = DataplaneHelperOpProbePrepare
 	// OpPrepareCalls runs the harness's PrepareCalls.
-	OpPrepareCalls
+	OpPrepareCalls = DataplaneHelperOpPrepareCalls
 	// OpReassign runs the harness's Reassign.
-	OpReassign
+	OpReassign = DataplaneHelperOpReassign
 	// OpStage runs one device entry of a worker on frames, after a round
 	// that polls no entry.
-	OpStage
+	OpStage = DataplaneHelperOpStage
 	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
-	OpSegmentedRound
+	OpSegmentedRound = DataplaneHelperOpSegmentedRound
 	// OpPacketRound runs contiguous packets with optional per-packet hashes.
-	OpPacketRound
+	OpPacketRound = DataplaneHelperOpPacketRound
 	// OpBeginRound starts a worker iteration without polling its entries.
-	OpBeginRound
+	OpBeginRound = DataplaneHelperOpBeginRound
 	// OpOpenStage runs a device entry in the current iteration.
-	OpOpenStage
+	OpOpenStage = DataplaneHelperOpOpenStage
 	// OpAllocationBudget limits additional live mbufs; -1 restores capacity.
-	OpAllocationBudget
+	OpAllocationBudget = DataplaneHelperOpAllocationBudget
 	// OpPoolCount samples live mbufs without advancing a worker.
-	OpPoolCount
+	OpPoolCount = DataplaneHelperOpPoolCount
 	// OpBench times repeated worker rounds over one recycled packet batch.
-	OpBench
+	OpBench = DataplaneHelperOpBench
 	// OpBenchReserve allocates writable rooms for the client's seeds.
-	OpBenchReserve
+	OpBenchReserve = DataplaneHelperOpBenchReserve
 	// OpBenchPrepare parses the seeds at their final addresses.
-	OpBenchPrepare
+	OpBenchPrepare = DataplaneHelperOpBenchPrepare
 	// OpBenchRelease frees the prepared batch.
-	OpBenchRelease
+	OpBenchRelease = DataplaneHelperOpBenchRelease
 	// OpInspectMark samples one byte's current sanitizer shadow by storage offset.
-	OpInspectMark
+	OpInspectMark = DataplaneHelperOpInspectMark
 	// The scalar handoff has no request body. Only its refusal uses a record.
-	opRewrittenRound
+	opRewrittenRound = DataplaneHelperOpRewrittenRound
 	// OpParseFrames checks each contiguous frame without running a worker.
-	OpParseFrames
-	opUnknown Op = 255
+	OpParseFrames    = DataplaneHelperOpParseFrames
+	opUnknown     Op = 255
 )
 
 // RefreshesMarks identifies ordinary operations that run against the
@@ -86,10 +90,7 @@ func (m Op) RefreshesMarks() bool {
 }
 
 // Range is a run of storage bytes from an offset of the storage.
-type Range struct {
-	Offset uint64
-	Size   uint64
-}
+type Range = DataplaneHelperRange
 
 // BenchConfig selects the input devices and packet restoration between rounds.
 type BenchConfig struct {
@@ -99,20 +100,12 @@ type BenchConfig struct {
 }
 
 // PacketDescriptor describes the head mbuf before disposal.
-type PacketDescriptor struct {
-	NetworkOffset, TransportOffset uint16
-	RecircRemaining                uint16
-	Headroom, Tailroom             uint16
-}
+type PacketDescriptor = DataplaneHelperPacketDescriptor
 
 // PrepareCall is one call of the prepare probe's recording hook: the
 // module context, its configuration and the prepared buffer the hook was
 // handed, as storage offsets.
-type PrepareCall struct {
-	ModuleEctx uint64
-	Module     uint64
-	Buffer     uint64
-}
+type PrepareCall = DataplaneHelperPrepareCall
 
 // Fault is a failure the client's own tests make the helper show on
 // purpose.

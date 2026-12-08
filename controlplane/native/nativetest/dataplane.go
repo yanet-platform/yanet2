@@ -332,8 +332,8 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 func (m *Dataplane) initialize(file *os.File, options *Config) error {
 	const rebuildHint = "rebuild with meson compile -C build dataplane-helper"
 	request := helperproto.Start.Bind(func(writer *helperproto.Message, startup *helperproto.Startup) {
-		startup.Workers = options.Workers
-		startup.CPMemory, startup.DPMemory = options.CPMemory, options.DPMemory
+		startup.Workers = int64(options.Workers)
+		startup.CpMemory, startup.DpMemory = options.CPMemory, options.DPMemory
 		startup.ReclaimLostPackets, startup.PacketRecircLimit = options.ReclaimLostPackets, options.PacketRecircLimit
 		writer.Strings(&startup.Devices, options.Devices)
 		writer.Strings(&startup.Modules, options.Modules)
@@ -341,7 +341,7 @@ func (m *Dataplane) initialize(file *os.File, options *Config) error {
 		writer.Strings(&startup.ObjectTypes, options.ObjectTypes)
 		writer.String(&startup.PluginDir, options.PluginDir)
 		writer.String(&startup.Fault, string(options.Fault))
-		helperproto.Put(writer, &startup.Assignments, options.Assignments)
+		writer.Assignments(&startup.Assignments, options.Assignments)
 	}, helperproto.Receive(&m.buildOptimized))
 	if err := m.mailbox.Call(request, nil, m.timeout); err != nil {
 		if !errors.Is(err, ErrRefused) {
@@ -683,7 +683,7 @@ func (m *Dataplane) deliverLocked(dp *layout.DpConfig, gen *layout.CpConfigGen) 
 // generation and publish the time.
 func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundResult, error) {
 	return m.runRound("round", helperproto.Round, func(writer *helperproto.Message, input *helperproto.Packets) {
-		input.Worker, input.Device = worker, device
+		input.Worker, input.Device = int64(worker), device
 		writer.Frames(&input.Input, frames)
 	})
 }
@@ -714,7 +714,7 @@ func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headro
 
 func (m *Dataplane) segmentedRound(worker int, device uint16, exact bool, tailroom, headroom []uint16, frames [][][]byte) (*RoundResult, error) {
 	return m.runRound("segmented round", helperproto.SegmentedRound, func(writer *helperproto.Message, input *helperproto.Packets) {
-		input.Worker, input.Device, input.ExactTailroom = worker, device, exact
+		input.Worker, input.Device, input.ExactTailroom = int64(worker), device, exact
 		helperproto.Put(writer, &input.Tailroom, tailroom)
 		helperproto.Put(writer, &input.Headroom, headroom)
 		writer.Segmented(&input.Segments, frames)
@@ -783,7 +783,7 @@ func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, e
 
 func (m *Dataplane) runStage(command helperproto.PacketCommand, stage Stage, frames [][]byte) (*RoundResult, error) {
 	return m.runRound("stage", command, func(writer *helperproto.Message, input *helperproto.Packets) {
-		input.Worker, input.Device = stage.Worker, stage.Device
+		input.Worker, input.Device = int64(stage.Worker), stage.Device
 		input.Egress, input.PacketFlags = stage.Output, stage.PacketFlags
 		writer.Frames(&input.Input, frames)
 	})
