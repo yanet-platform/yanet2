@@ -18,12 +18,11 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -40,7 +39,7 @@ import (
 // compatEnv is one old-style balancer instance: a harness, its agent and
 // the chained module configuration name.
 type compatEnv struct {
-	h     *dataplaneut.Harness
+	h     *nativetest.Dataplane
 	agent *testAgent
 }
 
@@ -514,7 +513,7 @@ func Test_CompatACLBalancerRoute(t *testing.T) {
 
 	// The old counters block: per-service packets and per-real
 	// throughput observe the whole run (8 + 8 per service so far).
-	instance := env.h.NativeInstance(t)
+	instance := env.h.Instance()
 	for _, service := range []string{"v4-80", "v6-80"} {
 		packets, _, err := readServiceCounter(instance, service, "incoming")
 		require.NoError(t, err)
@@ -568,17 +567,12 @@ func Test_CompatACLBalancerRoute(t *testing.T) {
 // and mixed-version tunnels both apply, and packets whose outer pair is not
 // whitelisted pass through untouched.
 func Test_CompatMetabalancerDecap(t *testing.T) {
-	h, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(l3bCPSize),
-		DPMemory:      uint64(l3bDPSize),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"decap", "l3b", "forward"},
-		ObjectsToLoad: []string{"l3b_virtual_service", "l3b_session_table"},
-		DevicesToLoad: []string{"plain"},
+	h := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"decap", "l3b", "forward"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
 
 	agent := attachTestAgent(t, h, "meta-test", l3bMemSize)
 
@@ -644,29 +638,10 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: "test",
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: "test_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "decap", Name: "meta"},
-					{Type: "l3b", Name: "test"},
-					{Type: "forward", Name: "sink"},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "test",
-		Functions: []string{"test"},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{Name: "dummy"}))
-	h.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(t, agent.Native, "port0", "test", []cpconfig.ChainModuleConfig{
+		{Type: "decap", Name: "meta"},
+		{Type: "l3b", Name: "test"},
+		{Type: "forward", Name: "sink"},
 	})
 
 	eth := layers.Ethernet{
@@ -674,7 +649,7 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 		DstMAC:       xerror.Unwrap(net.ParseMAC("00:11:22:33:44:55")),
 		EthernetType: layers.EthernetTypeIPv4,
 	}
-	send := func(packet gopacket.Packet) *dataplaneut.Result {
+	send := func(packet gopacket.Packet) *nativetest.Result {
 		result, err := h.HandlePackets(packet)
 		require.NoError(t, err)
 		return result

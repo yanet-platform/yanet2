@@ -1,4 +1,6 @@
-package dataplaneut
+//go:build cgo && linux && (amd64 || arm64)
+
+package main
 
 /*
 #include "common/asan.h"
@@ -14,14 +16,8 @@ import (
 	"runtime"
 	"slices"
 	"syscall"
-	"testing"
 	"time"
 	"unsafe"
-
-	"github.com/gopacket/gopacket"
-
-	"github.com/yanet-platform/yanet2/common/go/dataplane"
-	"github.com/yanet-platform/yanet2/common/go/xpacket"
 )
 
 // PreparedBatch owns the recycler and borrows its packets until Free.
@@ -76,25 +72,20 @@ func (m *PreparedBatch) Free() {
 type benchBatch struct {
 	*PreparedBatch
 	pinner  runtime.Pinner
-	packets *dataplane.PacketList
+	packets *PacketList
 }
 
-func (m *Harness) newBenchBatch(frames [][]byte, options []BenchOption) (*benchBatch, error) {
-	opts := newBenchOptions(options...)
-	data, err := packetData(frames)
+func (m *Harness) newBenchBatch(frames [][]byte, options benchConfig) (*benchBatch, error) {
+	devices, err := m.packetDevices(options.DeviceIDs, len(frames))
 	if err != nil {
 		return nil, err
 	}
-	devices, err := m.packetDevices(opts.DeviceIDs, len(frames))
-	if err != nil {
-		return nil, err
-	}
-	prepared, err := m.newRecycler(devices, opts.reset())
+	prepared, err := m.newRecycler(devices, options.reset())
 	if err != nil {
 		return nil, err
 	}
 	batch := &benchBatch{PreparedBatch: prepared}
-	batch.packets, err = dataplane.NewPacketListFromData(&batch.pinner, data...)
+	batch.packets, err = newFrameList(&batch.pinner, frames)
 	if err != nil {
 		batch.Free()
 		return nil, err
@@ -105,14 +96,6 @@ func (m *Harness) newBenchBatch(frames [][]byte, options []BenchOption) (*benchB
 		return nil, fmt.Errorf("prepare benchmark packets: %w", syscall.Errno(-rc))
 	}
 	return batch, nil
-}
-
-func (m *benchBatch) frameViews(count int) [][]byte {
-	frames := make([][]byte, 0, count)
-	for packet := m.packets.First(); packet != nil; packet = packet.Next() {
-		frames = append(frames, packet.Data().Payload)
-	}
-	return frames
 }
 
 func (m *benchBatch) Free() {
@@ -134,9 +117,8 @@ type BenchSlots struct {
 }
 
 // NewBenchSlots lays out descriptors and their headroom around each seed.
-func (m *Harness) NewBenchSlots(lengths []uint16, options ...BenchOption) (*BenchSlots, error) {
-	opts := newBenchOptions(options...)
-	devices, err := m.packetDevices(opts.DeviceIDs, len(lengths))
+func (m *Harness) NewBenchSlots(lengths []uint16, options benchConfig) (*BenchSlots, error) {
+	devices, err := m.packetDevices(options.DeviceIDs, len(lengths))
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +133,7 @@ func (m *Harness) NewBenchSlots(lengths []uint16, options ...BenchOption) (*Benc
 		end += uint64(slot.size)
 	}
 	return &BenchSlots{
-		harness: m, devices: devices, reset: opts.reset(),
+		harness: m, devices: devices, reset: options.reset(),
 		lengths: slices.Clone(lengths), offsets: offsets, size: end,
 	}, nil
 }
@@ -189,54 +171,4 @@ func (m *PreparedBatch) RunRewritten() (time.Duration, error) {
 	err := m.run(1)
 	elapsed := time.Since(start)
 	return elapsed, err
-}
-
-// BenchRewriting runs b.N pipeline rounds over the packets on worker 0, as
-// Bench does, but first lets the callback rewrite the frames of each round.
-//
-// Bench's rounds repeat the same flows, so the per-flow state a module looks
-// up stays in cache; rewriting, say, source addresses and ports cycles the
-// rounds through as many flows as a cold benchmark needs. The callback gets
-// the round's index, counting from zero, and the frames in packet order:
-// the very buffers the pipeline reads, as the previous round left them,
-// valid until this call returns. It may change bytes but not move headers,
-// as each round restores the metadata parsed from the packets given, the
-// address hash among it. Each round is a call into C timed together with the
-// callback, a cost equal for every pipeline, which an empty one cancels.
-//
-// The options mean what they mean to Bench. A reset undoes what the module
-// did to the packets after each round, so the callback gets the frames as
-// it left them, and with WithPayloadReset and WithGeometryReset together
-// that holds for a module that moves headers.
-func (m *Harness) BenchRewriting(
-	b *testing.B,
-	packets []gopacket.Packet,
-	rewrite func(round int, frames [][]byte),
-	options ...BenchOption,
-) {
-	b.Helper()
-
-	warnUnoptimized(b)
-	batch, err := m.newBenchBatch(xpacket.PacketsGoPayload(packets...), options)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer batch.Free()
-
-	frames := batch.frameViews(len(packets))
-	var totalBytes int64
-	for _, frame := range frames {
-		totalBytes += int64(len(frame))
-	}
-
-	b.ResetTimer()
-	for round := range b.N {
-		rewrite(round, frames)
-		if err := batch.run(1); err != nil {
-			b.Fatalf("round %d: %v", round, err)
-		}
-	}
-	b.StopTimer()
-
-	reportThroughput(b, totalBytes, len(frames))
 }

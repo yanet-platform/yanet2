@@ -6,7 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	filterpbconv "github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
+	filterpbconv "github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"

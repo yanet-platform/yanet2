@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build cgo && linux && (amd64 || arm64)
 
 // Command dataplane-helper runs the dataplane test harness as a process of
 // its own, for the native control plane's tests.
@@ -24,7 +24,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -77,7 +76,7 @@ func run() int {
 		report("read options: %v", err)
 		return 1
 	}
-	dataplaneut.EnableLog("warn")
+	EnableLog("warn")
 	m, err := open(mailbox)
 	if err != nil {
 		report("%v", err)
@@ -95,7 +94,7 @@ func run() int {
 	}
 	if err := mailbox.Respond(helperproto.Start.Result(func(reply *helperproto.Message, optimized *bool) {
 		reply.Version = version
-		*optimized = dataplaneut.BuildOptimized()
+		*optimized = BuildOptimized()
 	})); err != nil {
 		report("reply: %v", err)
 		if err := m.close(); err != nil {
@@ -113,10 +112,10 @@ func report(format string, args ...any) {
 
 // helper is the harness running in the client's storage.
 type helper struct {
-	harness *dataplaneut.Harness
-	batch   *dataplaneut.PreparedBatch
+	harness *Harness
+	batch   *PreparedBatch
 	rooms   *helperproto.FrameMapping
-	prepare func() (*dataplaneut.PreparedBatch, error)
+	prepare func() (*PreparedBatch, error)
 	storage *helperproto.StorageMapping
 	fault   helperproto.Fault
 	// cpStart is the storage offset of the control-plane zone.
@@ -157,11 +156,11 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 		return nil, err
 	}
 
-	var workers []dataplaneut.WorkerSpec
+	var workers []WorkerSpec
 	for _, assignment := range helperproto.Get(message, &options.Assignments) {
-		workers = append(workers, dataplaneut.WorkerSpec{DeviceID: assignment.DeviceID, QueueID: assignment.QueueID})
+		workers = append(workers, WorkerSpec{DeviceID: assignment.DeviceID, QueueID: assignment.QueueID})
 	}
-	config := dataplaneut.Config{
+	config := Config{
 		CPMemory:           options.CPMemory,
 		DPMemory:           options.DPMemory,
 		WorkerCount:        uint64(options.Workers),
@@ -178,7 +177,7 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 	if message.Err != nil {
 		return nil, errors.Join(message.Err, storage.Close())
 	}
-	harness, err := dataplaneut.NewHarness(config)
+	harness, err := NewHarness(config)
 	if err != nil {
 		return nil, errors.Join(err, storage.Close())
 	}
@@ -260,7 +259,7 @@ func (m *helper) answer(request *helperproto.Message) (func(*helperproto.Message
 		}
 		if m.fault == helperproto.FaultReadPastGeneration {
 			m.fault = helperproto.FaultNone
-			if err := readPast(m.storage.Bytes, offset+dataplaneut.GenerationSize); err != nil {
+			if err := readPast(m.storage.Bytes, offset+GenerationSize); err != nil {
 				return nil, err
 			}
 		}
@@ -304,7 +303,7 @@ func (m *helper) answer(request *helperproto.Message) (func(*helperproto.Message
 		if err := m.begin(request); err != nil {
 			return nil, err
 		}
-		elapsed, err := m.harness.MeasureRounds(bench.Rounds, frames, options...)
+		elapsed, err := m.harness.MeasureRounds(bench.Rounds, frames, options)
 		return helperproto.Bench.Result(helperproto.Scalar(elapsed)), err
 	case helperproto.OpBenchReserve:
 		return m.reserve(request)
@@ -370,7 +369,7 @@ func (m *helper) reserve(request *helperproto.Message) (func(*helperproto.Messag
 	if err := m.begin(request); err != nil {
 		return nil, err
 	}
-	slots, err := m.harness.NewBenchSlots(lengths, options...)
+	slots, err := m.harness.NewBenchSlots(lengths, options)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +385,7 @@ func (m *helper) reserve(request *helperproto.Message) (func(*helperproto.Messag
 	if err != nil {
 		return nil, errors.Join(err, m.frameFile.Truncate(0))
 	}
-	m.prepare = func() (*dataplaneut.PreparedBatch, error) {
+	m.prepare = func() (*PreparedBatch, error) {
 		return slots.Prepare(m.rooms.PacketSlots)
 	}
 	return helperproto.BenchReserve.Result(func(reply *helperproto.Message, plan *helperproto.FrameLocations) {
@@ -422,7 +421,7 @@ func (m *helper) packets(request *helperproto.Message, command helperproto.Packe
 	if err := m.begin(request); err != nil {
 		return nil, err
 	}
-	var result *dataplaneut.FrameResult
+	var result *FrameResult
 	var err error
 	switch request.Opcode() {
 	case helperproto.OpRound:
@@ -435,7 +434,7 @@ func (m *helper) packets(request *helperproto.Message, command helperproto.Packe
 				return nil, err
 			}
 		}
-		stage := dataplaneut.Stage{
+		stage := Stage{
 			Worker: input.Worker, DeviceID: input.Device,
 			Output: input.Egress, PacketFlags: input.PacketFlags,
 		}
@@ -489,16 +488,12 @@ func (m *helper) runRewritten() (time.Duration, error) {
 	return m.batch.RunRewritten()
 }
 
-func benchOptions(request *helperproto.Message, bench *helperproto.Benchmark) []dataplaneut.BenchOption {
-	devices := helperproto.Get(request, &bench.DeviceIDs)
-	options := []dataplaneut.BenchOption{dataplaneut.WithDeviceIDs(devices)}
-	if bench.ResetPayload {
-		options = append(options, dataplaneut.WithPayloadReset())
+func benchOptions(request *helperproto.Message, bench *helperproto.Benchmark) benchConfig {
+	return benchConfig{
+		DeviceIDs:     helperproto.Get(request, &bench.DeviceIDs),
+		ResetPayload:  bench.ResetPayload,
+		ResetGeometry: bench.ResetGeometry,
 	}
-	if bench.ResetGeometry {
-		options = append(options, dataplaneut.WithGeometryReset())
-	}
-	return options
 }
 
 func (m *helper) roundOutput(reply *helperproto.Message, result *helperproto.RoundOutput, output, drop [][]byte) {

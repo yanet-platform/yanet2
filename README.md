@@ -115,10 +115,6 @@ CGO_CPPFLAGS="$(cat build/yanet_cgo_cppflags)" go test -count=1 ./modules/route/
 The root `make test`, `make test-asan` and `make bench` targets prepare these
 dependencies and CGO flags automatically and reuse the Go build cache.
 
-If this checkout previously built the cgo counter tests, run
-`rm -f tests/counters/zz_yanet_cdeps.c` once from the repository root.
-Go cannot load the migrated test package with the old generated C file present.
-
 Custom Meson modules must append their existing protobuf targets to
 `go_proto_targets` when declaring them and register CGO native dependencies in
 `cgo_packages` during module configuration, before the root creates fingerprints.

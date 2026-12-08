@@ -13,9 +13,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/yanet-platform/yanet2/bindings/go/cerrors"
-	"github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/controlplane/cpobject"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -109,7 +108,7 @@ type retainedHandle struct {
 // A reader admitted before retirement keeps the allocation alive.
 func (m *retainedHandle) Free() error {
 	if m.readers.Load() != 0 {
-		return cerrors.ErrStillReferenced
+		return cpconfig.ErrStillReferenced
 	}
 	return m.handle.Free()
 }

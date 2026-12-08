@@ -1,4 +1,6 @@
-package dataplaneut
+//go:build cgo && linux && (amd64 || arm64)
+
+package main
 
 /*
 #include "lib/dataplane_ut/stages.h"
@@ -9,8 +11,6 @@ import (
 	"fmt"
 	"runtime"
 	"unsafe"
-
-	"github.com/yanet-platform/yanet2/common/go/dataplane"
 )
 
 // Stage selects one published device entry within an opened worker round.
@@ -31,7 +31,8 @@ func (m Stage) c() C.struct_dataplane_ut_stage {
 
 // StageResult owns copied packet bytes and observations taken before disposal.
 type StageResult struct {
-	RawResult
+	Output           [][]byte
+	Drop             [][]byte
 	OutstandingMbufs uint64
 	OutputFlags      []uint16
 }
@@ -127,17 +128,9 @@ func (m *Harness) RunStage(stage Stage, packets ...[]byte) (*StageResult, error)
 	if status != 0 {
 		return nil, fmt.Errorf("run stage: %d", status)
 	}
-	copyPayloads := func(list *C.struct_packet_list) [][]byte {
-		data := (*dataplane.PacketList)(unsafe.Pointer(list)).Data()
-		payloads := make([][]byte, len(data))
-		for idx := range data {
-			payloads[idx] = append([]byte(nil), data[idx].Payload...)
-		}
-		return payloads
-	}
 	output := &StageResult{
-		Output:           copyPayloads(&result.output),
-		Drop:             copyPayloads(&result.drop),
+		Output:           headBytes(&result.output),
+		Drop:             headBytes(&result.drop),
 		OutstandingMbufs: m.OutstandingMbufs(),
 	}
 	for packet := result.output.first; packet != nil; packet = packet.next {

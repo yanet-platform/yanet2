@@ -17,20 +17,7 @@ foreach name : ['mbuf', 'mempool', 'ring', 'eal', 'kvargs', 'telemetry', 'log']
 endforeach
 
 cgo_packages += {
-  'bindings/go/cerrors': {
-    'libraries': [lib_errors],
-  },
-  'bindings/go/filter': {},
-  'controlplane/ffi': {
-    'libraries': [lib_agent_cp, lib_agent_counters],
-  },
-}
-
-# Director preparation covers only its production package closure.
-cgo_controlplane_packages = cgo_packages.keys()
-
-cgo_packages += {
-  'bindings/go/dataplane_ut': {
+  'tests/native/cmd/dataplane-helper': {
     'libraries': [
       lib_blackhole_dp,
       lib_l3b_dp,
@@ -50,20 +37,7 @@ cgo_packages += {
       lib_dev_vxlan_dp,
       lib_dev_trafgen_dp,
       lib_dataplane_ut,
-      lib_agent_counters,
     ],
     'archives': [lib_rte_bpf] + dpdk_runtime_libraries,
-  },
-  'common/go/dataplane': {
-    'libraries': [lib_lib_utils],
-  },
-  'controlplane/ffi/ffitest': {
-    'libraries': [
-      lib_config_dp,
-      lib_packet_dp,
-      lib_agent_cp,
-      lib_statemap,
-      lib_l3state,
-    ],
   },
 }

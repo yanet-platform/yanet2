@@ -1,26 +1,26 @@
-package dataplaneut_test
+//go:build linux && (amd64 || arm64)
+
+package nativetest_test
 
 import (
 	"bytes"
 	"net"
 	"net/netip"
-	"syscall"
 	"testing"
-	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
-	"golang.org/x/sys/unix"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
@@ -56,105 +56,46 @@ const rewritingCounter = "matched"
 func newRewritingHarness(
 	t *testing.T,
 	rule forwardshm.ForwardRule,
-	before ...func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig,
-) *dataplaneut.Harness {
+	before ...func(harness *nativetest.Dataplane, agent *agent.Agent) cpconfig.ChainModuleConfig,
+) *nativetest.Dataplane {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       []string{"forward", "decap", "dscp"},
-		DevicesToLoad: []string{"plain"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(64 * datasize.MB),
+		DPMemory:    uint64(4 * datasize.MB),
+		Workers:     1,
+		Devices:     []string{"port0"},
+		Modules:     []string{"forward", "decap", "dscp"},
+		DeviceTypes: []string{"plain"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-
-	agent, err := harness.SharedMemory().AgentAttach(
-		"rewriting", 0, 16*datasize.MB,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, agent.CleanUp()) })
-
-	backend := forward.NewBackend(harness.NativeAgent(t, agent), cpconfig.WithDelivery(harness.NativeDelivery(t)))
+	owner := harness.AttachAgent(t, "rewriting", uint64(16*datasize.MB))
+	backend := forward.NewBackend(owner, cpconfig.WithDelivery(harness.Deliver))
 	handle, err := backend.Update(
 		"bench",
 		forward.RuleSet{Compiled: []forwardshm.ForwardRule{rule}},
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = handle.Free() })
+	harness.RetainConfig(handle.Free)
 
-	modules := make([]ffi.ChainModuleConfig, 0, len(before)+1)
+	modules := make([]cpconfig.ChainModuleConfig, 0, len(before)+1)
 	for _, configure := range before {
-		modules = append(modules, configure(harness, agent))
+		modules = append(modules, configure(harness, owner))
 	}
-	modules = append(modules, ffi.ChainModuleConfig{Type: "forward", Name: "bench"})
+	modules = append(modules, cpconfig.ChainModuleConfig{Type: "forward", Name: "bench"})
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: "bench",
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain:  ffi.ChainConfig{Name: "bench_chain", Modules: modules},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "bench",
-		Functions: []string{"bench"},
-	}))
-	harness.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
-		Name:  "port0",
-		Input: []cpconfig.DevicePipelineConfig{{Name: "bench", Weight: 1}},
-	})
+	harness.WireChain(t, "bench", "bench", modules)
+	harness.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "bench", Weight: 1}}})
 	return harness
-}
-
-// Test_PreparedBatch_ReturnsSlots verifies that a failed or released batch
-// leaves the entire region writable, including native sanitizer guards.
-func Test_PreparedBatch_ReturnsSlots(t *testing.T) {
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{CPMemory: 32 << 20, DPMemory: 4 << 20, WorkerCount: 1})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
-	seed := rewritingPackets(t)[0].Data()
-	length := uint16(len(seed))
-	slots, err := harness.NewBenchSlots([]uint16{length, length}, dataplaneut.WithPayloadReset())
-	require.NoError(t, err)
-	offsets, size := slots.Locations()
-	region, err := unix.Mmap(-1, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, unix.Munmap(region)) })
-	for _, invalid := range []bool{true, false} {
-		for _, offset := range offsets {
-			copy(region[offset:], seed)
-		}
-		if invalid {
-			region[offsets[1]+14] = 0x44
-		}
-		batch, err := slots.Prepare(region)
-		if invalid {
-			require.ErrorIs(t, err, syscall.EINVAL)
-			require.Nil(t, batch)
-		} else {
-			require.NoError(t, err)
-			batch.Free()
-			batch.Free()
-			_, err = batch.RunRewritten()
-			require.ErrorIs(t, err, syscall.EINVAL)
-		}
-		for idx := range region {
-			region[idx] = byte(idx)
-		}
-	}
 }
 
 // matchedPackets returns how many packets the rule of newRewritingHarness
 // has matched on worker 0.
-func matchedPackets(tb testing.TB, harness *dataplaneut.Harness) uint64 {
+func matchedPackets(tb testing.TB, harness *nativetest.Dataplane) uint64 {
 	tb.Helper()
 
 	counters := harness.ModuleCounters(
 		tb,
-		dataplaneut.CounterPath{
+		zone.ModulePosition{
 			Device:     "port0",
 			Pipeline:   "bench",
 			Function:   "bench",
@@ -203,6 +144,7 @@ func rewritingPackets(t *testing.T) []gopacket.Packet {
 // runs once before each round, with an index equal to the rounds run before
 // it.
 func Test_BenchRewriting_RewritesBeforeEachRound(t *testing.T) {
+	threeRounds(t)
 	harness := newRewritingHarness(t, forwardshm.ForwardRule{
 		Target:  "port0",
 		Mode:    forwardshm.ModeNone,
@@ -226,7 +168,7 @@ func Test_BenchRewriting_RewritesBeforeEachRound(t *testing.T) {
 				got.misplaced++
 			}
 			calls++
-		})
+		}, nativetest.BenchConfig{})
 		got.rounds += b.N
 		got.calls += calls
 	})
@@ -237,6 +179,7 @@ func Test_BenchRewriting_RewritesBeforeEachRound(t *testing.T) {
 // Test_BenchRewriting_ModuleReadsRewrittenFrames verifies that the module
 // reads every round's frames as the callback rewrote them.
 func Test_BenchRewriting_ModuleReadsRewrittenFrames(t *testing.T) {
+	threeRounds(t)
 	harness := newRewritingHarness(t, forwardshm.ForwardRule{
 		Target:  "port0",
 		Mode:    forwardshm.ModeNone,
@@ -257,7 +200,7 @@ func Test_BenchRewriting_ModuleReadsRewrittenFrames(t *testing.T) {
 				copy(frame[ipv4SourceOffset:], rewritingDestination)
 				copy(frame[ipv4DestinationOffset:], rewritingSource)
 			}
-		})
+		}, nativetest.BenchConfig{})
 		rounds += b.N
 	})
 	require.NotZero(t, result.N, "the benchmark failed")
@@ -267,42 +210,38 @@ func Test_BenchRewriting_ModuleReadsRewrittenFrames(t *testing.T) {
 // stripTunnel returns the configuration of a decap module that strips the
 // outer header of the packets sent to the tunnel endpoint, for
 // newRewritingHarness to run before its rule.
-func stripTunnel(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
+func stripTunnel(t *testing.T) func(harness *nativetest.Dataplane, agent *agent.Agent) cpconfig.ChainModuleConfig {
 	t.Helper()
 
-	return func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
+	return func(harness *nativetest.Dataplane, agent *agent.Agent) cpconfig.ChainModuleConfig {
 		decap, err := decapshm.NewConfig(
-			harness.NativeAgent(t, agent),
+			agent,
 			"strip",
 			[]netip.Prefix{netip.PrefixFrom(tunnelEndpoint, 32)},
 		)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = decapshm.FreeConfig(decap) })
-		require.NoError(t, agent.UpdateModules(
-			[]ffi.ModuleConfig{ffi.NewModuleConfig(unsafe.Pointer(decap))},
-		))
-		return ffi.ChainModuleConfig{Type: "decap", Name: "strip"}
+		harness.RetainConfig(func() error { return decapshm.FreeConfig(decap) })
+		require.NoError(t, cpconfig.UpdateModules(agent.Instance, []*layout.CpModule{decap}, cpconfig.WithDelivery(harness.Deliver)))
+		return cpconfig.ChainModuleConfig{Type: "decap", Name: "strip"}
 	}
 }
 
 // markDSCP returns the configuration of a dscp module that marks every
 // IPv4 packet, for newRewritingHarness to run before its rule.
-func markDSCP(t *testing.T) func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
+func markDSCP(t *testing.T) func(harness *nativetest.Dataplane, agent *agent.Agent) cpconfig.ChainModuleConfig {
 	t.Helper()
 
-	return func(harness *dataplaneut.Harness, agent *ffi.Agent) ffi.ChainModuleConfig {
-		mark, err := dscpshm.NewConfig(harness.NativeAgent(t, agent), "mark", dscpshm.Config{
+	return func(harness *nativetest.Dataplane, agent *agent.Agent) cpconfig.ChainModuleConfig {
+		mark, err := dscpshm.NewConfig(agent, "mark", dscpshm.Config{
 			DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
 			// The highest marking flag marks every packet.
 			Flag: uint8(layout.DscpMarkAlways),
 			Mark: 42,
 		})
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = dscpshm.FreeConfig(mark) })
-		require.NoError(t, agent.UpdateModules(
-			[]ffi.ModuleConfig{ffi.NewModuleConfig(unsafe.Pointer(mark))},
-		))
-		return ffi.ChainModuleConfig{Type: "dscp", Name: "mark"}
+		harness.RetainConfig(func() error { return dscpshm.FreeConfig(mark) })
+		require.NoError(t, cpconfig.UpdateModules(agent.Instance, []*layout.CpModule{mark}, cpconfig.WithDelivery(harness.Deliver)))
+		return cpconfig.ChainModuleConfig{Type: "dscp", Name: "mark"}
 	}
 }
 
@@ -363,6 +302,7 @@ func tunnelPackets(t *testing.T) []gopacket.Packet {
 // the payload and geometry resets a module that strips a header gets the
 // packets whole in every round.
 func Test_Bench_GeometryReset_ModuleStripsHeaderEveryRound(t *testing.T) {
+	threeRounds(t)
 	harness := newRewritingHarness(t, innerPacketRule(), stripTunnel(t))
 	packets := tunnelPackets(t)
 
@@ -373,7 +313,7 @@ func Test_Bench_GeometryReset_ModuleStripsHeaderEveryRound(t *testing.T) {
 	result := testing.Benchmark(func(b *testing.B) {
 		harness.Bench(
 			b, packets,
-			dataplaneut.WithPayloadReset(), dataplaneut.WithGeometryReset(),
+			nativetest.BenchConfig{ResetPayload: true, ResetGeometry: true},
 		)
 		rounds += b.N
 	})
@@ -386,6 +326,7 @@ func Test_Bench_GeometryReset_ModuleStripsHeaderEveryRound(t *testing.T) {
 // packets were given in every round, although the module strips a header
 // of each.
 func Test_BenchRewriting_GeometryReset_ReturnsFramesWhole(t *testing.T) {
+	threeRounds(t)
 	harness := newRewritingHarness(t, innerPacketRule(), stripTunnel(t))
 	packets := tunnelPackets(t)
 	whole := xpacket.PacketsGoPayload(packets...)
@@ -401,7 +342,7 @@ func Test_BenchRewriting_GeometryReset_ReturnsFramesWhole(t *testing.T) {
 					}
 				}
 			},
-			dataplaneut.WithPayloadReset(), dataplaneut.WithGeometryReset(),
+			nativetest.BenchConfig{ResetPayload: true, ResetGeometry: true},
 		)
 		rounds += b.N
 	})
@@ -418,6 +359,7 @@ func Test_BenchRewriting_GeometryReset_ReturnsFramesWhole(t *testing.T) {
 // the frames whole, each round loops the packets as often as a first lone
 // round, and the rounds keep no buffer.
 func Test_BenchRewriting_PayloadReset_RestoresLoopedPackets(t *testing.T) {
+	threeRounds(t)
 	harness := newRewritingHarness(t, forwardshm.ForwardRule{
 		Target:  "port0",
 		Mode:    forwardshm.ModeIn,
@@ -438,7 +380,8 @@ func Test_BenchRewriting_PayloadReset_RestoresLoopedPackets(t *testing.T) {
 	}
 	perRound := matchedPackets(t, harness)
 	require.Greater(t, perRound, uint64(len(packets)), "the rule redirects every packet more than once")
-	outstanding := harness.OutstandingMbufs()
+	outstanding, err := harness.PoolCount()
+	require.NoError(t, err)
 
 	rounds, changed := 0, 0
 	benchmark := testing.Benchmark(func(b *testing.B) {
@@ -451,12 +394,14 @@ func Test_BenchRewriting_PayloadReset_RestoresLoopedPackets(t *testing.T) {
 					}
 				}
 			},
-			dataplaneut.WithPayloadReset(),
+			nativetest.BenchConfig{ResetPayload: true},
 		)
 		rounds += b.N
 	})
 	require.NotZero(t, benchmark.N, "the benchmark failed")
 	require.Zero(t, changed)
 	require.Equal(t, perRound*uint64(rounds+1), matchedPackets(t, harness))
-	require.Equal(t, outstanding, harness.OutstandingMbufs())
+	after, err := harness.PoolCount()
+	require.NoError(t, err)
+	require.Equal(t, outstanding, after)
 }

@@ -20,13 +20,13 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
@@ -35,11 +35,7 @@ import (
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
-const (
-	l3bCPSize  = 64 * datasize.MB
-	l3bDPSize  = 4 * datasize.MB
-	l3bMemSize = 16 * datasize.MB
-)
+const l3bMemSize = 16 * datasize.MB
 
 // setupL3bHarness builds the harness with the l3b and forward modules loaded,
 // attaches a control-plane agent, and publishes an empty l3b module config.
@@ -52,21 +48,15 @@ func setupL3bHarness(
 	t *testing.T,
 	deviceName string,
 	configName string,
-) (*dataplaneut.Harness, *testAgent) {
+) (*nativetest.Dataplane, *testAgent) {
 	t.Helper()
 
-	cfg := dataplaneut.Config{
-		CPMemory:      uint64(l3bCPSize),
-		DPMemory:      uint64(l3bDPSize),
-		WorkerCount:   1,
-		Devices:       []string{deviceName},
-		Modules:       []string{"l3b", "forward"},
-		DevicesToLoad: []string{"plain"},
-		ObjectsToLoad: []string{"l3b_virtual_service", "l3b_session_table"},
-	}
-	h, err := dataplaneut.NewHarness(cfg)
-	require.NoError(t, err)
-	t.Cleanup(h.Free)
+	h := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{deviceName},
+		Modules:     []string{"l3b", "forward"},
+		DeviceTypes: []string{"plain"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
+	})
 
 	agent := attachTestAgent(t, h, "l3b-test", l3bMemSize)
 
@@ -111,7 +101,7 @@ func newForwardBackend(agent *testAgent) forward.Backend {
 // device output; packets dropped by l3b never reach it.
 func wirePipeline(
 	t *testing.T,
-	h *dataplaneut.Harness,
+	h *nativetest.Dataplane,
 	agent *testAgent,
 	deviceName, configName string,
 ) {
@@ -123,30 +113,9 @@ func wirePipeline(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sinkHandle.Free() })
 
-	require.NoError(t, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: configName,
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name: configName + "_chain",
-				Modules: []ffi.ChainModuleConfig{
-					{Type: "l3b", Name: configName},
-					{Type: "forward", Name: sinkName},
-				},
-			},
-		}},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      configName,
-		Functions: []string{configName},
-	}))
-	require.NoError(t, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name: "dummy",
-	}))
-	h.UpdatePlainDevices(t, agent.Agent, cpconfig.DeviceConfig{
-		Name:   deviceName,
-		Input:  []cpconfig.DevicePipelineConfig{{Name: configName, Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	h.WireInput(t, agent.Native, deviceName, configName, []cpconfig.ChainModuleConfig{
+		{Type: "l3b", Name: configName},
+		{Type: "forward", Name: sinkName},
 	})
 }
 
@@ -411,7 +380,7 @@ func TestL3b_EncapsulatesTcpIntoIpip(t *testing.T) {
 
 // l3bTestCounterPath is the module-counter location of the "test" l3b
 // configuration wired by wirePipeline.
-var l3bTestCounterPath = dataplaneut.CounterPath{
+var l3bTestCounterPath = zone.ModulePosition{
 	Device:     "port0",
 	Pipeline:   "test",
 	Function:   "test",
@@ -509,7 +478,7 @@ func TestL3b_DropsRealFragments(t *testing.T) {
 
 	var wantPackets, wantBytes uint64
 	for _, tc := range cases {
-		result, err := h.HandleSegmentedPackets([][]byte{tc.frame})
+		result, err := h.SegmentedRound(0, 0, [][]byte{tc.frame})
 		require.NoError(t, err)
 		require.Empty(t, result.Output, "%s must not be forwarded", tc.name)
 		require.Len(t, result.Drop, 1, "%s must be dropped", tc.name)
@@ -519,9 +488,7 @@ func TestL3b_DropsRealFragments(t *testing.T) {
 		wantBytes += uint64(len(tc.frame))
 	}
 
-	dataplaneut.RequireModuleCounter(
-		t, h, l3bTestCounterPath, "drop", wantPackets, wantBytes,
-	)
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", wantPackets, wantBytes)
 }
 
 // TestL3b_DropsSegmentedFragment verifies that a non-initial fragment whose
@@ -540,14 +507,14 @@ func TestL3b_DropsSegmentedFragment(t *testing.T) {
 	frame := ipv6TestFrame(6, false, 1, make([]byte, 8))
 	require.Equal(t, 70, len(frame), "fixture frame length")
 
-	result, err := h.HandleSegmentedPackets(
+	result, err := h.SegmentedRound(0, 0,
 		[][]byte{frame[:64], frame[64:]},
 	)
 	require.NoError(t, err)
 	require.Empty(t, result.Output, "the segmented fragment must not be forwarded")
 	require.Len(t, result.Drop, 1, "the segmented fragment must be dropped")
 
-	dataplaneut.RequireModuleCounter(t, h, l3bTestCounterPath, "drop", 1, 64)
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, 64)
 }
 
 // TestL3b_ForwardsUnfragmentedControls verifies that unfragmented traffic
@@ -618,14 +585,14 @@ func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	require.Len(t, result.Drop, 1, "an unmatched TCP destination must be dropped as before")
 
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
-	result2, err := h.HandleSegmentedPackets([][]byte{atomicEcho})
+	result2, err := h.SegmentedRound(0, 0, [][]byte{atomicEcho})
 	require.NoError(t, err)
 	require.Empty(t, result2.Drop, "an atomic IPv6 echo request must not be dropped")
 	require.Len(t, result2.Output, 1, "an atomic IPv6 echo request must be forwarded")
 	require.True(t, bytes.Equal(result2.Output[0], atomicEcho),
 		"an atomic IPv6 echo request must be forwarded byte-identical")
 
-	dataplaneut.RequireModuleCounter(t, h, l3bTestCounterPath, "drop", 1, uint64(len(result.Drop[0].RawData)))
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, uint64(len(result.Drop[0].RawData)))
 }
 
 // TestL3b_DropsFragmentInMixedBatch verifies that a fragment is counted and
@@ -644,7 +611,7 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 	dfTcp := ipv4TestFrame(true, false, 0, bytes.Repeat([]byte{0x51}, 20))
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
 
-	result, err := h.HandleSegmentedPackets(
+	result, err := h.SegmentedRound(0, 0,
 		[][]byte{fragment}, [][]byte{dfTcp}, [][]byte{atomicEcho},
 	)
 	require.NoError(t, err)
@@ -653,7 +620,7 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 		"the dropped packet must be the fragment, byte-identical")
 	require.Len(t, result.Output, 2, "unfragmented packets must keep their dispositions")
 
-	dataplaneut.RequireModuleCounter(t, h, l3bTestCounterPath, "drop", 1, uint64(len(fragment)))
+	h.RequireModuleCounter(t, l3bTestCounterPath, "drop", 1, uint64(len(fragment)))
 }
 
 // TestL3b_SessionSticksFlowToReal verifies the session table semantics: a
@@ -1165,7 +1132,7 @@ func TestL3b_ServiceAndRealCounters(t *testing.T) {
 		_ = result
 	}
 	counter := func(name string) (uint64, uint64) {
-		packets, bytes, err := readServiceCounter(h.NativeInstance(t), "svc", name)
+		packets, bytes, err := readServiceCounter(h.Instance(), "svc", name)
 		require.NoError(t, err)
 		return packets, bytes
 	}
@@ -1396,7 +1363,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						}
 					}
 					initialTime := time.Unix(1700000000, 0)
-					harness.SetCurrentTime(initialTime)
+					require.NoError(t, harness.SetTime(initialTime))
 					serviceConfig := objectshm.VirtualServiceConfig{
 						RealServers: reals, RingCapacity: 1000,
 						SourceFilterRules: []objectshm.SourceFilterRule{{
@@ -1485,7 +1452,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 							})
 						}
 					}
-					seedSessions, seedCursors := readEchoSessions(t, agent, seedService, harness.CurrentTime())
+					seedSessions, seedCursors := readEchoSessions(t, agent, seedService, initialTime)
 					if tc.sessionFill == "empty" {
 						require.Len(t, seedSessions, 0)
 						require.Equal(t, []uint64{0}, seedCursors)
@@ -1522,7 +1489,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 					require.NoError(t, service.UpdateRing(ring))
 					require.NoError(t, service.Publish())
 					require.NoError(t, seedService.Free())
-					replacementSessions, replacementCursors := readEchoSessions(t, agent, service, harness.CurrentTime())
+					replacementSessions, replacementCursors := readEchoSessions(t, agent, service, initialTime)
 					require.Equal(t, seedSessions, replacementSessions)
 					require.Equal(t, seedCursors, replacementCursors)
 					info, err := service.Inspect()
@@ -1610,11 +1577,11 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						}
 						pairs = append([]echoPCAPPair{{name: "generated", request: request, reply: reply}}, pairs...)
 					}
-					for _, pair := range pairs {
+					for idx, pair := range pairs {
 						t.Run(pair.name, func(t *testing.T) {
 							request, reply := pair.request, pair.reply
 							original := bytes.Clone(request.Data())
-							instance := harness.NativeInstance(t)
+							instance := harness.Instance()
 							counterNames := []string{"incoming", "icmp_replied", "filter_rejected", "ring_empty", "real_disabled"}
 							for idx := range reals {
 								counterNames = append(counterNames, fmt.Sprintf("real/%d", idx))
@@ -1625,8 +1592,9 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 								require.NoError(t, err)
 								baseline[name] = [2]uint64{packets, bytes}
 							}
-							harness.AdvanceTime(time.Second)
-							beforeSessions, beforeCursors := readEchoSessions(t, agent, service, harness.CurrentTime())
+							now := initialTime.Add(time.Duration(idx+1) * time.Second)
+							require.NoError(t, harness.SetTime(now))
+							beforeSessions, beforeCursors := readEchoSessions(t, agent, service, now)
 							require.Equal(t, seedSessions, beforeSessions)
 							require.Equal(t, seedCursors, beforeCursors)
 							if tc.sessionFill == "empty" {
@@ -1634,10 +1602,10 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 								require.Equal(t, []uint64{0}, beforeCursors)
 							}
 							for _, session := range beforeSessions {
-								require.Greater(t, session.ExpiresAt, uint64(harness.CurrentTime().UnixNano()))
+								require.Greater(t, session.ExpiresAt, uint64(now.UnixNano()))
 							}
 							// Raw output preserves short captures without parser-added padding.
-							result, err := harness.HandleSegmentedPackets([][]byte{original})
+							result, err := harness.SegmentedRound(0, 0, [][]byte{original})
 							require.NoError(t, err)
 							if tc.wantDrop {
 								require.Empty(t, result.Output)
@@ -1652,7 +1620,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 								}
 								require.Equal(t, expected, result.Output[0])
 							}
-							afterSessions, afterCursors := readEchoSessions(t, agent, service, harness.CurrentTime())
+							afterSessions, afterCursors := readEchoSessions(t, agent, service, now)
 							require.Equal(t, beforeSessions, afterSessions)
 							require.Equal(t, beforeCursors, afterCursors)
 							if tc.sessionFill == "empty" {
@@ -1701,7 +1669,8 @@ func echoChecksum(data []byte) uint16 {
 func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
-	harness.SetCurrentTime(time.Unix(1700000000, 0))
+	now := time.Unix(1700000000, 0)
+	require.NoError(t, harness.SetTime(now))
 	service, _ := newVirtualService(t, agent, "svc", objectshm.VirtualServiceConfig{
 		RealServers: []objectshm.RealServer{{
 			Type: objectshm.IPv4, DestinationAddress: netip.MustParseAddr("172.16.0.10"),
@@ -1729,7 +1698,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 		VirtualService: "svc",
 	}}))
 	require.NoError(t, agent.UpdateModules([]*layout.CpModule{module.Module()}))
-	instance := harness.NativeInstance(t)
+	instance := harness.Instance()
 	for _, family := range []string{"IPv4", "IPv6"} {
 		for _, code := range []byte{0, 1, 255} {
 			for _, extended := range []bool{false, true} {
@@ -1789,7 +1758,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 								}
 								repliedBefore, _, err := readServiceCounter(instance, "svc", "icmp_replied")
 								require.NoError(t, err)
-								result, err := harness.HandleSegmentedPackets(segments)
+								result, err := harness.SegmentedRound(0, 0, segments)
 								require.NoError(t, err)
 								repliedAfter, _, err := readServiceCounter(instance, "svc", "icmp_replied")
 								require.NoError(t, err)
@@ -1824,7 +1793,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 									copy(expected[offset+2:offset+4], reply[offset+2:offset+4])
 									require.Equal(t, expected, reply)
 								}
-								sessions, cursors := readEchoSessions(t, agent, service, harness.CurrentTime())
+								sessions, cursors := readEchoSessions(t, agent, service, now)
 								require.Empty(t, sessions)
 								require.Equal(t, []uint64{0}, cursors)
 								for _, counter := range []string{"real/0", "ring_empty", "real_disabled"} {
@@ -2113,15 +2082,10 @@ func TestL3b_MarksOuterDscp(t *testing.T) {
 func newCapacityAgent(t *testing.T) *testAgent {
 	t.Helper()
 
-	harness, err := dataplaneut.NewHarness(dataplaneut.Config{
-		CPMemory:      uint64(64 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Modules:       []string{"l3b"},
-		ObjectsToLoad: []string{"l3b_virtual_service", "l3b_session_table"},
+	harness := nativetest.NewDataplane(t, nativetest.Config{
+		Modules:     []string{"l3b"},
+		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
 	})
-	require.NoError(t, err)
-	t.Cleanup(harness.Free)
 
 	return attachTestAgent(t, harness, "l3b-capacity-test", 16*datasize.MB)
 }
@@ -2275,9 +2239,9 @@ func publishClassifyModule(
 }
 
 // counterOf reads a published service's packet and byte counter pair.
-func counterOf(t *testing.T, harness *dataplaneut.Harness, service, name string) (uint64, uint64) {
+func counterOf(t *testing.T, harness *nativetest.Dataplane, service, name string) (uint64, uint64) {
 	t.Helper()
-	packets, byteCount, err := readServiceCounter(harness.NativeInstance(t), service, name)
+	packets, byteCount, err := readServiceCounter(harness.Instance(), service, name)
 	require.NoError(t, err)
 	return packets, byteCount
 }
@@ -2312,7 +2276,7 @@ func Test_L3b_ClassifyOmittedSourcePortRanges(t *testing.T) {
 					allowed := classifyFrame(tc.allowed, tc.destination, 12345, port, protocol, 2, nil)
 					foreign := classifyFrame(tc.foreign, tc.destination, 12345, port, protocol, 2, nil)
 					before, _ := counterOf(t, harness, "svc", "filter_rejected")
-					result, err := harness.HandleSegmentedPackets([][]byte{allowed}, [][]byte{foreign})
+					result, err := harness.SegmentedRound(0, 0, [][]byte{allowed}, [][]byte{foreign})
 					require.NoError(t, err)
 					require.Len(t, result.Output, 1)
 					require.Equal(t, [][]byte{foreign}, result.Drop)
@@ -2354,7 +2318,7 @@ func Test_L3b_ClassifyRestrictedSourcePortRanges(t *testing.T) {
 				}})
 				allowed := classifyFrame(tc.source, tc.destination, 12345, 80, protocol, 2, nil)
 				foreign := classifyFrame(tc.source, tc.destination, 80, 12345, protocol, 2, nil)
-				result, err := harness.HandleSegmentedPackets([][]byte{allowed}, [][]byte{foreign})
+				result, err := harness.SegmentedRound(0, 0, [][]byte{allowed}, [][]byte{foreign})
 				require.NoError(t, err)
 				require.Len(t, result.Output, 1)
 				require.Equal(t, [][]byte{foreign}, result.Drop)
@@ -2396,7 +2360,7 @@ func Test_L3b_DirectPathPortRanges(t *testing.T) {
 				for _, protocol := range []byte{6, 17} {
 					for _, port := range []uint16{0, 50, 60, 99, 100, 150, 200, 201, 65535} {
 						frame := classifyFrame(family.source, family.destination, 12345, port, protocol, 2, nil)
-						result, err := harness.HandleSegmentedPackets([][]byte{frame})
+						result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 						require.NoError(t, err)
 						if tc.admitted && port >= 100 && port <= 200 {
 							require.Len(t, result.Output, 1)
@@ -2458,7 +2422,7 @@ func Test_L3b_ClassifyEmptyPredicates(t *testing.T) {
 			} {
 				for _, protocol := range []byte{6, 17} {
 					frame := classifyFrame(family.source, family.destination, 12345, 80, protocol, 2, nil)
-					result, err := harness.HandleSegmentedPackets([][]byte{frame})
+					result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 					require.NoError(t, err)
 					require.Empty(t, result.Output)
 					require.Equal(t, [][]byte{frame}, result.Drop)
@@ -2506,7 +2470,7 @@ func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 			[][]byte{classifyFrame("2001:db8:1::1", destination6, uint16(10000+idx), 80, 6, 2, nil)},
 		)
 	}
-	result, err := harness.HandleSegmentedPackets(packets...)
+	result, err := harness.SegmentedRound(0, 0, packets...)
 	require.NoError(t, err)
 	require.Empty(t, result.Drop)
 	require.Len(t, result.Output, 514)
@@ -2549,7 +2513,7 @@ func Test_L3b_TCPFlagsSubtypeMatching(t *testing.T) {
 		} {
 			t.Run(family.source+"/"+tc.name, func(t *testing.T) {
 				frame := classifyFrame(family.source, family.destination, 12345+uint16(tc.flags), 80, 6, tc.flags, nil)
-				result, err := harness.HandleSegmentedPackets([][]byte{frame})
+				result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 				require.NoError(t, err)
 				if tc.real == "" {
 					require.Empty(t, result.Output)
@@ -2606,7 +2570,7 @@ func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := classifyFrame(tc.source, tc.destination, 12345, 80, tc.protocol, tc.subtype, nil)
-			result, err := harness.HandleSegmentedPackets([][]byte{frame[:tc.splitOffset], frame[tc.splitOffset:]}, [][]byte{frame})
+			result, err := harness.SegmentedRound(0, 0, [][]byte{frame[:tc.splitOffset], frame[tc.splitOffset:]}, [][]byte{frame})
 			require.NoError(t, err)
 			require.Equal(t, [][]byte{frame[:tc.splitOffset]}, result.Drop)
 			require.Len(t, result.Output, 1)
@@ -2632,7 +2596,7 @@ func Test_L3b_SegmentedHeadersFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte{0xab, 0xcd, 1, 2}
 			frame := classifyFrame(tc.source, tc.destination, 0, 0, tc.protocol, tc.subtype, payload)
-			result, err := harness.HandleSegmentedPackets([][]byte{frame[:tc.headerLength], frame[tc.headerLength:]})
+			result, err := harness.SegmentedRound(0, 0, [][]byte{frame[:tc.headerLength], frame[tc.headerLength:]})
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, 1)
@@ -2704,7 +2668,7 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 				[][]byte{frame},
 				[][]byte{control},
 			)
-			result, err := harness.HandleSegmentedPackets(packets...)
+			result, err := harness.SegmentedRound(0, 0, packets...)
 			require.NoError(t, err)
 			require.Equal(t, [][]byte{frame[:transportOffset]}, result.Drop)
 			require.Len(t, result.Output, 5)
@@ -2777,7 +2741,7 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			}
 			incomingBefore, incomingBytesBefore := counterOf(t, harness, "svc", "incoming")
 			rejectedBefore, rejectedBytesBefore := counterOf(t, harness, "svc", "filter_rejected")
-			result, err := harness.HandleSegmentedPackets(input...)
+			result, err := harness.SegmentedRound(0, 0, input...)
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, len(input))
@@ -2814,7 +2778,7 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			}
 			incomingBefore, incomingBytesBefore := counterOf(t, harness, "svc", "incoming")
 			repliedBefore, repliedBytesBefore := counterOf(t, harness, "svc", "icmp_replied")
-			result, err := harness.HandleSegmentedPackets([][]byte{frame})
+			result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 			require.NoError(t, err)
 			require.Empty(t, result.Drop)
 			require.Len(t, result.Output, 1)
@@ -2866,7 +2830,7 @@ func Test_L3b_ClassifyMatchesByDestination(t *testing.T) {
 	} {
 		inbound := classifyFrame(tc.source, tc.destination, 12345, 80, 6, 2, nil)
 		outbound := classifyFrame(tc.destination, tc.source, 12345, 80, 6, 2, nil)
-		result, err := harness.HandleSegmentedPackets([][]byte{inbound}, [][]byte{outbound})
+		result, err := harness.SegmentedRound(0, 0, [][]byte{inbound}, [][]byte{outbound})
 		require.NoError(t, err)
 		require.Len(t, result.Output, 1)
 		require.Equal(t, [][]byte{outbound}, result.Drop)
@@ -2880,7 +2844,7 @@ func Test_L3b_RulelessConfigDropsTcp(t *testing.T) {
 	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyModule(t, agent, "test", nil)
 	frame := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, 6, 2, nil)
-	result, err := harness.HandleSegmentedPackets([][]byte{frame})
+	result, err := harness.SegmentedRound(0, 0, [][]byte{frame})
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Equal(t, [][]byte{frame}, result.Drop)

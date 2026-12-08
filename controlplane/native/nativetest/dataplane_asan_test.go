@@ -86,18 +86,44 @@ func Test_Dataplane_BenchRewriting_GuardsOddSeed(t *testing.T) {
 }
 
 // Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation verifies that
-// an empty tailroom list removes even the alignment padding after the head.
+// explicit and omitted zero tailroom leave no slack for any frame length.
 func Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation(t *testing.T) {
 	dataplane, _ := newDataplane(t)
-	frame := udpFrame(t)
-	segments := [][]byte{frame[:42], frame[42:]}
-	plain, err := dataplane.SegmentedRound(0, 0, segments)
+	udp := udpFrame(t)
+	head := udp[:42]
+	frames := [][]byte{head}
+	packets := [][][]byte{{head, udp[len(head):]}}
+	for length := 60; length <= 64; length++ {
+		frame := make([]byte, length)
+		frame[length-1] = byte(length)
+		frames = append(frames, frame)
+		packets = append(packets, [][]byte{frame})
+	}
+	plain, err := dataplane.SegmentedRound(0, 0, packets...)
 	require.NoError(t, err)
-	require.Len(t, plain.InputSlack, 1)
+	require.Len(t, plain.InputSlack, len(frames))
 	require.Positive(t, plain.InputSlack[0])
-	exact, err := dataplane.SegmentedRoundWithTailroom(0, 0, nil, segments)
-	require.NoError(t, err)
-	require.Equal(t, []uint16{0}, exact.InputSlack)
+	require.Positive(t, plain.InputSlack[1])
+	require.Zero(t, plain.InputSlack[len(frames)-1])
+	for _, tc := range []struct {
+		name     string
+		tailroom []uint16
+	}{
+		{"all entries omitted", nil},
+		{"explicit zero followed by omitted entries", []uint16{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exact, err := dataplane.SegmentedRoundWithTailroom(0, 0, tc.tailroom, packets...)
+			require.NoError(t, err)
+			require.Equal(t, frames, exact.Drop)
+			require.Len(t, exact.InputSlack, len(frames))
+			require.Len(t, exact.DropDescriptors, len(frames))
+			for idx := range frames {
+				require.Zero(t, exact.InputSlack[idx], "frame length %d", len(frames[idx]))
+				require.Zero(t, exact.DropDescriptors[idx].Tailroom, "frame length %d", len(frames[idx]))
+			}
+		})
+	}
 }
 
 // Test_Dataplane_Round_SanitizerReportFailsTest verifies that a sanitizer
