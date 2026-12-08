@@ -115,17 +115,6 @@ CGO_CPPFLAGS="$(cat build/yanet_cgo_cppflags)" go test -count=1 ./modules/route/
 The root `make test`, `make test-asan` and `make bench` targets prepare these
 dependencies and CGO flags automatically and reuse the Go build cache.
 
-When upgrading a checkout that built the retired Go bindings, remove their
-old generated files once. Otherwise Go may still discover the removed packages
-or reject a test package containing only a generated C file:
-
-```bash
-rm -f tests/counters/zz_yanet_cdeps.c
-for dir in bindings/go/{cerrors,dataplane_ut,filter} common/go/dataplane controlplane/ffi{,/ffitest}; do
-    rm -f "$dir/zz_yanet_cgo.go" "$dir/zz_yanet_cdeps.c"
-done
-```
-
 Custom Meson modules must append their existing protobuf targets to
 `go_proto_targets` when declaring them and register CGO native dependencies in
 `cgo_packages` during module configuration, before the root creates fingerprints.
