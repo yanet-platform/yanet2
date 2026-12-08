@@ -37,6 +37,11 @@ dataplane_ut_tx_stage_offer(
 void
 dataplane_ut_tx_stage_flush(struct dataplane_ut_tx_stage *fixture);
 
+// How many mbufs wait in the pipe batches, as the staging path counts them:
+// a flush walks the pipes only while this is non-zero.
+uint64_t
+dataplane_ut_tx_stage_staged(struct dataplane_ut_tx_stage *fixture);
+
 // How many packets a given pipe is currently holding.
 //
 // The coordinates must be within the table the fixture was built with.

@@ -246,7 +246,7 @@ worker_collect_from_port(struct dataplane_worker *worker) {
 	for (uint32_t conn_idx = 0; conn_idx < worker->dataplane->device_count;
 	     ++conn_idx) {
 		struct worker_tx_connection *tx_conn =
-			worker->write_ctx.tx_connections + conn_idx;
+			worker->write_ctx.tx_table.connections + conn_idx;
 		for (uint32_t pipe_idx = 0; pipe_idx < tx_conn->count;
 		     ++pipe_idx) {
 			worker_tx_pipe_reclaim(tx_conn->pipes + pipe_idx);
@@ -358,10 +358,7 @@ worker_write(
 					}
 
 					worker_tx_stage(
-						worker->write_ctx
-							.tx_connections,
-						worker->dataplane->device_count,
-						worker->dp_worker,
+						&worker->write_ctx.tx_table,
 						packet,
 						(uint16_t)bucket_idx,
 						&failed
@@ -383,12 +380,7 @@ worker_write(
 
 	// Batches staged above cross to their consumers here, before the round
 	// ends and their packets are discarded.
-	worker_tx_flush_all(
-		worker->write_ctx.tx_connections,
-		worker->dataplane->device_count,
-		worker->dp_worker,
-		&failed
-	);
+	worker_tx_flush_all(&worker->write_ctx.tx_table, &failed);
 
 	// Move failures back to the output list, restoring counters.
 	struct packet *failed_packet;
@@ -857,17 +849,22 @@ dataplane_worker_init(
 	// injection).
 	dp_worker->rx_mempool = worker->assignments[0].rx_mempool;
 
-	// Allocate connection data for each dataplane device
-	worker->write_ctx.tx_connections = (struct worker_tx_connection *)
-		malloc(sizeof(struct worker_tx_connection) *
-		       dataplane->device_count);
-	if (worker->write_ctx.tx_connections == NULL) {
+	// Allocate connection data for each dataplane device. The table starts
+	// out with nothing staged: no pipe holds a batch yet.
+	struct worker_tx_table *tx_table = &worker->write_ctx.tx_table;
+	tx_table->connections = (struct worker_tx_connection *)malloc(
+		sizeof(struct worker_tx_connection) * dataplane->device_count
+	);
+	if (tx_table->connections == NULL) {
 		goto error_assignments;
 	}
 
-	memset(worker->write_ctx.tx_connections,
+	memset(tx_table->connections,
 	       0,
 	       sizeof(struct worker_tx_connection) * dataplane->device_count);
+	tx_table->device_count = dataplane->device_count;
+	tx_table->dp_worker = dp_worker;
+	tx_table->staged = 0;
 
 	// Initialize zero rx connections
 	worker->write_ctx.rx_pipe_count = 0;
