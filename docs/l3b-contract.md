@@ -1914,10 +1914,10 @@ Sharing a Service does not share scheduler, real pool, session table, health
 stream, WRR cursor or mutable VS counters. Echo, ICMP delivery and ownership
 queries retain their separate packet contracts.
 
-In the selected operator integration, ACL operator owns Service Create/Delete.
-l3b operator owns VS/reals/ModuleConfig, health and resize; it receives the
-CP-created parent incarnation and binds VSes to it. The shared local l3b adapter
-desired snapshot carries Services, not a predetermined CP incarnation.
+In the selected operator integration, l3b operator owns Service Create/Delete and
+VS/reals/ModuleConfig, health and resize; it receives the CP-created parent
+incarnation and binds VSes to it. The local l3b adapter desired snapshot carries
+Services, not a predetermined CP incarnation.
 
 Accepted O21/O22 state is required for reconciliation but does not replace
 desired inventory. Snapshot formats and generation fencing are not selected by
