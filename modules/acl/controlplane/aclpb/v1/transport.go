@@ -8,6 +8,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// ValidateTransports checks the rule before its transport conditions are
+// compiled or converted to legacy protocol ranges.
+func (m *Rule) ValidateTransports() error {
+	hasIPNetwork := len(m.GetSources4()) != 0 || len(m.GetDestinations4()) != 0 ||
+		len(m.GetSources6()) != 0 || len(m.GetDestinations6()) != 0
+	return ValidateTransports(m.GetTransports(), len(m.GetProtoRanges()), hasIPNetwork)
+}
+
 // ValidateTransports checks a rule's transport alternatives against its legacy
 // range count and the presence of IP networks on either side.
 func ValidateTransports(transports []*Transport, protoRangeCount int, hasIPNetwork bool) error {

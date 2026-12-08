@@ -1,12 +1,20 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client("../../..", &["modules/acl/controlplane/aclpb/v1/acl.proto"])
+    let protos = [
+        "modules/acl/controlplane/aclpb/v1/acl.proto",
+        "modules/acl/controlplane/aclpb/v1/transport.proto",
+    ];
+    ync_build::client("../../..", &protos)
         .with(|builder| {
             builder
                 .message_attribute(
                     ".modules.acl.controlplane.aclpb.v1.Rule",
                     "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
+                )
+                .field_attribute(
+                    ".modules.acl.controlplane.aclpb.v1.Rule.transports",
+                    "#[serde(skip_serializing, deserialize_with = \"crate::reject_file_transports\")]",
                 )
                 .message_attribute(
                     ".modules.acl.controlplane.aclpb.v1.Action",

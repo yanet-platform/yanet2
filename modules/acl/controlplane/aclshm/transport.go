@@ -93,3 +93,44 @@ func (m *byteSet) Ranges() []LineRange {
 	}
 	return ranges
 }
+
+// LegacyProtoRanges encodes validated transport conditions as packed ranges.
+//
+// A condition requiring a header but accepting every TCP flag combination or
+// ICMP type uses two adjacent ranges. A single range would also match later
+// fragments when a client saves the rule.
+func LegacyProtoRanges(transports []*aclpb.Transport) []LineRange {
+	set := collectTransports(transports)
+	var ranges []LineRange
+	for _, protocol := range set.Protocols {
+		base := protocol.From << 8
+		if set.MatchesByNumber(protocol.From) {
+			ranges = append(ranges, LineRange{From: base, To: protocol.To<<8 | 255})
+			continue
+		}
+
+		var values []LineRange
+		switch uint8(protocol.From) {
+		case ipProtoUDP:
+			ranges = append(ranges, LineRange{From: base, To: base})
+			continue
+		case ipProtoTCP:
+			values = set.TCPFlags
+		case ipProtoICMPv4:
+			values = set.ICMPv4Types
+		case ipProtoICMPv6:
+			values = set.ICMPv6Types
+		}
+		for _, span := range values {
+			if span.From == 0 && span.To == 255 {
+				ranges = append(ranges,
+					LineRange{From: base, To: base | 127},
+					LineRange{From: base | 128, To: base | 255},
+				)
+				continue
+			}
+			ranges = append(ranges, LineRange{From: base | span.From, To: base | span.To})
+		}
+	}
+	return ranges
+}
