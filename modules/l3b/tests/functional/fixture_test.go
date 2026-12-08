@@ -12,35 +12,28 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
-	"github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// testAgent is the attachment the pipeline is wired through, paired with the
-// native view the L3B configurations are built and published through.
+// testAgent publishes configurations to the test workers.
 type testAgent struct {
-	*ffi.Agent
 	Native   *agent.Agent
 	Delivery cpconfig.UpdateOption
 }
 
 // attachTestAgent attaches an agent of the given arena size to the harness.
-func attachTestAgent(t *testing.T, harness *dataplaneut.Harness, name string, memory datasize.ByteSize) *testAgent {
+func attachTestAgent(t *testing.T, harness *nativetest.Dataplane, name string, memory datasize.ByteSize) *testAgent {
 	t.Helper()
-	attached, err := harness.SharedMemory().AgentAttach(name, 0, memory)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = attached.CleanUp() })
 	return &testAgent{
-		Agent:    attached,
-		Native:   harness.NativeAgent(t, attached),
-		Delivery: cpconfig.WithDelivery(harness.NativeDelivery(t)),
+		Native:   harness.AttachAgent(t, name, uint64(memory)),
+		Delivery: cpconfig.WithDelivery(harness.Deliver),
 	}
 }
 

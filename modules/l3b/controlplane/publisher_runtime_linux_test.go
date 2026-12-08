@@ -7,11 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/controlplane/ffi/ffitest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/authority"
@@ -89,7 +90,8 @@ func testPublisherAttachment(t *testing.T) {
 		require.ErrorContains(t, err, tc.message)
 		checkMappings(0)
 	}
-	cfg.MemoryPath = xcfg.MustNonEmptyString(ffitest.NewStorage(t, ffitest.StorageTypes{}))
+	cfg.MemoryPath = xcfg.MustNonEmptyString(nativetest.NewAgentStorage(t, true).Path)
+	cfg.MemoryRequirements = xcfg.MustNonZero(datasize.MB)
 	module, err := l3b.NewL3BModuleWithPublisher(cfg, backing, p, 1, 1, incarnation)
 	require.NoError(t, err)
 	require.NoError(t, backing.Close())

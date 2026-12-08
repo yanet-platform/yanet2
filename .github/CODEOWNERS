@@ -6,7 +6,7 @@
 
 # Control plane.
 /controlplane/                          @yanet-platform/yanet-controlplane
-/bindings/go/                           @yanet-platform/yanet-controlplane
+/common/go/filterpbconv/                @yanet-platform/yanet-controlplane
 /operators/                             @yanet-platform/yanet-controlplane
 
 # Modules.
