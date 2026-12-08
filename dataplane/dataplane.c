@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <dlfcn.h>
@@ -589,7 +590,10 @@ dataplane_create_workers(
 ) {
 	dataplane->worker_count = 0;
 
-	dataplane->workers = (struct dataplane_worker *)malloc(
+	// Each worker descriptor starts on a cache line; the type is a whole
+	// number of lines, so the byte size is a multiple of the alignment.
+	dataplane->workers = (struct dataplane_worker *)aligned_alloc(
+		YANET_CACHE_LINE_SIZE,
 		sizeof(struct dataplane_worker) * config->worker_count
 	);
 	if (dataplane->workers == NULL) {

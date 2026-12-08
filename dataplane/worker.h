@@ -7,6 +7,7 @@
 
 #include "config.h"
 
+#include "common/cache.h"
 #include "common/data_pipe.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/worker/counters.h"
@@ -78,6 +79,14 @@ struct worker_write_ctx {
 	struct worker_rx_pipe *rx_pipes;
 };
 
+// One worker's private state, whole cache lines per worker.
+//
+// The descriptors form one back-to-back array, so a size that is not a
+// multiple of the cache line puts the first line of a worker on the
+// last line of its neighbour, where the neighbour counts the packets it
+// stages for other workers: every read of the first fields then misses
+// for the neighbour's writes. The array is allocated cache-line
+// aligned to match.
 struct dataplane_worker {
 	struct dataplane *dataplane;
 	// TODO: use it to attach worker to the local NUMA
@@ -113,7 +122,12 @@ struct dataplane_worker {
 	struct worker_write_ctx write_ctx;
 
 	struct dataplane_worker_config config;
-};
+} __attribute__((aligned(YANET_CACHE_LINE_SIZE)));
+
+_Static_assert(
+	sizeof(struct dataplane_worker) % YANET_CACHE_LINE_SIZE == 0,
+	"a worker descriptor must occupy whole cache lines"
+);
 
 int
 dataplane_worker_init(
