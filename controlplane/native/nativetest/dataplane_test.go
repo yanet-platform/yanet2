@@ -1066,8 +1066,17 @@ func Test_NewDataplane_AssignsWorkerQueues(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Len(t, workers, len(tc.want))
+			counters, err := dataplane.Instance().WorkerCounters()
+			require.NoError(t, err)
+			require.Len(t, counters, len(tc.want))
 			for idx, worker := range workers {
 				require.Equal(t, []zone.Assignment{tc.want[idx]}, worker.Assignments, "worker %d", idx)
+				counter := counters[idx]
+				require.Equal(t, idx, int(counter.WorkerIdx))
+				require.Equal(t, []zone.WorkerAssignment{zone.WorkerAssignment(tc.want[idx])}, counter.Assignments)
+				require.NotNil(t, counter.RxMempool)
+				require.Equal(t, uint32(1024), counter.RxMempool.Capacity)
+				require.Equal(t, uint32(1024), counter.RxMempool.Available)
 			}
 		})
 	}

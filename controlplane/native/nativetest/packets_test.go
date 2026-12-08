@@ -34,6 +34,40 @@ import (
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 )
 
+// Test_Dataplane_HandlePackets_ResultSurvivesNextRound verifies that frames
+// decoded from a reply remain owned by the caller when the mailbox is reused.
+func Test_Dataplane_HandlePackets_ResultSurvivesNextRound(t *testing.T) {
+	dataplane, _ := newDataplane(t)
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "drop"}))
+	first := udpFrame(t)
+	second := bytes.Clone(first)
+	second[0] = 0x04
+	firstResult, err := dataplane.HandlePackets(xpacket.ParseEtherPacket(first))
+	require.NoError(t, err)
+	secondResult, err := dataplane.HandlePackets(xpacket.ParseEtherPacket(second))
+	require.NoError(t, err)
+	require.Len(t, firstResult.Drop, 1)
+	require.Len(t, secondResult.Drop, 1)
+	require.Equal(t, second, secondResult.Drop[0].RawData)
+	require.Equal(t, first, firstResult.Drop[0].RawData)
+}
+
+// Test_Dataplane_HandlePacketsOnWorker_RefusesInvalidWorker verifies that a
+// refused contiguous round leaves the helper able to process the same frame.
+func Test_Dataplane_HandlePacketsOnWorker_RefusesInvalidWorker(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishPipeline(t, dataplane, nil, owner)
+	packet := xpacket.ParseEtherPacket(udpFrame(t))
+	result, err := dataplane.HandlePacketsOnWorker(2, packet)
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.Nil(t, result)
+
+	result, err = dataplane.HandlePacketsOnWorker(1, packet)
+	require.NoError(t, err)
+	require.Len(t, result.Drop, 1)
+	require.Equal(t, packet.Data(), result.Drop[0].RawData)
+}
+
 // threeRounds exercises the first round and two handoffs without calibration.
 func threeRounds(t *testing.T) {
 	t.Helper()
@@ -43,11 +77,9 @@ func threeRounds(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, setting.Set(previous)) })
 }
 
-// Test_Dataplane_BenchRewriting_ReleasesMirrorCopies verifies that every
-// original survives recycling while its separately emitted copy reaches the
-// target port and returns to the pool before the next callback.
-func Test_Dataplane_BenchRewriting_ReleasesMirrorCopies(t *testing.T) {
-	threeRounds(t)
+// mirroringDataplane copies each port0 input to port1 and drops the original.
+func mirroringDataplane(t *testing.T) *nativetest.Dataplane {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Devices: []string{"port0", "port1"}, Modules: []string{"mirror"}, DeviceTypes: []string{"plain"},
 	})
@@ -60,6 +92,46 @@ func Test_Dataplane_BenchRewriting_ReleasesMirrorCopies(t *testing.T) {
 	dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
 		Name: "port1", Output: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
 	})
+	return dataplane
+}
+
+// Test_Dataplane_MeasureRounds_ReleasesMirrorCopies verifies that ordinary
+// batch recycling returns every generated output to its pool.
+func Test_Dataplane_MeasureRounds_ReleasesMirrorCopies(t *testing.T) {
+	dataplane := mirroringDataplane(t)
+	baseline, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	frame := udpFrame(t)
+	frames := [][]byte{frame, frame}
+	const rounds = 3
+	_, err = dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{})
+	require.NoError(t, err)
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Equal(t, baseline, count)
+	tags := []zone.CounterTag{{Key: "device", Value: "port1"}, {Key: "kind", Value: "device"}}
+	counters := dataplane.Counters(t, tags, []string{"output_rx"})
+	require.Equal(t, uint64(rounds*len(frames)), nativetest.SingleValueCounters(counters)["output_rx"])
+}
+
+// Test_Dataplane_MeasureRounds_InvalidSuffixReleasesBatch verifies that
+// a failed frame build releases its valid prefix and permits a fresh batch.
+func Test_Dataplane_MeasureRounds_InvalidSuffixReleasesBatch(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishPipeline(t, dataplane, nil, owner)
+	frame := udpFrame(t)
+	_, err := dataplane.MeasureRounds(2, [][]byte{frame, nil}, nativetest.BenchConfig{})
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	_, err = dataplane.MeasureRounds(2, [][]byte{frame}, nativetest.BenchConfig{})
+	require.NoError(t, err)
+}
+
+// Test_Dataplane_BenchRewriting_ReleasesMirrorCopies verifies that every
+// original survives recycling while its separately emitted copy reaches the
+// target port and returns to the pool before the next callback.
+func Test_Dataplane_BenchRewriting_ReleasesMirrorCopies(t *testing.T) {
+	threeRounds(t)
+	dataplane := mirroringDataplane(t)
 	baseline, err := dataplane.PoolCount()
 	require.NoError(t, err)
 	seed := xpacket.ParseEtherPacket(udpFrame(t))

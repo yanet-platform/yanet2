@@ -12,8 +12,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	filterpbconv "github.com/yanet-platform/yanet2/bindings/go/filterpbconv/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpbconv "github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"

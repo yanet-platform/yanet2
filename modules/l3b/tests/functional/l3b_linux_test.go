@@ -16,7 +16,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	dataplaneut "github.com/yanet-platform/yanet2/bindings/go/dataplane_ut"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
@@ -60,7 +59,7 @@ func servicePacket(t *testing.T, sourcePort uint16) gopacket.Packet {
 
 // outerDestination sends one packet and returns the destination of the
 // tunnel it left in.
-func outerDestination(t *testing.T, harness *dataplaneut.Harness, packet gopacket.Packet) string {
+func outerDestination(t *testing.T, harness *nativetest.Dataplane, packet gopacket.Packet) string {
 	t.Helper()
 	result, err := harness.HandlePackets(packet)
 	require.NoError(t, err)
@@ -191,7 +190,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			require.NoError(t, backend.UpdateRealServerState("svc", 1, true))
 			module := publishModuleConfig(t, agent, "test", "svc")
 			t.Cleanup(func() { _ = module.Free() })
-			instance := harness.NativeInstance(t)
+			instance := harness.Instance()
 			names, err := counterNames(instance, objectCounters("svc"))
 			require.NoError(t, err)
 			require.Equal(t, []string{"filter_rejected", "icmp_replied", "incoming", "real/0", "real/1", "real_disabled", "ring_empty"}, names)

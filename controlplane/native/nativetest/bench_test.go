@@ -1,4 +1,6 @@
-package dataplaneut
+//go:build linux && (amd64 || arm64)
+
+package nativetest_test
 
 import (
 	"fmt"
@@ -11,8 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
-	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 )
 
 // benchBatchSizes lists the packet-batch sizes swept by each sub-benchmark.
@@ -23,44 +24,9 @@ var benchBatchSizes = []int{1, 2, 4, 8, 16, 32}
 //
 // Sub-benchmarks are named batch=N for each N in benchBatchSizes.
 func BenchmarkPipelineRound(b *testing.B) {
-	cfg := Config{
-		CPMemory:      uint64(32 * datasize.MB),
-		DPMemory:      uint64(4 * datasize.MB),
-		WorkerCount:   1,
-		Devices:       []string{"port0"},
-		Modules:       nil,
-		DevicesToLoad: []string{"plain"},
-	}
-	h, err := NewHarness(cfg)
-	require.NoError(b, err)
-	defer h.Free()
-
-	agent, err := h.SharedMemory().AgentAttach("bench", 0, 2*datasize.MB)
-	require.NoError(b, err)
-	defer func() { _ = agent.CleanUp() }()
-
-	require.NoError(b, agent.UpdateFunction(ffi.FunctionConfig{
-		Name: "bench",
-		Chains: []ffi.FunctionChainConfig{{
-			Weight: 1,
-			Chain: ffi.ChainConfig{
-				Name:    "bench_chain",
-				Modules: nil,
-			},
-		}},
-	}))
-	require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name:      "bench",
-		Functions: []string{"bench"},
-	}))
-	require.NoError(b, agent.UpdatePipeline(ffi.PipelineConfig{
-		Name: "dummy",
-	}))
-	h.UpdatePlainDevices(b, agent, cpconfig.DeviceConfig{
-		Name:   "port0",
-		Input:  []cpconfig.DevicePipelineConfig{{Name: "bench", Weight: 1}},
-		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
-	})
+	harness := nativetest.NewDataplane(b, nativetest.Config{Devices: []string{"port0"}, DeviceTypes: []string{"plain"}})
+	owner := harness.AttachAgent(b, "bench", uint64(2*datasize.MB))
+	harness.WireInput(b, owner, "port0", "bench", nil)
 
 	eth := layers.Ethernet{
 		SrcMAC:       net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
@@ -85,7 +51,7 @@ func BenchmarkPipelineRound(b *testing.B) {
 				require.NoError(b, err)
 				pkts[idx] = pkt
 			}
-			h.Bench(b, pkts)
+			harness.Bench(b, pkts, nativetest.BenchConfig{})
 		})
 	}
 }

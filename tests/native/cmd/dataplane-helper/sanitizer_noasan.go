@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64) && !asan
+//go:build cgo && linux && (amd64 || arm64) && !asan
 
 package main
 

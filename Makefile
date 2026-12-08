@@ -288,10 +288,11 @@ native-layout:
 # device control planes that run on nothing else, the rule attributes they
 # take and their conversion from the API, the base native modules attach
 # through and the config store their services publish through. The l3b control
-# plane package itself is left out: its publisher runtime still links cgo.
+# plane package and its test suites are left out: the publisher runtime still
+# links cgo, and the suites import that package.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
-	./common/go/filter/... ./bindings/go/filterpbconv/... \
+	./common/go/filter/... ./common/go/filterpbconv/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \
@@ -475,12 +476,12 @@ test-functional:
 
 # Run Go benchmarks without running unit tests.
 # A/B recipe: save baseline and candidate runs to files and compare with benchstat.
-#   go test -run='^$$' -bench=. -benchmem -count=6 ./bindings/go/dataplane_ut/... > old.txt
-#   go test -run='^$$' -bench=. -benchmem -count=6 ./bindings/go/dataplane_ut/... > new.txt
+#   go test -run='^$$' -bench=. -benchmem -count=6 ./controlplane/native/nativetest > old.txt
+#   go test -run='^$$' -bench=. -benchmem -count=6 ./controlplane/native/nativetest > new.txt
 #   benchstat old.txt new.txt
 bench:
 	$(MAKE) go-test-prepare
-	CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))" go test -run='^$$' -bench=. -benchmem ./bindings/go/dataplane_ut/... ./modules/acl/tests/functional/...
+	CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))" go test -run='^$$' -bench=. -benchmem ./controlplane/native/nativetest ./modules/acl/tests/functional/...
 
 # The file of the classifier trees the Rust lookup bench reads.
 CLASSIFY_LOOKUP_TREES = $(CURDIR)/build/classify-lookup-trees.bin
