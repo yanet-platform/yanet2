@@ -945,6 +945,12 @@ l3b_epoch_ref_complete(struct l3b_allocation_ref ref) {
  * resolves as a sealed snapshot of the right format and identity for this
  * operation, and it records exactly the predecessor the slot replaced.
  *
+ * MATCHED also covers an earlier accepted operation of the same closed epoch
+ * whose candidate a later publication replaced: the sealed predecessor chain
+ * from the current root proves that candidate became current at its own CAS.
+ * That walk is bounded by the epoch's journal slots, because classification
+ * runs before the next epoch can publish.
+ *
  * MISMATCH means the catalogue still holds that predecessor and the live record
  * there resolves as a sealed snapshot with the exact identity, so the candidate
  * did not become current. The journal slot names the predecessor by reference
@@ -975,13 +981,77 @@ enum l3b_epoch_root_verdict {
 	L3B_EPOCH_ROOT_MISMATCH,
 };
 
+/* Follow the accepted predecessor chain from the current root.
+ *
+ * The epoch's later accepted operations move the catalogue root past an earlier
+ * slot's candidate, so the direct compare below only recognises the last one.
+ * A sealed snapshot that this slot produced is still an ancestor of the current
+ * root, and that ancestry is the same proof that it became current at its CAS.
+ * The walk is bounded by the closed epoch's journal slots: classification runs
+ * before the next epoch can publish, so an accepted snapshot of this epoch is
+ * at most that many steps behind the current root. Running out of steps, a
+ * broken link or a cycle is uncertainty, never a mismatch. */
+static inline enum l3b_epoch_root_verdict
+l3b_epoch_root_ancestor(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	uint64_t current_location,
+	struct l3b_allocation_ref candidate,
+	uint64_t operation,
+	uint64_t limit
+) {
+	if (view == NULL || profile == NULL || blocks == NULL ||
+	    current_location == 0 || candidate.location == 0 ||
+	    candidate.identity == 0 || operation == 0 || limit == 0) {
+		return L3B_EPOCH_ROOT_UNVAILABLE;
+	}
+	uint64_t location = current_location;
+	for (uint64_t step = 0; step < limit; ++step) {
+		const struct l3b_arena_record *prefix = l3b_layout_resolve(
+			view->layout,
+			L3B_LAYOUT_POOLS,
+			location,
+			sizeof(*prefix),
+			_Alignof(struct l3b_accepted_snapshot_v1)
+		);
+		if (prefix == NULL) {
+			return L3B_EPOCH_ROOT_UNVAILABLE;
+		}
+		const struct l3b_allocation_ref ref = {
+			location, prefix->allocation.identity
+		};
+		const struct l3b_accepted_snapshot_v1 *snapshot =
+			l3b_accepted_snapshot_resolve_exact(
+				view, profile, blocks, ref, prefix->operation
+			);
+		if (snapshot == NULL) {
+			return L3B_EPOCH_ROOT_UNVAILABLE;
+		}
+		if (location == candidate.location &&
+		    prefix->allocation.identity == candidate.identity &&
+		    prefix->operation == operation) {
+			return L3B_EPOCH_ROOT_MATCHED;
+		}
+		if (snapshot->predecessor.location == 0 ||
+		    snapshot->predecessor.identity == 0 ||
+		    snapshot->predecessor.location == location) {
+			return L3B_EPOCH_ROOT_UNVAILABLE;
+		}
+		location = snapshot->predecessor.location;
+	}
+
+	return L3B_EPOCH_ROOT_UNVAILABLE;
+}
+
 static inline enum l3b_epoch_root_verdict
 l3b_epoch_root_classify(
 	const struct l3b_instance_view *view,
 	const struct l3b_instance_profile *profile,
 	const struct l3b_layout_extent *blocks,
 	uint64_t closed_epoch,
-	const struct l3b_mutation_v1 *slot
+	const struct l3b_mutation_v1 *slot,
+	uint64_t root_history_limit
 ) {
 	if (view == NULL || view->layout == NULL || view->authority == NULL ||
 	    profile == NULL || blocks == NULL || slot == NULL ||
@@ -1054,7 +1124,15 @@ l3b_epoch_root_classify(
 		return L3B_EPOCH_ROOT_MISMATCH;
 	}
 
-	return L3B_EPOCH_ROOT_UNVAILABLE;
+	return l3b_epoch_root_ancestor(
+		view,
+		profile,
+		blocks,
+		current,
+		candidate,
+		slot->record.operation,
+		root_history_limit
+	);
 }
 
 /* The closed epoch being classified, without any per-slot identity. */
@@ -1326,7 +1404,12 @@ l3b_epoch_slot_classify(
 		return L3B_EPOCH_SLOT_UNFINISHED;
 	}
 	const enum l3b_epoch_root_verdict root = l3b_epoch_root_classify(
-		input->view, input->profile, input->blocks, input->epoch, slot
+		input->view,
+		input->profile,
+		input->blocks,
+		input->epoch,
+		slot,
+		input->slot_count
 	);
 	if (root == L3B_EPOCH_ROOT_UNFINISHED) {
 		return L3B_EPOCH_SLOT_UNFINISHED;
@@ -1560,7 +1643,8 @@ l3b_epoch_precheck_closed(
 				input->profile,
 				input->blocks,
 				input->epoch,
-				entry
+				entry,
+				input->slot_count
 			);
 		if (root == L3B_EPOCH_ROOT_UNFINISHED ||
 		    root == L3B_EPOCH_ROOT_UNVAILABLE) {

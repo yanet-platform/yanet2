@@ -43,6 +43,8 @@ const (
 	VirtualServiceBlock = 3
 	// VirtualServicePayloadBlock claims the arena of the export and real state.
 	VirtualServicePayloadBlock = 4
+	// ModuleConfigBlock claims the record arena of a module configuration.
+	ModuleConfigBlock = 5
 	// VirtualServiceRecordBytes is the exact size of one virtual service record.
 	VirtualServiceRecordBytes = 296
 	// VirtualServicePayloadBytes is the fixed header of a payload record.

@@ -1092,6 +1092,148 @@ go_object_plan(
 	return 1;
 }
 
+// Release one cell a plan published and rewind the record it appended.
+//
+// The cell is addressed by the journal slot the operation never took, so only
+// this writer's own reservation can be there. Everything is proved before the
+// cell is touched: the owner, the exact operation when the caller names one, the
+// append kind, and, for a completed cell, the record at the location it names.
+// A partial or foreign cell is missing evidence and releases nothing.
+static int
+go_object_cancel_cell(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	const struct l3b_block11_capacity *capacity,
+	uint8_t *base,
+	const struct l3b_block11_layout *layout,
+	uint64_t epoch,
+	uint64_t incarnation,
+	uint64_t operation,
+	uint64_t index,
+	uint64_t reference,
+	uint64_t expected_area
+) {
+	struct l3b_journal_intent_v1 *intent = l3b_block11_intent(
+		base, layout, index, reference, capacity->mutation_slots
+	);
+	if (intent == NULL) {
+		return 0;
+	}
+	const enum l3b_intent_stage stage = l3b_intent_stage(intent);
+	if (stage == L3B_INTENT_STAGE_FREE) {
+		return 1;
+	}
+	if (stage == L3B_INTENT_STAGE_INVALID ||
+	    stage == L3B_INTENT_STAGE_PARTIAL ||
+	    __atomic_load_n(&intent->epoch, __ATOMIC_SEQ_CST) != epoch ||
+	    __atomic_load_n(
+		    &intent->publisher_incarnation, __ATOMIC_SEQ_CST
+	    ) != incarnation ||
+	    (operation != 0 &&
+	     __atomic_load_n(&intent->operation, __ATOMIC_SEQ_CST) !=
+		     operation) ||
+	    intent->kind != L3B_INTENT_APPEND ||
+	    (expected_area != UINT64_MAX && intent->area != expected_area)) {
+		return 0;
+	}
+	// A completed cell names the record the append wrote last in its arena. Only
+	// that exact tail is rewound: an append this cancel cannot prove is left in
+	// place as unreachable room, never erased under a later record.
+	if (stage == L3B_INTENT_STAGE_DONE) {
+		struct l3b_role_arena *arena =
+			go_object_area(view, profile, blocks, intent->area);
+		const struct l3b_arena_record *record = l3b_layout_resolve(
+			view->layout,
+			L3B_LAYOUT_POOLS,
+			intent->location,
+			sizeof(*record),
+			_Alignof(struct l3b_accepted_snapshot_v1)
+		);
+		if (arena == NULL || record == NULL ||
+		    record->allocation.identity != intent->identity ||
+		    record->operation != intent->operation) {
+			return 0;
+		}
+		if (__atomic_load_n(
+			    &arena->append_offset, __ATOMIC_SEQ_CST
+		    ) == intent->cursor + record->bytes) {
+			__atomic_store_n(
+				&arena->append_offset, intent->cursor,
+				__ATOMIC_SEQ_CST
+			);
+		}
+	}
+	__atomic_store_n(
+		&intent->state, L3B_INTENT_FREE, __ATOMIC_RELEASE
+	);
+
+	return 1;
+}
+
+// Release the reservation a plan published when the operation stopped before
+// its journal slot existed.
+//
+// With a plan the caller names every step and its own operation, and the steps
+// are released in the reverse of the order they were published, so each arena's
+// cursor is rewound before the record beneath it. Without a plan the caller asks
+// for the whole next slot: that is the defensive form a stop uses, where the
+// operation that published the cells is not known, and every latest cell of this
+// writer at that index is released.
+static int
+go_object_cancel(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	const struct l3b_block11_capacity *capacity,
+	uint64_t epoch,
+	uint64_t incarnation,
+	uint64_t index,
+	uint64_t operation,
+	const struct go_object_append *plan,
+	uint64_t count
+) {
+	if (view == NULL || profile == NULL || blocks == NULL ||
+	    capacity == NULL || (plan == NULL && count != 0) || epoch == 0 ||
+	    incarnation == 0 || index >= capacity->mutation_slots) {
+		return 0;
+	}
+	struct l3b_block11_layout layout;
+	uint8_t *base =
+		go_object_block11(view, profile, blocks, capacity, &layout);
+	if (base == NULL) {
+		return 0;
+	}
+	if (count == 0) {
+		for (uint64_t reference = L3B_MUTATION_REF_CAPACITY;
+		     reference-- > 0;) {
+			if (!go_object_cancel_cell(
+				    view, profile, blocks, capacity, base,
+				    &layout, epoch, incarnation, 0, index,
+				    reference, UINT64_MAX
+			    )) {
+				return 0;
+			}
+		}
+
+		return 1;
+	}
+	if (operation == 0) {
+		return 0;
+	}
+	for (uint64_t step = count; step-- > 0;) {
+		if (!go_object_cancel_cell(
+			    view, profile, blocks, capacity, base, &layout,
+			    epoch, incarnation, operation, index,
+			    plan[step].reference, plan[step].block
+		    )) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
 // Prove the open reservation one append runs under.
 //
 // The cell must belong to this operation, name this very area and hold the
@@ -2528,6 +2670,89 @@ func (m *InstanceParticipant) PlanObjectAppends(
 		block: snapshotBlock, predecessor: snapshot, counts: counts,
 		start: uint64(snapshotStart), end: uint64(snapshotEnd),
 	}, nil
+}
+
+// CancelObjectAppends releases the cells and records a plan published when the
+// operation stopped before its journal slot existed.
+//
+// Nothing can name those cells: the plan published them and the append that
+// would make them reachable never wrote a slot, so the same index has to be
+// plannable again. Every cell is proved to belong to this writer and this
+// operation before it is released; a partial, foreign or different-operation
+// cell is missing evidence and refuses the whole cancel.
+func (m *InstanceParticipant) CancelObjectAppends(
+	epoch, index, operation uint64, plan []ObjectAppend,
+) error {
+	state := m.state
+	if state == nil {
+		return ErrJournalUnbound
+	}
+	if operation == 0 {
+		return ErrJournalRefused
+	}
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+
+	return m.cancelObjectAppendsLocked(state, epoch, index, operation, plan)
+}
+
+// cancelObjectAppendsLocked releases one plan. The caller holds the lock; the
+// stop path passes operation zero to release every cell of this writer at the
+// next slot.
+func (m *InstanceParticipant) cancelObjectAppendsLocked(
+	state *instanceParticipantState, epoch, index, operation uint64,
+	plan []ObjectAppend,
+) error {
+	if state.slot == nil || state.profile == nil ||
+		state.slotIndex != uint32(PublisherV2ControlplaneSlot) ||
+		state.incarnation == 0 || state.block11.MutationSlots == 0 ||
+		state.block11.EpochRecoveries == 0 || epoch == 0 {
+		return ErrJournalUnbound
+	}
+	var entries unsafe.Pointer
+	if len(plan) != 0 {
+		entries = C.malloc(
+			C.size_t(len(plan)) * C.size_t(C.sizeof_struct_go_object_append),
+		)
+		if entries == nil {
+			return ErrJournalRefused
+		}
+		defer C.free(entries)
+	}
+	native := unsafe.Slice(
+		(*C.struct_go_object_append)(entries), len(plan),
+	)
+	for at, entry := range plan {
+		native[at].reference = C.uint64_t(entry.Reference)
+		native[at].block = C.uint64_t(entry.Block)
+		native[at].bytes = C.uint64_t(entry.Bytes)
+		native[at].tail_bytes = C.uint64_t(entry.TailBytes)
+		native[at].rows = C.uint64_t(entry.Rows)
+		native[at].predecessor = nativeRef(entry.Predecessor)
+	}
+	capacity := nativeBlock11Capacity(state.block11)
+	var pins runtime.Pinner
+	pins.Pin(&state.view)
+	pins.Pin(&state.profile.native)
+	pins.Pin(&state.profile.blocks[0])
+	pins.Pin(&capacity)
+	defer pins.Unpin()
+	if C.go_object_cancel(
+		&state.view,
+		&state.profile.native,
+		&state.profile.blocks[0],
+		&capacity,
+		C.uint64_t(epoch),
+		C.uint64_t(state.incarnation),
+		C.uint64_t(index),
+		C.uint64_t(operation),
+		(*C.struct_go_object_append)(entries),
+		C.uint64_t(len(plan)),
+	) == 0 {
+		return ErrJournalRefused
+	}
+
+	return nil
 }
 
 // AppendVirtualServiceRecord appends one immutable version under its published

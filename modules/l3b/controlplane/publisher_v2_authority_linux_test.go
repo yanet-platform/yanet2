@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -330,11 +331,12 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
 		})
 		require.NoError(t, err)
-		_, err = live.CreateService(&l3bpb.CreateServiceRequest{
+		serviceToken, err := live.CreateService(&l3bpb.CreateServiceRequest{
 			Name:   "s",
 			Permit: servicePermit,
 		})
 		require.NoError(t, err)
+		require.NotZero(t, serviceToken.Identity)
 		service, err := live.ReadAcceptedService(t.Context(), "s")
 		require.NoError(t, err)
 		require.NotZero(t, service.Incarnation)
@@ -346,7 +348,7 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 			Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE.Enum(), Name: "v",
 		})
 		require.NoError(t, err)
-		_, err = live.CreateVirtualService(&l3bpb.CreateVirtualServiceRequest{
+		vsToken, err := live.CreateVirtualService(&l3bpb.CreateVirtualServiceRequest{
 			Vs: &l3bpb.VirtualService{
 				Name: "v",
 				Key: &l3bpb.VsKey{
@@ -369,6 +371,7 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 			Permit:              vsPermit,
 		})
 		require.NoError(t, err)
+		require.NotZero(t, vsToken.Identity)
 		virtual, err := live.ReadAcceptedVirtualService(t.Context(), "v")
 		require.NoError(t, err)
 		require.NotZero(t, virtual.Incarnation)
@@ -509,6 +512,43 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 		require.NotEqual(t, read.Token.Identity, incarnation)
 		require.Equal(t, moduleIncarnation, read.Incarnation)
 
+		// Every accepted operation sealed a D2 receipt, and the receipt has
+		// to answer with the accepted object incarnation, not with the
+		// publisher process. The three creates took the first three journal
+		// slots, so the independent attachment proves each sealed answer
+		// against the object record that operation produced.
+		require.NoError(t, reader.PinBlock11Capacity(launch.Receipts))
+		serviceRecord, err := reader.ResolveServiceRecord(root.Services[0].Record)
+		require.NoError(t, err)
+		vsRecord, err := reader.ResolveVirtualServiceRecord(root.VirtualServices[0].Record)
+		require.NoError(t, err)
+		for _, expected := range []struct {
+			name        string
+			operation   uint64
+			token       authority.MutationToken
+			incarnation uint64
+		}{
+			{"s", 1, serviceToken, serviceRecord.Incarnation},
+			{"v", 2, vsToken, vsRecord.Incarnation},
+			{"cfg", 3, authority.MutationToken{Epoch: launch.Epoch, Identity: read.Token.Identity}, read.Incarnation},
+		} {
+			record, err := reader.JournalRecord(launch.Epoch, expected.operation-1)
+			require.NoError(t, err)
+			require.Equal(t, expected.operation, record.Operation, expected.name)
+			require.Equal(t, expected.token.Identity, record.Accepted.Identity, expected.name)
+			sealed, err := reader.JournalResolveD2(
+				launch.Epoch, expected.operation-1, record.Operation,
+			)
+			require.NoError(t, err)
+			require.Equal(t, expected.token, authority.MutationToken{
+				Epoch: sealed.Epoch, Identity: sealed.Identity,
+			}, expected.name)
+			require.Equal(t, expected.incarnation, sealed.Incarnation,
+				"%s: D2 answers with the accepted object incarnation", expected.name)
+			require.NotEqual(t, incarnation, sealed.Incarnation,
+				"%s: the publisher incarnation is not the accepted object", expected.name)
+		}
+
 		// No active head: the record's target head is still bound and UNUSED,
 		// with sequence zero and an empty target, at its exact block-12 slot.
 		writerOffset, _, ok := profile.BlockExtent(authority.PublisherV2WriterBlock)
@@ -538,6 +578,248 @@ func Test_PublisherV2Authority_AcceptsOneLinkedModuleConfig(t *testing.T) {
 		require.NotErrorIs(t, err, authority.ErrJournalRefused)
 		require.NoError(t, reader.Close())
 		require.NoError(t, backing.Close())
+	})
+}
+
+// Test_PublisherV2Authority_ClassifiesSeveralAcceptedOperations verifies that a
+// closed epoch with more than one successful publication still classifies every
+// publication as a normal drop.
+//
+// Each accepted operation moves the catalogue root, so only the last one is the
+// current root; the earlier two are proved by the sealed predecessor chain, not
+// by a direct compare. Without that proof the closed epoch is unresolved and a
+// restart would treat three ordinary publications as work it cannot explain.
+func Test_PublisherV2Authority_ClassifiesSeveralAcceptedOperations(t *testing.T) {
+	runPublisherV2AuthorityClosed(t, func(live *l3b.PublisherV2Authority) {
+		servicePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateService(&l3bpb.CreateServiceRequest{
+			Name: "s", Permit: servicePermit,
+		})
+		require.NoError(t, err)
+		service, err := live.ReadAcceptedService(t.Context(), "s")
+		require.NoError(t, err)
+
+		vsPermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE.Enum(), Name: "v",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateVirtualService(&l3bpb.CreateVirtualServiceRequest{
+			Vs: &l3bpb.VirtualService{
+				Name: "v",
+				Key: &l3bpb.VsKey{
+					Vip:  netip.MustParseAddr("192.0.2.1").AsSlice(),
+					Port: proto.Uint32(80),
+				},
+				Parent: &l3bpb.ObjectRef{
+					Name:        "s",
+					Incarnation: binary.BigEndian.AppendUint64(nil, service.Incarnation),
+				},
+				Reals: &l3bpb.RealList{Members: []*l3bpb.Real{{
+					Key: &l3bpb.RealKey{
+						DestinationAddress: netip.MustParseAddr("198.51.100.1").AsSlice(),
+						Port:               proto.Uint32(8080),
+					},
+				}}},
+				Scheduler: l3bpb.Scheduler_SCHEDULER_WRR.Enum(),
+			},
+			InitialSessionSlots: proto.Uint32(16),
+			Permit:              vsPermit,
+		})
+		require.NoError(t, err)
+		virtual, err := live.ReadAcceptedVirtualService(t.Context(), "v")
+		require.NoError(t, err)
+
+		modulePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "cfg",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateModuleConfig(&l3bpb.CreateModuleConfigRequest{
+			Config: &l3bpb.ModuleConfig{
+				Name: "cfg",
+				Bindings: &l3bpb.BindingList{Members: []*l3bpb.ObjectRef{{
+					Name:        "v",
+					Incarnation: binary.BigEndian.AppendUint64(nil, virtual.Incarnation),
+				}}},
+			},
+			Permit: modulePermit,
+		})
+		require.NoError(t, err)
+	}, func(
+		t *testing.T, owner *authority.InstanceOwner,
+		profile *authority.InstanceProfile, receipts authority.Block11Capacity,
+	) {
+		epoch := authority.PublisherV2FreshEpoch
+		require.True(t, owner.FinishFencedClose(epoch), "the closed epoch needs the fenced close")
+		verdict, roots, err := owner.PrecheckClosedEpoch(profile, receipts, epoch)
+		require.NoError(t, err)
+		require.Equal(t, authority.ClosedRootsProved, verdict)
+		require.Len(t, roots, 3)
+		for _, row := range roots {
+			require.Equal(t, authority.ClosedRootMatched, row.Verdict, "slot %d", row.Slot)
+		}
+		classified, slots, err := owner.ClassifyClosedEpoch(profile, receipts, epoch)
+		require.NoError(t, err)
+		require.Equal(t, authority.ClosedEpochClassified, classified)
+		require.Len(t, slots, 3)
+		for _, slot := range slots {
+			require.Equal(t, authority.ClosedSlotNormal, slot.Verdict, "slot %d", slot.Slot)
+		}
+	})
+}
+
+// Test_PublisherV2Authority_ReleasesPlanOfFailedCreate verifies that a create
+// that fails after its reservation but before its journal slot releases the
+// plan: the same request, permit and journal index succeed on the retry, and the
+// closed epoch has nothing unfinished.
+func Test_PublisherV2Authority_ReleasesPlanOfFailedCreate(t *testing.T) {
+	cut := errors.New("cut between the plan and the journal")
+	runPublisherV2AuthorityClosed(t, func(live *l3b.PublisherV2Authority) {
+		permit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
+		})
+		require.NoError(t, err)
+		request := &l3bpb.CreateServiceRequest{
+			Name: "s", Permit: permit,
+		}
+		l3b.SetPublisherV2AfterPlanFault(t, func() error { return cut })
+		_, err = live.CreateService(request)
+		require.ErrorIs(t, err, cut)
+		require.NotErrorIs(t, err, authority.ErrJournalRefused)
+		l3b.SetPublisherV2AfterPlanFault(t, nil)
+
+		token, err := live.CreateService(request)
+		require.NoError(t, err, "the released plan leaves the same index plannable")
+		require.NotZero(t, token.Identity)
+	}, func(
+		t *testing.T, owner *authority.InstanceOwner,
+		profile *authority.InstanceProfile, receipts authority.Block11Capacity,
+	) {
+		epoch := authority.PublisherV2FreshEpoch
+		require.True(t, owner.FinishFencedClose(epoch), "the closed epoch needs the fenced close")
+		verdict, slots, err := owner.ClassifyClosedEpoch(profile, receipts, epoch)
+		require.NoError(t, err)
+		require.Equal(t, authority.ClosedEpochClassified, verdict)
+		require.Len(t, slots, 1)
+		require.Equal(t, authority.ClosedSlotNormal, slots[0].Verdict)
+	})
+}
+
+// Test_PublisherV2Authority_StopReleasesAbandonedPlan verifies that a stop frees
+// the cells a reservation left at the next journal index.
+//
+// The plan is published through the real planner and the writer stops before the
+// slot exists, which is the residue a killed writer leaves. The stop has to
+// release it: otherwise the epoch still reads an unfinished reservation and a
+// restart cannot prove that nothing was in flight.
+func Test_PublisherV2Authority_StopReleasesAbandonedPlan(t *testing.T) {
+	runPublisherV2AuthorityClosed(t, func(live *l3b.PublisherV2Authority) {
+		l3b.AbandonPublisherV2Plan(t, live)
+	}, func(
+		t *testing.T, owner *authority.InstanceOwner,
+		profile *authority.InstanceProfile, receipts authority.Block11Capacity,
+	) {
+		epoch := authority.PublisherV2FreshEpoch
+		require.True(t, owner.FinishFencedClose(epoch), "the closed epoch needs the fenced close")
+		verdict, roots, err := owner.PrecheckClosedEpoch(profile, receipts, epoch)
+		require.NoError(t, err)
+		require.Equal(t, authority.ClosedRootsUndecided, verdict)
+		require.Empty(t, roots)
+		classified, slots, err := owner.ClassifyClosedEpoch(profile, receipts, epoch)
+		require.NoError(t, err)
+		require.Equal(t, authority.ClosedEpochUndecided, classified)
+		require.Empty(t, slots)
+	})
+}
+
+// Test_PublisherV2Authority_UpdatesRealState verifies one successful
+// state-changing update of a created version.
+//
+// The local profile retains exactly one O09 successor per version, so the test
+// makes one mutation and then proves the state landed: the repeat of the same
+// request is a no-op that answers the same token, and the no-op is decided by
+// reading the successor's sealed payload, not by replaying the request.
+func Test_PublisherV2Authority_UpdatesRealState(t *testing.T) {
+	runPublisherV2Authority(t, func(live *l3b.PublisherV2Authority) {
+		servicePermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_SERVICE.Enum(), Name: "s",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateService(&l3bpb.CreateServiceRequest{
+			Name: "s", Permit: servicePermit,
+		})
+		require.NoError(t, err)
+		service, err := live.ReadAcceptedService(t.Context(), "s")
+		require.NoError(t, err)
+		vsPermit, _, err := live.PrepareCreate(&l3bpb.PrepareCreateRequest{
+			Kind: l3bpb.Kind_KIND_VIRTUAL_SERVICE.Enum(), Name: "v",
+		})
+		require.NoError(t, err)
+		_, err = live.CreateVirtualService(&l3bpb.CreateVirtualServiceRequest{
+			Vs: &l3bpb.VirtualService{
+				Name: "v",
+				Key: &l3bpb.VsKey{
+					Vip:  netip.MustParseAddr("192.0.2.1").AsSlice(),
+					Port: proto.Uint32(80),
+				},
+				Parent: &l3bpb.ObjectRef{
+					Name:        "s",
+					Incarnation: binary.BigEndian.AppendUint64(nil, service.Incarnation),
+				},
+				Reals: &l3bpb.RealList{Members: []*l3bpb.Real{{
+					Key: &l3bpb.RealKey{
+						DestinationAddress: netip.MustParseAddr("198.51.100.1").AsSlice(),
+						Port:               proto.Uint32(8080),
+					},
+					InitialWeight: proto.Uint32(1),
+				}}},
+				Scheduler: l3bpb.Scheduler_SCHEDULER_WRR.Enum(),
+			},
+			InitialSessionSlots: proto.Uint32(16),
+			Permit:              vsPermit,
+		})
+		require.NoError(t, err)
+		accepted, err := live.ReadAcceptedVirtualService(t.Context(), "v")
+		require.NoError(t, err)
+		// The create spends one identity per authored real before the version's
+		// own, so the single real is the identity just below the version.
+		realIncarnation := accepted.Incarnation - 1
+		update := func(expected authority.MutationToken, enabled bool) authority.MutationToken {
+			token := binary.BigEndian.AppendUint64(nil, expected.Epoch)
+			token = binary.BigEndian.AppendUint64(token, expected.Identity)
+			result, err := live.UpdateRealServerState(&l3bpb.UpdateRealServerStateRequest{
+				Name:          "v",
+				ExpectedToken: token,
+				Targets: []*l3bpb.SetState{{
+					Real: &l3bpb.RealRef{
+						Key: &l3bpb.RealKey{
+							DestinationAddress: netip.MustParseAddr("198.51.100.1").AsSlice(),
+							Port:               proto.Uint32(8080),
+						},
+						Incarnation: binary.BigEndian.AppendUint64(nil, realIncarnation),
+					},
+					Enabled: &enabled,
+				}},
+			})
+			require.NoError(t, err)
+
+			return result
+		}
+		changed := update(accepted.Token, true)
+		require.NotEqual(t, accepted.Token.Identity, changed.Identity,
+			"a change answers a new version token")
+		read, err := live.ReadAcceptedVirtualService(t.Context(), "v")
+		require.NoError(t, err)
+		require.Equal(t, changed, read.Token)
+		// The successor's sealed payload says the real is enabled: the repeat is
+		// a no-op that reads the state back and answers the same token. A
+		// successor whose payload still carried the old state would need a third
+		// payload record here, which the local profile does not hold.
+		repeat := update(changed, true)
+		require.Equal(t, changed, repeat,
+			"the no-op proves the successor payload carries the requested state")
 	})
 }
 
@@ -576,6 +858,17 @@ func Test_UpdateRealServerState_NameValidationOrder(t *testing.T) {
 // runPublisherV2Authority runs checks in an admitted writer with a ready reader
 // and verifies that the cohort drains after the writer stops.
 func runPublisherV2Authority(t *testing.T, run func(*l3b.PublisherV2Authority)) {
+	t.Helper()
+	runPublisherV2AuthorityClosed(t, run, nil)
+}
+
+// runPublisherV2AuthorityClosed also hands the closed owner to after, once the
+// writer and reader exited and the epoch was closed normally, so a check can
+// prove the closed epoch through the same fenced close a restart uses.
+func runPublisherV2AuthorityClosed(
+	t *testing.T, run func(*l3b.PublisherV2Authority),
+	after func(*testing.T, *authority.InstanceOwner, *authority.InstanceProfile, authority.Block11Capacity),
+) {
 	t.Helper()
 	const controlplaneMarker = "l3b-publisher-v2-authority-child"
 	const dataplaneMarker = "l3b-publisher-v2-dataplane-child"
@@ -687,9 +980,13 @@ func runPublisherV2Authority(t *testing.T, run func(*l3b.PublisherV2Authority)) 
 	defer watchdog.Stop()
 
 	require.NoError(t, output.Close())
-	marker, err := bufio.NewReader(ready).ReadString('\n')
+	markerLines := bufio.NewReader(ready)
+	marker, err := markerLines.ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, "l3b publisher v2 bound\n", marker)
+	if marker != "l3b publisher v2 bound\n" {
+		remainder, _ := io.ReadAll(markerLines)
+		t.Fatalf("control plane child failed before it bound: %s%s", marker, remainder)
+	}
 
 	require.NoError(t, release.Close())
 	exit, err := process.Wait()
@@ -700,6 +997,9 @@ func runPublisherV2Authority(t *testing.T, run func(*l3b.PublisherV2Authority)) 
 	require.NoError(t, err)
 	require.True(t, readerExit.Success())
 	require.True(t, owner.FinishClose(launch.Epoch), "the stopped cohort left the epoch drained")
+	if after != nil {
+		after(t, owner, profile, launch.Receipts)
+	}
 }
 
 // Test_BootstrapPublisherV2Authority_RefusesWithGuest verifies that the two

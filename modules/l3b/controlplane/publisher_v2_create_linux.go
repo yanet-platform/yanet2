@@ -32,6 +32,11 @@ var ErrPublisherV2PermitRefused = errors.New(
 	"publisher_v2: the create permit is not a live grant for this create",
 )
 
+// publisherV2AfterPlanFault is the test-only cut between a plan and its journal
+// slot. A test installs it to make the operation fail in the window the deferred
+// cancel protects; it is nil in production.
+var publisherV2AfterPlanFault func() error
+
 // permitPair is the exact name and kind an absence interval belongs to.
 type permitPair struct {
 	Name string
@@ -222,8 +227,7 @@ func (m *PublisherV2Authority) PrepareCreate(
 // the predecessor it was observed against.
 func (m *PublisherV2Authority) CreateService(
 	request *l3bpb.CreateServiceRequest,
-) (authority.MutationToken, error) {
-	var accepted authority.MutationToken
+) (accepted authority.MutationToken, err error) {
 	if m == nil {
 		return accepted, errPublisherV2Detached
 	}
@@ -307,6 +311,24 @@ func (m *PublisherV2Authority) CreateService(
 			TailBytes: uint64(len(export)),
 		},
 	}
+	// The revision this create advances is decided before the plan spends
+	// anything: an exhausted revision refuses here, not after the arena room and
+	// the identities were already reserved.
+	composition, err := authority.AdvanceAcceptedSnapshot(
+		authority.AcceptedSnapshot{
+			Predecessor:            root.Ref,
+			Services:               root.Services,
+			VirtualServices:        root.VirtualServices,
+			ModuleConfigs:          root.ModuleConfigs,
+			ServiceRevision:        root.ServiceRevision,
+			VirtualServiceRevision: root.VirtualServiceRevision,
+			ModuleConfigRevision:   root.ModuleConfigRevision,
+		},
+		authority.SnapshotChange{Services: 1},
+	)
+	if err != nil {
+		return accepted, err
+	}
 	// The whole reservation is proved under one lock before anything is spent: the
 	// candidate's room in its own arena, the exact length, the room, the cell and the
 	// chain of every object record, and the identity budget this operation needs.
@@ -321,6 +343,21 @@ func (m *PublisherV2Authority) CreateService(
 	)
 	if err != nil {
 		return accepted, err
+	}
+	// Until the journal slot exists nothing can name this plan: a failure below
+	// releases it, so the same index is plannable again and an idle stop is clean.
+	planned := true
+	defer func() {
+		if planned {
+			err = errors.Join(err, m.participant.CancelObjectAppends(
+				epoch, index, operation, plan,
+			))
+		}
+	}()
+	if publisherV2AfterPlanFault != nil {
+		if err := publisherV2AfterPlanFault(); err != nil {
+			return accepted, err
+		}
 	}
 	// The incarnation is this object's stable identity; it is spent only after the
 	// reservation exists.
@@ -341,21 +378,6 @@ func (m *PublisherV2Authority) CreateService(
 	}
 	// A create adds one member to the service list: the new row carries the member
 	// revision a create starts from, and every other row and revision stays.
-	composition, err := authority.AdvanceAcceptedSnapshot(
-		authority.AcceptedSnapshot{
-			Predecessor:            root.Ref,
-			Services:               root.Services,
-			VirtualServices:        root.VirtualServices,
-			ModuleConfigs:          root.ModuleConfigs,
-			ServiceRevision:        root.ServiceRevision,
-			VirtualServiceRevision: root.VirtualServiceRevision,
-			ModuleConfigRevision:   root.ModuleConfigRevision,
-		},
-		authority.SnapshotChange{Services: 1},
-	)
-	if err != nil {
-		return accepted, err
-	}
 	composition.Services = append(composition.Services, authority.SnapshotRow{
 		Name:           name,
 		Record:         recordRef,
@@ -388,6 +410,9 @@ func (m *PublisherV2Authority) CreateService(
 	}); err != nil {
 		return accepted, err
 	}
+	// The journal now names this composition; from here the slot owns it and the
+	// stop path drops it, so the plan must not be released.
+	planned = false
 	cell, err := m.participant.ClaimManifestCell(epoch, index, operation)
 	if err != nil {
 		return accepted, err
@@ -487,8 +512,7 @@ func (m *PublisherV2Authority) CreateService(
 // The accepted incarnation is read back from the sealed role-5 record itself.
 func (m *PublisherV2Authority) CreateModuleConfig(
 	request *l3bpb.CreateModuleConfigRequest,
-) (*l3bpb.AcceptedVersion, error) {
-	var accepted *l3bpb.AcceptedVersion
+) (accepted *l3bpb.AcceptedVersion, err error) {
 	if m == nil {
 		return accepted, errPublisherV2Detached
 	}
@@ -613,6 +637,27 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	if err != nil {
 		return accepted, err
 	}
+	// The stage published the record's cell and appended the record; until the
+	// journal slot exists nothing can name either, so a failure below releases
+	// them and the same index is plannable again. The target head the stage bound
+	// is not reusable in this epoch by design, so the cancel leaves it.
+	planned := true
+	defer func() {
+		if planned {
+			err = errors.Join(err, m.participant.CancelObjectAppends(
+				epoch, index, operation,
+				[]authority.ObjectAppend{{
+					Reference: 0,
+					Block:     authority.ModuleConfigBlock,
+				}},
+			))
+		}
+	}()
+	if publisherV2AfterPlanFault != nil {
+		if err := publisherV2AfterPlanFault(); err != nil {
+			return accepted, err
+		}
+	}
 	// The new row starts at the member revision zero a non-service list
 	// carries.
 	composition.ModuleConfigs = append(composition.ModuleConfigs,
@@ -647,6 +692,9 @@ func (m *PublisherV2Authority) CreateModuleConfig(
 	}); err != nil {
 		return accepted, err
 	}
+	// The journal now names this composition; from here the slot owns it and the
+	// stop path drops it, so the plan must not be released.
+	planned = false
 	cell, err := m.participant.ClaimManifestCell(epoch, index, operation)
 	if err != nil {
 		return accepted, err
@@ -773,8 +821,7 @@ func moduleConfigToken(epoch, identity uint64) []byte {
 // being present in the accepted snapshot.
 func (m *PublisherV2Authority) CreateVirtualService(
 	request *l3bpb.CreateVirtualServiceRequest,
-) (authority.MutationToken, error) {
-	var accepted authority.MutationToken
+) (accepted authority.MutationToken, err error) {
 	if m == nil {
 		return accepted, errPublisherV2Detached
 	}
@@ -909,6 +956,28 @@ func (m *PublisherV2Authority) CreateVirtualService(
 			Bytes:     authority.VirtualServiceRecordBytes,
 		},
 	}
+	// The revision this create advances is decided before the plan spends
+	// anything: an exhausted revision refuses here, not after the arena room and
+	// the identities were already reserved.
+	composition, err := authority.AdvanceAcceptedSnapshot(
+		authority.AcceptedSnapshot{
+			Predecessor:            root.Ref,
+			Services:               root.Services,
+			VirtualServices:        root.VirtualServices,
+			ModuleConfigs:          root.ModuleConfigs,
+			ServiceRevision:        root.ServiceRevision,
+			VirtualServiceRevision: root.VirtualServiceRevision,
+			ModuleConfigRevision:   root.ModuleConfigRevision,
+		},
+		authority.SnapshotChange{
+			VirtualServices: 1,
+			ParentService:   parent.GetName(),
+			ParentRecord:    parentRow.Record,
+		},
+	)
+	if err != nil {
+		return accepted, err
+	}
 	// The candidate and the object records are reserved together, under one lock:
 	// the composition's room, every record's exact length and room, their cells and
 	// the identity budget are proved before a single intent is published.
@@ -923,6 +992,21 @@ func (m *PublisherV2Authority) CreateVirtualService(
 	)
 	if err != nil {
 		return accepted, err
+	}
+	// Until the journal slot exists nothing can name this plan: a failure below
+	// releases it, so the same index is plannable again and an idle stop is clean.
+	planned := true
+	defer func() {
+		if planned {
+			err = errors.Join(err, m.participant.CancelObjectAppends(
+				epoch, index, operation, plan,
+			))
+		}
+	}()
+	if publisherV2AfterPlanFault != nil {
+		if err := publisherV2AfterPlanFault(); err != nil {
+			return accepted, err
+		}
 	}
 	// One identity per authored real and one for the version: a real's incarnation
 	// is one nonzero object identity, and the version's own incarnation is the
@@ -1007,27 +1091,6 @@ func (m *PublisherV2Authority) CreateVirtualService(
 	if err != nil {
 		return accepted, err
 	}
-	composition, err := authority.AdvanceAcceptedSnapshot(
-		authority.AcceptedSnapshot{
-			Predecessor:            root.Ref,
-			Services:               root.Services,
-			VirtualServices:        root.VirtualServices,
-			ModuleConfigs:          root.ModuleConfigs,
-			ServiceRevision:        root.ServiceRevision,
-			VirtualServiceRevision: root.VirtualServiceRevision,
-			ModuleConfigRevision:   root.ModuleConfigRevision,
-		},
-		authority.SnapshotChange{
-			VirtualServices: 1,
-			ParentService:   parent.GetName(),
-			ParentRecord:    parentRow.Record,
-		},
-	)
-	if err != nil {
-		return accepted, err
-	}
-	// The parent row keeps the member revision the composition advanced; only the
-	// list of versions gains its new row.
 	composition.VirtualServices = append(composition.VirtualServices,
 		authority.SnapshotRow{Name: name, Record: recordRef},
 	)
@@ -1059,6 +1122,9 @@ func (m *PublisherV2Authority) CreateVirtualService(
 	}); err != nil {
 		return accepted, err
 	}
+	// The journal now names this composition; from here the slot owns it and the
+	// stop path drops it, so the plan must not be released.
+	planned = false
 	cell, err := m.participant.ClaimManifestCell(epoch, index, operation)
 	if err != nil {
 		return accepted, err

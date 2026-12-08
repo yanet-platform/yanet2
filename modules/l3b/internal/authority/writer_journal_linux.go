@@ -4,6 +4,7 @@ package authority
 #cgo CFLAGS: -D_GNU_SOURCE -I../../../../
 #include <stdlib.h>
 #include "modules/l3b/dataplane/l3b_catalogue.h"
+#include "modules/l3b/dataplane/l3b_accepted_record.h"
 #include "modules/l3b/dataplane/l3b_module_config_v2.h"
 #include "modules/l3b/dataplane/l3b_receipts.h"
 #include "modules/l3b/dataplane/l3b_journal.h"
@@ -968,6 +969,27 @@ go_journal_drop_matches(
 	return l3b_outcome_receipt_agrees(receipt, &fields);
 }
 
+// The next journal index of this writer, or UINT64_MAX when the domain cannot
+// be resolved. The stop reads it before the drop walk to release a plan that
+// never took its slot.
+static uint64_t
+go_journal_next_index(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks
+) {
+	if (view == NULL || profile == NULL || blocks == NULL) {
+		return UINT64_MAX;
+	}
+	struct l3b_role_arena *arena = l3b_mutation_arena(view, profile, blocks);
+	struct l3b_writer_domain_v1 *domain = l3b_writer_domain(arena);
+	if (domain == NULL) {
+		return UINT64_MAX;
+	}
+
+	return l3b_journal_sequence(domain);
+}
+
 // Seal the normal drop of every accepted operation of this stopped writer.
 //
 // Returns 1 when every slot settled, 0 when the caller's mapping or arguments do
@@ -1441,6 +1463,93 @@ go_candidate_checksum(
 	return true;
 }
 
+// Resolve the incarnation of the object an accepted result names.
+//
+// Returns 1 with the incarnation when the accepted snapshot row carries that
+// identity and its exact sealed record proves the value, 0 when no row carries
+// the identity, and -1 when a row carries it but does not prove the value. The
+// caller treats a named but unproved row as missing evidence; an identity that
+// names no row is a result outside the snapshot, which this receipt cannot read
+// as an object.
+static int
+go_accepted_object_incarnation(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	const struct l3b_mutation_v1 *record,
+	uint64_t accepted_identity,
+	uint64_t *incarnation
+) {
+	if (view == NULL || profile == NULL || blocks == NULL || record == NULL ||
+	    accepted_identity == 0 || incarnation == NULL) {
+		return -1;
+	}
+	const struct l3b_accepted_snapshot_v1 *candidate =
+		l3b_mutation_snapshot(
+			view, profile, blocks, record->candidate,
+			record->record.operation
+		);
+	if (candidate == NULL) {
+		return -1;
+	}
+	const size_t services = candidate->service_count;
+	const size_t virtual_services = candidate->virtual_service_count;
+	const size_t module_configs = candidate->module_config_count;
+	if (services > SIZE_MAX - virtual_services ||
+	    services + virtual_services > SIZE_MAX - module_configs) {
+		return -1;
+	}
+	const size_t total = services + virtual_services + module_configs;
+	const uint64_t operation = record->record.operation;
+	bool named = false;
+	for (size_t at = 0; at < total; ++at) {
+		const struct l3b_accepted_snapshot_row *row = &candidate->rows[at];
+		if (row->record.identity != accepted_identity) {
+			continue;
+		}
+		if (named) {
+			return -1;
+		}
+		named = true;
+		// The row's segment is the candidate's claim, not evidence of the
+		// record's kind: a row put in the wrong segment is refused by
+		// acceptance later, while this receipt still has to answer the
+		// object its identity names. The sealed record's own format decides.
+		uint64_t value = 0;
+		unsigned resolved = 0;
+		const struct l3b_accepted_service_v1 *service =
+			l3b_accepted_service_resolve_exact(
+				view, profile, blocks, row->record, operation
+			);
+		if (service != NULL) {
+			value = service->incarnation;
+			++resolved;
+		}
+		const struct l3b_accepted_virtual_service_v1 *version =
+			l3b_accepted_virtual_service_resolve_exact(
+				view, profile, blocks, row->record, operation
+			);
+		if (version != NULL) {
+			value = version->incarnation;
+			++resolved;
+		}
+		const struct l3b_accepted_module_config_v1 *config =
+			l3b_accepted_module_config_resolve_exact(
+				view, profile, blocks, row->record, operation
+			);
+		if (config != NULL) {
+			value = config->incarnation;
+			++resolved;
+		}
+		if (resolved != 1 || value == 0) {
+			return -1;
+		}
+		*incarnation = value;
+	}
+
+	return named ? 1 : 0;
+}
+
 // Seal the D2 receipt of one adopted operation from its own journal record.
 //
 // The receipt answers with the record's own predecessor, candidate and D1
@@ -1508,6 +1617,23 @@ go_d2_seal(
 	    )) {
 		return 0;
 	}
+	// The accepted result names an object row: read its incarnation from that
+	// exact sealed record. A result whose identity names no row of the snapshot
+	// has no object incarnation there (a delete removes its row), so the receipt
+	// keeps the publisher identity it always carried instead of inventing one.
+	uint64_t accepted_incarnation = incarnation;
+	switch (go_accepted_object_incarnation(
+		view, profile, blocks, record, accepted_identity,
+		&accepted_incarnation
+	)) {
+	case 1:
+		break;
+	case 0:
+		accepted_incarnation = incarnation;
+		break;
+	default:
+		return 0;
+	}
 	const struct l3b_d2_fields fields = {
 		.operation = operation,
 		.epoch = epoch,
@@ -1516,7 +1642,7 @@ go_d2_seal(
 		.accepted = {accepted_epoch, accepted_identity},
 		.accepted_checksum = accepted_checksum,
 		.d1_receipt = record->d1_receipt,
-		.accepted_incarnation = incarnation,
+		.accepted_incarnation = accepted_incarnation,
 	};
 
 	return l3b_d2_receipt_seal(receipt, &fields) ? 1 : 0;
@@ -3204,6 +3330,18 @@ func (m *InstanceParticipant) dropAcceptedLocked(epoch uint64) error {
 	pins.Pin(&state.profile.blocks[0])
 	pins.Pin(&capacity)
 	defer pins.Unpin()
+	// A plan that stopped before its journal slot exists left cells at the next
+	// index. Nothing can name them, and the drop walk below never sees them, so
+	// an idle stop would report a clean close while the closure still reads an
+	// unfinished reservation. Releasing them here keeps the stop answer true;
+	// a cell the cancel cannot prove makes the stop unavailable instead.
+	next := uint64(C.go_journal_next_index(
+		&state.view, &state.profile.native, &state.profile.blocks[0],
+	))
+	if next < uint64(state.block11.MutationSlots) &&
+		m.cancelObjectAppendsLocked(state, epoch, next, 0, nil) != nil {
+		return ErrJournalUnavailable
+	}
 	switch int(C.go_journal_drop_all(
 		&state.view,
 		&state.profile.native,
