@@ -3,6 +3,7 @@
 use core::{
     fmt::{self, Display, Formatter},
     marker::PhantomData,
+    ops::Deref,
 };
 
 use crate::dp::{
@@ -21,16 +22,20 @@ use crate::dp::{
 /// the prepared value, so no reference outlives the call.
 ///
 /// The SDK implements it for its handles, which open to the worker's memory,
-/// for shared references and `PhantomData`, and for `()`, `Option`, arrays and
-/// tuples of them, part by part. `#[derive(Open)]` on a module's view, the
-/// struct its handler works with, generates the prepared value the view opens
-/// from.
+/// for shared references, `PhantomData` and [`Lend`], and for `()`, `Option`,
+/// arrays and tuples of them, part by part. `#[derive(Open)]` on a module's
+/// view, the struct its handler works with, generates the prepared value the
+/// view opens from.
 ///
 /// # Safety
 ///
 /// [`Open::claims`] reports every block of worker memory that
 /// [`Open::open`] lends exclusively, and what `open` returns borrows nothing
 /// beyond the worker memory it reports, its counters and `self`.
+///
+/// A value reaches the worker memory it lends only through `open`, never
+/// through `&self`: a [`Lend`] lends the value it keeps, handles in it
+/// included, shared and without a claim.
 pub unsafe trait Open {
     /// What the value opens to for a call that borrows it for `'a`.
     type Opened<'a>
@@ -141,6 +146,106 @@ unsafe impl<T: ?Sized> Open for &T {
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
+/// A value the prepared value keeps and lends to each call without copying it.
+///
+/// The prepare step stores a `Lend<T>`, and a view's field of `Lend<&'cx T>`
+/// opens to a reference to it. It keeps a value a prepare step resolves once a
+/// generation, such as a view of an object's tables, which a field of the
+/// value's own type would copy at each call; a field of `&'cx T` refers to a
+/// value kept elsewhere. A value with a lifetime is kept at the prepared
+/// value's and lent at the call's, so it must be covariant in that lifetime.
+///
+/// ```
+/// use core::ptr;
+///
+/// use yanet_sdk::{Lend, Open};
+///
+/// pub struct Tables<'p, F> {
+///     routes: &'p [u32],
+///     family: F,
+/// }
+///
+/// #[derive(Open)]
+/// pub struct View<'cx, F> {
+///     tables: Lend<&'cx Tables<'cx, F>>,
+///     limits: Lend<&'cx [u64; 32]>,
+/// }
+///
+/// let routes = [10, 20, 30];
+/// let mut prepared = ViewPrepared {
+///     tables: Lend(Tables { routes: &routes, family: 4_u8 }),
+///     limits: Lend([7; 32]),
+/// };
+/// let mut claimed = 0;
+/// prepared.claims(&mut |_, _| claimed += 1);
+/// assert_eq!(0, claimed);
+///
+/// let Lend(kept) = &prepared.tables;
+/// let kept: *const Tables<'_, u8> = kept;
+/// // SAFETY: nothing else reaches the value, which lends no worker memory.
+/// let view = unsafe { prepared.open() };
+/// assert!(ptr::eq(kept, &*view.tables));
+/// assert_eq!(
+///     (&[10, 20, 30][..], 4),
+///     (view.tables.routes, view.tables.family)
+/// );
+/// assert_eq!(7, view.limits[31]);
+/// ```
+///
+/// A value not covariant in its lifetime is refused:
+///
+/// ```compile_fail
+/// use core::cell::Cell;
+///
+/// use yanet_sdk::{Lend, Open};
+///
+/// pub struct Tables<'p>(Cell<&'p u64>);
+///
+/// #[derive(Open)]
+/// pub struct View<'cx> {
+///     tables: Lend<&'cx Tables<'cx>>,
+/// }
+/// ```
+#[repr(transparent)]
+pub struct Lend<T>(pub T);
+
+impl<T> Deref for Lend<&T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        let Self(value) = self;
+        value
+    }
+}
+
+impl<T> View for Lend<&T> {
+    type Prepared<'p>
+        = Lend<T>
+    where
+        Self: 'p;
+}
+
+// SAFETY: lends the kept value shared and claims nothing. A handle in it
+// reaches its blocks only through `Open::open`, which is unsafe, never
+// through `&self`, and the SDK opens only the prepared value's own fields,
+// never a lent value, so the call reaches no block through the value.
+unsafe impl<T> Open for Lend<T> {
+    type Opened<'a>
+        = Lend<&'a T>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    unsafe fn open(&mut self) -> Lend<&T> {
+        let Self(value) = self;
+        Lend(value)
+    }
+
+    #[inline(always)]
+    fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
+}
+
 /// A type a handler's call works with, which names the prepared value that
 /// opens to it: what `#[derive(Open)]` stores for a field of a view.
 ///
@@ -149,7 +254,8 @@ unsafe impl<T: ?Sized> Open for &T {
 /// [`ChunksMut`](crate::dp::ChunksMut), as a
 /// [`WorkerChunks`](crate::dp::WorkerChunks), a bound counter as its handle,
 /// the objects a slice of links names, [`ObjectsMut`](crate::dp::ObjectsMut),
-/// as an [`ObjectSlice`](crate::dp::ObjectSlice), a shared reference and
+/// as an [`ObjectSlice`](crate::dp::ObjectSlice), a lent value,
+/// `Lend<&T>`, as the [`Lend`] that keeps it, a shared reference and
 /// `PhantomData` as themselves, and `Option`, arrays and tuples part by part.
 pub trait View {
     /// The stored representation, with opening bounds checked separately.
