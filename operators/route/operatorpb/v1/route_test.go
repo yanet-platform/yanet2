@@ -228,3 +228,58 @@ func Test_Update_Validate(t *testing.T) {
 		})
 	}
 }
+
+// Test_CountMPLSRoutesRequest_Validate verifies that MPLS route counting
+// requires a config name and rejects both family filters together.
+func Test_CountMPLSRoutesRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name    string
+		request *operatorpb.CountMPLSRoutesRequest
+		message string
+	}{
+		{name: "empty name", request: &operatorpb.CountMPLSRoutesRequest{}, message: "name is required"},
+		{name: "name set", request: &operatorpb.CountMPLSRoutesRequest{Name: "route0"}},
+		{
+			name:    "both family filters",
+			request: &operatorpb.CountMPLSRoutesRequest{Name: "route0", Ipv4Only: true, Ipv6Only: true},
+			message: "ipv4_only and ipv6_only must not both be set",
+		},
+		{name: "nil request", request: nil, message: "name is required"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.request.Validate()
+			if tc.message == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.message)
+			}
+		})
+	}
+}
+
+// Test_LookupMPLSRouteRequest_Validate verifies that MPLS lookup requires a
+// config name while leaving address decoding to the handler.
+func Test_LookupMPLSRouteRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name    string
+		request *operatorpb.LookupMPLSRouteRequest
+		message string
+	}{
+		{name: "empty name", request: &operatorpb.LookupMPLSRouteRequest{}, message: "name is required"},
+		{name: "name set without address", request: &operatorpb.LookupMPLSRouteRequest{Name: "route0"}},
+		{name: "nil request", request: nil, message: "name is required"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.request.Validate()
+			if tc.message == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.message)
+			}
+		})
+	}
+}

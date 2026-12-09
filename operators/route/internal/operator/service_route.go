@@ -316,6 +316,81 @@ func (m *RouteService) FlushRoutes(
 	return &operatorpb.FlushRoutesResponse{}, nil
 }
 
+// CountMPLSRoutes counts the prefixes and paths of the named MPLS RIB.
+func (m *RouteService) CountMPLSRoutes(
+	ctx context.Context,
+	req *operatorpb.CountMPLSRoutesRequest,
+) (*operatorpb.CountMPLSRoutesResponse, error) {
+	name := req.GetName()
+	holder, ok := m.mplsRIBs.Get(name)
+	if !ok {
+		if m.isConfigured(name) {
+			return &operatorpb.CountMPLSRoutesResponse{}, nil
+		}
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	}
+
+	count := holder.Count(!req.GetIpv6Only(), !req.GetIpv4Only())
+
+	response := &operatorpb.CountMPLSRoutesResponse{
+		Prefixes:  uint64(count.Prefixes),
+		Published: uint64(count.Published),
+	}
+	for _, source := range slices.Sorted(maps.Keys(count.Routes)) {
+		response.Sources = append(response.Sources, &operatorpb.MPLSSourceCount{
+			Source: operatorpb.RouteSourceID(source),
+			Routes: uint64(count.Routes[source]),
+		})
+	}
+
+	return response, nil
+}
+
+// LookupMPLSRoute returns the paths of the longest prefix of the named MPLS
+// RIB that covers the address.
+func (m *RouteService) LookupMPLSRoute(
+	ctx context.Context,
+	req *operatorpb.LookupMPLSRouteRequest,
+) (*operatorpb.LookupMPLSRouteResponse, error) {
+	name := req.GetName()
+	addr, err := req.GetIpAddr().ToAddr()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid ip_addr (bytes=%x): %v", req.GetIpAddr().GetAddr(), err)
+	}
+
+	holder, ok := m.mplsRIBs.Get(name)
+	if !ok {
+		if m.isConfigured(name) {
+			return &operatorpb.LookupMPLSRouteResponse{}, nil
+		}
+		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+	}
+
+	prefix, paths, ok := holder.LongestMatch(addr)
+	if !ok {
+		return &operatorpb.LookupMPLSRouteResponse{}, nil
+	}
+
+	matched, err := commonpb.NewIPPrefixFromPrefix(prefix)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to convert matched prefix %q: %v", prefix, err)
+	}
+
+	response := &operatorpb.LookupMPLSRouteResponse{
+		Prefix: matched,
+		Routes: make([]*operatorpb.Route, 0, len(paths)),
+	}
+	for _, path := range paths {
+		route, err := operatorpb.FromRIBRoute(&path.Route, path.IsBest)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to convert route: %v", err)
+		}
+		response.Routes = append(response.Routes, route)
+	}
+
+	return response, nil
+}
+
 // FeedRIB receives a stream of route updates and applies them to the
 // matching RIB. Session semantics mirror the legacy route-module
 // implementation: a new stream supersedes any prior session for the

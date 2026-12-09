@@ -65,6 +65,21 @@ func (m *FlushRoutesRequest) Validate() error {
 	return nil
 }
 
+func (m *CountMPLSRoutesRequest) Validate() error {
+	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
+		return err
+	}
+	if m.GetIpv4Only() && m.GetIpv6Only() {
+		return errors.New("ipv4_only and ipv6_only must not both be set")
+	}
+
+	return nil
+}
+
+func (m *LookupMPLSRouteRequest) Validate() error {
+	return commonpb.ValidateModuleName("name", m.GetName())
+}
+
 func (m *Update) Validate() error {
 	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
 		return err

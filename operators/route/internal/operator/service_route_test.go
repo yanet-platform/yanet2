@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
@@ -1291,4 +1292,140 @@ func Test_RouteService_NewSessions_SameOwnerForBothRIBs(t *testing.T) {
 			"the stream owning one RIB must own the other",
 		)
 	}
+}
+
+// vpnPath returns a BIRD VPN path to the prefix through the nexthop with one
+// label, as the peer announces it under RD 1.
+func vpnPath(prefix string, nexthop string, peer string, label uint32) rib.Route {
+	return rib.Route{
+		Prefix:         netip.MustParsePrefix(prefix),
+		NextHop:        netip.MustParseAddr(nexthop),
+		Peer:           netip.MustParseAddr(peer),
+		RD:             1,
+		SourceID:       rib.RouteSourceBird,
+		MplsLabelStack: []uint32{label},
+	}
+}
+
+// feedMPLSPaths stores the paths in the MPLS RIB of route0 under one active
+// feed session.
+func feedMPLSPaths(t *testing.T, svc *RouteService, paths ...rib.Route) {
+	t.Helper()
+
+	holder := svc.mplsRIBs.GetOrCreate("route0")
+	require.True(t, holder.Update(holder.NewSession(), paths...))
+}
+
+// Test_RouteService_MPLSRoutes_UnknownConfig verifies that a missing MPLS RIB
+// is NotFound for an unknown name and empty for the configured one, and that
+// a read creates no RIB.
+func Test_RouteService_MPLSRoutes_UnknownConfig(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   string
+		expected codes.Code
+	}{
+		{name: "unknown config", config: "unknown", expected: codes.NotFound},
+		{name: "configured module", config: "route0", expected: codes.OK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+			ctx := t.Context()
+
+			count, err := svc.CountMPLSRoutes(ctx, &operatorpb.CountMPLSRoutesRequest{Name: tc.config})
+			require.Equal(t, tc.expected, status.Code(err))
+			require.Zero(t, count.GetPrefixes())
+
+			lookup, err := svc.LookupMPLSRoute(ctx, &operatorpb.LookupMPLSRouteRequest{
+				Name:   tc.config,
+				IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1")),
+			})
+			require.Equal(t, tc.expected, status.Code(err))
+			require.Empty(t, lookup.GetRoutes())
+
+			_, ok := svc.mplsRIBs.Get(tc.config)
+			require.False(t, ok, "a read must not create the MPLS RIB")
+		})
+	}
+}
+
+// Test_RouteService_CountMPLSRoutes_FamilyFilter verifies that the count
+// reports prefixes, published tunnels and routes per source of the selected
+// family only.
+func Test_RouteService_CountMPLSRoutes_FamilyFilter(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	feedMPLSPaths(t, svc,
+		vpnPath("10.0.0.0/24", "192.0.2.1", "198.51.100.1", 100),
+		vpnPath("10.0.0.0/24", "192.0.2.2", "198.51.100.2", 200),
+		vpnPath("2001:db8:1::/48", "2001:db8::1", "198.51.100.1", 300),
+	)
+
+	cases := []struct {
+		name     string
+		request  *operatorpb.CountMPLSRoutesRequest
+		expected *operatorpb.CountMPLSRoutesResponse
+	}{
+		{
+			name:    "no filter",
+			request: &operatorpb.CountMPLSRoutesRequest{Name: "route0"},
+			expected: &operatorpb.CountMPLSRoutesResponse{
+				Prefixes:  2,
+				Published: 3,
+				Sources: []*operatorpb.MPLSSourceCount{
+					{Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, Routes: 3},
+				},
+			},
+		},
+		{
+			name:    "IPv6 only",
+			request: &operatorpb.CountMPLSRoutesRequest{Name: "route0", Ipv6Only: true},
+			expected: &operatorpb.CountMPLSRoutesResponse{
+				Prefixes:  1,
+				Published: 1,
+				Sources: []*operatorpb.MPLSSourceCount{
+					{Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, Routes: 1},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			response, err := svc.CountMPLSRoutes(t.Context(), tc.request)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(tc.expected, response), "got %v", response)
+		})
+	}
+}
+
+// Test_RouteService_LookupMPLSRoute_LongestMatch verifies the longest match
+// and an empty answer for an uncovered address.
+func Test_RouteService_LookupMPLSRoute_LongestMatch(t *testing.T) {
+	svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
+	feedMPLSPaths(t, svc,
+		vpnPath("10.0.0.0/8", "192.0.2.1", "198.51.100.1", 100),
+		vpnPath("10.1.0.0/16", "192.0.2.2", "198.51.100.1", 200),
+	)
+
+	response, err := svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+		Name:   "route0",
+		IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
+	})
+	require.NoError(t, err)
+	prefix, err := response.GetPrefix().ToPrefix()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParsePrefix("10.1.0.0/16"), prefix)
+	require.Len(t, response.GetRoutes(), 1)
+	require.Equal(t, []uint32{200}, response.GetRoutes()[0].GetMplsLabelStack())
+	require.True(t, response.GetRoutes()[0].GetIsBest())
+
+	response, err = svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+		Name:   "route0",
+		IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+	})
+	require.NoError(t, err)
+	require.Nil(t, response.GetPrefix())
+	require.Empty(t, response.GetRoutes())
 }

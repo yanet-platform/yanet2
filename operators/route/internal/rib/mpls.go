@@ -37,6 +37,17 @@ type mplsPathList struct {
 	paths map[mplsPathKey]Route
 }
 
+// IsEmpty reports whether the prefix has no paths.
+func (m mplsPathList) IsEmpty() bool {
+	return len(m.paths) == 0
+}
+
+// MPLSPath is a path of the MPLS RIB and whether it is published.
+type MPLSPath struct {
+	Route  Route
+	IsBest bool
+}
+
 // MPLSRIB is the operator's MPLS routing table.
 //
 // An MPLS nexthop is a tunnel endpoint, so it needs no neighbour
@@ -50,7 +61,69 @@ type MPLSRIB struct {
 	changedAt atomic.Int64
 	// sessionID is the active feed stream, zero before the first one.
 	sessionID atomic.Uint64
-	log       *zap.Logger
+	// sizeMu guards sizes, so a count reads them without the RIB lock.
+	sizeMu sync.Mutex
+	// sizes holds the size of the IPv4 prefixes, then of the IPv6 ones.
+	sizes [2]mplsSize
+	log   *zap.Logger
+}
+
+// mplsSize is the size of the prefixes of one address family.
+//
+// The RIB keeps it up to date on every change, so counting a table of
+// millions of routes reads a few numbers instead of walking it.
+type mplsSize struct {
+	// prefixes is the number of prefixes with a path.
+	prefixes int
+	// published is the number of tunnels the prefixes publish.
+	published int
+	// routes is the number of paths of each source.
+	routes map[RouteSourceID]int
+}
+
+func newMPLSSize() mplsSize {
+	return mplsSize{routes: map[RouteSourceID]int{}}
+}
+
+// AddPublished adds the change from before to after to the published
+// tunnels and reports whether the published tunnels changed.
+func (m *mplsSize) AddPublished(before []Route, after []Route) bool {
+	m.published += len(after) - len(before)
+	return !samePublished(before, after)
+}
+
+// AddPrefix counts a prefix that the route creates with itself as its only
+// path.
+func (m *mplsSize) AddPrefix(route Route) {
+	m.prefixes++
+	m.published++
+	m.routes[route.SourceID]++
+}
+
+// RemovePrefix uncounts a prefix whose last path is gone.
+func (m *mplsSize) RemovePrefix() {
+	m.prefixes--
+}
+
+// AddRoute counts a path of the source.
+func (m *mplsSize) AddRoute(source RouteSourceID) {
+	m.routes[source]++
+}
+
+// RemoveRoute uncounts a path of the source.
+func (m *mplsSize) RemoveRoute(source RouteSourceID) {
+	m.routes[source]--
+}
+
+// AddTo adds the size to count.
+func (m *mplsSize) AddTo(count *MPLSCount) {
+	count.Prefixes += m.prefixes
+	count.Published += m.published
+	for source, routes := range m.routes {
+		if routes > 0 {
+			count.Routes[source] += routes
+		}
+	}
 }
 
 // NewMPLSRIB returns an empty MPLSRIB.
@@ -62,22 +135,25 @@ func NewMPLSRIB(options ...Option) *MPLSRIB {
 
 	return &MPLSRIB{
 		prefixes: maptrie.NewMapTrie[netip.Prefix, netip.Addr, mplsPathList](0),
+		sizes:    [2]mplsSize{newMPLSSize(), newMPLSSize()},
 		log:      opts.Log,
 	}
 }
 
-// Withdraw drops the path and reports whether the published tunnels of the
-// prefix changed.
-func (m mplsPathList) Withdraw(route Route) (mplsPathList, bool) {
+// Withdraw drops the path, moves size by the change, and reports whether
+// the published tunnels of the prefix changed.
+func (m mplsPathList) Withdraw(route Route, size *mplsSize) (mplsPathList, bool) {
 	key := newMPLSPathKey(route)
 	// BGP may send a withdraw without any preceding update.
-	if _, ok := m.paths[key]; !ok {
+	stored, ok := m.paths[key]
+	if !ok {
 		return m, false
 	}
 
 	before := m.AppendBest(nil)
 	delete(m.paths, key)
-	return m, !samePublished(before, m.AppendBest(nil))
+	size.RemoveRoute(stored.SourceID)
+	return m, size.AddPublished(before, m.AppendBest(nil))
 }
 
 // Stale returns the paths stored by sessionID and older sessions.
@@ -91,12 +167,18 @@ func (m mplsPathList) Stale(sessionID uint64) []Route {
 	return stale
 }
 
-// Update records the path, replacing an earlier version of it, and reports
-// whether the published tunnels of the prefix changed.
-func (m mplsPathList) Update(route Route) (mplsPathList, bool) {
+// Update records the path, replacing an earlier version of it, moves size
+// by the change, and reports whether the published tunnels of the prefix
+// changed.
+func (m mplsPathList) Update(route Route, size *mplsSize) (mplsPathList, bool) {
 	before := m.AppendBest(nil)
-	m.paths[newMPLSPathKey(route)] = route
-	return m, !samePublished(before, m.AppendBest(nil))
+	key := newMPLSPathKey(route)
+	if stored, ok := m.paths[key]; ok {
+		size.RemoveRoute(stored.SourceID)
+	}
+	m.paths[key] = route
+	size.AddRoute(route.SourceID)
+	return m, size.AddPublished(before, m.AppendBest(nil))
 }
 
 // AppendBest appends the prefix's ECMP set to routes, one route per
@@ -131,6 +213,29 @@ func (m mplsPathList) AppendBest(routes []Route) []Route {
 		routes = append(routes, *route)
 	}
 	return routes
+}
+
+// AppendPaths appends every path of the prefix to paths, the published
+// ones first, each group ordered by tunnel.
+func (m mplsPathList) AppendPaths(paths []MPLSPath) []MPLSPath {
+	start := len(paths)
+	for _, route := range m.AppendBest(nil) {
+		paths = append(paths, MPLSPath{Route: route, IsBest: true})
+	}
+	published := paths[start:]
+	publishedKeys := make(map[mplsPathKey]struct{}, len(published))
+	for _, path := range published {
+		publishedKeys[newMPLSPathKey(path.Route)] = struct{}{}
+	}
+	for _, route := range m.paths {
+		if _, ok := publishedKeys[newMPLSPathKey(route)]; !ok {
+			paths = append(paths, MPLSPath{Route: route})
+		}
+	}
+	slices.SortStableFunc(paths[start+len(published):], func(first MPLSPath, second MPLSPath) int {
+		return compareTunnelRoutes(&first.Route, &second.Route)
+	})
+	return paths
 }
 
 // samePublished reports whether two ECMP sets of a prefix publish the same
@@ -173,6 +278,56 @@ func (m *MPLSRIB) Best() []Route {
 		}
 	}
 	return routes
+}
+
+// LongestMatch returns the longest prefix covering addr with its paths, or
+// false when no prefix covers it.
+func (m *MPLSRIB) LongestMatch(addr netip.Addr) (netip.Prefix, []MPLSPath, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	prefix, list, ok := m.prefixes.Lookup(addr)
+	if !ok {
+		return netip.Prefix{}, nil, false
+	}
+	return prefix, list.AppendPaths(nil), true
+}
+
+// MPLSCount is the size of an MPLS RIB.
+type MPLSCount struct {
+	// Prefixes is the number of prefixes with a path.
+	Prefixes int
+	// Published is the number of tunnels the RIB publishes.
+	Published int
+	// Routes is the number of paths of each source.
+	Routes map[RouteSourceID]int
+}
+
+// Count returns the size of the IPv4 prefixes, the IPv6 ones or both.
+//
+// It reads the size the RIB keeps up to date and never takes the RIB lock,
+// so it answers at once whatever the size of the table and holds no writer
+// back.
+func (m *MPLSRIB) Count(ipv4 bool, ipv6 bool) MPLSCount {
+	m.sizeMu.Lock()
+	defer m.sizeMu.Unlock()
+
+	count := MPLSCount{Routes: map[RouteSourceID]int{}}
+	for family, include := range [2]bool{ipv4, ipv6} {
+		if !include {
+			continue
+		}
+		m.sizes[family].AddTo(&count)
+	}
+	return count
+}
+
+// size returns the size of the family of prefix. The caller holds sizeMu.
+func (m *MPLSRIB) size(prefix netip.Prefix) *mplsSize {
+	if prefix.Addr().Is4() {
+		return &m.sizes[0]
+	}
+	return &m.sizes[1]
 }
 
 // ChangedAt returns when the best routes last changed, or the zero time
@@ -282,14 +437,20 @@ func (m *MPLSRIB) CleanupTask(sessionID uint64, quit chan bool, ttl time.Duratio
 // apply records or withdraws one path and reports whether the published
 // tunnels of its prefix changed. The caller holds the write lock.
 func (m *MPLSRIB) apply(route Route) bool {
-	changed := false
+	m.sizeMu.Lock()
+	defer m.sizeMu.Unlock()
+	size := m.size(route.Prefix)
 
+	changed := false
 	if route.ToRemove {
 		m.prefixes.UpdateOrDelete(
 			route.Prefix,
-			func(m mplsPathList) (mplsPathList, bool) {
-				m, changed = m.Withdraw(route)
-				return m, len(m.paths) == 0
+			func(list mplsPathList) (mplsPathList, bool) {
+				list, changed = list.Withdraw(route, size)
+				if list.IsEmpty() {
+					size.RemovePrefix()
+				}
+				return list, list.IsEmpty()
 			},
 		)
 		return changed
@@ -299,13 +460,14 @@ func (m *MPLSRIB) apply(route Route) bool {
 		route.Prefix,
 		func() mplsPathList {
 			changed = true
+			size.AddPrefix(route)
 			return mplsPathList{
 				paths: map[mplsPathKey]Route{newMPLSPathKey(route): route},
 			}
 		},
-		func(m mplsPathList) mplsPathList {
-			m, changed = m.Update(route)
-			return m
+		func(list mplsPathList) mplsPathList {
+			list, changed = list.Update(route, size)
+			return list
 		},
 	)
 	return changed
