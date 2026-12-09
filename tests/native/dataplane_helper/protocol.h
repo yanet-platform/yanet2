@@ -35,49 +35,53 @@ enum dataplane_helper_bits {
 	dataplane_helper_closed = 1u << 31,
 };
 
-// The requests the helper answers and the words each one reads.
+// The requests the helper answers and the words of the request each one
+// reads.
 enum dataplane_helper_request_op {
 	// Free the harness and end the helper.
 	dataplane_helper_op_quit,
-	// Create the harness of the struct dataplane_ut_config at address.
+	// Create the harness of the configuration at the address.
 	dataplane_helper_op_start,
-	// Hand the generation at address to the workers.
+	// Hand the generation at the address to the workers.
 	dataplane_helper_op_deliver,
 	// Run the published generation's assignment pass again.
 	dataplane_helper_op_reassign,
-	// Set the time of the next rounds to value nanoseconds.
+	// Set the time of the next rounds to the value, in nanoseconds.
 	dataplane_helper_op_time,
-	// Probe the prepare pass of the module type named at address: a
-	// buffer of value bytes, recorded when flags is nonzero.
+	// Probe the prepare pass of the module type named at the address: a
+	// buffer as long as the value, recorded when the flags are nonzero.
 	dataplane_helper_op_probe_prepare,
-	// Copy at most count recorded prepare calls to address.
+	// Copy at most the count of recorded prepare calls to the address.
 	dataplane_helper_op_prepare_calls,
-	// Limit the pool's additional mbufs to value, minus one for none.
+	// Limit the pool's additional mbufs to the value, minus one for none.
 	dataplane_helper_op_allocation_budget,
 	// Nothing: the report carries the pool's outstanding mbufs.
 	dataplane_helper_op_pool_count,
-	// Take count mbufs from the pool, their addresses written at address.
+	// Take the count of mbufs from the pool, their addresses written at the
+	// address.
 	dataplane_helper_op_alloc,
-	// Parse every packet from first on, one verdict byte each at address.
+	// Parse every packet of the list from the first packet on, one verdict
+	// byte each at the address.
 	dataplane_helper_op_parse,
-	// Run a round of worker on the list from first to last, the packets
-	// received on the devices at address, and hold its result.
+	// Run a round of the worker on the list from the first to the last
+	// packet, received on the devices at the address, and hold its result.
 	dataplane_helper_op_round,
-	// Open a round of worker without polling its entries.
+	// Open a round of the worker without polling its entries.
 	dataplane_helper_op_begin_round,
-	// Run the entry of device on worker, the output one when value is
-	// nonzero, on the list from first to last, the packets marked with
-	// flags, and hold its result.
+	// Run the device's entry on the worker, the output one when the value
+	// is nonzero, on the list from the first to the last packet, the
+	// packets marked with the flags, and hold its result.
 	dataplane_helper_op_stage,
 	// Free the held result.
 	dataplane_helper_op_release,
-	// Free the packets of the list from first to last.
+	// Free the packets of the list from the first to the last packet.
 	dataplane_helper_op_free,
-	// Lend count packets from first to last, received on the devices at
-	// address, to a benchmark batch put back as flags says after each
-	// round.
+	// Lend the count of packets of the list from the first to the last
+	// packet, received on the devices at the address, to a benchmark batch
+	// put back as the flags say after each round.
 	dataplane_helper_op_bench_prepare,
-	// Run value rounds of the batch on worker zero, timed.
+	// Run as many rounds of the batch on worker zero as the value says,
+	// timed.
 	dataplane_helper_op_bench_run,
 	// Free the batch; its packets stay lent until freed.
 	dataplane_helper_op_bench_release,

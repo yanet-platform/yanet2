@@ -3,6 +3,7 @@
 package nativetest_test
 
 import (
+	"math"
 	"net"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 )
 
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
@@ -164,8 +166,10 @@ func ipv6ExtensionChainFrame(t *testing.T, payloadLength int, stubs [][2]byte) [
 func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 	hopByHop := byte(layers.IPProtocolIPv6HopByHop)
 	// The 32 stubs of 2048 bytes each take the cursor past 65535 inside
-	// the largest frame a packet's buffer holds: with the 256 bytes of
-	// headroom, the buffer is 65535 bytes long.
+	// the largest frame a packet's buffer holds: with the headroom before
+	// it, the buffer is 65535 bytes long. The Ethernet and IPv6 headers take
+	// 54 bytes of the frame.
+	largest := math.MaxUint16 - int(helperproto.MbufHeadroom) - 54
 	wrapping := make([][2]byte, 32)
 	for idx := range wrapping {
 		wrapping[idx] = [2]byte{hopByHop, 255}
@@ -186,7 +190,7 @@ func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 		},
 		{
 			name:  "advances summing past 65535 bytes",
-			frame: ipv6ExtensionChainFrame(t, 65225, wrapping),
+			frame: ipv6ExtensionChainFrame(t, largest, wrapping),
 		},
 	}
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
