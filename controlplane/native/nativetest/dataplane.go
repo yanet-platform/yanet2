@@ -336,9 +336,10 @@ func (m *Dataplane) initialize(options *Config) error {
 	}
 	m.helperBase, m.buildOptimized = m.channel.Base, m.channel.Optimized != 0
 
-	// The packet zone ends where the channel starts.
+	// The packet zone starts a cache line past the control-plane zone,
+	// whatever its size, and ends where the channel starts.
 	channelOffset := uintptr(unsafe.Pointer(m.channel)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0]))
-	zoneMemory := m.memory.Bytes[m.cpEnd:channelOffset]
+	zoneMemory := m.memory.Bytes[(m.cpEnd+63)&^63 : channelOffset]
 	m.packets = (*layout.BlockAllocator)(unsafe.Pointer(&zoneMemory[0]))
 	shmalloc.Init(m.packets)
 	arena := zoneMemory[unsafe.Sizeof(*m.packets):]

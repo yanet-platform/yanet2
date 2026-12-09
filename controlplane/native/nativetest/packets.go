@@ -162,8 +162,8 @@ func exact(tailroom int) func(int) buffer {
 // offset of its buffer, which follows it in its block. The mbuf belongs to
 // no pool: the harness frees it into the zone.
 func (m *Dataplane) segment(data []byte, shape buffer) (*helperproto.RteMbuf, error) {
-	if shape.Length > math.MaxUint16 {
-		return nil, refused(syscall.EINVAL, "a segment of %d bytes does not fit a buffer", len(data))
+	if err := fit(len(data), shape); err != nil {
+		return nil, err
 	}
 	size := uintptr(mbufSize + shape.Length)
 	block := shmalloc.Alloc(m.packets, size)
@@ -171,6 +171,14 @@ func (m *Dataplane) segment(data []byte, shape buffer) (*helperproto.RteMbuf, er
 		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
 	}
 	return m.fill(unsafe.Slice((*byte)(block), size), data, shape), nil
+}
+
+// fit refuses a buffer longer than an mbuf's length field holds.
+func fit(length int, shape buffer) error {
+	if shape.Length > math.MaxUint16 {
+		return refused(syscall.EINVAL, "a segment of %d bytes does not fit a buffer", length)
+	}
+	return nil
 }
 
 // fill lays an mbuf out at the start of the memory, its buffer behind it,
@@ -520,8 +528,8 @@ func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headro
 }
 
 func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits []uint16, frames [][][]byte) (*RoundResult, error) {
-	if len(limits) > len(frames) || slices.ContainsFunc(limits, func(limit uint16) bool { return int(limit) > headroom-packetSize }) {
-		return nil, refused(syscall.EINVAL, "headroom limits %v for %d packets of %d bytes of headroom", limits, len(frames), headroom-packetSize)
+	if len(tailroom) > len(frames) || len(limits) > len(frames) || slices.ContainsFunc(limits, func(limit uint16) bool { return int(limit) > headroom-packetSize }) {
+		return nil, refused(syscall.EINVAL, "%d tailroom entries and headroom limits %v for %d packets of %d bytes of headroom", len(tailroom), limits, len(frames), headroom-packetSize)
 	}
 	return m.run(round{
 		Name:    "segmented round",
@@ -711,10 +719,16 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) (*benchBat
 	defer m.mu.Unlock()
 	batch := &benchBatch{Scratch: m.newScratch()}
 	size := 0
-	for _, frame := range frames {
+	for idx, frame := range frames {
+		if err := fit(len(frame), contiguous(len(frame))); err != nil {
+			return nil, fmt.Errorf("packet %d: %w", idx, err)
+		}
 		size += mbufSize + contiguous(len(frame)).Length
 	}
 	block := batch.Scratch.Alloc(max(size, 1))
+	if batch.Scratch.Err != nil {
+		return nil, batch.Scratch.Err
+	}
 	for _, frame := range frames {
 		shape := contiguous(len(frame))
 		memory := unsafe.Slice((*byte)(block), mbufSize+shape.Length)
