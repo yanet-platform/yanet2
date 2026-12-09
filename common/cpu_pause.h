@@ -8,8 +8,9 @@
 // loads out across the call, which matters on the fallback path just as
 // much as on the instruction paths.
 //
-// This header must stay free of DPDK headers: it sits on the cgo boundary
-// through common/rwlock.h and lib/fwstate/fwmap.h.
+// This header must stay free of DPDK headers: the native layout's
+// translation unit, compiled without DPDK, reaches it through common/rwlock.h
+// and the fwmap header.
 static inline void
 cpu_pause(void) {
 #if defined(__x86_64__) || defined(__i386__)
