@@ -31,9 +31,11 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
-// packetMemory sizes the packet zone the storage ends with: room for every
-// mbuf of the harness's pool and the packets this process builds.
-const packetMemory = 64 << 20
+// packetMemory sizes the packet zone the storage ends with.
+//
+// It holds every mbuf of the harness's pool and the packets this process
+// builds; the storage is sparse, so pages no packet touches cost nothing.
+const packetMemory = 256 << 20
 
 const (
 	// HelperEnv names a helper binary to run in place of the one the
