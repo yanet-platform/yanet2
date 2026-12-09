@@ -23,10 +23,6 @@
 // Rust type mirroring a C structure has no definition there, so the
 // generated views pin each external view's size at compile time instead.
 //
-// A C structure named as a slice, a pointer to its elements and their
-// count, is the shared-memory package's slice of its element type: fields
-// of its type take that slice, and the structure gets no view of its own.
-//
 // Rust inputs use -language rust and qualified roots such as
 // example::Config=Config. See README.md for layout targets and SDK mappings.
 //
@@ -68,8 +64,6 @@ func main() {
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
 		"comma-separated enums whose enumerators become typed constants, or Rust statics whose fields do")
-	sliceNames := flag.String("slice", "",
-		"comma-separated C structures of a pointer and a count that become shared-memory slices")
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
@@ -81,7 +75,7 @@ func main() {
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
 			"[-language c|rust] [-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
-			"[-slice STRUCT,...] [-constants ENUM,...] [STRUCT...]",
+			"[-constants ENUM,...] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -94,7 +88,6 @@ func main() {
 		TestOutput:  *testOutput,
 		Locals:      map[string]bool{},
 		Relatives:   map[string]bool{},
-		Slices:      map[string]bool{},
 		Externs:     externs,
 	}
 	for local := range strings.SplitSeq(*locals, ",") {
@@ -105,11 +98,6 @@ func main() {
 	for relative := range strings.SplitSeq(*relatives, ",") {
 		if relative != "" {
 			options.Relatives[relative] = true
-		}
-	}
-	for slice := range strings.SplitSeq(*sliceNames, ",") {
-		if slice != "" {
-			options.Slices[slice] = true
 		}
 	}
 	for constant := range strings.SplitSeq(*constants, ",") {
@@ -137,9 +125,6 @@ type options struct {
 	// Relatives holds the struct.field pointers to pointers C stores
 	// relative while their elements stay absolute.
 	Relatives map[string]bool
-	// Slices holds the C structures of a pointer and a count that become
-	// shared-memory slices of their element.
-	Slices map[string]bool
 	// Constants holds the enumerations whose enumerators become typed
 	// constants, and the Rust statics whose fields do.
 	Constants []string

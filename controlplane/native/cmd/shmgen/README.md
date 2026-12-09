@@ -12,10 +12,8 @@ ELF / DWARF -> C frontend    -> storage type graph -> Go emitter -> views + chec
 ```
 
 - `c.go` resolves C declarations and typedefs, reconciles compilation units,
-  and applies pointer annotations, bit-fields, flexible arrays, external
-  views and slices before lowering. A structure named in `-slice`, a
-  relative pointer `data` and an unsigned 8-byte `count`, becomes
-  `shm.Slice` of the pointer's element, checked word by word.
+  and applies pointer annotations, bit-fields, flexible arrays and external
+  views before lowering.
 - `rust.go` resolves qualified identities and generic arguments, reconciles
   definitions, and lowers SDK relative pointers, atomics and tagged enums.
 - `types.go` defines the storage graph: scalar types, arrays, local and
