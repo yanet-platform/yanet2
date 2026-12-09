@@ -814,6 +814,9 @@ func (m *Dataplane) exchangeLocked(name string, request helperproto.Request) (he
 	if m.storage != nil {
 		marks := m.marksLocked()
 		table := scratchArray[helperproto.Range](scratch, len(marks))
+		if scratch.Err != nil {
+			return helperproto.Report{}, scratch.Err
+		}
 		copy(table, marks)
 		request.Marks, request.MarkCount = uint64(sliceAddress(m, table)), uint64(len(marks))
 	}

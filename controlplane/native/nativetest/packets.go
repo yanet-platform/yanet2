@@ -340,7 +340,7 @@ func (m *Dataplane) parseLocked(packets []*helperproto.Packet) ([]bool, error) {
 func (m *Dataplane) admitLocked(packets []*helperproto.Packet) error {
 	accepted, err := m.parseLocked(packets)
 	if err != nil {
-		return err
+		return errors.Join(err, m.freeLocked(packets))
 	}
 	if idx := slices.Index(accepted, false); idx >= 0 {
 		return errors.Join(refused(syscall.EINVAL, "packet %d does not parse", idx), m.freeLocked(packets))
