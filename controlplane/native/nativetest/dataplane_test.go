@@ -219,9 +219,6 @@ func Test_Dataplane_SegmentedRound_IPv6ExtensionChainCrossingSegmentIsRefused(t 
 // verifies that the parser accepts a non-initial fragment whose transport
 // header region crosses a segment boundary, and that the round returns its
 // first segment.
-//
-// Under AddressSanitizer a read of the payload as ports past the first
-// segment would be reported and fail the round.
 func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
 	frame := ipv6Frame(t, layers.IPProtocolIPv6Fragment,
@@ -234,4 +231,22 @@ func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *tes
 
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{frame[:64]}, result.Drop)
+}
+
+// Test_Dataplane_SegmentedRound_IPv6ShortExtensionChainCarriesLastNextHeader
+// verifies that a Hop-by-Hop chain ending exactly at the declared payload
+// length parses with its last next header as the transport type.
+func Test_Dataplane_SegmentedRound_IPv6ShortExtensionChainCarriesLastNextHeader(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	noNextHeader := layers.IPProtocolNoNextHeader
+	frame := ipv6ExtensionChainFrame(t, 16, [][2]byte{
+		{byte(layers.IPProtocolIPv6HopByHop), 0},
+		{byte(noNextHeader), 0},
+	})
+
+	result, err := dataplane.SegmentedRound(0, 0, [][]byte{frame})
+
+	require.NoError(t, err)
+	require.Len(t, result.DropDescriptors, 1)
+	require.Equal(t, uint16(noNextHeader), result.DropDescriptors[0].TransportType)
 }
