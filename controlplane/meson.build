@@ -26,6 +26,20 @@ if yanet_go_binaries
   sanitized_director = b_sanitize.contains('address') or b_sanitize.contains('undefined')
   director_go_env = sanitized_director ? yanet_go_env + {'CGO_ENABLED': '1'} : yanet_go_nocgo_env
   custom_target(
+      'l3b-supervisor',
+      output: 'l3b-supervisor',
+      command: [
+          go, 'build', '-buildvcs=false', '-o', '@OUTPUT@',
+          join_paths(meson.project_source_root(), 'modules', 'l3b', 'cmd', 'l3b-supervisor'),
+      ],
+      env: yanet_go_env,
+      depends: go_proto_targets + cgo_controlplane_deps,
+      build_by_default: true,
+      build_always_stale: true,
+      install: false,
+  )
+
+  custom_target(
       'yanet-controlplane',
       output: 'yanet-controlplane',
       # The native Go allocator shares free lists with the C one, so it must
@@ -40,10 +54,11 @@ if yanet_go_binaries
           '-o', '@OUTPUT@',
           join_paths(meson.current_source_dir(), 'cmd', 'yncp-director'),
       ],
-      env: director_go_env,
+      # The l3b module brings a cgo package into the director, so it keeps cgo.
+      env: yanet_go_env,
       build_by_default: true,
       build_always_stale: true,
-      depends: go_proto_targets + [lib_pdump_bpf] + (sanitized_director ? cgo_controlplane_deps : []),
+      depends: go_proto_targets + [lib_pdump_bpf] + cgo_controlplane_deps,
       install: true,
       install_dir: get_option('bindir'),
   )

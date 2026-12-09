@@ -3,6 +3,7 @@ package lab_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -102,12 +103,72 @@ func TestParseManifestRejectsNonPositiveDurations(t *testing.T) {
 }
 
 func TestBuiltInManifestsLoad(t *testing.T) {
-	for _, name := range []string{"forward-route", "decap", "nat64"} {
+	for _, name := range []string{"forward-route", "decap", "nat64", "unrdup-a7", "unrdup-a7-samepath", "l3b-options"} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := lab.LoadManifest(filepath.Join("scenarios", name, "manifest.yaml")); err != nil {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Test_L3bOptions_ManifestMatchesTheGenerator verifies that the option
+// vectors of the l3b-options scene are declared twice and that the two
+// declarations agree: the fixture generator names every frame it writes and
+// whether the admission drops it, and the scene manifest names the probes.
+// A vector added to one and forgotten in the other fails silently otherwise.
+func Test_L3bOptions_ManifestMatchesTheGenerator(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("scenarios", "fixtures", "generate.go"))
+	require.NoError(t, err)
+	block := regexp.MustCompile(
+		`(?s)var l3bOptionVectorDrops = map\[string\]bool\{(.*?)\n\}`,
+	).FindStringSubmatch(string(source))
+	require.Len(t, block, 2, "the generator has no l3bOptionVectorDrops map")
+	declared := map[string]bool{}
+	for _, match := range regexp.MustCompile(`"([a-z0-9-]+)"\s*:\s*(true|false)\s*,?`).FindAllStringSubmatch(block[1], -1) {
+		declared[match[1]] = match[2] == "true"
+	}
+	require.NotEmpty(t, declared)
+
+	manifest, err := lab.LoadManifest(filepath.Join("scenarios", "l3b-options", "manifest.yaml"))
+	require.NoError(t, err)
+	probes := map[string]lab.Probe{}
+	for _, probe := range manifest.Probes {
+		probes[probe.Name] = probe
+	}
+	require.Len(t, probes, len(manifest.Probes), "the probe names must be unique")
+
+	used := map[string]bool{}
+	for name, drop := range declared {
+		suffix := "-transits"
+		if drop {
+			suffix = "-drops"
+		}
+		probe, ok := probes[name+suffix]
+		require.True(t, ok, "the manifest has no probe for the %s vector", name)
+		require.Equal(t, drop, probe.Expect.Drop, "the %s vector disagrees with the manifest", name)
+		// The probe must exercise the fixture of its own vector.
+		require.Equal(t, name+".pcap", probe.Send.PCAP, "the %s probe sends another frame", name)
+		require.FileExists(t, filepath.Join("scenarios", "l3b-options", probe.Send.PCAP), "the %s probe sends a fixture the scene does not carry", name)
+		used[probe.Send.PCAP] = true
+		if drop {
+			require.Empty(t, probe.Expect.PCAP, "the %s probe drops but expects an egress", name)
+		} else {
+			require.Equal(t, "expected-"+name+".pcap", probe.Expect.PCAP, "the %s probe expects another frame", name)
+			require.FileExists(t, filepath.Join("scenarios", "l3b-options", probe.Expect.PCAP), "the %s probe expects a fixture the scene does not carry", name)
+			used[probe.Expect.PCAP] = true
+		}
+		delete(probes, name+suffix)
+	}
+	require.Empty(t, probes, "the manifest has probes the generator does not declare")
+
+	// A fixture left behind by a withdrawn vector would otherwise stay
+	// unnoticed: every file of the scene belongs to a probe.
+	files, err := filepath.Glob(filepath.Join("scenarios", "l3b-options", "*.pcap"))
+	require.NoError(t, err)
+	for _, file := range files {
+		name := filepath.Base(file)
+		require.True(t, used[name], "the scene carries the fixture %s, which no probe uses", name)
 	}
 }
 

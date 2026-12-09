@@ -2,6 +2,7 @@
 package l3b
 
 import (
+	"errors"
 	"time"
 
 	"go.uber.org/zap"
@@ -44,9 +45,14 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 }
 
 // L3BModule serves the unchanged v1 API through the native control plane.
-type L3BModule struct{ *modulebase.Base }
+type L3BModule struct {
+	*modulebase.Base
+}
 
 func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
+	if config.PublisherV2 != nil {
+		return nil, errors.New("publisher_v2 requires a v2 backend; legacy attachment is not allowed")
+	}
 	opts := &moduleOptions{}
 	for _, option := range options {
 		option(opts)
@@ -60,4 +66,9 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 		l3bpb.RegisterL3BServiceServer(server, service)
 	})
 	return &L3BModule{Base: base}, nil
+}
+
+// Close closes the module.
+func (m *L3BModule) Close() error {
+	return m.Base.Close()
 }

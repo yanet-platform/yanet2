@@ -61,6 +61,8 @@
 
 #include "lib/logging/log.h"
 
+#include "modules/l3b/dataplane/l3b_publisher_v2_ready.h"
+
 #include <rte_errno.h>
 #include <rte_ethdev.h>
 #include <rte_lcore.h>
@@ -491,8 +493,42 @@ worker_thread_start(void *arg) {
 		    rte_strerror(rte_errno));
 	}
 
+	// The worker marks itself in the v2 roster: a row that exists is a
+	// worker that entered its loop, and no other process writes it.
+	if (worker->dataplane->publisher_v2_roster != NULL) {
+		// The journal this worker drains is not known here: it is
+		// assigned by the launch mapping (D4), so the row records the
+		// worker and leaves the journal at zero instead of claiming the
+		// worker's number is one.
+		l3b_publisher_v2_roster_started(
+			worker->dataplane->publisher_v2_roster,
+			worker->dataplane->publisher_v2_workers,
+			worker->index,
+			0
+		);
+	}
+
 	while (1) {
 		worker_loop_round(worker);
+		// A v1 launch never sets stop_on_request: its loops keep
+		// running until the process is signalled, exactly as before.
+		// Only the v2 stop request ends a loop.
+		if (worker->dataplane->stop_on_request &&
+		    __atomic_load_n(
+			    &worker->stop_requested, __ATOMIC_RELAXED
+		    )) {
+			break;
+		}
+	}
+
+	// The loop is over: this worker records its own drain before returning,
+	// so a joined thread is a drained worker rather than an inference.
+	if (worker->dataplane->publisher_v2_roster != NULL) {
+		l3b_publisher_v2_roster_drained_mark(
+			worker->dataplane->publisher_v2_roster,
+			worker->dataplane->publisher_v2_workers,
+			worker->index
+		);
 	}
 
 	return NULL;
@@ -512,6 +548,7 @@ dataplane_worker_init(
 	    config->assignment_count);
 
 	worker->thread_started = false;
+	worker->stop_requested = false;
 
 	if (config->instance_id >= dataplane->instance_count) {
 		LOG(ERROR,
@@ -916,6 +953,9 @@ dataplane_worker_stop(struct dataplane_worker *worker) {
 		return;
 	}
 
+	// The loop leaves only after this request, so the join below proves the
+	// worker ended on request rather than being killed or parked.
+	__atomic_store_n(&worker->stop_requested, true, __ATOMIC_RELEASE);
 	pthread_join(worker->thread_id, NULL);
 	worker->thread_started = false;
 }

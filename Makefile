@@ -287,7 +287,9 @@ native-layout:
 # module configuration and device builders on top of it and the module and
 # device control planes that run on nothing else, the rule attributes they
 # take and their conversion from the API, the base native modules attach
-# through and the config store their services publish through.
+# through and the config store their services publish through. The l3b control
+# plane package and its test suites are left out: the publisher runtime still
+# links cgo, and the suites import that package.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... ./common/go/filterpbconv/... \
@@ -298,7 +300,9 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
 	./objects/l3b/controlplane/l3bshm \
-	./modules/l3b/controlplane/... \
+	./modules/l3b/controlplane/l3bshm/... \
+	./modules/l3b/controlplane/l3bpb/... \
+	./modules/l3b/controlplane/internal/... \
 	./objects/ring/controlplane/... \
 	./modules/pdump/controlplane/... \
 	./modules/mirror/controlplane/... \
@@ -320,7 +324,6 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/acl/tests/functional/... \
 	./modules/forward/tests/functional/... \
 	./modules/fwstate/tests/functional/... \
-	./modules/l3b/tests/functional/... ./modules/l3b/tests/nontraffic/... \
 	./modules/mirror/tests/functional/... \
 	./modules/nat64/tests/functional/... \
 	./modules/route/tests/functional/... \

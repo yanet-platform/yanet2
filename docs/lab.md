@@ -145,7 +145,8 @@ The operators reconcile `fn:route`, `fn:forward`, `fn:decap`, and the `test`
 pipeline. Use `fn:lab` for manual modules that should participate in that
 pipeline without being overwritten by reconciliation. The built-in decap and
 NAT64 scenarios follow this rule and use separate `decap_lab` and `nat64_lab`
-module names.
+module names. The baseline attaches the `l3b` agent, so a scenario can put an
+l3b module into `fn:lab` the same way.
 
 ## Guest shells
 

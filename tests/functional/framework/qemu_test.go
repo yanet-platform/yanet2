@@ -475,6 +475,42 @@ func Test_QEMUManager_Start_EarlyFailureClearsStaleSSHPort(t *testing.T) {
 	require.Zero(t, manager.SSHPort())
 }
 
+// Test_QEMUManager_Start_EarlyExitReportsStatusAndLogs verifies that a process
+// that exits within the first second fails the start with its status and both logs.
+func Test_QEMUManager_Start_EarlyExitReportsStatusAndLogs(t *testing.T) {
+	standIn := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(standIn, "qemu-system-x86_64"),
+		[]byte("#!/bin/sh\nprintf 'qemu refused the image\\n' >&2\nexit 42\n"),
+		0o755,
+	))
+	t.Setenv("PATH", standIn+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	imagePath := filepath.Join(standIn, "image.qcow2")
+	require.NoError(t, os.WriteFile(imagePath, nil, 0o644))
+	manager, err := newQEMUManager("early-exit", imagePath, zap.NewNop().Sugar(), standIn)
+	require.NoError(t, err)
+	// The overlay is copied from the image, so the launch does not need qemu-img.
+	manager.TemplateOverlay = imagePath
+	manager.forceStop = true
+	t.Cleanup(func() {
+		_ = manager.Stop()
+		_ = os.RemoveAll(manager.WorkDir)
+	})
+	// QEMU itself writes this log; the stand-in cannot, so the test provides it.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(manager.WorkDir, "yanet-test-vm.log"),
+		[]byte("qemu log: no bootable device\n"),
+		0o644,
+	))
+
+	_, err = manager.Start()
+
+	require.ErrorContains(t, err, "exit code 42")
+	require.ErrorContains(t, err, "qemu refused the image")
+	require.ErrorContains(t, err, "qemu log: no bootable device")
+}
+
 // Test_QEMUManager_StopAfterStartupError_RestoresForceStop verifies that
 // cleanup-only termination does not alter later keep-alive behavior.
 func Test_QEMUManager_StopAfterStartupError_RestoresForceStop(t *testing.T) {
@@ -491,6 +527,49 @@ func Test_QEMUManager_StopAfterStartupError_RestoresForceStop(t *testing.T) {
 		require.ErrorIs(t, err, startErr)
 		require.Equal(t, forceStop, manager.forceStop)
 	}
+}
+
+// newSupervisedChild starts a sleeping child under a manager that reaps it
+// the way a guest launch does, log file included; the child is killed by the
+// test's cleanup.
+func newSupervisedChild(t *testing.T) *QEMUManager {
+	t.Helper()
+	logWriter, err := os.Create(filepath.Join(t.TempDir(), "qemu-output.log"))
+	require.NoError(t, err)
+	command := exec.CommandContext(t.Context(), "sleep", "300")
+	stderr, err := command.StderrPipe()
+	require.NoError(t, err)
+	require.NoError(t, command.Start())
+	manager := &QEMUManager{
+		WorkDir:   t.TempDir(),
+		Command:   command,
+		forceStop: true,
+		log:       zap.NewNop().Sugar(),
+	}
+	manager.processExit = make(chan struct{})
+	manager.processSupervisor.Go(func() { manager.superviseProcess(command, stderr, logWriter, manager.processExit) })
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		manager.processSupervisor.Wait()
+	})
+	return manager
+}
+
+// Test_QEMUManager_Stop_RepeatedStopSucceeds verifies that a stop after a
+// finished stop reports no process as left running: the process is already
+// gone, so the second stop neither signals it nor waits for it.
+func Test_QEMUManager_Stop_RepeatedStopSucceeds(t *testing.T) {
+	manager := newSupervisedChild(t)
+
+	require.NoError(t, manager.Stop())
+	require.NoError(t, manager.Stop())
+	require.Contains(t, manager.processExitMsg, "killed by signal 9")
+}
+
+// Test_CheckQEMUProcessSupport_AcceptsTheHost verifies that the pre-launch
+// check passes on a machine that is expected to start guests.
+func Test_CheckQEMUProcessSupport_AcceptsTheHost(t *testing.T) {
+	require.NoError(t, checkQEMUProcessSupport())
 }
 
 // Test_OverlayDriveArgs_SkipsHostFlushes verifies that the scratch overlay

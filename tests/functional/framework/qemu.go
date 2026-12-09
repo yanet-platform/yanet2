@@ -202,6 +202,9 @@ func (q *QEMUManager) Start() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if err := checkQEMUProcessSupport(); err != nil {
+		return false, err
+	}
 
 	// Create working directories
 	q.log.Debug("Creating logs directory...")
@@ -373,32 +376,14 @@ func (q *QEMUManager) Start() (bool, error) {
 	// Wait a bit and check if process is still running
 	time.Sleep(1 * time.Second)
 
+	// The exit channel closes only after the terminal wait, so it is the only
+	// early-exit evidence: nothing asks the numeric pid.
 	select {
 	case <-exitCh:
 		logContent, _ := os.ReadFile(logFile)
 		logContentQ, _ := os.ReadFile(qemuLogfile)
 		return false, fmt.Errorf("QEMU exited early (%s). Log content: %s; QEMU log content: %s", q.processExitMsg, string(logContent), string(logContentQ))
 	default:
-	}
-
-	// Check if process exited with error
-	if q.Command.Process == nil || q.Command.Process.Pid == 0 {
-		// Read log file to see what went wrong
-		logContent, _ := os.ReadFile(logFile)
-		logContentQ, _ := os.ReadFile(qemuLogfile)
-		return false, fmt.Errorf("QEMU exited early. Log content: %s; QEMU log content: %s", string(logContent), string(logContentQ))
-	}
-
-	p, err := os.FindProcess(q.Command.Process.Pid)
-	if err != nil || p == nil {
-		logContent, _ := os.ReadFile(logFile)
-		logContentQ, _ := os.ReadFile(qemuLogfile)
-		return false, fmt.Errorf("QEMU process not found. Log content: %s; QEMU log content: %s", string(logContent), string(logContentQ))
-	}
-	if err := p.Signal(syscall.Signal(0)); err != nil {
-		logContent, _ := os.ReadFile(logFile)
-		logContentQ, _ := os.ReadFile(qemuLogfile)
-		return false, fmt.Errorf("failed to signal QEMU process(may be dead): %w. Log content: %s; QEMU log content: %s", err, string(logContent), string(logContentQ))
 	}
 
 	q.log.Debugf("QEMU process started with PID: %d", q.Command.Process.Pid)
@@ -540,6 +525,9 @@ func parseUsernetSSHPort(output string) (int, error) {
 //   - Unix socket file removal from filesystem
 //   - Error collection and reporting for failed cleanup operations
 //
+// A process that could not be signalled stays alive together with its work
+// directory, and the stop reports that instead of waiting for it.
+//
 // Multiple cleanup errors are collected and returned as a combined error
 // to provide comprehensive information about any cleanup failures.
 //
@@ -593,9 +581,18 @@ func (q *QEMUManager) Stop() error {
 			default:
 			}
 		}
+		// The signal goes through the kernel process handle that the standard
+		// library keeps for the started process, so a reused numeric PID can
+		// never receive it.
+		//
+		// A process that could not be signalled stays alive: its supervisor
+		// never finishes and its files stay in use. The stop then reports the
+		// process and its work directory as kept, instead of waiting for an
+		// exit that does not come.
 		if !alreadyExited && q.Command != nil && q.Command.Process != nil {
 			if err := q.Command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				errs = append(errs, fmt.Errorf("failed to kill QEMU process: %w", err))
+				return fmt.Errorf("errors during cleanup, QEMU process PID %d is left running with its work directory: %v", q.Command.Process.Pid, errs)
 			}
 		}
 		// Wait for the supervisor goroutine to finish so it does not race

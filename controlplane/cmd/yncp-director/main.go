@@ -15,6 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xcmd"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
+	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 )
 
 var cmd Cmd
@@ -66,6 +67,15 @@ func run(cmd Cmd) error {
 		return fmt.Errorf("failed to initialize logging: %w", err)
 	}
 	defer log.Sync()
+
+	bootstrappedAuthority, err := l3b.BootstrapGuestAuthority()
+	if err != nil {
+		return fmt.Errorf("failed to attach l3b guest authority: %w", err)
+	}
+	if bootstrappedAuthority {
+		log.Info("attached l3b guest authority")
+		log.Info("published empty l3b guest catalogue")
+	}
 
 	director, err := yncp.NewDirector(cfg,
 		yncp.WithLog(log),

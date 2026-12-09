@@ -29,6 +29,12 @@ l3b_packet_has_transport(const struct packet *packet) {
 	       l3b_packet_is_icmp_echo(packet);
 }
 
+static bool
+l3b_packet_is_ip_in_ip(const struct packet *packet) {
+	return packet->transport_header.type == IPPROTO_IPIP ||
+	       packet->transport_header.type == IPPROTO_IPV6;
+}
+
 static void
 l3b_handle_packets(
 	struct dp_worker *dp_worker,
@@ -50,6 +56,8 @@ l3b_handle_packets(
 	struct packet *ip4_packets[input_count];
 	uint32_t ip4_result[input_count];
 	uint64_t ip4_idx = 0;
+	uint8_t packet_admitted[input_count];
+	uint32_t packet_idx = 0;
 
 	struct packet *ip6_packets[input_count];
 	uint32_t ip6_result[input_count];
@@ -58,10 +66,14 @@ l3b_handle_packets(
 	for (struct packet *packet = packet_list_first(&packet_front->input);
 	     packet != NULL;
 	     packet = packet->next) {
-		// Real fragments never reach the classifiers or the virtual
-		// services: they are dropped in the consuming loop below,
-		// before any lookup.
-		if ((packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0) {
+		// An IP packet inside an IP packet is not service traffic. The
+		// decap module unwraps the tunnels it knows; the rest pass on.
+		bool admitted =
+			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) == 0 &&
+			(l3b_packet_is_ip_in_ip(packet) ||
+			 l3b_packet_admission_is_valid(packet));
+		packet_admitted[packet_idx++] = admitted;
+		if (!admitted) {
 			continue;
 		}
 
@@ -108,7 +120,13 @@ l3b_handle_packets(
 	ip6_idx = 0;
 
 	struct packet *packet;
+	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
+		if (!packet_admitted[packet_idx++]) {
+			packet_front_drop(packet_front, packet);
+			continue;
+		}
+
 		uint16_t type = packet->network_header.type;
 		bool fragmented =
 			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0;
@@ -193,7 +211,6 @@ l3b_handle_packets(
 				l3b_module_ectx_service_counters(
 					module_ectx, link_idx
 				);
-
 			int result = l3b_virtual_service_process(
 				dp_worker,
 				virtual_service,

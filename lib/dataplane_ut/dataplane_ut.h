@@ -287,6 +287,14 @@ dataplane_ut_run_rounds(
 uint16_t
 dataplane_ut_headroom(const struct packet *packet);
 
+// Return the frame length across all segments.
+uint32_t
+dataplane_ut_frame_len(const struct packet *packet);
+
+// Copy the full frame into a buffer of exactly its length.
+int
+dataplane_ut_copy_frame(const struct packet *packet, void *dst, uint32_t len);
+
 // Leave the first count packets of the list less room for prepended headers.
 //
 // A packet enters a real pipeline with the default headroom and loses it to
