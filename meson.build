@@ -455,7 +455,6 @@ endif
 if not dataplane_only
   # Extra modules may register production cgo packages during configuration.
   cgo_controlplane_packages = cgo_packages.keys()
-  subdir('tests/native/cmd/dataplane-helper')
 
   # The Rust SDK fixtures, off by default.
   subdir('bindings/rust')

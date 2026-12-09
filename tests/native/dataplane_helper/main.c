@@ -1,0 +1,439 @@
+// The dataplane test harness as a process of its own, for the native control
+// plane's tests.
+//
+// The client creates the storage and passes its descriptor. The helper maps
+// it, publishes its version and base in the channel at the storage's end and
+// then answers one request at a time until quit, each with one call of the
+// harness. The client lays the harness's configuration and the packets out in
+// the storage and reads the results there; once the harness is created the
+// client is the only allocator of the control-plane zone. The helper dies
+// with the client by the parent-death signal the client starts it with.
+
+#include <errno.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <rte_mbuf.h>
+
+#include "common/asan.h"
+#include "common/memory_address.h"
+#include "common/memory_block.h"
+#include "lib/controlplane/config/zone.h"
+#include "lib/dataplane/config/zone.h"
+#include "lib/dataplane_ut/dataplane_ut.h"
+#include "lib/dataplane_ut/stages.h"
+#include "lib/logging/log.h"
+
+#include "dataplane_helper_version.h"
+#include "protocol.h"
+
+// How many times a waiter reads its word before it sleeps, so a request from
+// a client on another CPU reaches a helper still running.
+static int spins = 32768;
+
+// The harness and what it holds between requests.
+static struct dataplane_ut *ut;
+static struct dataplane_ut_round_result result;
+static struct dataplane_ut_batch *batch;
+static const uint16_t *batch_devices;
+
+static void
+futex(uint32_t *word, int op, uint32_t value) {
+	syscall(SYS_futex, word, op, value, NULL, NULL, 0);
+}
+
+static void
+publish(uint32_t *word, uint32_t sequence) {
+	__atomic_store_n(word, sequence, __ATOMIC_SEQ_CST);
+	futex(word, FUTEX_WAKE, 1);
+}
+
+static void
+await(uint32_t *word, uint32_t sequence) {
+	for (int spin = 0;; spin++) {
+		uint32_t value = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+		if (value == sequence) {
+			return;
+		}
+		if (spin >= spins) {
+			futex(word, FUTEX_WAIT, value);
+		}
+	}
+}
+
+// Maps the storage at the block allocator's largest alignment.
+//
+// An arena the harness reserves then stays one block of the largest pool,
+// whichever process splits it.
+static uint8_t *
+map_storage(size_t size) {
+	const size_t align = MEMORY_BLOCK_ALLOCATOR_MAX_ALIGN;
+	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	uint8_t *reserved = mmap(NULL, size + align, PROT_NONE, flags, -1, 0);
+	if (reserved == MAP_FAILED) {
+		return NULL;
+	}
+	void *aligned = (void *)(((uintptr_t)reserved + align - 1) & -align);
+	int prot = PROT_READ | PROT_WRITE;
+	flags = MAP_SHARED | MAP_FIXED;
+	int fd = dataplane_helper_storage_FD;
+	uint8_t *storage = mmap(aligned, size, prot, flags, fd, 0);
+	return storage == MAP_FAILED ? NULL : storage;
+}
+
+#if defined(HAVE_ASAN)
+
+// A zone of the storage the client allocates in, with the allocate and free
+// sums of its pools at the last sync.
+struct zone {
+	struct block_allocator *allocator;
+	uint8_t *start;
+	uint8_t *end;
+	uint64_t allocate;
+	uint64_t free;
+};
+
+// The control-plane zone and the packet zone.
+static struct zone zones[2];
+
+// Records the sums of the zone's pools and reports whether they moved, for
+// a caller holding the zone's lock.
+static bool
+zone_moved(struct zone *zone) {
+	uint64_t allocate = 0;
+	uint64_t free = 0;
+	for (size_t idx = 0; idx < MEMORY_BLOCK_ALLOCATOR_EXP; idx++) {
+		allocate += zone->allocator->pools[idx].allocate;
+		free += zone->allocator->pools[idx].free;
+	}
+	bool moved = allocate != zone->allocate || free != zone->free;
+	zone->allocate = allocate;
+	zone->free = free;
+	return moved;
+}
+
+// Makes this process's shadow of the zone match its free lists, the whole
+// zone addressable but its free blocks, when the client moved blocks.
+//
+// The client allocates and frees in memory this process's sanitizer never
+// sees it touch. The sums move with this process's own changes too, which
+// its sanitizer saw, unless recorded after the answer that made them.
+static void
+sync_zone(struct zone *zone) {
+	struct block_allocator *allocator = zone->allocator;
+	spinlock_lock(&allocator->lock);
+	if (zone_moved(zone)) {
+		size_t size = (size_t)(zone->end - zone->start);
+		asan_unpoison_memory_region(zone->start, size);
+		for (size_t idx = 0; idx < MEMORY_BLOCK_ALLOCATOR_EXP; idx++) {
+			size = block_allocator_pool_size(allocator, idx);
+			void *block = ADDR_OF(&allocator->pools[idx].free_list);
+			while (block != NULL) {
+				void *next = ADDR_OF((void **)block);
+				asan_poison_memory_region(block, size);
+				block = next;
+			}
+		}
+	}
+	spinlock_unlock(&allocator->lock);
+}
+
+// Records the zone's sums after this process's own answer, for a zone the
+// client changes only between requests.
+static void
+mark_zone(struct zone *zone) {
+	spinlock_lock(&zone->allocator->lock);
+	zone_moved(zone);
+	spinlock_unlock(&zone->allocator->lock);
+}
+
+#endif
+
+// Poisons the rest of the block of each segment of a round or stage list the
+// client built, past its buffer rounded up to the mbuf alignment.
+//
+// The parser may read up to that alignment. The client builds each such
+// segment, its mbuf and buffer, in a block of its own; a benchmark batch
+// packs its packets into one block.
+static void
+poison_tails(struct packet *packet) {
+#if defined(HAVE_ASAN)
+	const uintptr_t align = _Alignof(struct rte_mbuf);
+	struct block_allocator *pools = zones[1].allocator;
+	for (; packet != NULL; packet = packet->next) {
+		struct rte_mbuf *mbuf = packet->mbuf;
+		for (; mbuf != NULL; mbuf = mbuf->next) {
+			if (mbuf->pool != NULL) {
+				continue;
+			}
+			uintptr_t start = (uintptr_t)mbuf;
+			uintptr_t used = (uintptr_t)mbuf->buf_addr +
+					 mbuf->buf_len - start;
+			size_t pool = block_allocator_pool_index(pools, used);
+			uintptr_t end =
+				start + block_allocator_pool_size(pools, pool);
+			uintptr_t tail = (start + used + align - 1) & -align;
+			if (tail < end) {
+				asan_poison_memory_region(
+					(void *)tail, end - tail
+				);
+			}
+		}
+	}
+#else
+	(void)packet;
+#endif
+}
+
+static struct packet_list
+list_of(const struct dataplane_helper_request *req) {
+	return (struct packet_list){
+		.first = (struct packet *)req->first,
+		.last = (struct packet **)req->last,
+	};
+}
+
+static void
+free_list(struct packet_list list) {
+	struct dataplane_ut_round_result packets = {.output = list};
+	dataplane_ut_round_result_free(ut, &packets);
+}
+
+// Returns the packets a request hands over: the frames of its table built in
+// the pool, or else its list, parsed unless it already is.
+//
+// A frame or a packet that cannot enter refuses the request, its packets
+// freed.
+static int
+input(const struct dataplane_helper_request *req,
+      bool parsed,
+      struct packet_list *list) {
+	*list = list_of(req);
+	if (req->frames == 0) {
+		poison_tails(list->first);
+		if (!parsed && dataplane_ut_parse(list, NULL) != req->count) {
+			free_list(*list);
+			return -EINVAL;
+		}
+		return 0;
+	}
+	packet_list_init(list);
+	const struct dataplane_helper_frame *frames = (void *)req->frames;
+	for (uint64_t idx = 0; idx < req->count; idx++) {
+		const uint8_t *data = (void *)frames[idx].data;
+		struct packet *packet;
+		int status = dataplane_ut_frame_packet(
+			ut, data, frames[idx].length, &packet
+		);
+		if (status != 0) {
+			free_list(*list);
+			return status;
+		}
+		packet_list_add(list, packet);
+	}
+	return 0;
+}
+
+// Runs the request on the harness and returns its status.
+static int
+run(const struct dataplane_helper_request *req,
+    uint8_t *storage,
+    struct dataplane_helper_report *report) {
+	void *address = (void *)req->address;
+	struct packet_list list = list_of(req);
+	int status = 0;
+	switch (req->op) {
+	case dataplane_helper_op_quit:
+		dataplane_ut_free(ut);
+		ut = NULL;
+		return 0;
+	case dataplane_helper_op_start:
+		ut = dataplane_ut_new(address);
+		return ut == NULL ? -EINVAL : 0;
+	case dataplane_helper_op_deliver:
+		dp_config_wait_for_gen((struct dp_config *)storage, address);
+		return 0;
+	case dataplane_helper_op_reassign:
+		return dataplane_ut_reassign(ut) != 0 ? -ENOENT : 0;
+	case dataplane_helper_op_time:
+		dataplane_ut_set_time_ns(ut, req->value);
+		return 0;
+	case dataplane_helper_op_probe_prepare:
+		status = dataplane_ut_module_prepare_probe(
+			ut, address, req->value, (int)req->flags
+		);
+		return status != 0 ? -ENOENT : 0;
+	case dataplane_helper_op_prepare_calls:
+		status = dataplane_ut_probe_calls(ut, address, req->count);
+		report->value = (uint64_t)status;
+		return status < 0 ? -EOVERFLOW : 0;
+	case dataplane_helper_op_allocation_budget:
+		return dataplane_ut_set_allocation_budget(
+			ut, (int64_t)req->value
+		);
+	case dataplane_helper_op_pool_count:
+		return 0;
+	case dataplane_helper_op_parse:
+		report->value = dataplane_ut_parse(&list, address);
+		return 0;
+	case dataplane_helper_op_round:
+		status = input(req, req->flags != 0, &list);
+		if (status == 0) {
+			dataplane_ut_run(
+				ut, req->worker, address, &list, &result
+			);
+		}
+		return status;
+	case dataplane_helper_op_begin_round:
+		return dataplane_ut_begin_round(ut, req->worker);
+	case dataplane_helper_op_stage: {
+		struct dataplane_ut_stage stage = {
+			.worker_idx = req->worker,
+			.device_id = (uint16_t)req->device,
+			.output = req->value != 0,
+			.packet_flags = (uint16_t)req->flags,
+		};
+		status = input(req, false, &list);
+		if (status == 0) {
+			status = dataplane_ut_run_stage(
+				ut, &stage, &list, &result
+			);
+		}
+		return status;
+	}
+	case dataplane_helper_op_release:
+		dataplane_ut_round_result_free(ut, &result);
+		return 0;
+	case dataplane_helper_op_free:
+		free_list(list);
+		return 0;
+	case dataplane_helper_op_bench_prepare:
+		batch = dataplane_ut_batch_new(req->count, (int)req->flags);
+		if (batch == NULL) {
+			return -ENOMEM;
+		}
+		status = dataplane_ut_batch_add_list(batch, &list);
+		if (status != 0) {
+			dataplane_ut_batch_free(batch);
+			batch = NULL;
+			return status;
+		}
+		batch_devices = address;
+		return 0;
+	case dataplane_helper_op_bench_run: {
+		struct timespec start, end;
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		status = dataplane_ut_batch_run(
+			ut, batch, 0, batch_devices, req->value
+		);
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		report->value =
+			(uint64_t)(end.tv_sec - start.tv_sec) * 1000000000 +
+			(uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
+		return status;
+	}
+	case dataplane_helper_op_bench_release:
+		dataplane_ut_batch_free(batch);
+		batch = NULL;
+		return 0;
+	}
+	return 0;
+}
+
+int
+main(void) {
+	struct stat info;
+	if (fstat(dataplane_helper_storage_FD, &info) != 0) {
+		perror("dataplane helper: storage");
+		return 1;
+	}
+	size_t size = (size_t)info.st_size;
+	uint8_t *storage = map_storage(size);
+	if (storage == NULL) {
+		perror("dataplane helper: map the storage");
+		return 1;
+	}
+	close(dataplane_helper_storage_FD);
+	struct dataplane_helper_channel *channel =
+		(void *)(storage + ((size - sizeof(*channel)) & ~(size_t)63));
+
+	// A spinning helper pinned to the client's only CPU would starve it.
+	cpu_set_t cpus;
+	if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0 &&
+	    CPU_COUNT(&cpus) == 1) {
+		spins = 0;
+	}
+	log_enable_name("warn");
+	channel->version = DATAPLANE_HELPER_VERSION;
+	channel->base = (uint64_t)storage;
+	channel->optimized = (uint64_t)dataplane_ut_build_optimized();
+	publish(&channel->reply_sequence, 1);
+
+	for (uint32_t sequence = 2;; sequence++) {
+		await(&channel->request_sequence, sequence);
+		// The request is the client's again once the reply is
+		// published.
+		struct dataplane_helper_request req = channel->request;
+		struct dataplane_helper_report *report = &channel->report;
+#if defined(HAVE_ASAN)
+		if (ut != NULL) {
+			sync_zone(&zones[0]);
+			sync_zone(&zones[1]);
+		}
+#endif
+		*report = (struct dataplane_helper_report){0};
+		report->status = run(&req, storage, report);
+		if (ut != NULL) {
+			report->outstanding =
+				dataplane_ut_mempool_outstanding(ut);
+		}
+		report->output = (uint64_t)result.output.first;
+		report->drop = (uint64_t)result.drop.first;
+		bool start = req.op == dataplane_helper_op_start;
+#if defined(HAVE_ASAN)
+		if (start && ut != NULL) {
+			const struct dataplane_ut_config *config =
+				(void *)req.address;
+			struct dp_config *dp = (struct dp_config *)storage;
+			uint8_t *cp = storage + config->dp_memory;
+			zones[0] = (struct zone){
+				.allocator = &ADDR_OF(&dp->cp_config)
+						      ->block_allocator,
+				.start = cp,
+				.end = cp + config->cp_memory,
+			};
+			// The scratch arena behind the zone is never poisoned.
+			zones[1] = (struct zone){
+				.allocator = config->packet_allocator,
+				.start = (uint8_t *)config->packet_allocator,
+				.end = (uint8_t *)channel,
+			};
+			// A fresh zone has no sums yet, so it syncs whole.
+			sync_zone(&zones[0]);
+			sync_zone(&zones[1]);
+		} else if (ut != NULL) {
+			// Only the packet zone takes this answer's own changes.
+			//
+			// The client builds packets only between requests,
+			// while its control-plane changes may come at any time,
+			// and this process allocates there no more once the
+			// harness is created.
+			mark_zone(&zones[1]);
+		}
+#endif
+		int64_t status = report->status;
+		publish(&channel->reply_sequence, sequence);
+		if (start && status != 0) {
+			return 1;
+		}
+		if (req.op == dataplane_helper_op_quit) {
+			return 0;
+		}
+	}
+}

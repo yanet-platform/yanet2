@@ -8,10 +8,10 @@
 // native-layout generates their views from it with shmgen into
 // zz_layout_<arch>.go, with a test of their sizes and offsets, as it
 // generates the layout package, and writes the protocol's version, a hash
-// of those views, into zz_layout_version_<arch>.go; none of the files is
-// committed. The views of the dataplane structures the client builds and
-// reads in place, an mbuf, a packet and the harness's configuration, come
-// from there too.
+// of those views, into zz_layout_version_<arch>.go and, for the helper,
+// into a C header of the build; none of the files is committed. The views
+// of the dataplane structures the client builds and reads in place, an
+// mbuf, a packet and the harness's configuration, come from there too.
 package helperproto
 
 import (

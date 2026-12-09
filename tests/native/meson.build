@@ -2,29 +2,23 @@
 # tests.
 #
 # The Go client in controlplane/native/nativetest starts it on storage it
-# creates and drives it through that storage, so those tests need no cgo.
-# The helper is a cgo Go program over the harness's binding, built here,
-# never installed, and only where the native layouts are generated. An
-# AddressSanitizer build instruments its Go side as well, as the asan suite
-# builds the tests that start it.
+# creates and drives it through that storage, so those tests need no cgo. The
+# helper is built here, never installed, and only where the native layouts
+# are generated: it takes its protocol version from there.
 if yanet_go_binaries and native_layout_enabled
-  native_dataplane_helper = custom_target(
+  native_dataplane_helper = executable(
     'dataplane-helper',
-    output: 'dataplane-helper',
-    command: [
-      go,
-      'build',
-      '-buildvcs=false',
-    ] + (b_sanitize.contains('address') ? ['-asan'] : []) + [
-      '-o', '@OUTPUT@',
-      meson.current_source_dir() / 'cmd/dataplane-helper',
-    ],
-    env: yanet_go_env,
+    files('dataplane_helper/main.c'),
+    native_layout_gen[1],
+    dependencies: [
+      lib_dataplane_ut_dep,
+      lib_logging_dep,
+      libdpdk_test_dep,
+    ] + dataplane_module_deps + dataplane_object_deps + dataplane_device_deps,
+    # Plugins loaded at run time resolve the dataplane symbols they call
+    # against the helper.
+    export_dynamic: true,
     build_by_default: true,
-    # Go tracks the helper's sources itself.
-    build_always_stale: true,
-    # The cgo stamps take the native libraries the binding links as inputs.
-    depends: go_proto_targets + cgo_test_deps,
   )
   native_test_deps += native_dataplane_helper
   # The client's own tests load the harness loader test's plugin.
