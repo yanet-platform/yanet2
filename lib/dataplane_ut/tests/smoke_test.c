@@ -16,7 +16,7 @@
 
 // Verifies that result cleanup returns packets to their owning DPDK pool.
 static int
-run_round_result_foreign_pool_test(void) {
+run_round_result_foreign_pool_test(struct dataplane_ut *ut) {
 	struct rte_mempool *pool = test_mempool_create();
 	struct rte_mbuf *mbuf = rte_pktmbuf_alloc(pool);
 	TEST_ASSERT_NOT_NULL(mbuf, "foreign-pool mbuf allocation failed");
@@ -28,7 +28,7 @@ run_round_result_foreign_pool_test(void) {
 	packet_list_init(&result.output);
 	packet_list_init(&result.drop);
 	packet_list_add(&result.output, packet);
-	dataplane_ut_round_result_free(&result);
+	dataplane_ut_round_result_free(ut, &result);
 
 	size_t outstanding = test_mempool_outstanding(pool);
 	test_mempool_free(pool);
@@ -299,7 +299,7 @@ run_limit_headroom_test(struct dataplane_ut *ut) {
 			memcmp(copied, frame, sizeof(frame)), 0, "frame bytes"
 		);
 	}
-	dataplane_ut_round_result_free(&result);
+	dataplane_ut_round_result_free(ut, &result);
 	return TEST_SUCCESS;
 }
 
@@ -329,7 +329,7 @@ main(void) {
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
 	TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
 	TEST_ASSERT_SUCCESS(
-		run_round_result_foreign_pool_test(),
+		run_round_result_foreign_pool_test(ut),
 		"foreign-pool result cleanup test failed"
 	);
 	TEST_ASSERT_SUCCESS(

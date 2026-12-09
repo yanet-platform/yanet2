@@ -74,7 +74,7 @@ func (m *Harness) RunStage(stage Stage, packets ...[]byte) (*StageResult, error)
 	defer pinner.Unpin()
 	var input C.struct_dataplane_ut_round_result
 	pinner.Pin(&input)
-	defer C.dataplane_ut_round_result_free(&input)
+	defer C.dataplane_ut_round_result_free(m.ptr, &input)
 	for idx, payload := range packets {
 		if len(payload) == 0 {
 			return nil, fmt.Errorf("packet %d has an empty payload", idx)
@@ -91,7 +91,7 @@ func (m *Harness) RunStage(stage Stage, packets ...[]byte) (*StageResult, error)
 	status := C.dataplane_ut_run_stage(m.ptr, &cStage,
 		&input.output, &result,
 	)
-	defer C.dataplane_ut_round_result_free(&result)
+	defer C.dataplane_ut_round_result_free(m.ptr, &result)
 	if status != 0 {
 		return nil, fmt.Errorf("run stage: %d", status)
 	}

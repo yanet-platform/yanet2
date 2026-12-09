@@ -52,7 +52,7 @@ dataplane_ut_build_frames(
 		);
 		if (rc != 0) {
 			frames->failed = idx;
-			dataplane_ut_round_result_free(built);
+			dataplane_ut_round_result_free(ut, built);
 			return rc;
 		}
 		packet_list_add(&built->output, packet);
@@ -602,7 +602,7 @@ func (m *Harness) HandleFramesOnDevice(
 	rc := C.dataplane_ut_run_frames(m.ptr, C.size_t(worker), &round, &result)
 	// The lists point into the result, which C reads again to free them.
 	pinner.Pin(&result)
-	defer C.dataplane_ut_round_result_free(&result)
+	defer C.dataplane_ut_round_result_free(m.ptr, &result)
 	if err := frameBuildError(rc, &round, frames); err != nil {
 		return nil, err
 	}
@@ -768,7 +768,7 @@ func (m *Harness) SegmentedFrames(worker int, deviceID uint16, tailroomEntries, 
 		(*C.struct_packet_list)(unsafe.Pointer(packetList)),
 		&result,
 	)
-	defer C.dataplane_ut_round_result_free(&result)
+	defer C.dataplane_ut_round_result_free(m.ptr, &result)
 
 	pinner.Pin(&result)
 
@@ -857,7 +857,7 @@ func (m *Harness) HandlePacketFrames(worker int, hashes []uint32, frames ...[]by
 		(*C.struct_packet_list)(unsafe.Pointer(packetList)),
 		&result,
 	)
-	defer C.dataplane_ut_round_result_free(&result)
+	defer C.dataplane_ut_round_result_free(m.ptr, &result)
 
 	pinner.Pin(&result)
 

@@ -5,6 +5,7 @@
 
 #include "lib/dataplane/packet/packet.h"
 
+struct block_allocator;
 struct cp_module;
 struct rte_mbuf;
 struct yanet_shm;
@@ -63,6 +64,15 @@ struct dataplane_ut_config {
 	// caller hands it in zero-filled and aligned for the dataplane zone,
 	// and keeps it alive until the harness is freed.
 	void *storage;
+
+	// Optional allocator of the pool's mbufs and of the packets the caller
+	// builds itself, NULL for the heap.
+	//
+	// A packet of no pool is the caller's. The harness frees one into the
+	// allocator once it is on a result the harness frees, so such a packet
+	// has one mbuf per segment, each the start of an allocation of the mbuf
+	// and its buffer; a packet the harness never frees may lie anywhere.
+	struct block_allocator *packet_allocator;
 };
 
 // Construct an in-process dataplane harness.
@@ -99,6 +109,15 @@ dataplane_ut_get_time_ns(struct dataplane_ut *ut);
 struct rte_mbuf *
 dataplane_ut_alloc_mbuf(struct dataplane_ut *ut);
 
+// Take count mbufs from the harness mempool, all or none.
+//
+// Returns 0, or -ENOMEM when the mempool has fewer. The caller frees them
+// with rte_pktmbuf_free.
+int
+dataplane_ut_alloc_mbufs(
+	struct dataplane_ut *ut, struct rte_mbuf **mbufs, unsigned count
+);
+
 // Build a parsed packet of a frame in an mbuf of the harness mempool.
 //
 // Returns 0 with *packet set, or -ENOMEM when the mempool is empty,
@@ -131,7 +150,16 @@ struct dataplane_ut_round_result {
 
 // Release all mbufs owned by a completed round result.
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+);
+
+// Parse every packet of the list, as a worker receiving it does, and set
+// one verdict byte per packet: 1 when it parses, 0 when it does not.
+//
+// Returns how many parse. Each packet holds nothing but its mbuf.
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts);
 
 // Return the number of mock-mempool mbufs currently owned by callers.
 size_t

@@ -215,7 +215,7 @@ entry_deadline_round(struct dataplane_ut *ut, uint64_t now, bool frame) {
 	const uint16_t devices[] = {0};
 	struct dataplane_ut_round_result result;
 	dataplane_ut_run(ut, 0, devices, &input, &result);
-	dataplane_ut_round_result_free(&result);
+	dataplane_ut_round_result_free(ut, &result);
 }
 
 // Runs the input entry of dev0 on the frame in the round the worker has
@@ -235,7 +235,7 @@ entry_deadline_stage(struct dataplane_ut *ut) {
 	struct dataplane_ut_stage stage = {.worker_idx = 0};
 	struct dataplane_ut_round_result result;
 	int rc = dataplane_ut_run_stage(ut, &stage, &input, &result);
-	dataplane_ut_round_result_free(&result);
+	dataplane_ut_round_result_free(ut, &result);
 	TEST_ASSERT_SUCCESS(rc, "the stage failed");
 	return TEST_SUCCESS;
 }

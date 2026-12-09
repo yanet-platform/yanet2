@@ -334,7 +334,10 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	}
 
 	// Create the mock mempool now so step 2 can allocate mbufs.
-	ut->mempool = test_mempool_create();
+	ut->packet_allocator = cfg->packet_allocator;
+	ut->mempool = test_mempool_create_in(
+		TEST_MEMPOOL_DEFAULT_SIZE, cfg->packet_allocator
+	);
 	if (ut->mempool == NULL) {
 		LOG(ERROR,
 		    "dataplane_ut_new: test_mempool_create returned NULL");
@@ -600,6 +603,14 @@ dataplane_ut_alloc_mbuf(struct dataplane_ut *ut) {
 }
 
 int
+dataplane_ut_alloc_mbufs(
+	struct dataplane_ut *ut, struct rte_mbuf **mbufs, unsigned count
+) {
+	return rte_pktmbuf_alloc_bulk(ut->mempool, mbufs, count) == 0 ? 0
+								      : -ENOMEM;
+}
+
+int
 dataplane_ut_frame_packet(
 	struct dataplane_ut *ut,
 	const uint8_t *frame,
@@ -652,23 +663,56 @@ dataplane_ut_packet_copy(
 	return total;
 }
 
+// Frees each segment of the packet where it came from: its pool, or else
+// the harness's packet allocator or the heap.
 static void
-dataplane_ut_packet_list_free(struct packet_list *list) {
+dataplane_ut_packet_free(struct dataplane_ut *ut, struct packet *packet) {
+	struct rte_mbuf *segment = packet_to_mbuf(packet);
+	while (segment != NULL) {
+		struct rte_mbuf *next = segment->next;
+		if (segment->pool != NULL) {
+			rte_pktmbuf_free_seg(segment);
+		} else if (ut->packet_allocator != NULL) {
+			block_allocator_bfree(
+				ut->packet_allocator,
+				segment,
+				sizeof(*segment) + segment->buf_len
+			);
+		} else {
+			free(segment);
+		}
+		segment = next;
+	}
+}
+
+static void
+dataplane_ut_packet_list_free(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
-		}
+		dataplane_ut_packet_free(ut, packet);
 	}
 }
 
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result) {
-	dataplane_ut_packet_list_free(&result->output);
-	dataplane_ut_packet_list_free(&result->drop);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+) {
+	dataplane_ut_packet_list_free(ut, &result->output);
+	dataplane_ut_packet_list_free(ut, &result->drop);
+}
+
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts) {
+	size_t accepted = 0;
+	size_t idx = 0;
+	for (struct packet *packet = list->first; packet != NULL;
+	     packet = packet->next) {
+		verdicts[idx] = parse_packet(packet) == 0;
+		accepted += verdicts[idx++];
+	}
+	return accepted;
 }
 
 size_t
@@ -991,18 +1035,13 @@ dataplane_ut_batch_add_list(
 }
 
 static void
-saved_packet_list_free_extra(struct packet_list *list) {
+saved_packet_list_free_extra(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		if (packet->mbuf == NULL) {
-			continue;
-		}
-
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
+		if (packet->mbuf != NULL) {
+			dataplane_ut_packet_free(ut, packet);
 		}
 	}
 }
@@ -1049,6 +1088,7 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 
 static void
 dispose_benchmark_result(
+	struct dataplane_ut *ut,
 	struct dataplane_ut_round_result *result,
 	struct saved_packet *saved,
 	size_t count
@@ -1059,8 +1099,8 @@ dispose_benchmark_result(
 	for (size_t idx = 0; idx < count; ++idx) {
 		saved[idx].pkt->mbuf = NULL;
 	}
-	saved_packet_list_free_extra(&result->output);
-	saved_packet_list_free_extra(&result->drop);
+	saved_packet_list_free_extra(ut, &result->output);
+	saved_packet_list_free_extra(ut, &result->drop);
 }
 
 static int
@@ -1108,7 +1148,9 @@ dataplane_ut_batch_run(
 		struct packet_list input = batch->original;
 		struct dataplane_ut_round_result output;
 		dataplane_ut_run(ut, worker, device_ids, &input, &output);
-		dispose_benchmark_result(&output, batch->saved, batch->count);
+		dispose_benchmark_result(
+			ut, &output, batch->saved, batch->count
+		);
 		for (size_t idx = 0; idx < batch->count; ++idx) {
 			int rc = saved_packet_restore(
 				&batch->saved[idx], batch->reset
