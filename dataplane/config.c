@@ -726,6 +726,101 @@ enum state {
 	state_objects,
 };
 
+static void
+store_be16(uint8_t *output, uint16_t value) {
+	output[0] = value >> 8;
+	output[1] = value;
+}
+
+static void
+store_be32(uint8_t *output, uint32_t value) {
+	output[0] = value >> 24;
+	output[1] = value >> 16;
+	output[2] = value >> 8;
+	output[3] = value;
+}
+
+int
+dataplane_config_encode_worker_assignment_manifest_prefix(
+	const struct dataplane_config *config,
+	uint8_t **prefix,
+	uint32_t *prefix_bytes
+) {
+	if (config == NULL || prefix == NULL || prefix_bytes == NULL ||
+	    config->worker_count == 0 || config->worker_count > UINT32_MAX) {
+		return -1;
+	}
+
+	uint64_t assignment_count = 0;
+	for (uint64_t worker_index = 0; worker_index < config->worker_count;
+	     ++worker_index) {
+		const struct dataplane_worker_config *worker =
+			config->workers + worker_index;
+		if (worker->assignment_count == 0 ||
+		    worker->assignments == NULL ||
+		    assignment_count > UINT32_MAX - worker->assignment_count) {
+			return -1;
+		}
+		assignment_count += worker->assignment_count;
+	}
+
+	const uint64_t bytes =
+		DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_HEADER_BYTES +
+		config->worker_count *
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_WORKER_BYTES +
+		assignment_count *
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_ENTRY_BYTES;
+	if (bytes > DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_MAX_BYTES -
+			    DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_DIGEST_BYTES ||
+	    bytes > SIZE_MAX) {
+		return -1;
+	}
+
+	uint8_t *encoded = calloc(1, (size_t)bytes);
+	if (encoded == NULL) {
+		return -1;
+	}
+	memcpy(encoded,
+	       DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG,
+	       DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_TAG_BYTES);
+	store_be32(
+		encoded + 8,
+		(uint32_t)bytes +
+			DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_DIGEST_BYTES
+	);
+	store_be32(encoded + 12, (uint32_t)config->worker_count);
+	store_be32(encoded + 16, (uint32_t)assignment_count);
+
+	uint8_t *cursor =
+		encoded + DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_HEADER_BYTES;
+	for (uint32_t worker_index = 0;
+	     worker_index < (uint32_t)config->worker_count;
+	     ++worker_index) {
+		const struct dataplane_worker_config *worker =
+			config->workers + worker_index;
+		store_be32(cursor, worker_index);
+		store_be16(cursor + 4, worker->core_id);
+		store_be16(cursor + 6, worker->instance_id);
+		store_be32(cursor + 8, worker->assignment_count);
+		cursor += DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_WORKER_BYTES;
+		for (uint32_t assignment_index = 0;
+		     assignment_index < worker->assignment_count;
+		     ++assignment_index) {
+			const struct dataplane_assignment_config *assignment =
+				worker->assignments + assignment_index;
+			store_be32(cursor, assignment->device_id);
+			store_be32(cursor + 4, assignment->queue_id);
+			cursor[8] = assignment->weight;
+			cursor +=
+				DATAPLANE_WORKER_ASSIGNMENT_MANIFEST_ENTRY_BYTES;
+		}
+	}
+
+	*prefix = encoded;
+	*prefix_bytes = (uint32_t)bytes;
+	return 0;
+}
+
 int
 dataplane_config_init(FILE *file, struct dataplane_config **config) {
 	enum state state = state_empty;
@@ -1825,4 +1920,151 @@ dataplane_config_free(struct dataplane_config *config) {
 	free(config->devices);
 	free(config->connections);
 	free(config);
+}
+
+/* The assignment count and the manifest total of one configuration. */
+static bool
+manifest_row_bytes(
+	const struct dataplane_config *config,
+	uint64_t *assignments,
+	uint64_t *total
+) {
+	uint64_t assignment_count = 0;
+	for (uint64_t worker = 0; worker < config->worker_count; ++worker) {
+		const struct dataplane_worker_config *entry =
+			config->workers + worker;
+		if (entry->assignment_count != 0 &&
+		    entry->assignments == NULL) {
+			return false;
+		}
+		if (assignment_count >
+		    UINT64_MAX - (uint64_t)entry->assignment_count) {
+			return false;
+		}
+		assignment_count += entry->assignment_count;
+	}
+	if (config->worker_count > UINT32_MAX ||
+	    assignment_count > UINT32_MAX) {
+		return false;
+	}
+	const uint64_t rows = config->worker_count *
+			      (uint64_t)L3B_WORKER_ASSIGNMENT_ROW_BYTES;
+	const uint64_t entries =
+		assignment_count * (uint64_t)L3B_WORKER_ASSIGNMENT_ENTRY_BYTES;
+	const uint64_t prefix = (uint64_t)L3B_WORKER_ASSIGNMENT_PREFIX_BYTES;
+	if (rows > UINT64_MAX - prefix ||
+	    entries > UINT64_MAX - prefix - rows) {
+		return false;
+	}
+	*assignments = assignment_count;
+	*total = prefix + rows + entries +
+		 (uint64_t)L3B_WORKER_ASSIGNMENT_TRAILER_BYTES;
+	if (*total > UINT32_MAX) {
+		return false;
+	}
+
+	return true;
+}
+
+bool
+dataplane_config_manifest_bytes(
+	const struct dataplane_config *config, uint32_t *total_bytes
+) {
+	if (config == NULL || total_bytes == NULL ||
+	    config->worker_count == 0) {
+		return false;
+	}
+	uint64_t assignments = 0;
+	uint64_t total = 0;
+	if (!manifest_row_bytes(config, &assignments, &total)) {
+		return false;
+	}
+	*total_bytes = (uint32_t)total;
+
+	return true;
+}
+
+static bool
+manifest_put_be32(FILE *out, uint32_t value) {
+	uint8_t bytes[4] = {
+		(uint8_t)(value >> 24),
+		(uint8_t)(value >> 16),
+		(uint8_t)(value >> 8),
+		(uint8_t)value,
+	};
+
+	return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+}
+
+static bool
+manifest_put_be16(FILE *out, uint16_t value) {
+	uint8_t bytes[2] = {(uint8_t)(value >> 8), (uint8_t)value};
+
+	return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+}
+
+int
+dataplane_config_write_manifest(
+	FILE *out, const struct dataplane_config *config
+) {
+	uint32_t total = 0;
+	if (out == NULL || !dataplane_config_manifest_bytes(config, &total)) {
+		return -1;
+	}
+	uint64_t assignments = 0;
+	uint64_t expected = 0;
+	if (!manifest_row_bytes(config, &assignments, &expected) ||
+	    expected != total) {
+		return -1;
+	}
+	// The tag is exactly eight bytes and names the format: there is no
+	// separate version field.
+	static const uint8_t tag[L3B_WORKER_ASSIGNMENT_TAG_BYTES] = {
+		'L',
+		'3',
+		'B',
+		'W',
+		'D',
+		'A',
+		'1',
+		0,
+	};
+	if (fwrite(tag, 1, sizeof(tag), out) != sizeof(tag) ||
+	    !manifest_put_be32(out, total) ||
+	    !manifest_put_be32(out, (uint32_t)config->worker_count) ||
+	    !manifest_put_be32(out, (uint32_t)assignments) ||
+	    !manifest_put_be32(out, 0)) {
+		return -1;
+	}
+	// Every row is 12 bytes and is followed immediately by its assignments,
+	// with no padding between records.
+	for (uint64_t worker = 0; worker < config->worker_count; ++worker) {
+		const struct dataplane_worker_config *entry =
+			config->workers + worker;
+		if (!manifest_put_be32(out, (uint32_t)worker) ||
+		    !manifest_put_be16(out, entry->core_id) ||
+		    !manifest_put_be16(out, entry->instance_id) ||
+		    !manifest_put_be32(out, entry->assignment_count)) {
+			return -1;
+		}
+		for (uint64_t index = 0; index < entry->assignment_count;
+		     ++index) {
+			const struct dataplane_assignment_config *assignment =
+				entry->assignments + index;
+			const uint8_t tail[4] = {
+				assignment->weight,
+				0,
+				0,
+				0,
+			};
+			if (!manifest_put_be32(out, assignment->device_id) ||
+			    !manifest_put_be32(out, assignment->queue_id) ||
+			    fwrite(tail, 1, sizeof(tail), out) !=
+				    sizeof(tail)) {
+				return -1;
+			}
+		}
+	}
+
+	return fflush(out) == 0 ? 0 : -1;
 }
