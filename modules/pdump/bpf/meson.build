@@ -49,3 +49,26 @@ pdump_rte_bpf = static_library(
 
 # The control plane builds the compiler beside its director.
 pdump_bpf_sources = files('compile.c')
+
+# The compiler on a set of filters, linked with DPDK's own converter and
+# verifier, so a sanitized build runs all of them instrumented.
+#
+# DPDK names its libraries in a list alone: its per-library dependencies
+# carry their headers but not the library.
+foreach library : libdpdk.get_variable('dpdk_static_libraries')
+  if library.name() == 'rte_bpf'
+    dpdk_rte_bpf = library
+  endif
+endforeach
+test(
+  'pdump_bpf_compile',
+  executable(
+    'pdump_bpf_compile_test',
+    'compile.c',
+    'tests/compile_test.c',
+    dependencies: [libdpdk_inc_dep, libpcap_dep],
+    link_with: dpdk_rte_bpf,
+    include_directories: yanet_rootdir,
+  ),
+  suite: 'pdump',
+)
