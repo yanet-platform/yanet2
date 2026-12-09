@@ -40,8 +40,7 @@ type StageResult struct {
 // BeginRound advances a worker without polling its device entries.
 //
 // Stages may run repeatedly until another round or a configuration install
-// invalidates this round. Every call releases all
-// native packet ownership.
+// invalidates this round. Every call releases all native packet ownership.
 func (m *Harness) BeginRound(worker int) error {
 	if err := m.validateWorkerIdx(worker); err != nil {
 		return err
