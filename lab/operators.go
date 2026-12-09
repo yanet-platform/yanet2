@@ -406,7 +406,7 @@ static:
     - {next_hop: "fe80::1", link_addr: "52:54:00:6b:ff:a1", hardware_addr: "52:54:00:6b:ff:a5", device: "01:00.0"}
     - {next_hop: "2001:db8::1", link_addr: "52:54:00:6b:ff:a1", hardware_addr: "52:54:00:6b:ff:a5", device: "01:00.0"}
 link_map: {kni0: "01:00.0"}
-netlink_monitor: {disabled: true}
+netlink_monitor: {disabled: false}
 readiness: {expect_bird: true, rate_threshold: 50, stability_window: 1s, sample_interval: 1s, reconnect_grace: 1s}
 `,
 	"/tmp/yanet/config/operators/forward.yaml": `name: forward

@@ -20,7 +20,7 @@ const defaultStaticTable = "static"
 // surface.
 //
 // Mutations reach the reconcile loop through the neighbour table, which
-// wakes it only when the merged hardware routes changed.
+// wakes it when merged hardware routes or source link bindings change.
 type NeighbourService struct {
 	operatorpb.UnimplementedNeighbourServiceServer
 
@@ -87,6 +87,7 @@ func (m *NeighbourService) List(
 				Source:       source,
 				Priority:     entry.Priority,
 				Device:       entry.HardwareRoute.Device,
+				Ifindex:      int32(entry.Ifindex),
 			},
 		)
 	}
@@ -180,6 +181,7 @@ func (m *NeighbourService) UpdateNeighbours(
 
 		entries = append(entries, neigh.NeighbourEntry{
 			NextHop: addr,
+			Ifindex: int(e.GetIfindex()),
 			HardwareRoute: neigh.HardwareRoute{
 				SourceMAC:      e.GetHardwareAddr().EUI48(),
 				DestinationMAC: e.GetLinkAddr().EUI48(),
@@ -220,7 +222,21 @@ func (m *NeighbourService) RemoveNeighbours(
 		addrs = append(addrs, addr)
 	}
 
-	if err := m.neighTable.Remove(table, addrs); err != nil {
+	var err error
+	if req.GetDevice() == "" {
+		err = m.neighTable.Remove(table, addrs)
+	} else {
+		keys := make([]neigh.Key, 0, len(addrs))
+		for _, address := range addrs {
+			key, keyErr := neigh.NewKey(address, req.GetDevice())
+			if keyErr != nil {
+				return nil, status.Error(codes.InvalidArgument, keyErr.Error())
+			}
+			keys = append(keys, key)
+		}
+		err = m.neighTable.RemoveScoped(table, keys)
+	}
+	if err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceNotFound) {
 			code = codes.NotFound
@@ -234,7 +250,7 @@ func (m *NeighbourService) RemoveNeighbours(
 // SwapNeighbours validates a complete observation before replacing its table.
 //
 // The response acknowledges the table replacement; FIB application follows
-// asynchronously when the merged hardware routes change.
+// asynchronously when hardware routes or source bindings change.
 func (m *NeighbourService) SwapNeighbours(
 	ctx context.Context,
 	req *operatorpb.SwapNeighboursRequest,
@@ -243,7 +259,11 @@ func (m *NeighbourService) SwapNeighbours(
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := m.neighTable.SwapSourceContext(ctx, req.GetTable(), entries); err != nil {
+	links := make(map[int]string, len(req.GetLinks()))
+	for index, device := range req.GetLinks() {
+		links[int(index)] = device
+	}
+	if err := m.neighTable.SwapSource(ctx, req.GetTable(), entries, links); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
 		}

@@ -6,9 +6,16 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	"github.com/yanet-platform/yanet2/common/go/rcucache"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
+
+// Observation carries discovered neighbours and source-local link bindings.
+type Observation struct {
+	Entries neigh.NexthopCacheView
+	Links   rcucache.CacheView[int, string]
+}
 
 type options struct {
 	Log *zap.Logger
@@ -29,7 +36,7 @@ func WithLog(log *zap.Logger) Option {
 }
 
 // NewOperator connects the shared kernel monitor to a snapshot publisher.
-func NewOperator(cfg *Config, options ...Option) (*operator.Operator[neigh.NexthopCacheView], error) {
+func NewOperator(cfg *Config, options ...Option) (*operator.Operator[Observation], error) {
 	opts := newOptions()
 	for _, o := range options {
 		o(opts)
@@ -56,17 +63,22 @@ func NewOperator(cfg *Config, options ...Option) (*operator.Operator[neigh.Nexth
 	}
 	// Every committed discovery is published whole; nothing is published
 	// before the first one.
-	desired := operator.NewLatest[neigh.NexthopCacheView]()
+	desired := operator.NewLatest[Observation]()
 	monitor := neigh.NewNeighMonitor(table, kernel,
 		neigh.WithLog(opts.Log),
 		neigh.WithLinkMap(cfg.LinkMap),
 		neigh.WithUpdateInterval(cfg.UpdateInterval.Unwrap()),
-		neigh.WithOnHealthy(func() { desired.Publish(table.View()) }),
+		neigh.WithOnHealthy(func() {
+			desired.Publish(Observation{
+				Entries: kernel.Cache.View(),
+				Links:   kernel.Links.View(),
+			})
+		}),
 	)
 	// The gateways are alternative transports to one receiver, so the
 	// publisher is the only target, and it reports its readiness itself.
 	return operator.NewOperator(
-		[]operator.Target[neigh.NexthopCacheView]{{Name: "receiver", Actuator: publisher}},
+		[]operator.Target[Observation]{{Name: "receiver", Actuator: publisher}},
 		desired,
 		operator.WithLog(opts.Log),
 		operator.WithReconcile(cfg.Reconcile),
