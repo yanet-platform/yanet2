@@ -134,10 +134,11 @@ func (m mplsPathList) AppendBest(routes []Route) []Route {
 }
 
 // samePublished reports whether two ECMP sets of a prefix publish the same
-// route-mpls rules.
+// route-mpls rules. Any large community change counts, weight included.
 func samePublished(first []Route, second []Route) bool {
 	return slices.EqualFunc(first, second, func(first Route, second Route) bool {
-		return sameTunnel(&first, &second) && first.Weight() == second.Weight()
+		return sameTunnel(&first, &second) &&
+			slices.Equal(first.LargeCommunities, second.LargeCommunities)
 	})
 }
 

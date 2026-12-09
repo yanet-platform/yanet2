@@ -498,35 +498,50 @@ func TestRoutesListDeletion(t *testing.T) {
 
 }
 
-// Test_Route_Weight verifies that a route weighs the value of its first
-// 13238:1 large community and 1 without one.
+// Test_Route_Weight verifies that a route weighs its first selected large
+// community and 1 without one.
 func Test_Route_Weight(t *testing.T) {
+	selected := WeightCommunity{GlobalAdministrator: 64496, LocalDataPart1: 1}
 	weight := func(value uint32) LargeCommunity {
-		return LargeCommunity{GlobalAdministrator: 13238, LocalDataPart1: 1, LocalDataPart2: value}
+		return LargeCommunity{GlobalAdministrator: 64496, LocalDataPart1: 1, LocalDataPart2: value}
 	}
 
 	cases := []struct {
 		name        string
+		community   WeightCommunity
 		communities []LargeCommunity
 		weight      uint64
 	}{
-		{name: "no communities weigh 1", weight: 1},
+		{name: "no communities weigh 1", community: selected, weight: 1},
 		{
-			name:        "other communities are ignored",
-			communities: []LargeCommunity{{GlobalAdministrator: 13238, LocalDataPart1: 2, LocalDataPart2: 9}},
+			name:        "other function is ignored",
+			community:   selected,
+			communities: []LargeCommunity{{GlobalAdministrator: 64496, LocalDataPart1: 2, LocalDataPart2: 9}},
+			weight:      1,
+		},
+		{
+			name:        "other asn is ignored",
+			community:   selected,
+			communities: []LargeCommunity{{GlobalAdministrator: 64497, LocalDataPart1: 1, LocalDataPart2: 9}},
 			weight:      1,
 		},
 		{
 			name:        "first weight community wins",
+			community:   selected,
 			communities: []LargeCommunity{weight(5), weight(7)},
 			weight:      5,
+		},
+		{
+			name:        "no weight community configured weighs 1",
+			communities: []LargeCommunity{weight(5)},
+			weight:      1,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			route := Route{LargeCommunities: tc.communities}
-			require.Equal(t, tc.weight, route.Weight())
+			require.Equal(t, tc.weight, route.Weight(tc.community))
 		})
 	}
 }

@@ -91,13 +91,22 @@ func (m *Route) Label() uint32 {
 	return m.MplsLabelStack[0]
 }
 
-// Weight returns the ECMP weight of the route: the value of its first
-// 13238:1 large community, or 1 when it carries none.
-func (m *Route) Weight() uint64 {
-	for _, community := range m.LargeCommunities {
-		if community.GlobalAdministrator == 13238 &&
-			community.LocalDataPart1 == 1 {
-			return uint64(community.LocalDataPart2)
+// WeightCommunity selects the large community carrying the ECMP weight. The
+// zero value selects none.
+type WeightCommunity struct {
+	GlobalAdministrator uint32
+	LocalDataPart1      uint32
+}
+
+// Weight returns the last part of the first selected large community, or 1.
+func (m *Route) Weight(community WeightCommunity) uint64 {
+	if community.GlobalAdministrator == 0 {
+		return 1
+	}
+	for _, candidate := range m.LargeCommunities {
+		if candidate.GlobalAdministrator == community.GlobalAdministrator &&
+			candidate.LocalDataPart1 == community.LocalDataPart1 {
+			return uint64(candidate.LocalDataPart2)
 		}
 	}
 

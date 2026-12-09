@@ -33,6 +33,15 @@ does not, and every reconcile pass publishes them again.
   turns ready while no feed has sent VPN routes, because there is no table
   to push yet. The scope degrades once the first VPN routes arrive and
   stays degraded until `route-mpls` is added.
+- The tunnel weight community is no longer hardcoded as `13238:1`. Without
+  `weight_community` every tunnel weighs 1. To keep the weights:
+
+  ```yaml
+  mpls:
+    weight_community:
+      asn: 13238
+      function: 1
+  ```
 - As with the FIBs, an empty MPLS table is never published: its route-mpls
   config keeps the tunnels and `mpls:<gateway>` degrades.
 - The route operator sends no MPLS counter names, so every nexthop counts

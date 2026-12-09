@@ -93,15 +93,15 @@ static:
 	}
 }
 
-// Test_Config_LoadMPLSSources verifies that the MPLS sources load together,
-// that leaving both out disables MPLS publication, and that a source of the
-// wrong family or a lone source fails with a field-labelled error.
+// Test_Config_LoadMPLSSources verifies that the MPLS config loads and that
+// an invalid one fails with a field-labelled error.
 func Test_Config_LoadMPLSSources(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		mpls    string
-		enabled bool
-		message string
+		name      string
+		mpls      string
+		enabled   bool
+		community operator.MPLSWeightCommunityConfig
+		message   string
 	}{
 		{
 			name: "both sources",
@@ -110,6 +110,28 @@ func Test_Config_LoadMPLSSources(t *testing.T) {
   source_v6: "2001:db8::fe"
 `,
 			enabled: true,
+		},
+		{
+			name: "weight community",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  weight_community:
+    asn: 64496
+    function: 1
+`,
+			enabled:   true,
+			community: operator.MPLSWeightCommunityConfig{ASN: 64496, Function: 1},
+		},
+		{
+			name: "weight function without asn",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  weight_community:
+    function: 1
+`,
+			message: `failed to parse config file: mpls: weight_community: function is set without an asn`,
 		},
 		{
 			name: "no sources",
@@ -144,6 +166,7 @@ func Test_Config_LoadMPLSSources(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.enabled, config.MPLS.Enabled())
+			require.Equal(t, tc.community, config.MPLS.WeightCommunity)
 		})
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/logging"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
 const (
@@ -70,6 +71,22 @@ type MPLSConfig struct {
 	SourceV4 netip.Addr `yaml:"source_v4"`
 	// SourceV6 is the source address of tunnels to an IPv6 nexthop.
 	SourceV6 netip.Addr `yaml:"source_v6"`
+	// WeightCommunity carries the tunnel weight, 1 when unset.
+	WeightCommunity MPLSWeightCommunityConfig `yaml:"weight_community"`
+}
+
+// MPLSWeightCommunityConfig selects the large community asn:function:weight.
+type MPLSWeightCommunityConfig struct {
+	ASN      uint32 `yaml:"asn"`
+	Function uint32 `yaml:"function"`
+}
+
+// Community returns the large community the config selects.
+func (m *MPLSWeightCommunityConfig) Community() rib.WeightCommunity {
+	return rib.WeightCommunity{
+		GlobalAdministrator: m.ASN,
+		LocalDataPart1:      m.Function,
+	}
 }
 
 // Enabled reports whether the operator publishes MPLS tables.
@@ -88,6 +105,9 @@ func (m *MPLSConfig) Validate() error {
 	}
 	if !m.SourceV6.Is6() || m.SourceV6.Is4In6() {
 		return fmt.Errorf("source_v6 %q is not a pure IPv6 address", m.SourceV6)
+	}
+	if m.WeightCommunity.ASN == 0 && m.WeightCommunity.Function != 0 {
+		return errors.New("weight_community: function is set without an asn")
 	}
 	return nil
 }

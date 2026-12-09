@@ -280,6 +280,9 @@ func Test_MPLSRIB_Best_MatchesReference(t *testing.T) {
 	}
 }
 
+// testWeightCommunity carries the weight of the test routes.
+var testWeightCommunity = rib.WeightCommunity{GlobalAdministrator: 13238, LocalDataPart1: 1}
+
 // newMPLSRIB returns an empty MPLSRIB and its active session.
 func newMPLSRIB() (*rib.MPLSRIB, uint64) {
 	mplsRib := rib.NewMPLSRIB()
@@ -396,7 +399,7 @@ func publishedTunnels(routes []rib.Route) []publishedTunnel {
 			nexthop: route.NextHop,
 			rd:      route.RD,
 			label:   route.MplsLabelStack[0],
-			weight:  route.Weight(),
+			weight:  route.Weight(testWeightCommunity),
 		})
 	}
 	slices.SortFunc(tunnels, func(first publishedTunnel, second publishedTunnel) int {

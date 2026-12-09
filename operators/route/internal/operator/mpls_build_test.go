@@ -14,10 +14,14 @@ import (
 var testMPLSSources = op.MPLSConfig{
 	SourceV4: netip.MustParseAddr("192.0.2.254"),
 	SourceV6: netip.MustParseAddr("2001:db8::fe"),
+	WeightCommunity: op.MPLSWeightCommunityConfig{
+		ASN:      13238,
+		Function: 1,
+	},
 }
 
 // testMPLSRoute returns an MPLS route to the prefix through the nexthop with
-// one label, weighted by a 13238:1 large community when weight is nonzero.
+// one label, weighted by a 64496:1 large community when weight is nonzero.
 func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) rib.Route {
 	route := rib.Route{
 		Prefix:         netip.MustParsePrefix(prefix),

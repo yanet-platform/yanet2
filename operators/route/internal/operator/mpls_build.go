@@ -47,7 +47,7 @@ func mplsRule(route *rib.Route, sources MPLSConfig) (*routemplspb.Rule, error) {
 			Label:         route.Label(),
 			DestinationIp: commonpb.NewIPAddressFromAddr(destination),
 			SourceIp:      commonpb.NewIPAddressFromAddr(source),
-			Weight:        route.Weight(),
+			Weight:        route.Weight(sources.WeightCommunity.Community()),
 		},
 	}, nil
 }
