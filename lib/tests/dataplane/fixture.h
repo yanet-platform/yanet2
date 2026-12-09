@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/cache.h"
 #include "common/memory.h"
 #include "common/memory_address.h"
 #include "common/memory_block.h"
@@ -30,7 +31,10 @@ dataplane_test_fixture_init(
 	struct dp_config *cfg = &fixture->dp_config;
 	memset(cfg, 0, sizeof(*cfg));
 
-	fixture->arena = malloc(DATAPLANE_TEST_ARENA_SIZE);
+	// The arena starts on a cache line, as the shared memory arenas
+	// do, so a block of whole cache lines starts on one of its own.
+	fixture->arena =
+		aligned_alloc(YANET_CACHE_LINE_SIZE, DATAPLANE_TEST_ARENA_SIZE);
 	TEST_ASSERT_NOT_NULL(fixture->arena, "failed to allocate arena");
 	block_allocator_init(&fixture->block_allocator);
 	block_allocator_put_arena(

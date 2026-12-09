@@ -29,7 +29,13 @@ func FreeWorkerContext(cp *layout.CpConfig, root *layout.ConfigGenEctx) {
 	}
 	shmalloc.FreeArray(context, devices)
 	shmalloc.FreeArray(context, registry.Slice(root.EgressBacking.Get(), root.DeviceCount))
-	shmalloc.FreeArray(context, registry.Slice(root.TxBuckets.Get(), uint64(root.TxBucketCount)))
+	shmalloc.FreeArray(
+		context,
+		registry.Slice(
+			root.TxBuckets.Get(),
+			registry.TransmitBucketCapacity(uint64(root.TxBucketCount)),
+		),
+	)
 	shmalloc.FreeArray(context, registry.Slice(root.BackingRegistry.Get(), root.BackingRegistryCount))
 	objects := registry.Slice(root.Objects.Get(), root.ObjectCount)
 	for object := range registry.Pointees(objects) {

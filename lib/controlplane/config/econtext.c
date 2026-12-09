@@ -1653,8 +1653,9 @@ config_gen_ectx_free(
 		memory_bfree(
 			memory_context,
 			tx_buckets,
-			sizeof(struct packet_list) *
+			config_gen_ectx_tx_buckets_size(
 				config_gen_ectx->tx_bucket_count
+			)
 		);
 	}
 
@@ -2124,12 +2125,15 @@ config_gen_ectx_create(
 
 	// One transmit bucket per physical port: every egress the backing
 	// table can name has a bucket to land in.
+	//
+	// The array takes whole cache lines whatever the port count, so no
+	// worker's buckets share a line with what another worker writes.
 	struct dp_config *dp_config = ADDR_OF(&cp_config->dp_config);
 	uint32_t tx_bucket_count =
 		(uint32_t)dp_config->dp_topology.device_count;
 	config_gen_ectx->tx_bucket_count = tx_bucket_count;
 	struct packet_list *tx_buckets = (struct packet_list *)memory_balloc(
-		memory_context, sizeof(struct packet_list) * tx_bucket_count
+		memory_context, config_gen_ectx_tx_buckets_size(tx_bucket_count)
 	);
 	if (tx_buckets == NULL && tx_bucket_count > 0) {
 		yanet_error_add(

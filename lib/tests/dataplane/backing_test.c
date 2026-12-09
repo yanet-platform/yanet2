@@ -33,6 +33,9 @@
 // crossed order, plus headroom for a hole.
 #define BACKING_TEST_REGISTRY_CAPACITY 4
 
+// Workers whose transmit buckets one scenario tells apart.
+#define BACKING_TEST_BUCKET_WORKERS 8
+
 // Wires the controlplane side the execution-context build reads: the
 // three memory contexts on the fixture allocator, the dataplane config
 // back reference, and one port-backed device type for the registry
@@ -607,6 +610,82 @@ test_terminal_egress_reports_bucketed_packets(void) {
 	return TEST_SUCCESS;
 }
 
+// The transmit buckets of every worker start on a cache line of their
+// own.
+//
+// A one-port topology gives each worker a single bucket, far shorter
+// than a cache line, and the allocator hands the blocks of the workers
+// out back to back. The buckets stay clear of their neighbours only
+// when the array takes a whole line.
+static int
+test_tx_buckets_own_their_cache_lines(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "backing_test", 1),
+		"fixture init failed"
+	);
+	struct dp_config *cfg = &fixture.dp_config;
+
+	struct dp_port *ports = ADDR_OF(&cfg->dp_topology.devices);
+	snprintf(
+		ports[0].device_name,
+		sizeof(ports[0].device_name),
+		"%s",
+		"portA"
+	);
+
+	struct cp_config cp_config;
+	struct cp_config_gen gen;
+	struct cp_device port_a;
+	TEST_ASSERT_SUCCESS(
+		backing_test_cp_config_init(&fixture, &cp_config),
+		"cp_config init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		backing_test_gen_init(cfg, &cp_config, &gen), "gen init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		backing_test_add_device(&fixture, &gen, &port_a, "portA"),
+		"add portA failed"
+	);
+
+	yanet_error *err = NULL;
+	struct config_gen_ectx **ectxs = config_gen_ectxs_create(
+		&gen, NULL, BACKING_TEST_BUCKET_WORKERS, &err
+	);
+	TEST_ASSERT_NOT_NULL(ectxs, "execution context build failed");
+
+	uintptr_t line_mask = YANET_CACHE_LINE_SIZE - 1;
+	uintptr_t lines[BACKING_TEST_BUCKET_WORKERS];
+	for (uint32_t worker_idx = 0; worker_idx < BACKING_TEST_BUCKET_WORKERS;
+	     ++worker_idx) {
+		struct config_gen_ectx *ectx = ADDR_OF(ectxs + worker_idx);
+		TEST_ASSERT_EQUAL(
+			ectx->tx_bucket_count, 1, "one port gives one bucket"
+		);
+		uintptr_t buckets = (uintptr_t)ADDR_OF(&ectx->tx_buckets);
+		TEST_ASSERT_EQUAL(
+			buckets & line_mask,
+			0,
+			"the buckets of worker %u start on a cache line",
+			worker_idx
+		);
+		lines[worker_idx] = buckets & ~line_mask;
+		for (uint32_t other = 0; other < worker_idx; ++other) {
+			TEST_ASSERT(
+				lines[worker_idx] != lines[other],
+				"the buckets of workers %u and %u share a "
+				"cache line",
+				other,
+				worker_idx
+			);
+		}
+	}
+
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	if (test_backing_resolves_crossed_registration_order() !=
@@ -617,6 +696,9 @@ main(void) {
 		return 1;
 	}
 	if (test_terminal_egress_reports_bucketed_packets() != TEST_SUCCESS) {
+		return 1;
+	}
+	if (test_tx_buckets_own_their_cache_lines() != TEST_SUCCESS) {
 		return 1;
 	}
 	printf("backing tests passed\n");

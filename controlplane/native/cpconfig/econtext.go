@@ -103,12 +103,20 @@ func (m *build) root() (_ *layout.ConfigGenEctx, err error) {
 	if deviceCount > 0 {
 		tree.EgressBacking.Set(&egress[0])
 	}
+	// The array takes whole cache lines whatever the port count, so no
+	// worker's buckets share a line with what another worker writes.
+	//
+	// Only the lists of the ports start empty; the rest of the block
+	// stays as the allocator left it.
 	ports := m.dp.DpTopology.DeviceCount
 	tree.TxBucketCount = uint32(ports)
-	buckets, ok := allocArray[layout.PacketList](context, uint64(tree.TxBucketCount), zeroed)
+	buckets, ok := allocArray[layout.PacketList](
+		context, registry.TransmitBucketCapacity(ports), stale,
+	)
 	if !ok {
 		return nil, fmt.Errorf("allocate transmit buckets: %w", errZoneMemory)
 	}
+	clear(buckets[:ports])
 	if len(buckets) > 0 {
 		tree.TxBuckets.Set(&buckets[0])
 	}

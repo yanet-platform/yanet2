@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include "common/cache.h"
 #include "common/memory_address.h"
 #include "common/rlist.h"
 #include "lib/dataplane/device/device.h"
@@ -641,6 +642,24 @@ struct config_gen_ectx {
 	// then, and the packet hot path loads them directly.
 	struct device_ectx *devices[];
 };
+
+// Size of a generation context's transmit bucket array allocation.
+//
+// One packet list per physical port, and never less than a cache line.
+// The block allocator packs blocks smaller than a line of neighbouring
+// workers into one line, and a worker writes its buckets for every
+// packet an output entry finishes, so the array takes a whole line that
+// keeps it clear of the buckets of another worker. An array of as many
+// ports as a line holds lists is a line or more by itself. No port takes
+// no block.
+static inline size_t
+config_gen_ectx_tx_buckets_size(uint32_t tx_bucket_count) {
+	size_t size = sizeof(struct packet_list) * (size_t)tx_bucket_count;
+	if (tx_bucket_count != 0 && size < YANET_CACHE_LINE_SIZE) {
+		size = YANET_CACHE_LINE_SIZE;
+	}
+	return size;
+}
 
 // Returns the dp_config that the worker's active config generation
 // belongs to, reached through the module_ectx -> config_gen_ectx ->

@@ -487,7 +487,7 @@ func Test_UpdateModules_FreesFailedArraysAtTheirSize(t *testing.T) {
 // the copy, in order, up to the worker's object contexts.
 //
 // The registries' capacities size the device and object tables, and the
-// dataplane has one port.
+// dataplane has one port, whose transmit buckets take a cache line.
 func treeRequests(devices, objects uintptr) []uintptr {
 	pointer := shm.PtrSize
 	return []uintptr{
@@ -495,7 +495,7 @@ func treeRequests(devices, objects uintptr) []uintptr {
 		unsafe.Sizeof(layout.ConfigGenEctx{}) + pointer*devices,
 		pointer * devices,
 		2 * devices,
-		unsafe.Sizeof(layout.PacketList{}),
+		uintptr(layout.CacheLineSize),
 		unsafe.Sizeof(layout.CpConfigCounterStorageRegistry{}),
 		8 * unsafe.Sizeof(layout.CpCounterStorage{}),
 		8 * 4 * unsafe.Sizeof(layout.HashIndexEntry{}),
