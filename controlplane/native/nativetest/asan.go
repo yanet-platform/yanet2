@@ -87,7 +87,7 @@ import (
 )
 
 // sanitized tells that this process's AddressSanitizer holds marks of the
-// storage the helper is sent before each delivery and round.
+// storage the helper is sent with each request.
 const sanitized = true
 
 // freeBlock is a block on a free list.
@@ -109,13 +109,6 @@ func Unaddressable(address unsafe.Pointer) bool {
 // Unpoison marks memory addressable to AddressSanitizer again.
 func Unpoison(memory []byte) {
 	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
-}
-
-func guardSeeds(mapping *helperproto.FrameMapping) {
-	C.__asan_poison_memory_region(unsafe.Pointer(unsafe.SliceData(mapping.PacketSlots)), C.size_t(len(mapping.PacketSlots)))
-	for _, frame := range mapping.Frames {
-		Unpoison(frame)
-	}
 }
 
 // markFreeBlocks marks the free blocks of the control-plane zone's

@@ -14,8 +14,6 @@ const sanitized = false
 // Unpoison does nothing without AddressSanitizer.
 func Unpoison([]byte) {}
 
-func guardSeeds(*helperproto.FrameMapping) {}
-
 // markFreeBlocks does nothing without AddressSanitizer.
 func markFreeBlocks(*layout.CpConfig, []byte) error {
 	return nil

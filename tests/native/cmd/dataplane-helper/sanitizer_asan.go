@@ -14,16 +14,17 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 )
 
-// poison makes the control-plane zone, from the offset on, addressable but
-// for the runs the client's sanitizer holds unaddressable: its free blocks
-// and the tails of its blocks past their requests. A run past the storage
-// panics.
-func poison(storage []byte, from uint64, runs []helperproto.Range) {
-	zone := storage[from:]
-	C.__asan_unpoison_memory_region(unsafe.Pointer(&zone[0]), C.size_t(len(zone)))
+// unpoison makes the memory addressable to the helper's sanitizer.
+func unpoison(memory []byte) {
+	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
+}
+
+// poison makes the runs of the storage unaddressable: the blocks the
+// client's sanitizer holds free and the tails of its blocks past their
+// requests.
+func poison(storage []byte, runs []helperproto.Range) {
 	for _, run := range runs {
-		region := storage[run.Offset : run.Offset+run.Size]
-		C.__asan_poison_memory_region(unsafe.Pointer(unsafe.SliceData(region)), C.size_t(len(region)))
+		C.__asan_poison_memory_region(unsafe.Pointer(&storage[run.Offset]), C.size_t(run.Size))
 	}
 }
 
