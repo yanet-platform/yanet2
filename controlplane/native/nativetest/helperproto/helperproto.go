@@ -35,9 +35,6 @@ type Request = DataplaneHelperRequest
 // Report is the helper's answer to a request.
 type Report = DataplaneHelperReport
 
-// Range is a run of storage bytes from an offset of the storage.
-type Range = DataplaneHelperRange
-
 // Assignment is the device queue a worker polls.
 type Assignment struct {
 	// DeviceID indexes the dataplane's devices.
@@ -61,11 +58,7 @@ type PacketDescriptor struct {
 // PrepareCall is one call of the prepare probe's recording hook: the
 // module context, its configuration and the prepared buffer the hook was
 // handed, as storage offsets.
-type PrepareCall struct {
-	ModuleEctx uint64
-	Module     uint64
-	Buffer     uint64
-}
+type PrepareCall = DataplaneUtProbeCall
 
 // ChannelOf returns the channel at the end of the storage.
 func ChannelOf(storage []byte) *Channel {

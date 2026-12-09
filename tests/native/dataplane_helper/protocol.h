@@ -20,12 +20,11 @@
 
 // The descriptor of the storage the helper inherits from the client.
 //
-// The storage holds the dataplane zone, the control-plane zone, then the
-// packet zone: a block allocator followed by its arena, from which the
-// client builds packets and the harness's pool takes its mbufs, and the
-// channel at the storage's end. The sanitizer marks cover the
-// control-plane zone alone: AddressSanitizer does not check the packet
-// zone.
+// The storage holds the dataplane zone, the control-plane zone, the packet
+// zone, a block allocator followed by its arena, from which the client
+// builds packets and the harness's pool takes its mbufs, then the scratch
+// arena the client stages each request's arrays in, and the channel at the
+// storage's end.
 enum dataplane_helper_fd {
 	dataplane_helper_storage_FD = 3,
 };
@@ -57,20 +56,22 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_allocation_budget,
 	// Nothing: the report carries the pool's outstanding mbufs.
 	dataplane_helper_op_pool_count,
-	// Take the count of mbufs from the pool, their addresses written at the
-	// address.
-	dataplane_helper_op_alloc,
 	// Parse every packet of the list from the first packet on, one verdict
 	// byte each at the address.
 	dataplane_helper_op_parse,
-	// Run a round of the worker on the list from the first to the last
-	// packet, received on the devices at the address, and hold its result.
+	// Run a round of the worker on the count of packets received on the
+	// devices at the address, and hold its result.
+	//
+	// The packets are the frames of the table at the frames address, each
+	// built in an mbuf of the pool, or else the list from the first to the
+	// last packet, parsed here unless the flags are nonzero. A frame or a
+	// packet that cannot enter the round refuses it, its packets freed.
 	dataplane_helper_op_round,
 	// Open a round of the worker without polling its entries.
 	dataplane_helper_op_begin_round,
 	// Run the device's entry on the worker, the output one when the value
-	// is nonzero, on the list from the first to the last packet, the
-	// packets marked with the flags, and hold its result.
+	// is nonzero, on the list from the first to the last packet, parsed
+	// here, the packets marked with the flags, and hold its result.
 	dataplane_helper_op_stage,
 	// Free the held result.
 	dataplane_helper_op_release,
@@ -87,18 +88,9 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_bench_release,
 };
 
-// A run of storage bytes from an offset of the storage.
-struct dataplane_helper_range {
-	uint64_t offset;
-	uint64_t size;
-};
-
-// A request: its operation, the runs the client's sanitizer holds
-// unaddressable, then the arguments the operation reads.
+// A request: its operation, then the arguments the operation reads.
 struct dataplane_helper_request {
 	uint64_t op;
-	uint64_t marks;
-	uint64_t mark_count;
 	uint64_t worker;
 	uint64_t device;
 	uint64_t flags;
@@ -107,6 +99,13 @@ struct dataplane_helper_request {
 	uint64_t count;
 	uint64_t first;
 	uint64_t last;
+	uint64_t frames;
+};
+
+// A frame of a round's frame table: the address and length of its bytes.
+struct dataplane_helper_frame {
+	uint64_t data;
+	uint64_t length;
 };
 
 // The helper's answer to a request.

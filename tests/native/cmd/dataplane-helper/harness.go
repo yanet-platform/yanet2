@@ -126,6 +126,7 @@ func (m *helper) list(request *helperproto.Request) C.struct_packet_list {
 // answer runs the request on the harness and reports how it went.
 func (m *helper) answer(request *helperproto.Request) helperproto.Report {
 	var report helperproto.Report
+	var list C.struct_packet_list
 	status := C.int(0)
 	switch request.Op {
 	case uint64(helperproto.OpQuit):
@@ -159,32 +160,35 @@ func (m *helper) answer(request *helperproto.Request) helperproto.Report {
 	case uint64(helperproto.OpAllocationBudget):
 		status = C.dataplane_ut_set_allocation_budget(m.ut, C.int64_t(request.Value))
 	case uint64(helperproto.OpPoolCount):
-	case uint64(helperproto.OpAlloc):
-		status = C.dataplane_ut_alloc_mbufs(m.ut, (**C.struct_rte_mbuf)(m.pointer(request.Address)), C.unsigned(request.Count))
 	case uint64(helperproto.OpParse):
-		list := m.list(request)
+		list = m.list(request)
+		m.unpoisonList(request.First)
 		report.Value = uint64(C.dataplane_ut_parse(&list, (*C.uint8_t)(m.pointer(request.Address))))
 	case uint64(helperproto.OpRound):
-		list := m.list(request)
-		C.dataplane_ut_run(m.ut, C.size_t(request.Worker), (*C.uint16_t)(m.pointer(request.Address)), &list, &m.result)
+		list, status = m.input(request, request.Flags != 0)
+		if status == 0 {
+			C.dataplane_ut_run(m.ut, C.size_t(request.Worker), (*C.uint16_t)(m.pointer(request.Address)), &list, &m.result)
+		}
 	case uint64(helperproto.OpBeginRound):
 		status = C.dataplane_ut_begin_round(m.ut, C.size_t(request.Worker))
 	case uint64(helperproto.OpStage):
-		list := m.list(request)
+		list, status = m.input(request, false)
 		stage := C.struct_dataplane_ut_stage{
 			worker_idx: C.size_t(request.Worker), device_id: C.uint16_t(request.Device),
 			output: request.Value != 0, packet_flags: C.uint16_t(request.Flags),
 		}
-		status = C.dataplane_ut_run_stage(m.ut, &stage, &list, &m.result)
+		if status == 0 {
+			status = C.dataplane_ut_run_stage(m.ut, &stage, &list, &m.result)
+		}
 	case uint64(helperproto.OpRelease):
 		C.dataplane_ut_round_result_free(m.ut, &m.result)
 	case uint64(helperproto.OpFree):
-		result := C.struct_dataplane_ut_round_result{output: m.list(request)}
-		C.dataplane_ut_round_result_free(m.ut, &result)
+		m.free(m.list(request))
 	case uint64(helperproto.OpBenchPrepare):
-		list := m.list(request)
+		list = m.list(request)
 		m.batch = C.dataplane_ut_batch_new(C.size_t(request.Count), C.int(request.Flags))
 		m.devices = (*C.uint16_t)(m.pointer(request.Address))
+		unpoison(unsafe.Slice((*byte)(m.pointer(request.Address)), 2*request.Count))
 		status = C.dataplane_ut_batch_add_list(m.batch, &list)
 	case uint64(helperproto.OpBenchRun):
 		start := time.Now()
@@ -201,4 +205,35 @@ func (m *helper) answer(request *helperproto.Request) helperproto.Report {
 	report.Output = uint64(uintptr(unsafe.Pointer(m.result.output.first)))
 	report.Drop = uint64(uintptr(unsafe.Pointer(m.result.drop.first)))
 	return report
+}
+
+// input returns the packets a request hands over: the frames of its table
+// built in the pool, or else its list, parsed unless it is already. A frame
+// or a packet that cannot enter refuses the request, the packets freed.
+func (m *helper) input(request *helperproto.Request, parsed bool) (C.struct_packet_list, C.int) {
+	var list C.struct_packet_list
+	if request.Frames == 0 {
+		list = m.list(request)
+		m.unpoisonList(request.First)
+		if !parsed && C.dataplane_ut_parse(&list, nil) != C.size_t(request.Count) {
+			m.free(list)
+			return C.struct_packet_list{}, -C.EINVAL
+		}
+		return list, 0
+	}
+	for _, frame := range unsafe.Slice((*helperproto.DataplaneHelperFrame)(m.pointer(request.Frames)), request.Count) {
+		var packet *C.struct_packet
+		if status := C.dataplane_ut_frame_packet(m.ut, (*C.uint8_t)(m.pointer(frame.Data)), C.size_t(frame.Length), &packet); status != 0 {
+			m.free(list)
+			return C.struct_packet_list{}, status
+		}
+		C.packet_list_add(&list, packet)
+	}
+	return list, 0
+}
+
+// free frees the packets of the list.
+func (m *helper) free(list C.struct_packet_list) {
+	result := C.struct_dataplane_ut_round_result{output: list}
+	C.dataplane_ut_round_result_free(m.ut, &result)
 }

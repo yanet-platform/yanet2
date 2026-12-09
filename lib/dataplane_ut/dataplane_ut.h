@@ -109,15 +109,6 @@ dataplane_ut_get_time_ns(struct dataplane_ut *ut);
 struct rte_mbuf *
 dataplane_ut_alloc_mbuf(struct dataplane_ut *ut);
 
-// Take count mbufs from the harness mempool, all or none.
-//
-// Returns 0, or -ENOMEM when the mempool has fewer. The caller frees them
-// with rte_pktmbuf_free.
-int
-dataplane_ut_alloc_mbufs(
-	struct dataplane_ut *ut, struct rte_mbuf **mbufs, unsigned count
-);
-
 // Build a parsed packet of a frame in an mbuf of the harness mempool.
 //
 // Returns 0 with *packet set, or -ENOMEM when the mempool is empty,
@@ -145,7 +136,8 @@ dataplane_ut_round_result_free(
 );
 
 // Parse every packet of the list, as a worker receiving it does, and set
-// one verdict byte per packet: 1 when it parses, 0 when it does not.
+// one verdict byte per packet, unless verdicts is NULL: 1 when it parses,
+// 0 when it does not.
 //
 // Returns how many parse. Each packet holds nothing but its mbuf.
 size_t

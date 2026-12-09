@@ -19,12 +19,23 @@ func unpoison(memory []byte) {
 	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
 }
 
-// poison makes the runs of the storage unaddressable: the blocks the
-// client's sanitizer holds free and the tails of its blocks past their
-// requests.
-func poison(storage []byte, runs []helperproto.Range) {
-	for _, run := range runs {
-		C.__asan_poison_memory_region(unsafe.Pointer(&storage[run.Offset]), C.size_t(run.Size))
+// unpoisonList makes the packets of the list from the first one
+// addressable: the client built them in blocks this process may have freed.
+//
+// Each buffer stays addressable up to the mbuf alignment, the padding its
+// block has, as the parser reads a header split across segments past the
+// first.
+func (m *helper) unpoisonList(first uint64) {
+	for address := first; address != 0; {
+		packet := (*helperproto.Packet)(m.pointer(address))
+		unpoison(unsafe.Slice((*byte)(unsafe.Pointer(packet)), unsafe.Sizeof(*packet)))
+		for segment := uint64(packet.Mbuf); segment != 0; {
+			mbuf := (*helperproto.RteMbuf)(m.pointer(segment))
+			unpoison(unsafe.Slice((*byte)(unsafe.Pointer(mbuf)), unsafe.Sizeof(*mbuf)))
+			unpoison(unsafe.Slice((*byte)(m.pointer(uint64(mbuf.BufAddr))), (uint32(mbuf.BufLen)+helperproto.MbufAlign-1)&^(helperproto.MbufAlign-1)))
+			segment = uint64(mbuf.Next)
+		}
+		address = uint64(packet.Next)
 	}
 }
 

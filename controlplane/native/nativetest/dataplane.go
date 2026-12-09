@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,11 +32,18 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
-// packetMemory sizes the packet zone the storage ends with.
+// packetMemory sizes the packet zone after the control-plane zone.
 //
 // It holds every mbuf of the harness's pool and the packets this process
 // builds; the storage is sparse, so pages no packet touches cost nothing.
 const packetMemory = 256 << 20
+
+// scratchMemory sizes the arena after the packet zone that each request's
+// arrays are staged in.
+//
+// The largest is a round's frames: as many as the pool has mbufs, 1024 of
+// at most 16128 bytes, about 16.5 MiB with their table and devices.
+const scratchMemory = 32 << 20
 
 const (
 	// HelperEnv names a helper binary to run in place of the one the
@@ -204,9 +212,8 @@ type Dataplane struct {
 	storage            *zone.Storage
 	// abandoned keeps the storage mapped past the end of the test.
 	abandoned atomic.Bool
-	// marks is the count of runs the last scan of the sanitizer's marks
-	// found, which the next scan makes room for.
-	marks int
+	// scratch is the arena each request's arrays are staged in.
+	scratch []byte
 
 	// mu orders the requests, one at a time.
 	mu sync.Mutex
@@ -275,7 +282,7 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		config.DPMemory = uint64(4 * datasize.MB)
 	}
 	cpEnd := config.CPMemory + config.DPMemory
-	size := cpEnd + packetMemory
+	size := cpEnd + packetMemory + scratchMemory
 	if cpEnd < config.DPMemory || size < cpEnd || size > math.MaxInt64 {
 		return nil, errors.New("dataplane storage exceeds address space")
 	}
@@ -339,10 +346,11 @@ func (m *Dataplane) initialize(options *Config) error {
 	m.helperBase, m.buildOptimized = m.channel.Base, m.channel.Optimized != 0
 
 	// The packet zone starts at the next 64-byte boundary after the
-	// control-plane zone, whatever its size, and ends where the channel
-	// starts.
-	channelOffset := uintptr(unsafe.Pointer(m.channel)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0]))
-	zoneMemory := m.memory.Bytes[(m.cpEnd+63)&^63 : channelOffset]
+	// control-plane zone, whatever its size; the scratch arena follows it
+	// up to the channel.
+	channelOffset := uint64(uintptr(unsafe.Pointer(m.channel)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0])))
+	zoneMemory := m.memory.Bytes[(m.cpEnd+63)&^63 : m.cpEnd+packetMemory]
+	m.scratch = m.memory.Bytes[(m.cpEnd+packetMemory+63)&^63 : channelOffset]
 	m.packets = (*layout.BlockAllocator)(unsafe.Pointer(&zoneMemory[0]))
 	shmalloc.Init(m.packets)
 	arena := zoneMemory[unsafe.Sizeof(*m.packets):]
@@ -373,10 +381,9 @@ func (m *Dataplane) initialize(options *Config) error {
 // startHarness lays the harness's configuration out in the packet zone and
 // has the helper create the harness of it.
 func (m *Dataplane) startHarness(options *Config) error {
-	scratch := m.newScratch()
-	defer scratch.Free()
-	config := scratchValue[helperproto.DataplaneUtConfig](scratch)
-	workers := scratchArray[helperproto.DataplaneUtWorkerSpec](scratch, len(options.Assignments))
+	scratch := m.newArena()
+	config := scratchValue[helperproto.DataplaneUtConfig](&scratch)
+	workers := scratchArray[helperproto.DataplaneUtWorkerSpec](&scratch, len(options.Assignments))
 	if scratch.Err != nil {
 		return scratch.Err
 	}
@@ -556,7 +563,7 @@ func (m *Dataplane) Instance() *zone.Instance {
 // Call once on fresh storage, immediately after the sole allocator attaches,
 // before publication or rounds. The caller keeps the alias alive through the
 // last request. Linux mapping identity and geometry are checked before its
-// allocator is read. Sanitizer marks and offsets then follow the borrowed alias.
+// allocator is read. Offsets then follow the borrowed alias.
 func (m *Dataplane) UseAllocatorMapping(instance *zone.Instance) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -623,7 +630,7 @@ func mappingIdentity(address unsafe.Pointer, size uintptr) (string, error) {
 	return "", errors.New("allocator mapping is not a complete shared writable file mapping")
 }
 
-// allocationMemory is the mapping whose allocator owns the sanitizer marks.
+// allocationMemory is the mapping of the control-plane zone's allocator.
 func (m *Dataplane) allocationMemory() []byte {
 	if m.allocatorMemory != nil {
 		return m.allocatorMemory
@@ -681,30 +688,6 @@ func (m *Dataplane) PoolCount() (uint64, error) {
 	return report.Outstanding, err
 }
 
-// Marks returns the ranges of the control-plane zone this process's
-// AddressSanitizer holds unaddressable; other builds hold none.
-//
-// The helper is sent them with each request, so the dataplane's reads of
-// this process's free blocks and of the bytes of its blocks past their
-// requests are reported.
-func (m *Dataplane) Marks() []helperproto.Range {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.requestError() != nil {
-		return nil
-	}
-	return m.marksLocked()
-}
-
-func (m *Dataplane) marksLocked() []helperproto.Range {
-	if !sanitized {
-		return nil
-	}
-	runs := unaddressableRuns(m.allocationMemory(), m.cpStart, m.marks)
-	m.marks = len(runs)
-	return runs
-}
-
 // SetTime sets the time the next rounds run at and publishes it on every
 // worker.
 func (m *Dataplane) SetTime(now time.Time) error {
@@ -721,8 +704,7 @@ func (m *Dataplane) SetTime(now time.Time) error {
 func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	scratch := m.newScratch()
-	defer scratch.Free()
+	scratch := m.newArena()
 	name := scratch.String(module)
 	if scratch.Err != nil {
 		return scratch.Err
@@ -740,10 +722,9 @@ func (m *Dataplane) ProbePrepare(module string, preparedSize uint64, record bool
 func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	scratch := m.newScratch()
-	defer scratch.Free()
-	calls := scratchArray[helperproto.DataplaneUtProbeCall](scratch, int(helperproto.ProbeLogSize))
-	if calls == nil {
+	scratch := m.newArena()
+	calls := scratchArray[helperproto.PrepareCall](&scratch, int(helperproto.ProbeLogSize))
+	if scratch.Err != nil {
 		return nil, scratch.Err
 	}
 	report, err := m.exchangeLocked("prepare calls", helperproto.Request{
@@ -752,11 +733,7 @@ func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := make([]helperproto.PrepareCall, report.Value)
-	for idx, call := range calls[:report.Value] {
-		result[idx] = helperproto.PrepareCall{ModuleEctx: call.ModuleEctx, Module: call.CpModule, Buffer: call.Buffer}
-	}
-	return result, nil
+	return slices.Clone(calls[:report.Value]), nil
 }
 
 // Offset returns the storage offset of an address in this process's
@@ -802,23 +779,12 @@ func (m *Dataplane) requestError() error {
 	return nil
 }
 
-// exchangeLocked publishes the request with the sanitizer's marks and
-// returns the helper's report: a refusal is an error the helper stays
-// usable after, the helper's end a failure that is kept.
+// exchangeLocked publishes the request and returns the helper's report: a
+// refusal is an error the helper stays usable after, the helper's end a
+// failure that is kept.
 func (m *Dataplane) exchangeLocked(name string, request helperproto.Request) (helperproto.Report, error) {
 	if err := m.requestError(); err != nil {
 		return helperproto.Report{}, err
-	}
-	scratch := m.newScratch()
-	defer scratch.Free()
-	if m.storage != nil {
-		marks := m.marksLocked()
-		table := scratchArray[helperproto.Range](scratch, len(marks))
-		if scratch.Err != nil {
-			return helperproto.Report{}, scratch.Err
-		}
-		copy(table, marks)
-		request.Marks, request.MarkCount = uint64(sliceAddress(m, table)), uint64(len(marks))
 	}
 	report, err := m.roundTrip(request)
 	if err != nil {

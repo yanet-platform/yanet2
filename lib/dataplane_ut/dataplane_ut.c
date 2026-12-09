@@ -602,14 +602,6 @@ dataplane_ut_alloc_mbuf(struct dataplane_ut *ut) {
 }
 
 int
-dataplane_ut_alloc_mbufs(
-	struct dataplane_ut *ut, struct rte_mbuf **mbufs, unsigned count
-) {
-	return rte_pktmbuf_alloc_bulk(ut->mempool, mbufs, count) == 0 ? 0
-								      : -ENOMEM;
-}
-
-int
 dataplane_ut_frame_packet(
 	struct dataplane_ut *ut,
 	const uint8_t *frame,
@@ -683,9 +675,12 @@ dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts) {
 	size_t accepted = 0;
 	size_t idx = 0;
 	for (struct packet *packet = list->first; packet != NULL;
-	     packet = packet->next) {
-		verdicts[idx] = parse_packet(packet) == 0;
-		accepted += verdicts[idx++];
+	     packet = packet->next, ++idx) {
+		uint8_t verdict = parse_packet(packet) == 0;
+		if (verdicts != NULL) {
+			verdicts[idx] = verdict;
+		}
+		accepted += verdict;
 	}
 	return accepted;
 }

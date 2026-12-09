@@ -39,8 +39,9 @@ type helper struct {
 	harness
 	storage []byte
 	channel *helperproto.Channel
-	// cpStart is the storage offset of the control-plane zone.
+	// cpStart and cpEnd are the storage offsets of the control-plane zone.
 	cpStart uint64
+	cpEnd   uint64
 }
 
 // run serves the client and returns the helper's exit status: zero after
@@ -70,16 +71,16 @@ func run() int {
 		}
 		// The request is the client's again once the reply is published.
 		request := m.channel.Request
-		// The control-plane zone exists once the harness does.
+		// The client allocates in the control-plane zone, which exists
+		// once the harness does.
 		if m.ut != nil {
-			unpoison(m.storage[m.cpStart:])
-			marks := unsafe.Slice((*helperproto.Range)(m.pointer(request.Marks)), request.MarkCount)
-			poison(m.storage, marks)
+			unpoison(m.storage[m.cpStart:m.cpEnd])
 		}
 		m.channel.Report = m.answer(&request)
 		status := m.channel.Report.Status
 		if request.Op == uint64(helperproto.OpStart) && status == 0 {
-			m.cpStart = (*helperproto.DataplaneUtConfig)(m.pointer(request.Address)).DpMemory
+			config := (*helperproto.DataplaneUtConfig)(m.pointer(request.Address))
+			m.cpStart, m.cpEnd = config.DpMemory, config.DpMemory+config.CpMemory
 		}
 		helperproto.Publish(&m.channel.ReplySequence, sequence)
 		switch {
