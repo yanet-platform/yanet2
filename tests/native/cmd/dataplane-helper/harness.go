@@ -189,10 +189,14 @@ func (m *helper) answer(request *helperproto.Request) helperproto.Report {
 		m.batch = C.dataplane_ut_batch_new(C.size_t(request.Count), C.int(request.Flags))
 		m.devices = (*C.uint16_t)(m.pointer(request.Address))
 		unpoison(unsafe.Slice((*byte)(m.pointer(request.Address)), 2*request.Count))
-		status = C.dataplane_ut_batch_add_list(m.batch, &list)
-		if status != 0 {
+		if m.batch == nil {
+			status = -C.ENOMEM
+		} else if status = C.dataplane_ut_batch_add_list(m.batch, &list); status != 0 {
 			C.dataplane_ut_batch_free(m.batch)
-			m.batch, m.devices = nil, nil
+			m.batch = nil
+		}
+		if status != 0 {
+			m.devices = nil
 		}
 	case uint64(helperproto.OpBenchRun):
 		start := time.Now()
