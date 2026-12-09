@@ -777,7 +777,9 @@ l3b_mutation_result_pending(const struct l3b_mutation_v1 *record) {
  * The journal phase follows the mapped compare/exchange and cannot undo
  * acceptance. The accepted result is written before the phase is published, and
  * it is the answer the caller will give: a phase without a result would be a
- * reply nobody could prove. */
+ * reply nobody could prove. The result of a kind whose response is empty names
+ * no record, and the result of every other kind names one. The empty body
+ * proves nothing, so the proof of the deletion stays with the caller. */
 static inline bool
 l3b_mutation_accept(
 	struct l3b_mutation_v1 *record,
@@ -788,7 +790,8 @@ l3b_mutation_accept(
 	const struct l3b_writer_domain_v1 *domain,
 	uint64_t epoch,
 	struct l3b_root_guard *guard,
-	struct l3b_mutation_token_v1 result
+	struct l3b_mutation_token_v1 result,
+	bool response_empty
 ) {
 	if (!l3b_mutation_header_valid(record, index) ||
 	    l3b_mutation_state(record) != L3B_MUTATION_D1_ADOPTED ||
@@ -796,7 +799,7 @@ l3b_mutation_accept(
 	    !l3b_writer_admitted(domain) || record->manifest.location == 0 ||
 	    record->d1_receipt.location == 0 ||
 	    !l3b_mutation_result_pending(record) || result.epoch == 0 ||
-	    result.identity == 0) {
+	    (result.identity == 0) != response_empty) {
 		return false;
 	}
 	const struct l3b_accepted_snapshot_v1 *candidate =
