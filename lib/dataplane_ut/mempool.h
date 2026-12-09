@@ -24,13 +24,11 @@ test_pool_free(struct rte_mempool *mp) {
 	rte_panic("unimplemented: pool's internal data free");
 }
 
-// Objects a heap pool handed out and not yet returned, so the pool can
-// release whatever a test left behind.
+// Objects a pool handed out and not yet returned, so the pool can release
+// whatever a test left behind.
 //
-// Every heap object is a separate allocation, and only a return frees one, so
-// a test that deliberately ends holding objects would otherwise leak them
-// all. An allocator's pool keeps no such table: its objects go with the
-// allocator's memory.
+// Every object is a separate allocation, and only a return frees one, so a
+// test that deliberately ends holding objects would otherwise leak them all.
 struct test_pool_live {
 	void **objects;
 	size_t count;
@@ -84,13 +82,13 @@ test_pool_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n) {
 	struct block_allocator *allocator = *test_pool_allocator_of(mp);
 	for (unsigned idx = 0; idx < n; idx++) {
 		char *ptr = (char *)obj_table[idx] - mp->header_size;
+		test_pool_live_remove(mp, obj_table[idx]);
 		if (allocator != NULL) {
 			block_allocator_bfree(
 				allocator, ptr, mp->header_size + mp->elt_size
 			);
 			continue;
 		}
-		test_pool_live_remove(mp, obj_table[idx]);
 		free(ptr);
 	}
 	*(size_t *)mp->pool_data -= n;
@@ -137,9 +135,7 @@ test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
 			(rte_iova_t)(uintptr_t)((char *)ptr + mp->header_size);
 
 		obj_table[idx] = (char *)ptr + mp->header_size;
-		if (allocator == NULL) {
-			test_pool_live_add(mp, obj_table[idx]);
-		}
+		test_pool_live_add(mp, obj_table[idx]);
 
 		rte_pktmbuf_init(mp, NULL, obj_table[idx], 0);
 	}
@@ -173,9 +169,6 @@ static const struct rte_mempool_ops test_pool_ops = {
 
 // Create a pool of size mbufs taken from the allocator, or from the heap
 // when it is NULL.
-//
-// The allocator's objects are never tracked: whatever a test ends holding
-// goes with the allocator's memory.
 static inline struct rte_mempool *
 test_mempool_create_in(uint32_t size, struct block_allocator *allocator) {
 	rte_mempool_ops_table.num_ops = 0;
@@ -226,12 +219,11 @@ test_mempool_create(void) {
 // Release resources allocated by test_mempool_create().
 static inline void
 test_mempool_free(struct rte_mempool *mp) {
-	// Release whatever a test finished holding on the heap. Only a return
-	// frees a heap object, so anything still live here would otherwise
-	// leak.
+	// Return whatever a test finished holding: only a return frees an
+	// object, so anything still live here would otherwise leak.
 	struct test_pool_live *live = test_pool_live_of(mp);
-	for (size_t idx = 0; idx < live->count; ++idx) {
-		free((char *)live->objects[idx] - mp->header_size);
+	while (live->count > 0) {
+		test_pool_enqueue(mp, &live->objects[live->count - 1], 1);
 	}
 	free(live->objects);
 

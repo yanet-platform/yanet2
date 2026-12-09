@@ -41,8 +41,8 @@ const packetMemory = 256 << 20
 // scratchMemory sizes the arena after the packet zone that each request's
 // arrays are staged in.
 //
-// The largest is a round's frames: as many as the pool has mbufs, 1024 of
-// at most 16128 bytes, about 16.5 MiB with their table and devices.
+// The largest is a round's frames: one for each mbuf of the harness's
+// pool, each as long as an mbuf's data room, with their table and devices.
 const scratchMemory = 32 << 20
 
 const (
@@ -93,9 +93,9 @@ type Config struct {
 	// PacketRecircLimit bounds redirects across a packet lineage; zero
 	// keeps the dataplane default. Nonzero limits must be from 4 to 256.
 	PacketRecircLimit uint16
-	// ReclaimLostPackets frees inputs left on neither result list by a
-	// round of any kind. Enable only for modules that never retain packets
-	// between rounds.
+	// ReclaimLostPackets frees inputs this process built and a round left
+	// on neither result list; the harness's pool frees its own at quit.
+	// Enable only for modules that never retain packets between rounds.
 	ReclaimLostPackets bool
 	// CPMemory and DPMemory size the control-plane and dataplane zones;
 	// zero means 64 MB and 4 MB.
@@ -378,7 +378,7 @@ func (m *Dataplane) initialize(options *Config) error {
 	return nil
 }
 
-// startHarness lays the harness's configuration out in the packet zone and
+// startHarness stages the harness's configuration in the scratch arena and
 // has the helper create the harness of it.
 func (m *Dataplane) startHarness(options *Config) error {
 	scratch := m.newArena()
@@ -911,17 +911,17 @@ func (m *Dataplane) close(t testing.TB) {
 
 // quit asks the helper to quit and returns the failure of an unclean end.
 //
-// Every packet this process built and the harness's pool took must be free
-// by then.
+// Every packet this process built must be free by then; the harness's
+// pool frees the mbufs it still lends as it quits.
 func (m *Dataplane) quit() error {
 	var failures []error
-	if free := shmalloc.FreeSize(m.packets); free != m.packetsFree {
-		failures = append(failures, fmt.Errorf("quit: %d bytes of packet memory are still allocated", m.packetsFree-free))
-	}
 	if _, err := m.roundTrip(helperproto.Request{Op: uint64(helperproto.OpQuit)}); err != nil {
 		return m.describe(fmt.Errorf("quit: %w", err))
 	}
 	<-m.exited
+	if free := shmalloc.FreeSize(m.packets); free != m.packetsFree {
+		failures = append(failures, fmt.Errorf("quit: %d bytes of packet memory are still allocated", m.packetsFree-free))
+	}
 	if !m.state().Success() {
 		failures = append(failures, errors.New("quit: the helper ended uncleanly"))
 	}

@@ -7,10 +7,11 @@
 // it, publishes its version and base in the channel at the storage's end
 // and then answers one request at a time until quit: each request calls the
 // harness with the words it carries, and each report carries what the call
-// returned. The client builds the packets and the harness's configuration
-// in the storage and reads the results there; once the harness is created
-// the client is the only allocator of the control-plane zone. The helper
-// dies with the client by the parent-death signal the client starts it with.
+// returned. The client lays the harness's configuration and the packets,
+// or the frames the helper builds them of, out in the storage and reads
+// the results there; once the harness is created the client is the only
+// allocator of the control-plane zone. The helper dies with the client by
+// the parent-death signal the client starts it with.
 // A panic aborts the helper with every stack on its error output.
 package main
 
@@ -39,9 +40,6 @@ type helper struct {
 	harness
 	storage []byte
 	channel *helperproto.Channel
-	// cpStart and cpEnd are the storage offsets of the control-plane zone.
-	cpStart uint64
-	cpEnd   uint64
 }
 
 // run serves the client and returns the helper's exit status: zero after
@@ -71,16 +69,13 @@ func run() int {
 		}
 		// The request is the client's again once the reply is published.
 		request := m.channel.Request
-		// The client allocates in the control-plane zone, which exists
-		// once the harness does.
-		if m.ut != nil {
-			unpoison(m.storage[m.cpStart:m.cpEnd])
-		}
 		m.channel.Report = m.answer(&request)
 		status := m.channel.Report.Status
+		// The client alone allocates in the control-plane zone once the
+		// harness is created.
 		if request.Op == uint64(helperproto.OpStart) && status == 0 {
 			config := (*helperproto.DataplaneUtConfig)(m.pointer(request.Address))
-			m.cpStart, m.cpEnd = config.DpMemory, config.DpMemory+config.CpMemory
+			unpoison(m.storage[config.DpMemory : config.DpMemory+config.CpMemory])
 		}
 		helperproto.Publish(&m.channel.ReplySequence, sequence)
 		switch {

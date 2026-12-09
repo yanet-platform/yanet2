@@ -190,6 +190,10 @@ func (m *helper) answer(request *helperproto.Request) helperproto.Report {
 		m.devices = (*C.uint16_t)(m.pointer(request.Address))
 		unpoison(unsafe.Slice((*byte)(m.pointer(request.Address)), 2*request.Count))
 		status = C.dataplane_ut_batch_add_list(m.batch, &list)
+		if status != 0 {
+			C.dataplane_ut_batch_free(m.batch)
+			m.batch, m.devices = nil, nil
+		}
 	case uint64(helperproto.OpBenchRun):
 		start := time.Now()
 		status = C.dataplane_ut_batch_run(m.ut, m.batch, 0, m.devices, C.uint64_t(request.Value))

@@ -718,7 +718,8 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) (*benchBat
 	if err != nil {
 		return nil, err
 	}
-	size := 2 * len(frames)
+	// One spare device keeps the block for no frames.
+	size := 2 * (len(frames) + 1)
 	for idx, frame := range frames {
 		if err := fit(len(frame), contiguous(len(frame))); err != nil {
 			return nil, fmt.Errorf("packet %d: %w", idx, err)
