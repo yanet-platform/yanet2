@@ -1057,6 +1057,51 @@ fn test_module_config_document_has_no_session_timeouts() {
 }
 
 #[test]
+fn test_metadata_rejects_a_boolean_and_a_number() {
+    // F39 and C01: metadata is a strict string. A YAML boolean or number is
+    // refused here, because the request carries only text and the server could
+    // no longer see the type the document had.
+    for scalar in ["true", "123"] {
+        for text in [
+            SERVICE.replace("metadata: fixture", &format!("metadata: {scalar}")),
+            SERVICE.replace("metadata: first", &format!("metadata: {scalar}")),
+        ] {
+            let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+            assert!(
+                error.contains("metadata") && error.contains("invalid type"),
+                "{scalar}: {error}"
+            );
+        }
+        let text = format!("bindings: []\nmetadata: {scalar}\n");
+        let error = document::parse::<ModuleConfigDocument>(&text, true).unwrap_err();
+        assert!(
+            error.contains("metadata") && error.contains("invalid type"),
+            "{scalar}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_metadata_null_empty_and_quoted_number_are_valid() {
+    // F39: a textual null and an empty string are accepted, and a quoted
+    // number is text.
+    for (scalar, expected) in [("null", None), ("''", Some("")), ("\"10\"", Some("10"))] {
+        let text = SERVICE.replace("metadata: fixture", &format!("metadata: {scalar}"));
+        let (parsed, warnings) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
+        assert!(warnings.is_empty(), "{scalar}: {warnings:?}");
+        assert_eq!(expected, parsed.metadata.as_deref(), "{scalar}");
+
+        let text = SERVICE.replace("metadata: first", &format!("metadata: {scalar}"));
+        let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
+        assert_eq!(expected, parsed.reals[0].metadata.as_deref(), "real {scalar}");
+
+        let text = format!("bindings: []\nmetadata: {scalar}\n");
+        let (parsed, _) = document::parse::<ModuleConfigDocument>(&text, true).unwrap();
+        assert_eq!(expected, parsed.metadata.as_deref(), "module config {scalar}");
+    }
+}
+
+#[test]
 fn test_a_read_name_is_an_f01_identity() {
     assert_eq!(request_name("name", "vs0"), Ok(()));
     let error = request_name("name", "").unwrap_err();

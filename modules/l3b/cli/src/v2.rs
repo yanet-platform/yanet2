@@ -484,7 +484,11 @@ pub struct VirtualServiceDocument {
     pub source_template_ipv6: Option<TemplateDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encapsulation: Option<EncapsulationDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_session_slots: Option<u32>,
@@ -517,7 +521,11 @@ pub struct RealDocument {
     pub port: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_weight: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<String>,
 }
 
@@ -576,7 +584,11 @@ pub struct TemplateDocument {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct ModuleConfigDocument {
     pub bindings: Vec<ObjectRefDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "document::scalar",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<String>,
 }
 
