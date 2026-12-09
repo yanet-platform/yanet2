@@ -3,10 +3,12 @@
 package nativetest_test
 
 import (
+	"runtime"
 	"testing"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -14,6 +16,37 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
+
+// failureRecorder is a test that records a failure in place of failing the
+// real one, which it embeds for what the checks do not call.
+//
+// A fatal failure stops the goroutine, as it stops a test.
+type failureRecorder struct {
+	testing.TB
+	failed bool
+}
+
+func (m *failureRecorder) Helper() {}
+
+func (m *failureRecorder) Errorf(string, ...any) { m.failed = true }
+
+func (m *failureRecorder) FailNow() {
+	m.failed = true
+	runtime.Goexit()
+}
+
+// recordFailure runs the body in a goroutine of its own, as a test runs,
+// and reports whether it failed.
+func recordFailure(t *testing.T, body func(tb testing.TB)) bool {
+	recorder := &failureRecorder{TB: t}
+	var group errgroup.Group
+	group.Go(func() error {
+		body(recorder)
+		return nil
+	})
+	require.NoError(t, group.Wait())
+	return recorder.failed
+}
 
 // Test_WireInput_InvalidTopologyPreservesGeneration verifies that a reserved
 // pipeline name or a foreign owner is refused before publication.
@@ -31,10 +64,10 @@ func Test_WireInput_InvalidTopologyPreservesGeneration(t *testing.T) {
 		{"owner from another dataplane", "input", other},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			attempt := record(t, func(tb testing.TB) {
+			failed := recordFailure(t, func(tb testing.TB) {
 				dataplane.WireInput(tb, tc.owner, "port0", tc.input, nil)
 			})
-			require.True(t, attempt.Failed())
+			require.True(t, failed)
 			after, err := dataplane.Instance().PublishedGeneration()
 			require.NoError(t, err)
 			require.Equal(t, before, after)
