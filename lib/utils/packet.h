@@ -95,38 +95,20 @@ fill_packet_from_data(struct packet *packet, struct packet_info *data);
 // Build a multi-segment (chained) packet from one contiguous buffer split
 // into seg_count segments of the given byte sizes (sum must equal data->size).
 //
-// Each segment mbuf holds its own segment alone, in a buffer rounded up to the
-// alignment of the mbuf: an over-read past a segment's bytes is detectable by
-// AddressSanitizer once past that rounding. The head mbuf carries nb_segs and
-// pkt_len (the total size); each segment carries its own data_len and the
-// next-pointer chain. Runs parse_packet on the head.
+// The head mbuf carries nb_segs and pkt_len (the total size); each segment
+// carries its own data_len and the next-pointer chain. Runs parse_packet on
+// the head.
 //
-// Returns parse_packet's result, or -1 on allocation failure, when the
-// segment sizes do not sum to data->size, or when the headroom and the first
-// segment do not fit the sixteen-bit length of an mbuf buffer.
+// For a constructed chain, return the parser's result. The caller owns the
+// chain even when the parser rejects it.
+// Construction failure leaves a null mbuf and returns -1 with errno set to
+// EINVAL for invalid geometry or ENOMEM for allocation failure.
 int
 fill_packet_from_segments(
 	struct packet *packet,
 	struct packet_info *data,
 	const uint16_t *seg_sizes,
 	size_t seg_count
-);
-
-// fill_packet_from_segments leaving head_tailroom bytes behind the first
-// segment.
-//
-// A module that grows a packet takes the room behind its first segment before
-// it chains another one. The buffer ends where that room does, none asked for
-// as well, so a write past it is detectable by AddressSanitizer. The first
-// segment is refused when its headroom, bytes and tailroom do not fit the
-// sixteen-bit length of an mbuf buffer.
-int
-fill_packet_from_segments_with_tailroom(
-	struct packet *packet,
-	struct packet_info *data,
-	const uint16_t *seg_sizes,
-	size_t seg_count,
-	uint16_t head_tailroom
 );
 
 void

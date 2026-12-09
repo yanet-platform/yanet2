@@ -4,16 +4,19 @@
 // cgo, grows and reclaims their layer chains and reads their tables and
 // stashes.
 //
-// A map is a published state object of one address family: its table of
+// A map of an address family is a published state object: its table of
 // layers and a stash of sync records per worker, which ACL appends and
-// fwstate configurations consume. All of it is charged to the object's own
-// memory context.
+// fwstate configurations consume. A nat64 map holds the two session tables
+// of one stateful NAT64 instance instead, keyed by the IPv6 and by the
+// IPv4 side of its sessions. Everything but the object block is charged to
+// the object's own memory context, the block to its agent's.
 package fwstatemapshm
 
 import (
 	"errors"
 	"fmt"
 	"iter"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -36,9 +39,11 @@ const (
 	MinStashSize     = layout.FwstateStashMinSize
 	MaxStashSize     = layout.FwstateStashMaxSize
 
-	// objectSize is the size of a map object of either family.
-	objectSize = unsafe.Sizeof(mapObject{})
-	slotSize   = unsafe.Sizeof(layout.FwstateStashSlot{})
+	// objectSize is the size of a map object of either family, and
+	// nat64ObjectSize of a nat64 map object.
+	objectSize      = unsafe.Sizeof(mapObject{})
+	nat64ObjectSize = unsafe.Sizeof(layout.FwstateMapNat64Object{})
+	slotSize        = unsafe.Sizeof(layout.FwstateStashSlot{})
 	// cacheLine is the alignment and size granule of a stash block.
 	cacheLine = 64
 )
@@ -52,7 +57,11 @@ type mapObject = layout.FwstateMapV4Object
 // ErrInvalidMap marks a map or layer the build cannot take.
 var ErrInvalidMap = errors.New("invalid fwstate map")
 
-// Kind is the address family of a map.
+// ErrNoFirewallState marks an operation of the firewall-state tables on a
+// nat64 map, whose tables hold sessions instead.
+var ErrNoFirewallState = errors.New("a nat64 map holds sessions, not firewall state")
+
+// Kind is the kind of tables a map holds.
 type Kind uint8
 
 const (
@@ -60,35 +69,44 @@ const (
 	KindV4 Kind = iota
 	// KindV6 is a map of IPv6 states.
 	KindV6
+	// KindNAT64 is a map of the sessions of one stateful NAT64 instance.
+	KindNAT64
 )
 
-// String returns the family's short name.
+// String returns the kind's short name.
 func (m Kind) String() string {
 	switch m {
 	case KindV4:
 		return "v4"
 	case KindV6:
 		return "v6"
+	case KindNAT64:
+		return "nat64"
 	default:
 		return "unknown"
 	}
 }
 
-// ObjectType returns the object type a map of the family is published as.
+// ObjectType returns the object type a map of the kind is published as.
 func (m Kind) ObjectType() string {
-	if m == KindV6 {
+	switch m {
+	case KindV6:
 		return "fwstate_map_v6"
+	case KindNAT64:
+		return "nat64state_map"
+	default:
+		return "fwstate_map_v4"
 	}
-	return "fwstate_map_v4"
 }
 
-// Config sizes a map's first layer and its per-worker stash.
+// Config sizes the first layer of each of a map's tables and its
+// per-worker stash.
 type Config struct {
-	// IndexSize and ExtraBucketCount size the layer; zero selects
+	// IndexSize and ExtraBucketCount size the layers; zero selects
 	// DefaultIndexSize and DefaultExtraBucketCount.
 	IndexSize        uint32
 	ExtraBucketCount uint32
-	// WorkerCount is how many workers the layer counts for and the stash
+	// WorkerCount is how many workers the layers count for and the stash
 	// holds slots for.
 	WorkerCount uint16
 	// StashSize is each worker's stash in bytes; zero selects
@@ -99,24 +117,67 @@ type Config struct {
 // Map is a map object the control plane built, which it owns until it
 // frees it.
 type Map struct {
+	// One of the two is set, by kind: the object of a map of an address
+	// family, or of a nat64 map.
 	object *mapObject
+	nat64  *layout.FwstateMapNat64Object
 	kind   Kind
 	name   string
 }
 
-// NewMap builds a map of the family in the agent's memory: the object,
-// then its stash, slot headers before each worker's buffer, then its first
-// layer.
+// cpObject returns the map's object header, as an update publishes it.
+func (m *Map) cpObject() *layout.CpObject {
+	if m.kind == KindNAT64 {
+		return &m.nat64.CpObject
+	}
+	return &m.object.CpObject
+}
+
+// memoryContext returns the context the map's parts are charged to.
+func (m *Map) memoryContext() *layout.MemoryContext {
+	return &m.cpObject().Entity.MemoryContext
+}
+
+// tables returns the map's tables in their order: the one of an address
+// family, the lan and the wan one of a nat64 map.
+func (m *Map) tables() []*layout.Fwtable {
+	if m.kind == KindNAT64 {
+		return []*layout.Fwtable{&m.nat64.Lan, &m.nat64.Wan}
+	}
+	return []*layout.Fwtable{&m.object.Table}
+}
+
+// stash returns the map's per-worker stash.
+func (m *Map) stash() *layout.FwstateStash {
+	if m.kind == KindNAT64 {
+		return &m.nat64.Stash
+	}
+	return &m.object.Stash
+}
+
+// block returns the map's object block and its size.
+func (m *Map) block() (unsafe.Pointer, uintptr) {
+	if m.kind == KindNAT64 {
+		return unsafe.Pointer(m.nat64), nat64ObjectSize
+	}
+	return unsafe.Pointer(m.object), objectSize
+}
+
+// NewMap builds a map of the kind in the agent's memory: the object, then
+// its stash, slot headers before each worker's buffer, then the first layer
+// of each of its tables.
 //
 // A name its field cannot hold whole is refused as an invalid name, an
-// unknown family, no workers, a stash size outside MinStashSize and
+// unknown kind, no workers, a stash size outside MinStashSize and
 // MaxStashSize and a layer the table cannot take as an invalid map, all
 // before anything is allocated. The stash blocks are zeroed and rounded
 // up to the cache line. A later failure frees all the build took; an
 // exhausted agent fails with the allocator's out-of-memory error.
 func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, err error) {
-	if kind != KindV4 && kind != KindV6 {
-		return nil, fmt.Errorf("%w: unknown family %d", ErrInvalidMap, kind)
+	switch kind {
+	case KindV4, KindV6, KindNAT64:
+	default:
+		return nil, fmt.Errorf("%w: unknown kind %d", ErrInvalidMap, kind)
 	}
 	objectType := kind.ObjectType()
 	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
@@ -131,37 +192,112 @@ func NewMap(owner *agent.Agent, name string, kind Kind, config Config) (_ *Map, 
 			ErrInvalidMap, name, config.StashSize, MinStashSize, MaxStashSize,
 		)
 	}
-	layer := layerConfig(kind, config.IndexSize, config.ExtraBucketCount, config.WorkerCount)
-	if err := checkLayer(layer); err != nil {
-		return nil, fmt.Errorf("map %q: %w", name, err)
+	layers := layerConfigs(kind, config.IndexSize, config.ExtraBucketCount, config.WorkerCount)
+	for _, layer := range layers {
+		if err := checkLayer(layer); err != nil {
+			return nil, fmt.Errorf("map %q: %w", name, err)
+		}
 	}
 
 	agentContext := &owner.Agent.MemoryContext
-	object := (*mapObject)(shmalloc.ContextAlloc(agentContext, objectSize))
-	if object == nil {
+	size := objectSizeOf(kind)
+	allocated := shmalloc.ContextAlloc(agentContext, size)
+	if allocated == nil {
 		return nil, fmt.Errorf("allocate fwstate map %q: %w", name, shmalloc.ErrNoMemory)
 	}
-	*object = mapObject{}
-	if err := cpconfig.InitObject(&object.CpObject, owner, objectType, name); err != nil {
-		shmalloc.ContextFree(agentContext, unsafe.Pointer(object), objectSize)
+	m := &Map{kind: kind, name: name}
+	switch kind {
+	case KindNAT64:
+		m.nat64 = (*layout.FwstateMapNat64Object)(allocated)
+		*m.nat64 = layout.FwstateMapNat64Object{}
+	default:
+		m.object = (*mapObject)(allocated)
+		*m.object = mapObject{}
+	}
+	if err := cpconfig.InitObject(m.cpObject(), owner, objectType, name); err != nil {
+		shmalloc.ContextFree(agentContext, allocated, size)
 		return nil, err
 	}
 	// No registry or generation has seen the object, so a failure destroys
 	// it at once: every free of the walk is safe on a part left zeroed.
 	defer func() {
 		if err != nil {
-			destroy(object)
+			m.release()
 		}
 	}()
 
-	if err := newStash(object, config.WorkerCount, config.StashSize); err != nil {
+	if err := newStash(m.stash(), m.memoryContext(), config.WorkerCount, config.StashSize); err != nil {
 		return nil, fmt.Errorf("fwstate map %q: %w", name, err)
 	}
-	if err := statemap.InsertLayer(&object.Table, &object.CpObject.Entity.MemoryContext, layer); err != nil {
-		return nil, fmt.Errorf("fwstate map %q: first layer: %w", name, err)
+	for idx, table := range m.tables() {
+		if err := statemap.InsertLayer(table, m.memoryContext(), layers[idx]); err != nil {
+			return nil, fmt.Errorf("fwstate map %q: first layer: %w", name, err)
+		}
 	}
-	object.Generation++
-	return &Map{object: object, kind: kind, name: name}, nil
+	// A fresh nat64 map rests at the stable even generation zero: its
+	// counter is a seqlock, which a publication alone moves.
+	if kind != KindNAT64 {
+		m.object.Generation++
+	}
+	return m, nil
+}
+
+// objectSizeOf returns the size of the object block of a map of the kind.
+func objectSizeOf(kind Kind) uintptr {
+	if kind == KindNAT64 {
+		return nat64ObjectSize
+	}
+	return objectSize
+}
+
+// layerConfigs returns the configurations of the layers of a map of the
+// kind, one per table in their order.
+func layerConfigs(kind Kind, index, extra uint32, workers uint16) []statemap.Config {
+	switch kind {
+	case KindNAT64:
+		return []statemap.Config{
+			nat64LayerConfig(true, index, extra, workers),
+			nat64LayerConfig(false, index, extra, workers),
+		}
+	default:
+		return []statemap.Config{layerConfig(kind, index, extra, workers)}
+	}
+}
+
+// nat64LayerConfig returns the configuration of a layer of the lan table or
+// of the wan one.
+//
+// The two tables share the session value and differ in their keys: the lan
+// key names the IPv6 flow, the wan key the translated IPv4 one. The sizes
+// left zero take the defaults, and the seed is drawn from the system's
+// entropy.
+func nat64LayerConfig(lan bool, index, extra uint32, workers uint16) statemap.Config {
+	if index == 0 {
+		index = DefaultIndexSize
+	}
+	if extra == 0 {
+		extra = DefaultExtraBucketCount
+	}
+	config := statemap.Config{
+		ValueSize:            uint16(unsafe.Sizeof(layout.Nat64stateValue{})),
+		WorkerCount:          workers,
+		IndexSize:            index,
+		ExtraBucketCount:     extra,
+		HashFunction:         layout.FwmapHashNat64stateLan,
+		KeyEqualFunction:     layout.FwmapKeyEqualNat64stateLan,
+		RandFunction:         layout.FwmapRandSecure,
+		CopyKeyFunction:      layout.FwmapCopyKeyDefault,
+		UpdateValueFunction:  layout.FwmapUpdateValueNat64state,
+		PromoteValueFunction: layout.FwmapPromoteValueNat64state,
+	}
+	if lan {
+		config.KeySize = uint16(unsafe.Sizeof(layout.Nat64stateLanKey{}))
+		return config
+	}
+	config.KeySize = uint16(unsafe.Sizeof(layout.Nat64stateWanKey{}))
+	config.HashFunction = layout.FwmapHashNat64stateWan
+	config.KeyEqualFunction = layout.FwmapKeyEqualNat64stateWan
+	return config
 }
 
 // layerConfig returns the configuration of a layer of the family, with
@@ -206,15 +342,12 @@ func checkLayer(config statemap.Config) error {
 }
 
 // newStash allocates a stash of zeroed slot headers, one per worker, then
-// each worker's zeroed buffer of size bytes, from the object's memory
-// context.
-func newStash(object *mapObject, workers uint16, size uint64) error {
-	context := &object.CpObject.Entity.MemoryContext
+// each worker's zeroed buffer of size bytes, from the map's memory context.
+func newStash(stash *layout.FwstateStash, context *layout.MemoryContext, workers uint16, size uint64) error {
 	slots := (*layout.FwstateStashSlot)(stashAlloc(context, slotSize*uintptr(workers)))
 	if slots == nil {
 		return fmt.Errorf("allocate %d stash slots: %w", workers, shmalloc.ErrNoMemory)
 	}
-	stash := &object.Stash
 	stash.WorkerCount = workers
 	stash.Size = size
 	stash.Slots.Set(slots)
@@ -265,7 +398,7 @@ func stashBlockSize(size uintptr) uintptr {
 
 // Object returns the map's object, as an update publishes it.
 func (m *Map) Object() *layout.CpObject {
-	return &m.object.CpObject
+	return m.cpObject()
 }
 
 // Name returns the map's name.
@@ -273,73 +406,151 @@ func (m *Map) Name() string {
 	return m.name
 }
 
-// Kind returns the map's address family.
+// Kind returns the kind of tables the map holds.
 func (m *Map) Kind() Kind {
 	return m.kind
 }
 
-// Table returns the map's table of layers.
+// Tables returns the map's tables in their order: the one of an address
+// family, the lan and the wan one of a nat64 map.
+func (m *Map) Tables() []*layout.Fwtable {
+	return m.tables()
+}
+
+// Table returns the map's table of layers: of a nat64 map, its lan one.
 func (m *Map) Table() *layout.Fwtable {
-	return &m.object.Table
+	return m.tables()[0]
 }
 
 // Stash returns the map's per-worker stash.
 func (m *Map) Stash() *layout.FwstateStash {
-	return &m.object.Stash
+	return m.stash()
 }
 
-// Generation returns how often the map's layer chain changed: it counts
-// the build's first layer, each inserted layer and each unlink round.
+// Generation returns the map's generation counter: of a map of an
+// address family, how often its layer chain changed.
+//
+// It counts the build's first layer, each inserted layer and each unlink
+// round. The counter of a nat64 map is a seqlock instead, which the build
+// leaves at zero and every publication of its tables moves twice, once on
+// either side. A reader samples it before and after a walk: the walk is
+// stable when both samples are the same even value; an odd one, or a
+// value that moved, has it read again.
 func (m *Map) Generation() uint64 {
+	if m.kind == KindNAT64 {
+		return atomic.LoadUint64(&m.nat64.Generation)
+	}
 	return m.object.Generation
 }
 
-// InsertLayer prepends a new layer to the map's table as the one workers
-// write to.
+// InsertLayer prepends a new layer to each of the map's tables as the one
+// workers write to.
 //
 // No workers and a layer the table cannot take are refused as an invalid
 // map before anything is allocated; an exhausted object fails with the
-// allocator's out-of-memory error. A failure leaves the chain as it was.
+// allocator's out-of-memory error. A failure leaves the chains as they
+// were.
 func (m *Map) InsertLayer(index, extra uint32, workers uint16) error {
-	config := layerConfig(m.kind, index, extra, workers)
-	if err := checkLayer(config); err != nil {
-		return fmt.Errorf("fwstate map %q: %w", m.name, err)
+	configs := layerConfigs(m.kind, index, extra, workers)
+	for _, config := range configs {
+		if err := checkLayer(config); err != nil {
+			return fmt.Errorf("fwstate map %q: %w", m.name, err)
+		}
 	}
-	if err := statemap.InsertLayer(&m.object.Table, &m.object.CpObject.Entity.MemoryContext, config); err != nil {
-		return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
+	if len(configs) == 1 {
+		if err := statemap.InsertLayer(m.Table(), m.memoryContext(), configs[0]); err != nil {
+			return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
+		}
+		m.object.Generation++
+		return nil
 	}
-	m.object.Generation++
+	return m.insertBothLayers(configs)
+}
+
+// insertBothLayers prepends a new layer to each of a nat64 map's tables.
+//
+// Both layers are built before either head is published, so a failed build
+// leaves the map as it was. The generation counter brackets the publication
+// as a seqlock: a reader may walk one rotated table and one not in between,
+// and discards what it read on seeing the counter change.
+func (m *Map) insertBothLayers(configs []statemap.Config) error {
+	context := m.memoryContext()
+	layers := make([]*layout.Fwmap, len(configs))
+	for idx, config := range configs {
+		layer, err := statemap.NewLayer(context, config)
+		if err != nil {
+			for _, built := range layers[:idx] {
+				statemap.FreeLayer(context, built)
+			}
+			return fmt.Errorf("fwstate map %q: insert a layer: %w", m.name, err)
+		}
+		layers[idx] = layer
+	}
+
+	atomic.AddUint64(&m.nat64.Generation, 1)
+	for idx, table := range m.tables() {
+		layers[idx].Next.Set(table.Head.Get())
+		table.Head.Store(layers[idx])
+	}
+	atomic.AddUint64(&m.nat64.Generation, 1)
 	return nil
 }
 
-// UnlinkStaleLayers moves the oldest layer behind the head to the stale
-// chain when it expired by that time, and counts the round in the
-// generation.
+// UnlinkStaleLayers moves the oldest layer behind the head of each table
+// to that table's stale chain when it expired by that time, and counts
+// the round in the generation.
 //
-// The layer stays allocated until FreeStaleLayers.
+// Each layer stays allocated until FreeStaleLayers.
 func (m *Map) UnlinkStaleLayers(now uint64) {
-	statemap.UnlinkStale(&m.object.Table, now)
+	tables := m.tables()
+	if m.kind == KindNAT64 {
+		// The seqlock bracket of the round.
+		atomic.AddUint64(&m.nat64.Generation, 1)
+	}
+	for _, table := range tables {
+		statemap.UnlinkStale(table, now)
+	}
+	if m.kind == KindNAT64 {
+		// The bracket closes unconditionally.
+		//
+		// A round that moved one table and not the other is exactly the
+		// mixed state a reader discards on finding the counter moved.
+		atomic.AddUint64(&m.nat64.Generation, 1)
+		return
+	}
 	m.object.Generation++
 }
 
 // FreeStaleLayers frees the layers UnlinkStaleLayers moved to the stale
-// chain.
+// chains.
 //
 // It is safe only once every worker has run a generation published after
 // the unlink.
 func (m *Map) FreeStaleLayers() {
-	statemap.FreeStale(&m.object.Table, &m.object.CpObject.Entity.MemoryContext)
+	for _, table := range m.tables() {
+		statemap.FreeStale(table, m.memoryContext())
+	}
 }
 
-// StaleLayerCount returns how many layers await their release.
+// StaleLayerCount returns how many layers await their release, every
+// table of the map counted.
 func (m *Map) StaleLayerCount() uint32 {
-	return statemap.StaleCount(&m.object.Table)
+	var count uint32
+	for _, table := range m.tables() {
+		count += statemap.StaleCount(table)
+	}
+	return count
 }
 
 // HasReclaimable reports whether a reclamation round would do anything at
 // that time.
 func (m *Map) HasReclaimable(now uint64) bool {
-	return statemap.HasReclaimable(&m.object.Table, now)
+	for _, table := range m.tables() {
+		if statemap.HasReclaimable(table, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // Free frees a map no generation holds.
@@ -349,35 +560,37 @@ func (m *Map) HasReclaimable(now uint64) bool {
 // agent when a later attach superseded it during the free. A freed map is
 // not freed again.
 func (m *Map) Free() error {
-	if m.object == nil {
+	if m.object == nil && m.nat64 == nil {
 		return nil
 	}
-	if err := cpconfig.TryDestroyObject(&m.object.CpObject); err != nil {
+	if err := cpconfig.TryDestroyObject(m.cpObject()); err != nil {
 		return err
 	}
-	owner := m.object.CpObject.Entity.Agent.Get()
-	destroy(m.object)
+	owner := m.cpObject().Entity.Agent.Get()
+	m.release()
 	cpconfig.DestroyReleased(owner)
-	m.object = nil
+	m.object, m.nat64 = nil, nil
 	return nil
 }
 
-// destroy frees a map object's stale chain, its head chain, its stash
-// buffers and slot headers, its header and its block.
+// release frees a map's stale chains, its head chains, its stash buffers
+// and slot headers, its header and its block.
 //
-// Every free is safe on a part left zeroed, so an object whose build
-// failed part way takes the same walk.
-func destroy(object *mapObject) {
-	context := &object.CpObject.Entity.MemoryContext
-	statemap.FreeStale(&object.Table, context)
-	for layer := object.Table.Head.Get(); layer != nil; {
-		next := layer.Next.Get()
-		statemap.FreeLayer(context, layer)
-		layer = next
+// Every free is safe on a part left zeroed, so a map whose build failed
+// part way takes the same walk.
+func (m *Map) release() {
+	context := m.memoryContext()
+	for _, table := range m.tables() {
+		statemap.FreeStale(table, context)
+		for layer := table.Head.Get(); layer != nil; {
+			next := layer.Next.Get()
+			statemap.FreeLayer(context, layer)
+			layer = next
+		}
+		table.Head.Set(nil)
 	}
-	object.Table.Head.Set(nil)
 
-	stash := &object.Stash
+	stash := m.stash()
 	for _, slot := range stashSlots(stash) {
 		if buffer := slot.Buffer.Get(); buffer != nil {
 			shmalloc.ContextFree(context, unsafe.Pointer(buffer), stashBlockSize(uintptr(stash.Size)))
@@ -388,9 +601,10 @@ func destroy(object *mapObject) {
 	}
 	*stash = layout.FwstateStash{}
 
-	owner := object.CpObject.Entity.Agent.Get()
-	cpconfig.FiniObject(&object.CpObject)
-	shmalloc.ContextFree(&owner.MemoryContext, unsafe.Pointer(object), objectSize)
+	block, size := m.block()
+	owner := m.cpObject().Entity.Agent.Get()
+	cpconfig.FiniObject(m.cpObject())
+	shmalloc.ContextFree(&owner.MemoryContext, block, size)
 }
 
 // stashSlot returns a worker's stash slot, or an invalid map error for a

@@ -14,8 +14,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/modules/pdump/bindings/go/cbpf"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -58,6 +59,7 @@ type backendFixture struct {
 // newTestBackend returns a real one-worker backend with a published capture ring.
 func newTestBackend(t *testing.T) *backendFixture {
 	t.Helper()
+	cbpftest.Preload(t)
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Modules:     []string{pdumpshm.ModuleType},
 		ObjectTypes: []string{ringshm.ObjectType},

@@ -26,6 +26,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	readinesspb "github.com/yanet-platform/yanet2/common/readinesspb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
@@ -43,6 +44,51 @@ type fakeGateway struct {
 	fibError        error
 	functionError   error
 	functionUpdates int
+	mplsTables      []*routemplspb.CreateConfigRequest
+	mplsError       error
+	// mplsHold, when set, keeps every route-mpls table write waiting until
+	// it is closed or the write's context ends.
+	mplsHold chan struct{}
+}
+
+// holdMPLSWrites makes subsequent route-mpls table writes wait until the
+// returned channel is closed.
+func (m *fakeGateway) holdMPLSWrites() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mplsHold = make(chan struct{})
+	return m.mplsHold
+}
+
+// mplsWriteHold returns the channel route-mpls table writes wait on, nil
+// when they do not wait.
+func (m *fakeGateway) mplsWriteHold() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mplsHold
+}
+
+// failMPLSWrites makes subsequent route-mpls table writes fail.
+func (m *fakeGateway) failMPLSWrites(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mplsError = err
+}
+
+// receivedMPLSTables snapshots the attempted route-mpls table writes.
+func (m *fakeGateway) receivedMPLSTables() []*routemplspb.CreateConfigRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]*routemplspb.CreateConfigRequest(nil), m.mplsTables...)
+}
+
+// recordMPLSTable records attempted route-mpls table writes even when they
+// fail.
+func (m *fakeGateway) recordMPLSTable(request *routemplspb.CreateConfigRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mplsTables = append(m.mplsTables, proto.Clone(request).(*routemplspb.CreateConfigRequest))
+	return m.mplsError
 }
 
 // failWrites makes subsequent forwarding and function writes fail independently.
@@ -126,6 +172,30 @@ func (m *gatewayRouteServer) UpdateFIB(
 	return &routepb.UpdateFIBResponse{}, m.gateway.recordFIB(req)
 }
 
+// gatewayRouteMPLSServer records the route-mpls tables pushed to the fake
+// gateway.
+type gatewayRouteMPLSServer struct {
+	routemplspb.UnimplementedRouteMPLSServiceServer
+
+	gateway *fakeGateway
+}
+
+// CreateConfig records the pushed table, first waiting while writes are
+// held.
+func (m *gatewayRouteMPLSServer) CreateConfig(
+	ctx context.Context,
+	req *routemplspb.CreateConfigRequest,
+) (*routemplspb.CreateConfigResponse, error) {
+	if hold := m.gateway.mplsWriteHold(); hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &routemplspb.CreateConfigResponse{}, m.gateway.recordMPLSTable(req)
+}
+
 // gatewayFunctionServer serves the functions the fake gateway holds.
 type gatewayFunctionServer struct {
 	ynpb.UnimplementedFunctionServiceServer
@@ -188,6 +258,7 @@ func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 	ynpb.RegisterGatewayServer(server, gateway)
 	ynpb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
 	routepb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
+	routemplspb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})
 	var workers errgroup.Group
 	workers.Go(func() error {
 		// A test that never reaches the gateway may stop it before it
@@ -782,4 +853,205 @@ func (m *neighbourPublisher) ReadScope(t *testing.T) *readinesspb.Scope {
 	}
 	t.Fatal("neighbours readiness scope is missing")
 	return nil
+}
+
+// Test_Operator_MPLS_LoopApartFromL3 verifies that a flush of VPN routes
+// publishes the MPLS table without republishing the FIB, that a flush of
+// L3 routes publishes the FIB without republishing the MPLS table, and that
+// the MPLS table reports ready in its own scope.
+func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gatewayConfig}
+		cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Static.Routes = []op.StaticRouteConfig{staticPath("10.10.0.0/24", "192.0.2.1")}
+		cfg.MPLS = testMPLSSources
+		connection := runMemoryOperator(t, network, cfg)
+
+		_, err := operatorpb.NewNeighbourServiceClient(connection).SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
+			Table:   "static",
+			Entries: entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries(),
+		}, grpc.WaitForReady(true))
+		require.NoError(t, err)
+		settle()
+		fibWrites, _ := gateway.receivedWrites()
+		require.NotEmpty(t, fibWrites, "the static FIB must be published first")
+		require.Empty(t, gateway.receivedMPLSTables(), "no MPLS table before a VPN route")
+
+		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		require.NoError(t, err)
+		route := func(prefix string, distinguisher uint64, labels ...uint32) *operatorpb.Update {
+			network, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(prefix))
+			require.NoError(t, err)
+			return &operatorpb.Update{
+				Name: "route0",
+				Route: &operatorpb.Route{
+					Prefix:             network,
+					NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					RouteDistinguisher: distinguisher,
+					Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					MplsLabelStack:     labels,
+				},
+			}
+		}
+
+		require.NoError(t, feed.Send(route("10.0.0.0/24", 1, 100)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		tables := gateway.receivedMPLSTables()
+		require.Len(t, tables, 1)
+		require.Equal(t, "route0", tables[0].GetName())
+		require.Len(t, tables[0].GetRules(), 1)
+		writes, _ := gateway.receivedWrites()
+		require.Len(t, writes, len(fibWrites), "a VPN flush must not republish the FIB")
+
+		require.NoError(t, feed.Send(route("10.20.0.0/24", 0)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		writes, _ = gateway.receivedWrites()
+		require.Greater(t, len(writes), len(fibWrites), "an L3 flush must republish the FIB")
+		require.Len(t, gateway.receivedMPLSTables(), 1, "an L3 flush must not republish the MPLS table")
+
+		response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
+			Scopes: []string{"mpls:gw0"},
+		})
+		require.NoError(t, err)
+		require.Len(t, response.GetScopes(), 1)
+		require.Equal(t, readinesspb.State_STATE_READY, response.GetScopes()[0].GetState())
+
+		_, err = feed.CloseAndRecv()
+		require.NoError(t, err)
+	})
+}
+
+// Test_Operator_MPLS_LastRouteWithdrawnKeepsTable verifies that withdrawing
+// the last VPN route publishes no empty table and degrades the MPLS scope.
+func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gatewayConfig}
+		cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.MPLS = testMPLSSources
+		connection := runMemoryOperator(t, network, cfg)
+
+		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		require.NoError(t, err)
+		vpnRoute := func(isDelete bool) *operatorpb.Update {
+			return &operatorpb.Update{
+				Name:     "route0",
+				IsDelete: isDelete,
+				Route: &operatorpb.Route{
+					Prefix:             prefix,
+					NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					RouteDistinguisher: 1,
+					Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					MplsLabelStack:     []uint32{100},
+				},
+			}
+		}
+		mplsState := func() readinesspb.State {
+			response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
+				Scopes: []string{"mpls:gw0"},
+			})
+			require.NoError(t, err)
+			require.Len(t, response.GetScopes(), 1)
+			return response.GetScopes()[0].GetState()
+		}
+
+		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, feed.Send(vpnRoute(false)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		require.Len(t, gateway.receivedMPLSTables(), 1)
+		require.Equal(t, readinesspb.State_STATE_READY, mplsState())
+
+		require.NoError(t, feed.Send(vpnRoute(true)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		require.Len(t, gateway.receivedMPLSTables(), 1, "an empty MPLS table must not be published")
+		require.NotEqual(t, readinesspb.State_STATE_READY, mplsState())
+
+		_, err = feed.CloseAndRecv()
+		require.NoError(t, err)
+	})
+}
+
+// Test_Operator_MPLS_DisabledWithoutSources verifies that an operator
+// without MPLS sources keeps VPN routes out of the L3 RIB, publishes no MPLS
+// table, leaves the FIB alone on a VPN flush and reports no MPLS scope.
+func Test_Operator_MPLS_DisabledWithoutSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gatewayConfig}
+		cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Static.Routes = []op.StaticRouteConfig{staticPath("10.10.0.0/24", "192.0.2.1")}
+		connection := runMemoryOperator(t, network, cfg)
+
+		_, err := operatorpb.NewNeighbourServiceClient(connection).SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
+			Table:   "static",
+			Entries: entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries(),
+		}, grpc.WaitForReady(true))
+		require.NoError(t, err)
+		settle()
+		fibWrites, _ := gateway.receivedWrites()
+		require.NotEmpty(t, fibWrites, "the static FIB must be published first")
+
+		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		require.NoError(t, err)
+		routes := operatorpb.NewRouteServiceClient(connection)
+		feed, err := routes.FeedRIB(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, feed.Send(&operatorpb.Update{
+			Name: "route0",
+			Route: &operatorpb.Route{
+				Prefix:             prefix,
+				NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+				Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				RouteDistinguisher: 1,
+				Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+				MplsLabelStack:     []uint32{100},
+			},
+		}))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+
+		require.Empty(t, gateway.receivedMPLSTables())
+		writes, _ := gateway.receivedWrites()
+		require.Len(t, writes, len(fibWrites), "a VPN flush must not republish the FIB")
+
+		shown, err := routes.ShowRoutes(requestContext(t), &operatorpb.ShowRoutesRequest{Name: "route0"})
+		require.NoError(t, err)
+		for _, route := range shown.GetRoutes() {
+			shownPrefix, err := route.GetPrefix().ToPrefix()
+			require.NoError(t, err)
+			require.NotEqual(t, netip.MustParsePrefix("10.0.0.0/24"), shownPrefix, "the VPN route must stay out of the L3 RIB")
+		}
+
+		readiness, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{})
+		require.NoError(t, err)
+		for _, scope := range readiness.GetScopes() {
+			require.NotEqual(t, "mpls:gw0", scope.GetName())
+		}
+
+		_, err = feed.CloseAndRecv()
+		require.NoError(t, err)
+	})
 }

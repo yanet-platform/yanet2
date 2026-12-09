@@ -19,9 +19,6 @@ on:
       - "ci/go-version"
       - "Makefile"
       - "Justfile"
-      - "scripts/go_cdeps.py"
-      - "scripts/go_cgo_flags.py"
-      - "scripts/test_go_cdeps.py"
       - "scripts/check_link_deps.py"
       - "lab/**"
       - "docs/lab.md"
@@ -62,9 +59,6 @@ on:
       - "ci/go-version"
       - "Makefile"
       - "Justfile"
-      - "scripts/go_cdeps.py"
-      - "scripts/go_cgo_flags.py"
-      - "scripts/test_go_cdeps.py"
       - "scripts/check_link_deps.py"
       - "lab/**"
       - "docs/lab.md"
@@ -314,6 +308,7 @@ jobs:
       FUNCTIONAL_BINARIES: |
         build/dataplane/yanet-dataplane
         build/controlplane/yanet-controlplane
+        build/controlplane/libyanet_pdump_bpf.so.1
         build/operators/route/yanet-route-operator
         build/operators/generic/yanet-generic-operator
         build/operators/pipeline/yanet-pipeline-operator
@@ -350,7 +345,7 @@ jobs:
         run: |
           meson setup build -Dbuildtype=release
           mapfile -t targets < <(sed -n 's#^build/##p' <<<"$FUNCTIONAL_BINARIES")
-          meson compile -C build "${targets[@]}"
+          ninja -C build "${targets[@]}"
 
       - name: Check functional test binaries
         run: |

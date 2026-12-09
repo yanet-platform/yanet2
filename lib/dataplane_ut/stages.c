@@ -64,66 +64,6 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx) {
 	return result;
 }
 
-// Run only the due-entry sweep of a worker round.
-//
-// Prepares the round like dataplane_ut_begin_round, then moves entries
-// whose deadline is due at the installed mock time onto the ready list
-// without running anything, so a test observes which entries the
-// deadline predicate dispatches. Not-due entries stay on the home list;
-// the round state matches dataplane_ut_begin_round afterwards, so the
-// same stage-sequence rules apply to a following dataplane_ut_run_stage.
-int
-dataplane_ut_arm_due(struct dataplane_ut *ut, size_t worker_idx) {
-	if (worker_idx >= ut->dp_config->worker_count) {
-		return -EINVAL;
-	}
-	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
-	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
-	struct dp_worker *worker = ADDR_OF(workers + worker_idx);
-	struct worker_round round =
-		worker_round_prepare(worker, ut->mock_time_ns);
-	int result = -ENOENT;
-	ut->stage_rounds[worker_idx] = (struct dataplane_ut_stage_round){0};
-	if (round.config_gen_ectx != NULL) {
-		ut->stage_rounds[worker_idx] =
-			(struct dataplane_ut_stage_round){
-				.generation = round.cp_config_gen->gen,
-				.iteration = *worker->iterations,
-			};
-		worker_pipeline_round_arm_due(
-			round.config_gen_ectx, worker->current_time
-		);
-		result = 0;
-	}
-	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
-	return result;
-}
-
-int
-dataplane_ut_arm_entry(
-	struct dataplane_ut *ut,
-	const struct dataplane_ut_stage *stage,
-	uint64_t deadline_ns
-) {
-	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
-	struct config_gen_ectx *context = (struct config_gen_ectx *)
-		dataplane_ut_worker_ectx(ut, stage->worker_idx);
-	struct device_ectx *device =
-		context == NULL
-			? NULL
-			: config_gen_ectx_get_device(context, stage->device_id);
-	if (device != NULL) {
-		device_entry_ectx_arm(
-			context,
-			stage->output ? device->abs_output_pipelines
-				      : device->abs_input_pipelines,
-			deadline_ns
-		);
-	}
-	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
-	return device == NULL ? -EINVAL : 0;
-}
-
 int
 dataplane_ut_run_stage(
 	struct dataplane_ut *ut,
@@ -167,17 +107,24 @@ dataplane_ut_run_stage(
 		packet->flags |= stage->packet_flags;
 		packet_front_input(front, packet);
 	}
-	worker_run_entry(worker, context, entry, &context->packet_front);
-	worker_pipeline_round_process_ready(
+	bool tx_buckets_filled = worker_run_entry(
+		worker, context, entry, &context->packet_front
+	);
+	tx_buckets_filled |= worker_pipeline_round_process_ready(
 		worker, context, &context->packet_front
 	);
 	packet_list_concat(&result->output, &context->packet_front.output);
 	packet_list_concat(&result->drop, &context->packet_front.drop);
 	packet_front_init(&context->packet_front);
-	for (uint32_t idx = 0; idx < context->tx_bucket_count; ++idx) {
-		packet_list_concat(
-			&result->output, context->abs_tx_buckets + idx
-		);
+	// The write stage is absent here, so its bucket walk is mirrored:
+	// only a round whose terminals landed a packet has anything in the
+	// buckets.
+	if (tx_buckets_filled) {
+		for (uint32_t idx = 0; idx < context->tx_bucket_count; ++idx) {
+			packet_list_concat(
+				&result->output, context->abs_tx_buckets + idx
+			);
+		}
 	}
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 	return 0;

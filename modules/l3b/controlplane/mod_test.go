@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -21,10 +22,10 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	l3btestutils "github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
 )
 
 // Test_NewL3BModule_MissingMemoryFile verifies that attachment failure reports
@@ -48,7 +49,8 @@ func Test_NewL3BModule_MissingMemoryFile(t *testing.T) {
 // exactly one service through the Gateway and releases its mapping on shutdown.
 func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 	config := l3b.DefaultConfig()
-	config.MemoryPath = xcfg.MustNonEmptyString(l3btestutils.NewStorage(t))
+	config.MemoryPath = xcfg.MustNonEmptyString(nativetest.NewAgentStorage(t, true).Path)
+	config.MemoryRequirements = xcfg.MustNonZero(datasize.MB)
 	config.InstanceID = xcfg.NewRequired(uint32(0))
 	module, err := l3b.NewL3BModule(config)
 	require.NoError(t, err)
@@ -155,7 +157,7 @@ func Test_L3BModule_NontrafficConstructorErrors(t *testing.T) {
 			if tc == "missing memory file" {
 				config.MemoryPath = xcfg.MustNonEmptyString(filepath.Join(t.TempDir(), "missing"))
 			} else {
-				config.MemoryPath = xcfg.MustNonEmptyString(l3btestutils.NewStorage(t))
+				config.MemoryPath = xcfg.MustNonEmptyString(nativetest.NewAgentStorage(t, true).Path)
 				config.InstanceID = xcfg.NewRequired(uint32(1))
 			}
 			module, err := l3b.NewL3BModule(config)
@@ -167,7 +169,7 @@ func Test_L3BModule_NontrafficConstructorErrors(t *testing.T) {
 			if tc == "missing memory file" {
 				require.ErrorIs(t, err, os.ErrNotExist)
 			} else {
-				require.ErrorContains(t, err, "failed to attach agent")
+				require.ErrorContains(t, err, "instance 1")
 			}
 		})
 	}

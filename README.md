@@ -72,7 +72,7 @@ YANET employs a multi-language approach to leverage the strengths of different p
 - Ninja build system.
 - CMake 3.5+.
 - GCC/Clang.
-- For `make test-asan`: clang 19 or newer with its sanitizer runtime, as `clang` or named by `ASAN_CC` and `ASAN_CXX` (the CI image takes it from apt.llvm.org).
+- For `make test-asan`: clang with its sanitizer runtime, as `clang` or named by `ASAN_CC` and `ASAN_CXX` (the CI image takes it from apt.llvm.org).
 
 ### Build Instructions
 
@@ -99,42 +99,23 @@ YANET employs a multi-language approach to leverage the strengths of different p
    meson install -C build
    ```
 
-Meson rebuilds native inputs and refreshes CGO dependency fingerprints. After
-changing C code, project headers or linked archives, run `make go-test-prepare`
-(equivalent to `meson compile -C build go-test-prepare`) before direct Go
-commands. Use the same CGO flags as the configured build: the build writes its
-preprocessor flags to `build/yanet_cgo_cppflags`, and a sanitized build also
-needs its sanitizer flags and, when clang built it, `CC=clang`. For an
-unsanitized build:
+Go code in this repository uses no cgo. The Go tests that run the dataplane
+start the dataplane test helper, a C program meson builds, and the pdump tests
+load the filter compiler meson builds beside it. After changing C code or
+project headers, run `make go-test-prepare` (equivalent to
+`meson compile -C build go-test-prepare`) before direct Go commands:
 
 ```bash
 make go-test-prepare
-CGO_CPPFLAGS="$(cat build/yanet_cgo_cppflags)" go test -count=1 ./modules/route/...
+go test -count=1 ./modules/route/...
 ```
 
 The root `make test`, `make test-asan` and `make bench` targets prepare these
-dependencies and CGO flags automatically and reuse the Go build cache.
-
-If this checkout previously built the cgo counter tests, run
-`rm -f tests/counters/zz_yanet_cdeps.c` once from the repository root.
-Go cannot load the migrated test package with the old generated C file present.
+dependencies automatically and reuse the Go build cache.
 
 Custom Meson modules must append their existing protobuf targets to
-`go_proto_targets` when declaring them and register CGO native dependencies in
-`cgo_packages` during module configuration, before the root creates fingerprints.
-`build_by_default: true` alone does not add a generator to the Go test preparation
-closure.
-
-A package's `libraries`, with the project libraries they depend on, and its
-`archives`, external archives such as DPDK's linked as they are, become the link
-flags of its generated `zz_yanet_cgo.go`, so no tracked Go file names a build
-directory. Only `build/` in the top-level source tree writes these files
-(`-Dgo_cgo_flags=enabled` makes another build directory write them). A Go target
-outside this project that builds its CGO packages must depend on
-`cgo_controlplane_deps`, or `cgo_test_deps` for the test packages: these run
-after the generated flags and every archive they name. Before building a
-revision older than the generated flags in the same checkout, remove them with
-`find . -name zz_yanet_cgo.go -delete`.
+`go_proto_targets` when declaring them. `build_by_default: true` alone does not
+add a generator to the Go test preparation closure.
 
 ### Testing
 

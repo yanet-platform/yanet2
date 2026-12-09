@@ -22,21 +22,21 @@ printf '%s\n' \
     'set -euo pipefail' \
     '[[ ${1:-} == --field ]] || exit 2' \
     'case "$(basename "$2"):$3" in' \
-    '  yanet-test_1.2.3_amd64.deb:Package) printf "%s\\n" yanet-test ;;' \
-    '  yanet-test_1.2.3_amd64.deb:Version) printf "%s\\n" 1.2.3 ;;' \
-    '  yanet-test_1.2.3_amd64.deb:Architecture) printf "%s\\n" amd64 ;;' \
-    '  yanet-test-dbgsym_1.2.3_amd64.ddeb:Package) printf "%s\\n" yanet-test-dbgsym ;;' \
-    '  yanet-test-dbgsym_1.2.3_amd64.ddeb:Version) printf "%s\\n" 1.2.3 ;;' \
-    '  yanet-test-dbgsym_1.2.3_amd64.ddeb:Architecture) printf "%s\\n" amd64 ;;' \
-    '  yanet-test-dbgsym_1.2.3_amd64.ddeb:Depends) printf "%s\\n" "yanet-test (= 1.2.3)" ;;' \
+    '  yanet2-controlplane_1.2.3_amd64.deb:Package) printf "%s\\n" yanet2-controlplane ;;' \
+    '  yanet2-controlplane_1.2.3_amd64.deb:Version) printf "%s\\n" 1.2.3 ;;' \
+    '  yanet2-controlplane_1.2.3_amd64.deb:Architecture) printf "%s\\n" amd64 ;;' \
+    '  yanet2-controlplane-dbgsym_1.2.3_amd64.ddeb:Package) printf "%s\\n" yanet2-controlplane-dbgsym ;;' \
+    '  yanet2-controlplane-dbgsym_1.2.3_amd64.ddeb:Version) printf "%s\\n" 1.2.3 ;;' \
+    '  yanet2-controlplane-dbgsym_1.2.3_amd64.ddeb:Architecture) printf "%s\\n" amd64 ;;' \
+    '  yanet2-controlplane-dbgsym_1.2.3_amd64.ddeb:Depends) printf "%s\\n" "yanet2-controlplane (= 1.2.3)" ;;' \
     '  *) exit 1 ;;' \
     'esac' \
     >"$fake_bin/dpkg-deb"
 chmod +x "$fake_bin/dscverify" "$fake_bin/dpkg-deb"
 export PATH="$fake_bin:$PATH"
 
-runtime=yanet-test_1.2.3_amd64.deb
-dbgsym=yanet-test-dbgsym_1.2.3_amd64.ddeb
+runtime=yanet2-controlplane_1.2.3_amd64.deb
+dbgsym=yanet2-controlplane-dbgsym_1.2.3_amd64.ddeb
 : >"$artifact_dir/$runtime"
 : >"$artifact_dir/$dbgsym"
 

@@ -27,6 +27,8 @@ struct dataplane_ut {
 	struct cp_config *cp_config;
 	struct agent *agent;
 	struct rte_mempool *mempool;
+	// The allocator of the packets of no pool, NULL for the heap.
+	struct block_allocator *packet_allocator;
 	uint64_t mock_time_ns;
 	struct plugin_registry plugins;
 	struct dataplane_ut_stage_round *stage_rounds;

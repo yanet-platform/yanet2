@@ -70,8 +70,12 @@ func (m *CreateMapRequest) Validate() error {
 	if err := ValidateMapNameField("name", m.GetName()); err != nil {
 		return err
 	}
-	if kind := m.GetKind(); kind != Kind_V4 && kind != Kind_V6 {
-		return fmt.Errorf("kind unknown value %d", kind)
+	// Only the kinds the builder builds are accepted: a kind added to
+	// the enum stays refused until it is listed here.
+	switch m.GetKind() {
+	case Kind_V4, Kind_V6, Kind_NAT64:
+	default:
+		return fmt.Errorf("kind unknown value %d", m.GetKind())
 	}
 	if size := m.GetStashSize(); size != 0 && size < MinStashSize {
 		return fmt.Errorf(

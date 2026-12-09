@@ -19,9 +19,6 @@ lib_fwstate = static_library(
 
 # The registry of fwstate's fwmap callbacks, which a binary that uses fwstate
 # maps links whole so that its constructor runs.
-#
-# A cgo link takes archives by reference, never whole, so a cgo binary links
-# the registry only when it names one of the registry's symbols.
 lib_fwstate_registry = static_library(
   'fwstate_registry',
   'registry.c',

@@ -30,10 +30,10 @@ make fuzz [MODULE=<name>]
 ## Layout
 
 - `dataplane/` — DPDK binary (`main.c`, `config.c`, `dpdk.c`, `worker.c`, `drivers/`).
-- `controlplane/` — `gateway/`, built-in services (`builtin/`), CGO shm bindings (`ffi/`), published-config store (`configstore/`), root protos (`ynpb/`), `yncp/`, entrypoint `cmd/yncp-director`.
+- `controlplane/` — `gateway/`, built-in services (`builtin/`), native shm readers and builders (`native/`), published-config store (`configstore/`), root protos (`ynpb/`), `yncp/`, entrypoint `cmd/yncp-director`.
 - `modules/` — packet-processing modules; `devices/` — device adapters (`plain`, `vlan`, `trafgen`, `vxlan`), same layout.
 - `operators/` — Go daemons above the gateway: `pipeline`, `route` (`cmd/` + `internal/` + `operatorpb/` + `cli/`), `generic`, `bird-adapter`, `neighbour-sidecar`, `neighbours` (web only here).
-- `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/` — `go/` (root CGO agent bindings), `rust/` (Rust module SDK, own workspace).
+- `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/rust/` — Rust module SDK (own workspace).
 - `common/` — shared code: `go/` (`xcfg`, `xcmd`, `xerror`, `xgrpc`, `logging`, …), `rust/`, `commonpb/`, `filterpb/`, C headers (`lpm.h`, `hash.h`, `memory*.h`).
 - `cli/` — Rust CLI workspace: `core/` (crate `yanet-cli`, aliased `ync`), `modules/{inspect,pipeline,function,counters,common}`.
 - `lint/` — repo linters (`style`, `commit`, `protobuf`); `docs/`, `deploy/`, `debian/`, `subprojects/dpdk/`.
@@ -50,9 +50,9 @@ modules/<name>/
   tests/  fuzzing/  [internal/]
 ```
 
-Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. Legacy cgo shape (`api/` C library, `bindings/go/` wrapper): modules not yet native. The `l3b` module links virtual-service and session-table objects under `objects/l3b/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
+Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
-Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Legacy cgo modules write through their C api via `ffi.SharedMemory`, Go memory pinned by `runtime.Pinner`. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
+Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
 
 Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
 
@@ -60,7 +60,7 @@ Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places th
 
 Language rules: `.agents/conventions/{go,rust,c,ts}.md` — read the one for your language (Claude Code loads them via `.claude/rules/`); all languages: `comments.md`, `tests.md` there.
 
-- After native changes run `meson compile -C build` before direct Go commands; `go test` needs the cache-line and sanitizer CGO flags that `make test`/`make test-asan` supply. Shm layout or `YANET_MODULE_ABI_VERSION` changes need rebuilt standalone CGO binaries and coordinated restarts; stop attached processes before removing stale `/dev/hugepages/yanet*`.
+- Go code takes no cgo (`make native-nocgo` refuses `import "C"`). After native changes run `meson compile -C build` before direct Go commands: Go tests start the C dataplane helper it builds. Shm layout or `YANET_MODULE_ABI_VERSION` changes need rebuilt binaries and coordinated restarts; stop attached processes before removing stale `/dev/hugepages/yanet*`.
 - Skills live in `.agents/skills/<name>/` (symlinked from `.claude/skills/`). Hooks in `.agents/hooks/` (`.claude/settings.json`, `.codex/hooks.json`; Codex needs `/hooks` trust) format edited files and refuse writes on `main`, whole-tree `git add`, `--no-verify`, `git stash` and git commands that discard changes.
 - Test invariants, not CLI prose (ASCII-only paths and canonical MAC/hex are contracts). Dataplane-module behavior must use and extend `dataplane_ut` (native tests: `nativetest`); see `tests.md`.
 - Race tests need targeted `-run` repetition (~10–20 runs).

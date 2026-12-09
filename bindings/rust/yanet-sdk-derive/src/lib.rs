@@ -96,13 +96,14 @@ pub fn derive_shm_layout(input: TokenStream) -> TokenStream {
 /// as the worker's slot, `&'cx mut [T]` as its region, `ChunksMut<'cx, T>` as
 /// the handle of its chunks, a bound counter as the counter's handle,
 /// `ObjectsMut<'cx, O, E>` as the `ObjectSlice` of the objects a slice of links
-/// names, `&'cx T` as itself, and `Option`, an array or another view part by
-/// part; a field marked `#[object(O)]` as a handle on the linked object `O`,
-/// whose own view it opens to, or, for an `Option` of that view, as an optional
-/// handle; any other field as it is, copied at each call. A view of copied
-/// values only names the call's lifetime in a `PhantomData<&'cx ()>` field. The
-/// view lends each handle's memory once: a value two of whose handles lend one
-/// block makes the commit hook log it and panic, which aborts the dataplane.
+/// names, `Lend<&'cx T>` as the `Lend<T>` that keeps the value, `&'cx T` as
+/// itself, and `Option`, an array or another view part by part; a field marked
+/// `#[object(O)]` as a handle on the linked object `O`, whose own view it opens
+/// to, or, for an `Option` of that view, as an optional handle; any other field
+/// as it is, copied at each call. A view of copied values only names the call's
+/// lifetime in a `PhantomData<&'cx ()>` field. The view lends each handle's
+/// memory once: a value two of whose handles lend one block makes the commit
+/// hook log it and panic, which aborts the dataplane.
 ///
 /// ```
 /// use yanet_sdk::{
@@ -268,6 +269,28 @@ mod doctests {
     /// prepared::<ViewPrepared<'static>>();
     /// ```
     struct ReferenceAndCopyAccepted;
+
+    /// A lent value is accepted in an `Option` and an array, which keep it
+    /// part by part, and opens to a reference to the value kept.
+    ///
+    /// ```
+    /// use yanet_sdk::{Lend, Open};
+    ///
+    /// #[derive(Open)]
+    /// struct View<'cx> {
+    ///     maybe: Option<Lend<&'cx u64>>,
+    ///     each: [Lend<&'cx u64>; 2],
+    /// }
+    ///
+    /// let mut prepared = ViewPrepared {
+    ///     maybe: Some(Lend(7)),
+    ///     each: [Lend(8), Lend(9)],
+    /// };
+    /// // SAFETY: nothing else reaches the value, which lends no worker memory.
+    /// let View { maybe, each: [first, second] } = unsafe { prepared.open() };
+    /// assert_eq!((Some(7), 8, 9), (maybe.map(|lent| *lent), *first, *second));
+    /// ```
+    struct NestedLendAccepted;
 
     /// A view without the call's lifetime is refused.
     ///

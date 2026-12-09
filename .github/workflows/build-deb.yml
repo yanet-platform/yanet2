@@ -28,7 +28,6 @@ on:
       - "scripts/build-deb.sh"
       - "scripts/verify-deb-artifacts.sh"
       - "scripts/gen-shell-completions.sh"
-      - "scripts/uprobe/**"
       - "Makefile"
       - "meson_options.txt"
       - "ci/go-version"
@@ -77,7 +76,7 @@ jobs:
       # Ubuntu 22.04 ships meson 0.61, below the project minimum, so its
       # build takes meson from PyPI and the profile drops the apt package
       # from Build-Depends.
-      DEB_BUILD_PROFILES: ${{ matrix.unbtver == '22.04' && 'pkg.yanet2.nouprobe pkg.yanet2.pipmeson' || '' }}
+      DEB_BUILD_PROFILES: ${{ matrix.unbtver == '22.04' && 'pkg.yanet2.pipmeson' || '' }}
     strategy:
       fail-fast: false
       # Ubuntu 22.04 joins only when a caller or a manual run asks for it.

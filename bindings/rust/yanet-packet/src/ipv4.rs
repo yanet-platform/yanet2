@@ -2,7 +2,7 @@ use core::net::Ipv4Addr;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::network_endian::U16};
 
-use crate::{Adjusted, Mode, ParseError, Unadjusted, checksum, mutation, split_header, split_header_mut};
+use crate::{Adjusted, Mode, ParseError, Unadjusted, csum, mutation, split_header, split_header_mut};
 
 /// IPv4 fixed header (20 bytes, options excluded).
 ///
@@ -334,11 +334,11 @@ impl<'a> Ipv4Mutation<'a, Unadjusted> {
 /// carry folds the pair, so this equals the sum of the contiguous bytes.
 #[inline]
 fn header_sum(header: &Ipv4Header, options: &[u8]) -> u16 {
-    let sum = checksum::sum(header.as_bytes());
+    let sum = csum::sum(header.as_bytes());
     if options.is_empty() {
         return sum;
     }
-    let acc = u32::from(sum) + u32::from(checksum::sum(options));
+    let acc = u32::from(sum) + u32::from(csum::sum(options));
     ((acc >> 16) + (acc & 0xffff)) as u16
 }
 
@@ -547,7 +547,7 @@ mod tests {
             *b = (i as u8).wrapping_mul(37).wrapping_add(1);
         }
         buf[hlen..total].copy_from_slice(payload);
-        let sum = !checksum::sum(&buf[..hlen]);
+        let sum = !csum::sum(&buf[..hlen]);
         buf[10..12].copy_from_slice(&sum.to_be_bytes());
         (buf, total)
     }
@@ -750,7 +750,7 @@ mod tests {
             .mutate()
             .set_ihl(6)
             .finish();
-        assert_eq!(0xffff, checksum::sum(&buf));
+        assert_eq!(0xffff, csum::sum(&buf));
     }
 
     #[test]

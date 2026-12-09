@@ -633,8 +633,8 @@ impl TcpOptionMut<'_> {
     /// padding's kind, [`TcpOption::Other`] of kind 1.
     #[inline]
     pub fn option(&self) -> TcpOption<'_> {
-        // The mutation checked every option it hands out, so the fallback is
-        // never taken.
+        // Every option a mutation hands out was checked when it started or
+        // written by this crate, so the fallback is never taken.
         let kind = self.bytes[0];
         decode(kind, self.bytes).unwrap_or(TcpOption::Other { kind, data: &[] })
     }
@@ -750,7 +750,8 @@ where
                 }
                 _ => {}
             }
-            // The mutation checked every option when it started.
+            // Every option was checked when the mutation started or written by
+            // this crate.
             let Some(len) = self
                 .options
                 .get(at + 1)

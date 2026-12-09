@@ -5,6 +5,7 @@
 
 #include "lib/dataplane/packet/packet.h"
 
+struct block_allocator;
 struct cp_module;
 struct rte_mbuf;
 struct yanet_shm;
@@ -63,6 +64,15 @@ struct dataplane_ut_config {
 	// caller hands it in zero-filled and aligned for the dataplane zone,
 	// and keeps it alive until the harness is freed.
 	void *storage;
+
+	// Optional allocator of the pool's mbufs and of the packets the caller
+	// builds itself, NULL for the heap.
+	//
+	// A packet of no pool is the caller's. The harness frees one into the
+	// allocator once it is on a result the harness frees, so such a packet
+	// has one mbuf per segment, each the start of an allocation of the mbuf
+	// and its buffer; a packet the harness never frees may lie anywhere.
+	struct block_allocator *packet_allocator;
 };
 
 // Construct an in-process dataplane harness.
@@ -112,16 +122,6 @@ dataplane_ut_frame_packet(
 	struct packet **packet
 );
 
-// Copy the bytes of every segment of a packet into dst and return how many
-// its segments hold.
-//
-// Nothing is copied to a NULL dst or when they hold more than size bytes,
-// so a NULL dst asks for the length.
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-);
-
 // Result of one pipeline round. The caller owns the mbufs in both lists
 // and must free them when done.
 struct dataplane_ut_round_result {
@@ -131,51 +131,32 @@ struct dataplane_ut_round_result {
 
 // Release all mbufs owned by a completed round result.
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+);
+
+// Parse every packet of the list, as a worker receiving it does, and set
+// one verdict byte per packet, unless verdicts is NULL: 1 when it parses,
+// 0 when it does not.
+//
+// Returns how many parse. Each packet holds nothing but its mbuf.
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts);
 
 // Return the number of mock-mempool mbufs currently owned by callers.
 size_t
 dataplane_ut_mempool_outstanding(struct dataplane_ut *ut);
 
-// Overwrite the value of a named size-1 counter in one worker's shared
-// worker-counter storage.
-//
-// A fault-injection hook for control-plane tests: it produces snapshots
-// no healthy dataplane would publish (an available above capacity, a
-// zero capacity) without reaching into the storage layout. A
-// multi-value counter is refused, matching the doc contract. Returns 0
-// on success, -1 when the worker index or the counter name is unknown
-// or the counter carries more than one value.
-int
-dataplane_ut_set_worker_counter(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const char *name,
-	uint64_t value
-);
-
-// The hook of a module type a probe logged a call of.
-enum dataplane_ut_probe_hook {
-	// The per-context prepare pass, through the prepare probe's commit
-	// hook.
-	DATAPLANE_UT_PROBE_PREPARE = 1,
-	// The packet handler the handler probe put in place.
-	DATAPLANE_UT_PROBE_HANDLER = 2,
-};
-
-// One call a probe logged, as offsets of the harness storage, zero for
-// none: its hook and the module context; of the prepare pass, the
-// context's configuration and the prepared buffer it was handed; of the
-// handler, the device entry the generation context named as executing.
+// One call of the prepare probe's recording hook, as offsets of the
+// harness storage, zero for none: the module context, its configuration
+// and the prepared buffer it was handed.
 struct dataplane_ut_probe_call {
-	uint64_t hook;
 	uint64_t module_ectx;
 	uint64_t cp_module;
 	uint64_t buffer;
-	uint64_t entry;
 };
 
-// The calls the probes' log holds; a call past them is lost.
+// The calls the probe's log holds; a call past them is lost.
 #define DATAPLANE_UT_PROBE_LOG_SIZE 64
 
 // Probe the per-context prepare pass of a loaded module type.
@@ -194,32 +175,8 @@ dataplane_ut_module_prepare_probe(
 	int record
 );
 
-// Probe the packet handler of a loaded module type.
-//
-// Replaces the handler the type's constructor declared with one that
-// passes every packet on and logs each call, with the device entry
-// executing it, for the reader below. The generations published from
-// then on run it. Returns 0, or -1 when the dataplane loaded no module
-// type of the name.
-int
-dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module);
-
-// Probe the packet handler of a loaded module type with one that holds
-// its packets back.
-//
-// Replaces the handler the type's constructor declared with one that
-// logs each call as the handler probe above does and leaves every packet
-// on its input, so a suite can show what a caller makes of input a
-// handler does not consume. The generations published from then on run
-// it. Returns 0, or -1 when the dataplane loaded no module type of the
-// name.
-int
-dataplane_ut_module_handler_stall_probe(
-	struct dataplane_ut *ut, const char *module
-);
-
-// Copy the logged calls of the probes in this harness, in call order,
-// into calls.
+// Copy the logged calls of the prepare probe in this harness, in call
+// order, into calls.
 //
 // Returns how many were logged, or -1 when the log lost a call or holds
 // more than capacity.
@@ -255,29 +212,6 @@ dataplane_ut_run(
 	struct dataplane_ut_round_result *result
 );
 
-// Run the packet handler of one published module on the given worker,
-// with the pipeline left out.
-//
-// The handler runs once, under the first entry of the worker's active
-// context whose chain carries the module, input or output, seeing that
-// entry as a chain's call lets it. Packets it lets through or routes into
-// a device are the round's output, packets it drops or leaves unconsumed
-// its drops; no device entry keeps a packet, a routed one's entry left
-// holding nothing. The call does not advance the receive, transmit, drop
-// and pending accounting a chain fills. Returns 0, -EINVAL for a worker
-// out of range and -ENOENT when no active chain carries the module, a
-// null handle included; the input ends in the drops on either error.
-// Past the worker check the call prepares a round under the harness round
-// lock as a pipeline round does, a refusal included.
-int
-dataplane_ut_run_module(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const struct cp_module *cp_module,
-	struct packet_list *input,
-	struct dataplane_ut_round_result *result
-);
-
 // Report whether this dataplane build is suitable for benchmarking:
 // compiled with optimizations enabled and neither AddressSanitizer nor a
 // Meson-selected sanitizer enabled.
@@ -299,24 +233,42 @@ enum dataplane_ut_reset {
 	DATAPLANE_UT_RESET_GEOMETRY = 1 << 1,
 };
 
-// Run rounds pipeline rounds on worker, recycling the packets in input each
-// time without allocating or printing.
+struct dataplane_ut_batch;
+
+struct dataplane_ut_batch *
+dataplane_ut_batch_new(size_t count, int reset);
+
+void
+dataplane_ut_batch_free(struct dataplane_ut_batch *batch);
+
+// Lend a complete list to an empty batch. Its links remain intact on failure.
+int
+dataplane_ut_batch_add_list(
+	struct dataplane_ut_batch *batch, const struct packet_list *input
+);
+
+// With payload reset, snapshot the current bytes once per call, including
+// callback edits, and restore them after each round. Discard the batch on
+// a geometry error.
+int
+dataplane_ut_batch_run(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	uint64_t rounds
+);
+
+// Run the worker repeatedly on the caller's packet list. Each round restores
+// the original metadata and links after reclaiming any newly emitted packets.
 //
-// Before the loop, every packet and its metadata are snapshotted. Each round
-// rebuilds input from those snapshot pointers and calls dataplane_ut_run. The
-// per-round result is discarded after newly emitted packets are reclaimed.
-//
-// After the loop, input is rebuilt from the snapshot so the caller's list
-// holds all packets in a consistent state for freeing. The snapshot array is
-// freed before returning.
-//
-// Mbuf geometry is snapshotted and, unless reset asks to put it back,
-// validated before every round. The payload reset also snapshots and restores
+// Mbuf geometry is validated after every round, after any requested
+// restoration. The payload reset also snapshots and restores
 // each packet's bytes, so modules that rewrite headers in place (for example
 // route decrementing TTL) see fresh input each round. The geometry reset puts
 // back the data offset and the lengths of the first segment, so modules that
 // prepend or strip headers see it too. A handler that changes the segment
-// chain or another segment stays out of scope and causes the run to fail.
+// chain or another segment is unsupported.
 //
 // Returns 0 on success, -ENOMEM when a snapshot cannot be allocated, and
 // -EINVAL when a handler changes mbuf geometry that the run does not put
@@ -335,48 +287,6 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 );
-
-// Bytes of headers a handler can still prepend to the packet.
-uint16_t
-dataplane_ut_headroom(const struct packet *packet);
-
-// Return the frame length across all segments.
-uint32_t
-dataplane_ut_frame_len(const struct packet *packet);
-
-// Copy the full frame into a buffer of exactly its length.
-int
-dataplane_ut_copy_frame(const struct packet *packet, void *dst, uint32_t len);
-
-// Leave the first count packets of the list less room for prepended headers.
-//
-// A packet enters a real pipeline with the default headroom and loses it to
-// every header prepended on the way. Each frame is moved towards the start of
-// its buffer until headroom[i] bytes can still be prepended to the i-th
-// packet, so a test can show what a module does when its header no longer
-// fits.
-//
-// Returns 0 on success and -EINVAL, changing nothing, when the list holds
-// fewer packets than count or a packet has less headroom than asked.
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-);
-
-// Bytes a handler can still append to the first segment of the packet.
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet);
-
-// Bytes of the allocation that hold nothing behind the first segment's buffer
-// of a packet just built from segments: zero when the buffer ends where the
-// allocation does.
-//
-// Only such a packet may be read: its mbuf starts an allocation, which no mbuf
-// of the pool does, and the allocator is asked for the size of the block.
-// Exact under AddressSanitizer, which sizes an allocation as asked; the libc
-// allocator rounds the size up, and so many bytes more are reported here.
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet);
 
 // Install one named empty pipeline, forcing a generation switch.
 //

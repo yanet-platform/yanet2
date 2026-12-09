@@ -26,11 +26,13 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
+	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
 
 const (
@@ -67,7 +69,7 @@ type dscpSelection struct {
 
 // setupDSCPSelectionHarness publishes both prefix sets with unchanged egress.
 func setupDSCPSelectionHarness(
-	t *testing.T,
+	t testing.TB,
 	flag, mark uint8,
 	selection dscpSelection,
 ) *nativetest.Dataplane {
@@ -108,7 +110,7 @@ func (m dscpSelection) config(flag, mark uint8) dscpshm.Config {
 
 // newDSCPHarness returns a one-worker harness of port0 loading dscp and
 // forward, with an agent attached and nothing published.
-func newDSCPHarness(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
+func newDSCPHarness(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 
 	harness := nativetest.NewDataplane(t, nativetest.Config{
@@ -126,7 +128,7 @@ func newDSCPHarness(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
 
 // wireDSCPPipeline runs the published dscp module mark, then a sink
 // sending every packet out of port0, on port0's input.
-func wireDSCPPipeline(t *testing.T, harness *nativetest.Dataplane, owner *agent.Agent) {
+func wireDSCPPipeline(t testing.TB, harness *nativetest.Dataplane, owner *agent.Agent) {
 	t.Helper()
 
 	sink, err := forwardshm.NewConfig(owner, "sink", []forwardshm.ForwardRule{{
@@ -166,6 +168,52 @@ func wireDSCPPipeline(t *testing.T, harness *nativetest.Dataplane, owner *agent.
 	})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, deliver))
+}
+
+// BenchmarkDSCPIPv6PrefixRewriting measures remarking 32 matching frames
+// whose incoming traffic classes change before each worker pass.
+func BenchmarkDSCPIPv6PrefixRewriting(b *testing.B) {
+	const mark = 46
+	prefix := netip.MustParsePrefix("2001:db8:1::/64")
+	harness := setupDSCPSelectionHarness(b, dscpMarkAlways, mark, dscpSelection{
+		destinations: []netip.Prefix{prefix},
+	})
+	packets := make([]gopacket.Packet, 32)
+	source := net.ParseIP("2001:db8:2::1")
+	destination := prefix.Addr()
+	for idx := range packets {
+		destination = destination.Next()
+		frame := framework.CreateTCPIPv6Packet(source, destination.AsSlice(), nil, nil)
+		packets[idx] = xpacket.ParseEtherPacket(frame)
+	}
+
+	rewrite := func(round int, frames [][]byte) {
+		for idx, frame := range frames {
+			// The traffic class straddles the version and flow label.
+			ipv6 := frame[14:]
+			trafficClass := byte(round+idx) & 0x7f
+			ipv6[0] = ipv6[0]&0xf0 | trafficClass>>4
+			ipv6[1] = ipv6[1]&0x0f | trafficClass<<4
+		}
+	}
+
+	frames := xpacket.PacketsGoPayload(packets...)
+	rewrite(0, frames)
+	result, err := harness.Round(0, 0, frames...)
+	require.NoError(b, err)
+	require.Len(b, result.Output, len(packets))
+	for idx, frame := range result.Output {
+		ipv6 := xpacket.ParseEtherPacket(frame).Layer(layers.LayerTypeIPv6).(*layers.IPv6)
+		require.Equal(b, byte(mark<<2)|byte(idx&3), ipv6.TrafficClass)
+	}
+	harness.BenchRewriting(b, packets, rewrite, nativetest.BenchConfig{})
+	path := zone.ModulePosition{
+		Device: "port0", Pipeline: "input", Function: "mark", Chain: "mark",
+		ModuleType: "forward", ModuleName: "sink",
+	}
+	// The preflight sends the same batch once before the timed rounds.
+	total := uint64(len(packets)) * (uint64(b.N) + 1)
+	harness.RequireModuleCounter(b, path, "egress", total, total*uint64(len(frames[0])))
 }
 
 // markPacket returns a copy carrying the given DSCP and ECN codepoint, with

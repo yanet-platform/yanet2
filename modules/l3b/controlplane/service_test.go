@@ -16,17 +16,16 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/controlplane/ffi"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	"github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
-	"github.com/yanet-platform/yanet2/objects/l3b/bindings/go/cl3bobject"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 type mockBackend struct {
 	services           map[string]*l3bpb.VirtualService
 	moduleConfigs      map[string]*l3bpb.ModuleConfig
-	sessions           []cl3bobject.Session
+	sessions           []objectshm.Session
 	getServiceResponse *l3bpb.GetServiceResponse
 	createErr          error
 	createCallCount    int
@@ -101,7 +100,7 @@ func (m *mockBackend) ListSessions(
 	service string,
 	cursor uint64,
 	limit uint32,
-) ([]cl3bobject.Session, uint64, uint64, error) {
+) ([]objectshm.Session, uint64, uint64, error) {
 	if _, ok := m.services[service]; !ok {
 		return nil, 0, 0, errNotFound
 	}
@@ -250,7 +249,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		before, err := backend.GetService("vs0")
 		require.NoError(t, err)
 		require.False(t, before.RealServers[0].Enabled)
-		modules := agent.DPConfig().CPConfigs()
+		modules := agent.ModuleConfigs(t)
 		generation, err := harness.PublishedExecutionContext(0)
 		require.NoError(t, err)
 		require.NotZero(t, generation)
@@ -263,7 +262,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		require.Equal(t, before, after)
 		require.Equal(t, []string{"vs0"}, backend.ListServices())
 		require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
-		require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs())
+		require.ElementsMatch(t, modules, agent.ModuleConfigs(t))
 		current, err := harness.PublishedExecutionContext(0)
 		require.NoError(t, err)
 		require.Equal(t, generation, current)
@@ -273,7 +272,7 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	modules := agent.DPConfig().CPConfigs()
+	modules := agent.ModuleConfigs(t)
 	response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
 	require.NoError(t, err)
 	require.True(t, response.Deleted)
@@ -281,9 +280,11 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Empty(t, backend.ListServices())
 	require.Equal(t, []string{"cfg0", "cfg1"}, backend.ListModuleConfigs())
-	require.ElementsMatch(t, modules, agent.DPConfig().CPConfigs())
-	_, err = testutils.ReadRealRing(agent, "vs0", 1)
-	require.Error(t, err)
+	require.ElementsMatch(t, modules, agent.ModuleConfigs(t))
+	generationView, err := agent.Instance.Pin()
+	require.NoError(t, err)
+	defer generationView.Release()
+	require.Nil(t, generationView.LookupObject("l3b_virtual_service", "vs0"))
 }
 
 // Test_L3BService_DeleteService_Errors verifies that only reference refusals
@@ -294,8 +295,8 @@ func Test_L3BService_DeleteService_Errors(t *testing.T) {
 		err  error
 		code codes.Code
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy), codes.FailedPrecondition},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound), codes.Internal},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked), codes.FailedPrecondition},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound), codes.Internal},
 		{"unclassified failure", errors.New("deletion failed"), codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,7 +327,7 @@ func Test_L3BService_DeleteService_MissingName(t *testing.T) {
 	operations.Hook = func(operation string) error {
 		if operation == "delete-service" {
 			deletions++
-			return ffi.ErrBusy
+			return cpconfig.ErrObjectLinked
 		}
 		return nil
 	}
@@ -343,8 +344,8 @@ func Test_L3BService_DeleteService_FailurePreservesOwnership(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy)},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound)},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked)},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound)},
 		{"unclassified failure", errors.New("deletion failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,8 +380,8 @@ func Test_L3BService_DeleteService_RetryAfterFailure(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", ffi.ErrBusy)},
-		{"wrapped native absence", fmt.Errorf("native absence: %w", ffi.ErrNotFound)},
+		{"wrapped reference refusal", fmt.Errorf("native refusal: %w", cpconfig.ErrObjectLinked)},
+		{"wrapped native absence", fmt.Errorf("native absence: %w", cpconfig.ErrNotFound)},
 		{"unclassified failure", errors.New("deletion failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -475,7 +476,7 @@ func Test_L3BService_ListSessions(t *testing.T) {
 	_, err := svc.CreateService(t.Context(), &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
 	require.NoError(t, err)
 
-	backend.sessions = []cl3bobject.Session{{
+	backend.sessions = []objectshm.Session{{
 		SourceAddress: netip.MustParseAddr("10.0.0.1"),
 		SourcePort:    12345,
 		RealAddress:   netip.MustParseAddr("172.16.0.10"),

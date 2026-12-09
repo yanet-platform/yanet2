@@ -226,11 +226,7 @@ func OperatorFingerprintFiles() []string {
 
 // RequiredArtifacts lists host files needed to prepare the operator baseline.
 func RequiredArtifacts(root string) []string {
-	paths := []string{
-		filepath.Join(root, "build", "dataplane", "yanet-dataplane"),
-		filepath.Join(root, "build", "controlplane", "yanet-controlplane"),
-		filepath.Join(root, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
-	}
+	paths := framework.CoreGuestArtifacts(root)
 	for _, path := range operatorArtifacts {
 		if filepath.IsAbs(path) {
 			paths = append(paths, path)
@@ -391,8 +387,6 @@ var operatorFiles = map[string]string{
   --server-config /tmp/yanet/config/operators/bird-adapter.yaml \
   --config route0 \
   --sockets /tmp/yanet/bird/master4.sock,/tmp/yanet/bird/master6.sock \
-  --source-v4 127.0.0.1 \
-  --source-v6 ::1 \
   --log-level debug
 `,
 	"/tmp/yanet/config/operators/route.yaml": `logging: {level: info}
@@ -400,6 +394,7 @@ server: {endpoint: "[::1]:50002"}
 gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 register: {interval: 1s}
 reconcile: {interval: 1s, initial_backoff: 100ms, max_backoff: 1s}
+mpls: {source_v4: 127.0.0.1, source_v6: "::1"}
 function: {name: "fn:route", chain: default, weight: 1, module: route0}
 static:
   routes:

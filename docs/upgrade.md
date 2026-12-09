@@ -3,6 +3,84 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Go code builds without cgo
+
+The dataplane test helper is a C program, and no Go code of the repository
+imports C, sanitized builds included. Source builds only:
+
+- Remove the files the old cgo build generated into the source tree, which
+  git no longer ignores and Go would build: `find . -name 'zz_yanet_c*' -delete`.
+- Drop `-Dgo_cgo_flags` from `meson setup` commands; the option is gone, and
+  so is `build/yanet_cgo_cppflags`.
+- `make test-asan` runs the Go tests without `-asan`: the dataplane helper
+  they start is the sanitized part.
+
+## The route operator publishes the MPLS tables
+
+The route operator takes VPN routes, those with a route distinguisher, on
+`FeedRIB` with the L3 routes. It puts them in an MPLS RIB of the same name
+instead of the L3 RIB, selects the best paths, and replaces the route-mpls
+config of that name with the whole table through `CreateConfig` on every
+gateway. The MPLS tables have a reconcile loop of their own, apart from the
+FIBs: a flush after VPN routes publishes them and a flush after L3 routes
+does not, and every reconcile pass publishes them again.
+
+- Set the tunnel source addresses in the route operator config:
+
+  ```yaml
+  mpls:
+    source_v4: 192.0.2.254
+    source_v6: "2001:db8::fe"
+  ```
+
+  Without them the operator publishes no MPLS table, and the route-mpls
+  configs keep what they ran.
+- With the sources set, the route operator reports the MPLS tables of each
+  gateway in a readiness scope of their own, `mpls:<gateway>`. A failed
+  MPLS push leaves the `fib:<gateway>:<module>` scope and the FIBs as they
+  are, and the MPLS loop retries it with the reconcile backoff.
+- With the sources set, every gateway the route operator manages needs
+  `route-mpls` among the `modules` of its control plane config. Without it
+  every MPLS push to the gateway fails. Its `mpls:<gateway>` scope still
+  turns ready while no feed has sent VPN routes, because there is no table
+  to push yet. The scope degrades once the first VPN routes arrive and
+  stays degraded until `route-mpls` is added.
+- The tunnel weight community is no longer hardcoded as `13238:1`. Without
+  `weight_community` every tunnel weighs 1. To keep the weights:
+
+  ```yaml
+  mpls:
+    weight_community:
+      asn: 13238
+      function: 1
+  ```
+- As with the FIBs, an empty MPLS table is never published: its route-mpls
+  config keeps the tunnels and `mpls:<gateway>` degrades.
+- The route operator sends no MPLS counter names, so every nexthop counts
+  into one shared counter with an empty name. One name per route would
+  outgrow the counter registry, which holds at most 262,144 names.
+- The route operator merges the best routes of several RDs that reach the
+  same tunnel, the same destination and label within one prefix, into one
+  rule with the weight of the route with the lowest RD.
+
+## fwstate-map objects gain a nat64 kind for NAT64 sessions
+
+A stateful NAT64 instance records its sessions in two tables, the lan one
+keyed by the original IPv6 flow and the wan one keyed by the translated
+IPv4 flow. The two live together in one `fwstate-map` object of the
+`nat64` kind:
+
+```bash
+yanet-cli-fwstatemap create --name sessions --kind nat64
+```
+
+The kind exists ahead of the module that links such a map: no bundled
+module config references one yet. `list` names the kind, `stats` prints
+both tables, `insert-layer` prepends a layer to both at once, and `entries`
+is refused — the entries are sessions, not firewall state. A map of the
+default sizing takes about 240 MiB of its agent's zone: size the `fwstate`
+module's `memory_requirements` for the maps it will hold.
+
 ## ACL ICMP type checks
 
 ACL checks ICMP types only for ICMPv4 in IPv4 and ICMPv6 in IPv6.
@@ -897,3 +975,19 @@ match `/`. Go uses `[^a]`, has no POSIX named classes, and can match `/`
 with `[/]`. C leaves malformed-pattern behavior to libc (for example, an
 unclosed `[` is literal in glibc); Go rejects malformed patterns. No C
 compatibility layer translates patterns into the Go dialect.
+
+## L3B v1 session timeouts are in milliseconds
+
+`session_timeouts` of an L3B v1 virtual service takes milliseconds and took
+seconds before. Multiply every configured nonzero value by 1000: `udp: 300`
+becomes `udp: 300000`. Each omitted or zero field uses 60000 ms. Update gRPC
+clients that send seconds as well. The largest value is 4,294,967,295 ms, and
+the deadlines the v1 API reports stay in nanoseconds.
+
+The field keeps its size and place in the shared memory, and the module ABI
+version does not change. A control plane and a dataplane of different builds
+therefore attach to one shared memory and read one value in different units.
+Update both and restart them together: a new control plane with an old
+dataplane makes every timeout 1000 times longer, an old control plane with a
+new dataplane makes every timeout 1000 times shorter. On rollback, restore
+the values in seconds.

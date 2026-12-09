@@ -743,14 +743,26 @@ func acquireBaselineLock(baselineTemplate string) (*os.File, error) {
 	return lock, nil
 }
 
+// CoreGuestArtifacts lists the host files shared by the lab preflight and
+// the VM snapshot key before profile-specific inputs are added.
+func CoreGuestArtifacts(projectRoot string) []string {
+	buildDir := hostBuildDir(projectRoot)
+	controlplaneDir := filepath.Join(buildDir, "controlplane")
+	return []string{
+		filepath.Join(buildDir, "dataplane", "yanet-dataplane"),
+		filepath.Join(controlplaneDir, "yanet-controlplane"),
+		filepath.Join(controlplaneDir, "libyanet_pdump_bpf.so.1"),
+		filepath.Join(projectRoot, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
+	}
+}
+
 func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route string, extraFiles []string, skipCommonConfig bool, vmSize VMSize) (string, error) {
 	hash := sha256.New()
 	for _, value := range []string{"dataplane", dataplane, "controlplane", controlplane, "forward", forward, "route", route, "skipCommonConfig", strconv.FormatBool(skipCommonConfig)} {
 		_, _ = io.WriteString(hash, value)
 		_, _ = io.WriteString(hash, "\x00")
 	}
-	// The default size adds nothing, so default fingerprints stay as they
-	// were before the size became configurable.
+	// The default VM size adds no bytes to the baseline fingerprint.
 	if sizeFingerprint := vmSize.fingerprint(); sizeFingerprint != "" {
 		_, _ = io.WriteString(hash, "vmSize\x00"+sizeFingerprint+"\x00")
 	}
@@ -766,11 +778,7 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 	_, _ = io.WriteString(hash, imagePath)
 	_, _ = io.WriteString(hash, fmt.Sprintf("\x00%d\x00%d", image.Size(), image.ModTime().UnixNano()))
 
-	paths := []string{
-		filepath.Join(projectRoot, "build", "dataplane", "yanet-dataplane"),
-		filepath.Join(projectRoot, "build", "controlplane", "yanet-controlplane"),
-		filepath.Join(projectRoot, "subprojects", "dpdk", "usertools", "dpdk-devbind.py"),
-	}
+	paths := CoreGuestArtifacts(projectRoot)
 	for _, path := range extraFiles {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(projectRoot, path)
@@ -780,7 +788,7 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 	for _, name := range CLIBinaryNames {
 		paths = append(paths, filepath.Join(projectRoot, "target", "release", name))
 	}
-	plugins, err := filepath.Glob(filepath.Join(projectRoot, "build", "modules", "*", "dataplane", "*_dp_plugin.so"))
+	plugins, err := filepath.Glob(filepath.Join(hostBuildDir(projectRoot), "modules", "*", "dataplane", "*_dp_plugin.so"))
 	if err != nil {
 		return "", err
 	}

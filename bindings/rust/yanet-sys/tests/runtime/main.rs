@@ -5,7 +5,7 @@
 //! Miri does not execute C, so this binary cannot run the dataplane. It tests
 //! no module behaviour: verdicts, packet pools, counters and devices belong
 //! to the Go tests over the C dataplane harness
-//! (`bindings/go/dataplane_ut`). The packet allocator and copy of the
+//! (`tests/native/dataplane_helper`). The packet allocator and copy of the
 //! dataplane are not linked and no test reaches them.
 
 extern crate alloc;

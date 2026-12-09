@@ -19,16 +19,17 @@ import (
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
-// mapDataplane is a dataplane that loads both map types and ACL, with the
-// agent "fwstate" attached.
+// mapDataplane is a dataplane that loads the v4 and v6 map types and
+// ACL, with the agent "fwstate" attached.
 type mapDataplane struct {
 	*nativetest.Dataplane
 	owner *agent.Agent
 }
 
-// newMapDataplane returns a two-worker dataplane with both map types and
-// the acl module loaded and the agent "fwstate" attached, nothing
-// published.
+// newMapDataplane returns a two-worker dataplane with the v4 and v6 map
+// types and the acl module loaded.
+//
+// The agent "fwstate" is attached; nothing is published.
 func newMapDataplane(t *testing.T) *mapDataplane {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
@@ -92,10 +93,10 @@ func Test_Map_Free_ReplacedMap(t *testing.T) {
 	require.NoError(t, cpconfig.DeleteObject(dataplane.Instance(), "fwstate_map_v4", "state", dataplane.deliver()))
 }
 
-// Test_Map_Free_EachKindFreesOnlyItself verifies that a v4 and a v6 map
+// Test_Map_Free_EachFamilyFreesOnlyItself verifies that a v4 and a v6 map
 // one agent published together are each refused while published, and once
 // deleted each free gives back its own memory alone.
-func Test_Map_Free_EachKindFreesOnlyItself(t *testing.T) {
+func Test_Map_Free_EachFamilyFreesOnlyItself(t *testing.T) {
 	dataplane := newMapDataplane(t)
 	allocator := &dataplane.owner.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)

@@ -1,2 +1,3 @@
 usr/bin/yanet-controlplane
+usr/lib/libyanet_pdump_bpf.so*
 etc/yanet2/controlplane.d/default.yaml

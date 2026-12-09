@@ -2,8 +2,6 @@ CARGO ?= cargo
 
 # Compile database consumed by lint/clang-syntax.
 COMPILE_DB ?= build/compile_commands.json
-# The cgo preprocessor flags meson builds Go with, which go test needs as well.
-YANET_CGO_CPPFLAGS = $$(cat build/yanet_cgo_cppflags)
 # The Go tests of the Rust SDK fixtures build only where the configured build/
 # defines their targets (meson option sdk_rust_fixtures).
 GO_FIXTURE_TAGS = $$(grep -qs '^build sdk-rust-fixtures:' build/build.ninja && echo -tags=sdk_rust_fixtures)
@@ -11,8 +9,8 @@ GO_FIXTURE_TAGS = $$(grep -qs '^build sdk-rust-fixtures:' build/build.ninja && e
 # The Go packages the test targets run.
 #
 # When empty, the plain suite runs every package but the VM suite, and the
-# asan suite the packages whose tests run code using unsafe or cgo. A job
-# that tests part of the tree sets it, and the meson tests are left out.
+# asan suite the packages whose tests start the dataplane helper. A job that
+# tests part of the tree sets it, and the meson tests are left out.
 GO_TEST_PACKAGES ?=
 
 # Default PREFIX for debian packaging
@@ -263,8 +261,7 @@ setup-debug:
 setup-asan:
 	meson setup -Dbuildtype=debug -Doptimization=0 -Db_sanitize=address,undefined $(EXTRA_MODULES_FLAG) build
 
-# Everything meson builds: the dataplane, the Go binaries, the cgo link flags and
-# the C tests.
+# Everything meson builds: the dataplane, the Go binaries and the C tests.
 build:
 	meson compile -C build
 
@@ -273,7 +270,6 @@ dataplane: build
 
 go-test-prepare:
 	meson compile -C build go-test-prepare
-	@test -f build/yanet_cgo_cppflags || { echo "ERROR: build/yanet_cgo_cppflags not found: go tests need this checkout's own build/, not a link to another one (remove it and run 'meson setup build')"; exit 1; }
 
 # Generates the native control plane's views of the shared-memory structures,
 # and those of the SDK fixture modules when build/ builds the fixtures.
@@ -290,15 +286,17 @@ native-layout:
 # through and the config store their services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
-	./common/go/filter/... ./bindings/go/filterpbconv/... \
+	./common/go/filter/... ./common/go/filterpbconv/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \
 	./modules/forward/controlplane/... \
 	./modules/fwstate/controlplane/... \
 	./objects/fwstate/controlplane/... \
+	./objects/l3b/controlplane/l3bshm \
+	./modules/l3b/controlplane/... \
 	./objects/ring/controlplane/... \
-	./modules/pdump/controlplane/pdumpshm/... \
+	./modules/pdump/controlplane/... \
 	./modules/mirror/controlplane/... \
 	./modules/acl/controlplane/... \
 	./modules/nat64/controlplane/... \
@@ -318,6 +316,7 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/acl/tests/functional/... \
 	./modules/forward/tests/functional/... \
 	./modules/fwstate/tests/functional/... \
+	./modules/l3b/tests/functional/... ./modules/l3b/tests/nontraffic/... \
 	./modules/mirror/tests/functional/... \
 	./modules/nat64/tests/functional/... \
 	./modules/route/tests/functional/... \
@@ -329,12 +328,15 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/dscp/tests/functional/... \
 	./devices/vxlan/tests/functional/...
 
-# Builds native packages and compiles their test suites without cgo.
+# Builds native packages and compiles their test suites without cgo, and
+# refuses any Go file importing C.
 native-nocgo: native-layout
 	@set -eu; \
 	packages=$$(CGO_ENABLED=0 go list $(NATIVE_PACKAGES)); \
 	if [ -n "$$packages" ]; then CGO_ENABLED=0 go build $$packages; fi
 	CGO_ENABLED=0 go test -run='^$$' $(NATIVE_TEST_PACKAGES)
+	@! git grep -lE '^import "C"|^[[:space:]]+"C"$$' -- '*.go' ':!lint/style/cmd/stylelint/main_test.go' \
+		|| { echo "ERROR: the Go files above import C; Go code in this repository takes no cgo"; exit 1; }
 
 cli: cli-build
 
@@ -394,7 +396,6 @@ test:
 # A failed package listing must not turn into an empty successful test run.
 test-only: go-test-prepare
 	@set -eu; set -f; \
-	export CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))"; \
 	packages="$(GO_TEST_PACKAGES)"; \
 	if [ -z "$$packages" ]; then \
 		packages=$$(go list $(GO_FIXTURE_TAGS) -f '{{.ImportPath}}' -json=false ./...); \
@@ -404,17 +405,12 @@ test-only: go-test-prepare
 		printf '%s\n' 'ERROR: no Go test packages selected' >&2; exit 1; \
 	fi; \
 	go test $(GO_FIXTURE_TAGS) -count=1 $$packages
-	$(if $(GO_TEST_PACKAGES),,CGO_ENABLED=0 go test -count=1 $(NATIVE_TEST_PACKAGES))
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-asan:
 	$(MAKE) test-asan-only
 
-# The compilers of the asan suite: clang 19 or newer.
-#
-# Go test binaries built with -asan register their globals during package
-# init while threads already start, which the runtimes of gcc 14 and clang 18
-# race (llvm/llvm-project#87324); a test of the suite fails on such a runtime.
+# The compilers of the asan suite.
 ASAN_CC ?= clang
 ASAN_CXX ?= clang++
 CCACHE ?= $(if $(shell command -v ccache 2>/dev/null),ccache)
@@ -425,19 +421,17 @@ CCACHE ?= $(if $(shell command -v ccache 2>/dev/null),ccache)
 # it here. clang links its sanitizer runtime only into executables, so shared
 # libraries link with the runtime's symbols left undefined.
 setup-asan-clang:
-	@version=$$($(ASAN_CC) -dumpversion 2>/dev/null | cut -d. -f1); \
-	if [ -z "$$version" ] || [ "$$version" -lt 19 ] || ! $(ASAN_CC) --version 2>/dev/null | grep -q clang; then \
-		echo "ERROR: the asan suite needs clang 19 or newer, but ASAN_CC=$(ASAN_CC) is not one (install e.g. clang-23 and libclang-rt-23-dev from apt.llvm.org and set ASAN_CC=clang-23 ASAN_CXX=clang++-23)"; \
-		exit 1; \
-	fi
 	CC="$(strip $(CCACHE) $(ASAN_CC))" CXX="$(strip $(CCACHE) $(ASAN_CXX))" meson setup -Dbuildtype=debug -Doptimization=0 -Db_sanitize=address,undefined -Db_lundef=false $(EXTRA_MODULES_FLAG) build
 
-# Set a default sanitizer policy while preserving inherited Go flags and tags.
+# Runs the meson suite and the Go tests that start the dataplane helper, all
+# against the sanitized build.
 #
-# -asan instruments the Go side too, so an access through unsafe or C past a
-# Go or C allocation, or into freed memory, aborts the test. It also turns on
-# the leak check at exit, so C memory a test never frees fails it. Only the
-# tests that run code using unsafe or cgo can hit that, so only those run.
+# The Go tests themselves are not instrumented: the helper they start is. It
+# catches a dataplane access to a free block of the control-plane or packet
+# zone, so past a live block a free one follows, past the buffer of a round
+# packet's segment, and a leak at its exit. An access inside a live
+# control-plane block past its request, or between the packets of a benchmark
+# batch, goes unseen.
 test-asan-only:
 	@if [ ! -d "build" ]; then \
 		$(MAKE) setup-asan-clang; \
@@ -448,12 +442,18 @@ test-asan-only:
 	fi
 	$(MAKE) go-test-prepare
 	@set -eu; \
-	export CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))"; \
-	export CGO_CFLAGS="-fsanitize=address,undefined"; \
-	export CGO_LDFLAGS="-fsanitize=address,undefined"; \
-	export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1}"; \
-	export CC="$(ASAN_CC)" CXX="$(ASAN_CXX)"; \
-	go test -asan $(GO_FIXTURE_TAGS) -count=1 $(or $(GO_TEST_PACKAGES),$$(scripts/asan-go-packages.sh $(GO_FIXTURE_TAGS)))
+	packages="$(GO_TEST_PACKAGES)"; \
+	if [ -z "$$packages" ]; then \
+		listing=$$(go list $(GO_FIXTURE_TAGS) -test -f '{{.ForTest}}:{{join .Deps " "}}' ./...); \
+		packages=$$(printf '%s\n' "$$listing" \
+			| awk -F : '$$1 != "" && ($$1 == n || index(" " $$2 " ", " " n " ")) { print $$1 }' \
+				n=github.com/yanet-platform/yanet2/controlplane/native/nativetest \
+			| sort -u); \
+	fi; \
+	if [ -z "$$packages" ]; then \
+		printf '%s\n' 'ERROR: no Go test packages selected' >&2; exit 1; \
+	fi; \
+	CGO_ENABLED=0 go test $(GO_FIXTURE_TAGS) -count=1 $$packages
 	$(if $(GO_TEST_PACKAGES),,meson test -C build)
 
 test-tsan:
@@ -470,12 +470,12 @@ test-functional:
 
 # Run Go benchmarks without running unit tests.
 # A/B recipe: save baseline and candidate runs to files and compare with benchstat.
-#   go test -run='^$$' -bench=. -benchmem -count=6 ./bindings/go/dataplane_ut/... > old.txt
-#   go test -run='^$$' -bench=. -benchmem -count=6 ./bindings/go/dataplane_ut/... > new.txt
+#   go test -run='^$$' -bench=. -benchmem -count=6 ./controlplane/native/nativetest > old.txt
+#   go test -run='^$$' -bench=. -benchmem -count=6 ./controlplane/native/nativetest > new.txt
 #   benchstat old.txt new.txt
 bench:
 	$(MAKE) go-test-prepare
-	CGO_CPPFLAGS="$(strip $(CGO_CPPFLAGS) $(YANET_CGO_CPPFLAGS))" go test -run='^$$' -bench=. -benchmem ./bindings/go/dataplane_ut/... ./modules/acl/tests/functional/...
+	go test -run='^$$' -bench=. -benchmem ./controlplane/native/nativetest ./modules/acl/tests/functional/...
 
 # The file of the classifier trees the Rust lookup bench reads.
 CLASSIFY_LOOKUP_TREES = $(CURDIR)/build/classify-lookup-trees.bin

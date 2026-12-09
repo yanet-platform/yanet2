@@ -242,19 +242,6 @@ worker_tx_transmit_cb(struct rte_mbuf **mbufs, size_t count, void *data) {
 }
 
 static void
-worker_collect_from_port(struct dataplane_worker *worker) {
-	for (uint32_t conn_idx = 0; conn_idx < worker->dataplane->device_count;
-	     ++conn_idx) {
-		struct worker_tx_connection *tx_conn =
-			worker->write_ctx.tx_connections + conn_idx;
-		for (uint32_t pipe_idx = 0; pipe_idx < tx_conn->count;
-		     ++pipe_idx) {
-			worker_tx_pipe_reclaim(tx_conn->pipes + pipe_idx);
-		}
-	}
-}
-
-static void
 worker_submit_burst(
 	struct dataplane_worker *worker,
 	struct worker_assignment *assignment,
@@ -282,7 +269,8 @@ static void
 worker_write(
 	struct dataplane_worker *worker,
 	struct config_gen_ectx *config_gen_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	bool tx_buckets_filled
 ) {
 	struct packet_list failed;
 	packet_list_init(&failed);
@@ -290,20 +278,26 @@ worker_write(
 	struct worker_write_ctx *ctx = &worker->write_ctx;
 	struct rte_mbuf *mbufs[ctx->write_size];
 
-	// Free all ready mbufs from tx write channels
-	worker_collect_from_port(worker);
+	// Free all ready mbufs from tx write channels; the table knows whether
+	// any pipe holds one or owes a free, so an idle round skips the walk.
+	worker_tx_reclaim(&worker->write_ctx.tx_table);
 
 	uint16_t to_write = 0;
 	// The assignment the pending burst accumulates for: a burst must not
 	// mix queues, so a change of target submits what is already staged.
 	uint32_t burst_assignment = worker->assignment_count;
 
-	// Drain the transmit buckets the output-entry terminals filled:
-	// each bucket is already the egress decision for its packets, so
+	// Drain the transmit buckets the output-entry terminals filled.
+	//
+	// Each bucket is already the egress decision for its packets, so
 	// this worker's own devices go straight into the local burst and
 	// every other device's bucket crosses through its pipes. No
-	// per-packet destination is read here.
-	if (config_gen_ectx != NULL) {
+	// per-packet destination is read here. Only a terminal lands packets
+	// in a bucket and the walk drains every bucket it runs on, so a
+	// round whose terminals landed none finds them all empty: the walk
+	// runs only on a round that reported a landing, and an idle round
+	// pays one branch.
+	if (config_gen_ectx != NULL && tx_buckets_filled) {
 		struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
 		for (uint32_t bucket_idx = 0;
 		     bucket_idx < config_gen_ectx->tx_bucket_count;
@@ -352,10 +346,7 @@ worker_write(
 					}
 
 					worker_tx_stage(
-						worker->write_ctx
-							.tx_connections,
-						worker->dataplane->device_count,
-						worker->dp_worker,
+						&worker->write_ctx.tx_table,
 						packet,
 						(uint16_t)bucket_idx,
 						&failed
@@ -377,12 +368,7 @@ worker_write(
 
 	// Batches staged above cross to their consumers here, before the round
 	// ends and their packets are discarded.
-	worker_tx_flush_all(
-		worker->write_ctx.tx_connections,
-		worker->dataplane->device_count,
-		worker->dp_worker,
-		&failed
-	);
+	worker_tx_flush_all(&worker->write_ctx.tx_table, &failed);
 
 	// Move failures back to the output list, restoring counters.
 	struct packet *failed_packet;
@@ -452,7 +438,7 @@ worker_loop_round(struct dataplane_worker *worker) {
 		// The empty front means the backing table is never read; the
 		// write side still runs to drain remote rx pipes and reclaim
 		// tx pipes.
-		worker_write(worker, NULL, &packet_front);
+		worker_write(worker, NULL, &packet_front, false);
 		return;
 	}
 
@@ -460,7 +446,7 @@ worker_loop_round(struct dataplane_worker *worker) {
 
 	worker_process_staged(worker, config_gen_ectx);
 
-	worker_pipeline_round(
+	bool tx_buckets_filled = worker_pipeline_round(
 		worker->dp_worker, cp_config_gen, config_gen_ectx
 	);
 
@@ -469,7 +455,7 @@ worker_loop_round(struct dataplane_worker *worker) {
 	// overlap the whole transmit instead of stalling the parse.
 	worker_rx_stage(worker);
 
-	worker_write(worker, config_gen_ectx, packet_front);
+	worker_write(worker, config_gen_ectx, packet_front, tx_buckets_filled);
 
 	/*
 	 * `output` now contains failed-to-transmit packets which should be
@@ -851,17 +837,25 @@ dataplane_worker_init(
 	// injection).
 	dp_worker->rx_mempool = worker->assignments[0].rx_mempool;
 
-	// Allocate connection data for each dataplane device
-	worker->write_ctx.tx_connections = (struct worker_tx_connection *)
-		malloc(sizeof(struct worker_tx_connection) *
-		       dataplane->device_count);
-	if (worker->write_ctx.tx_connections == NULL) {
+	// Allocate connection data for each dataplane device. The table starts
+	// out with nothing staged or outstanding and no pipe owing a free, as
+	// no pipe carries an mbuf yet.
+	struct worker_tx_table *tx_table = &worker->write_ctx.tx_table;
+	tx_table->connections = (struct worker_tx_connection *)malloc(
+		sizeof(struct worker_tx_connection) * dataplane->device_count
+	);
+	if (tx_table->connections == NULL) {
 		goto error_assignments;
 	}
 
-	memset(worker->write_ctx.tx_connections,
+	memset(tx_table->connections,
 	       0,
 	       sizeof(struct worker_tx_connection) * dataplane->device_count);
+	tx_table->device_count = dataplane->device_count;
+	tx_table->dp_worker = dp_worker;
+	tx_table->staged = 0;
+	tx_table->outstanding = 0;
+	tx_table->unfreed = 0;
 
 	// Initialize zero rx connections
 	worker->write_ctx.rx_pipe_count = 0;

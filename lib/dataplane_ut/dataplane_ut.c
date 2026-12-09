@@ -2,7 +2,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,19 +36,17 @@
 
 #include "dataplane_ut.inc.h"
 
-// A call a probe's hook logged, and the dataplane it came from.
+// A call the prepare probe's hook logged, and the dataplane it came from.
 struct dataplane_ut_probe_entry {
 	struct dp_config *dp_config;
-	enum dataplane_ut_probe_hook hook;
 	struct module_ectx *module_ectx;
 	struct cp_module *cp_module;
 	void *buffer;
-	struct device_entry_ectx *entry;
 };
 
-// The probes' log of their hooks' calls.
+// The prepare probe's log of its hook's calls.
 //
-// The hooks get no harness, so the log is the process's: each call names
+// The hook gets no harness, so the log is the process's: each call names
 // the dataplane it came from, and a harness reads and drops only its own.
 // A call the full log loses fails every read until the log empties.
 static struct {
@@ -59,7 +56,7 @@ static struct {
 	bool lost;
 } dataplane_ut_probe_log = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-// Logs a call of a probe's hook in a module context.
+// Logs a call of the prepare probe's hook in a module context.
 static void
 dataplane_ut_probe_record(struct dataplane_ut_probe_entry call) {
 	pthread_mutex_lock(&dataplane_ut_probe_log.lock);
@@ -81,47 +78,10 @@ dataplane_ut_prepare_record(
 ) {
 	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
 		.dp_config = module_ectx_dp_config(module_ectx),
-		.hook = DATAPLANE_UT_PROBE_PREPARE,
 		.module_ectx = module_ectx,
 		.cp_module = cp_module,
 		.buffer = module_ectx->abs_module_prepared,
 	});
-}
-
-// Logs a call of the packet handler with the entry executing it.
-static void
-dataplane_ut_handler_log(
-	struct dp_worker *dp_worker, struct module_ectx *module_ectx
-) {
-	(void)dp_worker;
-	dataplane_ut_probe_record((struct dataplane_ut_probe_entry){
-		.dp_config = module_ectx_dp_config(module_ectx),
-		.hook = DATAPLANE_UT_PROBE_HANDLER,
-		.module_ectx = module_ectx,
-		.entry = module_ectx_current_entry(module_ectx),
-	});
-}
-
-// The probe handler that passes the packets on.
-static void
-dataplane_ut_handler_record(
-	struct dp_worker *dp_worker,
-	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
-) {
-	dataplane_ut_handler_log(dp_worker, module_ectx);
-	packet_front_pass(packet_front);
-}
-
-// The probe handler that leaves the packets where they are.
-static void
-dataplane_ut_handler_stall(
-	struct dp_worker *dp_worker,
-	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
-) {
-	(void)packet_front;
-	dataplane_ut_handler_log(dp_worker, module_ectx);
 }
 
 // Drops the logged calls of a harness's dataplane, so a later harness
@@ -373,7 +333,10 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	}
 
 	// Create the mock mempool now so step 2 can allocate mbufs.
-	ut->mempool = test_mempool_create();
+	ut->packet_allocator = cfg->packet_allocator;
+	ut->mempool = test_mempool_create_in(
+		TEST_MEMPOOL_DEFAULT_SIZE, cfg->packet_allocator
+	);
 	if (ut->mempool == NULL) {
 		LOG(ERROR,
 		    "dataplane_ut_new: test_mempool_create returned NULL");
@@ -667,92 +630,64 @@ dataplane_ut_frame_packet(
 	return 0;
 }
 
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-) {
-	size_t total = 0;
-	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		total += segment->data_len;
+// Frees each segment of the packet where it came from: its pool, or else
+// the harness's packet allocator or the heap.
+static void
+dataplane_ut_packet_free(struct dataplane_ut *ut, struct packet *packet) {
+	struct rte_mbuf *segment = packet_to_mbuf(packet);
+	while (segment != NULL) {
+		struct rte_mbuf *next = segment->next;
+		if (segment->pool != NULL) {
+			rte_pktmbuf_free_seg(segment);
+		} else if (ut->packet_allocator != NULL) {
+			block_allocator_bfree(
+				ut->packet_allocator,
+				segment,
+				sizeof(*segment) + segment->buf_len
+			);
+		} else {
+			free(segment);
+		}
+		segment = next;
 	}
-	if (dst == NULL || total > size) {
-		return total;
-	}
-	size_t done = 0;
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		memcpy(dst + done,
-		       rte_pktmbuf_mtod(segment, const void *),
-		       segment->data_len);
-		done += segment->data_len;
-	}
-	return total;
 }
 
 static void
-dataplane_ut_packet_list_free(struct packet_list *list) {
+dataplane_ut_packet_list_free(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
-		}
+		dataplane_ut_packet_free(ut, packet);
 	}
 }
 
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result) {
-	dataplane_ut_packet_list_free(&result->output);
-	dataplane_ut_packet_list_free(&result->drop);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+) {
+	dataplane_ut_packet_list_free(ut, &result->output);
+	dataplane_ut_packet_list_free(ut, &result->drop);
+}
+
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts) {
+	size_t accepted = 0;
+	size_t idx = 0;
+	for (struct packet *packet = list->first; packet != NULL;
+	     packet = packet->next, ++idx) {
+		uint8_t verdict = parse_packet(packet) == 0;
+		if (verdicts != NULL) {
+			verdicts[idx] = verdict;
+		}
+		accepted += verdict;
+	}
+	return accepted;
 }
 
 size_t
 dataplane_ut_mempool_outstanding(struct dataplane_ut *ut) {
 	return test_mempool_outstanding(ut->mempool);
-}
-
-int
-dataplane_ut_set_worker_counter(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const char *name,
-	uint64_t value
-) {
-	if (ut == NULL || name == NULL) {
-		return -1;
-	}
-	if (worker_idx >= ut->dp_config->worker_count) {
-		return -1;
-	}
-
-	struct counter_registry *registry = &ut->dp_config->worker_counters;
-	struct counter *counters = ADDR_OF(&registry->names);
-	for (uint64_t idx = 0; idx < registry->count; ++idx) {
-		if (strncmp(counters[idx].name, name, COUNTER_NAME_LEN) != 0) {
-			continue;
-		}
-
-		// Only a single-value counter has a well-defined "the"
-		// slot; a multi-value one is not this hook's contract.
-		if (counters[idx].size != 1) {
-			return -1;
-		}
-
-		uint64_t *slot =
-			worker_counter_slot(ut->dp_config, worker_idx, idx);
-		if (slot == NULL) {
-			return -1;
-		}
-
-		*slot = value;
-		return 0;
-	}
-
-	return -1;
 }
 
 int
@@ -770,30 +705,6 @@ dataplane_ut_module_prepare_probe(
 	dp_modules[idx].prepared_size = prepared_size;
 	dp_modules[idx].commit_ectx_handler =
 		record ? dataplane_ut_prepare_record : NULL;
-	return 0;
-}
-
-int
-dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module) {
-	uint64_t idx;
-	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
-		return -1;
-	}
-	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
-	dp_modules[idx].handler = dataplane_ut_handler_record;
-	return 0;
-}
-
-int
-dataplane_ut_module_handler_stall_probe(
-	struct dataplane_ut *ut, const char *module
-) {
-	uint64_t idx;
-	if (dp_config_lookup_module(ut->dp_config, module, &idx) != 0) {
-		return -1;
-	}
-	struct dp_module *dp_modules = ADDR_OF(&ut->dp_config->dp_modules);
-	dp_modules[idx].handler = dataplane_ut_handler_stall;
 	return 0;
 }
 
@@ -826,12 +737,10 @@ dataplane_ut_probe_calls(
 			break;
 		}
 		calls[count++] = (struct dataplane_ut_probe_call){
-			.hook = entry->hook,
 			.module_ectx =
 				dataplane_ut_offset(ut, entry->module_ectx),
 			.cp_module = dataplane_ut_offset(ut, entry->cp_module),
 			.buffer = dataplane_ut_offset(ut, entry->buffer),
-			.entry = dataplane_ut_offset(ut, entry->entry),
 		};
 	}
 	pthread_mutex_unlock(&dataplane_ut_probe_log.lock);
@@ -866,10 +775,8 @@ dataplane_ut_run(
 		    worker_idx,
 		    ut->dp_config->worker_count);
 
-		// Mirror the config_gen_ectx == NULL branch below: a caller
-		// must still get a well-formed result (output/drop initialized)
-		// and input must end up drained, so packets are neither leaked
-		// nor re-added to a non-empty list by dataplane_ut_run_rounds.
+		// Even a rejected dispatch transfers every input packet to a
+		// result list. The caller can reclaim or recycle it there.
 		packet_list_init(&result->output);
 		packet_list_init(&result->drop);
 
@@ -935,7 +842,9 @@ dataplane_ut_run(
 		);
 	}
 
-	worker_pipeline_round(dp_worker, cp_config_gen, config_gen_ectx);
+	bool tx_buckets_filled = worker_pipeline_round(
+		dp_worker, cp_config_gen, config_gen_ectx
+	);
 
 	packet_list_concat(&result->output, &packet_front->output);
 	packet_list_concat(&result->drop, &packet_front->drop);
@@ -944,200 +853,24 @@ dataplane_ut_run(
 	// The write stage a real worker runs is absent here, so the
 	// transmit buckets the output-entry terminals filled are the
 	// egress set: every bucket's packets would be written out, and
-	// they become the result's output in bucket order.
-	struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
-	for (uint32_t bucket_idx = 0;
-	     bucket_idx < config_gen_ectx->tx_bucket_count;
-	     ++bucket_idx) {
-		packet_list_concat(&result->output, buckets + bucket_idx);
+	// they become the result's output in bucket order. Its walk is
+	// mirrored the same way: only for a round whose terminals landed
+	// a packet.
+	if (tx_buckets_filled) {
+		struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
+		for (uint32_t bucket_idx = 0;
+		     bucket_idx < config_gen_ectx->tx_bucket_count;
+		     ++bucket_idx) {
+			packet_list_concat(
+				&result->output, buckets + bucket_idx
+			);
+		}
 	}
 
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 }
 
-// The context of a published module in a worker's context and the entry
-// carrying it.
-//
-// The first hit wins: devices in their order, each one's entries with the
-// input before the output, then the pipelines, functions and chains as
-// they are laid out.
-static struct module_ectx *
-config_gen_ectx_find_module(
-	struct config_gen_ectx *generation,
-	const struct cp_module *cp_module,
-	struct device_entry_ectx **found_in
-) {
-	if (cp_module == NULL) {
-		return NULL;
-	}
-	for (uint64_t device_idx = 0; device_idx < generation->device_count;
-	     ++device_idx) {
-		struct device_ectx *device =
-			config_gen_ectx_get_device(generation, device_idx);
-		if (device == NULL) {
-			continue;
-		}
-		struct device_entry_ectx *entries[] = {
-			device->abs_input_pipelines,
-			device->abs_output_pipelines,
-		};
-		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
-			struct device_entry_ectx *entry = entries[entry_idx];
-			if (entry == NULL) {
-				continue;
-			}
-			for (uint64_t pipeline_idx = 0;
-			     pipeline_idx < entry->pipeline_count;
-			     ++pipeline_idx) {
-				const struct pipeline_ectx *pipeline =
-					entry->abs_pipelines[pipeline_idx];
-				for (uint64_t function_idx = 0;
-				     function_idx < pipeline->length;
-				     ++function_idx) {
-					const struct function_ectx *function =
-						pipeline->functions
-							[function_idx];
-					for (uint64_t chain_idx = 0;
-					     chain_idx < function->chain_count;
-					     ++chain_idx) {
-						const struct chain_ectx *chain =
-							function->abs_chains
-								[chain_idx];
-						for (uint64_t module_idx = 0;
-						     module_idx < chain->length;
-						     ++module_idx) {
-							struct module_ectx *module =
-								chain->modules
-									[module_idx];
-							if (module->abs_cp_module ==
-							    cp_module) {
-								*found_in =
-									entry;
-								return module;
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return NULL;
-}
-
-// Move every packet waiting on a device entry of the generation to the
-// given list, leaving each emptied entry holding nothing.
-//
-// The routing that queued the entry also tallied the packets on its
-// schedule, and neither may outlive the call: the next round would run
-// the entry over nothing. An entry whose deadline has arrived stays
-// queued, as a sweep would queue it again.
-static void
-config_gen_ectx_take_scheduled(
-	struct config_gen_ectx *generation,
-	uint64_t current_time,
-	struct packet_list *list
-) {
-	for (uint64_t device_idx = 0; device_idx < generation->device_count;
-	     ++device_idx) {
-		struct device_ectx *device =
-			config_gen_ectx_get_device(generation, device_idx);
-		if (device == NULL) {
-			continue;
-		}
-		struct device_entry_ectx *entries[] = {
-			device->abs_input_pipelines,
-			device->abs_output_pipelines,
-		};
-		for (size_t entry_idx = 0; entry_idx < 2; ++entry_idx) {
-			struct device_entry_ectx *entry = entries[entry_idx];
-			if (entry == NULL ||
-			    packet_list_first(&entry->schedule.input) == NULL) {
-				continue;
-			}
-			packet_list_concat(list, &entry->schedule.input);
-			packet_front_init(&entry->schedule);
-			if (entry->schedule_list ==
-				    device_entry_schedule_ready &&
-			    entry->deadline_ns > current_time) {
-				rlist_remove(&entry->schedule_node);
-				rlist_add(
-					&generation->entry_list,
-					&entry->schedule_node
-				);
-				entry->schedule_list =
-					device_entry_schedule_home;
-			}
-		}
-	}
-}
-
-int
-dataplane_ut_run_module(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const struct cp_module *cp_module,
-	struct packet_list *input,
-	struct dataplane_ut_round_result *result
-) {
-	packet_list_init(&result->output);
-	packet_list_init(&result->drop);
-	if (worker_idx >= ut->dp_config->worker_count) {
-		packet_list_concat(&result->drop, input);
-		return -EINVAL;
-	}
-	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
-	struct dp_worker *dp_worker = ADDR_OF(&workers[worker_idx]);
-
-	// Held across the call, as a round holds it: the context the module
-	// was looked up in cannot be retired underneath the handler.
-	pthread_mutex_lock(dp_config_external_round_lock(ut->dp_config));
-	// One reading of the time, for the round and for the drain below.
-	uint64_t current_time = ut->mock_time_ns;
-	struct worker_round round =
-		worker_round_prepare(dp_worker, current_time);
-	struct device_entry_ectx *entry = NULL;
-	struct module_ectx *module_ectx =
-		round.config_gen_ectx == NULL
-			? NULL
-			: config_gen_ectx_find_module(
-				  round.config_gen_ectx, cp_module, &entry
-			  );
-	if (module_ectx == NULL) {
-		packet_list_concat(&result->drop, input);
-		pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config
-		));
-		return -ENOENT;
-	}
-
-	// The handler runs on a front of its own and exactly once: what it
-	// leaves unconsumed counts as refused and is returned among the drops.
-	struct packet_front front;
-	packet_front_init(&front);
-	struct packet *packet;
-	while ((packet = packet_list_pop(input)) != NULL) {
-		packet_front_input(&front, packet);
-	}
-	// The handler sees the entry carrying it, as a chain's call lets it.
-	struct device_entry_ectx *previous_entry =
-		round.config_gen_ectx->current_entry;
-	round.config_gen_ectx->current_entry = entry;
-	module_ectx->handler(dp_worker, module_ectx, &front);
-	round.config_gen_ectx->current_entry = previous_entry;
-	packet_list_concat(&result->output, &front.output);
-	packet_list_concat(&result->drop, &front.drop);
-	packet_list_concat(&result->drop, &front.input);
-
-	// No entry runs after the handler to carry a packet it routed on, so
-	// the round returns every one of them and leaves no entry waiting.
-	config_gen_ectx_take_scheduled(
-		round.config_gen_ectx, current_time, &result->output
-	);
-
-	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
-	return 0;
-}
-
-// Saved per-packet state used by dataplane_ut_run_rounds.
+// Metadata to restore after dispatch, with optional storage for payload reset.
 struct saved_packet {
 	struct packet *pkt;
 	struct packet state;
@@ -1148,19 +881,118 @@ struct saved_packet {
 	uint16_t first_data_len;
 };
 
+struct dataplane_ut_batch {
+	struct packet_list original;
+	size_t count;
+	size_t registered;
+	int reset;
+	bool failed;
+	struct saved_packet saved[];
+};
+
+struct dataplane_ut_batch *
+dataplane_ut_batch_new(size_t count, int reset) {
+	if (count > (SIZE_MAX - sizeof(struct dataplane_ut_batch)) /
+			    sizeof(struct saved_packet)) {
+		return NULL;
+	}
+	struct dataplane_ut_batch *batch =
+		calloc(1, sizeof(*batch) + count * sizeof(*batch->saved));
+	if (batch != NULL) {
+		batch->count = count;
+		batch->reset = reset;
+	}
+	return batch;
+}
+
+void
+dataplane_ut_batch_free(struct dataplane_ut_batch *batch) {
+	for (size_t idx = 0; idx < batch->registered; ++idx) {
+		free(batch->saved[idx].data);
+	}
+	free(batch);
+}
+
 static void
-saved_packet_list_free_extra(struct packet_list *list) {
+saved_packet_capture(struct saved_packet *saved, struct packet *packet) {
+	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	*saved = (struct saved_packet){
+		.pkt = packet,
+		.state = *packet,
+		.data_len = rte_pktmbuf_pkt_len(mbuf),
+		.segment_count = mbuf->nb_segs,
+		.first_data_off = mbuf->data_off,
+		.first_data_len = mbuf->data_len,
+	};
+}
+
+static int
+segment_lengths_match(const struct rte_mbuf *mbuf, uint32_t length) {
+	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
+	     segment = segment->next) {
+		if (segment->data_len > length) {
+			return 0;
+		}
+		length -= segment->data_len;
+	}
+	return length == 0;
+}
+
+static int
+batch_capture(struct dataplane_ut_batch *batch, struct packet *packet) {
+	size_t idx = batch->registered;
+	if (batch->failed || idx >= batch->count || packet == NULL) {
+		return -EINVAL;
+	}
+	struct saved_packet *saved = &batch->saved[idx];
+	saved_packet_capture(saved, packet);
+	if ((batch->reset & DATAPLANE_UT_RESET_GEOMETRY) &&
+	    !segment_lengths_match(packet_to_mbuf(packet), saved->data_len)) {
+		return -EINVAL;
+	}
+	if (batch->reset & DATAPLANE_UT_RESET_PAYLOAD) {
+		saved->data = malloc(saved->data_len);
+		if (saved->data == NULL) {
+			return -ENOMEM;
+		}
+	}
+	++batch->registered;
+	return 0;
+}
+
+int
+dataplane_ut_batch_add_list(
+	struct dataplane_ut_batch *batch, const struct packet_list *input
+) {
+	if (batch->registered != 0 || batch->failed) {
+		return -EINVAL;
+	}
+	// Borrow the complete list as-is. A failed capture must leave every
+	// link intact for the caller's cleanup.
+	for (struct packet *packet = input->first; packet != NULL;
+	     packet = packet->next) {
+		int rc = batch_capture(batch, packet);
+		if (rc != 0) {
+			batch->failed = true;
+			return rc;
+		}
+	}
+	if (batch->registered != batch->count) {
+		batch->failed = true;
+		return -EINVAL;
+	}
+	batch->original = *input;
+	return 0;
+}
+
+static void
+saved_packet_list_free_extra(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		if (packet->mbuf == NULL) {
-			continue;
-		}
-
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
+		if (packet->mbuf != NULL) {
+			dataplane_ut_packet_free(ut, packet);
 		}
 	}
 }
@@ -1168,7 +1000,6 @@ saved_packet_list_free_extra(struct packet_list *list) {
 static int
 saved_packet_restore(struct saved_packet *saved, int reset) {
 	*saved->pkt = saved->state;
-	saved->pkt->next = NULL;
 
 	struct rte_mbuf *mbuf = packet_to_mbuf(saved->pkt);
 	if (reset & DATAPLANE_UT_RESET_GEOMETRY) {
@@ -1178,12 +1009,7 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 
 		// Only the first segment is put back, so the chain must still
 		// add up to the captured length.
-		uint32_t chain_len = 0;
-		for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-		     segment = segment->next) {
-			chain_len += segment->data_len;
-		}
-		if (chain_len != saved->data_len) {
+		if (!segment_lengths_match(mbuf, saved->data_len)) {
 			return -EINVAL;
 		}
 	}
@@ -1211,22 +1037,81 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 	return offset == saved->data_len ? 0 : -EINVAL;
 }
 
-static int
-saved_packets_rebuild(
+static void
+dispose_benchmark_result(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_round_result *result,
 	struct saved_packet *saved,
-	size_t count,
-	struct packet_list *input,
-	int reset
+	size_t count
 ) {
-	packet_list_init(input);
-	int result = 0;
+	// Mark the original descriptors only while disposing of emitted
+	// packets. Their snapshots restore both the buffer and the original
+	// list links.
 	for (size_t idx = 0; idx < count; ++idx) {
-		int rc = saved_packet_restore(&saved[idx], reset);
-		if (result == 0 && rc != 0) {
-			result = rc;
-		}
-		packet_list_add(input, saved[idx].pkt);
+		saved[idx].pkt->mbuf = NULL;
 	}
+	saved_packet_list_free_extra(ut, &result->output);
+	saved_packet_list_free_extra(ut, &result->drop);
+}
+
+static int
+snapshot_payload(struct saved_packet *saved) {
+	uint32_t offset = 0;
+	for (const struct rte_mbuf *segment = packet_to_mbuf(saved->pkt);
+	     segment != NULL;
+	     segment = segment->next) {
+		if (segment->data_len > saved->data_len - offset) {
+			return -EINVAL;
+		}
+		memcpy(saved->data + offset,
+		       rte_pktmbuf_mtod(segment, const void *),
+		       segment->data_len);
+		offset += segment->data_len;
+	}
+	return offset == saved->data_len ? 0 : -EINVAL;
+}
+
+int
+dataplane_ut_batch_run(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	uint64_t rounds
+) {
+	if (batch->failed || batch->registered != batch->count) {
+		return -EINVAL;
+	}
+	if (rounds == 0) {
+		return 0;
+	}
+	if (batch->reset & DATAPLANE_UT_RESET_PAYLOAD) {
+		for (size_t idx = 0; idx < batch->count; ++idx) {
+			int rc = snapshot_payload(&batch->saved[idx]);
+			if (rc != 0) {
+				batch->failed = true;
+				return rc;
+			}
+		}
+	}
+	int result = 0;
+	for (uint64_t round = 0; round < rounds && result == 0; ++round) {
+		struct packet_list input = batch->original;
+		struct dataplane_ut_round_result output;
+		dataplane_ut_run(ut, worker, device_ids, &input, &output);
+		dispose_benchmark_result(
+			ut, &output, batch->saved, batch->count
+		);
+		for (size_t idx = 0; idx < batch->count; ++idx) {
+			int rc = saved_packet_restore(
+				&batch->saved[idx], batch->reset
+			);
+			if (result == 0) {
+				result = rc;
+			}
+		}
+	}
+	batch->failed = result != 0;
 	return result;
 }
 
@@ -1239,172 +1124,22 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 ) {
-	size_t count = (size_t)packet_list_count(input);
+	size_t count = packet_list_count(input);
 	if (rounds == 0 || count == 0) {
 		return 0;
 	}
-
-	struct saved_packet *saved = calloc(count, sizeof(struct saved_packet));
-	if (saved == NULL) {
+	struct dataplane_ut_batch *batch = dataplane_ut_batch_new(count, reset);
+	if (batch == NULL) {
 		return -ENOMEM;
 	}
-
-	int result = 0;
-	int captured = 0;
-	size_t snapshot_count = 0;
-
-	// Capture before draining input so allocation failures leave it intact.
-	struct packet *pkt = packet_list_first(input);
-	for (size_t idx = 0; idx < count; ++idx) {
-		saved[idx].pkt = pkt;
-		saved[idx].state = *pkt;
-		snapshot_count = idx + 1;
-		struct rte_mbuf *mbuf = packet_to_mbuf(pkt);
-		saved[idx].data_len = rte_pktmbuf_pkt_len(mbuf);
-		saved[idx].segment_count = mbuf->nb_segs;
-		saved[idx].first_data_off = mbuf->data_off;
-		saved[idx].first_data_len = mbuf->data_len;
-		if (reset & DATAPLANE_UT_RESET_PAYLOAD) {
-			saved[idx].data = malloc(saved[idx].data_len);
-			if (saved[idx].data == NULL) {
-				result = -ENOMEM;
-				goto cleanup;
-			}
-
-			uint32_t offset = 0;
-			for (struct rte_mbuf *segment = mbuf; segment != NULL;
-			     segment = segment->next) {
-				if (segment->data_len >
-				    saved[idx].data_len - offset) {
-					result = -EINVAL;
-					goto cleanup;
-				}
-				memcpy(saved[idx].data + offset,
-				       rte_pktmbuf_mtod(segment, void *),
-				       segment->data_len);
-				offset += segment->data_len;
-			}
-			if (offset != saved[idx].data_len) {
-				result = -EINVAL;
-				goto cleanup;
-			}
-		}
-		pkt = pkt->next;
+	int result = dataplane_ut_batch_add_list(batch, input);
+	if (result == 0) {
+		result = dataplane_ut_batch_run(
+			ut, batch, worker, device_ids, rounds
+		);
 	}
-	captured = 1;
-
-	// The saved packet set must remain allocated and each round must return
-	// every saved packet through output or drop. Newly emitted packets are
-	// reclaimed below.
-	for (uint64_t round = 0; round < rounds; ++round) {
-		result = saved_packets_rebuild(saved, count, input, reset);
-		if (result != 0) {
-			break;
-		}
-
-		struct dataplane_ut_round_result round_result;
-		dataplane_ut_run(ut, worker, device_ids, input, &round_result);
-		// Mark saved descriptors only while draining the completed
-		// round.
-		//
-		// Newly emitted packets still name their buffers and are freed.
-		// The snapshots restore every saved buffer pointer before the
-		// next handler call or return, including error returns.
-		for (size_t idx = 0; idx < count; ++idx) {
-			saved[idx].pkt->mbuf = NULL;
-		}
-		saved_packet_list_free_extra(&round_result.output);
-		saved_packet_list_free_extra(&round_result.drop);
-	}
-
-	// Leave input holding all packets so the caller can free them.
-cleanup:
-	if (captured) {
-		int restore_result =
-			saved_packets_rebuild(saved, count, input, reset);
-		if (result == 0) {
-			result = restore_result;
-		}
-	}
-	for (size_t idx = 0; idx < snapshot_count; ++idx) {
-		free(saved[idx].data);
-	}
-
-	free(saved);
+	dataplane_ut_batch_free(batch);
 	return result;
-}
-
-uint16_t
-dataplane_ut_headroom(const struct packet *packet) {
-	uint16_t headroom = rte_pktmbuf_headroom(packet_to_mbuf(packet));
-	// The packet descriptor's share of the headroom is never a header's.
-	if (headroom < sizeof(struct packet)) {
-		return 0;
-	}
-	return headroom - sizeof(struct packet);
-}
-
-int
-dataplane_ut_copy_frame(const struct packet *packet, void *dst, uint32_t len) {
-	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	if (len != rte_pktmbuf_pkt_len(mbuf)) {
-		return -EINVAL;
-	}
-	const void *data = rte_pktmbuf_read(mbuf, 0, len, dst);
-	if (data == NULL) {
-		return -EINVAL;
-	}
-	if (data != dst) {
-		memcpy(dst, data, len);
-	}
-	return 0;
-}
-
-uint32_t
-dataplane_ut_frame_len(const struct packet *packet) {
-	return rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
-}
-
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-) {
-	struct packet *packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		if (packet == NULL ||
-		    dataplane_ut_headroom(packet) < headroom[idx]) {
-			return -EINVAL;
-		}
-		packet = packet->next;
-	}
-
-	packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint16_t data_off = sizeof(struct packet) + headroom[idx];
-		memmove((char *)mbuf->buf_addr + data_off,
-			rte_pktmbuf_mtod(mbuf, char *),
-			mbuf->data_len);
-		mbuf->data_off = data_off;
-		packet = packet->next;
-	}
-	return 0;
-}
-
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet) {
-	return rte_pktmbuf_tailroom(packet_to_mbuf(packet));
-}
-
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet) {
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	// The mbuf starts the allocation, and the buffer ends where its
-	// length says.
-	size_t used =
-		(uintptr_t)mbuf->buf_addr + mbuf->buf_len - (uintptr_t)mbuf;
-
-	return (uint16_t)(malloc_usable_size(mbuf) - used);
 }
 
 void

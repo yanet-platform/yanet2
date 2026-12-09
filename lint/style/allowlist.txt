@@ -50,26 +50,11 @@ loopindex:common/go/metrics/map_test.go:TestMetricMapConcurrent:i:1  # legacy: r
 loopindex:common/go/metrics/map_test.go:TestMetricMapMetrics:i:1  # legacy: rename to idx
 loopindex:common/go/xcfg/load.go:validate:i:1  # legacy: rename to idx
 loopindex:controlplane/builtin/counters.go:makeHistogram:i:1  # legacy: rename to idx
-loopindex:controlplane/ffi/agent.go:Agent.UpdateModules:i:1  # legacy: rename to idx
 loopindex:controlplane/internal/xgrpc/interceptor.go:protoMarshaler.MarshalLogObject:i:1  # legacy: rename to idx
 loopindex:controlplane/internal/xgrpc/interceptor.go:protoMarshaler.MarshalLogObject:i:2  # legacy: rename to idx
 maplit:modules/acl/controlplane/metrics.go:ACLService.collectDataplaneMetrics:map[string]struct{}:1  # legacy: use T{} instead of make(map...)
-maplit:operators/bird-adapter/internal/mpls/routes.go:Rib.Apply:map[mplsRouteKey][]rib.Route:1  # legacy: use T{} instead of make(map...)
 maplit:operators/route/neigh/neigh.go:newOptions:map[string]string:1  # legacy: use T{} instead of make(map...)
 private:operators/route/internal/operator/operator.go:applyStaticSeed:routeSvc.getOrCreateRib:1  # legacy: encapsulate behind an exported method or field
-receiver:common/go/dataplane/packet.go:Packet.Data:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:Packet.Free:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:Packet.Next:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketFront.DropList:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketFront.Free:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketFront.InputList:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketFront.OutputList:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketFront.Payload:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketList.Add:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketList.Count:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketList.Data:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketList.First:1  # legacy: rename the receiver to m
-receiver:common/go/dataplane/packet.go:PacketList.Free:1  # legacy: rename the receiver to m
 receiver:common/go/metrics/metric.go:Labels.Clone:1  # legacy: rename the receiver to m
 receiver:common/go/metrics/metric.go:Labels.Equals:1  # legacy: rename the receiver to m
 receiver:common/go/metrics/metric.go:MetricID.Clone:1  # legacy: rename the receiver to m
@@ -99,13 +84,10 @@ testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_UnknownUser:Background:1  # legacy: migrate to t.Context()
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_WrongSignature:Background:1  # legacy: migrate to t.Context()
 testctx:controlplane/internal/xgrpc/interceptor_test.go:TestAccessLogInterceptor_ProtoLogValue:Background:1  # legacy: migrate to t.Context()
-testpkg:bindings/go/dataplane_ut/bench_test.go:dataplaneut:1  # legacy: migrate to the external test package
-testpkg:bindings/go/dataplane_ut/dataplane_ut_test.go:dataplaneut:1  # legacy: migrate to the external test package
 testpkg:common/commonpb/v1/ipaddr_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/commonpb/v1/iprange_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/commonpb/v1/metrics_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/go/bitset/bitset_test.go:bitset:1  # legacy: migrate to the external test package
-testpkg:common/go/dataplane/packet_test.go:dataplane:1  # legacy: migrate to the external test package
 testpkg:common/go/grpcmetrics/grpcmetrics_test.go:grpcmetrics:1  # legacy: migrate to the external test package
 testpkg:common/go/maptrie/map_trie_test.go:maptrie:1  # legacy: migrate to the external test package
 testpkg:common/go/operator/function_test.go:operator:1  # legacy: migrate to the external test package

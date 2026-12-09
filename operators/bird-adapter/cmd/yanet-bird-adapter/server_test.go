@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -91,12 +90,10 @@ route_operator_endpoint: "[::1]:8080"
 }
 
 // Test_BIRDConfig_Validate asserts that an empty name disables the startup
-// import regardless of the other fields, and that a filled-in name rejects
-// a half-filled or wrong-family config.
+// import regardless of the other fields, and that a filled-in name requires
+// a socket.
 func Test_BIRDConfig_Validate(t *testing.T) {
 	validSockets := []string{"/var/run/bird/yanet-master4.sock"}
-	validV4 := netip.MustParseAddr("127.0.0.1")
-	validV6 := netip.MustParseAddr("::1")
 
 	tests := []struct {
 		name    string
@@ -109,58 +106,24 @@ func Test_BIRDConfig_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "empty name disables import despite sockets and sources set",
+			name: "empty name disables import despite sockets set",
 			cfg: BIRDConfig{
-				Sockets:  validSockets,
-				SourceV4: validV4,
-				SourceV6: validV6,
+				Sockets: validSockets,
 			},
 			wantErr: false,
 		},
 		{
 			name: "missing sockets",
 			cfg: BIRDConfig{
-				Name:     "route0",
-				SourceV4: validV4,
-				SourceV6: validV6,
-			},
-			wantErr: true,
-		},
-		{
-			name: "missing source addresses",
-			cfg: BIRDConfig{
-				Name:    "route0",
-				Sockets: validSockets,
-			},
-			wantErr: true,
-		},
-		{
-			name: "ipv6 address in source_v4",
-			cfg: BIRDConfig{
-				Name:     "route0",
-				Sockets:  validSockets,
-				SourceV4: validV6,
-				SourceV6: validV6,
-			},
-			wantErr: true,
-		},
-		{
-			name: "ipv4-mapped address in source_v6",
-			cfg: BIRDConfig{
-				Name:     "route0",
-				Sockets:  validSockets,
-				SourceV4: validV4,
-				SourceV6: netip.MustParseAddr("::ffff:127.0.0.1"),
+				Name: "route0",
 			},
 			wantErr: true,
 		},
 		{
 			name: "fully valid",
 			cfg: BIRDConfig{
-				Name:     "route0",
-				Sockets:  validSockets,
-				SourceV4: validV4,
-				SourceV6: validV6,
+				Name:    "route0",
+				Sockets: validSockets,
 			},
 			wantErr: false,
 		},

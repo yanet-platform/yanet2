@@ -83,8 +83,8 @@ jobs:
       - name: Build protobuf packages without cgo
         run: CGO_ENABLED=0 go build $(git ls-files '*.proto' | xargs -n1 dirname | sort -u | sed 's|^|./|')
 
-      # CGO test packages compile production translation units whose headers
-      # reach DPDK, so typechecking needs a configured (not built) tree.
+      # The native layouts are generated from headers that reach DPDK, so
+      # they need a configured (not built) tree.
       - name: Configure build tree
         run: meson setup build -Dbuildtype=debug -Doptimization=0
 

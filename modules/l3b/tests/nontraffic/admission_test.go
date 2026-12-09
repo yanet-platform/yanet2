@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -22,25 +23,26 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/yncp"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	dscp "github.com/yanet-platform/yanet2/modules/dscp/controlplane"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	l3btestutils "github.com/yanet-platform/yanet2/modules/l3b/internal/testutils"
 )
 
 // newL3BDirectorConfig creates a ready fixture with one configured module.
 func newL3BDirectorConfig(t *testing.T) *yncp.Config {
 	t.Helper()
 	config := yncp.DefaultConfig()
-	config.MemoryPath = l3btestutils.NewStorage(t)
+	config.MemoryPath = nativetest.NewAgentStorage(t, true).Path
 	config.Gateway.InstanceID = xcfg.NewRequired(uint32(0))
 	config.Gateway.Server.Endpoint = "127.0.0.1:0"
 	config.Gateway.Server.HTTPEndpoint = ""
 	module := l3b.DefaultConfig()
 	module.InstanceID = xcfg.NewRequired(uint32(0))
 	module.MemoryPath = xcfg.MustNonEmptyString(config.MemoryPath)
+	module.MemoryRequirements = xcfg.MustNonZero(datasize.MB)
 	config.Modules.L3B = xcfg.NewOptional(*module)
 	return config
 }

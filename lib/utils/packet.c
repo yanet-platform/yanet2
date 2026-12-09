@@ -9,6 +9,7 @@
 #include <rte_udp.h>
 
 #include <assert.h>
+#include <errno.h>
 #include <stdalign.h>
 #include <stdlib.h>
 
@@ -261,19 +262,14 @@ alloc_mbuf(uint16_t headroom, uint16_t pkt_len, uint16_t tailroom) {
 	return mbuf;
 }
 
-void
-init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
-	// Callers hand in a plain malloc'd buffer, so every field this
-	// function does not set below is allocator residue. Some of them are
-	// read further down the pipeline -- an uninitialized ol_flags, for
-	// one, reads as a hardware checksum verdict.
+static void
+init_mbuf_header(struct rte_mbuf *m, uint16_t size, uint16_t buf_len) {
+	// Fresh and reused descriptor storage may both contain stale flags
+	// that the pipeline would interpret as a hardware checksum verdict.
 	memset(m, 0, sizeof(*m));
 	m->priv_size = 0;
 	m->buf_len = buf_len;
-	uint32_t mbuf_size = sizeof(struct rte_mbuf) + m->priv_size;
-
-	/* start of buffer is after mbuf structure and priv data */
-	m->buf_addr = (char *)m + mbuf_size;
+	m->buf_addr = m + 1;
 
 	/* keep some headroom between start of buffer and data */
 	m->data_off = RTE_MIN(RTE_PKTMBUF_HEADROOM, m->buf_len);
@@ -286,9 +282,14 @@ init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
 	m->next = NULL;
 
 	// Initialize mbuf data
-	m->data_len = data->size;
+	m->data_len = size;
 	// TODO: multisegment packets
-	m->pkt_len = (uint32_t)data->size;
+	m->pkt_len = size;
+}
+
+void
+init_mbuf(struct rte_mbuf *m, struct packet_info *data, uint16_t buf_len) {
+	init_mbuf_header(m, data->size, buf_len);
 	memcpy(rte_pktmbuf_mtod(m, uint8_t *), data->data, data->size);
 }
 
@@ -345,14 +346,17 @@ packet_info(const struct packet *p) {
 	return (struct packet_info){data, size};
 }
 
+static size_t
+packet_room_size(uint16_t size) {
+	return RTE_ALIGN_CEIL(
+		(size_t)RTE_PKTMBUF_HEADROOM + size, alignof(struct rte_mbuf)
+	);
+}
+
 int
 fill_packet_from_data(struct packet *packet, struct packet_info *data) {
 	packet->mbuf = NULL;
-	size_t buf_len = RTE_PKTMBUF_HEADROOM + data->size;
-	if (buf_len % alignof(struct rte_mbuf) != 0) {
-		size_t a = alignof(struct rte_mbuf);
-		buf_len += a - buf_len % a;
-	}
+	size_t buf_len = packet_room_size(data->size);
 	if (buf_len > UINT16_MAX) {
 		return -1;
 	}
@@ -375,35 +379,17 @@ fill_packet_from_data(struct packet *packet, struct packet_info *data) {
 //
 // buf_len is the total buffer length (sizeof rte_mbuf is NOT included).
 // data_off is the data offset within the buffer (headroom for seg 0, 0 for the
-// rest). With buffer_at_end, the allocation holds the mbuf and the buffer
-// alone, and ends where the buffer does: a write past it is outside the
-// allocation, seen by AddressSanitizer. Returns the allocated mbuf, or NULL
-// on failure.
+// rest). Returns the allocated mbuf, or NULL on failure.
 static struct rte_mbuf *
-alloc_seg(
-	const uint8_t *src,
-	uint16_t len,
-	size_t buf_len,
-	uint16_t data_off,
-	bool buffer_at_end
-) {
+alloc_seg(const uint8_t *src, uint16_t len, size_t buf_len, uint16_t data_off) {
 	size_t align = alignof(struct rte_mbuf);
 	size_t alloc_size = sizeof(struct rte_mbuf) + buf_len;
-	void *allocation;
-	if (buffer_at_end) {
-		// The allocation takes the size as it is, so that no alignment
-		// padding lies behind the buffer.
-		if (posix_memalign(&allocation, align, alloc_size) != 0) {
-			return NULL;
-		}
-	} else {
-		if (alloc_size % align != 0) {
-			alloc_size += align - alloc_size % align;
-		}
-		allocation = aligned_alloc(align, alloc_size);
-		if (allocation == NULL) {
-			return NULL;
-		}
+	if (alloc_size % align != 0) {
+		alloc_size += align - alloc_size % align;
+	}
+	void *allocation = aligned_alloc(align, alloc_size);
+	if (allocation == NULL) {
+		return NULL;
 	}
 	struct rte_mbuf *m = allocation;
 	memset(m, 0, sizeof(struct rte_mbuf));
@@ -422,23 +408,16 @@ alloc_seg(
 	return m;
 }
 
-// Fill a chained packet from one contiguous buffer split into seg_count
-// segments, the first leaving head_tailroom bytes behind it.
-//
-// With first_buffer_at_end, the allocation of the first segment ends where
-// its buffer does: a write past it is outside the allocation, seen by
-// AddressSanitizer. The segments after it keep the alignment padding of
-// their allocations behind their buffers.
-static int
-fill_packet_segments(
+int
+fill_packet_from_segments(
 	struct packet *packet,
 	struct packet_info *data,
 	const uint16_t *seg_sizes,
-	size_t seg_count,
-	uint16_t head_tailroom,
-	bool first_buffer_at_end
+	size_t seg_count
 ) {
+	packet->mbuf = NULL;
 	if (seg_count == 0) {
+		errno = EINVAL;
 		return -1;
 	}
 
@@ -448,6 +427,7 @@ fill_packet_segments(
 		total += seg_sizes[i];
 	}
 	if (total != data->size) {
+		errno = EINVAL;
 		return -1;
 	}
 
@@ -461,32 +441,24 @@ fill_packet_segments(
 		size_t buf_len;
 		uint16_t data_off;
 
-		bool buffer_at_end = false;
 		if (i == 0) {
-			buf_len =
-				RTE_PKTMBUF_HEADROOM + seg_len + head_tailroom;
+			buf_len = RTE_PKTMBUF_HEADROOM + seg_len;
 			// The buffer length is a sixteen-bit field of the mbuf.
 
-			// The first segment is refused when its headroom, bytes
-			// and tailroom do not fit it: nothing is allocated yet.
+			// The first segment is refused when its headroom and
+			// bytes do not fit it: nothing is allocated yet.
 			if (buf_len > UINT16_MAX) {
+				errno = EINVAL;
 				return -1;
 			}
-			data_off =
-				RTE_MIN(RTE_PKTMBUF_HEADROOM,
-					(uint16_t)buf_len);
-			buffer_at_end = first_buffer_at_end;
+			data_off = RTE_PKTMBUF_HEADROOM;
 		} else {
 			buf_len = seg_len;
 			data_off = 0;
 		}
 
 		struct rte_mbuf *seg = alloc_seg(
-			data->data + offset,
-			seg_len,
-			buf_len,
-			data_off,
-			buffer_at_end
+			data->data + offset, seg_len, buf_len, data_off
 		);
 		if (seg == NULL) {
 			// Free everything allocated so far.
@@ -496,6 +468,7 @@ fill_packet_segments(
 				free(s);
 				s = next;
 			}
+			errno = ENOMEM;
 			return -1;
 		}
 
@@ -514,31 +487,6 @@ fill_packet_segments(
 	head->pkt_len = data->size;
 
 	return init_packet_with_mbuf(packet, head, data);
-}
-
-int
-fill_packet_from_segments(
-	struct packet *packet,
-	struct packet_info *data,
-	const uint16_t *seg_sizes,
-	size_t seg_count
-) {
-	return fill_packet_segments(
-		packet, data, seg_sizes, seg_count, 0, false
-	);
-}
-
-int
-fill_packet_from_segments_with_tailroom(
-	struct packet *packet,
-	struct packet_info *data,
-	const uint16_t *seg_sizes,
-	size_t seg_count,
-	uint16_t head_tailroom
-) {
-	return fill_packet_segments(
-		packet, data, seg_sizes, seg_count, head_tailroom, true
-	);
 }
 
 int

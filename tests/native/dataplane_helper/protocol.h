@@ -1,0 +1,139 @@
+#pragma once
+
+// The protocol between the native control plane's tests and the dataplane
+// test helper: the one definition of its records.
+//
+// The client and the helper share one storage file and talk through a
+// channel at its end: the client writes a request and bumps the request
+// sequence, the helper answers with a report and bumps the reply sequence,
+// each waking the other on a futex. Every address a request or a report
+// carries is the helper's, so the helper hands it to the harness as it is
+// and the client translates it with the base the helper published.
+//
+// The Go client reads these records through views shmgen generates from
+// this header, so both ends agree on every byte. The protocol's version is
+// a hash of that generated views file, every size, offset and value in it,
+// which the build writes for both ends: it changes only when the generated
+// layout does.
+
+#include <stdint.h>
+
+// The descriptor of the storage the helper inherits from the client.
+//
+// The storage holds the dataplane zone, the control-plane zone, the packet
+// zone, a block allocator followed by its arena, from which the client
+// builds packets and the harness's pool takes its mbufs, then the scratch
+// arena the client stages each request's arrays in, and the channel at the
+// storage's end.
+enum dataplane_helper_fd {
+	dataplane_helper_storage_FD = 3,
+};
+
+// The bit of the reply sequence the client sets when the helper exits.
+enum dataplane_helper_bits {
+	dataplane_helper_closed = 1u << 31,
+};
+
+// The requests the helper answers and the words of the request each one
+// reads.
+enum dataplane_helper_request_op {
+	// Free the harness and end the helper.
+	dataplane_helper_op_quit,
+	// Create the harness of the configuration at the address.
+	dataplane_helper_op_start,
+	// Hand the generation at the address to the workers.
+	dataplane_helper_op_deliver,
+	// Run the published generation's assignment pass again.
+	dataplane_helper_op_reassign,
+	// Set the time of the next rounds to the value, in nanoseconds.
+	dataplane_helper_op_time,
+	// Probe the prepare pass of the module type named at the address: a
+	// buffer as long as the value, recorded when the flags are nonzero.
+	dataplane_helper_op_probe_prepare,
+	// Copy at most the count of recorded prepare calls to the address.
+	dataplane_helper_op_prepare_calls,
+	// Limit the pool's additional mbufs to the value, minus one for none.
+	dataplane_helper_op_allocation_budget,
+	// Nothing: the report carries the pool's outstanding mbufs.
+	dataplane_helper_op_pool_count,
+	// Parse every packet of the list from the first packet on, one verdict
+	// byte each at the address.
+	dataplane_helper_op_parse,
+	// Run a round of the worker on the count of packets received on the
+	// devices at the address, and hold its result.
+	//
+	// The packets are the frames of the table at the frames address, each
+	// built in an mbuf of the pool, or else the list from the first to the
+	// last packet, parsed here unless the flags are nonzero. A frame or a
+	// packet that cannot enter the round refuses it, its packets freed.
+	dataplane_helper_op_round,
+	// Open a round of the worker without polling its entries.
+	dataplane_helper_op_begin_round,
+	// Run the device's entry on the worker, the output one when the value
+	// is nonzero, on the list from the first to the last packet, parsed
+	// here, the packets marked with the flags, and hold its result.
+	dataplane_helper_op_stage,
+	// Free the held result.
+	dataplane_helper_op_release,
+	// Free the packets of the list from the first to the last packet.
+	dataplane_helper_op_free,
+	// Lend the count of packets of the list from the first to the last
+	// packet, received on the devices at the address, to a benchmark batch
+	// put back as the flags say after each round.
+	dataplane_helper_op_bench_prepare,
+	// Run as many rounds of the batch on worker zero as the value says,
+	// timed.
+	dataplane_helper_op_bench_run,
+	// Free the batch: the harness holds none of its packets afterwards.
+	dataplane_helper_op_bench_release,
+};
+
+// A request: its operation, then the arguments the operation reads.
+struct dataplane_helper_request {
+	uint64_t op;
+	uint64_t worker;
+	uint64_t device;
+	uint64_t flags;
+	uint64_t value;
+	uint64_t address;
+	uint64_t count;
+	uint64_t first;
+	uint64_t last;
+	uint64_t frames;
+};
+
+// A frame of a round's frame table: the address and length of its bytes.
+struct dataplane_helper_frame {
+	uint64_t data;
+	uint64_t length;
+};
+
+// The helper's answer to a request.
+struct dataplane_helper_report {
+	// Zero, or the negative errno the request failed with.
+	int64_t status;
+	// The parse verdicts accepted, prepare calls copied or nanoseconds
+	// the benchmark rounds took.
+	uint64_t value;
+	// The pool's mbufs outstanding after the request.
+	uint64_t outstanding;
+	// The first packets of the held result's output and drop lists.
+	uint64_t output;
+	uint64_t drop;
+};
+
+// The channel at the end of the storage, 64-byte aligned.
+//
+// The helper publishes its version, the address it maps the storage at and
+// whether its dataplane is built for timing, then sets the reply sequence
+// to 1. The client then publishes each request with the next sequence from
+// 2 on, and the helper answers it with the same sequence.
+struct dataplane_helper_channel {
+	uint64_t version;
+	uint64_t base;
+	uint64_t optimized;
+	_Alignas(64) uint32_t request_sequence;
+	_Alignas(64) uint32_t reply_sequence;
+	struct dataplane_helper_request request;
+	struct dataplane_helper_report report;
+};

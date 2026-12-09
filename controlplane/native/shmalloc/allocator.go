@@ -25,12 +25,6 @@
 // The allocator's 32-bit spinlock guards its free lists and also the tree
 // of memory contexts sharing it, which is spliced under it as C does.
 // Context counters are updated with atomic adds, as C updates them.
-//
-// Under -asan, free blocks, the bytes of a block past its request and
-// link words are poisoned and unpoisoned where C does it, through the
-// sanitizer's interface, the one use of cgo here. Poisoning lives in each
-// process's shadow memory, not in shared memory, so blocks are laid out
-// the same in every build.
 package shmalloc
 
 import (
@@ -51,9 +45,6 @@ var ErrNoMemory = errors.New("shared memory exhausted")
 // PoolCount is the number of block sizes (MEMORY_BLOCK_ALLOCATOR_EXP),
 // taken from the allocator's layout.
 const PoolCount = len(layout.BlockAllocator{}.Pools)
-
-// linkSize is the size of the link word a free block starts with.
-const linkSize = shm.PtrSize
 
 // MinBits is the binary logarithm of the smallest block size
 // (MEMORY_BLOCK_ALLOCATOR_MIN_BITS).
@@ -106,9 +97,7 @@ func link(block unsafe.Pointer) *shm.Ptr[byte] {
 func take(allocator *layout.BlockAllocator, pool int) unsafe.Pointer {
 	entry := &allocator.Pools[pool]
 	block := unsafe.Pointer(entry.FreeList.Get())
-	unpoison(block, linkSize)
 	entry.FreeList.Set(link(block).Get())
-	poison(block, linkSize)
 	entry.Allocate++
 	entry.Free--
 	if entry.Free == 0 {
@@ -120,18 +109,14 @@ func take(allocator *layout.BlockAllocator, pool int) unsafe.Pointer {
 // borrow splits a block of the next larger pool into two of this pool.
 func borrow(allocator *layout.BlockAllocator, pool int) {
 	data := take(allocator, pool+1)
-	unpoison(data, linkSize)
 	entry := &allocator.Pools[pool]
 	next := unsafe.Add(data, poolSize(pool))
-	unpoison(next, linkSize)
 	link(next).Set(entry.FreeList.Get())
 	link(data).Set((*byte)(next))
 	entry.FreeList.Set((*byte)(data))
 	allocator.Pools[pool+1].Borrow++
 	entry.Free += 2
 	allocator.NotEmptyMask |= 1 << pool
-	poison(next, linkSize)
-	poison(data, linkSize)
 }
 
 // Lock takes an allocator's lock for a series of AllocLocked, FreeLocked,
@@ -175,22 +160,17 @@ func AllocLocked(allocator *layout.BlockAllocator, size uintptr) unsafe.Pointer 
 		parent--
 		borrow(allocator, parent)
 	}
-	memory := take(allocator, pool)
-	unpoison(memory, size)
-	return memory
+	return take(allocator, pool)
 }
 
-// put adds a block to the head of its pool's free list and poisons it
-// whole.
+// put adds a block to the head of its pool's free list.
 func put(allocator *layout.BlockAllocator, block unsafe.Pointer, size uintptr) {
 	pool := poolIndex(size)
 	entry := &allocator.Pools[pool]
-	unpoison(block, linkSize)
 	link(block).Set(entry.FreeList.Get())
 	entry.FreeList.Set((*byte)(block))
 	entry.Free++
 	allocator.NotEmptyMask |= 1 << pool
-	poison(block, poolSize(pool))
 }
 
 // Free returns a block Alloc gave; size must be the size it was asked

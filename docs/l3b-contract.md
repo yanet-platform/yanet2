@@ -137,6 +137,13 @@ Each field carries its omitted/present/zero/empty/default/range semantics.
 Section 16 adds the per-field binary protobuf, ProtoJSON and CLI YAML
 representation and the protobuf/C consequences.
 
+L3B v1 also takes session timeouts in milliseconds. Unlike F13–F18, v1 takes
+`tcp`, `tcp_syn`, `tcp_syn_ack`, `tcp_fin`, `udp`, and `other` as `uint32` fields.
+Each omitted or zero field independently uses 60000 ms. There is no inheritance,
+and the v1 API still reports session deadlines in nanoseconds. See the
+[v1 configuration guide](../modules/l3b/cli/README.md#configuration-documents)
+for migration from seconds.
+
 | ID | Field | Selected semantics |
 | --- | --- | --- |
 | F01 | Names and references | Exact case-sensitive `[A-Za-z0-9_.-]{1,255}`, 1..255 ASCII bytes; required, empty rejects; no omission, control byte, normalization, trimming or first-character restriction; no automatic aliases. ASCII FQDN spelling including a trailing dot is a string identifier, without DNS lookup or label validation. `svc.example`, `SVC.example` and `svc.example.` are distinct names. |

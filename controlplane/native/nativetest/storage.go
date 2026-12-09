@@ -43,7 +43,6 @@ func NewAgentStorage(t testing.TB, ready ...bool) *AgentStorage {
 	memory, err := unix.Mmap(int(file.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		Unpoison(memory)
 		require.NoError(t, unix.Munmap(memory))
 		mappings, err := os.ReadFile("/proc/self/maps")
 		require.NoError(t, err)

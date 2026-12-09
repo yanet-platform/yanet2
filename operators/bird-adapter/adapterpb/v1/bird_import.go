@@ -12,10 +12,10 @@ import (
 // of the BIRD export stream is 32 bits wide.
 const maxParserBufSize uint64 = math.MaxUint32
 
-// Validate checks that the import configuration and both MPLS source addresses
-// are present.
+// Validate checks that the import configuration is present and valid and
+// that the name is a valid module name.
 //
-// The name must also be a valid module name and the configuration valid.
+// The deprecated MPLS source addresses are ignored.
 func (m *SetupConfigRequest) Validate() error {
 	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
 		return err
@@ -26,13 +26,6 @@ func (m *SetupConfigRequest) Validate() error {
 	if err := m.GetConfig().Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	if m.GetSourceV4() == nil {
-		return errors.New("source_v4 is required")
-	}
-	if m.GetSourceV6() == nil {
-		return errors.New("source_v6 is required")
-	}
-
 	return nil
 }
 

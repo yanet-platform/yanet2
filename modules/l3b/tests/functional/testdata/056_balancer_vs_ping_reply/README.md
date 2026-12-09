@@ -99,7 +99,7 @@ outside these assertions.
 
 ## Verification
 
-From the repository root in a prepared Linux Go/CGO environment with a built
+From the repository root in a prepared Linux Go environment with a built
 dataplane:
 
 ```sh
