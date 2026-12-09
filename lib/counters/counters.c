@@ -431,6 +431,172 @@ counter_storage_init(
 	SET_OFFSET_OF(&storage->registry, registry);
 }
 
+// The byte offset a pool's values start at inside its first page.
+//
+// Every page is page-aligned, so pools that all started at offset zero
+// would keep the first counters of every storage on one L1D set, and
+// those are the counters a round writes. The offset follows the page's
+// own number, so the pages a worker spawns one after another start on
+// different lines, and a storage that continues another generation's
+// pages meets the same first page and places a carried counter where it
+// was. The number repeats every 64 pages, so every process that builds
+// over the same pages has to map them at the same offset within 256 KiB;
+// a zone on huge pages is mapped at a multiple of 2 MiB. The offset is a
+// multiple of the pool's counter size, never smaller than a cache line:
+// pages are separate blocks, so a counter that began in the last bytes
+// of one would run into whatever follows it.
+static uint64_t
+counter_storage_line_offset(
+	const struct counter_storage_page *first_page, uint64_t pool_idx
+) {
+	uint64_t size = 8 << pool_idx;
+	uint64_t unit = size > COUNTER_STORAGE_LINE_SIZE
+				? size
+				: COUNTER_STORAGE_LINE_SIZE;
+	uint64_t number = (uintptr_t)first_page / COUNTER_STORAGE_PAGE_SIZE;
+	return number % (COUNTER_STORAGE_PAGE_SIZE / unit) * unit;
+}
+
+// Appends a fresh page to a pool's table, at the given block index.
+static int
+counter_storage_block_new(
+	struct memory_context *memory_context,
+	struct counter_storage_block **blocks,
+	uint64_t idx
+) {
+	struct counter_storage_block *block =
+		(struct counter_storage_block *)memory_balloc(
+			memory_context, sizeof(struct counter_storage_block)
+		);
+	if (block == NULL) {
+		return -1;
+	}
+	memset(block, 0, sizeof(*block));
+	block->refcnt = 1;
+	SET_OFFSET_OF(blocks + idx, block);
+
+	struct counter_storage_page *pages =
+		counter_storage_new_page(memory_context);
+	if (pages == NULL) {
+		return -1;
+	}
+	SET_OFFSET_OF(&block->pages, pages);
+
+	return 0;
+}
+
+// Gives a fresh pool the pages of the old one, shared, then new pages
+// for the counters beyond them and for the line its values start at.
+//
+// The pool holds each page as it takes it, so freeing the storage frees
+// a pool filled part-way. The line offset is returned for the caller to
+// place the counters by; a pool without pages starts at zero.
+static int
+counter_storage_pool_fill(
+	struct memory_context *memory_context,
+	const struct counter_storage_pool *old_pool,
+	struct counter_storage_pool *pool,
+	const struct counter_registry *counter_registry,
+	uint64_t pool_idx,
+	uint64_t *line_offset
+) {
+	uint64_t registry_size =
+		counter_registry->counts[pool_idx] * (8 << pool_idx);
+	uint64_t block_count = (registry_size + COUNTER_STORAGE_PAGE_SIZE - 1) /
+			       COUNTER_STORAGE_PAGE_SIZE;
+
+	uint64_t shared_count = 0;
+	if (old_pool != NULL) {
+		shared_count = old_pool->block_count;
+		if (shared_count > block_count) {
+			block_count = shared_count;
+		}
+	}
+
+	struct counter_storage_block **blocks = memory_balloc(
+		memory_context,
+		block_count * sizeof(struct counter_storage_block *)
+	);
+	if (blocks == NULL && block_count > 0) {
+		return -1;
+	}
+
+	if (block_count > 0) {
+		memset(blocks,
+		       0,
+		       block_count * sizeof(struct counter_storage_block *));
+	}
+
+	SET_OFFSET_OF(&pool->blocks, blocks);
+	pool->block_count = block_count;
+
+	for (uint64_t idx = 0; idx < shared_count; ++idx) {
+		struct counter_storage_block *block =
+			ADDR_OF(ADDR_OF(&old_pool->blocks) + idx);
+		__atomic_fetch_add(&block->refcnt, 1, __ATOMIC_RELAXED);
+		SET_OFFSET_OF(blocks + idx, block);
+	}
+
+	for (uint64_t idx = shared_count; idx < block_count; ++idx) {
+		if (counter_storage_block_new(memory_context, blocks, idx)) {
+			return -1;
+		}
+	}
+
+	*line_offset = 0;
+	if (block_count == 0) {
+		return 0;
+	}
+
+	const struct counter_storage_page *first_page =
+		ADDR_OF(&ADDR_OF(blocks)->pages);
+	*line_offset = counter_storage_line_offset(first_page, pool_idx);
+
+	// The line pushes the last counter of the pool past the end the
+	// unshifted values needed.
+	uint64_t spanned =
+		(*line_offset + registry_size + COUNTER_STORAGE_PAGE_SIZE - 1) /
+		COUNTER_STORAGE_PAGE_SIZE;
+	if (spanned <= block_count) {
+		return 0;
+	}
+
+	struct counter_storage_block **grown = memory_balloc(
+		memory_context, spanned * sizeof(struct counter_storage_block *)
+	);
+	if (grown == NULL) {
+		return -1;
+	}
+
+	// A slot holds its offset from its own address, so a page the table
+	// carries moves over by name while both tables exist: the new slot
+	// is written from its own address and keeps naming the page.
+	for (uint64_t idx = 0; idx < block_count; ++idx) {
+		SET_OFFSET_OF(grown + idx, ADDR_OF(blocks + idx));
+	}
+	memset(grown + block_count,
+	       0,
+	       (spanned - block_count) * sizeof(struct counter_storage_block *)
+	);
+
+	memory_bfree(
+		memory_context,
+		blocks,
+		block_count * sizeof(struct counter_storage_block *)
+	);
+	blocks = grown;
+	SET_OFFSET_OF(&pool->blocks, blocks);
+	pool->block_count = spanned;
+
+	for (uint64_t idx = block_count; idx < spanned; ++idx) {
+		if (counter_storage_block_new(memory_context, blocks, idx)) {
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 struct counter_storage *
 counter_storage_spawn(
 	struct memory_context *memory_context,
@@ -471,82 +637,22 @@ counter_storage_spawn(
 	// the old storage's pages stay with the generations holding it.
 	uint64_t pool_count =
 		counter_registry->count > 0 ? COUNTER_POOL_SIZE : 0;
+	uint64_t line_offsets[COUNTER_POOL_SIZE] = {0};
 	for (uint64_t pool_idx = 0; pool_idx < pool_count; ++pool_idx) {
-
-		uint64_t registry_size =
-			counter_registry->counts[pool_idx] * (8 << pool_idx);
-		uint64_t block_count =
-			(registry_size + COUNTER_STORAGE_PAGE_SIZE - 1) /
-			COUNTER_STORAGE_PAGE_SIZE;
-
+		const struct counter_storage_pool *old_pool = NULL;
 		if (old_counter_storage != NULL) {
-			struct counter_storage_pool *old_pool =
-				old_counter_storage->pools + pool_idx;
-
-			if (old_pool->block_count > block_count) {
-				block_count = old_pool->block_count;
-			}
+			old_pool = old_counter_storage->pools + pool_idx;
 		}
 
-		struct counter_storage_pool *new_pool =
-			new_counter_storage->pools + pool_idx;
-		struct counter_storage_block **new_blocks = memory_balloc(
-			memory_context,
-			block_count * sizeof(struct counter_storage_block *)
-		);
-		if (new_blocks == NULL && block_count > 0) {
+		if (counter_storage_pool_fill(
+			    memory_context,
+			    old_pool,
+			    new_counter_storage->pools + pool_idx,
+			    counter_registry,
+			    pool_idx,
+			    line_offsets + pool_idx
+		    )) {
 			goto error;
-		}
-
-		if (block_count) {
-			memset(new_blocks,
-			       0,
-			       block_count *
-				       sizeof(struct counter_storage_block *));
-		}
-
-		SET_OFFSET_OF(&new_pool->blocks, new_blocks);
-		new_pool->block_count = block_count;
-
-		uint64_t idx = 0;
-		if (old_counter_storage != NULL) {
-			struct counter_storage_pool *old_pool =
-				old_counter_storage->pools + pool_idx;
-
-			while (idx < old_pool->block_count) {
-				struct counter_storage_block *block =
-					ADDR_OF(ADDR_OF(&old_pool->blocks) + idx
-					);
-				__atomic_fetch_add(
-					&block->refcnt, 1, __ATOMIC_RELAXED
-				);
-				SET_OFFSET_OF(new_blocks + idx, block);
-
-				++idx;
-			}
-		}
-
-		while (idx < block_count) {
-			struct counter_storage_block *block =
-				(struct counter_storage_block *)memory_balloc(
-					memory_context,
-					sizeof(struct counter_storage_block)
-				);
-			if (block == NULL) {
-				goto error;
-			}
-			memset(block, 0, sizeof(*block));
-			block->refcnt = 1;
-			SET_OFFSET_OF(new_blocks + idx, block);
-
-			struct counter_storage_page *pages =
-				counter_storage_new_page(memory_context);
-			if (pages == NULL) {
-				goto error;
-			}
-			SET_OFFSET_OF(&block->pages, pages);
-
-			++idx;
 		}
 	}
 
@@ -569,24 +675,28 @@ counter_storage_spawn(
 		struct counter_storage_pool *pool =
 			new_counter_storage->pools + pool_idx;
 
-		uint64_t block_idx = name->offset / COUNTER_STORAGE_PAGE_SIZE;
-		uint64_t offset = name->offset % COUNTER_STORAGE_PAGE_SIZE;
+		// Behind the line its pool starts at, so a counter keeps its
+		// address when another generation continues the pages.
+		uint64_t offset = line_offsets[pool_idx] + name->offset;
+		uint64_t block_idx = offset / COUNTER_STORAGE_PAGE_SIZE;
+		uint64_t page_offset = offset % COUNTER_STORAGE_PAGE_SIZE;
 
 		struct counter_storage_block *block =
 			ADDR_OF(ADDR_OF(&pool->blocks) + block_idx);
 
-		uint8_t *base = (uint8_t *)ADDR_OF(&block->pages);
+		uint8_t *values =
+			(uint8_t *)ADDR_OF(&block->pages) + page_offset;
 
 		if (name->flags & COUNTER_FLAG_CLEAR_SLOT) {
 			// The slot last served a name that left the registry a
 			// replacement ago, so no worker of a published
 			// generation writes it; the new name starts from zero.
-			memset(base + offset, 0, name->size * sizeof(uint64_t));
+			memset(values, 0, name->size * sizeof(uint64_t));
 		}
 
 		SET_OFFSET_OF(
 			counter_value_handles + idx,
-			(struct counter_value_handle *)(base + offset)
+			(struct counter_value_handle *)values
 		);
 	}
 

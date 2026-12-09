@@ -19,6 +19,13 @@ import (
 const (
 	// counterPageSize is the size of one page of counter values.
 	counterPageSize = uint64(unsafe.Sizeof(layout.CounterStoragePage{}))
+	// counterStaggerUnit is the unit a pool of counter values is
+	// staggered by inside its pages (COUNTER_STORAGE_LINE_SIZE).
+	//
+	// A property of what is stored rather than of the machine: C builds
+	// storages on either cache line size and must place a counter
+	// identically.
+	counterStaggerUnit = uint64(64)
 	// maxTagCount is the number of tags a counter storage carries
 	// (MAX_TAG_COUNT).
 	maxTagCount = len(layout.CpCounterStorage{}.Tags)
@@ -51,12 +58,15 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 	// A registry of no counters gives the storage no value handles, so no
 	// worker reaches a page through it: the storage takes no pages, and the
 	// old storage's pages stay with the generations holding it.
+	var lines [counterPoolSize]uint64
 	if counters.Count > 0 {
 		for pool := range storage.Pools {
-			if err := m.fillPool(storage, old, counters, pool); err != nil {
+			line, err := m.fillPool(storage, old, counters, pool)
+			if err != nil {
 				teardown.FreeCounterStorage(storage)
 				return nil, err
 			}
+			lines[pool] = line
 		}
 	}
 
@@ -67,9 +77,13 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 	}
 	for idx := range counters.Count {
 		counter := counters.Counter(idx)
-		pool := &storage.Pools[logUp(counter.Size)]
-		page := registry.Slice(pool.Blocks.Get(), pool.BlockCount)[counter.Offset/counterPageSize].Get().Pages.Get()
-		values := page.Values[counter.Offset%counterPageSize/8:][:counter.Size]
+		pool := logUp(counter.Size)
+		blocks := registry.Slice(storage.Pools[pool].Blocks.Get(), storage.Pools[pool].BlockCount)
+		// Behind the line its pool starts at, so a counter keeps its
+		// address when another generation continues the pages.
+		at := lines[pool] + counter.Offset
+		page := blocks[at/counterPageSize].Get().Pages.Get()
+		values := page.Values[at%counterPageSize/8:][:counter.Size]
 		if counter.Flags&counterFlagClearSlot != 0 {
 			// No published worker writes a released slot any more: the
 			// new name starts from zero.
@@ -84,13 +98,16 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 }
 
 // fillPool gives a fresh storage the value pages of one pool: those of
-// the previous storage, shared, then new ones for counters beyond them.
+// the previous storage, shared, then new ones for counters beyond them
+// and for the line its values start at.
 //
 // The pool holds each page as it takes it, so freeing the storage frees
-// a pool filled part-way.
-func (m *build) fillPool(storage, old *layout.CounterStorage, counters *layout.CounterRegistry, pool int) error {
+// a pool filled part-way. The line is returned for the caller to place
+// the counters by; a pool without pages starts at zero.
+func (m *build) fillPool(storage, old *layout.CounterStorage, counters *layout.CounterRegistry, pool int) (uint64, error) {
 	context := &m.cp.CounterStorageMemoryContext
-	count := (counters.Counts[pool]*(8<<pool) + counterPageSize - 1) / counterPageSize
+	size := counters.Counts[pool] * (8 << pool)
+	count := (size + counterPageSize - 1) / counterPageSize
 	var shared []shm.Ptr[layout.CounterStorageBlock]
 	if old != nil {
 		shared = registry.Slice(old.Pools[pool].Blocks.Get(), old.Pools[pool].BlockCount)
@@ -98,7 +115,7 @@ func (m *build) fillPool(storage, old *layout.CounterStorage, counters *layout.C
 	}
 	blocks, ok := allocArray[shm.Ptr[layout.CounterStorageBlock]](context, count, zeroed)
 	if !ok {
-		return fmt.Errorf("allocate page table of pool %d: %w", pool, errZoneMemory)
+		return 0, fmt.Errorf("allocate page table of pool %d: %w", pool, errZoneMemory)
 	}
 	if count > 0 {
 		storage.Pools[pool].Blocks.Set(&blocks[0])
@@ -110,19 +127,77 @@ func (m *build) fillPool(storage, old *layout.CounterStorage, counters *layout.C
 		blocks[idx].Set(reused)
 	}
 	for idx := len(shared); idx < len(blocks); idx++ {
-		block := newNode[layout.CounterStorageBlock](context, 0)
-		if block == nil {
-			return fmt.Errorf("allocate page block of pool %d: %w", pool, errZoneMemory)
+		if err := newPage(context, blocks, idx, pool); err != nil {
+			return 0, err
 		}
-		block.Refcnt = 1
-		blocks[idx].Set(block)
-		page := newNode[layout.CounterStoragePage](context, 0)
-		if page == nil {
-			return fmt.Errorf("allocate page of pool %d: %w", pool, errZoneMemory)
-		}
-		block.Pages.Set(page)
 	}
+	if count == 0 {
+		return 0, nil
+	}
+	line := poolLine(blocks[0].Get().Pages.Get(), pool)
+	// The line pushes the last counter of the pool past the end the
+	// unshifted values needed.
+	spanned := (line + size + counterPageSize - 1) / counterPageSize
+	if spanned <= count {
+		return line, nil
+	}
+	grown, ok := allocArray[shm.Ptr[layout.CounterStorageBlock]](context, spanned, zeroed)
+	if !ok {
+		return 0, fmt.Errorf("grow page table of pool %d: %w", pool, errZoneMemory)
+	}
+	// A slot holds its distance from its own address, so a page the
+	// table carries moves over by name while both tables exist: the new
+	// slot is written from its own address and keeps naming the page.
+	for idx := range blocks {
+		grown[idx].Set(blocks[idx].Get())
+	}
+	shmalloc.FreeArray(context, blocks)
+	blocks = grown
+	storage.Pools[pool].Blocks.Set(&blocks[0])
+	storage.Pools[pool].BlockCount = spanned
+	for idx := int(count); idx < len(blocks); idx++ {
+		if err := newPage(context, blocks, idx, pool); err != nil {
+			return 0, err
+		}
+	}
+	return line, nil
+}
+
+// newPage adds a fresh page to a pool's table, at the given block index.
+func newPage(context *layout.MemoryContext, blocks []shm.Ptr[layout.CounterStorageBlock], idx, pool int) error {
+	block := newNode[layout.CounterStorageBlock](context, 0)
+	if block == nil {
+		return fmt.Errorf("allocate page block of pool %d: %w", pool, errZoneMemory)
+	}
+	block.Refcnt = 1
+	blocks[idx].Set(block)
+	page := newNode[layout.CounterStoragePage](context, 0)
+	if page == nil {
+		return fmt.Errorf("allocate page of pool %d: %w", pool, errZoneMemory)
+	}
+	block.Pages.Set(page)
 	return nil
+}
+
+// poolLine returns the byte offset a pool's values start at inside its
+// first page.
+//
+// Every page is page-aligned, so pools that all started at offset zero
+// would keep the first counters of every storage on one L1D set, and
+// those are the counters a round writes. The line follows the page's own
+// number: a storage that continues another generation's pages meets the
+// same first page and places a carried counter where it was. The number
+// repeats every 64 pages, so every process that builds over the same
+// pages has to map them at the same offset within 256 KiB; a zone on
+// huge pages is mapped at a multiple of 2 MiB. The line is a multiple of
+// the pool's counter size, never smaller than the stagger unit: pages
+// are separate blocks, so a counter that began in the last bytes of one
+// would run into whatever follows it.
+func poolLine(first *layout.CounterStoragePage, pool int) uint64 {
+	size := uint64(8 << pool)
+	unit := max(size, counterStaggerUnit)
+	number := uint64(uintptr(unsafe.Pointer(first)) / uintptr(counterPageSize))
+	return number % (counterPageSize / unit) * unit
 }
 
 // byteView views a counter value as the byte its handle points at.
