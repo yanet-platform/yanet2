@@ -10,10 +10,9 @@ import (
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
 )
 
-// Test_SetupConfigRequest_Validate verifies that the import configuration and
-// both source addresses are required before setup can proceed.
-//
-// The name and a valid configuration are required as well.
+// Test_SetupConfigRequest_Validate verifies that a name and a valid import
+// configuration are required before setup can proceed, while the deprecated
+// source addresses are not.
 func Test_SetupConfigRequest_Validate(t *testing.T) {
 	validConfig := &adapterpb.ImportConfig{Sockets: []string{"bird.sock"}}
 	validV4 := commonpb.NewIPv4Address(netip.MustParseAddr("10.0.0.1").As4())
@@ -32,24 +31,6 @@ func Test_SetupConfigRequest_Validate(t *testing.T) {
 				SourceV6: validV6,
 			},
 			message: "config is required",
-		},
-		{
-			name: "missing source_v4",
-			request: &adapterpb.SetupConfigRequest{
-				Name:     "bird0",
-				Config:   validConfig,
-				SourceV6: validV6,
-			},
-			message: "source_v4 is required",
-		},
-		{
-			name: "missing source_v6",
-			request: &adapterpb.SetupConfigRequest{
-				Name:     "bird0",
-				Config:   validConfig,
-				SourceV4: validV4,
-			},
-			message: "source_v6 is required",
 		},
 		{
 			name: "no sockets",
@@ -93,6 +74,13 @@ func Test_SetupConfigRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "all required fields present",
+			request: &adapterpb.SetupConfigRequest{
+				Name:   "bird0",
+				Config: validConfig,
+			},
+		},
+		{
+			name: "deprecated sources still accepted",
 			request: &adapterpb.SetupConfigRequest{
 				Name:     "bird0",
 				Config:   validConfig,

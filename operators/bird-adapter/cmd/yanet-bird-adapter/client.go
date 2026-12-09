@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
@@ -60,42 +58,21 @@ func init() {
 	clientCmd.Flags().StringVar(&clientCmdArgs.ConfigName, "config", "", "Configuration name (required)")
 	clientCmd.Flags().StringSliceVar(&clientCmdArgs.Sockets, "sockets", nil, "List of BIRD socket paths (required)")
 	clientCmd.Flags().Var(&clientCmdArgs.LogLevel, "log-level", "Log level of this import's own log. If not set, that log is off; the service log is written regardless.")
-	clientCmd.Flags().StringVar(&clientCmdArgs.SourceV4, "source-v4", "", "MPLS source IPv4 address (required)")
-	clientCmd.Flags().StringVar(&clientCmdArgs.SourceV6, "source-v6", "", "MPLS source IPv6 address (required)")
+	clientCmd.Flags().StringVar(&clientCmdArgs.SourceV4, "source-v4", "", "Ignored")
+	clientCmd.Flags().StringVar(&clientCmdArgs.SourceV6, "source-v6", "", "Ignored")
+	// The route operator publishes the MPLS tables with the sources of its
+	// own mpls config, so these flags are only kept for older scripts.
+	clientCmd.Flags().MarkDeprecated("source-v4", "the route operator's mpls.source_v4 config sets it")
+	clientCmd.Flags().MarkDeprecated("source-v6", "the route operator's mpls.source_v6 config sets it")
 
 	clientCmd.MarkFlagRequired("server-config")
 	clientCmd.MarkFlagRequired("config")
 	clientCmd.MarkFlagRequired("sockets")
-	clientCmd.MarkFlagRequired("source-v4")
-	clientCmd.MarkFlagRequired("source-v6")
 }
 
 func runClient() error {
 	if len(clientCmdArgs.Sockets) == 0 {
 		return fmt.Errorf("at least one BIRD socket path must be provided")
-	}
-
-	addrV4, err := netip.ParseAddr(clientCmdArgs.SourceV4)
-	if err != nil {
-		return fmt.Errorf("failed to parse --source-v4: %w", err)
-	}
-	sourceV4, err := commonpb.NewIPv4AddressFromAddr(addrV4)
-	if err != nil {
-		return fmt.Errorf("invalid --source-v4: %w", err)
-	}
-
-	addrV6, err := netip.ParseAddr(clientCmdArgs.SourceV6)
-	if err != nil {
-		return fmt.Errorf("failed to parse --source-v6: %w", err)
-	}
-	// The wire type counts the IPv4-mapped form as IPv6, but the server
-	// requires a pure IPv6 source; reject it before the round trip.
-	if addrV6.Is4In6() {
-		return fmt.Errorf("--source-v6 must be a pure IPv6 address, got %q", clientCmdArgs.SourceV6)
-	}
-	sourceV6, err := commonpb.NewIPv6AddressFromAddr(addrV6)
-	if err != nil {
-		return fmt.Errorf("invalid --source-v6: %w", err)
 	}
 
 	// Load server config to get the adapter address
@@ -130,9 +107,7 @@ func runClient() error {
 	}
 
 	req := &adapterpb.SetupConfigRequest{
-		Name:     clientCmdArgs.ConfigName,
-		SourceV4: sourceV4,
-		SourceV6: sourceV6,
+		Name: clientCmdArgs.ConfigName,
 		Config: &adapterpb.ImportConfig{
 			Sockets:  clientCmdArgs.Sockets,
 			LogLevel: logLevel,

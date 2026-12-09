@@ -30,39 +30,27 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
 	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
 	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
-// Test_AdapterService_SetupConfig_Codes verifies that SetupConfig reports
-// unusable import parameters as InvalidArgument and an unreachable route
-// operator as Unavailable.
+// Test_AdapterService_SetupConfig_Codes verifies that SetupConfig reports an
+// unreachable route operator as Unavailable, and that the deprecated MPLS
+// source addresses, even an IPv4-mapped v6 one, no longer fail a setup.
 func Test_AdapterService_SetupConfig_Codes(t *testing.T) {
-	sourceV4, err := commonpb.NewIPv4AddressFromAddr(netip.MustParseAddr("192.0.2.1"))
-	require.NoError(t, err)
-	sourceV6, err := commonpb.NewIPv6AddressFromAddr(netip.MustParseAddr("2001:db8::1"))
-	require.NoError(t, err)
 	mappedV6 := commonpb.NewIPv6Address(netip.MustParseAddr("::ffff:192.0.2.1").As16())
 
 	cases := []struct {
 		name     string
-		sockets  []string
 		sourceV6 *commonpb.IPv6Address
-		code     codes.Code
 	}{
 		{
-			name:     "IPv4-mapped v6 source",
-			sockets:  []string{filepath.Join(t.TempDir(), "bird.sock")},
-			sourceV6: mappedV6,
-			code:     codes.InvalidArgument,
+			name: "unreachable route operator",
 		},
 		{
-			name:     "unreachable route operator",
-			sockets:  []string{filepath.Join(t.TempDir(), "bird.sock")},
-			sourceV6: sourceV6,
-			code:     codes.Unavailable,
+			name:     "deprecated IPv4-mapped v6 source is ignored",
+			sourceV6: mappedV6,
 		},
 	}
 
@@ -73,11 +61,10 @@ func Test_AdapterService_SetupConfig_Codes(t *testing.T) {
 
 			_, err := svc.SetupConfig(t.Context(), &adapterpb.SetupConfigRequest{
 				Name:     "bird0",
-				Config:   &adapterpb.ImportConfig{Sockets: tc.sockets},
-				SourceV4: sourceV4,
+				Config:   &adapterpb.ImportConfig{Sockets: []string{filepath.Join(t.TempDir(), "bird.sock")}},
 				SourceV6: tc.sourceV6,
 			})
-			require.Equal(t, tc.code, status.Code(err))
+			require.Equal(t, codes.Unavailable, status.Code(err))
 		})
 	}
 }
@@ -793,34 +780,20 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 	})
 }
 
-// Test_AdapterService_StalledMPLSRetryReleasesIPRoutes verifies that an
-// MPLS retry route-mpls never answers holds an IP route behind it for no
-// longer than the push timeout.
-//
-// The first push fails at once, so an idle tick retries it with the whole
-// table, and that retry stalls. The IP route arrives while it does and must
-// still reach the route operator with its flush once the push gives up.
-func Test_AdapterService_StalledMPLSRetryReleasesIPRoutes(t *testing.T) {
-	// pushTimeout mirrors how long the import waits for one route-mpls call.
-	const pushTimeout = 10 * time.Second
-	const dumpTimeout = time.Second
-
+// Test_AdapterService_VPNRouteSentOnFeedRIB verifies that a route with a
+// route distinguisher reaches the route operator on the FeedRIB stream like
+// an IP route, carrying its RD so the operator can tell the two apart.
+func Test_AdapterService_VPNRouteSentOnFeedRIB(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
-		// The MPLS route is the IP one of group 1 turned into a VPN6 net
+		// The VPN route is the IP one of group 1 turned into a VPN6 net
 		// with a type 1 route distinguisher.
-		mplsRoute := birdRouteChunk(1)
-		mplsRoute[4] = 4
-		mplsRoute[6] = 32
-		mplsRoute[34] = 1
-		sendIPRoute := make(chan struct{})
+		vpnRoute := birdRouteChunk(1)
+		vpnRoute[4] = 4
+		vpnRoute[6] = 32
+		vpnRoute[34] = 1
 		serveBIRDExport(t, network.Listen("bird.sock"), func(idx int, connection net.Conn) error {
-			if _, err := connection.Write(mplsRoute); err != nil {
-				return nil
-			}
-			select {
-			case <-sendIPRoute:
-			case <-t.Context().Done():
+			if _, err := connection.Write(vpnRoute); err != nil {
 				return nil
 			}
 			_, _ = connection.Write(birdRouteChunk(2))
@@ -829,75 +802,23 @@ func Test_AdapterService_StalledMPLSRetryReleasesIPRoutes(t *testing.T) {
 		})
 
 		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.Update, 4)}
-		stalled := make(chan struct{}, 1)
-		routeMPLS := &stallingRouteMPLS{Stalled: stalled}
-		grpcServer := grpc.NewServer()
-		routepb.RegisterRouteServiceServer(grpcServer, receiver)
-		routemplspb.RegisterRouteMPLSServiceServer(grpcServer, routeMPLS)
-		var workers errgroup.Group
-		listener := network.Listen(memoryRouteOperator)
-		workers.Go(func() error { return grpcServer.Serve(listener) })
-		t.Cleanup(func() {
-			grpcServer.Stop()
-			require.NoError(t, workers.Wait())
-		})
+		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
+		startMemoryImport(t, network, newImportRequest(t, "bird.sock"))
 
-		request := newImportRequest(t, "bird.sock")
-		request.Config.DumpTimeout = int64(dumpTimeout)
-		startMemoryImport(t, network, request)
-
-		receiveEvent(t, stalled)
-		close(sendIPRoute)
-		deadline := time.After(pushTimeout + dumpTimeout)
-		for {
-			var updates []*routepb.Update
-			select {
-			case updates = <-receiver.Committed:
-			case <-deadline:
-				t.Fatal("a stalled MPLS retry held the IP route back past the push timeout")
+		distinguishers := map[netip.Prefix]uint64{}
+		for len(distinguishers) < 2 {
+			for _, update := range receiveEvent(t, receiver.Committed) {
+				if update.GetRoute() == nil {
+					continue
+				}
+				prefix, err := update.GetRoute().GetPrefix().ToPrefix()
+				require.NoError(t, err)
+				distinguishers[prefix] = update.GetRoute().GetRouteDistinguisher()
 			}
-			if len(updates) == 1 && updates[0].GetRoute() == nil {
-				// The flush of the MPLS route alone.
-				continue
-			}
-			require.Len(t, updates, 2)
-			prefix, err := updates[0].GetRoute().GetPrefix().ToPrefix()
-			require.NoError(t, err)
-			require.Equal(t, netip.MustParsePrefix("2001:db8:2::/48"), prefix)
-			require.Nil(t, updates[1].GetRoute())
-			return
 		}
+		require.NotZero(t, distinguishers[netip.MustParsePrefix("2001:db8:1::/48")])
+		require.Zero(t, distinguishers[netip.MustParsePrefix("2001:db8:2::/48")])
 	})
-}
-
-// stallingRouteMPLS is a route-mpls service that rejects every change
-// update and leaves the first whole-table update unanswered until its
-// caller gives up, reporting the stall on a channel; later whole-table
-// updates succeed.
-type stallingRouteMPLS struct {
-	routemplspb.UnimplementedRouteMPLSServiceServer
-	Stalled chan<- struct{}
-
-	calls atomic.Int32
-}
-
-func (m *stallingRouteMPLS) UpdateConfig(
-	ctx context.Context,
-	request *routemplspb.UpdateConfigRequest,
-) (*routemplspb.UpdateConfigResponse, error) {
-	return nil, status.Error(codes.Unavailable, "route-mpls rejects the change")
-}
-
-func (m *stallingRouteMPLS) CreateConfig(
-	ctx context.Context,
-	request *routemplspb.CreateConfigRequest,
-) (*routemplspb.CreateConfigResponse, error) {
-	if m.calls.Add(1) > 1 {
-		return &routemplspb.CreateConfigResponse{}, nil
-	}
-	m.Stalled <- struct{}{}
-	<-ctx.Done()
-	return nil, ctx.Err()
 }
 
 // Test_AdapterService_SetupConfig_ChainedReplacementsNeverOverlap verifies
@@ -1196,18 +1117,12 @@ func fixedFlowControlWindows() []grpc.ServerOption {
 // sockets and dumping every route as soon as it arrives.
 func newImportRequest(t *testing.T, sockets ...string) *adapterpb.SetupConfigRequest {
 	t.Helper()
-	sourceV4, err := commonpb.NewIPv4AddressFromAddr(netip.MustParseAddr("192.0.2.1"))
-	require.NoError(t, err)
-	sourceV6, err := commonpb.NewIPv6AddressFromAddr(netip.MustParseAddr("2001:db8::1"))
-	require.NoError(t, err)
 	return &adapterpb.SetupConfigRequest{
 		Name: "bird0",
 		Config: &adapterpb.ImportConfig{
 			Sockets:       sockets,
 			DumpThreshold: 1,
 		},
-		SourceV4: sourceV4,
-		SourceV6: sourceV6,
 	}
 }
 

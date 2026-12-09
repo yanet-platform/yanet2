@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"time"
 
@@ -90,10 +89,8 @@ func DefaultServerConfig() *ServerConfig {
 // disable the startup import — the server then starts bare and expects the
 // client subcommand to configure it later at runtime.
 type BIRDConfig struct {
-	Name     string     `yaml:"name"`
-	Sockets  []string   `yaml:"sockets"`
-	SourceV4 netip.Addr `yaml:"source_v4"`
-	SourceV6 netip.Addr `yaml:"source_v6"`
+	Name    string   `yaml:"name"`
+	Sockets []string `yaml:"sockets"`
 }
 
 func (m *BIRDConfig) Default() {
@@ -103,8 +100,6 @@ func (m *BIRDConfig) Default() {
 			"/var/run/bird/yanet-master4.sock",
 			"/var/run/bird/yanet-master6.sock",
 		},
-		SourceV4: netip.MustParseAddr("127.0.0.1"),
-		SourceV6: netip.MustParseAddr("::1"),
 	}
 }
 
@@ -116,12 +111,6 @@ func (m *BIRDConfig) Validate() error {
 
 	if len(m.Sockets) == 0 {
 		return errors.New("at least one socket must be configured")
-	}
-	if !m.SourceV4.Is4() {
-		return fmt.Errorf("source_v4 %q is not an IPv4 address", m.SourceV4)
-	}
-	if !m.SourceV6.Is6() || m.SourceV6.Is4In6() {
-		return fmt.Errorf("source_v6 %q is not a pure IPv6 address", m.SourceV6)
 	}
 
 	return nil
@@ -252,8 +241,6 @@ func runStartupImport(ctx context.Context, log *zap.Logger, svc *birdAdapter.Ada
 	params := birdAdapter.ImportParams{
 		Name:     cfg.Name,
 		Config:   importCfg,
-		SourceV4: cfg.SourceV4,
-		SourceV6: cfg.SourceV6,
 		LogLevel: logLevel,
 	}
 

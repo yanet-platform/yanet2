@@ -22,14 +22,13 @@ service AdapterService {
 message SetupConfigRequest {
   string name = 1;
   ImportConfig config = 2;
-  // IPv4 source address for MPLS routes.
+  // Deprecated: ignored.
   //
-  // MUST be present.
-  common.commonpb.v1.IPv4Address source_v4 = 3;
-  // IPv6 source address for MPLS routes.
-  //
-  // MUST be present.
-  common.commonpb.v1.IPv6Address source_v6 = 4;
+  // The route operator now publishes the MPLS tables, with the tunnel
+  // sources of its own mpls config.
+  common.commonpb.v1.IPv4Address source_v4 = 3 [deprecated = true];
+  // Deprecated: ignored, see source_v4.
+  common.commonpb.v1.IPv6Address source_v6 = 4 [deprecated = true];
 }
 
 message SetupConfigResponse {}
