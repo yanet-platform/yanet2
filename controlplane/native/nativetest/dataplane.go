@@ -70,10 +70,6 @@ const (
 	helperSubprojectPath = "subprojects/yanet2/tests/native/dataplane-helper"
 )
 
-// shadowGranule is the bytes one shadow byte of AddressSanitizer stands
-// for.
-const shadowGranule = 8
-
 // sanitizerOptions make any report of the helper's sanitizers halt it and
 // end it with a nonzero exit status or a signal, whatever the inherited
 // options say: they are appended to those, and the last value of an option
@@ -287,12 +283,6 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 	if cpEnd < config.DPMemory || size < cpEnd || size > math.MaxInt64 {
 		return nil, errors.New("dataplane storage exceeds address space")
 	}
-	// The shadow is read a granule at a time from the control-plane zone
-	// on.
-	if config.DPMemory%shadowGranule != 0 {
-		return nil, fmt.Errorf("a dataplane zone of %d bytes is not a multiple of the %d-byte shadow granule", config.DPMemory, shadowGranule)
-	}
-
 	if len(config.Assignments) != 0 && len(config.Assignments) != config.Workers {
 		return nil, fmt.Errorf("%d assignments for %d workers", len(config.Assignments), config.Workers)
 	}

@@ -84,7 +84,7 @@ enum dataplane_helper_request_op {
 	// Run as many rounds of the batch on worker zero as the value says,
 	// timed.
 	dataplane_helper_op_bench_run,
-	// Free the batch; its packets stay lent until freed.
+	// Free the batch: the harness holds none of its packets afterwards.
 	dataplane_helper_op_bench_release,
 };
 
