@@ -10,6 +10,8 @@ The route-mpls `UpdateConfig` RPC is deprecated and answers `Unimplemented`.
 rules: a client that sent `UpdateConfig` sends the whole rule set instead.
 
 - `yanet-cli-route-mpls` loses its `update` and `withdraw` commands.
+- `yanet-cli-route-mpls create` takes a YAML file in the shape `show`
+  prints and refuses to run without one.
 
 ## Go code builds without cgo
 

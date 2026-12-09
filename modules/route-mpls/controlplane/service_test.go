@@ -151,6 +151,44 @@ func Test_RouteMPLSService_UpdateConfig_Unimplemented(t *testing.T) {
 	require.Len(t, show.Rules, 1)
 }
 
+// Test_RouteMPLSService_ShowConfig_FamilyFilter verifies the family filters
+// and that shown rules carry the tunnel kind.
+func Test_RouteMPLSService_ShowConfig_FamilyFilter(t *testing.T) {
+	svc := newTestService(t)
+	_, err := svc.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
+		Name: "mpls0",
+		Rules: []*routemplspb.Rule{
+			makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
+			makeRule(t, "2001:db8:1::/48", "203.0.113.2", 200),
+		},
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name     string
+		request  *routemplspb.ShowConfigRequest
+		expected []uint32
+	}{
+		{name: "no filter", request: &routemplspb.ShowConfigRequest{Name: "mpls0"}, expected: []uint32{100, 200}},
+		{name: "IPv4 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv4Only: true}, expected: []uint32{100}},
+		{name: "IPv6 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv6Only: true}, expected: []uint32{200}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			show, err := svc.ShowConfig(t.Context(), tc.request)
+			require.NoError(t, err)
+
+			labels := []uint32{}
+			for _, rule := range show.GetRules() {
+				require.Equal(t, routemplspb.ActionKind_ACTION_KIND_TUNNEL, rule.GetNexthop().GetKind())
+				labels = append(labels, rule.GetNexthop().GetLabel())
+			}
+			require.ElementsMatch(t, tc.expected, labels)
+		})
+	}
+}
+
 func Test_RouteMPLSService_ShowConfig_NotFound(t *testing.T) {
 	svc := newTestService(t)
 

@@ -257,7 +257,8 @@ func (m *RouteMPLSService) ListConfigs(
 	return &routemplspb.ListConfigsResponse{Configs: m.core.List()}, nil
 }
 
-// ShowConfig returns the rules currently stored for the requested configuration.
+// ShowConfig returns the rules currently stored for the requested
+// configuration, optionally only those of one address family.
 func (m *RouteMPLSService) ShowConfig(
 	ctx context.Context,
 	req *routemplspb.ShowConfigRequest,
@@ -271,6 +272,13 @@ func (m *RouteMPLSService) ShowConfig(
 	rules := make([]*routemplspb.Rule, 0)
 	for _, prefixes := range config.Prefixes {
 		for prefix, nexthops := range prefixes {
+			if req.GetIpv4Only() && !prefix.Addr().Is4() {
+				continue
+			}
+			if req.GetIpv6Only() && !prefix.Addr().Is6() {
+				continue
+			}
+
 			network, err := commonpb.NewIPPrefixFromPrefix(prefix)
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "failed to encode prefix %q: %v", prefix, err)
@@ -279,6 +287,7 @@ func (m *RouteMPLSService) ShowConfig(
 				rules = append(rules, &routemplspb.Rule{
 					Prefix: network,
 					Nexthop: &routemplspb.NextHop{
+						Kind:          routemplspb.ActionKind_ACTION_KIND_TUNNEL,
 						Label:         nexthop.MPLSLabel,
 						SourceIp:      commonpb.NewIPAddressFromAddr(nexthop.Source),
 						DestinationIp: commonpb.NewIPAddressFromAddr(nexthop.Destination),

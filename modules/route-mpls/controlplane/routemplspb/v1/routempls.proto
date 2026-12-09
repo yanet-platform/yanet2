@@ -53,7 +53,13 @@ message UpdateConfigResponse {
   option deprecated = true;
 }
 
-message ShowConfigRequest { string name = 1; }
+message ShowConfigRequest {
+  string name = 1;
+  // Filter to show only rules of IPv4 prefixes.
+  bool ipv4_only = 2;
+  // Filter to show only rules of IPv6 prefixes.
+  bool ipv6_only = 3;
+}
 
 message ShowConfigResponse {
   string name = 1;

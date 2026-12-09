@@ -27,7 +27,14 @@ func (m *CreateConfigRequest) Validate() error {
 }
 
 func (m *ShowConfigRequest) Validate() error {
-	return commonpb.ValidateModuleName("name", m.GetName())
+	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
+		return err
+	}
+	if m.GetIpv4Only() && m.GetIpv6Only() {
+		return errors.New("ipv4_only and ipv6_only must not both be set")
+	}
+
+	return nil
 }
 
 func (m *DeleteConfigRequest) Validate() error {

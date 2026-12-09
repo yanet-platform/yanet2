@@ -89,8 +89,8 @@ func Test_CreateConfigRequest_Validate(t *testing.T) {
 	}
 }
 
-// Test_ShowConfigRequest_Validate verifies that an empty or nil request is
-// rejected while a named request passes.
+// Test_ShowConfigRequest_Validate verifies that a name is required and both
+// family filters together are rejected.
 func Test_ShowConfigRequest_Validate(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -99,6 +99,13 @@ func Test_ShowConfigRequest_Validate(t *testing.T) {
 	}{
 		{name: "empty name", request: &routemplspb.ShowConfigRequest{}, message: "name is required"},
 		{name: "name set", request: &routemplspb.ShowConfigRequest{Name: "mpls0"}},
+		{name: "IPv4 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv4Only: true}},
+		{name: "IPv6 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv6Only: true}},
+		{
+			name:    "both family filters",
+			request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv4Only: true, Ipv6Only: true},
+			message: "ipv4_only and ipv6_only must not both be set",
+		},
 		{name: "nil request", request: nil, message: "name is required"},
 	}
 
