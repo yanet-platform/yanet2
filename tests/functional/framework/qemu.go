@@ -76,15 +76,10 @@ type QEMUManager struct {
 	// (exit code, signal, core dump) written by the supervisor goroutine before
 	// closing processExit. Safe to read after processExit is closed.
 	processExitMsg string
-	// pidfd is the kernel process handle captured at fork. The numeric PID
-	// stays a log-only diagnostic: signals and exit observations go through
-	// this handle, so a reused numeric PID can never receive or evade them.
-	// A nil handle means no launch happened, so every construction path,
-	// including zero-value literals, fails closed.
-	pidfd *int
-	// pidfdMu gives the handle one user at a time: the launch that fills it,
-	// an observation that reads it or the release that closes it.
-	pidfdMu sync.Mutex
+	// noProcessHandle marks a Linux launch that got no kernel process handle.
+	// Such a process is never signalled: its numeric PID may already belong
+	// to another process.
+	noProcessHandle bool
 	// TemplateOverlay is an optional path to a qcow2 overlay that already
 	// contains a reusable VM snapshot. When set, Start() copies it instead
 	// of creating a blank overlay, then boots with -loadvm TemplateSnapshotName.
@@ -368,11 +363,10 @@ func (q *QEMUManager) Start() (bool, error) {
 	// can fail without starting a process has succeeded.
 	q.processExit = make(chan struct{})
 	q.processExitMsg = ""
-	// Start QEMU process. The kernel fixes the process identity at fork and
-	// hands its handle to this launch; no later path may re-derive the
-	// identity from the numeric PID.
+
 	exitCh := q.processExit
-	if err := q.startProcess(q.Command); err != nil {
+	hasProcessHandle, err := startQEMUProcess(q.Command)
+	if err != nil {
 		_ = stderr.Close()
 		_ = logWriter.Close()
 		q.processExitMsg = fmt.Sprintf("start failed: %v", err)
@@ -389,8 +383,9 @@ func (q *QEMUManager) Start() (bool, error) {
 	// The child is neither signalled nor waited for: it stays under its
 	// supervisor, which reaps it once it exits by itself, and its PID goes
 	// into the error for a lookup.
-	if qemuUsesPidfd && !q.pidfdCaptured() {
-		return false, q.unownedLaunchError()
+	if !hasProcessHandle {
+		q.noProcessHandle = true
+		return false, fmt.Errorf("qemu launch provided no process handle; refusing the numeric-PID fallback (the process is left running as PID %d)", q.Command.Process.Pid)
 	}
 
 	// Wait a bit and check if process is still running
@@ -402,21 +397,6 @@ func (q *QEMUManager) Start() (bool, error) {
 		logContentQ, _ := os.ReadFile(qemuLogfile)
 		return false, fmt.Errorf("QEMU exited early (%s). Log content: %s; QEMU log content: %s", q.processExitMsg, string(logContent), string(logContentQ))
 	default:
-	}
-
-	// The exit observation is the launch handle: POLLIN means the kernel
-	// reports the process exited, and a poll failure is a diagnostic that
-	// fails the launch, never a verdict that the process is alive.
-	exited, err := q.pidfdExited()
-	if err != nil {
-		logContent, _ := os.ReadFile(logFile)
-		logContentQ, _ := os.ReadFile(qemuLogfile)
-		return false, fmt.Errorf("failed to poll the QEMU pidfd (may be dead): %w. Log content: %s; QEMU log content: %s", err, string(logContent), string(logContentQ))
-	}
-	if exited {
-		logContent, _ := os.ReadFile(logFile)
-		logContentQ, _ := os.ReadFile(qemuLogfile)
-		return false, fmt.Errorf("QEMU exited early (%s). Log content: %s; QEMU log content: %s", q.exitReason(exitCh), string(logContent), string(logContentQ))
 	}
 
 	q.log.Debugf("QEMU process started with PID: %d", q.Command.Process.Pid)
@@ -558,8 +538,8 @@ func parseUsernetSSHPort(output string) (int, error) {
 //   - Unix socket file removal from filesystem
 //   - Error collection and reporting for failed cleanup operations
 //
-// A process the launch handle could not signal stays alive together with
-// its work directory, and the stop reports that instead of waiting for it.
+// A process that could not be signalled stays alive together with its work
+// directory, and the stop reports that instead of waiting for it.
 //
 // Multiple cleanup errors are collected and returned as a combined error
 // to provide comprehensive information about any cleanup failures.
@@ -606,21 +586,17 @@ func (q *QEMUManager) Stop() error {
 			q.log.Infof("SSH: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost -p %d", q.sshPort)
 		}
 	} else {
-		alreadyExited := q.processExited()
-		// The kill goes through the launch handle, so it reaches the identity
-		// the kernel fixed at fork; a reused numeric PID can never receive it.
+		// The signal goes through the kernel process handle that the standard
+		// library keeps for the started process, so a reused numeric PID can
+		// never receive it.
 		//
-		// A signal that did not reach the process leaves it alive: its
-		// supervisor never finishes and its files stay in use. The stop then
-		// reports the process, the handle and the work directory as kept.
-		if !alreadyExited && q.processExit != nil {
-			// A stop that saw the process alive can still find no handle:
-			// another stop has killed the process and released it.
-			//
-			// The closed exit channel then tells the outcome, so the stop
-			// succeeds instead of reporting a process that is gone.
+		// A process that could not be signalled stays alive: its supervisor
+		// never finishes and its files stay in use. The stop then reports the
+		// process and its work directory as kept, instead of waiting for an
+		// exit that does not come.
+		if !q.processExited() && q.Command != nil && q.Command.Process != nil {
 			err := q.killQEMUProcess()
-			if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) && !q.processExited() {
+			if err != nil && !errors.Is(err, os.ErrProcessDone) {
 				errs = append(errs, fmt.Errorf("failed to kill QEMU process: %w", err))
 				return fmt.Errorf("errors during cleanup, QEMU process PID %d is left running with its work directory: %v", q.Command.Process.Pid, errs)
 			}
@@ -628,9 +604,6 @@ func (q *QEMUManager) Stop() error {
 		// Wait for the supervisor goroutine to finish so it does not race
 		// with WorkDir cleanup below.
 		q.processSupervisor.Wait()
-		// The handle's job ended with the terminal wait: release it only
-		// after the supervisor reaped the process.
-		q.releasePidfd()
 	}
 
 	// Cleanup working directory and socket files (unless artifacts should be preserved)
@@ -796,19 +769,6 @@ func classifyProcessExit(cmd *exec.Cmd, waitErr error) string {
 	return waitErr.Error()
 }
 
-// holdsPidfd reports whether the launch holds the kernel process handle.
-// The caller holds pidfdMu.
-func (q *QEMUManager) holdsPidfd() bool {
-	return q.pidfd != nil && *q.pidfd >= 0
-}
-
-// pidfdCaptured reports whether the launch holds the kernel process handle.
-func (q *QEMUManager) pidfdCaptured() bool {
-	q.pidfdMu.Lock()
-	defer q.pidfdMu.Unlock()
-	return q.holdsPidfd()
-}
-
 // The exit channel closes only after the terminal wait, so it proves the
 // process is gone.
 func (q *QEMUManager) processExited() bool {
@@ -823,29 +783,17 @@ func (q *QEMUManager) processExited() bool {
 	}
 }
 
-// exitReason returns the supervisor's classified exit reason once its
-// publication is observable, and a generic kernel observation otherwise.
-// processExitMsg is written by the supervisor goroutine, so it is safe to
-// read only after a receive from exitCh: the supervisor writes the field
-// before closing the channel, and the receive establishes publication. The
-// kernel can report the exit while the supervisor still drains stderr, and
-// polling the handle synchronizes the kernel, not Go memory.
-func (q *QEMUManager) exitReason(exitCh <-chan struct{}) string {
-	select {
-	case <-exitCh:
-		if q.processExitMsg != "" {
-			return q.processExitMsg
-		}
-	default:
+// killQEMUProcess stops the guest process through the kernel handle the
+// standard library keeps for it.
+//
+// A Linux launch that got no handle is never signalled: its numeric PID may
+// already belong to another process. The error makes the stop report the
+// process as left running.
+func (q *QEMUManager) killQEMUProcess() error {
+	if q.noProcessHandle {
+		return errors.New("the launch holds no kernel process handle")
 	}
-	return "pidfd reports the process exited"
-}
-
-// unownedLaunchError reports a launch that holds no process handle. The child
-// stays alive, because nothing owner-safe can reach it, so the error names
-// its PID.
-func (q *QEMUManager) unownedLaunchError() error {
-	return fmt.Errorf("qemu launch provided no pidfd; refusing the numeric-PID fallback (the process is left running as PID %d)", q.Command.Process.Pid)
+	return q.Command.Process.Kill()
 }
 
 // superviseProcess publishes process completion after its stderr is drained.

@@ -4,13 +4,12 @@ package framework
 
 import "os/exec"
 
-const qemuUsesPidfd = false
+// checkQEMUProcessSupport accepts every system: other systems signal the
+// guest by its numeric PID, and that path is not verified here.
+func checkQEMUProcessSupport() error { return nil }
 
-func checkQEMUProcessSupport() error              { return nil }
-func (q *QEMUManager) armPidfdAtLaunch(*exec.Cmd) {}
-func (q *QEMUManager) startProcess(command *exec.Cmd) error {
-	return command.Start()
+// startQEMUProcess starts the command; other systems have no process handle
+// to report, so every launch counts as holding one.
+func startQEMUProcess(command *exec.Cmd) (bool, error) {
+	return true, command.Start()
 }
-func (q *QEMUManager) pidfdExited() (bool, error) { return false, nil }
-func (q *QEMUManager) releasePidfd()              {}
-func (q *QEMUManager) killQEMUProcess() error     { return q.Command.Process.Kill() }
