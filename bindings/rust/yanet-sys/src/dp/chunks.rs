@@ -1,7 +1,7 @@
 //! Per-worker state of many blocks: chunks of values per worker, each a block
 //! of its own, opened together in a call.
 
-use core::{marker::PhantomData, ptr::NonNull};
+use core::{marker::PhantomData, ptr::NonNull, slice::GetDisjointMutError};
 
 use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
 
@@ -246,8 +246,9 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
 /// values, addressed by one index, changed in place.
 ///
 /// What it gives borrows it, mutably for [`Self::get_mut`], so a value is not
-/// given twice at once. It finds the chunk of a value at each access: one read
-/// of the table and a multiply, or a shift when a chunk's length is a power of
+/// given twice at once. [`Self::get_disjoint_mut`] gives several distinct
+/// values at once. It finds the chunk of a value at each access: one read of
+/// the table and a multiply, or a shift when a chunk's length is a power of
 /// two.
 ///
 /// Host tests and benchmarks build the same view over memory of their own with
@@ -383,6 +384,67 @@ impl<'a, T> ChunksMut<'a, T> {
         // SAFETY: as for `get`, under the view's mutable borrow, so the value
         // is given once at a time.
         Some(unsafe { &mut *value })
+    }
+
+    /// The values at the indices, mutably and all at once, in the order of
+    /// the indices, as [`slice::get_disjoint_mut`] gives them.
+    ///
+    /// It refuses an index past the values or one equal to an earlier index,
+    /// checking each index in turn as a slice does. It compares each index
+    /// with every earlier one, which suits a few indices.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use core::slice::GetDisjointMutError;
+    ///
+    /// use yanet_sys::dp::ChunksMut;
+    ///
+    /// let mut values = [1u64, 2, 3, 4, 5, 6];
+    /// let mut table = [0isize; 2];
+    /// let mut view = ChunksMut::new(&mut values, &mut table).expect("two chunks of three");
+    /// let [last, first] = view
+    ///     .get_disjoint_mut([5, 0])
+    ///     .expect("values of both chunks");
+    /// *first += *last;
+    /// assert_eq!(
+    ///     Err(GetDisjointMutError::OverlappingIndices),
+    ///     view.get_disjoint_mut([1, 1]).map(drop)
+    /// );
+    /// assert_eq!(
+    ///     Err(GetDisjointMutError::IndexOutOfBounds),
+    ///     view.get_disjoint_mut([1, 6]).map(drop)
+    /// );
+    /// assert_eq!([7, 2, 3, 4, 5, 6], values);
+    /// ```
+    ///
+    /// The values it gives borrow the view as one value does:
+    ///
+    /// ```compile_fail,E0499
+    /// # use yanet_sys::dp::ChunksMut;
+    /// fn three(values: &mut ChunksMut<'_, u64>) {
+    ///     let pair = values.get_disjoint_mut([0, 1]);
+    ///     let third = values.get_mut(2);
+    ///     drop((pair, third));
+    /// }
+    /// ```
+    #[inline(always)]
+    pub fn get_disjoint_mut<const N: usize>(
+        &mut self,
+        indices: [usize; N],
+    ) -> Result<[&mut T; N], GetDisjointMutError> {
+        let mut values = [core::ptr::null_mut(); N];
+        for (at, (&idx, value)) in indices.iter().zip(&mut values).enumerate() {
+            *value = self.chunks.value(idx).ok_or(GetDisjointMutError::IndexOutOfBounds)?;
+            if indices[..at].contains(&idx) {
+                return Err(GetDisjointMutError::OverlappingIndices);
+            }
+        }
+        // SAFETY: as for `get_mut`, each a value of the view under its mutable
+        // borrow. Distinct indices give distinct values. A value never
+        // straddles two chunks, and the commit refuses a handle two of whose
+        // chunks overlap, as the handle claims each. A caller's chunks split
+        // one borrowed run of values. Values that take no bytes overlap none.
+        Ok(values.map(|value| unsafe { &mut *value }))
     }
 }
 
@@ -529,7 +591,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use core::assert_matches;
+    use core::{assert_matches, slice::GetDisjointMutError};
 
     use super::{ChunksMut, Split};
 
@@ -657,5 +719,58 @@ mod tests {
             *view.get_mut(idx).expect("a value") = 10 * idx as u64 + 1;
         }
         assert_eq!([1, 11, 21, 31, 41, 51, 61, 71, 81], values);
+    }
+
+    /// Verifies that for every pair and triple of indices up to past the
+    /// values, a view of three chunks gives the values at the places a slice
+    /// of as many values gives, or refuses the indices as the slice does.
+    #[test]
+    fn test_chunks_mut_get_disjoint_mut_matches_a_slice() {
+        let mut values = [0u64; 9];
+        let base = values.as_ptr().addr();
+        let mut table = [0; 3];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        let mut slice = [0u64; 9];
+        let slice_base = slice.as_ptr().addr();
+        /// The place of each value among values starting at the base.
+        fn places<const N: usize>(values: [&mut u64; N], base: usize) -> [usize; N] {
+            values.map(|value| (core::ptr::from_mut(value).addr() - base) / size_of::<u64>())
+        }
+        for first in 0..=10 {
+            for second in 0..=10 {
+                let indices = [first, second];
+                assert_eq!(
+                    slice.get_disjoint_mut(indices).map(|values| places(values, slice_base)),
+                    view.get_disjoint_mut(indices).map(|values| places(values, base)),
+                    "{indices:?}"
+                );
+                for third in 0..=9 {
+                    let indices = [first, second, third];
+                    assert_eq!(
+                        slice.get_disjoint_mut(indices).map(|values| places(values, slice_base)),
+                        view.get_disjoint_mut(indices).map(|values| places(values, base)),
+                        "{indices:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_chunks_mut_get_disjoint_mut_writes_reach_values_of_two_chunks() {
+        let mut values = [0u64; 9];
+        let mut table = [0; 3];
+        let mut view = ChunksMut::new(&mut values, &mut table).expect("an even split");
+        let [start, end] = view.get_disjoint_mut([3, 2]).expect("two values");
+        *start = 1;
+        *end = 2;
+        assert_eq!([0, 0, 2, 1, 0, 0, 0, 0, 0], values);
+    }
+
+    #[test]
+    fn test_chunks_mut_get_disjoint_mut_of_an_empty_view_gives_only_no_values() {
+        let mut view = ChunksMut::<u64>::new(&mut [], &mut []).expect("an empty split");
+        assert_matches!(view.get_disjoint_mut([]), Ok([]));
+        assert_matches!(view.get_disjoint_mut([0]), Err(GetDisjointMutError::IndexOutOfBounds));
     }
 }
