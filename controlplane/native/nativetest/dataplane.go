@@ -34,9 +34,10 @@ import (
 
 // packetMemory sizes the packet zone after the control-plane zone.
 //
-// It holds every mbuf of the harness's pool and the packets this process
+// It holds the harness's pool, 1024 mbufs in blocks of 32 KiB, about
+// 32 MiB at most, and the packets and benchmark batches this process
 // builds; the storage is sparse, so pages no packet touches cost nothing.
-const packetMemory = 256 << 20
+const packetMemory = 64 << 20
 
 // scratchMemory sizes the arena after the packet zone that each request's
 // arrays are staged in.
