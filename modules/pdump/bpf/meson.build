@@ -27,7 +27,25 @@ pcap_opts.add_cmake_defines({
 # Don't propagate -Werror/-Wall/-Wextra into the third-party subproject.
 pcap_opts.set_override_option('werror', 'false')
 pcap_opts.set_override_option('warning_level', '0')
+# The filter compiler is built without sanitizers, so the control plane that
+# loads it needs no sanitizer runtime.
+pcap_opts.set_override_option('b_sanitize', 'none')
 libpcap_project = cmake.subproject('libpcap', options: pcap_opts)
 libpcap_dep = libpcap_project.dependency('pcap_static')
+
+# DPDK's converter and verifier for the filter compiler, built here without
+# sanitizers.
+#
+# Meson cannot override options on a target the DPDK subproject declares, so
+# its sources are built again, only for the compiler, with DPDK's own flags.
+pdump_rte_bpf = static_library(
+  'pdump_rte_bpf',
+  'rte_bpf.c',
+  c_args: libdpdk.get_variable('default_cflags') + ['-DRTE_LOG_DEFAULT_LOGTYPE=lib.bpf'],
+  dependencies: [libdpdk_inc_dep, libpcap_dep],
+  override_options: ['b_sanitize=none', 'warning_level=0', 'werror=false'],
+  pic: true,
+)
+
 # The control plane builds the compiler beside its director.
 pdump_bpf_sources = files('compile.c')
