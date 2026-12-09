@@ -1,7 +1,6 @@
 package routemplspb_test
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -90,111 +89,6 @@ func Test_CreateConfigRequest_Validate(t *testing.T) {
 	}
 }
 
-// Test_UpdateConfigRequest_Validate verifies that names and both update event
-// variants delegate label validation with their complete field paths.
-func Test_UpdateConfigRequest_Validate(t *testing.T) {
-	cases := []struct {
-		name    string
-		request *routemplspb.UpdateConfigRequest
-		message string
-	}{
-		{
-			name:    "empty name",
-			request: &routemplspb.UpdateConfigRequest{},
-			message: "name is required",
-		},
-		{
-			name: "withdraw missing next hop",
-			request: &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{{
-					Event: &routemplspb.UpdateEvent_Withdraw{
-						Withdraw: &routemplspb.Rule{Prefix: &commonpb.IPPrefix{}},
-					},
-				}},
-			},
-			message: "updates[0]: withdraw: nexthop is required",
-		},
-		{
-			name: "update label above maximum",
-			request: &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{{
-					Event: &routemplspb.UpdateEvent_Update{
-						Update: &routemplspb.Rule{
-							Prefix:  &commonpb.IPPrefix{},
-							Nexthop: &routemplspb.NextHop{Label: 1048576},
-						},
-					},
-				}},
-			},
-			message: "updates[0]: update: nexthop: label 1048576 must be in range 0..1048575",
-		},
-		{
-			name: "withdraw label above maximum",
-			request: &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{{
-					Event: &routemplspb.UpdateEvent_Withdraw{
-						Withdraw: &routemplspb.Rule{
-							Prefix:  &commonpb.IPPrefix{},
-							Nexthop: &routemplspb.NextHop{Label: 1048576},
-						},
-					},
-				}},
-			},
-			message: "updates[0]: withdraw: nexthop: label 1048576 must be in range 0..1048575",
-		},
-		{
-			name: "parser-owned fields omitted",
-			request: &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{{
-					Event: &routemplspb.UpdateEvent_Update{
-						Update: &routemplspb.Rule{
-							Prefix:  &commonpb.IPPrefix{},
-							Nexthop: &routemplspb.NextHop{},
-						},
-					},
-				}},
-			},
-		},
-		{
-			name: "update counter at maximum length",
-			request: &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{{
-					Event: &routemplspb.UpdateEvent_Update{
-						Update: &routemplspb.Rule{
-							Prefix: &commonpb.IPPrefix{},
-							Nexthop: &routemplspb.NextHop{
-								Counter: strings.Repeat("x", commonpb.MaxCounterNameLen),
-							},
-						},
-					},
-				}},
-			},
-			message: "updates[0]: update: nexthop: counter must be shorter than 128 bytes",
-		},
-		{
-			name:    "empty update list",
-			request: &routemplspb.UpdateConfigRequest{Name: "mpls0"},
-		},
-		{name: "nil request", message: "name is required"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.request.Validate()
-			if tc.message == "" {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, tc.message)
-			}
-		})
-	}
-}
-
 // Test_ShowConfigRequest_Validate verifies that an empty or nil request is
 // rejected while a named request passes.
 func Test_ShowConfigRequest_Validate(t *testing.T) {
@@ -236,66 +130,6 @@ func Test_DeleteConfigRequest_Validate(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.request.Validate()
-			if tc.message == "" {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, tc.message)
-			}
-		})
-	}
-}
-
-// Test_UpdateEvent_Validate verifies that each oneof branch reports invalid
-// labels without rejecting an event whose parsed contents are absent.
-//
-// An event without a branch is rejected.
-func Test_UpdateEvent_Validate(t *testing.T) {
-	cases := []struct {
-		name    string
-		event   *routemplspb.UpdateEvent
-		message string
-	}{
-		{
-			name: "update label above maximum",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Update{
-				Update: &routemplspb.Rule{
-					Prefix:  &commonpb.IPPrefix{},
-					Nexthop: &routemplspb.NextHop{Label: 1048576},
-				},
-			}},
-			message: "update: nexthop: label 1048576 must be in range 0..1048575",
-		},
-		{
-			name: "withdraw label above maximum",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Withdraw{
-				Withdraw: &routemplspb.Rule{
-					Prefix:  &commonpb.IPPrefix{},
-					Nexthop: &routemplspb.NextHop{Label: 1048576},
-				},
-			}},
-			message: "withdraw: nexthop: label 1048576 must be in range 0..1048575",
-		},
-		{
-			name: "valid update",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Update{Update: &routemplspb.Rule{
-				Prefix:  &commonpb.IPPrefix{},
-				Nexthop: &routemplspb.NextHop{},
-			}}},
-		},
-		{
-			name: "valid withdraw",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Withdraw{Withdraw: &routemplspb.Rule{
-				Prefix:  &commonpb.IPPrefix{},
-				Nexthop: &routemplspb.NextHop{},
-			}}},
-		},
-		{name: "event without a branch", event: &routemplspb.UpdateEvent{}, message: "event is required"},
-		{name: "nil event", message: "event is required"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.event.Validate()
 			if tc.message == "" {
 				require.NoError(t, err)
 			} else {

@@ -3,6 +3,14 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## route-mpls no longer applies incremental changes
+
+The route-mpls `UpdateConfig` RPC is deprecated and answers `Unimplemented`.
+`CreateConfig`, which replaces the whole rule set, is the only way to change
+rules: a client that sent `UpdateConfig` sends the whole rule set instead.
+
+- `yanet-cli-route-mpls` loses its `update` and `withdraw` commands.
+
 ## Go code builds without cgo
 
 The dataplane test helper is a C program, and no Go code of the repository

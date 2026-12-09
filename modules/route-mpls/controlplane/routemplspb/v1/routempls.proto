@@ -8,10 +8,13 @@ import "common/commonpb/v1/ipaddr.proto";
 option go_package = "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1;routemplspb";
 
 service RouteMPLSService {
-  // Create mpls route module
+  // CreateConfig replaces the whole rule set of a route-mpls config,
+  // creating the config when it is missing.
   rpc CreateConfig(CreateConfigRequest) returns (CreateConfigResponse);
-  // Update mpls route module
-  rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse);
+  // Answers Unimplemented. Replace the whole rule set with CreateConfig.
+  rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse) {
+    option deprecated = true;
+  }
   // Allows to delete config if it is not referenced
   // by any pipeline.
   rpc DeleteConfig(DeleteConfigRequest) returns (DeleteConfigResponse);
@@ -29,11 +32,15 @@ message CreateConfigRequest {
 message CreateConfigResponse {}
 
 message UpdateConfigRequest {
+  option deprecated = true;
+
   string name = 1;
   repeated UpdateEvent updates = 2;
 }
 
 message UpdateEvent {
+  option deprecated = true;
+
   oneof event {
     Rule update = 1;
     // Matches by prefix, destination_ip, and label only. Every other
@@ -42,7 +49,9 @@ message UpdateEvent {
   }
 }
 
-message UpdateConfigResponse {}
+message UpdateConfigResponse {
+  option deprecated = true;
+}
 
 message ShowConfigRequest { string name = 1; }
 

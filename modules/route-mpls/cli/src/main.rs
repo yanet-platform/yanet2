@@ -1,7 +1,5 @@
 //! CLI for YANET "route-mpls" module.
 
-use core::net::IpAddr;
-
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod routemplspb {
     tonic::include_proto!("modules.route_mpls.controlplane.routemplspb.v1");
@@ -9,11 +7,9 @@ pub mod routemplspb {
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use netip::{Contiguous, IpNetwork};
 use routemplspb::{
-    CreateConfigRequest, DeleteConfigRequest, ListConfigsRequest, NextHop, Rule, ShowConfigRequest,
-    UpdateConfigRequest, UpdateEvent, route_mpls_service_client::RouteMplsServiceClient,
-    route_mpls_service_server::SERVICE_NAME, update_event::Event,
+    CreateConfigRequest, DeleteConfigRequest, ListConfigsRequest, Rule, ShowConfigRequest,
+    route_mpls_service_client::RouteMplsServiceClient, route_mpls_service_server::SERVICE_NAME,
 };
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -45,10 +41,6 @@ pub enum ModeCmd {
     Create(RouteCreateCmd),
     /// Delete a config.
     Delete(RouteDeleteCmd),
-    /// Update a route in a config.
-    Update(RouteUpdateCmd),
-    /// Withdraw a route from a config.
-    Withdraw(RouteWithdrawCmd),
 }
 
 impl ModeCmd {
@@ -58,8 +50,6 @@ impl ModeCmd {
             Self::Show(..) => "show",
             Self::Create(..) => "create",
             Self::Delete(..) => "delete",
-            Self::Update(..) => "update",
-            Self::Withdraw(..) => "withdraw",
         }
     }
 }
@@ -83,47 +73,6 @@ pub struct RouteDeleteCmd {
     /// Route config name.
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
     pub config_name: String,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub struct RouteUpdateCmd {
-    /// Route config name.
-    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
-    pub config_name: String,
-    /// Route prefix.
-    #[arg(long = "prefix", short = 'p')]
-    pub prefix: Contiguous<IpNetwork>,
-    /// The IP address of the tunnel destination.
-    #[arg(long = "dst")]
-    pub dst_addr: IpAddr,
-    /// The MPLS Label to encapsulate packets into.
-    #[arg(long = "label", value_parser = clap::value_parser!(u32).range(0..=1_048_575))]
-    pub mpls_label: u32,
-    /// The IP address of the tunnel source.
-    #[arg(long = "src")]
-    pub src_addr: IpAddr,
-    /// The ECMP weight.
-    #[arg(long = "weight")]
-    pub weight: u64,
-    /// Nexthop counter name.
-    #[arg(long = "counter")]
-    pub counter: String,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub struct RouteWithdrawCmd {
-    /// Route config name.
-    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
-    pub config_name: String,
-    /// Route prefix.
-    #[arg(long = "prefix", short = 'p')]
-    pub prefix: Contiguous<IpNetwork>,
-    /// The IP address of the tunnel destination.
-    #[arg(long = "dst")]
-    pub dst_addr: IpAddr,
-    /// The MPLS Label to encapsulate packets into.
-    #[arg(long = "label", value_parser = clap::value_parser!(u32).range(0..=1_048_575))]
-    pub mpls_label: u32,
 }
 
 fn client(channel: LayeredChannel) -> RouteMplsServiceClient<LayeredChannel> {
@@ -152,8 +101,6 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::Show(cmd) => show_config(&mut service, cmd).await,
         ModeCmd::Create(cmd) => create_config(&mut service, cmd).await,
         ModeCmd::Delete(cmd) => delete_config(&mut service, cmd).await,
-        ModeCmd::Update(cmd) => update_route(&mut service, cmd).await,
-        ModeCmd::Withdraw(cmd) => withdraw_route(&mut service, cmd).await,
     }
 }
 
@@ -200,12 +147,7 @@ async fn show_config(service: &mut RouteMplsService, cmd: RouteShowCmd) -> Resul
             );
 
             if response.rules.is_empty() {
-                output::empty_with_hint(
-                    format_args!("No route-mpls rules found for '{}'.", cmd.config_name),
-                    format_args!(
-                        "create one with 'yanet-cli-route-mpls update --name <name> --prefix <cidr> --dst <addr> --label <n> --src <addr> --weight <n> --counter <counter-name>'"
-                    ),
-                );
+                output::empty(format_args!("No route-mpls rules found for '{}'.", cmd.config_name));
             }
         },
     );
@@ -241,65 +183,6 @@ async fn delete_config(service: &mut RouteMplsService, cmd: RouteDeleteCmd) -> R
         .await?;
 
     output::success("delete", format_args!("Deleted config '{}'.", cmd.config_name));
-
-    Ok(())
-}
-
-async fn update_route(service: &mut RouteMplsService, cmd: RouteUpdateCmd) -> Result<(), Error> {
-    let request = UpdateConfigRequest {
-        name: cmd.config_name.clone(),
-        updates: vec![UpdateEvent {
-            event: Some(Event::Update(Rule {
-                prefix: Some(cmd.prefix.into()),
-                nexthop: Some(NextHop {
-                    kind: routemplspb::ActionKind::Tunnel.into(),
-                    label: cmd.mpls_label,
-                    source_ip: Some(cmd.src_addr.into()),
-                    destination_ip: Some(cmd.dst_addr.into()),
-                    weight: cmd.weight,
-                    counter: cmd.counter,
-                }),
-            })),
-        }],
-    };
-    service
-        .unary("update", request, async |client, request| {
-            client.update_config(request).await
-        })
-        .await?;
-
-    output::success("update", format_args!("Updated route in config '{}'.", cmd.config_name));
-
-    Ok(())
-}
-
-async fn withdraw_route(service: &mut RouteMplsService, cmd: RouteWithdrawCmd) -> Result<(), Error> {
-    let request = UpdateConfigRequest {
-        name: cmd.config_name.clone(),
-        updates: vec![UpdateEvent {
-            event: Some(Event::Withdraw(Rule {
-                prefix: Some(cmd.prefix.into()),
-                nexthop: Some(NextHop {
-                    kind: routemplspb::ActionKind::Tunnel.into(),
-                    label: cmd.mpls_label,
-                    source_ip: None,
-                    destination_ip: Some(cmd.dst_addr.into()),
-                    weight: 0,
-                    counter: "".to_string(),
-                }),
-            })),
-        }],
-    };
-    service
-        .unary("withdraw", request, async |client, request| {
-            client.update_config(request).await
-        })
-        .await?;
-
-    output::success(
-        "withdraw",
-        format_args!("Withdrew route from config '{}'.", cmd.config_name),
-    );
 
     Ok(())
 }

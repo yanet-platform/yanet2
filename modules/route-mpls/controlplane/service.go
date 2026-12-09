@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
-	"slices"
 
 	"go.uber.org/zap"
 
@@ -88,13 +87,6 @@ func (m *NextHopList) Insert(nextHop NextHop) {
 		m.NextHops[idx] = nextHop
 	} else {
 		m.NextHops = append(m.NextHops, nextHop)
-	}
-}
-
-// Remove removes a nexthop from the list by destination and MPLS label.
-func (m *NextHopList) Remove(nextHop NextHop) {
-	if idx := m.lookup(nextHop.Destination, nextHop.MPLSLabel); idx != -1 {
-		m.NextHops = slices.Delete(m.NextHops, idx, idx+1)
 	}
 }
 
@@ -363,91 +355,6 @@ func (m *RouteMPLSService) CreateConfig(
 	return &routemplspb.CreateConfigResponse{}, nil
 }
 
-// UpdateConfig applies incremental prefix updates or withdrawals to an
-// existing route-mpls module configuration.
-//
-// A config this process does not hold reports NotFound, so a client sends
-// the whole rule set with CreateConfig first: after a control-plane
-// restart the dataplane may still run a full table this process never
-// saw, which a set of changes alone would replace.
-func (m *RouteMPLSService) UpdateConfig(
-	ctx context.Context,
-	req *routemplspb.UpdateConfigRequest,
-) (*routemplspb.UpdateConfigResponse, error) {
-	name := req.Name
-	err := m.core.Mutate(name, func(current *routeMPLSConfig, ok bool) (*routeMPLSConfig, error) {
-		if !ok {
-			return nil, status.Errorf(codes.NotFound,
-				"config %q not found; create it first", name,
-			)
-		}
-
-		// Every mutation below copies the nexthop list it touches, since
-		// the trie clone shares the lists with the published config.
-		//
-		// Readers see the published config without a lock, and a failed
-		// publish keeps it live, so an in-place change would both race
-		// with them and corrupt what stays published.
-		config := &routeMPLSConfig{Prefixes: current.Prefixes.Clone()}
-
-		for _, update := range req.Updates {
-			if u := update.GetUpdate(); u != nil {
-				prefix, err := u.GetPrefix().ToPrefix()
-				if err != nil {
-					return nil, status.Errorf(codes.InvalidArgument, "failed to parse prefix: %v", err)
-				}
-
-				nextHop, err := makeNextHop(u.Nexthop)
-				if err != nil {
-					return nil, status.Errorf(codes.InvalidArgument, "failed to parse nexthop: %v", err)
-				}
-
-				config.Prefixes.InsertOrUpdate(
-					prefix,
-					func() NextHopList {
-						return NextHopList{
-							NextHops: append(make([]NextHop, 0, 1), nextHop),
-						}
-					},
-					func(list NextHopList) NextHopList {
-						list.NextHops = slices.Clone(list.NextHops)
-						list.Insert(nextHop)
-						return list
-					},
-				)
-			}
-
-			if w := update.GetWithdraw(); w != nil {
-				prefix, err := w.GetPrefix().ToPrefix()
-				if err != nil {
-					return nil, status.Errorf(codes.InvalidArgument, "failed to parse prefix: %v", err)
-				}
-
-				nextHop, err := makeWithdrawNextHop(w.Nexthop)
-				if err != nil {
-					return nil, status.Errorf(codes.InvalidArgument, "failed to parse nexthop: %v", err)
-				}
-
-				config.Prefixes.UpdateOrDelete(
-					prefix,
-					func(list NextHopList) (NextHopList, bool) {
-						list.NextHops = slices.Clone(list.NextHops)
-						list.Remove(nextHop)
-						return list, len(list.NextHops) == 0
-					},
-				)
-			}
-		}
-
-		return config, nil
-	})
-	if err != nil {
-		return nil, crud.PublishError(name, err, routemplsshm.ErrInvalidRule, classify.ErrInvalidRule)
-	}
-
-	return &routemplspb.UpdateConfigResponse{}, nil
-}
-
 func makeNextHop(nexthop *routemplspb.NextHop) (NextHop, error) {
 	src, err := nexthop.GetSourceIp().ToAddr()
 	if err != nil {
@@ -469,19 +376,5 @@ func makeNextHop(nexthop *routemplspb.NextHop) (NextHop, error) {
 		MPLSLabel:   nexthop.Label,
 		Weight:      nexthop.Weight,
 		Counter:     nexthop.Counter,
-	}, nil
-}
-
-// makeWithdrawNextHop parses only the destination and label, the sole
-// fields a withdraw is matched by. Other nexthop fields are ignored.
-func makeWithdrawNextHop(nexthop *routemplspb.NextHop) (NextHop, error) {
-	destination, err := nexthop.GetDestinationIp().ToAddr()
-	if err != nil {
-		return NextHop{}, fmt.Errorf("invalid destination_ip (bytes=%x): %w", nexthop.GetDestinationIp().GetAddr(), err)
-	}
-
-	return NextHop{
-		Destination: destination,
-		MPLSLabel:   nexthop.GetLabel(),
 	}, nil
 }
