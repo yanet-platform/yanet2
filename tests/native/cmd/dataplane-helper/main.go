@@ -17,9 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"runtime/debug"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -28,15 +26,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
-// holdArg starts the helper as the process the linger fault leaves behind.
-const holdArg = "--hold-error-output"
-
 func main() {
 	// A panic is a crash of the helper, never a reply.
 	debug.SetTraceback("crash")
-	if len(os.Args) == 2 && os.Args[1] == holdArg {
-		hold()
-	}
 	exitCode := run()
 	if exitCode == 0 {
 		prepareExit()
@@ -44,18 +36,8 @@ func main() {
 	os.Exit(exitCode)
 }
 
-// hold keeps inherited stderr open until the client's lifetime pipe reaches EOF.
-func hold() {
-	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
-		report("hold: %v", err)
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-
 // run serves the client and returns the helper's exit status: zero after
-// a clean quit, 1 for a failure and 3 for the exit fault. Status 2 on
-// startup identifies a legacy helper reading its options from stdin.
+// a clean quit and 1 for a failure.
 func run() int {
 	// A subprocess must not keep the transport alive after the helper exits.
 	for descriptor := int(helperproto.StorageFD); descriptor <= int(helperproto.ClientLifetimeFD); descriptor++ {
@@ -86,16 +68,8 @@ func run() int {
 		return 1
 	}
 	m.mailbox = mailbox
-	m.clientLifetime = clientLifetime
 	m.frameFile = os.NewFile(uintptr(helperproto.FramesFD), "helper frames")
-	version := helperproto.Version
-	if m.fault == helperproto.FaultOldVersion {
-		version--
-	}
-	if err := mailbox.Respond(helperproto.Start.Result(func(reply *helperproto.Message, optimized *bool) {
-		reply.Version = version
-		*optimized = BuildOptimized()
-	})); err != nil {
+	if err := mailbox.Respond(helperproto.Start.Result(helperproto.Scalar(BuildOptimized()))); err != nil {
 		report("reply: %v", err)
 		if err := m.close(); err != nil {
 			report("%v", err)
@@ -117,12 +91,10 @@ type helper struct {
 	rooms   *helperproto.FrameMapping
 	prepare func() (*PreparedBatch, error)
 	storage *helperproto.StorageMapping
-	fault   helperproto.Fault
 	// cpStart is the storage offset of the control-plane zone.
-	cpStart        uint64
-	mailbox        *helperproto.Mailbox
-	frameFile      *os.File
-	clientLifetime *os.File
+	cpStart   uint64
+	mailbox   *helperproto.Mailbox
+	frameFile *os.File
 }
 
 // open lays the harness out in the storage the descriptor names.
@@ -132,13 +104,6 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 		return nil, err
 	}
 	options := helperproto.Start.Input(message)
-	fault := helperproto.Fault(helperproto.Get(message, &options.Fault))
-	if message.Err != nil {
-		return nil, message.Err
-	}
-	if fault == helperproto.FaultRefuseVersion {
-		return nil, fmt.Errorf("dataplane client protocol version %d, want %d: %w", message.Version, helperproto.Version-1, syscall.EPROTONOSUPPORT)
-	}
 	file := os.NewFile(uintptr(helperproto.StorageFD), "storage")
 	size := options.CpMemory + options.DpMemory
 	if size < options.DpMemory {
@@ -181,7 +146,7 @@ func open(mailbox *helperproto.Mailbox) (*helper, error) {
 	if err != nil {
 		return nil, errors.Join(err, storage.Close())
 	}
-	return &helper{harness: harness, storage: storage, fault: fault, cpStart: options.DpMemory}, nil
+	return &helper{harness: harness, storage: storage, cpStart: options.DpMemory}, nil
 }
 
 // serve answers requests until quit and returns the helper's exit status.
@@ -240,9 +205,6 @@ func (m *helper) begin(request *helperproto.Message) error {
 	if err := m.validateMarks(marks); err != nil {
 		return err
 	}
-	if err := m.inject(); err != nil {
-		return err
-	}
 	if request.Opcode().RefreshesMarks() {
 		poison(m.storage.Bytes, m.cpStart, marks)
 	}
@@ -256,12 +218,6 @@ func (m *helper) answer(request *helperproto.Message) (func(*helperproto.Message
 		offset := *helperproto.Deliver.Input(request)
 		if err := m.begin(request); err != nil {
 			return nil, err
-		}
-		if m.fault == helperproto.FaultReadPastGeneration {
-			m.fault = helperproto.FaultNone
-			if err := readPast(m.storage.Bytes, offset+GenerationSize); err != nil {
-				return nil, err
-			}
 		}
 		return nil, m.harness.Deliver(offset)
 	case helperproto.OpRound:
@@ -298,16 +254,6 @@ func (m *helper) answer(request *helperproto.Message) (func(*helperproto.Message
 			return nil, err
 		}
 		return nil, m.harness.SetAllocationBudget(budget)
-	case helperproto.OpInspectMark:
-		offset := *helperproto.InspectMark.Input(request)
-		if err := m.begin(request); err != nil {
-			return nil, err
-		}
-		if offset < m.cpStart || offset >= uint64(len(m.storage.Bytes)) {
-			return nil, errors.New("sanitizer probe outside the control-plane zone")
-		}
-		poisoned := unaddressable(&m.storage.Bytes[offset])
-		return helperproto.InspectMark.Result(helperproto.Scalar(poisoned)), nil
 	case helperproto.OpBench:
 		bench := helperproto.Bench.Input(request)
 		options := benchOptions(request, bench)
@@ -494,9 +440,6 @@ func (m *helper) runRewritten() (time.Duration, error) {
 	if err := m.validateMarks(marks); err != nil {
 		return 0, err
 	}
-	if err := m.inject(); err != nil {
-		return 0, err
-	}
 	poison(m.storage.Bytes, m.cpStart, marks)
 	return m.batch.RunRewritten()
 }
@@ -513,51 +456,6 @@ func (m *helper) roundOutput(reply *helperproto.Message, result *helperproto.Rou
 	result.OutstandingMbufs = m.harness.OutstandingMbufs()
 	reply.Frames(&result.Output, output)
 	reply.Frames(&result.Drop, drop)
-}
-
-// inject shows the fault the helper was started with, at its first
-// request but quit; an error refuses that request.
-func (m *helper) inject() error {
-	fault := m.fault
-	switch fault {
-	case helperproto.FaultNone, helperproto.FaultExit, helperproto.FaultReadPastGeneration:
-		return nil
-	}
-	m.fault = helperproto.FaultNone
-	switch fault {
-	case helperproto.FaultCrash:
-		// No core dump: the crash is known and a dump takes time.
-		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
-			report("keep the crash from dumping core: %v", err)
-		}
-		panic("injected crash")
-	case helperproto.FaultLinger:
-		// The process lives on, holding the error output, until killed or
-		// until the client's lifetime pipe closes.
-		holder := exec.Command("/proc/self/exe", holdArg)
-		holder.Stdin = m.clientLifetime
-		holder.Stderr = os.Stderr
-		if err := holder.Start(); err != nil {
-			return fmt.Errorf("start a process holding the error output: %w", err)
-		}
-		report("injected exit leaving a process behind")
-		os.Exit(1)
-	case helperproto.FaultHang:
-		report("injected hang")
-		for {
-			// The pause ends at every signal the runtime gets.
-			_ = unix.Pause()
-		}
-	case helperproto.FaultError:
-		return errors.New("injected error")
-	case helperproto.FaultLeak:
-		if err := m.harness.LeakMbuf(); err != nil {
-			return fmt.Errorf("leak: %w", err)
-		}
-	case helperproto.FaultSanitizer:
-		return readPoisonedFromC()
-	}
-	return nil
 }
 
 // quit frees the harness, refusing quit when mbufs are left outstanding,
@@ -578,9 +476,6 @@ func (m *helper) quit() int {
 	if err := m.mailbox.Respond(nil); err != nil {
 		report("reply: %v", err)
 		return 1
-	}
-	if m.fault == helperproto.FaultExit {
-		return 3
 	}
 	return 0
 }

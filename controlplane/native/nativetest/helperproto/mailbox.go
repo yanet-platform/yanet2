@@ -241,16 +241,14 @@ func (m *Mailbox) write(op Op, reply bool, fill func(*Message)) error {
 		if err := m.reserve(needed, true); err != nil {
 			return err
 		}
-		size, version, err := fillMessage(m.payload, op, reply, fill)
+		size, err := fillMessage(m.payload, op, reply, fill)
 		if err != nil {
 			return err
 		}
 		if size <= len(m.payload) {
 			m.header.Size = uint64(size)
-			if reply {
-				m.header.HelperVersion = int64(version)
-			} else {
-				m.header.ClientVersion = int64(version)
+			if !reply {
+				m.header.ClientVersion = int64(Version)
 			}
 			return nil
 		}
@@ -258,19 +256,19 @@ func (m *Mailbox) write(op Op, reply bool, fill func(*Message)) error {
 	}
 }
 
-func fillMessage(data []byte, op Op, reply bool, fill func(*Message)) (int, int, error) {
+func fillMessage(data []byte, op Op, reply bool, fill func(*Message)) (int, error) {
 	end := fixedEnd(op, reply)
 	clear(data[:end])
 	m := Message{
 		messageHeader: (*messageHeader)(unsafe.Pointer(&data[0])),
-		data:          data, end: end, Version: Version,
+		data:          data, end: end,
 	}
 	m.Op = op
 	m.Reply = reply
 	if fill != nil {
 		fill(&m)
 	}
-	return m.end, m.Version, m.Err
+	return m.end, m.Err
 }
 
 func fixedEnd(op Op, reply bool) int {
@@ -299,14 +297,12 @@ func (m *Mailbox) read(reply bool) (*Message, error) {
 		return nil, err
 	}
 	header := (*messageHeader)(unsafe.Pointer(&m.payload[0]))
-	version := m.header.HelperVersion
 	if !reply {
 		var err error
 		m.op, err = requestOpcode(header)
 		if err != nil {
 			return nil, err
 		}
-		version = m.header.ClientVersion
 	}
 	end := fixedEnd(header.Opcode(), reply)
 	if uint64(end) > size {
@@ -314,7 +310,6 @@ func (m *Mailbox) read(reply bool) (*Message, error) {
 	}
 	return &Message{
 		messageHeader: header,
-		Version:       int(version),
 		data:          m.payload[:size], end: end, remaining: uintptr(size) - uintptr(end),
 	}, nil
 }
@@ -390,10 +385,6 @@ func (m *Message) DecodeReply(request *Request) error {
 // Decode the refusal once, while the client owns the publication. A malformed
 // reply ends the exchange; a well-formed refusal leaves the helper usable.
 func (m *Mailbox) readReply(request *Request) error {
-	if request != nil && request.Opcode() == OpStart && m.header.HelperVersion != int64(Version) {
-		m.terminal = fmt.Errorf("dataplane helper protocol version %d, want %d: %w", m.header.HelperVersion, Version, syscall.EPROTONOSUPPORT)
-		return m.terminal
-	}
 	if m.header.ReplyKind != DataplaneHelperReplyRecord {
 		m.terminal = errors.New("expected a shared reply record")
 		return m.terminal

@@ -53,7 +53,6 @@ type messageHeader = DataplaneHelperMessage
 // read yields no data and records the error before the operation can run.
 type Message struct {
 	*messageHeader
-	Version   int
 	data      []byte
 	end       int
 	remaining uintptr
@@ -123,7 +122,6 @@ var (
 	BenchReserve     = define[Benchmark, FrameLocations](OpBenchReserve, BenchReserveInputSize, BenchReserveOutputSize)
 	BenchPrepare     = define[Empty, Empty](OpBenchPrepare, BenchPrepareInputSize, BenchPrepareOutputSize)
 	BenchRelease     = define[Empty, Empty](OpBenchRelease, BenchReleaseInputSize, BenchReleaseOutputSize)
-	InspectMark      = define[uint64, bool](OpInspectMark, InspectMarkInputSize, InspectMarkOutputSize)
 	ParseFrames      = define[Frames, Bytes](OpParseFrames, ParseFramesInputSize, ParseFramesOutputSize)
 )
 

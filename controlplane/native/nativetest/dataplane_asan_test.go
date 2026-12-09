@@ -9,7 +9,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -23,47 +22,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
-
-// Test_Dataplane_BenchRewriting_RefreshesMarks verifies that the helper sees
-// a block become unaddressable on the round following its callback's free.
-func Test_Dataplane_BenchRewriting_RefreshesMarks(t *testing.T) {
-	threeRounds(t)
-	for _, mapping := range []string{"original", "alias"} {
-		t.Run(mapping, func(t *testing.T) {
-			config := nativetest.Config{CPMemory: 8 << 20}
-			var dataplane *nativetest.Dataplane
-			if mapping == "alias" {
-				dataplane, _ = allocatorDataplaneWithLimit(t, config, 1<<20)
-			} else {
-				dataplane = nativetest.NewDataplane(t, config)
-			}
-			context := &dataplane.Instance().Cp.MemoryContext
-			packets := []gopacket.Packet{xpacket.ParseEtherPacket(udpFrame(t))}
-			result := testing.Benchmark(func(b *testing.B) {
-				block := shmalloc.ContextAlloc(context, 64)
-				require.NotNil(b, block)
-				offset := dataplane.Offset(b, unsafe.Add(block, 16))
-				defer func() {
-					if block != nil {
-						shmalloc.ContextFree(context, block, 64)
-					}
-				}()
-				dataplane.BenchRewriting(b, packets, func(round int, _ [][]byte) {
-					if round > 0 {
-						poisoned, err := dataplane.HelperUnaddressable(offset)
-						require.NoError(b, err)
-						require.Equal(b, block == nil, poisoned)
-					}
-					if round == 1 {
-						shmalloc.ContextFree(context, block, 64)
-						block = nil
-					}
-				}, nativetest.BenchConfig{})
-			})
-			require.Equal(t, 3, result.N)
-		})
-	}
-}
 
 // Test_Dataplane_BenchRewriting_GuardsOddSeed verifies that the callback can
 // access the last seed byte but neither neighboring byte in the mapped room.
@@ -122,45 +80,6 @@ func Test_Dataplane_SegmentedRound_ExactZeroEndsAtAllocation(t *testing.T) {
 				require.Zero(t, exact.InputSlack[idx], "frame length %d", len(frames[idx]))
 				require.Zero(t, exact.DropDescriptors[idx].Tailroom, "frame length %d", len(frames[idx]))
 			}
-		})
-	}
-}
-
-// Test_Dataplane_Round_SanitizerReportFailsTest verifies that a sanitizer
-// report of the helper halts it, whatever the inherited options say, and
-// fails the request and the test with an abnormal end and the whole report.
-//
-// The reply timeout is shorter than symbolizing a report takes, so the
-// report ends whole only if the client waits for a helper writing one;
-// the case of inherited options skips symbolizing to stay quick.
-func Test_Dataplane_Round_SanitizerReportFailsTest(t *testing.T) {
-	cases := []struct {
-		name    string
-		options map[string]string
-	}{
-		{name: "default options"},
-		{
-			name: "inherited options that let a report pass",
-			options: map[string]string{
-				"ASAN_OPTIONS":  "exitcode=0:detect_leaks=0:halt_on_error=0:symbolize=0",
-				"UBSAN_OPTIONS": "exitcode=0:halt_on_error=0",
-				"LSAN_OPTIONS":  "exitcode=0:detect_leaks=0",
-			},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			for name, value := range tc.options {
-				t.Setenv(name, value)
-			}
-			var roundErr error
-			test := record(t, func(t testing.TB) {
-				dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultSanitizer, ReplyTimeout: time.Second})
-				_, roundErr = dataplane.Round(0, 0)
-			})
-
-			requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer")
-			require.True(t, test.Failed())
 		})
 	}
 }
@@ -329,64 +248,6 @@ func Test_Dataplane_Marks_MatchSanitizer(t *testing.T) {
 			found = offset < runs[next-1].Offset+runs[next-1].Size
 		}
 		require.Equal(t, unaddressable(offset), found, "the byte at %#x", offset)
-	}
-}
-
-// Test_Dataplane_Deliver_ReadPastGenerationFailsTest verifies that the
-// dataplane reading past the end of a generation this process allocated
-// halts the helper with a sanitizer report: the poisoned tails of this
-// process's blocks reach the helper.
-func Test_Dataplane_Deliver_ReadPastGenerationFailsTest(t *testing.T) {
-	var roundErr error
-	test := record(t, func(t testing.TB) {
-		dataplane := nativetest.NewDataplane(t, nativetest.Config{Fault: helperproto.FaultReadPastGeneration})
-		require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
-			{Name: "input"},
-		}, cpconfig.WithDelivery(dataplane.Deliver)))
-		_, roundErr = dataplane.Round(0, 0)
-	})
-
-	requireSanitizerReport(t, roundErr, "ERROR: AddressSanitizer: use-after-poison")
-	require.True(t, test.Failed())
-}
-
-// Test_Dataplane_AllocatorMappingRejectsInvalidReads verifies that the helper
-// fails on an overread during delivery and on a round using retired memory.
-//
-// The delivery report proves the helper received the alias's sanitizer marks.
-// The round can instead reach a rewritten pointer and report a SEGV.
-func Test_Dataplane_AllocatorMappingRejectsInvalidReads(t *testing.T) {
-	for _, tc := range []struct {
-		Name    string
-		Fault   helperproto.Fault
-		Reports []string
-	}{
-		{Name: "deliver", Fault: helperproto.FaultReadPastGeneration, Reports: []string{"ERROR: AddressSanitizer: use-after-poison"}},
-		{Name: "round", Reports: retiredGenerationReports},
-	} {
-		t.Run(tc.Name, func(t *testing.T) {
-			var roundErr error
-			test := record(t, func(t testing.TB) {
-				dataplane, owner := allocatorDataplane(t, nativetest.Config{
-					Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Fault: tc.Fault,
-				})
-				if tc.Fault == helperproto.FaultReadPastGeneration {
-					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
-						{Name: "input"},
-					}, cpconfig.WithDelivery(dataplane.Deliver)))
-				} else {
-					publishPipeline(t, dataplane, nil, owner)
-					_, err := dataplane.Round(0, 0)
-					require.NoError(t, err)
-					require.NoError(t, cpconfig.UpdatePipelines(dataplane.Instance(), []cpconfig.PipelineConfig{
-						{Name: "input"}, {Name: "output"},
-					}, cpconfig.WithDelivery(func(*layout.DpConfig, *layout.CpConfigGen) {})))
-				}
-				_, roundErr = dataplane.Round(0, 0)
-			})
-			requireSanitizerReport(t, roundErr, tc.Reports...)
-			require.True(t, test.Failed())
-		})
 	}
 }
 

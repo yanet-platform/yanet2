@@ -11,9 +11,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// The protocol version both ends check at startup.
+// The protocol version the helper checks the client's against at startup.
 enum dataplane_helper_version {
-	dataplane_helper_protocol_version = 7,
+	dataplane_helper_protocol_version = 8,
 };
 
 // The descriptors the helper inherits from the client.
@@ -60,7 +60,6 @@ enum __attribute__((packed)) dataplane_helper_op {
 	dataplane_helper_op_bench_reserve,
 	dataplane_helper_op_bench_prepare,
 	dataplane_helper_op_bench_release,
-	dataplane_helper_op_inspect_mark,
 	// A round on the prepared benchmark batch, which has no message; only
 	// its refusal is one.
 	dataplane_helper_op_rewritten_round,
@@ -87,16 +86,15 @@ struct dataplane_helper_doorbell {
 //
 // The client rings the request doorbell and the helper answers on the
 // reply doorbell with the same sequence. The writer of a message sets its
-// size; the helper writes its version on the reply's line, the client its
-// own beside the size. An inline round has no message: the client sets
-// its flag, and the helper answers with the elapsed time.
+// size; the client writes its version beside the size, which the helper
+// checks at startup. An inline round has no message: the client sets its
+// flag, and the helper answers with the elapsed time.
 struct dataplane_helper_mailbox {
 	struct dataplane_helper_doorbell request;
 	bool inline_round;
 	_Alignas(64) struct dataplane_helper_doorbell reply;
 	enum dataplane_helper_reply_kind reply_kind;
 	int64_t elapsed;
-	int64_t helper_version;
 	_Alignas(64) uint64_t size;
 	int64_t client_version;
 };
@@ -209,7 +207,6 @@ struct dataplane_helper_startup {
 	struct dataplane_helper_frames device_types;
 	struct dataplane_helper_frames object_types;
 	struct dataplane_helper_bytes plugin_dir;
-	struct dataplane_helper_bytes fault;
 	struct dataplane_helper_assignments assignments;
 };
 
@@ -319,8 +316,6 @@ enum dataplane_helper_body_size {
 	dataplane_helper_bench_prepare_output_size = 0,
 	dataplane_helper_bench_release_input_size = 0,
 	dataplane_helper_bench_release_output_size = 0,
-	dataplane_helper_inspect_mark_input_size = sizeof(uint64_t),
-	dataplane_helper_inspect_mark_output_size = sizeof(bool),
 	dataplane_helper_parse_frames_input_size =
 		sizeof(struct dataplane_helper_frames),
 	dataplane_helper_parse_frames_output_size =
