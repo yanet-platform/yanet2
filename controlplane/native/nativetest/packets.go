@@ -370,6 +370,8 @@ type round struct {
 	Whole   bool
 	// Edit changes the parsed packets before they run.
 	Edit func([]*helperproto.Packet)
+	// Begin opens a round of the worker first, under the same lock.
+	Begin bool
 }
 
 // run builds the packets, has the helper admit them, runs the round on
@@ -380,6 +382,12 @@ func (m *Dataplane) run(round round, build func() ([]*helperproto.Packet, error)
 	defer m.mu.Unlock()
 	if worker := round.Request.Worker; worker >= uint64(m.workers) {
 		return nil, refused(syscall.EINVAL, "worker %d exceeds topology worker count %d", int(worker), m.workers)
+	}
+	if round.Begin {
+		begin := helperproto.Request{Op: uint64(helperproto.OpBeginRound), Worker: round.Request.Worker}
+		if _, err := m.exchangeLocked("begin round", begin); err != nil {
+			return nil, err
+		}
 	}
 	packets, err := build()
 	if err == nil {
@@ -585,10 +593,7 @@ type Stage struct {
 // its modules route them to, after a round that polls no entry, and
 // returns the frames it put out and dropped.
 func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
-	if err := m.BeginRound(stage.Worker); err != nil {
-		return nil, err
-	}
-	return m.RunOpenStage(stage, frames...)
+	return m.runStage(stage, true, frames)
 }
 
 // BeginRound opens one worker iteration without polling its entries.
@@ -602,6 +607,10 @@ func (m *Dataplane) BeginRound(worker int) error {
 
 // RunOpenStage executes a placement in the worker's current iteration.
 func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
+	return m.runStage(stage, false, frames)
+}
+
+func (m *Dataplane) runStage(stage Stage, begin bool, frames [][]byte) (*RoundResult, error) {
 	request := helperproto.Request{
 		Op: uint64(helperproto.OpStage), Worker: uint64(stage.Worker),
 		Device: uint64(stage.Device), Flags: uint64(stage.PacketFlags),
@@ -609,7 +618,7 @@ func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, e
 	if stage.Output {
 		request.Value = 1
 	}
-	return m.run(round{Name: "stage", Request: request}, func() ([]*helperproto.Packet, error) {
+	return m.run(round{Name: "stage", Request: request, Begin: begin}, func() ([]*helperproto.Packet, error) {
 		return m.buildLocked(whole(frames), every(exact(0)))
 	})
 }

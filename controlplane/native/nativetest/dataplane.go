@@ -338,8 +338,9 @@ func (m *Dataplane) initialize(options *Config) error {
 	}
 	m.helperBase, m.buildOptimized = m.channel.Base, m.channel.Optimized != 0
 
-	// The packet zone starts a cache line past the control-plane zone,
-	// whatever its size, and ends where the channel starts.
+	// The packet zone starts at the next 64-byte boundary after the
+	// control-plane zone, whatever its size, and ends where the channel
+	// starts.
 	channelOffset := uintptr(unsafe.Pointer(m.channel)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0]))
 	zoneMemory := m.memory.Bytes[(m.cpEnd+63)&^63 : channelOffset]
 	m.packets = (*layout.BlockAllocator)(unsafe.Pointer(&zoneMemory[0]))
@@ -741,8 +742,7 @@ func (m *Dataplane) PrepareCalls() ([]helperproto.PrepareCall, error) {
 	defer m.mu.Unlock()
 	scratch := m.newScratch()
 	defer scratch.Free()
-	// The harness's probe log holds 64 calls.
-	calls := scratchArray[helperproto.DataplaneUtProbeCall](scratch, 64)
+	calls := scratchArray[helperproto.DataplaneUtProbeCall](scratch, int(helperproto.ProbeLogSize))
 	if calls == nil {
 		return nil, scratch.Err
 	}
