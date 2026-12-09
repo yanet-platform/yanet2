@@ -45,19 +45,6 @@ fill_packet(
 void
 free_packet(struct packet *packet);
 
-// A slot includes the native descriptor, room and sanitizer redzones.
-struct mapped_packet_slot {
-	size_t size;
-	uint16_t frame_offset;
-	uint16_t room;
-};
-
-struct mapped_packet_slot
-mapped_packet_slot(uint16_t length);
-
-struct packet *
-init_mapped_packet(uint8_t *frame, uint16_t length);
-
 struct packet_info {
 	const uint8_t *data;
 	uint16_t size;
@@ -108,11 +95,9 @@ fill_packet_from_data(struct packet *packet, struct packet_info *data);
 // Build a multi-segment (chained) packet from one contiguous buffer split
 // into seg_count segments of the given byte sizes (sum must equal data->size).
 //
-// Each segment mbuf holds its own segment alone, in a buffer rounded up to the
-// alignment of the mbuf: an over-read past a segment's bytes is detectable by
-// AddressSanitizer once past that rounding. The head mbuf carries nb_segs and
-// pkt_len (the total size); each segment carries its own data_len and the
-// next-pointer chain. Runs parse_packet on the head.
+// The head mbuf carries nb_segs and pkt_len (the total size); each segment
+// carries its own data_len and the next-pointer chain. Runs parse_packet on
+// the head.
 //
 // For a constructed chain, return the parser's result. The caller owns the
 // chain even when the parser rejects it.
@@ -124,23 +109,6 @@ fill_packet_from_segments(
 	struct packet_info *data,
 	const uint16_t *seg_sizes,
 	size_t seg_count
-);
-
-// fill_packet_from_segments leaving head_tailroom bytes behind the first
-// segment.
-//
-// A module that grows a packet takes the room behind its first segment before
-// it chains another one. The buffer ends where that room does, none asked for
-// as well, so a write past it is detectable by AddressSanitizer. The first
-// segment is refused when its headroom, bytes and tailroom do not fit the
-// sixteen-bit length of an mbuf buffer.
-int
-fill_packet_from_segments_with_tailroom(
-	struct packet *packet,
-	struct packet_info *data,
-	const uint16_t *seg_sizes,
-	size_t seg_count,
-	uint16_t head_tailroom
 );
 
 void

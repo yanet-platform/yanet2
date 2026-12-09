@@ -131,16 +131,6 @@ dataplane_ut_frame_packet(
 	struct packet **packet
 );
 
-// Copy the bytes of every segment of a packet into dst and return how many
-// its segments hold.
-//
-// Nothing is copied to a NULL dst or when they hold more than size bytes,
-// so a NULL dst asks for the length.
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-);
-
 // Result of one pipeline round. The caller owns the mbufs in both lists
 // and must free them when done.
 struct dataplane_ut_round_result {
@@ -259,11 +249,6 @@ dataplane_ut_batch_new(size_t count, int reset);
 void
 dataplane_ut_batch_free(struct dataplane_ut_batch *batch);
 
-// Register one packet in seed order, replacing any previous next link.
-// Each descriptor must be unique and exclusively lent until batch disposal.
-int
-dataplane_ut_batch_add(struct dataplane_ut_batch *batch, struct packet *packet);
-
 // Lend a complete list to an empty batch. Its links remain intact on failure.
 int
 dataplane_ut_batch_add_list(
@@ -310,40 +295,6 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 );
-
-// Bytes of headers a handler can still prepend to the packet.
-uint16_t
-dataplane_ut_headroom(const struct packet *packet);
-
-// Leave the first count packets of the list less room for prepended headers.
-//
-// A packet enters a real pipeline with the default headroom and loses it to
-// every header prepended on the way. Each frame is moved towards the start of
-// its buffer until headroom[i] bytes can still be prepended to the i-th
-// packet, so a test can show what a module does when its header no longer
-// fits.
-//
-// Returns 0 on success and -EINVAL, changing nothing, when the list holds
-// fewer packets than count or a packet has less headroom than asked.
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-);
-
-// Bytes a handler can still append to the first segment of the packet.
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet);
-
-// Bytes of the allocation that hold nothing behind the first segment's buffer
-// of a packet just built from segments: zero when the buffer ends where the
-// allocation does.
-//
-// Only such a packet may be read: its mbuf starts an allocation, which no mbuf
-// of the pool does, and the allocator is asked for the size of the block.
-// Exact under AddressSanitizer, which sizes an allocation as asked; the libc
-// allocator rounds the size up, and so many bytes more are reported here.
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet);
 
 // Install one named empty pipeline, forcing a generation switch.
 //

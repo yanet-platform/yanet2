@@ -2,7 +2,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -639,30 +638,6 @@ dataplane_ut_frame_packet(
 	return 0;
 }
 
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-) {
-	size_t total = 0;
-	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		total += segment->data_len;
-	}
-	if (dst == NULL || total > size) {
-		return total;
-	}
-	size_t done = 0;
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		memcpy(dst + done,
-		       rte_pktmbuf_mtod(segment, const void *),
-		       segment->data_len);
-		done += segment->data_len;
-	}
-	return total;
-}
-
 // Frees each segment of the packet where it came from: its pool, or else
 // the harness's packet allocator or the heap.
 static void
@@ -991,25 +966,6 @@ batch_capture(struct dataplane_ut_batch *batch, struct packet *packet) {
 }
 
 int
-dataplane_ut_batch_add(
-	struct dataplane_ut_batch *batch, struct packet *packet
-) {
-	size_t idx = batch->registered;
-	int rc = batch_capture(batch, packet);
-	if (rc != 0) {
-		return rc;
-	}
-	packet_list_add(&batch->original, packet);
-	// Restoration must rebuild the registered order, including links
-	// established after the preceding packet was captured.
-	batch->saved[idx].state.next = NULL;
-	if (idx != 0) {
-		batch->saved[idx - 1].state.next = packet;
-	}
-	return 0;
-}
-
-int
 dataplane_ut_batch_add_list(
 	struct dataplane_ut_batch *batch, const struct packet_list *input
 ) {
@@ -1189,58 +1145,6 @@ dataplane_ut_run_rounds(
 	}
 	dataplane_ut_batch_free(batch);
 	return result;
-}
-
-uint16_t
-dataplane_ut_headroom(const struct packet *packet) {
-	uint16_t headroom = rte_pktmbuf_headroom(packet_to_mbuf(packet));
-	// The packet descriptor's share of the headroom is never a header's.
-	if (headroom < sizeof(struct packet)) {
-		return 0;
-	}
-	return headroom - sizeof(struct packet);
-}
-
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-) {
-	struct packet *packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		if (packet == NULL ||
-		    dataplane_ut_headroom(packet) < headroom[idx]) {
-			return -EINVAL;
-		}
-		packet = packet->next;
-	}
-
-	packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint16_t data_off = sizeof(struct packet) + headroom[idx];
-		memmove((char *)mbuf->buf_addr + data_off,
-			rte_pktmbuf_mtod(mbuf, char *),
-			mbuf->data_len);
-		mbuf->data_off = data_off;
-		packet = packet->next;
-	}
-	return 0;
-}
-
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet) {
-	return rte_pktmbuf_tailroom(packet_to_mbuf(packet));
-}
-
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet) {
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	// The mbuf starts the allocation, and the buffer ends where its
-	// length says.
-	size_t used =
-		(uintptr_t)mbuf->buf_addr + mbuf->buf_len - (uintptr_t)mbuf;
-
-	return (uint16_t)(malloc_usable_size(mbuf) - used);
 }
 
 void
