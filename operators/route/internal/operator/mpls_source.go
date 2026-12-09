@@ -85,8 +85,8 @@ func (m *MPLSSource) Changed() bool {
 // filled returns the MPLS RIBs that have ever held a route.
 //
 // Every feed stream opens an MPLS RIB, VPN routes or not, so one that never
-// changed means no table. One that lost its last route stays in, so its
-// table goes out empty and the withdrawn tunnels leave the dataplane.
+// changed means no table. One that lost its last route stays in as an empty
+// table, which the actuator refuses.
 func (m *MPLSSource) filled() map[string]*rib.MPLSRIB {
 	ribs := m.reader.Snapshot()
 	for name, ribRef := range ribs {

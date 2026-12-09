@@ -64,8 +64,7 @@ func Test_MPLSSource_ReusesBestUntilChange(t *testing.T) {
 }
 
 // Test_MPLSSource_EmptiedRIBStaysAsEmptyTable verifies that an MPLS RIB that
-// lost its last route stays in the built state as an empty table, so the
-// withdrawn tunnels leave the dataplane.
+// lost its last route stays in the built state as an empty table.
 func Test_MPLSSource_EmptiedRIBStaysAsEmptyTable(t *testing.T) {
 	ribRef := rib.NewMPLSRIB()
 	source := op.NewMPLSSource(mplsRIBs{"route0": ribRef})

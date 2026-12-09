@@ -930,6 +930,65 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 	})
 }
 
+// Test_Operator_MPLS_LastRouteWithdrawnKeepsTable verifies that withdrawing
+// the last VPN route publishes no empty table and degrades the MPLS scope.
+func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+		cfg := op.DefaultConfig()
+		cfg.NetlinkMonitor.Disabled = true
+		cfg.Readiness.ExpectBird = false
+		cfg.Gateways = []operator.GatewayConfig{gatewayConfig}
+		cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
+		cfg.MPLS = testMPLSSources
+		connection := runMemoryOperator(t, network, cfg)
+
+		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		require.NoError(t, err)
+		vpnRoute := func(isDelete bool) *operatorpb.Update {
+			return &operatorpb.Update{
+				Name:     "route0",
+				IsDelete: isDelete,
+				Route: &operatorpb.Route{
+					Prefix:             prefix,
+					NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					RouteDistinguisher: 1,
+					Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					MplsLabelStack:     []uint32{100},
+				},
+			}
+		}
+		mplsState := func() readinesspb.State {
+			response, err := operatorpb.NewReadinessServiceClient(connection).Ready(requestContext(t), &readinesspb.ReadyRequest{
+				Scopes: []string{"mpls:gw0"},
+			})
+			require.NoError(t, err)
+			require.Len(t, response.GetScopes(), 1)
+			return response.GetScopes()[0].GetState()
+		}
+
+		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, feed.Send(vpnRoute(false)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		require.Len(t, gateway.receivedMPLSTables(), 1)
+		require.Equal(t, readinesspb.State_STATE_READY, mplsState())
+
+		require.NoError(t, feed.Send(vpnRoute(true)))
+		require.NoError(t, feed.Send(&operatorpb.Update{Name: "route0"}))
+		settle()
+		require.Len(t, gateway.receivedMPLSTables(), 1, "an empty MPLS table must not be published")
+		require.NotEqual(t, readinesspb.State_STATE_READY, mplsState())
+
+		_, err = feed.CloseAndRecv()
+		require.NoError(t, err)
+	})
+}
+
 // Test_Operator_MPLS_DisabledWithoutSources verifies that an operator
 // without MPLS sources keeps VPN routes out of the L3 RIB, publishes no MPLS
 // table, leaves the FIB alone on a VPN flush and reports no MPLS scope.

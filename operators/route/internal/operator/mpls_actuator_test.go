@@ -33,14 +33,13 @@ func newTestMPLSActuator(t *testing.T, endpoint string, options ...op.MPLSActuat
 }
 
 // Test_MPLSActuator_Apply_PushesEveryTableWhole verifies that every table of
-// the desired state replaces its route-mpls config whole, in name order,
-// and that a config whose RIB lost every route goes out as an empty table.
+// the desired state replaces its route-mpls config whole, in name order.
 func Test_MPLSActuator_Apply_PushesEveryTableWhole(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	actuator := newTestMPLSActuator(t, endpoint)
 
 	snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
-		"mpls1": nil,
+		"mpls1": {testMPLSRoute("10.1.0.0/24", "198.51.100.1", 100, 0)},
 		"mpls0": {
 			testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0),
 			testMPLSRoute("10.0.0.0/24", "198.51.100.2", 200, 0),
@@ -53,10 +52,35 @@ func Test_MPLSActuator_Apply_PushesEveryTableWhole(t *testing.T) {
 	require.Equal(t, "mpls0", tables[0].GetName())
 	require.Len(t, tables[0].GetRules(), 2)
 	require.Equal(t, "mpls1", tables[1].GetName())
-	require.Empty(t, tables[1].GetRules())
+	require.Len(t, tables[1].GetRules(), 1)
 
 	writes, _ := gateway.receivedWrites()
 	require.Empty(t, writes, "the MPLS actuator must not touch the FIB")
+}
+
+// Test_MPLSActuator_Apply_EmptyTableRefused verifies that an empty table
+// fails the apply and no table is published.
+func Test_MPLSActuator_Apply_EmptyTableRefused(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator := newTestMPLSActuator(t, endpoint)
+
+	snapshot := op.MPLSSnapshot{Tables: map[string][]rib.Route{
+		"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
+		"mpls1": nil,
+	}}
+	err := actuator.Apply(requestContext(t), snapshot)
+	require.ErrorContains(t, err, `MPLS table "mpls1" has no routes`)
+	require.Empty(t, gateway.receivedMPLSTables(), "no table may be published beside an empty one")
+}
+
+// Test_MPLSActuator_Apply_NoTablesPublishesNothing verifies that a snapshot
+// without tables succeeds without publishing.
+func Test_MPLSActuator_Apply_NoTablesPublishesNothing(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator := newTestMPLSActuator(t, endpoint)
+
+	require.NoError(t, actuator.Apply(requestContext(t), op.MPLSSnapshot{}))
+	require.Empty(t, gateway.receivedMPLSTables())
 }
 
 // Test_MPLSActuator_Apply_FailureTriesEveryTable verifies that a rejected

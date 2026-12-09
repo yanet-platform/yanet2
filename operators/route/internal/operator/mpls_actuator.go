@@ -69,18 +69,38 @@ func (m *MPLSActuator) Close() error {
 }
 
 // Apply replaces every route-mpls config of the snapshot with its whole
-// table, trying every table despite the failure of another.
+// table. As with the FIBs, an empty table fails the apply and nothing is published.
 func (m *MPLSActuator) Apply(ctx context.Context, snapshot MPLSSnapshot) error {
 	var err error
+	tables := make([]mplsTable, 0, len(snapshot.Tables))
 	for _, name := range slices.Sorted(maps.Keys(snapshot.Tables)) {
-		if e := m.push(ctx, name, snapshot.Tables[name]); e != nil {
-			err = errors.Join(err, fmt.Errorf("failed to push MPLS table %q to gateway %q: %w", name, m.name, e))
+		table, e := m.buildTable(name, snapshot.Tables[name])
+		if e != nil {
+			err = errors.Join(err, e)
+			continue
+		}
+		tables = append(tables, table)
+	}
+	if err != nil {
+		return err
+	}
+
+	for _, table := range tables {
+		if e := m.push(ctx, table); e != nil {
+			err = errors.Join(err, fmt.Errorf("failed to push MPLS table %q to gateway %q: %w", table.Name, m.name, e))
 		}
 	}
 	return err
 }
 
-func (m *MPLSActuator) push(ctx context.Context, name string, routes []rib.Route) error {
+// mplsTable is one route-mpls config ready to push.
+type mplsTable struct {
+	Name  string
+	Rules []*routemplspb.Rule
+}
+
+// buildTable refuses a table without rules.
+func (m *MPLSActuator) buildTable(name string, routes []rib.Route) (mplsTable, error) {
 	rules, skipped := BuildMPLSRules(routes, m.sources)
 	if len(skipped) > 0 {
 		m.log.Warn("left MPLS routes with an invalid prefix out of the table",
@@ -89,20 +109,33 @@ func (m *MPLSActuator) push(ctx context.Context, name string, routes []rib.Route
 		)
 	}
 
+	switch {
+	case len(routes) == 0:
+		return mplsTable{}, fmt.Errorf("gateway %q MPLS table %q has no routes", m.name, name)
+	case len(rules) == 0:
+		return mplsTable{}, fmt.Errorf(
+			"gateway %q MPLS table %q has no valid rules: %d routes skipped",
+			m.name, name, len(skipped),
+		)
+	}
+	return mplsTable{Name: name, Rules: rules}, nil
+}
+
+func (m *MPLSActuator) push(ctx context.Context, table mplsTable) error {
 	ctx, cancel := context.WithTimeout(ctx, mplsPushTimeout)
 	defer cancel()
 
 	_, err := m.client.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-		Name:  name,
-		Rules: rules,
+		Name:  table.Name,
+		Rules: table.Rules,
 	})
 	if err != nil {
 		return err
 	}
 
 	m.log.Debug("pushed MPLS table to gateway",
-		zap.String("name", name),
-		zap.Int("rules", len(rules)),
+		zap.String("name", table.Name),
+		zap.Int("rules", len(table.Rules)),
 	)
 	return nil
 }
