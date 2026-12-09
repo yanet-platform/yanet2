@@ -164,7 +164,8 @@ func ipv6ExtensionChainFrame(t *testing.T, payloadLength int, stubs [][2]byte) [
 func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 	hopByHop := byte(layers.IPProtocolIPv6HopByHop)
 	// The 32 stubs of 2048 bytes each take the cursor past 65535 inside
-	// the largest frame a packet's buffer holds.
+	// the largest frame a packet's buffer holds: with the 256 bytes of
+	// headroom, the buffer is 65535 bytes long.
 	wrapping := make([][2]byte, 32)
 	for idx := range wrapping {
 		wrapping[idx] = [2]byte{hopByHop, 255}
@@ -185,7 +186,7 @@ func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 		},
 		{
 			name:  "advances summing past 65535 bytes",
-			frame: ipv6ExtensionChainFrame(t, 65162, wrapping),
+			frame: ipv6ExtensionChainFrame(t, 65225, wrapping),
 		},
 	}
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})

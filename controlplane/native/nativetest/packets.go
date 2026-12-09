@@ -549,10 +549,13 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 
 // ParseFrames reports whether the dataplane parser accepts each contiguous
 // frame, in input order, without dispatching it.
+//
+// Each frame's buffer holds the headroom and the frame alone, unaligned, so
+// a frame takes the largest buffer an mbuf has.
 func (m *Dataplane) ParseFrames(frames ...[]byte) ([]bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	packets, err := m.buildLocked(whole(frames), every(contiguous))
+	packets, err := m.buildLocked(whole(frames), every(exact(0)))
 	if err != nil {
 		return nil, err
 	}
