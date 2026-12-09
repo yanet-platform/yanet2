@@ -76,10 +76,6 @@ type QEMUManager struct {
 	// (exit code, signal, core dump) written by the supervisor goroutine before
 	// closing processExit. Safe to read after processExit is closed.
 	processExitMsg string
-	// noProcessHandle marks a Linux launch that got no kernel process handle.
-	// Such a process is never signalled: its numeric PID may already belong
-	// to another process.
-	noProcessHandle bool
 	// TemplateOverlay is an optional path to a qcow2 overlay that already
 	// contains a reusable VM snapshot. When set, Start() copies it instead
 	// of creating a blank overlay, then boots with -loadvm TemplateSnapshotName.
@@ -365,9 +361,9 @@ func (q *QEMUManager) Start() (bool, error) {
 	q.processExit = make(chan struct{})
 	q.processExitMsg = ""
 
+	// Start QEMU process
 	exitCh := q.processExit
-	hasProcessHandle, err := startQEMUProcess(q.Command)
-	if err != nil {
+	if err := q.Command.Start(); err != nil {
 		_ = stderr.Close()
 		_ = logWriter.Close()
 		q.processExitMsg = fmt.Sprintf("start failed: %v", err)
@@ -378,20 +374,11 @@ func (q *QEMUManager) Start() (bool, error) {
 	command := q.Command
 	q.processSupervisor.Go(func() { q.superviseProcess(command, stderr, logWriter, exitCh) })
 
-	// The handle is the only owner-safe way to reach the child, so a launch
-	// that got none fails closed.
-	//
-	// The child is neither signalled nor waited for: it stays under its
-	// supervisor, which reaps it once it exits by itself, and its PID goes
-	// into the error for a lookup.
-	if !hasProcessHandle {
-		q.noProcessHandle = true
-		return false, fmt.Errorf("qemu launch provided no process handle; refusing the numeric-PID fallback (the process is left running as PID %d)", q.Command.Process.Pid)
-	}
-
 	// Wait a bit and check if process is still running
 	time.Sleep(1 * time.Second)
 
+	// The exit channel closes only after the terminal wait, so it is the only
+	// early-exit evidence: nothing asks the numeric pid.
 	select {
 	case <-exitCh:
 		logContent, _ := os.ReadFile(logFile)
@@ -587,6 +574,14 @@ func (q *QEMUManager) Stop() error {
 			q.log.Infof("SSH: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost -p %d", q.sshPort)
 		}
 	} else {
+		alreadyExited := false
+		if q.processExit != nil {
+			select {
+			case <-q.processExit:
+				alreadyExited = true
+			default:
+			}
+		}
 		// The signal goes through the kernel process handle that the standard
 		// library keeps for the started process, so a reused numeric PID can
 		// never receive it.
@@ -595,9 +590,8 @@ func (q *QEMUManager) Stop() error {
 		// never finishes and its files stay in use. The stop then reports the
 		// process and its work directory as kept, instead of waiting for an
 		// exit that does not come.
-		if !q.processExited() && q.Command != nil && q.Command.Process != nil {
-			err := q.killQEMUProcess()
-			if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		if !alreadyExited && q.Command != nil && q.Command.Process != nil {
+			if err := q.Command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				errs = append(errs, fmt.Errorf("failed to kill QEMU process: %w", err))
 				return fmt.Errorf("errors during cleanup, QEMU process PID %d is left running with its work directory: %v", q.Command.Process.Pid, errs)
 			}
@@ -768,33 +762,6 @@ func classifyProcessExit(cmd *exec.Cmd, waitErr error) string {
 		return msg
 	}
 	return waitErr.Error()
-}
-
-// The exit channel closes only after the terminal wait, so it proves the
-// process is gone.
-func (q *QEMUManager) processExited() bool {
-	if q.processExit == nil {
-		return false
-	}
-	select {
-	case <-q.processExit:
-		return true
-	default:
-		return false
-	}
-}
-
-// killQEMUProcess stops the guest process through the kernel handle the
-// standard library keeps for it.
-//
-// A Linux launch that got no handle is never signalled: its numeric PID may
-// already belong to another process. The error makes the stop report the
-// process as left running.
-func (q *QEMUManager) killQEMUProcess() error {
-	if q.noProcessHandle {
-		return errors.New("the launch holds no kernel process handle")
-	}
-	return q.Command.Process.Kill()
 }
 
 // superviseProcess publishes process completion after its stderr is drained.
