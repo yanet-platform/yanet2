@@ -1,7 +1,8 @@
 //! Miri reach of per-worker chunks: a handler opens its worker's chunks
 //! through the handle its prepare step made and changes values on both sides
-//! of a chunk boundary, next to other workers' chunks, and a commit refuses a
-//! prepared value whose handles lend one chunk twice.
+//! of a chunk boundary, one at a time and two at once, next to other workers'
+//! chunks, and a commit refuses a prepared value whose handles lend one chunk
+//! twice.
 
 use alloc::vec::Vec;
 use core::assert_matches;
@@ -202,6 +203,56 @@ fn test_per_worker_chunks_of_no_table_claim_and_give_nothing() {
     let mut claims = 0;
     ectx.prepared().claims(&mut |_, _| claims += 1);
     assert_eq!(0, claims);
+}
+
+/// Adds one to the value its first byte indexes and two to the next value,
+/// both held at once, and passes the packets. A pair past the values changes
+/// nothing.
+struct Carry;
+
+impl Module for Carry {
+    const NAME: &'static str = "carry";
+    type Config = Chunked;
+    type Prepared<'p> = CountsPrepared<'p, u64>;
+
+    fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
+        let (_, Counts { mut values }, _) = cx.split();
+        batch.dispatch(|packet| {
+            let idx = usize::from(packet.data()[0]);
+            if let Ok([value, next]) = values.get_disjoint_mut([idx, idx + 1]) {
+                *value += 1;
+                *next += 2;
+            }
+            Verdict::Pass
+        });
+    }
+
+    fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
+        CountsPrepared {
+            values: cx.config().values.handle(cx),
+        }
+    }
+}
+
+#[test]
+fn test_per_worker_chunks_disjoint_values_change_together_within_and_across_chunks() {
+    let mut blocks = Vec::new();
+    // SAFETY: as above.
+    let mut ectx = unsafe {
+        Ectx::<Carry>::on_worker(1, &[], |arena, body, _| {
+            blocks = lay_out_chunks(arena, body, CHUNKS, LEN);
+        })
+    };
+
+    // First bytes 0 to 8: pairs within a chunk, pairs across each boundary
+    // and the last value with one past the values.
+    ectx.run(&mut numbered(9));
+
+    let zero = vec![vec![0; LEN]; CHUNKS];
+    assert_eq!(
+        vec![zero.clone(), vec![vec![1, 3, 3], vec![3, 3, 3], vec![3, 3, 2]], zero],
+        values(&ectx, &blocks, LEN)
+    );
 }
 
 /// Keeps two handles on its worker's chunks, made by resolving one field
