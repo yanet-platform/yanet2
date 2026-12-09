@@ -26,6 +26,18 @@ worker_counters_test = executable(
 )
 test('worker_counters', worker_counters_test, suite: 'dataplane_ut')
 
+worker_execution_context_test = executable(
+  'worker_execution_context_test',
+  ['worker_execution_context_test.c'],
+  dependencies: [lib_dataplane_ut_dep, lib_logging_dep, libdpdk_test_dep],
+  include_directories: yanet_rootdir,
+)
+test(
+  'worker_execution_context',
+  worker_execution_context_test,
+  suite: 'dataplane_ut',
+)
+
 worker_tx_cases = {
   'tx_pipe': [
     'TestPushRejectedReclaimReturnsMbufToPool',
