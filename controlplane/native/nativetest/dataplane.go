@@ -117,9 +117,6 @@ type Config struct {
 	// Bench allows for calibration; other replies have 10 s.
 	// A helper that does not answer in time is killed.
 	ReplyTimeout time.Duration
-	// Fault makes the helper fail on purpose, for the client's own tests;
-	// the fault constants of the protocol say how and when.
-	Fault helperproto.Fault
 }
 
 // RoundResult holds the frames a round put out and dropped.
@@ -340,20 +337,11 @@ func (m *Dataplane) initialize(file *os.File, options *Config) error {
 		writer.Strings(&startup.DeviceTypes, options.DeviceTypes)
 		writer.Strings(&startup.ObjectTypes, options.ObjectTypes)
 		writer.String(&startup.PluginDir, options.PluginDir)
-		writer.String(&startup.Fault, string(options.Fault))
 		writer.Assignments(&startup.Assignments, options.Assignments)
 	}, helperproto.Receive(&m.buildOptimized))
 	if err := m.mailbox.Call(request, nil, m.timeout); err != nil {
 		if !errors.Is(err, ErrRefused) {
-			// A stdin-based helper exits with the initial handoff status
-			// without ever publishing a mailbox version.
-			if errors.Is(err, io.EOF) && m.awaitExit(m.timeout) && m.state().ExitCode() == 2 {
-				err = fmt.Errorf("could not negotiate protocol version %d: %w: %w", helperproto.Version, syscall.EPROTONOSUPPORT, err)
-			}
 			return fmt.Errorf("startup handshake: %w; %s", err, rebuildHint)
-		}
-		if errors.Is(err, syscall.EPROTONOSUPPORT) {
-			err = fmt.Errorf("%w; %s", err, rebuildHint)
 		}
 		return errors.Join(fmt.Errorf("start: %w", err), m.waitExit())
 	}

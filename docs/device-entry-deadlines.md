@@ -103,10 +103,10 @@ also serves as a natural "configuration applied" tick.
 - **Recirculation.** Unchanged: `module_ectx_route_input/output` already
   move a routed-to entry onto the ready list; a packet never waits for a
   deadline.
-- **Testing.** The scheduler rules are checkable: a `dataplane_ut`
-  harness arms an entry, verifies any invocation — deadline-driven or
-  packet-driven before the deadline — consumes and resets the deadline,
-  and verifies a schedule only decreases it.
+- **Testing.** `lib/dataplane_ut/tests/entry_deadline_test.c` checks the
+  scheduler rules: it arms an entry, verifies any invocation —
+  deadline-driven or packet-driven before the deadline — consumes and
+  resets the deadline, and verifies a schedule only decreases it.
 
 ## Rollout
 

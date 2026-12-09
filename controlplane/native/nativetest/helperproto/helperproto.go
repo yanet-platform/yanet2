@@ -29,7 +29,7 @@ type Assignment struct {
 type Op = DataplaneHelperOp
 
 const (
-	// OpStart negotiates the version before creating the harness.
+	// OpStart checks the version before creating the harness.
 	OpStart = DataplaneHelperOpStart
 	// OpDeliver hands a generation the client published to the workers.
 	OpDeliver = DataplaneHelperOpDeliver
@@ -68,8 +68,6 @@ const (
 	OpBenchPrepare = DataplaneHelperOpBenchPrepare
 	// OpBenchRelease frees the prepared batch.
 	OpBenchRelease = DataplaneHelperOpBenchRelease
-	// OpInspectMark samples one byte's current sanitizer shadow by storage offset.
-	OpInspectMark = DataplaneHelperOpInspectMark
 	// The scalar handoff has no request body. Only its refusal uses a record.
 	opRewrittenRound = DataplaneHelperOpRewrittenRound
 	// OpParseFrames checks each contiguous frame without running a worker.
@@ -106,36 +104,3 @@ type PacketDescriptor = DataplaneHelperPacketDescriptor
 // module context, its configuration and the prepared buffer the hook was
 // handed, as storage offsets.
 type PrepareCall = DataplaneHelperPrepareCall
-
-// Fault is a failure the client's own tests make the helper show on
-// purpose.
-//
-// Most faults strike at the first request after startup other than quit.
-type Fault string
-
-const (
-	// FaultNone runs the helper without a fault.
-	FaultNone Fault = ""
-	// FaultOldVersion advertises the previous protocol in the startup reply.
-	FaultOldVersion Fault = "old-version"
-	// FaultRefuseVersion requires the previous client version at startup.
-	FaultRefuseVersion Fault = "refuse-version"
-	// FaultCrash panics.
-	FaultCrash Fault = "crash"
-	// FaultLinger exits nonzero, leaving a process it started holding its
-	// error output.
-	FaultLinger Fault = "linger"
-	// FaultHang never answers.
-	FaultHang Fault = "hang"
-	// FaultExit answers quit and exits nonzero.
-	FaultExit Fault = "exit"
-	// FaultError refuses the request.
-	FaultError Fault = "error"
-	// FaultLeak keeps an mbuf of the harness pool.
-	FaultLeak Fault = "leak"
-	// FaultSanitizer reads unaddressable memory in C.
-	FaultSanitizer Fault = "sanitizer"
-	// FaultReadPastGeneration reads the byte past the generation of its
-	// first delivery.
-	FaultReadPastGeneration Fault = "read-past-generation"
-)

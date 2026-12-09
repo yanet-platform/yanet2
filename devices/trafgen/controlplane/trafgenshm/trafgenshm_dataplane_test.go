@@ -5,8 +5,10 @@ package trafgenshm_test
 import (
 	"bytes"
 	"net"
+	"slices"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -19,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenshm"
 )
 
@@ -106,6 +109,75 @@ func Test_NewDevice_DataplaneEmitsFrames(t *testing.T) {
 	require.Empty(t, anchored.Drop)
 	require.Empty(t, emitted.Output)
 	require.Equal(t, frames, emitted.Drop)
+}
+
+// pacingStart is the time, in nanoseconds, the pacing tests start at.
+const pacingStart = uint64(time.Second)
+
+// emitted returns how many frames a round of the first worker at the time,
+// in nanoseconds, put out or dropped.
+func emitted(t *testing.T, dataplane *nativetest.Dataplane, nanos uint64) int {
+	t.Helper()
+	require.NoError(t, dataplane.SetTime(time.Unix(0, int64(nanos))))
+	result, err := dataplane.Round(0, 0)
+	require.NoError(t, err)
+	return len(result.Output) + len(result.Drop)
+}
+
+// generatorEntry returns the input entry of the generator in the context
+// of the published generation the first worker runs.
+//
+// The entry lives as long as the generation does: the tests publish
+// nothing after reading it.
+func generatorEntry(t *testing.T, dataplane *nativetest.Dataplane) *layout.DeviceEntryEctx {
+	t.Helper()
+	pinned, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
+	devices := pinned.Devices()
+	idx := slices.IndexFunc(devices, func(device zone.Device) bool { return device.Name == generator.Name })
+	require.NotEqual(t, -1, idx, "the generator is published")
+	context := unsafe.Slice(pinned.Gen.ConfigGenEctxs.Get(), pinned.Gen.ConfigGenEctxCount)[0].Get()
+	device := unsafe.Slice(context.DevicePtrs.Get(), context.DeviceCount)[devices[idx].Index].Get()
+	return device.InputPipelines.Get()
+}
+
+// Test_NewDevice_DataplaneRearmsEachRun verifies that the dataplane's
+// generator re-arms its input entry on every run, for one packet interval
+// from its own time, so it keeps sourcing frames without a forced poll.
+//
+// At 1000 pps on one worker one packet's credit takes a millisecond.
+func Test_NewDevice_DataplaneRearmsEachRun(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishGenerator(t, dataplane, owner, [][]byte{udpFrame(t, 9)}, 1000)
+	const interval = uint64(time.Millisecond)
+
+	// The first run anchors the pacer and arms one interval ahead.
+	emitted(t, dataplane, pacingStart)
+	input := generatorEntry(t, dataplane)
+	require.Equal(t, pacingStart+interval, input.DeadlineNs, "the generator arms one packet interval ahead")
+
+	require.Equal(t, 2, emitted(t, dataplane, pacingStart+2*interval), "two intervals pay for two frames")
+	require.Equal(t, pacingStart+3*interval, input.DeadlineNs, "the emitting run arms from its own time")
+}
+
+// Test_NewDevice_DataplaneRoundsIntervalUp verifies that a packet rate
+// that does not divide a second rounds the wake-up up, so the wake that
+// fires affords the packet it fires for.
+//
+// At 3 pps a packet costs a billion credit, which a truncated interval of
+// 333333333 nanoseconds falls one short of.
+func Test_NewDevice_DataplaneRoundsIntervalUp(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishGenerator(t, dataplane, owner, [][]byte{udpFrame(t, 9)}, 3)
+	const interval = uint64(333333334)
+
+	emitted(t, dataplane, pacingStart)
+	input := generatorEntry(t, dataplane)
+	require.Equal(t, pacingStart+interval, input.DeadlineNs, "the anchor arm rounds the interval up")
+
+	require.Equal(t, 1, emitted(t, dataplane, pacingStart+interval), "the wake at the rounded arm affords one frame")
+	require.Equal(t, pacingStart+2*interval-1, input.DeadlineNs, "the next arm counts the leftover credit")
 }
 
 // Test_FreeDevice_RefusesPublishedDevice verifies that a published

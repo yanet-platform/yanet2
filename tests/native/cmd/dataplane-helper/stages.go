@@ -39,47 +39,14 @@ type StageResult struct {
 
 // BeginRound advances a worker without polling its device entries.
 //
-// Stages may run repeatedly until another round, a module run or a
-// configuration install invalidates this round. Every call releases all
-// native packet ownership.
+// Stages may run repeatedly until another round or a configuration install
+// invalidates this round. Every call releases all native packet ownership.
 func (m *Harness) BeginRound(worker int) error {
 	if err := m.validateWorkerIdx(worker); err != nil {
 		return err
 	}
 	if status := C.dataplane_ut_begin_round(m.ptr, C.size_t(worker)); status != 0 {
 		return fmt.Errorf("failed to begin worker %d round: %d", worker, status)
-	}
-	return nil
-}
-
-// ArmDue opens a worker round as BeginRound does and runs only its
-// due-entry sweep: the entries whose deadline arrived move onto the ready
-// list, unrun.
-//
-// Stages may follow as they follow BeginRound.
-func (m *Harness) ArmDue(worker int) error {
-	if err := m.validateWorkerIdx(worker); err != nil {
-		return err
-	}
-	if status := C.dataplane_ut_arm_due(m.ptr, C.size_t(worker)); status != 0 {
-		return fmt.Errorf("sweep worker %d due entries: %d", worker, status)
-	}
-	return nil
-}
-
-// ArmEntry arms the device entry a stage names for an invocation at the
-// deadline, in nanoseconds, as the entry's handler arms it: an arm only
-// lowers the entry's deadline and the context's earliest one.
-//
-// The worker must run a context, as after BeginRound or a round.
-func (m *Harness) ArmEntry(stage Stage, deadline uint64) error {
-	if err := m.validateWorkerIdx(stage.Worker); err != nil {
-		return err
-	}
-	cStage := stage.c()
-	status := C.dataplane_ut_arm_entry(m.ptr, &cStage, C.uint64_t(deadline))
-	if status != 0 {
-		return fmt.Errorf("%w: worker %d runs no device %d", ErrInvalidArgument, stage.Worker, stage.DeviceID)
 	}
 	return nil
 }

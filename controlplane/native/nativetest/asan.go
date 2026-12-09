@@ -106,14 +106,6 @@ func Unaddressable(address unsafe.Pointer) bool {
 	return C.__asan_address_is_poisoned(address) != 0
 }
 
-// HelperUnaddressable samples the helper's current shadow at a control-plane
-// offset without sending fresh marks or accessing the byte.
-func (m *Dataplane) HelperUnaddressable(offset uint64) (bool, error) {
-	var poisoned bool
-	err := m.call("inspect sanitizer mark", helperproto.InspectMark.Bind(helperproto.Scalar(offset), helperproto.Receive(&poisoned)))
-	return poisoned, err
-}
-
 // Unpoison marks memory addressable to AddressSanitizer again.
 func Unpoison(memory []byte) {
 	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
