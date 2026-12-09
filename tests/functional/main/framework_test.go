@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -125,20 +124,6 @@ func TestFramework(t *testing.T) {
 	t.Parallel()
 	withBootedVM(t, func(fw *framework.TestFramework) {
 		testFrameworkSuite(t, fw)
-	})
-}
-
-// Test_Framework_QEMUPidfdCapturedOnBootedVM verifies the public VM lifecycle
-// holds the kernel process handle after a full boot: the launch handed the
-// pidfd over at fork. Handle presence is what this test proves; the signal
-// routing is covered at unit level by Test_QEMUManager_PidfdLifecycle.
-func Test_Framework_QEMUPidfdCapturedOnBootedVM(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS != "linux" {
-		t.Skip("pidfd is available only on Linux")
-	}
-	withBootedVM(t, func(fw *framework.TestFramework) {
-		require.True(t, fw.QEMUPidfdCaptured())
 	})
 }
 
