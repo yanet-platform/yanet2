@@ -137,45 +137,16 @@ dataplane_ut_round_result_free(struct dataplane_ut_round_result *result);
 size_t
 dataplane_ut_mempool_outstanding(struct dataplane_ut *ut);
 
-// Overwrite the value of a named size-1 counter in one worker's shared
-// worker-counter storage.
-//
-// A fault-injection hook for control-plane tests: it produces snapshots
-// no healthy dataplane would publish (an available above capacity, a
-// zero capacity) without reaching into the storage layout. A
-// multi-value counter is refused, matching the doc contract. Returns 0
-// on success, -1 when the worker index or the counter name is unknown
-// or the counter carries more than one value.
-int
-dataplane_ut_set_worker_counter(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const char *name,
-	uint64_t value
-);
-
-// The hook of a module type a probe logged a call of.
-enum dataplane_ut_probe_hook {
-	// The per-context prepare pass, through the prepare probe's commit
-	// hook.
-	DATAPLANE_UT_PROBE_PREPARE = 1,
-	// The packet handler the handler probe put in place.
-	DATAPLANE_UT_PROBE_HANDLER = 2,
-};
-
-// One call a probe logged, as offsets of the harness storage, zero for
-// none: its hook and the module context; of the prepare pass, the
-// context's configuration and the prepared buffer it was handed; of the
-// handler, the device entry the generation context named as executing.
+// One call of the prepare probe's recording hook, as offsets of the
+// harness storage, zero for none: the module context, its configuration
+// and the prepared buffer it was handed.
 struct dataplane_ut_probe_call {
-	uint64_t hook;
 	uint64_t module_ectx;
 	uint64_t cp_module;
 	uint64_t buffer;
-	uint64_t entry;
 };
 
-// The calls the probes' log holds; a call past them is lost.
+// The calls the probe's log holds; a call past them is lost.
 #define DATAPLANE_UT_PROBE_LOG_SIZE 64
 
 // Probe the per-context prepare pass of a loaded module type.
@@ -194,32 +165,8 @@ dataplane_ut_module_prepare_probe(
 	int record
 );
 
-// Probe the packet handler of a loaded module type.
-//
-// Replaces the handler the type's constructor declared with one that
-// passes every packet on and logs each call, with the device entry
-// executing it, for the reader below. The generations published from
-// then on run it. Returns 0, or -1 when the dataplane loaded no module
-// type of the name.
-int
-dataplane_ut_module_handler_probe(struct dataplane_ut *ut, const char *module);
-
-// Probe the packet handler of a loaded module type with one that holds
-// its packets back.
-//
-// Replaces the handler the type's constructor declared with one that
-// logs each call as the handler probe above does and leaves every packet
-// on its input, so a suite can show what a caller makes of input a
-// handler does not consume. The generations published from then on run
-// it. Returns 0, or -1 when the dataplane loaded no module type of the
-// name.
-int
-dataplane_ut_module_handler_stall_probe(
-	struct dataplane_ut *ut, const char *module
-);
-
-// Copy the logged calls of the probes in this harness, in call order,
-// into calls.
+// Copy the logged calls of the prepare probe in this harness, in call
+// order, into calls.
 //
 // Returns how many were logged, or -1 when the log lost a call or holds
 // more than capacity.
@@ -251,29 +198,6 @@ dataplane_ut_run(
 	struct dataplane_ut *ut,
 	size_t worker_idx,
 	const uint16_t *device_ids,
-	struct packet_list *input,
-	struct dataplane_ut_round_result *result
-);
-
-// Run the packet handler of one published module on the given worker,
-// with the pipeline left out.
-//
-// The handler runs once, under the first entry of the worker's active
-// context whose chain carries the module, input or output, seeing that
-// entry as a chain's call lets it. Packets it lets through or routes into
-// a device are the round's output, packets it drops or leaves unconsumed
-// its drops; no device entry keeps a packet, a routed one's entry left
-// holding nothing. The call does not advance the receive, transmit, drop
-// and pending accounting a chain fills. Returns 0, -EINVAL for a worker
-// out of range and -ENOENT when no active chain carries the module, a
-// null handle included; the input ends in the drops on either error.
-// Past the worker check the call prepares a round under the harness round
-// lock as a pipeline round does, a refusal included.
-int
-dataplane_ut_run_module(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const struct cp_module *cp_module,
 	struct packet_list *input,
 	struct dataplane_ut_round_result *result
 );

@@ -82,52 +82,6 @@ dataplane_ut_run_frames(
 	return 0;
 }
 
-// dataplane_ut_run_module_frames runs one call of a module's handler on
-// frames in mbufs of the harness pool.
-//
-// A frame that cannot become a packet fails the call before it runs,
-// with the return value of dataplane_ut_frame_packet.
-static int
-dataplane_ut_run_module_frames(
-	struct dataplane_ut *ut,
-	size_t worker,
-	const struct cp_module *cp_module,
-	struct dataplane_ut_frames *frames,
-	struct dataplane_ut_round_result *result
-) {
-	struct dataplane_ut_round_result built;
-	int rc = dataplane_ut_build_frames(ut, frames, &built);
-	if (rc != 0) {
-		return rc;
-	}
-	return dataplane_ut_run_module(
-		ut, worker, cp_module, &built.output, result
-	);
-}
-
-// dataplane_ut_run_frame_rounds runs rounds pipeline rounds on worker 0
-// over packets of the frames in mbufs of the harness pool, recycled as
-// dataplane_ut_run_rounds recycles them, and leaves the packet set on the
-// output list of held, which it initialises.
-//
-// It returns the build's failure, which leaves held empty, or the run's.
-static int
-dataplane_ut_run_frame_rounds(
-	struct dataplane_ut *ut,
-	struct dataplane_ut_frames *frames,
-	uint64_t rounds,
-	int reset,
-	struct dataplane_ut_round_result *held
-) {
-	int rc = dataplane_ut_build_frames(ut, frames, held);
-	if (rc != 0) {
-		return rc;
-	}
-	return dataplane_ut_run_rounds(
-		ut, 0, frames->devices, &held->output, rounds, reset
-	);
-}
-
 // dataplane_ut_set_hashes writes hashes[i] into the hash field of the
 // i-th packet in list, stopping at count or the end of the list,
 // whichever comes first.
@@ -515,9 +469,6 @@ func NewHarness(cfg Config) (*Harness, error) {
 	}, nil
 }
 
-// GenerationSize is the size of a configuration generation.
-const GenerationSize = C.sizeof_struct_cp_config_gen
-
 // Free tears down the harness.
 func (m *Harness) Free() {
 	C.dataplane_ut_free(m.ptr)
@@ -527,16 +478,6 @@ func (m *Harness) Free() {
 // OutstandingMbufs returns mock-mempool allocations not yet reclaimed.
 func (m *Harness) OutstandingMbufs() uint64 {
 	return uint64(C.dataplane_ut_mempool_outstanding(m.ptr))
-}
-
-// LeakMbuf takes an mbuf of the harness pool and never puts it back.
-//
-// A fault-injection hook for tests of what checks the outstanding mbufs.
-func (m *Harness) LeakMbuf() error {
-	if C.dataplane_ut_alloc_mbuf(m.ptr) == nil {
-		return fmt.Errorf("the mbuf pool is empty: %w", syscall.ENOMEM)
-	}
-	return nil
 }
 
 // Deliver hands the generation at the offset of the harness storage to the
@@ -554,20 +495,6 @@ func (m *Harness) Deliver(offset uint64) error {
 	base := unsafe.Pointer(C.dataplane_ut_shm(m.ptr).base)
 	C.dp_config_wait_for_gen((*C.struct_dp_config)(base), (*C.struct_cp_config_gen)(unsafe.Add(base, offset)))
 	return nil
-}
-
-// holdRoundLock takes the harness round lock.
-//
-// Test support mirroring a round in flight: a concurrent install must
-// wait for the same lock before it may retire the old contexts. Every
-// hold must pair with exactly one release.
-func (m *Harness) holdRoundLock() {
-	C.dataplane_ut_round_lock_acquire(m.ptr)
-}
-
-// releaseRoundLock drops the harness round lock taken by holdRoundLock.
-func (m *Harness) releaseRoundLock() {
-	C.dataplane_ut_round_lock_release(m.ptr)
 }
 
 // validateWorkerIdx bounds a worker index against the registered
@@ -607,93 +534,22 @@ func (m *Harness) ProbePrepare(module string, preparedSize uint64, record bool) 
 // PrepareCalls returns the calls of the prepare probe's recording hook in
 // this harness, in call order, as offsets of the harness storage.
 //
-// An error is returned when the probes' log lost a call.
+// An error is returned when the probe's log lost a call.
 func (m *Harness) PrepareCalls() ([]helperproto.PrepareCall, error) {
-	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_PREPARE)
-	out := make([]helperproto.PrepareCall, len(calls))
-	for idx, call := range calls {
+	var calls [C.DATAPLANE_UT_PROBE_LOG_SIZE]C.struct_dataplane_ut_probe_call
+	count := C.dataplane_ut_probe_calls(m.ptr, &calls[0], C.size_t(len(calls)))
+	if count < 0 {
+		return nil, errors.New("the probe's log lost a call")
+	}
+	out := make([]helperproto.PrepareCall, count)
+	for idx, call := range calls[:count] {
 		out[idx] = helperproto.PrepareCall{
 			ModuleEctx: uint64(call.module_ectx),
 			Module:     uint64(call.cp_module),
 			Buffer:     uint64(call.buffer),
 		}
 	}
-	return out, err
-}
-
-// ProbeHandler replaces the packet handler a loaded module type declared
-// with one that passes every packet on and logs each call, read with
-// HandlerCalls.
-//
-// The generations published from then on run it. An error is returned
-// when the dataplane loaded no module type of the name.
-func (m *Harness) ProbeHandler(module string) error {
-	cModule := C.CString(module)
-	defer C.free(unsafe.Pointer(cModule))
-	if C.dataplane_ut_module_handler_probe(m.ptr, cModule) != 0 {
-		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
-	}
-	return nil
-}
-
-// ProbeStalledHandler replaces the packet handler a loaded module type
-// declared with one that holds every packet back on its input.
-//
-// Each call is logged as ProbeHandler does, and the generations published
-// from then on run it, so a suite can show what a caller makes of input a
-// handler does not consume. An error is returned when the dataplane loaded
-// no module type of the name.
-func (m *Harness) ProbeStalledHandler(module string) error {
-	cModule := C.CString(module)
-	defer C.free(unsafe.Pointer(cModule))
-	if C.dataplane_ut_module_handler_stall_probe(m.ptr, cModule) != 0 {
-		return fmt.Errorf("%w: no module type %q is loaded", ErrInvalidArgument, module)
-	}
-	return nil
-}
-
-// HandlerCall is one call of a probed handler: the device entry the
-// generation context named as executing, zero when it named none, and the
-// module context the handler ran in, as offsets of the harness storage.
-type HandlerCall struct {
-	Entry      uint64
-	ModuleEctx uint64
-}
-
-// HandlerCalls returns the calls of the probed handlers in this harness,
-// in call order.
-//
-// An error is returned when the probes' log lost a call.
-func (m *Harness) HandlerCalls() ([]HandlerCall, error) {
-	calls, err := m.probeCalls(C.DATAPLANE_UT_PROBE_HANDLER)
-	out := make([]HandlerCall, len(calls))
-	for idx, call := range calls {
-		out[idx] = HandlerCall{Entry: uint64(call.entry), ModuleEctx: uint64(call.module_ectx)}
-	}
-	return out, err
-}
-
-// probeCalls returns the logged calls of the probes' hook in this harness,
-// in call order.
-func (m *Harness) probeCalls(hook C.uint64_t) ([]C.struct_dataplane_ut_probe_call, error) {
-	var calls [C.DATAPLANE_UT_PROBE_LOG_SIZE]C.struct_dataplane_ut_probe_call
-	count := C.dataplane_ut_probe_calls(m.ptr, &calls[0], C.size_t(len(calls)))
-	if count < 0 {
-		return nil, errors.New("the probes' log lost a call")
-	}
-	var out []C.struct_dataplane_ut_probe_call
-	for _, call := range calls[:count] {
-		if call.hook == hook {
-			out = append(out, call)
-		}
-	}
 	return out, nil
-}
-
-// Offset returns the offset in the harness storage of an address in it,
-// as the probes report addresses.
-func (m *Harness) Offset(address unsafe.Pointer) uint64 {
-	return uint64(uintptr(address) - uintptr(unsafe.Pointer(unsafe.SliceData(m.storage()))))
 }
 
 // Reassign runs the assignment pass of the published generation again,
@@ -705,66 +561,6 @@ func (m *Harness) Reassign() error {
 		return errors.New("no generation is published")
 	}
 	return nil
-}
-
-// storage returns the whole storage of the harness.
-func (m *Harness) storage() []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(C.dataplane_ut_shm(m.ptr).base)), m.storageSize)
-}
-
-// InstallEmptyPipeline installs one named empty pipeline, forcing a
-// generation switch that completes synchronously: on return every worker
-// holds the newly published generation's execution context.
-func (m *Harness) InstallEmptyPipeline(name string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	rc := C.dataplane_ut_install_empty_pipeline(m.ptr, cName)
-	if rc != 0 {
-		return fmt.Errorf("failed to install empty pipeline %q: rc=%d", name, int(rc))
-	}
-	return nil
-}
-
-// WorkerExecutionContext returns the execution context currently assigned
-// to the given worker, zero when none is assigned.
-//
-// An error is returned when the worker index is outside the topology,
-// distinguishing a missing context from an invalid worker.
-func (m *Harness) WorkerExecutionContext(workerIdx int) (uintptr, error) {
-	if err := m.validateWorkerIdx(workerIdx); err != nil {
-		return 0, err
-	}
-	return uintptr(C.dataplane_ut_worker_ectx(m.ptr, C.size_t(workerIdx))), nil
-}
-
-// PublishedExecutionContext returns the per-worker execution context of
-// the currently published generation, zero when none is published.
-//
-// An error is returned when the worker index is outside the topology,
-// distinguishing a missing context from an invalid worker.
-func (m *Harness) PublishedExecutionContext(workerIdx int) (uintptr, error) {
-	if err := m.validateWorkerIdx(workerIdx); err != nil {
-		return 0, err
-	}
-	return uintptr(C.dataplane_ut_published_ectx(m.ptr, C.size_t(workerIdx))), nil
-}
-
-// WorkerGeneration returns the generation the given worker last
-// acknowledged.
-//
-// An error is returned when the worker index is outside the topology.
-func (m *Harness) WorkerGeneration(workerIdx int) (uint64, error) {
-	if err := m.validateWorkerIdx(workerIdx); err != nil {
-		return 0, err
-	}
-	return uint64(C.dataplane_ut_worker_gen(m.ptr, C.size_t(workerIdx))), nil
-}
-
-// PublishedGeneration returns the generation number of the currently
-// published generation, zero when no generation was published.
-func (m *Harness) PublishedGeneration() uint64 {
-	return uint64(C.dataplane_ut_published_gen(m.ptr))
 }
 
 // SetCurrentTime installs a deterministic wall-clock value used by the next
@@ -807,44 +603,6 @@ func (m *Harness) HandleFramesOnDevice(
 	// The lists point into the result, which C reads again to free them.
 	pinner.Pin(&result)
 	defer C.dataplane_ut_round_result_free(&result)
-	if err := frameBuildError(rc, &round, frames); err != nil {
-		return nil, err
-	}
-
-	return &FrameResult{Output: frameBytes(&result.output), Drop: frameBytes(&result.drop)}, nil
-}
-
-// RunModule runs the packet handler of one published module once on a
-// worker, with the pipeline left out.
-//
-// The module is named by the address of its configuration, as its native
-// builder returns it. The handler runs under the first device entry whose
-// chain carries the module and sees that entry for the call. The packets
-// it lets through or routes into a device are the output and the ones it
-// drops or leaves unconsumed the drops; no device entry keeps a packet,
-// and none of the accounting a chain fills advances. A module no active
-// chain carries, a nil address included, fails with ENOENT after the
-// frames are freed, and a frame that does not fit an mbuf or does not
-// parse fails the call before it runs. A call whose frames were built
-// prepares a round, so it ends an open stage sequence as a round does; a
-// failed frame leaves the sequence open.
-func (m *Harness) RunModule(worker int, module unsafe.Pointer, frames ...[]byte) (*FrameResult, error) {
-	if err := m.validateWorkerIdx(worker); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
-	}
-	// One spare device keeps the first address valid for no frames.
-	devices := make([]uint16, len(frames)+1)
-	pinner := runtime.Pinner{}
-	defer pinner.Unpin()
-	round := frameSet(&pinner, frames, devices)
-	var result C.struct_dataplane_ut_round_result
-	rc := C.dataplane_ut_run_module_frames(m.ptr, C.size_t(worker), (*C.struct_cp_module)(module), &round, &result)
-	// The lists point into the result, which C reads again to free them.
-	pinner.Pin(&result)
-	defer C.dataplane_ut_round_result_free(&result)
-	if rc == -C.ENOENT {
-		return nil, fmt.Errorf("no active chain carries the module on worker %d: %w", worker, syscall.ENOENT)
-	}
 	if err := frameBuildError(rc, &round, frames); err != nil {
 		return nil, err
 	}
@@ -1168,29 +926,6 @@ func (m *Harness) MeasureRounds(rounds uint64, frames [][]byte, options benchCon
 		err = batch.run(rounds)
 	}
 	return time.Since(start), err
-}
-
-// RunRounds returns the pooled frames after recycling, including on failure.
-func (m *Harness) RunRounds(rounds uint64, frames [][]byte, options benchConfig) ([][]byte, error) {
-	// One spare device keeps the first address valid for no frames.
-	devices, err := m.packetDevices(options.DeviceIDs, len(frames)+1)
-	if err != nil {
-		return nil, err
-	}
-	pinner := runtime.Pinner{}
-	defer pinner.Unpin()
-	set := frameSet(&pinner, frames, devices)
-	var held C.struct_dataplane_ut_round_result
-	rc := C.dataplane_ut_run_frame_rounds(m.ptr, &set, C.uint64_t(rounds), options.reset(), &held)
-	// The lists point into the result, which C reads again to free them.
-	pinner.Pin(&held)
-	defer C.dataplane_ut_round_result_free(&held)
-
-	returned := frameBytes(&held.output)
-	if rc != 0 {
-		return returned, fmt.Errorf("run %d rounds: %w", rounds, syscall.Errno(-rc))
-	}
-	return returned, nil
 }
 
 // toCStringArray converts a Go string slice to a slice of *C.char values and
