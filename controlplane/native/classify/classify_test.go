@@ -10,7 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -50,10 +49,7 @@ func mapMemory(t testing.TB, size int) *testMemory {
 	t.Helper()
 	block, err := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		nativetest.Unpoison(block)
-		require.NoError(t, unix.Munmap(block))
-	})
+	t.Cleanup(func() { require.NoError(t, unix.Munmap(block)) })
 	return layOut(block)
 }
 

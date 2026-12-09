@@ -7,8 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-from go_cgo_flags import PROBE_PREFIX
-
 
 def symbols(paths):
     """Return the defined and the undefined global symbols of objects or archives."""
@@ -76,9 +74,6 @@ def main():
     problems = []
     for target in targets:
         if target["type"] != "executable" or target["subproject"]:
-            continue
-        # A probe has no code of its own: the archives it links are its point.
-        if target["name"].startswith(PROBE_PREFIX):
             continue
         executable = Path(target["filename"][0])
         # An executable that is not built yet has nothing to check.

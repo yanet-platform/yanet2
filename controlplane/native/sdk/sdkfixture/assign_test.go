@@ -19,7 +19,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -216,10 +215,7 @@ func firstLookupRule(rules []sdkfixture.AssignRule, family sdkfixture.AssignFami
 func Test_BuildAssignClassifiers_LookupBenchTrees(t *testing.T) {
 	block, err := unix.Mmap(-1, 0, lookupMemorySize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		nativetest.Unpoison(block)
-		require.NoError(t, unix.Munmap(block))
-	})
+	t.Cleanup(func() { require.NoError(t, unix.Munmap(block)) })
 	memory := (*lookupMemory)(unsafe.Pointer(&block[0]))
 	arena := unsafe.Sizeof(*memory)
 	shmalloc.Init(&memory.Allocator)

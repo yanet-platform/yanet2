@@ -60,7 +60,7 @@ Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places th
 
 Language rules: `.agents/conventions/{go,rust,c,ts}.md` — read the one for your language (Claude Code loads them via `.claude/rules/`); all languages: `comments.md`, `tests.md` there.
 
-- After native changes run `meson compile -C build` before direct Go commands; `go test` needs the cache-line and sanitizer CGO flags that `make test`/`make test-asan` supply. Shm layout or `YANET_MODULE_ABI_VERSION` changes need rebuilt standalone CGO binaries and coordinated restarts; stop attached processes before removing stale `/dev/hugepages/yanet*`.
+- Go code takes no cgo (`make native-nocgo` refuses `import "C"`). After native changes run `meson compile -C build` before direct Go commands: Go tests start the C dataplane helper it builds. Shm layout or `YANET_MODULE_ABI_VERSION` changes need rebuilt binaries and coordinated restarts; stop attached processes before removing stale `/dev/hugepages/yanet*`.
 - Skills live in `.agents/skills/<name>/` (symlinked from `.claude/skills/`). Hooks in `.agents/hooks/` (`.claude/settings.json`, `.codex/hooks.json`; Codex needs `/hooks` trust) format edited files and refuse writes on `main`, whole-tree `git add`, `--no-verify`, `git stash` and git commands that discard changes.
 - Test invariants, not CLI prose (ASCII-only paths and canonical MAC/hex are contracts). Dataplane-module behavior must use and extend `dataplane_ut` (native tests: `nativetest`); see `tests.md`.
 - Race tests need targeted `-run` repetition (~10–20 runs).

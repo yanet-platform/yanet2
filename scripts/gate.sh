@@ -126,9 +126,9 @@ gate_c() {
 }
 
 gate_go() {
-	local files pkgs cppflags proto
+	local files pkgs proto
 	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -d build ]; then
-		fail go "cgo packages typecheck against the DPDK sources and a configured build/; run 'git submodule update --init && meson setup build'"
+		fail go "Go packages need the views and the dataplane helper a configured build/ generates; run 'git submodule update --init && meson setup build'"
 		return 1
 	fi
 	proto=$(git ls-files '*.proto' | head -n 1)
@@ -148,7 +148,7 @@ gate_go() {
 	# Packages that hold changed Go files or link changed C; C or build
 	# changes outside a module and module requirement changes reach every
 	# package. The QEMU suite is left to make test-functional.
-	if matching '(^go\.(mod|sum)$|\.proto$|^scripts/go_c(deps|go_flags)\.py$)' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
+	if matching '(^go\.(mod|sum)$|\.proto$)' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
 		pkgs=./...
 		[ "$list" = 1 ] || pkgs=$(go list ./... | grep -v '/tests/functional/main$')
 	else
@@ -161,23 +161,15 @@ gate_go() {
 	fi
 	[ -n "$pkgs" ] || return 0
 
-	# A package that links cgo needs this checkout's own build/: preparing it
-	# writes the native archives and the cgo dependency sources the link uses.
-	# shellcheck disable=SC2086
-	if [ "$list" = 1 ] || [ -n "$(go list -deps -test -f '{{if .CgoFiles}}{{.ImportPath}}{{end}}' $pkgs 2>/dev/null | head -n 1)" ]; then
-		if [ -L build ]; then
-			fail go-test "packages that link cgo need this checkout's own build/, not a link to another one; run 'meson setup build' (AGENTS.md, Worktrees)"
-			return 1
-		fi
-		step go-test-prepare meson compile -C build go-test-prepare || return 1
-		if [ "$list" != 1 ] && [ ! -f build/yanet_cgo_cppflags ]; then
-			fail go-test "build/ has no yanet_cgo_cppflags, so cgo would build with the default cache-line size; remove it and run 'meson setup build'"
-			return 1
-		fi
+	# The tests start the dataplane helper this checkout's own build/ builds
+	# from its sources.
+	if [ -L build ]; then
+		fail go-test "Go tests need this checkout's own build/, not a link to another one; run 'meson setup build' (AGENTS.md, Worktrees)"
+		return 1
 	fi
-	cppflags=$(cat build/yanet_cgo_cppflags 2>/dev/null)
+	step go-test-prepare meson compile -C build go-test-prepare || return 1
 	# shellcheck disable=SC2086
-	step go-test env CGO_CPPFLAGS="${CGO_CPPFLAGS:-} $cppflags" go test -count=1 $pkgs || return 1
+	step go-test go test -count=1 $pkgs || return 1
 	if command -v golangci-lint >/dev/null; then
 		step golangci-lint golangci-lint run ./...
 	else
@@ -364,7 +356,7 @@ gate_web() {
 }
 
 c=0
-matching '(\.[ch]$|(^|/)meson\.build$|^meson_options\.txt$|^ubsan-ignorelist\.txt$|^subprojects/|^scripts/(go_c(deps|go_flags)|check_link_deps)\.py$)' >/dev/null && c=1
+matching '(\.[ch]$|(^|/)meson\.build$|^meson_options\.txt$|^ubsan-ignorelist\.txt$|^subprojects/|^scripts/check_link_deps\.py$)' >/dev/null && c=1
 [ "$c" = 1 ] && gate_c
 if [ "$c" = 1 ] || matching '(\.go$|^go\.(mod|sum)$|\.proto$)' >/dev/null; then gate_go; fi
 # The SDK workspace is not a member of the root one; as in CI, only its own

@@ -16,3 +16,11 @@ src:*/subprojects/dpdk/lib/*trace*.h
 # Upstream DPDK still does this.
 [pointer-overflow]
 src:*/subprojects/dpdk/lib/bpf/bpf_convert.c
+
+# The verifier's mask of a 32-bit operation shifts by 64 when the operand's
+# top bit is set, as a filter for an IPv4 network makes it.
+#
+# Upstream DPDK fixed it in 106a9ca555 ("bpf/validate: fix mask calculation
+# for 32-bit operations"); the entry goes once the dpdk submodule has it.
+[shift-exponent]
+fun:eval_umax_bits

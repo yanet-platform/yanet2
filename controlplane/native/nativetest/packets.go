@@ -411,24 +411,18 @@ func (m *Dataplane) resultLocked(report helperproto.Report, whole bool, input []
 // readList copies the bytes of each packet of the list, of its head
 // segment alone unless whole, its descriptor and flags, and notes the
 // packet when asked to.
-//
-// The helper's pool takes its mbufs from blocks this process may have
-// freed, so each is made addressable to this process's sanitizer first.
 func (m *Dataplane) readList(first shm.Local, whole bool, listed map[*helperproto.Packet]bool) ([][]byte, []helperproto.PacketDescriptor, []uint16) {
 	var frames [][]byte
 	var descriptors []helperproto.PacketDescriptor
 	var flags []uint16
 	for address := first; address != 0; {
 		packet := (*helperproto.Packet)(m.local(address))
-		Unpoison(unsafe.Slice((*byte)(unsafe.Pointer(packet)), packetSize))
 		if listed != nil {
 			listed[packet] = true
 		}
 		mbuf := (*helperproto.RteMbuf)(m.local(packet.Mbuf))
 		var frame []byte
 		for segment := mbuf; segment != nil; segment = (*helperproto.RteMbuf)(m.local(segment.Next)) {
-			Unpoison(unsafe.Slice((*byte)(unsafe.Pointer(segment)), mbufSize))
-			Unpoison(unsafe.Slice((*byte)(m.local(segment.BufAddr)), segment.BufLen))
 			frame = append(frame, m.segmentData(segment)...)
 			if !whole {
 				break

@@ -125,7 +125,6 @@ func (m *Storage) Close() error {
 	if m.borrowed || data == nil {
 		return nil
 	}
-	unpoisonMapping(data)
 	return syscall.Munmap(data)
 }
 

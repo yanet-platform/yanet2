@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// The meson-generated header is absent for cgo compilation of Go packages
-// reaching this file, which runs without a configured build directory.
+// The meson-generated header is absent for a compile of this file outside a
+// configured build directory.
 // Only ENABLE_TRACE_LOG is consumed below, so its absence just leaves trace
 // logging disabled, matching a default meson configuration.
 #if defined(__has_include)

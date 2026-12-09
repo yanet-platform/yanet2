@@ -3,6 +3,18 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Go code builds without cgo
+
+The dataplane test helper is a C program, and no Go code of the repository
+imports C, sanitized builds included. Source builds only:
+
+- Remove the files the old cgo build generated into the source tree, which
+  git no longer ignores and Go would build: `find . -name 'zz_yanet_c*' -delete`.
+- Drop `-Dgo_cgo_flags` from `meson setup` commands; the option is gone, and
+  so is `build/yanet_cgo_cppflags`.
+- `make test-asan` runs the Go tests without `-asan`: the dataplane helper
+  they start is the sanitized part.
+
 ## The route operator publishes the MPLS tables
 
 The route operator takes VPN routes, those with a route distinguisher, on
