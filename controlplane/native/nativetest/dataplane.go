@@ -283,6 +283,10 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		return nil, fmt.Errorf("a dataplane zone of %d bytes is not a multiple of the %d-byte shadow granule", config.DPMemory, shadowGranule)
 	}
 
+	if len(config.Assignments) != 0 && len(config.Assignments) != config.Workers {
+		return nil, fmt.Errorf("%d assignments for %d workers", len(config.Assignments), config.Workers)
+	}
+
 	file, kept, err := openStorage(int64(size))
 	if err != nil {
 		return nil, fmt.Errorf("dataplane storage: %w", err)

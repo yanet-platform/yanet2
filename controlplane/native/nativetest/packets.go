@@ -179,7 +179,7 @@ func (m *Dataplane) fill(memory []byte, data []byte, shape buffer) *helperproto.
 	clear(memory)
 	copy(memory[mbufSize+shape.Offset:], data)
 	mbuf := (*helperproto.RteMbuf)(unsafe.Pointer(&memory[0]))
-	mbuf.BufAddr = m.address(unsafe.Pointer(&memory[mbufSize]))
+	mbuf.BufAddr = m.address(unsafe.Add(unsafe.Pointer(&memory[0]), mbufSize))
 	mbuf.BufLen = uint16(shape.Length)
 	mbuf.DataOff = uint16(shape.Offset)
 	mbuf.DataLen = uint16(len(data))
@@ -370,8 +370,8 @@ type round struct {
 func (m *Dataplane) run(round round, build func() ([]*helperproto.Packet, error)) (*RoundResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if worker := round.Request.Worker; int(worker) >= m.workers {
-		return nil, refused(syscall.EINVAL, "worker %d exceeds topology worker count %d", worker, m.workers)
+	if worker := round.Request.Worker; worker >= uint64(m.workers) {
+		return nil, refused(syscall.EINVAL, "worker %d exceeds topology worker count %d", int(worker), m.workers)
 	}
 	packets, err := build()
 	if err == nil {
