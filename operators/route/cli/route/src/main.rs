@@ -20,8 +20,9 @@ use ync::{
 };
 
 use crate::operatorpb::{
-    DeleteRouteRequest, FlushRoutesRequest, InsertRouteRequest, ListConfigsRequest, LookupRouteRequest, RouteSourceId,
-    ShowRoutesRequest, route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
+    CountMplsRoutesRequest, DeleteRouteRequest, FlushRoutesRequest, InsertRouteRequest, ListConfigsRequest,
+    LookupMplsRouteRequest, LookupRouteRequest, RouteSourceId, ShowRoutesRequest,
+    route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
 };
 
 mod render;
@@ -65,6 +66,9 @@ pub enum ModeCmd {
     Remove(RouteRemoveCmd),
     /// Flush RIB to FIB for a configuration.
     Flush(RouteFlushCmd),
+    /// Read the MPLS RIB.
+    #[command(subcommand, flatten_help = true)]
+    Mpls(MplsCmd),
 }
 
 impl ModeCmd {
@@ -76,8 +80,49 @@ impl ModeCmd {
             Self::Insert(..) => "insert",
             Self::Remove(..) => "remove",
             Self::Flush(..) => "flush",
+            Self::Mpls(cmd) => cmd.action(),
         }
     }
+}
+
+#[derive(Debug, Clone, Parser)]
+pub enum MplsCmd {
+    /// Count the prefixes, published tunnels and routes per source of the
+    /// MPLS RIB.
+    Count(MplsCountCmd),
+    /// Perform MPLS RIB route lookup.
+    Lookup(MplsLookupCmd),
+}
+
+impl MplsCmd {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Count(..) => "mpls-count",
+            Self::Lookup(..) => "mpls-lookup",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct MplsCountCmd {
+    /// Count only routes to IPv4 prefixes.
+    #[arg(long, short = '4', conflicts_with = "ipv6")]
+    pub ipv4: bool,
+    /// Count only routes to IPv6 prefixes.
+    #[arg(long, short = '6')]
+    pub ipv6: bool,
+    /// Configuration name.
+    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct MplsLookupCmd {
+    /// IP address to look up.
+    pub addr: IpAddr,
+    /// Configuration name.
+    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -188,6 +233,8 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::Insert(c) => insert_route(&mut service, c).await,
         ModeCmd::Remove(c) => remove_route(&mut service, c).await,
         ModeCmd::Flush(c) => flush_routes(&mut service, c).await,
+        ModeCmd::Mpls(MplsCmd::Count(c)) => count_mpls_routes(&mut service, c).await,
+        ModeCmd::Mpls(MplsCmd::Lookup(c)) => lookup_mpls_route(&mut service, c).await,
     }
 }
 
@@ -347,6 +394,50 @@ async fn flush_routes(service: &mut RouteService, cmd: RouteFlushCmd) -> Result<
         .await?;
 
     output::success("flush", format_args!("Flushed config '{}'.", cmd.name));
+
+    Ok(())
+}
+
+async fn count_mpls_routes(service: &mut RouteService, cmd: MplsCountCmd) -> Result<(), Error> {
+    let request = CountMplsRoutesRequest {
+        name: cmd.name.clone(),
+        ipv4_only: cmd.ipv4,
+        ipv6_only: cmd.ipv6,
+    };
+
+    let response = service
+        .unary_with(
+            "mpls-count",
+            request,
+            service.not_found("mpls-count", &format!("config '{}'", cmd.name)),
+            async |client, request| client.count_mpls_routes(request).await,
+        )
+        .await?;
+
+    output::data(|| &response, || render::count_mpls_routes(&response));
+
+    Ok(())
+}
+
+async fn lookup_mpls_route(service: &mut RouteService, cmd: MplsLookupCmd) -> Result<(), Error> {
+    let request = LookupMplsRouteRequest {
+        name: cmd.name.clone(),
+        ip_addr: Some(cmd.addr.into()),
+    };
+
+    let response = service
+        .unary_with(
+            "mpls-lookup",
+            request,
+            service.not_found("mpls-lookup", &format!("config '{}'", cmd.name)),
+            async |client, request| client.lookup_mpls_route(request).await,
+        )
+        .await?;
+
+    output::data(
+        || &response.routes,
+        || render::lookup_mpls_route(&response.routes, cmd.addr),
+    );
 
     Ok(())
 }

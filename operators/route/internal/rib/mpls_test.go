@@ -231,6 +231,163 @@ func Test_MPLSRIB_CleanupTask_Quit(t *testing.T) {
 	require.Len(t, mplsRib.Best(), 1)
 }
 
+// Test_MPLSRIB_LongestMatch_MarksBest verifies that the paths of a prefix
+// mark only the published ones and list them first.
+func Test_MPLSRIB_LongestMatch_MarksBest(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	preferred := peerRoute("198.51.100.1", 200, 1)
+	backup := peerRoute("198.51.100.2", 100, 1)
+	update(t, mplsRib, session, backup)
+	update(t, mplsRib, session, preferred)
+
+	require.Equal(t, []rib.MPLSPath{
+		{Route: stamped(session, preferred)[0], IsBest: true},
+		{Route: stamped(session, backup)[0], IsBest: false},
+	}, fixedPrefixPaths(t, mplsRib))
+}
+
+// Test_MPLSRIB_Count verifies that the count holds the prefixes of the
+// selected families, their published tunnels and their paths per source, a
+// losing path included.
+func Test_MPLSRIB_Count(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	preferred := peerRoute("198.51.100.1", 200, 1)
+	preferred.SourceID = rib.RouteSourceBird
+	backup := peerRoute("198.51.100.2", 100, 1)
+	backup.SourceID = rib.RouteSourceBird
+	ipv4 := mplsRoute("10.0.0.0/24", "192.0.2.1", 200)
+	ipv4.SourceID = rib.RouteSourceStatic
+	update(t, mplsRib, session, preferred)
+	update(t, mplsRib, session, backup)
+	update(t, mplsRib, session, ipv4)
+
+	require.Equal(t, rib.MPLSCount{
+		Prefixes:  2,
+		Published: 2,
+		Routes: map[rib.RouteSourceID]int{
+			rib.RouteSourceBird:   2,
+			rib.RouteSourceStatic: 1,
+		},
+	}, mplsRib.Count(true, true))
+
+	require.Equal(t, rib.MPLSCount{
+		Prefixes:  1,
+		Published: 1,
+		Routes:    map[rib.RouteSourceID]int{rib.RouteSourceStatic: 1},
+	}, mplsRib.Count(true, false))
+}
+
+// Test_MPLSRIB_Count_MatchesReference verifies that after random sequences
+// of announcements, withdraws and a session cleanup the count of each family
+// equals one taken over the surviving paths.
+//
+// The RIB keeps its count up to date on every change instead of walking the
+// table, so a change it misses or counts twice shows up here.
+func Test_MPLSRIB_Count_MatchesReference(t *testing.T) {
+	prefixes := []string{"10.0.0.0/24", "10.0.1.0/24", "2001:db8:1::/48", "2001:db8:2::/48"}
+	nexthops := []string{"192.0.2.1", "192.0.2.2", "2001:db8::1"}
+	peers := []string{"198.51.100.1", "198.51.100.2"}
+	families := []struct {
+		ipv4    bool
+		ipv6    bool
+		include func(prefix netip.Prefix) bool
+	}{
+		{ipv4: true, ipv6: true, include: func(netip.Prefix) bool { return true }},
+		{ipv4: true, include: func(prefix netip.Prefix) bool { return prefix.Addr().Is4() }},
+		{ipv6: true, include: func(prefix netip.Prefix) bool { return prefix.Addr().Is6() }},
+	}
+
+	for seed := range uint64(200) {
+		random := rand.New(rand.NewPCG(seed, 0))
+		mplsRib, session := newMPLSRIB()
+		paths := map[referenceKey]rib.Route{}
+
+		for range 300 {
+			prefix := prefixes[random.IntN(len(prefixes))]
+			nexthop := nexthops[random.IntN(len(nexthops))]
+			label := uint32(random.IntN(2) + 100)
+			route := mplsRoute(prefix, nexthop, label)
+			route.Peer = netip.MustParseAddr(peers[random.IntN(len(peers))])
+			route.RD = uint64(random.IntN(2) + 1)
+			route.Pref = uint32(100 * (random.IntN(2) + 1))
+			route.SourceID = rib.RouteSourceID(random.IntN(2) + 1)
+			route.ToRemove = random.IntN(4) == 0
+			key := referenceKey{prefix: route.Prefix, rd: route.RD, peer: route.Peer, globalID: route.GlobalID}
+			if route.ToRemove {
+				delete(paths, key)
+			} else {
+				paths[key] = route
+			}
+			update(t, mplsRib, session, route)
+		}
+
+		// A new session sends some paths again, and the cleanup of the old
+		// one withdraws the rest.
+		if random.IntN(2) == 0 {
+			next := mplsRib.NewSession()
+			for key, route := range paths {
+				if random.IntN(2) == 0 {
+					delete(paths, key)
+					continue
+				}
+				update(t, mplsRib, next, route)
+			}
+			mplsRib.CleanupTask(session, make(chan bool), 0)
+		}
+
+		best := mplsRib.Best()
+		for _, family := range families {
+			require.Equal(t,
+				referenceCount(paths, best, family.include),
+				mplsRib.Count(family.ipv4, family.ipv6),
+				"seed %d, ipv4 %t, ipv6 %t", seed, family.ipv4, family.ipv6,
+			)
+		}
+	}
+}
+
+// referenceCount counts the prefixes and paths that include accepts by
+// walking them, and the tunnels of best published to those prefixes.
+func referenceCount(
+	paths map[referenceKey]rib.Route,
+	best []rib.Route,
+	include func(prefix netip.Prefix) bool,
+) rib.MPLSCount {
+	count := rib.MPLSCount{Routes: map[rib.RouteSourceID]int{}}
+	seen := map[netip.Prefix]struct{}{}
+	for _, route := range paths {
+		if !include(route.Prefix) {
+			continue
+		}
+		seen[route.Prefix] = struct{}{}
+		count.Routes[route.SourceID]++
+	}
+	count.Prefixes = len(seen)
+	for _, route := range best {
+		if include(route.Prefix) {
+			count.Published++
+		}
+	}
+	return count
+}
+
+// Test_MPLSRIB_LongestMatch verifies the longest match and a miss.
+func Test_MPLSRIB_LongestMatch(t *testing.T) {
+	mplsRib, session := newMPLSRIB()
+	wide := mplsRoute("10.0.0.0/8", "192.0.2.1", 100)
+	narrow := mplsRoute("10.1.0.0/16", "192.0.2.2", 200)
+	update(t, mplsRib, session, wide)
+	update(t, mplsRib, session, narrow)
+
+	prefix, paths, ok := mplsRib.LongestMatch(netip.MustParseAddr("10.1.2.3"))
+	require.True(t, ok)
+	require.Equal(t, narrow.Prefix, prefix)
+	require.Equal(t, []rib.MPLSPath{{Route: stamped(session, narrow)[0], IsBest: true}}, paths)
+
+	_, _, ok = mplsRib.LongestMatch(netip.MustParseAddr("192.0.2.1"))
+	require.False(t, ok)
+}
+
 // Test_MPLSRIB_Best_MatchesReference verifies that after random sequences of
 // announcements and withdraws the ECMP sets equal those a direct selection
 // over the surviving announcements gives.
@@ -411,4 +568,15 @@ func publishedTunnels(routes []rib.Route) []publishedTunnel {
 		)
 	})
 	return tunnels
+}
+
+// fixedPrefixPaths returns the paths and rules of the prefix weightedRoute
+// announces, the only prefix of the RIB under test.
+func fixedPrefixPaths(t *testing.T, mplsRib *rib.MPLSRIB) []rib.MPLSPath {
+	t.Helper()
+
+	prefix, paths, ok := mplsRib.LongestMatch(netip.MustParseAddr("2001:db8:1::1"))
+	require.True(t, ok)
+	require.Equal(t, netip.MustParsePrefix("2001:db8:1::/48"), prefix)
+	return paths
 }

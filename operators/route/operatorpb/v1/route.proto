@@ -37,6 +37,13 @@ service RouteService {
   // ListConfigs returns the names of all RIB configs known to the
   // operator.
   rpc ListConfigs(ListConfigsRequest) returns (ListConfigsResponse);
+
+  // CountMPLSRoutes counts the prefixes and routes of the MPLS RIB.
+  rpc CountMPLSRoutes(CountMPLSRoutesRequest) returns (CountMPLSRoutesResponse);
+
+  // LookupMPLSRoute looks up the MPLS routes of the longest prefix covering
+  // the given IP address.
+  rpc LookupMPLSRoute(LookupMPLSRouteRequest) returns (LookupMPLSRouteResponse);
 }
 
 // ShowRoutesRequest contains filters for route listing.
@@ -109,6 +116,46 @@ message DeleteRouteResponse {}
 message FlushRoutesRequest { string name = 1; }
 
 message FlushRoutesResponse {}
+
+// CountMPLSRoutesRequest contains filters for MPLS route counting.
+message CountMPLSRoutesRequest {
+  string name = 1;
+  // Filter to count only routes to IPv4 prefixes.
+  bool ipv4_only = 2;
+  // Filter to count only routes to IPv6 prefixes.
+  bool ipv6_only = 3;
+}
+
+// CountMPLSRoutesResponse contains the size of the MPLS RIB.
+message CountMPLSRoutesResponse {
+  // Prefixes is the number of prefixes with a route.
+  uint64 prefixes = 1;
+  // Published is the number of tunnels the operator publishes.
+  uint64 published = 2;
+  // Sources holds the number of routes of each source.
+  repeated MPLSSourceCount sources = 3;
+}
+
+// MPLSSourceCount is the number of MPLS routes of one source.
+message MPLSSourceCount {
+  RouteSourceID source = 1;
+  uint64 routes = 2;
+}
+
+// LookupMPLSRouteRequest contains the IP address to lookup.
+message LookupMPLSRouteRequest {
+  string name = 1;
+  // IP address to lookup.
+  common.commonpb.v1.IPAddress ip_addr = 2;
+}
+
+// LookupMPLSRouteResponse contains the MPLS routes matching the IP address.
+message LookupMPLSRouteResponse {
+  // Prefix is the prefix that matched with the IP address.
+  common.commonpb.v1.IPPrefix prefix = 1;
+  // Routes of the matched prefix, the selected ones first.
+  repeated Route routes = 2;
+}
 
 // Update represents a message in the stream for inserting one route
 // into the operator's RIB.
