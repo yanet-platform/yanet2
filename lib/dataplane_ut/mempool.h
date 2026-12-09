@@ -114,7 +114,9 @@ test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
 		size_t size = mp->header_size + mp->elt_size;
 		void *ptr = allocator != NULL
 				    ? block_allocator_balloc(allocator, size)
-				    : aligned_alloc(64, size);
+				    : aligned_alloc(
+					      _Alignof(struct rte_mbuf), size
+				      );
 		if (ptr == NULL && allocator == NULL) {
 			rte_panic("failed to allocate object");
 		}
@@ -198,8 +200,10 @@ test_mempool_create_in(uint32_t size, struct block_allocator *allocator) {
 	mp->size = size;
 	mp->elt_size = sizeof(struct rte_mbuf) + MBUF_MAX_SIZE;
 	mp->header_size = sizeof(struct rte_mempool_objhdr);
-	if (mp->header_size % 64 != 0) {
-		mp->header_size += 64 - (mp->header_size % 64);
+	// The mbuf after the header keeps its own alignment.
+	size_t align = _Alignof(struct rte_mbuf);
+	if (mp->header_size % align != 0) {
+		mp->header_size += align - (mp->header_size % align);
 	}
 	mp->private_data_size = private_data_size;
 	mp->pool_data =
