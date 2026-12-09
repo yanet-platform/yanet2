@@ -1,5 +1,4 @@
 #include "api/agent.h"
-#include "common/asan.h"
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 #include "lib/controlplane/config/zone.h"
@@ -7,16 +6,14 @@
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/dataplane_ut/mempool.h"
-#include "lib/utils/packet.h"
 
-#include <errno.h>
 #include <string.h>
 
 #include <rte_mbuf.h>
 
 // Verifies that result cleanup returns packets to their owning DPDK pool.
 static int
-run_round_result_foreign_pool_test(void) {
+run_round_result_foreign_pool_test(struct dataplane_ut *ut) {
 	struct rte_mempool *pool = test_mempool_create();
 	struct rte_mbuf *mbuf = rte_pktmbuf_alloc(pool);
 	TEST_ASSERT_NOT_NULL(mbuf, "foreign-pool mbuf allocation failed");
@@ -28,7 +25,7 @@ run_round_result_foreign_pool_test(void) {
 	packet_list_init(&result.output);
 	packet_list_init(&result.drop);
 	packet_list_add(&result.output, packet);
-	dataplane_ut_round_result_free(&result);
+	dataplane_ut_round_result_free(ut, &result);
 
 	size_t outstanding = test_mempool_outstanding(pool);
 	test_mempool_free(pool);
@@ -78,231 +75,6 @@ run_caller_storage_test(void) {
 	return TEST_SUCCESS;
 }
 
-static const uint8_t frame[] = {
-	0x02, 0, 0,   0,  0,   0x01, 0x02, 0,	 0,  0,	 0, 0x02, 0x08, 0x00,
-	0x45, 0, 0,   28, 0,   0,    0,	   0,	 64, 17, 0, 0,	  192,	0,
-	2,    1, 198, 51, 100, 1,    0x30, 0x39, 0,  53, 0, 8,	  0,	0,
-};
-
-// A refused append leaves the slot available; a full batch takes no more.
-static int
-run_batch_registration_test(struct dataplane_ut *ut) {
-	struct mapped_packet_slot slot = mapped_packet_slot(sizeof(frame));
-	TEST_ASSERT(slot.size != 0, "no room for seed");
-	_Alignas(struct rte_mbuf) uint8_t bytes[2 * slot.size];
-	uint8_t *seed = bytes + slot.frame_offset;
-	memcpy(seed, frame, sizeof(frame));
-	struct packet *packet = init_mapped_packet(seed, sizeof(frame));
-	TEST_ASSERT_NOT_NULL(packet, "seed did not parse");
-	uint8_t *next_seed = seed + slot.size;
-	memcpy(next_seed, frame, sizeof(frame));
-	struct packet *tail = init_mapped_packet(next_seed, sizeof(frame));
-	TEST_ASSERT_NOT_NULL(tail, "tail did not parse");
-#ifdef HAVE_ASAN
-	uint8_t *mbuf = (void *)packet_to_mbuf(packet);
-	TEST_ASSERT(
-		__asan_address_is_poisoned(mbuf - 1), "unguarded descriptor"
-	);
-	TEST_ASSERT(!__asan_address_is_poisoned(mbuf), "poisoned descriptor");
-	uint8_t *end = (uint8_t *)packet + slot.room;
-	TEST_ASSERT(!__asan_address_is_poisoned(end - 1), "poisoned tailroom");
-	TEST_ASSERT(__asan_address_is_poisoned(end), "unguarded data room");
-#endif
-	for (int reset = 0; reset <= DATAPLANE_UT_RESET_PAYLOAD; ++reset) {
-		struct dataplane_ut_batch *batch =
-			dataplane_ut_batch_new(1, reset);
-		TEST_ASSERT_NOT_NULL(batch, "batch allocation");
-		TEST_ASSERT_EQUAL(
-			dataplane_ut_batch_add(batch, NULL),
-			-EINVAL,
-			"missing packet"
-		);
-		TEST_ASSERT_EQUAL(
-			dataplane_ut_batch_run(ut, batch, 0, NULL, 1),
-			-EINVAL,
-			"unfinished batch"
-		);
-		packet->next = tail;
-		TEST_ASSERT_SUCCESS(
-			dataplane_ut_batch_add(batch, packet),
-			"first registration after refusal"
-		);
-		TEST_ASSERT(
-			packet->next == NULL, "dispatched an unregistered tail"
-		);
-		uint16_t device = 0;
-		TEST_ASSERT_SUCCESS(
-			dataplane_ut_batch_run(ut, batch, 0, &device, 1),
-			"run registered packet"
-		);
-		TEST_ASSERT(
-			packet->next == NULL, "restored an unregistered tail"
-		);
-		TEST_ASSERT_EQUAL(
-			dataplane_ut_batch_add(batch, packet),
-			-EINVAL,
-			"batch capacity exceeded"
-		);
-		dataplane_ut_batch_free(batch);
-	}
-	struct packet_list list;
-	packet_list_init(&list);
-	packet_list_add(&list, packet);
-	packet_list_add(&list, tail);
-	struct dataplane_ut_batch *batch =
-		dataplane_ut_batch_new(1, DATAPLANE_UT_RESET_PAYLOAD);
-	TEST_ASSERT_NOT_NULL(batch, "batch allocation");
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_batch_add_list(batch, &list),
-		-EINVAL,
-		"over-capacity list"
-	);
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_batch_run(ut, batch, 0, NULL, 0),
-		-EINVAL,
-		"partial list is not runnable"
-	);
-	dataplane_ut_batch_free(batch);
-	TEST_ASSERT(
-		list.first == packet && packet->next == tail &&
-			tail->next == NULL,
-		"caller lost its list"
-	);
-	asan_unpoison_memory_region(bytes, sizeof(bytes));
-	return TEST_SUCCESS;
-}
-
-// Verifies the frame length boundary after native room alignment.
-static int
-run_mapped_room_limit_test(void) {
-	uint16_t limit =
-		RTE_ALIGN_FLOOR(UINT16_MAX, _Alignof(struct rte_mbuf)) -
-		RTE_PKTMBUF_HEADROOM;
-	struct mapped_packet_slot slot = mapped_packet_slot(limit);
-	TEST_ASSERT(slot.size != 0, "last aligned room refused");
-	TEST_ASSERT(mapped_packet_slot(limit + 1).size == 0, "oversize room");
-	_Alignas(struct rte_mbuf) uint8_t bytes[slot.size];
-	uint8_t *seed = bytes + slot.frame_offset;
-	memcpy(seed, frame, sizeof(frame));
-	TEST_ASSERT_NOT_NULL(
-		init_mapped_packet(seed, limit), "last frame refused"
-	);
-	TEST_ASSERT(
-		init_mapped_packet(seed, limit + 1) == NULL, "oversize frame"
-	);
-	asan_unpoison_memory_region(bytes, slot.size);
-	return TEST_SUCCESS;
-}
-
-// Verifies that a frame becomes a parsed packet in an mbuf of the harness
-// pool whose bytes copy back whole, and that a frame the harness cannot
-// take is refused without holding an mbuf.
-static int
-run_frame_packet_test(struct dataplane_ut *ut) {
-	size_t outstanding = dataplane_ut_mempool_outstanding(ut);
-
-	struct packet *packet = NULL;
-	TEST_ASSERT_SUCCESS(
-		dataplane_ut_frame_packet(ut, frame, sizeof(frame), &packet),
-		"a UDP frame must become a packet"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)dataplane_ut_packet_copy(packet, NULL, 0),
-		(long)sizeof(frame),
-		"the copy must report the frame's length"
-	);
-	uint8_t copied[sizeof(frame)];
-	TEST_ASSERT_EQUAL(
-		(long)dataplane_ut_packet_copy(packet, copied, sizeof(copied)),
-		(long)sizeof(frame),
-		"the copy must take the whole frame"
-	);
-	TEST_ASSERT_EQUAL(
-		memcmp(copied, frame, sizeof(frame)),
-		0,
-		"the copy must hold the frame's bytes"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)dataplane_ut_mempool_outstanding(ut),
-		(long)(outstanding + 1),
-		"the packet must hold an mbuf of the harness pool"
-	);
-	rte_pktmbuf_free(packet_to_mbuf(packet));
-
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_frame_packet(ut, frame, 3, &packet),
-		-EINVAL,
-		"a frame that does not parse must be refused"
-	);
-	static uint8_t oversized[1 << 16];
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_frame_packet(
-			ut, oversized, sizeof(oversized), &packet
-		),
-		-EMSGSIZE,
-		"a frame larger than an mbuf must be refused"
-	);
-	TEST_ASSERT_EQUAL(
-		(long)dataplane_ut_mempool_outstanding(ut),
-		(long)outstanding,
-		"a refused frame must hold no mbuf"
-	);
-	return TEST_SUCCESS;
-}
-
-// A headroom limit moves only the selected frames and preserves their bytes.
-static int
-run_limit_headroom_test(struct dataplane_ut *ut) {
-	struct dataplane_ut_round_result result;
-	packet_list_init(&result.output);
-	packet_list_init(&result.drop);
-	struct packet *packets[3];
-	for (size_t idx = 0; idx < 3; ++idx) {
-		TEST_ASSERT_SUCCESS(
-			dataplane_ut_frame_packet(
-				ut, frame, sizeof(frame), &packets[idx]
-			),
-			"build frame"
-		);
-		packet_list_add(&result.output, packets[idx]);
-	}
-	uint16_t original = dataplane_ut_headroom(packets[2]);
-	uint16_t limits[] = {0, 40, UINT16_MAX};
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_limit_headroom(&result.output, limits, 3),
-		-EINVAL,
-		"unavailable headroom"
-	);
-	TEST_ASSERT_EQUAL(
-		dataplane_ut_headroom(packets[0]), original, "partial change"
-	);
-	TEST_ASSERT_SUCCESS(
-		dataplane_ut_limit_headroom(&result.output, limits, 2),
-		"limit two of three frames"
-	);
-	limits[2] = original;
-	for (size_t idx = 0; idx < 3; ++idx) {
-		uint8_t copied[sizeof(frame)];
-		TEST_ASSERT_EQUAL(
-			dataplane_ut_headroom(packets[idx]),
-			limits[idx],
-			"headroom"
-		);
-		TEST_ASSERT_EQUAL(
-			dataplane_ut_packet_copy(
-				packets[idx], copied, sizeof(copied)
-			),
-			sizeof(frame),
-			"length"
-		);
-		TEST_ASSERT_EQUAL(
-			memcmp(copied, frame, sizeof(frame)), 0, "frame bytes"
-		);
-	}
-	dataplane_ut_round_result_free(&result);
-	return TEST_SUCCESS;
-}
-
 int
 main(void) {
 	log_enable_name("debug");
@@ -329,17 +101,9 @@ main(void) {
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
 	TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
 	TEST_ASSERT_SUCCESS(
-		run_round_result_foreign_pool_test(),
+		run_round_result_foreign_pool_test(ut),
 		"foreign-pool result cleanup test failed"
 	);
-	TEST_ASSERT_SUCCESS(
-		run_frame_packet_test(ut), "frame packet test failed"
-	);
-	TEST_ASSERT_SUCCESS(run_limit_headroom_test(ut), "headroom limits");
-	TEST_ASSERT_SUCCESS(
-		run_batch_registration_test(ut), "batch registration failed"
-	);
-	TEST_ASSERT_SUCCESS(run_mapped_room_limit_test(), "mapped room limit");
 
 	struct yanet_shm *shm = dataplane_ut_shm(ut);
 	TEST_ASSERT_NOT_NULL(shm, "dataplane_ut_shm returned NULL");

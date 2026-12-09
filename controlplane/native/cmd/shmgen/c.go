@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"debug/dwarf"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -23,7 +22,6 @@ type cFrontend struct {
 	locals, relatives, matched map[string]bool
 	externs                    map[string]externView
 	reached                    map[string]bool
-	slices, sliced             map[string]bool
 	lowered                    map[dwarf.Type]storageType
 	declarations               map[string]dwarf.Type
 }
@@ -40,8 +38,6 @@ func newCFrontend(data *dwarf.Data, order binary.ByteOrder, options options) (*c
 		relatives:    options.Relatives,
 		matched:      map[string]bool{},
 		reached:      map[string]bool{},
-		slices:       options.Slices,
-		sliced:       map[string]bool{},
 		definitions:  map[string][]dwarf.Offset{},
 		atomics:      map[dwarf.Type]dwarf.Type{},
 
@@ -548,75 +544,6 @@ func (m *cFrontend) checkExterns() error {
 	return nil
 }
 
-var (
-	errSliceStorage   = errors.New("unsupported slice storage")
-	errSliceUnreached = errors.New("slice structures no view reaches")
-)
-
-// checkSlices fails on a slice structure no view field took, so a misspelt
-// name does not leave a structure with a view of its own.
-func (m *cFrontend) checkSlices() error {
-	var unreached []string
-	for _, name := range sortedKeys(m.slices) {
-		if !m.sliced[name] {
-			unreached = append(unreached, name)
-		}
-	}
-	if len(unreached) > 0 {
-		return fmt.Errorf("%w: %s", errSliceUnreached, strings.Join(unreached, ", "))
-	}
-	return nil
-}
-
-// slice lowers a structure named as a slice to the shared-memory package's
-// slice of its element, after checking it holds that slice's two words: a
-// relative pointer to the elements, then their count.
-//
-// Each word is checked by its name, offset and type: the first must be a
-// pointer named data, the second an unsigned 8-byte word named count. A
-// structure of another shape fails rather than taking a slice view; what
-// the count means is the header's contract.
-func (m *cFrontend) slice(typ *dwarf.StructType) (storageType, error) {
-	name := typ.StructName
-	m.sliced[name] = true
-	if typ.Kind != "struct" || typ.ByteSize != 16 || len(typ.Field) != 2 {
-		return nil, fmt.Errorf("%w: %s %s is no pointer and count", errSliceStorage, typ.Kind, name)
-	}
-	data, count := typ.Field[0], typ.Field[1]
-	pointer, isPointer := m.resolved(data.Type).(*dwarf.PtrType)
-	if data.Name != "data" || data.ByteOffset != 0 || data.BitSize != 0 || !isPointer || m.size(data.Type) != 8 {
-		return nil, fmt.Errorf("%w: struct %s holds no pointer named data first", errSliceStorage, name)
-	}
-	switch m.resolved(pointer.Type).(type) {
-	case *dwarf.FuncType, *dwarf.VoidType, nil:
-		return nil, fmt.Errorf("%w: struct %s points at no element type", errSliceStorage, name)
-	}
-	word, isWord := m.resolved(count.Type).(*dwarf.UintType)
-	if count.Name != "count" || count.ByteOffset != 8 || count.BitSize != 0 || !isWord || word.ByteSize != 8 {
-		return nil, fmt.Errorf("%w: struct %s holds no 8-byte unsigned count after the pointer", errSliceStorage, name)
-	}
-	value := &containerType{Size: 16, Name: "Slice"}
-	m.lowered[typ] = value
-	element, err := m.lower(pointer.Type, camel(name)+"Element")
-	if err != nil {
-		return nil, err
-	}
-	value.Element = element
-	// A slice whose elements are itself, directly or through other
-	// slices, has no Go type.
-	for nested := element; nested != nil; {
-		container, ok := nested.(*containerType)
-		if !ok {
-			break
-		}
-		if container == value {
-			return nil, fmt.Errorf("%w: struct %s holds slices of itself", errSliceStorage, name)
-		}
-		nested = container.Element
-	}
-	return value, nil
-}
-
 // Load lowers the roots, after checking that every definition of each in
 // the binary has one layout, and the enumerators of the enumerations named
 // as constants to unsigned constants of their size.
@@ -630,9 +557,6 @@ func (m *cFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	for _, name := range roots {
 		if _, ok := m.externs[name]; ok {
 			return nil, fmt.Errorf("%w: struct %s", errExternalRoot, name)
-		}
-		if m.slices[name] {
-			return nil, fmt.Errorf("%w: struct %s is a slice named as a root", errSliceStorage, name)
 		}
 		typ, err := m.definition(name)
 		if err != nil {
@@ -681,9 +605,6 @@ func (m *cFrontend) Load(roots, constants []string) (*typeGraph, error) {
 		return nil, err
 	}
 	if err := m.checkExterns(); err != nil {
-		return nil, err
-	}
-	if err := m.checkSlices(); err != nil {
 		return nil, err
 	}
 	return graph, nil
@@ -757,9 +678,6 @@ func (m *cFrontend) lower(original dwarf.Type, context string) (storageType, err
 				value, err := m.lower(full, camel(typ.StructName))
 				m.lowered[original] = value
 				return value, err
-			}
-			if m.slices[typ.StructName] {
-				return m.slice(typ)
 			}
 			context = camel(typ.StructName)
 		}

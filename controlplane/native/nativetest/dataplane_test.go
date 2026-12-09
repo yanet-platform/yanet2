@@ -3,6 +3,7 @@
 package nativetest_test
 
 import (
+	"math"
 	"net"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 )
 
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
@@ -164,7 +166,10 @@ func ipv6ExtensionChainFrame(t *testing.T, payloadLength int, stubs [][2]byte) [
 func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 	hopByHop := byte(layers.IPProtocolIPv6HopByHop)
 	// The 32 stubs of 2048 bytes each take the cursor past 65535 inside
-	// the largest frame a packet's buffer holds.
+	// the largest frame a packet's buffer holds: with the headroom before
+	// it, the buffer is 65535 bytes long. The Ethernet and IPv6 headers take
+	// 54 bytes of the frame.
+	largest := math.MaxUint16 - int(helperproto.MbufHeadroom) - 54
 	wrapping := make([][2]byte, 32)
 	for idx := range wrapping {
 		wrapping[idx] = [2]byte{hopByHop, 255}
@@ -185,7 +190,7 @@ func Test_Dataplane_ParseFrames_IPv6ExtensionChains(t *testing.T) {
 		},
 		{
 			name:  "advances summing past 65535 bytes",
-			frame: ipv6ExtensionChainFrame(t, 65162, wrapping),
+			frame: ipv6ExtensionChainFrame(t, largest, wrapping),
 		},
 	}
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
@@ -219,9 +224,6 @@ func Test_Dataplane_SegmentedRound_IPv6ExtensionChainCrossingSegmentIsRefused(t 
 // verifies that the parser accepts a non-initial fragment whose transport
 // header region crosses a segment boundary, and that the round returns its
 // first segment.
-//
-// Under AddressSanitizer a read of the payload as ports past the first
-// segment would be reported and fail the round.
 func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
 	frame := ipv6Frame(t, layers.IPProtocolIPv6Fragment,
@@ -234,4 +236,22 @@ func Test_Dataplane_SegmentedRound_NonInitialFragmentAcrossSegmentsParses(t *tes
 
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{frame[:64]}, result.Drop)
+}
+
+// Test_Dataplane_SegmentedRound_IPv6ShortExtensionChainCarriesLastNextHeader
+// verifies that a Hop-by-Hop chain ending exactly at the declared payload
+// length parses with its last next header as the transport type.
+func Test_Dataplane_SegmentedRound_IPv6ShortExtensionChainCarriesLastNextHeader(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	noNextHeader := layers.IPProtocolNoNextHeader
+	frame := ipv6ExtensionChainFrame(t, 16, [][2]byte{
+		{byte(layers.IPProtocolIPv6HopByHop), 0},
+		{byte(noNextHeader), 0},
+	})
+
+	result, err := dataplane.SegmentedRound(0, 0, [][]byte{frame})
+
+	require.NoError(t, err)
+	require.Len(t, result.DropDescriptors, 1)
+	require.Equal(t, uint16(noNextHeader), result.DropDescriptors[0].TransportType)
 }

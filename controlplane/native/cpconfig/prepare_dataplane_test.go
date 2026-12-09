@@ -120,7 +120,7 @@ func Test_Prepare_HookInvokedPerEctx(t *testing.T) {
 	for _, call := range calls {
 		context, ok := contexts[call.ModuleEctx]
 		require.True(t, ok, "a context of the probed type")
-		require.Equal(t, memory.Offset(t, unsafe.Pointer(context.CpModule.Get())), call.Module, "the context's own module")
+		require.Equal(t, memory.Offset(t, unsafe.Pointer(context.CpModule.Get())), call.CpModule, "the context's own module")
 		buffer := context.ModulePrepared.Get()
 		require.NotNil(t, buffer, "the allocated buffer")
 		require.Equal(t, memory.Offset(t, unsafe.Pointer(buffer)), call.Buffer, "the derived buffer is the allocated one")
@@ -178,7 +178,7 @@ func Test_Prepare_NullHandlerBufferWithoutCall(t *testing.T) {
 	hooked := memory.Offset(t, unsafe.Pointer(hookA))
 	var hookedBuffer uint64
 	for _, call := range prepareCalls(t, memory) {
-		require.NotEqual(t, module, call.Module, "no call for a module without a hook")
+		require.NotEqual(t, module, call.CpModule, "no call for a module without a hook")
 		if call.ModuleEctx == hooked {
 			hookedBuffer = call.Buffer
 		}

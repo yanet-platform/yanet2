@@ -3,13 +3,13 @@
 package nativetest
 
 import (
+	"cmp"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -18,8 +18,595 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
 )
+
+// The sizes of the mbuf and packet descriptors the packets are built of.
+const (
+	mbufSize   = int(unsafe.Sizeof(helperproto.RteMbuf{}))
+	packetSize = int(unsafe.Sizeof(helperproto.Packet{}))
+	headroom   = int(helperproto.MbufHeadroom)
+)
+
+// refused returns an error of input the dataplane refuses, the helper
+// staying usable.
+func refused(errno syscall.Errno, format string, args ...any) error {
+	return fmt.Errorf("%s: %w: %w", fmt.Sprintf(format, args...), ErrRefused, errno)
+}
+
+// address returns the helper's address of a place in the storage.
+func (m *Dataplane) address(pointer unsafe.Pointer) shm.Local {
+	return shm.Local(m.helperBase + uint64(uintptr(pointer)-uintptr(unsafe.Pointer(&m.memory.Bytes[0]))))
+}
+
+// sliceAddress returns the helper's address of the elements, zero for
+// none.
+func sliceAddress[T any](m *Dataplane, elements []T) shm.Local {
+	if len(elements) == 0 {
+		return 0
+	}
+	return m.address(unsafe.Pointer(&elements[0]))
+}
+
+// local returns this process's pointer for the helper's address, nil for
+// zero.
+func (m *Dataplane) local(address shm.Local) unsafe.Pointer {
+	if address == 0 {
+		return nil
+	}
+	return unsafe.Add(unsafe.Pointer(&m.memory.Bytes[0]), uint64(address)-m.helperBase)
+}
+
+// arena takes a request's arrays from the scratch arena, from its start:
+// requests run one at a time, so each starts with the whole arena.
+type arena struct {
+	dataplane *Dataplane
+	memory    []byte
+	used      int
+	// Err is the first allocation that did not fit.
+	Err error
+}
+
+func (m *Dataplane) newArena() arena {
+	return arena{dataplane: m, memory: m.scratch}
+}
+
+// Alloc returns zeroed bytes of the arena, aligned to eight, nil once one
+// allocation did not fit.
+func (m *arena) Alloc(size int) unsafe.Pointer {
+	start := (m.used + 7) &^ 7
+	if m.Err != nil || size > len(m.memory)-start {
+		m.Err = cmp.Or(m.Err, fmt.Errorf("the scratch arena has no %d bytes: %w", size, syscall.ENOMEM))
+		return nil
+	}
+	m.used = start + size
+	clear(m.memory[start:m.used])
+	return unsafe.Pointer(&m.memory[start])
+}
+
+// scratchValue returns a zeroed value in the arena.
+func scratchValue[T any](m *arena) *T {
+	var value T
+	return (*T)(m.Alloc(int(unsafe.Sizeof(value))))
+}
+
+// scratchArray returns count zeroed elements in the arena, nil for none.
+func scratchArray[T any](m *arena, count int) []T {
+	var value T
+	if count == 0 {
+		return nil
+	}
+	block := m.Alloc(count * int(unsafe.Sizeof(value)))
+	if block == nil {
+		return nil
+	}
+	return unsafe.Slice((*T)(block), count)
+}
+
+// String returns the helper's address of the text with a terminating NUL.
+func (m *arena) String(text string) shm.Local {
+	data := scratchArray[byte](m, len(text)+1)
+	copy(data, text)
+	return sliceAddress(m.dataplane, data)
+}
+
+// Strings returns the helper's address of an array of the texts, zero for
+// none.
+func (m *arena) Strings(texts []string) shm.Local {
+	table := scratchArray[shm.Local](m, len(texts))
+	for idx := range table {
+		table[idx] = m.String(texts[idx])
+	}
+	return sliceAddress(m.dataplane, table)
+}
+
+// buffer is the layout of a packet's head mbuf: the offset its bytes start
+// at and the length of its buffer.
+type buffer struct {
+	Offset int
+	Length int
+}
+
+// contiguous is a buffer of the frame and the headroom a received packet
+// starts with, aligned as an mbuf.
+func contiguous(length int) buffer {
+	align := int(helperproto.MbufAlign)
+	return buffer{Offset: headroom, Length: (headroom + length + align - 1) &^ (align - 1)}
+}
+
+// exact is a buffer of the frame and the headroom with the tailroom behind
+// it.
+func exact(tailroom int) func(int) buffer {
+	return func(length int) buffer {
+		return buffer{Offset: headroom, Length: headroom + length + tailroom}
+	}
+}
+
+// segment builds an mbuf of the packet zone holding the data at the
+// offset of its buffer, which follows it in its block. The mbuf belongs to
+// no pool: the harness frees it into the zone.
+func (m *Dataplane) segment(data []byte, shape buffer) (*helperproto.RteMbuf, error) {
+	if err := fit(len(data), shape); err != nil {
+		return nil, err
+	}
+	size := uintptr(mbufSize + shape.Length)
+	block := shmalloc.Alloc(m.packets, size)
+	if block == nil {
+		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
+	}
+	return m.fill(unsafe.Slice((*byte)(block), size), data, shape), nil
+}
+
+// fit refuses a buffer longer than an mbuf's length field holds.
+func fit(length int, shape buffer) error {
+	if shape.Length > math.MaxUint16 {
+		return refused(syscall.EINVAL, "a segment of %d bytes does not fit a buffer", length)
+	}
+	return nil
+}
+
+// fill lays an mbuf out at the start of the memory, its buffer behind it,
+// holding the data at the offset of the buffer.
+func (m *Dataplane) fill(memory []byte, data []byte, shape buffer) *helperproto.RteMbuf {
+	clear(memory)
+	copy(memory[mbufSize+shape.Offset:], data)
+	mbuf := (*helperproto.RteMbuf)(unsafe.Pointer(&memory[0]))
+	mbuf.BufAddr = m.address(unsafe.Add(unsafe.Pointer(&memory[0]), mbufSize))
+	mbuf.BufLen = uint16(shape.Length)
+	mbuf.DataOff = uint16(shape.Offset)
+	mbuf.DataLen = uint16(len(data))
+	mbuf.PktLen = uint32(len(data))
+	mbuf.Refcnt = 1
+	mbuf.NbSegs = 1
+	// Any port but the invalid one.
+	mbuf.Port = 1
+	return mbuf
+}
+
+// newPacket builds a packet of the segments in the packet zone, its head
+// laid out as the function says, and its descriptor at the start of the
+// head's buffer.
+func (m *Dataplane) newPacket(segments [][]byte, head func(int) buffer) (*helperproto.Packet, error) {
+	total := 0
+	for _, segment := range segments {
+		total += len(segment)
+	}
+	if len(segments) == 0 || len(segments) > math.MaxUint16 || total == 0 || total > math.MaxUint16 {
+		return nil, refused(syscall.EINVAL, "%d segments of %d bytes make no packet", len(segments), total)
+	}
+	var mbufs []*helperproto.RteMbuf
+	for idx, data := range segments {
+		shape := buffer{Length: len(data)}
+		if idx == 0 {
+			shape = head(len(data))
+		}
+		mbuf, err := m.segment(data, shape)
+		if err != nil {
+			for _, built := range mbufs {
+				shmalloc.Free(m.packets, unsafe.Pointer(built), uintptr(mbufSize)+uintptr(built.BufLen))
+			}
+			return nil, err
+		}
+		if idx > 0 {
+			mbufs[idx-1].Next = m.address(unsafe.Pointer(mbuf))
+		}
+		mbufs = append(mbufs, mbuf)
+	}
+	mbufs[0].NbSegs = uint16(len(segments))
+	mbufs[0].PktLen = uint32(total)
+	packet := (*helperproto.Packet)(m.local(mbufs[0].BufAddr))
+	packet.Mbuf = m.address(unsafe.Pointer(mbufs[0]))
+	return packet, nil
+}
+
+// buildLocked builds a packet in the packet zone of each frame's segments,
+// the head of each laid out as the function says for its index.
+func (m *Dataplane) buildLocked(frames [][][]byte, head func(int) func(int) buffer) ([]*helperproto.Packet, error) {
+	packets := make([]*helperproto.Packet, 0, len(frames))
+	for idx, segments := range frames {
+		packet, err := m.newPacket(segments, head(idx))
+		if err != nil {
+			m.freePackets(packets)
+			return nil, fmt.Errorf("packet %d: %w", idx, err)
+		}
+		packets = append(packets, packet)
+	}
+	return packets, nil
+}
+
+// freePackets returns packets this process built, and the helper does not
+// hold, to the packet zone.
+func (m *Dataplane) freePackets(packets []*helperproto.Packet) {
+	for _, packet := range packets {
+		for mbuf := (*helperproto.RteMbuf)(m.local(packet.Mbuf)); mbuf != nil; {
+			next := (*helperproto.RteMbuf)(m.local(mbuf.Next))
+			shmalloc.Free(m.packets, unsafe.Pointer(mbuf), uintptr(mbufSize)+uintptr(mbuf.BufLen))
+			mbuf = next
+		}
+	}
+}
+
+// built returns a round's builder of the packets of the frames' segments,
+// listed in its request.
+func (m *Dataplane) built(frames [][][]byte, head func(int) func(int) buffer) func(*arena, *helperproto.Request) ([]*helperproto.Packet, error) {
+	return func(_ *arena, request *helperproto.Request) ([]*helperproto.Packet, error) {
+		packets, err := m.buildLocked(frames, head)
+		m.link(request, packets)
+		request.Count = uint64(len(packets))
+		return packets, err
+	}
+}
+
+// link links the packets into a list and puts its ends into the request.
+func (m *Dataplane) link(request *helperproto.Request, packets []*helperproto.Packet) {
+	for idx, packet := range packets {
+		packet.Next = 0
+		if idx > 0 {
+			packets[idx-1].Next = m.address(unsafe.Pointer(packet))
+		}
+	}
+	if len(packets) != 0 {
+		request.First = uint64(m.address(unsafe.Pointer(packets[0])))
+		request.Last = uint64(m.address(unsafe.Pointer(&packets[len(packets)-1].Next)))
+	}
+}
+
+// freeLocked has the helper free packets it holds.
+func (m *Dataplane) freeLocked(packets []*helperproto.Packet) error {
+	request := helperproto.Request{Op: uint64(helperproto.OpFree)}
+	m.link(&request, packets)
+	_, err := m.exchangeLocked("free", request)
+	return err
+}
+
+// parseLocked has the helper parse the packets and returns a verdict for
+// each.
+func (m *Dataplane) parseLocked(scratch *arena, packets []*helperproto.Packet) ([]bool, error) {
+	verdicts := scratchArray[byte](scratch, len(packets))
+	if scratch.Err != nil {
+		return nil, scratch.Err
+	}
+	request := helperproto.Request{Op: uint64(helperproto.OpParse), Address: uint64(sliceAddress(m, verdicts))}
+	m.link(&request, packets)
+	if _, err := m.exchangeLocked("parse", request); err != nil {
+		return nil, err
+	}
+	accepted := make([]bool, len(packets))
+	for idx, verdict := range verdicts {
+		accepted[idx] = verdict == 1
+	}
+	return accepted, nil
+}
+
+// admitLocked has the helper parse the packets and refuses them should one
+// not parse.
+func (m *Dataplane) admitLocked(scratch *arena, packets []*helperproto.Packet) error {
+	accepted, err := m.parseLocked(scratch, packets)
+	if idx := slices.Index(accepted, false); err == nil && idx >= 0 {
+		err = refused(syscall.EINVAL, "packet %d does not parse", idx)
+	}
+	return err
+}
+
+// devicesLocked returns the device of each of count packets: the ids
+// given, then device zero.
+func (m *Dataplane) devicesLocked(scratch *arena, ids []uint16, count int) ([]uint16, error) {
+	for idx, id := range ids {
+		if int(id) >= m.devices {
+			return nil, refused(syscall.EINVAL, "device id %d at packet %d exceeds topology device count %d", id, idx, m.devices)
+		}
+	}
+	devices := scratchArray[uint16](scratch, count)
+	copy(devices, ids)
+	return devices, scratch.Err
+}
+
+// round describes a round of packets: the request that runs them, the
+// devices they arrive on and whether their output is copied whole.
+type round struct {
+	Name    string
+	Request helperproto.Request
+	Devices []uint16
+	Whole   bool
+	// Edit changes the packets once parsed, before they run.
+	Edit func([]*helperproto.Packet)
+	// Begin opens a round of the worker first, under the same lock.
+	Begin bool
+}
+
+// run builds the packets, runs the round on them and returns what it put
+// out and dropped, the input left on neither list freed when the
+// configuration says.
+//
+// The helper parses the packets as the round takes them, unless an edit
+// needs them parsed first.
+func (m *Dataplane) run(round round, build func(*arena, *helperproto.Request) ([]*helperproto.Packet, error)) (*RoundResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if worker := round.Request.Worker; worker >= uint64(m.workers) {
+		return nil, refused(syscall.EINVAL, "worker %d exceeds topology worker count %d", int(worker), m.workers)
+	}
+	if round.Begin {
+		begin := helperproto.Request{Op: uint64(helperproto.OpBeginRound), Worker: round.Request.Worker}
+		if _, err := m.exchangeLocked("begin round", begin); err != nil {
+			return nil, err
+		}
+	}
+	scratch := m.newArena()
+	request := round.Request
+	packets, err := build(&scratch, &request)
+	if err == nil && round.Edit != nil {
+		if err = m.admitLocked(&scratch, packets); err == nil {
+			round.Edit(packets)
+			request.Flags = 1
+		}
+	}
+	var devices []uint16
+	if err == nil {
+		devices, err = m.devicesLocked(&scratch, round.Devices, int(request.Count))
+	}
+	if err != nil {
+		m.freePackets(packets)
+		return nil, err
+	}
+	request.Address = uint64(sliceAddress(m, devices))
+	report, runErr := m.exchangeLocked(round.Name, request)
+	if m.failure.Load() != nil {
+		return nil, runErr
+	}
+	result, lost := m.resultLocked(report, round.Whole, packets, m.reclaimLostPackets && runErr == nil)
+	// The lost inputs go first, so the release counts what remains.
+	if len(lost) != 0 {
+		err = m.freeLocked(lost)
+	}
+	release, releaseErr := m.exchangeLocked("release", helperproto.Request{Op: uint64(helperproto.OpRelease)})
+	if err = errors.Join(runErr, err, releaseErr); err != nil {
+		return nil, err
+	}
+	result.OutstandingMbufs = release.Outstanding
+	return result, nil
+}
+
+// resultLocked reads the lists of the round's report in place and returns
+// them, with the input on neither when asked to.
+func (m *Dataplane) resultLocked(report helperproto.Report, whole bool, input []*helperproto.Packet, reclaim bool) (*RoundResult, []*helperproto.Packet) {
+	var listed map[*helperproto.Packet]bool
+	if reclaim {
+		listed = map[*helperproto.Packet]bool{}
+	}
+	result := &RoundResult{HeldMbufs: report.Outstanding}
+	result.Output, result.OutputDescriptors, result.OutputFlags = m.readList(shm.Local(report.Output), whole, listed)
+	result.Drop, result.DropDescriptors, _ = m.readList(shm.Local(report.Drop), whole, listed)
+	var lost []*helperproto.Packet
+	for _, packet := range input {
+		if reclaim && !listed[packet] {
+			lost = append(lost, packet)
+		}
+	}
+	return result, lost
+}
+
+// readList copies the bytes of each packet of the list, of its head
+// segment alone unless whole, its descriptor and flags, and notes the
+// packet when asked to.
+//
+// The helper's pool takes its mbufs from blocks this process may have
+// freed, so each is made addressable to this process's sanitizer first.
+func (m *Dataplane) readList(first shm.Local, whole bool, listed map[*helperproto.Packet]bool) ([][]byte, []helperproto.PacketDescriptor, []uint16) {
+	var frames [][]byte
+	var descriptors []helperproto.PacketDescriptor
+	var flags []uint16
+	for address := first; address != 0; {
+		packet := (*helperproto.Packet)(m.local(address))
+		Unpoison(unsafe.Slice((*byte)(unsafe.Pointer(packet)), packetSize))
+		if listed != nil {
+			listed[packet] = true
+		}
+		mbuf := (*helperproto.RteMbuf)(m.local(packet.Mbuf))
+		var frame []byte
+		for segment := mbuf; segment != nil; segment = (*helperproto.RteMbuf)(m.local(segment.Next)) {
+			Unpoison(unsafe.Slice((*byte)(unsafe.Pointer(segment)), mbufSize))
+			Unpoison(unsafe.Slice((*byte)(m.local(segment.BufAddr)), segment.BufLen))
+			frame = append(frame, m.segmentData(segment)...)
+			if !whole {
+				break
+			}
+		}
+		frames = append(frames, frame)
+		descriptors = append(descriptors, helperproto.PacketDescriptor{
+			NetworkOffset:   packet.NetworkHeader.Offset,
+			TransportOffset: packet.TransportHeader.Offset,
+			RecircRemaining: packet.RecircRemaining,
+			Headroom:        uint16(max(int(mbuf.DataOff)-packetSize, 0)),
+			Tailroom:        mbuf.BufLen - mbuf.DataOff - mbuf.DataLen,
+			TransportType:   packet.TransportHeader.Type,
+		})
+		flags = append(flags, packet.Flags)
+		address = packet.Next
+	}
+	return frames, descriptors, flags
+}
+
+// segmentData returns the bytes of a segment in place.
+func (m *Dataplane) segmentData(mbuf *helperproto.RteMbuf) []byte {
+	return unsafe.Slice((*byte)(m.local(mbuf.BufAddr)), mbuf.BufLen)[mbuf.DataOff : mbuf.DataOff+mbuf.DataLen]
+}
+
+// whole makes each frame a packet of one segment.
+func whole(frames [][]byte) [][][]byte {
+	segments := make([][][]byte, len(frames))
+	for idx, frame := range frames {
+		segments[idx] = [][]byte{frame}
+	}
+	return segments
+}
+
+// every lays every packet's head out the same.
+func every(shape func(int) buffer) func(int) func(int) buffer {
+	return func(int) func(int) buffer { return shape }
+}
+
+// Round runs one round of the frames on a worker, all received on one
+// device, and returns the frames it put out and dropped.
+//
+// Each frame is a packet the helper builds in an mbuf of the harness's
+// pool, as a worker receives it. A round without frames lets the workers
+// acknowledge the published generation and publish the time.
+func (m *Dataplane) Round(worker int, device uint16, frames ...[]byte) (*RoundResult, error) {
+	return m.run(round{
+		Name:    "round",
+		Request: helperproto.Request{Op: uint64(helperproto.OpRound), Worker: uint64(worker)},
+		Devices: slices.Repeat([]uint16{device}, len(frames)),
+		Whole:   true,
+	}, func(scratch *arena, request *helperproto.Request) ([]*helperproto.Packet, error) {
+		table := scratchArray[helperproto.DataplaneHelperFrame](scratch, len(frames))
+		if scratch.Err != nil {
+			return nil, scratch.Err
+		}
+		for idx, frame := range frames {
+			data := scratchArray[byte](scratch, len(frame))
+			copy(data, frame)
+			table[idx] = helperproto.DataplaneHelperFrame{Data: uint64(sliceAddress(m, data)), Length: uint64(len(frame))}
+		}
+		request.Frames, request.Count = uint64(sliceAddress(m, table)), uint64(len(frames))
+		return nil, scratch.Err
+	})
+}
+
+// SegmentedRound runs a round with each frame's segments kept as separate
+// mbufs and returns only the head segment's bytes for outputs and drops.
+//
+// Every frame is parsed before the round runs. An empty segment list, a
+// zero-length payload or a parse failure refuses the request and releases
+// the whole batch; a later valid round can still run.
+func (m *Dataplane) SegmentedRound(worker int, device uint16, frames ...[][]byte) (*RoundResult, error) {
+	return m.segmentedRound(worker, device, nil, nil, frames)
+}
+
+// SegmentedRoundWithTailroom leaves each first mbuf exactly the specified
+// room to grow. Omitted entries leave zero bytes.
+func (m *Dataplane) SegmentedRoundWithTailroom(worker int, device uint16, tailroom []uint16, frames ...[][]byte) (*RoundResult, error) {
+	return m.segmentedRound(worker, device, tailroom, nil, frames)
+}
+
+// SegmentedRoundWithHeadroom limits the prepend space of the leading frames.
+//
+// Omitted entries keep their default headroom. A limit larger than the
+// available space or more limits than frames refuses the entire round.
+func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headroom []uint16, frames ...[][]byte) (*RoundResult, error) {
+	return m.segmentedRound(worker, device, nil, headroom, frames)
+}
+
+func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits []uint16, frames [][][]byte) (*RoundResult, error) {
+	if len(tailroom) > len(frames) || len(limits) > len(frames) || slices.ContainsFunc(limits, func(limit uint16) bool { return int(limit) > headroom-packetSize }) {
+		return nil, refused(syscall.EINVAL, "%d tailroom entries and headroom limits %v for %d packets of %d bytes of headroom", len(tailroom), limits, len(frames), headroom-packetSize)
+	}
+	round := round{
+		Name:    "segmented round",
+		Request: helperproto.Request{Op: uint64(helperproto.OpRound), Worker: uint64(worker)},
+		Devices: slices.Repeat([]uint16{device}, len(frames)),
+	}
+	// A limit moves the parsed frame towards the start of its buffer.
+	if len(limits) != 0 {
+		round.Edit = func(packets []*helperproto.Packet) {
+			for idx, limit := range limits {
+				mbuf := (*helperproto.RteMbuf)(m.local(packets[idx].Mbuf))
+				buffer := unsafe.Slice((*byte)(m.local(mbuf.BufAddr)), mbuf.BufLen)
+				offset := uint16(packetSize) + limit
+				copy(buffer[offset:], buffer[mbuf.DataOff:mbuf.DataOff+mbuf.DataLen])
+				mbuf.DataOff = offset
+			}
+		}
+	}
+	return m.run(round, m.built(frames, func(idx int) func(int) buffer {
+		if idx < len(tailroom) {
+			return exact(int(tailroom[idx]))
+		}
+		return exact(0)
+	}))
+}
+
+// ParseFrames reports whether the dataplane parser accepts each contiguous
+// frame, in input order, without dispatching it.
+//
+// Each frame's buffer holds the headroom and the frame alone, unaligned, so
+// a frame takes the largest buffer an mbuf has.
+func (m *Dataplane) ParseFrames(frames ...[]byte) ([]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	packets, err := m.buildLocked(whole(frames), every(exact(0)))
+	if err != nil {
+		return nil, err
+	}
+	// The helper only reads them.
+	defer m.freePackets(packets)
+	scratch := m.newArena()
+	return m.parseLocked(&scratch, packets)
+}
+
+// Stage is a device entry a stage runs: the worker it runs on, the
+// device's slot in the published generation, which may lie past the
+// topology's ports, and its direction.
+type Stage struct {
+	Worker      int
+	Device      uint16
+	Output      bool
+	PacketFlags uint16
+}
+
+// RunStage runs a published device entry on the frames, with the entries
+// its modules route them to, after a round that polls no entry, and
+// returns the frames it put out and dropped.
+func (m *Dataplane) RunStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
+	return m.runStage(stage, true, frames)
+}
+
+// BeginRound opens one worker iteration without polling its entries.
+func (m *Dataplane) BeginRound(worker int) error {
+	if worker < 0 || worker >= m.workers {
+		return refused(syscall.EINVAL, "worker %d exceeds topology worker count %d", worker, m.workers)
+	}
+	_, err := m.exchange("begin round", helperproto.Request{Op: uint64(helperproto.OpBeginRound), Worker: uint64(worker)})
+	return err
+}
+
+// RunOpenStage executes a placement in the worker's current iteration.
+func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, error) {
+	return m.runStage(stage, false, frames)
+}
+
+func (m *Dataplane) runStage(stage Stage, begin bool, frames [][]byte) (*RoundResult, error) {
+	request := helperproto.Request{
+		Op: uint64(helperproto.OpStage), Worker: uint64(stage.Worker),
+		Device: uint64(stage.Device), Flags: uint64(stage.PacketFlags),
+	}
+	if stage.Output {
+		request.Value = 1
+	}
+	return m.run(round{Name: "stage", Request: request, Begin: begin}, m.built(whole(frames), every(exact(0))))
+}
 
 // Result contains the decoded Ethernet frames from a packet round.
 type Result struct {
@@ -71,11 +658,19 @@ func (m *Dataplane) HandlePacketsWithHashes(hashes []uint32, packets ...gopacket
 
 func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.Packet) (*Result, error) {
 	frames := xpacket.PacketsGoPayload(packets...)
-	result, err := m.runRound("packet round", helperproto.PacketRound, func(writer *helperproto.Message, input *helperproto.Packets) {
-		input.Worker = int64(worker)
-		helperproto.Put(writer, &input.Hashes, hashes)
-		writer.Frames(&input.Input, frames)
-	})
+	round := round{
+		Name:    "packet round",
+		Request: helperproto.Request{Op: uint64(helperproto.OpRound), Worker: uint64(worker)},
+		Whole:   true,
+	}
+	if len(hashes) != 0 {
+		round.Edit = func(packets []*helperproto.Packet) {
+			for idx, hash := range hashes {
+				packets[idx].Hash = hash
+			}
+		}
+	}
+	result, err := m.run(round, m.built(whole(frames), every(contiguous)))
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +679,11 @@ func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.
 
 // BenchConfig selects ingress devices and whether to restore frame bytes
 // and first-segment geometry between iterations.
-type BenchConfig = helperproto.BenchConfig
+type BenchConfig struct {
+	DeviceIDs     []uint16
+	ResetPayload  bool
+	ResetGeometry bool
+}
 
 var warnUnoptimizedOnce sync.Once
 
@@ -97,39 +696,105 @@ func WarnUnoptimized(b *testing.B, optimized bool) {
 	}
 }
 
-// MeasureRounds returns the time spent recycling the frames in the C worker.
-func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchConfig) (time.Duration, error) {
-	return m.measureRounds(rounds, frames, config, m.timeout)
+// benchBatch is a batch of packets the helper recycles, built of the
+// frames and lent to the harness until released.
+type benchBatch struct {
+	Packets []*helperproto.Packet
+	// Block holds the packets back to back, as a driver's receive ring
+	// keeps them, and then their devices.
+	Block unsafe.Pointer
+	Size  uintptr
+	// Frames are the packets' bytes in place.
+	Frames [][]byte
 }
 
-func (m *Dataplane) measureRounds(rounds uint64, frames [][]byte, config BenchConfig, timeout time.Duration) (time.Duration, error) {
+// prepareBench builds a packet of each frame and lends the batch to the
+// harness.
+func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) (*benchBatch, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var elapsed time.Duration
-	request := helperproto.Bench.Bind(func(writer *helperproto.Message, bench *helperproto.Benchmark) {
-		writeBenchConfig(writer, bench, config)
-		bench.Rounds = rounds
-		writer.Frames(&bench.Input, frames)
-	}, helperproto.Receive(&elapsed))
-	err := m.callLocked("benchmark", request, timeout)
-	return elapsed, err
-}
-
-func writeBenchConfig(writer *helperproto.Message, bench *helperproto.Benchmark, config BenchConfig) {
-	bench.ResetPayload, bench.ResetGeometry = config.ResetPayload, config.ResetGeometry
-	helperproto.Put(writer, &bench.DeviceIds, config.DeviceIDs)
-}
-
-// benchmarkReplyTimeout allows calibration to overshoot the requested time.
-// Fixed iteration counts have no time target and get a ten-minute bound.
-func benchmarkReplyTimeout() time.Duration {
-	if setting := flag.Lookup("test.benchtime"); setting != nil {
-		if duration, err := time.ParseDuration(setting.Value.String()); err == nil && duration > 0 {
-			allowance := min(duration, (math.MaxInt64-defaultReplyTimeout)/2)
-			return defaultReplyTimeout + 2*allowance
-		}
+	scratch := m.newArena()
+	devices, err := m.devicesLocked(&scratch, config.DeviceIDs, len(frames))
+	if err != nil {
+		return nil, err
 	}
-	return 10 * time.Minute
+	// One spare device keeps the block for no frames.
+	size := 2 * (len(frames) + 1)
+	for idx, frame := range frames {
+		if err := fit(len(frame), contiguous(len(frame))); err != nil {
+			return nil, fmt.Errorf("packet %d: %w", idx, err)
+		}
+		size += mbufSize + contiguous(len(frame)).Length
+	}
+	batch := &benchBatch{Size: uintptr(size)}
+	batch.Block = shmalloc.Alloc(m.packets, batch.Size)
+	if batch.Block == nil {
+		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
+	}
+	memory := unsafe.Slice((*byte)(batch.Block), size)
+	for _, frame := range frames {
+		shape := contiguous(len(frame))
+		mbuf := m.fill(memory[:mbufSize+shape.Length], frame, shape)
+		memory = memory[mbufSize+shape.Length:]
+		packet := (*helperproto.Packet)(m.local(mbuf.BufAddr))
+		packet.Mbuf = m.address(unsafe.Pointer(mbuf))
+		batch.Packets = append(batch.Packets, packet)
+		batch.Frames = append(batch.Frames, m.segmentData(mbuf))
+	}
+	copy(unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(memory))), len(frames)), devices)
+	request := helperproto.Request{
+		Op: uint64(helperproto.OpBenchPrepare), Count: uint64(len(frames)),
+		Address: uint64(m.address(unsafe.Pointer(unsafe.SliceData(memory)))),
+	}
+	if config.ResetPayload {
+		request.Flags |= uint64(helperproto.ResetPayload)
+	}
+	if config.ResetGeometry {
+		request.Flags |= uint64(helperproto.ResetGeometry)
+	}
+	err = m.admitLocked(&scratch, batch.Packets)
+	if err == nil {
+		m.link(&request, batch.Packets)
+		_, err = m.exchangeLocked("prepare benchmark", request)
+	}
+	if err != nil {
+		shmalloc.Free(m.packets, batch.Block, batch.Size)
+		return nil, err
+	}
+	return batch, nil
+}
+
+// runBench runs the rounds of the prepared batch and returns the time the
+// helper took on them.
+func (m *Dataplane) runBench(rounds uint64) (time.Duration, error) {
+	report, err := m.exchange("benchmark", helperproto.Request{Op: uint64(helperproto.OpBenchRun), Value: rounds})
+	return time.Duration(report.Value), err
+}
+
+// releaseBench takes the batch back from the harness and frees it.
+func (m *Dataplane) releaseBench(batch *benchBatch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.exchangeLocked("release benchmark", helperproto.Request{Op: uint64(helperproto.OpBenchRelease)})
+	shmalloc.Free(m.packets, batch.Block, batch.Size)
+	return err
+}
+
+// MeasureRounds returns the time spent recycling the frames in the C worker.
+func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchConfig) (time.Duration, error) {
+	if !m.benchMu.TryLock() {
+		return 0, errors.New("a benchmark batch is already prepared")
+	}
+	defer m.benchMu.Unlock()
+	batch, err := m.prepareBench(frames, config)
+	if err != nil {
+		return 0, err
+	}
+	var elapsed time.Duration
+	if len(frames) != 0 {
+		elapsed, err = m.runBench(rounds)
+	}
+	return elapsed, errors.Join(err, m.releaseBench(batch))
 }
 
 // Bench times the worker loop in the helper, excluding request and reply I/O.
@@ -138,7 +803,7 @@ func (m *Dataplane) Bench(b *testing.B, packets []gopacket.Packet, config BenchC
 	frames := xpacket.PacketsGoPayload(packets...)
 	b.ResetTimer()
 	b.StartTimer()
-	elapsed, err := m.measureRounds(uint64(b.N), frames, config, m.benchTimeout)
+	elapsed, err := m.MeasureRounds(uint64(b.N), frames, config)
 	b.StopTimer()
 	if err != nil {
 		b.Fatal(err)
@@ -179,18 +844,16 @@ func (m *Dataplane) BenchRewriting(
 		b.Fatal("a benchmark batch is already prepared")
 	}
 	defer m.benchMu.Unlock()
-	mapping, err := m.prepareRewritten(packets, config)
+	batch, err := m.prepareBench(xpacket.PacketsGoPayload(packets...), config)
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if err := m.releaseRooms(mapping); err != nil {
+		if err := m.releaseBench(batch); err != nil {
 			b.Errorf("release benchmark batch: %v", err)
 		}
 	}()
-	frames := slices.Clone(mapping.Frames)
+	frames := slices.Clone(batch.Frames)
 	var elapsed time.Duration
 	b.ResetTimer()
 	b.StartTimer()
@@ -201,12 +864,12 @@ func (m *Dataplane) BenchRewriting(
 		elapsed += b.Elapsed() - start
 		b.StartTimer()
 		for idx, frame := range frames {
-			if len(frame) != len(mapping.Frames[idx]) || unsafe.SliceData(frame) != unsafe.SliceData(mapping.Frames[idx]) {
+			if len(frame) != len(batch.Frames[idx]) || unsafe.SliceData(frame) != unsafe.SliceData(batch.Frames[idx]) {
 				b.Fatalf("round %d: callback replaced benchmark frame %d", round, idx)
 			}
 		}
 
-		workerTime, err := m.rewrittenRound(mapping)
+		workerTime, err := m.runBench(1)
 		if err != nil {
 			b.Fatalf("round %d: %v", round, err)
 		}
@@ -216,92 +879,6 @@ func (m *Dataplane) BenchRewriting(
 	WarnUnoptimized(b, m.buildOptimized)
 	reportBenchMetrics(b, frames, elapsed)
 	return elapsed
-}
-
-func (m *Dataplane) prepareRewritten(packets []gopacket.Packet, config BenchConfig) (*helperproto.FrameMapping, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.requestError(); err != nil {
-		return nil, err
-	}
-	seeds := xpacket.PacketsGoPayload(packets...)
-	lengths := make([]uint16, len(seeds))
-	var markCapacity uint64
-	for idx, seed := range seeds {
-		if len(seed) == 0 || len(seed) > math.MaxUint16 {
-			return nil, fmt.Errorf("packet %d: invalid benchmark frame length %d", idx, len(seed))
-		}
-		lengths[idx] = uint16(len(seed))
-	}
-	if sanitized {
-		// At most one run starts per shadow granule. The sparse tail costs
-		// physical pages only for the ranges the scanner actually writes.
-		markCapacity = (uint64(len(m.allocationMemory())) - m.cpStart + shadowGranule - 1) / shadowGranule
-	}
-	var layout *helperproto.FrameLayout
-	request := helperproto.BenchReserve.Bind(func(writer *helperproto.Message, bench *helperproto.Benchmark) {
-		writeBenchConfig(writer, bench, config)
-		bench.MarkCapacity = markCapacity
-		helperproto.Put(writer, &bench.Lengths, lengths)
-	}, func(reply *helperproto.Message, plan *helperproto.FrameLocations) {
-		offsets := helperproto.Get(reply, &plan.Offsets)
-		if reply.Err == nil {
-			layout, reply.Err = helperproto.NewFrameLayout(offsets, lengths, plan.MarkOffset, markCapacity)
-		}
-	})
-	if err := m.callLocked("reserve benchmark", request, m.timeout); err != nil {
-		return nil, err
-	}
-	mapping, err := layout.Map(m.frameFile)
-	if err == nil {
-		guardSeeds(mapping)
-		for idx, seed := range seeds {
-			copy(mapping.Frames[idx], seed)
-		}
-		err = m.callLocked("prepare benchmark", helperproto.BenchPrepare.Bind(nil, nil), m.timeout)
-		if err == nil {
-			return mapping, nil
-		}
-	}
-	return nil, errors.Join(err, m.releaseRooms(mapping))
-}
-
-// releaseRooms acknowledges that the helper may shrink the file only after
-// the local view is gone. The caller holds the request lock.
-func (m *Dataplane) releaseRooms(mapping *helperproto.FrameMapping) error {
-	if mapping != nil {
-		Unpoison(mapping.PacketSlots)
-		if err := mapping.Close(); err != nil {
-			m.pendingRooms = mapping
-			return m.record(m.describe(fmt.Errorf("unmap benchmark rooms: %w", err)))
-		}
-	}
-	if m.failure.Load() != nil {
-		return nil
-	}
-	if m.hasExited() {
-		return m.record(m.helperError(io.EOF))
-	}
-	err := m.callLocked("release benchmark", helperproto.BenchRelease.Bind(nil, nil), m.timeout)
-	if errors.Is(err, ErrRefused) {
-		// A refused acknowledgement leaves ownership of the extent unknown.
-		return m.record(m.describe(err))
-	}
-	return err
-}
-
-func (m *Dataplane) rewrittenRound(mapping *helperproto.FrameMapping) (time.Duration, error) {
-	const operation = "rewritten benchmark round"
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.requestError(); err != nil {
-		return 0, err
-	}
-	if sanitized {
-		*mapping.MarkCount = uint64(scanRuns(m.allocationMemory(), m.cpStart, mapping.Marks))
-	}
-	elapsed, err := m.mailbox.RewrittenRound(m.timeout)
-	return elapsed, m.exchangeResult(operation, err)
 }
 
 func reportBenchMetrics(b *testing.B, frames [][]byte, elapsed time.Duration) {

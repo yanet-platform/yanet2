@@ -14,16 +14,28 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 )
 
-// poison makes the control-plane zone, from the offset on, addressable but
-// for the runs the client's sanitizer holds unaddressable: its free blocks
-// and the tails of its blocks past their requests. A run past the storage
-// panics.
-func poison(storage []byte, from uint64, runs []helperproto.Range) {
-	zone := storage[from:]
-	C.__asan_unpoison_memory_region(unsafe.Pointer(&zone[0]), C.size_t(len(zone)))
-	for _, run := range runs {
-		region := storage[run.Offset : run.Offset+run.Size]
-		C.__asan_poison_memory_region(unsafe.Pointer(unsafe.SliceData(region)), C.size_t(len(region)))
+// unpoison makes the memory addressable to the helper's sanitizer.
+func unpoison(memory []byte) {
+	C.__asan_unpoison_memory_region(unsafe.Pointer(unsafe.SliceData(memory)), C.size_t(len(memory)))
+}
+
+// unpoisonList makes the packets of the list from the first one
+// addressable: the client built them in blocks this process may have freed.
+//
+// Each buffer stays addressable up to the mbuf alignment, the padding its
+// block has, as the parser reads a header split across segments past the
+// first.
+func (m *helper) unpoisonList(first uint64) {
+	for address := first; address != 0; {
+		packet := (*helperproto.Packet)(m.pointer(address))
+		unpoison(unsafe.Slice((*byte)(unsafe.Pointer(packet)), unsafe.Sizeof(*packet)))
+		for segment := uint64(packet.Mbuf); segment != 0; {
+			mbuf := (*helperproto.RteMbuf)(m.pointer(segment))
+			unpoison(unsafe.Slice((*byte)(unsafe.Pointer(mbuf)), unsafe.Sizeof(*mbuf)))
+			unpoison(unsafe.Slice((*byte)(m.pointer(uint64(mbuf.BufAddr))), (uint32(mbuf.BufLen)+helperproto.MbufAlign-1)&^(helperproto.MbufAlign-1)))
+			segment = uint64(mbuf.Next)
+		}
+		address = uint64(packet.Next)
 	}
 }
 

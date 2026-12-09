@@ -2,7 +2,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -334,7 +333,10 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 	}
 
 	// Create the mock mempool now so step 2 can allocate mbufs.
-	ut->mempool = test_mempool_create();
+	ut->packet_allocator = cfg->packet_allocator;
+	ut->mempool = test_mempool_create_in(
+		TEST_MEMPOOL_DEFAULT_SIZE, cfg->packet_allocator
+	);
 	if (ut->mempool == NULL) {
 		LOG(ERROR,
 		    "dataplane_ut_new: test_mempool_create returned NULL");
@@ -628,47 +630,59 @@ dataplane_ut_frame_packet(
 	return 0;
 }
 
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-) {
-	size_t total = 0;
-	const struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		total += segment->data_len;
+// Frees each segment of the packet where it came from: its pool, or else
+// the harness's packet allocator or the heap.
+static void
+dataplane_ut_packet_free(struct dataplane_ut *ut, struct packet *packet) {
+	struct rte_mbuf *segment = packet_to_mbuf(packet);
+	while (segment != NULL) {
+		struct rte_mbuf *next = segment->next;
+		if (segment->pool != NULL) {
+			rte_pktmbuf_free_seg(segment);
+		} else if (ut->packet_allocator != NULL) {
+			block_allocator_bfree(
+				ut->packet_allocator,
+				segment,
+				sizeof(*segment) + segment->buf_len
+			);
+		} else {
+			free(segment);
+		}
+		segment = next;
 	}
-	if (dst == NULL || total > size) {
-		return total;
-	}
-	size_t done = 0;
-	for (const struct rte_mbuf *segment = mbuf; segment != NULL;
-	     segment = segment->next) {
-		memcpy(dst + done,
-		       rte_pktmbuf_mtod(segment, const void *),
-		       segment->data_len);
-		done += segment->data_len;
-	}
-	return total;
 }
 
 static void
-dataplane_ut_packet_list_free(struct packet_list *list) {
+dataplane_ut_packet_list_free(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
-		}
+		dataplane_ut_packet_free(ut, packet);
 	}
 }
 
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result) {
-	dataplane_ut_packet_list_free(&result->output);
-	dataplane_ut_packet_list_free(&result->drop);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+) {
+	dataplane_ut_packet_list_free(ut, &result->output);
+	dataplane_ut_packet_list_free(ut, &result->drop);
+}
+
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts) {
+	size_t accepted = 0;
+	size_t idx = 0;
+	for (struct packet *packet = list->first; packet != NULL;
+	     packet = packet->next, ++idx) {
+		uint8_t verdict = parse_packet(packet) == 0;
+		if (verdicts != NULL) {
+			verdicts[idx] = verdict;
+		}
+		accepted += verdict;
+	}
+	return accepted;
 }
 
 size_t
@@ -947,25 +961,6 @@ batch_capture(struct dataplane_ut_batch *batch, struct packet *packet) {
 }
 
 int
-dataplane_ut_batch_add(
-	struct dataplane_ut_batch *batch, struct packet *packet
-) {
-	size_t idx = batch->registered;
-	int rc = batch_capture(batch, packet);
-	if (rc != 0) {
-		return rc;
-	}
-	packet_list_add(&batch->original, packet);
-	// Restoration must rebuild the registered order, including links
-	// established after the preceding packet was captured.
-	batch->saved[idx].state.next = NULL;
-	if (idx != 0) {
-		batch->saved[idx - 1].state.next = packet;
-	}
-	return 0;
-}
-
-int
 dataplane_ut_batch_add_list(
 	struct dataplane_ut_batch *batch, const struct packet_list *input
 ) {
@@ -991,18 +986,13 @@ dataplane_ut_batch_add_list(
 }
 
 static void
-saved_packet_list_free_extra(struct packet_list *list) {
+saved_packet_list_free_extra(
+	struct dataplane_ut *ut, struct packet_list *list
+) {
 	struct packet *packet;
 	while ((packet = packet_list_pop(list)) != NULL) {
-		if (packet->mbuf == NULL) {
-			continue;
-		}
-
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		if (mbuf->pool != NULL) {
-			rte_pktmbuf_free(mbuf);
-		} else {
-			free_packet(packet);
+		if (packet->mbuf != NULL) {
+			dataplane_ut_packet_free(ut, packet);
 		}
 	}
 }
@@ -1049,6 +1039,7 @@ saved_packet_restore(struct saved_packet *saved, int reset) {
 
 static void
 dispose_benchmark_result(
+	struct dataplane_ut *ut,
 	struct dataplane_ut_round_result *result,
 	struct saved_packet *saved,
 	size_t count
@@ -1059,8 +1050,8 @@ dispose_benchmark_result(
 	for (size_t idx = 0; idx < count; ++idx) {
 		saved[idx].pkt->mbuf = NULL;
 	}
-	saved_packet_list_free_extra(&result->output);
-	saved_packet_list_free_extra(&result->drop);
+	saved_packet_list_free_extra(ut, &result->output);
+	saved_packet_list_free_extra(ut, &result->drop);
 }
 
 static int
@@ -1108,7 +1099,9 @@ dataplane_ut_batch_run(
 		struct packet_list input = batch->original;
 		struct dataplane_ut_round_result output;
 		dataplane_ut_run(ut, worker, device_ids, &input, &output);
-		dispose_benchmark_result(&output, batch->saved, batch->count);
+		dispose_benchmark_result(
+			ut, &output, batch->saved, batch->count
+		);
 		for (size_t idx = 0; idx < batch->count; ++idx) {
 			int rc = saved_packet_restore(
 				&batch->saved[idx], batch->reset
@@ -1147,58 +1140,6 @@ dataplane_ut_run_rounds(
 	}
 	dataplane_ut_batch_free(batch);
 	return result;
-}
-
-uint16_t
-dataplane_ut_headroom(const struct packet *packet) {
-	uint16_t headroom = rte_pktmbuf_headroom(packet_to_mbuf(packet));
-	// The packet descriptor's share of the headroom is never a header's.
-	if (headroom < sizeof(struct packet)) {
-		return 0;
-	}
-	return headroom - sizeof(struct packet);
-}
-
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-) {
-	struct packet *packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		if (packet == NULL ||
-		    dataplane_ut_headroom(packet) < headroom[idx]) {
-			return -EINVAL;
-		}
-		packet = packet->next;
-	}
-
-	packet = packet_list_first(list);
-	for (size_t idx = 0; idx < count; ++idx) {
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint16_t data_off = sizeof(struct packet) + headroom[idx];
-		memmove((char *)mbuf->buf_addr + data_off,
-			rte_pktmbuf_mtod(mbuf, char *),
-			mbuf->data_len);
-		mbuf->data_off = data_off;
-		packet = packet->next;
-	}
-	return 0;
-}
-
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet) {
-	return rte_pktmbuf_tailroom(packet_to_mbuf(packet));
-}
-
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet) {
-	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-	// The mbuf starts the allocation, and the buffer ends where its
-	// length says.
-	size_t used =
-		(uintptr_t)mbuf->buf_addr + mbuf->buf_len - (uintptr_t)mbuf;
-
-	return (uint16_t)(malloc_usable_size(mbuf) - used);
 }
 
 void

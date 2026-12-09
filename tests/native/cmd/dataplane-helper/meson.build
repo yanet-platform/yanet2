@@ -10,7 +10,8 @@ dpdk_extra_ldflags = libdpdk.get_variable('dpdk_extra_ldflags')
 #
 # Mbuf, mempool and the EAL parts they reference suffice: the harnesses never
 # initialize EAL (no rte_eal_init, no hugepages), and the dataplane_ut mempool
-# keeps objects on the heap behind its own ops (lib/dataplane_ut/mempool.h).
+# takes its objects from the heap or a block allocator behind its own ops
+# (lib/dataplane_ut/mempool.h).
 dpdk_runtime_libraries = []
 foreach name : ['mbuf', 'mempool', 'ring', 'eal', 'kvargs', 'telemetry', 'log']
   dpdk_runtime_libraries += dpdk_static_libraries['rte_' + name]

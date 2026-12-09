@@ -5,6 +5,7 @@
 
 #include "lib/dataplane/packet/packet.h"
 
+struct block_allocator;
 struct cp_module;
 struct rte_mbuf;
 struct yanet_shm;
@@ -63,6 +64,15 @@ struct dataplane_ut_config {
 	// caller hands it in zero-filled and aligned for the dataplane zone,
 	// and keeps it alive until the harness is freed.
 	void *storage;
+
+	// Optional allocator of the pool's mbufs and of the packets the caller
+	// builds itself, NULL for the heap.
+	//
+	// A packet of no pool is the caller's. The harness frees one into the
+	// allocator once it is on a result the harness frees, so such a packet
+	// has one mbuf per segment, each the start of an allocation of the mbuf
+	// and its buffer; a packet the harness never frees may lie anywhere.
+	struct block_allocator *packet_allocator;
 };
 
 // Construct an in-process dataplane harness.
@@ -112,16 +122,6 @@ dataplane_ut_frame_packet(
 	struct packet **packet
 );
 
-// Copy the bytes of every segment of a packet into dst and return how many
-// its segments hold.
-//
-// Nothing is copied to a NULL dst or when they hold more than size bytes,
-// so a NULL dst asks for the length.
-size_t
-dataplane_ut_packet_copy(
-	const struct packet *packet, uint8_t *dst, size_t size
-);
-
 // Result of one pipeline round. The caller owns the mbufs in both lists
 // and must free them when done.
 struct dataplane_ut_round_result {
@@ -131,7 +131,17 @@ struct dataplane_ut_round_result {
 
 // Release all mbufs owned by a completed round result.
 void
-dataplane_ut_round_result_free(struct dataplane_ut_round_result *result);
+dataplane_ut_round_result_free(
+	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
+);
+
+// Parse every packet of the list, as a worker receiving it does, and set
+// one verdict byte per packet, unless verdicts is NULL: 1 when it parses,
+// 0 when it does not.
+//
+// Returns how many parse. Each packet holds nothing but its mbuf.
+size_t
+dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts);
 
 // Return the number of mock-mempool mbufs currently owned by callers.
 size_t
@@ -231,11 +241,6 @@ dataplane_ut_batch_new(size_t count, int reset);
 void
 dataplane_ut_batch_free(struct dataplane_ut_batch *batch);
 
-// Register one packet in seed order, replacing any previous next link.
-// Each descriptor must be unique and exclusively lent until batch disposal.
-int
-dataplane_ut_batch_add(struct dataplane_ut_batch *batch, struct packet *packet);
-
 // Lend a complete list to an empty batch. Its links remain intact on failure.
 int
 dataplane_ut_batch_add_list(
@@ -282,40 +287,6 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 );
-
-// Bytes of headers a handler can still prepend to the packet.
-uint16_t
-dataplane_ut_headroom(const struct packet *packet);
-
-// Leave the first count packets of the list less room for prepended headers.
-//
-// A packet enters a real pipeline with the default headroom and loses it to
-// every header prepended on the way. Each frame is moved towards the start of
-// its buffer until headroom[i] bytes can still be prepended to the i-th
-// packet, so a test can show what a module does when its header no longer
-// fits.
-//
-// Returns 0 on success and -EINVAL, changing nothing, when the list holds
-// fewer packets than count or a packet has less headroom than asked.
-int
-dataplane_ut_limit_headroom(
-	struct packet_list *list, const uint16_t *headroom, size_t count
-);
-
-// Bytes a handler can still append to the first segment of the packet.
-uint16_t
-dataplane_ut_tailroom(const struct packet *packet);
-
-// Bytes of the allocation that hold nothing behind the first segment's buffer
-// of a packet just built from segments: zero when the buffer ends where the
-// allocation does.
-//
-// Only such a packet may be read: its mbuf starts an allocation, which no mbuf
-// of the pool does, and the allocator is asked for the size of the block.
-// Exact under AddressSanitizer, which sizes an allocation as asked; the libc
-// allocator rounds the size up, and so many bytes more are reported here.
-uint16_t
-dataplane_ut_buffer_slack(const struct packet *packet);
 
 // Install one named empty pipeline, forcing a generation switch.
 //

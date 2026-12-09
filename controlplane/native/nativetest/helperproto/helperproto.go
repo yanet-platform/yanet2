@@ -3,20 +3,37 @@
 // Package helperproto is the protocol between the native control plane's
 // tests and the dataplane test helper.
 //
-// The mailbox and benchmark data rooms live in anonymous files inherited
-// at startup. Neither mapping is part of the dataplane's storage.
-//
 // The protocol's records and values are defined once, in the helper's C
 // header tests/native/dataplane_helper/protocol.h. The meson target
 // native-layout generates their views from it with shmgen into
 // zz_layout_<arch>.go, with a test of their sizes and offsets, as it
-// generates the layout package; neither file is committed. The descriptor
-// numbers, the doorbell bits and each command's body sizes come from
-// there too.
+// generates the layout package, and writes the protocol's version, a hash
+// of those views, into zz_layout_version_<arch>.go; none of the files is
+// committed. The views of the dataplane structures the client builds and
+// reads in place, an mbuf, a packet and the harness's configuration, come
+// from there too.
 package helperproto
 
-// Version identifies the wire protocol and shared-storage contract.
-const Version = int(ProtocolVersion)
+import (
+	"io"
+	"runtime"
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// Version identifies the protocol the helper publishes.
+const Version = ProtocolVersion
+
+// Channel is the request and report the client and the helper share.
+type Channel = DataplaneHelperChannel
+
+// Request is an operation and the words it reads.
+type Request = DataplaneHelperRequest
+
+// Report is the helper's answer to a request.
+type Report = DataplaneHelperReport
 
 // Assignment is the device queue a worker polls.
 type Assignment struct {
@@ -25,82 +42,70 @@ type Assignment struct {
 	QueueID  uint16
 }
 
-// Op is a request the helper answers.
-type Op = DataplaneHelperOp
-
-const (
-	// OpStart checks the version before creating the harness.
-	OpStart = DataplaneHelperOpStart
-	// OpDeliver hands a generation the client published to the workers.
-	OpDeliver = DataplaneHelperOpDeliver
-	// OpRound runs one round of frames on a worker and device.
-	OpRound = DataplaneHelperOpRound
-	// OpTime sets the time the next rounds run at.
-	OpTime = DataplaneHelperOpTime
-	// OpQuit frees the harness and ends the helper.
-	OpQuit = DataplaneHelperOpQuit
-	// OpProbePrepare runs the harness's ProbePrepare.
-	OpProbePrepare = DataplaneHelperOpProbePrepare
-	// OpPrepareCalls runs the harness's PrepareCalls.
-	OpPrepareCalls = DataplaneHelperOpPrepareCalls
-	// OpReassign runs the harness's Reassign.
-	OpReassign = DataplaneHelperOpReassign
-	// OpStage runs one device entry of a worker on frames, after a round
-	// that polls no entry.
-	OpStage = DataplaneHelperOpStage
-	// OpSegmentedRound runs a round preserving each frame's mbuf segments.
-	OpSegmentedRound = DataplaneHelperOpSegmentedRound
-	// OpPacketRound runs contiguous packets with optional per-packet hashes.
-	OpPacketRound = DataplaneHelperOpPacketRound
-	// OpBeginRound starts a worker iteration without polling its entries.
-	OpBeginRound = DataplaneHelperOpBeginRound
-	// OpOpenStage runs a device entry in the current iteration.
-	OpOpenStage = DataplaneHelperOpOpenStage
-	// OpAllocationBudget limits additional live mbufs; -1 restores capacity.
-	OpAllocationBudget = DataplaneHelperOpAllocationBudget
-	// OpPoolCount samples live mbufs without advancing a worker.
-	OpPoolCount = DataplaneHelperOpPoolCount
-	// OpBench times repeated worker rounds over one recycled packet batch.
-	OpBench = DataplaneHelperOpBench
-	// OpBenchReserve allocates writable rooms for the client's seeds.
-	OpBenchReserve = DataplaneHelperOpBenchReserve
-	// OpBenchPrepare parses the seeds at their final addresses.
-	OpBenchPrepare = DataplaneHelperOpBenchPrepare
-	// OpBenchRelease frees the prepared batch.
-	OpBenchRelease = DataplaneHelperOpBenchRelease
-	// The scalar handoff has no request body. Only its refusal uses a record.
-	opRewrittenRound = DataplaneHelperOpRewrittenRound
-	// OpParseFrames checks each contiguous frame without running a worker.
-	OpParseFrames    = DataplaneHelperOpParseFrames
-	opUnknown     Op = 255
-)
-
-// RefreshesMarks identifies ordinary operations that run against the
-// client's current sanitizer shadow. An empty publication clears old marks.
-func (m Op) RefreshesMarks() bool {
-	switch m {
-	case OpDeliver, OpReassign, OpBench, OpBeginRound, OpRound,
-		OpPacketRound, OpSegmentedRound, OpStage, OpOpenStage:
-		return true
-	default:
-		return false
-	}
+// PacketDescriptor is what the dataplane keeps about a packet beside its
+// bytes, read from its head mbuf before its disposal.
+type PacketDescriptor struct {
+	NetworkOffset   uint16
+	TransportOffset uint16
+	RecircRemaining uint16
+	// Headroom is the room left to prepend headers, past the packet's own
+	// descriptor; Tailroom the room left behind the first segment.
+	Headroom      uint16
+	Tailroom      uint16
+	TransportType uint16
 }
-
-// Range is a run of storage bytes from an offset of the storage.
-type Range = DataplaneHelperRange
-
-// BenchConfig selects the input devices and packet restoration between rounds.
-type BenchConfig struct {
-	DeviceIDs     []uint16
-	ResetPayload  bool
-	ResetGeometry bool
-}
-
-// PacketDescriptor describes the head mbuf before disposal.
-type PacketDescriptor = DataplaneHelperPacketDescriptor
 
 // PrepareCall is one call of the prepare probe's recording hook: the
 // module context, its configuration and the prepared buffer the hook was
 // handed, as storage offsets.
-type PrepareCall = DataplaneHelperPrepareCall
+type PrepareCall = DataplaneUtProbeCall
+
+// ChannelOf returns the channel at the end of the storage.
+func ChannelOf(storage []byte) *Channel {
+	offset := (uintptr(len(storage)) - unsafe.Sizeof(Channel{})) &^ 63
+	return (*Channel)(unsafe.Pointer(&storage[offset]))
+}
+
+// spins is how many times a waiter reads its word before it sleeps, so a
+// peer on another CPU answers to a waiter still running.
+var spins = 32768
+
+func init() {
+	if runtime.NumCPU() == 1 {
+		spins = 0
+	}
+}
+
+const (
+	futexWait = 0
+	futexWake = 1
+)
+
+// Publish stores the sequence and wakes the peer sleeping on the word.
+func Publish(word *uint32, sequence uint32) {
+	atomic.StoreUint32(word, sequence)
+	unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(word)), futexWake, 1, 0, 0, 0)
+}
+
+// Close marks the word closed and wakes the peer sleeping on it.
+func Close(word *uint32) {
+	atomic.OrUint32(word, Closed)
+	unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(word)), futexWake, 1, 0, 0, 0)
+}
+
+// Await waits until the word holds the sequence, or returns io.EOF once it
+// is closed short of it: a peer may answer and then exit.
+func Await(word *uint32, sequence uint32) error {
+	for spin := 0; ; spin++ {
+		value := atomic.LoadUint32(word)
+		switch {
+		case value&^Closed == sequence:
+			return nil
+		case value&Closed != 0:
+			return io.EOF
+		case spin < spins:
+			continue
+		}
+		unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(word)), futexWait, uintptr(value), 0, 0, 0)
+	}
+}
