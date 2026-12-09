@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -41,7 +42,9 @@ type Operator struct {
 	routeSvc   *RouteService
 	neighTable *neigh.NeighTable
 	source     *RouteSource
-	log        *zap.Logger
+	// mpls is nil without MPLS sources.
+	mpls *mplsLoop
+	log  *zap.Logger
 }
 
 // NewOperator constructs an Operator from the supplied configuration.
@@ -56,6 +59,7 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 	moduleName := cfg.Function.Module.Unwrap()
 
 	routeRIBStore := newRIBStore(withRIBStoreLog(log))
+	mplsRIBStore := newMPLSRIBStore(withRIBStoreLog(log))
 
 	tracker := readiness.NewTracker(readinessScopeSpecs(cfg, moduleName),
 		readiness.WithDrainLatch(),
@@ -121,13 +125,31 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		neighMonitor = monitor
 	}
 
+	// The loop dials the gateways, so it is built after the steps that fail
+	// without closing it.
+	var mpls *mplsLoop
+	invalidateMPLS := func() {}
+	if cfg.MPLS.Enabled() {
+		loop, err := newMPLSLoop(cfg, mplsRIBStore, tracker,
+			withMPLSLoopLog(log),
+			withMPLSLoopDialOptions(opts.GatewayDialOptions...),
+		)
+		if err != nil {
+			return nil, err
+		}
+		mpls = loop
+		invalidateMPLS = mpls.Invalidate
+	}
+
 	ribHelper := newRIBReadiness(cfg.Readiness, routeRIBStore, moduleName, tracker, withRIBReadinessLog(log))
 
 	routeSvc := NewRouteService(
 		neighTable,
 		WithRouteServiceRIBStore(routeRIBStore),
+		WithRouteServiceMPLSRIBStore(mplsRIBStore),
 		WithRouteServiceRIBTTL(ribTTL(cfg)),
 		WithRouteServiceOnChanged(desired.Invalidate),
+		WithRouteServiceOnMPLSChanged(invalidateMPLS),
 		WithRouteServiceLog(log),
 		WithRouteServiceConfiguredModules(moduleName),
 		WithRouteServiceOnRIBSessionStart(func(name string, sessionID uint64) {
@@ -169,6 +191,9 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			for _, gateway := range gateways {
 				_ = gateway.Actuator.Close()
 			}
+			if mpls != nil {
+				_ = mpls.Close()
+			}
 			return nil, fmt.Errorf("failed to construct gateway actuator %q: %w", gw.Name, err)
 		}
 
@@ -196,11 +221,14 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 
 	workers := []operator.Runner{
 		desired.Run,
-		pollRIBChanges(source, desired.Invalidate, reconcileInterval(cfg)),
+		pollChanges(source.Changed, desired.Invalidate, reconcileInterval(cfg)),
 		ribHelper.Run,
 	}
 	if !cfg.NetlinkMonitor.Disabled {
 		workers = append(workers, neighMonitor.Run)
+	}
+	if mpls != nil {
+		workers = append(workers, mpls.Runners()...)
 	}
 
 	app := operator.NewOperator(
@@ -226,14 +254,15 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		routeSvc:   routeSvc,
 		neighTable: neighTable,
 		source:     source,
+		mpls:       mpls,
 		log:        log,
 	}, nil
 }
 
-// pollRIBChanges reports, once per interval, the RIB changes nobody
-// reported, such as routes added without a flush or expired after their
-// feed session ended.
-func pollRIBChanges(source *RouteSource, invalidate func(), interval time.Duration) operator.Runner {
+// pollChanges reports, once per interval, the RIB changes nobody reported,
+// such as routes added without a flush or expired after their feed session
+// ended.
+func pollChanges(changed func() bool, invalidate func(), interval time.Duration) operator.Runner {
 	return func(ctx context.Context) error {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -243,7 +272,7 @@ func pollRIBChanges(source *RouteSource, invalidate func(), interval time.Durati
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-ticker.C:
-				if source.Changed() {
+				if changed() {
 					invalidate()
 				}
 			}
@@ -302,7 +331,11 @@ func (m *Operator) Close() error {
 	if err := m.routeSvc.Close(); err != nil {
 		m.log.Warn("failed to close route service", zap.Error(err))
 	}
-	return m.app.Close()
+	var err error
+	if m.mpls != nil {
+		err = m.mpls.Close()
+	}
+	return errors.Join(err, m.app.Close())
 }
 
 // Run drives the operator until the supplied context is cancelled.
@@ -397,16 +430,27 @@ func fibScope(gateway, module string) string {
 	return fmt.Sprintf("fib:%s:%s", gateway, module)
 }
 
+// mplsScope names the readiness scope of the MPLS tables on a gateway.
+func mplsScope(gateway string) string {
+	return fmt.Sprintf("mpls:%s", gateway)
+}
+
 // readinessScopeSpecs maps each readiness source to its nominal cadence.
 // External publishers have no configured observation cadence here.
 func readinessScopeSpecs(cfg *Config, moduleName string) []readiness.ScopeSpec {
 	fibInterval := cfg.Reconcile.Interval.Unwrap()
-	specs := make([]readiness.ScopeSpec, 0, len(cfg.Gateways)+3)
+	specs := make([]readiness.ScopeSpec, 0, 2*len(cfg.Gateways)+3)
 	for _, gw := range cfg.Gateways {
 		specs = append(specs, readiness.ScopeSpec{
 			Name:                        fibScope(gw.Name, moduleName),
 			ExpectedObservationInterval: fibInterval,
 		})
+		if cfg.MPLS.Enabled() {
+			specs = append(specs, readiness.ScopeSpec{
+				Name:                        mplsScope(gw.Name),
+				ExpectedObservationInterval: fibInterval,
+			})
+		}
 	}
 	neighbours := readiness.ScopeSpec{Name: "neighbours"}
 	if !cfg.NetlinkMonitor.Disabled {

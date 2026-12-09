@@ -60,6 +60,20 @@ gateways:
 #     numa0: [kni0, eth0]
 gateway_devices: {}
 
+# MPLS tunnel sources. The operator keeps the VPN routes FeedRIB receives,
+# those with a route distinguisher, in one MPLS RIB per config name and
+# publishes each as the whole table of the route-mpls config of that name,
+# on every gateway. A tunnel starts at the source of its nexthop's family.
+# Set both or neither: without them no MPLS table is published.
+# weight_community is the large community asn:function:weight.
+#
+#   mpls:
+#     source_v4: 192.0.2.254
+#     source_v6: "2001:db8::fe"
+#     weight_community:
+#       asn: 13238
+#       function: 1
+
 # Heartbeat interval for self-registration with each gateway's module
 # registry.
 register:

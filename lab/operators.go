@@ -396,6 +396,7 @@ server: {endpoint: "[::1]:50002"}
 gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 register: {interval: 1s}
 reconcile: {interval: 1s, initial_backoff: 100ms, max_backoff: 1s}
+mpls: {source_v4: 127.0.0.1, source_v6: "::1"}
 function: {name: "fn:route", chain: default, weight: 1, module: route0}
 static:
   routes:

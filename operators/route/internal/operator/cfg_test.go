@@ -92,3 +92,81 @@ static:
 		})
 	}
 }
+
+// Test_Config_LoadMPLSSources verifies that the MPLS config loads and that
+// an invalid one fails with a field-labelled error.
+func Test_Config_LoadMPLSSources(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mpls      string
+		enabled   bool
+		community operator.MPLSWeightCommunityConfig
+		message   string
+	}{
+		{
+			name: "both sources",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+`,
+			enabled: true,
+		},
+		{
+			name: "weight community",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  weight_community:
+    asn: 64496
+    function: 1
+`,
+			enabled:   true,
+			community: operator.MPLSWeightCommunityConfig{ASN: 64496, Function: 1},
+		},
+		{
+			name: "weight function without asn",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: "2001:db8::fe"
+  weight_community:
+    function: 1
+`,
+			message: `failed to parse config file: mpls: weight_community: function is set without an asn`,
+		},
+		{
+			name: "no sources",
+		},
+		{
+			name: "lone v4 source",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+`,
+			message: `failed to parse config file: mpls: source_v6 "invalid IP" is not a pure IPv6 address`,
+		},
+		{
+			name: "v6 source of the wrong family",
+			mpls: `mpls:
+  source_v4: 192.0.2.254
+  source_v6: 192.0.2.253
+`,
+			message: `failed to parse config file: mpls: source_v6 "192.0.2.253" is not a pure IPv6 address`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `gateways:
+  - name: numa0
+    endpoint: "[::1]:8080"
+` + tc.mpls
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			config, err := xcfg.LoadConfig[operator.Config](path)
+			if tc.message != "" {
+				require.EqualError(t, err, tc.message)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.enabled, config.MPLS.Enabled())
+			require.Equal(t, tc.community, config.MPLS.WeightCommunity)
+		})
+	}
+}
