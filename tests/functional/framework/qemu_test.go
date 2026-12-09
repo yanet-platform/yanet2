@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -64,14 +66,6 @@ func Test_QEMUManager_SuperviseProcess_PreservesFinalStderr(t *testing.T) {
 				forceStop: true,
 				log:       zap.New(core).Sugar(),
 			}
-			// The stop path signals through the launch handle, so this
-			// manager must be armed exactly like a real QEMU launch. The
-			// handle belongs to the test, not to Go's internal process
-			// state, so release it even in the cases that never call Stop;
-			// releasePidfd is idempotent, so the forced-stop overlap is
-			// safe.
-			manager.armPidfdAtLaunch(manager.Command)
-			t.Cleanup(func() { manager.releasePidfd() })
 			stderr, err := manager.Command.StderrPipe()
 			require.NoError(t, err)
 			logPath := filepath.Join(manager.WorkDir, "qemu-output.log")
@@ -499,6 +493,84 @@ func Test_QEMUManager_StopAfterStartupError_RestoresForceStop(t *testing.T) {
 		require.ErrorIs(t, err, startErr)
 		require.Equal(t, forceStop, manager.forceStop)
 	}
+}
+
+// newSupervisedChild starts a sleeping child under a manager that reaps it
+// the way a guest launch does, log file included; the child is killed by the
+// test's cleanup.
+func newSupervisedChild(t *testing.T, noProcessHandle bool) *QEMUManager {
+	t.Helper()
+	logWriter, err := os.Create(filepath.Join(t.TempDir(), "qemu-output.log"))
+	require.NoError(t, err)
+	command := exec.CommandContext(t.Context(), "sleep", "300")
+	stderr, err := command.StderrPipe()
+	require.NoError(t, err)
+	require.NoError(t, command.Start())
+	manager := &QEMUManager{
+		WorkDir:         t.TempDir(),
+		Command:         command,
+		forceStop:       true,
+		noProcessHandle: noProcessHandle,
+		log:             zap.NewNop().Sugar(),
+	}
+	manager.processExit = make(chan struct{})
+	manager.processSupervisor.Go(func() { manager.superviseProcess(command, stderr, logWriter, manager.processExit) })
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		manager.processSupervisor.Wait()
+	})
+	return manager
+}
+
+// Test_QEMUManager_Stop_LaunchWithoutProcessHandleKeepsProcess verifies that
+// a stop never falls back to the numeric PID: a launch without a kernel
+// process handle is reported as left running together with its work
+// directory, and the stop returns instead of waiting for the process.
+func Test_QEMUManager_Stop_LaunchWithoutProcessHandleKeepsProcess(t *testing.T) {
+	manager := newSupervisedChild(t, true)
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		require.ErrorContains(t, err, "is left running")
+	case <-time.After(30 * time.Second):
+		t.Fatal("Stop waited for a process it must not signal")
+	}
+	require.NoError(t, manager.Command.Process.Signal(syscall.Signal(0)), "the process must stay alive")
+	_, err := os.Stat(manager.WorkDir)
+	require.NoError(t, err, "the work directory of a running process must stay")
+}
+
+// Test_QEMUManager_Stop_RepeatedStopSucceeds verifies that a stop after a
+// finished stop reports no process as left running: the process is already
+// gone, so the second stop neither signals it nor waits for it.
+func Test_QEMUManager_Stop_RepeatedStopSucceeds(t *testing.T) {
+	manager := newSupervisedChild(t, false)
+
+	require.NoError(t, manager.Stop())
+	require.NoError(t, manager.Stop())
+	require.Contains(t, manager.processExitMsg, "killed by signal 9")
+}
+
+// Test_StartQEMUProcess_ReportsKernelProcessHandle verifies that a started
+// command leaves the launch with the kernel process handle, and that the
+// process stays reachable once the launch's own descriptor is closed.
+func Test_StartQEMUProcess_ReportsKernelProcessHandle(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the kernel process handle is available only on Linux")
+	}
+	command := exec.CommandContext(t.Context(), "sleep", "300")
+	hasProcessHandle, err := startQEMUProcess(command)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	})
+
+	require.True(t, hasProcessHandle, "the kernel must hand over the process handle")
+	require.NoError(t, command.Process.Kill(), "the signal must reach the started process")
+	require.Contains(t, classifyProcessExit(command, command.Wait()), "killed by signal 9")
 }
 
 // Test_OverlayDriveArgs_SkipsHostFlushes verifies that the scratch overlay
