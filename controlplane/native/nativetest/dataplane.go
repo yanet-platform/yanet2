@@ -361,11 +361,6 @@ func (m *Dataplane) initialize(options *Config) error {
 	}
 	m.storage = storage
 	m.counterReader = NewCounterReader(m.Instance())
-	// A fresh mapping holds every block addressable; the free ones are
-	// marked before this process takes any.
-	if err := markFreeBlocks(storage.Instances[0].Cp, m.memory.Bytes[:m.cpEnd]); err != nil {
-		return fmt.Errorf("mark the dataplane storage: %w", err)
-	}
 	return nil
 }
 
@@ -584,11 +579,6 @@ func (m *Dataplane) UseAllocatorMapping(instance *zone.Instance) error {
 		return errors.New("allocator mapping has different storage geometry")
 	}
 	memory := unsafe.Slice((*byte)(unsafe.Pointer(instance.Dp)), memorySize)
-	if instance.Dp != m.storage.Instances[0].Dp {
-		if err := markFreeBlocks(instance.Cp, memory); err != nil {
-			return fmt.Errorf("allocator mapping: %w", err)
-		}
-	}
 	m.allocatorInstance = instance
 	m.allocatorMemory = memory
 	m.counterReader = NewCounterReader(instance)
@@ -978,9 +968,6 @@ func (m *Dataplane) unmap() error {
 		err = errors.Join(err, m.storage.Close())
 	}
 	if m.memory != nil {
-		// The allocator of this process poisoned the free blocks it put
-		// back; a later mapping at these addresses must start clean.
-		Unpoison(m.memory.Bytes)
 		err = errors.Join(err, m.memory.Close())
 		m.memory = nil
 	}

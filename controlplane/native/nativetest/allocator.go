@@ -21,9 +21,9 @@ import (
 // block serves fails. The kept blocks are taken first, so each one sits in
 // the pool its size selects; the free lists are then detached whole, so
 // no larger block is left to split and the cost does not grow with the
-// free blocks. Detached blocks stay free and, under AddressSanitizer,
-// unaddressable. The returned function puts the blocks free at that
-// moment in front of the detached lists, each list in its order.
+// free blocks. Detached blocks stay free. The returned function puts the
+// blocks free at that moment in front of the detached lists, each list in
+// its order.
 func LeaveOnly(t testing.TB, allocator *layout.BlockAllocator, sizes ...uintptr) func() {
 	t.Helper()
 	var kept []unsafe.Pointer
@@ -47,8 +47,8 @@ type freeLists struct {
 	Mask  uint32
 }
 
-// detach leaves the detached blocks untouched, so under AddressSanitizer
-// they stay as unaddressable as the free lists left them.
+// detach takes the free lists off the allocator whole, leaving their
+// blocks untouched.
 func detach(allocator *layout.BlockAllocator) freeLists {
 	shmalloc.Lock(allocator)
 	defer shmalloc.Unlock(allocator)

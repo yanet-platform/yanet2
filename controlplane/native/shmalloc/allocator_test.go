@@ -14,7 +14,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -53,10 +52,7 @@ func newRegion(t testing.TB) *region {
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		nativetest.Unpoison(mapping)
-		require.NoError(t, syscall.Munmap(mapping))
-	})
+	t.Cleanup(func() { require.NoError(t, syscall.Munmap(mapping)) })
 	start := unsafe.Pointer(&mapping[0])
 	pad := (regionAlign - uintptr(start)%regionAlign) % regionAlign
 	memory := unsafe.Slice((*byte)(unsafe.Add(start, pad)), regionSize)
@@ -166,10 +162,7 @@ func newLargestBlockAllocator(t *testing.T) *layout.BlockAllocator {
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		nativetest.Unpoison(mapping)
-		require.NoError(t, syscall.Munmap(mapping))
-	})
+	t.Cleanup(func() { require.NoError(t, syscall.Munmap(mapping)) })
 	start := unsafe.Pointer(&mapping[0])
 	base := unsafe.Add(start, (shmalloc.MaxAlign-uintptr(start)%shmalloc.MaxAlign)%shmalloc.MaxAlign)
 	allocator := (*layout.BlockAllocator)(base)
