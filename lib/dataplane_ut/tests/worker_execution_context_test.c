@@ -104,8 +104,10 @@ worker_ectx_round(struct dataplane_ut *ut) {
 	const uint16_t devices[] = {0};
 	struct dataplane_ut_round_result result;
 	dataplane_ut_run(ut, 0, devices, &input, &result);
+	size_t output = packet_list_count(&result.output);
 	size_t dropped = packet_list_count(&result.drop);
 	dataplane_ut_round_result_free(&result);
+	TEST_ASSERT_EQUAL((long)output, 0L, "the round puts the frame out");
 	TEST_ASSERT_EQUAL((long)dropped, 1L, "the round drops the frame");
 	return TEST_SUCCESS;
 }
@@ -238,7 +240,10 @@ run_install_after_round_completes_test(struct dataplane_ut *ut) {
 	}
 	uint64_t round_gen = dataplane_ut_published_gen(ut);
 
-	struct worker_ectx_install install = {.ut = ut, .pipeline = "second"};
+	// An install that never returns still writes its result here, so the
+	// state outlives this frame.
+	static struct worker_ectx_install install;
+	install = (struct worker_ectx_install){.ut = ut, .pipeline = "second"};
 	pthread_t thread;
 	TEST_ASSERT_SUCCESS(
 		pthread_create(&thread, NULL, worker_ectx_install, &install),
