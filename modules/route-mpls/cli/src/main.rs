@@ -77,6 +77,8 @@ pub struct RouteDeleteCmd {
 
 fn client(channel: LayeredChannel) -> RouteMplsServiceClient<LayeredChannel> {
     RouteMplsServiceClient::new(channel)
+        .max_decoding_message_size(256 * 1024 * 1024)
+        .max_encoding_message_size(256 * 1024 * 1024)
         .send_compressed(CompressionEncoding::Zstd)
         .accept_compressed(CompressionEncoding::Zstd)
         .accept_compressed(CompressionEncoding::Gzip)
