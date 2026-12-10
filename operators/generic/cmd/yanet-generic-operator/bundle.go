@@ -1,13 +1,11 @@
 package main
 
-// The blank imports link every gateway-facing proto package into the
-// binary, so a target may spell any public module or device method.
+// The blank imports link gateway-facing proto packages into the binary,
+// so a target may spell their module or device methods.
 //
 // A module built outside this tree is configured through the descriptor
-// set its instance entry names, with no bundle of its own. The aclpb,
-// fwstatepb, and fwstatemappb packages are absent on purpose: their
-// handwritten helpers import CGO bindings, which this pure-Go binary
-// does not link.
+// set its instance entry names, with no bundle of its own. The ACL,
+// fwstate and fwstate map packages are not linked here.
 import (
 	_ "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	_ "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"

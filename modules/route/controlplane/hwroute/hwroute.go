@@ -3,8 +3,7 @@
 // It is a leaf package that depends on the standard library only, so that
 // consumers that need just the identity type — the route operator, which
 // talks to the gateway over gRPC and never touches shared memory — do not
-// pull the cgo shared-memory stack behind the route control plane into
-// their link.
+// pull the route control plane's shared-memory stack into their link.
 package hwroute
 
 import (

@@ -128,13 +128,11 @@ type ModulePosition struct {
 // ModulePositions yields every position of a module type in the
 // generation's topology.
 //
-// It is the counterpart of the cgo agent's module position walk. The walk
-// goes over devices in registry order, each device's input pipelines and
-// then its output pipelines, their functions, chains and chain modules in
-// order. A pipeline or function no registry holds is skipped. A
-// generation that publishes nothing or was released yields nothing; the
-// positions are read while iterating, so the pin must be held until the
-// iteration ends.
+// The walk goes over devices in registry order, each device's input and
+// output pipelines, their functions, chains and chain modules in order.
+// A pipeline or function no registry holds is skipped. An empty or released
+// generation yields nothing. Positions are read while iterating, so the pin
+// must be held until the iteration ends.
 func (m *Generation) ModulePositions(moduleType string) iter.Seq[ModulePosition] {
 	return func(yield func(ModulePosition) bool) {
 		if m.Gen == nil {
