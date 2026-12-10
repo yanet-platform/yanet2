@@ -3,7 +3,6 @@ package acl_test
 import (
 	"context"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -167,7 +166,8 @@ func Test_ACLMetrics_QueriesRegisteredCounters(t *testing.T) {
 	require.NotNil(t, module)
 	registry := &module.CounterRegistry
 	var registered []string
-	for _, name := range unsafe.Slice(registry.Names.Get(), registry.Count) {
+	for idx := range registry.Count {
+		name := registry.Counter(idx)
 		registered = append(registered, shm.String(name.Name[:]))
 	}
 

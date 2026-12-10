@@ -735,7 +735,7 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *acl.ACLServi
 // generation publishes as a failed precondition.
 func Test_ACLService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	pass := []*aclpb.Action{{Kind: aclpb.ActionKind_ACTION_KIND_PASS}}
-	counted := make([]*aclpb.Rule, 16384)
+	counted := make([]*aclpb.Rule, 65536)
 	for idx := range counted {
 		counted[idx] = &aclpb.Rule{Actions: pass, Counter: fmt.Sprintf("counter-%d", idx)}
 	}

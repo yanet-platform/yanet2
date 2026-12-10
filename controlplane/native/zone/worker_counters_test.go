@@ -5,7 +5,6 @@ package zone_test
 import (
 	"math"
 	"runtime"
-	"slices"
 	"testing"
 	"unsafe"
 
@@ -111,8 +110,8 @@ func Test_Instance_WorkerCountersRejectInvalidSnapshots(t *testing.T) {
 		{"short storage array", func(instance *zone.Instance) { instance.Dp.WorkerCounterStorageCount = 1 }},
 		{"no assignments", func(instance *zone.Instance) { instance.Dp.Workers.Get().Get().AssignmentCount = 0 }},
 		{"missing required name", func(instance *zone.Instance) { instance.Dp.WorkerCounters.Count-- }},
-		{"wrong required size", func(instance *zone.Instance) { instance.Dp.WorkerCounters.Names.Get().Size = 1 }},
-		{"missing schema", func(instance *zone.Instance) { instance.Dp.WorkerCounters.Names.Set(nil) }},
+		{"wrong required size", func(instance *zone.Instance) { instance.Dp.WorkerCounters.Counter(0).Size = 1 }},
+		{"missing schema", func(instance *zone.Instance) { instance.Dp.WorkerCounters.NameChunks.Set(nil) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,9 +164,12 @@ func Test_Instance_WorkerCountersRejectNullAssignments(t *testing.T) {
 func Test_Instance_WorkerCountersEmptyHistogram(t *testing.T) {
 	memory := &arena{memory: make([]uint64, 1<<16)}
 	instance := craftedWorkers(memory)
-	names := unsafe.Slice(instance.Dp.WorkerCounters.Names.Get(), instance.Dp.WorkerCounters.Count)
-	idx := slices.IndexFunc(names, func(counter layout.Counter) bool { return shm.Equal(counter.Name[:], "rx_bursts") })
-	names[idx].Size = 0
+	registry := &instance.Dp.WorkerCounters
+	for idx := range registry.Count {
+		if shm.Equal(registry.Counter(idx).Name[:], "rx_bursts") {
+			registry.Counter(idx).Size = 0
+		}
+	}
 	workers, err := instance.WorkerCounters()
 	require.NoError(t, err)
 	require.Empty(t, workers[0].RxBursts)

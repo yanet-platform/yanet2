@@ -13,4 +13,8 @@
 //
 // The structures reach DPDK through pointers only, which the views keep
 // opaque, so DPDK's headers take no part in the layouts.
+//
+// Beside the generated views, hand-written files hold the few accessors
+// that mirror inline helpers of the same headers, so every reader of a
+// structure walks it the way the dataplane does.
 package layout

@@ -65,7 +65,8 @@ func (m *build) spawnStorage(old *layout.CounterStorage, counters *layout.Counte
 		teardown.FreeCounterStorage(storage)
 		return nil, fmt.Errorf("allocate value handles: %w", errZoneMemory)
 	}
-	for idx, counter := range counterNames(counters)[:counters.Count] {
+	for idx := range counters.Count {
+		counter := counters.Counter(idx)
 		pool := &storage.Pools[logUp(counter.Size)]
 		page := registry.Slice(pool.Blocks.Get(), pool.BlockCount)[counter.Offset/counterPageSize].Get().Pages.Get()
 		values := page.Values[counter.Offset%counterPageSize/8:][:counter.Size]

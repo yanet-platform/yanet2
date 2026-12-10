@@ -77,13 +77,12 @@ func Test_NewModule_RegistersCountersInOrder(t *testing.T) {
 		config.CountersV6.DropDeviceUnresolved,
 	}
 	registry := &config.CpModule.CounterRegistry
-	counters := sliceOf(registry.Names.Get(), registry.Count)
 	first := registry.Count - uint64(len(routeshm.ModuleCounters))
 
 	for idx, name := range routeshm.ModuleCounters {
 		require.Equal(t, first+uint64(idx), ids[idx], "the id of %q", name)
-		require.Equal(t, name, shm.String(counters[ids[idx]].Name[:]))
-		require.EqualValues(t, 2, counters[ids[idx]].Size, "the values of %q", name)
+		require.Equal(t, name, shm.String(registry.Counter(ids[idx]).Name[:]))
+		require.EqualValues(t, 2, registry.Counter(ids[idx]).Size, "the values of %q", name)
 	}
 }
 
