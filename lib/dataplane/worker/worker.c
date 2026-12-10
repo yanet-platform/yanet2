@@ -40,9 +40,6 @@ worker_clone_packet_prefix(
 	uint16_t packet_recirc_limit,
 	uint32_t length
 ) {
-	if (length > rte_pktmbuf_pkt_len(packet->mbuf)) {
-		return NULL;
-	}
 	struct rte_mbuf *mbuf = rte_pktmbuf_copy(
 		packet->mbuf, dp_worker->rx_mempool, 0, length
 	);
