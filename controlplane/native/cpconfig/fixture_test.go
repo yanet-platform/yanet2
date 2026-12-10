@@ -313,10 +313,10 @@ func publishedValues(gen *layout.CpConfigGen) iter.Seq2[*layout.Counter, []uint6
 				storage := items[idx].Storage.Get()
 				counters := storage.Registry.Get()
 				handles := registry.Slice(storage.CounterValueHandles.Get(), counters.Count)
-				names := registry.Slice(counters.Names.Get(), counters.Count)
-				for slot := range names {
-					values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[slot].Get())), names[slot].Size)
-					if !yield(&names[slot], values) {
+				for slot := range counters.Count {
+					counter := counters.Counter(slot)
+					values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[slot].Get())), counter.Size)
+					if !yield(counter, values) {
 						return
 					}
 				}
@@ -362,11 +362,11 @@ func requireIndexed(t testing.TB, counters *layout.CounterRegistry) {
 		}
 	}
 	require.Equal(t, int(counters.Count), held, "the index holds the registry's names only")
-	names := registry.Slice(counters.Names.Get(), counters.Capacity)
-	read := func(value uint32) []byte { return shm.Bytes(names[value].Name[:]) }
+	read := func(value uint32) []byte { return shm.Bytes(counters.Counter(uint64(value)).Name[:]) }
 	for idx := range counters.Count {
-		name := shm.String(names[idx].Name[:])
-		found := registry.StrLookup(&counters.StrIndex, name, len(names[idx].Name), read)
+		record := counters.Counter(idx)
+		name := shm.String(record.Name[:])
+		found := registry.StrLookup(&counters.StrIndex, name, len(record.Name), read)
 		require.Equal(t, uint32(idx), found, "counter %q is indexed at its place", name)
 	}
 }

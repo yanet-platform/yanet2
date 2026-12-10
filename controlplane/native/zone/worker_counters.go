@@ -8,7 +8,6 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
@@ -90,19 +89,22 @@ func (m *Instance) WorkerCounters() ([]WorkerCounter, error) {
 		workerRxMempoolAvailable: {Name: "rx_mempool_available", Size: 1},
 	}
 	registry := &m.Dp.WorkerCounters
-	if m.Dp.WorkerCount == 0 || registry.Names.Get() == nil {
+	if m.Dp.WorkerCount == 0 || registry.NameChunks.Get() == nil {
 		return nil, fmt.Errorf("failed to resolve worker counters: empty schema")
 	}
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
 	for idx := range schema {
 		field := &schema[idx]
-		field.Index = slices.IndexFunc(names, func(counter layout.Counter) bool {
-			return shm.Equal(counter.Name[:], field.Name)
-		})
+		field.Index = -1
+		for counterIdx := range registry.Count {
+			if shm.Equal(registry.Counter(counterIdx).Name[:], field.Name) {
+				field.Index = int(counterIdx)
+				break
+			}
+		}
 		if field.Index < 0 {
 			return nil, fmt.Errorf("worker counter %q not found", field.Name)
 		}
-		size := names[field.Index].Size
+		size := registry.Counter(uint64(field.Index)).Size
 		if field.Size != 0 && size != field.Size {
 			return nil, fmt.Errorf("worker counter %q has size %d, expected %d", field.Name, size, field.Size)
 		}

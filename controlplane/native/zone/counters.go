@@ -165,18 +165,17 @@ func (m *Generation) counters(
 			if len(predicates) != 0 && !tagsMatch(prepared[:len(predicates)], present) {
 				continue
 			}
-			if counterRegistry.Names.Get() == nil {
+			if counterRegistry.NameChunks.Get() == nil {
 				continue
 			}
-			names := unsafe.Slice(counterRegistry.Names.Get(), counterRegistry.Count)
-			count := len(names)
+			count := int(counterRegistry.Count)
 			var selected []int
 			if match != nil {
 				var found bool
 				selected, found = selectedByRegistry[counterRegistry]
 				if !found {
 					selectionKey.Registry = uintptr(unsafe.Pointer(counterRegistry))
-					selected = selectionCache.Select(selectionKey, names, match)
+					selected = selectionCache.Select(selectionKey, counterRegistry, match)
 					// Each schema is immutable while pinned. Only identical
 					// registries share selection within this read; workers'
 					// values are always copied from their own storage.
@@ -194,7 +193,8 @@ func (m *Generation) counters(
 				if match != nil {
 					nameIdx = selected[ordinal]
 				}
-				name := counterName(&names[nameIdx])
+				record := counterRegistry.Counter(uint64(nameIdx))
+				name := counterName(record)
 				if group < 0 {
 					key := tagSetKey(present)
 					var found bool
@@ -208,7 +208,7 @@ func (m *Generation) counters(
 				}
 				readCounter(
 					&groups[group], counterIndex[group], handles, name,
-					nameIdx, names[nameIdx].Size, worker, workerCount,
+					nameIdx, record.Size, worker, workerCount,
 				)
 			}
 		}

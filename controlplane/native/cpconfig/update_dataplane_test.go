@@ -776,20 +776,21 @@ func publishCarried(t *testing.T, memory *publishedFixture) {
 // Test_UpdateModules_AgentMemoryFailureFreesCopy verifies that an update
 // whose counter link exhausts its agent's memory fails at the link.
 //
-// The configuration carries twelve names of the one it replaces, so its
-// names and their index grow twice. The agent keeps no block, or enough
-// for the first growths only, so the link fails at its first block or
-// after it took some. The zone's blocks and every reference go back, the
-// module keeps what its link grew until it is freed, and the exhaustion
-// is reported.
+// The configuration carries twelve names of the one it replaces, which
+// fit in its first name chunk while their index grows twice, to 64 and
+// then 128 slots. The agent keeps no block, or one for the first growth
+// only, so the link fails at the first growth or at the second. The
+// zone's blocks and every reference go back, the module keeps what its
+// link grew until it is freed, and the exhaustion is reported.
 func Test_UpdateModules_AgentMemoryFailureFreesCopy(t *testing.T) {
 	budgets := []struct {
 		name   string
 		blocks []uintptr
+		// indexSlots is the index capacity the failed link leaves.
+		indexSlots uint64
 	}{
-		{"no block", nil},
-		{"one 4 KB block", []uintptr{4 * kilobyte}},
-		{"one 4 KB and one 512 B block", []uintptr{4 * kilobyte, kilobyte / 2}},
+		{"no room for the first index growth", nil, 32},
+		{"room for the first index growth only", []uintptr{kilobyte / 4}, 64},
 	}
 	for _, budget := range budgets {
 		t.Run(budget.name, func(t *testing.T) {
@@ -804,6 +805,7 @@ func Test_UpdateModules_AgentMemoryFailureFreesCopy(t *testing.T) {
 
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			require.ErrorContains(t, err, "link counter registry")
+			require.EqualValues(t, budget.indexSlots, module.CounterRegistry.StrIndex.Capacity, "the growth the link stopped at")
 			requireLeftAsFound(t, before, memory, module)
 		})
 	}

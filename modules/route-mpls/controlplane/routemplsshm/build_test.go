@@ -255,10 +255,10 @@ func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 // counterNames returns the names and sizes of a registry's counters, in
 // index order.
 func counterNames(registry *layout.CounterRegistry) []string {
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
-	out := make([]string, len(names))
-	for idx := range names {
-		out[idx] = fmt.Sprintf("%s/%d", shm.String(names[idx].Name[:]), names[idx].Size)
+	out := make([]string, registry.Count)
+	for idx := range registry.Count {
+		counter := registry.Counter(idx)
+		out[idx] = fmt.Sprintf("%s/%d", shm.String(counter.Name[:]), counter.Size)
 	}
 	return out
 }

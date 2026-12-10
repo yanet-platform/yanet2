@@ -3,8 +3,10 @@
 package cpconfig_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -12,6 +14,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 // Test_RegisterCounter_RefusesNameItsFieldCannotHold verifies that a
@@ -73,4 +77,37 @@ func Test_LookupCounter_RejectsAliasedNames(t *testing.T) {
 			require.Equal(t, uint64(layout.CounterInvalid), cpconfig.LookupCounter(&module.CounterRegistry, tc.value))
 		})
 	}
+}
+
+// Test_RegisterCounter_DirectoryExhaustedReturnsChunk verifies that a
+// name chunk is given back when the chunk directory cannot grow, leaving
+// the registry as it was and able to grow once memory returns.
+func Test_RegisterCounter_DirectoryExhaustedReturnsChunk(t *testing.T) {
+	memory := newModuleMemory()
+	counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+	require.NoError(t, err)
+	// Fills the first chunk, so the next name needs a second chunk and a
+	// directory grown past its single slot.
+	for idx := range layout.CounterNameChunkLen {
+		_, err = cpconfig.RegisterCounter(counters, fmt.Sprintf("c%d", idx), 1)
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, 1, counters.NameChunkCapacity, "the directory is full")
+	restore := nativetest.LeaveOnly(t, &memory.Allocator, uintptr(layout.CounterNameChunkLen)*unsafe.Sizeof(layout.Counter{}))
+	free := shmalloc.FreeSize(&memory.Allocator)
+	next := fmt.Sprintf("c%d", layout.CounterNameChunkLen)
+
+	_, err = cpconfig.RegisterCounter(counters, next, 1)
+
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the chunk is given back")
+	require.EqualValues(t, 1, counters.NameChunkCount)
+	require.EqualValues(t, 1, counters.NameChunkCapacity)
+	require.EqualValues(t, layout.CounterNameChunkLen, counters.Count)
+
+	restore()
+	index, err := cpconfig.RegisterCounter(counters, next, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, layout.CounterNameChunkLen, index)
+	require.Equal(t, "c0", shm.String(counters.Counter(0).Name[:]), "the first chunk moves with the directory")
 }

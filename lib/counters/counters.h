@@ -39,6 +39,8 @@ struct counter {
 	uint32_t flags;
 };
 
+#define COUNTER_NAME_CHUNK_LEN (2048 / sizeof(struct counter))
+
 // The slot was taken from a registry's free list at the last link and
 // still holds the values of the name that left; a storage spawned for the
 // registry zeroes it before any worker can count into it.
@@ -46,7 +48,6 @@ struct counter {
 
 struct counter_registry {
 	struct memory_context *memory_context;
-	uint64_t capacity;
 	uint64_t count;
 	uint64_t counts[COUNTER_POOL_SIZE];
 
@@ -58,9 +59,18 @@ struct counter_registry {
 	uint64_t free_counts[COUNTER_POOL_SIZE];
 	uint64_t free_capacities[COUNTER_POOL_SIZE];
 
-	struct counter *names;
+	uint64_t name_chunk_count;
+	uint64_t name_chunk_capacity;
+	struct counter **name_chunks;
 	struct str_index str_index;
 };
+
+static inline struct counter *
+counter_registry_get(const struct counter_registry *registry, uint64_t index) {
+	struct counter **chunks = ADDR_OF(&registry->name_chunks);
+	return ADDR_OF(chunks + index / COUNTER_NAME_CHUNK_LEN) +
+	       index % COUNTER_NAME_CHUNK_LEN;
+}
 
 int
 counter_registry_init(

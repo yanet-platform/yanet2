@@ -159,7 +159,7 @@ type tableReader struct {
 	routes   []layout.Route
 	lists    []layout.RouteList
 	indexes  []uint64
-	counters []layout.Counter
+	counters *layout.CounterRegistry
 }
 
 // newTableReader returns a reader of the object's table and of the names
@@ -172,7 +172,7 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 		routes:   sliceOf(fib.Routes.Get(), fib.RouteCount),
 		lists:    sliceOf(fib.RouteLists.Get(), fib.RouteListCount),
 		indexes:  sliceOf(fib.RouteIndexes.Get(), fib.RouteIndexCount),
-		counters: sliceOf(registry.Names.Get(), registry.Count),
+		counters: registry,
 	}
 }
 
@@ -211,8 +211,8 @@ func (m *tableReader) Members(list uint32) []*layout.Route {
 // CounterName returns the name of a per-nexthop counter, empty for no
 // counter or one past the link counter registry.
 func (m *tableReader) CounterName(id uint64) string {
-	if id == layout.CounterInvalid || id >= uint64(len(m.counters)) {
+	if id == layout.CounterInvalid || id >= m.counters.Count {
 		return ""
 	}
-	return shm.String(m.counters[id].Name[:])
+	return shm.String(m.counters.Counter(id).Name[:])
 }

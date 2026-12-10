@@ -696,9 +696,8 @@ func seedGrowthCounters(t *testing.T, memory *publishedFixture) {
 			storage := items[idx].Storage.Get()
 			counters := storage.Registry.Get()
 			handles := registry.Slice(storage.CounterValueHandles.Get(), counters.Count)
-			names := registry.Slice(counters.Names.Get(), counters.Count)
-			for slot := range names {
-				values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[slot].Get())), names[slot].Size)
+			for slot := range counters.Count {
+				values := unsafe.Slice((*uint64)(unsafe.Pointer(handles[slot].Get())), counters.Counter(slot).Size)
 				for value := range values {
 					values[value] = growthSeed(pipeline, worker)
 				}
