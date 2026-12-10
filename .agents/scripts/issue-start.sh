@@ -18,7 +18,7 @@ number=$2
 owner=${repo%%/*}
 name=${repo#*/}
 
-# The planning boards issue-create manages. Projects outside this set are
+# The planning boards yanet-issue manages. Projects outside this set are
 # never mutated.
 managed_boards=" 7 8 9 10 11 "
 

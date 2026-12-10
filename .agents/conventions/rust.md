@@ -13,7 +13,6 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
 - **`cargo fmt --all` also formats local path dependencies**, so it reaches outside the crate you think you are formatting. Scope it deliberately when the workspace pulls in path deps from another tree.
 - Proto compilation needs `protobuf-compiler` in CI.
 - **Proto crates**: tonic-include crates expose `pub mod pb`, never `pub mod <crate>`; consume shared `common/rust/` crates through `extern_path`.
-- **CLI crates**: the `code-cli` skill (`.agents/skills/code-cli/`) owns every CLI-specific rule — binary shape, arguments, output, errors, tests. Load it before touching `cli/`, `modules|devices|objects|operators/*/cli/` or `common/rust`.
 - **Orphan rule**: never implement a foreign trait for a foreign type. Give the CLI a local enum/wrapper, implement the foreign trait there, then `From<Local> for Foreign`; free functions are not a substitute.
 - **Visibility**: avoid `pub(crate)`; items are `pub` or private. Conceptual type API methods are `pub`, even in binaries.
 - **Wire vs domain types**: parse and check invariants in the domain type; wire types get `From<Domain>` and use `TryFrom` only when fallible. Confirm module-specific validation (ACL permits non-contiguous masks, forward/decap do not) before generalising.
