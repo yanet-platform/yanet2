@@ -51,6 +51,64 @@ pub const MSS_DEFAULT_IPV4: u16 = 536;
 /// section 3.7.1).
 pub const MSS_DEFAULT_IPV6: u16 = 1220;
 
+/// The first 8 bytes of a SYN's options as Linux sends them: the maximum
+/// segment size, SACK permitted and the timestamps' kind and length.
+///
+/// The maximum segment size's value is masked out, by [`SYN_HEAD_MASK`].
+const SYN_HEAD_LINUX: u64 = u64::from_be_bytes([
+    KIND_MSS,
+    LEN_MSS as u8,
+    0,
+    0,
+    KIND_SACK_PERMITTED,
+    LEN_SACK_PERMITTED as u8,
+    KIND_TIMESTAMPS,
+    LEN_TIMESTAMPS as u8,
+]);
+
+/// The first 8 bytes of a SYN's options as macOS and Windows send them: the
+/// maximum segment size, a no-operation and the window scale.
+///
+/// The two values are masked out, by [`SYN_HEAD_SCALE_FIRST_MASK`].
+const SYN_HEAD_SCALE_FIRST: u64 = u64::from_be_bytes([
+    KIND_MSS,
+    LEN_MSS as u8,
+    0,
+    0,
+    KIND_NOP,
+    KIND_WINDOW_SCALE,
+    LEN_WINDOW_SCALE as u8,
+    0,
+]);
+
+/// The bytes of a SYN's first 8 that are layout, not the maximum segment
+/// size's value.
+const SYN_HEAD_MASK: u64 = 0xffff_0000_ffff_ffff;
+
+/// The bytes of a SYN's first 8 that are layout when the window scale comes
+/// second, neither the maximum segment size's value nor the shift.
+const SYN_HEAD_SCALE_FIRST_MASK: u64 = 0xffff_0000_ffff_ff00;
+
+/// The bytes of a word ending in the window scale that are layout, not the
+/// shift.
+const SYN_TAIL_SCALE_MASK: u32 = 0xffff_ff00;
+
+/// The last word of Linux's SYN options: a no-operation and the window
+/// scale, its shift masked out by [`SYN_TAIL_SCALE_MASK`].
+const SYN_TAIL_LINUX: u32 = u32::from_be_bytes([KIND_NOP, KIND_WINDOW_SCALE, LEN_WINDOW_SCALE as u8, 0]);
+
+/// The last word of Windows' SYN options: two no-operations and SACK
+/// permitted.
+const SYN_TAIL_WINDOWS: u32 = u32::from_be_bytes([KIND_NOP, KIND_NOP, KIND_SACK_PERMITTED, LEN_SACK_PERMITTED as u8]);
+
+/// The word before macOS's timestamps' values: two no-operations and the
+/// timestamps' kind and length.
+const SYN_TIMESTAMPS_MACOS: u32 = u32::from_be_bytes([KIND_NOP, KIND_NOP, KIND_TIMESTAMPS, LEN_TIMESTAMPS as u8]);
+
+/// The last word of macOS's SYN options: SACK permitted and the end of the
+/// list, twice.
+const SYN_TAIL_MACOS: u32 = u32::from_be_bytes([KIND_SACK_PERMITTED, LEN_SACK_PERMITTED as u8, KIND_EOL, KIND_EOL]);
+
 /// The most bytes [`TcpOptions::write`] writes: every option present, before
 /// [`TcpOptions::fit_to_header`] trims them to a header, padded to a word.
 #[cfg(test)]
@@ -441,6 +499,16 @@ impl TcpOptions {
     /// trusted, or SACK blocks beyond [`SACK_BLOCKS_MAX`].
     #[inline]
     pub fn parse(area: &[u8]) -> Result<Self, ParseError> {
+        match Self::parse_common(area) {
+            Some(options) => Ok(options),
+            None => Self::parse_each(area),
+        }
+    }
+
+    /// Reads the options of an options area option by option, as
+    /// [`TcpOptions::parse`] reads any layout it does not match whole.
+    #[inline(never)]
+    fn parse_each(area: &[u8]) -> Result<Self, ParseError> {
         // The same reading as [`options`], filling the options in place: a
         // packet path parses on every segment.
         const MSS: u8 = 1;
@@ -514,6 +582,36 @@ impl TcpOptions {
         })
     }
 
+    /// Reads a SYN's options laid out as Linux, macOS or Windows send them,
+    /// `None` for any other layout.
+    ///
+    /// A layout is matched whole, a few words compared at once, and its values
+    /// read at their fixed offsets. What it reads is what reading option by
+    /// option gives.
+    #[inline(always)]
+    fn parse_common(area: &[u8]) -> Option<Self> {
+        let head = u64::from_be_bytes(*area.first_chunk::<8>()?);
+        let word = |at| be32(area, at);
+        let scale_first = || head & SYN_HEAD_SCALE_FIRST_MASK == SYN_HEAD_SCALE_FIRST;
+        let (shift, timestamps) = match area.len() {
+            20 if head & SYN_HEAD_MASK == SYN_HEAD_LINUX && word(16) & SYN_TAIL_SCALE_MASK == SYN_TAIL_LINUX => {
+                (area[19], Some(Timestamps { value: word(8), echo: word(12) }))
+            }
+            12 if scale_first() && word(8) == SYN_TAIL_WINDOWS => (head as u8, None),
+            24 if scale_first() && word(8) == SYN_TIMESTAMPS_MACOS && word(20) == SYN_TAIL_MACOS => {
+                (head as u8, Some(Timestamps { value: word(12), echo: word(16) }))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            mss: Some((head >> 32) as u16),
+            window_scale: Some(shift.min(WINDOW_SCALE_MAX)),
+            sack_permitted: true,
+            sack: Sack::default(),
+            timestamps,
+        })
+    }
+
     /// Bytes the options take when written, padded to whole 32-bit words.
     #[inline]
     pub fn len(&self) -> usize {
@@ -572,6 +670,39 @@ impl TcpOptions {
             return Err(ParseError::Truncated { needed: len, available: area.len() });
         }
         let area = &mut area[..len];
+        // A SYN-ACK's options as common stacks answer, written word by word:
+        // the same bytes the general writing gives them.
+        if self.sack_permitted
+            && self.sack.is_empty()
+            && let (Some(mss), Some(shift)) = (self.mss, self.window_scale)
+        {
+            let [high, low] = mss.to_be_bytes();
+            area[..4].copy_from_slice(&[KIND_MSS, LEN_MSS as u8, high, low]);
+            let [sack_kind, sack_len] = [KIND_SACK_PERMITTED, LEN_SACK_PERMITTED as u8];
+            let scale = match self.timestamps {
+                Some(Timestamps { value, echo }) => {
+                    area[4..8].copy_from_slice(&[sack_kind, sack_len, KIND_TIMESTAMPS, LEN_TIMESTAMPS as u8]);
+                    area[8..12].copy_from_slice(&value.to_be_bytes());
+                    area[12..16].copy_from_slice(&echo.to_be_bytes());
+                    &mut area[16..]
+                }
+                None => {
+                    area[4..8].copy_from_slice(&[sack_kind, sack_len, KIND_NOP, KIND_NOP]);
+                    &mut area[8..]
+                }
+            };
+            scale.copy_from_slice(&[KIND_NOP, KIND_WINDOW_SCALE, LEN_WINDOW_SCALE as u8, shift]);
+            return Ok(len);
+        }
+        self.write_each(area);
+        Ok(len)
+    }
+
+    /// Writes the options option by option into an area of their length, as
+    /// [`TcpOptions::write`] writes any it does not write whole.
+    #[inline(never)]
+    fn write_each(&self, area: &mut [u8]) {
+        let len = area.len();
         let mut at = 0;
         if let Some(mss) = self.mss {
             let [high, low] = mss.to_be_bytes();
@@ -610,7 +741,6 @@ impl TcpOptions {
         if let Some(shift) = self.window_scale {
             area[len - LEN_WINDOW_SCALE..].copy_from_slice(&[KIND_WINDOW_SCALE, LEN_WINDOW_SCALE as u8, shift]);
         }
-        Ok(len)
     }
 }
 
@@ -944,6 +1074,58 @@ mod tests {
     }
 
     #[test]
+    fn test_tcp_options_write_pads_before_the_window_scale_without_timestamps() {
+        let options = TcpOptions {
+            mss: Some(1460),
+            window_scale: Some(7),
+            sack_permitted: true,
+            ..TcpOptions::default()
+        };
+        let mut area = [0; 12];
+
+        assert_eq!(Ok(12), options.write(&mut area));
+        assert_eq!([2, 4, 5, 180, 4, 2, 1, 1, 1, 3, 3, 7], area);
+    }
+
+    /// verifies that the SYN options of Linux, macOS and Windows read as sent,
+    /// a shift past the largest counting as the largest.
+    #[test]
+    fn test_tcp_options_parse_reads_common_syn_layouts() {
+        let full = TcpOptions {
+            mss: Some(1460),
+            window_scale: Some(WINDOW_SCALE_MAX),
+            sack_permitted: true,
+            timestamps: Some(Timestamps {
+                value: 0x0102_0304,
+                echo: 0x0506_0708,
+            }),
+            ..TcpOptions::default()
+        };
+        for (case, area, options) in [
+            (
+                "linux",
+                &[2, 4, 5, 180, 4, 2, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8, 1, 3, 3, 20][..],
+                full,
+            ),
+            (
+                "macos",
+                &[
+                    2, 4, 5, 180, 1, 3, 3, 20, 1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8, 4, 2, 0, 0,
+                ][..],
+                full,
+            ),
+            (
+                "windows",
+                &[2, 4, 5, 180, 1, 3, 3, 20, 1, 1, 4, 2][..],
+                full.with_timestamps(None),
+            ),
+        ] {
+            assert_eq!(Some(options), TcpOptions::parse_common(area), "{case}");
+            assert_eq!(Ok(options), TcpOptions::parse(area), "{case}");
+        }
+    }
+
+    #[test]
     fn test_tcp_options_count_a_larger_window_scale_as_fourteen() {
         let parsed = TcpOptions::parse(&[KIND_WINDOW_SCALE, 3, 20, KIND_NOP]);
         let built = TcpOptions::default().with_window_scale(Some(20));
@@ -1242,6 +1424,86 @@ mod tests {
             )
         ) {
             proptest::prop_assert_eq!(gathered(&area), TcpOptions::parse(&area));
+        }
+    }
+
+    /// The SYN options of Linux, macOS and Windows, a zero in each byte that
+    /// holds a value.
+    const SYN_LAYOUTS: [&[u8]; 3] = [
+        &[2, 4, 0, 0, 4, 2, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 3, 0],
+        &[2, 4, 0, 0, 1, 3, 3, 0, 1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 4, 2, 0, 0],
+        &[2, 4, 0, 0, 1, 3, 3, 0, 1, 1, 4, 2],
+    ];
+
+    /// The offsets of each of [`SYN_LAYOUTS`] that hold values.
+    const SYN_VALUES: [&[usize]; 3] = [
+        &[2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 19],
+        &[2, 3, 7, 12, 13, 14, 15, 16, 17, 18, 19],
+        &[2, 3, 7],
+    ];
+
+    proptest::proptest! {
+        #![proptest_config(crate::testing::config())]
+
+        /// verifies that parsing a common stack's SYN options, any values in
+        /// them and now and then a byte of their layout changed or more bytes
+        /// after them, gives what reading them option by option gives.
+        #[test]
+        fn test_tcp_options_parse_of_common_syn_layouts_agrees_with_the_iterator(
+            layout in 0..SYN_LAYOUTS.len(),
+            values in proptest::collection::vec(proptest::num::u8::ANY, 24),
+            changed in proptest::option::of((0usize..24, proptest::num::u8::ANY)),
+            trailing in proptest::collection::vec(proptest::num::u8::ANY, 0..5),
+        ) {
+            let mut area = SYN_LAYOUTS[layout].to_vec();
+            for &at in SYN_VALUES[layout] {
+                area[at] = values[at];
+            }
+            if let Some((at, byte)) = changed {
+                let len = area.len();
+                area[at % len] = byte;
+            }
+            area.extend_from_slice(&trailing);
+
+            proptest::prop_assert_eq!(gathered(&area), TcpOptions::parse(&area));
+        }
+
+        /// verifies that a common stack's SYN options, any values in them, are
+        /// read as a whole layout.
+        #[test]
+        fn test_tcp_options_parse_common_matches_every_common_syn_layout(
+            layout in 0..SYN_LAYOUTS.len(),
+            values in proptest::collection::vec(proptest::num::u8::ANY, 24),
+        ) {
+            let mut area = SYN_LAYOUTS[layout].to_vec();
+            for &at in SYN_VALUES[layout] {
+                area[at] = values[at];
+            }
+
+            proptest::prop_assert!(TcpOptions::parse_common(&area).is_some());
+        }
+
+        /// verifies that a SYN-ACK's options as common stacks answer, any
+        /// values in them, are written as the general writing writes them.
+        #[test]
+        fn test_tcp_options_write_of_a_common_syn_ack_agrees_with_the_general_writing(
+            mss in proptest::num::u16::ANY,
+            shift in 0..=WINDOW_SCALE_MAX,
+            timestamps in proptest::option::of((proptest::num::u32::ANY, proptest::num::u32::ANY)),
+        ) {
+            let options = TcpOptions {
+                mss: Some(mss),
+                window_scale: Some(shift),
+                sack_permitted: true,
+                timestamps: timestamps.map(|(value, echo)| Timestamps { value, echo }),
+                ..TcpOptions::default()
+            };
+            let mut written = vec![0; options.len()];
+            let mut expected = vec![0; options.len()];
+
+            proptest::prop_assert_eq!(Ok(options.len()), options.write(&mut written));
+            options.write_each(&mut expected);
+            proptest::prop_assert_eq!(expected, written);
         }
     }
 }
