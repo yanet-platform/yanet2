@@ -188,6 +188,18 @@ unrdup_is_icmp6_error(uint8_t type) {
 }
 
 static int
+unrdup_icmp4_accepted(uint8_t type) {
+	return unrdup_is_icmp4_error(type) || type == ICMP_ECHO ||
+	       type == ICMP_ECHOREPLY;
+}
+
+static int
+unrdup_icmp6_accepted(uint8_t type) {
+	return unrdup_is_icmp6_error(type) || type == ICMP6_ECHO_REQUEST ||
+	       type == ICMP6_ECHO_REPLY;
+}
+
+static int
 unrdup_is_ipv6_ext(uint8_t proto) {
 	return proto == IPPROTO_HOPOPTS || proto == IPPROTO_ROUTING ||
 	       proto == IPPROTO_DSTOPTS || proto == IPPROTO_AH ||
@@ -487,8 +499,9 @@ unrdup_is_tunneled_icmp_error(struct packet *packet, uint32_t outer_end) {
  * Whether a packet on this module's error path carries an ICMP type the
  * distributor must reject outright (Source Quench and Redirect among them).
  *
- * Non-ICMP traffic bypasses this check; short, corrupt, and unsupported
- * ICMP packets are rejected before quote parsing.
+ * Non-ICMP traffic bypasses this check; short and corrupt ICMP packets are
+ * rejected before quote parsing. Echo travels on untouched for the module
+ * that answers it.
  */
 static int
 unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
@@ -514,7 +527,7 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 			mbuf, offset, sizeof(storage), &storage
 		);
 		return icmp == NULL ? -1
-				    : !unrdup_is_icmp4_error(icmp->icmp_type);
+				    : !unrdup_icmp4_accepted(icmp->icmp_type);
 	}
 
 	if (packet->network_header.type ==
@@ -539,7 +552,7 @@ unrdup_is_unsupported_icmp_type(struct packet *packet, uint32_t outer_end) {
 			mbuf, offset, sizeof(storage), &storage
 		);
 		return icmp == NULL ? -1
-				    : !unrdup_is_icmp6_error(icmp->icmp6_type);
+				    : !unrdup_icmp6_accepted(icmp->icmp6_type);
 	}
 
 	return 0;

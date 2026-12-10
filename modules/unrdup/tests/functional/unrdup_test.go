@@ -635,7 +635,7 @@ func Test_Unrdup_RejectsUnsupportedICMPTypes(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		typeID byte
-	}{{"source_quench", 4}, {"redirect", 5}, {"echo", 8}} {
+	}{{"source_quench", 4}, {"redirect", 5}} {
 		t.Run(test.name, func(t *testing.T) {
 			harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
 			packet := icmpError(t, net.IP(vip.AsSlice()), servicePort)
@@ -1177,7 +1177,11 @@ const (
 	protoDestOptions  = 60
 	icmpDestUnreach   = 3
 	icmpEcho          = 8
+	icmpEchoReply     = 0
 	icmp6PacketTooBig = 2
+	icmp6Echo         = 128
+	icmp6EchoReply    = 129
+	icmp6Redirect     = 137
 )
 
 // quotedPacketLength is the length the IP header of a quoted packet
@@ -1290,6 +1294,20 @@ func servedError6() quotedError {
 	return quotedError{Type: icmp6PacketTooBig, Source: errorVIP6, Proto: ipprotoTCP, Port: servicePort, Quoted: quoted6Full}
 }
 
+// echoFrame returns an echo request or reply of the type from the client
+// to the VIP of its family, carrying an identifier, a sequence and a payload.
+func echoFrame(icmpType uint8) []byte {
+	message := append([]byte{icmpType, 0, 0, 0, 0x12, 0x34, 0, 1}, "yanet-unrdup-echo"...)
+	if icmpType >= icmp6Echo {
+		frame := ethernetFrame(layers.EthernetTypeIPv6, ipv6Packet(errorClient6, errorVIP6, protoICMPv6, message))
+		sealCarrierIPv6(frame)
+		return frame
+	}
+	frame := ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(errorClient4, vip, protoICMP, message))
+	sealCarrierIPv4(frame)
+	return frame
+}
+
 // errorCase is the configuration a dataplane case runs on.
 //
 // An IPv4 and an IPv6 VIP each serve the service port over TCP to the
@@ -1373,9 +1391,9 @@ func Test_Unrdup_ConsumesServedErrors(t *testing.T) {
 	}
 }
 
-// Test_Unrdup_HandlesNonRedistributedPackets verifies that unserved traffic is
-// told apart from malformed or misaddressed errors, which the accepted policy
-// consumes.
+// Test_Unrdup_HandlesNonRedistributedPackets verifies that unserved traffic
+// and echo messages are told apart from malformed or misaddressed errors,
+// which the accepted policy consumes.
 func Test_Unrdup_HandlesNonRedistributedPackets(t *testing.T) {
 	// with returns the error with a change made to it.
 	with := func(quoted quotedError, change func(*quotedError)) quotedError {
@@ -1408,7 +1426,8 @@ func Test_Unrdup_HandlesNonRedistributedPackets(t *testing.T) {
 			frame:       ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(errorClient4, vip, ipprotoTCP, make([]byte, 20))),
 			passthrough: true,
 		},
-		{name: "informational icmp", frame: with(servedError(), func(quoted *quotedError) { quoted.Type = icmpEcho }).frame()},
+		{name: "icmp echo message", frame: with(servedError(), func(quoted *quotedError) { quoted.Type = icmpEcho }).frame(), passthrough: true},
+		{name: "icmpv6 redirect", frame: with(servedError6(), func(quoted *quotedError) { quoted.Type = icmp6Redirect }).frame()},
 		{name: "vip without a service", frame: with(servedError(), func(quoted *quotedError) { quoted.Source = unservedVIP }).frame(), passthrough: true},
 		{name: "port without a service", frame: with(servedError(), func(quoted *quotedError) { quoted.Port = unservedPort }).frame(), passthrough: true},
 		{name: "transport the port is not served over", frame: with(servedError(), func(quoted *quotedError) { quoted.Proto = ipprotoUDP }).frame(), passthrough: true},
@@ -1488,6 +1507,75 @@ func Test_Unrdup_HandlesNonRedistributedPackets(t *testing.T) {
 				require.Empty(t, result.Output, "a malformed or misaddressed error is not forwarded")
 				require.Len(t, result.Drop, 1, "the error is consumed")
 			}
+		})
+	}
+}
+
+// echoMessages are the echo requests and replies the echo cases send to the
+// VIP of their family.
+var echoMessages = []struct {
+	name     string
+	icmpType uint8
+}{
+	{name: "ipv4 echo request", icmpType: icmpEcho},
+	{name: "ipv4 echo reply", icmpType: icmpEchoReply},
+	{name: "ipv6 echo request", icmpType: icmp6Echo},
+	{name: "ipv6 echo reply", icmpType: icmp6EchoReply},
+}
+
+// Test_Unrdup_PassesEchoMessages verifies that an echo request or reply to
+// a served VIP travels on untouched, in both families.
+func Test_Unrdup_PassesEchoMessages(t *testing.T) {
+	for _, tc := range echoMessages {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+			frame := echoFrame(tc.icmpType)
+
+			result := runFrame(t, harness, frame)
+
+			require.Equal(t, [][]byte{frame}, result.Output, "the message travels on untouched")
+			require.Empty(t, result.Drop, "the message is not consumed")
+		})
+	}
+}
+
+// Test_Unrdup_LeavesEchoUncounted verifies that a passed echo message
+// leaves the counter of malformed errors untouched.
+func Test_Unrdup_LeavesEchoUncounted(t *testing.T) {
+	for _, tc := range echoMessages {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+
+			runFrame(t, harness, echoFrame(tc.icmpType))
+
+			require.Equal(t, []uint64{0}, moduleCounters(t, harness)["unrdup_malformed"])
+		})
+	}
+}
+
+// corruptEchoFrame returns the echo frame with its message checksum spoiled.
+func corruptEchoFrame(icmpType uint8) []byte {
+	frame := echoFrame(icmpType)
+	checksumAt := etherHeaderLen + ipv4HeaderLen + 2
+	if icmpType >= icmp6Echo {
+		checksumAt = etherHeaderLen + ipv6HeaderLen + 2
+	}
+	binary.BigEndian.PutUint16(frame[checksumAt:], binary.BigEndian.Uint16(frame[checksumAt:])^0x5a5a)
+	return frame
+}
+
+// Test_Unrdup_RejectsCorruptEcho verifies that an echo message with a bad
+// checksum is still consumed as a malformed packet, before its type is read.
+func Test_Unrdup_RejectsCorruptEcho(t *testing.T) {
+	for _, tc := range echoMessages {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := errorCase{}.setup(t)
+
+			result := runFrame(t, harness, corruptEchoFrame(tc.icmpType))
+
+			require.Empty(t, result.Output, "a corrupt echo message is not forwarded")
+			require.Len(t, result.Drop, 1, "the message is consumed")
+			require.Equal(t, []uint64{1}, moduleCounters(t, harness)["unrdup_malformed"], "consumed as malformed")
 		})
 	}
 }
