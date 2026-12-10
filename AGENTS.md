@@ -54,7 +54,7 @@ Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, fwstate, dsc
 
 Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go.
 
-Rust CLI (`code-cli` skill has the rest): a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
+Rust CLI: a CLI is registered in THREE places that move together — root `Cargo.toml` members, root `Makefile` (`CLI_CORE_MODULES` / `CLI_MODULES`), `debian/yanet2-cli.install`; a miss in the last two builds green and is never installed. Private CLIs are standalone workspaces.
 
 ## Conventions
 
@@ -82,7 +82,7 @@ Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees
 
 ## Working with agents
 
-- One agent writes a change; subagents explore, reproduce, measure or review (`review-change`) in fresh context. Parallel writers only for independent PRs in own worktrees.
+- One agent writes a change; subagents explore, reproduce, measure or review (`yanet-review`) in fresh context. Parallel writers only for independent PRs in own worktrees.
 - A change to a shared primitive, return value or data-flow site starts with a grep of every consumer, generated and gitignored trees included.
 - Verify a relayed claim against the code before repeating it; when readings diverge materially, ask with concrete options.
 

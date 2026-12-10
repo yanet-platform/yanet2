@@ -257,7 +257,7 @@ def git_verdict(args, dirty):
     if (subcommand == "add" and stages_whole_tree(rest)) or (
         subcommand == "commit" and ("--all" in rest or "a" in commit_flags(rest))
     ):
-        return f"git {subcommand} of the whole tree; stage the change by explicit paths (ship-pr)"
+        return f"git {subcommand} of the whole tree; stage the change by explicit paths (yanet-ship)"
     if subcommand == "clean" and ("x" in flags or "X" in flags) and not ("--dry-run" in rest or "n" in flags):
         return "git clean -x also deletes ignored trees (build/, node_modules/, .arch/, private modules); remove paths explicitly"
     if subcommand in ("commit", "merge") and skips_hooks(subcommand, rest):
