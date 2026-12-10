@@ -47,7 +47,7 @@ type counterSelectionCache struct {
 // A nil cache computes without retention. Matching runs outside the cache
 // lock; concurrent misses may compute the same selection.
 func (m *counterSelectionCache) Select(
-	key counterSelectionKey, names []layout.Counter, match func(*layout.Counter) bool,
+	key counterSelectionKey, registry *layout.CounterRegistry, match func(*layout.Counter) bool,
 ) []int {
 	if m != nil {
 		m.once.Do(func() {
@@ -58,9 +58,9 @@ func (m *counterSelectionCache) Select(
 		}
 	}
 	var selected []int
-	for idx := range names {
-		if match(&names[idx]) {
-			selected = append(selected, idx)
+	for idx := range registry.Count {
+		if match(registry.Counter(idx)) {
+			selected = append(selected, int(idx))
 		}
 	}
 	if m != nil && cap(selected) <= maxCachedCounterSelection {

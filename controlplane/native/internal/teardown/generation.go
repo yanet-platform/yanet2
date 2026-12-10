@@ -92,7 +92,11 @@ func FreePipeline(pipeline *layout.CpPipeline) {
 // as counter_registry_fini does.
 func FiniCounterRegistry(counters *layout.CounterRegistry) {
 	context := counters.MemoryContext.Get()
-	shmalloc.FreeArray(context, registry.Slice(counters.Names.Get(), counters.Capacity))
+	chunks := registry.Slice(counters.NameChunks.Get(), counters.NameChunkCapacity)
+	for idx := range counters.NameChunkCount {
+		shmalloc.FreeArray(context, registry.Slice(chunks[idx].Get(), layout.CounterNameChunkLen))
+	}
+	shmalloc.FreeArray(context, chunks)
 	for pool := range counters.FreeSlots {
 		shmalloc.FreeArray(context, registry.Slice(counters.FreeSlots[pool].Get(), counters.FreeCapacities[pool]))
 	}

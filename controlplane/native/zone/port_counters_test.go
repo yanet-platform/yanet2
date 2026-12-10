@@ -75,12 +75,12 @@ func Test_Instance_PortCountersRejectInvalidSecondPort(t *testing.T) {
 	}{
 		{"invalid count with missing names", func(port *layout.DpPortCounters) {
 			port.Registry.Count = ^uint64(0)
-			port.Registry.Names.Set(nil)
+			port.Registry.NameChunks.Set(nil)
 		}},
-		{"missing registry names", func(port *layout.DpPortCounters) { port.Registry.Names.Set(nil) }},
+		{"missing registry names", func(port *layout.DpPortCounters) { port.Registry.NameChunks.Set(nil) }},
 		{"missing storage", func(port *layout.DpPortCounters) { port.Storage.Set(nil) }},
 		{"missing handle array", func(port *layout.DpPortCounters) { port.Storage.Get().CounterValueHandles.Set(nil) }},
-		{"zero-sized counter", func(port *layout.DpPortCounters) { port.Registry.Names.Get().Size = 0 }},
+		{"zero-sized counter", func(port *layout.DpPortCounters) { port.Registry.Counter(0).Size = 0 }},
 		{"missing value", func(port *layout.DpPortCounters) { port.Storage.Get().CounterValueHandles.Get().Set(nil) }},
 	}
 	for _, tc := range cases {

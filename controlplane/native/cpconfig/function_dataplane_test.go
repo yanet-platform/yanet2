@@ -258,10 +258,16 @@ func prefixBudgets(requests []uintptr, tails ...[]uintptr) []requestBudget {
 }
 
 // counterRequests returns what registering that many counters in a fresh
-// registry asks for: the names, then each growth of their string index,
-// which grows on the first, third and fifth name.
+// registry asks for, in order.
+//
+// The count stays within one chunk of names: the first name takes the
+// chunk and its one-slot directory, and the string index grows on the
+// first, third and fifth name.
 func counterRequests(count int) []uintptr {
-	requests := []uintptr{8 * unsafe.Sizeof(layout.Counter{})}
+	requests := []uintptr{
+		uintptr(layout.CounterNameChunkLen) * unsafe.Sizeof(layout.Counter{}),
+		shm.PtrSize,
+	}
 	growths := []struct {
 		names int
 		slots uintptr

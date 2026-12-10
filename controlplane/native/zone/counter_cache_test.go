@@ -159,8 +159,8 @@ func Test_CounterSelectionCache_GenerationIsolation(t *testing.T) {
 	require.Equal(t, uint64(1), oldGeneration.Refcnt)
 	require.Equal(t, uint64(1), freshGeneration.Refcnt)
 	// No pins remain: reuse the fixture's addresses for a new schema.
-	names := unsafe.Slice(storage.Registry.Get().Names.Get(), storage.Registry.Get().Count)
-	names[0].Name, names[1].Name = names[1].Name, names[0].Name
+	first, second := storage.Registry.Get().Counter(0), storage.Registry.Get().Counter(1)
+	first.Name, second.Name = second.Name, first.Name
 	freshGeneration.Gen++
 	reused, err := fixture.Instance.Pin()
 	require.NoError(t, err)

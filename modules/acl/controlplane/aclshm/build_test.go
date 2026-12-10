@@ -124,10 +124,10 @@ func newConfig(t *testing.T, owner *agent.Agent, rules []aclshm.ACLRule, fw4MapN
 // counterNames returns the names and sizes of a registry's counters, in
 // index order.
 func counterNames(registry *layout.CounterRegistry) []string {
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
-	out := make([]string, len(names))
-	for idx := range names {
-		out[idx] = fmt.Sprintf("%s/%d", shm.String(names[idx].Name[:]), names[idx].Size)
+	out := make([]string, registry.Count)
+	for idx := range registry.Count {
+		counter := registry.Counter(idx)
+		out[idx] = fmt.Sprintf("%s/%d", shm.String(counter.Name[:]), counter.Size)
 	}
 	return out
 }
@@ -437,7 +437,7 @@ func Test_ACLModuleConfig_CounterAllocationFailureAllowsRetry(t *testing.T) {
 	// The agent fits the recovery compiles, while the full ruleset must
 	// still exhaust counter storage.
 	owner := nativetest.NewModuleAgent("acl", 8<<20)
-	rules := make([]aclshm.ACLRule, 16384)
+	rules := make([]aclshm.ACLRule, 65536)
 	for idx := range rules {
 		rules[idx] = aclshm.ACLRule{
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},

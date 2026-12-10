@@ -45,9 +45,9 @@ func publishedPipeline(t *testing.T, memory *publishedFixture, name string) *lay
 // by name.
 func registeredCounters(counters *layout.CounterRegistry) map[string]uint64 {
 	registered := map[string]uint64{}
-	names := registry.Slice(counters.Names.Get(), counters.Count)
-	for idx := range names {
-		registered[shm.String(names[idx].Name[:])] = names[idx].Size
+	for idx := range counters.Count {
+		counter := counters.Counter(idx)
+		registered[shm.String(counter.Name[:])] = counter.Size
 	}
 	return registered
 }

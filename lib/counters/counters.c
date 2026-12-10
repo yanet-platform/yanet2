@@ -19,9 +19,9 @@ counter_registry_init(
 		registry->free_capacities[idx] = 0;
 	}
 
-	registry->capacity = 0;
-
-	SET_OFFSET_OF(&registry->names, NULL);
+	registry->name_chunk_count = 0;
+	registry->name_chunk_capacity = 0;
+	SET_OFFSET_OF(&registry->name_chunks, NULL);
 
 	if (str_index_init(&registry->str_index, memory_context)) {
 		return -1;
@@ -34,14 +34,19 @@ void
 counter_registry_fini(struct counter_registry *registry) {
 	struct memory_context *memory_context =
 		ADDR_OF(&registry->memory_context);
-	struct counter *names = ADDR_OF(&registry->names);
-	if (names != NULL) {
+	struct counter **chunks = ADDR_OF(&registry->name_chunks);
+	for (uint64_t idx = 0; idx < registry->name_chunk_count; ++idx) {
 		memory_bfree(
 			memory_context,
-			names,
-			sizeof(struct counter) * registry->capacity
+			ADDR_OF(chunks + idx),
+			sizeof(struct counter) * COUNTER_NAME_CHUNK_LEN
 		);
 	}
+	memory_bfree(
+		memory_context,
+		chunks,
+		sizeof(*chunks) * registry->name_chunk_capacity
+	);
 
 	for (uint64_t pool_idx = 0; pool_idx < COUNTER_POOL_SIZE; ++pool_idx) {
 		uint64_t *free_slots = ADDR_OF(&registry->free_slots[pool_idx]);
@@ -63,11 +68,8 @@ counter_registry_fini(struct counter_registry *registry) {
 
 static inline const char *
 counter_registry_read_index(uint32_t index, const void *data) {
-	const struct counter_registry *registry =
-		(struct counter_registry *)data;
-
-	struct counter *names = ADDR_OF(&registry->names);
-	return names[index].name;
+	const struct counter_registry *registry = data;
+	return counter_registry_get(registry, index)->name;
 }
 
 uint64_t
@@ -90,59 +92,52 @@ counter_registry_lookup_index(
 }
 
 static int
-counter_registry_expand(
-	struct counter_registry *registry,
-	uint64_t new_capacity,
-	yanet_error **err
+counter_registry_add_name_chunk(
+	struct counter_registry *registry, yanet_error **err
 ) {
-	uint64_t old_capacity = registry->capacity;
-	if (new_capacity < registry->capacity) {
-		yanet_error_add(
-			err,
-			"requested capacity (%lu) is smaller than current "
-			"capacity (%lu)",
-			new_capacity,
-			registry->capacity
-		);
-		return -1;
-	}
-	if (new_capacity == registry->capacity) {
-		return 0;
-	}
-
 	struct memory_context *memory_context =
 		ADDR_OF(&registry->memory_context);
+	size_t chunk_size = sizeof(struct counter) * COUNTER_NAME_CHUNK_LEN;
+	struct counter *chunk = memory_balloc(memory_context, chunk_size);
+	if (chunk == NULL) {
+		goto no_memory;
+	}
 
-	struct counter *new_names = (struct counter *)memory_balloc(
-		memory_context, sizeof(struct counter) * new_capacity
-	);
-	if (new_names == NULL) {
-		yanet_error_add_kind(
-			err,
-			YANET_ERROR_RESOURCE_EXHAUSTED,
-			"failed to allocate counter names"
+	struct counter **chunks = ADDR_OF(&registry->name_chunks);
+	uint64_t count = registry->name_chunk_count;
+	uint64_t capacity = registry->name_chunk_capacity;
+	if (count == capacity) {
+		uint64_t new_capacity = capacity ? capacity * 2 : 1;
+		struct counter **grown = memory_balloc(
+			memory_context, sizeof(*grown) * new_capacity
 		);
-		return -1;
+		if (grown == NULL) {
+			memory_bfree(memory_context, chunk, chunk_size);
+			goto no_memory;
+		}
+
+		for (uint64_t idx = 0; idx < count; ++idx) {
+			EQUATE_OFFSET(grown + idx, chunks + idx);
+		}
+		SET_OFFSET_OF(&registry->name_chunks, grown);
+		registry->name_chunk_capacity = new_capacity;
+		memory_bfree(
+			memory_context, chunks, sizeof(*chunks) * capacity
+		);
+		chunks = grown;
 	}
 
-	struct counter *names = ADDR_OF(&registry->names);
-
-	/*
-	 * FIXME: copying is not efficient here so names and links should be
-	 * turned into chunked arrays.
-	 */
-	if (old_capacity > 0) {
-		memcpy(new_names, names, sizeof(struct counter) * old_capacity);
-	}
-
-	SET_OFFSET_OF(&registry->names, new_names);
-	registry->capacity = new_capacity;
-
-	memory_bfree(
-		memory_context, names, sizeof(struct counter) * old_capacity
-	);
-
+	SET_OFFSET_OF(chunks + count, chunk);
+	++registry->name_chunk_count;
 	return 0;
+
+no_memory:
+	yanet_error_add_kind(
+		err,
+		YANET_ERROR_RESOURCE_EXHAUSTED,
+		"failed to allocate counter names"
+	);
+	return -1;
 }
 
 static uint64_t
@@ -157,17 +152,10 @@ counter_registry_insert(
 		return -1;
 	}
 
-	if (registry->count >= registry->capacity) {
-		uint64_t new_capacity = registry->capacity * 2;
-		if (new_capacity == 0) {
-			new_capacity = 8;
-		}
-		if (counter_registry_expand(registry, new_capacity, err)) {
-			yanet_error_add(
-				err, "failed to expand counter registry"
-			);
-			return -1;
-		}
+	uint64_t chunk_index = registry->count / COUNTER_NAME_CHUNK_LEN;
+	if (chunk_index == registry->name_chunk_count &&
+	    counter_registry_add_name_chunk(registry, err)) {
+		return -1;
 	}
 
 	if (str_index_insert(
@@ -186,9 +174,8 @@ counter_registry_insert(
 		return -1;
 	}
 
-	struct counter *names = ADDR_OF(&registry->names);
-
-	struct counter *new_name = names + registry->count;
+	struct counter *new_name =
+		counter_registry_get(registry, registry->count);
 
 	strtcpy(new_name->name, name, COUNTER_NAME_LEN);
 	new_name->size = size;
@@ -229,7 +216,7 @@ counter_registry_register(
 	uint64_t idx = counter_registry_lookup_index(registry, name);
 
 	if (idx != (uint64_t)-1) {
-		struct counter *name = ADDR_OF(&registry->names) + idx;
+		struct counter *name = counter_registry_get(registry, idx);
 		// A configuration that registers a carried name again counts
 		// into it, so its age restarts while its slot and values stay.
 		name->age = 0;
@@ -341,14 +328,14 @@ counter_registry_link(
 
 		for (uint64_t src_idx = 0; src_idx < src->count; ++src_idx) {
 			struct counter *src_name =
-				ADDR_OF(&src->names) + src_idx;
+				counter_registry_get(src, src_idx);
 
 			uint64_t dst_idx = counter_registry_lookup_index(
 				dst, src_name->name
 			);
 			if (dst_idx != (uint64_t)-1) {
 				struct counter *dst_name =
-					ADDR_OF(&dst->names) + dst_idx;
+					counter_registry_get(dst, dst_idx);
 				if (dst_name->size != src_name->size) {
 					yanet_error_add(
 						err,
@@ -389,12 +376,12 @@ counter_registry_link(
 			}
 
 			struct counter *dst_name =
-				ADDR_OF(&dst->names) + dst_idx;
+				counter_registry_get(dst, dst_idx);
 			dst_name->offset = src_name->offset;
 		}
 	}
 	for (uint64_t dst_idx = 0; dst_idx < dst->count; ++dst_idx) {
-		struct counter *dst_name = ADDR_OF(&dst->names) + dst_idx;
+		struct counter *dst_name = counter_registry_get(dst, dst_idx);
 
 		if (dst_name->offset != (uint64_t)-1) {
 			continue;
@@ -574,7 +561,8 @@ counter_storage_spawn(
 	}
 
 	for (uint64_t idx = 0; idx < counter_registry->count; ++idx) {
-		struct counter *name = ADDR_OF(&counter_registry->names) + idx;
+		struct counter *name =
+			counter_registry_get(counter_registry, idx);
 
 		uint64_t pool_idx = uint64_log_up(name->size);
 

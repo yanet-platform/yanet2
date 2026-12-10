@@ -49,12 +49,12 @@ func newCountersHarness(t *testing.T, workers int) *nativetest.Dataplane {
 func setWorkerCounter(t *testing.T, instance *zone.Instance, worker int, name string, values ...uint64) {
 	t.Helper()
 	registry := &instance.Dp.WorkerCounters
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
 	storages := unsafe.Slice(instance.Dp.WorkerCounterStorages.Get(), instance.Dp.WorkerCount)
 	handles := unsafe.Slice(storages[worker].Get().CounterValueHandles.Get(), registry.Count)
-	for idx := range names {
-		if shm.Equal(names[idx].Name[:], name) {
-			require.Equal(t, names[idx].Size, uint64(len(values)))
+	for idx := range registry.Count {
+		counter := registry.Counter(idx)
+		if shm.Equal(counter.Name[:], name) {
+			require.Equal(t, counter.Size, uint64(len(values)))
 			copy(unsafe.Slice((*uint64)(unsafe.Pointer(handles[idx].Get())), len(values)), values)
 			return
 		}
@@ -418,7 +418,8 @@ func Test_Counters_PortsAndMetrics(t *testing.T) {
 		Dataplane layout.DpConfig
 		Port      layout.DpPortCounters
 		Storage   layout.CounterStorage
-		Name      layout.Counter
+		Names     [layout.CounterNameChunkLen]layout.Counter
+		Chunk     shm.Ptr[layout.Counter]
 		Handle    shm.Ptr[byte]
 		Value     uint64
 	})
@@ -427,12 +428,15 @@ func Test_Counters_PortsAndMetrics(t *testing.T) {
 	fixture.Port.PortId = 9
 	copy(fixture.Port.PortName[:], "port-nine")
 	fixture.Port.Registry.Count = 1
-	fixture.Port.Registry.Names.Set(&fixture.Name)
+	fixture.Chunk.Set(&fixture.Names[0])
+	fixture.Port.Registry.NameChunkCount = 1
+	fixture.Port.Registry.NameChunkCapacity = 1
+	fixture.Port.Registry.NameChunks.Set(&fixture.Chunk)
 	fixture.Port.Storage.Set(&fixture.Storage)
 	fixture.Storage.Registry.Set(&fixture.Port.Registry)
 	fixture.Storage.CounterValueHandles.Set(&fixture.Handle)
-	copy(fixture.Name.Name[:], "rx_bytes")
-	fixture.Name.Size = 1
+	copy(fixture.Names[0].Name[:], "rx_bytes")
+	fixture.Names[0].Size = 1
 	fixture.Handle.Set((*byte)(unsafe.Pointer(&fixture.Value)))
 	fixture.Value = 17
 	core, logs := observer.New(zapcore.WarnLevel)

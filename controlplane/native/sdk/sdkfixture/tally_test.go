@@ -74,7 +74,10 @@ func Test_BuildModule_AlignedBody(t *testing.T) {
 	body := uintptr(unsafe.Pointer(module.Body()))
 	require.Zero(t, base%sdkfixture.TallyModuleAlign)
 	require.Zero(t, body%sdkfixture.TallyConfigAlign)
-	require.Greater(t, body-base, unsafe.Sizeof(layout.CpModule{}))
+	// Padding separates the body from the header only while the header's
+	// size is not a multiple of the body's alignment; without it the offset
+	// check below still pins the placement Rust uses.
+	require.GreaterOrEqual(t, body-base, unsafe.Sizeof(layout.CpModule{}))
 	require.Equal(t, uintptr(sdkfixture.TallyBodyOffset), body-base)
 }
 

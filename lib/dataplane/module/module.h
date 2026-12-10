@@ -66,7 +66,8 @@
 // keeps no family rule maps.
 // 60: Rust SDK worker chunks store the total element count and the
 // nominal chunk length instead of the chunk count and equal length.
-#define YANET_MODULE_ABI_VERSION 60
+// 61: counter registries store names in chunks.
+#define YANET_MODULE_ABI_VERSION 61
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

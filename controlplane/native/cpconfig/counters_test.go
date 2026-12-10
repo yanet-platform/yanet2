@@ -14,7 +14,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -38,8 +37,8 @@ func Test_RegisterCounter_RefusesNameItsFieldCannotHold(t *testing.T) {
 	}
 }
 
-// Test_RegisterCounter_GrowsWithinOneBlock verifies that doubling the
-// names leaves enough room to grow the index from the released block.
+// Test_RegisterCounter_GrowsWithinOneBlock verifies that a counter
+// added within the last name chunk grows the index from one free block.
 func Test_RegisterCounter_GrowsWithinOneBlock(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -111,11 +110,10 @@ func Test_RegisterCounterRange_ContiguousIDs(t *testing.T) {
 			second, err := cpconfig.RegisterCounterRange(counters, "other/", 2, 1)
 			require.NoError(t, err)
 			require.Equal(t, next, second)
-			names := registry.Slice(counters.Names.Get(), counters.Count)
 			for idx := range 2 {
 				id := next + uint64(idx)
 				require.Equal(t, id, cpconfig.LookupCounter(counters, "other/"+strconv.Itoa(idx)))
-				require.Equal(t, uint64(1), names[id].Size)
+				require.Equal(t, uint64(1), counters.Counter(id).Size)
 			}
 			for idx := range 12 {
 				id, err := cpconfig.RegisterCounter(counters, "extra/"+strconv.Itoa(idx), 1)
@@ -201,13 +199,18 @@ func Test_RegisterCounterRange_Refused(t *testing.T) {
 // Test_RegisterCounterRange_Exhausted verifies that failure at either
 // allocation returns all borrowed memory and permits retry in place.
 func Test_RegisterCounterRange_Exhausted(t *testing.T) {
-	const count = 15
+	// The range spills into a second name chunk, so it needs a chunk, a
+	// directory of two chunks and a larger index.
+	const count = int(layout.CounterNameChunkLen) + 2
+	const chunk = uintptr(layout.CounterNameChunkLen) * unsafe.Sizeof(layout.Counter{})
+	const directory = 2 * unsafe.Sizeof(shm.Ptr[layout.Counter]{})
 	cases := []struct {
 		name string
 		kept []uintptr
 	}{
 		{"no free block", nil},
-		{"room for names only", []uintptr{(count + 1) * unsafe.Sizeof(layout.Counter{})}},
+		{"room for a name chunk only", []uintptr{chunk}},
+		{"room for names only", []uintptr{chunk, directory}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,8 +246,8 @@ func Test_RegisterCounterRange_Replacement(t *testing.T) {
 	base, err := cpconfig.RegisterCounterRange(&first.CounterRegistry, "real/", 3, 2)
 	require.NoError(t, err)
 	require.NoError(t, updateModules(t, memory, first))
-	names := registry.Slice(first.CounterRegistry.Names.Get(), first.CounterRegistry.Count)
-	offsets := []uint64{names[base].Offset, names[base+1].Offset, names[base+2].Offset}
+	names := &first.CounterRegistry
+	offsets := []uint64{names.Counter(base).Offset, names.Counter(base + 1).Offset, names.Counter(base + 2).Offset}
 	require.NotEqual(t, offsets[0], offsets[1])
 	require.NotEqual(t, offsets[0], offsets[2])
 	require.NotEqual(t, offsets[1], offsets[2])
@@ -395,4 +398,37 @@ func Test_LookupCounter_RejectsAliasedNames(t *testing.T) {
 			require.Equal(t, uint64(layout.CounterInvalid), cpconfig.LookupCounter(&module.CounterRegistry, tc.value))
 		})
 	}
+}
+
+// Test_RegisterCounter_DirectoryExhaustedReturnsChunk verifies that a
+// name chunk is given back when the chunk directory cannot grow, leaving
+// the registry as it was and able to grow once memory returns.
+func Test_RegisterCounter_DirectoryExhaustedReturnsChunk(t *testing.T) {
+	memory := newModuleMemory()
+	counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+	require.NoError(t, err)
+	// Fills the first chunk, so the next name needs a second chunk and a
+	// directory grown past its single slot.
+	for idx := range layout.CounterNameChunkLen {
+		_, err = cpconfig.RegisterCounter(counters, fmt.Sprintf("c%d", idx), 1)
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, 1, counters.NameChunkCapacity, "the directory is full")
+	restore := nativetest.LeaveOnly(t, &memory.Allocator, uintptr(layout.CounterNameChunkLen)*unsafe.Sizeof(layout.Counter{}))
+	free := shmalloc.FreeSize(&memory.Allocator)
+	next := fmt.Sprintf("c%d", layout.CounterNameChunkLen)
+
+	_, err = cpconfig.RegisterCounter(counters, next, 1)
+
+	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator), "the chunk is given back")
+	require.EqualValues(t, 1, counters.NameChunkCount)
+	require.EqualValues(t, 1, counters.NameChunkCapacity)
+	require.EqualValues(t, layout.CounterNameChunkLen, counters.Count)
+
+	restore()
+	index, err := cpconfig.RegisterCounter(counters, next, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, layout.CounterNameChunkLen, index)
+	require.Equal(t, "c0", shm.String(counters.Counter(0).Name[:]), "the first chunk moves with the directory")
 }
