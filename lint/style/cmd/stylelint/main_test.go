@@ -619,29 +619,15 @@ func Configure() {
 	}
 }
 
-// TestLintGoFileSkipsCgoFile verifies that a file importing "C" is skipped
-// by the private check, since C struct fields are syntactically
-// indistinguishable from Go private fields without type information, while
-// the receiver check — unrelated to the cgo exemption — still applies.
-func TestLintGoFileSkipsCgoFile(t *testing.T) {
-	source := `package foo
-
-// #include <stdlib.h>
-import "C"
-
-type Foo struct{}
-
-func (f *Foo) Run() {
-	_ = C.some_struct.private_field
-}
-`
-	path := writeGoFile(t, "cgo.go", source)
+// Test_LintGoFile_ChecksPrivateSelectorsWithCImport verifies that import
+// declarations do not exempt function and package-level selectors.
+func Test_LintGoFile_ChecksPrivateSelectorsWithCImport(t *testing.T) {
+	source := "package foo\nimport \"C\"\nvar x = a.b\nfunc Run() { _ = a.b }\n"
+	path := writeGoFile(t, "source.go", source)
 
 	violations, err := lintGoFile(path, []byte(source))
 	require.NoError(t, err)
-
-	require.Empty(t, namesForCheck(t, violations, "private", path))
-	require.Equal(t, []string{"Foo.Run"}, namesForCheck(t, violations, "receiver", path))
+	require.Equal(t, []string{"x:a.b", "Run:a.b"}, namesForCheck(t, violations, "private", path))
 }
 
 // TestLintGoFileSkipsGeneratedFile verifies that a file carrying the

@@ -7,9 +7,9 @@
 /*
  * Shared-memory configuration of one vxlan device instance.
  *
- * vni and dst_port are in host byte order, the IP addresses in network
- * order, and the MAC addresses are raw wire bytes. pad keeps the field
- * layout deterministic for CGO marshalling.
+ * The VNI and destination port use host byte order, IP addresses use
+ * network byte order, and MAC addresses are raw wire bytes. Padding keeps
+ * the shared-memory layout deterministic.
  */
 struct cp_device_vxlan {
 	struct cp_device cp_device;
