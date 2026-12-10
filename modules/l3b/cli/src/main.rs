@@ -43,12 +43,15 @@ pub mod l3bpb_v2 {
     tonic::include_proto!("modules.l3b.controlplane.l3bpb.v2");
 }
 
-/// Deserializes a required string. An unquoted null and an empty value are
-/// rejected here, because the YAML decoder would otherwise hand over the text
-/// `null` or `""` as if the author had quoted it; a missing field and a quoted
-/// empty string are left to validation.
+/// Deserializes a required string.
+///
+/// An unquoted null and an empty value are rejected here, because the YAML
+/// decoder would otherwise hand over the text `null` or `""` as if the author
+/// had quoted it; a missing field and a quoted empty string are left to
+/// validation. A number and a boolean are rejected for the same reason: the
+/// YAML type is resolved before the text is read.
 fn deserialize_required_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Option::<String>::deserialize(deserializer)?
+    document::scalar::<D, Option<String>>(deserializer)?
         .ok_or_else(|| serde::de::Error::custom("a required string must not be null; quote it for that name"))
 }
 

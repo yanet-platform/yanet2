@@ -800,6 +800,32 @@ fn test_references_reject_a_null_identity() {
 }
 
 #[test]
+fn test_references_reject_a_number_and_a_boolean() {
+    // The contract asks for a string in a name and an incarnation. The request
+    // carries only text, so a number or a boolean is refused while the document
+    // still has the type.
+    for (field, parent) in [
+        ("parent.name", "parent:\n  name: 123\n  incarnation: AA=="),
+        ("parent.name", "parent:\n  name: true\n  incarnation: AA=="),
+        ("parent.incarnation", "parent:\n  name: p\n  incarnation: 123"),
+    ] {
+        let text = format!("key:\n  vip: 10.0.0.1\n{parent}\nsession_timeouts: {{}}\n");
+        let error = document::parse::<VirtualServiceDocument>(&text, true).unwrap_err();
+        assert!(error.contains(&format!("{field}: invalid type")), "{parent}: {error}");
+    }
+
+    let targets = "targets:\n  - real:\n      destination: 10.0.0.1\n      incarnation: true\n    enabled: true\n";
+    let error = document::parse::<StateTargetsDocument>(targets, true).unwrap_err();
+    assert!(error.contains("real.incarnation: invalid type"), "{error}");
+
+    // A quoted number is a name, as a quoted null is.
+    let text = "key:\n  vip: 10.0.0.1\nparent:\n  name: \"123\"\n  incarnation: AA==\nsession_timeouts: {}\n";
+    let (parsed, warnings) = document::parse::<VirtualServiceDocument>(text, true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!("123", parsed.parent.name);
+}
+
+#[test]
 fn test_sessions_keep_absent_ports_apart_from_zero() {
     let record = |client_port: Option<u32>, vip_port: Option<u32>| pb::SessionRecord {
         key: Some(pb::SessionKey {
