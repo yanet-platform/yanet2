@@ -308,10 +308,9 @@ run_decap_transport_reset_test(device_handler handler) {
 	return TEST_SUCCESS;
 }
 
-// A matching frame that reaches the handler after a vlan device stripped
-// its outer tag carries the removed VLAN id in the metadata while the
-// bytes are untagged, and parse_packet leaves the id for an untagged inner
-// frame: only the explicit reset restores the fresh-packet state.
+// A decapsulated frame must not keep the VLAN id of the packet it arrived
+// in: the parser leaves the id in place for an untagged inner frame, so
+// only the explicit reset restores the fresh-packet state.
 static int
 run_decap_vlan_reset_test(device_handler handler) {
 	uint8_t inner[128];
@@ -329,9 +328,8 @@ run_decap_vlan_reset_test(device_handler handler) {
 	TEST_ASSERT_EQUAL(
 		parse_packet(&packet), 0, "the outer frame must parse"
 	);
-	// A vlan device configured for the tag strips it from the bytes
-	// without touching the parsed metadata, which is how a packet
-	// arrives at the vxlan handler with a vlan id over untagged IPv4.
+	// A VLAN id the frame does not carry, as a stage upstream of this
+	// handler may leave in the metadata.
 	packet.vlan = 100;
 
 	struct packet_front pf;
@@ -353,8 +351,8 @@ run_decap_vlan_reset_test(device_handler handler) {
 	TEST_ASSERT_EQUAL(
 		(long)decapped->vlan,
 		0L,
-		"an untagged inner frame must not keep the stripped outer "
-		"vlan id (expected 0, got %u)",
+		"an untagged inner frame must not keep the VLAN id the packet "
+		"carried in (expected 0, got %u)",
 		decapped->vlan
 	);
 
