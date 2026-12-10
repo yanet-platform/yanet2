@@ -161,9 +161,15 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
-/// Checks the representation of an enum: `C`, optionally with the integer
-/// of its tag, which it returns.
-fn check_enum_repr(input: &DeriveInput) -> syn::Result<Option<Ident>> {
+/// Checks the representation of an enum and returns the integer of its
+/// tag, if it names one.
+///
+/// An enum with fields needs `C`, optionally with that integer: only it
+/// fixes where the tag and the fields lie. A fieldless enum may instead
+/// take the integer alone, as `#[repr(u8)]`, which gives it the size and
+/// alignment of that integer. The compiler refuses `C` beside an integer
+/// on a fieldless enum.
+fn check_enum_repr(input: &DeriveInput, data: &DataEnum) -> syn::Result<Option<Ident>> {
     const INTS: [&str; 8] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
     let mut repr_c = false;
     let mut int = None;
@@ -180,25 +186,33 @@ fn check_enum_repr(input: &DeriveInput) -> syn::Result<Option<Ident>> {
                 int = Some(ident.clone());
                 Ok(())
             } else {
-                Err(meta.error("ShmLayout supports only repr(C) for an enum, optionally with its tag's integer"))
+                Err(meta.error(
+                    "ShmLayout supports only repr(C) for an enum, optionally with its tag's integer, or that integer alone for a fieldless enum",
+                ))
             }
         })?;
     }
-    if repr_c {
+    let fieldless = data
+        .variants
+        .iter()
+        .all(|variant| matches!(variant.fields, Fields::Unit));
+    if repr_c || (fieldless && int.is_some()) {
         Ok(int)
     } else {
         Err(syn::Error::new(
             input.ident.span(),
-            "ShmLayout requires #[repr(C)] for an enum: only it fixes where the tag and the fields lie",
+            "ShmLayout requires #[repr(C)] for an enum: only it fixes where the tag and the fields lie, and a fieldless enum may take its tag's integer alone, as #[repr(u8)]",
         ))
     }
 }
 
-/// Derives `ShmLayout` for a `#[repr(C)]` enum.
+/// Derives `ShmLayout` for a `#[repr(C)]` enum, or for a fieldless enum
+/// with a primitive representation.
 ///
 /// The Rust reference fixes where a `#[repr(C)]` enum keeps its tag and its
-/// fields, so the expansion only checks what makes every value C may hold a
-/// valid one: shared-memory fields, no drop, an alignment within the bound,
+/// fields, and that a fieldless enum with a primitive representation is
+/// that integer, so the expansion only checks what makes every value C may hold
+/// a valid one: shared-memory fields, no drop, an alignment within the bound,
 /// and a variant whose tag is zero, so that zeroed memory holds a value.
 fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream> {
     let name = &input.ident;
@@ -211,7 +225,7 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
     if data.variants.is_empty() {
         return Err(syn::Error::new(name.span(), "ShmLayout requires at least one variant"));
     }
-    let int = check_enum_repr(input)?;
+    let int = check_enum_repr(input, data)?;
     let sdk = format_ident!("__yanet_sdk_for_{}", name);
     let core = format_ident!("__yanet_core_for_{}", name);
     let p = quote!(#sdk::__private);
@@ -303,7 +317,9 @@ fn expand_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
         };
 
         // SAFETY: a repr(C) enum whose fields implement ShmLayout under
-        // these bounds, with no Drop implementation (checked above). Its
+        // these bounds, or a fieldless enum with a primitive representation,
+        // which is its tag alone, with no Drop implementation (checked
+        // above). Its
         // fields accept every bit pattern their layouts accept and align to
         // at most 64, so the enum does too. Its tag is valid for every value
         // its producers write, which are the variants' tags, and for zero
