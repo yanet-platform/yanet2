@@ -619,9 +619,9 @@ func Configure() {
 	}
 }
 
-// TestLintGoFileChecksPrivateSelectors verifies that import declarations
-// do not exempt function and package-level selectors from encapsulation.
-func TestLintGoFileChecksPrivateSelectors(t *testing.T) {
+// Test_LintGoFile_ChecksPrivateSelectorsWithCImport verifies that import
+// declarations do not exempt function and package-level selectors.
+func Test_LintGoFile_ChecksPrivateSelectorsWithCImport(t *testing.T) {
 	source := "package foo\nimport \"C\"\nvar x = a.b\nfunc Run() { _ = a.b }\n"
 	path := writeGoFile(t, "source.go", source)
 
