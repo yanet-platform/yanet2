@@ -27,6 +27,24 @@ use syn::{DeriveInput, parse_macro_input};
 /// type not valid for every bit pattern: its producers write only the
 /// variants' tags, as the methods of its Go view do.
 ///
+/// A fieldless enum may instead name its tag's integer alone, as
+/// `#[repr(u8)]`, which makes the enum that integer: the compiler refuses `C`
+/// beside an integer on a fieldless enum, and `#[repr(C)]` alone gives it the
+/// size of a C `int`.
+///
+/// ```
+/// use yanet_sdk::ShmLayout;
+///
+/// #[derive(ShmLayout)]
+/// #[repr(u8)]
+/// enum Fin {
+///     NotReceived,
+///     Received,
+/// }
+///
+/// assert_eq!(size_of::<Fin>(), 1);
+/// ```
+///
 /// Enums may take type parameters, but no const parameters or lifetimes.
 ///
 /// ```
@@ -633,6 +651,60 @@ mod doctests {
     /// }
     /// ```
     struct EnumWithoutReprCRefused;
+
+    /// A fieldless enum without a representation is refused: only `C` or
+    /// its tag's integer fixes its size.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// enum State {
+    ///     Off,
+    ///     On,
+    /// }
+    /// ```
+    struct FieldlessEnumWithoutReprRefused;
+
+    /// A fieldless enum with its tag's integer alone is accepted, and is that
+    /// integer.
+    ///
+    /// ```
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(u8)]
+    /// enum State {
+    ///     Off,
+    ///     On,
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(i16)]
+    /// enum Level {
+    ///     Low = -1,
+    ///     Zero = 0,
+    /// }
+    ///
+    /// assert_eq!((size_of::<State>(), align_of::<State>()), (1, 1));
+    /// assert_eq!((size_of::<Level>(), align_of::<Level>()), (2, 2));
+    /// ```
+    struct FieldlessPrimitiveEnumAccepted;
+
+    /// A fieldless enum with its tag's integer alone still needs a variant
+    /// whose tag is 0.
+    ///
+    /// ```compile_fail,E0080
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(u8)]
+    /// enum State {
+    ///     Off = 1,
+    ///     On = 2,
+    /// }
+    /// ```
+    struct FieldlessPrimitiveEnumWithoutZeroTagRefused;
 
     /// A `#[repr(C)]` enum, with its tag's integer or without, is accepted.
     ///

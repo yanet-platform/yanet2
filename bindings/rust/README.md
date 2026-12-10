@@ -193,7 +193,7 @@ in a build directory configured on arm64.
 
 `PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
 
-`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. Every type argument and variant field must implement `ShmLayout`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
+`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. A fieldless enum may also take the integer alone, as `repr(u8)`, which makes it one byte, while `repr(C)` alone gives it the size of a C `int`. Every type argument and variant field must implement `ShmLayout`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
 
 ## Worker counter cells
 
