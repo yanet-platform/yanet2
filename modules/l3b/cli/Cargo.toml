@@ -16,6 +16,7 @@ log.workspace = true
 clap.workspace = true
 prost.workspace = true
 tonic.workspace = true
+base64 = "0.23"
 serde = { workspace = true, features = ["derive"] }
 serde_ignored = "0.1"
 serde_yaml.workspace = true
@@ -26,6 +27,7 @@ tabled = { workspace = true, features = ["derive"] }
 ync-build.workspace = true
 
 [dev-dependencies]
+http-body = "1"
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "time"] }
