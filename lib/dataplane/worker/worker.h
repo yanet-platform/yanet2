@@ -16,5 +16,18 @@ worker_clone_packet(
 	uint16_t packet_recirc_limit
 );
 
+// Deep-copy up to the requested frame prefix with the same credit split.
+//
+// A length past the end of the packet gives the whole packet: the copy
+// never fails on a length, it only runs out of packet. A caller that
+// needs an exact prefix bounds the length itself.
+struct packet *
+worker_clone_packet_prefix(
+	struct dp_worker *dp_worker,
+	struct packet *packet,
+	uint16_t packet_recirc_limit,
+	uint32_t length
+);
+
 void
 worker_packet_free(struct packet *packet);
