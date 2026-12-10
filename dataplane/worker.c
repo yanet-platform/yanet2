@@ -61,6 +61,7 @@
 
 #include "lib/logging/log.h"
 
+#include <rte_cycles.h>
 #include <rte_errno.h>
 #include <rte_ethdev.h>
 #include <rte_lcore.h>
@@ -421,8 +422,9 @@ worker_write(
 
 static void
 worker_loop_round(struct dataplane_worker *worker) {
-	uint64_t current_time_ns =
-		tsc_clock_get_time_ns(&worker->dp_worker->clock);
+	uint64_t current_time_ns = tsc_clock_ticks_to_time_ns(
+		&worker->dp_worker->clock, rte_rdtsc()
+	);
 	worker_rx_pool_sampler_sample(
 		&worker->rx_pool_sampler, current_time_ns
 	);
