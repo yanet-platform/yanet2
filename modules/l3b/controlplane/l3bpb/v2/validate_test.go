@@ -499,7 +499,7 @@ func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
 }
 
 // Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
-// and accept both endpoints of the 1..79 byte range.
+// and accept both endpoints of the 1..255 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
 	cases := []struct {
 		name string
@@ -522,9 +522,9 @@ func Test_Validate_NameDomain(t *testing.T) {
 			want: "must match",
 		},
 		{
-			name: "80 bytes exceeds current name storage",
-			vs:   string(makeName(80)),
-			want: "must be at most 79 bytes",
+			name: "256 bytes exceeds the public name limit",
+			vs:   string(makeName(256)),
+			want: "must be at most 255 bytes",
 		},
 	}
 
@@ -536,15 +536,15 @@ func Test_Validate_NameDomain(t *testing.T) {
 		})
 	}
 
-	for _, length := range []int{1, 79} {
+	for _, length := range []int{1, 79, 80, 255} {
 		accepted := validVirtualService()
 		accepted.Name = string(makeName(length))
 		require.NoError(t, accepted.Validate(), "name length %d", length)
 	}
 }
 
-// Test_Validate_RPCNameStorageLimit verifies that each RPC rejects names that
-// the current registry cannot store without truncation.
+// Test_Validate_RPCNameStorageLimit verifies that each RPC enforces the
+// public name limit independently of the native registry key.
 func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	identity := []byte("id")
 	real := &l3bpb.RealRef{
@@ -553,11 +553,11 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	type validator interface{ Validate() error }
 	check := func(label, fieldError string, request validator, name *string) {
 		t.Run(label, func(t *testing.T) {
-			for _, length := range []int{1, 79, 80} {
+			for _, length := range []int{1, 79, 80, 255, 256} {
 				t.Run(strconv.Itoa(length), func(t *testing.T) {
 					*name = string(makeName(length))
-					if length == 80 {
-						require.EqualError(t, request.Validate(), fieldError+"name must be at most 79 bytes")
+					if length == 256 {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most 255 bytes")
 						return
 					}
 					require.NoError(t, request.Validate())

@@ -11,8 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxNameLength matches the current native registry's name storage.
-const maxNameLength = 79
+// maxNameLength bounds the public name in a v2 catalogue row.
+const maxNameLength = 255
 
 // maxIdentityLength bounds tokens, incarnations and other
 // opaque identities at the published 256-byte width.
@@ -54,7 +54,7 @@ func ValidateObjectName(name string) error {
 	return validateName("name", name)
 }
 
-// validateName checks the name grammar and the current storage limit.
+// validateName checks the v2 public name grammar.
 func validateName(field, name string) error {
 	if name == "" {
 		return errors.New(field + " is required")
