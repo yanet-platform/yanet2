@@ -20,3 +20,11 @@ l3b_layout_header_test = executable(
   include_directories: yanet_rootdir,
 )
 test('l3b_layout_header', l3b_layout_header_test, suite: 'l3b')
+
+l3b_layout_test = executable(
+  'l3b_layout_test',
+  'l3b_layout_test.c',
+  c_args: yanet_test_c_args,
+  include_directories: yanet_rootdir,
+)
+test('l3b_layout', l3b_layout_test, suite: 'l3b')
