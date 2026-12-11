@@ -205,3 +205,244 @@ l3b_accepted_snapshot_valid(
 		       false
 	       );
 }
+
+/* The caller pins the snapshot until the sealed prefix and body are read. */
+static inline const struct l3b_arena_record *
+l3b_accepted_snapshot_prefix(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	uint64_t location,
+	size_t *role_block
+) {
+	if (view == NULL || profile == NULL || blocks == NULL ||
+	    location == 0 || profile->blocks <= L3B_ACCEPTED_SNAPSHOT_BLOCK_B) {
+		return NULL;
+	}
+	size_t block = L3B_ACCEPTED_SNAPSHOT_BLOCK_A;
+	if (location < blocks[block].offset ||
+	    location - blocks[block].offset >= blocks[block].bytes) {
+		block = L3B_ACCEPTED_SNAPSHOT_BLOCK_B;
+	}
+	if (location < blocks[block].offset ||
+	    blocks[block].bytes < sizeof(struct l3b_arena_record) ||
+	    location - blocks[block].offset >
+		    blocks[block].bytes - sizeof(struct l3b_arena_record)) {
+		return NULL;
+	}
+	const struct l3b_arena_record *prefix = l3b_layout_resolve(
+		view->layout,
+		L3B_LAYOUT_POOLS,
+		location,
+		sizeof(*prefix),
+		_Alignof(struct l3b_accepted_snapshot_v1)
+	);
+	if (prefix == NULL ||
+	    __atomic_load_n(&prefix->state, __ATOMIC_ACQUIRE) !=
+		    L3B_ACCEPTED_SNAPSHOT_SEALED ||
+	    prefix->format != L3B_ACCEPTED_SNAPSHOT_FORMAT_V1) {
+		return NULL;
+	}
+	if (role_block != NULL) {
+		*role_block = block;
+	}
+	return prefix;
+}
+
+static inline const struct l3b_accepted_snapshot_v1 *
+l3b_accepted_snapshot_resolve_exact(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_allocation_ref ref,
+	uint64_t operation
+) {
+	if (ref.identity == 0) {
+		return NULL;
+	}
+	size_t block;
+	const struct l3b_arena_record *prefix = l3b_accepted_snapshot_prefix(
+		view, profile, blocks, ref.location, &block
+	);
+	if (prefix == NULL ||
+	    prefix->bytes < sizeof(struct l3b_accepted_snapshot_v1)) {
+		return NULL;
+	}
+	const struct l3b_arena_record_expectation expected = {
+		.role_block = block,
+		.claim_cell = block,
+		.arena_format = L3B_ACCEPTED_SNAPSHOT_ARENA_FORMAT,
+		.arena_role = L3B_ACCEPTED_SNAPSHOT_ARENA_ROLE,
+		.record_format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
+		.record_bytes = prefix->bytes,
+		.record_operation = operation,
+	};
+	const struct l3b_accepted_snapshot_v1 *snapshot =
+		(const void *)l3b_arena_record_resolve_exact(
+			view, profile, blocks, ref, &expected
+		);
+	return l3b_accepted_snapshot_valid(snapshot, ref, operation) ? snapshot
+								     : NULL;
+}
+
+/* The caller holds its guard exclusively through the last snapshot access. */
+static inline const struct l3b_accepted_snapshot_v1 *
+l3b_accepted_snapshot_resolve_guarded(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	const struct l3b_root_guard *guard,
+	struct l3b_allocation_ref ref,
+	uint64_t operation
+) {
+	if (view == NULL || view->layout == NULL ||
+	    !l3b_layout_has_guard(view->layout, guard) ||
+	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
+		    ref.location) {
+		return NULL;
+	}
+	return l3b_accepted_snapshot_resolve_exact(
+		view, profile, blocks, ref, operation
+	);
+}
+
+struct l3b_accepted_snapshot_read {
+	enum l3b_root_acquire_result result;
+	const struct l3b_accepted_snapshot_v1 *snapshot;
+	struct l3b_allocation_ref ref;
+};
+
+/*
+ * Read with the caller's exclusively assigned guard.
+ *
+ * On success, the caller must keep the guard set through the last access to
+ * the returned snapshot, then release it.
+ */
+static inline struct l3b_accepted_snapshot_read
+l3b_accepted_snapshot_acquire_once(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_root_guard *guard
+) {
+	if (view == NULL || view->authority == NULL || view->layout == NULL ||
+	    profile == NULL || blocks == NULL ||
+	    !l3b_layout_has_guard(view->layout, guard)) {
+		return (struct l3b_accepted_snapshot_read
+		){.result = L3B_ROOT_UNAVAILABLE};
+	}
+	const enum l3b_root_acquire_result result =
+		l3b_root_acquire_once(&view->authority->catalogue, guard);
+	if (result != L3B_ROOT_ACQUIRED) {
+		return (struct l3b_accepted_snapshot_read){.result = result};
+	}
+	const uint64_t location =
+		__atomic_load_n(&guard->location, __ATOMIC_SEQ_CST);
+	const struct l3b_arena_record *prefix = l3b_accepted_snapshot_prefix(
+		view, profile, blocks, location, NULL
+	);
+	if (prefix != NULL && prefix->allocation.identity != 0) {
+		const struct l3b_allocation_ref ref = {
+			location, prefix->allocation.identity
+		};
+		const struct l3b_accepted_snapshot_v1 *snapshot =
+			l3b_accepted_snapshot_resolve_guarded(
+				view,
+				profile,
+				blocks,
+				guard,
+				ref,
+				prefix->operation
+			);
+		if (snapshot != NULL) {
+			return (struct l3b_accepted_snapshot_read
+			){L3B_ROOT_ACQUIRED, snapshot, ref};
+		}
+	}
+	l3b_root_guard_release(guard);
+	return (struct l3b_accepted_snapshot_read
+	){.result = L3B_ROOT_UNAVAILABLE};
+}
+
+/*
+ * Publish only an exact sealed bootstrap or successor snapshot.
+ *
+ * The caller keeps the candidate live through the switch and for as long as
+ * readers can reach it through the published root. For a successor, the
+ * caller also holds the predecessor guard and excludes other writers during
+ * the switch. Success does not transfer ownership or authorize retirement of
+ * the predecessor: its guards and other references must clear separately.
+ */
+static inline bool
+l3b_arena_root_publish(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	struct l3b_root_guard *guard,
+	struct l3b_allocation_ref predecessor,
+	struct l3b_allocation_ref candidate
+) {
+	if (view == NULL || view->layout == NULL || view->authority == NULL ||
+	    profile == NULL || blocks == NULL || candidate.location == 0 ||
+	    candidate.identity == 0 ||
+	    ((predecessor.location == 0) != (predecessor.identity == 0)) ||
+	    candidate.location == predecessor.location ||
+	    candidate.identity == predecessor.identity) {
+		return false;
+	}
+	if (predecessor.location == 0) {
+		const struct l3b_accepted_snapshot_v1 *bootstrap =
+			l3b_accepted_snapshot_resolve_exact(
+				view, profile, blocks, candidate, 0
+			);
+		return bootstrap != NULL && l3b_root_publish(
+						    &view->authority->catalogue,
+						    0,
+						    candidate.location
+					    );
+	}
+	if (guard == NULL || !l3b_layout_has_guard(view->layout, guard) ||
+	    __atomic_load_n(&guard->location, __ATOMIC_SEQ_CST) !=
+		    predecessor.location) {
+		return false;
+	}
+	const struct l3b_arena_record *predecessor_prefix =
+		l3b_accepted_snapshot_prefix(
+			view, profile, blocks, predecessor.location, NULL
+		);
+	const struct l3b_accepted_snapshot_v1 *old =
+		predecessor_prefix == NULL
+			? NULL
+			: l3b_accepted_snapshot_resolve_guarded(
+				  view,
+				  profile,
+				  blocks,
+				  guard,
+				  predecessor,
+				  predecessor_prefix->operation
+			  );
+	const struct l3b_arena_record *candidate_prefix =
+		l3b_accepted_snapshot_prefix(
+			view, profile, blocks, candidate.location, NULL
+		);
+	if (old == NULL || candidate_prefix == NULL ||
+	    candidate_prefix->operation == 0) {
+		return false;
+	}
+	const struct l3b_accepted_snapshot_v1 *next =
+		l3b_accepted_snapshot_resolve_exact(
+			view,
+			profile,
+			blocks,
+			candidate,
+			candidate_prefix->operation
+		);
+	return next != NULL &&
+	       next->predecessor.location == predecessor.location &&
+	       next->predecessor.identity == predecessor.identity &&
+	       l3b_root_publish(
+		       &view->authority->catalogue,
+		       predecessor.location,
+		       candidate.location
+	       );
+}
