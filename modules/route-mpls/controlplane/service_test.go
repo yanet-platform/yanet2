@@ -123,34 +123,19 @@ func Test_RouteMPLSService_CreateConfig_MixedFamilyTunnel(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
-func Test_RouteMPLSService_UpdateConfig_UpdateAndWithdraw(t *testing.T) {
+// Test_RouteMPLSService_UpdateConfig_Unimplemented verifies that the
+// deprecated UpdateConfig is refused and changes nothing.
+func Test_RouteMPLSService_UpdateConfig_Unimplemented(t *testing.T) {
 	svc := newTestService(t)
 	ctx := t.Context()
 
-	// Create initial config with one prefix.
 	_, err := svc.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
 		Name:  "mpls0",
 		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
 	})
 	require.NoError(t, err)
 
-	// Add a second prefix via UpdateConfig.
-	_, err = svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-		Name: "mpls0",
-		Updates: []*routemplspb.UpdateEvent{
-			{Event: &routemplspb.UpdateEvent_Update{
-				Update: makeRule(t, "10.0.1.0/24", "203.0.113.2", 200),
-			}},
-		},
-	})
-	require.NoError(t, err)
-
-	show, err := svc.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
-	require.NoError(t, err)
-	assert.Len(t, show.Rules, 2)
-
-	// Withdraw the first prefix.
-	_, err = svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
+	response, err := svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
 		Name: "mpls0",
 		Updates: []*routemplspb.UpdateEvent{
 			{Event: &routemplspb.UpdateEvent_Withdraw{
@@ -158,145 +143,48 @@ func Test_RouteMPLSService_UpdateConfig_UpdateAndWithdraw(t *testing.T) {
 			}},
 		},
 	})
-	require.NoError(t, err)
+	require.Nil(t, response)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
 
-	show, err = svc.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
+	show, err := svc.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
 	require.NoError(t, err)
-	assert.Len(t, show.Rules, 1)
+	require.Len(t, show.Rules, 1)
 }
 
-// Test_RouteMPLSService_UpdateConfig_UnknownConfig verifies that changes to a
-// config this service does not hold report NotFound and publish nothing, so
-// they never replace a table the dataplane may still run.
-func Test_RouteMPLSService_UpdateConfig_UnknownConfig(t *testing.T) {
+// Test_RouteMPLSService_ShowConfig_FamilyFilter verifies the family filters
+// and that shown rules carry the tunnel kind.
+func Test_RouteMPLSService_ShowConfig_FamilyFilter(t *testing.T) {
 	svc := newTestService(t)
-	ctx := t.Context()
-
-	_, err := svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
+	_, err := svc.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
 		Name: "mpls0",
-		Updates: []*routemplspb.UpdateEvent{
-			{Event: &routemplspb.UpdateEvent_Update{
-				Update: makeRule(t, "10.0.1.0/24", "203.0.113.2", 200),
-			}},
-		},
-	})
-	require.Equal(t, codes.NotFound, status.Code(err))
-
-	list, err := svc.ListConfigs(ctx, &routemplspb.ListConfigsRequest{})
-	require.NoError(t, err)
-	assert.Empty(t, list.Configs)
-}
-
-// Test_RouteMPLSService_UpdateConfig_WithdrawWithoutSourceIP verifies that a
-// withdraw with source, weight, and counter unset still removes the nexthop.
-func Test_RouteMPLSService_UpdateConfig_WithdrawWithoutSourceIP(t *testing.T) {
-	service := newTestService(t)
-	ctx := t.Context()
-
-	_, err := service.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
-	})
-	require.NoError(t, err)
-
-	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
-	require.NoError(t, err)
-
-	_, err = service.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-		Name: "mpls0",
-		Updates: []*routemplspb.UpdateEvent{
-			{Event: &routemplspb.UpdateEvent_Withdraw{
-				Withdraw: &routemplspb.Rule{
-					Prefix: prefix,
-					Nexthop: &routemplspb.NextHop{
-						Kind:          routemplspb.ActionKind_ACTION_KIND_TUNNEL,
-						Label:         100,
-						SourceIp:      nil,
-						DestinationIp: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("203.0.113.1")),
-						Weight:        0,
-						Counter:       "",
-					},
-				},
-			}},
+		Rules: []*routemplspb.Rule{
+			makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
+			makeRule(t, "2001:db8:1::/48", "203.0.113.2", 200),
 		},
 	})
 	require.NoError(t, err)
 
-	show, err := service.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
-	require.NoError(t, err)
-	assert.Empty(t, show.Rules)
-}
-
-// Test_RouteMPLSService_UpdateConfig_WithdrawWithDifferentSourceIP verifies
-// that a withdraw matches by destination and label alone, ignoring source IP.
-func Test_RouteMPLSService_UpdateConfig_WithdrawWithDifferentSourceIP(t *testing.T) {
-	service := newTestService(t)
-	ctx := t.Context()
-
-	_, err := service.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
-	})
-	require.NoError(t, err)
-
-	withdraw := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
-	withdraw.Nexthop.SourceIp = commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.9"))
-
-	_, err = service.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-		Name: "mpls0",
-		Updates: []*routemplspb.UpdateEvent{
-			{Event: &routemplspb.UpdateEvent_Withdraw{Withdraw: withdraw}},
-		},
-	})
-	require.NoError(t, err)
-
-	show, err := service.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
-	require.NoError(t, err)
-	assert.Empty(t, show.Rules)
-}
-
-// Test_RouteMPLSService_UpdateConfig_WithdrawInvalidDestination verifies
-// that a withdraw with no usable destination is rejected, not ignored.
-func Test_RouteMPLSService_UpdateConfig_WithdrawInvalidDestination(t *testing.T) {
 	cases := []struct {
-		name    string
-		nexthop *routemplspb.NextHop
+		name     string
+		request  *routemplspb.ShowConfigRequest
+		expected []uint32
 	}{
-		{
-			name: "missing destination_ip",
-			nexthop: &routemplspb.NextHop{
-				Label: 100,
-			},
-		},
+		{name: "no filter", request: &routemplspb.ShowConfigRequest{Name: "mpls0"}, expected: []uint32{100, 200}},
+		{name: "IPv4 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv4Only: true}, expected: []uint32{100}},
+		{name: "IPv6 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv6Only: true}, expected: []uint32{200}},
 	}
 
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			service := newTestService(t)
-			ctx := t.Context()
-
-			_, err := service.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-				Name:  "mpls0",
-				Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
-			})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			show, err := svc.ShowConfig(t.Context(), tc.request)
 			require.NoError(t, err)
 
-			prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
-			require.NoError(t, err)
-
-			response, err := service.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-				Name: "mpls0",
-				Updates: []*routemplspb.UpdateEvent{
-					{Event: &routemplspb.UpdateEvent_Withdraw{
-						Withdraw: &routemplspb.Rule{
-							Prefix:  prefix,
-							Nexthop: testCase.nexthop,
-						},
-					}},
-				},
-			})
-			require.Nil(t, response)
-			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			labels := []uint32{}
+			for _, rule := range show.GetRules() {
+				require.Equal(t, routemplspb.ActionKind_ACTION_KIND_TUNNEL, rule.GetNexthop().GetKind())
+				labels = append(labels, rule.GetNexthop().GetLabel())
+			}
+			require.ElementsMatch(t, tc.expected, labels)
 		})
 	}
 }
@@ -315,69 +203,6 @@ func Test_RouteMPLSService_DeleteConfig_NotFound(t *testing.T) {
 	resp, err := svc.DeleteConfig(t.Context(), &routemplspb.DeleteConfigRequest{Name: "nonexistent"})
 	require.Nil(t, resp)
 	require.Equal(t, codes.NotFound, status.Code(err))
-}
-
-// Test_RouteMPLSService_UpdateConfig_FailedPublishLeavesPreviousIntact
-// verifies that an incremental update whose publish fails leaves the
-// published config exactly as it was.
-//
-// The update must change a copy of the nexthop lists rather than the lists
-// readers see.
-func Test_RouteMPLSService_UpdateConfig_FailedPublishLeavesPreviousIntact(t *testing.T) {
-	readvertised := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
-	readvertised.Nexthop.Weight = 7
-
-	cases := []struct {
-		name  string
-		event *routemplspb.UpdateEvent
-	}{
-		{
-			name: "withdraw of one nexthop",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Withdraw{
-				Withdraw: makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
-			}},
-		},
-		{
-			name: "re-advertise with a new weight",
-			event: &routemplspb.UpdateEvent{Event: &routemplspb.UpdateEvent_Update{
-				Update: readvertised,
-			}},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			svc := NewRouteMPLSService(&flakyBackend{})
-			ctx := t.Context()
-
-			_, err := svc.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-				Name: "mpls0",
-				Rules: []*routemplspb.Rule{
-					makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
-					makeRule(t, "10.0.0.0/24", "203.0.113.2", 200),
-				},
-			})
-			require.NoError(t, err)
-
-			_, err = svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-				Name:    "mpls0",
-				Updates: []*routemplspb.UpdateEvent{tc.event},
-			})
-			require.Equal(t, codes.Internal, status.Code(err))
-
-			show, err := svc.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
-			require.NoError(t, err)
-			require.Len(t, show.Rules, 2)
-			for _, rule := range show.Rules {
-				assert.Equal(t, uint64(1), rule.GetNexthop().GetWeight())
-			}
-			labels := []uint32{
-				show.Rules[0].GetNexthop().GetLabel(),
-				show.Rules[1].GetNexthop().GetLabel(),
-			}
-			assert.ElementsMatch(t, []uint32{100, 200}, labels)
-		})
-	}
 }
 
 // Test_RouteMPLSConfig_BuildRules_NormalizesWeights verifies that a rule's

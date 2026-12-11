@@ -26,39 +26,15 @@ func (m *CreateConfigRequest) Validate() error {
 	return nil
 }
 
-func (m *UpdateConfigRequest) Validate() error {
+func (m *ShowConfigRequest) Validate() error {
 	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
 		return err
 	}
-
-	for idx, update := range m.GetUpdates() {
-		if err := update.Validate(); err != nil {
-			return fmt.Errorf("updates[%d]: %w", idx, err)
-		}
+	if m.GetIpv4Only() && m.GetIpv6Only() {
+		return errors.New("ipv4_only and ipv6_only must not both be set")
 	}
 
 	return nil
-}
-
-func (m *UpdateEvent) Validate() error {
-	if update := m.GetUpdate(); update != nil {
-		if err := update.Validate(); err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		return nil
-	}
-	if withdraw := m.GetWithdraw(); withdraw != nil {
-		if err := validateWithdraw(withdraw); err != nil {
-			return fmt.Errorf("withdraw: %w", err)
-		}
-		return nil
-	}
-
-	return errors.New("event is required")
-}
-
-func (m *ShowConfigRequest) Validate() error {
-	return commonpb.ValidateModuleName("name", m.GetName())
 }
 
 func (m *DeleteConfigRequest) Validate() error {
@@ -73,24 +49,6 @@ func (m *Rule) Validate() error {
 		return errors.New("nexthop is required")
 	}
 	if err := m.GetNexthop().Validate(); err != nil {
-		return fmt.Errorf("nexthop: %w", err)
-	}
-
-	return nil
-}
-
-func validateWithdraw(m *Rule) error {
-	return m.validateWithdraw()
-}
-
-func (m *Rule) validateWithdraw() error {
-	if m.GetPrefix() == nil {
-		return errors.New("prefix is required")
-	}
-	if m.GetNexthop() == nil {
-		return errors.New("nexthop is required")
-	}
-	if err := validateLabel(m.GetNexthop()); err != nil {
 		return fmt.Errorf("nexthop: %w", err)
 	}
 
