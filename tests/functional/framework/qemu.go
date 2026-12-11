@@ -1150,7 +1150,7 @@ func (q *QEMUManager) setVMReady(ready bool) {
 }
 
 const (
-	// snapshotMonitorTimeout bounds saving or loading a VM snapshot.
+	// snapshotMonitorTimeout bounds saving, loading or deleting a VM snapshot.
 	//
 	// Their duration follows the host disk rather than the command: a
 	// snapshot moves the whole guest memory through the overlay, and a busy
@@ -1164,7 +1164,7 @@ const (
 func monitorTimeout(command string) time.Duration {
 	verb, _, _ := strings.Cut(command, " ")
 	switch verb {
-	case "savevm", "loadvm":
+	case "savevm", "loadvm", "delvm":
 		return snapshotMonitorTimeout
 	default:
 		return defaultMonitorTimeout
@@ -1235,6 +1235,20 @@ func (q *QEMUManager) saveSnapshot(name string) error {
 		return fmt.Errorf("savevm %q returned unexpected output: %s", name, resp)
 	}
 	q.log.Infof("Snapshot %q saved in %v", name, elapsed)
+	return nil
+}
+
+// DeleteSnapshot removes the named snapshot from the VM's overlay, freeing
+// its saved memory for later snapshots. The running guest is unaffected.
+func (m *QEMUManager) DeleteSnapshot(name string) error {
+	resp, err := m.SendMonitorCommand("delvm " + name)
+	if err != nil {
+		return fmt.Errorf("delvm %q failed: %w", name, err)
+	}
+	// The delvm command prints nothing on success.
+	if resp != "" {
+		return fmt.Errorf("delvm %q returned unexpected output: %s", name, resp)
+	}
 	return nil
 }
 

@@ -75,6 +75,65 @@ func Test_BaselineTemplatePathFor_SeparatesVMSizes(t *testing.T) {
 		baselineTemplatePathFor("/tmp/yanet-test.qcow2", baselineSnapshotName+"-1111111111111111", DefaultVMSize()))
 }
 
+// Test_SetupHarness_RequiresProvisionWithItsKey verifies that a provision
+// hook and its key are refused one without the other, or without a baseline
+// tag, before any VM starts.
+func Test_SetupHarness_RequiresProvisionWithItsKey(t *testing.T) {
+	cases := []struct {
+		name      string
+		config    HarnessConfig
+		wantError string
+	}{
+		{
+			name: "hook without key",
+			config: HarnessConfig{
+				BaselineTag: "provision",
+				Provision:   func(*TestFramework) error { return nil },
+			},
+			wantError: "Provision and ProvisionKey must be set together",
+		},
+		{
+			name: "key without hook",
+			config: HarnessConfig{
+				BaselineTag:  "provision",
+				ProvisionKey: "install packages",
+			},
+			wantError: "Provision and ProvisionKey must be set together",
+		},
+		{
+			name: "hook and key without tag",
+			config: HarnessConfig{
+				Provision:    func(*TestFramework) error { return nil },
+				ProvisionKey: "install packages",
+			},
+			wantError: "requires a non-empty BaselineTag",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.config.PoolName = "provision"
+			tc.config.ProjectRoot = t.TempDir()
+			tc.config.QEMUImage = filepath.Join(tc.config.ProjectRoot, "missing.qcow2")
+
+			_, _, err := SetupHarness(tc.config)
+
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+// Test_ProvisionedTemplatePathFor_NamesFingerprintAndVMSize verifies that a
+// provisioned template is named by its own snapshot, not by a baseline tag,
+// with the size suffix after its version as a baseline's has.
+func Test_ProvisionedTemplatePathFor_NamesFingerprintAndVMSize(t *testing.T) {
+	fingerprint := strings.Repeat("1", 64)
+
+	require.Equal(t, "/tmp/yanet-test-provisioned-1111111111111111-v1.qcow2",
+		provisionedTemplatePathFor("/tmp/yanet-test.qcow2", fingerprint, DefaultVMSize()))
+	require.Equal(t, "/tmp/yanet-test-provisioned-1111111111111111-v1-c4-m2G.qcow2",
+		provisionedTemplatePathFor("/tmp/yanet-test.qcow2", fingerprint, VMSize{CPUs: 4, Memory: "2G"}))
+}
+
 // Test_PruneSupersededBaselines_KeepsOtherVMSizes verifies that pruning
 // one VM size's stale baselines never removes another size's cached one.
 //
@@ -105,6 +164,36 @@ func Test_PruneSupersededBaselines_KeepsOtherVMSizes(t *testing.T) {
 
 	require.NoFileExists(t, staleCustom)
 	require.FileExists(t, freshDefault)
+}
+
+// Test_PruneSupersededBaselines_KeepsProvisionedTemplate verifies that
+// replacing a baseline never removes the provisioned template it was built
+// on, whatever the baseline's tag.
+func Test_PruneSupersededBaselines_KeepsProvisionedTemplate(t *testing.T) {
+	cases := []struct {
+		name        string
+		baselineTag string
+	}{
+		{name: "default baseline tag", baselineTag: baselineSnapshotName},
+		{name: "custom baseline tag", baselineTag: "module-baseline"},
+		{name: "baseline tag named like the provisioned snapshot", baselineTag: provisionedSnapshotName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qemuImage := filepath.Join(t.TempDir(), "yanet-test.qcow2")
+			provisioned := provisionedTemplatePathFor(qemuImage, strings.Repeat("1", 64), DefaultVMSize())
+			writeFingerprintTestFile(t, provisioned)
+			stale := baselineTemplatePathFor(qemuImage, tc.baselineTag+"-2222222222222222", DefaultVMSize())
+			writeFingerprintTestFile(t, stale)
+
+			fresh := baselineTemplatePathFor(qemuImage, tc.baselineTag+"-3333333333333333", DefaultVMSize())
+			writeFingerprintTestFile(t, fresh)
+			pruneSupersededBaselines(fresh, "3333333333333333", DefaultVMSize(), zap.NewNop().Sugar())
+
+			require.NoFileExists(t, stale)
+			require.FileExists(t, provisioned)
+		})
+	}
 }
 
 // TestDefaultRouteConfig verifies that the baseline route0.yaml uses the
@@ -196,6 +285,138 @@ func Test_InvalidateFingerprint_MakesCachedBaselineInvalid(t *testing.T) {
 // Test_BaselineFingerprint_IncludesVMSize verifies that, for the same
 // baseline inputs, only a non-default VM size changes the fingerprint.
 func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
+	root, image := writeBaselineInputs(t)
+	fingerprint := func(size VMSize) string {
+		value, err := baselineFingerprint(root, image, "dp", "cp", "fwd", "route", nil, false, size, "")
+		require.NoError(t, err)
+		return value
+	}
+	legacyFingerprint, err := legacyBaselineFingerprint(root, image, "dp", "cp", "fwd", "route",
+		[]string{"build/controlplane/libyanet_pdump_bpf.so.1"}, false,
+	)
+	require.NoError(t, err)
+
+	require.Equal(t, legacyFingerprint, fingerprint(DefaultVMSize()))
+	require.NotEqual(t, legacyFingerprint, fingerprint(VMSize{CPUs: 8, Memory: "16G"}))
+}
+
+// Test_BaselineFingerprint_IncludesProvisionFingerprint verifies that a
+// provisioned guest's baseline changes with its provisioned template, while
+// an unprovisioned one keeps the fingerprint it had before provisioning.
+func Test_BaselineFingerprint_IncludesProvisionFingerprint(t *testing.T) {
+	root, image := writeBaselineInputs(t)
+	fingerprint := func(provisionFingerprint string) string {
+		value, err := baselineFingerprint(root, image, "dp", "cp", "fwd", "route", nil, false, DefaultVMSize(), provisionFingerprint)
+		require.NoError(t, err)
+		return value
+	}
+	legacyFingerprint, err := legacyBaselineFingerprint(root, image, "dp", "cp", "fwd", "route",
+		[]string{"build/controlplane/libyanet_pdump_bpf.so.1"}, false,
+	)
+	require.NoError(t, err)
+
+	require.Equal(t, legacyFingerprint, fingerprint(""))
+	require.NotEqual(t, fingerprint(""), fingerprint(strings.Repeat("a", 64)))
+	require.NotEqual(t, fingerprint(strings.Repeat("a", 64)), fingerprint(strings.Repeat("b", 64)))
+}
+
+// Test_ProvisionedTemplateFingerprint_IgnoresBuildInputs verifies that a
+// rebuilt binary, plugin or extra fingerprint file changes the baseline's
+// fingerprint but keeps the provisioned template's.
+func Test_ProvisionedTemplateFingerprint_IgnoresBuildInputs(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "dataplane binary", path: filepath.Join("build", "dataplane", "yanet-dataplane")},
+		{name: "CLI binary", path: filepath.Join("target", "release", CLIBinaryNames[0])},
+		{name: "module plugin", path: filepath.Join("build", "modules", "module", "dataplane", "libmodule_dp_plugin.so")},
+		{name: "extra fingerprint file", path: filepath.Join("build", "modules", "module", "dataplane", "libmodule_dp.so")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, image := writeBaselineInputs(t)
+			extraFiles := []string{filepath.Join("build", "modules", "module", "dataplane", "libmodule_dp.so")}
+			for _, path := range append([]string{tc.path}, extraFiles...) {
+				writeFingerprintTestFile(t, filepath.Join(root, path))
+			}
+			fingerprints := func() (string, string) {
+				provisioned, err := provisionedTemplateFingerprint(image, "install packages", DefaultVMSize())
+				require.NoError(t, err)
+				baseline, err := baselineFingerprint(root, image, "dp", "cp", "fwd", "route", extraFiles, false, DefaultVMSize(), provisioned)
+				require.NoError(t, err)
+				return provisioned, baseline
+			}
+			provisionedBefore, baselineBefore := fingerprints()
+
+			require.NoError(t, os.WriteFile(filepath.Join(root, tc.path), []byte("rebuilt"), 0o600))
+			provisionedAfter, baselineAfter := fingerprints()
+
+			require.NotEqual(t, baselineBefore, baselineAfter, "the baseline must notice the rebuild")
+			require.Equal(t, provisionedBefore, provisionedAfter)
+		})
+	}
+}
+
+// Test_ProvisionedTemplateFingerprint_ChangesWithKeyAndImage verifies that
+// a changed provision key, guest image or VM size replaces the provisioned
+// template.
+func Test_ProvisionedTemplateFingerprint_ChangesWithKeyAndImage(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, image string) (string, VMSize)
+	}{
+		{
+			name: "changed provision key",
+			change: func(t *testing.T, image string) (string, VMSize) {
+				return "install other packages", DefaultVMSize()
+			},
+		},
+		{
+			name: "resized image",
+			change: func(t *testing.T, image string) (string, VMSize) {
+				info, err := os.Stat(image)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(image, []byte("rebuilt image"), 0o600))
+				require.NoError(t, os.Chtimes(image, info.ModTime(), info.ModTime()))
+				return "install packages", DefaultVMSize()
+			},
+		},
+		{
+			name: "image with a new mtime",
+			change: func(t *testing.T, image string) (string, VMSize) {
+				require.NoError(t, os.Chtimes(image, time.Unix(2, 0), time.Unix(2, 0)))
+				return "install packages", DefaultVMSize()
+			},
+		},
+		{
+			name: "non-default VM size",
+			change: func(t *testing.T, image string) (string, VMSize) {
+				return "install packages", VMSize{CPUs: 4, Memory: "2G"}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			image := filepath.Join(t.TempDir(), "image.qcow2")
+			writeFingerprintTestFile(t, image)
+			before, err := provisionedTemplateFingerprint(image, "install packages", DefaultVMSize())
+			require.NoError(t, err)
+
+			key, size := tc.change(t, image)
+			after, err := provisionedTemplateFingerprint(image, key, size)
+			require.NoError(t, err)
+
+			require.NotEqual(t, before, after)
+		})
+	}
+}
+
+// writeBaselineInputs creates a project root holding every file the
+// baseline fingerprint stats, without plugins, and returns it with the
+// guest image inside it.
+func writeBaselineInputs(t *testing.T) (string, string) {
+	t.Helper()
 	root := t.TempDir()
 	image := filepath.Join(root, "image.qcow2")
 	for _, path := range []string{
@@ -210,18 +431,7 @@ func Test_BaselineFingerprint_IncludesVMSize(t *testing.T) {
 	for _, name := range CLIBinaryNames {
 		writeFingerprintTestFile(t, filepath.Join(root, "target", "release", name))
 	}
-	fingerprint := func(size VMSize) string {
-		value, err := baselineFingerprint(root, image, "dp", "cp", "fwd", "route", nil, false, size)
-		require.NoError(t, err)
-		return value
-	}
-	legacyFingerprint, err := legacyBaselineFingerprint(root, image, "dp", "cp", "fwd", "route",
-		[]string{"build/controlplane/libyanet_pdump_bpf.so.1"}, false,
-	)
-	require.NoError(t, err)
-
-	require.Equal(t, legacyFingerprint, fingerprint(DefaultVMSize()))
-	require.NotEqual(t, legacyFingerprint, fingerprint(VMSize{CPUs: 8, Memory: "16G"}))
+	return root, image
 }
 
 // legacyBaselineFingerprint hashes the baseline inputs without a VM size.
