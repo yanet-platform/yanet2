@@ -1,0 +1,13 @@
+entries:
+  - range: {start: "192.0.2.11", end: "192.0.2.15"}
+    nexthops:
+      - {src_mac: "02:00:00:00:00:f1", dst_mac: "02:00:00:00:00:b1", device: virtio_user_kni1}
+  - range: {start: "203.0.113.14", end: "203.0.113.14"}
+    nexthops:
+      - {src_mac: "52:54:00:6b:ff:a1", dst_mac: "52:54:00:6b:ff:a5", device: virtio_user_kni0}
+  - range: {start: "2001:db8:1::14", end: "2001:db8:1::14"}
+    nexthops:
+      - {src_mac: "52:54:00:6b:ff:a1", dst_mac: "52:54:00:6b:ff:a5", device: virtio_user_kni0}
+  - range: {start: "203.0.113.1", end: "203.0.113.1"}
+    nexthops:
+      - {src_mac: "52:54:00:6b:ff:a5", dst_mac: "52:54:00:6b:ff:a1", device: "01:00.0"}

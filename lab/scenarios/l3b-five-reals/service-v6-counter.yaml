@@ -1,0 +1,14 @@
+scheduler_flags: 1
+real_servers:
+  - {destination_address: "192.0.2.11", source_network: "192.0.2.1/32"}
+  - {destination_address: "192.0.2.12", source_network: "192.0.2.1/32"}
+  - {destination_address: "192.0.2.13", source_network: "192.0.2.1/32"}
+  - {destination_address: "192.0.2.14", source_network: "192.0.2.1/32"}
+  - {destination_address: "192.0.2.15", source_network: "192.0.2.1/32"}
+source_filter_rules:
+  - net6s: ["2001:db8:1::14/128"]
+    net4s: []
+    port_ranges: [{from: 18080, to: 18080}]
+session_timeouts:
+  tcp: 120000
+  tcp_fin: 120000

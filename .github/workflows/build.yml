@@ -665,10 +665,13 @@ jobs:
           set -euo pipefail
           trap 'go run ./cmd/yanet-lab down || true' EXIT
           go run ./cmd/yanet-lab up
-          for scenario in forward-route decap nat64; do
+          for scenario in forward-route decap nat64 l3b-five-reals; do
             go run ./cmd/yanet-lab reset
             go run ./cmd/yanet-lab scenario run "$scenario"
           done
+          go run ./cmd/yanet-lab reset
+          go run ./cmd/yanet-lab status
+          go run ./cmd/yanet-lab exec -- test ! -e /run/netns/l3b-reals
 
       - name: Save Ubuntu cloud image
         if: success() && matrix.suite == 'functional' && steps.cache-ubuntu-image.outputs.cache-hit != 'true'
