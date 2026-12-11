@@ -34,5 +34,6 @@ l3b_snapshot_test = executable(
   'l3b_accepted_snapshot_test.c',
   c_args: yanet_test_c_args,
   include_directories: yanet_rootdir,
+  dependencies: [lib_dataplane_ut_dep, libdpdk_test_dep],
 )
 test('l3b_accepted_snapshot', l3b_snapshot_test, suite: 'l3b')
