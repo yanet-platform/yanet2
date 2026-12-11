@@ -1,6 +1,15 @@
+/*
+ * Switching snapshots keeps the predecessor protected for existing readers.
+ *
+ * An invalid successor read releases only the guard it just acquired.
+ */
+
 #include <assert.h>
 #include <stdlib.h>
 
+#include "api/agent.h"
+#include "lib/dataplane/config/zone.h"
+#include "lib/dataplane_ut/dataplane_ut.h"
 #include "modules/l3b/dataplane/l3b_accepted_snapshot.h"
 
 static void
@@ -159,7 +168,7 @@ make_snapshot(
 }
 
 static void
-test_snapshot_root_switch_and_guard(void) {
+run_snapshot_root_switch_test(struct yanet_shm *shm) {
 	struct snapshot_fixture test;
 	const uint8_t digest[L3B_LAYOUT_DIGEST_BYTES] = {1};
 	assert(l3b_instance_profile_make(
@@ -174,9 +183,25 @@ test_snapshot_root_switch_and_guard(void) {
 		){test.profile.layout.pools.offset + i * BLOCK_BYTES,
 		  BLOCK_BYTES};
 	}
-	test.owner = l3b_instance_create_profiled(&test.profile, test.blocks);
-	assert(test.owner.fd >= 0);
+	struct dp_config *dp = yanet_shm_dp_config(shm, 0);
+	assert(dp != NULL);
+	const size_t bytes = test.profile.mapping_bytes;
+	void *storage = memory_balloc(&dp->memory_context, bytes);
+	assert(storage != NULL);
+	memset(storage, 0, bytes);
+	struct l3b_layout_header *layout =
+		l3b_layout_begin(storage, bytes, &test.profile.layout);
+	test.owner = (struct l3b_instance_owner){
+		.fd = -1,
+		.view = l3b_instance_view(layout, test.profile.participants),
+	};
 	struct l3b_instance_view *view = &test.owner.view;
+	assert(view->layout != NULL);
+	struct l3b_instance_pool_spec spec = {&test.profile, test.blocks};
+	assert(l3b_instance_initialize_pool(view, &spec));
+	view->authority->gate.state = 1;
+	view->authority->slot_count = test.profile.participants;
+	assert(l3b_layout_publish_ready(layout));
 	test.participant = l3b_instance_assign_once(&test.owner, 0);
 	assert(l3b_instance_enter(view, 0, 1, test.participant) != NULL);
 	test.pool = l3b_instance_profile_attach_pool(
@@ -238,14 +263,21 @@ test_snapshot_root_switch_and_guard(void) {
 	assert(guard->location == next.location);
 	l3b_root_guard_release(guard);
 	l3b_enrollment_leave(view->slots);
-	assert(munmap((void *)view->layout, test.profile.mapping_bytes) == 0);
-	assert(close(test.owner.fd) == 0);
+	memory_bfree(&dp->memory_context, storage, bytes);
 }
 
 int
 main(void) {
 	test_snapshot_validation();
 	test_snapshot_requires_unique_sorted_names();
-	test_snapshot_root_switch_and_guard();
+	const struct dataplane_ut_config config = {
+		.cp_memory = 1u << 25,
+		.dp_memory = 1u << 20,
+		.worker_count = 1,
+	};
+	struct dataplane_ut *ut = dataplane_ut_new(&config);
+	assert(ut != NULL);
+	run_snapshot_root_switch_test(dataplane_ut_shm(ut));
+	dataplane_ut_free(ut);
 	return 0;
 }
