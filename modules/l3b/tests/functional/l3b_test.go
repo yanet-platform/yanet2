@@ -119,11 +119,8 @@ func wirePipeline(
 	})
 }
 
-// TestL3b_ForwardsShortIcmpPackets verifies that an ICMP packet whose
-// transport region holds no bytes at all passes through the module
-// unchanged: the type byte cannot be read, so the packet is not eligible
-// for load balancing, and nothing reads beyond the frame.
-func TestL3b_ForwardsShortIcmpPackets(t *testing.T) {
+// Test_L3b_DropsHeaderlessICMP verifies that an absent ICMP header is rejected.
+func Test_L3b_DropsHeaderlessICMP(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -149,15 +146,13 @@ func TestL3b_ForwardsShortIcmpPackets(t *testing.T) {
 
 	result, err := h.HandlePackets(packets...)
 	require.NoError(t, err)
-	require.Len(t, result.Output, packetCount,
-		"a headerless ICMP packet is not eligible and must pass through")
-	require.Empty(t, result.Drop)
+	require.Empty(t, result.Output)
+	require.Len(t, result.Drop, packetCount)
 }
 
-// TestL3b_ForwardsNonTcpUdpPackets verifies that packets which are neither
-// TCP nor UDP (here ICMPv4) pass through the module unchanged: they are not
-// eligible for load balancing and reach the output via the sink.
-func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
+// Test_L3b_UnmatchedEchoRequest_PassesUnchanged verifies that valid Echo
+// requests to addresses outside the service pass through the module unchanged.
+func Test_L3b_UnmatchedEchoRequest_PassesUnchanged(t *testing.T) {
 	h, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -186,8 +181,97 @@ func TestL3b_ForwardsNonTcpUdpPackets(t *testing.T) {
 
 	result, err := h.HandlePackets(packets...)
 	require.NoError(t, err)
-	require.Empty(t, result.Drop, "non-TCP/UDP packets must not be dropped")
-	require.Len(t, result.Output, packetCount, "non-TCP/UDP packets must be forwarded")
+	require.Empty(t, result.Drop)
+	require.Len(t, result.Output, packetCount)
+	for _, forwarded := range result.Output {
+		require.Equal(t, pkt.Data(), forwarded.RawData)
+	}
+}
+
+// Test_L3b_PacketAdmission_BoundsOptionsAndExtensions verifies that malformed
+// or unsupported packet headers drop before classification, while exhausted
+// source routes, EOL padding, and atomic fragments remain admissible.
+func Test_L3b_PacketAdmission_BoundsOptionsAndExtensions(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	ipv4Echo := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
+	ipv6Echo := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
+	fragment := func(flags uint16) l3bIPv6Extension {
+		header := make([]byte, 8)
+		binary.BigEndian.PutUint16(header[2:4], flags)
+		return l3bIPv6Extension{kind: 44, header: header}
+	}
+	badTLV := make([]byte, 8)
+	badTLV[2] = 0x40
+	routing := make([]byte, 8)
+	routing[3] = 1
+	optionsHeader := make([]byte, 8)
+	repeatedHBH := make([]byte, 8)
+	ah := make([]byte, 12)
+	cases := []struct {
+		name  string
+		frame []byte
+		drop  bool
+	}{
+		{"remaining-LSRR", withIPv4Options(ipv4Echo, []byte{131, 7, 4, 1, 2, 3, 4, 0}), true},
+		{"malformed-visited-SSRR", withIPv4Options(ipv4Echo, []byte{137, 7, 5, 1, 2, 3, 4, 0}), true},
+		{"malformed-option-length", withIPv4Options(ipv4Echo, []byte{130, 1, 0, 0, 0, 0, 0, 0}), true},
+		{"exhausted-route-pointer-12", withIPv4Options(ipv4Echo, []byte{131, 7, 12, 1, 2, 3, 4, 0}), false},
+		{"EOL-stops-at-padding", withIPv4Options(ipv4Echo, []byte{0, 131, 0, 0, 4, 255, 255, 255}), false},
+		{"IPv4-unsupported-protocol", classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 99, 0, nil), true},
+		{"IPv6-atomic-fragment", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{fragment(0)}, 58), false},
+		{"IPv6-more-fragments", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{fragment(1)}, 58), true},
+		{"IPv6-misplaced-Hop-by-Hop", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 60, header: optionsHeader}, {kind: 0, header: repeatedHBH}}, 58), true},
+		{"IPv6-repeated-Hop-by-Hop", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 0, header: optionsHeader}, {kind: 0, header: repeatedHBH}}, 58), true},
+		{"IPv6-routing-Segments-Left", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 43, header: routing}}, 58), true},
+		{"IPv6-invalid-option-action", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 60, header: badTLV}}, 58), true},
+		{"IPv6-AH", withIPv6Extensions(ipv6Echo, []l3bIPv6Extension{{kind: 51, header: ah}}, 58), true},
+		{"IPv6-ESP", withIPv6Extensions(ipv6Echo, nil, 50), true},
+		{"IPv6-No-Next-Header", withIPv6Extensions(ipv6Echo, nil, 59), true},
+		{"IPv6-unsupported-terminal", withIPv6Extensions(ipv6Echo, nil, 99), true},
+		{"IPv6-eight-extensions", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(8), 58), false},
+		{"IPv6-ninth-extension", withIPv6Extensions(ipv6Echo, makeL3bIPv6Extensions(9), 58), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := harness.SegmentedRound(0, 0, [][]byte{tc.frame})
+			require.NoError(t, err)
+			if tc.drop {
+				require.Empty(t, result.Output)
+				require.Equal(t, [][]byte{tc.frame}, result.Drop)
+			} else {
+				require.Empty(t, result.Drop)
+				require.Equal(t, [][]byte{tc.frame}, result.Output)
+			}
+		})
+	}
+}
+
+// Test_L3b_PacketAdmission_Checksum verifies that otherwise identical complete
+// ICMP packets reach the sink only with valid checksums.
+func Test_L3b_PacketAdmission_Checksum(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	ipv4 := classifyFrame("10.0.0.1", "192.168.1.1", 0, 0, 1, 8, nil)
+	ipv6 := classifyFrame("2001:db8:1::1", "2001:db8:2::1", 0, 0, 58, 128, nil)
+	for _, tc := range []struct {
+		name   string
+		frame  []byte
+		offset int
+	}{
+		{"IPv4 header checksum", ipv4, ethHeaderLen + 10},
+		{"ICMPv4 message checksum", ipv4, ethHeaderLen + 20 + 2},
+		{"ICMPv6 message checksum", ipv6, ethHeaderLen + 40 + 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := bytes.Clone(tc.frame)
+			invalid[tc.offset] ^= 1
+			result, err := harness.SegmentedRound(0, 0, [][]byte{tc.frame}, [][]byte{invalid})
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{tc.frame}, result.Output)
+			require.Equal(t, [][]byte{invalid}, result.Drop)
+		})
+	}
 }
 
 // TestL3b_DropsTcpWithoutVirtualService verifies that TCP packets are dropped
@@ -409,6 +493,12 @@ func TestL3b_EncapsulatesTcpIntoIpip(t *testing.T) {
 	require.Equal(t, "192.168.1.1", info.InnerPacket.DstIP.String())
 	require.True(t, bytes.HasSuffix(result.Output[0].RawData, pkt.Data()[ethHeaderLen:]),
 		"the inner packet must be carried byte-identical")
+
+	tunnel := result.Output[0].RawData
+	forwarded, err := h.SegmentedRound(0, 0, [][]byte{tunnel})
+	require.NoError(t, err)
+	require.Empty(t, forwarded.Drop)
+	require.Equal(t, [][]byte{tunnel}, forwarded.Output)
 }
 
 // l3bTestCounterPath is the module-counter location of the "test" l3b
@@ -445,6 +535,7 @@ func ipv4TestFrame(dontFragment, moreFragments bool, offsetUnits uint16, payload
 	frame[23] = 6
 	copy(frame[26:30], net.ParseIP("10.0.0.1").To4())
 	copy(frame[30:34], net.ParseIP("192.168.1.1").To4())
+	binary.BigEndian.PutUint16(frame[24:26], echoChecksum(frame[14:34]))
 	copy(frame[34:], payload)
 	return frame
 }
@@ -618,6 +709,7 @@ func TestL3b_ForwardsUnfragmentedControls(t *testing.T) {
 	require.Len(t, result.Drop, 1, "an unmatched TCP destination must be dropped as before")
 
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	sealClassifyICMP(atomicEcho, ethHeaderLen+48, 58)
 	result2, err := h.SegmentedRound(0, 0, [][]byte{atomicEcho})
 	require.NoError(t, err)
 	require.Empty(t, result2.Drop, "an atomic IPv6 echo request must not be dropped")
@@ -643,6 +735,7 @@ func TestL3b_DropsFragmentInMixedBatch(t *testing.T) {
 	fragment := ipv4TestFrame(false, true, 1, make([]byte, 8))
 	dfTcp := ipv4TestFrame(true, false, 0, bytes.Repeat([]byte{0x51}, 20))
 	atomicEcho := ipv6TestFrame(58, false, 0, []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	sealClassifyICMP(atomicEcho, ethHeaderLen+48, 58)
 
 	result, err := h.SegmentedRound(0, 0,
 		[][]byte{fragment}, [][]byte{dfTcp}, [][]byte{atomicEcho},
@@ -1763,14 +1856,19 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 						network := request[ethHeaderLen:]
 						message := network[headerLength:]
 						message[1] = code
-						binary.BigEndian.PutUint16(message[4:6], 0xa1b2)
-						binary.BigEndian.PutUint16(message[6:8], 0xc3d4)
+						if family == "IPv4" && code == 0 && len(payload) == 0 {
+							clear(message[4:8])
+						} else {
+							binary.BigEndian.PutUint16(message[4:6], 0xa1b2)
+							binary.BigEndian.PutUint16(message[6:8], 0xc3d4)
+						}
 						var pseudoHeader []byte
 						if family == "IPv4" {
 							network[0], network[1], network[8] = 0x40|byte(headerLength/4), 0xab, 1
 							binary.BigEndian.PutUint16(network[2:4], uint16(len(network)))
 							binary.BigEndian.PutUint16(network[4:6], 0x9876)
-							binary.BigEndian.PutUint16(network[6:8], 0x4000)
+							binary.BigEndian.PutUint16(network[6:8], 0xc000)
+							binary.BigEndian.PutUint16(network[10:12], 0)
 							binary.BigEndian.PutUint16(network[10:12], echoChecksum(network[:headerLength]))
 						} else {
 							binary.BigEndian.PutUint32(network[:4], 0x6ab12345)
@@ -1781,6 +1879,7 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 							binary.BigEndian.PutUint32(pseudoHeader[32:36], uint32(len(message)))
 							pseudoHeader[39] = 58
 						}
+						binary.BigEndian.PutUint16(message[2:4], 0)
 						binary.BigEndian.PutUint16(message[2:4], echoChecksum(append(bytes.Clone(pseudoHeader), message...)))
 						for _, split := range []string{"contiguous", "inside_echo_header"} {
 							t.Run(split, func(t *testing.T) {
@@ -1810,6 +1909,8 @@ func Test_L3b_EchoReplyRetainsBytes(t *testing.T) {
 									replyNetwork := reply[ethHeaderLen:]
 									if family == "IPv4" {
 										require.Zero(t, echoChecksum(replyNetwork[:headerLength]))
+										require.Zero(t, binary.BigEndian.Uint16(replyNetwork[6:8])&0x8000, "IPv4 reserved flag is cleared")
+										binary.BigEndian.PutUint16(expected[20:22], binary.BigEndian.Uint16(expected[20:22])&^0x8000)
 										expected[22] = 65
 										copy(expected[26:30], request[30:34])
 										copy(expected[30:34], request[26:30])
@@ -2174,7 +2275,7 @@ func Test_L3bVirtualService_RepeatedCreateReturnsAgentCapacity(t *testing.T) {
 
 // classifyFrame builds an unpadded frame with declared transport and IP lengths.
 //
-// Checksums remain zero because the harness does not validate them.
+// Compute the IP and ICMP checksums that admission validates.
 func classifyFrame(
 	source, destination string,
 	sourcePort, destinationPort uint16,
@@ -2228,7 +2329,100 @@ func classifyFrame(
 	}
 	copy(frame[ethHeaderLen+networkLength:], header)
 	copy(frame[ethHeaderLen+networkLength+transportLength:], payload)
+	if protocol == 1 || protocol == 58 {
+		sealClassifyICMP(frame, ethHeaderLen+networkLength, protocol)
+	} else if sourceAddress.Is4() {
+		ip := frame[ethHeaderLen : ethHeaderLen+networkLength]
+		binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
+	}
 	return frame
+}
+
+func sealClassifyICMP(frame []byte, offset int, protocol byte) {
+	ip := frame[ethHeaderLen:offset]
+	message := frame[offset:]
+	binary.BigEndian.PutUint16(message[2:4], 0)
+	if protocol == 1 {
+		binary.BigEndian.PutUint16(ip[10:12], 0)
+		binary.BigEndian.PutUint16(ip[10:12], echoChecksum(ip))
+		binary.BigEndian.PutUint16(message[2:4], echoChecksum(message))
+		return
+	}
+	pseudo := make([]byte, 40, 40+len(message))
+	copy(pseudo, ip[8:40])
+	binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(message)))
+	pseudo[39] = protocol
+	binary.BigEndian.PutUint16(message[2:4], echoChecksum(append(pseudo, message...)))
+}
+
+// withIPv4Options inserts an aligned option block into a complete Ethernet frame.
+func withIPv4Options(frame, options []byte) []byte {
+	ipOffset := ethHeaderLen
+	headerLength := 20 + len(options)
+	updated := make([]byte, len(frame)+len(options))
+	copy(updated[:ipOffset+20], frame[:ipOffset+20])
+	copy(updated[ipOffset+20:], options)
+	copy(updated[ipOffset+headerLength:], frame[ipOffset+20:])
+	updated[ipOffset] = 0x40 | byte(headerLength/4)
+	binary.BigEndian.PutUint16(
+		updated[ipOffset+2:ipOffset+4],
+		binary.BigEndian.Uint16(frame[ipOffset+2:ipOffset+4])+uint16(len(options)),
+	)
+	binary.BigEndian.PutUint16(updated[ipOffset+10:ipOffset+12], 0)
+	binary.BigEndian.PutUint16(updated[ipOffset+10:ipOffset+12], echoChecksum(updated[ipOffset:ipOffset+headerLength]))
+	return updated
+}
+
+type l3bIPv6Extension struct {
+	kind   byte
+	header []byte
+}
+
+// withIPv6Extensions adds a wire-ordered extension chain to an IPv6 frame.
+func withIPv6Extensions(
+	frame []byte,
+	extensions []l3bIPv6Extension,
+	terminal byte,
+) []byte {
+	var extensionBytes []byte
+	for idx, extension := range extensions {
+		header := append([]byte(nil), extension.header...)
+		if idx+1 == len(extensions) {
+			header[0] = terminal
+		} else {
+			header[0] = extensions[idx+1].kind
+		}
+		if extension.kind == 51 {
+			header[1] = byte(len(header)/4 - 2)
+		} else if extension.kind != 44 {
+			header[1] = byte(len(header)/8 - 1)
+		}
+		extensionBytes = append(extensionBytes, header...)
+	}
+
+	updated := make([]byte, len(frame)+len(extensionBytes))
+	copy(updated[:ethHeaderLen+40], frame[:ethHeaderLen+40])
+	copy(updated[ethHeaderLen+40:], extensionBytes)
+	copy(updated[ethHeaderLen+40+len(extensionBytes):], frame[ethHeaderLen+40:])
+	if len(extensions) == 0 {
+		updated[ethHeaderLen+6] = terminal
+	} else {
+		updated[ethHeaderLen+6] = extensions[0].kind
+	}
+	binary.BigEndian.PutUint16(
+		updated[ethHeaderLen+4:ethHeaderLen+6],
+		binary.BigEndian.Uint16(frame[ethHeaderLen+4:ethHeaderLen+6])+uint16(len(extensionBytes)),
+	)
+	return updated
+}
+
+// makeL3bIPv6Extensions returns well-formed eight-byte Destination Options headers.
+func makeL3bIPv6Extensions(count int) []l3bIPv6Extension {
+	extensions := make([]l3bIPv6Extension, count)
+	for idx := range extensions {
+		extensions[idx] = l3bIPv6Extension{kind: 60, header: make([]byte, 8)}
+	}
+	return extensions
 }
 
 // publishClassifyService publishes a service with one usable IPv4 real and ring.
@@ -2277,6 +2471,53 @@ func counterOf(t *testing.T, harness *nativetest.Dataplane, service, name string
 	packets, byteCount, err := readServiceCounter(harness.Instance(), service, name)
 	require.NoError(t, err)
 	return packets, byteCount
+}
+
+// Test_L3b_PacketAdmission_TransportLengths verifies that transport lengths
+// cannot extend past the declared IP extent even when the frame has padding.
+func Test_L3b_PacketAdmission_TransportLengths(t *testing.T) {
+	harness, agent := setupL3bHarness(t, "port0", "test")
+	wirePipeline(t, harness, agent, "port0", "test")
+	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
+		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.0.0.0/24")},
+	}})
+	publishClassifyModule(t, agent, "test", []moduleshm.DestinationFilterRule{{
+		Net4s: []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("192.168.1.0/24")},
+		ProtoRanges: filter.ProtoRanges{
+			filter.NewProtoRange(6, filter.AnySubtype()),
+			filter.NewProtoRange(17, filter.AnySubtype()),
+		},
+		VirtualService: "svc",
+	}})
+	const transport = ethHeaderLen + 20
+	for _, tc := range []struct {
+		name     string
+		protocol byte
+		change   func([]byte)
+	}{
+		{"TCP offset extends beyond IP", 6, func(frame []byte) { frame[transport+12] = 6 << 4 }},
+		{"UDP length extends beyond IP", 17, func(frame []byte) { binary.BigEndian.PutUint16(frame[transport+4:], 9) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, tc.protocol, 2, nil)
+			invalid := append(bytes.Clone(valid), 0, 0, 0, 0)
+			tc.change(invalid)
+			result, err := harness.SegmentedRound(0, 0, [][]byte{valid}, [][]byte{invalid})
+			require.NoError(t, err)
+			require.Len(t, result.Output, 1)
+			require.Equal(t, [][]byte{invalid}, result.Drop)
+		})
+	}
+	t.Run("IPv4 header checksum covers options", func(t *testing.T) {
+		frame := classifyFrame("10.0.0.1", "192.168.1.1", 12345, 80, 17, 0, nil)
+		valid := withIPv4Options(frame, []byte{1, 0, 0, 0})
+		invalid := bytes.Clone(valid)
+		invalid[ethHeaderLen+23] ^= 1
+		result, err := harness.SegmentedRound(0, 0, [][]byte{valid}, [][]byte{invalid})
+		require.NoError(t, err)
+		require.Len(t, result.Output, 1)
+		require.Equal(t, [][]byte{invalid}, result.Drop)
+	})
 }
 
 // Test_L3b_ClassifyOmittedSourcePortRanges verifies that omitted ports admit
@@ -2690,6 +2931,7 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 			transportOffset := ethHeaderLen + tc.networkLength
 			frame[transportOffset+1] = tc.code
 			binary.BigEndian.PutUint32(frame[transportOffset+4:transportOffset+8], 1280)
+			sealClassifyICMP(frame, transportOffset, tc.protocol)
 			packets := [][][]byte{}
 			for _, headBytes := range []int{1, 4, 7} {
 				splitOffset := transportOffset + headBytes
@@ -2717,12 +2959,12 @@ func Test_L3b_SegmentedICMPErrorsPassthrough(t *testing.T) {
 	}
 }
 
-// Test_L3b_ClassifyExemptPacketsPassthrough verifies that globally short ICMP
-// and unread protocols pass unchanged even with a published matching service.
+// Test_L3b_RejectsShortICMP verifies that incomplete ICMP messages drop
+// before a matching service observes them.
 //
 // Admitted TCP and UDP tunnel to the real, and a readable Echo request is
 // answered locally.
-func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
+func Test_L3b_RejectsShortICMP(t *testing.T) {
 	harness, agent := setupL3bHarness(t, "port0", "test")
 	wirePipeline(t, harness, agent, "port0", "test")
 	publishClassifyService(t, agent, "svc", "172.16.0.10", []objectshm.SourceFilterRule{{
@@ -2751,14 +2993,10 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 	}{
 		{"IPv4 short ICMP", "10.0.0.1", "192.168.1.1", 1, 0, 20, 0, 0},
 		{"IPv6 short ICMP", "2001:db8:1::1", "2001:db8:2::1", 58, 0, 40, 0, 0},
-		{"IPv4 truncated Echo passes through unanswered", "10.0.0.1", "192.168.1.1", 1, 8, 20, 1, 0},
-		{"IPv6 truncated Echo passes through unanswered", "2001:db8:1::1", "2001:db8:2::1", 58, 128, 40, 1, 0},
-		{"IPv4 one-byte non-Echo passes through", "10.0.0.1", "192.168.1.1", 1, 3, 20, 1, 0},
-		{"IPv6 one-byte non-Echo passes through", "2001:db8:1::1", "2001:db8:2::1", 58, 2, 40, 1, 0},
-		{"IPv4 unread protocol", "10.0.0.1", "192.168.1.1", 47, 0, 20, 0, 0},
-		{"IPv6 unread protocol", "2001:db8:1::1", "2001:db8:2::1", 47, 0, 40, 0, 0},
-		{"IPv4 unread protocol IP header split", "10.0.0.1", "192.168.1.1", 47, 0, 20, 0, 24},
-		{"IPv6 unread protocol IP header split", "2001:db8:1::1", "2001:db8:2::1", 47, 0, 40, 0, 24},
+		{"IPv4 truncated Echo", "10.0.0.1", "192.168.1.1", 1, 8, 20, 1, 0},
+		{"IPv6 truncated Echo", "2001:db8:1::1", "2001:db8:2::1", 58, 128, 40, 1, 0},
+		{"IPv4 one-byte non-Echo", "10.0.0.1", "192.168.1.1", 1, 3, 20, 1, 0},
+		{"IPv6 one-byte non-Echo", "2001:db8:1::1", "2001:db8:2::1", 58, 2, 40, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := classifyFrame(tc.source, tc.destination, 0, 0, tc.protocol, tc.subtype, nil)
@@ -2776,12 +3014,8 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			rejectedBefore, rejectedBytesBefore := counterOf(t, harness, "svc", "filter_rejected")
 			result, err := harness.SegmentedRound(0, 0, input...)
 			require.NoError(t, err)
-			require.Empty(t, result.Drop)
-			require.Len(t, result.Output, len(input))
-			for idx, output := range result.Output {
-				// Only the readable head is observable for chained passthrough.
-				require.Equal(t, input[idx][0], output)
-			}
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{frame}, result.Drop)
 			incomingAfter, incomingBytesAfter := counterOf(t, harness, "svc", "incoming")
 			rejectedAfter, rejectedBytesAfter := counterOf(t, harness, "svc", "filter_rejected")
 			require.Equal(t, incomingBefore, incomingAfter)
@@ -2806,6 +3040,7 @@ func Test_L3b_ClassifyExemptPacketsPassthrough(t *testing.T) {
 			// Request lifetime stays below the reply value to pin a restart, not a copy.
 			if tc.protocol == 1 {
 				frame[22] = 1
+				sealClassifyICMP(frame, ethHeaderLen+20, 1)
 			} else if tc.protocol == 58 {
 				frame[21] = 1
 			}
