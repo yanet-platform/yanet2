@@ -1,8 +1,5 @@
-# The demo creates three L3B services, and their session tables need a larger
-# L3B arena than the lab boot provides.
-
-# The file is the shared control plane default of the VM tests with the L3B
-# agent added at the arena size of the module default.
+# The default Lab boot omits L3B. Start its agent for the three demo services
+# and their session tables.
 logging:
   level: debug
 
