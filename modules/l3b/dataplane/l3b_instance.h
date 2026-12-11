@@ -431,13 +431,13 @@ l3b_instance_settle_and_reopen(
 	}
 	struct l3b_layout_header *layout = (void *)view->layout;
 	struct l3b_catalogue_mutation *mutation = &view->authority->mutation;
-	if (__atomic_load_n(&mutation->phase, __ATOMIC_SEQ_CST) ==
-		    L3B_CATALOGUE_ABORTED_UNSEALED &&
-	    mutation->epoch == epoch &&
-	    __atomic_load_n(&mutation->intent.operation, __ATOMIC_SEQ_CST) ==
-		    0) {
-		// No operation was issued. Let the next epoch start the first
-		// pair.
+	const uint64_t phase =
+		__atomic_load_n(&mutation->phase, __ATOMIC_SEQ_CST);
+	if (phase == L3B_CATALOGUE_ABORTED_UNSEALED &&
+	    mutation->epoch == epoch) {
+		// The unsealed operation left no published pair. Keep its IDs
+		// burned and free the mutation slot for the next epoch.
+		mutation->intent = (struct l3b_root_intent){0};
 		mutation->epoch = 0;
 		__atomic_store_n(
 			&mutation->phase,

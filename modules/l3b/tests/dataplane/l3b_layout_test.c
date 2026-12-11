@@ -276,6 +276,34 @@ test_catalogue_aborts_interrupted_reservation(void) {
 }
 
 static void
+test_catalogue_reuses_slot_after_settling_reserved_operation(void) {
+	struct catalogue_fixture test;
+	struct l3b_allocation_ref empty;
+	open_catalogue(&test, &empty, BLOCK_BYTES);
+	struct l3b_instance_view *view = &test.owner.view;
+	const uint64_t operation =
+		l3b_catalogue_mutation_begin(view, 0, 1, test.incarnation);
+	assert(operation != 0);
+	struct l3b_allocation_ref candidate;
+	claim(&test, 1, operation, &candidate);
+	assert(test.pool.blocks[1].claim != 0);
+	const uint64_t high_water = view->authority->identity_high_water;
+	l3b_enrollment_leave(view->slots);
+	assert(l3b_instance_finish_close(&test.owner, 1));
+	assert(l3b_instance_settle_and_reopen(
+		&test.owner, 1, settle_aborted, &test
+	));
+	assert(test.pool.blocks[1].claim == 0);
+	assert(view->authority->catalogue.location == empty.location);
+	assert(view->authority->identity_high_water == high_water);
+	assert(l3b_instance_enter(view, 0, 2, test.incarnation) != NULL);
+	assert(l3b_catalogue_mutation_begin(view, 0, 2, test.incarnation) >
+	       high_water);
+	l3b_enrollment_leave(view->slots);
+	close_catalogue(&test);
+}
+
+static void
 test_catalogue_settles_nondefault_blocks_after_guard_release(void) {
 	struct catalogue_fixture test;
 	struct l3b_allocation_ref empty;
@@ -341,6 +369,7 @@ main(void) {
 	test_arena_record_resolver_rejects_short_block();
 	test_epoch_rebind_leaves_claims_unchanged_on_identity_mismatch();
 	test_catalogue_aborts_interrupted_reservation();
+	test_catalogue_reuses_slot_after_settling_reserved_operation();
 	test_catalogue_settles_nondefault_blocks_after_guard_release();
 	return 0;
 }
