@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -22,8 +24,11 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -1537,4 +1542,125 @@ func TestUpdateAndDeleteConfig_NoDoubleFree(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assertAllHandlesFreed(t, backend)
+}
+
+// Test_ACLService_TransportRoundTrip verifies that editing a counter through
+// the packed representation preserves the transport match.
+func Test_ACLService_TransportRoundTrip(t *testing.T) {
+	backend := newFakeBackend()
+	network := memnet.NewNetwork()
+	listener := network.Listen("acl")
+	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
+	aclpb.RegisterACLServiceServer(server, newTestService(backend))
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	connection, err := grpc.NewClient("passthrough:///acl",
+		grpc.WithContextDialer(network.Dial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	client := aclpb.NewACLServiceClient(connection)
+	const name = "edge"
+	update := func(t *testing.T, rules ...*aclpb.Rule) {
+		t.Helper()
+		_, err := client.UpdateConfig(t.Context(), &aclpb.UpdateConfigRequest{Name: name, Rules: rules})
+		require.NoError(t, err)
+	}
+	readRules := func(t *testing.T) []*aclpb.Rule {
+		t.Helper()
+		shown, err := client.ShowConfig(t.Context(), &aclpb.ShowConfigRequest{Name: name})
+		require.NoError(t, err)
+		return shown.Rules
+	}
+	network4 := []*commonpb.IPv4Network{mustV4Network("0.0.0.0/0")}
+	tcp := func(flags *aclpb.Tcp) *aclpb.Transport {
+		return &aclpb.Transport{Protocol: &aclpb.Transport_Tcp{Tcp: flags}}
+	}
+	ack := tcp(&aclpb.Tcp{Ack: new(true)})
+	clearACK := tcp(&aclpb.Tcp{Ack: new(false)})
+	rst := tcp(&aclpb.Tcp{Rst: new(true)})
+	udpHeader := &aclpb.Transport{Protocol: &aclpb.Transport_Udp{Udp: &aclpb.Udp{}}}
+	udpNumber := &aclpb.Transport{Protocol: &aclpb.Transport_IpProtocol{IpProtocol: 17}}
+	cases := []struct {
+		name       string
+		transports []*aclpb.Transport
+		protocol   uint32
+		selected   func(uint32) bool
+		later      bool
+	}{
+		{"TCP established", []*aclpb.Transport{ack, rst}, 6, func(flags uint32) bool { return flags&0x14 != 0 }, false},
+		{"TCP header with either ACK value", []*aclpb.Transport{ack, clearACK}, 6, func(uint32) bool { return true }, false},
+		{"UDP header", []*aclpb.Transport{udpHeader}, 17, func(subtype uint32) bool { return subtype == 0 }, false},
+		{"UDP number", []*aclpb.Transport{udpNumber}, 17, func(uint32) bool { return true }, true},
+		{"UDP number includes header alternative", []*aclpb.Transport{udpHeader, udpNumber}, 17, func(uint32) bool { return true }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := &aclpb.Rule{Sources4: network4, Destinations4: network4, Counter: "before", Transports: tc.transports}
+			start := len(backend.CreatedHandles())
+			update(t, rule)
+			shown := readRules(t)
+			require.Len(t, shown, 1)
+			require.Empty(t, shown[0].Transports)
+			require.NotEmpty(t, shown[0].ProtoRanges)
+			shown[0].Counter = "after"
+			update(t, shown...)
+
+			handles := backend.CreatedHandles()[start:]
+			require.Len(t, handles, 2)
+			before, after := handles[0].Rules(), handles[1].Rules()
+			require.Len(t, before, 1)
+			require.Len(t, after, 1)
+			require.Empty(t, before[0].ProtoRanges)
+			require.True(t, proto.Equal(
+				&aclpb.Rule{Transports: tc.transports},
+				&aclpb.Rule{Transports: before[0].Transports},
+			))
+			require.Empty(t, after[0].Transports)
+			savedRanges := after[0].ProtoRanges
+			for subtype := range uint32(256) {
+				value := uint16(tc.protocol<<8 | subtype)
+				matched := slices.ContainsFunc(savedRanges, func(span filter.ProtoRange) bool {
+					return span.From <= value && value <= span.To
+				})
+				require.Equal(t, tc.selected(subtype), matched, "subtype %d", subtype)
+			}
+			require.Equal(t, tc.later, len(aclshm.SplitProtoRanges(savedRanges).Plain) != 0)
+			require.Equal(t, "before", before[0].Counter)
+			require.Equal(t, "after", after[0].Counter)
+		})
+	}
+
+	t.Run("equivalent updates keep the published configuration", func(t *testing.T) {
+		rule := &aclpb.Rule{Sources4: network4, Destinations4: network4, Transports: []*aclpb.Transport{ack, rst}}
+		update(t, rule)
+		published := backend.PublishCalls()
+
+		slices.Reverse(rule.Transports)
+		update(t, rule)
+		require.Equal(t, published, backend.PublishCalls())
+
+		update(t, readRules(t)...)
+		require.Equal(t, published, backend.PublishCalls())
+	})
+
+	t.Run("mixed formats preserve previous config", func(t *testing.T) {
+		legacy := &aclpb.UpdateConfigRequest{Name: name, Rules: []*aclpb.Rule{
+			{Sources4: network4, Destinations4: network4},
+			{Sources4: network4, Destinations4: network4, ProtoRanges: []*filterpb.ProtoRange{{From: 4353, To: 4354}}},
+		}}
+		update(t, legacy.Rules...)
+		mixed := proto.CloneOf(legacy)
+		mixed.Rules[1].Transports = []*aclpb.Transport{udpHeader}
+		_, err := client.UpdateConfig(t.Context(), mixed)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, "rules[1]: transports and proto_ranges cannot both be set")
+		shown := readRules(t)
+		require.Len(t, shown, len(legacy.Rules))
+		for idx, rule := range legacy.Rules {
+			require.True(t, proto.Equal(rule, shown[idx]))
+		}
+	})
 }

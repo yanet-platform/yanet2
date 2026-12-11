@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package modules.acl.controlplane.aclpb.v1;
+
+option go_package = "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclpb/v1;aclpb";
+
+message AnyTransport {}
+
+message Transport {
+  // Select exactly one condition. TCP, UDP, ICMP and ICMPv6 header conditions
+  // apply to unfragmented packets and first fragments carrying the header.
+  oneof protocol {
+    Tcp tcp = 1;
+    Udp udp = 2;
+    Icmp icmp = 3;
+    Icmp icmpv6 = 4;
+    // IP protocol number 0..255. Also matches later fragments of that protocol.
+    uint32 ip_protocol = 5;
+    // Matches any IP protocol. Other rule conditions still apply.
+    // Must be the rule's only transport condition.
+    AnyTransport any = 6;
+  }
+}
+
+// All specified flags must match. True requires a set bit and false a clear bit.
+// Omitted flags accept either value.
+message Tcp {
+  optional bool fin = 1;
+  optional bool syn = 2;
+  optional bool rst = 3;
+  optional bool psh = 4;
+  optional bool ack = 5;
+  optional bool urg = 6;
+  optional bool ece = 7;
+  optional bool cwr = 8;
+}
+
+message Udp {}
+
+message Icmp {
+  // Omit to match any ICMP type.
+  IcmpTypes types = 1;
+}
+
+// Supply one or more type numbers in 0..255.
+message IcmpTypes {
+  repeated uint32 values = 1;
+}

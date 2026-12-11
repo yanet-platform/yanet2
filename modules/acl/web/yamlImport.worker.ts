@@ -123,13 +123,18 @@ const convertRulesChunked = (rawRules: unknown[]): Promise<Rule[]> => {
     const total = rawRules.length;
     const results: Rule[] = new Array(total);
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
         let offset = 0;
 
         const processChunk = (): void => {
             const end = Math.min(offset + CHUNK_SIZE, total);
             for (let idx = offset; idx < end; idx++) {
-                results[idx] = convertRow(rawRules[idx]);
+                const row = rawRules[idx];
+                if (row && typeof row === 'object' && 'transports' in row) {
+                    reject(new Error(`rules[${idx}].transports is unsupported in ACL files. Use proto_ranges instead.`));
+                    return;
+                }
+                results[idx] = convertRow(row);
             }
             offset = end;
 
