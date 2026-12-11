@@ -71,7 +71,7 @@ jobs:
           toolchain: ${{ env.MIRI_TOOLCHAIN }}
           components: miri, rust-src
       # One nextest run per model executes every suite, one process per test.
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest@0.9.148
       # The borrow model is an interpreter flag (MIRIFLAGS), so both models
