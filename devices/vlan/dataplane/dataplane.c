@@ -57,6 +57,27 @@ frame_vlan_id(const struct rte_mbuf *mbuf) {
 	return rte_be_to_cpu_16(vlan_hdr->vlan_tci) & VLAN_TAG_ID_MASK;
 }
 
+/*
+ * Keeps the parsed headers on their bytes once a rewrite has moved part
+ * of the frame.
+ *
+ * A header at or past the given offset lies in the moved part and shifts
+ * by the delta; one before it stays. Only an absent header lies before
+ * it: the transport header of a frame that is not IP, which the parser
+ * leaves unrecorded at zero. That absent header must stay there, since
+ * shifted it would name bytes of the Ethernet header or lie past the
+ * frame.
+ */
+static inline void
+move_parsed_headers(struct packet *packet, uint16_t from, int16_t delta) {
+	if (packet->network_header.offset >= from) {
+		packet->network_header.offset += delta;
+	}
+	if (packet->transport_header.offset >= from) {
+		packet->transport_header.offset += delta;
+	}
+}
+
 static void
 vlan_output_handle(
 	struct dp_worker *dp_worker,
@@ -128,6 +149,13 @@ vlan_output_handle(
 				sizeof(struct rte_ether_hdr));
 			rte_pktmbuf_adj(mbuf, sizeof(struct rte_vlan_hdr));
 			packet_refresh_data_len(packet);
+			// The frame behind the tag moved back over it, and the
+			// parsed headers move with it.
+			move_parsed_headers(
+				packet,
+				offset + sizeof(struct rte_vlan_hdr),
+				-(int16_t)sizeof(struct rte_vlan_hdr)
+			);
 
 			/*
 			 * The device's output pipelines classify the frame
@@ -176,6 +204,13 @@ vlan_output_handle(
 				mbuf, char *, sizeof(struct rte_vlan_hdr)
 			),
 			sizeof(struct rte_ether_hdr));
+		// The frame behind the Ethernet header moved on by the tag,
+		// and the parsed headers move with it.
+		move_parsed_headers(
+			packet,
+			sizeof(struct rte_ether_hdr),
+			(int16_t)sizeof(struct rte_vlan_hdr)
+		);
 
 		ether_hdr = rte_pktmbuf_mtod_offset(
 			mbuf, struct rte_ether_hdr *, 0
