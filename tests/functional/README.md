@@ -2,8 +2,10 @@
 
 `tests/functional/framework` provides the QEMU, serial-console, packet-socket,
 and snapshot primitives used by the functional test packages. The preferred
-test lifecycle is `SetupHarness`: it prepares a cached baseline template,
-starts a reusable VM pool, and restores a clean booted VM for each test.
+test lifecycle is `SetupHarness`: it prepares a cached baseline template on
+top of the booted template, or on top of an optional cached provisioned
+template, starts a reusable VM pool, and restores a clean booted VM for each
+test.
 
 This document covers framework tests. For an interactive reusable VM, custom
 manifests, or built-in packet scenarios, see [`docs/lab.md`](../../docs/lab.md).
@@ -165,6 +167,15 @@ how to add package-specific `Dataplane` options and readiness hooks.
 - `ProjectRoot`: canonical repository root; empty uses the current project.
 - `Dataplane`, `Controlplane`, `Forward`, `Route`: custom YAML strings. Empty
   values use the framework defaults.
+- `Provision`, `ProvisionKey`: a hook for guest setup that does not depend on
+  the build, such as installing packages, and a key naming what it does, such
+  as its command list. Set both or neither. The hook runs once on a guest
+  restored from the booted template, with no host shares mounted, and the
+  harness caches the result as a provisioned template keyed by the image, the
+  VM size and `ProvisionKey`. Baselines start from that template, so a rebuilt
+  binary or plugin rebuilds only the baseline. Change the key whenever the
+  hook's commands change. Superseded provisioned templates are not pruned
+  automatically, since suites may share them. `make clean` removes them.
 - `Prepare`, `AfterStart`, `ProfileReady`: hooks for custom baseline setup and
   readiness checks.
 - `FingerprintFiles`: extra files included in baseline cache invalidation.
@@ -175,8 +186,9 @@ how to add package-specific `Dataplane` options and readiness hooks.
 - `ForceStop`: stop VMs even when `YANET_KEEP_VM_ALIVE` is set.
 
 The baseline cache is fingerprinted from the image, generated YAML, binaries,
-plugins, and configured extra files. Use a distinct `BaselineTag` when two
-packages intentionally need different captured guest state.
+plugins, configured extra files and, when `Provision` is set, `ProvisionKey`.
+Use a distinct `BaselineTag` when two packages intentionally need different
+captured guest state.
 
 ## Test Isolation
 
@@ -264,13 +276,17 @@ when unrelated packets on the egress must be observed rather than filtered.
 ## Snapshots and Custom Setup
 
 `SetupHarness` captures a reusable `baseline` template after its prepare and
-configuration hooks complete. For a custom package:
+configuration hooks complete. It starts from the booted template, or from a
+cached `provisioned` template when `Provision` is set. For a custom package:
 
 1. Set a unique `BaselineTag`.
 2. Provide custom YAML or hooks in `HarnessConfig`.
-3. Use `WithBootedVM` for tests that can start from the captured template.
-4. Use `Restore` when the package needs the baseline fast path and fallback.
-5. Use `PrepareLocalStorage`, `SaveSnapshot`, and `RestoreAndReconnect` only
+3. Put slow guest setup that does not depend on the build, such as package
+   installation, in `Provision` with its `ProvisionKey`, and keep the rest in
+   `Prepare`.
+4. Use `WithBootedVM` for tests that can start from the captured template.
+5. Use `Restore` when the package needs the baseline fast path and fallback.
+6. Use `PrepareLocalStorage`, `SaveSnapshot`, and `RestoreAndReconnect` only
    when the test owns an additional snapshot lifecycle. Calling
    `PrepareLocalStorage` again after restoring such a snapshot refreshes the
    guest's local copies from the current build.
@@ -285,13 +301,16 @@ Environment variables:
 - `YANET_QEMU_IMAGE` overrides the base image path.
 - `YANET_VM_CPUS` and `YANET_VM_MEMORY` (megabytes, optionally with an `M`
   or `G` suffix, e.g. `2048` or `16G`) override the VM's vCPUs and RAM; unset
-  keeps today's 2 vCPUs and 1G. A non-default size names its own cached booted
-  and baseline templates, since a saved snapshot only loads into the machine
-  shape it was taken on.
+  keeps today's 2 vCPUs and 1G. A non-default size names its own cached
+  booted, provisioned and baseline templates, since a saved snapshot only loads
+  into the machine shape it was taken on.
 - `YANET_VM_POOL_SIZE` sets the number of pool slots.
 - `YANET_VM_READY_TIMEOUT` overrides readiness timeout with a Go duration such
   as `5m`.
 - `YANET_TEST_DEBUG=1` enables verbose framework logging and packet dumps.
+  It also keeps every QEMU work directory in `/tmp`, including, on a run that
+  builds the provisioned template, the provision prep VM's overlay of about
+  1.5 GB.
 - `YANET_KEEP_VM_ALIVE=1` keeps QEMU running after tests for investigation and
   also enables debug logging; `ForceStop` overrides it for a harness.
 

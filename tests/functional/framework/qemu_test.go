@@ -643,9 +643,9 @@ func (m *scriptedMonitor) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
-// Test_QEMUManager_SendMonitorCommand_SnapshotTimeout verifies that saving or
-// loading a snapshot is sent under the long snapshot deadline, while every
-// other command keeps the default one.
+// Test_QEMUManager_SendMonitorCommand_SnapshotTimeout verifies that saving,
+// loading or deleting a snapshot is sent under the long snapshot deadline,
+// while every other command keeps the default one.
 func Test_QEMUManager_SendMonitorCommand_SnapshotTimeout(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -654,6 +654,7 @@ func Test_QEMUManager_SendMonitorCommand_SnapshotTimeout(t *testing.T) {
 	}{
 		{name: "snapshot save", command: "savevm preyanet", timeout: snapshotMonitorTimeout},
 		{name: "snapshot load", command: "loadvm baseline", timeout: snapshotMonitorTimeout},
+		{name: "snapshot delete", command: "delvm provisioned", timeout: snapshotMonitorTimeout},
 		{name: "resume", command: "cont", timeout: defaultMonitorTimeout},
 		{name: "pause", command: "stop", timeout: defaultMonitorTimeout},
 		{name: "network query", command: "info usernet", timeout: defaultMonitorTimeout},
