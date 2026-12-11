@@ -14,11 +14,11 @@
 
 static void
 test_snapshot_validation(void) {
-	struct l3b_accepted_snapshot_v1 snapshot = {
+	struct l3b_accepted_snapshot_v2 snapshot = {
 		.record =
 			{
 				.allocation = {.identity = 1},
-				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
+				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V2,
 				.bytes = sizeof(snapshot),
 				.state = L3B_ACCEPTED_SNAPSHOT_SEALED,
 			},
@@ -29,6 +29,10 @@ test_snapshot_validation(void) {
 	const struct l3b_allocation_ref ref = {.location = 8, .identity = 1};
 	snapshot.checksum = l3b_accepted_snapshot_checksum(&snapshot);
 	assert(l3b_accepted_snapshot_valid(&snapshot, ref, 0));
+	snapshot.record.format = UINT32_C(0x534e5001);
+	snapshot.checksum = l3b_accepted_snapshot_checksum(&snapshot);
+	assert(!l3b_accepted_snapshot_valid(&snapshot, ref, 0));
+	snapshot.record.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V2;
 	snapshot.record.state = 0;
 	snapshot.checksum = l3b_accepted_snapshot_checksum(&snapshot);
 	assert(!l3b_accepted_snapshot_valid(&snapshot, ref, 0));
@@ -52,15 +56,15 @@ test_snapshot_validation(void) {
 
 static void
 test_snapshot_requires_unique_sorted_names(void) {
-	const size_t bytes = sizeof(struct l3b_accepted_snapshot_v1) +
+	const size_t bytes = sizeof(struct l3b_accepted_snapshot_v2) +
 			     2 * sizeof(struct l3b_accepted_snapshot_row);
-	struct l3b_accepted_snapshot_v1 *snapshot = calloc(1, bytes);
+	struct l3b_accepted_snapshot_v2 *snapshot = calloc(1, bytes);
 	assert(snapshot != NULL);
-	*snapshot = (struct l3b_accepted_snapshot_v1){
+	*snapshot = (struct l3b_accepted_snapshot_v2){
 		.record =
 			{
 				.allocation = {.identity = 2},
-				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
+				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V2,
 				.bytes = bytes,
 				.operation = 3,
 				.state = L3B_ACCEPTED_SNAPSHOT_SEALED,
@@ -73,11 +77,13 @@ test_snapshot_requires_unique_sorted_names(void) {
 	};
 	snapshot->rows[0] = (struct l3b_accepted_snapshot_row){
 		.name = {.length = 1, .bytes = "a"},
+		.incarnation = 6,
 		.record = {.location = 24, .identity = 4},
 		.member_revision = 1,
 	};
 	snapshot->rows[1] = (struct l3b_accepted_snapshot_row){
 		.name = {.length = 1, .bytes = "b"},
+		.incarnation = 7,
 		.record = {.location = 32, .identity = 5},
 		.member_revision = 1,
 	};
@@ -92,6 +98,25 @@ test_snapshot_requires_unique_sorted_names(void) {
 	snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
 	assert(!l3b_accepted_snapshot_valid(snapshot, ref, 3));
 	snapshot->rows[0].name.bytes[0] = 'b';
+	snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
+	assert(!l3b_accepted_snapshot_valid(snapshot, ref, 3));
+	struct l3b_accepted_name *first = &snapshot->rows[0].name;
+	first->length = 255;
+	memset(first->bytes, 'a', sizeof(first->bytes));
+	snapshot->rows[1].name = *first;
+	first->bytes[254] = 'A';
+	snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
+	assert(l3b_accepted_snapshot_valid(snapshot, ref, 3));
+	struct l3b_accepted_name query = *first;
+	assert(l3b_accepted_incarnation(snapshot->rows, 2, &query) == 6);
+	query.bytes[254] = 'a';
+	assert(l3b_accepted_incarnation(snapshot->rows, 2, &query) == 7);
+	query.bytes[254] = 'b';
+	assert(l3b_accepted_incarnation(snapshot->rows, 2, &query) == 0);
+	query.length = 79;
+	memset(query.bytes + 79, 0, sizeof(query.bytes) - 79);
+	assert(l3b_accepted_incarnation(snapshot->rows, 2, &query) == 0);
+	snapshot->rows[0].incarnation = 0;
 	snapshot->checksum = l3b_accepted_snapshot_checksum(snapshot);
 	assert(!l3b_accepted_snapshot_valid(snapshot, ref, 3));
 	free(snapshot);
@@ -143,16 +168,16 @@ make_snapshot(
 		BLOCK_BYTES
 	));
 	const uint64_t offset = l3b_role_arena_append(
-		arena, sizeof(struct l3b_accepted_snapshot_v1)
+		arena, sizeof(struct l3b_accepted_snapshot_v2)
 	);
 	assert(offset != 0);
-	struct l3b_accepted_snapshot_v1 *snapshot =
+	struct l3b_accepted_snapshot_v2 *snapshot =
 		(void *)((uint8_t *)arena + offset);
-	*snapshot = (struct l3b_accepted_snapshot_v1){
+	*snapshot = (struct l3b_accepted_snapshot_v2){
 		.record =
 			{
 				.allocation = {.identity = ids + 2},
-				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V1,
+				.format = L3B_ACCEPTED_SNAPSHOT_FORMAT_V2,
 				.bytes = sizeof(*snapshot),
 				.operation =
 					predecessor.location == 0 ? 0 : ids + 1,
@@ -221,9 +246,9 @@ run_snapshot_root_switch_test(struct yanet_shm *shm) {
 		make_snapshot(&test, L3B_ACCEPTED_SNAPSHOT_BLOCK_A, empty);
 	const struct l3b_allocation_ref next =
 		make_snapshot(&test, L3B_ACCEPTED_SNAPSHOT_BLOCK_B, first);
-	const struct l3b_accepted_snapshot_v1 *first_snapshot =
+	const struct l3b_accepted_snapshot_v2 *first_snapshot =
 		(const void *)((const uint8_t *)view->layout + first.location);
-	struct l3b_accepted_snapshot_v1 *next_snapshot =
+	struct l3b_accepted_snapshot_v2 *next_snapshot =
 		(void *)((uint8_t *)view->layout + next.location);
 	assert(l3b_arena_root_publish(
 		view, &test.profile, test.blocks, NULL, empty, first

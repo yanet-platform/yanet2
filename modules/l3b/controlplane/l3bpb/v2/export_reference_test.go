@@ -520,6 +520,32 @@ func Test_ServiceExport_RejectsMissingName(t *testing.T) {
 	}
 }
 
+func Test_ServiceExport_PreservesFullName(t *testing.T) {
+	for _, suffix := range []string{"A", "a", "."} {
+		name := strings.Repeat("x", 254) + suffix
+		body, err := l3bpb.EncodeServiceExport(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := l3bpb.DecodeServiceExport(body)
+		if err != nil || got != name {
+			t.Fatalf("round trip of %q returned %q, error %v", name, got, err)
+		}
+	}
+}
+
+func Test_ServiceExport_RejectsInvalidPublicNames(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", 256), "svc/name", "svc\x00", "é"} {
+		if _, err := l3bpb.EncodeServiceExport(name); err == nil {
+			t.Errorf("encoded invalid service name %q", name)
+		}
+		body := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), name)
+		if _, err := l3bpb.DecodeServiceExport(body); err == nil {
+			t.Errorf("decoded invalid service name %q", name)
+		}
+	}
+}
+
 // fieldBytes returns the payload of one length-delimited field of a body.
 func fieldBytes(t *testing.T, body []byte, want protowire.Number) []byte {
 	t.Helper()
