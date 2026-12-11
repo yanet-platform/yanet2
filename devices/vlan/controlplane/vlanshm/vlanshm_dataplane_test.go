@@ -11,6 +11,7 @@ import (
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -20,7 +21,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
+	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
@@ -68,17 +71,17 @@ func publishVlanInto(t *testing.T, dataplane *nativetest.Dataplane, owner *agent
 	return device
 }
 
-// newVlanClassifyingDataplane returns a one-worker dataplane of the port
+// newVlanForwardingDataplane returns a one-worker dataplane of the port
 // port0 that loads the plain and vlan devices and the forward module,
 // with the agent "owner" attached, the empty pipelines "in" and
-// "port-out" and the pipeline "by-vlan" published.
+// "port-out" and the pipeline "by-rule" published.
 //
-// The pipeline "by-vlan" sends a packet to the output of port0 when its
-// VLAN id is the given one. Every other finishes the entry of the vlan
-// device, which backs no port, and lands on the drop list, so the frames
-// a stage puts out are the ones that left a device entry reporting that
-// id.
-func newVlanClassifyingDataplane(t *testing.T, vlan uint16) (*nativetest.Dataplane, *agent.Agent) {
+// The pipeline "by-rule" holds the forward module of the given rules. A
+// rule sends the packets it matches to the output of port0. Every other
+// frame finishes the entry of the vlan device, which backs no port, and
+// lands on the drop list, so the frames a stage puts out are the ones a
+// rule matched.
+func newVlanForwardingDataplane(t *testing.T, rules ...forwardshm.ForwardRule) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Devices:     []string{"port0"},
@@ -88,18 +91,13 @@ func newVlanClassifyingDataplane(t *testing.T, vlan uint16) (*nativetest.Datapla
 	owner := dataplane.AttachAgent(t, "owner", uint64(16*datasize.MB))
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
 
-	_, err := forward.NewBackend(owner, deliver).Update("by-vlan", forward.RuleSet{
-		Compiled: []forwardshm.ForwardRule{{
-			Target:     "port0",
-			Mode:       forwardshm.ModeOut,
-			Counter:    "by_vlan",
-			VlanRanges: filter.VlanRanges{{From: vlan, To: vlan}},
-		}},
-	})
+	_, err := forward.NewBackend(owner, deliver).Update(
+		"router", forward.RuleSet{Compiled: rules},
+	)
 	require.NoError(t, err)
 
-	dataplane.WireChain(t, "by-vlan", "by-vlan-func", []cpconfig.ChainModuleConfig{
-		{Type: "forward", Name: "by-vlan"},
+	dataplane.WireChain(t, "by-rule", "by-rule-func", []cpconfig.ChainModuleConfig{
+		{Type: "forward", Name: "router"},
 	})
 	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "in"}))
 	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "port-out"}))
@@ -112,6 +110,66 @@ func newVlanClassifyingDataplane(t *testing.T, vlan uint16) (*nativetest.Datapla
 		Output: []cpconfig.DevicePipelineConfig{{Name: "port-out", Weight: 1}},
 	})
 	return dataplane, owner
+}
+
+// vlanRule returns a rule sending out of port0 the packets of the VLAN id.
+func vlanRule(vlan uint16) forwardshm.ForwardRule {
+	return forwardshm.ForwardRule{
+		Target:     "port0",
+		Mode:       forwardshm.ModeOut,
+		Counter:    "by_vlan",
+		VlanRanges: filter.VlanRanges{{From: vlan, To: vlan}},
+	}
+}
+
+// destinationRule returns a rule sending out of port0 the datagrams bound
+// for a destination of the routing test, of either address family.
+func destinationRule() forwardshm.ForwardRule {
+	return forwardshm.ForwardRule{
+		Target:  "port0",
+		Mode:    forwardshm.ModeOut,
+		Counter: "by_destination",
+		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("198.51.100.1/32")},
+		Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous("2001:db8::1/128")},
+	}
+}
+
+// newVlanAclDataplane returns a one-worker dataplane of the port port0
+// that loads the plain and vlan devices and the acl module, with the agent
+// "owner" attached, the empty pipeline "in", the acl module acl0 of the
+// given rules and the pipeline "by-rule" holding it published.
+//
+// The module counts the frames it allows and the frames it denies, which
+// tells the rule that matched apart.
+func newVlanAclDataplane(t *testing.T, rules ...aclshm.ACLRule) (*nativetest.Dataplane, *agent.Agent) {
+	t.Helper()
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		CPMemory:    uint64(128 * datasize.MB),
+		Devices:     []string{"port0"},
+		Modules:     []string{"acl"},
+		DeviceTypes: []string{"plain", "vlan"},
+	})
+	owner := dataplane.AttachAgent(t, "owner", uint64(32*datasize.MB))
+	deliver := cpconfig.WithDelivery(dataplane.Deliver)
+
+	module, err := aclshm.NewConfig(owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{module}, deliver))
+
+	dataplane.WireChain(t, "by-rule", "by-rule-func", []cpconfig.ChainModuleConfig{
+		{Type: "acl", Name: "acl0"},
+	})
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "in"}))
+	return dataplane, owner
+}
+
+// aclPosition is where the output pipeline of the vlan device holds the
+// acl module of the port test.
+var aclPosition = zone.ModulePosition{
+	Device: "vlan0", Pipeline: "by-rule", Function: "by-rule-func",
+	Chain: "by-rule-func_chain", ModuleType: "acl", ModuleName: "acl0",
 }
 
 // deviceSlot returns the registry slot of the published device of a name.
@@ -129,45 +187,110 @@ func deviceSlot(t *testing.T, dataplane *nativetest.Dataplane, name string) uint
 	return 0
 }
 
-// taggedFrame returns an Ethernet frame of an IPv4 UDP datagram carrying
-// the 802.1Q tags of the given control identifiers, outermost first.
-//
-// The payload keeps the frame past the Ethernet minimum, so the frame
-// carries no padding a tag's room would move.
-func taggedFrame(t *testing.T, tcis ...uint16) []byte {
-	t.Helper()
+// The destination addresses the frames are built for: one per address
+// family that the routing rule names, and one it does not.
+var (
+	ipv4Destination  = net.IPv4(198, 51, 100, 1)
+	ipv6Destination  = net.ParseIP("2001:db8::1")
+	otherDestination = net.IPv4(192, 0, 2, 200)
+)
+
+// ethernetStack returns the Ethernet header and the 802.1Q tags, outermost
+// first, that carry the given control identifiers, announcing the type of
+// what follows the last of them.
+func ethernetStack(etherType layers.EthernetType, tcis ...uint16) []gopacket.SerializableLayer {
 	ethernet := &layers.Ethernet{
 		SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
 		DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
-		EthernetType: layers.EthernetTypeIPv4,
+		EthernetType: etherType,
 	}
 	stack := []gopacket.SerializableLayer{ethernet}
 	for idx, tci := range tcis {
-		etherType := layers.EthernetTypeIPv4
+		announced := etherType
 		if idx+1 < len(tcis) {
-			etherType = layers.EthernetTypeDot1Q
+			announced = layers.EthernetTypeDot1Q
 		}
 		stack = append(stack, &layers.Dot1Q{
 			Priority:       uint8(tci >> 13),
 			DropEligible:   tci&0x1000 != 0,
 			VLANIdentifier: tci & 0x0fff,
-			Type:           etherType,
+			Type:           announced,
 		})
 	}
 	if len(tcis) != 0 {
 		ethernet.EthernetType = layers.EthernetTypeDot1Q
 	}
-	ip := &layers.IPv4{
-		Version:  4,
-		TTL:      64,
-		Protocol: layers.IPProtocolUDP,
-		SrcIP:    net.IPv4(192, 0, 2, 1),
-		DstIP:    net.IPv4(198, 51, 100, 1),
+	return stack
+}
+
+// udpFrame returns the Ethernet frame of a UDP datagram to the destination
+// port, to the destination address and from the source address of its
+// family, carrying the 802.1Q tags of the given control identifiers,
+// outermost first.
+//
+// The payload keeps the frame past the Ethernet minimum, so the frame
+// carries no padding a tag's room would move.
+func udpFrame(t *testing.T, destination net.IP, port uint16, tcis ...uint16) []byte {
+	t.Helper()
+	etherType := layers.EthernetTypeIPv4
+	var network gopacket.NetworkLayer
+	var header gopacket.SerializableLayer
+	if destination.To4() == nil {
+		etherType = layers.EthernetTypeIPv6
+		ipv6 := &layers.IPv6{
+			Version:    6,
+			HopLimit:   64,
+			NextHeader: layers.IPProtocolUDP,
+			SrcIP:      net.ParseIP("2001:db8::2"),
+			DstIP:      destination,
+		}
+		network, header = ipv6, ipv6
+	} else {
+		ipv4 := &layers.IPv4{
+			Version:  4,
+			TTL:      64,
+			Protocol: layers.IPProtocolUDP,
+			SrcIP:    net.IPv4(192, 0, 2, 1),
+			DstIP:    destination,
+		}
+		network, header = ipv4, ipv4
 	}
-	udp := &layers.UDP{SrcPort: 12345, DstPort: 9}
-	require.NoError(t, udp.SetNetworkLayerForChecksum(ip))
-	stack = append(stack, ip, udp, gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)))
+	udp := &layers.UDP{SrcPort: 12345, DstPort: layers.UDPPort(port)}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(network))
+	stack := append(
+		ethernetStack(etherType, tcis...),
+		header,
+		udp,
+		gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)),
+	)
 	return xpacket.LayersToPacket(t, stack...).Data()
+}
+
+// arpFrame returns the Ethernet frame of an ARP request carrying the 802.1Q
+// tags of the given control identifiers, outermost first: a frame of no
+// address family, in which the parser finds no transport header.
+func arpFrame(t *testing.T, tcis ...uint16) []byte {
+	t.Helper()
+	request := &layers.ARP{
+		AddrType:          layers.LinkTypeEthernet,
+		Protocol:          layers.EthernetTypeIPv4,
+		HwAddressSize:     6,
+		ProtAddressSize:   4,
+		Operation:         layers.ARPRequest,
+		SourceHwAddress:   []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
+		SourceProtAddress: []byte{192, 0, 2, 1},
+		DstHwAddress:      []byte{0, 0, 0, 0, 0, 0},
+		DstProtAddress:    []byte{192, 0, 2, 2},
+	}
+	return xpacket.LayersToPacket(t, append(ethernetStack(layers.EthernetTypeARP, tcis...), request)...).Data()
+}
+
+// taggedFrame returns the frame of the UDP datagram to port 9 at the IPv4
+// destination, carrying the 802.1Q tags of the given control identifiers,
+// outermost first.
+func taggedFrame(t *testing.T, tcis ...uint16) []byte {
+	t.Helper()
+	return udpFrame(t, ipv4Destination, 9, tcis...)
 }
 
 // ethernetFrame returns an Ethernet frame of an IPv4 UDP datagram, tagged
@@ -350,8 +473,8 @@ func Test_NewDevice_DataplaneOutputReportsCarriedVlan(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dataplane, owner := newVlanClassifyingDataplane(t, tc.vlan)
-			publishVlanInto(t, dataplane, owner, "vlan0", tc.device, "by-vlan")
+			dataplane, owner := newVlanForwardingDataplane(t, vlanRule(tc.vlan))
+			publishVlanInto(t, dataplane, owner, "vlan0", tc.device, "by-rule")
 
 			result, err := dataplane.RunStage(nativetest.Stage{
 				Device: deviceSlot(t, dataplane, "vlan0"),
@@ -366,6 +489,297 @@ func Test_NewDevice_DataplaneOutputReportsCarriedVlan(t *testing.T) {
 			}
 			require.Equal(t, [][]byte{tc.emitted}, result.Output)
 			require.Empty(t, result.Drop)
+		})
+	}
+}
+
+// Test_NewDevice_DataplaneOutputRoutesRewrittenFrames verifies that a frame
+// the output entry of a vlan device stripped of its tag or gave a tag is
+// routed by the addresses it carries, as an untouched and a retagged frame
+// is.
+//
+// The output pipeline of the published device holds a forward rule sending
+// out of port0 the datagrams bound for one destination of either address
+// family. Every other frame finishes the entry of the vlan device, which
+// backs no port, and lands on the drop list.
+func Test_NewDevice_DataplaneOutputRoutesRewrittenFrames(t *testing.T) {
+	cases := []struct {
+		name string
+		// The tag the device is configured for.
+		device uint16
+		// The destination address of the frame's datagram.
+		destination net.IP
+		// The tags the frame arrives with.
+		tags []uint16
+		// Whether the rule sends the frame out of port0.
+		routed bool
+	}{
+		{
+			name:        "untouched ipv4 frame is routed",
+			destination: ipv4Destination,
+			routed:      true,
+		},
+		{
+			name:        "retagged ipv4 frame is routed",
+			device:      100,
+			destination: ipv4Destination,
+			tags:        []uint16{7},
+			routed:      true,
+		},
+		{
+			name:        "stripped ipv4 frame is routed",
+			destination: ipv4Destination,
+			tags:        []uint16{7},
+			routed:      true,
+		},
+		{
+			name:        "ipv4 frame given a tag is routed",
+			device:      100,
+			destination: ipv4Destination,
+			routed:      true,
+		},
+		{
+			name:        "untouched ipv6 frame is routed",
+			destination: ipv6Destination,
+			routed:      true,
+		},
+		{
+			name:        "stripped ipv6 frame is routed",
+			destination: ipv6Destination,
+			tags:        []uint16{7},
+			routed:      true,
+		},
+		{
+			name:        "ipv6 frame given a tag is routed",
+			device:      100,
+			destination: ipv6Destination,
+			routed:      true,
+		},
+		{
+			name:        "stripped frame of another destination is not routed",
+			destination: otherDestination,
+			tags:        []uint16{7},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newVlanForwardingDataplane(t, destinationRule())
+			publishVlanInto(t, dataplane, owner, "vlan0", tc.device, "by-rule")
+
+			result, err := dataplane.RunStage(nativetest.Stage{
+				Device: deviceSlot(t, dataplane, "vlan0"),
+				Output: true,
+			}, udpFrame(t, tc.destination, 9, tc.tags...))
+			require.NoError(t, err)
+
+			// The frame the device leaves carries the device's tag,
+			// or none when the device has none.
+			var left []uint16
+			if tc.device != 0 {
+				left = []uint16{tc.device}
+			}
+			frame := udpFrame(t, tc.destination, 9, left...)
+			if tc.routed {
+				require.Equal(t, [][]byte{frame}, result.Output)
+				require.Empty(t, result.Drop)
+				return
+			}
+			require.Empty(t, result.Output)
+			require.Equal(t, [][]byte{frame}, result.Drop)
+		})
+	}
+}
+
+// The IP protocol number of UDP.
+const protoUDP = 17
+
+// aclPortRules returns the rules of the acl of the port test: one allowing
+// the UDP datagrams of any address to port 9, and one denying anything.
+func aclPortRules() []aclshm.ACLRule {
+	return []aclshm.ACLRule{
+		{
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionAllow}},
+			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoUDP, filter.AnySubtype())},
+			DstPortRanges: filter.PortRanges{{From: 9, To: 9}},
+		},
+		{
+			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+		},
+	}
+}
+
+// aclActions returns the packets the acl module of the dataplane allowed
+// and the packets it denied.
+func aclActions(t *testing.T, dataplane *nativetest.Dataplane) (allowed, denied uint64) {
+	t.Helper()
+	for _, counter := range dataplane.ModuleCounters(t, aclPosition, []string{"acl_action_allow", "acl_action_deny"}) {
+		require.Len(t, counter.Values, 1, "the counter has a slot for the one worker")
+		require.Len(t, counter.Values[0], 1, "the counter holds packets alone")
+		switch counter.Name {
+		case "acl_action_allow":
+			allowed = counter.Values[0][0]
+		case "acl_action_deny":
+			denied = counter.Values[0][0]
+		}
+	}
+	require.NotZero(t, allowed+denied, "the acl leaves no frame uncounted")
+	return allowed, denied
+}
+
+// Test_NewDevice_DataplaneOutputMatchesRewrittenFramesByPort verifies that
+// the transport header of a frame the output entry of a vlan device
+// stripped of its tag or gave a tag is read where it lies, as it is for an
+// untouched and a retagged frame.
+//
+// The output pipeline of the published device holds an acl whose first
+// rule allows the datagrams to one destination port and whose last rule
+// denies anything. The module counts the frames it allows and the frames
+// it denies, so the counter that moved shows where the port was read from.
+func Test_NewDevice_DataplaneOutputMatchesRewrittenFramesByPort(t *testing.T) {
+	cases := []struct {
+		name string
+		// The tag the device is configured for.
+		device uint16
+		// The destination address of the frame's datagram.
+		destination net.IP
+		// The tags the frame arrives with.
+		tags []uint16
+		// The destination port of the frame's datagram.
+		port uint16
+		// Whether the port rule allows the frame.
+		allowed bool
+	}{
+		{
+			name:        "untouched ipv4 frame matches by its port",
+			destination: ipv4Destination,
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "retagged ipv4 frame matches by its port",
+			device:      100,
+			destination: ipv4Destination,
+			tags:        []uint16{7},
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "stripped ipv4 frame matches by its port",
+			destination: ipv4Destination,
+			tags:        []uint16{7},
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "ipv4 frame given a tag matches by its port",
+			device:      100,
+			destination: ipv4Destination,
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "untouched ipv6 frame matches by its port",
+			destination: ipv6Destination,
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "stripped ipv6 frame matches by its port",
+			destination: ipv6Destination,
+			tags:        []uint16{7},
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "ipv6 frame given a tag matches by its port",
+			device:      100,
+			destination: ipv6Destination,
+			port:        9,
+			allowed:     true,
+		},
+		{
+			name:        "ipv4 frame of another port is denied",
+			destination: ipv4Destination,
+			port:        10,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newVlanAclDataplane(t, aclPortRules()...)
+			publishVlanInto(t, dataplane, owner, "vlan0", tc.device, "by-rule")
+
+			_, err := dataplane.RunStage(nativetest.Stage{
+				Device: deviceSlot(t, dataplane, "vlan0"),
+				Output: true,
+			}, udpFrame(t, tc.destination, tc.port, tc.tags...))
+			require.NoError(t, err)
+
+			allowed, denied := aclActions(t, dataplane)
+			if tc.allowed {
+				require.Equal(t, uint64(1), allowed, "packets the acl allowed")
+				require.Zero(t, denied, "packets the acl denied")
+				return
+			}
+			require.Zero(t, allowed, "packets the acl allowed")
+			require.Equal(t, uint64(1), denied, "packets the acl denied")
+		})
+	}
+}
+
+// Test_NewDevice_DataplaneOutputMovesOnlyRecordedHeaders verifies that the
+// output entry of a vlan device moves the parsed headers of a frame that is
+// not IP no further than the frame has them: its network header follows the
+// frame, and the transport header the parser left unrecorded stays so,
+// whether the device stripped a tag from the frame or gave it one.
+//
+// That absent header sits at offset zero, where a shift would leave it
+// naming bytes of the Ethernet header or a position past the frame. The
+// stage reports the offsets of every frame, which shows where each header
+// is read from. The device backs no port, so the frame ends in the drop
+// list.
+func Test_NewDevice_DataplaneOutputMovesOnlyRecordedHeaders(t *testing.T) {
+	cases := []struct {
+		name string
+		// The tag the device is configured for.
+		device uint16
+		// The tags the frame arrives with.
+		tags []uint16
+		// The offset of the network header in the frame that leaves.
+		network uint16
+	}{
+		{
+			name:    "stripped frame that is not ip",
+			tags:    []uint16{7},
+			network: etherHeaderLen,
+		},
+		{
+			name:    "frame that is not ip given a tag",
+			device:  100,
+			network: etherHeaderLen + tagLen,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newDataplane(t)
+			publishVlan(t, dataplane, owner, "vlan0", tc.device)
+
+			result, err := dataplane.RunStage(nativetest.Stage{
+				Device: deviceSlot(t, dataplane, "vlan0"),
+				Output: true,
+			}, arpFrame(t, tc.tags...))
+			require.NoError(t, err)
+
+			require.Len(t, result.DropDescriptors, 1, "the descriptor of the one frame")
+			require.Equal(t, tc.network, result.DropDescriptors[0].NetworkOffset, "offset of the network header")
+			require.Zero(t, result.DropDescriptors[0].TransportOffset, "offset of the absent transport header")
 		})
 	}
 }
