@@ -28,6 +28,21 @@ func Test_NewTallyConfig_RefusesNameItsFieldCannotHold(t *testing.T) {
 	require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 }
 
+// Test_NewTallyConfig_RefusesOversizedSlots verifies that an impossible
+// worker count is invalid, not exhaustion, and leaves no configuration.
+func Test_NewTallyConfig_RefusesOversizedSlots(t *testing.T) {
+	owner := newOwner(t, 1)
+	free := owner.FreeSize()
+	owner.Instance.Dp.WorkerCount = ^uint64(0)
+	defer func() { owner.Instance.Dp.WorkerCount = 1 }()
+
+	module, err := sdkfixture.NewTallyConfig(owner, "config", 7, true)
+
+	require.ErrorIs(t, err, sdkfixture.ErrInvalidArgument)
+	require.Nil(t, module)
+	require.Equal(t, free, owner.FreeSize())
+}
+
 // Test_NewTallyConfig_PerWorkerFieldHoldsEveryWorker verifies that the slots
 // per worker of a tally configuration hold one for each worker of the
 // owner's dataplane, which the dataplane's handles trust unchecked.

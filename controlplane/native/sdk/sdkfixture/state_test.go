@@ -78,6 +78,21 @@ func Test_NewStateObject_RefusesInvalidInput(t *testing.T) {
 	}
 }
 
+// Test_NewStateObject_RefusesOversizedSlots verifies that an impossible
+// worker count invalidates the build and releases the earlier allocations.
+func Test_NewStateObject_RefusesOversizedSlots(t *testing.T) {
+	owner := newOwner(t, 1)
+	free := owner.FreeSize()
+	owner.Instance.Dp.WorkerCount = ^uint64(0)
+	defer func() { owner.Instance.Dp.WorkerCount = 1 }()
+
+	object, err := sdkfixture.NewStateObject(owner, "state", 10, 4)
+
+	require.ErrorIs(t, err, sdkfixture.ErrInvalidArgument)
+	require.Nil(t, object)
+	require.Equal(t, free, owner.FreeSize())
+}
+
 // Test_NewStateObject_PerWorkerFieldsHoldEveryWorker verifies that the slots
 // and the regions per worker of a state object hold one for each worker of
 // the owner's dataplane, which the dataplane's handles trust unchecked.

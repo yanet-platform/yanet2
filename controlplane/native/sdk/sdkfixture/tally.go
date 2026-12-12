@@ -9,6 +9,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // parityValues is the count of values of the counter by parity of a tally
@@ -100,8 +101,8 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 	if err := buildLanes(module, &body.ById, withLanes); err != nil {
 		return err
 	}
-	if err := newSlots(&module.Entity.MemoryContext, &body.Seen, workers, 0); err != nil {
-		return fmt.Errorf("worker slots: %w", err)
+	if err := sdk.BuildSlots(&module.Entity.MemoryContext, &body.Seen, workers, 0); err != nil {
+		return workerSlotError(err)
 	}
 	return nil
 }
@@ -129,6 +130,6 @@ func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes
 
 // destroyTally frees the slot per worker, then the header and the block.
 func destroyTally(config *moduleBlock[TallyConfig]) {
-	freeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen)
+	sdk.FreeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen)
 	finiModule(config)
 }

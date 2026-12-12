@@ -341,6 +341,24 @@ func Test_Stash_ObjectWorkerSlot_CountsPerWorker(t *testing.T) {
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 11 + 12, 2: 11}), bed.counter(stash, "seen"))
 }
 
+// Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress verifies that a live
+// link protects the worker's running value as well as the object's allocation.
+func Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress(t *testing.T) {
+	bed, object, stash := servedStashInstance(t)
+	bed.run(1, arpFrames(2)...)
+	used := bed.used()
+
+	err := object.Free()
+
+	require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
+	require.Equal(t, used, bed.used())
+	bed.publishModules(bed.forwardInstance())
+	before := bed.counter(stash, "seen")
+	bed.run(1, arpFrames(1)...)
+	growth := counterGrowth(t, before, bed.counter(stash, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 13}), growth)
+}
+
 // Test_Stash_ObjectWorkerSlot_SurvivesConfigReplace verifies that the
 // object's slot of a worker outlives the configuration linking it: after a
 // replacement, two more packets on worker 1 go on from 12 to 13 and 14, and
@@ -353,8 +371,11 @@ func Test_Stash_ObjectWorkerSlot_SurvivesConfigReplace(t *testing.T) {
 	bed.publishModules(replacement)
 	before := bed.counter(replacement, "seen")
 
-	bed.run(1, arpFrames(2)...)
+	bed.run(1, arpFrames(1)...)
 
+	first := counterGrowth(t, before, bed.counter(replacement, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 13}), first)
+	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(replacement, "seen"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 13 + 14}), growth)
 }
@@ -400,8 +421,11 @@ func Test_Stash_ObjectWorkerSlot_RestartsWithANewObject(t *testing.T) {
 	bed.publishObjects(bed.state("state", 20))
 	before := bed.counter(stash, "seen")
 
-	bed.run(1, arpFrames(2)...)
+	bed.run(1, arpFrames(1)...)
 
+	first := counterGrowth(t, before, bed.counter(stash, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 21}), first)
+	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(stash, "seen"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 21 + 22}), growth)
 }
