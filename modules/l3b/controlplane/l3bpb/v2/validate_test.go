@@ -45,6 +45,85 @@ func Test_Validate_UnknownField_Rejected(t *testing.T) {
 	require.ErrorContains(t, err, "unknown fields")
 }
 
+// Test_Validate_VirtualService_IPv6Source verifies that even a zero-weight
+// IPv6 member activates the check for every possible client contribution.
+func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
+	loopback := []byte{15: 1}
+	multicast := []byte{0: 0xff, 15: 1}
+	unicast := []byte{0: 0x20, 1: 1, 15: 1}
+	for _, tc := range []struct {
+		name          string
+		base, address []byte
+		prefix        *uint32
+		wantError     string
+	}{
+		{"omitted base can produce zero", nil, nil, nil, "unspecified"},
+		{"base can produce a mapped address", loopback, nil, nil, "IPv4-mapped"},
+		{"base fixes the first byte", unicast, nil, nil, ""},
+		{"multicast base", multicast, nil, nil, "multicast"},
+		{"first spliced byte", []byte{8: 1, 15: 0}, nil, nil, "unspecified"},
+		{"before splice", []byte{7: 1, 15: 0}, nil, nil, ""},
+		{"zero prefix can produce multicast", unicast, unicast, proto.Uint32(0), "multicast"},
+		{"one bit retains the first byte", multicast, unicast, proto.Uint32(1), ""},
+		{"selected multicast", unicast, multicast, nil, "multicast"},
+		{"last byte replaced", nil, []byte{15: 2}, proto.Uint32(120), "unspecified"},
+		{"last byte retained", nil, loopback, proto.Uint32(121), ""},
+		{"explicit literal", nil, loopback, proto.Uint32(128), ""},
+		{"omitted prefix selects literal", nil, loopback, nil, ""},
+		{"base suffix prevents zero", loopback, []byte{15: 0}, proto.Uint32(48), ""},
+		{"high suffix byte prevents zero", []byte{14: 1, 15: 0}, []byte{15: 0}, proto.Uint32(48), ""},
+		{"mapped marker ends outside splice", nil, []byte{11: 255, 15: 0}, proto.Uint32(56), "IPv4-mapped"},
+		{"fixed byte prevents mapping", nil, []byte{11: 254, 15: 0}, proto.Uint32(56), ""},
+		{"mapped marker starts outside splice", nil, []byte{10: 255, 15: 0}, proto.Uint32(88), "IPv4-mapped"},
+		{"fixed first byte prevents mapping", nil, []byte{10: 254, 15: 0}, proto.Uint32(88), ""},
+		{"base suffix cannot prevent mapped output", loopback, []byte{15: 0}, proto.Uint32(80), "IPv4-mapped"},
+		{"base suffix ignored", loopback, []byte{15: 0}, proto.Uint32(81), "unspecified"},
+		{"mapped literal", nil, []byte{10: 255, 11: 255, 15: 1}, nil, "IPv4-mapped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := validVirtualService()
+			service.SourceBaseIpv4 = []byte{192, 0, 2, 1}
+			service.Reals.Members = []*l3bpb.Real{{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}}}
+			service.SourceBaseIpv6 = tc.base
+			if tc.address != nil {
+				service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{
+					Address:      tc.address,
+					PrefixLength: tc.prefix,
+				}
+			}
+			require.NoError(t, service.Validate())
+			service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+				Key:           &l3bpb.RealKey{DestinationAddress: unicast},
+				InitialWeight: proto.Uint32(0),
+			})
+			before := proto.CloneOf(service)
+			err := service.Validate()
+			require.True(t, proto.Equal(before, service))
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			service.Reals.Members = service.Reals.Members[:1]
+			require.NoError(t, service.Validate())
+		})
+	}
+}
+
+// Test_Validate_DormantIPv6Source verifies that omitting all IPv6 members
+// only skips output checks, not the shape of the configured inputs.
+func Test_Validate_DormantIPv6Source(t *testing.T) {
+	service := validVirtualService()
+	service.SourceBaseIpv6 = []byte{1}
+	require.ErrorContains(t, service.Validate(), "source_base_ipv6")
+	service.SourceBaseIpv6 = nil
+	service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{}
+	require.ErrorContains(t, service.Validate(), "source_template_ipv6")
+	service.SourceTemplateIpv6.Address = []byte{15: 1}
+	service.SourceTemplateIpv6.PrefixLength = proto.Uint32(129)
+	require.ErrorContains(t, service.Validate(), "prefix_length")
+}
+
 // Test_Validate_VirtualService_RequiredParts verifies that a virtual service
 // without its key, parent, reals wrapper or scheduler is refused.
 func Test_Validate_VirtualService_RequiredParts(t *testing.T) {
