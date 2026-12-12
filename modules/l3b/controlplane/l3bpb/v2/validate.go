@@ -363,6 +363,46 @@ func (m *Ipv6SourceTemplate) Validate() error {
 	return nil
 }
 
+// validateIPv6Source checks every possible four-byte client contribution.
+func validateIPv6Source(base []byte, template *Ipv6SourceTemplate) error {
+	var address [16]byte
+	copy(address[:], base)
+	// The default splice starts at byte eight. A template moves the splice
+	// past its prefix and keeps the base suffix through prefix length 80.
+	start := 8
+	if template != nil {
+		prefix := uint32(128)
+		if template.PrefixLength != nil {
+			prefix = template.GetPrefixLength()
+		}
+		start = int((prefix + 7) / 8)
+		if prefix <= 80 {
+			copy(address[:14], template.GetAddress())
+		} else {
+			copy(address[:], template.GetAddress())
+		}
+	}
+	if start == 0 || address[0] == 0xff {
+		return errors.New("ipv6 tunnel source can be multicast")
+	}
+	// Each spliced byte is independent. A forbidden prefix is reachable
+	// exactly when every fixed byte in that prefix matches.
+	end := min(start+4, len(address))
+	clear(address[start:end])
+	if address == [16]byte{} {
+		return errors.New("ipv6 tunnel source can be unspecified")
+	}
+	for _, idx := range []int{10, 11} {
+		if start <= idx && idx < end {
+			address[idx] = 0xff
+		}
+	}
+	if isMappedIPv6(address[:]) {
+		return errors.New("ipv6 tunnel source can be IPv4-mapped")
+	}
+	return nil
+}
+
 // Validate checks the writable real server.
 func (m *Real) Validate() error {
 	if err := validateUnknown("real", m); err != nil {
@@ -437,8 +477,8 @@ func (m *SessionTimeouts) Validate() error {
 
 // Validate checks the virtual service writable block.
 //
-// Source fields are checked for shape. Before publication the caller must
-// validate the generated sources for each configured outer address family.
+// Dormant sources still require valid structure. With IPv6 members, every
+// possible client contribution must produce an admissible IPv6 source.
 func (m *VirtualService) Validate() error {
 	if err := validateUnknown("vs", m); err != nil {
 		return err
@@ -511,6 +551,18 @@ func (m *VirtualService) Validate() error {
 		if err := m.GetSourceTemplateIpv6().Validate(); err != nil {
 			return fmt.Errorf("source_template_ipv6: %w", err)
 		}
+	}
+	for _, member := range m.GetReals().GetMembers() {
+		if len(member.GetKey().GetDestinationAddress()) != 16 {
+			continue
+		}
+		if err := validateIPv6Source(m.GetSourceBaseIpv6(), m.GetSourceTemplateIpv6()); err != nil {
+			if m.GetSourceTemplateIpv6() != nil {
+				return fmt.Errorf("source_template_ipv6: %w", err)
+			}
+			return fmt.Errorf("source_base_ipv6: %w", err)
+		}
+		break
 	}
 	if m.MaxSessionSlots != nil {
 		if err := validateSessionCeiling(
