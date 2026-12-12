@@ -32,6 +32,92 @@ func validVirtualService() *l3bpb.VirtualService {
 	}
 }
 
+// Test_Validate_VirtualService_IPv4Source checks the selected source for configured tunnel families.
+func Test_Validate_VirtualService_IPv4Source(t *testing.T) {
+	ipv4 := []byte{192, 0, 2, 1}
+	ipv6 := []byte{15: 1}
+	zero := []byte{0, 0, 0, 0}
+	for _, tc := range []struct {
+		name           string
+		base, override []byte
+		members        [][]byte
+		valid          bool
+	}{
+		{"missing base", nil, nil, [][]byte{ipv4}, false},
+		{"zero network", []byte{0, 255, 255, 255}, nil, [][]byte{ipv4}, false},
+		{"first multicast", []byte{224, 0, 0, 0}, nil, [][]byte{ipv4}, false},
+		{"last multicast", []byte{239, 255, 255, 255}, nil, [][]byte{ipv4}, false},
+		{"below multicast", []byte{223, 255, 255, 255}, nil, [][]byte{ipv4}, true},
+		{"above multicast", []byte{240, 0, 0, 0}, nil, [][]byte{ipv4}, true},
+		{"limited broadcast", ipv4, []byte{255, 255, 255, 255}, [][]byte{ipv4}, false},
+		{"zero override", ipv4, zero, [][]byte{ipv6, ipv4}, false},
+		{"unused base", zero, []byte{127, 0, 0, 1}, [][]byte{ipv4}, true},
+		{"unused family", zero, zero, [][]byte{ipv6}, true},
+		{"no members", zero, zero, nil, true},
+		{"malformed unused base", []byte{0}, ipv4, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := validVirtualService()
+			service.SourceBaseIpv4 = tc.base
+			service.SourceBaseIpv6 = []byte{0: 0x20, 15: 1}
+			service.SourceOverrideIpv4 = tc.override
+			for _, destination := range tc.members {
+				service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+					Key:           &l3bpb.RealKey{DestinationAddress: destination},
+					InitialWeight: proto.Uint32(0),
+				})
+			}
+			err := service.Validate()
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
+	loopback := []byte{15: 1}
+	multicast := []byte{0: 0xff, 15: 1}
+	unicast := []byte{0: 0x20, 1: 1, 15: 1}
+	for _, tc := range []struct {
+		name          string
+		base, address []byte
+		prefix        *uint32
+		valid         bool
+	}{
+		{"omitted base can produce zero", nil, nil, nil, false},
+		{"base can produce a mapped address", loopback, nil, nil, false},
+		{"base fixes the first byte", unicast, nil, nil, true},
+		{"zero prefix can produce multicast", unicast, unicast, proto.Uint32(0), false},
+		{"one bit retains the first byte", multicast, unicast, proto.Uint32(1), true},
+		{"selected multicast", unicast, multicast, nil, false},
+		{"last byte replaced", nil, loopback, proto.Uint32(120), false},
+		{"last byte retained", nil, loopback, proto.Uint32(121), true},
+		{"omitted prefix selects literal", nil, loopback, nil, true},
+		{"base suffix prevents zero", loopback, []byte{15: 0}, proto.Uint32(48), true},
+		{"base suffix cannot prevent mapped output", loopback, []byte{15: 0}, proto.Uint32(80), false},
+		{"base suffix ignored", loopback, []byte{15: 0}, proto.Uint32(81), false},
+		{"mapped literal", nil, []byte{10: 255, 11: 255, 15: 1}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := validVirtualService()
+			service.SourceBaseIpv6 = tc.base
+			if tc.address != nil {
+				service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{Address: tc.address, PrefixLength: tc.prefix}
+			}
+			require.NoError(t, service.Validate())
+			service.Reals.Members = []*l3bpb.Real{{Key: &l3bpb.RealKey{DestinationAddress: unicast}, InitialWeight: proto.Uint32(0)}}
+			if tc.valid {
+				require.NoError(t, service.Validate())
+			} else {
+				require.ErrorContains(t, service.Validate(), "ipv6")
+			}
+		})
+	}
+}
+
 // Test_Validate_UnknownField_Rejected verifies that a message carrying a
 // field the reader does not know is refused instead of silently applied.
 func Test_Validate_UnknownField_Rejected(t *testing.T) {

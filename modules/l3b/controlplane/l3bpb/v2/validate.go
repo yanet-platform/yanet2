@@ -363,6 +363,44 @@ func (m *Ipv6SourceTemplate) Validate() error {
 	return nil
 }
 
+// validateIPv6Source checks every possible four-byte client contribution.
+func validateIPv6Source(base []byte, template *Ipv6SourceTemplate) error {
+	var address [16]byte
+	copy(address[:], base)
+	start := 8
+	if template != nil {
+		prefix := uint32(128)
+		if template.PrefixLength != nil {
+			prefix = template.GetPrefixLength()
+		}
+		start = int((prefix + 7) / 8)
+		if prefix <= 80 {
+			copy(address[:14], template.GetAddress())
+		} else {
+			copy(address[:], template.GetAddress())
+		}
+	}
+	if start == 0 || address[0] == 0xff {
+		return errors.New("ipv6 tunnel source can be multicast")
+	}
+	// Each spliced byte is independent. A forbidden prefix is reachable
+	// exactly when every fixed byte in that prefix matches.
+	end := min(start+4, len(address))
+	clear(address[start:end])
+	if address == [16]byte{} {
+		return errors.New("ipv6 tunnel source can be unspecified")
+	}
+	for _, idx := range []int{10, 11} {
+		if start <= idx && idx < end {
+			address[idx] = 0xff
+		}
+	}
+	if isMappedIPv6(address[:]) {
+		return errors.New("ipv6 tunnel source can be IPv4-mapped")
+	}
+	return nil
+}
+
 // Validate checks the writable real server.
 func (m *Real) Validate() error {
 	if err := validateUnknown("real", m); err != nil {
@@ -510,6 +548,33 @@ func (m *VirtualService) Validate() error {
 	if m.GetSourceTemplateIpv6() != nil {
 		if err := m.GetSourceTemplateIpv6().Validate(); err != nil {
 			return fmt.Errorf("source_template_ipv6: %w", err)
+		}
+	}
+	var hasIPv4, hasIPv6 bool
+	for _, member := range m.GetReals().GetMembers() {
+		if len(member.GetKey().GetDestinationAddress()) == 4 {
+			hasIPv4 = true
+		} else {
+			hasIPv6 = true
+		}
+		if hasIPv4 && hasIPv6 {
+			break
+		}
+	}
+	if hasIPv4 {
+		field, source := "source_base_ipv4", m.GetSourceBaseIpv4()
+		if m.SourceOverrideIpv4 != nil {
+			field, source = "source_override_ipv4", m.GetSourceOverrideIpv4()
+		}
+		// An omitted base selects 0.0.0.0.
+		if source == nil || source[0] == 0 || (source[0] >= 224 && source[0] <= 239) ||
+			bytes.Equal(source, []byte{255, 255, 255, 255}) {
+			return fmt.Errorf("%s must not be in 0.0.0.0/8 or 224.0.0.0/4 or equal 255.255.255.255", field)
+		}
+	}
+	if hasIPv6 {
+		if err := validateIPv6Source(m.GetSourceBaseIpv6(), m.GetSourceTemplateIpv6()); err != nil {
+			return err
 		}
 	}
 	if m.MaxSessionSlots != nil {
