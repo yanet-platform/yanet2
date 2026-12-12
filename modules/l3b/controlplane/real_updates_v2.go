@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
@@ -43,6 +44,77 @@ func endpoint(key *l3bpb.RealKey) endpointKey {
 	return endpointKey{string(key.GetDestinationAddress()), key.GetPort(), key.Port != nil}
 }
 
+func indexRealStates(reals []l3bpb.AcceptedRealState) (map[endpointKey]*l3bpb.AcceptedRealState, error) {
+	byKey := make(map[endpointKey]*l3bpb.AcceptedRealState, len(reals))
+	for idx := range reals {
+		real := &reals[idx]
+		if real.Real == nil || real.Real.Validate() != nil || real.AdminEnabled == nil || real.ConfiguredWeight > 16777215 {
+			return nil, status.Error(codes.Unavailable, "invalid accepted real state")
+		}
+		key := endpoint(real.Real.GetKey())
+		if byKey[key] != nil {
+			return nil, status.Error(codes.Unavailable, "duplicate accepted real key")
+		}
+		byKey[key] = real
+	}
+	return byKey, nil
+}
+
+// ReconcileRealStates returns administrative state in the proposed member order.
+//
+// The publisher supplies the complete current set, empty on creation, and
+// issues a fresh incarnation only for keys absent from that set.
+func ReconcileRealStates(
+	next *l3bpb.VirtualService,
+	current []l3bpb.AcceptedRealState,
+	issue func() ([]byte, error),
+) ([]l3bpb.AcceptedRealState, error) {
+	if err := next.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	byKey, err := indexRealStates(current)
+	if err != nil {
+		return nil, err
+	}
+	members := next.GetReals().GetMembers()
+	result := make([]l3bpb.AcceptedRealState, len(members))
+	for idx, member := range members {
+		if previous := byKey[endpoint(member.GetKey())]; previous != nil {
+			result[idx] = l3bpb.AcceptedRealState{
+				Real:             proto.CloneOf(previous.Real),
+				AdminEnabled:     new(*previous.AdminEnabled),
+				ConfiguredWeight: previous.ConfiguredWeight,
+			}
+			continue
+		}
+		weight := uint32(1)
+		if member.InitialWeight != nil {
+			weight = member.GetInitialWeight()
+		}
+		result[idx] = l3bpb.AcceptedRealState{AdminEnabled: new(false), ConfiguredWeight: weight}
+	}
+	if err := checkRealReservation(next.GetScheduler(), result); err != nil {
+		return nil, err
+	}
+	for idx := range result {
+		if result[idx].Real != nil {
+			continue
+		}
+		if issue == nil {
+			return nil, status.Error(codes.Unavailable, "real incarnation issuer unavailable")
+		}
+		identity, err := issue()
+		if err != nil {
+			return nil, err
+		}
+		if len(identity) == 0 || len(identity) > 256 {
+			return nil, status.Error(codes.Unavailable, "invalid new real incarnation")
+		}
+		result[idx].Real = &l3bpb.RealRef{Key: proto.CloneOf(members[idx].GetKey()), Incarnation: bytes.Clone(identity)}
+	}
+	return result, nil
+}
+
 func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
 	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
 	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
@@ -50,13 +122,9 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 		len(service.GetReals().GetMembers()) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
 	}
-	byKey := make(map[endpointKey]*l3bpb.AcceptedRealState, len(reals))
-	for idx := range reals {
-		real := &reals[idx]
-		if real.Real.Validate() != nil || real.AdminEnabled == nil || real.ConfiguredWeight > 16777215 {
-			return nil, status.Error(codes.Unavailable, "invalid accepted real state")
-		}
-		byKey[endpoint(real.Real.GetKey())] = real
+	byKey, err := indexRealStates(reals)
+	if err != nil {
+		return nil, err
 	}
 	for _, member := range service.GetReals().GetMembers() {
 		if byKey[endpoint(member.GetKey())] == nil {
@@ -87,16 +155,8 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 			real.ConfiguredWeight = weights[idx].GetWeight()
 		}
 	}
-	if service.GetScheduler() != l3bpb.Scheduler_SCHEDULER_WLC {
-		var total uint64
-		for _, real := range reals {
-			if *real.AdminEnabled {
-				total += uint64(real.ConfiguredWeight)
-			}
-		}
-		if total > 100*uint64(len(reals)) {
-			return nil, status.Error(codes.InvalidArgument, "enabled weights exceed selector reservation")
-		}
+	if err := checkRealReservation(service.GetScheduler(), reals); err != nil {
+		return nil, err
 	}
 	candidate, err := l3bpb.EncodeVirtualServiceExport(service, slots, reals)
 	if err != nil {
@@ -106,4 +166,20 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 		return nil, nil
 	}
 	return candidate, nil
+}
+
+func checkRealReservation(scheduler l3bpb.Scheduler, reals []l3bpb.AcceptedRealState) error {
+	if scheduler == l3bpb.Scheduler_SCHEDULER_WLC {
+		return nil
+	}
+	var total uint64
+	for _, real := range reals {
+		if *real.AdminEnabled {
+			total += uint64(real.ConfiguredWeight)
+		}
+	}
+	if total > 100*uint64(len(reals)) {
+		return status.Error(codes.InvalidArgument, "enabled weights exceed selector reservation")
+	}
+	return nil
 }

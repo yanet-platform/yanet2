@@ -35,6 +35,105 @@ func realUpdateFixture(t *testing.T, scheduler l3bpb.Scheduler) (l3b.RealUpdateB
 	return l3b.RealUpdateBase{Token: []byte("current"), Export: body}, first, second
 }
 
+// Test_ReconcileRealStates_Continuity verifies that changing order and initial
+// weights preserves manual settings, while readdition starts a new lifetime.
+func Test_ReconcileRealStates_Continuity(t *testing.T) {
+	base, first, second := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_WRR)
+	service, _, current, err := l3bpb.DecodeVirtualServiceExport(base.Export)
+	require.NoError(t, err)
+	service.Reals.Members[0].InitialWeight = new(uint32(0))
+	ordered, err := l3b.ReconcileRealStates(service, current, nil)
+	require.NoError(t, err)
+	require.Len(t, ordered, 2)
+	require.True(t, proto.Equal(second, ordered[0].Real))
+	require.Equal(t, uint32(150), ordered[0].ConfiguredWeight)
+	require.True(t, *ordered[0].AdminEnabled)
+	require.True(t, proto.Equal(first, ordered[1].Real))
+	require.Equal(t, uint32(50), ordered[1].ConfiguredWeight)
+
+	members := service.Reals.Members
+	service.Reals.Members = members[1:]
+	remaining, err := l3b.ReconcileRealStates(service, ordered, nil)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
+	service.Reals.Members = members
+	readded, err := l3b.ReconcileRealStates(service, remaining, func() ([]byte, error) {
+		return []byte{3}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte{3}, readded[0].Real.GetIncarnation())
+	require.False(t, *readded[0].AdminEnabled)
+	require.Zero(t, readded[0].ConfiguredWeight)
+	require.True(t, proto.Equal(first, readded[1].Real))
+	*readded[1].AdminEnabled = false
+	readded[1].Real.Incarnation[0]++
+	require.True(t, *remaining[0].AdminEnabled)
+	require.True(t, proto.Equal(first, remaining[0].Real))
+}
+
+// Test_ReconcileRealStates_ExportReplay verifies that reordering preserves a
+// manual weight and that only a current token permits an equal replay.
+func Test_ReconcileRealStates_ExportReplay(t *testing.T) {
+	base, first, second := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_HASH)
+	request := &l3bpb.UpdateRealServerWeightRequest{
+		Name:          "vs",
+		ExpectedToken: base.Token,
+		Targets:       []*l3bpb.SetWeight{{Real: second, Weight: new(uint32(7))}},
+	}
+	weighted, err := base.ApplyWeight(request)
+	require.NoError(t, err)
+	service, slots, current, err := l3bpb.DecodeVirtualServiceExport(weighted)
+	require.NoError(t, err)
+	members := service.Reals.Members
+	members[0], members[1] = members[1], members[0]
+	ordered, err := l3b.ReconcileRealStates(service, current, nil)
+	require.NoError(t, err)
+	reordered, err := l3bpb.EncodeVirtualServiceExport(service, slots, ordered)
+	require.NoError(t, err)
+	require.NotEqual(t, weighted, reordered)
+	accepted, _, states, err := l3bpb.DecodeVirtualServiceExport(reordered)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(first.Key, accepted.Reals.Members[0].Key))
+	require.True(t, proto.Equal(second.Key, accepted.Reals.Members[1].Key))
+	require.Equal(t, uint32(50), states[0].ConfiguredWeight)
+	require.Equal(t, uint32(7), states[1].ConfiguredWeight)
+
+	next := l3b.RealUpdateBase{Token: []byte("reordered"), Export: reordered}
+	replay, err := next.ApplyWeight(request)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Nil(t, replay)
+	request.ExpectedToken = next.Token
+	replay, err = next.ApplyWeight(request)
+	require.NoError(t, err)
+	require.Nil(t, replay)
+}
+
+// Test_ReconcileRealStates_Admission verifies that removal cannot shrink the
+// reservation below the retained weights and issuance failures return no rows.
+func Test_ReconcileRealStates_Admission(t *testing.T) {
+	base, _, _ := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_WLC)
+	service, _, current, err := l3bpb.DecodeVirtualServiceExport(base.Export)
+	require.NoError(t, err)
+	service.Reals.Members = service.Reals.Members[:1]
+	retained, err := l3b.ReconcileRealStates(service, current, nil)
+	require.NoError(t, err)
+	service.Scheduler = l3bpb.Scheduler_SCHEDULER_HASH.Enum()
+	result, err := l3b.ReconcileRealStates(service, retained, nil)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Nil(t, result)
+	result, err = l3b.ReconcileRealStates(service, nil, func() ([]byte, error) {
+		return []byte{4}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), result[0].ConfiguredWeight)
+	require.False(t, *result[0].AdminEnabled)
+	result, err = l3b.ReconcileRealStates(service, nil, func() ([]byte, error) {
+		return nil, status.Error(codes.ResourceExhausted, "no identities available")
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Nil(t, result)
+}
+
 // Test_RealUpdateBase_FinalWeightReservation verifies that only the final
 // weights count and the fixed reservation does not apply to WLC.
 func Test_RealUpdateBase_FinalWeightReservation(t *testing.T) {
