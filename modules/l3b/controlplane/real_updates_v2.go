@@ -5,7 +5,6 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
@@ -83,7 +82,7 @@ func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetStat
 			return nil, status.Errorf(codes.Aborted, "targets[%d]: stale real incarnation", idx)
 		}
 		if states != nil {
-			real.AdminEnabled = proto.Bool(states[idx].GetEnabled())
+			real.AdminEnabled = new(states[idx].GetEnabled())
 		} else {
 			real.ConfiguredWeight = weights[idx].GetWeight()
 		}

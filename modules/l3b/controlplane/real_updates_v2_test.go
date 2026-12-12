@@ -13,6 +13,7 @@ import (
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
+// realUpdateFixture fills the reservation with an absent and a zero port.
 func realUpdateFixture(t *testing.T, scheduler l3bpb.Scheduler) (l3b.RealUpdateBase, *l3bpb.RealRef, *l3bpb.RealRef) {
 	t.Helper()
 	address := []byte{192, 0, 2, 1}
@@ -27,13 +28,15 @@ func realUpdateFixture(t *testing.T, scheduler l3bpb.Scheduler) (l3b.RealUpdateB
 		Reals:          &l3bpb.RealList{Members: []*l3bpb.Real{{Key: second.Key}, {Key: first.Key}}},
 	}
 	body, err := l3bpb.EncodeVirtualServiceExport(service, 64, []l3bpb.AcceptedRealState{
-		{Real: first, ConfiguredWeight: 50, AdminEnabled: proto.Bool(true)},
-		{Real: second, ConfiguredWeight: 150, AdminEnabled: proto.Bool(true)},
+		{Real: first, ConfiguredWeight: 50, AdminEnabled: new(true)},
+		{Real: second, ConfiguredWeight: 150, AdminEnabled: new(true)},
 	})
 	require.NoError(t, err)
 	return l3b.RealUpdateBase{Token: []byte("current"), Export: body}, first, second
 }
 
+// Test_RealUpdateBase_FinalWeightReservation verifies that only the final
+// weights count and the fixed reservation does not apply to WLC.
 func Test_RealUpdateBase_FinalWeightReservation(t *testing.T) {
 	for _, scheduler := range []l3bpb.Scheduler{l3bpb.Scheduler_SCHEDULER_WRR, l3bpb.Scheduler_SCHEDULER_HASH, l3bpb.Scheduler_SCHEDULER_WLC} {
 		t.Run(scheduler.String(), func(t *testing.T) {
@@ -67,6 +70,8 @@ func Test_RealUpdateBase_FinalWeightReservation(t *testing.T) {
 	}
 }
 
+// Test_RealUpdateBase_StateErrorOrder verifies that duplicates precede token
+// checks and a failed target leaves the original export intact.
 func Test_RealUpdateBase_StateErrorOrder(t *testing.T) {
 	base, first, second := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_HASH)
 	original := bytes.Clone(base.Export)
@@ -88,7 +93,7 @@ func Test_RealUpdateBase_StateErrorOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &l3bpb.UpdateRealServerStateRequest{Name: "vs", ExpectedToken: []byte(tc.token)}
 			for _, ref := range tc.refs {
-				request.Targets = append(request.Targets, &l3bpb.SetState{Real: ref, Enabled: proto.Bool(false)})
+				request.Targets = append(request.Targets, &l3bpb.SetState{Real: ref, Enabled: new(false)})
 			}
 			candidate, err := base.ApplyState(request)
 			require.Equal(t, tc.want, status.Code(err))
@@ -96,7 +101,11 @@ func Test_RealUpdateBase_StateErrorOrder(t *testing.T) {
 			require.Equal(t, original, base.Export)
 		})
 	}
-	request := &l3bpb.UpdateRealServerStateRequest{Name: "vs", ExpectedToken: base.Token, Targets: []*l3bpb.SetState{{Real: first, Enabled: proto.Bool(false)}}}
+	request := &l3bpb.UpdateRealServerStateRequest{
+		Name:          "vs",
+		ExpectedToken: base.Token,
+		Targets:       []*l3bpb.SetState{{Real: first, Enabled: new(false)}},
+	}
 	candidate, err := base.ApplyState(request)
 	require.NoError(t, err)
 	require.NotEmpty(t, candidate)
@@ -110,12 +119,14 @@ func Test_RealUpdateBase_StateErrorOrder(t *testing.T) {
 	require.Nil(t, replay)
 }
 
+// Test_RealUpdateBase_EnableChecksDisabledWeight verifies that a stored
+// weight can prevent re-enabling a real when the reservation is full.
 func Test_RealUpdateBase_EnableChecksDisabledWeight(t *testing.T) {
 	base, first, _ := realUpdateFixture(t, l3bpb.Scheduler_SCHEDULER_WRR)
 	state := &l3bpb.UpdateRealServerStateRequest{
 		Name:          "vs",
 		ExpectedToken: base.Token,
-		Targets:       []*l3bpb.SetState{{Real: first, Enabled: proto.Bool(false)}},
+		Targets:       []*l3bpb.SetState{{Real: first, Enabled: new(false)}},
 	}
 	disabled, err := base.ApplyState(state)
 	require.NoError(t, err)
@@ -128,7 +139,7 @@ func Test_RealUpdateBase_EnableChecksDisabledWeight(t *testing.T) {
 	require.NoError(t, err)
 	base = l3b.RealUpdateBase{Token: []byte("weighted"), Export: weighted}
 	state.ExpectedToken = base.Token
-	state.Targets[0].Enabled = proto.Bool(true)
+	state.Targets[0].Enabled = new(true)
 	candidate, err := base.ApplyState(state)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Nil(t, candidate)
