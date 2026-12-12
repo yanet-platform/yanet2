@@ -19,6 +19,10 @@ use ync::{
 };
 
 mod document;
+mod v2;
+
+#[cfg(test)]
+mod v2_test;
 
 #[cfg(test)]
 mod test;
@@ -32,6 +36,23 @@ pub mod l3bpb {
     use serde::Serialize;
 
     tonic::include_proto!("modules.l3b.controlplane.l3bpb.v1");
+}
+
+#[allow(clippy::std_instead_of_core, non_snake_case)]
+pub mod l3bpb_v2 {
+    tonic::include_proto!("modules.l3b.controlplane.l3bpb.v2");
+}
+
+/// Deserializes a required string.
+///
+/// An unquoted null and an empty value are rejected here, because the YAML
+/// decoder would otherwise hand over the text `null` or `""` as if the author
+/// had quoted it; a missing field and a quoted empty string are left to
+/// validation. A number and a boolean are rejected for the same reason: the
+/// YAML type is resolved before the text is read.
+fn deserialize_required_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    document::scalar::<D, Option<String>>(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("a required string must not be null; quote it for that name"))
 }
 
 /// L3b module.
@@ -76,6 +97,8 @@ pub enum ModeCmd {
     ListSessions(SessionsCmd),
     /// Inspect a virtual service: scheduler masks and the real servers.
     ShowService(NameCmd),
+    /// Operate the second generation of the protocol.
+    V2(v2::V2Cmd),
 }
 
 impl ModeCmd {
@@ -93,6 +116,7 @@ impl ModeCmd {
             Self::UpdateRealServerWeight(..) => "update-real-server-weight",
             Self::ListSessions(..) => "list-sessions",
             Self::ShowService(..) => "show-service",
+            Self::V2(cmd) => cmd.command.action_name(),
         }
     }
 }
@@ -604,6 +628,9 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         }
         _ => {}
     }
+    if let ModeCmd::V2(v2) = &cmd.mode {
+        return v2::run(&cmd.connection, v2.clone()).await;
+    }
     let mut service = L3BService::new(&cmd.connection, action).await?;
 
     match cmd.mode {
@@ -617,7 +644,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::UpdateRealServerWeight(cmd) => service.update_real_server_weight(cmd).await,
         ModeCmd::ListSessions(cmd) => service.list_sessions(cmd).await,
         ModeCmd::ShowService(cmd) => service.show_service(cmd).await,
-        ModeCmd::ValidateService(..) | ModeCmd::ValidateModuleConfig(..) => unreachable!(),
+        ModeCmd::V2(..) | ModeCmd::ValidateService(..) | ModeCmd::ValidateModuleConfig(..) => unreachable!(),
     }
 }
 
