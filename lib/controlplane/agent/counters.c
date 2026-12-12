@@ -326,19 +326,18 @@ worker_counter_group_list_build(
 		struct cp_counter_storage *cp_storage = matches[i];
 		struct counter_storage *storage = ADDR_OF(&cp_storage->storage);
 		struct counter_registry *registry = ADDR_OF(&storage->registry);
-		struct counter *counters = ADDR_OF(&registry->names);
 
 		size_t storage_matches = 0;
 		size_t region = 0;
 		for (uint64_t idx = 0; idx < registry->count; ++idx) {
-			if (!counter_pattern_set_match(
-				    names, counters[idx].name
-			    )) {
+			const struct counter *counter =
+				counter_registry_get(registry, idx);
+			if (!counter_pattern_set_match(names, counter->name)) {
 				continue;
 			}
 			size_t counter_region;
 			if (!counter_value_region_size(
-				    counters[idx].size, &counter_region
+				    counter->size, &counter_region
 			    ) ||
 			    !counter_region_add(&region, counter_region)) {
 				yanet_error_add(
@@ -389,7 +388,6 @@ worker_counter_group_list_build(
 				ADDR_OF(&cp_storage->storage);
 			struct counter_registry *registry =
 				ADDR_OF(&storage->registry);
-			struct counter *counters = ADDR_OF(&registry->names);
 
 			struct counter_group *group = &list->groups[next_group];
 			group->count = storage_matches;
@@ -402,18 +400,20 @@ worker_counter_group_list_build(
 
 			size_t next = 0;
 			for (uint64_t idx = 0; idx < registry->count; ++idx) {
+				const struct counter *counter =
+					counter_registry_get(registry, idx);
 				if (!counter_pattern_set_match(
-					    names, counters[idx].name
+					    names, counter->name
 				    )) {
 					continue;
 				}
 				struct counter_handle *dst =
 					&group->counters[next];
-				const struct counter *src = &counters[idx];
-				strtcpy(dst->name, src->name, sizeof(dst->name)
-				);
-				dst->size = src->size;
-				dst->gen = src->age;
+				strtcpy(dst->name,
+					counter->name,
+					sizeof(dst->name));
+				dst->size = counter->size;
+				dst->gen = counter->age;
 				counter_handle_fill_values(
 					dst, &cursor, storage, idx
 				);
@@ -592,11 +592,12 @@ counter_handle_list_build(
 
 	size_t values_size = 0;
 	{
-		struct counter *counters = ADDR_OF(&counter_registry->names);
 		for (uint64_t idx = 0; idx < count; ++idx) {
+			const struct counter *counter =
+				counter_registry_get(counter_registry, idx);
 			size_t region;
 			if (!counter_value_region_size(
-				    counters[idx].size, &region
+				    counter->size, &region
 			    ) ||
 			    !counter_region_add(&values_size, region)) {
 				return NULL;
@@ -613,11 +614,12 @@ counter_handle_list_build(
 
 	uint8_t *cursor = counter_handle_list_region(list);
 	for (uint64_t idx = 0; idx < count; ++idx) {
-		struct counter *counters = ADDR_OF(&counter_registry->names);
+		const struct counter *counter =
+			counter_registry_get(counter_registry, idx);
 		struct counter_handle *dst = &handlers[idx];
-		strtcpy(dst->name, counters[idx].name, sizeof(dst->name));
-		dst->size = counters[idx].size;
-		dst->gen = counters[idx].age;
+		strtcpy(dst->name, counter->name, sizeof(dst->name));
+		dst->size = counter->size;
+		dst->gen = counter->age;
 		counter_handle_fill_values(dst, &cursor, storage, idx);
 	}
 

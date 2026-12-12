@@ -165,9 +165,8 @@ func Test_NewConfig_RegistersRateCounter(t *testing.T) {
 	config := newConfig(t, newOwner(0), captureConfig())
 
 	counters := &config.CpModule.CounterRegistry
-	names := unsafe.Slice(counters.Names.Get(), counters.Count)
 	require.Less(t, config.RateSkippedCounterId, counters.Count)
-	counter := names[config.RateSkippedCounterId]
+	counter := counters.Counter(config.RateSkippedCounterId)
 	require.Equal(t, "pdump_rate_skipped", shm.String(counter.Name[:]))
 	require.Equal(t, uint64(1), counter.Size)
 }

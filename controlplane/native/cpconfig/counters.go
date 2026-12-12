@@ -40,20 +40,17 @@ func counterRegistryInit(counters *layout.CounterRegistry, context *layout.Memor
 		counters.FreeCounts[idx] = 0
 		counters.FreeCapacities[idx] = 0
 	}
-	counters.Capacity = 0
-	counters.Names.Set(nil)
+	counters.NameChunkCount = 0
+	counters.NameChunkCapacity = 0
+	counters.NameChunks.Set(nil)
 	registry.StrInit(&counters.StrIndex, context)
-}
-
-func counterNames(counters *layout.CounterRegistry) []layout.Counter {
-	return registry.Slice(counters.Names.Get(), counters.Capacity)
 }
 
 // counterName returns the reader of a registry's names its string index
 // compares keys with.
 func counterName(counters *layout.CounterRegistry) func(index uint32) []byte {
 	return func(index uint32) []byte {
-		return shm.Bytes(counterNames(counters)[index].Name[:])
+		return shm.Bytes(counters.Counter(uint64(index)).Name[:])
 	}
 }
 
@@ -63,34 +60,48 @@ func counterLookup(counters *layout.CounterRegistry, name string) uint32 {
 	return registry.StrLookup(&counters.StrIndex, name, counterNameSize, counterName(counters))
 }
 
-// counterRegistryExpand moves a registry's names to an array of that
-// capacity, as counter_registry_expand does.
-func counterRegistryExpand(counters *layout.CounterRegistry, capacity uint64) error {
+// addCounterNameChunk adds one name chunk, doubling the chunk directory
+// when it is full; existing records never move.
+func addCounterNameChunk(counters *layout.CounterRegistry) error {
 	context := counters.MemoryContext.Get()
-	grown, ok := shmalloc.AllocArray[layout.Counter](context, capacity)
+	chunk, ok := shmalloc.AllocArray[layout.Counter](context, layout.CounterNameChunkLen)
 	if !ok {
 		return fmt.Errorf("allocate counter names: %w", shmalloc.ErrNoMemory)
 	}
-	old := counterNames(counters)
-	copy(grown, old)
-	counters.Names.Set(&grown[0])
-	counters.Capacity = capacity
-	shmalloc.FreeArray(context, old)
+	chunks := registry.Slice(counters.NameChunks.Get(), counters.NameChunkCapacity)
+	count := counters.NameChunkCount
+	if count == counters.NameChunkCapacity {
+		capacity := max(counters.NameChunkCapacity*2, 1)
+		grown, ok := shmalloc.AllocArray[shm.Ptr[layout.Counter]](context, capacity)
+		if !ok {
+			shmalloc.FreeArray(context, chunk)
+			return fmt.Errorf("allocate counter name directory: %w", shmalloc.ErrNoMemory)
+		}
+		for idx := range count {
+			grown[idx].Set(chunks[idx].Get())
+		}
+		counters.NameChunks.Set(&grown[0])
+		counters.NameChunkCapacity = capacity
+		shmalloc.FreeArray(context, chunks)
+		chunks = grown
+	}
+	chunks[count].Set(&chunk[0])
+	counters.NameChunkCount++
 	return nil
 }
 
 // counterInsert adds a counter name to a registry, growing it as
 // counter_registry_insert does, and returns its index.
 func counterInsert(counters *layout.CounterRegistry, name string, size uint64, age uint32) (uint64, error) {
-	if counters.Count >= counters.Capacity {
-		if err := counterRegistryExpand(counters, max(counters.Capacity*2, 8)); err != nil {
+	if counters.Count/layout.CounterNameChunkLen == counters.NameChunkCount {
+		if err := addCounterNameChunk(counters); err != nil {
 			return counterUnplaced, err
 		}
 	}
 	if !registry.StrInsert(&counters.StrIndex, name, counterNameSize, uint32(counters.Count), counterName(counters)) {
 		return counterUnplaced, fmt.Errorf("index counter %q: %w", name, shmalloc.ErrNoMemory)
 	}
-	counter := &counterNames(counters)[counters.Count]
+	counter := counters.Counter(counters.Count)
 	shm.CopyString(counter.Name[:], name)
 	counter.Size = size
 	counter.Age = age
@@ -125,7 +136,7 @@ func RegisterCounter(counters *layout.CounterRegistry, name string, size uint64)
 		return counterUnplaced, err
 	}
 	if index := counterLookup(counters, name); index != registry.Invalid {
-		counter := &counterNames(counters)[index]
+		counter := counters.Counter(uint64(index))
 		// Registering a carried name again restarts its age.
 		counter.Age = 0
 		if counter.Size != size {

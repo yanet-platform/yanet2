@@ -198,7 +198,6 @@ func Test_NewModule_LinksNamedMaps(t *testing.T) {
 func Test_NewModule_RegistersCounters(t *testing.T) {
 	config := newModule(t, newOwner(1), nil, "", "")
 	registry := &config.CpModule.CounterRegistry
-	names := unsafe.Slice(registry.Names.Get(), registry.Count)
 	want := []struct {
 		Name string
 		Size uint64
@@ -216,11 +215,11 @@ func Test_NewModule_RegistersCounters(t *testing.T) {
 		{"fwstate_internal_forwarded", 2, config.InternalForwardedCounterId},
 		{"fwstate_sync_alloc_failed", 1, config.SyncAllocFailedCounterId},
 	}
-	first := uint64(len(names) - len(want))
+	first := registry.Count - uint64(len(want))
 	for idx, counter := range want {
 		require.Equal(t, first+uint64(idx), counter.ID, "%s registers in order", counter.Name)
-		require.Equal(t, counter.Name, shm.String(names[counter.ID].Name[:]))
-		require.Equal(t, counter.Size, names[counter.ID].Size, "%s's size", counter.Name)
+		require.Equal(t, counter.Name, shm.String(registry.Counter(counter.ID).Name[:]))
+		require.Equal(t, counter.Size, registry.Counter(counter.ID).Size, "%s's size", counter.Name)
 	}
 }
 

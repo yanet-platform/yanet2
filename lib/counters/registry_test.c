@@ -8,6 +8,9 @@
  * The scenarios drive register, link and storage spawn in the order a
  * module replacement does, write counter values through the storages as
  * workers would, and pin the release, the reuse and the value continuity.
+ * Names live in fixed-size chunks found through a directory, so the
+ * scenarios also pin that a large registry fits its arena and that a
+ * failed directory growth gives its chunk back.
  */
 
 #include "common/memory.h"
@@ -186,7 +189,8 @@ counter_slot_offset(
 	TEST_ASSERT(
 		idx != COUNTER_INVALID, "counter '%s' not in registry", name
 	);
-	struct counter *counter = ADDR_OF(&generation->registry->names) + idx;
+	struct counter *counter =
+		counter_registry_get(generation->registry, idx);
 	*offset = counter->offset;
 	return TEST_SUCCESS;
 }
@@ -397,11 +401,191 @@ run_released_slot_reused_from_zero_test(void) {
 	return TEST_SUCCESS;
 }
 
+// Takes every free block of the allocator, keeping one list per block
+// size threaded through the blocks themselves.
+static void
+allocator_drain(struct block_allocator *allocator, void **held) {
+	for (size_t bits = MEMORY_BLOCK_ALLOCATOR_MAX_BITS;
+	     bits >= MEMORY_BLOCK_ALLOCATOR_MIN_BITS;
+	     --bits) {
+		held[bits] = NULL;
+		void *block;
+		while ((block = block_allocator_balloc(
+				allocator, (size_t)1 << bits
+			)) != NULL) {
+			*(void **)block = held[bits];
+			held[bits] = block;
+		}
+	}
+}
+
+// Gives the allocator back every block a drain took.
+static void
+allocator_refill(struct block_allocator *allocator, void **held) {
+	for (size_t bits = MEMORY_BLOCK_ALLOCATOR_MIN_BITS;
+	     bits <= MEMORY_BLOCK_ALLOCATOR_MAX_BITS;
+	     ++bits) {
+		while (held[bits] != NULL) {
+			void *block = held[bits];
+			held[bits] = *(void **)block;
+			block_allocator_bfree(
+				allocator, block, (size_t)1 << bits
+			);
+		}
+	}
+}
+
+// verifies that a name chunk is given back when the chunk directory
+// cannot grow, leaving the registry as it was and able to grow later.
+static int
+run_directory_exhaustion_returns_chunk_test(void) {
+	struct registry_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		registry_fixture_init(&fixture), "fixture init failed"
+	);
+
+	struct counter_registry registry;
+	TEST_ASSERT_SUCCESS(
+		counter_registry_init(&registry, &fixture.registry_context),
+		"registry init failed"
+	);
+
+	// Fills the first chunk, so the next name needs a second chunk and a
+	// directory grown past its single slot.
+	char name[COUNTER_NAME_LEN];
+	for (uint64_t idx = 0; idx < COUNTER_NAME_CHUNK_LEN; ++idx) {
+		generation_name(name, idx);
+		TEST_ASSERT_EQUAL(
+			counter_registry_register(&registry, name, 1, NULL),
+			idx,
+			"registering counter %" PRIu64 " failed",
+			idx
+		);
+	}
+	TEST_ASSERT_EQUAL(
+		registry.name_chunk_capacity, 1, "directory is not full"
+	);
+
+	// Leaves exactly one free block, large enough for a chunk and for
+	// nothing after it.
+	size_t chunk_size = sizeof(struct counter) * COUNTER_NAME_CHUNK_LEN;
+	void *chunk_room =
+		block_allocator_balloc(&fixture.allocator, chunk_size);
+	TEST_ASSERT_NOT_NULL(chunk_room, "failed to reserve a chunk block");
+	void *held[MEMORY_BLOCK_ALLOCATOR_MAX_BITS + 1];
+	allocator_drain(&fixture.allocator, held);
+	block_allocator_bfree(&fixture.allocator, chunk_room, chunk_size);
+	size_t free_before = block_allocator_free_size(&fixture.allocator);
+
+	generation_name(name, COUNTER_NAME_CHUNK_LEN);
+	yanet_error *err = NULL;
+	TEST_ASSERT_EQUAL(
+		counter_registry_register(&registry, name, 1, &err),
+		(uint64_t)-1,
+		"registering past an exhausted directory succeeded"
+	);
+	TEST_ASSERT_EQUAL(
+		yanet_error_kind(err),
+		YANET_ERROR_RESOURCE_EXHAUSTED,
+		"exhaustion reported with the wrong kind"
+	);
+	yanet_error_free(err);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&fixture.allocator),
+		free_before,
+		"the chunk was not given back"
+	);
+	TEST_ASSERT_EQUAL(
+		registry.name_chunk_count, 1, "chunk count changed on failure"
+	);
+	TEST_ASSERT_EQUAL(
+		registry.name_chunk_capacity,
+		1,
+		"directory capacity changed on failure"
+	);
+	TEST_ASSERT_EQUAL(
+		registry.count,
+		COUNTER_NAME_CHUNK_LEN,
+		"counter count changed on failure"
+	);
+
+	allocator_refill(&fixture.allocator, held);
+	TEST_ASSERT_EQUAL(
+		counter_registry_register(&registry, name, 1, NULL),
+		COUNTER_NAME_CHUNK_LEN,
+		"registering after memory returned failed"
+	);
+	TEST_ASSERT_EQUAL(
+		counter_registry_lookup_index(&registry, "c0"),
+		0,
+		"first counter lost after the directory grew"
+	);
+
+	counter_registry_fini(&registry);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&fixture.allocator),
+		ARENA_SIZE,
+		"teardown did not return the names and index"
+	);
+	registry_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
+// verifies that names whose records take more than half of a 64 MiB
+// arena all register, resolve and return every block at teardown.
+static int
+run_names_fit_in_64_mib_test(void) {
+	struct registry_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		registry_fixture_init(&fixture), "fixture init failed"
+	);
+
+	struct counter_registry registry;
+	TEST_ASSERT_SUCCESS(
+		counter_registry_init(&registry, &fixture.registry_context),
+		"registry init failed"
+	);
+
+	// One past 2^18 names, whose records alone take more than half the
+	// arena.
+	uint64_t count = (1u << 18) + 1;
+	char name[COUNTER_NAME_LEN];
+	for (uint64_t idx = 0; idx < count; ++idx) {
+		generation_name(name, idx);
+		TEST_ASSERT_EQUAL(
+			counter_registry_register(&registry, name, 1, NULL),
+			idx,
+			"registering counter %" PRIu64 " failed",
+			idx
+		);
+	}
+	for (uint64_t idx = 0; idx < count; ++idx) {
+		generation_name(name, idx);
+		TEST_ASSERT_EQUAL(
+			counter_registry_lookup_index(&registry, name),
+			idx,
+			"lookup for counter %" PRIu64 " failed",
+			idx
+		);
+	}
+
+	counter_registry_fini(&registry);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&fixture.allocator),
+		ARENA_SIZE,
+		"teardown did not return the names and index"
+	);
+	registry_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	int results[] = {
 		run_renamed_counters_released_test(),
 		run_many_distinct_names_accepted_test(),
+		run_names_fit_in_64_mib_test(),
+		run_directory_exhaustion_returns_chunk_test(),
 		run_released_slot_reused_from_zero_test(),
 	};
 	for (size_t idx = 0; idx < sizeof(results) / sizeof(results[0]);

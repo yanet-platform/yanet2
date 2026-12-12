@@ -121,7 +121,8 @@ func sliceOf[T any](first *T, count uint64) []T {
 // counterNames returns the names a counter registry holds, by id.
 func counterNames(registry *layout.CounterRegistry) []string {
 	var names []string
-	for _, counter := range sliceOf(registry.Names.Get(), registry.Count) {
+	for idx := range registry.Count {
+		counter := registry.Counter(idx)
 		names = append(names, shm.String(counter.Name[:]))
 	}
 	return names

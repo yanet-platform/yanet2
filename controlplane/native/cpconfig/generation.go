@@ -70,9 +70,8 @@ func linkCounters(fresh, old *layout.CounterRegistry) error {
 			return err
 		}
 	}
-	names := counterNames(fresh)
 	for idx := range fresh.Count {
-		counter := &names[idx]
+		counter := fresh.Counter(idx)
 		if counter.Offset != counterUnplaced {
 			continue
 		}
@@ -106,12 +105,11 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 			}
 		}
 	}
-	oldNames := counterNames(old)
 	for idx := range old.Count {
-		carried := &oldNames[idx]
+		carried := old.Counter(idx)
 		name := shm.String(carried.Name[:])
 		if index := counterLookup(fresh, name); index != registry.Invalid {
-			counter := &counterNames(fresh)[index]
+			counter := fresh.Counter(uint64(index))
 			if counter.Size != carried.Size {
 				return fmt.Errorf("counter %q: size %d, registered as %d", name, counter.Size, carried.Size)
 			}
@@ -128,7 +126,7 @@ func carryCounters(fresh, old *layout.CounterRegistry) error {
 		if err != nil {
 			return err
 		}
-		counterNames(fresh)[index].Offset = carried.Offset
+		fresh.Counter(index).Offset = carried.Offset
 	}
 	return nil
 }

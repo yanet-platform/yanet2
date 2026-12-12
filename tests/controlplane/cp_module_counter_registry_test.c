@@ -392,8 +392,6 @@ struct publication_exhaustion_case {
 	// The message the refusal must carry below its registry link, down
 	// to the allocation.
 	const char *refusal;
-	// Whether the replacement's own counters fill its names array.
-	bool names_full;
 	// Counters the replacement registers of its own.
 	uint64_t own_counters;
 	// Counters the running module hands over to be carried.
@@ -473,25 +471,6 @@ run_publication_exhaustion_case(
 		tc->allocation
 	);
 	char name[COUNTER_NAME_LEN];
-	if (tc->names_full) {
-		// The first carried counter has to grow the names array.
-		TEST_ASSERT_SUCCESS(
-			counter_register(replacement.rules, "own0", &err),
-			"failed to register the first own counter"
-		);
-		while (replacement.rules->count < replacement.rules->capacity) {
-			snprintf(
-				name,
-				sizeof(name),
-				"own%" PRIu64,
-				replacement.rules->count
-			);
-			TEST_ASSERT_SUCCESS(
-				counter_register(replacement.rules, name, &err),
-				"failed to fill the names array"
-			);
-		}
-	}
 	for (uint64_t own = 0; own < tc->own_counters; ++own) {
 		snprintf(name, sizeof(name), "own%" PRIu64, own);
 		TEST_ASSERT_SUCCESS(
@@ -567,10 +546,9 @@ static int
 run_publication_exhaustion_reports_exhausted_test(void) {
 	const struct publication_exhaustion_case cases[] = {
 		{
-			.allocation = "the names array",
-			.refusal = "failed to expand counter registry: "
-				   "failed to allocate counter names",
-			.names_full = true,
+			.allocation = "a counter name chunk",
+			.refusal = "failed to allocate counter names",
+			.own_counters = COUNTER_NAME_CHUNK_LEN,
 			.carried_counters = 1,
 		},
 		{

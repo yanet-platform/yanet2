@@ -114,7 +114,11 @@ func craftedCounterStorage(memory *arena, item *layout.CpCounterStorage, name st
 	values[0] = value
 	handles[0].Set((*byte)(unsafe.Pointer(&values[0])))
 	registry.Count = 1
-	registry.Names.Set(&names[0])
+	chunks := alloc[shm.Ptr[layout.Counter]](memory, 1)
+	chunks[0].Set(&names[0])
+	registry.NameChunkCount = 1
+	registry.NameChunkCapacity = 1
+	registry.NameChunks.Set(&chunks[0])
 	storage.Registry.Set(registry)
 	storage.CounterValueHandles.Set(&handles[0])
 	item.Storage.Set(storage)
@@ -684,7 +688,11 @@ func Test_Generation_Counters_StorageOfOneWorker(t *testing.T) {
 		values[0], values[1] = 0xaa, 0xbb
 		handles[0].Set((*byte)(unsafe.Pointer(&values[0])))
 		counters.Count = 1
-		counters.Names.Set(&names[0])
+		chunks := alloc[shm.Ptr[layout.Counter]](memory, 1)
+		chunks[0].Set(&names[0])
+		counters.NameChunkCount = 1
+		counters.NameChunkCapacity = 1
+		counters.NameChunks.Set(&chunks[0])
 		storage.Registry.Set(counters)
 		storage.CounterValueHandles.Set(&handles[0])
 		items[0].Storage.Set(storage)
@@ -701,9 +709,29 @@ func Test_Generation_Counters_StorageOfOneWorker(t *testing.T) {
 	runtime.KeepAlive(memory)
 }
 
+// craftedNames gives the registry name chunks enough for the count, as the
+// control plane lays them out, and returns the records in index order.
+func craftedNames(memory *arena, registry *layout.CounterRegistry, count int) []*layout.Counter {
+	chunkLen := int(layout.CounterNameChunkLen)
+	chunkCount := (count + chunkLen - 1) / chunkLen
+	chunks := alloc[shm.Ptr[layout.Counter]](memory, max(chunkCount, 1))
+	records := make([]*layout.Counter, 0, count)
+	for idx := range chunkCount {
+		chunk := alloc[layout.Counter](memory, chunkLen)
+		chunks[idx].Set(&chunk[0])
+		for slot := range min(chunkLen, count-len(records)) {
+			records = append(records, &chunk[slot])
+		}
+	}
+	registry.NameChunkCount = uint64(chunkCount)
+	registry.NameChunkCapacity = uint64(len(chunks))
+	registry.NameChunks.Set(&chunks[0])
+	return records
+}
+
 // craftedCounterValues lays out an independently ordered schema and its values.
 func craftedCounterValues(memory *arena, registry *layout.CounterRegistry, storage *layout.CounterStorage, counters []zone.Counter) {
-	names := alloc[layout.Counter](memory, len(counters))
+	names := craftedNames(memory, registry, len(counters))
 	handles := alloc[shm.Ptr[byte]](memory, len(counters))
 	for idx, counter := range counters {
 		copy(names[idx].Name[:], counter.Name)
@@ -717,7 +745,6 @@ func craftedCounterValues(memory *arena, registry *layout.CounterRegistry, stora
 	}
 	registry.Count = uint64(len(counters))
 	if len(counters) > 0 {
-		registry.Names.Set(&names[0])
 		storage.CounterValueHandles.Set(&handles[0])
 	}
 	storage.Registry.Set(registry)
@@ -802,7 +829,7 @@ func Test_Generation_FilteredCountersSkipUnselectedValues(t *testing.T) {
 	memory := &arena{memory: make([]uint64, 1<<16)}
 	generation, items := craftedGeneration(memory, 1)
 	craftedCounterStorage(memory, &items[0], "unselected", 17)
-	items[0].Storage.Get().Registry.Get().Names.Get().Size = ^uint64(0)
+	items[0].Storage.Get().Registry.Get().Counter(0).Size = ^uint64(0)
 	pinned := zone.Generation{Gen: generation}
 	groups, err := pinned.CountersByTags(nil, []string{"selected"})
 	require.NoError(t, err)

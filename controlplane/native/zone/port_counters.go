@@ -44,18 +44,18 @@ func (m *Instance) PortCounters() ([]PortGroup, error) {
 		}
 		if registry.Count != 0 {
 			storage := port.Storage.Get()
-			if registry.Names.Get() == nil || storage == nil || storage.CounterValueHandles.Get() == nil {
+			if registry.NameChunks.Get() == nil || storage == nil || storage.CounterValueHandles.Get() == nil {
 				return nil, fmt.Errorf("port %d: missing counter storage", port.PortId)
 			}
 			group.Counters = make([]PortCounter, registry.Count)
-			names := unsafe.Slice(registry.Names.Get(), registry.Count)
 			handles := unsafe.Slice(storage.CounterValueHandles.Get(), registry.Count)
-			for counterIdx := range names {
-				if names[counterIdx].Size == 0 || handles[counterIdx].Get() == nil {
+			for counterIdx := range registry.Count {
+				counter := registry.Counter(counterIdx)
+				if counter.Size == 0 || handles[counterIdx].Get() == nil {
 					return nil, fmt.Errorf("port %d: missing counter value", port.PortId)
 				}
 				group.Counters[counterIdx] = PortCounter{
-					Name:  shm.String(names[counterIdx].Name[:]),
+					Name:  shm.String(counter.Name[:]),
 					Value: *(*uint64)(unsafe.Pointer(handles[counterIdx].Get())),
 				}
 			}

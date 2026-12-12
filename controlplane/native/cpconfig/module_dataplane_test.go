@@ -42,7 +42,6 @@ func Test_NewBlackhole_BuildsHeaders(t *testing.T) {
 				require.Same(t, memory.owner.Agent, module.Entity.Agent.Get())
 				require.Same(t, &memory.owner.Agent.MemoryContext, module.Entity.MemoryContext.Parent.Get())
 				requireIndexed(t, &module.CounterRegistry)
-				names := registry.Slice(module.CounterRegistry.Names.Get(), module.CounterRegistry.Count)
 				for _, counter := range []struct {
 					name string
 					id   uint64
@@ -53,8 +52,8 @@ func Test_NewBlackhole_BuildsHeaders(t *testing.T) {
 					{"pending_input", module.PendingInputCounterId},
 					{"pending_output", module.PendingOutputCounterId},
 				} {
-					require.Less(t, counter.id, uint64(len(names)), "the %s counter id", counter.name)
-					require.Equal(t, counter.name, shm.String(names[counter.id].Name[:]), "the %s counter id", counter.name)
+					require.Less(t, counter.id, module.CounterRegistry.Count, "the %s counter id", counter.name)
+					require.Equal(t, counter.name, shm.String(module.CounterRegistry.Counter(counter.id).Name[:]), "the %s counter id", counter.name)
 				}
 				devices := registry.Slice(module.Devices.Get(), module.DeviceCount)
 				require.Len(t, devices, 1)

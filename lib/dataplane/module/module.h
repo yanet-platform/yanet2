@@ -64,7 +64,8 @@
 // the commit of a context and decodes its family root joints in place.
 // 59: the acl configuration decodes its family root joints in place and
 // keeps no family rule maps.
-#define YANET_MODULE_ABI_VERSION 59
+// 60: counter registries store names in chunks.
+#define YANET_MODULE_ABI_VERSION 60
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
