@@ -310,6 +310,73 @@ l3b_accepted_snapshot_resolve_exact(
 								     : NULL;
 }
 
+/* Classify a sealed switch under exclusive closure. Both versions must
+ * remain pinned until the owner has settled the interrupted operation.
+ */
+static inline enum l3b_intent_result
+l3b_snapshot_classify_closed(
+	const struct l3b_instance_view *view,
+	const struct l3b_instance_profile *profile,
+	const struct l3b_layout_extent *blocks,
+	uint64_t epoch
+) {
+	if (view == NULL || view->layout == NULL || view->authority == NULL ||
+	    view->slots == NULL || profile == NULL || blocks == NULL ||
+	    epoch == 0 || (epoch & L3B_GATE_CLOSED_BIT) != 0 ||
+	    view->slot_count != profile->participants ||
+	    view->slot_count == 0 ||
+	    __atomic_load_n(&view->layout->phase, __ATOMIC_SEQ_CST) !=
+		    L3B_LAYOUT_CLOSED ||
+	    !l3b_gate_drained(
+		    &view->authority->gate, epoch, view->slots, view->slot_count
+	    )) {
+		return L3B_INTENT_UNAVAILABLE;
+	}
+	const struct l3b_catalogue_mutation *mutation =
+		&view->authority->mutation;
+	if (__atomic_load_n(&mutation->phase, __ATOMIC_SEQ_CST) !=
+		    L3B_CATALOGUE_READY ||
+	    mutation->epoch != epoch || mutation->owner == 0 ||
+	    mutation->owner != view->slots[0].incarnation) {
+		return L3B_INTENT_UNAVAILABLE;
+	}
+	const struct l3b_root_intent intent = mutation->intent;
+	const uint64_t root = __atomic_load_n(
+		&view->authority->catalogue.location, __ATOMIC_SEQ_CST
+	);
+	if (intent.operation == 0 ||
+	    intent.predecessor.location == intent.candidate.location ||
+	    intent.predecessor.identity == intent.candidate.identity ||
+	    (root != intent.predecessor.location &&
+	     root != intent.candidate.location)) {
+		return L3B_INTENT_UNAVAILABLE;
+	}
+	const struct l3b_arena_record *prefix = l3b_accepted_snapshot_prefix(
+		view, profile, blocks, intent.predecessor.location, NULL
+	);
+	if (prefix == NULL ||
+	    !l3b_accepted_snapshot_resolve_exact(
+		    view, profile, blocks, intent.predecessor, prefix->operation
+	    )) {
+		return L3B_INTENT_UNAVAILABLE;
+	}
+	const struct l3b_accepted_snapshot_v2 *next =
+		l3b_accepted_snapshot_resolve_exact(
+			view,
+			profile,
+			blocks,
+			intent.candidate,
+			intent.operation
+		);
+	if (next == NULL ||
+	    next->predecessor.identity != intent.predecessor.identity ||
+	    next->predecessor.location != intent.predecessor.location) {
+		return L3B_INTENT_UNAVAILABLE;
+	}
+	return root == intent.candidate.location ? L3B_INTENT_ACCEPTED
+						 : L3B_INTENT_NOT_ACCEPTED;
+}
+
 /* The caller holds its guard exclusively through the last snapshot access. */
 static inline const struct l3b_accepted_snapshot_v2 *
 l3b_accepted_snapshot_resolve_guarded(
