@@ -127,11 +127,12 @@ type application struct {
 }
 
 type supervisor struct {
-	operationMutex sync.Mutex
-	serialMutex    sync.Mutex
-	shutdownMutex  sync.Mutex
-	serial         net.Conn
-	stopping       bool
+	operationMutex    sync.Mutex
+	serialMutex       sync.Mutex
+	shutdownMutex     sync.Mutex
+	serial            net.Conn
+	stopping          bool
+	RestoreGuestShell func() error
 }
 
 type sessionRuntime struct {
@@ -145,7 +146,19 @@ type sessionRuntime struct {
 
 type deadlineManifestRuntime struct {
 	lab.ManifestRuntime
-	deadline time.Time
+	deadline          time.Time
+	restoreGuestShell func() error
+}
+
+// RestoreClean reapplies session access after rolling back the guest disk.
+func (m *deadlineManifestRuntime) RestoreClean(snapshot string) error {
+	if err := m.ManifestRuntime.RestoreClean(snapshot); err != nil {
+		return err
+	}
+	if err := m.restoreGuestShell(); err != nil {
+		return fmt.Errorf("restore lab guest shell: %w", err)
+	}
+	return nil
 }
 
 // ExecuteCommand applies the manifest budget before launching each guest step.
@@ -1502,18 +1515,20 @@ func (m *application) serve() (err error) {
 	if err := harness.Restore(fw); err != nil {
 		return err
 	}
-	if err := setupGuestShell(fw, keyPath); err != nil {
+	restoreGuestShell := func() error { return setupGuestShell(fw, keyPath) }
+	if err := restoreGuestShell(); err != nil {
 		return err
 	}
 	restore := func() error {
 		if err := harness.Restore(fw); err != nil {
 			return err
 		}
-		return setupGuestShell(fw, keyPath)
+		return restoreGuestShell()
 	}
 	runtime.Framework = fw
 	runtime.Restore = restore
 	runtime.Shutdown = shutdown
+	runtime.State.RestoreGuestShell = restoreGuestShell
 	close(runtime.Ready)
 	acceptErr := <-acceptErrors
 	runtime.State.CloseSerial()
@@ -1625,7 +1640,11 @@ func handleConnection(connection net.Conn, fw *framework.TestFramework, dir stri
 		}
 	case "manifest":
 		deadline := time.Now().Add(supervisorManifestTimeout)
-		manifestRuntime := &deadlineManifestRuntime{ManifestRuntime: fw, deadline: deadline}
+		manifestRuntime := &deadlineManifestRuntime{
+			ManifestRuntime:   fw,
+			deadline:          deadline,
+			restoreGuestShell: state.RestoreGuestShell,
+		}
 		manifestDone := make(chan lab.RunReport, 1)
 		var manifestTask sync.WaitGroup
 		manifestTask.Go(func() { manifestDone <- runManifest(manifestRuntime, value.Manifest) })
