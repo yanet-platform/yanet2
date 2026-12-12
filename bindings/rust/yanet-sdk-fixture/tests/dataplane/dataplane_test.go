@@ -397,6 +397,30 @@ func Test_Tally_PerWorker_KeepsWorkersApart(t *testing.T) {
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 1 + 2 + 3, 2: 1 + 2}), bed.counter(inst, "running"))
 }
 
+// Test_Tally_PerWorker_RefusedFreeKeepsSlots verifies that refusing to free
+// a live configuration loses neither its memory nor either worker's progress.
+func Test_Tally_PerWorker_RefusedFreeKeepsSlots(t *testing.T) {
+	bed := newBed(t)
+	inst := bed.tallyInstance("config", 7)
+	bed.serveBeforeForward(inst)
+	bed.run(1, arpFrames(2)...)
+	bed.run(2, arpFrames(1)...)
+	before := bed.counter(inst, "running")
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 1 + 2, 2: 1}), before)
+	used := bed.used()
+
+	err := inst.config.Free()
+
+	require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
+	require.Equal(t, used, bed.used())
+	bed.publishModules(bed.forwardInstance())
+	before = bed.counter(inst, "running")
+	bed.run(1, arpFrames(1)...)
+	bed.run(2, arpFrames(1)...)
+	growth := counterGrowth(t, before, bed.counter(inst, "running"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 3, 2: 2}), growth)
+}
+
 // Test_Tally_PerWorker_RestartsWithANewConfiguration verifies that the slots
 // live as long as their configuration: after a configuration of the same name
 // replaces the one that counted two packets, two more packets add running sums
@@ -411,8 +435,11 @@ func Test_Tally_PerWorker_RestartsWithANewConfiguration(t *testing.T) {
 	bed.publishModules(replacement)
 	before := bed.counter(replacement, "running")
 
-	bed.run(1, arpFrames(2)...)
+	bed.run(1, arpFrames(1)...)
 
+	first := counterGrowth(t, before, bed.counter(replacement, "running"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 1}), first)
+	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(replacement, "running"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 1 + 2}), growth)
 }
@@ -457,6 +484,9 @@ func Test_Tally_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *testing.T
 		if err != nil {
 			return nil, err
 		}
+		seen := &sdkfixture.TallyBody(module).Seen
+		require.Equal(t, owner.Instance.Dp.WorkerCount, seen.Workers)
+		require.False(t, seen.Slots.IsNil())
 		return config.Free, nil
 	})
 }

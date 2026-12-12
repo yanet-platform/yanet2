@@ -51,6 +51,16 @@ and pass its `Header` to publication. Go's own struct alignment is not
 sufficient for bodies aligned above eight bytes. The fixture's native builder
 in `controlplane/native/sdk/sdkfixture/state.go` uses this path.
 
+For a Rust `PerWorker<T>`, call `sdk.BuildSlots(ctx, &body.Workers, workers, seed)`
+from `controlplane/native/sdk` on the fresh field in its final location. Use
+the instance's worker count and a valid initial value of the matching Go type.
+Each worker gets a private copy. The payload must be plain `Copy + ShmLayout + Send`
+data without pointers, relative links or owned storage. A zero-sized payload
+uses no block: Rust opens it at the field's own address. With workers present,
+place that field at an address aligned for the **Rust payload**, not just the
+Go view. On rollback or after the last reader releases the owner, call
+`sdk.FreeSlots(ctx, &body.Workers)` with the same memory context.
+
 ## Build
 
 The build script of `yanet-sys` reads the C flags of the dataplane
