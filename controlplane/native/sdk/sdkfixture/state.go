@@ -10,6 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -23,11 +24,6 @@ const (
 	heldName   = "held"
 	heldValues = 1
 )
-
-// slotLine is the line a slot or a region of a per-worker field starts
-// on, as the SDK lays them out; the allocator aligns a block of whole
-// lines to a line.
-const slotLine = 128
 
 // NewStateObject builds a state object named name of count slots in the
 // agent's memory: slot n holds seed + n, wrapping, and each worker's slot,
@@ -90,8 +86,8 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 	for idx := range slots {
 		slots[idx].Store(seed + uint64(idx))
 	}
-	if err := newSlots(context, &body.Workers, workers, seed); err != nil {
-		return fmt.Errorf("worker slots: %w", err)
+	if err := sdk.BuildSlots(context, &body.Workers, workers, seed); err != nil {
+		return workerSlotError(err)
 	}
 	if err := newRegions(context, &body.Regions, workers, stateRegionLen, seed); err != nil {
 		return fmt.Errorf("worker regions: %w", err)
@@ -105,46 +101,12 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 	return nil
 }
 
-// slotStride returns the bytes from one worker's slot of T to the next:
-// the value in whole lines.
-func slotStride[T any]() uint64 {
-	return (uint64(unsafe.Sizeof(*new(T))) + slotLine - 1) / slotLine * slotLine
-}
-
-// slotBlock returns the bytes of the block of the slots of that many
-// workers.
-func slotBlock[T any](workers uint64) uintptr {
-	return uintptr(workers * slotStride[T]())
-}
-
 // regionBlock returns the bytes of a worker's region block of count
 // values: the values in whole lines.
 func regionBlock[T any](count uint64) uintptr {
+	const line = 128
 	values := count * uint64(unsafe.Sizeof(*new(T)))
-	return uintptr((values + slotLine - 1) / slotLine * slotLine)
-}
-
-// newSlots writes a per-worker field of one slot per worker, each holding
-// init, as the SDK lays one out: one block, its first line the first
-// worker's slot, each next worker's slot a stride further.
-//
-// A field of no workers holds no block.
-func newSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T], workers uint64, init T) error {
-	field.Slots.Set(nil)
-	field.Workers = 0
-	if workers == 0 {
-		return nil
-	}
-	block := shmalloc.ContextAlloc(context, slotBlock[T](workers))
-	if block == nil {
-		return shmalloc.ErrNoMemory
-	}
-	field.Slots.Set((*T)(block))
-	field.Workers = workers
-	for worker := range workers {
-		*(*T)(unsafe.Add(block, worker*slotStride[T]())) = init
-	}
-	return nil
+	return uintptr((values + line - 1) / line * line)
 }
 
 // newRegions writes a per-worker slice field of count values per worker,
@@ -188,17 +150,12 @@ func destroyState(object *ObjectConfigStateConfig) {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	freeSlice(context, &body.Slots)
-	freeSlots(context, &body.Workers)
+	sdk.FreeSlots(context, &body.Workers)
 	freeRegions(context, &body.Regions)
 
 	owner := object.Header.Entity.Agent.Get()
 	cpconfig.FiniObject(&object.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
-}
-
-// freeSlots frees the block of a per-worker field's slots.
-func freeSlots[T any](context *layout.MemoryContext, field *shm.PerWorker[T]) {
-	shmalloc.ContextFree(context, unsafe.Pointer(field.Slots.Get()), slotBlock[T](field.Workers))
 }
 
 // freeRegions frees each worker's region of a per-worker slice field, the

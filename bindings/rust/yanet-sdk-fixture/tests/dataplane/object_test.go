@@ -168,6 +168,9 @@ func Test_StateObject_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *tes
 		if err != nil {
 			return nil, err
 		}
+		body := &(*sdkfixture.ObjectConfigStateConfig)(unsafe.Pointer(object.entity)).Body
+		require.Equal(t, owner.Instance.Dp.WorkerCount, body.Workers.Workers)
+		require.False(t, body.Workers.Slots.IsNil())
 		return object.Free, nil
 	})
 }

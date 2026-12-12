@@ -10,6 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -83,6 +84,14 @@ func finiModule[B any](config *moduleBlock[B]) {
 	owner := config.Header.Entity.Agent.Get()
 	cpconfig.FiniModule(&config.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, config, 0)
+}
+
+// workerSlotError preserves the fixture's error category and the SDK cause.
+func workerSlotError(err error) error {
+	if errors.Is(err, sdk.ErrInvalidArgument) {
+		return fmt.Errorf("worker slots: %w: %w", ErrInvalidArgument, err)
+	}
+	return fmt.Errorf("worker slots: %w", err)
 }
 
 // newSlice allocates count elements for a slice field, which owns them
