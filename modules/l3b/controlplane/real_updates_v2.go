@@ -1,0 +1,109 @@
+package l3b
+
+import (
+	"bytes"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+// RealUpdateBase is the accepted export and token held by the owning publisher.
+//
+// The publisher must keep the same version current through publication.
+type RealUpdateBase struct {
+	Token  []byte
+	Export []byte
+}
+
+// ApplyState returns one replacement export, or nil for a valid no-op.
+func (m RealUpdateBase) ApplyState(request *l3bpb.UpdateRealServerStateRequest) ([]byte, error) {
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return m.apply(request.GetName(), request.GetExpectedToken(), request.GetTargets(), nil)
+}
+
+// ApplyWeight returns one replacement export, or nil for a valid no-op.
+func (m RealUpdateBase) ApplyWeight(request *l3bpb.UpdateRealServerWeightRequest) ([]byte, error) {
+	if err := request.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return m.apply(request.GetName(), request.GetExpectedToken(), nil, request.GetTargets())
+}
+
+type endpointKey struct {
+	address string
+	port    uint32
+	hasPort bool
+}
+
+func endpoint(key *l3bpb.RealKey) endpointKey {
+	return endpointKey{string(key.GetDestinationAddress()), key.GetPort(), key.Port != nil}
+}
+
+func (m RealUpdateBase) apply(name string, token []byte, states []*l3bpb.SetState, weights []*l3bpb.SetWeight) ([]byte, error) {
+	service, slots, reals, err := l3bpb.DecodeVirtualServiceExport(m.Export)
+	if err != nil || len(m.Token) == 0 || len(m.Token) > 256 ||
+		service.GetName() != name || service.Validate() != nil ||
+		len(service.GetReals().GetMembers()) != len(reals) {
+		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
+	}
+	byKey := make(map[endpointKey]*l3bpb.AcceptedRealState, len(reals))
+	for idx := range reals {
+		real := &reals[idx]
+		if real.Real.Validate() != nil || real.AdminEnabled == nil || real.ConfiguredWeight > 16777215 {
+			return nil, status.Error(codes.Unavailable, "invalid accepted real state")
+		}
+		byKey[endpoint(real.Real.GetKey())] = real
+	}
+	for _, member := range service.GetReals().GetMembers() {
+		if byKey[endpoint(member.GetKey())] == nil {
+			return nil, status.Error(codes.Unavailable, "accepted membership differs from real state")
+		}
+	}
+	if !bytes.Equal(token, m.Token) {
+		return nil, status.Error(codes.Aborted, "stale virtual service token")
+	}
+	// Only the freshly decoded copy is edited. Resolve in request order.
+	for idx := range len(states) + len(weights) {
+		var target *l3bpb.RealRef
+		if states != nil {
+			target = states[idx].GetReal()
+		} else {
+			target = weights[idx].GetReal()
+		}
+		real := byKey[endpoint(target.GetKey())]
+		if real == nil {
+			return nil, status.Errorf(codes.NotFound, "targets[%d]: real not found", idx)
+		}
+		if !bytes.Equal(real.Real.GetIncarnation(), target.GetIncarnation()) {
+			return nil, status.Errorf(codes.Aborted, "targets[%d]: stale real incarnation", idx)
+		}
+		if states != nil {
+			real.AdminEnabled = new(states[idx].GetEnabled())
+		} else {
+			real.ConfiguredWeight = weights[idx].GetWeight()
+		}
+	}
+	if service.GetScheduler() != l3bpb.Scheduler_SCHEDULER_WLC {
+		var total uint64
+		for _, real := range reals {
+			if *real.AdminEnabled {
+				total += uint64(real.ConfiguredWeight)
+			}
+		}
+		if total > 100*uint64(len(reals)) {
+			return nil, status.Error(codes.InvalidArgument, "enabled weights exceed selector reservation")
+		}
+	}
+	candidate, err := l3bpb.EncodeVirtualServiceExport(service, slots, reals)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "cannot encode virtual service")
+	}
+	if bytes.Equal(candidate, m.Export) {
+		return nil, nil
+	}
+	return candidate, nil
+}
