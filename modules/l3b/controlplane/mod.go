@@ -9,9 +9,9 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	l3bpbv2 "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 )
 
 // Option configures the L3BModule constructor.
@@ -20,7 +20,8 @@ type Option func(*moduleOptions)
 type moduleOptions struct {
 	Base          []modulebase.Option
 	UpdateOptions []cpconfig.UpdateOption
-	V2            *ServiceV2
+	NewV2Backend  func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2
+	Identity      IdentityResolver
 	Err           error
 }
 
@@ -47,14 +48,15 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 	}
 }
 
-// WithV2Backend selects the sole v2 service instead of constructing a v1 writer.
-func WithV2Backend(backend BackendV2, identity IdentityResolver) Option {
+// WithV2Backend constructs the sole v2 writer on the module's own attachment.
+func WithV2Backend(factory func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2, identity IdentityResolver) Option {
 	return func(options *moduleOptions) {
-		if backend == nil {
-			options.Err = errors.New("l3b v2 requires a backend")
+		if factory == nil {
+			options.Err = errors.New("l3b v2 requires a backend factory")
 			return
 		}
-		options.V2 = NewServiceV2(backend, identity)
+		options.NewV2Backend = factory
+		options.Identity = identity
 	}
 }
 
@@ -73,8 +75,13 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.V2 != nil {
-		base.AddService(l3bpbv2.L3BService_ServiceDesc.ServiceName, opts.V2.RegisterService)
+	if opts.NewV2Backend != nil {
+		backend := opts.NewV2Backend(base.NativeAgent(), opts.UpdateOptions...)
+		if backend == nil {
+			return nil, errors.Join(errors.New("l3b v2 requires a backend"), base.Close())
+		}
+		service := NewServiceV2(backend, opts.Identity)
+		base.AddService(service.ServicesNames()[0], service.RegisterService)
 		return &L3BModule{Base: base}, nil
 	}
 	service := NewL3BService(NewBackend(base.NativeAgent(), opts.UpdateOptions...))

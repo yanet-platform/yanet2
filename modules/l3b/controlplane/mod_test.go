@@ -22,6 +22,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
@@ -65,9 +67,21 @@ func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
+// Test_L3BModule_V2ThroughGateway verifies that one attached writer receives
+// validated requests and the delivery options selected by the caller.
 func Test_L3BModule_V2ThroughGateway(t *testing.T) {
 	backend := &permitRecorder{Names: make(chan string, 2)}
-	connection := startGateway(t, l3bpbv2.L3BService_ServiceDesc.ServiceName, l3b.WithV2Backend(backend, nil))
+	var calls int
+	factory := func(owner *agent.Agent, updates ...cpconfig.UpdateOption) l3b.BackendV2 {
+		calls++
+		require.NotNil(t, owner.Instance)
+		require.Len(t, updates, 1)
+		return backend
+	}
+	connection := startGateway(t, l3bpbv2.L3BService_ServiceDesc.ServiceName,
+		l3b.WithV2Backend(factory, nil), l3b.WithUpdateOptions(cpconfig.WithDelivery(nil)),
+	)
+	require.Equal(t, 1, calls)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := l3bpbv2.NewL3BServiceClient(connection)
@@ -87,18 +101,33 @@ func Test_L3BModule_V2ThroughGateway(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
+// Test_L3BModule_V2RequiresBackend verifies that failed initialization never
+// exposes a v1 writer instead.
 func Test_L3BModule_V2RequiresBackend(t *testing.T) {
 	module, err := l3b.NewL3BModule(l3b.DefaultConfig(), l3b.WithV2Backend(nil, nil))
 	require.ErrorContains(t, err, "requires a backend")
 	require.Nil(t, module)
+	config := gatewayConfig(t)
+	factory := func(*agent.Agent, ...cpconfig.UpdateOption) l3b.BackendV2 { return nil }
+	module, err = l3b.NewL3BModule(config, l3b.WithV2Backend(factory, nil))
+	require.ErrorContains(t, err, "requires a backend")
+	require.Nil(t, module)
 }
 
-func startGateway(t *testing.T, serviceName string, options ...l3b.Option) *grpc.ClientConn {
+// gatewayConfig supplies one ready instance for registration without traffic.
+func gatewayConfig(t *testing.T) *l3b.Config {
 	t.Helper()
 	config := l3b.DefaultConfig()
 	config.MemoryPath = xcfg.MustNonEmptyString(nativetest.NewAgentStorage(t, true).Path)
 	config.MemoryRequirements = xcfg.MustNonZero(datasize.MB)
 	config.InstanceID = xcfg.NewRequired(uint32(0))
+	return config
+}
+
+// startGateway serves one API generation on a loopback listener.
+func startGateway(t *testing.T, serviceName string, options ...l3b.Option) *grpc.ClientConn {
+	t.Helper()
+	config := gatewayConfig(t)
 	module, err := l3b.NewL3BModule(config, options...)
 	require.NoError(t, err)
 	ownedByGateway := false
