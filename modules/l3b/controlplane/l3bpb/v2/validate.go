@@ -507,6 +507,21 @@ func (m *VirtualService) Validate() error {
 	if m.SourceOverrideIpv4 != nil && len(m.GetSourceOverrideIpv4()) != 4 {
 		return errors.New("source_override_ipv4 must be 4 bytes")
 	}
+	for _, member := range m.GetReals().GetMembers() {
+		if len(member.GetKey().GetDestinationAddress()) != 4 {
+			continue
+		}
+		field, source := "source_base_ipv4", m.GetSourceBaseIpv4()
+		if m.SourceOverrideIpv4 != nil {
+			field, source = "source_override_ipv4", m.GetSourceOverrideIpv4()
+		}
+		// An omitted base selects 0.0.0.0.
+		if source == nil || source[0] == 0 || (source[0] >= 224 && source[0] <= 239) ||
+			bytes.Equal(source, []byte{255, 255, 255, 255}) {
+			return fmt.Errorf("%s must not be in 0.0.0.0/8 or 224.0.0.0/4 or equal 255.255.255.255", field)
+		}
+		break
+	}
 	if m.GetSourceTemplateIpv6() != nil {
 		if err := m.GetSourceTemplateIpv6().Validate(); err != nil {
 			return fmt.Errorf("source_template_ipv6: %w", err)
