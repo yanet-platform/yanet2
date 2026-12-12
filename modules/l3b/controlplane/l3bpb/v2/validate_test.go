@@ -59,6 +59,7 @@ func Test_Validate_VirtualService_IPv4Source(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			service := validVirtualService()
 			service.SourceBaseIpv4 = tc.base
+			service.SourceBaseIpv6 = []byte{0: 0x20, 1: 1, 15: 1}
 			service.SourceOverrideIpv4 = tc.override
 			for _, destination := range tc.members {
 				service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
@@ -70,7 +71,7 @@ func Test_Validate_VirtualService_IPv4Source(t *testing.T) {
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
-				require.Error(t, err)
+				require.ErrorContains(t, err, "ipv4")
 			}
 		})
 	}
