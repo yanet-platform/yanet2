@@ -207,20 +207,31 @@ func requireNoPages(t testing.TB, storage *layout.CounterStorage, msgAndArgs ...
 	}
 }
 
-// objectStorages returns the storage each worker of the published
-// generation holds for the ring object of the name.
-func objectStorages(t testing.TB, memory *publishedFixture, name string) []*layout.CounterStorage {
+// objectContexts returns the context each worker of the published generation
+// holds for the ring object of the name, nil where the worker holds none.
+func objectContexts(t testing.TB, memory *publishedFixture, name string) []*layout.ObjectEctx {
 	t.Helper()
 	gen := memory.Instance().Cp.CpConfigGen.Get()
 	index, ok := registry.LookupObjectIndex(&gen.ObjectRegistry, "ring", name)
 	require.True(t, ok, "object %s is published", name)
 	roots := registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)
 	require.NotEmpty(t, roots)
-	storages := make([]*layout.CounterStorage, len(roots))
+	contexts := make([]*layout.ObjectEctx, len(roots))
 	for worker := range roots {
 		objects := registry.Slice(roots[worker].Get().Objects.Get(), roots[worker].Get().ObjectCount)
 		require.Less(t, int(index), len(objects))
-		object := objects[index].Get()
+		contexts[worker] = objects[index].Get()
+	}
+	return contexts
+}
+
+// objectStorages returns the storage each worker of the published
+// generation holds for the ring object of the name.
+func objectStorages(t testing.TB, memory *publishedFixture, name string) []*layout.CounterStorage {
+	t.Helper()
+	contexts := objectContexts(t, memory, name)
+	storages := make([]*layout.CounterStorage, len(contexts))
+	for worker, object := range contexts {
 		require.NotNil(t, object, "worker %d holds the object", worker)
 		storages[worker] = object.CounterStorage.Get()
 	}
@@ -234,7 +245,8 @@ func objectStorages(t testing.TB, memory *publishedFixture, name string) []*layo
 // A replacement continues the counters of the object it replaces, in its
 // own storages and in those of the module links to it; the replaced
 // object is released for its free, and a module linking it links its
-// replacement.
+// replacement. The linked module links the objects throughout, as only
+// a linked object has contexts.
 func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 	cases := []struct {
 		name string
@@ -250,6 +262,7 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			memory := newRichFixture(t)
 			publishObject(t, memory, "state")
+			require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "state")))
 			countAll(memory)
 			replaced := map[string]*layout.CpObject{}
 			var objects []*layout.CpObject
@@ -263,6 +276,7 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 			}
 
 			require.NoError(t, updateObjects(t, memory, objects...))
+			require.NoError(t, updateModules(t, memory, linkedModule(t, memory, append([]string{"events", "state"}, tc.objects...)...)))
 
 			for idx, name := range tc.objects {
 				require.Same(t, objects[idx], publishedObject(memory, name))
@@ -286,6 +300,79 @@ func Test_UpdateObjects_ReplacesObjects(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_UpdateObjects_UnlinkedObjectGetsNoContext verifies that an object no
+// module configuration links is published without an execution context.
+//
+// The slot of each worker's object table stays empty and its counters
+// register no storage.
+func Test_UpdateObjects_UnlinkedObjectGetsNoContext(t *testing.T) {
+	memory := newRichFixture(t)
+	object := publishObject(t, memory, "state")
+
+	require.Same(t, object, publishedObject(memory, "state"), "the object is published")
+	contexts := objectContexts(t, memory, "state")
+	require.Len(t, contexts, 2)
+	for worker, context := range contexts {
+		require.Nil(t, context, "worker %d holds no context of the unlinked object", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "state") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+}
+
+// Test_UpdateModules_ObjectContextFollowsTheLink verifies that an object no
+// module links gets its context with the link, and loses it without.
+//
+// The context holds the storages of the object's counters and of its
+// links', in every worker; the object stays published without the link.
+func Test_UpdateModules_ObjectContextFollowsTheLink(t *testing.T) {
+	memory := newRichFixture(t)
+	object := publishObject(t, memory, "state")
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events", "state")))
+
+	// The fixture runs the linked module at three places, so the storage
+	// of each link follows the object's own.
+	require.Len(t, objectStorages(t, memory, "state"), 2)
+	for worker, kinds := range registeredKinds(t, memory, "state") {
+		require.Equal(t, []string{"object", "module_object_link", "module_object_link", "module_object_link"}, kinds, "worker %d", worker)
+	}
+
+	require.NoError(t, updateModules(t, memory, linkedModule(t, memory, "events")))
+
+	require.Same(t, object, publishedObject(memory, "state"), "the unlinked object stays published")
+	for worker, context := range objectContexts(t, memory, "state") {
+		require.Nil(t, context, "worker %d", worker)
+	}
+	for worker, kinds := range registeredKinds(t, memory, "state") {
+		require.Empty(t, kinds, "worker %d", worker)
+	}
+}
+
+// Test_UpdateModules_UnreachedModuleLinksItsObjects verifies that a module
+// no chain runs still gives the objects it links a context.
+//
+// A link alone counts: a delete of such an object is refused as linked.
+func Test_UpdateModules_UnreachedModuleLinksItsObjects(t *testing.T) {
+	memory := newRichFixture(t)
+	publishObject(t, memory, "state")
+	holder := newBlackhole(t, memory, "holder")
+	_, err := cpconfig.LinkObject(holder, "ring", "state")
+	require.NoError(t, err)
+
+	require.NoError(t, updateModules(t, memory, holder))
+
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	positions := slices.Collect(pinned.ModulePositions("blackhole"))
+	pinned.Release()
+	for _, position := range positions {
+		require.NotEqual(t, "holder", position.ModuleName, "no chain runs the linking module")
+	}
+	require.Len(t, objectStorages(t, memory, "state"), 2)
+	require.ErrorIs(t, deleteObject(t, memory, "state"), cpconfig.ErrObjectLinked)
 }
 
 // Test_UpdateModules_RegistersStoragesOfCountersOnly verifies that a
@@ -793,8 +880,9 @@ func Benchmark_FiniObjects_Replaced(b *testing.B) {
 // object.
 //
 // The objects are built, and those each update replaces freed, outside
-// the timing. Every published object takes counter storage on each
-// worker, so the control-plane zone holds two updates' objects.
+// the timing. No module links the objects, so each takes a slot of every
+// worker's object table and no counter storage: the control-plane zone
+// holds two updates' objects.
 func Benchmark_UpdateObjects_Distinct(b *testing.B) {
 	for _, count := range []int{1000, 8000} {
 		b.Run(fmt.Sprintf("objects=%d", count), func(b *testing.B) {

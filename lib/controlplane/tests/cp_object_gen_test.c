@@ -371,6 +371,10 @@ test_cp_object_gen_replace_delete(struct yanet_shm *shm) {
 // counter storage carrying the object's registered counters, and that storage
 // is reachable through the config generation's tag-indexed counter storage
 // registry under the object_type and object_name tags.
+//
+// Only the objects a module configuration links get a context, so a module
+// links this one; it runs in no chain, the link alone counts. Deleting the
+// module leaves the object published without a context.
 static int
 test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
@@ -415,6 +419,27 @@ test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 		err ? yanet_error_message(err) : "?"
 	);
 
+	struct cp_module *holder =
+		bare_module_new(agent, "decap", "holder", &err);
+	TEST_ASSERT_NOT_NULL(
+		holder,
+		"building the module linking the object failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			holder, "test", "with-counters", &link_idx, &err
+		),
+		"cp_module_link_object failed"
+	);
+	struct cp_module *modules[] = {holder};
+	TEST_ASSERT_SUCCESS(
+		agent_update_modules(agent, 1, modules, &err),
+		"agent_update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 	struct cp_config_gen *gen = cp_config_current_gen(cp_config);
 
@@ -432,7 +457,7 @@ test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 	struct object_ectx *object_ectx = config_gen_ectx_get_object(ectx, idx);
 	TEST_ASSERT_NOT_NULL(
 		object_ectx,
-		"object execution context must exist for the installed object"
+		"object execution context must exist for the linked object"
 	);
 
 	struct counter_storage *storage =
@@ -485,8 +510,134 @@ test_cp_object_gen_ectx_counter_storage(struct yanet_shm *shm) {
 	free(found);
 
 	TEST_ASSERT_SUCCESS(
+		agent_delete_module(agent, "decap", "holder", &err),
+		"delete_module(holder) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_SUCCESS(
+		bare_module_free(holder, &err),
+		"freeing the deleted module failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	// The object stays published, with no context now that no module
+	// links it.
+	gen = cp_config_current_gen(cp_config);
+	TEST_ASSERT_SUCCESS(
+		cp_config_gen_lookup_object_index(
+			gen, "test", "with-counters", &idx
+		),
+		"lookup_object_index(with-counters) failed once unlinked"
+	);
+	TEST_ASSERT_NULL(
+		config_gen_ectx_get_object(
+			cp_config_gen_worker_ectx(gen, 0), idx
+		),
+		"an object no module links must have no execution context"
+	);
+
+	TEST_ASSERT_SUCCESS(
 		agent_delete_object(agent, "test", "with-counters", &err),
 		"delete_object(with-counters) failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	cp_object_fini(obj);
+	memory_bfree(&agent->memory_context, obj, sizeof(*obj));
+
+	size_t after = block_allocator_free_size(&agent->block_allocator);
+	TEST_ASSERT_EQUAL(
+		(long)after,
+		(long)baseline,
+		"arena did not return to baseline: baseline=%zu after=%zu",
+		baseline,
+		after
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
+// Verifies that an object no module configuration links is published
+// without an execution context.
+//
+// The worker's object table has an empty slot for it and the tag-indexed
+// registry finds no storage of it, while the object resolves as published,
+// and a delete takes it without a refusal.
+static int
+test_cp_object_unlinked_gets_no_ectx(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+
+	struct agent *agent = agent_attach(
+		shm,
+		0,
+		"cp-object-unlinked-ectx",
+		CP_OBJECT_GEN_TEST_MEMORY_LIMIT,
+		&err
+	);
+	TEST_ASSERT_NOT_NULL(agent, "agent_attach failed");
+
+	size_t baseline = block_allocator_free_size(&agent->block_allocator);
+
+	struct cp_object *obj = (struct cp_object *)memory_balloc(
+		&agent->memory_context, sizeof(struct cp_object)
+	);
+	TEST_ASSERT_NOT_NULL(obj, "object allocation failed");
+	TEST_ASSERT_SUCCESS(
+		cp_object_init(obj, agent, "test", "unlinked", &err),
+		"cp_object_init failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT(
+		counter_registry_register(
+			&obj->counter_registry, "bytes", 2, &err
+		) != COUNTER_INVALID,
+		"failed to register counter on object"
+	);
+
+	struct cp_object *objects[] = {obj};
+	TEST_ASSERT_SUCCESS(
+		agent_update_objects(agent, 1, objects, &err),
+		"agent_update_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	struct cp_config_gen *gen = cp_config_current_gen(cp_config);
+
+	uint64_t idx;
+	TEST_ASSERT_SUCCESS(
+		cp_config_gen_lookup_object_index(
+			gen, "test", "unlinked", &idx
+		),
+		"lookup_object_index(unlinked) failed: the object is published"
+	);
+
+	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(gen, 0);
+	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
+	TEST_ASSERT_NULL(
+		config_gen_ectx_get_object(ectx, idx),
+		"an object no module links must have no execution context"
+	);
+
+	struct counter_tag tags[] = {
+		{.key = "object_type", .value = "test"},
+		{.key = "object_name", .value = "unlinked"}
+	};
+	struct cp_counter_storage **found =
+		cp_config_counter_storage_registry_find(
+			ADDR_OF(&ectx->counter_storage_registry), tags, 2, NULL
+		);
+	TEST_ASSERT_NOT_NULL(found, "tag find must not fail");
+	TEST_ASSERT(
+		found[0] == NULL,
+		"an object no module links must register no storage"
+	);
+	free(found);
+
+	TEST_ASSERT_SUCCESS(
+		agent_delete_object(agent, "test", "unlinked", &err),
+		"delete_object(unlinked) failed: %s",
 		err ? yanet_error_message(err) : "?"
 	);
 
@@ -2258,6 +2409,9 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_cp_object_gen_ectx_counter_storage(shm);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_cp_object_unlinked_gets_no_ectx(shm);
 	}
 	if (res == TEST_SUCCESS) {
 		res = test_cp_module_link_object(shm);
