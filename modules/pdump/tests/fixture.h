@@ -1,9 +1,11 @@
 #pragma once
 
 /*
- * Shared hand-linked capture fixture for handler tests and benchmarks.
+ * Shared capture fixture for handler tests and benchmarks.
  *
- * Builds a config, object link and eBPF filter without publishing a generation.
+ * Builds a capture config and publishes it in a generation, as the control
+ * plane does, then hand-links its execution context to it and to a stand-in
+ * ring object, without a pipeline.
  */
 
 #include <stdbool.h>
@@ -30,18 +32,24 @@ struct ring_worker;
 // Worker clock a built fixture stamps into every captured record.
 #define PDUMP_TEST_TIMESTAMP 123456789ULL
 
-// Compile the classic "ip" filter into verified eBPF instructions.
+// Compile a classic filter into verified eBPF instructions.
 //
-// Accepts every Ethernet frame whose ethertype is IPv4 and rejects every
-// other frame, independent of the IP header's own validity. Returns the
-// instructions as a configured filter stores them, with their number in
-// count, without a control-plane dependency in the benchmark. Returns NULL
-// and leaves err set on failure; the caller frees a non-NULL result with
-// free().
+// Returns the instructions as a configured filter stores them, together
+// with their number, the way the control plane compiles a filter. Returns
+// NULL and describes the failure in the error given for it; the caller
+// frees a non-NULL result with free().
 struct ebpf_insn *
-pdump_test_compile_accept_ip_filter(
-	uint32_t snaplen, uint32_t *count, yanet_error **err
+pdump_test_compile_filter(
+	const char *filter, uint32_t snaplen, uint32_t *count, yanet_error **err
 );
+
+// Whether a classic filter accepts a frame, by libpcap's own filter.
+//
+// The reference the dataplane's filter must agree with for every way of
+// segmenting the frame. Returns 1 or 0, or -1 when the filter does not
+// compile.
+int
+pdump_test_filter_accepts(const char *filter, const uint8_t *frame, size_t len);
 
 // Free every packet left on a front's input, output and drop lists.
 void
@@ -54,6 +62,20 @@ pdump_test_free_front(struct packet_front *pf);
 // exhaustion.
 struct packet *
 pdump_test_build_packet(struct dataplane_ut *ut, bool ipv4, uint16_t total_len);
+
+// Build one frame of the given bytes as a packet.
+//
+// A head shorter than the frame puts the rest on a second mbuf segment,
+// so a filter load across the split reads across segments; a head at
+// least as long as the frame leaves the frame on one. Returns NULL on mbuf
+// exhaustion.
+struct packet *
+pdump_test_build_frame_packet(
+	struct dataplane_ut *ut,
+	const uint8_t *frame,
+	size_t len,
+	size_t head_len
+);
 
 // Stand-in configuration generation with one execution context per worker,
 // so the module's context commit handler finds its worker the way it does
@@ -82,18 +104,21 @@ pdump_test_gen_worker_ectx(struct pdump_test_gen *gen, uint64_t worker_idx);
 // Registry device the fixture's single placement executes on.
 #define PDUMP_TEST_FIXTURE_DEVICE_ID 9
 
-// One pdump capture harness: a fresh agent, a stand-in ring object, and a
-// hand-linked module_ectx resolving to it.
+// One pdump capture harness: a fresh agent, a stand-in ring object, a
+// config published through a generation, and a hand-linked module context
+// resolving to the two.
 //
-// Stands in for what the control plane and the ectx build normally wire up
-// for a published generation, since neither runs for a config built by
-// hand.
+// The generation is real, so the filter's native code comes and goes the
+// way it does in the dataplane. The execution context stands in for what a
+// pipeline's build wires up for a published generation, since no pipeline
+// places the module.
 struct pdump_test_fixture {
 	struct agent *agent;
 	struct cp_object *ring_object;
 	struct ring_worker *ring;
 	uint8_t *ring_data;
-	struct pdump_module_config config;
+	// The published capture, in the agent's memory.
+	struct pdump_module_config *config;
 	struct token_bucket rate_bucket;
 	struct module_ectx module_ectx;
 	void *prepared;
@@ -103,6 +128,8 @@ struct pdump_test_fixture {
 
 	struct module *module;
 	struct pdump_test_gen *gen;
+	// Whether the published generation carries the config.
+	bool published;
 };
 
 struct pdump_test_fixture_params {
@@ -122,11 +149,12 @@ struct pdump_test_fixture_params {
 	struct pdump_test_gen *gen;
 };
 
-// Build a fixture and commit it once, as publishing a generation does.
+// Build a fixture: publish its config, then commit its context once.
 //
-// It attaches the agent, builds the stand-in ring and wires the module
-// config to the ring and the filter. Returns TEST_SUCCESS or TEST_FAILED;
-// either way the caller must call pdump_test_fixture_destroy exactly once.
+// It attaches the agent, builds the stand-in ring, publishes the config
+// with its filter and wires the config to the ring. Returns TEST_SUCCESS or
+// TEST_FAILED; either way the caller must call
+// pdump_test_fixture_destroy exactly once.
 int
 pdump_test_fixture_build(
 	struct dataplane_ut *ut,
@@ -134,14 +162,38 @@ pdump_test_fixture_build(
 	struct pdump_test_fixture *fx
 );
 
-// Run the module's context commit handler for fx's worker again.
+// Run the module's context commit handler for the fixture's worker again.
 //
 // A test that changes the config's link calls this, as a new generation
-// would.
+// would. The handler links the filter's native code when the config still
+// has some, and leaves the filter interpreted otherwise.
 void
 pdump_test_fixture_commit(struct pdump_test_fixture *fx);
 
+// Run the module's commit handler for the fixture's config again, as a
+// generation does when the config moves to another registry slot.
+void
+pdump_test_fixture_module_commit(struct pdump_test_fixture *fx);
+
+// The dataplane instance the fixture's config was published to.
+struct dp_config *
+pdump_test_fixture_dp_config(const struct pdump_test_fixture *fx);
+
+// Publish a generation without the fixture's config, as removing the
+// capture does.
+//
+// The config's memory and its context stay. The native code of its filter
+// stays too, until a later commit of another pdump config of this dataplane
+// finds the config in no generation: the context must not run before
+// pdump_test_fixture_commit linked the filter again. Idempotent.
+void
+pdump_test_fixture_retire(struct pdump_test_fixture *fx);
+
 // Release everything pdump_test_fixture_build allocated. NULL-field-safe:
 // a fixture that failed partway through build may be destroyed too.
+//
+// A config its generation carries until here is retired first, and the
+// native code of the dataplane instance is released right after: the code
+// is held per process, and a test must leave none to the tests after it.
 void
 pdump_test_fixture_destroy(struct pdump_test_fixture *fx);

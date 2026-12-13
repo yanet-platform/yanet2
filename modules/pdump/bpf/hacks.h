@@ -18,8 +18,9 @@ pdump_bpf_log_line(uint32_t level, const char *msg);
 __thread int per_lcore__rte_errno = 0;
 
 // __rte_pktmbuf_read is referenced only by the JIT the verifier's load
-// builds. The control plane drops that JIT and the dataplane interprets
-// the program, so nothing calls this stand-in.
+// builds. The control plane drops that JIT, so nothing calls this
+// stand-in: the dataplane runs generated code with the BPF library's own
+// copy of the function.
 const void *
 __rte_pktmbuf_read( // NOLINT(readability-identifier-naming)
 	const struct rte_mbuf *m,
