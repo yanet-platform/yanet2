@@ -23,8 +23,8 @@
 // The storage holds the dataplane zone, the control-plane zone, the packet
 // zone, a block allocator followed by its arena, from which the client
 // builds packets and the harness's pool takes its mbufs, then the scratch
-// arena the client stages each request's arrays in, and the channel at the
-// storage's end.
+// arena the client stages each request's arrays in, the helper's sparse
+// benchmark arena and the channel at the storage's end.
 enum dataplane_helper_fd {
 	dataplane_helper_storage_FD = 3,
 };
@@ -33,6 +33,10 @@ enum dataplane_helper_fd {
 enum dataplane_helper_bits {
 	dataplane_helper_closed = 1u << 31,
 };
+
+// Sparse byte budget, including DPDK headers and padding. A 64K batch
+// of standard RX slots already exceeds one GiB at the default size.
+#define DATAPLANE_HELPER_BATCH_MEMORY (1u << 31)
 
 // The requests the helper answers and the words of the request each one
 // reads.
@@ -77,14 +81,17 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_release,
 	// Free the packets of the list from the first to the last packet.
 	dataplane_helper_op_free,
-	// Lend the count of packets of the list from the first to the last
-	// packet, received on the devices at the address, to a benchmark batch
-	// put back as the flags say after each round.
+	// Scratch starts with the frame table followed by the device IDs.
+	// Reserve by length and return writable addresses in the table.
+	dataplane_helper_op_bench_reserve,
+	// Parse the seed bytes and lend the reserved packets to a batch put
+	// back as the flags say after each round. A parse failure reports
+	// the first refused packet's one-based position in value.
 	dataplane_helper_op_bench_prepare,
 	// Run as many rounds of the batch on worker zero as the value says,
 	// timed.
 	dataplane_helper_op_bench_run,
-	// Free the batch: the harness holds none of its packets afterwards.
+	// Free the reserved inputs and any snapshots the batch holds.
 	dataplane_helper_op_bench_release,
 };
 
