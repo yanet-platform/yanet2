@@ -21,6 +21,12 @@ type build struct {
 	// root.
 	worker uint64
 	tree   *layout.ConfigGenEctx
+	// linked marks, per slot of the generation's object registry, the
+	// objects a module configuration of the generation links.
+	//
+	// It is made once for every worker's tree, by the first root that
+	// needs it.
+	linked []bool
 }
 
 // newBuild starts a build from the generation the instance publishes.

@@ -182,7 +182,8 @@ func newWeightedFixture(t testing.TB) *publishedFixture {
 // ring objects counting "hits", blackhole a and the device port0 without
 // pipelines.
 //
-// The agent "owner" published them.
+// The agent "owner" published them. Blackhole a links the objects. No
+// chain runs it: its links alone give the objects their contexts.
 func newObjectsFixture(t testing.TB, count int) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
@@ -191,10 +192,15 @@ func newObjectsFixture(t testing.TB, count int) *publishedFixture {
 		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"ring"},
 	})
+	names := make([]string, count)
 	for idx := range count {
-		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, "events"+strconv.Itoa(idx), "hits")))
+		names[idx] = "events" + strconv.Itoa(idx)
+		require.NoError(t, updateObjects(t, memory, newObject(t, memory, memory.owner.Agent, names[idx], "hits")))
 	}
-	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
+	module := newBlackhole(t, memory, "a")
+	_, err := cpconfig.LinkObjects(module, "ring", names)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, module))
 	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0"})
 	require.NoError(t, err)
 	require.NoError(t, updateDevices(t, memory, device))

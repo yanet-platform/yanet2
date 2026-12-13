@@ -175,8 +175,13 @@ func (m *build) root() (_ *layout.ConfigGenEctx, err error) {
 	return tree, nil
 }
 
-// objects builds the contexts of the generation's objects, before the
-// devices', whose modules link them.
+// objects builds the contexts of the generation's linked objects, before
+// the devices', whose modules link them.
+//
+// An object no module configuration of the generation links gets no
+// context: nothing below the devices reaches it, so it takes no prepared
+// buffer and no counter storage. Its slot of the workers' object table
+// stays empty.
 func (m *build) objects() error {
 	count := m.tree.ObjectCount
 	if count == 0 {
@@ -187,7 +192,13 @@ func (m *build) objects() error {
 		return fmt.Errorf("allocate object contexts: %w", errZoneMemory)
 	}
 	m.tree.Objects.Set(&objects[0])
+	if m.linked == nil {
+		m.linked = linkedObjectSlots(m.gen)
+	}
 	for idx, item := range registry.Items(&m.gen.ObjectRegistry.EntityRegistry.Registry) {
+		if !m.linked[idx] {
+			continue
+		}
 		object, err := m.object(registry.Container[layout.CpObject](item, 0))
 		if err != nil {
 			return err

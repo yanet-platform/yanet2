@@ -487,7 +487,9 @@ struct device_ectx {
 // Owns the counter_storage spawned from the object's counter_registry for this
 // worker. Counters are read by name through the storage, and the storage is
 // reachable through the config generation's tag-indexed counter storage
-// registry under the object_type and object_name tags.
+// registry under the object_type and object_name tags. Only an object a module
+// configuration of the generation links has one: the contexts of the modules
+// linking it reach it through their object links.
 struct object_ectx {
 	struct cp_object *cp_object;
 	// The same object, as an absolute address for the packet hot
@@ -528,6 +530,9 @@ struct config_gen_ectx {
 	// pointers, one per object index, parallel to devices below. Lives in
 	// its own allocation because devices[] is the trailing flexible array
 	// member.
+	//
+	// The slot of an object no module configuration of the generation
+	// links stays empty.
 	uint64_t object_count;
 	struct object_ectx **objects;
 

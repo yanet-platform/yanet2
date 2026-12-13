@@ -1,5 +1,6 @@
 #include "econtext.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // cp_config and cp_config_gen
@@ -2014,10 +2015,45 @@ error:
 	return -1;
 }
 
+// Marks the objects the module configurations of the generation link.
+//
+// Each link is resolved to its object's slot in the object registry, as a
+// module's context resolves it, so a link naming no published object marks
+// nothing.
+static void
+config_gen_mark_linked_objects(
+	struct cp_config_gen *cp_config_gen, uint8_t *linked
+) {
+	uint64_t module_count =
+		cp_module_registry_size(&cp_config_gen->module_registry);
+	for (uint64_t idx = 0; idx < module_count; ++idx) {
+		struct cp_module *module =
+			cp_config_gen_get_module(cp_config_gen, idx);
+		if (module == NULL) {
+			continue;
+		}
+
+		struct cp_module_object *links = ADDR_OF(&module->objects);
+		for (uint64_t link_idx = 0; link_idx < module->object_count;
+		     ++link_idx) {
+			uint64_t object_idx;
+			if (!cp_config_gen_lookup_object_index(
+				    cp_config_gen,
+				    links[link_idx].type,
+				    links[link_idx].name,
+				    &object_idx
+			    )) {
+				linked[object_idx] = 1;
+			}
+		}
+	}
+}
+
 static struct config_gen_ectx *
 config_gen_ectx_create(
 	struct cp_config_gen *cp_config_gen,
 	struct cp_config_gen *old_config_gen,
+	const uint8_t *linked_objects,
 	uint64_t worker_idx,
 	yanet_error **err
 ) {
@@ -2156,13 +2192,16 @@ config_gen_ectx_create(
 		// Objects are spawned before devices so that module execution
 		// contexts, created during device build, find their linked
 		// object's per-worker context already in place.
+		//
+		// An object no module configuration of the generation links
+		// gets none: nothing below the devices reaches it.
 		for (uint64_t object_idx = 0;
 		     object_idx < config_gen_ectx->object_count;
 		     ++object_idx) {
 			struct cp_object *cp_object = cp_config_gen_get_object(
 				cp_config_gen, object_idx
 			);
-			if (cp_object == NULL) {
+			if (cp_object == NULL || !linked_objects[object_idx]) {
 				continue;
 			}
 
@@ -2296,12 +2335,31 @@ config_gen_ectxs_create(
 		return NULL;
 	}
 
+	// Only the objects a module configuration links get a context. Their
+	// marks are made once, for every worker's tree.
+	uint64_t object_count =
+		cp_object_registry_capacity(&cp_config_gen->object_registry);
+	uint8_t *linked_objects = NULL;
+	if (object_count > 0) {
+		linked_objects = calloc(object_count, 1);
+		if (linked_objects == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate the marks of the linked "
+				"objects"
+			);
+			return NULL;
+		}
+		config_gen_mark_linked_objects(cp_config_gen, linked_objects);
+	}
+
 	struct config_gen_ectx **ectxs =
 		(struct config_gen_ectx **)memory_balloc(
 			memory_context,
 			sizeof(struct config_gen_ectx *) * worker_count
 		);
 	if (ectxs == NULL) {
+		free(linked_objects);
 		yanet_error_add(
 			err,
 			"failed to allocate per-worker execution context array"
@@ -2313,7 +2371,11 @@ config_gen_ectxs_create(
 	for (uint64_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
 		struct config_gen_ectx *config_gen_ectx =
 			config_gen_ectx_create(
-				cp_config_gen, old_config_gen, worker_idx, err
+				cp_config_gen,
+				old_config_gen,
+				linked_objects,
+				worker_idx,
+				err
 			);
 		if (config_gen_ectx == NULL) {
 			yanet_error_add(
@@ -2327,6 +2389,7 @@ config_gen_ectxs_create(
 		SET_OFFSET_OF(ectxs + worker_idx, config_gen_ectx);
 	}
 
+	free(linked_objects);
 	return ectxs;
 
 error:
@@ -2337,6 +2400,7 @@ error:
 			config_gen_ectx_free(cp_config_gen, config_gen_ectx);
 		}
 	}
+	free(linked_objects);
 	memory_bfree(
 		memory_context,
 		ectxs,

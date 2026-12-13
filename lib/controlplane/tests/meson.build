@@ -250,6 +250,8 @@ object_prepare_test = executable(
     lib_config_cp_dep,
     lib_dp_zone_dep,
     lib_dev_plain_dp_dep,
+    # The module linking the objects is a bare decap configuration.
+    lib_decap_dp_dep,
     libdpdk_test_dep,
   ],
   include_directories: yanet_rootdir,
