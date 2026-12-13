@@ -563,8 +563,7 @@ l3b_link_packets_counter(
 		return NULL;
 	}
 
-	struct counter_storage *counter_storage =
-		ADDR_OF(&link->counter_storage);
+	struct counter_storage *counter_storage = link->abs_counter_storage;
 	if (counter_storage == NULL) {
 		return NULL;
 	}
@@ -588,12 +587,12 @@ l3b_module_ectx_service_counters(
 		return NULL;
 	}
 
-	struct object_ectx *object_ectx = ADDR_OF(&link->object_ectx);
+	struct object_ectx *object_ectx = link->abs_object_ectx;
 	if (object_ectx == NULL) {
 		return NULL;
 	}
 
-	return ADDR_OF(&object_ectx->counter_storage);
+	return object_ectx->abs_counter_storage;
 }
 
 /*
@@ -631,12 +630,12 @@ l3b_module_ectx_virtual_service(
 		return NULL;
 	}
 
-	struct object_ectx *object_ectx = ADDR_OF(&link->object_ectx);
+	struct object_ectx *object_ectx = link->abs_object_ectx;
 	if (object_ectx == NULL) {
 		return NULL;
 	}
 
-	struct cp_object *cp_object = ADDR_OF(&object_ectx->cp_object);
+	struct cp_object *cp_object = object_ectx->abs_cp_object;
 	if (cp_object == NULL) {
 		return NULL;
 	}

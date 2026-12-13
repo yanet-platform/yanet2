@@ -452,12 +452,28 @@ test_terminal_egress_resolves_per_entry(void) {
 		0, packet_front_output_count(&front), "the output list drains"
 	);
 	TEST_ASSERT_EQUAL(
+		0,
+		packet_front_output_bytes(&front),
+		"the output byte total drains with the list"
+	);
+	TEST_ASSERT_EQUAL(
 		0, packet_front_drop_count(&front), "nothing drops on a port"
 	);
 	TEST_ASSERT_EQUAL(
 		packet_list_first(ectx->abs_tx_buckets + 0),
 		&first,
 		"the entry's finishers land in its port's bucket in order"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_count(ectx->abs_tx_buckets + 0),
+		2,
+		"the whole output list lands"
+	);
+	TEST_ASSERT_EQUAL(
+		first.next, &second, "the finishers keep their order"
+	);
+	TEST_ASSERT_EQUAL(
+		second.next, NULL, "the bucket ends at the last finisher"
 	);
 	TEST_ASSERT_EQUAL(
 		packet_list_first(ectx->abs_tx_buckets + 1),
@@ -508,6 +524,57 @@ test_terminal_egress_resolves_per_entry(void) {
 		0,
 		"the transmit accounting gave the dropped packet back"
 	);
+
+	// A later finisher joins the drop list behind the drop the entry
+	// made itself, and the entry's drop counter counts the finisher
+	// only.
+	struct packet earlier;
+	memset(&earlier, 0, sizeof(earlier));
+	earlier.data_len = 10;
+	packet_front_init(&front);
+	packet_front_drop(&front, &earlier);
+	packet_front_output(&front, &third);
+	dangling_tx[0] = 1;
+	dangling_tx[1] = 40;
+
+	worker_entry_terminal_egress(ectx, dangling, &front);
+
+	TEST_ASSERT_EQUAL(
+		0, packet_front_output_count(&front), "the output list drains"
+	);
+	TEST_ASSERT_EQUAL(
+		2, packet_front_drop_count(&front), "the drop list keeps both"
+	);
+	TEST_ASSERT_EQUAL(
+		50,
+		packet_front_drop_bytes(&front),
+		"the dropped bytes add up over both drops"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_first(&front.drop),
+		&earlier,
+		"the earlier drop leads"
+	);
+	TEST_ASSERT_EQUAL(
+		earlier.next, &third, "the finisher follows the earlier drop"
+	);
+	TEST_ASSERT_EQUAL(
+		third.next, NULL, "the drop list ends at the finisher"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_drop[0], 2, "the drop counter counts both finishers"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_drop[1],
+		80,
+		"the drop counter counts both finishers' bytes"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_tx[0],
+		0,
+		"the transmit accounting gave both packets back"
+	);
+	TEST_ASSERT_EQUAL(dangling_tx[1], 0, "the transmit bytes balance");
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -595,6 +662,30 @@ test_terminal_egress_reports_bucketed_packets(void) {
 		&first,
 		"the finishers land in the entry's port bucket"
 	);
+
+	// A later run of the entry lands its finishers behind the ones
+	// still waiting for the write stage.
+	struct packet late;
+	memset(&late, 0, sizeof(late));
+	late.data_len = 10;
+	packet_front_init(&front);
+	packet_front_output(&front, &late);
+	TEST_ASSERT(
+		worker_entry_terminal_egress(ectx, backed, &front),
+		"a terminal that lands behind earlier packets reports it"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_count(ectx->abs_tx_buckets + 0),
+		3,
+		"the bucket holds the finishers of both runs"
+	);
+	TEST_ASSERT_EQUAL(
+		first.next, &second, "the earlier finishers keep their order"
+	);
+	TEST_ASSERT_EQUAL(
+		second.next, &late, "the later finisher follows them"
+	);
+	TEST_ASSERT_EQUAL(late.next, NULL, "the bucket ends at the last one");
 
 	// After the write stage's walk the buckets are empty; a round that
 	// only drops still reports nothing.

@@ -157,6 +157,9 @@ route_test_fib(yanet_error **err) {
 	SET_OFFSET_OF(&fuzz_object_link.object_ectx, &fuzz_object_ectx);
 	fuzz_object_link.abs_object_ectx = &fuzz_object_ectx;
 	SET_OFFSET_OF(&fuzz_object_link.counter_storage, link_storage);
+	// The handler reads the absolute twins only, as the publishing
+	// process fills them.
+	fuzz_object_link.abs_counter_storage = link_storage;
 	fuzz_params.module_ectx.object_link_count = 1;
 	SET_OFFSET_OF(&fuzz_params.module_ectx.object_links, &fuzz_object_link);
 	fuzz_params.module_ectx.abs_object_links = &fuzz_object_link;

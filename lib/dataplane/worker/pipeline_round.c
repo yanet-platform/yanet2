@@ -33,58 +33,50 @@ worker_entry_terminal_egress(
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
-	struct packet_list *buckets = config_gen_ectx->abs_tx_buckets;
-	uint64_t dropped_packets = 0;
-	uint64_t dropped_bytes = 0;
-	bool landed = false;
-
 	// The whole entry shares one egress: its device resolves through the
 	// backing table once, and every packet finishing here is bound for
-	// that port. A device with no port drops its finishers, counted on
-	// the entry's drop counter.
+	// that port or, with no port behind the device, for the drop list.
+	// Either way the output list moves whole, in one step: nothing here
+	// reads a packet, so the packets keep their order and no link is
+	// rewritten on the way.
+	if (packet_front->output.first == NULL) {
+		return false;
+	}
+
 	uint16_t port = UINT16_MAX;
 	if (entry_ectx->device_id < config_gen_ectx->device_count) {
 		port = config_gen_ectx
 			       ->abs_egress_backing[entry_ectx->device_id];
 	}
-	struct packet_list *bucket =
-		(port == UINT16_MAX) ? NULL : buckets + port;
-
-	struct packet *packet;
-	while ((packet = packet_list_pop(&packet_front->output)) != NULL) {
-		if (bucket == NULL) {
-			packet_list_add(&packet_front->drop, packet);
-			dropped_packets += 1;
-			dropped_bytes += packet->data_len;
-		} else {
-			packet_list_add(bucket, packet);
-			landed = true;
-		}
+	if (port != UINT16_MAX) {
+		packet_list_concat(
+			config_gen_ectx->abs_tx_buckets + port,
+			&packet_front->output
+		);
+		packet_front->output_count = 0;
+		packet_front->output_bytes = 0;
+		return true;
 	}
 
-	packet_front->drop_count += dropped_packets;
-	packet_front->drop_bytes += dropped_bytes;
-	packet_front->output_count = 0;
-	packet_front->output_bytes = 0;
+	// The front's byte total is the sum over the list: every producer
+	// counts a packet as it appends it.
+	uint64_t dropped_packets = packet_front->output_count;
+	uint64_t dropped_bytes = packet_front->output_bytes;
+	packet_front_drop_output(packet_front);
 
-	if (dropped_packets != 0) {
-		counter_add_packets_bytes(
-			entry_ectx->counter_packet_drop,
-			dropped_packets,
-			dropped_bytes
-		);
-		// The entry's accounting already counted these packets as
-		// handed to the next stage; a terminal drop means they never
-		// reach transmit, so the transmit side of the accounting
-		// gives them back.
-		counter_add_packets_bytes(
-			entry_ectx->counter_packet_tx,
-			-(int64_t)dropped_packets,
-			-(int64_t)dropped_bytes
-		);
-	}
+	counter_add_packets_bytes(
+		entry_ectx->counter_packet_drop, dropped_packets, dropped_bytes
+	);
+	// The entry's accounting already counted these packets as handed to
+	// the next stage; a terminal drop means they never reach transmit,
+	// so the transmit side of the accounting gives them back.
+	counter_add_packets_bytes(
+		entry_ectx->counter_packet_tx,
+		-(int64_t)dropped_packets,
+		-(int64_t)dropped_bytes
+	);
 
-	return landed;
+	return false;
 }
 
 // Runs only when the cached earliest deadline is due, so an idle round
@@ -122,12 +114,8 @@ worker_pipeline_round_arm_due(
 
 bool
 worker_pipeline_round(
-	struct dp_worker *dp_worker,
-	struct cp_config_gen *cp_config_gen,
-	struct config_gen_ectx *config_gen_ectx
+	struct dp_worker *dp_worker, struct config_gen_ectx *config_gen_ectx
 ) {
-	(void)cp_config_gen;
-
 	// The round runs on the generation context's scratch front: it is
 	// also the final drop list the chains splice their finished drop
 	// lists into, so the caller must be the context's owner and drain

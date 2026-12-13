@@ -138,21 +138,28 @@ worker_process_staged(
 			worker->assignments + asgn_idx;
 		struct worker_read_ctx *ctx = &assignment->read_ctx;
 
+		// The whole batch enters on one device: the registry slot this
+		// assignment's physical device backs, resolved at build through
+		// the reverse backing table. The slot and the entry it names
+		// are the same for every packet of the batch, so they resolve
+		// once here. The absent-device sentinel resolves no entry, so
+		// receive on it drops into that path.
+		uint16_t entry_device_id =
+			config_gen_ectx
+				->abs_backing_registry[assignment->device_id];
+		struct device_ectx *device_ectx = config_gen_ectx_get_device(
+			config_gen_ectx, entry_device_id
+		);
+		struct device_entry_ectx *input_entry =
+			(device_ectx != NULL) ? device_ectx->abs_input_pipelines
+					      : NULL;
+
 		for (uint16_t idx = 0; idx < ctx->staged_count; ++idx) {
 			struct packet *packet =
 				mbuf_to_packet(ctx->staged[idx]);
 			memset(packet, 0, sizeof(struct packet));
 			// FIXME update packet fields
 			packet->mbuf = ctx->staged[idx];
-
-			// The packet enters on the registry slot this
-			// assignment's physical device backs, resolved at
-			// build through the reverse backing table. The
-			// absent-device sentinel resolves no device below,
-			// so receive drops into it.
-			uint16_t entry_device_id =
-				config_gen_ectx->abs_backing_registry
-					[assignment->device_id];
 
 			// Ingress policy: every packet the pipeline sees
 			// is single-segment. The parse layer bounds its
@@ -175,19 +182,13 @@ worker_process_staged(
 				continue;
 			}
 
-			struct device_ectx *device_ectx =
-				config_gen_ectx_get_device(
-					config_gen_ectx, entry_device_id
-				);
-			if (device_ectx == NULL) {
+			if (input_entry == NULL) {
 				rte_pktmbuf_free(ctx->staged[idx]);
 				*(worker->dp_worker->disposed_count) += 1;
 				continue;
 			}
 			device_entry_ectx_schedule(
-				config_gen_ectx,
-				device_ectx->abs_input_pipelines,
-				packet
+				config_gen_ectx, input_entry, packet
 			);
 		}
 
@@ -418,7 +419,6 @@ worker_loop_round(struct dataplane_worker *worker) {
 	);
 	struct worker_round round =
 		worker_round_prepare(worker->dp_worker, current_time_ns);
-	struct cp_config_gen *cp_config_gen = round.cp_config_gen;
 	struct config_gen_ectx *config_gen_ectx = round.config_gen_ectx;
 
 	// No configuration has been installed yet (startup): free the
@@ -448,9 +448,8 @@ worker_loop_round(struct dataplane_worker *worker) {
 
 	worker_process_staged(worker, config_gen_ectx);
 
-	bool tx_buckets_filled = worker_pipeline_round(
-		worker->dp_worker, cp_config_gen, config_gen_ectx
-	);
+	bool tx_buckets_filled =
+		worker_pipeline_round(worker->dp_worker, config_gen_ectx);
 
 	// Poll the next batches and warm their lines just before the
 	// transmit: parsing waits for the next round, so the prefetches

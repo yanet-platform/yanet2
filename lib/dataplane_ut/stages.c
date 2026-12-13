@@ -32,8 +32,8 @@ dataplane_ut_stage_worker(
 	if (opened->iteration == 0 || *context == NULL) {
 		return -EINVAL;
 	}
-	struct cp_config_gen *generation = ADDR_OF(&(*context)->cp_config_gen);
-	if (opened->generation != generation->gen ||
+	// The round recorded the generation of the context it acknowledged.
+	if (opened->generation != (*context)->gen ||
 	    opened->iteration != *(*worker)->iterations) {
 		return -ESTALE;
 	}
@@ -55,7 +55,7 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx) {
 	if (round.config_gen_ectx != NULL) {
 		ut->stage_rounds[worker_idx] =
 			(struct dataplane_ut_stage_round){
-				.generation = round.cp_config_gen->gen,
+				.generation = round.gen,
 				.iteration = *worker->iterations,
 			};
 		result = 0;

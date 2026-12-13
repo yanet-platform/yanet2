@@ -67,7 +67,10 @@
 // 60: Rust SDK worker chunks store the total element count and the
 // nominal chunk length instead of the chunk count and equal length.
 // 61: counter registries store names in chunks.
-#define YANET_MODULE_ABI_VERSION 61
+// 62: struct config_gen_ectx gained the number of its generation; struct
+// module_object_link_ectx and struct object_ectx gained the absolute
+// address of their counter storage.
+#define YANET_MODULE_ABI_VERSION 62
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

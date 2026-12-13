@@ -181,6 +181,13 @@ struct module_object_link_ectx {
 	// before the context is released to workers; it is zero until
 	// then.
 	struct object_ectx *abs_object_ectx;
+	// The link's counter storage, as an absolute address for the packet
+	// hot path.
+	//
+	// The publishing process copies it from the relative twin that
+	// opens this structure before the context is released to workers;
+	// it is zero until then.
+	struct counter_storage *abs_counter_storage;
 };
 
 // Return the object link execution context at the given link index, or NULL
@@ -501,6 +508,13 @@ struct object_ectx {
 	// then.
 	struct cp_object *abs_cp_object;
 	struct counter_storage *counter_storage;
+	// The same storage, as an absolute address for the packet hot
+	// path.
+	//
+	// The publishing process copies it from the relative field above
+	// before the context is released to workers; it is zero until
+	// then.
+	struct counter_storage *abs_counter_storage;
 	// Offset pointer to the object's private per-context buffer,
 	// allocated zeroed by the control plane when the object declares a
 	// size. Opaque to the control plane; filled by the object's
@@ -523,6 +537,13 @@ struct object_ectx {
 
 struct config_gen_ectx {
 	struct cp_config_gen *cp_config_gen;
+	// The number of the generation this context belongs to, copied from
+	// the control-plane generation when the context is built.
+	//
+	// It is fixed for the life of the context, so a round reads it from
+	// the context it snapshotted instead of chasing the control-plane
+	// generation for it.
+	uint64_t gen;
 	struct phy_device_map *phy_device_maps;
 
 	struct cp_config_counter_storage_registry *counter_storage_registry;

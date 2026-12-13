@@ -2081,6 +2081,7 @@ config_gen_ectx_create(
 	packet_front_init(&config_gen_ectx->packet_front);
 
 	SET_OFFSET_OF(&config_gen_ectx->cp_config_gen, cp_config_gen);
+	config_gen_ectx->gen = cp_config_gen->gen;
 
 	config_gen_ectx->device_count = device_count;
 	config_gen_ectx->object_count =

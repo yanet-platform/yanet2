@@ -82,6 +82,7 @@ func (m *build) root() (_ *layout.ConfigGenEctx, err error) {
 	}()
 	m.tree = tree
 	tree.CpConfigGen.Set(m.gen)
+	tree.Gen = m.gen.Gen
 	tree.DeviceCount = deviceCount
 	tree.ObjectCount = m.gen.ObjectRegistry.EntityRegistry.Registry.Capacity
 

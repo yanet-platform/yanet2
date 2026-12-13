@@ -4,7 +4,6 @@
 #include <stdint.h>
 
 struct dp_worker;
-struct cp_config_gen;
 struct config_gen_ectx;
 struct device_entry_ectx;
 struct packet_front;
@@ -15,8 +14,10 @@ struct packet_front;
 // finisher lands in that port's transmit bucket. A device with no port
 // has its finishers join the front's drop list, counted against the
 // entry's drop counter, instead of travelling namelessly to the write
-// stage. Returns true once it has landed a packet in a bucket: the
-// write stage walks the buckets only for a round whose terminals did.
+// stage. Either target takes the whole output list in one step, behind
+// what it already holds. Returns true once it has landed a packet in a
+// bucket: the write stage walks the buckets only for a round whose
+// terminals did.
 bool
 worker_entry_terminal_egress(
 	struct config_gen_ectx *config_gen_ectx,
@@ -48,7 +49,5 @@ worker_pipeline_round_arm_due(
 // the caller can leave the buckets alone for a round that did not.
 bool
 worker_pipeline_round(
-	struct dp_worker *dp_worker,
-	struct cp_config_gen *cp_config_gen,
-	struct config_gen_ectx *config_gen_ectx
+	struct dp_worker *dp_worker, struct config_gen_ectx *config_gen_ectx
 );

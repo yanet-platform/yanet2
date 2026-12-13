@@ -84,6 +84,8 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 	for (uint64_t idx = 0; idx < module_ectx->object_link_count; ++idx) {
 		object_links[idx].abs_object_ectx =
 			ADDR_OF(&object_links[idx].object_ectx);
+		object_links[idx].abs_counter_storage =
+			ADDR_OF(&object_links[idx].counter_storage);
 	}
 
 	module_ectx->abs_module_prepared =
@@ -132,6 +134,8 @@ object_ectx_resolve_absolutes(
 ) {
 	struct cp_object *cp_object = ADDR_OF(&object_ectx->cp_object);
 	object_ectx->abs_cp_object = cp_object;
+	object_ectx->abs_counter_storage =
+		ADDR_OF(&object_ectx->counter_storage);
 
 	object_ectx->abs_object_prepared =
 		ADDR_OF(&object_ectx->object_prepared);

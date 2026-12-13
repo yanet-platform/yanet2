@@ -184,8 +184,7 @@ route_handle_packets(
 		cp_object
 	);
 	const struct route_fib *fib = &fib_object->fib;
-	struct counter_storage *routes_storage =
-		ADDR_OF(&link->counter_storage);
+	struct counter_storage *routes_storage = link->abs_counter_storage;
 
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
