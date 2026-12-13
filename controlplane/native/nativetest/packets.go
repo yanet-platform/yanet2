@@ -737,20 +737,33 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 	batch := make([][]byte, len(frames))
 	base := uint64(sliceAddress(m, m.batchMemory))
 	const prefix = uint64(mbufSize + headroom)
-	minimum := prefix
+	const header = uint64(helperproto.RxHeader)
 	limit := uint64(len(m.batchMemory))
 	for idx, frame := range frames {
 		entry := table[idx]
 		offset := entry.Data - base
 		length := uint64(len(frame))
-		if offset < minimum || offset >= limit || length > limit-offset ||
+		if offset < header+prefix || offset >= limit || length > limit-offset ||
 			entry.Length != length || (entry.Data-prefix)%uint64(helperproto.MbufAlign) != 0 {
 			err := fmt.Errorf("benchmark frame %d: invalid helper range %#x+%d", idx, entry.Data, entry.Length)
 			return nil, errors.Join(err, m.releaseBenchLocked())
 		}
 		end := offset + length
-		minimum = max(end+prefix, offset+uint64(helperproto.MbufSize))
 		batch[idx] = m.batchMemory[offset:end:end]
+	}
+	// Check neighbors in address order before writing any seed. Only the
+	// scratch table is disposable; callbacks borrow the original order.
+	slices.SortFunc(table, func(left, right helperproto.DataplaneHelperFrame) int {
+		return cmp.Compare(left.Data, right.Data)
+	})
+	for idx := 1; idx < len(table); idx++ {
+		previous := table[idx-1]
+		size := header + max(prefix+previous.Length, uint64(helperproto.MbufSize))
+		if table[idx].Data-previous.Data < size {
+			return nil, errors.Join(errors.New("overlapping benchmark frames"), m.releaseBenchLocked())
+		}
+	}
+	for idx, frame := range frames {
 		copy(batch[idx], frame)
 	}
 	request := helperproto.Request{
@@ -791,6 +804,11 @@ func (m *Dataplane) releaseBenchLocked() error {
 }
 
 // MeasureRounds returns the time spent recycling the frames in the C worker.
+//
+// Setup models the worker's RX cache: each refill hands out slots in
+// reverse order while frames keep their input order. The helper requests
+// 2 MiB backing for populated pages before timing. If the kernel declines,
+// the same layout runs on smaller pages.
 func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchConfig) (time.Duration, error) {
 	if !m.benchMu.TryLock() {
 		return 0, errors.New("a benchmark batch is already prepared")

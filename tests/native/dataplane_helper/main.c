@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <linux/futex.h>
+#include <linux/mman.h>
 #include <sched.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -27,6 +28,7 @@
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/packet/data.h"
+#include "lib/dataplane/worker/counters.h"
 #include "lib/dataplane_ut/dataplane_ut.inc.h"
 #include "lib/dataplane_ut/mempool.h"
 #include "lib/dataplane_ut/stages.h"
@@ -267,6 +269,85 @@ release_benchmark(void) {
 	memset(&benchmark, 0, sizeof(benchmark));
 }
 
+// Lay out one dequeue in ring order, recording slots at delivery indices.
+//
+// A refill pops from the end, leaving any unused low slots in the cache.
+// Advance the cursor only on success so a failed refill consumes no space.
+static int
+place_benchmark_bulk(
+	uint8_t **cursor,
+	struct dataplane_helper_frame *frames,
+	size_t count,
+	size_t missing,
+	size_t cache
+) {
+	const size_t page = RTE_PGSIZE_2M;
+	const size_t align = _Alignof(struct rte_mbuf);
+	const size_t max_room = RTE_ALIGN_FLOOR((size_t)UINT16_MAX, align);
+	struct rte_mempool *pool = benchmark.pool;
+	const size_t stride = test_pool_of(pool)->stride;
+	uint8_t *end = RTE_PTR_ALIGN_FLOOR(
+		batch_memory + DATAPLANE_HELPER_BATCH_MEMORY, page
+	);
+	uint8_t *slot = *cursor;
+	size_t slots = cache + missing;
+	for (size_t pos = 0; pos < slots; ++pos) {
+		size_t idx = cache ? slots - 1 - pos : pos;
+		size_t length = idx < count ? frames[idx].length : 0;
+		if (length > max_room - RTE_PKTMBUF_HEADROOM) {
+			return -EINVAL;
+		}
+		size_t room = RTE_PKTMBUF_HEADROOM + length;
+		size_t size = stride;
+		if (room > pool->elt_size - sizeof(struct rte_mbuf)) {
+			size = rte_mempool_calc_obj_size(
+				sizeof(struct rte_mbuf) +
+					RTE_ALIGN_CEIL(room, align),
+				pool->flags,
+				NULL
+			);
+		}
+		if (size > page - (uintptr_t)slot % page) {
+			slot = RTE_PTR_ALIGN_CEIL(slot, page);
+		}
+		if (size > (size_t)(end - slot)) {
+			return -ENOMEM;
+		}
+		if (idx < count) {
+			frames[idx].data = (uintptr_t)slot;
+		}
+		slot += size;
+	}
+	*cursor = slot;
+	return 0;
+}
+
+static int
+place_benchmark_slots(struct dataplane_helper_frame *frames, size_t count) {
+	const size_t burst = WORKER_RX_BURST_SIZE;
+	uint8_t *cursor = RTE_PTR_ALIGN_CEIL(batch_memory, RTE_PGSIZE_2M);
+	size_t cache = RTE_MEMPOOL_CACHE_MAX_SIZE;
+	for (size_t first = 0; first < count;) {
+		size_t missing = RTE_MIN(count - first, burst - first % burst);
+		int status = place_benchmark_bulk(
+			&cursor, frames + first, count - first, missing, cache
+		);
+		if (status == -ENOMEM && cache != 0) {
+			// DPDK retries only the outstanding burst directly
+			// from the ring, in forward order.
+			cache = 0;
+			continue;
+		}
+		if (status != 0) {
+			return status;
+		}
+		first += cache + missing;
+		cache = RTE_MEMPOOL_CACHE_MAX_SIZE;
+	}
+	benchmark.used = cursor - batch_memory;
+	return 0;
+}
+
 static int
 reserve_benchmark(const struct dataplane_helper_request *req) {
 	struct dataplane_helper_frame *frames = (void *)req->frames;
@@ -290,10 +371,9 @@ reserve_benchmark(const struct dataplane_helper_request *req) {
 	if (count == 0) {
 		return 0;
 	}
-	const size_t stride = test_pool_of(pool)->stride;
-	benchmark.used = -(uintptr_t)batch_memory & (RTE_MEMPOOL_ALIGN - 1);
-	if (count > (DATAPLANE_HELPER_BATCH_MEMORY - benchmark.used) / stride) {
-		return -ENOMEM;
+	int status = place_benchmark_slots(frames, count);
+	if (status != 0) {
+		return status;
 	}
 	benchmark.devices = malloc(count * sizeof(*devices));
 	if (benchmark.devices == NULL) {
@@ -301,31 +381,19 @@ reserve_benchmark(const struct dataplane_helper_request *req) {
 	}
 	memcpy(benchmark.devices, devices, count * sizeof(*devices));
 
+	// Guard the gaps and the last slot before opening any live objects.
+	size_t guarded =
+		RTE_MIN((size_t)DATAPLANE_HELPER_BATCH_MEMORY,
+			benchmark.used + RTE_MEMPOOL_ALIGN);
+	asan_poison_memory_region(batch_memory, guarded);
 	const size_t align = _Alignof(struct rte_mbuf);
-	const size_t max_room = RTE_ALIGN_FLOOR((size_t)UINT16_MAX, align);
 	const size_t prefix = sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM;
+	void *last_page = NULL;
 	for (size_t idx = 0; idx < count; ++idx) {
 		size_t length = frames[idx].length;
-		if (length > max_room - RTE_PKTMBUF_HEADROOM) {
-			return -EINVAL;
-		}
 		size_t end = RTE_PKTMBUF_HEADROOM + length;
 		size_t padded = RTE_ALIGN_CEIL(end, align);
-		// Only jumbo frames extend the standard RX slot.
-		size_t bytes =
-			pool->header_size + sizeof(struct rte_mbuf) + padded;
-		size_t size =
-			RTE_MAX(stride,
-				RTE_ALIGN_CEIL(bytes, RTE_MEMPOOL_ALIGN));
-		size_t left = DATAPLANE_HELPER_BATCH_MEMORY - benchmark.used;
-		if (size > left) {
-			return -ENOMEM;
-		}
-		uint8_t *slot = batch_memory + benchmark.used;
-		benchmark.used += size;
-		// Guard the last slot too, where no next header follows.
-		size_t guarded = RTE_MIN(left, size + RTE_MEMPOOL_ALIGN);
-		asan_poison_memory_region(slot, guarded);
+		void *slot = (void *)frames[idx].data;
 		struct rte_mbuf *mbuf = test_pool_init_mbuf(pool, slot, prefix);
 		if (end > mbuf->buf_len) {
 			mbuf->buf_len = padded;
@@ -340,6 +408,18 @@ reserve_benchmark(const struct dataplane_helper_request *req) {
 		packet->mbuf = mbuf;
 		packet_list_add(&benchmark.input, packet);
 		frames[idx].data = (uintptr_t)packet_data(packet);
+
+		// Collapse needs a resident page. Ask only for populated RX
+		// pages; older kernels can still run with base pages.
+		void *page = RTE_PTR_ALIGN_FLOOR(slot, RTE_PGSIZE_2M);
+		if (page != last_page) {
+#ifdef MADV_COLLAPSE
+			(void)madvise(page, RTE_PGSIZE_2M, MADV_COLLAPSE);
+#else
+			(void)madvise(page, RTE_PGSIZE_2M, MADV_HUGEPAGE);
+#endif
+			last_page = page;
+		}
 	}
 	return 0;
 }

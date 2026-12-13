@@ -19,6 +19,11 @@ enum dataplane_helper_values {
 	dataplane_helper_mbuf_headroom = RTE_PKTMBUF_HEADROOM,
 	dataplane_helper_mbuf_size = MBUF_MAX_SIZE,
 	dataplane_helper_mbuf_align = _Alignof(struct rte_mbuf),
+	dataplane_helper_rx_header = RTE_ALIGN_CEIL(
+		sizeof(struct rte_mempool_objhdr), RTE_MEMPOOL_ALIGN
+	),
+	dataplane_helper_rx_burst = WORKER_RX_BURST_SIZE,
+	dataplane_helper_rx_cache = RTE_MEMPOOL_CACHE_MAX_SIZE,
 	dataplane_helper_batch_memory = DATAPLANE_HELPER_BATCH_MEMORY,
 	dataplane_helper_reset_payload = DATAPLANE_UT_RESET_PAYLOAD,
 	dataplane_helper_reset_geometry = DATAPLANE_UT_RESET_GEOMETRY,
