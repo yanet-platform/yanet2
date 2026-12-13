@@ -14,7 +14,7 @@ use core::net::Ipv4Addr;
 
 use yanet_sdk::{
     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx, ObjectCounter, ObjectLink, Open,
-    PerWorker, PerWorkerSlice, ShmLayout, ShmSlice, Traffic, Verdict,
+    PerWorker, ShmLayout, ShmSlice, Traffic, Verdict,
 };
 
 /// A destination network, as the control plane writes it.
@@ -42,7 +42,7 @@ pub struct SessionsConfig {
     /// Nanoseconds a network stays in one session without use.
     pub ttl: u64,
     /// Each worker's time of last use, per network.
-    pub last_used: PerWorkerSlice<u64>,
+    pub last_used: PerWorker<[u64]>,
     /// Sessions started.
     pub started: ObjectCounter,
 }

@@ -537,6 +537,14 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Child\s+shm\.Box\[Node\]\n`,
 		`Items\s+shm\.Slice\[uint64\]\n`,
 		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
+		`Fixed\s+shm\.PerWorker\[\[8\]uint64\]\n`,
+		`Nested\s+Counters\n`,
+		`Layout\s+shm\.PerWorker\[uint64\]\n`,
+		`Slot\s+GroupPerWorkerU64\n`,
+		`Region\s+GroupPerWorkerSliceU64\n`,
+		`Rows\s+GroupPerWorkerSlice4U32\n`,
+		`Marker\s+GroupPhantomDataU8\n`,
+		`Value\s+shm\.PerWorkerSlice\[\[4\]uint32\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
 		`Records\s+shm\.PerWorkerChunks\[Record\]\n`,
@@ -554,16 +562,24 @@ func Test_Rust_SDKContainers(t *testing.T) {
 // anything is written.
 func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 	for _, tc := range []struct {
-		name, flag string
+		name, flag, root string
 	}{
-		{"unsigned relative pointer", "unsigned_offset"},
-		{"reordered slice", "reordered_slice"},
-		{"same-size legacy chunk descriptor", "equal_chunks"},
+		{"unsigned relative pointer", "unsigned_offset", "yanet_shm::Holder"},
+		{"reordered slice", "reordered_slice", "yanet_shm::Holder"},
+		{"same-size legacy chunk descriptor", "equal_chunks", "yanet_sys::Workers"},
+		{"stale slot", "stale_slot", "yanet_sys::Workers"},
+		{"stale region", "stale_region", "yanet_sys::Workers"},
+		{"stale chunks", "stale_chunks", "yanet_sys::Workers"},
+		// The slot stays 16 bytes even with the wrong alignment.
+		{"overaligned worker field", "aligned_worker", "yanet_sys::Counters"},
+		{"extra worker field", "extra_worker_field", "yanet_sys::Counters"},
+		{"slice in place of a slot", "slice_as_slot", "yanet_sys::Counters"},
+		{"same-size unrelated descriptor", "other_container", "yanet_sys::Workers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := fixtureOptions(t, buildSDKFixture(t, "--cfg", tc.flag))
 			options.Language = "rust"
-			require.ErrorIs(t, run(options, []string{"yanet_shm::Holder", "yanet_sys::Workers"}), errUnsupportedStorage)
+			require.ErrorIs(t, run(options, []string{tc.root}), errUnsupportedStorage)
 			require.NoFileExists(t, options.Output)
 			require.NoFileExists(t, options.TestOutput)
 		})

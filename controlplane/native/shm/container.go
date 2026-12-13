@@ -1,9 +1,8 @@
 package shm
 
-// The generic containers of the Rust module SDK, laid out as the SDK lays
-// them out. shmgen maps each SDK type to the container of its name once
-// the type's DWARF matches the layout; the element type is the SDK type's
-// own.
+// Go views of the Rust module SDK's generic containers. The generator
+// checks each physical descriptor against its Go layout and takes the
+// element type from the descriptor, even when it stores only offsets.
 
 // Box is one value of T in a block of its own, the SDK's ShmBox<T>.
 type Box[T any] struct {
@@ -26,9 +25,8 @@ type PerWorker[T any] struct {
 	Workers uint64
 }
 
-// PerWorkerSlice is a region of Len values of T for each of Workers
-// dataplane workers, each region a block of its own, the SDK's
-// PerWorkerSlice<T>.
+// PerWorkerSlice is the Go view of Rust's PerWorker<[T]>: one contiguous
+// block of Len values for each worker.
 //
 // Regions points at a table of one relative offset per worker, each the
 // distance from its own entry to the worker's region, as a Ptr stores it.
@@ -39,7 +37,7 @@ type PerWorkerSlice[T any] struct {
 	Len     uint64
 }
 
-// PerWorkerChunks holds Len values of T per worker in separate blocks.
+// PerWorkerChunks is the Go view of Rust's PerWorker<Chunks<T>>.
 // Each block holds ChunkLen elements except for a possibly shorter last one.
 //
 // Each worker has one row of offsets, each relative to its own table entry.

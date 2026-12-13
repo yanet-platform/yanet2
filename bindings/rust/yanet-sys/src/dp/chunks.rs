@@ -3,55 +3,31 @@
 
 use core::{marker::PhantomData, ptr::NonNull, slice::GetDisjointMutError};
 
-use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{root::ShmRoot, shm::ShmLayout};
 
 use crate::dp::{
+    Chunks, PerWorker,
     cx::PrepareCx,
-    fields::PerWorkerSlice,
     open::{Open, View},
 };
 
-/// A run of `len` values of `T` per worker in blocks of `chunk_len` values.
-/// The last block holds only the remaining values. The control plane chooses
-/// both lengths when building the field. A prepare step makes the handle of
-/// its worker's chunks with [`Self::handle`], and the handler's call opens
-/// the handle to a [`ChunksMut`].
+/// A sequence per worker in independent blocks. The control plane chooses
+/// both the total length and the nominal chunk length at runtime.
 ///
-/// For per-worker state larger than the allocator's largest block, such as a
-/// session table: a [`PerWorkerSlice`] region is one block, chunks are as many
-/// as the state needs. A value never straddles two chunks, and a value keeps
-/// its address while it lives. The field holds a table of each worker's
-/// chunks, read once by the prepare step and once per access by the call. A
-/// chunk holds only plain values, as a slot does.
-///
-/// Each chunk starts on a 128-byte line and spans whole 128-byte lines of its
-/// block, so no chunk shares a cache line of up to 128 bytes with another
-/// chunk, another worker's chunk or memory outside it.
-///
-/// The table holds one row per worker with one entry per chunk,
-/// each entry the distance from itself to its chunk's block, as a
-/// [`PerWorkerSlice`]'s table does for its regions.
-///
-/// Chunks live as long as the configuration or object that holds them, as
-/// slots do.
-#[repr(C)]
-pub struct PerWorkerChunks<T> {
-    table: RelPtr<isize>,
-    workers: u64,
-    len: u64,
-    chunk_len: u64,
-    // What a chunk holds; the field stores the table and the counts only.
-    _element: PhantomData<fn() -> T>,
-}
-
-impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
+/// Each worker has a row of relative offsets, each based at its own entry.
+/// A value never straddles two blocks. The last block holds only the
+/// remaining elements, even when it is the only one.
+impl<T> PerWorker<Chunks<T>>
+where
+    T: Copy + ShmLayout,
+{
     /// Bytes of the block of one chunk of the given number of values, zero
     /// when the values take no bytes, `None` when the size overflows.
     ///
     /// The values are rounded up to whole 128-byte lines, as a region's are.
     #[doc(hidden)]
     pub const fn chunk_block(len: usize) -> Option<usize> {
-        PerWorkerSlice::<T>::region_block(len)
+        PerWorker::<[T]>::region_block(len)
     }
 
     /// Address of the first value of the chunk block at the given address:
@@ -59,13 +35,17 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     #[doc(hidden)]
     #[inline(always)]
     pub const fn first_element(block: usize) -> usize {
-        PerWorkerSlice::<T>::first_element(block)
+        PerWorker::<[T]>::first_element(block)
     }
 
     /// Exact number of values available to each worker.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        if self.table.offset() == 0 { 0 } else { self.len as usize }
+        if self.layout.table.offset() == 0 {
+            0
+        } else {
+            self.layout.len as usize
+        }
     }
 
     /// Whether a worker's run holds no values.
@@ -87,18 +67,18 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     /// Nominal number of values in a full chunk.
     #[inline(always)]
     pub fn chunk_len(&self) -> usize {
-        self.chunk_len as usize
+        self.layout.chunk_len as usize
     }
 
     /// A handle on the chunks of the prepare context's worker, for its
     /// prepared value: the only way to them, which the handler's call opens.
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorkerChunks, Verdict, WorkerChunks};
+    /// use yanet_sys::dp::{Batch, Chunks, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks};
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
-    ///     type Config = PerWorkerChunks<u64>;
+    ///     type Config = PerWorker<Chunks<u64>>;
     ///     type Prepared<'p> = WorkerChunks<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
     ///         let (_, mut buckets, _) = cx.split();
@@ -122,8 +102,8 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     /// Only a prepare context makes one:
     ///
     /// ```compile_fail,E0277
-    /// # use yanet_sys::dp::{Cx, Module, PerWorkerChunks};
-    /// fn late<'id, M: Module<Config = PerWorkerChunks<u64>>>(cx: &Cx<'id, M>) {
+    /// # use yanet_sys::dp::{Chunks, Cx, Module, PerWorker};
+    /// fn late<'id, M: Module<Config = PerWorker<Chunks<u64>>>>(cx: &Cx<'id, M>) {
     ///     let _ = cx.config().handle(cx);
     /// }
     /// ```
@@ -138,9 +118,9 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     /// The chunks of the worker of the given index, one of the dataplane's
     /// workers, none when the field holds no table.
     #[inline(always)]
-    fn chunks_of(&self, root: ShmRoot, worker: u64) -> Chunks<T> {
+    fn chunks_of(&self, root: ShmRoot, worker: u64) -> ChunkRow<T> {
         debug_assert!(
-            worker < self.workers,
+            worker < self.layout.workers,
             "a per-worker field without chunks for the worker"
         );
         let count = self.chunk_count();
@@ -148,9 +128,9 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
         let len = self.len();
         let field = core::ptr::from_ref(self).addr();
         let row = field
-            .wrapping_add_signed(self.table.offset())
+            .wrapping_add_signed(self.layout.table.offset())
             .wrapping_add((worker as usize).wrapping_mul(count).wrapping_mul(size_of::<isize>()));
-        Chunks {
+        ChunkRow {
             root,
             table: root,
             row,
@@ -163,7 +143,7 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     }
 }
 
-/// The chunks of one worker of a [`PerWorkerChunks`], made by that worker's
+/// The chunks of one worker of a `PerWorker<Chunks<T>>`, made by that worker's
 /// prepare step and kept in its prepared value; the handler's call opens it to
 /// a [`ChunksMut`] with [`Cx::split`](crate::dp::Cx::split), which changes the
 /// values in place.
@@ -172,8 +152,8 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
 /// [`WorkerSlice`](crate::dp::WorkerSlice):
 ///
 /// ```compile_fail,E0133
-/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorkerChunks};
-/// fn early<'p, M: Module<Config = PerWorkerChunks<u64>>>(cx: &CommitCx<'p, M>) {
+/// # use yanet_sys::dp::{Chunks, CommitCx, Module, Open, PerWorker};
+/// fn early<'p, M: Module<Config = PerWorker<Chunks<u64>>>>(cx: &CommitCx<'p, M>) {
 ///     let _ = cx.config().handle(cx).open().get_mut(0);
 /// }
 /// ```
@@ -211,7 +191,7 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
 /// layout::<WorkerChunks<'static, u64>>();
 /// ```
 pub struct WorkerChunks<'p, T> {
-    chunks: Chunks<T>,
+    chunks: ChunkRow<T>,
     // Invariant brand of the context that made the handle.
     _brand: PhantomData<fn(&'p ()) -> &'p ()>,
 }
@@ -277,7 +257,7 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
 /// }
 /// ```
 pub struct ChunksMut<'a, T> {
-    chunks: Chunks<T>,
+    chunks: ChunkRow<T>,
     // The worker's chunks, lent to the view for the call, or the caller's
     // values and table, lent for the view's life.
     _values: PhantomData<&'a mut [T]>,
@@ -365,7 +345,7 @@ impl<'a, T> ChunksMut<'a, T> {
         }
         let table = NonNull::from(table).cast::<u8>();
         Self {
-            chunks: Chunks {
+            chunks: ChunkRow {
                 root: ShmRoot::from_mapping(values),
                 table: ShmRoot::from_mapping(table),
                 row: table.addr().get(),
@@ -483,7 +463,7 @@ impl<T> View for ChunksMut<'_, T> {
 
 /// The addresses of a worker's chunks, or of a caller's: its row of the table
 /// and how an index splits into a chunk and a place in it.
-struct Chunks<T> {
+struct ChunkRow<T> {
     // Provenance of the values.
     root: ShmRoot,
     // Provenance of the table, the values' own for a field's chunks.
@@ -498,16 +478,16 @@ struct Chunks<T> {
     _element: PhantomData<fn() -> T>,
 }
 
-impl<T> Clone for Chunks<T> {
+impl<T> Clone for ChunkRow<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Chunks<T> {}
+impl<T> Copy for ChunkRow<T> {}
 
-impl<T> Chunks<T> {
+impl<T> ChunkRow<T> {
     /// Address of the first value of the chunk.
     ///
     /// # Safety
@@ -591,28 +571,6 @@ impl Split {
         }
     }
 }
-
-// SAFETY: the shared field is an offset and three counts, which accept every
-// bit pattern, with no padding and no drop; the chunks live in their blocks,
-// which only the handles reach, each a worker's own chunks, used only with
-// that worker's call context, which is neither `Send` nor `Sync` and so never
-// leaves the worker's thread; the values are `Send`, as each chunk is reached
-// from its worker's thread. The table is frozen with the configuration.
-unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorkerChunks<T> {}
-
-// SAFETY: as above; the table and the chunks it names are owned by the graph,
-// and the chunks hold plain values aligned for `T` by the control plane.
-unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerChunks<T> {}
-
-// The field is four raw words, the table offset, then the worker count, the
-// value count and the chunk length, and its layout must stay what these
-// assertions state.
-const _: () = {
-    assert!(size_of::<PerWorkerChunks<u64>>() == 32);
-    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, workers) == size_of::<isize>());
-    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, len) == 2 * size_of::<isize>());
-    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, chunk_len) == 3 * size_of::<isize>());
-};
 
 #[cfg(test)]
 mod tests {

@@ -175,11 +175,22 @@ func addExterns(externs map[string]externView, value string) error {
 	return nil
 }
 
-// splitTopLevel splits a comma-separated list at the commas outside
-// brackets, as Rust writes generic arguments, arrays and tuples.
+// splitTopLevel splits a comma-separated list outside brackets.
 func splitTopLevel(list string) []string {
 	var parts []string
-	depth, start := 0, 0
+	for {
+		first, rest, more := cutTopLevel(list, ',')
+		parts = append(parts, first)
+		if !more {
+			return parts
+		}
+		list = rest
+	}
+}
+
+// cutTopLevel ignores separators inside Rust generic arguments, arrays and tuples.
+func cutTopLevel(list string, separator rune) (string, string, bool) {
+	depth := 0
 	for idx, letter := range list {
 		switch letter {
 		case '<', '(', '[':
@@ -191,14 +202,13 @@ func splitTopLevel(list string) []string {
 			if idx == 0 || list[idx-1] != '-' {
 				depth--
 			}
-		case ',':
+		case separator:
 			if depth == 0 {
-				parts = append(parts, list[start:idx])
-				start = idx + 1
+				return list[:idx], list[idx+1:], true
 			}
 		}
 	}
-	return append(parts, list[start:])
+	return list, "", false
 }
 
 // packageNames names each package of external views after the last
