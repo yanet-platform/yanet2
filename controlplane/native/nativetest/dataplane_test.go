@@ -165,7 +165,7 @@ func Test_Dataplane_MeasureRounds_AdmissionRetry(t *testing.T) {
 	if rxPayload < largest {
 		frames = append(frames, jumbo[:rxPayload], jumbo[:rxPayload+1])
 	}
-	config := nativetest.BenchConfig{ResetPayload: true}
+	config := nativetest.BenchConfig{ResetPayload: true, BurstSize: 32}
 
 	elapsed, err := dataplane.MeasureRounds(3, nil, config)
 	require.NoError(t, err)
@@ -173,6 +173,11 @@ func Test_Dataplane_MeasureRounds_AdmissionRetry(t *testing.T) {
 	mixed := append([][]byte{seed}, slices.Repeat([][]byte{jumbo[:largest]}, 14)...)
 	_, err = dataplane.MeasureRounds(0, mixed, config)
 	require.NoError(t, err)
+	for _, size := range []int{-1, int(helperproto.MaxBurstSize) + 1} {
+		_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{BurstSize: size})
+		require.ErrorIs(t, err, nativetest.ErrRefused)
+		require.ErrorIs(t, err, syscall.EINVAL)
+	}
 	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{DeviceIDs: []uint16{0, 1}})
 	require.ErrorIs(t, err, syscall.EINVAL)
 	_, err = dataplane.MeasureRounds(1, [][]byte{seed, jumbo}, config)
@@ -210,6 +215,9 @@ func Test_Dataplane_MeasureRounds_SeparateBudget(t *testing.T) {
 	frames := slices.Repeat([][]byte{seed}, size)
 	_, err = dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{})
 	require.NoError(t, err)
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(rounds), workers[0].Iterations)
 	count, err := dataplane.PoolCount()
 	require.NoError(t, err)
 	require.Zero(t, count)
@@ -222,8 +230,32 @@ func Test_Dataplane_MeasureRounds_SeparateBudget(t *testing.T) {
 	require.Zero(t, result.OutstandingMbufs)
 }
 
-// Test_Dataplane_MeasureRounds_GeometryRetry verifies that decapsulation
-// fails recycling without a geometry reset and succeeds with both resets.
+// Test_Dataplane_MeasureRounds_Bursts verifies that the worker accounts
+// for the longer frames in later bursts on every pass.
+func Test_Dataplane_MeasureRounds_Bursts(t *testing.T) {
+	dataplane, path := blackholeDataplane(t)
+	require.NoError(t, dataplane.SetAllocationBudget(0))
+	const rounds, size, burstSize = 2, 8192, 32
+	const bursts = size / burstSize
+	seed := udpFrame(t)
+	padded := append(seed, make([]byte, bursts-1)...)
+	frames := make([][]byte, size)
+	for idx := range frames {
+		frames[idx] = padded[:len(seed)+idx/burstSize]
+	}
+	_, err := dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{BurstSize: burstSize})
+	require.NoError(t, err)
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(rounds*bursts), workers[0].Iterations)
+	require.Zero(t, workers[1].Iterations)
+	const paddingPerRound = burstSize * bursts * (bursts - 1) / 2
+	bytesPerRound := size*len(seed) + paddingPerRound
+	dataplane.RequireModuleCounter(t, path, "rx", rounds*size, uint64(rounds*bytesPerRound))
+}
+
+// Test_Dataplane_MeasureRounds_GeometryRetry verifies that dispatch stops
+// at the first burst that changes geometry and a retry includes the tail.
 func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"decap"},
@@ -234,20 +266,28 @@ func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
 		Name: "strip", Modules: []cpconfig.ChainModuleConfig{{Type: "decap", Name: "tunnel"}},
 	})
-	tunnel := ipv6Frame(t, layers.IPProtocolIPv4, gopacket.Payload(udpFrame(t)[14:]))
-	frames := [][]byte{tunnel, tunnel}
-	config := nativetest.BenchConfig{ResetPayload: true}
-	_, err = dataplane.MeasureRounds(3, frames, config)
-	require.ErrorIs(t, err, syscall.EINVAL)
-	config.ResetGeometry = true
-	_, err = dataplane.MeasureRounds(3, frames, config)
-	require.NoError(t, err)
 	path := zone.ModulePosition{
 		Device: "port0", Pipeline: "input", Function: "strip", Chain: "strip",
 		ModuleType: "decap", ModuleName: "tunnel",
 	}
-	dataplane.RequireModuleCounter(t, path, "rx", 8, uint64(8*len(tunnel)))
-	dataplane.RequireModuleCounter(t, path, "tx", 8, uint64(8*(len(tunnel)-40)))
+	plain := udpFrame(t)
+	tunnel := ipv6Frame(t, layers.IPProtocolIPv4, gopacket.Payload(plain[14:]))
+	frames := [][]byte{plain, plain, tunnel, tunnel, tunnel}
+	config := nativetest.BenchConfig{BurstSize: 2, ResetPayload: true}
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.ErrorIs(t, err, syscall.EINVAL)
+	dataplane.RequireModuleCounter(t, path, "rx", 4, uint64(2*len(plain)+2*len(tunnel)))
+
+	config.ResetGeometry = true
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(2+3*3), workers[0].Iterations)
+	const plainCount, tunnelCount = 2 + 3*2, 2 + 3*3
+	const total = plainCount + tunnelCount
+	dataplane.RequireModuleCounter(t, path, "rx", total, uint64(plainCount*len(plain)+tunnelCount*len(tunnel)))
+	dataplane.RequireModuleCounter(t, path, "tx", total, uint64(total*len(plain)))
 }
 
 // Test_Dataplane_BenchRewriting_NestedRequests verifies that callbacks
@@ -274,9 +314,11 @@ func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 	seed := udpFrame(t)
 	packets := []gopacket.Packet{xpacket.ParseEtherPacket(seed), xpacket.ParseEtherPacket(seed)}
 	var calls, expected int
+	var expectedIterations int
 	run := func(b *testing.B, reset bool) {
 		expected += b.N
-		config := nativetest.BenchConfig{DeviceIDs: []uint16{1}, ResetPayload: reset}
+		expectedIterations += 2*b.N + 1 // Two bursts per pass and one nested round.
+		config := nativetest.BenchConfig{DeviceIDs: []uint16{1}, ResetPayload: reset, BurstSize: 1}
 		dataplane.BenchRewriting(b, packets, func(round int, frames [][]byte) {
 			calls++
 			if round == 0 {
@@ -310,6 +352,9 @@ func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 	})
 	require.Positive(t, result.N)
 	require.Equal(t, expected, calls)
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(expectedIterations), workers[0].Iterations)
 	dataplane.RequireModuleCounter(t, zone.ModulePosition{
 		Device: "port0", Pipeline: "input", Function: "rewrite", Chain: "rewrite",
 		ModuleType: "dscp", ModuleName: "mark",

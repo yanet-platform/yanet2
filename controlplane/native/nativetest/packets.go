@@ -675,12 +675,22 @@ func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.
 	return DecodePackets(result.Output, result.Drop)
 }
 
-// BenchConfig selects ingress devices and whether to restore frame bytes
-// and first-segment geometry between iterations.
+// BenchConfig controls dispatch and recycling of a fixed set of frames.
+//
+// The helper prepares the set once and submits it in input order to worker
+// zero each round. Bursts share the worker state and simulated time. Each
+// frame keeps its ingress device and seed hash. For example, passing 8192
+// packets with a burst size of 32 gives 256 worker calls per iteration
+// over the same 8192 resident buffers.
 type BenchConfig struct {
 	DeviceIDs     []uint16
 	ResetPayload  bool
 	ResetGeometry bool
+	// BurstSize limits each worker call to one RX burst (1–32 frames).
+	//
+	// Zero sends the entire set in one call, even if larger than 32.
+	// A short final burst avoids padding or repeating frames.
+	BurstSize int
 }
 
 var warnUnoptimizedOnce sync.Once
@@ -697,6 +707,12 @@ func WarnUnoptimized(b *testing.B, optimized bool) {
 // prepareBench fills the helper's RX slots before it parses the seeds.
 // Only the frame slices survive the request; callbacks may reuse scratch.
 func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte, error) {
+	if config.BurstSize < 0 || config.BurstSize > int(helperproto.MaxBurstSize) {
+		return nil, refused(
+			syscall.EINVAL, "benchmark burst size %d outside [0, %d]",
+			config.BurstSize, helperproto.MaxBurstSize,
+		)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	scratch := m.newArena()
@@ -737,7 +753,10 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 		batch[idx] = m.batchMemory[offset:end:end]
 		copy(batch[idx], frame)
 	}
-	request := helperproto.Request{Op: uint64(helperproto.OpBenchPrepare)}
+	request := helperproto.Request{
+		Op:    uint64(helperproto.OpBenchPrepare),
+		Count: uint64(config.BurstSize),
+	}
 	if config.ResetPayload {
 		request.Flags |= uint64(helperproto.ResetPayload)
 	}
@@ -788,7 +807,7 @@ func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchCo
 	return elapsed, errors.Join(err, m.releaseBench())
 }
 
-// Bench times the worker loop in the helper, excluding request and reply I/O.
+// Bench times one complete pass per iteration, excluding request and reply I/O.
 func (m *Dataplane) Bench(b *testing.B, packets []gopacket.Packet, config BenchConfig) {
 	b.Helper()
 	frames := xpacket.PacketsGoPayload(packets...)
@@ -810,12 +829,12 @@ func (m *Dataplane) Bench(b *testing.B, packets []gopacket.Packet, config BenchC
 // BenchRewriting returns timed callback work plus the helper's worker round,
 // including C recycling and reset copies, excluding setup and synchronization.
 //
-// Before each round on worker zero the callback receives its zero-based index
-// and the recycled frames in input order. Edit only bytes: lengths, header
-// positions and the hash parsed from the seed stay fixed. A payload reset
-// restores that round's edits; a geometry reset allows the worker to move
-// headers. Modules must return every original descriptor without freeing or
-// retaining it or changing its segment chain.
+// Once per iteration, before the first burst, the callback receives the
+// zero-based round index and all recycled frames in input order.
+// Edit only bytes: lengths, header positions and seed hashes stay fixed.
+// A payload reset restores that round's edits; a geometry reset allows
+// the worker to move headers. Modules must return every original descriptor
+// without freeing or retaining it or changing its segment chain.
 //
 // The callback has exclusive access to the borrowed frames only until it
 // returns. It may make synchronous dataplane calls with them; it must not

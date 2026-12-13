@@ -84,12 +84,13 @@ enum dataplane_helper_request_op {
 	// Scratch starts with the frame table followed by the device IDs.
 	// Reserve by length and return writable addresses in the table.
 	dataplane_helper_op_bench_reserve,
-	// Parse the seed bytes and lend the reserved packets to a batch put
-	// back as the flags say after each round. A parse failure reports
-	// the first refused packet's one-based position in value.
+	// Parse the seeds and split the batch into worker calls.
+	//
+	// The requested count caps each burst. Zero keeps one burst for
+	// the entire batch. The flags select the reset policy. A parse
+	// failure reports the first refused packet's one-based position.
 	dataplane_helper_op_bench_prepare,
-	// Run as many rounds of the batch on worker zero as the value says,
-	// timed.
+	// Time the requested number of complete passes on worker zero.
 	dataplane_helper_op_bench_run,
 	// Free the reserved inputs and any snapshots the batch holds.
 	dataplane_helper_op_bench_release,

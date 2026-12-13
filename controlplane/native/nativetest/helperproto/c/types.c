@@ -9,14 +9,12 @@
 #include <rte_mbuf.h>
 
 #include "lib/dataplane/packet/packet.h"
+#include "lib/dataplane/worker/counters.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "tests/native/dataplane_helper/protocol.h"
 #include "yanet_build_config.h"
 
-// The harness's values the client reads: the headroom a received packet
-// starts with, the pool element size, an mbuf's alignment, what a
-// benchmark puts back after each round and how many calls the prepare
-// probe's log holds.
+// The RX geometry, benchmark reset flags and prepare probe capacity.
 enum dataplane_helper_values {
 	dataplane_helper_mbuf_headroom = RTE_PKTMBUF_HEADROOM,
 	dataplane_helper_mbuf_size = MBUF_MAX_SIZE,
@@ -25,6 +23,9 @@ enum dataplane_helper_values {
 	dataplane_helper_reset_payload = DATAPLANE_UT_RESET_PAYLOAD,
 	dataplane_helper_reset_geometry = DATAPLANE_UT_RESET_GEOMETRY,
 	dataplane_helper_probe_log_size = DATAPLANE_UT_PROBE_LOG_SIZE,
+	// Include the single RX burst limit in the protocol version so an
+	// older helper cannot silently run the entire batch in one call.
+	dataplane_helper_max_burst_size = WORKER_RX_BURST_SIZE,
 };
 
 int
