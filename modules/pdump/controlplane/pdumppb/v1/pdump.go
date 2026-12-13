@@ -60,7 +60,3 @@ func (m *Config) Validate() error {
 func (m *DeleteConfigRequest) Validate() error {
 	return commonpb.ValidateModuleName("name", m.GetName())
 }
-
-func (m *ReadDumpRequest) Validate() error {
-	return commonpb.ValidateModuleName("name", m.GetName())
-}

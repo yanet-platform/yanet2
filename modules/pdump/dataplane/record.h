@@ -18,6 +18,7 @@ struct pdump_record_hdr {
 	uint64_t timestamp;
 	uint32_t worker_idx;
 	uint32_t pipeline_idx;
+	// Legacy receive device: the capture zeroes it, no reader decodes it.
 	uint16_t rx_device_id;
 	// The device on whose pipeline the packet was captured.
 	uint16_t device_id;
@@ -51,7 +52,7 @@ _Static_assert(
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, rx_device_id) == 24,
-	"a Go reader decodes rx_device_id at a fixed offset"
+	"a Go reader skips the legacy rx_device_id at a fixed offset"
 );
 _Static_assert(
 	offsetof(struct pdump_record_hdr, device_id) == 26,

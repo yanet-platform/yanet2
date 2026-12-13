@@ -49,12 +49,13 @@ func NewBackend(owner *agent.Agent, compiler filterCompiler, options ...cpconfig
 // UpdateModule compiles the filter, builds a module config from the
 // settings, links its ring by name and publishes it.
 //
-// The caller resolves and leases the ring before this call, so
-// this only records the link; it does not check the ring exists or fits a
-// record. A filter the compiler refuses and settings the build refuses
-// report an invalid argument, an exhausted agent its exhaustion and a rate
-// before any worker published the time the missing time. On error nothing
-// stays allocated.
+// The caller resolves the ring before this call and keeps it from a
+// delete until the configuration is published, which links the ring by
+// name from then on. This only records the link; it does not check the
+// ring exists or fits a record. A filter the compiler refuses and
+// settings the build refuses report an invalid argument, an exhausted
+// agent its exhaustion and a rate before any worker published the time
+// the missing time. On error nothing stays allocated.
 func (m *backend) UpdateModule(name string, settings Settings) (Module, error) {
 	snaplen := settings.Snaplen
 	if snaplen == 0 {

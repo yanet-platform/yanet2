@@ -47,10 +47,7 @@ const PacketDrawer: React.FC<PacketDrawerProps> = ({
             <KV k="Time" v={formatTime(packet.timestamp)} />
             <KV k="Worker" v={packet.record.meta?.worker_idx ?? 'N/A'} />
             <KV k="Queue" v={packet.record.meta?.queue ?? 'N/A'} />
-            <KV
-                k="Device"
-                v={packet.record.meta?.device_id ?? packet.record.meta?.tx_device_id ?? 'N/A'}
-            />
+            <KV k="Device" v={packet.record.meta?.device_id ?? 'N/A'} />
             <KV
                 k="Length"
                 v={`${packet.record.meta?.packet_len ?? packet.parsed.raw.length} bytes (captured ${packet.record.meta?.data_size ?? packet.parsed.raw.length})`}

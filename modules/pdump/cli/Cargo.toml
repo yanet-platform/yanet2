@@ -11,20 +11,10 @@ workspace = true
 [dependencies]
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-log.workspace = true
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["macros", "rt", "signal"] }
 tonic.workspace = true
 prost.workspace = true
 ync.workspace = true
-# Pinned exactly: semver sorts rc.N below rc1, so a caret requirement
-# resolves back to rc1.
-pcap-file = "=3.0.0-rc.3"
-tokio-util = "0.7"
-pnet_packet = "0.35"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [build-dependencies]
 ync-build.workspace = true

@@ -8,6 +8,7 @@ import { toaster } from '@yanet/core/utils';
 import {
     usePdumpConfigs,
     usePdumpCapture,
+    useCaptureFollowsConfig,
     useConfigPackets,
     useRings,
 } from './hooks';
@@ -36,7 +37,7 @@ const sanitizeFilenamePart = (value: string): string => {
 };
 
 const PdumpPage: React.FC = () => {
-    const { configs, cachedConfigs, loading, refetch, deleteConfig } = usePdumpConfigs();
+    const { configs, cachedConfigs, loading, error, refetch, deleteConfig } = usePdumpConfigs();
     const { rings, loading: ringsLoading, refetch: refetchRings, createRing, deleteRing } = useRings();
     const [ringMutationBusy, setRingMutationBusy] = useState(false);
     const [deleteRingTarget, setDeleteRingTarget] = useState<string | null>(null);
@@ -56,6 +57,7 @@ const PdumpPage: React.FC = () => {
     const preInspectStateRef = useRef<{ autoScroll: boolean; paused: boolean } | null>(null);
 
     const capture = usePdumpCapture(paused);
+    useCaptureFollowsConfig(capture, loading || error ? null : configs);
 
     const [newPacketIds, setNewPacketIds] = useState<Set<number>>(new Set());
     const maxSeenIdRef = useRef<number>(-1);

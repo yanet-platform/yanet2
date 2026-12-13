@@ -9,7 +9,7 @@ its own.
 ## Ownership
 
 - A ring is a standalone `cp_object` of type `"ring"`. `RingService`
-  creates and deletes it. The pdump module control plane hosts that
+  creates, reads and deletes it. The pdump module control plane hosts that
   service.
 - No ring is created implicitly. Every ring exists because a `create` call
   named it.
@@ -21,11 +21,13 @@ its own.
   ring (the Go owner checks this). Second, a published module config still
   links the ring by name (the generic `cp_object` check that every shared
   object gets). In both cases the ring stays usable. The caller retries the
-  delete after the blocker is gone. In pdump both belong to the config:
-  the config links the ring and holds the lease, and its capture streams
-  only read through that lease. Readers never keep a ring alive on their
-  own. Deleting the config, or rebinding it to another ring, ends its
-  streams and releases the lease; then the ring can be deleted.
+  delete after the blocker is gone. In pdump both belong to the config: a
+  config holds a lease only while a new binding is being published, and
+  once published its link alone keeps the ring from a delete.
+- A stream reading a ring holds no lease and keeps nothing alive. Deleting
+  the ring ends its streams with `NotFound`; the ring is freed once they
+  stopped reading it. Deleting or rebinding a pdump config ends no stream
+  at all: a stream belongs to the ring it was opened on.
 
 ## Limitations
 
@@ -304,6 +306,40 @@ with `meson test -C build --benchmark pdump_bench`, or directly as
 `build/modules/pdump/tests/pdump_bench` (`PDUMP_BENCH_CPUS`,
 `PDUMP_BENCH_REPS`).
 
+## Reading a ring
+
+`RingService.ReadRecords` streams the records of a named ring. The ring
+service decodes each record's capture header into `meta`, returns the
+captured bytes as `data`, and reports on each record, as `lost_before`, the
+records the stream lost from that record's worker buffer since the previous
+record it delivered from it. A record carries what a record of the removed
+`PdumpService.ReadDump` carried, without its two deprecated device aliases.
+
+- The response headers arrive once the readers are in place on every
+  worker's buffer. A client that waits for them before it produces packets
+  loses nothing; a client that produces earlier races the stream's start.
+- The read starts at each worker's current write position. It never
+  replays what the ring already held.
+- Every stream reads through its own cursors. Streams do not disturb one
+  another or the writer.
+- The stream ends when the client disconnects, the control plane shuts down
+  or a record cannot be sent. An unknown ring reports `NotFound`, and a
+  ring that cannot be read `Internal`.
+- A stream holds no lease, so it keeps its ring from no delete. A ring
+  deleted while its records are streamed ends the stream with `NotFound`
+  too. The delete returns once the stream stopped reading the ring, not
+  once its client took its last records: a slow client holds no ring
+  memory. A reader that wants to go on reads the ring registered under the
+  name after that, a new one if the name was created again.
+- A record without a capture header is dropped and logged. It is not a
+  loss: the records lost before it are reported on the next record the
+  stream delivers.
+- Nothing else reads a ring on a client's behalf. The pdump service has no
+  read call, and the pdump CLI has no read command. The pdump web page
+  names a pdump config, resolves its ring once and from then on reads that
+  ring through this RPC. It stops a capture by itself when its config is
+  saved with another ring or is no longer listed.
+
 ## Pdump capture status
 
 - Pdump captures into a pre-existing ring object instead of sizing a
@@ -313,10 +349,10 @@ with `meson test -C build --benchmark pdump_bench`, or directly as
 - `ring_name` is required when a config is created. An update that omits
   it keeps the config's currently bound ring; an explicit empty value is
   invalid.
-- Several pdump configs may capture into the same ring. Each keeps its
-  own reader cursor on it, independent of the others. Deleting a pdump
-  config ends that config's capture streams and releases its hold on the
-  ring, but never deletes the ring itself.
+- Several pdump configs may capture into the same ring. Every stream
+  reading it keeps its own reader cursor, independent of the others.
+  Deleting a pdump config releases its link on the ring, never deletes the
+  ring itself and ends no stream reading it.
 - A pdump config binds only to a ring of at least 128 KiB per worker. A
   record is at most the 40-byte combined header plus 65535 captured
   bytes, and a ring takes records up to its capacity minus one eviction
@@ -328,10 +364,9 @@ with `meson test -C build --benchmark pdump_bench`, or directly as
   readable record. It never replays what the ring already held before it
   started.
 - A same-object update (filter, snaplen or mode, with `ring_name`
-  omitted) keeps the ring linked and the config's capture stream and
-  cursor running without a reset. Rebinding a config to a different ring
-  ends only that config's own stream; every other config on either ring
-  is untouched.
+  omitted) keeps the ring linked and every stream reading it running
+  without a reset. Rebinding a config to a different ring ends no stream
+  of either ring.
 - A record's payload is the 32-byte pdump metadata block (worker,
   pipeline and device ids, queue, packet length, timestamp) followed by
   the captured bytes, a 40-byte combined header behind the ring's own
@@ -415,6 +450,19 @@ Show the capacity and publish batch of one ring:
 ```bash
 yanet-cli-ring show --name captures
 ```
+
+Read the records written into a ring from the moment the command starts.
+The first command prints one line per packet; the second writes a pcap file
+and stops after 1000 packets:
+
+```bash
+yanet-cli-ring read --name captures
+yanet-cli-ring read --name captures --dump-format pcap --output capture.pcap --num 1000
+```
+
+`read` is the only command that reads a ring, and `yanet-cli-pdump` only
+manages configs. A ring deleted while `read` streams it ends the read with
+`NotFound`, which exits non-zero.
 
 Delete a ring:
 

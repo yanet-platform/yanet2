@@ -221,28 +221,3 @@ func Test_DeleteConfigRequest_Validate(t *testing.T) {
 		})
 	}
 }
-
-// Test_ReadDumpRequest_Validate verifies that the streaming request applies
-// the same required-name rule as the unary configuration requests.
-func Test_ReadDumpRequest_Validate(t *testing.T) {
-	cases := []struct {
-		name    string
-		request *pdumppb.ReadDumpRequest
-		message string
-	}{
-		{name: "empty name", request: &pdumppb.ReadDumpRequest{}, message: "name is required"},
-		{name: "name set", request: &pdumppb.ReadDumpRequest{Name: "pdump0"}},
-		{name: "nil request", request: nil, message: "name is required"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.request.Validate()
-			if tc.message == "" {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, tc.message)
-			}
-		})
-	}
-}

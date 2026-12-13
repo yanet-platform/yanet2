@@ -1,8 +1,8 @@
 //! CLI for YANET "device list" command.
 //!
 //! Lists all configured devices with their registry indices, allowing
-//! consumers to resolve numeric device_id values (e.g. from pdump
-//! RecordMeta.device_id) to human-readable names.
+//! consumers to resolve numeric device_id values (e.g. from a ring
+//! record's `device_id`) to human-readable names.
 
 use clap::Parser;
 use colored::Colorize;

@@ -121,7 +121,7 @@ func (m *moduleDataplane) start(t *testing.T, log *zap.Logger) (*recordingBase, 
 	t.Helper()
 	base := newRecordingBase(log)
 	owner := m.attach(t, "pdump", moduleArena)
-	_, err := newModule(base, owner, DefaultConfig(), newModuleOptions([]Option{WithUpdateOptions(m.delivery())}))
+	_, _, err := newModule(base, owner, DefaultConfig(), newModuleOptions([]Option{WithUpdateOptions(m.delivery())}))
 	require.NoError(t, err)
 	return base, owner
 }
@@ -355,10 +355,11 @@ func Test_PdumpModule_FailedCleanupClosesBase(t *testing.T) {
 	dataplane.publishRing(t, old, "stale")
 	base := newRecordingBase(zap.NewNop())
 
-	service, err := newModule(base, dataplane.attach(t, "pdump", moduleArena), DefaultConfig(), newModuleOptions(nil))
+	service, rings, err := newModule(base, dataplane.attach(t, "pdump", moduleArena), DefaultConfig(), newModuleOptions(nil))
 
 	require.ErrorIs(t, err, cpconfig.ErrNeedsDelivery)
 	require.Nil(t, service)
+	require.Nil(t, rings)
 	require.Equal(t, 1, base.closes)
 	require.Empty(t, base.services)
 	require.True(t, dataplane.published(t, "stale"))

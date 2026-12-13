@@ -28,9 +28,23 @@ service RingService {
   rpc ShowRing(ShowRingRequest) returns (ShowRingResponse);
   // DeleteRing removes a named ring.
   //
-  // It fails while a consumer holds a lease on the ring. It also fails
-  // while a published configuration generation still links the ring.
+  // It fails while a consumer holds a lease on the ring, and while a
+  // published configuration generation still links the ring. A stream
+  // reading the ring holds no lease: the delete ends it with NotFound.
   rpc DeleteRing(DeleteRingRequest) returns (DeleteRingResponse);
+  // ReadRecords streams the captured packets written into a named ring.
+  //
+  // Each record carries its metadata and the bytes the capture kept of it; a
+  // record without a capture header is dropped. The stream starts at the
+  // ring's current write position, so it replays nothing written before the
+  // call, and its response headers arrive once it is open: whatever is
+  // written from then on reaches the client. Every call reads through its
+  // own positions, so concurrent streams do not interfere.
+  //
+  // An unknown ring reports NotFound. A ring deleted while its records are
+  // streamed ends the stream with NotFound as well: a client that wants to
+  // go on reads the ring registered under the name after that.
+  rpc ReadRecords(ReadRecordsRequest) returns (stream Record);
 }
 
 // RingInfo describes one registered ring.
@@ -116,3 +130,45 @@ message DeleteRingRequest {
 //
 // A successful call unpublishes the ring.
 message DeleteRingResponse {}
+
+// ReadRecordsRequest names the ring whose records to stream.
+message ReadRecordsRequest {
+  // name identifies the ring to read.
+  string name = 1;
+}
+
+// RecordMeta describes one captured packet.
+message RecordMeta {
+  // timestamp is when the dataplane captured the packet, on its clock.
+  uint64 timestamp = 1;
+  // data_size is the number of bytes the capture kept of the packet.
+  uint32 data_size = 2;
+  // packet_len is the length of the whole packet, kept bytes or not.
+  uint32 packet_len = 3;
+  // worker_idx is the worker that captured the packet.
+  uint32 worker_idx = 4;
+  // pipeline_idx is the pipeline the packet was captured on.
+  uint32 pipeline_idx = 5;
+  // queue is the packet list the packet was taken from, a mode bitmap.
+  uint32 queue = 6;
+  // device_id is the device whose pipeline the packet was captured on.
+  uint32 device_id = 7;
+}
+
+// Record is one captured packet read from a ring.
+message Record {
+  // meta describes the packet.
+  RecordMeta meta = 1;
+  // data is the bytes the capture kept of the packet.
+  bytes data = 2;
+  // lost_before is the number of records the stream lost from this
+  // record's ring since the previous record it delivered from that ring.
+  //
+  // Each worker writes its own ring. Every sequence gap caused by overwrite
+  // or by skipping records after a corrupt frame is measured modulo 2^32.
+  // Gaps accumulate across records dropped for malformed metadata, starting
+  // with the first delivery. That delivery reports zero. Losses after the
+  // final delivery are unreported. Neither records the ring writer rejects
+  // nor records dropped for malformed metadata count as losses.
+  uint64 lost_before = 3;
+}

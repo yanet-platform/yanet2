@@ -1,4 +1,4 @@
-import { createService, type CallOptions } from './client';
+import { createService, createStreamingService, type CallOptions, type StreamCallbacks } from './client';
 
 // Capacity and publish-batch limits mirror the request checks in
 // objects/ring/controlplane/ringpb/v1/ring.go.
@@ -17,6 +17,27 @@ export interface RingInfo {
     name?: string;
     capacity?: number | string;
     publish_batch?: number;
+}
+
+// RingRecordMeta describes one captured packet a ring holds.
+//
+// timestamp is protojson uint64, so it arrives as either a number or a
+// numeric string.
+export interface RingRecordMeta {
+    timestamp?: number | string;
+    data_size?: number;
+    packet_len?: number;
+    worker_idx?: number;
+    pipeline_idx?: number;
+    queue?: number;
+    device_id?: number;
+}
+
+// RingRecord is one captured packet read from a ring.
+export interface RingRecord {
+    meta?: RingRecordMeta;
+    data?: string; // base64 encoded
+    lost_before?: number | string;
 }
 
 export interface CreateRingRequest {
@@ -47,6 +68,7 @@ export interface DeleteRingRequest {
 export interface DeleteRingResponse {}
 
 const ringService = createService('objects.ring.controlplane.ringpb.v1.RingService');
+const ringStreamService = createStreamingService('objects.ring.controlplane.ringpb.v1.RingService');
 
 export const ring = {
     // capacity must be a power of two; publish_batch of 0 or omitted selects
@@ -69,7 +91,22 @@ export const ring = {
     showRing: (request: ShowRingRequest, options?: CallOptions): Promise<ShowRingResponse> =>
         ringService.callWithBody<ShowRingResponse>('ShowRing', { name: request.name }, options),
 
-    // Fails with FailedPrecondition while a pdump config still links the ring.
+    // Fails with FailedPrecondition while a pdump config still links the
+    // ring. A capture reading the ring holds nothing: the delete ends its
+    // stream.
     deleteRing: (request: DeleteRingRequest, options?: CallOptions): Promise<DeleteRingResponse> =>
         ringService.callWithBody<DeleteRingResponse>('DeleteRing', { name: request.name }, options),
+
+    // Streams the records written into the named ring from the moment the
+    // stream opens, until the signal aborts it or the service ends it: an
+    // unknown ring, or one deleted while it is read, ends the stream with
+    // NotFound. A reader that wants to go on reads the ring registered under
+    // the name after that.
+    readRecords: (
+        name: string,
+        callbacks: StreamCallbacks<RingRecord>,
+        signal?: AbortSignal
+    ): void => {
+        ringStreamService.stream<RingRecord>('ReadRecords', { name }, callbacks, signal);
+    },
 };

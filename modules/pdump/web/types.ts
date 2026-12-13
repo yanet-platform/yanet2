@@ -1,4 +1,5 @@
-import type { PdumpConfig, PdumpRecord } from '@yanet/core/api/pdump';
+import type { PdumpConfig } from '@yanet/core/api/pdump';
+import type { RingRecord } from '@yanet/core/api/ring';
 import type { ParsedPacket } from '@yanet/core/utils';
 
 export interface PdumpConfigInfo {
@@ -9,7 +10,7 @@ export interface PdumpConfigInfo {
 export interface CapturedPacket {
     id: number;
     timestamp: Date;
-    record: PdumpRecord;
+    record: RingRecord;
     parsed: ParsedPacket;
 }
 

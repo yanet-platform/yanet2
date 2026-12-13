@@ -99,3 +99,8 @@ func (m *ShowRingRequest) Validate() error {
 func (m *DeleteRingRequest) Validate() error {
 	return ValidateRingName("name", m.GetName())
 }
+
+// Validate checks that the request names the ring to read.
+func (m *ReadRecordsRequest) Validate() error {
+	return ValidateRingName("name", m.GetName())
+}

@@ -4,7 +4,11 @@ package modules.pdump.controlplane.pdumppb.v1;
 
 option go_package = "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1;pdumppb";
 
-// PdumpService is a service for Differentiated Services Code Point module.
+// PdumpService manages packet capture configurations.
+//
+// A config captures into a ring object it links by name. The records of
+// that ring belong to the ring's own service: this service has no call
+// that reads them.
 service PdumpService {
   // ListConfigs returns all pdump module configurations
   rpc ListConfigs(ListConfigsRequest) returns (ListConfigsResponse);
@@ -20,53 +24,6 @@ service PdumpService {
 
   // DeleteConfig deletes a pdump module configuration.
   rpc DeleteConfig(DeleteConfigRequest) returns (DeleteConfigResponse);
-
-  // ReadDump activates reading packet dumps from shared memory. Each
-  // packet is returned as an individual Record message containing
-  // metadata and packet content.
-  rpc ReadDump(ReadDumpRequest) returns (stream Record);
-}
-
-// ReadDumpRequest contains the target config for initializing pdump record
-// streaming.
-message ReadDumpRequest { string name = 1; }
-
-message RecordMeta {
-  // Timestamp of receiving package on dataplane side.
-  uint64 timestamp = 1;
-  // Size of the payload data
-  uint32 data_size = 2;
-  // PacketLen indicates the length of the original packet.
-  uint32 packet_len = 3;
-  // Worker that processes this message; this index is used to select the
-  // appropriate ring buffer.
-  uint32 worker_idx = 4;
-  // Index of the pipeline where the pdump module is located.
-  uint32 pipeline_idx = 5;
-  // Legacy receive device of pre-rename captures; new records ship the
-  // slot zeroed, so consumers should not display it.
-  uint32 rx_device_id = 6 [deprecated = true]; // Display device_id only.
-  // ID of the device to which the packet may be sent.
-  uint32 tx_device_id = 7 [deprecated = true]; // Use device_id instead.
-  // Indicates from which packet_list the packet is collected.
-  uint32 queue = 8;
-  // ID of the device on whose pipeline the packet was captured.
-  uint32 device_id = 9;
-}
-
-message Record {
-  RecordMeta meta = 1;
-  bytes data = 2;
-  // Number of records the stream lost from this record's ring since the
-  // previous record it delivered from that ring.
-  //
-  // Each worker writes its own ring. Every sequence gap caused by overwrite
-  // or by skipping records after a corrupt frame is measured modulo 2^32.
-  // Gaps accumulate across records dropped for malformed metadata, starting
-  // with the first delivery. That delivery reports zero. Losses after the
-  // final delivery are unreported. Neither records the ring writer rejects
-  // nor records dropped for malformed metadata count as losses.
-  uint64 lost_before = 3;
 }
 
 message ListConfigsRequest {}

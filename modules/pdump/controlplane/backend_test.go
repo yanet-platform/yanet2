@@ -36,16 +36,12 @@ func (m *realRingOwner) Acquire(name string, handle pdump.RingHandle) (pdump.Rin
 	return &realRingLease{Lease: lease}, nil
 }
 
-// exposes the leased ring's capacity and sources without changing ownership
+// exposes the leased ring's capacity without changing ownership
 type realRingLease struct {
 	*ring.Lease
 }
 
 func (m *realRingLease) Capacity() uint32 { return m.Object().Capacity() }
-
-func (m *realRingLease) Sources() ([]ringshm.RecordSource, error) {
-	return m.Object().Sources()
-}
 
 // backendFixture is a real backend and ring service over a one-worker
 // dataplane, with a published capture ring.
