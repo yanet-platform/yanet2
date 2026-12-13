@@ -3,9 +3,9 @@
 
 use core::{cell::Cell, marker::PhantomData, ptr::NonNull};
 
-use yanet_shm::{rel::RelPtr, root::ShmRoot, shm::ShmLayout};
+use yanet_shm::{root::ShmRoot, shm::ShmLayout};
 
-use crate::dp::{cx::PrepareCx, object::Object, open::Open};
+use crate::dp::{PerWorker, cx::PrepareCx, object::Object, open::Open};
 
 /// Per-worker counter of the module, registered by the control plane as a C
 /// counter of as many values as its layout `T` holds.
@@ -439,8 +439,7 @@ unsafe impl ShmLayout for Device {}
 // links assigned.
 unsafe impl<O: Object> ShmLayout for ObjectLink<O> {}
 
-/// Bytes of the widest cache line a slot of [`PerWorker`] or a region of
-/// [`PerWorkerSlice`] keeps to itself.
+/// Bytes of the widest cache line a slot or region keeps to itself.
 ///
 /// The C block allocator aligns a block of a line or more to the line, so a
 /// block of whole lines holds them from its start.
@@ -459,38 +458,15 @@ const fn line_start<T>(block: usize) -> usize {
     block
 }
 
-/// One value of `T` per dataplane worker; the control plane builds every slot
-/// from one initial value, a prepare step makes the handle of its worker's slot
-/// with [`Self::handle`], and the handler's call opens the handle to the slot.
+/// A single value per worker. All slots share one block, with each slot on
+/// its own cache lines. The control plane seeds every slot with the same value.
 ///
-/// The handler borrows its slot in place for as long as its call borrows the
-/// prepared value, so no reference to a slot outlives the handler call. A
-/// prepared value holds at most one handle of a slot among those its claims
-/// report, which every SDK handle and derived view reports: the commit hook
-/// aborts the dataplane on a second. A prepare step makes each handle for its
-/// own worker's slot, so a worker never aliases another's slot. A slot holds
-/// only plain values: a value that owns a block, names a registry entry or
-/// embeds a C object is not `Copy`, so it cannot be a slot.
-///
-/// The first slot starts on a 128-byte line and the slots are
-/// [`Self::STRIDE`] apart, so no slot shares a cache line of up to 128 bytes
-/// with another worker's slot or with memory outside the slots.
-///
-/// All workers' slots share one block, and the initial value is passed whole,
-/// so this is for small state of a size known at compile time; state that is
-/// large or sized from the configuration is a [`PerWorkerSlice`], one block
-/// per worker, filled in place.
-///
-/// Slots live as long as the configuration that holds them: a module
-/// configuration rebuilt on an update starts its slots again from the initial
-/// value. State that must survive updates belongs in an object.
-#[repr(C)]
-pub struct PerWorker<T> {
-    slots: RelPtr<T>,
-    workers: u64,
-}
-
-impl<T: Copy + ShmLayout> PerWorker<T> {
+/// Use a linked object for state that survives configuration changes. A
+/// replacement configuration starts its own slots from the seed again.
+impl<T> PerWorker<T>
+where
+    T: Copy + ShmLayout,
+{
     /// Bytes from one worker's slot to the next: the value rounded up to
     /// whole 128-byte lines.
     pub const STRIDE: usize = size_of::<T>().next_multiple_of(SLOT_LINE);
@@ -514,14 +490,14 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn worker_count(&self) -> u64 {
-        self.workers
+        self.layout.workers
     }
 
     /// Stored offset of the slot block, zero when there is none.
     #[doc(hidden)]
     #[inline(always)]
     pub fn offset(&self) -> isize {
-        self.slots.offset()
+        self.layout.slots.offset()
     }
 
     /// A handle on the slot of the prepare context's worker, for its prepared
@@ -566,11 +542,11 @@ impl<T: Copy + ShmLayout> PerWorker<T> {
     #[inline(always)]
     fn slot_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
         debug_assert!(
-            worker < self.workers,
+            worker < self.layout.workers,
             "a per-worker field without a slot for the worker"
         );
         let field = core::ptr::from_ref(self).addr();
-        let first = Self::first_slot(field.wrapping_add_signed(self.slots.offset()));
+        let first = Self::first_slot(field.wrapping_add_signed(self.layout.slots.offset()));
         let slot = root.ptr::<T>(first.wrapping_add((worker as usize).wrapping_mul(Self::STRIDE)));
         debug_assert!(slot.is_aligned(), "misaligned per-worker slot");
         // SAFETY: attach: per-worker. The field holds a slot for every worker
@@ -714,53 +690,15 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlot<'_, T> {
     }
 }
 
-// SAFETY: the shared field is an offset and a count, which accept every bit
-// pattern, with no padding and no drop; the values live in the slot block,
-// which only the handles reach, each a worker's own slot, used only with that
-// worker's call context, which is neither `Send` nor `Sync` and so never
-// leaves the worker's thread; the values are `Send`, as each is reached from
-// its worker's thread.
-unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorker<T> {}
-
-// SAFETY: as above; the block it names is owned by the graph and its slots
-// are plain values aligned for `T` by the control plane.
-unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorker<T> {}
-
-// The field is two raw words, the offset and then the count right after it,
-// and its layout must stay what these assertions state.
-const _: () = {
-    assert!(size_of::<PerWorker<u64>>() == 16);
-    assert!(core::mem::offset_of!(PerWorker<u64>, workers) == size_of::<isize>());
-};
-
-/// A region of `len` values of `T` per dataplane worker, each worker's region
-/// a block of its own; the control plane builds every value from one initial
-/// value, a prepare step makes the handle of its worker's region with
-/// [`Self::handle`], and the handler's call opens the handle to the region in
-/// place.
+/// A runtime-length slice per worker. Each slice occupies one contiguous
+/// block, reached through the worker's entry in a frozen offset table.
 ///
-/// For state too large for one block of [`PerWorker`] slots, such as a flow
-/// table: a region is bounded by the allocator's largest block, not the
-/// regions of all workers together. The field holds a table of each worker's
-/// region, read once by the prepare step. A region holds only plain values,
-/// as a slot does.
-///
-/// Each region starts on a 128-byte line and spans whole 128-byte lines of its
-/// block, so no region shares a cache line of up to 128 bytes with another
-/// worker's region or with memory outside it.
-///
-/// Regions live as long as the configuration that holds them, as slots do:
-/// state that must survive updates belongs in an object.
-#[repr(C)]
-pub struct PerWorkerSlice<T> {
-    regions: RelPtr<isize>,
-    workers: u64,
-    len: u64,
-    // What a region holds; the field stores the table and the counts only.
-    _element: PhantomData<fn() -> T>,
-}
-
-impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
+/// The block starts and ends on cache-line boundaries. Its tail padding
+/// is not part of the slice.
+impl<T> PerWorker<[T]>
+where
+    T: Copy + ShmLayout,
+{
     /// Bytes of the block of one region of the given number of values, zero
     /// when the values take no bytes, `None` when the size overflows.
     ///
@@ -786,27 +724,27 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn worker_count(&self) -> u64 {
-        self.workers
+        self.layout.workers
     }
 
     /// Stored offset of the region table, zero when there is none.
     #[doc(hidden)]
     #[inline(always)]
     pub fn offset(&self) -> isize {
-        self.regions.offset()
+        self.layout.regions.offset()
     }
 
     /// Number of values in each worker's region; zero when the field holds no
     /// table, as for an owner without workers.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.len as usize
+        self.layout.len as usize
     }
 
     /// Whether each worker's region is empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.layout.len == 0
     }
 
     /// A handle on the region of the prepare context's worker, for its
@@ -814,11 +752,11 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     /// opens.
     ///
     /// ```
-    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorkerSlice, Verdict, WorkerSlice};
+    /// use yanet_sys::dp::{Batch, CommitCx, Cx, Module, PerWorker, Verdict, WorkerSlice};
     /// struct Mine;
     /// impl Module for Mine {
     ///     const NAME: &'static str = "mine";
-    ///     type Config = PerWorkerSlice<u64>;
+    ///     type Config = PerWorker<[u64]>;
     ///     type Prepared<'p> = WorkerSlice<'p, u64>;
     ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
     ///         let (_, buckets, _) = cx.split();
@@ -839,8 +777,8 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     /// Only a prepare context makes one:
     ///
     /// ```compile_fail,E0277
-    /// # use yanet_sys::dp::{Cx, Module, PerWorkerSlice};
-    /// fn late<'id, M: Module<Config = PerWorkerSlice<u64>>>(cx: &Cx<'id, M>) {
+    /// # use yanet_sys::dp::{Cx, Module, PerWorker};
+    /// fn late<'id, M: Module<Config = PerWorker<[u64]>>>(cx: &Cx<'id, M>) {
     ///     let _ = cx.config().handle(cx);
     /// }
     /// ```
@@ -858,15 +796,15 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     #[inline(always)]
     fn region_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
         debug_assert!(
-            worker < self.workers,
+            worker < self.layout.workers,
             "a per-worker field without a region for the worker"
         );
-        if self.regions.offset() == 0 {
+        if self.layout.regions.offset() == 0 {
             return NonNull::dangling();
         }
         let field = core::ptr::from_ref(self).addr();
         let entry = field
-            .wrapping_add_signed(self.regions.offset())
+            .wrapping_add_signed(self.layout.regions.offset())
             .wrapping_add((worker as usize).wrapping_mul(size_of::<isize>()));
         // SAFETY: attach: per-worker, frozen. The table holds an offset per
         // worker of the dataplane, the prepare step's included, written whole
@@ -880,7 +818,7 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
     }
 }
 
-/// The region of one worker of a [`PerWorkerSlice`], made by that worker's
+/// The region of one worker of a `PerWorker<[T]>`, made by that worker's
 /// prepare step and kept in its prepared value; the handler's call opens it to
 /// the region itself, `&mut [T]`, with [`Cx::split`](crate::dp::Cx::split), and
 /// changes it in place. There is no copy of the whole region in or out.
@@ -889,8 +827,8 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 /// [`WorkerSlot`]:
 ///
 /// ```compile_fail,E0133
-/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorkerSlice};
-/// fn early<'p, M: Module<Config = PerWorkerSlice<u64>>>(cx: &CommitCx<'p, M>) {
+/// # use yanet_sys::dp::{CommitCx, Module, Open, PerWorker};
+/// fn early<'p, M: Module<Config = PerWorker<[u64]>>>(cx: &CommitCx<'p, M>) {
 ///     cx.config().handle(cx).open()[0] = 1;
 /// }
 /// ```
@@ -952,9 +890,9 @@ impl<T: Copy + ShmLayout> PerWorkerSlice<T> {
 ///
 /// ```
 /// # use yanet_shm::shm::ShmLayout;
-/// # use yanet_sys::dp::PerWorkerSlice;
+/// # use yanet_sys::dp::PerWorker;
 /// fn layout<T: ShmLayout>() {}
-/// layout::<PerWorkerSlice<u64>>();
+/// layout::<PerWorker<[u64]>>();
 /// ```
 pub struct WorkerSlice<'p, T> {
     region: NonNull<T>,
@@ -1008,28 +946,6 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
         claim(self.region.addr().get(), self.len.saturating_mul(size_of::<T>()));
     }
 }
-
-// SAFETY: the shared field is an offset and two counts, which accept every
-// bit pattern, with no padding and no drop; the regions live in their blocks,
-// which only the handles reach, each a worker's own region, used only with
-// that worker's call context, which is neither `Send` nor `Sync` and so never
-// leaves the worker's thread; the values are `Send`, as each region is
-// reached from its worker's thread. The table is frozen with the
-// configuration.
-unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorkerSlice<T> {}
-
-// SAFETY: as above; the table and the regions it names are owned by the graph,
-// and the regions hold plain values aligned for `T` by the control plane.
-unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerSlice<T> {}
-
-// The field is three raw words, the table offset, then the worker count and
-// the length right after it, and its layout must stay what these assertions
-// state.
-const _: () = {
-    assert!(size_of::<PerWorkerSlice<u64>>() == 24);
-    assert!(core::mem::offset_of!(PerWorkerSlice<u64>, workers) == size_of::<isize>());
-    assert!(core::mem::offset_of!(PerWorkerSlice<u64>, len) == 2 * size_of::<isize>());
-};
 
 #[cfg(test)]
 mod tests {

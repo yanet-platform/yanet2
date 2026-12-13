@@ -18,8 +18,8 @@ use yanet_sys::{
     bindings,
     dp::{
         __private::ClaimOverlap, AsObjectLink, Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object,
-        ObjectCommitCx, ObjectConfig, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, PerWorker, PerWorkerSlice,
-        Verdict, WorkerSlice, WorkerSlot,
+        ObjectCommitCx, ObjectConfig, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, PerWorker, Verdict, WorkerSlice,
+        WorkerSlot,
     },
 };
 
@@ -621,7 +621,7 @@ const LEN: usize = 5;
 /// Configuration of a region-counting module: a region of `u64`s per worker.
 #[repr(C)]
 struct Regions {
-    table: PerWorkerSlice<u64>,
+    table: PerWorker<[u64]>,
 }
 
 // SAFETY: a per-worker slice field, an offset and two counts, which accept
@@ -637,7 +637,7 @@ unsafe impl ShmLayout for Regions {}
 /// nothing references.
 unsafe fn lay_out_regions(arena: &'static BlockArena, field: usize, len: usize) -> [usize; WORKERS] {
     let table = arena.alloc(WORKERS * size_of::<isize>()).as_ptr().addr();
-    let size = PerWorkerSlice::<u64>::region_block(len).expect("region size");
+    let size = PerWorker::<[u64]>::region_block(len).expect("region size");
     let blocks = core::array::from_fn(|_| arena.alloc(size).as_ptr().addr());
     // SAFETY: the table holds a word per worker, just allocated, and the
     // field its three words (caller contract).
@@ -658,7 +658,7 @@ unsafe fn lay_out_regions(arena: &'static BlockArena, field: usize, len: usize) 
 /// The values in each region of the blocks.
 fn regions<M: Module>(ectx: &Ectx<M>, blocks: [usize; WORKERS], len: usize) -> [Vec<u64>; WORKERS] {
     blocks.map(|block| {
-        let first = PerWorkerSlice::<u64>::first_element(block);
+        let first = PerWorker::<[u64]>::first_element(block);
         (0..len)
             // SAFETY: each value lies in its region, aligned, and was zeroed
             // by the arena or written by a handler that has returned.
@@ -825,7 +825,7 @@ fn test_per_worker_slice_handle_of_an_object_is_opened_through_a_link_handle() {
 struct Tracked {
     hits: Counter,
     seen: PerWorker<u64>,
-    table: PerWorkerSlice<u64>,
+    table: PerWorker<[u64]>,
     active: ObjectLink<Budgets>,
     draining: ObjectLink<Budgets>,
 }

@@ -102,7 +102,7 @@ func (m *rustNamer) name(identity string) string {
 			builder.WriteString(pascal(segment))
 		}
 		for _, argument := range arguments {
-			builder.WriteString(m.argument(argument))
+			builder.WriteString(m.argument(path, argument))
 		}
 		name = goIdentifier(builder.String())
 		if m.hashed[identity] {
@@ -115,17 +115,21 @@ func (m *rustNamer) name(identity string) string {
 }
 
 // argument names a generic argument as it is written in a Rust type name:
-// a type with declarations by its own Go name, an array by its length and
-// element, anything else by the last segment of its path and its own
-// arguments.
-func (m *rustNamer) argument(text string) string {
+// a declared type by its Go name, an array by its length and element,
+// anything else by the last path segment and its own arguments.
+func (m *rustNamer) argument(parent, text string) string {
 	text = strings.TrimSpace(text)
 	if _, ok := m.symbols[text]; ok {
 		return m.name(text)
 	}
 	if strings.HasPrefix(text, "[") && strings.HasSuffix(text, "]") {
-		if element, count, ok := strings.Cut(text[1:len(text)-1], ";"); ok {
-			return strings.TrimSpace(count) + m.argument(element)
+		element, count, array := cutTopLevel(text[1:len(text)-1], ';')
+		if array {
+			return strings.TrimSpace(count) + m.argument("", element)
+		}
+		// Only a worker region needs the old PerWorkerSlice spelling.
+		if parent == workerPath+"PerWorker" {
+			return "Slice" + m.argument("", element)
 		}
 	}
 	if text == "()" {
@@ -135,7 +139,7 @@ func (m *rustNamer) argument(text string) string {
 	var name strings.Builder
 	name.WriteString(pascal(path[strings.LastIndex(path, "::")+1:]))
 	for _, argument := range arguments {
-		name.WriteString(m.argument(argument))
+		name.WriteString(m.argument(path, argument))
 	}
 	return name.String()
 }

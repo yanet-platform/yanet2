@@ -338,11 +338,10 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 // external finds the view another package declares of a Rust type: the
 // one named by its full name, else the one named by its path without
 // generic arguments, which then stands for every instance.
-func (m *rustFrontend) external(name string) (externView, string, bool) {
+func (m *rustFrontend) external(name, base string) (externView, string, bool) {
 	if view, ok := m.externs[name]; ok {
 		return view, name, true
 	}
-	base, _, _ := strings.Cut(name, "<")
 	view, ok := m.externs[base]
 	return view, base, ok
 }
@@ -402,11 +401,19 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			return nil, fmt.Errorf("%w: missing or invalid alignment for %s", errMalformedDWARF, info.Name)
 		}
 		layout.Alignment = info.Align
-		if view, key, ok := m.external(info.Name); ok {
+		base, _, _ := strings.Cut(info.Name, "<")
+		if view, key, ok := m.external(info.Name, base); ok {
 			m.externals[key] = true
 			value := &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
 			m.lowered[typ] = value
 			return value, nil
+		}
+		switch base {
+		case workerPath + "PerWorker":
+			return m.workerField(typ, info)
+		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks":
+			// A stale layout binary must not turn a worker field into an ordinary record.
+			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
 		}
 		label := typeSymbol{Identity: info.Name, Description: "Rust " + typ.Kind + " " + info.Name}
 		if info.Variant {
@@ -458,7 +465,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			m.remember(typ, atomic)
 			return atomic, nil
 		}
-		if sdk, ok := sdkContainerOf(info.Name); ok {
+		if sdk, ok := sdkContainers[base]; ok {
 			return m.container(typ, info, layout, sdk)
 		}
 		if strings.HasPrefix(info.Name, "yanet_shm::rel::RelPtr<") {

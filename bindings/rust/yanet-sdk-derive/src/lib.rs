@@ -364,15 +364,17 @@ mod doctests {
     struct CopiedValuesViewAccepted;
 
     /// Mutable payload requirements belong to `Open`, not to either generic
-    /// declaration. Safe preparation works for a slot and a slice together.
+    /// declaration. Fixed arrays remain slots alongside slices and chunks.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PerWorkerSlice, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Chunks, ChunksMut, Open, PerWorker, PrepareCx, ShmLayout};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T> {
     ///     slot: &'cx mut T,
+    ///     fixed: &'cx mut [T; 8],
     ///     slice: &'cx mut [T],
+    ///     chunks: ChunksMut<'cx, T>,
     /// }
     ///
     /// fn declarations<T>() {
@@ -382,12 +384,16 @@ mod doctests {
     ///
     /// fn prepare<'p, T: Copy + ShmLayout>(
     ///     slot: &'p PerWorker<T>,
-    ///     slice: &'p PerWorkerSlice<T>,
+    ///     fixed: &'p PerWorker<[T; 8]>,
+    ///     slice: &'p PerWorker<[T]>,
+    ///     chunks: &'p PerWorker<Chunks<T>>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> ViewPrepared<'p, T> {
     ///     ViewPrepared {
     ///         slot: slot.handle(cx),
+    ///         fixed: fixed.handle(cx),
     ///         slice: slice.handle(cx),
+    ///         chunks: chunks.handle(cx),
     ///     }
     /// }
     ///
@@ -541,7 +547,7 @@ mod doctests {
     /// preparation, with payload bounds only on the preparing function.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PerWorkerSlice, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, ShmLayout};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T>(&'cx mut T, &'cx mut [T]);
@@ -553,7 +559,7 @@ mod doctests {
     ///
     /// fn prepare<'p, T: Copy + ShmLayout>(
     ///     slot: &'p PerWorker<T>,
-    ///     slice: &'p PerWorkerSlice<T>,
+    ///     slice: &'p PerWorker<[T]>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> ViewPrepared<'p, T> {
     ///     ViewPrepared(slot.handle(cx), slice.handle(cx))
@@ -845,13 +851,13 @@ mod doctests {
     /// to the enum declaration.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// enum Config<T> {
     ///     Off,
-    ///     Values { slots: PerWorkerSlice<T> },
+    ///     Values { slots: PerWorker<[T]> },
     /// }
     ///
     /// fn is_layout<T: ShmLayout>() {}
@@ -992,12 +998,12 @@ mod doctests {
     /// the generic declaration, including through another derived container.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config<T> {
-    ///     slots: PerWorkerSlice<T>,
+    ///     slots: PerWorker<[T]>,
     /// }
     ///
     /// #[derive(ShmLayout)]
@@ -1022,7 +1028,7 @@ mod doctests {
     /// `Copy` when its containing type is used as shared-memory data.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
@@ -1033,7 +1039,7 @@ mod doctests {
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config<T> {
-    ///     slots: PerWorkerSlice<T>,
+    ///     slots: PerWorker<[T]>,
     /// }
     ///
     /// fn is_layout<T: ShmLayout>() {}

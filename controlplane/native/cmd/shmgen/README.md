@@ -117,7 +117,7 @@ with `-binary`. No execution or C++ compiler is needed for generation.
 SDK modules still need their normal C build for bindgen and the C shim.
 
 The SDK's containers carry their element types into Go, so a root's
-`PerWorkerSlice<Bucket>` gives `Bucket` a view even though the field
+`PerWorker<[Bucket]>` gives `Bucket` a view even though the field
 stores only a table of offsets. The roots structure can hold the module
 allocation, the object allocations and any other type a control plane
 writes as fields.
@@ -192,8 +192,10 @@ arguments, would be taken by another type.
   containers become the `shm` package's generic containers of their
   element, each once its words are checked against the container's
   layout: `ShmBox<T>` is `shm.Box[T]`, `ShmSlice<T>` `shm.Slice[T]`,
-  `PerWorker<T>` `shm.PerWorker[T]` and `PerWorkerSlice<T>`
-  `shm.PerWorkerSlice[T]`, the element from the DWARF template argument.
+  `PerWorker<T>` `shm.PerWorker[T]`, `PerWorker<[T]>` `shm.PerWorkerSlice[T]`
+  and `PerWorker<Chunks<T>>` `shm.PerWorkerChunks[T]`. A fixed array is one
+  slot. The generator checks the worker field's single descriptor and uses
+  its DWARF template argument for the element, not the logical shape.
   Other SDK types are ordinary concrete structures from DWARF. Raw Rust
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.

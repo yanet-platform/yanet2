@@ -11,7 +11,7 @@ use yanet_sdk::Open;
 use yanet_sdk_testing::BlockArena;
 use yanet_shm::shm::ShmLayout;
 use yanet_sys::dp::{
-    __private::ClaimOverlap, Batch, ChunksMut, CommitCx, Cx, Module, PerWorkerChunks, Verdict, WorkerChunks,
+    __private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks,
 };
 
 use crate::common::{Ectx, numbered, write};
@@ -25,7 +25,7 @@ const ROW: [usize; 3] = [3, 3, 2];
 /// Configuration of a chunk-counting module: chunks of `u64`s per worker.
 #[repr(C)]
 struct Chunked {
-    values: PerWorkerChunks<u64>,
+    values: PerWorker<Chunks<u64>>,
 }
 
 // SAFETY: a per-worker chunks field, an offset and three counts, which accept
@@ -54,7 +54,7 @@ unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, width: usize,
             lengths
                 .iter()
                 .map(|&len| {
-                    let size = PerWorkerChunks::<u64>::chunk_block(len).expect("chunk size");
+                    let size = PerWorker::<Chunks<u64>>::chunk_block(len).expect("chunk size");
                     arena.alloc(size).as_ptr().addr()
                 })
                 .collect()
@@ -91,7 +91,7 @@ fn values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>], lengths: &[usize]) -
             row.iter()
                 .zip(lengths)
                 .map(|(&block, &len)| {
-                    let first = PerWorkerChunks::<u64>::first_element(block);
+                    let first = PerWorker::<Chunks<u64>>::first_element(block);
                     (0..len)
                         // SAFETY: each value lies in its chunk, aligned, and
                         // was zeroed by the arena or written by a handler that
@@ -170,7 +170,7 @@ fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
         blocks[1]
             .iter()
             .zip(ROW)
-            .map(|(&block, len)| (PerWorkerChunks::<u64>::first_element(block), len * size_of::<u64>()))
+            .map(|(&block, len)| (PerWorker::<Chunks<u64>>::first_element(block), len * size_of::<u64>()))
             .collect::<Vec<_>>(),
         claims
     );
@@ -249,7 +249,7 @@ fn test_per_worker_chunks_only_block_can_be_short() {
 
     let mut claims = Vec::new();
     ectx.prepared().claims(&mut |first, bytes| claims.push((first, bytes)));
-    let first = PerWorkerChunks::<u64>::first_element(blocks[1][0]);
+    let first = PerWorker::<Chunks<u64>>::first_element(blocks[1][0]);
     assert_eq!(vec![(first, 3 * size_of::<u64>())], claims);
 
     // Pairs (0, 1) and (1, 2) succeed. Accepting (2, 3) would increment
