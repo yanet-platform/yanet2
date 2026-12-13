@@ -87,10 +87,10 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 		slots[idx].Store(seed + uint64(idx))
 	}
 	if err := sdk.BuildSlots(context, &body.Workers, workers, seed); err != nil {
-		return workerSlotError(err)
+		return workerFieldError("slots", err)
 	}
-	if err := newRegions(context, &body.Regions, workers, stateRegionLen, seed); err != nil {
-		return fmt.Errorf("worker regions: %w", err)
+	if err := sdk.BuildRegions(context, &body.Regions, workers, stateRegionLen, seed); err != nil {
+		return workerFieldError("regions", err)
 	}
 	id, err := cpconfig.RegisterCounter(&object.Header.CounterRegistry, heldName, heldValues)
 	if err != nil {
@@ -101,49 +101,6 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 	return nil
 }
 
-// regionBlock returns the bytes of a worker's region block of count
-// values: the values in whole lines.
-func regionBlock[T any](count uint64) uintptr {
-	const line = 128
-	values := count * uint64(unsafe.Sizeof(*new(T)))
-	return uintptr((values + line - 1) / line * line)
-}
-
-// newRegions writes a per-worker slice field of count values per worker,
-// each value holding init, as the SDK lays one out: a table of each
-// worker's region, as its offset from the table's entry, and the regions,
-// each a block of its own whose values start on its first line.
-//
-// A field of no values, or of no workers, holds no table. A failure
-// leaves what it allocated in the field for its free.
-func newRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T], workers, count uint64, init T) error {
-	region := regionBlock[T](count)
-	field.Regions.Set(nil)
-	field.Workers, field.Len = workers, 0
-	if region == 0 || workers == 0 {
-		return nil
-	}
-	table, ok := shmalloc.AllocArray[int64](context, workers)
-	if !ok {
-		return shmalloc.ErrNoMemory
-	}
-	clear(table)
-	field.Regions.Set(&table[0])
-	field.Len = count
-	for worker := range table {
-		block := shmalloc.ContextAlloc(context, region)
-		if block == nil {
-			return shmalloc.ErrNoMemory
-		}
-		table[worker] = int64(uintptr(block) - uintptr(unsafe.Pointer(&table[worker])))
-		values := unsafe.Slice((*T)(block), count)
-		for idx := range values {
-			values[idx] = init
-		}
-	}
-	return nil
-}
-
 // destroyState frees what the body holds in the SDK's release order,
 // field by field, then the header and the block.
 func destroyState(object *ObjectConfigStateConfig) {
@@ -151,28 +108,11 @@ func destroyState(object *ObjectConfigStateConfig) {
 	body := &object.Body
 	freeSlice(context, &body.Slots)
 	sdk.FreeSlots(context, &body.Workers)
-	freeRegions(context, &body.Regions)
+	sdk.FreeRegions(context, &body.Regions)
 
 	owner := object.Header.Entity.Agent.Get()
 	cpconfig.FiniObject(&object.Header)
 	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
-}
-
-// freeRegions frees each worker's region of a per-worker slice field, the
-// last region first, then the table.
-func freeRegions[T any](context *layout.MemoryContext, field *shm.PerWorkerSlice[T]) {
-	table := field.Regions.Get()
-	if table == nil {
-		return
-	}
-	region := regionBlock[T](field.Len)
-	entries := unsafe.Slice(table, field.Workers)
-	for worker := len(entries) - 1; worker >= 0; worker-- {
-		if entries[worker] != 0 {
-			shmalloc.ContextFree(context, unsafe.Add(unsafe.Pointer(&entries[worker]), entries[worker]), region)
-		}
-	}
-	shmalloc.FreeArray(context, entries)
 }
 
 // StateShape is the shape of a state object, as one query reads it: its

@@ -61,6 +61,23 @@ place that field at an address aligned for the **Rust payload**, not just the
 Go view. On rollback or after the last reader releases the owner, call
 `sdk.FreeSlots(ctx, &body.Workers)` with the same memory context.
 
+For a Rust `PerWorkerSlice<T>`, use the instance's actual worker count
+and a fresh field in its final location. Each worker gets `count` contiguous
+copies of `seed` in one block. Propagate a build failure before publication:
+
+```go
+if err := sdk.BuildRegions(ctx, &body.Regions, workers, count, seed); err != nil {
+    return err
+}
+```
+
+The same payload rules apply as for slots, but a nonempty slice needs a
+nonzero-sized element. The offset table and each worker's block must fit
+individually. Only the whole block rounds up to 128 bytes. With zero workers
+or zero elements the field holds no storage. Keep the field and table fixed
+until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
+reader releases the owner.
+
 For a Rust `PerWorkerChunks<T>`, choose the exact number of elements per
 worker and the nominal number per block independently. For example, eight
 values at width three use blocks of three, three and two values per worker:

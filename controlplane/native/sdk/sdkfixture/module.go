@@ -86,12 +86,12 @@ func finiModule[B any](config *moduleBlock[B]) {
 	shmalloc.FreeNode(&owner.MemoryContext, config, 0)
 }
 
-// workerSlotError preserves the fixture's error category and the SDK cause.
-func workerSlotError(err error) error {
+// workerFieldError preserves the fixture's error category and the SDK cause.
+func workerFieldError(field string, err error) error {
 	if errors.Is(err, sdk.ErrInvalidArgument) {
-		return fmt.Errorf("worker slots: %w: %w", ErrInvalidArgument, err)
+		return fmt.Errorf("worker %s: %w: %w", field, ErrInvalidArgument, err)
 	}
-	return fmt.Errorf("worker slots: %w", err)
+	return fmt.Errorf("worker %s: %w", field, err)
 }
 
 // newSlice allocates count elements for a slice field, which owns them

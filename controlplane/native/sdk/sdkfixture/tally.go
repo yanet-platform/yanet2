@@ -102,7 +102,7 @@ func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLane
 		return err
 	}
 	if err := sdk.BuildSlots(&module.Entity.MemoryContext, &body.Seen, workers, 0); err != nil {
-		return workerSlotError(err)
+		return workerFieldError("slots", err)
 	}
 	return nil
 }
