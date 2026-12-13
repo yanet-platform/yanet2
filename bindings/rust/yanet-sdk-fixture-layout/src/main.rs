@@ -9,15 +9,15 @@
 
 use core::{hint::black_box, ptr};
 
-use yanet_sdk::{Module, Object, ObjectConfig, ShmLayout};
+use yanet_sdk::{
+    Module, ModuleConfig, Object, ObjectConfig, ShmLayout,
+    layout::{ModuleBinding, module},
+};
 use yanet_sdk_fixture::{
-    Config, FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET,
-    FIXTURE_MODE_FORWARD, FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER,
-    FIXTURE_MODE_RESOLVE, FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture,
-    RouteFib, Stash, StashConfig, State, StateConfig, Tally, TallyConfig,
-    assign::{Assign, AssignConfig},
-    hosts::{Hosts, HostsConfig},
-    sweep::{Sweep, SweepConfig},
+    FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET, FIXTURE_MODE_FORWARD,
+    FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER, FIXTURE_MODE_RESOLVE,
+    FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture, Stash, State, StateConfig,
+    Tally, assign::Assign, hosts::Hosts, sweep::Sweep,
 };
 use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 
@@ -28,13 +28,13 @@ use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 #[derive(ShmLayout)]
 #[repr(C)]
 struct ShmRoots {
-    config: Config,
-    tally: TallyConfig,
-    route_fib: RouteFib,
-    assign: AssignConfig,
-    hosts: HostsConfig,
-    stash: StashConfig,
-    sweep: SweepConfig,
+    config: ModuleConfig<<Fixture as Module>::Config>,
+    tally: ModuleConfig<<Tally as Module>::Config>,
+    route_fib: ModuleConfig<<Fib as Module>::Config>,
+    assign: ModuleConfig<<Assign as Module>::Config>,
+    hosts: ModuleConfig<<Hosts as Module>::Config>,
+    stash: ModuleConfig<<Stash as Module>::Config>,
+    sweep: ModuleConfig<<Sweep as Module>::Config>,
     state: ObjectConfig<StateConfig>,
 }
 
@@ -44,13 +44,14 @@ pub struct Constants {
     plugin_dir: &'static str,
     plugin_hashes: &'static str,
     prepend_room: u64,
-    fixture_type: &'static str,
-    tally_type: &'static str,
-    fib_type: &'static str,
-    assign_type: &'static str,
-    hosts_type: &'static str,
-    stash_type: &'static str,
-    sweep_type: &'static str,
+    fixture_type: ModuleBinding<Fixture>,
+    tally_type: ModuleBinding<Tally>,
+    fib_type: ModuleBinding<Fib>,
+    assign_type: ModuleBinding<Assign>,
+    hosts_type: ModuleBinding<Hosts>,
+    stash_type: ModuleBinding<Stash>,
+    sweep_type: ModuleBinding<Sweep>,
+    tally_body_offset: usize,
     state_type: &'static str,
     fixture_mode_pass: u64,
     fixture_mode_forget: u64,
@@ -78,13 +79,14 @@ pub static CONSTANTS: Constants = Constants {
         None => "",
     },
     prepend_room: RTE_PKTMBUF_HEADROOM as u64 - size_of::<packet>() as u64,
-    fixture_type: Fixture::NAME,
-    tally_type: Tally::NAME,
-    fib_type: Fib::NAME,
-    assign_type: Assign::NAME,
-    hosts_type: Hosts::NAME,
-    stash_type: Stash::NAME,
-    sweep_type: Sweep::NAME,
+    fixture_type: module::<Fixture>(),
+    tally_type: module::<Tally>(),
+    fib_type: module::<Fib>(),
+    assign_type: module::<Assign>(),
+    hosts_type: module::<Hosts>(),
+    stash_type: module::<Stash>(),
+    sweep_type: module::<Sweep>(),
+    tally_body_offset: ModuleConfig::<<Tally as Module>::Config>::BODY_OFFSET,
     state_type: State::TYPE,
     fixture_mode_pass: FIXTURE_MODE_PASS,
     fixture_mode_forget: FIXTURE_MODE_FORGET,

@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -29,9 +30,8 @@ func withRing(config *nativetest.Config) {
 
 // buildStash builds a stash configuration named name linking the state object
 // named state over the agent, without registering it for cleanup.
-func buildStash(owner *agent.Agent, name, state string) (*moduleConfig, error) {
-	module, err := sdkfixture.NewStashConfig(owner, name, state)
-	return moduleHandle(module, err, sdkfixture.FreeStashConfig)
+func buildStash(owner *agent.Agent, name, state string) (*sdk.Module, error) {
+	return sdkfixture.NewStashConfig(owner, name, state)
 }
 
 // stashInstance builds a stash configuration named name linking the state

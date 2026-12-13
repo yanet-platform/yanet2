@@ -356,6 +356,17 @@ func integerLiteral(value, size int64, signed bool) (string, error) {
 // would place elsewhere is kept as raw bytes, and a flexible array, which
 // has no bytes of its own, gets an accessor sized by the caller.
 func (m *goEmitter) emitRecord(name string, typ *recordType) error {
+	if typ.ModuleType != "" {
+		header, err := m.expression(typ.Fields[0].Type)
+		if err != nil {
+			return err
+		}
+		m.methods = append(m.methods, fmt.Sprintf(
+			"// ModuleHeader returns the native header and the registered module type.\n"+
+				"func (m *%s) ModuleHeader() (*%s, string) { return &m.Header, %s }\n",
+			name, header, typ.ModuleType,
+		))
+	}
 	var body strings.Builder
 	fmt.Fprintf(&body, "// %s is the %s, %d bytes.\ntype %s struct {\n", name, typ.Description, typ.Size, name)
 	if typ.Alignment > 0 && goAlignment(typ) > 1 {

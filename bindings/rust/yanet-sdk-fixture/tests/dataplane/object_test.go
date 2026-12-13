@@ -26,7 +26,21 @@ func withoutObjects(config *nativetest.Config) {
 }
 
 // stateObject is a state object a native builder made.
-type stateObject = handle[layout.CpObject]
+type stateObject struct {
+	entity *layout.CpObject
+}
+
+// Free lets both the test and its cleanup release the object.
+func (m *stateObject) Free() error {
+	if m.entity == nil {
+		return nil
+	}
+	if err := sdkfixture.FreeStateObject(m.entity); err != nil {
+		return err
+	}
+	m.entity = nil
+	return nil
+}
 
 // buildState builds a state object named name of count slots from seed over
 // the agent, without registering it for cleanup.
@@ -35,7 +49,7 @@ func buildState(owner *agent.Agent, name string, seed, count uint64) (*stateObje
 	if err != nil {
 		return nil, err
 	}
-	return &stateObject{entity: object, free: sdkfixture.FreeStateObject}, nil
+	return &stateObject{entity: object}, nil
 }
 
 // stateOf builds a state object named name of count slots from seed over the

@@ -11,6 +11,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -133,24 +134,15 @@ func transportJoint(node *transport) joint[layout.ClassifyAttrLine, layout.Class
 // Nodes are allocated parent first, so a failure frees what the build
 // took through the configuration's own free; an exhausted agent fails
 // with the allocator's out-of-memory error.
-func NewAssignConfig(owner *agent.Agent, name string, rules []AssignRule) (*layout.CpModule, error) {
+func NewAssignConfig(owner *agent.Agent, name string, rules []AssignRule) (*sdk.Module, error) {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
 			return nil, fmt.Errorf("rule %d of assign module %q: %w", idx, name, err)
 		}
 	}
-	build := func(config *moduleBlock[AssignConfig]) error {
+	return sdk.BuildModule(owner, name, func(config *AssignModule) error {
 		return buildAssign(config, rules)
-	}
-	return newModule(owner, AssignType, name, build, destroyAssign)
-}
-
-// FreeAssignConfig frees an assign configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeAssignConfig(module *layout.CpModule) error {
-	return freeModule(module, destroyAssign)
+	})
 }
 
 // checkAssignRule refuses a rule of an unknown family, and a range that
@@ -174,7 +166,7 @@ func checkAssignRule(rule AssignRule) error {
 }
 
 // buildAssign builds the body: the classifiers, then the actions.
-func buildAssign(config *moduleBlock[AssignConfig], rules []AssignRule) error {
+func buildAssign(config *AssignModule, rules []AssignRule) error {
 	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
 	if err := buildClassifiers(context, body, rules); err != nil {
@@ -413,11 +405,10 @@ func newNode[T any](context *layout.MemoryContext, box *shm.Box[T]) (*T, error) 
 	return node, nil
 }
 
-// destroyAssign frees what the body holds in the SDK's release order,
-// field by field, then the header and the block.
-func destroyAssign(config *moduleBlock[AssignConfig]) {
-	context := &config.Header.Entity.MemoryContext
-	body := &config.Body
+// ReleaseBody frees the classifiers and their actions.
+func (m *AssignModule) ReleaseBody() {
+	context := &m.Header.Entity.MemoryContext
+	body := &m.Body
 	freeFamily(context, &body.V4, assignV4)
 	freeFamily(context, &body.V6, assignV6)
 	freeBox(context, &body.Any, func(node *DecodeJoinLineAttrPortAttr) {
@@ -425,7 +416,6 @@ func destroyAssign(config *moduleBlock[AssignConfig]) {
 		freeTransport(context, &node.Input)
 	})
 	freeSlice(context, &body.Actions)
-	finiModule(config)
 }
 
 // freeFamily frees a family's classifier the box holds.

@@ -64,6 +64,17 @@ func main() {
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
 		"comma-separated enums whose enumerators become typed constants, or Rust statics whose fields do")
+	modules := map[string]string{}
+	flag.Func("module", "FIELD=NAME Rust module binding in the constants static and its Go root name; repeatable",
+		func(value string) error {
+			field, name, ok := strings.Cut(value, "=")
+			if !ok || field == "" || modules[field] != "" || !token.IsIdentifier(name) || !token.IsExported(name) {
+				return fmt.Errorf("%w: expected a unique FIELD=GoName, got %q", errInvalidRootName, value)
+			}
+			modules[field] = name
+			return nil
+		},
+	)
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
@@ -75,7 +86,7 @@ func main() {
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
 			"[-language c|rust] [-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
-			"[-constants ENUM,...] [STRUCT...]",
+			"[-constants ENUM,...] [-module FIELD=NAME] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -89,6 +100,7 @@ func main() {
 		Locals:      map[string]bool{},
 		Relatives:   map[string]bool{},
 		Externs:     externs,
+		Modules:     modules,
 	}
 	for local := range strings.SplitSeq(*locals, ",") {
 		if local != "" {
@@ -128,6 +140,8 @@ type options struct {
 	// Constants holds the enumerations whose enumerators become typed
 	// constants, and the Rust statics whose fields do.
 	Constants []string
+	// Modules maps fields of Rust constants statics to nominal Go roots.
+	Modules map[string]string
 	// Externs maps each type another package has a view of to that view.
 	Externs map[string]externView
 }
@@ -281,6 +295,9 @@ func run(options options, roots []string) error {
 	var input frontend
 	switch options.Language {
 	case "", "c":
+		if len(options.Modules) != 0 {
+			return fmt.Errorf("-module requires -language rust")
+		}
 		input, err = newCFrontend(data, file.ByteOrder, options)
 	case "rust":
 		input, err = newRustFrontend(file, data, options)

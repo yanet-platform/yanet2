@@ -33,24 +33,15 @@ const parityValues = 2 * trafficValues
 // A name its field cannot hold is refused before anything is allocated.
 // A failure frees what the build took; an exhausted agent fails with the
 // allocator's out-of-memory error.
-func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool) (*layout.CpModule, error) {
-	build := func(config *moduleBlock[TallyConfig]) error {
+func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool) (*sdk.Module, error) {
+	return sdk.BuildModule(owner, name, func(config *TallyModule) error {
 		return buildTally(config, owner.Instance.Dp.WorkerCount, word, withLanes)
-	}
-	return newModule(owner, TallyType, name, build, destroyTally)
+	})
 }
 
 // TallyBody returns the body of a tally configuration.
 func TallyBody(module *layout.CpModule) *TallyConfig {
-	return &(*moduleBlock[TallyConfig])(unsafe.Pointer(module)).Body
-}
-
-// FreeTallyConfig frees a tally configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeTallyConfig(module *layout.CpModule) error {
-	return freeModule(module, destroyTally)
+	return &(*TallyModule)(unsafe.Pointer(module)).Body
 }
 
 // tallyCounter is a counter a tally build registers: in the registry of
@@ -67,7 +58,7 @@ type tallyCounter struct {
 
 // buildTally builds the body in its order: the counters, the registry of
 // lanes and its counters, then the slot per worker.
-func buildTally(config *moduleBlock[TallyConfig], workers, word uint64, withLanes bool) error {
+func buildTally(config *TallyModule, workers, word uint64, withLanes bool) error {
 	module := &config.Header
 	body := &config.Body
 	body.Word = word
@@ -128,8 +119,7 @@ func buildLanes(module *layout.CpModule, field *TaggedCountersTraffic, withLanes
 	return nil
 }
 
-// destroyTally frees the slot per worker, then the header and the block.
-func destroyTally(config *moduleBlock[TallyConfig]) {
-	sdk.FreeSlots(&config.Header.Entity.MemoryContext, &config.Body.Seen)
-	finiModule(config)
+// ReleaseBody frees the per-worker slots.
+func (m *TallyModule) ReleaseBody() {
+	sdk.FreeSlots(&m.Header.Entity.MemoryContext, &m.Body.Seen)
 }

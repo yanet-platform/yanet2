@@ -186,6 +186,7 @@ type rustFrontend struct {
 	// first is named.
 	image   *elfImage
 	externs map[string]externView
+	modules map[string]string
 	lowered map[dwarf.Type]storageType
 	reached map[string]storageType
 	// symbols holds every named declaration of each Rust type, one per
@@ -216,7 +217,8 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 	}
 	types.Prepare()
 	return &rustFrontend{
-		types: types, file: file, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
+		types: types, file: file, externs: options.Externs, modules: options.Modules,
+		lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
 		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
 	}, nil
 }
@@ -229,6 +231,9 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 // constants of their own names.
 func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
+	aliases := map[string]string{}
+	bindings := map[string]bool{}
+	registered := map[string]bool{}
 	var enums []string
 	for _, name := range constants {
 		path, _, renamed := strings.Cut(name, "=")
@@ -260,9 +265,32 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 				return nil, fmt.Errorf("%w: static %s", errDefinitionsDisagree, path)
 			}
 		}
-		graph.Constants = append(graph.Constants, values...)
+		for _, value := range values {
+			graph.Constants = append(graph.Constants, value.Constant)
+			if value.Root == nil {
+				continue
+			}
+			moduleType := value.Constant.Text
+			if bindings[value.Field] || registered[moduleType] || aliases[value.Identity] != "" {
+				return nil, fmt.Errorf("%w: duplicate module binding %s.%s (%q)", errDefinitionsDisagree, path, value.Field, moduleType)
+			}
+			bindings[value.Field] = true
+			registered[moduleType] = true
+			// A registration is nominal even when another module uses the
+			// same body. Share the storage graph, not the declaration.
+			root := *value.Root
+			root.Identity = value.Identity
+			root.ModuleType = value.Constant.Name
+			aliases[root.Identity] = m.modules[value.Field]
+			m.track(root.Symbol())
+			graph.Roots = append(graph.Roots, &root)
+		}
 	}
-	aliases := map[string]string{}
+	for _, field := range sortedKeys(m.modules) {
+		if !bindings[field] {
+			return nil, fmt.Errorf("%w: expected a module binding for %s", errNoDefinition, field)
+		}
+	}
 	for _, root := range append(slices.Clone(roots), enums...) {
 		name, alias, renamed := strings.Cut(root, "=")
 		if renamed && (!token.IsIdentifier(alias) || !token.IsExported(alias)) {

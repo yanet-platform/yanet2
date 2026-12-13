@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
-// Package sdk builds shared-memory fields for the Rust module SDK.
+// Package sdk builds shared-memory configurations and fields for Rust modules.
 package sdk
 
 import (

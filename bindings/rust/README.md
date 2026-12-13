@@ -20,6 +20,28 @@ builds, publishes and reads the configurations is the native Go one
 | `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`) and `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), and the object type `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
 | `yanet-packet` | `no_std` | packet header views, extractable to its own repository |
 
+## Module configurations
+
+In the [layout target](../../controlplane/native/cmd/shmgen/README.md#rust-layout-target),
+retain `ModuleConfig<<MyModule as Module>::Config>` and declare a
+`yanet_sdk::layout::ModuleBinding<MyModule>` constant field initialized
+by `yanet_sdk::layout::module::<MyModule>()`. The module impl supplies
+both the registered name and the configuration. The binding lives only
+in the layout ELF. Generate the complete allocation, including any gap
+between header and body, with `-module module_type=MyModuleRoot`.
+
+In the package containing the generated Go root, implement
+`func (m *MyModuleRoot) ReleaseBody()` for the resources its body owns.
+Build in place with `sdk.BuildModule(owner, name, func(m *MyModuleRoot) error { ... })`.
+The header is initialized and the body starts empty. Attach each resource
+as soon as acquired: a failed fill calls the same `ReleaseBody` as normal
+retirement. Do not copy relative pointers or free the header or root.
+
+Publish the returned owner's `Header()` through `cpconfig.UpdateModules`.
+Keep the owner until `Free()` succeeds, including when publication fails.
+A live generation prevents release; retry after it drains. A successful
+free invalidates the borrowed header and makes further frees harmless.
+
 ## Objects
 
 An object type (`Object`, `export_object!`) is state the control plane builds,
