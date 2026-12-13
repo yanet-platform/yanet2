@@ -11,11 +11,11 @@
  * already pins that a refused record writes nothing and takes no seqno.
  * Pins too the native code of the filter: its verdicts are libpcap's, whole
  * frames and segmented alike, and its call of the packet read helper finds
- * the stack aligned; a program the code generator misencodes, and one the
- * verifier refuses, stays interpreted; the code follows the generations
- * carrying its config, belongs to that filter alone, is bounded per
- * dataplane, and never makes a commit read the instance of a harness
- * already freed.
+ * the stack aligned, for programs no classic filter compiles to as well; a
+ * program the verifier refuses stays interpreted; the code follows the
+ * generations carrying its config, belongs to that filter alone, is
+ * bounded per dataplane, and never makes a commit read the instance of a
+ * harness already freed.
  */
 
 #include <stdatomic.h>
@@ -1254,6 +1254,63 @@ check_frame_verdicts(
 	return TEST_SUCCESS;
 }
 
+// Run the frames through a context of the fixture and check its capture
+// verdicts against libpcap's for the filter.
+//
+// The interpreter must run exactly where the context carries no native code.
+// Where it does, the frames cut short make the native code call the packet
+// read helper, and it must be called with the stack the ABI requires.
+static int
+check_native_run(
+	struct dataplane_ut *ut,
+	struct pdump_test_built *built,
+	const char *filter,
+	bool native,
+	const struct pdump_test_frame *frames,
+	size_t frame_count
+) {
+	int rc = TEST_SUCCESS;
+	unsigned long interpreted_before = interpreter_calls;
+#if defined(__x86_64__)
+	unsigned long helper_before = pdump_test_helper_calls;
+	unsigned long misaligned_before = pdump_test_helper_misaligned_calls;
+#endif
+	for (size_t fidx = 0; rc == TEST_SUCCESS && fidx < frame_count;
+	     ++fidx) {
+		rc = check_frame_verdicts(
+			ut, built, filter, native, &frames[fidx]
+		);
+	}
+	if (rc == TEST_SUCCESS &&
+	    (interpreter_calls != interpreted_before) != !native) {
+		LOG(ERROR,
+		    "'%s': the packet path must run a context's packets "
+		    "through the interpreter exactly when it carries no "
+		    "native code",
+		    filter);
+		rc = TEST_FAILED;
+	}
+#if defined(__x86_64__)
+	if (rc == TEST_SUCCESS && native &&
+	    pdump_test_helper_calls == helper_before) {
+		LOG(ERROR,
+		    "'%s': the frames cut short must make the native code "
+		    "of a filter call the packet read helper",
+		    filter);
+		rc = TEST_FAILED;
+	}
+	if (rc == TEST_SUCCESS && native &&
+	    pdump_test_helper_misaligned_calls != misaligned_before) {
+		LOG(ERROR,
+		    "'%s': the native code of a filter must call the packet "
+		    "read helper with the stack the ABI requires",
+		    filter);
+		rc = TEST_FAILED;
+	}
+#endif
+	return rc;
+}
+
 // The frames are split across two mbuf segments, which takes the slow path
 // of packet access, and cut short of what a filter reads. A filter runs as
 // native code exactly where the dataplane compiles it, and its native code
@@ -1264,33 +1321,28 @@ run_filter_verdict_matches_libpcap_test(
 	struct module *module,
 	struct pdump_test_gen *gen
 ) {
-	static const struct {
-		const char *filter;
-		// Whether the dataplane compiles the filter to native code.
-		bool native;
-	} filters[] = {
+	static const char *const filters[] = {
 		// One compare of the ethertype.
-		{"ip", true},
-		{"ip6", true},
+		"ip",
+		"ip6",
 		// A load at an index the filter reads out of the frame, and
 		// compares of both ports.
-		{"tcp port 443", true},
+		"tcp port 443",
 		// A range of both ports, over IPv4 and over IPv6.
-		{"portrange 8000-9000", true},
+		"portrange 8000-9000",
 		// The packet length, then the ethertype and the protocol.
-		{"len < 100 and tcp", true},
+		"len < 100 and tcp",
 		// A two-byte load.
-		{"ip[2:2] < 56", true},
+		"ip[2:2] < 56",
 		// Arithmetic on a loaded byte: a mask with a product, then a
 		// quotient and a remainder.
-		{"(ip[0] & 0xf) * 4 = 20", true},
-		{"ip[0] / 5 = 13", true},
-		{"ip[0] % 7 = 6", true},
-		// A bit test by a mask past a byte: the generator encodes it.
-		{"tcp[13] & 0x80 != 0", true},
-		// A bit test by a mask that fits in a byte: the generator
-		// misencodes it, so the filter stays interpreted.
-		{"tcp[13] & 0x7f != 0", false},
+		"(ip[0] & 0xf) * 4 = 20",
+		"ip[0] / 5 = 13",
+		"ip[0] % 7 = 6",
+		// A bit test by a mask past a byte, then by one that fits in
+		// a byte: the instruction takes the latter in a single byte.
+		"tcp[13] & 0x80 != 0",
+		"tcp[13] & 0x7f != 0",
 	};
 
 	struct pdump_test_frame frames[PDUMP_TEST_FRAME_COUNT];
@@ -1303,8 +1355,7 @@ run_filter_verdict_matches_libpcap_test(
 
 	for (size_t idx = 0; idx < sizeof(filters) / sizeof(filters[0]);
 	     ++idx) {
-		const char *filter = filters[idx].filter;
-		bool native = native_expected() && filters[idx].native;
+		const char *filter = filters[idx];
 		struct pdump_test_built built;
 		TEST_ASSERT_SUCCESS(
 			build_fixture(
@@ -1314,50 +1365,14 @@ run_filter_verdict_matches_libpcap_test(
 			filter
 		);
 
-		int rc = TEST_SUCCESS;
-		unsigned long interpreted_before = interpreter_calls;
-#if defined(__x86_64__)
-		unsigned long helper_before = pdump_test_helper_calls;
-		unsigned long misaligned_before =
-			pdump_test_helper_misaligned_calls;
-#endif
-		for (size_t fidx = 0; rc == TEST_SUCCESS && fidx < frame_count;
-		     ++fidx) {
-			rc = check_frame_verdicts(
-				ut, &built, filter, native, &frames[fidx]
-			);
-		}
-		if (rc == TEST_SUCCESS &&
-		    (interpreter_calls != interpreted_before) != !native) {
-			LOG(ERROR,
-			    "'%s': the packet path must run a context's "
-			    "packets through the interpreter exactly when it "
-			    "carries no native code",
-			    filter);
-			rc = TEST_FAILED;
-		}
-#if defined(__x86_64__)
-		// The frames cut short and the split ones make a load leave
-		// the first segment, which is what calls the helper.
-		if (rc == TEST_SUCCESS && native &&
-		    pdump_test_helper_calls == helper_before) {
-			LOG(ERROR,
-			    "'%s': the frames cut short must make the native "
-			    "code of a filter call the packet read helper",
-			    filter);
-			rc = TEST_FAILED;
-		}
-		if (rc == TEST_SUCCESS && native &&
-		    pdump_test_helper_misaligned_calls != misaligned_before) {
-			LOG(ERROR,
-			    "'%s': the native code of a filter must call the "
-			    "packet read helper with the stack the ABI "
-			    "requires",
-			    filter);
-			rc = TEST_FAILED;
-		}
-#endif
-
+		int rc = check_native_run(
+			ut,
+			&built,
+			filter,
+			native_expected(),
+			frames,
+			frame_count
+		);
 		destroy_fixture(&built);
 		if (rc != TEST_SUCCESS) {
 			return rc;
@@ -1366,9 +1381,11 @@ run_filter_verdict_matches_libpcap_test(
 	return TEST_SUCCESS;
 }
 
+#define PDUMP_TEST_INSN_COUNT(program) (sizeof(program) / sizeof((program)[0]))
+
 // Accepts the frames libpcap's "ip" accepts, after a left shift by a count
-// no classic filter compiles to: the x86-64 generator writes the count in
-// four bytes where the instruction takes one.
+// no classic filter compiles to: the instruction takes the count in a
+// single byte.
 static const struct ebpf_insn shift_by_wide_count[] = {
 	{.code = EBPF_ALU64 | EBPF_MOV | BPF_K, .dst_reg = 2, .imm = 1},
 	{.code = EBPF_ALU64 | BPF_LSH | BPF_K, .dst_reg = 2, .imm = 300},
@@ -1401,20 +1418,49 @@ static const struct ebpf_insn shift_by_negative_count[] = {
 	{.code = BPF_JMP | EBPF_EXIT},
 };
 
-#define PDUMP_TEST_INSN_COUNT(program) (sizeof(program) / sizeof((program)[0]))
+// Accepts the frames libpcap's "ip" accepts, with the mbuf parked on the
+// program stack on the way: the generated code takes program stack of its
+// own.
+static const struct ebpf_insn parks_mbuf_on_stack[] = {
+	{.code = EBPF_ALU64 | EBPF_MOV | BPF_X, .dst_reg = 6, .src_reg = 1},
+	{.code = BPF_STX | BPF_MEM | EBPF_DW,
+	 .dst_reg = 10,
+	 .src_reg = 6,
+	 .off = -16},
+	{.code = BPF_LDX | BPF_MEM | EBPF_DW,
+	 .dst_reg = 2,
+	 .src_reg = 10,
+	 .off = -16},
+	{.code = BPF_LD | BPF_ABS | BPF_H, .imm = 12},
+	{.code = BPF_JMP | BPF_JEQ | BPF_K,
+	 .dst_reg = 0,
+	 .imm = 0x0800,
+	 .off = 2},
+	{.code = EBPF_ALU64 | EBPF_MOV | BPF_K, .dst_reg = 0, .imm = 0},
+	{.code = BPF_JMP | EBPF_EXIT},
+	{.code = EBPF_ALU64 | EBPF_MOV | BPF_K, .dst_reg = 0, .imm = 1},
+	{.code = BPF_JMP | EBPF_EXIT},
+};
 
-// A program with a shift the generator misencodes never runs as native
-// code.
+// A program no classic filter compiles to runs as native code that gives
+// libpcap's verdicts and calls the packet read helper with the stack the
+// ABI requires.
 //
-// The verifier takes the program, so the commit alone stands between it and
-// the generator. The program is not run: the interpreter's verdict for such
-// a shift is undefined.
+// The verifier takes each program, so the commit alone stands between it and
+// the code generator. The shifts leave nothing in the verdict: the load
+// after them overwrites the register. Nothing is compiled where every
+// filter stays interpreted, and the interpreter's verdict for such a shift
+// is undefined.
 static int
-run_misencoded_shift_stays_interpreted_test(
+run_raw_program_matches_libpcap_test(
 	struct dataplane_ut *ut,
 	struct module *module,
 	struct pdump_test_gen *gen
 ) {
+	if (!native_expected()) {
+		return TEST_SUCCESS;
+	}
+
 	static const struct {
 		const char *name;
 		const struct ebpf_insn *ins;
@@ -1426,27 +1472,20 @@ run_misencoded_shift_stays_interpreted_test(
 		{"shift-by-negative",
 		 shift_by_negative_count,
 		 PDUMP_TEST_INSN_COUNT(shift_by_negative_count)},
+		{"own-stack",
+		 parks_mbuf_on_stack,
+		 PDUMP_TEST_INSN_COUNT(parks_mbuf_on_stack)},
 	};
+	struct pdump_test_frame frames[PDUMP_TEST_FRAME_COUNT];
+	size_t frame_count = build_frames(frames, PDUMP_TEST_FRAME_COUNT);
+	TEST_ASSERT_EQUAL(
+		(long)frame_count,
+		(long)PDUMP_TEST_FRAME_COUNT,
+		"every frame of the matrix must be built"
+	);
 
 	for (size_t idx = 0; idx < sizeof(programs) / sizeof(programs[0]);
 	     ++idx) {
-		struct rte_bpf_prm prm = {
-			.ins = programs[idx].ins,
-			.nb_ins = programs[idx].count,
-			.prog_arg =
-				{
-					.type = RTE_BPF_ARG_PTR_MBUF,
-					.size = sizeof(struct rte_mbuf),
-				},
-		};
-		struct rte_bpf *loaded = rte_bpf_load(&prm);
-		TEST_ASSERT_NOT_NULL(
-			loaded,
-			"%s: the verifier must take the program",
-			programs[idx].name
-		);
-		rte_bpf_destroy(loaded);
-
 		struct pdump_test_built built;
 		TEST_ASSERT_SUCCESS(
 			build_fixture_with_filter(
@@ -1463,12 +1502,16 @@ run_misencoded_shift_stays_interpreted_test(
 		);
 
 		int rc = TEST_SUCCESS;
-		if (pdump_filter_code_find(built.fx.config) != NULL) {
+		if (pdump_filter_code_find(built.fx.config) == NULL) {
 			LOG(ERROR,
-			    "%s: a shift the generator misencodes must stay "
-			    "interpreted",
+			    "%s: the code generator must compile the program",
 			    programs[idx].name);
 			rc = TEST_FAILED;
+		}
+		if (rc == TEST_SUCCESS) {
+			rc = check_native_run(
+				ut, &built, "ip", true, frames, frame_count
+			);
 		}
 
 		destroy_fixture(&built);
@@ -1511,84 +1554,6 @@ run_rejected_program_stays_interpreted_test(
 	if (pdump_filter_code_find(built.fx.config) != NULL) {
 		LOG(ERROR,
 		    "a program the verifier refuses must stay interpreted");
-		rc = TEST_FAILED;
-	}
-
-	destroy_fixture(&built);
-	return rc;
-}
-
-// Accepts the frames libpcap's "ip" accepts, with the mbuf parked on the
-// program stack on the way: the generated code takes program stack of its
-// own, and where it calls the packet read helper is not known.
-static const struct ebpf_insn parks_mbuf_on_stack[] = {
-	{.code = EBPF_ALU64 | EBPF_MOV | BPF_X, .dst_reg = 6, .src_reg = 1},
-	{.code = BPF_STX | BPF_MEM | EBPF_DW,
-	 .dst_reg = 10,
-	 .src_reg = 6,
-	 .off = -16},
-	{.code = BPF_LDX | BPF_MEM | EBPF_DW,
-	 .dst_reg = 2,
-	 .src_reg = 10,
-	 .off = -16},
-	{.code = BPF_LD | BPF_ABS | BPF_H, .imm = 12},
-	{.code = BPF_JMP | BPF_JEQ | BPF_K,
-	 .dst_reg = 0,
-	 .imm = 0x0800,
-	 .off = 2},
-	{.code = EBPF_ALU64 | EBPF_MOV | BPF_K, .dst_reg = 0, .imm = 0},
-	{.code = BPF_JMP | EBPF_EXIT},
-	{.code = EBPF_ALU64 | EBPF_MOV | BPF_K, .dst_reg = 0, .imm = 1},
-	{.code = BPF_JMP | EBPF_EXIT},
-};
-
-// A program with program stack of its own never runs as native code.
-//
-// The verifier takes the program, so the commit alone keeps it from the
-// generator. The program is not run: nothing in its verdicts is at stake.
-static int
-run_program_with_stack_stays_interpreted_test(
-	struct dataplane_ut *ut,
-	struct module *module,
-	struct pdump_test_gen *gen
-) {
-	struct rte_bpf_prm prm = {
-		.ins = parks_mbuf_on_stack,
-		.nb_ins = PDUMP_TEST_INSN_COUNT(parks_mbuf_on_stack),
-		.prog_arg =
-			{
-				.type = RTE_BPF_ARG_PTR_MBUF,
-				.size = sizeof(struct rte_mbuf),
-			},
-	};
-	struct rte_bpf *loaded = rte_bpf_load(&prm);
-	TEST_ASSERT_NOT_NULL(loaded, "the verifier must take the program");
-	rte_bpf_destroy(loaded);
-
-	// Nothing is compiled where every filter stays interpreted.
-	if (!native_expected()) {
-		return TEST_SUCCESS;
-	}
-
-	struct pdump_test_built built;
-	TEST_ASSERT_SUCCESS(
-		build_fixture_with_filter(
-			ut,
-			module,
-			gen,
-			"own-stack",
-			(struct ebpf_insn *)parks_mbuf_on_stack,
-			PDUMP_TEST_INSN_COUNT(parks_mbuf_on_stack),
-			&built
-		),
-		"failed to build the fixture of the program with stack"
-	);
-
-	int rc = TEST_SUCCESS;
-	if (pdump_filter_code_find(built.fx.config) != NULL) {
-		LOG(ERROR,
-		    "a program with program stack of its own must stay "
-		    "interpreted");
 		rc = TEST_FAILED;
 	}
 
@@ -2369,12 +2334,10 @@ main(void) {
 	} tests[] = {
 		{"filter_verdict_matches_libpcap",
 		 run_filter_verdict_matches_libpcap_test},
-		{"misencoded_shift_stays_interpreted",
-		 run_misencoded_shift_stays_interpreted_test},
 		{"rejected_program_stays_interpreted",
 		 run_rejected_program_stays_interpreted_test},
-		{"program_with_stack_stays_interpreted",
-		 run_program_with_stack_stays_interpreted_test},
+		{"raw_program_matches_libpcap",
+		 run_raw_program_matches_libpcap_test},
 		{"native_code_follows_generations",
 		 run_native_code_follows_generations_test},
 		{"filter_code_is_the_configs_own",
