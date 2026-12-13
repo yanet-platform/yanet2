@@ -345,7 +345,10 @@ reserve_benchmark(const struct dataplane_helper_request *req) {
 }
 
 static int
-prepare_benchmark(int reset, struct dataplane_helper_report *report) {
+prepare_benchmark(
+	const struct dataplane_helper_request *req,
+	struct dataplane_helper_report *report
+) {
 	if (benchmark.pool == NULL || benchmark.batch != NULL) {
 		return -EINVAL;
 	}
@@ -356,11 +359,13 @@ prepare_benchmark(int reset, struct dataplane_helper_report *report) {
 		report->value = bad - scratch + 1;
 		return -EINVAL;
 	}
-	benchmark.batch = dataplane_ut_batch_new(count, reset);
+	benchmark.batch = dataplane_ut_batch_new(count, (int)req->flags);
 	if (benchmark.batch == NULL) {
 		return -ENOMEM;
 	}
-	return dataplane_ut_batch_add_list(benchmark.batch, &benchmark.input);
+	return dataplane_ut_batch_take_bursts(
+		benchmark.batch, &benchmark.input, req->count
+	);
 }
 
 // Runs the request on the harness and returns its status.
@@ -452,7 +457,7 @@ run(const struct dataplane_helper_request *req,
 		}
 		return status;
 	case dataplane_helper_op_bench_prepare:
-		return prepare_benchmark((int)req->flags, report);
+		return prepare_benchmark(req, report);
 	case dataplane_helper_op_bench_run: {
 		if (benchmark.batch == NULL) {
 			return -EINVAL;
