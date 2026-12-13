@@ -8,10 +8,20 @@ pdump_capture_test_sources = pdump_test_fixture_sources + files(
   'capture_test.c',
 )
 
+# The capture test counts the packet path's calls of the interpreter, which
+# tells the native code of a filter from it. Where the dataplane compiles a
+# filter, the test also takes the stack pointer at the entry of the packet
+# read helper the native code calls.
+pdump_capture_test_link_args = ['-Wl,--wrap=rte_bpf_exec']
+if host_machine.cpu_family() == 'x86_64'
+  pdump_capture_test_link_args += ['-Wl,--wrap=__rte_pktmbuf_read']
+endif
+
 pdump_capture_test_exe = executable(
   'pdump_capture_test',
   pdump_capture_test_sources,
   c_args: ['-UNDEBUG'],
+  link_args: pdump_capture_test_link_args,
   dependencies: [
     lib_dataplane_ut_dep,
     lib_logging_dep,

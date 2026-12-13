@@ -19,6 +19,7 @@
 
 #include "objects/ring/api/ring_object.h"
 
+#include "filter_code.h"
 #include "limit.h"
 #include "record.h"
 
@@ -26,9 +27,10 @@
 // handler for the worker that runs the context.
 //
 // The ring and its data area are the linked ring object's entry for that
-// worker; the filter is an interpreter descriptor around the config's
-// instructions, at their absolute address. A NULL ring leaves capture
-// disabled.
+// worker. The filter is a descriptor around the config's instructions, at
+// their absolute address, carrying the native code the config's commit
+// compiled when the dataplane holds it; without native code the
+// instructions are interpreted. A NULL ring leaves capture disabled.
 struct pdump_prepared {
 	struct ring_worker *ring;
 	uint8_t *ring_data;
@@ -102,6 +104,19 @@ pdump_ring_write_msg(
 	ring_worker_commit(ring, total_len);
 }
 
+// clang's function type check reads a prefix in front of the callee, which
+// the code DPDK generates at run time does not have.
+#if defined(__clang__)
+#define PDUMP_NO_FUNCTION_TYPE_CHECK __attribute__((no_sanitize("function")))
+#else
+#define PDUMP_NO_FUNCTION_TYPE_CHECK
+#endif
+
+static inline PDUMP_NO_FUNCTION_TYPE_CHECK uint64_t
+run_native(pdump_filter_code code, struct rte_mbuf *mbuf) {
+	return code(mbuf);
+}
+
 static inline void
 process_queue(
 	struct packet *first_pkt,
@@ -124,12 +139,16 @@ process_queue(
 	}
 	uint64_t remaining = count;
 
+	// The filter's native code; NULL leaves the filter interpreted.
+	pdump_filter_code code = prepared->bpf.jit.func;
+
 	for (struct packet *pkt = first_pkt; pkt != NULL; pkt = pkt->next) {
 		--remaining;
 		struct rte_mbuf *mbuf = packet_to_mbuf(pkt);
 
-		int rc = rte_bpf_exec(&prepared->bpf, (void *)mbuf);
-		if (!rc) {
+		uint64_t rc = code != NULL ? run_native(code, mbuf)
+					   : rte_bpf_exec(&prepared->bpf, mbuf);
+		if (rc == 0) {
 			continue;
 		}
 		if (prepared->rate_bucket != NULL &&
@@ -235,10 +254,17 @@ struct pdump_module {
 	struct module module;
 };
 
+// Compile the config's filter to native code for its execution contexts.
+//
+// The code embeds the address of a DPDK function, so every dataplane
+// compiles its own when the config first appears in a generation it
+// delivers.
 static void
 pdump_module_commit(struct dp_config *dp_config, struct cp_module *cp_module) {
-	(void)dp_config;
-	(void)cp_module;
+	struct pdump_module_config *config =
+		container_of(cp_module, struct pdump_module_config, cp_module);
+
+	pdump_filter_code_compile(dp_config, config);
 }
 
 // Resolve an execution context's worker entry in the linked ring and the
@@ -281,15 +307,18 @@ pdump_resolve_prepared(
 	);
 
 	// Describe the verified instructions as DPDK describes a converted
-	// classic filter.
+	// classic filter, and attach the native code the config's commit
+	// compiled while the dataplane still holds it.
 	//
 	// The interpreter reads only the instructions and runs on its own
 	// fixed stack, so the descriptor leaves out the stack size the
-	// verifier derived; a JIT would need it.
+	// verifier derived: only native code needs it, and the compiled code
+	// carries its own.
 	result.bpf.prm.ins = filter_ins;
 	result.bpf.prm.nb_ins = config->filter_ins_count;
 	result.bpf.prm.prog_arg.type = RTE_BPF_ARG_PTR_MBUF;
 	result.bpf.prm.prog_arg.size = sizeof(struct rte_mbuf);
+	result.bpf.jit.func = pdump_filter_code_find(config);
 	result.ring_data = ADDR_OF(&ring->local.data);
 	result.ring = ring;
 	return result;

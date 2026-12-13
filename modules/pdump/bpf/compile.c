@@ -88,8 +88,9 @@ pdump_bpf_failure(void) {
 	return rte_errno == ENOMEM ? -ENOMEM : -EINVAL;
 }
 
-// Load the converted program to run DPDK's verifier on it, the only check
-// of what the dataplane's interpreter runs, jump targets included.
+// Load the converted program to run DPDK's verifier on it, jump targets
+// included: the check that keeps a bad program out of a configuration. The
+// dataplane verifies the program again when it loads it.
 //
 // The loaded copy is dropped: it holds the instructions unchanged, so the
 // converter's array is the verified program.
