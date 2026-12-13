@@ -250,6 +250,47 @@ func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	dataplane.RequireModuleCounter(t, path, "tx", 8, uint64(8*(len(tunnel)-40)))
 }
 
+// Test_Dataplane_BenchRewriting_RXLayout verifies that a short final burst
+// leaves cached slots behind and the ring restarts at each page boundary.
+func Test_Dataplane_BenchRewriting_RXLayout(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	const refill = int(helperproto.RxCache + helperproto.RxBurst)
+	const tail = 3
+	seed := xpacket.ParseEtherPacket(udpFrame(t))
+	packets := slices.Repeat([]gopacket.Packet{seed}, refill+tail)
+	var addresses []uintptr
+	testing.Benchmark(func(b *testing.B) {
+		dataplane.BenchRewriting(b, packets, func(_ int, frames [][]byte) {
+			for _, frame := range frames {
+				addresses = append(addresses, uintptr(unsafe.Pointer(&frame[0])))
+			}
+			// Inspect the reservation without dispatching a large round.
+			b.SkipNow()
+		}, nativetest.BenchConfig{})
+	})
+	require.Len(t, addresses, len(packets))
+
+	const page = 2 << 20
+	first := addresses[refill-1]
+	prefix := uintptr(helperproto.RxHeader+helperproto.MbufHeadroom) + unsafe.Sizeof(helperproto.RteMbuf{})
+	require.Equal(t, prefix, first%page)
+	require.Greater(t, addresses[refill-2], first)
+	stride := addresses[refill-2] - first
+	require.Greater(t, stride, uintptr(helperproto.MbufSize))
+	require.Less(t, stride, uintptr(page))
+	perPage := page / stride
+	address := func(slot uintptr) uintptr {
+		return first + slot/perPage*page + slot%perPage*stride
+	}
+	for idx := range refill {
+		require.Equal(t, address(uintptr(refill-1-idx)), addresses[idx], "packet %d", idx)
+	}
+	for idx := range tail {
+		slot := refill + int(helperproto.RxCache) + tail - 1 - idx
+		require.Equal(t, address(uintptr(slot)), addresses[refill+idx], "tail %d", idx)
+	}
+}
+
 // Test_Dataplane_BenchRewriting_NestedRequests verifies that callbacks
 // see the previous callback's edits with payload reset, or the worker's
 // edits without it, even when nested requests overwrite scratch.
@@ -272,7 +313,8 @@ func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 	})
 	require.NoError(t, dataplane.SetTime(time.Unix(0, 12345)))
 	seed := udpFrame(t)
-	packets := []gopacket.Packet{xpacket.ParseEtherPacket(seed), xpacket.ParseEtherPacket(seed)}
+	secondSeed := append(slices.Clone(seed), 1)
+	packets := []gopacket.Packet{xpacket.ParseEtherPacket(seed), xpacket.ParseEtherPacket(secondSeed)}
 	var calls, expected int
 	run := func(b *testing.B, reset bool) {
 		expected += b.N
@@ -285,7 +327,7 @@ func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 				second := uintptr(unsafe.Pointer(&frames[1][0]))
 				require.NotEqual(b, first%4096, second%4096)
 				require.Equal(b, seed, frames[0])
-				require.Equal(b, seed, frames[1])
+				require.Equal(b, secondSeed, frames[1])
 				_, err := dataplane.MeasureRounds(1, frames, config)
 				require.Error(b, err)
 				nested, err := dataplane.Round(0, 1, frames...)
@@ -313,7 +355,7 @@ func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 	dataplane.RequireModuleCounter(t, zone.ModulePosition{
 		Device: "port0", Pipeline: "input", Function: "rewrite", Chain: "rewrite",
 		ModuleType: "dscp", ModuleName: "mark",
-	}, "rx", uint64(calls), uint64(calls*len(seed)))
+	}, "rx", uint64(calls), uint64(calls*len(secondSeed)))
 	now, ok := dataplane.Instance().CurrentTime()
 	require.True(t, ok)
 	require.Equal(t, uint64(12345), now)
