@@ -409,6 +409,13 @@ func Test_Rust_GenericMethods(t *testing.T) {
 // runRustViewChecks compiles the generated views and executes their assertions.
 func runRustViewChecks(t *testing.T, options options, behavior string) {
 	t.Helper()
+	checkRustViews(t, options, behavior, runtime.GOARCH)
+}
+
+// checkRustViews compiles a view and any external views from the same
+// fixture, running the checks only when the target is native.
+func checkRustViews(t *testing.T, options options, behavior, arch string, externals ...options) {
+	t.Helper()
 	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust"
 	root, err := filepath.Abs(filepath.Join("testdata", "compiled", "rust"))
 	require.NoError(t, err)
@@ -423,6 +430,18 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 		filepath.Join(root, "layout.go"):      options.Output,
 		filepath.Join(root, "layout_test.go"): testPath,
 	}
+	if len(externals) != 0 {
+		view, err := os.ReadFile(options.Output)
+		require.NoError(t, err)
+		source := string(view)
+		for _, external := range externals {
+			source = strings.ReplaceAll(source, external.ImportPath, module+"/"+external.PackageName)
+			replacements[filepath.Join(root, external.PackageName, "view.go")] = external.Output
+		}
+		path := filepath.Join(directory, "view.go")
+		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+		replacements[filepath.Join(root, "layout.go")] = path
+	}
 	if behavior != "" {
 		behaviorPath := filepath.Join(directory, "behavior_test.go")
 		source := fmt.Sprintf("package %s_test\nimport (\"testing\"; \"unsafe\"; layout %q)\n%s", options.PackageName, module, behavior)
@@ -434,8 +453,13 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 	overlayPath := filepath.Join(directory, "overlay.json")
 	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
 	binary := filepath.Join(directory, "layout.test")
-	output, err := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module).CombinedOutput()
+	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module)
+	build.Env = append(os.Environ(), "GOARCH="+arch)
+	output, err := build.CombinedOutput()
 	require.NoError(t, err, string(output))
+	if arch != runtime.GOARCH {
+		return
+	}
 	command := exec.Command(binary, "-test.v")
 	command.Dir = directory
 	output, err = command.CombinedOutput()

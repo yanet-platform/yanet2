@@ -177,6 +177,10 @@ pub struct ModuleConfig<B> {
     body: B,
 }
 
+// SAFETY: the opaque header accepts every bit pattern and needs no drop.
+// The body upholds the shared-memory contract, including its alignment.
+unsafe impl<B> ShmLayout for ModuleConfig<B> where B: ShmLayout {}
+
 impl<B> ModuleConfig<B> {
     /// Offset of the body inside the block.
     pub const BODY_OFFSET: usize = core::mem::offset_of!(Self, body);

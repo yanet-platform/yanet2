@@ -320,7 +320,7 @@ func Test_FixtureConfig_Free_Busy_KeepsHandle(t *testing.T) {
 
 	_ = inst.config.Free()
 
-	require.Same(t, bed.agent.Agent, inst.config.entity.Entity.Agent.Get())
+	require.Same(t, bed.agent.Agent, inst.config.Header().Entity.Agent.Get())
 }
 
 // Test_FixtureConfig_Free_Busy_KeepsMemory verifies that a refused free takes
@@ -376,6 +376,9 @@ func Test_FixtureConfig_Free_AfterGenerationRetired_Succeeds(t *testing.T) {
 	retire(t, bed, inst)
 
 	require.NoError(t, inst.config.Free())
+	require.Nil(t, inst.config.Header())
+	require.NoError(t, inst.config.Free())
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_AfterGenerationRetired_ReturnsMemoryToBaseline

@@ -119,17 +119,22 @@ func checkNames(entity string, fields ...nameField) error {
 	return nil
 }
 
+// CheckModuleName validates the instance name before a typed builder
+// allocates the root that supplies its registered type.
+func CheckModuleName(name string) error {
+	return checkNames("module", nameField{"name", name, len(layout.CpModule{}.Name)})
+}
+
 // CheckModuleNames refuses a module type or name its field cannot hold
 // whole.
 //
 // A typed build checks them before it allocates its configuration, so a
 // refused name leaves the agent untouched.
 func CheckModuleNames(moduleType, name string) error {
-	return checkNames(
-		"module",
-		nameField{"type", moduleType, len(layout.CpModule{}.Type)},
-		nameField{"name", name, len(layout.CpModule{}.Name)},
-	)
+	if err := checkNames("module", nameField{"type", moduleType, len(layout.CpModule{}.Type)}); err != nil {
+		return err
+	}
+	return CheckModuleName(name)
 }
 
 // initModuleCounters registers the counters every module has and links

@@ -231,7 +231,7 @@ impl Module for Fixture {
 /// is even and odd, one held by a handle and the counters of packets and bytes
 /// of another registry, picked by id.
 #[derive(ShmLayout)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct TallyConfig {
     pub word: u64,
     pub by_value: [Counter; 3],

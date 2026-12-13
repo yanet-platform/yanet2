@@ -81,6 +81,8 @@ type recordType struct {
 	memoryLayout
 	typeSymbol
 	Fields []storageField
+	// ModuleType names the type constant for a module allocation only.
+	ModuleType string
 }
 
 // opaqueType is storage of a known size whose members the views do not

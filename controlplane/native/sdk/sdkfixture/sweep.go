@@ -7,7 +7,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // NewSweepConfig builds a sweep configuration named name in the agent's
@@ -19,22 +19,13 @@ import (
 // twice, whose commit would panic in the dataplane and abort it, are
 // refused before anything is allocated. A failure frees what the build
 // took; an exhausted agent fails with the allocator's out-of-memory error.
-func NewSweepConfig(owner *agent.Agent, name string, states []string) (*layout.CpModule, error) {
+func NewSweepConfig(owner *agent.Agent, name string, states []string) (*sdk.Module, error) {
 	if err := checkStates(states); err != nil {
 		return nil, fmt.Errorf("states of module %q: %w", name, err)
 	}
-	build := func(config *moduleBlock[SweepConfig]) error {
+	return sdk.BuildModule(owner, name, func(config *SweepModule) error {
 		return buildSweep(config, states)
-	}
-	return newModule(owner, SweepType, name, build, destroySweep)
-}
-
-// FreeSweepConfig frees a sweep configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeSweepConfig(module *layout.CpModule) error {
-	return freeModule(module, destroySweep)
+	})
 }
 
 // checkStates refuses a state name its field cannot hold and a state
@@ -54,7 +45,7 @@ func checkStates(states []string) error {
 }
 
 // buildSweep builds the body in its order: the links, then the counters.
-func buildSweep(config *moduleBlock[SweepConfig], states []string) error {
+func buildSweep(config *SweepModule, states []string) error {
 	module := &config.Header
 	body := &config.Body
 	indexes, err := cpconfig.LinkObjects(module, StateType, states)
@@ -77,9 +68,7 @@ func buildSweep(config *moduleBlock[SweepConfig], states []string) error {
 	return nil
 }
 
-// destroySweep frees the links the body holds, then the header and the
-// block.
-func destroySweep(config *moduleBlock[SweepConfig]) {
-	freeSlice(&config.Header.Entity.MemoryContext, &config.Body.States)
-	finiModule(config)
+// ReleaseBody frees the array of links, not the objects they name.
+func (m *SweepModule) ReleaseBody() {
+	freeSlice(&m.Header.Entity.MemoryContext, &m.Body.States)
 }

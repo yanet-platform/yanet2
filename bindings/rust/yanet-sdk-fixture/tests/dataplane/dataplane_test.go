@@ -479,12 +479,11 @@ func Test_Tally_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *testing.T
 	bed := newBed(t)
 
 	sweepAllocations(t, bed.agent, func(owner *agent.Agent) (func() error, error) {
-		module, err := sdkfixture.NewTallyConfig(owner, "config", 7, true)
-		config, err := moduleHandle(module, err, sdkfixture.FreeTallyConfig)
+		config, err := sdkfixture.NewTallyConfig(owner, "config", 7, true)
 		if err != nil {
 			return nil, err
 		}
-		seen := &sdkfixture.TallyBody(module).Seen
+		seen := &sdkfixture.TallyBody(config.Header()).Seen
 		require.Equal(t, owner.Instance.Dp.WorkerCount, seen.Workers)
 		require.False(t, seen.Slots.IsNil())
 		return config.Free, nil

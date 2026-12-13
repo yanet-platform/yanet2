@@ -16,6 +16,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -37,7 +38,7 @@ type assignRule struct {
 
 // buildAssign builds an assign configuration named config of the rules over
 // the agent, without registering it for cleanup.
-func buildAssign(owner *agent.Agent, rules []assignRule) (*moduleConfig, error) {
+func buildAssign(owner *agent.Agent, rules []assignRule) (*sdk.Module, error) {
 	native := make([]sdkfixture.AssignRule, 0, len(rules))
 	for _, rule := range rules {
 		native = append(native, sdkfixture.AssignRule{
@@ -50,8 +51,7 @@ func buildAssign(owner *agent.Agent, rules []assignRule) (*moduleConfig, error) 
 			Counter: rule.counter,
 		})
 	}
-	module, err := sdkfixture.NewAssignConfig(owner, "config", native)
-	return moduleHandle(module, err, sdkfixture.FreeAssignConfig)
+	return sdkfixture.NewAssignConfig(owner, "config", native)
 }
 
 // assignInstance builds an assign configuration of the rules as an instance
@@ -445,7 +445,7 @@ func Test_Assign_Build_MemoryRunsOut_ReturnsMemoryToBaseline(t *testing.T) {
 			counter: "any",
 		},
 	}
-	buildOver := func(owner *agent.Agent) (*moduleConfig, error) {
+	buildOver := func(owner *agent.Agent) (*sdk.Module, error) {
 		return buildAssign(owner, rules)
 	}
 
