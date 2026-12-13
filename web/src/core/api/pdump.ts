@@ -1,4 +1,5 @@
-import { createService, createStreamingService, type CallOptions, type StreamCallbacks } from './client';
+import { createService, type CallOptions, type StreamCallbacks } from './client';
+import { ring, type RingRecord } from './ring';
 
 export const PDUMP_RATE_PPS_MAX = 1_000_000;
 
@@ -28,27 +29,13 @@ export interface ShowConfigResponse {
     config?: PdumpConfig;
 }
 
-export interface RecordMeta {
-    timestamp?: number | string;
-    data_size?: number;
-    packet_len?: number;
-    worker_idx?: number;
-    pipeline_idx?: number;
-    // Legacy alias of device_id, kept during the field rename so a UI
-    // newer than the control plane keeps decoding older servers.
-    tx_device_id?: number;
-    device_id?: number;
-    queue?: number;
-}
-
-export interface PdumpRecord {
-    meta?: RecordMeta;
-    data?: string; // base64 encoded
-    lost_before?: number | string;
+// Callbacks of a capture, the stream of the ring a config captures into.
+export interface CaptureCallbacks extends StreamCallbacks<RingRecord> {
+    // Called with the name of the ring the config gave, before the stream opens.
+    onRing?: (ring: string) => void;
 }
 
 const pdumpService = createService('modules.pdump.controlplane.pdumppb.v1.PdumpService');
-const pdumpStreamService = createStreamingService('modules.pdump.controlplane.pdumppb.v1.PdumpService');
 
 export const pdumpApi = {
     listConfigs: (options?: CallOptions): Promise<ListConfigsResponse> => {
@@ -74,12 +61,30 @@ export const pdumpApi = {
         );
     },
 
-    readDump: (
+    // Streams the packets a config captures into its ring.
+    //
+    // The ring service does the reading; the config only names the ring,
+    // and names it to the caller before the stream opens. A config that
+    // cannot be shown is reported through the callbacks and opens no
+    // stream. An aborted signal ends the lookup silently, as it ends an
+    // open stream.
+    readCapture: (
         name: string,
-        callbacks: StreamCallbacks<PdumpRecord>,
+        callbacks: CaptureCallbacks,
         signal?: AbortSignal
     ): void => {
-        pdumpStreamService.stream<PdumpRecord>('ReadDump', { name }, callbacks, signal);
+        pdumpService
+            .callWithBody<ShowConfigResponse>('ShowConfig', { name }, { signal })
+            .then((response) => {
+                if (signal?.aborted) return;
+                const ringName = response.config?.ring_name ?? '';
+                callbacks.onRing?.(ringName);
+                ring.readRecords(ringName, callbacks, signal);
+            })
+            .catch((error: unknown) => {
+                if (signal?.aborted) return;
+                callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+            });
     },
 
     deleteConfig: (name: string, options?: CallOptions): Promise<void> => {

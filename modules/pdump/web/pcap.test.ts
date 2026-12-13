@@ -44,7 +44,7 @@ const readPacketHeader = (buffer: ArrayBuffer, offset: number) => {
     };
 };
 
-// meta.timestamp is typed number | string (RecordMeta in web/src/core/api/pdump.ts).
+// meta.timestamp is typed number | string (RingRecordMeta in web/src/core/api/ring.ts).
 // The current gateway sends it as a bare JSON number: encoding/json marshals the
 // wire uint64 as a plain number, and JSON.parse rounds it to the nearest
 // representable double (~128 ns at epoch-nanosecond magnitude). The numeric

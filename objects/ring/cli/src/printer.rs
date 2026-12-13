@@ -14,29 +14,15 @@ use pnet_packet::{
     vlan::VlanPacket,
 };
 
-use crate::{dump_mode, pdumppb};
+use crate::{dump_mode, ringpb};
 
-/// The captured pipeline's device, preferring the renamed field and
-/// falling back to the legacy alias of a server that predates it.
-// The legacy read is deliberate: the alias exists exactly for clients
-// of servers that predate the rename.
-#[expect(deprecated)]
-fn capture_device(meta: &pdumppb::RecordMeta) -> u32 {
-    if meta.device_id != 0 {
-        meta.device_id
-    } else {
-        meta.tx_device_id
-    }
-}
-
-/// Pretty prints a pdumppb::Record metadata field in a concise, single-line
-/// format.
+/// Pretty prints a record's metadata in a concise, single-line format.
 ///
 /// # Arguments
 ///
 /// * `writer` - A writer to output the formatted text to.
-/// * `meta` - The metadata field from a pdumppb::Record.
-pub fn pretty_print_metadata_concise<W: Write>(mut writer: W, meta: &pdumppb::RecordMeta) -> io::Result<()> {
+/// * `meta` - The metadata field from a ring record.
+pub fn pretty_print_metadata_concise<W: Write>(mut writer: W, meta: &ringpb::RecordMeta) -> io::Result<()> {
     // Format: W:worker_idx P:pipeline_idx DEV:device_id
     write!(
         writer,
@@ -45,17 +31,17 @@ pub fn pretty_print_metadata_concise<W: Write>(mut writer: W, meta: &pdumppb::Re
         dump_mode::to_char(meta.queue),
         meta.worker_idx,
         meta.pipeline_idx,
-        capture_device(meta)
+        meta.device_id
     )
 }
 
-/// Pretty prints a pdumppb::Record metadata field in a detailed format.
+/// Pretty prints a record's metadata in a detailed format.
 ///
 /// # Arguments
 ///
 /// * `writer` - A writer to output the formatted text to.
-/// * `meta` - The metadata field from a pdumppb::Record.
-pub fn pretty_print_metadata<W: Write>(mut writer: W, meta: &pdumppb::RecordMeta) -> io::Result<()> {
+/// * `meta` - The metadata field from a ring record.
+pub fn pretty_print_metadata<W: Write>(mut writer: W, meta: &ringpb::RecordMeta) -> io::Result<()> {
     let ts = format_duration_ns(meta.timestamp);
     writeln!(writer, "--- Packet Metadata ---")?;
     writeln!(writer, "  Timestamp:      {ts}")?;
@@ -63,7 +49,7 @@ pub fn pretty_print_metadata<W: Write>(mut writer: W, meta: &pdumppb::RecordMeta
     writeln!(writer, "  Worker Index:   {}", meta.worker_idx)?;
     writeln!(writer, "  Pipeline Index: {}", meta.pipeline_idx)?;
     writeln!(writer, "  Data Size:      {}", meta.data_size)?;
-    writeln!(writer, "  Device ID:       {}", capture_device(meta))?;
+    writeln!(writer, "  Device ID:       {}", meta.device_id)?;
     writeln!(writer, "  Packet Queue:   {}", dump_mode::to_str(meta.queue))?;
     writeln!(writer, "----------------------")?;
     Ok(())
@@ -1621,15 +1607,14 @@ mod tests {
 
     #[test]
     fn test_print_metadata_concise() {
-        let mut meta = pdumppb::RecordMeta {
+        let mut meta = ringpb::RecordMeta {
             timestamp: 1234567890,
+            data_size: 1000,
             packet_len: 1500,
             worker_idx: 1,
             pipeline_idx: 2,
-            data_size: 1000,
-            device_id: 4,
             queue: dump_mode::INPUT,
-            ..Default::default()
+            device_id: 4,
         };
 
         let mut output = Vec::new();
@@ -1648,15 +1633,14 @@ mod tests {
 
     #[test]
     fn test_pretty_print_metadata() {
-        let meta = pdumppb::RecordMeta {
+        let meta = ringpb::RecordMeta {
             timestamp: 1234567890,
+            data_size: 1000,
             packet_len: 1500,
             worker_idx: 1,
             pipeline_idx: 2,
-            data_size: 1000,
-            device_id: 4,
             queue: dump_mode::DROPS,
-            ..Default::default()
+            device_id: 4,
         };
 
         let mut output = Vec::new();
@@ -1679,15 +1663,14 @@ mod tests {
 
     #[test]
     fn test_pretty_print_metadata_with_drops() {
-        let meta = pdumppb::RecordMeta {
+        let meta = ringpb::RecordMeta {
             timestamp: 1234567890,
+            data_size: 1000,
             packet_len: 1500,
             worker_idx: 1,
             pipeline_idx: 2,
-            data_size: 1000,
-            device_id: 4,
             queue: dump_mode::DROPS,
-            ..Default::default()
+            device_id: 4,
         };
 
         let mut output = Vec::new();

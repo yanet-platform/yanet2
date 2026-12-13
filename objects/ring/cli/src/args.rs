@@ -1,6 +1,8 @@
 use clap::Parser;
 use clap_complete::engine::ArgValueCandidates;
 
+use crate::read::CaptureArgs;
+
 #[derive(Debug, Clone, Parser)]
 pub enum ModeCmd {
     /// Create a named ring and publish it.
@@ -11,6 +13,8 @@ pub enum ModeCmd {
     Show(ShowCmd),
     /// Delete a named ring.
     Delete(DeleteCmd),
+    /// Read the records written into a named ring.
+    Read(ReadCmd),
 }
 
 impl ModeCmd {
@@ -20,6 +24,7 @@ impl ModeCmd {
             Self::List => "list",
             Self::Show(..) => "show",
             Self::Delete(..) => "delete",
+            Self::Read(..) => "read",
         }
     }
 }
@@ -70,6 +75,17 @@ pub struct DeleteCmd {
     /// Name of the ring to delete.
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(crate::ring_candidates))]
     pub name: String,
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct ReadCmd {
+    /// Name of the ring to read.
+    #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(crate::ring_candidates))]
+    pub name: String,
+
+    /// How and where the records are written.
+    #[command(flatten)]
+    pub capture: CaptureArgs,
 }
 
 #[cfg(test)]

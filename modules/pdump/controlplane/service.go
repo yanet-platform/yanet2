@@ -1,8 +1,9 @@
 // Package pdump implements the control plane service for packet dumping.
 // This file defines PdumpService, which handles gRPC requests for configuring
 // and managing packet capture modules (identified by name).
-// It keeps the published configuration of every name and serves the capture
-// streams reading it.
+// It keeps the published configuration of every name. The records of the
+// rings configurations capture into belong to the ring service, hosted
+// beside this one.
 package pdump
 
 import (
@@ -10,7 +11,6 @@ import (
 	"errors"
 
 	"go.uber.org/zap"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -25,8 +25,8 @@ const moduleType = "pdump"
 
 // Module is a published pdump module config.
 //
-// It no longer exposes rings: a stream reads its capture's binding, which
-// outlives any one module generation across a same-object update.
+// It reports cpconfig.ErrStillReferenced from Free while a live generation
+// still holds it.
 type Module interface {
 	// Free releases the module config, reporting
 	// cpconfig.ErrStillReferenced while a live generation still holds it.
@@ -69,16 +69,13 @@ func (m *publishBackend) Delete(name string) error {
 }
 
 // PdumpService provides packet capture functionality through a gRPC interface.
-// It manages packet capture configurations and the bindings their streams read.
+// It manages packet capture configurations.
 type PdumpService struct {
 	pdumppb.UnimplementedPdumpServiceServer
 
 	ringOwner RingOwner
 	core      *crud.Core[*capture]
-	// life ends every stream once the service shuts down.
-	life context.Context
-	stop context.CancelFunc
-	log  *zap.Logger
+	log       *zap.Logger
 }
 
 // PdumpServiceOption configures a packet capture service.
@@ -111,23 +108,11 @@ func NewPdumpService(backend Backend, ringOwner RingOwner, options ...PdumpServi
 		o(opts)
 	}
 
-	life, stop := context.WithCancel(context.Background())
-
 	return &PdumpService{
 		ringOwner: ringOwner,
 		core:      crud.NewCore[*capture](&publishBackend{backend: backend}),
-		life:      life,
-		stop:      stop,
 		log:       opts.Log,
 	}
-}
-
-// Shutdown ends every active ReadDump stream.
-//
-// Each handler returns only after the readers it started have stopped, so
-// the shared memory may be released once the handlers have drained.
-func (m *PdumpService) Shutdown() {
-	m.stop()
 }
 
 // ListConfigs retrieves all configured packet capture modules.
@@ -159,9 +144,9 @@ func (m *PdumpService) ShowConfig(
 // required to create a config, keeps the bound ring when absent on an
 // update, and is invalid when carried empty. A newly bound ring must
 // exist and be at least the pdump minimum capacity, whatever the snaplen;
-// a same-object update keeps its binding without a new check. On any
-// failure the published config, its binding and its streams are left
-// exactly as they were.
+// an update that keeps the bound ring needs no new check, since a ring's
+// capacity never changes. On any failure the published config is left
+// exactly as it was.
 // An update with unchanged effective settings and the same ring object
 // preserves the published config and capture budget.
 func (m *PdumpService) SetConfig(
@@ -174,9 +159,9 @@ func (m *PdumpService) SetConfig(
 	// ones first leaves their memory to the capture's config.
 	m.ringOwner.ReclaimDeferred()
 
-	// The binding the mutation acquires or retains is owned by the entry
-	// it publishes, or by the mutation itself when nothing publishes.
-	var pending *binding
+	// The lease the mutation takes on a newly bound ring is released once
+	// the mutation ended.
+	var pending RingLease
 	err := m.core.Mutate(name, func(current *capture, ok bool) (*capture, error) {
 		settings := defaultSettings()
 		if ok {
@@ -196,62 +181,61 @@ func (m *PdumpService) SetConfig(
 			return nil, status.Errorf(codes.NotFound, "ring %q not found", settings.RingName)
 		}
 
-		if ok && current.Settings() == settings && current.Binding().Handle() == handle {
-			return nil, crud.ErrUnchanged
-		}
-
-		// Comparing handles, not names, tells a same-object update from
-		// a rebind: a ring deleted and recreated under the same name
+		// Comparing handles, not names, tells a ring kept across the update
+		// from a new one: a ring deleted and recreated under the same name
 		// gets a new handle.
 		//
-		// A same-object update retains the current binding instead of
-		// taking a second lease, so an in-flight stream keeps reading it
-		// with no reset.
-		var b *binding
-		if ok && current.Binding().Handle() == handle {
-			b = current.Binding()
-			b.Retain()
-		} else {
-			lease, err := m.ringOwner.Acquire(settings.RingName, handle)
-			if err != nil {
-				// A handle gone between the lookup above and this
-				// acquire is the same "ring is gone" case the lookup
-				// itself would have reported as NotFound.
-				//
-				// Any other acquire failure is the owner's own
-				// problem, not the caller's request.
-				code := codes.Internal
-				if errors.Is(err, ring.ErrHandleGone) {
-					code = codes.NotFound
-				}
-				return nil, status.Errorf(code, "ring %q: %v", settings.RingName, err)
+		// A kept ring needs no lease: the published configuration links it,
+		// which alone keeps the ring from a delete.
+		if ok && current.Ring() == handle {
+			if current.Settings() == settings {
+				return nil, crud.ErrUnchanged
 			}
-			// A ring below the minimum could refuse a large record, and
-			// the capture would silently miss that packet.
-			if capacity := lease.Capacity(); capacity < pdumpshm.MinRingCapacity {
-				lease.Release()
-				return nil, status.Errorf(
-					codes.InvalidArgument,
-					"ring %q capacity %d is below the pdump minimum %d",
-					settings.RingName, capacity, pdumpshm.MinRingCapacity,
-				)
-			}
-			b = newBinding(settings.RingName, lease, withBindingLog(m.log))
+			return newCapture(settings, handle), nil
 		}
-		pending = b
+
+		// A newly linked ring is held until the configuration is published.
+		// Without the lease the ring could be deleted in between, leaving a
+		// published configuration that links a ring the dataplane no longer
+		// has.
+		lease, err := m.ringOwner.Acquire(settings.RingName, handle)
+		if err != nil {
+			// A handle gone between the lookup above and this acquire is
+			// the same "ring is gone" case the lookup itself would have
+			// reported as NotFound.
+			//
+			// Any other acquire failure is the owner's own problem, not
+			// the caller's request.
+			code := codes.Internal
+			if errors.Is(err, ring.ErrHandleGone) {
+				code = codes.NotFound
+			}
+			return nil, status.Errorf(code, "ring %q: %v", settings.RingName, err)
+		}
+		// A ring below the minimum could refuse a large record, and the
+		// capture would silently miss that packet.
+		if capacity := lease.Capacity(); capacity < pdumpshm.MinRingCapacity {
+			lease.Release()
+			return nil, status.Errorf(
+				codes.InvalidArgument,
+				"ring %q capacity %d is below the pdump minimum %d",
+				settings.RingName, capacity, pdumpshm.MinRingCapacity,
+			)
+		}
+		pending = lease
 
 		m.log.Debug("update config", zap.String("module", name))
-		return &capture{settings: settings, binding: b}, nil
+		return newCapture(settings, handle), nil
 	})
-	if err == nil {
-		return &pdumppb.SetConfigResponse{}, nil
-	}
 
-	// Nothing published, so the binding the mutation took is its own to
-	// drop: a retained one returns to its previous count, an acquired
-	// one releases its lease.
+	// The lease served the publication, or nothing was published: either
+	// way the ring needs holding no longer. A published configuration
+	// links the ring by name.
 	if pending != nil {
 		pending.Release()
+	}
+	if err == nil {
+		return &pdumppb.SetConfigResponse{}, nil
 	}
 
 	// A status the mutation itself produced passes through; a backend
@@ -278,45 +262,6 @@ func (m *PdumpService) DeleteConfig(
 	m.log.Info("deleted pdump config", zap.String("name", name))
 
 	return &pdumppb.DeleteConfigResponse{}, nil
-}
-
-// ReadDump streams captured packets from the specified packet capture module.
-//
-// The stream continues until one of the following termination conditions occurs:
-//   - The client disconnects (context cancellation from the gRPC stream)
-//   - The service is shut down
-//   - An error occurs while sending a packet record on the stream
-//   - The configuration of this module is deleted or rebound to another ring
-//
-// Every request reads its binding's ring through its own read positions, so
-// concurrent ReadDump requests do not interfere with each other. The handler
-// returns only after its readers have stopped reading those rings.
-func (m *PdumpService) ReadDump(req *pdumppb.ReadDumpRequest, stream grpc.ServerStreamingServer[pdumppb.Record]) error {
-	name := req.GetName()
-
-	ctx, cancel := context.WithCancel(stream.Context())
-	defer cancel()
-	defer context.AfterFunc(m.life, cancel)()
-
-	for {
-		current, ok := m.core.Get(name)
-		if !ok {
-			return status.Errorf(codes.NotFound, "config %q not found", name)
-		}
-
-		switch err := current.Read(ctx, stream.Send); {
-		case errors.Is(err, errRetired):
-			// A capture retired between the lookup and the start of
-			// the stream is replaced by a newer one, or by nothing.
-		case err != nil:
-			return err
-		default:
-			// A client that abandoned the stream gets its own error,
-			// while a shutdown, a delete or a rebind ends it without
-			// one.
-			return stream.Context().Err()
-		}
-	}
 }
 
 // defaultSettings are the capture parameters of a config that was never

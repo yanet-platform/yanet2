@@ -24,55 +24,55 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use ync::{errors::root_cause, rpc::Streaming};
 
-use crate::{args::DumpOutputFormat, pdumppb, printer};
+use crate::{printer, read::DumpOutputFormat, ringpb};
 
-enum PdumpOutput {
+enum CaptureOutput {
     Stdout(io::Stdout),
     File(fs::File),
 }
 
-impl PdumpOutput {
-    fn new(dst: &str) -> io::Result<PdumpOutput> {
+impl CaptureOutput {
+    fn new(dst: &str) -> io::Result<CaptureOutput> {
         match dst {
-            "-" | "/dev/stdout" => Ok(PdumpOutput::Stdout(io::stdout())),
-            _ => Ok(PdumpOutput::File(fs::File::create(dst)?)),
+            "-" | "/dev/stdout" => Ok(CaptureOutput::Stdout(io::stdout())),
+            _ => Ok(CaptureOutput::File(fs::File::create(dst)?)),
         }
     }
 }
 
-impl io::Write for PdumpOutput {
+impl io::Write for CaptureOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            PdumpOutput::Stdout(stdout) => stdout.write(buf),
-            PdumpOutput::File(file) => file.write(buf),
+            CaptureOutput::Stdout(stdout) => stdout.write(buf),
+            CaptureOutput::File(file) => file.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            PdumpOutput::Stdout(stdout) => stdout.flush(),
-            PdumpOutput::File(file) => file.flush(),
+            CaptureOutput::Stdout(stdout) => stdout.flush(),
+            CaptureOutput::File(file) => file.flush(),
         }
     }
 }
 
 pub struct Text {
-    inner: PdumpOutput,
+    inner: CaptureOutput,
     pretty: bool,
     base_ts: Option<u64>,
 }
 
 pub struct Pcap {
-    inner: PcapWriter<PdumpOutput>,
+    inner: PcapWriter<CaptureOutput>,
 }
 
 pub struct PcapNg {
-    inner: PcapNgWriter<PdumpOutput>,
+    inner: PcapNgWriter<CaptureOutput>,
     interface_id: u32,
     latest_packet_timestamp: Option<Duration>,
 }
 
-pub enum PdumpWriter {
+pub enum RecordWriter {
     Text(Text),
     Pcap(Pcap),
     PcapNg(PcapNg),
@@ -87,17 +87,17 @@ pub enum PdumpWriter {
 /// bound alone.
 const HEADER_SNAPLEN: u32 = u16::MAX as u32;
 
-impl PdumpWriter {
+impl RecordWriter {
     pub fn new(fmt: DumpOutputFormat, dst: &str) -> Result<Self, Box<dyn Error>> {
-        let output = PdumpOutput::new(dst)?;
+        let output = CaptureOutput::new(dst)?;
 
         let writer = match fmt {
-            DumpOutputFormat::Text => PdumpWriter::Text(Text {
+            DumpOutputFormat::Text => RecordWriter::Text(Text {
                 inner: output,
                 pretty: false,
                 base_ts: None,
             }),
-            DumpOutputFormat::Pretty => PdumpWriter::Text(Text {
+            DumpOutputFormat::Pretty => RecordWriter::Text(Text {
                 inner: output,
                 pretty: true,
                 base_ts: None,
@@ -110,7 +110,7 @@ impl PdumpWriter {
                     ..Default::default()
                 };
                 let pcap_writer = PcapWriter::with_header(output, header)?;
-                PdumpWriter::Pcap(Pcap { inner: pcap_writer })
+                RecordWriter::Pcap(Pcap { inner: pcap_writer })
             }
             DumpOutputFormat::PcapNg => {
                 let mut pcapng_writer = PcapNgWriter::with_endianness(output, Endianness::Little)?;
@@ -128,7 +128,7 @@ impl PdumpWriter {
                 // Interface ID is 0 for the first (and only) interface
                 let interface_id = 0u32;
 
-                PdumpWriter::PcapNg(PcapNg {
+                RecordWriter::PcapNg(PcapNg {
                     inner: pcapng_writer,
                     interface_id,
                     latest_packet_timestamp: None,
@@ -138,19 +138,19 @@ impl PdumpWriter {
         Ok(writer)
     }
 
-    fn write(&mut self, rec: pdumppb::Record) -> Result<usize, Box<dyn Error>> {
+    fn write(&mut self, rec: ringpb::Record) -> Result<usize, Box<dyn Error>> {
         match self {
-            PdumpWriter::Text(writer) => PdumpWriter::write_text(writer, rec),
-            PdumpWriter::Pcap(writer) => PdumpWriter::write_pcap(writer, rec),
-            PdumpWriter::PcapNg(writer) => PdumpWriter::write_pcapng(writer, rec),
+            RecordWriter::Text(writer) => RecordWriter::write_text(writer, rec),
+            RecordWriter::Pcap(writer) => RecordWriter::write_pcap(writer, rec),
+            RecordWriter::PcapNg(writer) => RecordWriter::write_pcapng(writer, rec),
         }
     }
 
     fn flush(&mut self) -> Result<(), Box<dyn Error>> {
         match self {
-            PdumpWriter::Text(writer) => Ok(writer.inner.flush()?),
-            PdumpWriter::Pcap(writer) => Ok(writer.inner.flush()?),
-            PdumpWriter::PcapNg(writer) => Ok(writer.inner.get_mut().flush()?),
+            RecordWriter::Text(writer) => Ok(writer.inner.flush()?),
+            RecordWriter::Pcap(writer) => Ok(writer.inner.flush()?),
+            RecordWriter::PcapNg(writer) => Ok(writer.inner.get_mut().flush()?),
         }
     }
 
@@ -158,7 +158,7 @@ impl PdumpWriter {
     /// place for it: a pcapng interface statistics block.
     fn write_lost(&mut self, lost: u64) -> Result<(), Box<dyn Error>> {
         let writer = match self {
-            PdumpWriter::PcapNg(writer) if lost > 0 => writer,
+            RecordWriter::PcapNg(writer) if lost > 0 => writer,
             _ => return Ok(()),
         };
         let Some(timestamp) = writer.latest_packet_timestamp else {
@@ -181,7 +181,7 @@ impl PdumpWriter {
         Ok(())
     }
 
-    fn write_text(writer: &mut Text, rec: pdumppb::Record) -> Result<usize, Box<dyn Error>> {
+    fn write_text(writer: &mut Text, rec: ringpb::Record) -> Result<usize, Box<dyn Error>> {
         let mut meta = rec
             .meta
             .ok_or_else(|| -> Box<dyn Error> { "pdump record missing metadata".into() })?;
@@ -210,7 +210,7 @@ impl PdumpWriter {
         Ok(0)
     }
 
-    fn write_pcap(writer: &mut Pcap, rec: pdumppb::Record) -> Result<usize, Box<dyn Error>> {
+    fn write_pcap(writer: &mut Pcap, rec: ringpb::Record) -> Result<usize, Box<dyn Error>> {
         let meta = rec
             .meta
             .ok_or_else(|| -> Box<dyn Error> { "pdump record missing metadata".into() })?;
@@ -219,7 +219,7 @@ impl PdumpWriter {
         Ok(writer.inner.write_packet(&packet)?)
     }
 
-    fn write_pcapng(writer: &mut PcapNg, rec: pdumppb::Record) -> Result<usize, Box<dyn Error>> {
+    fn write_pcapng(writer: &mut PcapNg, rec: ringpb::Record) -> Result<usize, Box<dyn Error>> {
         let meta = rec
             .meta
             .ok_or_else(|| -> Box<dyn Error> { "pdump record missing metadata".into() })?;
@@ -250,9 +250,9 @@ pub type WriteError = Box<dyn Error + Send + Sync>;
 ///
 /// Loss totals go to the diagnostic sink during capture and at its end.
 /// In the CLI, a closed stderr pipe can end the capture via SIGPIPE.
-pub fn pdump_write<W>(
-    mut writer: PdumpWriter,
-    mut rx: mpsc::Receiver<pdumppb::Record>,
+pub fn write_records<W>(
+    mut writer: RecordWriter,
+    mut rx: mpsc::Receiver<ringpb::Record>,
     packet_limit: Option<u64>,
     mut losses: W,
 ) -> Result<(), WriteError>
@@ -321,9 +321,9 @@ fn is_broken_pipe(err: &(dyn Error + 'static)) -> bool {
 
 /// Forwards records to the writer until the stream ends or the capture is
 /// cancelled. A closed channel is a finished writer, not a failure.
-pub async fn pdump_stream_reader(
-    mut stream: Streaming<pdumppb::Record>,
-    tx: mpsc::Sender<pdumppb::Record>,
+pub async fn forward_stream(
+    mut stream: Streaming<ringpb::Record>,
+    tx: mpsc::Sender<ringpb::Record>,
     done: CancellationToken,
 ) -> Result<(), Status> {
     loop {
@@ -338,7 +338,7 @@ pub async fn pdump_stream_reader(
                     Ok(None) => return Ok(()),
                     Ok(Some(rec)) => {
                         if let Err(err) = tx.send(rec).await {
-                            log::debug!("pdump writer is gone, stopping the reader: {err}");
+                            log::debug!("capture writer is gone, stopping the reader: {err}");
                             return Ok(());
                         };
                     }
@@ -364,12 +364,12 @@ mod test {
     fn write_two_records(fmt: DumpOutputFormat) -> (NamedTempFile, Vec<Vec<u8>>) {
         let file = NamedTempFile::new().expect("must create a temp file");
         let path = file.path().to_str().expect("temp path must be valid UTF-8");
-        let mut writer = PdumpWriter::new(fmt, path).expect("must open");
+        let mut writer = RecordWriter::new(fmt, path).expect("must open");
 
         let mut payloads = Vec::new();
         for len in [60, 1500] {
-            let record = pdumppb::Record {
-                meta: Some(pdumppb::RecordMeta {
+            let record = ringpb::Record {
+                meta: Some(ringpb::RecordMeta {
                     packet_len: len as u32,
                     ..Default::default()
                 }),
@@ -414,9 +414,9 @@ mod test {
 
     /// Returns an empty record with valid metadata that carries only the
     /// given loss count.
-    fn lossy_record(lost_before: u64) -> pdumppb::Record {
-        pdumppb::Record {
-            meta: Some(pdumppb::RecordMeta::default()),
+    fn lossy_record(lost_before: u64) -> ringpb::Record {
+        ringpb::Record {
+            meta: Some(ringpb::RecordMeta::default()),
             data: Vec::new(),
             lost_before,
         }
@@ -427,18 +427,18 @@ mod test {
     fn pcapng_statistics(records: &[(u64, u64)]) -> Vec<InterfaceStatisticsBlock<'static>> {
         let file = NamedTempFile::new().expect("must create a temp file");
         let path = file.path().to_str().expect("temp path must be valid UTF-8");
-        let writer = PdumpWriter::new(DumpOutputFormat::PcapNg, path).expect("must open");
+        let writer = RecordWriter::new(DumpOutputFormat::PcapNg, path).expect("must open");
         let (tx, rx) = mpsc::channel(records.len());
         for &(timestamp, lost_before) in records {
-            let record = pdumppb::Record {
-                meta: Some(pdumppb::RecordMeta { timestamp, ..Default::default() }),
+            let record = ringpb::Record {
+                meta: Some(ringpb::RecordMeta { timestamp, ..Default::default() }),
                 lost_before,
                 ..Default::default()
             };
             tx.try_send(record).expect("must accept the record");
         }
         drop(tx);
-        pdump_write(writer, rx, None, io::sink()).expect("must write the records");
+        write_records(writer, rx, None, io::sink()).expect("must write the records");
 
         let mut reader = PcapNgReader::new(file.reopen().expect("must reopen")).expect("must parse the pcapng header");
         let mut blocks = Vec::new();
@@ -486,12 +486,12 @@ mod test {
     fn test_pcapng_failed_record_ends_capture_without_appending_statistics() {
         let file = NamedTempFile::new().expect("must create a temp file");
         let path = file.path().to_str().expect("temp path must be valid UTF-8");
-        let writer = PdumpWriter::new(DumpOutputFormat::PcapNg, path).expect("must open");
+        let writer = RecordWriter::new(DumpOutputFormat::PcapNg, path).expect("must open");
         let (tx, rx) = mpsc::channel(2);
         tx.try_send(lossy_record(3)).expect("must accept the record");
-        tx.try_send(pdumppb::Record::default()).expect("must accept the record");
+        tx.try_send(ringpb::Record::default()).expect("must accept the record");
         drop(tx);
-        pdump_write(writer, rx, None, io::sink()).expect_err("missing metadata must end the capture");
+        write_records(writer, rx, None, io::sink()).expect_err("missing metadata must end the capture");
 
         let mut reader = PcapNgReader::new(file.reopen().expect("must reopen")).expect("must parse the header");
         let mut packets = 0;
@@ -506,8 +506,8 @@ mod test {
     }
 
     #[test]
-    fn test_pdump_write_reports_running_total_once_per_interval_and_final_total() {
-        let writer = PdumpWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
+    fn test_write_records_reports_running_total_once_per_interval_and_final_total() {
+        let writer = RecordWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
         let (tx, rx) = mpsc::channel(3);
         for lost_before in [3, 0, 5] {
             tx.try_send(lossy_record(lost_before)).expect("must accept the record");
@@ -515,7 +515,7 @@ mod test {
         drop(tx);
         let mut losses = Vec::new();
 
-        pdump_write(writer, rx, None, &mut losses).expect("must write the records");
+        write_records(writer, rx, None, &mut losses).expect("must write the records");
 
         assert_eq!(
             concat!("lost 3 records so far\n", "lost 8 records in this capture\n",),
@@ -524,13 +524,13 @@ mod test {
     }
 
     #[test]
-    fn test_pdump_write_reports_running_total_again_after_the_interval() {
-        let writer = PdumpWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
+    fn test_write_records_reports_running_total_again_after_the_interval() {
+        let writer = RecordWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
         let (tx, rx) = mpsc::channel(1);
         let mut losses = Vec::new();
 
         thread::scope(|scope| {
-            let capture = scope.spawn(|| pdump_write(writer, rx, None, &mut losses));
+            let capture = scope.spawn(|| write_records(writer, rx, None, &mut losses));
             tx.blocking_send(lossy_record(1)).expect("the writer must run");
             // Taking the second record frees the slot for the third only after
             // the first loss report and its timestamp are complete.
@@ -556,31 +556,31 @@ mod test {
     }
 
     #[test]
-    fn test_pdump_write_without_losses_reports_nothing() {
-        let writer = PdumpWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
+    fn test_write_records_without_losses_reports_nothing() {
+        let writer = RecordWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(lossy_record(0)).expect("must accept the record");
         drop(tx);
         let mut losses = Vec::new();
 
-        pdump_write(writer, rx, None, &mut losses).expect("must write the record");
+        write_records(writer, rx, None, &mut losses).expect("must write the record");
 
         assert!(losses.is_empty());
     }
 
     #[test]
-    fn test_pdump_write_reports_an_output_that_cannot_take_records() {
-        let writer = PdumpWriter::new(DumpOutputFormat::Text, "/dev/full").expect("must open");
+    fn test_write_records_reports_an_output_that_cannot_take_records() {
+        let writer = RecordWriter::new(DumpOutputFormat::Text, "/dev/full").expect("must open");
         let (tx, rx) = mpsc::channel(1);
-        tx.try_send(pdumppb::Record {
-            meta: Some(pdumppb::RecordMeta::default()),
+        tx.try_send(ringpb::Record {
+            meta: Some(ringpb::RecordMeta::default()),
             data: Vec::new(),
             lost_before: 0,
         })
         .expect("must accept the record");
         drop(tx);
 
-        let err = pdump_write(writer, rx, None, io::sink()).expect_err("a full output must fail the capture");
+        let err = write_records(writer, rx, None, io::sink()).expect_err("a full output must fail the capture");
 
         assert!(err.to_string().starts_with("failed to write record: "), "{err}");
     }
@@ -597,10 +597,10 @@ mod test {
     /// Verifies that a record the writer cannot encode ends the capture with
     /// an error instead of a log line.
     #[test]
-    fn test_pdump_write_reports_a_failed_record() {
-        let writer = PdumpWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
+    fn test_write_records_reports_a_failed_record() {
+        let writer = RecordWriter::new(DumpOutputFormat::Pcap, "/dev/null").expect("must open");
         let (tx, rx) = mpsc::channel(1);
-        tx.try_send(pdumppb::Record {
+        tx.try_send(ringpb::Record {
             meta: None,
             data: Vec::new(),
             lost_before: 0,
@@ -609,7 +609,7 @@ mod test {
         drop(tx);
 
         let err =
-            pdump_write(writer, rx, None, io::sink()).expect_err("a record without metadata must fail the capture");
+            write_records(writer, rx, None, io::sink()).expect_err("a record without metadata must fail the capture");
 
         assert_eq!("failed to write record: pdump record missing metadata", err.to_string());
     }

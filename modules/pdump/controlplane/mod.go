@@ -55,11 +55,12 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 // PdumpModule is a control-plane component of a packet dump module.
 //
 // It also hosts the ring service. That service owns the standalone named
-// rings created through this agent.
+// rings created through this agent and streams their records.
 type PdumpModule struct {
 	*modulebase.Base
 
 	service *PdumpService
+	rings   *ring.RingService
 	log     *zap.Logger
 }
 
@@ -82,13 +83,14 @@ func NewPdumpModule(cfg *Config, options ...Option) (*PdumpModule, error) {
 	if err != nil {
 		return nil, err
 	}
-	service, err := newModule(base, base.NativeAgent(), cfg, opts)
+	service, rings, err := newModule(base, base.NativeAgent(), cfg, opts)
 	if err != nil {
 		return nil, err
 	}
 	return &PdumpModule{
 		Base:    base,
 		service: service,
+		rings:   rings,
 		log:     base.Log(),
 	}, nil
 }
@@ -105,7 +107,12 @@ type moduleBase interface {
 // publishing with the update options.
 //
 // A failed cleanup closes the base and returns the cleanup's error.
-func newModule(base moduleBase, owner *agent.Agent, cfg *Config, opts *moduleOptions) (*PdumpService, error) {
+func newModule(
+	base moduleBase,
+	owner *agent.Agent,
+	cfg *Config,
+	opts *moduleOptions,
+) (*PdumpService, *ring.RingService, error) {
 	retained, err := CleanupStale(owner, opts.UpdateOptions...)
 	for _, ring := range retained {
 		base.Log().Warn("retained stale ring with published consumers",
@@ -113,7 +120,7 @@ func newModule(base moduleBase, owner *agent.Agent, cfg *Config, opts *moduleOpt
 		)
 	}
 	if err != nil {
-		return nil, errors.Join(
+		return nil, nil, errors.Join(
 			fmt.Errorf("failed to clean up stale pdump state: %w", err),
 			base.Close(),
 		)
@@ -135,7 +142,7 @@ func newModule(base moduleBase, owner *agent.Agent, cfg *Config, opts *moduleOpt
 		ringService.Register(server)
 	},
 	)
-	return service, nil
+	return service, ringService, nil
 }
 
 // Run runs the module until the specified context is canceled.
@@ -143,6 +150,6 @@ func newModule(base moduleBase, owner *agent.Agent, cfg *Config, opts *moduleOpt
 func (m *PdumpModule) Run(ctx context.Context) error {
 	<-ctx.Done()
 	m.log.Info("closing pdump service")
-	m.service.Shutdown()
+	m.rings.Shutdown()
 	return nil
 }

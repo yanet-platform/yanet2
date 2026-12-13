@@ -37,4 +37,4 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
   forces declaration bounds, fix the derive or agree on a representation/API
   change first. Do not propagate those bounds into enclosing structs.
 - **Struct literals**: follow declaration order, including generated protos; rustfmt/clippy do not check this.
-- **Tests**: follow `.agents/conventions/tests.md` (naming `fn test_<what_to_test>_<case>`, one-brief `verifies that` doc comment, self-describing `#[case]` names). Reference: `modules/pdump/cli/src/printer.rs`.
+- **Tests**: follow `.agents/conventions/tests.md` (naming `fn test_<what_to_test>_<case>`, one-brief `verifies that` doc comment, self-describing `#[case]` names). Reference: `objects/ring/cli/src/printer.rs`.

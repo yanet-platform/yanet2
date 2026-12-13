@@ -64,4 +64,22 @@ describe('ring', () => {
         expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ name: 'r0' });
         expect(fetchMock.mock.calls[1][0]).toBe('/api/objects.ring.controlplane.ringpb.v1.RingService/DeleteRing');
     });
+
+    it('streams the records of the named ring', async () => {
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            body: { getReader: () => ({ read: async () => ({ done: true }) }) },
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const onEnd = vi.fn();
+
+        ring.readRecords('r0', { onMessage: () => {}, onEnd });
+
+        await vi.waitFor(() => expect(onEnd).toHaveBeenCalledTimes(1));
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/objects.ring.controlplane.ringpb.v1.RingService/ReadRecords');
+        expect(JSON.parse(init.body)).toEqual({ name: 'r0' });
+    });
 });

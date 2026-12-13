@@ -12,7 +12,8 @@ vi.mock('@yanet/core/api/ring', () => ({
 }));
 
 import { pdumpApi } from '@yanet/core/api/pdump';
-import { usePdumpCapture, useRings } from './hooks';
+import { useCaptureFollowsConfig, usePdumpCapture, useRings } from './hooks';
+import type { PdumpConfigInfo } from './types';
 
 describe('useRings', () => {
     beforeEach(() => {
@@ -108,7 +109,7 @@ describe('capture ring loss', () => {
         [3, 4],
         ['3', '4'],
     ])('keeps legacy packets and adds loss counts %j and %j', async (first, second) => {
-        const stream = vi.spyOn(pdumpApi, 'readDump').mockImplementation(() => {});
+        const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
         const { result, unmount } = renderHook(() => usePdumpCapture(false));
         act(() => result.current.startCapture('demo'));
         const { onMessage } = stream.mock.calls[0]![1];
@@ -123,7 +124,7 @@ describe('capture ring loss', () => {
     });
 
     it('counts losses while paused, isolates streams and keeps the final count until restart', () => {
-        const stream = vi.spyOn(pdumpApi, 'readDump').mockImplementation(() => {});
+        const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
         const { result, unmount } = renderHook(() => usePdumpCapture(true));
         act(() => result.current.startCapture('a'));
         const first = stream.mock.calls[0]![1];
@@ -148,7 +149,7 @@ describe('capture ring loss', () => {
     });
 
     it('restarts packet numbering after clearing a stopped capture', async () => {
-        const stream = vi.spyOn(pdumpApi, 'readDump').mockImplementation(() => {});
+        const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
         const { result, unmount } = renderHook(() => usePdumpCapture(false));
         act(() => result.current.startCapture('demo'));
         act(() => stream.mock.calls[0]![1].onMessage({ data: 'AQI=' }));
@@ -161,6 +162,145 @@ describe('capture ring loss', () => {
         act(() => stream.mock.calls[1]![1].onMessage({ data: 'AwQ=' }));
         await waitFor(() => expect(result.current.packetsByConfig.demo).toHaveLength(1));
         expect(result.current.packetsByConfig.demo?.[0]?.id).toBe(0);
+        unmount();
+    });
+});
+
+describe('capture following its config', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    const config = (name: string, ring: string): PdumpConfigInfo => ({ name, config: { ring_name: ring } });
+
+    // A capture of "demo" started over the given list.
+    //
+    // Its read function names the ring the capture started last reads, in a
+    // render of its own: on the page the ring arrives from a request made
+    // after the capture started. Until it is called the capture names no
+    // ring.
+    const renderFollow = (configs: PdumpConfigInfo[] | null) => {
+        const nameRing: ((ring: string) => void)[] = [];
+        vi.spyOn(pdumpApi, 'readCapture').mockImplementation((_name, callbacks) => {
+            nameRing.push((ring) => callbacks.onRing?.(ring));
+        });
+        const rendered = renderHook(
+            ({ list }: { list: PdumpConfigInfo[] | null }) => {
+                const capture = usePdumpCapture(false);
+                useCaptureFollowsConfig(capture, list);
+                return capture;
+            },
+            { initialProps: { list: configs } },
+        );
+        act(() => rendered.result.current.startCapture('demo'));
+        const read = (ring: string) => act(() => nameRing[nameRing.length - 1]!(ring));
+        return { result: rendered.result, rerender: rendered.rerender, unmount: rendered.unmount, read };
+    };
+
+    it('keeps reading when a list loaded since keeps the ring it reads', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: [config('demo', 'r0'), config('other', 'r1')] });
+
+        expect(result.current.liveConfig).toBe('demo');
+        unmount();
+    });
+
+    it('stops when a list loaded since shows the config with another ring', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: [config('demo', 'r1')] });
+
+        expect(result.current.liveConfig).toBeNull();
+        unmount();
+    });
+
+    it('stops when a list loaded since no longer holds the config', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: [config('other', 'r1')] });
+
+        expect(result.current.liveConfig).toBeNull();
+        unmount();
+    });
+
+    it('keeps reading when a list could not load the details of the config', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: [{ name: 'demo' }, config('other', 'r1')] });
+
+        expect(result.current.liveConfig).toBe('demo');
+        unmount();
+    });
+
+    it('ends nothing until the capture names its ring', () => {
+        const { result, rerender, unmount } = renderFollow([config('demo', 'r0')]);
+
+        rerender({ list: [config('demo', 'r1')] });
+
+        expect(result.current.liveConfig).toBe('demo');
+        unmount();
+    });
+
+    it('stops once the capture names a ring a list loaded before disagrees with', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        rerender({ list: [config('demo', 'r1')] });
+        read('r0');
+
+        expect(result.current.liveConfig).toBeNull();
+        unmount();
+    });
+
+    it('keeps reading when the list it was started on is older than the config', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r1');
+        expect(result.current.liveConfig).toBe('demo');
+        rerender({ list: [config('demo', 'r1')] });
+
+        expect(result.current.liveConfig).toBe('demo');
+        unmount();
+    });
+
+    it('stops when the config is saved with another ring after the capture started', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r1');
+        rerender({ list: [config('demo', 'r2')] });
+
+        expect(result.current.liveConfig).toBeNull();
+        unmount();
+    });
+
+    it('keeps reading while the list is loading or failed to load', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: null });
+
+        expect(result.current.liveConfig).toBe('demo');
+        unmount();
+    });
+
+    it('takes the list it is restarted on as its own, older than the config or not', () => {
+        const { result, rerender, read, unmount } = renderFollow([config('demo', 'r0')]);
+
+        read('r0');
+        rerender({ list: [config('demo', 'r0'), config('other', 'r1')] });
+        // The config was saved with another ring before the restart, which
+        // the list shown has not caught up with.
+        act(() => result.current.startCapture('demo'));
+        read('r2');
+
+        expect(result.current.liveConfig).toBe('demo');
+        rerender({ list: [config('demo', 'r2')] });
+        expect(result.current.liveConfig).toBe('demo');
+        rerender({ list: [config('demo', 'r3')] });
+
+        expect(result.current.liveConfig).toBeNull();
         unmount();
     });
 });

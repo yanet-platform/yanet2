@@ -3,9 +3,10 @@ package ring
 // One lock covers each request that reads or changes the registry.
 //
 // The request holds the lock from start to end. This includes taking and
-// releasing a lease. So a delete cannot overlap with a create of the same
-// name, or with a new lease on the same handle. Without this, a consumer
-// could bind by handle to a ring that the dataplane no longer has.
+// releasing a lease, and a read joining the readers of a ring. So a delete
+// cannot overlap with a create of the same name, or with a new lease on the
+// same handle. Without this, a consumer could bind by handle to a ring that
+// the dataplane no longer has.
 
 import (
 	"context"
@@ -44,7 +45,10 @@ var ErrHandleGone = errors.New("ring handle no longer exists")
 
 // Lease blocks the delete of one ring handle until Release.
 //
-// A lease comes from RingService.Acquire. Release is the only way to
+// A consumer takes a lease through RingService.Acquire for as long as it
+// needs the ring to stay, such as from resolving a ring by name until its
+// configuration that links the ring is published. A stream reading a ring
+// takes none: deleting the ring ends the stream. Release is the only way to
 // remove the block. It is safe to call more than once. It only affects the
 // handle the lease was taken for.
 type Lease struct {
@@ -75,15 +79,83 @@ func (m *Lease) Release() {
 	m.once.Do(m.release)
 }
 
+// errRingDeleted is the cause that ends the life of a ring being deleted.
+//
+// It tells the ring's readers why their read ended, apart from a shutdown.
+var errRingDeleted = errors.New("ring deleted")
+
 // ringEntry is one registered ring.
 //
-// Its fields are set once at create and never change. Only the service,
-// while it holds its lock, replaces an entry or removes it from the
-// registry.
+// Its fields are set once at create. Only the service, while it holds its
+// lock, replaces an entry or removes it from the registry; reads join and
+// leave its readers, and its life ends.
 type ringEntry struct {
 	Handle Handle
 	Name   string
 	Object *ringshm.Ring
+	// life ends when the ring is deleted, which ends every read of it, or
+	// when the service shuts down.
+	life context.Context
+	stop context.CancelCauseFunc
+	// readers counts the reads that still read the ring's memory.
+	//
+	// A read joins only while the entry is registered, and through the
+	// service lock. A delete ends the reads and waits for the count to reach
+	// zero before it frees the ring.
+	readers sync.WaitGroup
+}
+
+// newRingEntry is the entry of a ring the service just created.
+//
+// The entry lives as long as the service does, or until it is deleted.
+func newRingEntry(life context.Context, handle Handle, name string, object *ringshm.Ring) *ringEntry {
+	entryLife, stop := context.WithCancelCause(life)
+	return &ringEntry{
+		Handle: handle,
+		Name:   name,
+		Object: object,
+		life:   entryLife,
+		stop:   stop,
+	}
+}
+
+// JoinReaders makes the caller a reader of the ring: a delete of the ring
+// waits until the caller is a reader no more.
+func (m *ringEntry) JoinReaders() {
+	m.readers.Add(1)
+}
+
+// LeaveReaders ends what JoinReaders began: the caller reads the ring no
+// more.
+func (m *ringEntry) LeaveReaders() {
+	m.readers.Done()
+}
+
+// Reading returns the context of a read of the ring, ended by the context
+// given, by a delete of the ring and by a shutdown of the service.
+func (m *ringEntry) Reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.life, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// Deleted reports whether the ring was deleted, as a shutdown of the
+// service also ends its life without deleting it.
+func (m *ringEntry) Deleted() bool {
+	return errors.Is(context.Cause(m.life), errRingDeleted)
+}
+
+// EndReads ends every read of the ring and returns once they stopped
+// reading its memory.
+//
+// The caller holds the service lock, so no read joins the ring meanwhile:
+// a read joins only through the lock, and only while the ring is registered.
+func (m *ringEntry) EndReads() {
+	m.stop(errRingDeleted)
+	m.readers.Wait()
 }
 
 // Option configures a RingService.
@@ -121,7 +193,8 @@ func WithLog(log *zap.Logger) Option {
 //
 // It owns every ring it creates. It is the only code that frees a ring. It
 // also gives out the leases that a consumer uses to bind to a ring by
-// handle.
+// handle, and streams the records of a ring to its readers. A reader holds
+// no lease: deleting the ring ends its streams with NotFound.
 type RingService struct {
 	ringpb.UnimplementedRingServiceServer
 
@@ -137,6 +210,10 @@ type RingService struct {
 	// increment.
 	leases     map[Handle]int
 	nextHandle Handle
+	// life is the parent of the life of every registered ring, so a
+	// shutdown ends every read of a ring.
+	life context.Context
+	stop context.CancelFunc
 	// deferred holds deleted entries that could not be freed yet.
 	//
 	// The free was refused because a live configuration generation still
@@ -155,11 +232,14 @@ func NewRingService(owner *agent.Agent, opts ...Option) *RingService {
 		opt(o)
 	}
 
+	life, stop := context.WithCancel(context.Background())
 	return &RingService{
 		agent:   owner,
 		options: o.UpdateOptions,
 		rings:   map[string]*ringEntry{},
 		leases:  map[Handle]int{},
+		life:    life,
+		stop:    stop,
 		log:     o.Log,
 	}
 }
@@ -229,8 +309,7 @@ func (m *RingService) CreateRing(
 	}
 
 	m.nextHandle++
-	entry := &ringEntry{Handle: m.nextHandle, Name: name, Object: object}
-	m.rings[name] = entry
+	m.rings[name] = newRingEntry(m.life, m.nextHandle, name, object)
 
 	m.log.Info("created ring",
 		zap.String("ring", name),
@@ -292,8 +371,10 @@ func ringInfo(entry *ringEntry) *ringpb.RingInfo {
 //
 // The delete is refused in two cases: a lease from Acquire holds the ring,
 // or a published module config links the ring by name. In both cases the
-// ring stays registered and usable. The caller must release the lease or
-// update the linking module, then retry.
+// ring stays registered and usable; the caller lets the lease go or updates
+// the linking module, then retries. A stream reading the ring holds no
+// lease: the delete ends it with NotFound and returns once it stopped
+// reading, so the ring is never freed under its readers.
 func (m *RingService) DeleteRing(
 	ctx context.Context,
 	req *ringpb.DeleteRingRequest,
@@ -342,6 +423,11 @@ func (m *RingService) DeleteRing(
 			return nil, status.Errorf(codes.Internal, "failed to delete ring %q: %v", name, err)
 		}
 	}
+
+	// The reads of the ring see its life end and leave before the ring is
+	// freed: a reader copies its memory. The lock stays held until the ring
+	// leaves the registry, so no read joins it in between.
+	entry.EndReads()
 
 	// The delete published a generation without this ring.
 	//

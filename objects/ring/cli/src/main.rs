@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use args::{CreateCmd, DeleteCmd, ModeCmd, ShowCmd};
+use args::{CreateCmd, DeleteCmd, ModeCmd, ReadCmd, ShowCmd};
 use bytesize::ByteSize;
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
@@ -19,6 +19,10 @@ use ync::{
 };
 
 mod args;
+mod dump_mode;
+mod printer;
+mod read;
+mod writer;
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod ringpb {
@@ -32,6 +36,9 @@ fn client(channel: LayeredChannel) -> RingServiceClient<LayeredChannel> {
         .accept_compressed(CompressionEncoding::Gzip)
 }
 
+/// A connected ring service with the endpoint it reached.
+type RingService = Service<RingServiceClient<LayeredChannel>>;
+
 /// Manages standalone ring objects that module configs can link by name.
 #[derive(Debug, Clone, Parser)]
 #[command(version = ync::version(), about)]
@@ -43,9 +50,24 @@ pub struct Cmd {
     pub globals: GlobalArgs,
 }
 
-type RingCliService = Service<RingServiceClient<LayeredChannel>>;
+/// One ring as the list prints it.
+struct RingRow {
+    name: String,
+    capacity: u64,
+    publish_batch: u32,
+}
 
-impl Tabled for RingInfo {
+impl From<&RingInfo> for RingRow {
+    fn from(ring: &RingInfo) -> Self {
+        Self {
+            name: ring.name.clone(),
+            capacity: ring.capacity,
+            publish_batch: ring.publish_batch,
+        }
+    }
+}
+
+impl Tabled for RingRow {
     const LENGTH: usize = 3;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
@@ -65,7 +87,7 @@ impl Tabled for RingInfo {
     }
 }
 
-async fn ring_create(service: &mut RingCliService, cmd: CreateCmd) -> Result<(), Error> {
+async fn ring_create(service: &mut RingService, cmd: CreateCmd) -> Result<(), Error> {
     let request = CreateRingRequest {
         name: cmd.name.clone(),
         capacity: cmd.capacity,
@@ -84,7 +106,7 @@ async fn ring_create(service: &mut RingCliService, cmd: CreateCmd) -> Result<(),
     Ok(())
 }
 
-async fn ring_list(service: &mut RingCliService) -> Result<(), Error> {
+async fn ring_list(service: &mut RingService) -> Result<(), Error> {
     let response = service
         .unary("list", ListRingsRequest {}, async |client, request| {
             client.list_rings(request).await
@@ -102,7 +124,7 @@ async fn ring_list(service: &mut RingCliService) -> Result<(), Error> {
                 return;
             }
 
-            let mut rows = response.rings.clone();
+            let mut rows: Vec<RingRow> = response.rings.iter().map(RingRow::from).collect();
             rows.sort_by(|a, b| a.name.cmp(&b.name));
 
             display::print_table_from_entries(rows);
@@ -112,7 +134,7 @@ async fn ring_list(service: &mut RingCliService) -> Result<(), Error> {
     Ok(())
 }
 
-async fn ring_show(service: &mut RingCliService, cmd: ShowCmd) -> Result<(), Error> {
+async fn ring_show(service: &mut RingService, cmd: ShowCmd) -> Result<(), Error> {
     let request = ShowRingRequest { name: cmd.name.clone() };
 
     let response = service
@@ -147,7 +169,7 @@ async fn ring_show(service: &mut RingCliService, cmd: ShowCmd) -> Result<(), Err
     Ok(())
 }
 
-async fn ring_delete(service: &mut RingCliService, cmd: DeleteCmd) -> Result<(), Error> {
+async fn ring_delete(service: &mut RingService, cmd: DeleteCmd) -> Result<(), Error> {
     let request = DeleteRingRequest { name: cmd.name.clone() };
 
     service
@@ -164,6 +186,10 @@ async fn ring_delete(service: &mut RingCliService, cmd: DeleteCmd) -> Result<(),
     Ok(())
 }
 
+async fn ring_read(service: &mut RingService, cmd: ReadCmd) -> Result<(), Error> {
+    read::read(service, &cmd.name, cmd.capture).await
+}
+
 async fn run(cmd: Cmd) -> Result<(), Error> {
     let action = cmd.mode.action();
     let mut service = Service::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
@@ -173,6 +199,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::List => ring_list(&mut service).await,
         ModeCmd::Show(args) => ring_show(&mut service, args).await,
         ModeCmd::Delete(args) => ring_delete(&mut service, args).await,
+        ModeCmd::Read(args) => ring_read(&mut service, args).await,
     }
 }
 

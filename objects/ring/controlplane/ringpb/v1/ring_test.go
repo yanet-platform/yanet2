@@ -114,3 +114,11 @@ func Test_ShowAndDeleteRequests_ValidateName(t *testing.T) {
 	require.EqualError(t, (&ringpb.ShowRingRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
 	require.EqualError(t, (&ringpb.DeleteRingRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
 }
+
+// Test_ReadRecordsRequest_ValidateName checks that reading a ring applies
+// the name rules to its name field.
+func Test_ReadRecordsRequest_ValidateName(t *testing.T) {
+	require.EqualError(t, (&ringpb.ReadRecordsRequest{}).Validate(), "name is required")
+	require.EqualError(t, (&ringpb.ReadRecordsRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
+	require.NoError(t, (&ringpb.ReadRecordsRequest{Name: "captures"}).Validate())
+}

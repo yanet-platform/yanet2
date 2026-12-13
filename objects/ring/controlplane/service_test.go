@@ -32,7 +32,7 @@ import (
 // pdump's capture to write records into its rings.
 //
 // Tests reach it through a real gRPC server that runs the validate
-// interceptor.
+// interceptors of a gateway, on unary calls and on streams.
 type ringFixture struct {
 	service *ring.RingService
 	client  ringpb.RingServiceClient
@@ -55,7 +55,10 @@ func newRingFixture(t *testing.T, extraModules ...string) *ringFixture {
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := grpc.NewServer(grpc.ChainUnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(xgrpc.ValidateUnaryInterceptor()),
+		grpc.ChainStreamInterceptor(xgrpc.ValidateStreamInterceptor()),
+	)
 	service.Register(server)
 	var group errgroup.Group
 	group.Go(func() error { return server.Serve(listener) })

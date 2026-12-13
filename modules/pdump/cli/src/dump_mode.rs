@@ -51,16 +51,6 @@ pub fn to_str(mode: u32) -> &'static str {
     }
 }
 
-pub fn to_char(mode: u32) -> char {
-    let input = mode & INPUT != 0;
-    let drops = mode & DROPS != 0;
-    match (input, drops) {
-        (true, false) => 'I',
-        (false, true) => 'D',
-        _ => 'U', // Multiple modes active or unknown mode, return 'U' for 'UNKNOWN'
-    }
-}
-
 impl From<Mode> for u32 {
     fn from(val: Mode) -> Self {
         let mut mode: u32 = 0;

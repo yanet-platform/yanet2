@@ -32,6 +32,15 @@ breaking:
       - modules/dscp/controlplane/dscppb/v1/dscp.proto
     FIELD_SAME_JSON_NAME:
       - modules/dscp/controlplane/dscppb/v1/dscp.proto
+    # TODO: drop once the ring read removal (#3804) reaches main; a ring is
+    # read through its own service, RingService.ReadRecords, so the pdump
+    # service lost ReadDump and its record messages. A client that still
+    # calls ReadDump gets Unimplemented. The file's other declarations stay
+    # under the gate.
+    RPC_NO_DELETE:
+      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
+    PACKAGE_MESSAGE_NO_DELETE:
+      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
   ignore:
     # TODO: drop once the fossil removal reaches main; the deprecated
     # acl SyncConfig is deleted with its field slots reserved by number

@@ -31,6 +31,25 @@ block `i` for `min(ChunkLen, Len - i*ChunkLen)` elements on both allocation
 and release. Freeing a short tail as a full block can return it to the wrong
 size class.
 
+## Ring records are read through the ring service
+
+A ring's records are streamed by the ring's own service, by ring name:
+`RingService.ReadRecords` returns what `PdumpService.ReadDump` returned,
+without the two device aliases that were already deprecated. The pdump
+module service no longer reads a ring for its clients.
+
+`PdumpService.ReadDump` is removed, with its record messages, and so is
+`yanet-cli-pdump read`. A client built before this change gets
+`Unimplemented` from a control plane of this version: read through
+`RingService.ReadRecords` instead, as `yanet-cli-ring read --name <ring>`
+does. That command needs a control plane of this version. The pdump web
+page comes from the control plane it talks to and needs no step.
+
+A stream of records holds no lease now. Deleting the ring it reads ends the
+stream with `NotFound` instead of being refused, so a control plane of this
+version deletes a ring that anything is reading. A reader that wants to go
+on reads the ring registered under the name after that.
+
 ## Go code builds without cgo
 
 The dataplane test helper is a C program, and no Go code of the repository

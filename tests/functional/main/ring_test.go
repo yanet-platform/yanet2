@@ -206,8 +206,9 @@ func captureMarker(i int) string {
 // A config cannot be created without naming a ring, and naming an absent
 // one is rejected too; neither attempt leaves a config behind. Once bound
 // and wired into the traffic path, the config captures every packet that
-// crosses it into the ring, readable back as a PCAP stream whose header
-// snaplen is the fixed value regardless of the configured capture snaplen.
+// crosses it into the ring, readable back through the ring CLI as a PCAP
+// file whose header snaplen is the fixed value regardless of the configured
+// capture snaplen.
 // The ring stays referenced while the config exists, so deleting it is
 // refused; removing the config first clears the way. It does not run in
 // parallel, since it rewrites the function device 01:00.0's input
@@ -331,12 +332,12 @@ func testPdumpRingCapture(t *testing.T, fw *framework.TestFramework) {
 		exitPath := capturePath + ".exit"
 		command := fmt.Sprintf(
 			"%s read --name %s --dump-format pcap --num %d -o %s; status=$?; echo $status > %s; exit $status",
-			framework.CLIPdump, configName, captureCount, capturePath, exitPath,
+			framework.CLIRing, ringName, captureCount, capturePath, exitPath,
 		)
 		_, err := fw.ExecuteCommand("rm -f " + exitPath)
 		require.NoError(t, err)
-		require.NoError(t, fw.StartGuestService("pdump-reader", "/bin/sh", "-c", command))
-		t.Cleanup(func() { require.NoError(t, fw.StopGuestService("pdump-reader")) })
+		require.NoError(t, fw.StartGuestService("ring-reader", "/bin/sh", "-c", command))
+		t.Cleanup(func() { require.NoError(t, fw.StopGuestService("ring-reader")) })
 
 		pg := NewPacketGenerator()
 		exited := false
@@ -359,11 +360,11 @@ func testPdumpRingCapture(t *testing.T, fw *framework.TestFramework) {
 				break
 			}
 		}
-		require.True(t, exited, "pdump read must capture %d records before the deadline", captureCount)
+		require.True(t, exited, "the ring read must capture %d records before the deadline", captureCount)
 
 		exitCode, err := fw.ExecuteCommand("cat " + exitPath)
 		require.NoError(t, err, "reading the background read's exit code failed")
-		require.Equal(t, "0", strings.TrimSpace(exitCode), "pdump read must exit cleanly")
+		require.Equal(t, "0", strings.TrimSpace(exitCode), "the ring read must exit cleanly")
 
 		snaplen, records := readPcapRecords(t, readGuestFileBase64(t, fw, capturePath))
 		require.Equal(t, uint32(65535), snaplen, "pcap header snaplen must be fixed regardless of capture snaplen")

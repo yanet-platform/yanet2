@@ -1,8 +1,8 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
 import { useAsyncData } from '@yanet/core/hooks/useAsyncData';
 import { useConfigListCache } from '@yanet/core/hooks/useConfigListCache';
-import { pdumpApi, type PdumpRecord } from '@yanet/core/api/pdump';
-import { ring, type RingInfo } from '@yanet/core/api/ring';
+import { pdumpApi } from '@yanet/core/api/pdump';
+import { ring, type RingInfo, type RingRecord } from '@yanet/core/api/ring';
 import { base64ToUint8Array, compareNatural, parsePacket, toaster } from '@yanet/core/utils';
 import type { PdumpConfigInfo, CapturedPacket } from './types';
 
@@ -104,8 +104,8 @@ export const useRings = () => {
             await refetch();
             return true;
         } catch (err) {
-            // A ring linked or leased by a pdump config refuses with
-            // FailedPrecondition; the service message explains which.
+            // A ring linked by a pdump config refuses with FailedPrecondition;
+            // the service message says so.
             toaster.error('pdump-ring-delete-error', `Failed to delete ring "${name}"`, err);
             return false;
         }
@@ -124,6 +124,15 @@ export const useRings = () => {
 interface CaptureState {
     /** Config currently being streamed, or null. */
     liveConfig: string | null;
+    /**
+     * The ring the live capture reads.
+     *
+     * Its config names it once the capture resolved it; until then, and
+     * once no capture is live, there is none.
+     */
+    capturedRing: string | undefined;
+    /** Counts the captures started: a restart of the same config counts too. */
+    captureSeq: number;
     /** Per-config packet buffers. */
     packetsByConfig: Record<string, CapturedPacket[]>;
     error: Error | null;
@@ -155,6 +164,8 @@ export const usePdumpCapture = (paused: boolean) => {
     pausedRef.current = paused;
     const [state, setState] = useState<CaptureState>({
         liveConfig: null,
+        capturedRing: undefined,
+        captureSeq: 0,
         packetsByConfig: {},
         error: null,
     });
@@ -232,6 +243,8 @@ export const usePdumpCapture = (paused: boolean) => {
         setState((prev) => ({
             ...prev,
             liveConfig: configName,
+            capturedRing: undefined,
+            captureSeq: prev.captureSeq + 1,
             error: null,
         }));
 
@@ -280,10 +293,14 @@ export const usePdumpCapture = (paused: boolean) => {
         }
         ppsSamplerRef.current = window.setTimeout(samplePps, PPS_SAMPLE_INTERVAL_MS);
 
-        pdumpApi.readDump(
+        pdumpApi.readCapture(
             configName,
             {
-                onMessage: (record: PdumpRecord) => {
+                onRing: (ringName: string) => {
+                    if (abortController.signal.aborted) return;
+                    setState((prev) => ({ ...prev, capturedRing: ringName }));
+                },
+                onMessage: (record: RingRecord) => {
                     if (abortController.signal.aborted) return;
                     pendingLoss.current += Number(record.lost_before ?? 0);
                     if (pausedRef.current) return;
@@ -296,7 +313,7 @@ export const usePdumpCapture = (paused: boolean) => {
                     // PacketDrawer reads only record.meta.* fields; all byte-level display
                     // uses parsed.raw (Uint8Array). At snaplen=16384 the base64 string is
                     // ~22 KB; dropping it saves ~110 MB across MAX_PACKETS=5000 packets.
-                    const slimRecord: PdumpRecord = record.data
+                    const slimRecord: RingRecord = record.data
                         ? { ...record, data: undefined }
                         : record;
 
@@ -340,6 +357,7 @@ export const usePdumpCapture = (paused: boolean) => {
                     setState((prev) => ({
                         ...prev,
                         liveConfig: null,
+                        capturedRing: undefined,
                         error,
                     }));
                 },
@@ -349,6 +367,7 @@ export const usePdumpCapture = (paused: boolean) => {
                     setState((prev) => ({
                         ...prev,
                         liveConfig: null,
+                        capturedRing: undefined,
                     }));
                 },
             },
@@ -378,6 +397,7 @@ export const usePdumpCapture = (paused: boolean) => {
         setState((prev) => ({
             ...prev,
             liveConfig: null,
+            capturedRing: undefined,
         }));
     }, [flushLoss]);
 
@@ -412,6 +432,8 @@ export const usePdumpCapture = (paused: boolean) => {
 
     return {
         liveConfig: state.liveConfig,
+        capturedRing: state.capturedRing,
+        captureSeq: state.captureSeq,
         packetsByConfig: state.packetsByConfig,
         lossByConfig,
         ppsByConfig,
@@ -425,6 +447,48 @@ export const usePdumpCapture = (paused: boolean) => {
 
 /** Stable empty packet array for configs with no captured packets yet. */
 const EMPTY_PACKETS: CapturedPacket[] = [];
+
+/**
+ * Ends the live capture once its config no longer captures into the ring
+ * the capture reads.
+ *
+ * A capture reads the ring its config named when the capture started and
+ * goes on reading it whatever happens to the config afterwards. The page
+ * shows a capture as a property of a config, so a config that a list
+ * loaded after that no longer holds ends the capture, and so does such a
+ * list that shows the config with another ring than the one the capture
+ * reads. The list the capture was started on may be older than the
+ * capture, so it ends nothing. A list still loading or failed to load ends
+ * nothing either, nor does a config whose details a list could not load.
+ */
+export const useCaptureFollowsConfig = (
+    capture: Pick<ReturnType<typeof usePdumpCapture>, 'liveConfig' | 'capturedRing' | 'captureSeq' | 'stopCapture'>,
+    configs: PdumpConfigInfo[] | null,
+): void => {
+    const { liveConfig, capturedRing, stopCapture, captureSeq } = capture;
+    // The list the live capture was started on: it changes only when a
+    // capture starts.
+    const listAtStart = useRef(configs);
+
+    useEffect(() => {
+        listAtStart.current = configs;
+    }, [captureSeq]);
+
+    useEffect(() => {
+        if (!liveConfig || configs === null || configs === listAtStart.current) {
+            return;
+        }
+        const config = configs.find(c => c.name === liveConfig);
+        if (!config) {
+            stopCapture();
+            return;
+        }
+        const saved = config.config?.ring_name;
+        if (capturedRing !== undefined && saved !== undefined && saved !== capturedRing) {
+            stopCapture();
+        }
+    }, [configs, liveConfig, capturedRing, stopCapture]);
+};
 
 /**
  * Selects the packets for a single config from the per-config map,

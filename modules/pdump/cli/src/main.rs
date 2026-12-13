@@ -1,31 +1,24 @@
-use args::{DeleteCmd, ModeCmd, ReadCmd, SetConfigCmd, ShowConfigCmd};
+use args::{DeleteCmd, ModeCmd, SetConfigCmd, ShowConfigCmd};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
 use pdumppb::{
-    DeleteConfigRequest, ListConfigsRequest, ReadDumpRequest, ShowConfigRequest, ShowConfigResponse,
+    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, ShowConfigResponse,
     pdump_service_client::PdumpServiceClient, pdump_service_server::SERVICE_NAME,
 };
 use ringpb::{ListRingsRequest, ring_service_client::RingServiceClient};
-use tokio::{
-    signal::{unix, unix::SignalKind},
-    task::JoinSet,
-};
-use tokio_util::sync::CancellationToken;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{LayeredChannel, Service},
     completion, display,
-    errors::{Error, ErrorKind},
+    errors::Error,
     output,
 };
 
-use crate::{pdumppb::SetConfigRequest, writer::PdumpWriter};
+use crate::pdumppb::SetConfigRequest;
 
 mod args;
 mod dump_mode;
-mod printer;
-mod writer;
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod pdumppb {
@@ -61,7 +54,6 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
         ModeCmd::Show(cmd) => show_config(&mut service, cmd).await,
         ModeCmd::Set(cmd) => set_config(&mut service, cmd).await,
         ModeCmd::Delete(cmd) => delete_config(&mut service, cmd).await,
-        ModeCmd::Read(cmd) => read_dump(&mut service, cmd).await,
     }
 }
 
@@ -171,97 +163,6 @@ async fn delete_config(service: &mut PdumpService, cmd: DeleteCmd) -> Result<(),
     output::success("delete", format_args!("Deleted config '{}'.", cmd.config_name));
 
     Ok(())
-}
-
-async fn read_dump(service: &mut PdumpService, cmd: ReadCmd) -> Result<(), Error> {
-    let cancellation_token = CancellationToken::new();
-    let done = cancellation_token.clone();
-
-    let mut reader_set = JoinSet::new();
-    let (tx, rx) = tokio::sync::mpsc::channel::<pdumppb::Record>(16);
-
-    let request = ReadDumpRequest { name: cmd.config_name.clone() };
-    log::trace!("read_data request: {request:?}");
-    // A rejected request (including an unknown config) fails this call
-    // before any `Record` is sent: the server returns a trailers-only
-    // response, which tonic surfaces as `Err` from this same `await`, just
-    // like a unary call.
-    let stream = service
-        .client()
-        .read_dump(request)
-        .await
-        .map_err(service.not_found("read", &format!("config '{}'", cmd.config_name)))?
-        .into_inner();
-    log::debug!("read_data successfully acquired data stream for {}", cmd.config_name,);
-
-    // Register before the first byte is written, so that a closed output
-    // reaches the writer instead of the default SIGPIPE disposition.
-    let mut sig_pipe = unix::signal(SignalKind::pipe()).expect("failed to register SIGPIPE handler");
-
-    // Opened once the capture is granted, so that a rejected request
-    // leaves an existing file alone.
-    let output = cmd.output.clone().unwrap_or_else(|| "-".to_owned());
-    let dump_writer = PdumpWriter::new(cmd.dump_format, &output)
-        .map_err(|err| service.invalid("read", format!("cannot write to '{output}': {err}")))?;
-
-    reader_set.spawn(writer::pdump_stream_reader(stream, tx.clone(), done.clone()));
-    drop(tx);
-
-    // Spawn outside the reader_set to get unpinable join handler.
-    let mut write_jh =
-        tokio::task::spawn_blocking(move || writer::pdump_write(dump_writer, rx, cmd.num, std::io::stderr()));
-
-    let mut finished = None;
-    tokio::select! {
-        _ = sig_pipe.recv() => {
-            log::debug!("the output pipe is closed, stopping the capture");
-            cancellation_token.cancel();
-        }
-        _ = tokio::signal::ctrl_c() => {
-            log::debug!("interrupted, stopping the capture");
-            cancellation_token.cancel();
-        }
-        res = &mut write_jh => {
-            log::debug!("the writer finished, stopping the capture");
-            cancellation_token.cancel();
-            finished = Some(res);
-        }
-    }
-
-    // A capture stopped by a signal leaves the writer running, so wait for
-    // it to drain the channel and flush before reporting anything.
-    let written = match finished {
-        Some(res) => res,
-        None => (&mut write_jh).await,
-    };
-
-    let mut result = match written {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(write_failed(service, err.to_string())),
-        Err(err) => Err(write_failed(service, format!("the writer task failed: {err}"))),
-    };
-
-    while let Some(res) = reader_set.join_next().await {
-        let failure = match res {
-            Ok(Ok(())) => continue,
-            Ok(Err(status)) => (service.status("read"))(status),
-            Err(err) => write_failed(service, format!("the reader task failed: {err}")),
-        };
-
-        if result.is_ok() {
-            result = Err(failure);
-        } else {
-            log::debug!("the capture also failed to read the stream: {}", failure.message());
-        }
-    }
-
-    result
-}
-
-/// Reports a failure of the local capture pipeline, which has no gRPC
-/// status of its own.
-fn write_failed(service: &PdumpService, message: String) -> Error {
-    Error::new(ErrorKind::Rpc, "read", service.endpoint(), message)
 }
 
 fn config_block(config: &pdumppb::Config) -> display::KeyValue {
