@@ -1,0 +1,427 @@
+package yanetsnap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+)
+
+// RestoreOptions tunes a replay.
+type RestoreOptions struct {
+	// Skip names the passes to leave out, by the section constants.
+	Skip map[string]bool
+	// ConfigTypes restricts the config pass to these module types; nil
+	// replays every type.
+	ConfigTypes map[string]bool
+	// DeviceTypes restricts the device pass to these device types; nil
+	// replays every type.
+	DeviceTypes map[string]bool
+	// KeepGoing replays on past a failure and reports it at the end.
+	KeepGoing bool
+	// Progress is told about every object the replay reaches; nil stays
+	// silent.
+	Progress func(message string)
+}
+
+// RestoreFailure is one object a replay could not apply.
+type RestoreFailure struct {
+	// Section is the pass the object belongs to and Object names it.
+	Section string
+	Object  string
+	Err     string
+}
+
+func (m RestoreFailure) String() string {
+	return fmt.Sprintf("%s %s: %s", m.Section, m.Object, m.Err)
+}
+
+// RestoreReport is what a replay did.
+type RestoreReport struct {
+	// Applied counts the writes that succeeded.
+	Applied int
+	// Unsupported lists the objects no write of this tool recreates.
+	Unsupported []string
+	Failures    []RestoreFailure
+}
+
+// Restore replays a snapshot onto a gateway.
+//
+// The passes run in the order the objects depend on each other, and every
+// write brings the object of that name to the captured state, so a replay
+// onto a gateway that already serves the configuration changes nothing. An
+// object the target holds and the snapshot does not is left alone.
+func (m *Snapshot) Restore(ctx context.Context, connection grpc.ClientConnInterface, options RestoreOptions) (*RestoreReport, error) {
+	progress := options.Progress
+	if progress == nil {
+		progress = func(string) {}
+	}
+	report := &RestoreReport{}
+	for _, section := range Sections {
+		if options.Skip[section] {
+			progress("skipped " + section)
+			continue
+		}
+		err := m.restoreSection(ctx, connection, section, options, report, progress)
+		if err != nil && !options.KeepGoing {
+			return report, err
+		}
+	}
+	if len(report.Failures) > 0 {
+		return report, fmt.Errorf("%d objects failed to replay", len(report.Failures))
+	}
+	return report, nil
+}
+
+func (m *Snapshot) restoreSection(
+	ctx context.Context,
+	connection grpc.ClientConnInterface,
+	section string,
+	options RestoreOptions,
+	report *RestoreReport,
+	progress func(string),
+) error {
+	switch section {
+	case SectionMaps:
+		for _, captured := range m.Maps {
+			// The sizing of the table is what the statistics return; the
+			// worker count and the stash size stay unset, which resolves
+			// to the dataplane's own choice.
+			statistics := captured.Stats.GetStats()
+			request := &fwstatemappb.CreateMapRequest{
+				Name:             captured.Name,
+				Kind:             captured.Kind,
+				IndexSize:        statistics.GetIndexSize(),
+				ExtraBucketCount: statistics.GetExtraBucketCount(),
+			}
+			client := fwstatemappb.NewFWStateMapServiceClient(connection)
+			err := m.apply(ctx, report, progress, section, captured.Name, func(ctx context.Context) error {
+				return create(ctx,
+					func(ctx context.Context) error {
+						_, err := client.CreateMap(ctx, request)
+						return err
+					},
+					func(ctx context.Context) (bool, error) { return sameMap(ctx, client, request) },
+				)
+			})
+			if err != nil {
+				return err
+			}
+		}
+	case SectionRings:
+		for _, captured := range m.Rings {
+			request := &ringpb.CreateRingRequest{
+				Name:         captured.GetName(),
+				Capacity:     captured.GetCapacity(),
+				PublishBatch: captured.GetPublishBatch(),
+			}
+			client := ringpb.NewRingServiceClient(connection)
+			err := m.apply(ctx, report, progress, section, captured.GetName(), func(ctx context.Context) error {
+				return create(ctx,
+					func(ctx context.Context) error {
+						_, err := client.CreateRing(ctx, request)
+						return err
+					},
+					func(ctx context.Context) (bool, error) { return sameRing(ctx, client, request) },
+				)
+			})
+			if err != nil {
+				return err
+			}
+		}
+	case SectionConfigs:
+		return m.restoreConfigs(ctx, connection, options, report, progress)
+	case SectionFunctions:
+		for _, function := range m.Functions {
+			request := &ynpb.UpdateFunctionRequest{Function: function}
+			err := m.apply(ctx, report, progress, section, function.GetId().GetName(), func(ctx context.Context) error {
+				_, err := ynpb.NewFunctionServiceClient(connection).Update(ctx, request)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		}
+	case SectionPipelines:
+		for _, pipeline := range m.Pipelines {
+			request := &ynpb.UpdatePipelineRequest{Pipeline: pipeline}
+			err := m.apply(ctx, report, progress, section, pipeline.GetId().GetName(), func(ctx context.Context) error {
+				_, err := ynpb.NewPipelineServiceClient(connection).Update(ctx, request)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		}
+	case SectionDevices:
+		return m.restoreDevices(ctx, connection, options, report, progress)
+	}
+	return nil
+}
+
+// restoreConfigs replays the module configurations, module type by module
+// type in the order their links need.
+//
+// The instance description, not the capture, names what to replay: a
+// configuration the capture missed is reported as unsupported rather than
+// silently left out.
+func (m *Snapshot) restoreConfigs(
+	ctx context.Context,
+	connection grpc.ClientConnInterface,
+	options RestoreOptions,
+	report *RestoreReport,
+	progress func(string),
+) error {
+	configs := slices.Clone(m.Configs)
+	sort.SliceStable(configs, func(left, right int) bool {
+		first, second := moduleKinds[configs[left].Type], moduleKinds[configs[right].Type]
+		if first.Order != second.Order {
+			return first.Order < second.Order
+		}
+		return configs[left].Type < configs[right].Type
+	})
+	captured := map[string]proto.Message{}
+	for _, config := range configs {
+		captured[config.Type+"/"+config.Name] = config.Response
+	}
+	for _, published := range m.Instance.GetCpConfigs() {
+		object := published.GetType() + "/" + published.GetName()
+		if options.ConfigTypes != nil && !options.ConfigTypes[published.GetType()] {
+			progress("skipped config " + object)
+			continue
+		}
+		response, ok := captured[object]
+		if !ok {
+			report.Unsupported = append(report.Unsupported, fmt.Sprintf("config %s: the capture holds no configuration", object))
+			continue
+		}
+		kind, known := moduleKinds[published.GetType()]
+		if !known || kind.NewWrite == nil || kind.Write == nil {
+			report.Unsupported = append(report.Unsupported, fmt.Sprintf(
+				"config %s: this tool replays no configuration of module type %q", object, published.GetType(),
+			))
+			continue
+		}
+		request, err := WriteRequest(response, kind.NewWrite(), kind.NameField, published.GetName())
+		if err != nil {
+			return fail(report, progress, SectionConfigs, object, err)
+		}
+		err = m.apply(ctx, report, progress, SectionConfigs, object, func(ctx context.Context) error {
+			return kind.Write(ctx, connection, request)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreDevices replays the devices in the order of the registry: what
+// the write of the device type carries, then what the write leaves out.
+//
+// The pipeline bindings come from the read of the device type wherever it
+// returns them; a type whose read leaves them out, such as the traffic
+// generator, takes them from the instance description. A generator then
+// takes its frames and its rate, and is left alone when the capture holds
+// no frames of it: without them it would run another traffic.
+func (m *Snapshot) restoreDevices(
+	ctx context.Context,
+	connection grpc.ClientConnInterface,
+	options RestoreOptions,
+	report *RestoreReport,
+	progress func(string),
+) error {
+	infos := slices.Clone(m.Instance.GetDevices())
+	sort.SliceStable(infos, func(left, right int) bool {
+		return infos[left].GetIndex() < infos[right].GetIndex()
+	})
+	for _, info := range infos {
+		deviceType, name := info.GetType(), info.GetName()
+		object := deviceType + "/" + name
+		if options.DeviceTypes != nil && !options.DeviceTypes[deviceType] {
+			progress("skipped device " + object)
+			continue
+		}
+		kind, known := deviceKinds[deviceType]
+		request := newDeviceWriteRequest(deviceType)
+		if !known || request == nil || kind.Write == nil {
+			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: this tool replays no device of type %q", object, deviceType))
+			continue
+		}
+		config := m.DeviceResponse(deviceType, name)
+		if config == nil {
+			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
+			continue
+		}
+		request, err := m.deviceRequest(info, config, request)
+		if err != nil {
+			return fail(report, progress, SectionDevices, object, err)
+		}
+		frames, missed := m.FramesResponse(deviceType, name), m.FramesMissed(deviceType, name)
+		if kind.Restore != nil && frames == nil {
+			// A generator without its frames would run another traffic
+			// than the one captured.
+			reason := "the capture holds no frames"
+			if missed != "" {
+				reason += ": " + missed
+			}
+			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: %s", object, reason))
+			continue
+		}
+		err = m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
+			if err := kind.Write(ctx, connection, request); err != nil {
+				return err
+			}
+			if kind.Restore == nil {
+				return nil
+			}
+			return kind.Restore(ctx, connection, name, config, frames)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deviceRequest builds the write of one device from the configuration
+// the capture holds for it.
+//
+// The pipeline bindings come from the read of the device type wherever it
+// returns them; a type whose read leaves them out, such as the traffic
+// generator, takes them from the instance description.
+func (m *Snapshot) deviceRequest(info *ynpb.DeviceInfo, config, request proto.Message) (proto.Message, error) {
+	name := info.GetName()
+	request, err := WriteRequest(config, request, "name", name)
+	if err != nil {
+		return nil, err
+	}
+	bindings := request.ProtoReflect().Descriptor().Fields().ByName("device")
+	if bindings != nil && !request.ProtoReflect().Has(bindings) {
+		request.ProtoReflect().Set(bindings, protoreflect.ValueOfMessage(deviceBindings(info).ProtoReflect()))
+	}
+	return request, nil
+}
+
+// create applies a write that adds an object, which the target may hold
+// already.
+//
+// A map and a ring are added, not replaced. A target that holds one of
+// the name keeps it when it is the captured one, so a replay onto a
+// gateway that already serves the configuration changes nothing. One
+// that differs fails the write: configs link the object, and it is not
+// replaced behind their back.
+func create(
+	ctx context.Context,
+	write func(context.Context) error,
+	same func(context.Context) (bool, error),
+) error {
+	err := write(ctx)
+	if status.Code(err) != codes.AlreadyExists {
+		return err
+	}
+	identical, err := same(ctx)
+	if err != nil {
+		return fmt.Errorf("the target holds an object of that name which does not read back: %s", describeError(err))
+	}
+	if !identical {
+		return errors.New("the target holds an object of that name that differs; delete it before the replay")
+	}
+	return nil
+}
+
+// sameMap reports whether the map of a request a target holds is the one
+// the request creates: of the family and the sizing captured.
+func sameMap(
+	ctx context.Context,
+	client fwstatemappb.FWStateMapServiceClient,
+	request *fwstatemappb.CreateMapRequest,
+) (bool, error) {
+	maps, err := client.ListMaps(ctx, &fwstatemappb.ListMapsRequest{})
+	if err != nil {
+		return false, err
+	}
+	response, err := client.GetMapStats(ctx, &fwstatemappb.GetMapStatsRequest{Name: request.GetName()})
+	if err != nil {
+		return false, err
+	}
+	statistics := response.GetStats()
+	return maps.GetKinds()[request.GetName()] == request.GetKind() &&
+		statistics.GetIndexSize() == request.GetIndexSize() &&
+		statistics.GetExtraBucketCount() == request.GetExtraBucketCount(), nil
+}
+
+// sameRing reports whether the ring of a request a target holds is the
+// one the request creates.
+func sameRing(
+	ctx context.Context,
+	client ringpb.RingServiceClient,
+	request *ringpb.CreateRingRequest,
+) (bool, error) {
+	response, err := client.ShowRing(ctx, &ringpb.ShowRingRequest{Name: request.GetName()})
+	if err != nil {
+		return false, err
+	}
+	ring := response.GetRing()
+	return ring.GetCapacity() == request.GetCapacity() &&
+		ring.GetPublishBatch() == request.GetPublishBatch(), nil
+}
+
+// apply runs one write and accounts for its outcome.
+func (m *Snapshot) apply(
+	ctx context.Context,
+	report *RestoreReport,
+	progress func(string),
+	section, object string,
+	write func(context.Context) error,
+) error {
+	started := time.Now()
+	err := write(ctx)
+	if err != nil {
+		return fail(report, progress, section, object, err)
+	}
+	report.Applied++
+	progress(fmt.Sprintf("applied %s %s in %s", section, object, time.Since(started).Round(time.Millisecond)))
+	return nil
+}
+
+// fail records a write that failed; the error returned carries the object.
+func fail(report *RestoreReport, progress func(string), section, object string, err error) error {
+	failure := RestoreFailure{Section: section, Object: object, Err: describeError(err)}
+	report.Failures = append(report.Failures, failure)
+	err = errors.New(failure.String())
+	progress("failed " + err.Error())
+	return err
+}
+
+// deviceBindings is the pipeline bindings of a device as the instance
+// description lists them.
+func deviceBindings(info *ynpb.DeviceInfo) *commonpb.Device {
+	convert := func(pipelines []*ynpb.DevicePipelineInfo) []*commonpb.DevicePipeline {
+		converted := make([]*commonpb.DevicePipeline, 0, len(pipelines))
+		for _, pipeline := range pipelines {
+			converted = append(converted, &commonpb.DevicePipeline{
+				Name:   pipeline.GetName(),
+				Weight: pipeline.GetWeight(),
+			})
+		}
+		return converted
+	}
+	return &commonpb.Device{
+		Input:  convert(info.GetInputPipelines()),
+		Output: convert(info.GetOutputPipelines()),
+	}
+}

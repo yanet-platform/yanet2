@@ -1,0 +1,246 @@
+# Configuration snapshot and hardware-free replay
+
+Two commands over the configuration a YANET gateway serves:
+
+- `yanet-snapshot` captures the configuration of a running gateway over
+  gRPC, replays a capture onto another gateway, and tells how a gateway
+  differs from a capture.
+- `yanet-replay` rebuilds a capture on the dataplane of this build, with
+  no device, no hugepages and no privileges, serves it through the
+  regular gateway, and sends a packet capture through it.
+
+```bash
+tools/yanet-snapshot.sh dump --endpoint grpc://[::1]:8080 --out ~/snapshots/fw3
+tools/yanet-snapshot.sh restore --endpoint grpc://[::1]:8080 ~/snapshots/fw3
+tools/yanet-snapshot.sh verify --endpoint grpc://[::1]:8080 ~/snapshots/fw3
+tools/yanet-snapshot.sh show ~/snapshots/fw3
+
+tools/yanet-replay.sh ~/snapshots/fw3 kni0-0.pcap --per-packet
+tools/yanet-replay.sh ~/snapshots/fw3 kni0-0.pcap --bench -count 6
+tools/yanet-replay.sh ~/snapshots/fw3 --serve 127.0.0.1:8080
+```
+
+## Build
+
+Both wrapper scripts build their command and run it; the build cache of
+Go keeps that short.
+
+`yanet-snapshot` is plain Go. Beside the toolchain it needs the generated
+protobuf code of the tree, which `make proto-go` writes once.
+
+`yanet-replay` is a test of the tree: the dataplane runs on the harness
+of the tests, in a helper process that only test code drives. The tree
+has to be built once, and built again when its C layout changes:
+
+```bash
+meson setup build && make go-test-prepare
+```
+
+A benchmark measures the helper as it was built. One built without
+optimizations, or with sanitizers, says nothing about a release build, and
+the benchmark prints a warning beside its rows; measure on a tree
+configured with `--buildtype=release`. `YANET_NATIVE_DATAPLANE` names
+another helper binary in place of the one of the tree.
+
+## Capture
+
+The capture reads the instance description, which names every module,
+config, function, pipeline, agent and device, and then reads every object
+through the service of its type: module configurations, functions,
+pipelines, devices, the frames and the rate of a traffic generator, fwstate
+maps and rings.
+
+```bash
+tools/yanet-snapshot.sh dump --endpoint grpc://[::1]:8080 --out DIR [--compact] [--timeout 5m]
+```
+
+The endpoint takes `grpc://host:port`, `grpcs://host:port`, `unix:///path`
+or a bare `host:port`, and is read from `YANET_ENDPOINT` when the flag is
+left out. An authenticating gateway takes `--auth-token TOKEN` (or
+`YANET_SNAPSHOT_TOKEN`) or `--auth-basic USER:PASSWORD`; TLS takes `--ca`,
+`--cert` with `--key`, and `--server-name`.
+
+A read that fails is recorded in the manifest in place of its file and the
+capture goes on, so a config lost to a control plane restart does not cost
+the rest; the command then exits with 1 and `show` lists what is missing.
+Every document is read back before it is stored: a message that does not
+read back as itself is reported as missed, never stored half.
+
+A snapshot directory holds one JSON document per object, readable and
+diffable, beside `manifest.json`:
+
+```
+instance.json  devices.json  services.json  workers.json  manifest.json
+configs/<module type>/<name>.json   functions/<name>.json   pipelines/<name>.json
+devices/<device type>/<name>.json   frames/<device type>/<name>.json
+objects/fwstatemap/<name>.json      objects/ring/<name>.json
+```
+
+A document is the JSON form of its message: the field names as the proto
+declares them, an address or a network as its text, an enum as its
+declared name, defaults left out. It edits by hand: a snapshot with a
+changed rule file is a scenario. A member the message does not declare
+fails the read instead of being skipped.
+
+## Replay onto a gateway
+
+```bash
+tools/yanet-snapshot.sh restore [--endpoint ...] DIR [--skip maps,rings] [--only acl,forward] [--keep-going]
+```
+
+The passes run in the order the objects depend on each other: maps and
+rings, then configs, functions, pipelines and devices. Every write brings
+its object to the captured state, so a replay onto a gateway that already
+serves the configuration changes nothing; an object the target holds and
+the snapshot does not is left alone. A map or a ring the target holds
+under a captured name is kept when it is the captured one and refused
+when it differs, since configs link it. A traffic generator takes its
+pipelines, then its frames, then its rate.
+
+An object nothing in the tool writes is listed as not replayed, and the
+command exits with 1: the gateway then holds another configuration than
+the snapshot.
+
+`verify` captures the gateway again and reports every difference, by
+whole messages: a device, the frames and the rate of a generator, the
+kind and the sizing of a map. It exits with 1 when there is one.
+
+## Replay without hardware
+
+`yanet-replay` runs the dataplane on the shared harness of the tests
+(`dataplane_ut`): the real modules, the real pipeline round, one worker.
+Its control plane is the real gateway with the real module services of
+this build, served in memory, so the snapshot is replayed the way a live
+one is and every config compiles through the production code.
+
+What stays out is the port itself. The replay follows the dataplane:
+
+- A packet enters on a port, as a batch a worker polled does, and lands
+  on the plain device of the port's name. `-ingress PORT` names the port;
+  `auto`, the default, takes the port the captured workers poll.
+- Any other device, a VLAN or a VXLAN one, is reached through a forward
+  rule from a port and hands its traffic to a port the same way. A device
+  that no port backs drops what its pipelines finish.
+- An entry with no pipeline drops every packet it is handed.
+- A device may not bind one pipeline as its input and as its output.
+
+The ports of the harness are the plain devices of the capture; `-devices`
+adds ports, for a capture of fewer ports than a scenario needs.
+
+Without a snapshot the tool starts an empty dataplane of the module and
+device types asked for and serves it until interrupted:
+
+```bash
+tools/yanet-replay.sh --serve 127.0.0.1:8080 -devices port0 -modules acl,forward,route -adapters plain,vlan
+```
+
+The regular clients and the Rust CLIs then configure it as they configure
+a live one. No packet flows there: a pipeline round runs only when one of
+the two passes below asks for it, so a served dataplane is for configuring
+and for reading a configuration back. `-serve` serves a snapshot the same
+way, beside the two passes.
+
+### A capture in capture order
+
+```bash
+tools/yanet-replay.sh SNAPSHOT PCAP [--ingress PORT] [--per-packet] [--limit N] [--burst 32] [-out DIR] [-verify]
+```
+
+The capture is read from pcap and pcapng, Ethernet link type. The
+sequential pass sends the packets in capture order, a run of frames of
+one port per round, and moves the clock of the dataplane along the
+capture timestamps, so a stateful module times its state out as it did
+while the traffic was live. It writes into `-out`, the directory of the
+capture by default:
+
+- `<capture>.verdicts`: one character per packet with `-per-packet`,
+  `P` forwarded, `D` dropped, `K` retained by a module beyond the round,
+  `?` refused by the parser.
+- `<capture>.counters`: the counters of every module after the pass.
+- `<capture>.rulehits`: every counter the access control rules expanded,
+  a counter and its packets per line, sorted by the counter, the form the
+  rule hits of a replay are diffed in.
+
+A traffic generator of the capture is stopped before the pass and the
+report says so for each: the capture already holds what reached the port,
+and a generator left running would send its frames beside those of the
+capture.
+
+`-verify` reads every replayed config back and compares it with the
+snapshot by its whole message; without it the names and the device
+bindings are compared. A difference fails the run. The configs the replay
+could not serve are reported as not replayed and are not compared again.
+
+### A benchmark over the capture
+
+```bash
+tools/yanet-replay.sh SNAPSHOT PCAP --bench [--batch 32] [--windows 64] [--reset auto|none|payload] \
+    [-count 6] [-benchtime 1s]
+```
+
+The benchmark is a Go benchmark with one row per window of consecutive
+packets; the windows spread evenly over the capture, so a window sees the
+mix of flows, packet sizes and devices a worker saw at that moment. A row
+holds the time of one pipeline round over the packets of its window and
+the throughput of one worker that implies. The standard output holds the
+rows alone and the report goes to the error output:
+
+```bash
+tools/yanet-replay.sh ~/snapshots/fw3 kni0-0.pcap --bench -count 6 > before.txt
+# change the code and rebuild the tree
+tools/yanet-replay.sh ~/snapshots/fw3 kni0-0.pcap --bench -count 6 > after.txt
+benchstat before.txt after.txt
+```
+
+A packet the pipeline leaves changed has to be put back before the next
+round, and that reset is part of the measured loop, so two measurements
+compare only under the same reset. Whether the bytes of a frame are
+restored is read off the configuration, unless `-reset` says otherwise; a
+header boundary that a tag or an encapsulation moves is restored either
+way. The row is named after the reset, so runs under different resets
+are never laid side by side.
+
+The rounds repeat the packets of their window, so a stateful module meets
+the flows it has already seen: the number is of the steady state. The
+loop of the harness has an overhead of its own, largest at small batches.
+The traffic generators of the capture are stopped before the benchmark as
+well, and the report says so.
+
+### What a replay leaves out
+
+- The module types pdump and l3b have no control plane in the replay:
+  their configs are reported as not replayed and left out of the
+  comparison. A pipeline that runs such a config fails the replay, since
+  the dataplane refuses to bind a device to it: what the config does to
+  the traffic cannot be reproduced. The rings the configs of the packet
+  dump link are replayed on their own.
+- One worker, and no receive or transmit of a real port: the numbers are
+  of the pipeline round, not of a box.
+- A fwstate map is created with the size the capture read; its worker
+  count and stash size are the choices of the dataplane. The entries of
+  the state tables have a read of their own and are not captured: they
+  are what the traffic left, not the configuration.
+- The control plane zone takes the size the capture implies; `-cp-memory`
+  sets it. Its storage is anonymous and sparse, so a zone larger than the
+  memory of the machine costs what the pages it uses hold.
+
+## Tests
+
+```bash
+go test ./tools/yanetsnap/ ./tools/yanet-snapshot/
+go test ./tools/yanet-replay/
+```
+
+The last needs the helper of the harness, as every dataplane test does.
+The replay tests seed a stateful firewall of two VLANs through the
+gateway, capture it, replay it onto a second dataplane and check that the
+same capture meets the same verdicts and the same rule hits.
+
+`Test_Replay_CaptureOrder` and `Benchmark_Replay_Windows` are the two
+passes of the tool. They skip under the test run of the tree and take the
+flags of the replay behind `go test` after `-args`:
+
+```bash
+go test ./tools/yanet-replay -run '^Test_Replay_CaptureOrder$' -v -args -snapshot ~/snapshots/fw3 -pcap kni0-0.pcap
+go test ./tools/yanet-replay -run '^$' -bench '^Benchmark_Replay_Windows$' -args -snapshot ~/snapshots/fw3 -pcap kni0-0.pcap
+```
