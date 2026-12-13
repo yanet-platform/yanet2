@@ -102,6 +102,46 @@ func Test_BuildSlots_RecycledBlock(t *testing.T) {
 	t.Run("three lines per worker", func(t *testing.T) { checkSlots(t, 3, 384, [257]byte{0: 7, 256: 9}) })
 }
 
+// Test_BuildZeroedSlots_RecycledBlock verifies that no bytes survive reuse,
+// including padding in the payload and after the last worker's value.
+func Test_BuildZeroedSlots_RecycledBlock(t *testing.T) {
+	type padded struct {
+		Tag   uint8
+		Value uint64
+	}
+	t.Run("partial line", func(t *testing.T) { checkZeroedSlots[padded](t, 128) })
+	t.Run("partial second line", func(t *testing.T) { checkZeroedSlots[[129]byte](t, 256) })
+}
+
+// checkZeroedSlots inspects the full allocation through a second mapping.
+func checkZeroedSlots[T any](t *testing.T, stride int) {
+	t.Helper()
+	const workers = 3
+	writer, reader := workerArena[T](t)
+	ctx := &writer.Context
+	free := shmalloc.FreeSize(&writer.Allocator)
+	size := workers * stride
+	block := shmalloc.Alloc(&writer.Allocator, uintptr(size))
+	require.NotNil(t, block)
+	shmalloc.Free(&writer.Allocator, block, uintptr(size))
+
+	require.NoError(t, sdk.BuildZeroedSlots(ctx, &writer.Field, workers))
+
+	require.Equal(t, block, unsafe.Pointer(writer.Field.Slots.Get()))
+	require.Equal(t, uint64(workers), reader.Field.Workers)
+	require.Equal(t, uint64(size), ctx.BallocSize)
+	start := unsafe.Pointer(reader.Field.Slots.Get())
+	require.NotNil(t, start)
+	require.Zero(t, uintptr(start)%128)
+	require.Equal(t, make([]byte, size), unsafe.Slice((*byte)(start), size))
+
+	sdk.FreeSlots(ctx, &writer.Field)
+	require.True(t, reader.Field.Slots.IsNil())
+	require.Zero(t, reader.Field.Workers)
+	require.Equal(t, free, shmalloc.FreeSize(&writer.Allocator))
+	require.Equal(t, ctx.BallocSize, ctx.BfreeSize)
+}
+
 // Test_BuildSlots_NoStorage verifies that an empty payload still records
 // its workers, but neither empty case needs an allocator.
 func Test_BuildSlots_NoStorage(t *testing.T) {
@@ -121,6 +161,18 @@ func Test_BuildSlots_NoStorage(t *testing.T) {
 	sdk.FreeSlots(&ctx, &empty)
 	sdk.FreeSlots(&ctx, &zero)
 	require.Zero(t, zero.Workers)
+
+	empty.Workers = 7
+	empty.Slots.Set(new(uint64))
+	zero.Slots.Set(new(struct{}))
+	require.NoError(t, sdk.BuildZeroedSlots(&ctx, &empty, 0))
+	require.NoError(t, sdk.BuildZeroedSlots(&ctx, &zero, 3))
+	require.True(t, empty.Slots.IsNil())
+	require.Zero(t, empty.Workers)
+	require.True(t, zero.Slots.IsNil())
+	require.Equal(t, uint64(3), zero.Workers)
+	sdk.FreeSlots(&ctx, &empty)
+	sdk.FreeSlots(&ctx, &zero)
 	require.Zero(t, ctx.BallocCount)
 	require.Zero(t, ctx.BfreeCount)
 }
@@ -158,6 +210,14 @@ func checkLimits[T any](t *testing.T, stride uint64) {
 
 			err := sdk.BuildSlots(ctx, &state.Field, tc.workers, seed)
 
+			require.ErrorIs(t, err, tc.want)
+			require.True(t, state.Field.Slots.IsNil())
+			require.Zero(t, state.Field.Workers)
+			sdk.FreeSlots(ctx, &state.Field)
+
+			state.Field.Workers = 7
+			state.Field.Slots.Set(&seed)
+			err = sdk.BuildZeroedSlots(ctx, &state.Field, tc.workers)
 			require.ErrorIs(t, err, tc.want)
 			require.True(t, state.Field.Slots.IsNil())
 			require.Zero(t, state.Field.Workers)

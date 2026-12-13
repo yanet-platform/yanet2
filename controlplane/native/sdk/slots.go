@@ -35,29 +35,49 @@ func workerBytes[T any](count uint64) uintptr {
 //
 // A failed build leaves the field empty. Exhaustion returns shmalloc.ErrNoMemory.
 func BuildSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T], workers uint64, seed T) error {
+	return buildSlots(ctx, field, workers, &seed)
+}
+
+// BuildZeroedSlots clears the entire slot block, including padding within
+// and between slots. The all-zero bit pattern must be a valid initial value.
+//
+// The placement, payload and failure rules are the same as for BuildSlots.
+func BuildZeroedSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T], workers uint64) error {
+	return buildSlots(ctx, field, workers, nil)
+}
+
+func buildSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T], workers uint64, seed *T) error {
 	*field = shm.PerWorker[T]{}
-	if workers == 0 || unsafe.Sizeof(seed) == 0 {
+	size := unsafe.Sizeof(*new(T))
+	if workers == 0 || size == 0 {
 		field.Workers = workers
 		return nil
 	}
 	stride := workerBytes[T](1)
-	if stride < unsafe.Sizeof(seed) || workers > uint64(shmalloc.MaxSize/stride) {
-		return fmt.Errorf("%w: %d worker slots of %d bytes exceed one block", ErrInvalidArgument, workers, unsafe.Sizeof(seed))
+	if stride < size || workers > uint64(shmalloc.MaxSize/stride) {
+		return fmt.Errorf("%w: %d worker slots with %d-byte stride exceed the %d-byte block limit",
+			ErrInvalidArgument, workers, stride, shmalloc.MaxSize,
+		)
 	}
-	block := shmalloc.ContextAlloc(ctx, uintptr(workers)*stride)
+	total := uintptr(workers) * stride
+	block := shmalloc.ContextAlloc(ctx, total)
 	if block == nil {
 		return shmalloc.ErrNoMemory
 	}
-	for worker := range workers {
-		*(*T)(unsafe.Add(block, uintptr(worker)*stride)) = seed
+	if seed == nil {
+		clear(unsafe.Slice((*byte)(block), total))
+	} else {
+		for worker := range workers {
+			*(*T)(unsafe.Add(block, uintptr(worker)*stride)) = *seed
+		}
 	}
 	field.Slots.Set((*T)(block))
 	field.Workers = workers
 	return nil
 }
 
-// FreeSlots releases the block to the context used by BuildSlots and resets
-// the field. The owner must first ensure no worker can still access it.
+// FreeSlots returns the block to its original context and resets the field.
+// The owner must first ensure no worker can still access it.
 func FreeSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T]) {
 	size := uintptr(field.Workers) * workerBytes[T](1)
 	shmalloc.ContextFree(ctx, unsafe.Pointer(field.Slots.Get()), size)

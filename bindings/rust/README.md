@@ -64,8 +64,14 @@ Each worker gets a private copy. The payload must be plain `Copy + ShmLayout + S
 data without pointers, relative links or owned storage. A zero-sized payload
 uses no block: Rust opens it at the field's own address. With workers present,
 place that field at an address aligned for the **Rust payload**, not just the
-Go view. On rollback or after the last reader releases the owner, call
-`sdk.FreeSlots(ctx, &body.Workers)` with the same memory context.
+Go view.
+
+If all-zero bytes are a valid initial state and the whole block must start
+clear, use `sdk.BuildZeroedSlots(ctx, &body.Workers, workers)` instead.
+It also clears padding within and between slots, which assigning a typed
+zero does not guarantee. For either builder, on rollback or after the last
+reader releases the owner, call `sdk.FreeSlots(ctx, &body.Workers)` with
+the same memory context.
 
 Import `PerWorker` and `Chunks` from `yanet_sdk` or its prelude. Low-level
 callers use `yanet_sys::dp`, not `yanet_sys::dp::fields`. Rebuild the layout
