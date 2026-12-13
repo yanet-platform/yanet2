@@ -92,7 +92,7 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	}
 	require.NotNil(t, device, "port0 has a context")
 	input := device.InputPipelines.Get()
-	context := unsafe.Slice(input.PipelinePtrs.Get(), input.PipelineCount)[0].Get()
+	context := registry.EntryPipelines(input)[0].Get()
 	var order []string
 	for function := range registry.Pointees(registry.Slice(context.FunctionPtrs.Get(), context.Length)) {
 		order = append(order, shm.String(function.CpFunction.Get().Name[:]))

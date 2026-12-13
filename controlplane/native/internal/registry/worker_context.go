@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 )
 
 // TransmitBucketCapacity returns the number of packet lists the transmit
@@ -26,4 +27,28 @@ func TransmitBucketCapacity(ports uint64) uint64 {
 	}
 	line := layout.CacheLineSize / uint64(unsafe.Sizeof(layout.PacketList{}))
 	return max(ports, line)
+}
+
+// EntryPipelines returns the slots of a device entry's pipelines: the
+// entry's own single slot when it has one pipeline, its pointer array
+// otherwise.
+//
+// A parent of one child keeps that child in its context and allocates no
+// pointer array, so a walk over the slots by index reads the same either
+// way. The build fills them, and the link walk and the teardown read them,
+// as C's device_entry_ectx_pipeline_slots.
+func EntryPipelines(entry *layout.DeviceEntryEctx) []shm.Ptr[layout.PipelineEctx] {
+	if entry.PipelineCount == 1 {
+		return Slice(&entry.Pipeline, 1)
+	}
+	return Slice(entry.PipelinePtrs.Get(), entry.PipelineCount)
+}
+
+// FunctionChains returns the slots of a function's chains, as EntryPipelines
+// returns the pipelines of a device entry.
+func FunctionChains(function *layout.FunctionEctx) []shm.Ptr[layout.ChainEctx] {
+	if function.ChainCount == 1 {
+		return Slice(&function.Chain, 1)
+	}
+	return Slice(function.ChainPtrs.Get(), function.ChainCount)
 }

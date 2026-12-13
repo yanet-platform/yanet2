@@ -7,12 +7,12 @@
 #include "lib/dataplane/pipeline/pipeline.h"
 #include "pipeline_round.h"
 
-// Run one device entry on its own schedule.
+// Run one device entry on a front of its own.
 //
-// The batch is detached so redirects land in the reusable inbox; input
-// entry processing has no packet transmission allowed, so its whole
-// output is dropped and the only chance for a packet to survive is
-// being routed into a device entry by a module.
+// The batch leaves the entry's inbox for that front, so redirects land in
+// the emptied inbox; input entry processing has no packet transmission
+// allowed, so its whole output is dropped and the only chance for a
+// packet to survive is being routed into a device entry by a module.
 //
 // The invocation consumes the entry's deadline — any invocation,
 // including a packet-driven one before the deadline — and the entry
@@ -28,15 +28,18 @@ worker_run_entry(
 	struct packet_front *packet_front
 ) {
 	struct device_ectx *device_ectx = device_entry_ectx->abs_device_ectx;
-	struct packet_front *schedule = &device_entry_ectx->schedule;
 
 	device_entry_ectx->deadline_ns = DEVICE_ENTRY_DEADLINE_NEVER;
 	struct device_entry_ectx *previous_entry =
 		config_gen_ectx->current_entry;
 	config_gen_ectx->current_entry = device_entry_ectx;
 
-	struct packet_front active = *schedule;
-	packet_front_init(schedule);
+	// The entry keeps nothing of the batch: the front holds it for the
+	// run and merges its results into the round below, so a context
+	// field is written for a packet only when a handler routes it here.
+	struct packet_front active;
+	packet_front_init(&active);
+	packet_front_take_inbox(&active, &device_entry_ectx->schedule);
 
 	bool landed = false;
 

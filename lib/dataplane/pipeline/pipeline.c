@@ -120,29 +120,30 @@ chain_ectx_process(
 // Run the function's only chain.
 //
 // With a single chain every packet maps to chain 0, so the per-packet hash
-// demux is skipped: the whole list is moved to a private front in one step.
-// The chain still runs on its own front, so drops accumulated by earlier
-// functions stay hidden from this chain's modules, matching the isolation the
-// per-chain demux provided.
+// demux is skipped: the whole list is moved to a front of this call in one
+// step. The chain still runs on a front of its own, so drops accumulated by
+// earlier functions stay hidden from this chain's modules, matching the
+// isolation the per-chain demux provided.
 static void
 function_ectx_run_single_chain(
 	struct dp_worker *dp_worker,
 	struct function_ectx *function_ectx,
 	struct packet_front *packet_front
 ) {
-	struct chain_ectx *chain_ectx = function_ectx->abs_chains[0];
+	struct chain_ectx *chain_ectx = function_ectx->abs_chain;
 
-	struct packet_front *schedule = &chain_ectx->schedule;
-	packet_front_take_input(schedule, packet_front);
+	struct packet_front stage;
+	packet_front_init(&stage);
+	packet_front_take_input(&stage, packet_front);
 
-	chain_ectx_process(dp_worker, chain_ectx, schedule);
+	chain_ectx_process(dp_worker, chain_ectx, &stage);
 
-	packet_front_merge(packet_front, schedule);
+	packet_front_merge(packet_front, &stage);
 }
 
 // Demultiplex packets across the function's chains by hash.
 //
-// Each chain is processed on its own packet front and the results are merged
+// Each chain is processed on a front of its own and the results are merged
 // back into the caller's front.
 static void
 function_ectx_run_chains(
@@ -158,7 +159,7 @@ function_ectx_run_chains(
 
 		struct chain_ectx *chain_ectx =
 			function_ectx->chain_map[map_idx];
-		packet_front_input(&chain_ectx->schedule, packet);
+		packet_inbox_input(&chain_ectx->schedule, packet);
 
 		packet = packet_list_pop(&packet_front->output);
 	}
@@ -170,11 +171,16 @@ function_ectx_run_chains(
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
 		struct chain_ectx *chain_ectx = chains[idx];
 
-		chain_ectx_process(
-			dp_worker, chain_ectx, &chain_ectx->schedule
-		);
+		// The chain takes what the demux listed on it onto a front of
+		// this iteration, which leaves its inbox empty for the next
+		// one.
+		struct packet_front stage;
+		packet_front_init(&stage);
+		packet_front_take_inbox(&stage, &chain_ectx->schedule);
 
-		packet_front_merge(packet_front, &chain_ectx->schedule);
+		chain_ectx_process(dp_worker, chain_ectx, &stage);
+
+		packet_front_merge(packet_front, &stage);
 	}
 }
 
@@ -300,29 +306,30 @@ pipeline_ectx_process(
 // Run the entry's only pipeline.
 //
 // With a single pipeline every packet maps to pipeline 0, so the per-packet
-// hash demux is skipped: the whole list is moved to a private front in one
-// step. The pipeline still runs on its own front, so drops accumulated by the
-// device handler stay hidden from its functions, matching the isolation the
-// per-pipeline demux provided.
+// hash demux is skipped: the whole list is moved to a front of this call in
+// one step. The pipeline still runs on a front of its own, so drops
+// accumulated by the device handler stay hidden from its functions, matching
+// the isolation the per-pipeline demux provided.
 static inline void
 device_entry_ectx_dispatch_single(
 	struct dp_worker *dp_worker,
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
-	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipelines[0];
+	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
 
-	struct packet_front *schedule = &pipeline_ectx->schedule;
-	packet_front_take_output(schedule, packet_front);
+	struct packet_front stage;
+	packet_front_init(&stage);
+	packet_front_take_output(&stage, packet_front);
 
-	pipeline_ectx_process(dp_worker, pipeline_ectx, schedule);
+	pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
 
-	packet_front_merge(packet_front, schedule);
+	packet_front_merge(packet_front, &stage);
 }
 
 // Demultiplex the handler output across the entry's pipelines by hash.
 //
-// Each pipeline is processed on its own packet front and the results are merged
+// Each pipeline is processed on a front of its own and the results are merged
 // back into the caller's front.
 static inline void
 device_entry_ectx_dispatch_many(
@@ -339,7 +346,7 @@ device_entry_ectx_dispatch_many(
 	while (packet != NULL) {
 		uint64_t map_idx = ((uint64_t)packet->hash * map_size) >> 32;
 		struct pipeline_ectx *pipeline_ectx = pipeline_map[map_idx];
-		packet_front_output(&pipeline_ectx->schedule, packet);
+		packet_inbox_input(&pipeline_ectx->schedule, packet);
 
 		packet = packet_list_pop(&packet_front->output);
 	}
@@ -349,11 +356,19 @@ device_entry_ectx_dispatch_many(
 	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
 		struct pipeline_ectx *pipeline_ectx = pipelines[idx];
 
-		pipeline_ectx_process(
-			dp_worker, pipeline_ectx, &pipeline_ectx->schedule
+		// The pipeline takes what the demux listed on it onto the
+		// output side of a front of this iteration, where its first
+		// function finds the output of the entry, and its inbox is left
+		// empty for the next demux.
+		struct packet_front stage;
+		packet_front_init(&stage);
+		packet_front_take_inbox_output(
+			&stage, &pipeline_ectx->schedule
 		);
 
-		packet_front_merge(packet_front, &pipeline_ectx->schedule);
+		pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
+
+		packet_front_merge(packet_front, &stage);
 	}
 }
 

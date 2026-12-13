@@ -17,6 +17,10 @@
 //
 //  4. The single-pipeline fast path delivers the whole batch to the one bound
 //     pipeline intact.
+//
+//  5. A function or a device entry of several children lists each packet on
+//     the child its hash selects, and the child runs on a front of its own
+//     holding exactly those packets.
 package pipeline_test
 
 import (
@@ -377,4 +381,271 @@ func TestEmptyPipelineDeviceDropsAllPackets(t *testing.T) {
 		"device entry with no pipeline must not forward any packet")
 	require.Len(t, result.Drop, packetCount,
 		"device entry with no pipeline must drop all packets")
+}
+
+// demuxHashes are the hashes of one batch through a parent of two children
+// of weights three and one: three packets for the first child's slots, and
+// two for the last slot, which the second child takes.
+var demuxHashes = []uint32{0, 0, 0, 0xffffffff, 0xffffffff}
+
+// demuxBatch builds the packets of one batch through a hash demux.
+func demuxBatch(t *testing.T) []gopacket.Packet {
+	t.Helper()
+
+	packets := make([]gopacket.Packet, len(demuxHashes))
+	for idx := range packets {
+		packets[idx] = dispatchUDPPacket(t)
+	}
+	return packets
+}
+
+// moduleCounterPackets returns the packet count of a module's counter at
+// its position in the pipeline of port0 on worker zero.
+func moduleCounterPackets(
+	t *testing.T,
+	h *nativetest.Dataplane,
+	pipeline, function, chain, moduleType, moduleName, counter string,
+) uint64 {
+	t.Helper()
+
+	counters := h.ModuleCounters(t, zone.ModulePosition{
+		Device: "port0", Pipeline: pipeline, Function: function, Chain: chain,
+		ModuleType: moduleType, ModuleName: moduleName,
+	}, []string{counter})
+	byName := nativetest.ValueCounters(counters)
+	require.Contains(t, byName, counter)
+	return byName[counter][0]
+}
+
+// countersOf returns the counters of the entity the tags select on worker
+// zero, by name.
+func countersOf(t *testing.T, h *nativetest.Dataplane, tags ...zone.CounterTag) map[string]uint64 {
+	t.Helper()
+
+	return nativetest.SingleValueCounters(h.Counters(t, tags, nil))
+}
+
+// publishDemuxForwarder routes every IPv4 packet to the output of port0
+// through the forward module of the given name.
+func publishDemuxForwarder(t *testing.T, h *nativetest.Dataplane, owner *agent.Agent, name string) {
+	t.Helper()
+
+	forwardtest.PublishSink(t, h, owner, name, []forwardshm.ForwardRule{{
+		Target:  "port0",
+		Mode:    forwardshm.ModeOut,
+		Counter: name,
+		Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+		Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+	}})
+}
+
+// Test_HashDemuxFunction_RunsEachChainOnItsOwnFront verifies that a
+// function of two chains lists each packet on the chain its hash
+// selects and runs that chain on a front holding exactly these packets.
+//
+// The heavy chain takes three of the four hash slots and forwards what it
+// runs; the light chain takes the fourth and drops what it runs. Two
+// rounds must forward six packets and drop four in total, with each chain's
+// module counting only its own: a packet reaches no second chain and no
+// later round, because a chain's inbox empties into its front.
+func Test_HashDemuxFunction_RunsEachChainOnItsOwnFront(t *testing.T) {
+	const (
+		allowACL    = "demux-allow"
+		denyACL     = "demux-deny"
+		forwardName = "demux-fwd"
+		function    = "demux-fn"
+		pipeline    = "demux-pipe"
+	)
+
+	h, agent, backend := setupACLBackend(t, "demux-fn-test", "forward")
+	publishMatchAllACL(t, h, backend, allowACL, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, denyACL, aclshm.ActionDeny)
+	publishDemuxForwarder(t, h, agent, forwardName)
+
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: function,
+		Chains: []cpconfig.FunctionChainConfig{
+			{Weight: 3, Chain: cpconfig.ChainConfig{
+				Name: "heavy",
+				Modules: []cpconfig.ChainModuleConfig{
+					{Type: "acl", Name: allowACL},
+					{Type: "forward", Name: forwardName},
+				},
+			}},
+			{Weight: 1, Chain: cpconfig.ChainConfig{
+				Name:    "light",
+				Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: denyACL}},
+			}},
+		},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+		Name:      pipeline,
+		Functions: []string{function},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: pipeline, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
+
+	const rounds = 2
+	for range rounds {
+		result, err := h.HandlePacketsWithHashes(demuxHashes, demuxBatch(t)...)
+		require.NoError(t, err)
+		require.Len(t, result.Output, 3, "the heavy chain forwards the packets of its slots")
+		require.Len(t, result.Drop, 2, "the light chain drops the packets of its slot")
+	}
+
+	byName := countersOf(t, h,
+		zone.CounterTag{Key: "device", Value: "port0"},
+		zone.CounterTag{Key: "pipeline", Value: pipeline},
+		zone.CounterTag{Key: "function", Value: function},
+		zone.CounterTag{Key: "kind", Value: "function"},
+	)
+	require.Equal(t, uint64(rounds*5), byName["input"], "the function counts every packet once")
+	require.Equal(t, uint64(rounds*3), byName["pending_output"], "and routes what the heavy chain routed to the output entry")
+	require.Equal(t, uint64(rounds*2), byName["drop"], "and drops what the light chain dropped")
+	require.Equal(t, uint64(rounds*3), moduleCounterPackets(t, h, pipeline, function, "heavy", "acl", allowACL, "rx"),
+		"the heavy chain's module sees only the packets listed on the chain")
+	require.Equal(t, uint64(rounds*2), moduleCounterPackets(t, h, pipeline, function, "light", "acl", denyACL, "rx"),
+		"the light chain's module sees only the packets listed on the chain")
+	require.Equal(t, uint64(rounds*2), moduleCounterPackets(t, h, pipeline, function, "light", "acl", denyACL, "drop"),
+		"a chain's front starts with no drop of another chain")
+}
+
+// Test_HashDemuxDeviceEntry_RunsEachPipelineOnItsOwnFront verifies that
+// a device entry of two pipelines lists each packet on the pipeline its
+// hash selects and runs that pipeline on a front holding exactly these
+// packets.
+//
+// The passing pipeline takes three of the four hash slots and forwards what
+// it runs; the blocking pipeline takes the fourth and drops what it runs.
+// Two rounds must forward six packets and drop four in total, with each
+// pipeline counting only its own.
+func Test_HashDemuxDeviceEntry_RunsEachPipelineOnItsOwnFront(t *testing.T) {
+	const (
+		allowACL      = "entry-allow"
+		denyACL       = "entry-deny"
+		forwardName   = "entry-fwd"
+		passPipeline  = "entry-pass"
+		blockPipeline = "entry-block"
+	)
+
+	h, agent, backend := setupACLBackend(t, "entry-demux-test", "forward")
+	publishMatchAllACL(t, h, backend, allowACL, aclshm.ActionAllow)
+	publishMatchAllACL(t, h, backend, denyACL, aclshm.ActionDeny)
+	publishDemuxForwarder(t, h, agent, forwardName)
+
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: passPipeline,
+		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
+			Name: passPipeline + "_chain",
+			Modules: []cpconfig.ChainModuleConfig{
+				{Type: "acl", Name: allowACL},
+				{Type: "forward", Name: forwardName},
+			},
+		}}},
+	}))
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: blockPipeline,
+		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
+			Name:    blockPipeline + "_chain",
+			Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: denyACL}},
+		}}},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+		Name:      passPipeline,
+		Functions: []string{passPipeline},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+		Name:      blockPipeline,
+		Functions: []string{blockPipeline},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+		Name: "port0",
+		Input: []cpconfig.DevicePipelineConfig{
+			{Name: passPipeline, Weight: 3},
+			{Name: blockPipeline, Weight: 1},
+		},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
+
+	const rounds = 2
+	for range rounds {
+		result, err := h.HandlePacketsWithHashes(demuxHashes, demuxBatch(t)...)
+		require.NoError(t, err)
+		require.Len(t, result.Output, 3, "the passing pipeline forwards the packets of its slots")
+		require.Len(t, result.Drop, 2, "the blocking pipeline drops the packets of its slot")
+	}
+
+	pipelineCounters := func(pipeline string) map[string]uint64 {
+		return countersOf(t, h,
+			zone.CounterTag{Key: "device", Value: "port0"},
+			zone.CounterTag{Key: "pipeline", Value: pipeline},
+			zone.CounterTag{Key: "kind", Value: "pipeline"},
+		)
+	}
+	passing := pipelineCounters(passPipeline)
+	blocking := pipelineCounters(blockPipeline)
+	require.Equal(t, uint64(rounds*3), passing["input"], "the passing pipeline counts its packets")
+	require.Equal(t, uint64(rounds*3), passing["pending_output"], "and routes them to the output entry")
+	require.Equal(t, uint64(rounds*2), blocking["input"], "the blocking pipeline counts its packets")
+	require.Equal(t, uint64(rounds*2), blocking["drop"], "and drops them")
+}
+
+// Test_ZeroWeightChains_DropAllPackets verifies that a function of two
+// chains of weight zero drops every packet and that neither chain's
+// module sees one.
+//
+// Both chains hold modules that would forward traffic, so a packet that
+// reached a chain would leave in the output. Every packet must drop, and
+// each chain's module must count no packet.
+func Test_ZeroWeightChains_DropAllPackets(t *testing.T) {
+	const (
+		allowACL    = "zw-many-allow"
+		forwardName = "zw-many-fwd"
+		function    = "zw-many-fn"
+	)
+
+	h, agent, backend := setupACLBackend(t, "zw-many-test", "forward")
+	publishMatchAllACL(t, h, backend, allowACL, aclshm.ActionAllow)
+	publishDemuxForwarder(t, h, agent, forwardName)
+
+	chains := make([]cpconfig.FunctionChainConfig, 0, 2)
+	for _, chain := range []string{"first", "second"} {
+		chains = append(chains, cpconfig.FunctionChainConfig{
+			Weight: 0,
+			Chain: cpconfig.ChainConfig{
+				Name: chain,
+				Modules: []cpconfig.ChainModuleConfig{
+					{Type: "acl", Name: allowACL},
+					{Type: "forward", Name: forwardName},
+				},
+			},
+		})
+	}
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{Name: function, Chains: chains}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+		Name:      function,
+		Functions: []string{function},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: function, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+	})
+
+	packets := demuxBatch(t)
+	result, err := h.HandlePackets(packets...)
+	require.NoError(t, err)
+	require.Empty(t, result.Output, "no chain of weight zero may forward a packet")
+	require.Len(t, result.Drop, len(packets), "every packet drops")
+
+	for _, chain := range []string{"first", "second"} {
+		require.Zero(t, moduleCounterPackets(t, h, function, function, chain, "acl", allowACL, "rx"),
+			"the chain %q sees no packet", chain)
+	}
 }

@@ -70,7 +70,13 @@
 // 62: struct config_gen_ectx gained the number of its generation; struct
 // module_object_link_ectx and struct object_ectx gained the absolute
 // address of their counter storage.
-#define YANET_MODULE_ABI_VERSION 62
+// 63: the module, device, function, pipeline and chain contexts list what
+// the worker reads before what the control plane keeps. A device entry
+// and a function keep a single child inline and allocate the pointer
+// arrays only for several children; the pipeline, chain and device entry
+// schedules shrank from a packet front to an input inbox, because every
+// stage but the round now runs on a front of its own on the stack.
+#define YANET_MODULE_ABI_VERSION 63
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

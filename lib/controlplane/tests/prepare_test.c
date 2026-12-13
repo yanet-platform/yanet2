@@ -9,6 +9,10 @@
 // repeats on a later pass without error; a module declaring no buffer
 // size gets none allocated; a module declaring a size without a hook
 // gets its buffer allocated and absolutized but no call.
+//
+// The same delivery pass decides where a parent of one child keeps it:
+// an entry of one pipeline and a function of one chain hold the child in
+// their own context and still walk it as an array of one.
 
 #include <errno.h>
 #include <stdint.h>
@@ -106,7 +110,7 @@ prepare_test_find_module_ectx(
 				continue;
 			}
 			struct pipeline_ectx **pipeline_ptrs =
-				ADDR_OF(&entry->pipeline_ptrs);
+				device_entry_ectx_pipeline_slots(entry);
 			for (uint64_t pipe_idx = 0;
 			     pipe_idx < entry->pipeline_count;
 			     ++pipe_idx) {
@@ -127,8 +131,9 @@ prepare_test_find_module_ectx(
 						continue;
 					}
 					struct chain_ectx **chain_ptrs =
-						ADDR_OF(&function_ectx
-								 ->chain_ptrs);
+						function_ectx_chain_slots(
+							function_ectx
+						);
 					for (uint64_t chain_idx = 0;
 					     chain_idx <
 					     function_ectx->chain_count;
@@ -475,6 +480,105 @@ run_zero_size_module_no_buffer_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that a device entry of one pipeline and a function of one
+// chain keep that child in their own contexts, and that the delivery
+// pass presents it as the array of one that a walk by index reads.
+static int
+run_single_child_kept_inline_test(struct prepare_test_env *env) {
+	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
+	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
+
+	// The generation lists the port's own device beside the one the
+	// setup installed; the entry that runs a pipeline is the latter's.
+	struct device_entry_ectx *entry = NULL;
+	for (uint64_t idx = 0; idx < ectx->device_count; ++idx) {
+		struct device_ectx *device_ectx =
+			config_gen_ectx_get_device(ectx, idx);
+		if (device_ectx == NULL) {
+			continue;
+		}
+		struct device_entry_ectx *input =
+			device_ectx->abs_input_pipelines;
+		if (input != NULL && input->pipeline_count == 1) {
+			entry = input;
+		}
+	}
+	TEST_ASSERT_NOT_NULL(entry, "the context of the entry of one pipeline");
+	TEST_ASSERT_EQUAL(
+		entry->pipeline_count, 1, "the entry runs one pipeline"
+	);
+	TEST_ASSERT_NULL(
+		ADDR_OF(&entry->pipeline_ptrs),
+		"an entry of one pipeline takes no pipeline array"
+	);
+	TEST_ASSERT_NULL(
+		ADDR_OF(&entry->pipelines), "nor an array of pipeline addresses"
+	);
+	TEST_ASSERT(
+		entry->abs_pipeline == ADDR_OF(&entry->pipeline),
+		"the pipeline sits in the entry context itself, and the "
+		"delivery pass derives its address"
+	);
+	TEST_ASSERT(
+		entry->abs_pipelines == &entry->abs_pipeline,
+		"the single address stands in for the address array"
+	);
+	TEST_ASSERT(
+		entry->abs_pipelines[0] == entry->abs_pipeline,
+		"a walk over the pipelines by index reads the pipeline"
+	);
+	TEST_ASSERT(
+		entry->pipeline_map[0] == entry->abs_pipeline,
+		"and so does the hash map"
+	);
+	TEST_ASSERT(
+		ADDR_OF(device_entry_ectx_pipeline_slots(entry)) ==
+			entry->abs_pipeline,
+		"the builder's walk reaches the pipeline by relative address"
+	);
+
+	struct pipeline_ectx *pipeline_ectx = entry->abs_pipeline;
+	TEST_ASSERT_EQUAL(
+		pipeline_ectx->length, 1, "the pipeline runs one function"
+	);
+	struct function_ectx *function_ectx = pipeline_ectx->functions[0];
+	TEST_ASSERT_EQUAL(
+		function_ectx->chain_count, 1, "the function runs one chain"
+	);
+	TEST_ASSERT_NULL(
+		ADDR_OF(&function_ectx->chain_ptrs),
+		"a function of one chain takes no chain array"
+	);
+	TEST_ASSERT_NULL(
+		ADDR_OF(&function_ectx->chains),
+		"nor an array of chain addresses"
+	);
+	TEST_ASSERT(
+		function_ectx->abs_chain == ADDR_OF(&function_ectx->chain),
+		"the chain sits in the function context itself, and the "
+		"delivery pass derives its address"
+	);
+	TEST_ASSERT(
+		function_ectx->abs_chains == &function_ectx->abs_chain,
+		"the single address stands in for the address array"
+	);
+	TEST_ASSERT(
+		function_ectx->abs_chains[0] == function_ectx->abs_chain,
+		"a walk over the chains by index reads the chain"
+	);
+	TEST_ASSERT(
+		function_ectx->chain_map[0] == function_ectx->abs_chain,
+		"and so does the hash map"
+	);
+	TEST_ASSERT(
+		ADDR_OF(function_ectx_chain_slots(function_ectx)) ==
+			function_ectx->abs_chain,
+		"the builder's walk reaches the chain by relative address"
+	);
+
+	return TEST_SUCCESS;
+}
+
 // Verifies that a module declaring a size without a hook still gets
 // its buffer allocated and absolutized on the next generation, and
 // that no call is recorded for it.
@@ -577,6 +681,7 @@ main(void) {
 		{"prepare_repeat_pass", run_prepare_repeat_pass_test},
 		{"zero_size_module_no_buffer",
 		 run_zero_size_module_no_buffer_test},
+		{"single_child_kept_inline", run_single_child_kept_inline_test},
 		{"null_handler_buffer_without_call",
 		 run_null_handler_buffer_without_call_test},
 	};

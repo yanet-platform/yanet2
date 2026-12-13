@@ -178,6 +178,41 @@ func newWeightedFixture(t testing.TB) *publishedFixture {
 	return memory
 }
 
+// newSplitFixture returns a one-worker dataplane whose device port0 takes
+// input through two pipelines and whose function runs two chains.
+//
+// port0 takes input through drop at weight 2 and dummy at weight 1, and
+// the function drop runs chain heavy (a) at weight 3 and chain light (a)
+// at weight 1. Both parents hash their packets over two children, so
+// their contexts carry pointer arrays. The agent "owner" published them.
+func newSplitFixture(t testing.TB) *publishedFixture {
+	t.Helper()
+	memory := newFixture(t, nativetest.Config{
+		Devices:     []string{"port0"},
+		Modules:     []string{"blackhole"},
+		DeviceTypes: []string{"plain"},
+	})
+	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name: "drop",
+		Chains: []cpconfig.FunctionChainConfig{
+			chainOf("heavy", 3, "a"),
+			chainOf("light", 1, "a"),
+		},
+	}))
+	require.NoError(t, updatePipelines(t, memory,
+		cpconfig.PipelineConfig{Name: "drop", Functions: []string{"drop"}},
+		cpconfig.PipelineConfig{Name: "dummy"},
+	))
+	port0, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:  "port0",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 2}, {Name: "dummy", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, port0))
+	return memory
+}
+
 // newObjectsFixture returns a one-worker dataplane publishing that many
 // ring objects counting "hits", blackhole a and the device port0 without
 // pipelines.
@@ -468,7 +503,6 @@ var exhaustionBudgets = []struct {
 	{"one 64 KB and one 4 KB block", []uintptr{64 * kilobyte, 4 * kilobyte}},
 	{"two 32 KB blocks and one 2 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 2 * kilobyte}},
 	{"two 32 KB blocks and one 4 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 4 * kilobyte}},
-	{"two 32 KB blocks and one 8 KB block", []uintptr{32 * kilobyte, 32 * kilobyte, 8 * kilobyte}},
 }
 
 // workerPlace matches the worker a context build stopped in.

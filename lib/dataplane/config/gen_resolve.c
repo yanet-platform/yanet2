@@ -230,12 +230,21 @@ function_ectx_resolve_absolutes(
 			counter_storage
 		);
 
-	struct chain_ectx **chain_ptrs = ADDR_OF(&function_ectx->chain_ptrs);
-	struct chain_ectx **chains = ADDR_OF(&function_ectx->chains);
-	function_ectx->abs_chains = chains;
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer a function of one chain keeps in its context: a
+	// walk over the chains by index reads the same either way.
+	struct chain_ectx **chain_slots =
+		function_ectx_chain_slots(function_ectx);
+	if (function_ectx->chain_count == 1) {
+		function_ectx->abs_chains = &function_ectx->abs_chain;
+	} else {
+		function_ectx->abs_chains = ADDR_OF(&function_ectx->chains);
+	}
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
-		chains[idx] = ADDR_OF(chain_ptrs + idx);
-		chain_ectx_resolve_absolutes(chains[idx], config_gen_ectx);
+		function_ectx->abs_chains[idx] = ADDR_OF(chain_slots + idx);
+		chain_ectx_resolve_absolutes(
+			function_ectx->abs_chains[idx], config_gen_ectx
+		);
 	}
 
 	// Recode the chain map to absolute addresses in place.
@@ -250,7 +259,7 @@ function_ectx_resolve_absolutes(
 		     weight_idx < cp_function->chains[idx].weight;
 		     ++weight_idx) {
 			function_ectx->chain_map[pos] =
-				ADDR_OF(chain_ptrs + idx);
+				ADDR_OF(chain_slots + idx);
 			++pos;
 		}
 	}
@@ -325,14 +334,20 @@ device_entry_ectx_resolve_absolutes(
 	);
 	entry_ectx->abs_device_ectx = ADDR_OF(&entry_ectx->device_ectx);
 
-	struct pipeline_ectx **pipeline_ptrs =
-		ADDR_OF(&entry_ectx->pipeline_ptrs);
-	struct pipeline_ectx **pipelines = ADDR_OF(&entry_ectx->pipelines);
-	entry_ectx->abs_pipelines = pipelines;
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer an entry of one pipeline keeps in its context: a
+	// walk over the pipelines by index reads the same either way.
+	struct pipeline_ectx **pipeline_slots =
+		device_entry_ectx_pipeline_slots(entry_ectx);
+	if (entry_ectx->pipeline_count == 1) {
+		entry_ectx->abs_pipelines = &entry_ectx->abs_pipeline;
+	} else {
+		entry_ectx->abs_pipelines = ADDR_OF(&entry_ectx->pipelines);
+	}
 	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
-		pipelines[idx] = ADDR_OF(pipeline_ptrs + idx);
+		entry_ectx->abs_pipelines[idx] = ADDR_OF(pipeline_slots + idx);
 		pipeline_ectx_resolve_absolutes(
-			pipelines[idx], config_gen_ectx
+			entry_ectx->abs_pipelines[idx], config_gen_ectx
 		);
 	}
 
@@ -348,7 +363,7 @@ device_entry_ectx_resolve_absolutes(
 		     weight_idx < cp_device_entry->pipelines[idx].weight;
 		     ++weight_idx) {
 			entry_ectx->pipeline_map[pos] =
-				ADDR_OF(pipeline_ptrs + idx);
+				ADDR_OF(pipeline_slots + idx);
 			++pos;
 		}
 	}

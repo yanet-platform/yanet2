@@ -48,70 +48,53 @@ struct module_device_target {
 };
 
 struct module_ectx {
+	// The module's packet handler.
 	module_handler handler;
-	struct cp_module *cp_module;
-	// The same module, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+
+	// The module's configuration, as an absolute address for the packet
+	// hot path.
 	struct cp_module *abs_cp_module;
 
 	// The module's counters, as absolute addresses for the packet hot
 	// path.
 	//
-	// The publishing process derives them from the counter registry
-	// ids of the cp_module and the module's counter storage before
-	// the context is released to workers; they are zero until then.
+	// The publishing process derives them from the counter registry ids
+	// of the configuration and the module's counter storage before the
+	// context is released to workers; they are zero until then.
 	struct counter_value_handle *rx_counter;
 	struct counter_value_handle *tx_counter;
 	struct counter_value_handle *drop_counter;
 	struct counter_value_handle *pending_input_counter;
 	struct counter_value_handle *pending_output_counter;
 
-	struct counter_storage *counter_storage;
-	// The same storage, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// The module's counter storage, as an absolute address for the packet
+	// hot path.
 	struct counter_storage *abs_counter_storage;
 
-	// Per-worker storages for the module's runtime counter registries, in
-	// parallel with cp_module.runtime_counter_registries. Offset pointer
-	// to a separately allocated array of offset pointers, one per
-	// registry.
+	// The module's per-worker storages for its runtime counter registries,
+	// as absolute addresses for the packet hot path.
+	//
+	// The storages run parallel to the configuration's runtime counter
+	// registries: the count bounds an index into the array, which the
+	// publishing process fills from the relative addresses the control
+	// plane keeps, and which is zero until then.
 	uint64_t runtime_counter_storage_count;
-	// Offset pointer to the module's per-registry runtime storages,
-	// owned by the control plane.
-	struct counter_storage **runtime_counter_storages;
-	// The same storages, as absolute addresses for the packet hot
-	// path.
-	//
-	// Offset pointer to an array the publishing process fills from
-	// the relative one before the context is released to workers; it
-	// is zero until then.
-	struct counter_storage **abs_runtime_counter_storages;
-	// The array of absolute storages above, as an absolute address
-	// for the packet hot path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
 	struct counter_storage **abs_runtime_counter_storages_base;
-	// Offset pointer to the owning generation, owned by the control
-	// plane.
-	struct config_gen_ectx *config_gen_ectx;
-	// The same generation, as an absolute address for the packet hot
+
+	// The owning generation, as an absolute address for the packet hot
 	// path.
 	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// Device and module handlers reach the generation's executing entry —
+	// and the entry they may arm — through it.
 	struct config_gen_ectx *abs_config_gen_ectx;
 	uint16_t packet_recirc_limit;
+
+	// The registry device of the pipeline this context executes in.
+	//
+	// Stamped at creation from the owning device, independent of the
+	// module's own device table: a module without device constraints
+	// still learns here which device's pipeline placed it.
+	uint16_t registry_device_id;
 
 	// The module device id of the device whose entry this context
 	// executes under, resolved when the context is linked. Packets
@@ -121,49 +104,44 @@ struct module_ectx {
 	// the module — the classifiers' fallback id.
 	uint32_t module_device_id;
 
-	// The registry device of the pipeline this context executes in.
-	//
-	// Stamped at creation from the owning device, independent of the
-	// module's own device table: a module without device constraints
-	// still learns here which device's pipeline placed it.
-	uint16_t registry_device_id;
-
 	uint64_t device_target_count;
-	// Offset pointer to the module's per-device routing targets,
-	// parallel to the module's device list, owned by the control
-	// plane.
-	struct module_device_target *device_targets;
-	// The same table, as an absolute address for the packet hot path.
+	// The module's per-device routing targets, as an absolute address for
+	// the packet hot path.
 	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// One target per device of the module's device list; a device absent
+	// from the generation keeps the invalid id and null entries there.
 	struct module_device_target *abs_device_targets;
 
-	// One entry per object this module links to. Each entry owns a counter
-	// storage spawned from the linked object's link counter registry and
-	// references that object's per-worker execution context.
-	uint64_t object_link_count;
-	struct module_object_link_ectx *object_links;
-	// The same link array, as an absolute address for the packet hot
-	// path.
+	// One entry per object this module links to, as an absolute address
+	// for the packet hot path.
 	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// Each entry owns a counter storage spawned from the linked object's
+	// link counter registry and references that object's per-worker
+	// execution context.
+	uint64_t object_link_count;
 	struct module_object_link_ectx *abs_object_links;
 
-	// Offset pointer to the module's private per-context buffer,
-	// allocated zeroed by the control plane when the module declares a
+	// The module's private per-context buffer, as an absolute address for
+	// the packet hot path.
+	//
+	// Allocated zeroed by the control plane when the module declares a
 	// size. Opaque to the control plane; filled by the module's
 	// execution-context commit handler during the absolutization pass.
-	void *module_prepared;
-	// The same buffer, as an absolute address for the packet hot path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
 	void *abs_module_prepared;
+
+	// What the control plane keeps: the addresses of everything above by
+	// relative address, and the address of the array of absolute storage
+	// addresses. The builder and the link pass fill them, the publishing
+	// process derives the absolute addresses from them, and the free path
+	// releases what they name.
+	struct cp_module *cp_module;
+	struct counter_storage *counter_storage;
+	struct counter_storage **runtime_counter_storages;
+	struct counter_storage **abs_runtime_counter_storages;
+	struct config_gen_ectx *config_gen_ectx;
+	struct module_device_target *device_targets;
+	struct module_object_link_ectx *object_links;
+	void *module_prepared;
 };
 
 // Per-worker, per-link state for a module's link to a cp_object.
@@ -172,22 +150,25 @@ struct module_ectx {
 // object's link counter registry, private to this module link on this worker.
 // object_ectx references the linked object's per-worker execution context.
 struct module_object_link_ectx {
-	struct counter_storage *counter_storage;
-	struct object_ectx *object_ectx;
 	// The linked object's context, as an absolute address for the
 	// packet hot path.
 	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// The publishing process copies it from the relative twin below
+	// before the context is released to workers; it is zero until then.
 	struct object_ectx *abs_object_ectx;
 	// The link's counter storage, as an absolute address for the packet
 	// hot path.
 	//
-	// The publishing process copies it from the relative twin that
-	// opens this structure before the context is released to workers;
-	// it is zero until then.
+	// The publishing process copies it from the relative twin below
+	// before the context is released to workers; it is zero until then.
 	struct counter_storage *abs_counter_storage;
+
+	// What the control plane keeps: the addresses of both by relative
+	// address. The builder fills them, the publishing process derives the
+	// absolute addresses from them, and the free path releases the
+	// storage.
+	struct counter_storage *counter_storage;
+	struct object_ectx *object_ectx;
 };
 
 // Return the object link execution context at the given link index, or NULL
@@ -232,25 +213,16 @@ module_ectx_global_device_id(struct module_ectx *module_ectx) {
 }
 
 struct chain_ectx {
-	struct cp_chain *cp_chain;
-	struct counter_storage *counter_storage;
-	// Absolute counterparts of the chain's counters, for the packet
-	// hot path.
+	// The chain's counters, as absolute addresses for the packet hot
+	// path.
 	//
-	// The publishing process derives them from the counter registry
-	// ids of the cp_chain and the chain's counter storage before the
+	// The publishing process derives them from the counter registry ids
+	// of the configuration and the chain's counter storage before the
 	// context is released to workers; they are zero until then.
 	struct counter_value_handle *abs_counter_packet_pending_input;
 	struct counter_value_handle *abs_counter_packet_pending_output;
-	// Offset pointer to an array of per-slot offset pointers to the
-	// chain's module contexts, mirroring the tail below.
-	//
-	// Owned by the control plane: creation fills it and the free path
-	// walks it, so the relative addresses stay available after the
-	// tail is turned into absolute ones.
-	struct module_ectx **module_ptrs;
 	uint64_t length;
-	struct packet_front schedule;
+
 	// The final drop list of the owning worker's round, as an absolute
 	// address for the packet hot path.
 	//
@@ -259,52 +231,90 @@ struct chain_ectx {
 	// until then. Finished chain drop lists are spliced straight there,
 	// so the packets never travel the per-stage front merges upward.
 	struct packet_list *abs_drop_sink;
+
+	// The chain's arrivals while it does not run: its inbox.
+	//
+	// A function of several chains lists each packet on the chain its
+	// hash selects before any chain runs; the chain then takes its list
+	// onto the input side of a front of its own, where its first module
+	// finds the output of the function. A function of one chain hands its
+	// whole output over on that front, so the inbox stays empty.
+	struct packet_inbox schedule;
+
+	// What the control plane keeps: the configuration, the counter
+	// storage and the modules by relative address. The builder fills
+	// them, the link pass and the publishing process read them, the
+	// latter to derive the absolute addresses, and the free path releases
+	// what they name.
+	struct cp_chain *cp_chain;
+	struct counter_storage *counter_storage;
+	// Offset pointer to an array of per-slot offset pointers to the
+	// chain's module contexts, mirroring the tail below.
+	//
+	// Owned by the control plane: creation fills it and the free path
+	// walks it, so the relative addresses stay available after the tail
+	// is turned into absolute ones.
+	struct module_ectx **module_ptrs;
+
 	// Absolute addresses of the chain's module contexts.
 	//
-	// The publishing process copies them from the module_ptrs array
+	// The publishing process copies them from the module address array
 	// before the context is released to workers; they are zero until
 	// then, and the packet hot path loads them directly.
 	struct module_ectx *modules[];
 };
 
 struct function_ectx {
-	struct cp_function *cp_function;
-	// Absolute counterparts of the function's counters, for the packet
-	// hot path.
+	// The function's counters, as absolute addresses for the packet hot
+	// path.
 	//
-	// The publishing process derives them from the counter registry
-	// ids of the cp_function and the function's counter storage
-	// before the context is released to workers; they are zero until
-	// then.
+	// The publishing process derives them from the counter registry ids
+	// of the configuration and the function's counter storage before the
+	// context is released to workers; they are zero until then.
 	struct counter_value_handle *abs_counter_packet_in;
 	struct counter_value_handle *abs_counter_packet_out;
 	struct counter_value_handle *abs_counter_packet_drop;
 	struct counter_value_handle *abs_counter_packet_pending_input;
 	struct counter_value_handle *abs_counter_packet_pending_output;
-	struct counter_storage *counter_storage;
 	uint64_t chain_count;
-	// Offset pointer to an array of per-slot offset pointers to the
-	// function's chains, mirroring the chains array.
+	uint64_t chain_map_size;
+
+	// The function's only chain, as an absolute address for the packet
+	// hot path.
 	//
-	// Owned by the control plane: creation fills it and the free and
-	// link paths walk it, so the relative addresses stay available
-	// after the chains array holds absolute ones.
-	struct chain_ectx **chain_ptrs;
+	// Set when the function has exactly one chain: the hash demux is
+	// skipped and no pointer array exists. A packet takes the chain when
+	// its weight is positive, and none does when the weight is zero.
+	// NULL with any other chain count.
+	struct chain_ectx *abs_chain;
+
 	// The function's chains, as absolute addresses for the packet hot
 	// path.
 	//
-	// The publishing process copies them from the chain_ptrs array
-	// before the context is released to workers; they are zero until
-	// then, and the packet hot path loads them directly.
-	struct chain_ectx **chains;
-	// The chains array, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// With several chains this is the array the publishing process fills
+	// from the relative addresses before the context is released to
+	// workers. With one chain it is the address of the single pointer
+	// above, so a walk over the chains by index reads the same either
+	// way.
 	struct chain_ectx **abs_chains;
-	uint64_t chain_map_size;
+
+	// What the control plane keeps: the configuration, the counter
+	// storage and the chains.
+	//
+	// The builder fills them, the link pass and the publishing process
+	// read them by relative address, the latter to derive the absolute
+	// addresses, and the free path releases what they name. A function of
+	// one chain keeps that chain in the context itself and allocates no
+	// arrays. A function of several keeps the chains in one array by
+	// relative address, and the address of the array of absolute
+	// addresses in the other, which the publishing process fills and the
+	// free path releases.
+	struct cp_function *cp_function;
+	struct counter_storage *counter_storage;
+	struct chain_ectx *chain;
+	struct chain_ectx **chain_ptrs;
+	struct chain_ectx **chains;
+
 	// The function's chains, indexed by packet hash for the demux.
 	//
 	// Creation writes relative addresses; the publishing process
@@ -315,19 +325,35 @@ struct function_ectx {
 };
 
 struct pipeline_ectx {
-	struct cp_pipeline *cp_pipeline;
-	// Absolute counterparts of the pipeline's counters, for the packet
-	// hot path.
+	// The pipeline's counters, as absolute addresses for the packet hot
+	// path.
 	//
-	// The publishing process derives them from the counter registry
-	// ids of the cp_pipeline and the pipeline's counter storage
-	// before the context is released to workers; they are zero until
-	// then.
+	// The publishing process derives them from the counter registry ids
+	// of the configuration and the pipeline's counter storage before the
+	// context is released to workers; they are zero until then.
 	struct counter_value_handle *abs_counter_packet_in;
 	struct counter_value_handle *abs_counter_packet_out;
 	struct counter_value_handle *abs_counter_packet_drop;
 	struct counter_value_handle *abs_counter_packet_pending_input;
 	struct counter_value_handle *abs_counter_packet_pending_output;
+	uint64_t length;
+
+	// The pipeline's arrivals while it does not run: its inbox.
+	//
+	// A device entry of several pipelines lists each packet on the
+	// pipeline its hash selects before any pipeline runs; the pipeline
+	// then takes its list onto the output side of a front of its own,
+	// where its first function finds the output of the entry. An entry of
+	// one pipeline hands its whole output over on that front, so the
+	// inbox stays empty.
+	struct packet_inbox schedule;
+
+	// What the control plane keeps: the configuration, the counter
+	// storage and the functions by relative address. The builder fills
+	// them, the link pass and the publishing process read them, the
+	// latter to derive the absolute addresses, and the free path releases
+	// what they name.
+	struct cp_pipeline *cp_pipeline;
 	struct counter_storage *counter_storage;
 	// Offset pointer to an array of per-slot offset pointers to the
 	// pipeline's functions, mirroring the tail below.
@@ -336,11 +362,10 @@ struct pipeline_ectx {
 	// link paths walk it, so the relative addresses stay available
 	// after the tail is turned into absolute ones.
 	struct function_ectx **function_ptrs;
-	uint64_t length;
-	struct packet_front schedule;
+
 	// Absolute addresses of the pipeline's functions.
 	//
-	// The publishing process copies them from the function_ptrs
+	// The publishing process copies them from the function address
 	// array before the context is released to workers; they are zero
 	// until then, and the packet hot path loads them directly.
 	struct function_ectx *functions[];
@@ -389,14 +414,11 @@ struct device_entry_ectx {
 	// The output-entry terminal resolves the entry's whole output
 	// through the egress backing table by this index.
 	uint16_t device_id;
-	// Offset pointer to the owning device, kept by the control plane.
-	struct device_ectx *device_ectx;
-	// The same device, as an absolute address for the packet hot
+	// The owning device, as an absolute address for the packet hot
 	// path.
 	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// The publishing process copies it from the relative twin below
+	// before the context is released to workers; it is zero until then.
 	struct device_ectx *abs_device_ectx;
 
 	// The entry's counters, as absolute addresses for the packet hot
@@ -414,34 +436,50 @@ struct device_entry_ectx {
 	struct counter_value_handle *counter_packet_pending_input;
 	struct counter_value_handle *counter_packet_pending_output;
 	uint64_t pipeline_count;
-	// Offset pointer to an array of per-slot offset pointers to the
-	// entry's pipelines, mirroring the pipelines array.
+	uint64_t pipeline_map_size;
+
+	// The entry's only pipeline, as an absolute address for the packet
+	// hot path.
 	//
-	// Owned by the control plane: creation fills it and the free and
-	// link paths walk it, so the relative addresses stay available
-	// after the pipelines array holds absolute ones.
-	struct pipeline_ectx **pipeline_ptrs;
+	// Set when the entry has exactly one pipeline: the hash demux is
+	// skipped and no pointer array exists. A packet takes the pipeline
+	// when its weight is positive, and none does when the weight is zero.
+	// NULL with any other pipeline count.
+	struct pipeline_ectx *abs_pipeline;
+
 	// The entry's pipelines, as absolute addresses for the packet hot
 	// path.
 	//
-	// The publishing process copies them from the pipeline_ptrs
-	// array before the context is released to workers; they are zero
-	// until then, and the packet hot path loads them directly.
-	struct pipeline_ectx **pipelines;
-	// The pipelines array, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
+	// With several pipelines this is the array the publishing process
+	// fills from the relative addresses before the context is released
+	// to workers. With one pipeline it is the address of the single
+	// pointer above, so a walk over the pipelines by index reads the
+	// same either way.
 	struct pipeline_ectx **abs_pipelines;
-	uint64_t pipeline_map_size;
-	// Per-entry inbox for packets awaiting processing.
+
+	// The input side of the entry's stage: its inbox for packets awaiting
+	// processing.
 	//
-	// The worker detaches each batch before invoking the entry, so packets
-	// routed back here during processing remain queued for the next
-	// traversal.
-	struct packet_front schedule;
+	// The worker detaches each batch onto a front of its own before
+	// invoking the entry, so packets routed back here during processing
+	// remain queued for the next traversal.
+	struct packet_inbox schedule;
+
+	// What the control plane keeps: the owning device and the pipelines.
+	//
+	// The builder fills them, the link pass and the publishing process
+	// read them by relative address, the latter to derive the absolute
+	// addresses, and the free path releases what they name. An entry of
+	// one pipeline keeps that pipeline in the context itself and
+	// allocates no arrays. An entry of several keeps the pipelines in one
+	// array by relative address, and the address of the array of absolute
+	// addresses in the other, which the publishing process fills and the
+	// free path releases.
+	struct device_ectx *device_ectx;
+	struct pipeline_ectx *pipeline;
+	struct pipeline_ectx **pipeline_ptrs;
+	struct pipeline_ectx **pipelines;
+
 	// The entry's pipelines, indexed by packet hash for the demux.
 	//
 	// Creation writes relative addresses; the publishing process
@@ -452,43 +490,71 @@ struct device_entry_ectx {
 };
 
 struct device_ectx {
-	struct cp_device *cp_device;
-	// The same device, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then.
-	struct cp_device *abs_cp_device;
-	struct counter_storage *counter_storage;
-	struct device_entry_ectx *input_pipelines;
-	struct device_entry_ectx *output_pipelines;
 	// The device's entries, as absolute addresses for the packet hot
 	// path.
 	//
-	// The publishing process copies them from the relative fields
-	// above before the context is released to workers; they are zero
-	// until then, and the packet hot path loads them directly.
+	// The publishing process copies them from the relative twins below
+	// before the context is released to workers; they are zero until
+	// then, and the packet hot path loads them directly.
 	struct device_entry_ectx *abs_input_pipelines;
 	struct device_entry_ectx *abs_output_pipelines;
+	// The same device, as an absolute address for the packet hot path.
+	//
+	// The publishing process copies it from the relative twin below
+	// before the context is released to workers; it is zero until then.
+	struct cp_device *abs_cp_device;
+	// The owning generation, as an absolute address for the packet hot
+	// path.
+	//
+	// The publishing process copies it from the relative twin below
+	// before the context is released to workers; it is zero until then.
+	// Device handlers reach the generation's executing entry — and the
+	// entry they may arm — through it.
+	struct config_gen_ectx *abs_config_gen_ectx;
 	// The device's index in the generation's device table.
 	//
 	// Module contexts created under this device stamp it as their
 	// placement, so handlers resolve the pipeline they execute in
 	// without per-packet state.
 	uint16_t device_id;
-	// Offset pointer to the owning generation context, filled by the
-	// control plane when the device context is created.
+
+	// What the control plane keeps: the addresses of everything above by
+	// relative address. The builder fills them, the link pass and the
+	// publishing process read them, the latter to derive the absolute
+	// addresses, and the free path releases what they name. The vxlan
+	// handlers read the configuration of their device through it on every
+	// invocation.
+	struct cp_device *cp_device;
+	struct counter_storage *counter_storage;
+	struct device_entry_ectx *input_pipelines;
+	struct device_entry_ectx *output_pipelines;
 	struct config_gen_ectx *config_gen_ectx;
-	// The same generation, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative field above
-	// before the context is released to workers; it is zero until
-	// then. Device handlers reach the generation's executing entry —
-	// and the entry they may arm — through it.
-	struct config_gen_ectx *abs_config_gen_ectx;
 };
+
+// The chains of a function context, by relative address: one slot per
+// chain, the count of the context bounding the walk.
+//
+// A function of one chain keeps that chain in the context itself and has
+// no pointer array, so its single field stands in for the array: a walk
+// over the slots by index resolves each chain the same way for either
+// count. The slots belong to the control plane.
+static inline struct chain_ectx **
+function_ectx_chain_slots(struct function_ectx *function_ectx) {
+	if (function_ectx->chain_count == 1) {
+		return (struct chain_ectx **)&function_ectx->chain;
+	}
+	return ADDR_OF(&function_ectx->chain_ptrs);
+}
+
+// The pipelines of a device entry context, by relative address, as a
+// function's chains come by function_ectx_chain_slots.
+static inline struct pipeline_ectx **
+device_entry_ectx_pipeline_slots(struct device_entry_ectx *entry_ectx) {
+	if (entry_ectx->pipeline_count == 1) {
+		return (struct pipeline_ectx **)&entry_ectx->pipeline;
+	}
+	return ADDR_OF(&entry_ectx->pipeline_ptrs);
+}
 
 // Per-worker execution context for a cp_object.
 //

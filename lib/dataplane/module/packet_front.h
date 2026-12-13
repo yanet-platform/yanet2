@@ -32,6 +32,20 @@ struct packet_front {
 	uint64_t drop_bytes;
 };
 
+// What a stage is entered by while it does not run: a list of packets and
+// its packet and byte totals.
+//
+// A device entry a module routes to, and the pipeline or chain a hash demux
+// selects, hold their arrivals here. The stage moves the list onto a packet
+// front of its own when it runs, onto the side of it that its consumer
+// reads, so a run never mixes its results with what arrives meanwhile, and
+// nothing but the arrivals is ever stored.
+struct packet_inbox {
+	struct packet_list input;
+	uint64_t input_count;
+	uint64_t input_bytes;
+};
+
 static inline void
 packet_front_init(struct packet_front *packet_front) {
 	packet_list_init(&packet_front->input);
@@ -70,14 +84,14 @@ packet_front_recycle(struct packet_front *packet_front) {
 }
 
 // Move the whole output and drop lists from src into dst, transferring the
-// counters, and leave src empty.
+// counters.
 //
 // Pending packets are routed straight to their target device's schedule, so
 // src never holds pending lists; only the pending tallies are folded into
 // dst so per-level accounting still attributes them to the right entry.
-// Zeroing src lets a scratch front be reused across rounds without a
-// separate per-round reset: merge moves every packet and counter out, so
-// nothing stale survives into the next round.
+//
+// The move empties the lists of src and leaves its totals as they were:
+// every caller merges a front of its own call and reads it no more.
 static inline void
 packet_front_merge(struct packet_front *dst, struct packet_front *src) {
 	packet_list_concat(&dst->output, &src->output);
@@ -91,8 +105,6 @@ packet_front_merge(struct packet_front *dst, struct packet_front *src) {
 	dst->output_bytes += src->output_bytes;
 	dst->drop_count += src->drop_count;
 	dst->drop_bytes += src->drop_bytes;
-
-	packet_front_init(src);
 }
 
 static inline void
@@ -155,6 +167,68 @@ packet_front_drop_run(
 	packet_list_add_run(&packet_front->drop, packets, count);
 	packet_front->drop_count += count;
 	packet_front->drop_bytes += packet_run_bytes(packets, count);
+}
+
+static inline void
+packet_inbox_init(struct packet_inbox *inbox) {
+	packet_list_init(&inbox->input);
+
+	inbox->input_count = 0;
+	inbox->input_bytes = 0;
+}
+
+static inline void
+packet_inbox_input(struct packet_inbox *inbox, struct packet *packet) {
+	packet_list_add(&inbox->input, packet);
+	inbox->input_count += 1;
+	inbox->input_bytes += packet->data_len;
+}
+
+// Schedules a run of consecutive packets onto an inbox, counting it as the
+// single-packet entry does.
+//
+// The packets sit in an array in list order, linked one to the next, and
+// belong to no list yet.
+static inline void
+packet_inbox_input_run(
+	struct packet_inbox *inbox, struct packet **packets, uint32_t count
+) {
+	packet_list_add_run(&inbox->input, packets, count);
+	inbox->input_count += count;
+	inbox->input_bytes += packet_run_bytes(packets, count);
+}
+
+// Move what an inbox holds onto the input side of an initialized front, and
+// leave the inbox empty.
+//
+// The stage then runs on the front: what it routes back to itself lands in
+// the emptied inbox and waits for the next run.
+static inline void
+packet_front_take_inbox(
+	struct packet_front *packet_front, struct packet_inbox *inbox
+) {
+	packet_list_concat(&packet_front->input, &inbox->input);
+
+	packet_front->input_count = inbox->input_count;
+	packet_front->input_bytes = inbox->input_bytes;
+	packet_inbox_init(inbox);
+}
+
+// Move what an inbox holds onto the output side of an initialized front,
+// and leave the inbox empty.
+//
+// A stage that runs stages of its own starts from the output side: each
+// of them takes for input what the stage before it left in the output
+// list, so a parent listing packets for it hands them over as output.
+static inline void
+packet_front_take_inbox_output(
+	struct packet_front *packet_front, struct packet_inbox *inbox
+) {
+	packet_list_concat(&packet_front->output, &inbox->input);
+
+	packet_front->output_count = inbox->input_count;
+	packet_front->output_bytes = inbox->input_bytes;
+	packet_inbox_init(inbox);
 }
 
 // Collects up to the given number of packets from the front's input

@@ -101,11 +101,10 @@ dataplane_ut_run_stage(
 		rlist_add(&context->entry_list, &entry->schedule_node);
 		entry->schedule_list = device_entry_schedule_home;
 	}
-	struct packet_front *front = &entry->schedule;
 	struct packet *packet;
 	while ((packet = packet_list_pop(input)) != NULL) {
 		packet->flags |= stage->packet_flags;
-		packet_front_input(front, packet);
+		packet_inbox_input(&entry->schedule, packet);
 	}
 	bool tx_buckets_filled = worker_run_entry(
 		worker, context, entry, &context->packet_front

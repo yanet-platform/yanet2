@@ -21,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
@@ -174,9 +175,9 @@ func firstWorkerRoot(memory *publishedFixture) *layout.ConfigGenEctx {
 func linkedModuleContext(t *testing.T, memory *publishedFixture) *layout.ModuleEctx {
 	t.Helper()
 	input := deviceContext(t, memory, "port0").InputPipelines.Get()
-	drop := unsafe.Slice(input.PipelinePtrs.Get(), input.PipelineCount)[0].Get()
+	drop := registry.EntryPipelines(input)[0].Get()
 	function := unsafe.Slice(drop.FunctionPtrs.Get(), drop.Length)[0].Get()
-	heavy := unsafe.Slice(function.ChainPtrs.Get(), function.ChainCount)[0].Get()
+	heavy := registry.FunctionChains(function)[0].Get()
 	return unsafe.Slice(heavy.ModulePtrs.Get(), heavy.Length)[1].Get()
 }
 
@@ -206,8 +207,8 @@ func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 
 	input := devices["port0"].InputPipelines.Get()
 	require.Equal(t, uint64(3), input.PipelineMapSize, "drop at weight 2 and dummy at weight 1")
-	require.True(t, devices["port0"].OutputPipelines.Get().PipelinePtrs.IsNil(), "no output pipelines")
-	drop := unsafe.Slice(input.PipelinePtrs.Get(), input.PipelineCount)[0].Get()
+	require.Zero(t, devices["port0"].OutputPipelines.Get().PipelineCount, "no output pipelines")
+	drop := registry.EntryPipelines(input)[0].Get()
 	function := unsafe.Slice(drop.FunctionPtrs.Get(), drop.Length)[0].Get()
 	require.Equal(t, uint64(4), function.ChainMapSize, "heavy at weight 3 and light at weight 1")
 	linked := linkedModuleContext(t, memory)
@@ -406,63 +407,65 @@ func Test_UpdateModules_CopyFailureFreesCopy(t *testing.T) {
 // Its first array goes back too. The zone keeps one block for each
 // request the update makes before the failing array, in the update's
 // order, so that array finds none; the free bytes and counts must be back
-// where they were.
+// where they were. The pointer arrays belong to a parent that hashes
+// packets over several children; below them, the module address array is
+// the first array a chain takes.
 func Test_UpdateModules_FreesFailedArraysAtTheirSize(t *testing.T) {
-	pointer := shm.PtrSize
-	// beforeEntryArrays is what the worker's tree asks for up to the
-	// pointer arrays of port0's input entry, sized by its 40 weights.
-	beforeEntryArrays := func(devices, objects uintptr) []uintptr {
-		return append(
-			treeRequests(devices, objects),
-			unsafe.Sizeof(layout.DeviceEctx{}),
-			unsafe.Sizeof(layout.DeviceEntryEctx{})+pointer*40,
-		)
-	}
 	cases := []struct {
 		name string
+		// fixture returns the published dataplane, whose module a the
+		// update replaces.
+		fixture func(testing.TB) *publishedFixture
 		// kept is the requests the zone serves after the copy and before
 		// the failing one.
 		kept func(devices, objects uintptr) []uintptr
 		// failsAt is the allocation the update reports failing.
 		failsAt string
 	}{
-		{"pipeline array of a weighted entry", beforeEntryArrays, "allocate pipelines of device"},
 		{
-			"pipeline address array of a weighted entry",
+			"pipeline array of an entry of two pipelines",
+			newSplitFixture,
 			func(devices, objects uintptr) []uintptr {
-				return append(beforeEntryArrays(devices, objects), pointer)
+				return splitRequests(devices, objects)[:11]
+			},
+			"allocate pipelines of device",
+		},
+		{
+			"pipeline address array of an entry of two pipelines",
+			newSplitFixture,
+			func(devices, objects uintptr) []uintptr {
+				return splitRequests(devices, objects)[:12]
 			},
 			"allocate pipeline addresses of device",
 		},
 		{
-			"chain address array of a function",
+			"chain array of a function of two chains",
+			newSplitFixture,
 			func(devices, objects uintptr) []uintptr {
-				return append(
-					beforeEntryArrays(devices, objects),
-					pointer, pointer,
-					unsafe.Sizeof(layout.PipelineEctx{})+pointer, pointer,
-					unsafe.Sizeof(layout.FunctionEctx{})+pointer, pointer,
-				)
+				return splitRequests(devices, objects)[:16]
+			},
+			"allocate chains of function",
+		},
+		{
+			"chain address array of a function of two chains",
+			newSplitFixture,
+			func(devices, objects uintptr) []uintptr {
+				return splitRequests(devices, objects)[:17]
 			},
 			"allocate chain addresses of function",
 		},
 		{
 			"module array of a chain",
+			newSplitFixture,
 			func(devices, objects uintptr) []uintptr {
-				return append(
-					beforeEntryArrays(devices, objects),
-					pointer, pointer,
-					unsafe.Sizeof(layout.PipelineEctx{})+pointer, pointer,
-					unsafe.Sizeof(layout.FunctionEctx{})+pointer, pointer, pointer,
-					unsafe.Sizeof(layout.ChainEctx{})+pointer,
-				)
+				return splitRequests(devices, objects)
 			},
 			"allocate modules of chain",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := newWeightedFixture(t)
+			memory := tc.fixture(t)
 			instance := memory.Instance()
 			published := instance.Cp.CpConfigGen.Get()
 			// The published configuration replaces itself: its upsert and
@@ -481,6 +484,27 @@ func Test_UpdateModules_FreesFailedArraysAtTheirSize(t *testing.T) {
 			requireLeftAsFound(t, before, memory, module)
 		})
 	}
+}
+
+// splitRequests returns what a one-worker update of the split fixture
+// asks the zone for after the copy, in order, up to the context of the
+// first chain.
+//
+// The entry has two pipelines and the function two chains, so each takes
+// its two pointer arrays: the pipelines by relative address and then by
+// absolute, then the chains the same way.
+func splitRequests(devices, objects uintptr) []uintptr {
+	pointer := shm.PtrSize
+	return append(
+		treeRequests(devices, objects),
+		unsafe.Sizeof(layout.DeviceEctx{}),
+		unsafe.Sizeof(layout.DeviceEntryEctx{})+pointer*3,
+		pointer*2, pointer*2,
+		unsafe.Sizeof(layout.PipelineEctx{})+pointer, pointer,
+		unsafe.Sizeof(layout.FunctionEctx{})+pointer*4,
+		pointer*2, pointer*2,
+		unsafe.Sizeof(layout.ChainEctx{})+pointer,
+	)
 }
 
 // treeRequests returns what a one-worker update asks the zone for after
@@ -506,15 +530,17 @@ func treeRequests(devices, objects uintptr) []uintptr {
 // moduleRequests returns what a one-worker update of the weighted fixture
 // asks the zone for after the copy, in order, up to blackhole a's module
 // context.
+//
+// The entry has one pipeline and the function one chain, so neither takes
+// pointer arrays: a parent of one child keeps it in its own context.
 func moduleRequests(devices, objects uintptr) []uintptr {
 	pointer := shm.PtrSize
 	return append(
 		treeRequests(devices, objects),
 		unsafe.Sizeof(layout.DeviceEctx{}),
 		unsafe.Sizeof(layout.DeviceEntryEctx{})+pointer*40,
-		pointer, pointer,
 		unsafe.Sizeof(layout.PipelineEctx{})+pointer, pointer,
-		unsafe.Sizeof(layout.FunctionEctx{})+pointer, pointer, pointer,
+		unsafe.Sizeof(layout.FunctionEctx{})+pointer,
 		unsafe.Sizeof(layout.ChainEctx{})+pointer, pointer,
 		unsafe.Sizeof(layout.ModuleEctx{}),
 	)

@@ -73,7 +73,7 @@ packet_run_test_target_init(
 	memset(entry, 0, sizeof(*entry));
 	rlist_init(&gen->entry_list);
 	rlist_init(&gen->ready_list);
-	packet_front_init(&entry->schedule);
+	packet_inbox_init(&entry->schedule);
 	rlist_add(&gen->entry_list, &entry->schedule_node);
 	entry->schedule_list = device_entry_schedule_home;
 	entry->counter_packet_recirc_drop =
@@ -395,12 +395,8 @@ run_packet_run_route_output_test(void) {
 	TEST_ASSERT_EQUAL(
 		3, packet_list_count(&entry.schedule.input), "with every packet"
 	);
-	TEST_ASSERT_EQUAL(
-		3, packet_front_input_count(&entry.schedule), "counted as input"
-	);
-	TEST_ASSERT_EQUAL(
-		60, packet_front_input_bytes(&entry.schedule), "with its bytes"
-	);
+	TEST_ASSERT_EQUAL(3, entry.schedule.input_count, "counted as input");
+	TEST_ASSERT_EQUAL(60, entry.schedule.input_bytes, "with its bytes");
 	TEST_ASSERT_EQUAL(
 		3,
 		packet_front_pending_output_count(&front),
@@ -445,7 +441,7 @@ run_packet_run_route_input_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		5,
-		packet_front_input_count(&entry.schedule),
+		entry.schedule.input_count,
 		"counted as input on the schedule"
 	);
 	TEST_ASSERT_EQUAL(
@@ -539,9 +535,7 @@ run_packet_run_route_exhausted_test(void) {
 	TEST_ASSERT_EQUAL(
 		3, packet_list_count(&entry.schedule.input), "three packets"
 	);
-	TEST_ASSERT_EQUAL(
-		80, packet_front_input_bytes(&entry.schedule), "their bytes"
-	);
+	TEST_ASSERT_EQUAL(80, entry.schedule.input_bytes, "their bytes");
 	// Every routed packet spent one redirect, the dropped one kept none.
 	TEST_ASSERT_SUCCESS(
 		packet_run_test_assert_redirected(&target, packets, 1),

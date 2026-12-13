@@ -104,7 +104,7 @@ device_entry_ectx_schedule(
 ) {
 	device_entry_ectx_move_ready(config_gen_ectx, device_entry_ectx);
 
-	packet_front_input(&device_entry_ectx->schedule, packet);
+	packet_inbox_input(&device_entry_ectx->schedule, packet);
 }
 
 /*
@@ -127,7 +127,7 @@ device_entry_ectx_schedule_run(
 	}
 	device_entry_ectx_move_ready(config_gen_ectx, device_entry_ectx);
 
-	packet_front_input_run(&device_entry_ectx->schedule, packets, count);
+	packet_inbox_input_run(&device_entry_ectx->schedule, packets, count);
 }
 
 // Arm an entry's time-driven invocation.
