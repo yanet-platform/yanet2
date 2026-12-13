@@ -39,6 +39,7 @@ make fuzz [MODULE=<name>]
 - `lint/` — repo linters (`style`, `commit`, `protobuf`); `docs/`, `deploy/`, `debian/`, `subprojects/dpdk/`.
 
 - `lab/` — local QEMU lab library; `cmd/yanet-lab/` — developer-only lab CLI (not packaged); `tests/functional/framework/` — QEMU harness shared by functional tests and the lab (imports `testing`).
+- `tools/` — developer tools, not packaged: configuration snapshot and hardware-free replay (`tools/README.md`).
 
 ### Module layout (canonical — forward, unrdup, dscp as reference)
 

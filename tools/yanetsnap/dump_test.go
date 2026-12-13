@@ -1,0 +1,256 @@
+package yanetsnap_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	"github.com/yanet-platform/yanet2/tools/yanetsnap"
+)
+
+// fakeInspect answers the instance description a capture starts with.
+type fakeInspect struct {
+	ynpb.UnimplementedInspectServiceServer
+	response *ynpb.InspectResponse
+}
+
+func (m *fakeInspect) Inspect(ctx context.Context, request *ynpb.InspectRequest) (*ynpb.InspectResponse, error) {
+	return m.response, nil
+}
+
+// fakeFunctions returns one function, named as it is asked.
+type fakeFunctions struct {
+	ynpb.UnimplementedFunctionServiceServer
+}
+
+func (m *fakeFunctions) Get(ctx context.Context, request *ynpb.GetFunctionRequest) (*ynpb.GetFunctionResponse, error) {
+	return &ynpb.GetFunctionResponse{Function: &ynpb.Function{Id: request.GetId()}}, nil
+}
+
+// fakePorts returns a port that binds no pipeline, whatever port is asked.
+type fakePorts struct {
+	plainpb.UnimplementedDevicePlainServiceServer
+}
+
+func (m *fakePorts) ShowDevice(
+	ctx context.Context,
+	request *plainpb.ShowDevicePlainRequest,
+) (*plainpb.ShowDevicePlainResponse, error) {
+	return &plainpb.ShowDevicePlainResponse{Device: &commonpb.Device{}}, nil
+}
+
+// fakeMaps refuses to list the maps as the test says, with the trailer the
+// test gives.
+type fakeMaps struct {
+	fwstatemappb.UnimplementedFWStateMapServiceServer
+	refusal error
+	trailer metadata.MD
+}
+
+func (m *fakeMaps) ListMaps(
+	ctx context.Context,
+	request *fwstatemappb.ListMapsRequest,
+) (*fwstatemappb.ListMapsResponse, error) {
+	if m.trailer != nil {
+		grpc.SetTrailer(ctx, m.trailer)
+	}
+	return nil, m.refusal
+}
+
+// dialFake starts a gRPC server that answers the reads a capture makes as
+// far as the fake services go: the instance description given, a function
+// for every function it names and a port that binds no pipeline for every
+// plain device it names, beside the services a test registers. Every
+// other call fails the way a gateway fails a method it does not serve. It
+// returns a connection to the server.
+func dialFake(
+	t *testing.T,
+	inspected *ynpb.InspectResponse,
+	services ...func(*grpc.Server),
+) *grpc.ClientConn {
+	t.Helper()
+
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	ynpb.RegisterInspectServiceServer(server, &fakeInspect{response: inspected})
+	ynpb.RegisterFunctionServiceServer(server, &fakeFunctions{})
+	plainpb.RegisterDevicePlainServiceServer(server, &fakePorts{})
+	for _, register := range services {
+		register(server)
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		<-served
+	})
+	connection, err := yanetsnap.Dial(yanetsnap.Endpoint{
+		Target: "passthrough:///fake",
+		Dialer: func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	return connection
+}
+
+// captureFrom captures what the fake gateway serves and returns the
+// snapshot and the problems the capture reported.
+func captureFrom(
+	t *testing.T,
+	inspected *ynpb.InspectResponse,
+	services ...func(*grpc.Server),
+) (*yanetsnap.Snapshot, []string) {
+	t.Helper()
+
+	connection := dialFake(t, inspected, services...)
+	directory := filepath.Join(t.TempDir(), "snapshot")
+	writer, err := yanetsnap.NewWriter(directory, "fake")
+	require.NoError(t, err)
+	problems := []string{}
+	if err := yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}); err != nil {
+		problem, recorded := errors.AsType[*yanetsnap.CaptureProblem](err)
+		require.True(t, recorded, "the capture reports what it missed and nothing else: %v", err)
+		problems = problem.Problems
+	}
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	return snapshot, problems
+}
+
+// linesStartingWith returns the lines that open with the prefix.
+func linesStartingWith(lines []string, prefix string) []string {
+	var found []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			found = append(found, line)
+		}
+	}
+	return found
+}
+
+// Test_Dump_RecordsWhatItCouldNotRead verifies that a read the gateway
+// refuses costs its object alone: the manifest names the object and the
+// reason in place of the file, the capture is marked incomplete, and the
+// objects before it and after it are captured all the same.
+func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		Functions: []*ynpb.FunctionInfo{{Name: "fn:route"}},
+		Pipelines: []*ynpb.PipelineInfo{{Name: "in"}},
+		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	}}
+	snapshot, problems := captureFrom(t, inspected)
+
+	// The gateway serves no pipeline service, so that read is refused.
+	missed := linesStartingWith(problems, "pipeline in: ")
+	require.Len(t, missed, 1)
+	require.False(t, snapshot.Manifest.Complete)
+	require.Equal(t, missed, linesStartingWith(snapshot.Issues, "pipeline in: "))
+
+	var recorded []string
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Path == "pipelines/in.json" {
+			recorded = append(recorded, entry.Error)
+		}
+	}
+	require.Equal(t, missed, recorded)
+	_, err := os.Stat(filepath.Join(snapshot.Dir, "pipelines/in.json"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// What the gateway does serve is captured, before the refused read
+	// and after it.
+	require.Equal(t, "fn:route", snapshot.Functions[0].GetId().GetName())
+	require.Len(t, snapshot.Devices, 1)
+}
+
+// Test_Dump_CapturesAnUnboundDevice verifies that a device which binds no
+// pipeline is captured with its empty bindings and loads back bound to
+// nothing: the document keeps a message that is set and empty.
+func Test_Dump_CapturesAnUnboundDevice(t *testing.T) {
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
+		Devices: []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	}}
+	snapshot, _ := captureFrom(t, inspected)
+
+	device, ok := snapshot.DeviceResponse("plain", "port0").(*plainpb.ShowDevicePlainResponse)
+	require.True(t, ok)
+	require.NotNil(t, device.GetDevice())
+	require.Empty(t, device.GetDevice().GetInput())
+
+	document, err := os.ReadFile(filepath.Join(snapshot.Dir, "devices/plain/port0.json"))
+	require.NoError(t, err)
+	require.Contains(t, string(document), `"device": {}`)
+}
+
+// Test_Dump_TellsAnUnservedServiceFromARefusedRead verifies that a service
+// the gateway does not serve is left out of the capture without a problem
+// only when the gateway says so: by the trailer that marks an unknown
+// service, by the text kept for older clients, or by serving no such
+// service at all. Any other refusal is a problem of the capture.
+func Test_Dump_TellsAnUnservedServiceFromARefusedRead(t *testing.T) {
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	unregistered := metadata.Pairs("x-yanet-error-reason", "service-unregistered")
+	cases := []struct {
+		name     string
+		refusal  error
+		trailer  metadata.MD
+		unserved bool
+	}{
+		{
+			name:     "trailer of an unknown service",
+			refusal:  status.Error(codes.NotFound, "unknown service"),
+			trailer:  unregistered,
+			unserved: true,
+		},
+		{
+			name:     "trailer of an unknown service, another text",
+			refusal:  status.Error(codes.NotFound, "no such backend"),
+			trailer:  unregistered,
+			unserved: true,
+		},
+		{
+			name:     "text alone, as an older proxy answers",
+			refusal:  status.Error(codes.NotFound, "unknown service"),
+			unserved: true,
+		},
+		{
+			name:    "another not found",
+			refusal: status.Error(codes.NotFound, "map not found"),
+		},
+		{
+			name:    "another code",
+			refusal: status.Error(codes.Unavailable, "unknown service"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, problems := captureFrom(t, inspected, func(server *grpc.Server) {
+				fwstatemappb.RegisterFWStateMapServiceServer(server,
+					&fakeMaps{refusal: tc.refusal, trailer: tc.trailer})
+			})
+
+			require.Equal(t, !tc.unserved, len(linesStartingWith(problems, "fwstate maps: ")) > 0)
+		})
+	}
+
+	// A gateway that serves no map service at all is not held against the
+	// capture.
+	_, problems := captureFrom(t, inspected)
+	require.Empty(t, linesStartingWith(problems, "fwstate maps: "))
+}

@@ -1,0 +1,379 @@
+package yanetsnap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
+	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
+	vxlanpb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanpb/v1"
+	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+)
+
+// DumpOptions tunes a capture.
+type DumpOptions struct {
+	// Progress is told about every object the capture reaches; nil stays
+	// silent.
+	Progress func(message string)
+}
+
+// Dump captures the configuration a gateway serves into a snapshot
+// directory.
+//
+// The instance description read first names every module, config,
+// function, pipeline and device; each is then read through the service of
+// its type. The maps and the rings are listed by the services that own
+// them, and a traffic generator is read for its frames beside its
+// configuration. A read that fails, or a message no document holds, is
+// recorded in the manifest in place of the file and the capture goes on:
+// one object a control plane lost to a restart must not cost the rest. The
+// manifest is written at the end, and the returned error lists every
+// object that was missed.
+func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
+	progress := options.Progress
+	if progress == nil {
+		progress = func(string) {}
+	}
+	problems := []string{}
+
+	instanceMessage, err := capture(ctx, writer, progress, Entry{
+		Kind:    KindInstance,
+		Path:    "instance.json",
+		Service: ynpb.InspectService_ServiceDesc.ServiceName,
+		Method:  "Inspect",
+	}, func(ctx context.Context) (proto.Message, error) {
+		return ynpb.NewInspectServiceClient(connection).Inspect(ctx, &ynpb.InspectRequest{})
+	})
+	if err != nil {
+		return err
+	}
+	instance := instanceMessage.(*ynpb.InspectResponse).GetInstanceInfo()
+
+	// The registry views cost nothing and are kept as a record of the
+	// capture beside the instance description: the devices the device
+	// service lists, the services the gateway serves and the workers with
+	// the ports they poll.
+	for _, whole := range []struct {
+		Kind    string
+		Path    string
+		Service string
+		Method  string
+		Read    func(ctx context.Context) (proto.Message, error)
+	}{
+		{
+			Kind:    KindDevices,
+			Path:    "devices.json",
+			Service: ynpb.DeviceService_ServiceDesc.ServiceName,
+			Method:  "List",
+			Read: func(ctx context.Context) (proto.Message, error) {
+				return ynpb.NewDeviceServiceClient(connection).List(ctx, &ynpb.ListDevicesRequest{})
+			},
+		},
+		{
+			Kind:    KindServices,
+			Path:    "services.json",
+			Service: ynpb.Gateway_ServiceDesc.ServiceName,
+			Method:  "ListServices",
+			Read: func(ctx context.Context) (proto.Message, error) {
+				return ynpb.NewGatewayClient(connection).ListServices(ctx, &ynpb.ListServicesRequest{})
+			},
+		},
+		{
+			Kind:    KindWorkers,
+			Path:    "workers.json",
+			Service: ynpb.CountersService_ServiceDesc.ServiceName,
+			Method:  "Workers",
+			Read: func(ctx context.Context) (proto.Message, error) {
+				return ynpb.NewCountersServiceClient(connection).Workers(ctx, &ynpb.WorkerCountersRequest{})
+			},
+		},
+	} {
+		if _, err := capture(ctx, writer, progress, Entry{
+			Kind:    whole.Kind,
+			Path:    whole.Path,
+			Service: whole.Service,
+			Method:  whole.Method,
+		}, whole.Read); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+
+	for _, config := range instance.GetCpConfigs() {
+		entry := Entry{
+			Kind: KindConfig,
+			Path: ObjectPath(KindConfig, config.GetType(), config.GetName()),
+			Type: config.GetType(),
+			Name: config.GetName(),
+		}
+		kind, known := moduleKinds[config.GetType()]
+		switch {
+		case !known:
+			missed(writer, &problems, entry, fmt.Errorf("this tool captures no module type %q", config.GetType()))
+		case kind.NewRead == nil:
+			missed(writer, &problems, entry, fmt.Errorf("module type %s returns its configuration by no read", config.GetType()))
+		default:
+			entry.Service, entry.Method = kind.Service, readMethod(kind.NewRead)
+			if _, err := capture(ctx, writer, progress, entry, func(ctx context.Context) (proto.Message, error) {
+				return kind.Read(ctx, connection, config.GetName())
+			}); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+
+	for _, function := range instance.GetFunctions() {
+		name := function.GetName()
+		if _, err := capture(ctx, writer, progress, Entry{
+			Kind:    KindFunction,
+			Path:    ObjectPath(KindFunction, "", name),
+			Name:    name,
+			Service: ynpb.FunctionService_ServiceDesc.ServiceName,
+			Method:  "Get",
+		}, func(ctx context.Context) (proto.Message, error) {
+			return ynpb.NewFunctionServiceClient(connection).Get(ctx, &ynpb.GetFunctionRequest{
+				Id: &commonpb.FunctionId{Name: name},
+			})
+		}); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+
+	for _, pipeline := range instance.GetPipelines() {
+		name := pipeline.GetName()
+		if _, err := capture(ctx, writer, progress, Entry{
+			Kind:    KindPipeline,
+			Path:    ObjectPath(KindPipeline, "", name),
+			Name:    name,
+			Service: ynpb.PipelineService_ServiceDesc.ServiceName,
+			Method:  "Get",
+		}, func(ctx context.Context) (proto.Message, error) {
+			return ynpb.NewPipelineServiceClient(connection).Get(ctx, &ynpb.GetPipelineRequest{
+				Id: &commonpb.PipelineId{Name: name},
+			})
+		}); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+
+	for _, device := range instance.GetDevices() {
+		kind, known := deviceKinds[device.GetType()]
+		// A device type this tool knows no service for is captured by its
+		// bindings in the instance description alone.
+		if !known {
+			continue
+		}
+		name := device.GetName()
+		if _, err := capture(ctx, writer, progress, Entry{
+			Kind:    KindDevice,
+			Path:    ObjectPath(KindDevice, device.GetType(), name),
+			Type:    device.GetType(),
+			Name:    name,
+			Service: deviceServiceName(device.GetType()),
+			Method:  readMethod(kind.NewRead),
+		}, func(ctx context.Context) (proto.Message, error) {
+			return kind.Read(ctx, connection, name)
+		}); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if kind.ReadFrames == nil {
+			continue
+		}
+		// The frames of a generator are read whole or not at all: a list
+		// the gateway cut short would replay another generator.
+		if _, err := capture(ctx, writer, progress, Entry{
+			Kind:    KindFrames,
+			Path:    ObjectPath(KindFrames, device.GetType(), name),
+			Type:    device.GetType(),
+			Name:    name,
+			Service: deviceServiceName(device.GetType()),
+			Method:  "ShowPackets",
+		}, func(ctx context.Context) (proto.Message, error) {
+			frames, err := kind.ReadFrames(ctx, connection, name)
+			if err != nil {
+				return nil, err
+			}
+			if frames.(*trafgenpb.ShowPacketsResponse).GetTruncated() {
+				return nil, errors.New("the gateway returns only the first frames of the generator")
+			}
+			return frames, nil
+		}); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+
+	// The maps and the rings belong to the module types that link them,
+	// so a gateway that loads none of those types serves neither service
+	// and holds neither object.
+	mapService := fwstatemappb.NewFWStateMapServiceClient(connection)
+	var mapTrailer metadata.MD
+	maps, err := mapService.ListMaps(ctx, &fwstatemappb.ListMapsRequest{}, grpc.Trailer(&mapTrailer))
+	switch {
+	case notServed(err, mapTrailer):
+		progress("the gateway serves no fwstate map service")
+	case err != nil:
+		problems = append(problems, fmt.Sprintf("fwstate maps: %s", describeError(err)))
+	default:
+		names := append([]string{}, maps.GetMaps()...)
+		sort.Strings(names)
+		for _, name := range names {
+			if _, err := capture(ctx, writer, progress, Entry{
+				Kind: KindMap,
+				Path: ObjectPath(KindMap, "fwstatemap", name),
+				Name: name,
+				// The kind of tables is no message of its own: it
+				// rides as an attribute, which is what the create
+				// needs.
+				Attributes: map[string]string{"kind": maps.GetKinds()[name].String()},
+				Service:    fwstatemappb.FWStateMapService_ServiceDesc.ServiceName,
+				Method:     "GetMapStats",
+			}, func(ctx context.Context) (proto.Message, error) {
+				return mapService.GetMapStats(ctx, &fwstatemappb.GetMapStatsRequest{Name: name})
+			}); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+
+	ringService := ringpb.NewRingServiceClient(connection)
+	var ringTrailer metadata.MD
+	rings, err := ringService.ListRings(ctx, &ringpb.ListRingsRequest{}, grpc.Trailer(&ringTrailer))
+	switch {
+	case notServed(err, ringTrailer):
+		progress("the gateway serves no ring service")
+	case err != nil:
+		problems = append(problems, fmt.Sprintf("rings: %s", describeError(err)))
+	default:
+		for _, info := range rings.GetRings() {
+			name := info.GetName()
+			if _, err := capture(ctx, writer, progress, Entry{
+				Kind:    KindRing,
+				Path:    ObjectPath(KindRing, "ring", name),
+				Name:    name,
+				Service: ringpb.RingService_ServiceDesc.ServiceName,
+				Method:  "ShowRing",
+			}, func(ctx context.Context) (proto.Message, error) {
+				return ringService.ShowRing(ctx, &ringpb.ShowRingRequest{Name: name})
+			}); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+
+	if _, err := writer.Finish(); err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return &CaptureProblem{Problems: problems}
+	}
+	return nil
+}
+
+// CaptureProblem reports the objects a capture missed. The snapshot
+// directory still holds everything else, and its manifest names the gaps.
+type CaptureProblem struct {
+	Problems []string
+}
+
+func (m *CaptureProblem) Error() string {
+	return fmt.Sprintf("%d objects were not captured:\n\t%s", len(m.Problems), strings.Join(m.Problems, "\n\t"))
+}
+
+// capture reads one message through the writer and tells the progress
+// what became of the object.
+func capture(
+	ctx context.Context,
+	writer *Writer,
+	progress func(string),
+	entry Entry,
+	read func(context.Context) (proto.Message, error),
+) (proto.Message, error) {
+	message, err := writer.Read(ctx, entry, read)
+	if err != nil {
+		progress("missed " + err.Error())
+		return nil, err
+	}
+	progress(fmt.Sprintf("captured %s %s", entry.Kind, describe(entry)))
+	return message, nil
+}
+
+// missed records an object no RPC can return, under the line the manifest
+// and the report share: the kind of object, its name and the reason.
+func missed(writer *Writer, problems *[]string, entry Entry, err error) {
+	err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), err)
+	writer.Fail(entry, err)
+	*problems = append(*problems, err.Error())
+}
+
+// The gateway marks its answer to a call for a service it does not know:
+// a NotFound with this reason in this trailer. Both are a contract with
+// the clients that classify by them, so the names are spelled out here as
+// the Rust CLI spells them out.
+const (
+	errorReasonTrailer  = "x-yanet-error-reason"
+	serviceUnregistered = "service-unregistered"
+)
+
+// notServed reports whether a gateway refused a call for serving no such
+// service at all, by the refusal and by the trailer the call left.
+//
+// The proxy of the gateway answers a service it does not know with
+// NotFound and marks it in the trailer a client classifies by. A proxy
+// older than the trailer is told by the text it keeps for those clients,
+// and a server without the proxy answers Unimplemented.
+func notServed(err error, trailer metadata.MD) bool {
+	if status.Code(err) == codes.Unimplemented {
+		return true
+	}
+	if status.Code(err) != codes.NotFound {
+		return false
+	}
+	if reasons := trailer.Get(errorReasonTrailer); len(reasons) > 0 {
+		return slices.Contains(reasons, serviceUnregistered)
+	}
+	return status.Convert(err).Message() == "unknown service"
+}
+
+// describeError renders a gRPC status by its code, which is what a reader
+// acts on, and its message.
+func describeError(err error) string {
+	if _, ok := status.FromError(err); ok {
+		return fmt.Sprintf("%s: %s", status.Code(err), status.Convert(err).Message())
+	}
+	return err.Error()
+}
+
+// readMethod is the RPC a response type belongs to: the read of a config
+// is named after the response it returns.
+func readMethod(newRead func() proto.Message) string {
+	name := string(newRead().ProtoReflect().Descriptor().Name())
+	return strings.TrimSuffix(name, "Response")
+}
+
+// deviceServiceName is the service of a device type.
+func deviceServiceName(deviceType string) string {
+	switch deviceType {
+	case "plain":
+		return plainpb.DevicePlainService_ServiceDesc.ServiceName
+	case "vlan":
+		return vlanpb.DeviceVlanService_ServiceDesc.ServiceName
+	case "vxlan":
+		return vxlanpb.DeviceVxlanService_ServiceDesc.ServiceName
+	case "trafgen":
+		return trafgenpb.TrafgenService_ServiceDesc.ServiceName
+	}
+	return ""
+}

@@ -1,0 +1,378 @@
+package yanetsnap
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+)
+
+// ReadInstance reads the registries a gateway serves now: the modules,
+// the configs, the functions, the pipelines, the agents and the devices.
+func ReadInstance(ctx context.Context, connection grpc.ClientConnInterface) (*ynpb.InstanceInfo, error) {
+	response, err := ynpb.NewInspectServiceClient(connection).Inspect(ctx, &ynpb.InspectRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("read instance: %s", describeError(err))
+	}
+	return response.GetInstanceInfo(), nil
+}
+
+// CompareRegistries reports how the registries of two instances differ,
+// one line per difference; no line means both hold the same modules,
+// configs, functions, pipelines and device bindings.
+//
+// Only names and bindings are compared, which downloads no ruleset;
+// Compare reads every message. The objects except names, by the kind of
+// object and the name, are left out on both sides: what a replay reports
+// as not replayed is not reported again as a difference.
+func CompareRegistries(expected, actual *ynpb.InstanceInfo, except map[string]bool) []string {
+	differences := []string{}
+	note := func(object, format string, args ...any) {
+		if !except[object] {
+			differences = append(differences, fmt.Sprintf(format, args...))
+		}
+	}
+
+	expectedTypes, actualTypes := moduleTypesOf(expected), moduleTypesOf(actual)
+	for _, moduleType := range expectedTypes {
+		if !slices.Contains(actualTypes, moduleType) {
+			note("module type "+moduleType, "module type %s is not loaded", moduleType)
+		}
+	}
+
+	expectedConfigs, actualConfigs := map[string]bool{}, map[string]bool{}
+	for _, config := range expected.GetCpConfigs() {
+		expectedConfigs[config.GetType()+"/"+config.GetName()] = true
+	}
+	for _, config := range actual.GetCpConfigs() {
+		actualConfigs[config.GetType()+"/"+config.GetName()] = true
+	}
+	compareNames("config", expectedConfigs, actualConfigs, note)
+
+	expectedFunctions, actualFunctions := map[string]bool{}, map[string]bool{}
+	for _, function := range expected.GetFunctions() {
+		expectedFunctions[function.GetName()] = true
+	}
+	for _, function := range actual.GetFunctions() {
+		actualFunctions[function.GetName()] = true
+	}
+	compareNames("function", expectedFunctions, actualFunctions, note)
+
+	expectedPipelines, actualPipelines := map[string]bool{}, map[string]bool{}
+	for _, pipeline := range expected.GetPipelines() {
+		expectedPipelines[pipeline.GetName()] = true
+	}
+	for _, pipeline := range actual.GetPipelines() {
+		actualPipelines[pipeline.GetName()] = true
+	}
+	compareNames("pipeline", expectedPipelines, actualPipelines, note)
+
+	expectedDevices, actualDevices := map[string]*ynpb.DeviceInfo{}, map[string]*ynpb.DeviceInfo{}
+	for _, device := range expected.GetDevices() {
+		expectedDevices[device.GetName()] = device
+	}
+	for _, device := range actual.GetDevices() {
+		actualDevices[device.GetName()] = device
+	}
+	for _, name := range sortedKeys(expectedDevices) {
+		captured := expectedDevices[name]
+		device, ok := actualDevices[name]
+		switch {
+		case !ok:
+			note("device "+captured.GetType()+"/"+name, "device %s/%s is missing", captured.GetType(), name)
+		case device.GetType() != captured.GetType() ||
+			describeBindings(device) != describeBindings(captured):
+			note("device "+captured.GetType()+"/"+name, "device %s/%s differs: snapshot %s %s, target %s %s",
+				captured.GetType(), name, captured.GetType(), describeBindings(captured),
+				device.GetType(), describeBindings(device))
+		}
+	}
+	for _, name := range sortedKeys(actualDevices) {
+		if _, ok := expectedDevices[name]; !ok {
+			note("device "+actualDevices[name].GetType()+"/"+name, "device %s/%s is not in the snapshot",
+				actualDevices[name].GetType(), name)
+		}
+	}
+	return differences
+}
+
+// compareNames reports the objects one side misses. The note of the caller
+// receives the kind of object and its name before the line, and may drop
+// the line.
+func compareNames(
+	kind string,
+	expected, actual map[string]bool,
+	note func(object, format string, args ...any),
+) {
+	for _, name := range sortedKeys(expected) {
+		if !actual[name] {
+			note(kind+" "+name, "%s %s is missing", kind, name)
+		}
+	}
+	for _, name := range sortedKeys(actual) {
+		if !expected[name] {
+			note(kind+" "+name, "%s %s is not in the snapshot", kind, name)
+		}
+	}
+}
+
+func moduleTypesOf(instance *ynpb.InstanceInfo) []string {
+	types := make([]string, 0, len(instance.GetDpModules()))
+	for _, module := range instance.GetDpModules() {
+		types = append(types, module.GetName())
+	}
+	slices.Sort(types)
+	return types
+}
+
+// CompareOptions tunes a comparison.
+type CompareOptions struct {
+	// Messages compares each object by its whole message.
+	//
+	// Off, only the names of the objects and the bindings of the devices
+	// are compared, which costs no download of a ruleset.
+	Messages bool
+	// Except names the objects to leave out on both sides, by the kind of
+	// object and its name, such as config pdump/capture0.
+	Except map[string]bool
+}
+
+// Compare reports how a replayed gateway differs from the snapshot it was
+// replayed from, one line per difference; no line means the configuration
+// matches.
+//
+// With messages on, each object is compared by what a read returns: a
+// device and a generator by their whole messages, the frames of a
+// generator included, and a map by its kind and its sizing. An object the
+// target holds beyond the snapshot is reported too: a replay leaves such
+// an object in place, and it may change what the dataplane forwards.
+func Compare(expected, actual *Snapshot, options CompareOptions) []string {
+	differences := []string{}
+	note := func(object, format string, args ...any) {
+		if !options.Except[object] {
+			differences = append(differences, fmt.Sprintf(format, args...))
+		}
+	}
+
+	expectedTypes, actualTypes := moduleTypes(expected), moduleTypes(actual)
+	for _, moduleType := range expectedTypes {
+		if !slices.Contains(actualTypes, moduleType) {
+			note("module type "+moduleType, "module type %s is not loaded", moduleType)
+		}
+	}
+
+	compareObjects("config", indexConfigs(expected), indexConfigs(actual), options, note)
+	compareObjects("function", indexFunctions(expected), indexFunctions(actual), options, note)
+	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), options, note)
+	// A device one instance lacks is reported once, by its bindings.
+	both := devicesInBoth(expected, actual)
+	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), options, note)
+	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), options, note)
+
+	compareAttributes("fwstate map", describeMaps(expected, options.Messages), describeMaps(actual, options.Messages), note)
+
+	expectedRings, actualRings := map[string]string{}, map[string]string{}
+	for _, captured := range expected.Rings {
+		expectedRings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
+	}
+	for _, captured := range actual.Rings {
+		actualRings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
+	}
+	compareAttributes("ring", expectedRings, actualRings, note)
+
+	compareAttributes("device", indexDevices(expected), indexDevices(actual), note)
+	return differences
+}
+
+func moduleTypes(snapshot *Snapshot) []string {
+	return moduleTypesOf(snapshot.Instance)
+}
+
+// compareObjects reports the objects one side misses and those whose
+// messages differ.
+//
+// An object the capture holds no message for cannot be vouched for: a read
+// that failed leaves nothing to compare the target with.
+func compareObjects(
+	kind string,
+	expected, actual map[string]proto.Message,
+	options CompareOptions,
+	note func(object, format string, args ...any),
+) {
+	for _, name := range sortedKeys(expected) {
+		captured, ok := actual[name]
+		if !ok {
+			note(kind+" "+name, "%s %s is missing", kind, name)
+			continue
+		}
+		if !options.Messages {
+			continue
+		}
+		switch {
+		case expected[name] == nil:
+			note(kind+" "+name, "%s %s was not captured", kind, name)
+		case captured == nil:
+			note(kind+" "+name, "%s %s could not be read from the target", kind, name)
+		case !proto.Equal(expected[name], captured):
+			note(kind+" "+name, "%s %s differs", kind, name)
+		}
+	}
+	for _, name := range sortedKeys(actual) {
+		if _, ok := expected[name]; !ok {
+			note(kind+" "+name, "%s %s is not in the snapshot", kind, name)
+		}
+	}
+}
+
+// compareAttributes reports the named objects one side misses and those
+// whose one-line description differs.
+func compareAttributes(
+	kind string,
+	expected, actual map[string]string,
+	note func(object, format string, args ...any),
+) {
+	for _, name := range sortedKeys(expected) {
+		description, ok := actual[name]
+		switch {
+		case !ok:
+			note(kind+" "+name, "%s %s is missing", kind, name)
+		case description != expected[name]:
+			note(kind+" "+name, "%s %s differs: snapshot %s, target %s", kind, name, expected[name], description)
+		}
+	}
+	for _, name := range sortedKeys(actual) {
+		if _, ok := expected[name]; !ok {
+			note(kind+" "+name, "%s %s is not in the snapshot", kind, name)
+		}
+	}
+}
+
+func sortedKeys[Value any](objects map[string]Value) []string {
+	keys := make([]string, 0, len(objects))
+	for key := range objects {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func indexConfigs(snapshot *Snapshot) map[string]proto.Message {
+	configs := map[string]proto.Message{}
+	for _, config := range snapshot.Configs {
+		configs[config.Type+"/"+config.Name] = config.Response
+	}
+	return configs
+}
+
+func indexFunctions(snapshot *Snapshot) map[string]proto.Message {
+	functions := map[string]proto.Message{}
+	for _, function := range snapshot.Functions {
+		if function.GetId() != nil {
+			functions[function.GetId().GetName()] = function
+		}
+	}
+	return functions
+}
+
+func indexPipelines(snapshot *Snapshot) map[string]proto.Message {
+	pipelines := map[string]proto.Message{}
+	for _, pipeline := range snapshot.Pipelines {
+		if pipeline.GetId() != nil {
+			pipelines[pipeline.GetId().GetName()] = pipeline
+		}
+	}
+	return pipelines
+}
+
+// devicesInBoth names the devices the instances of both snapshots hold,
+// by type and name.
+func devicesInBoth(expected, actual *Snapshot) map[string]bool {
+	held := map[string]bool{}
+	for _, info := range actual.Instance.GetDevices() {
+		held[info.GetType()+"/"+info.GetName()] = true
+	}
+	both := map[string]bool{}
+	for _, info := range expected.Instance.GetDevices() {
+		if key := info.GetType() + "/" + info.GetName(); held[key] {
+			both[key] = true
+		}
+	}
+	return both
+}
+
+// indexDeviceMessages holds the message each device of a type with a read
+// returned, by device and for the devices given alone: a device one
+// instance lacks is reported by its bindings. The capture holds none for a
+// device its read missed.
+func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
+	messages := map[string]proto.Message{}
+	for _, info := range snapshot.Instance.GetDevices() {
+		key := info.GetType() + "/" + info.GetName()
+		if _, known := deviceKinds[info.GetType()]; known && devices[key] {
+			messages[key] = snapshot.DeviceResponse(info.GetType(), info.GetName())
+		}
+	}
+	return messages
+}
+
+// indexFrames holds the frames each generator returned, by device and for
+// the devices given alone; the capture holds none for a generator whose
+// frames it missed.
+func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]proto.Message {
+	messages := map[string]proto.Message{}
+	for _, info := range snapshot.Instance.GetDevices() {
+		key := info.GetType() + "/" + info.GetName()
+		if kind, known := deviceKinds[info.GetType()]; known && kind.NewFrames != nil && devices[key] {
+			messages[key] = snapshot.FramesResponse(info.GetType(), info.GetName())
+		}
+	}
+	return messages
+}
+
+// describeMaps describes each map by its kind and, with messages on, by
+// the sizing its statistics return, which is what a replay recreates. The
+// worker count and the stash size are not read back and the rest of the
+// statistics change with the traffic.
+func describeMaps(snapshot *Snapshot, sized bool) map[string]string {
+	maps := map[string]string{}
+	for _, captured := range snapshot.Maps {
+		description := captured.Kind.String()
+		if sized && captured.Stats != nil {
+			description = fmt.Sprintf("%s/%d/%d", description,
+				captured.Stats.GetStats().GetIndexSize(), captured.Stats.GetStats().GetExtraBucketCount())
+		}
+		maps[captured.Name] = description
+	}
+	return maps
+}
+
+// indexDevices describes every device by its type and pipeline bindings,
+// which is what a replay restores; the registry index is the target's own.
+func indexDevices(snapshot *Snapshot) map[string]string {
+	devices := map[string]string{}
+	for _, info := range snapshot.Instance.GetDevices() {
+		devices[info.GetType()+"/"+info.GetName()] = describeBindings(info)
+	}
+	return devices
+}
+
+func describeBindings(info *ynpb.DeviceInfo) string {
+	return fmt.Sprintf(
+		"in [%s] out [%s]",
+		describePipelines(info.GetInputPipelines()),
+		describePipelines(info.GetOutputPipelines()),
+	)
+}
+
+func describePipelines(pipelines []*ynpb.DevicePipelineInfo) string {
+	names := make([]string, 0, len(pipelines))
+	for _, pipeline := range pipelines {
+		names = append(names, fmt.Sprintf("%s:%d", pipeline.GetName(), pipeline.GetWeight()))
+	}
+	return strings.Join(names, ", ")
+}

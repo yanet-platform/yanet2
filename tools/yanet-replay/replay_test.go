@@ -1,0 +1,843 @@
+// Package replay_test reproduces a captured configuration on the
+// dataplane of this build and sends a packet capture through it.
+//
+// It is a test package: the dataplane runs on the harness of the tests, in
+// a helper process that only test code drives, so it needs no device, no
+// hugepages and no privileges. Its control plane is the real gateway with
+// the real module services, served on an in-memory listener, so a snapshot
+// is replayed the way a live one is and every compile runs the production
+// code. What stays out is the receive and the transmit of a real port: a
+// pipeline round here starts where a worker deposits the batch it polled.
+//
+// The flags name what to replay and stay at their defaults under the test
+// run of the tree:
+//
+//	go test ./tools/yanet-replay -run '^Test_Replay_CaptureOrder$' -v -args -snapshot ~/snapshots/fw3 -pcap kni0-0.pcap
+//	go test ./tools/yanet-replay -run '^$' -bench '^Benchmark_Replay_Windows$' -args -snapshot ~/snapshots/fw3 -pcap kni0-0.pcap
+//
+// tools/yanet-replay.sh runs either behind one command line.
+package replay_test
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	"github.com/yanet-platform/yanet2/tools/yanetsnap"
+)
+
+// Test_Replay_CaptureOrder verifies that the configuration a snapshot
+// names replays onto the dataplane of this build as captured, and is the
+// sequential pass of the tool: driven by the flags, it serves the replay
+// where asked to until interrupted and then sends a capture through it in
+// capture order.
+//
+// Nothing is reproduced without a snapshot, so the test run of the tree
+// skips it.
+func Test_Replay_CaptureOrder(t *testing.T) {
+	options, err := parseOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.Snapshot == "" && options.Serve == "" {
+		t.Skip("no -snapshot names a configuration to replay and -serve names no address")
+	}
+	if options.Snapshot == "" && options.Pcap != "" {
+		t.Fatal("a capture is sent through a snapshot: pass -snapshot")
+	}
+	replay(t, options, os.Stdout)
+}
+
+// replay reproduces the configuration the options name, serves it where
+// asked to until interrupted, and sends the capture through it.
+func replay(tb testing.TB, options replayOptions, output io.Writer) {
+	tb.Helper()
+
+	replayed, snapshot := reproduce(tb, options, output)
+	if options.Serve != "" {
+		// The address is served by the time the first call went through.
+		fmt.Fprintf(output, "serving the gateway on %s until interrupted\n", options.Serve)
+		served, stop := signal.NotifyContext(tb.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		<-served.Done()
+	}
+	if options.Pcap == "" {
+		return
+	}
+	silenceGenerators(tb, snapshot, replayed.Connection(), output)
+	replayPcap(tb, options, snapshot, replayed, output)
+}
+
+// silenceGenerators stops every generator of the replay that runs, and
+// says so for each.
+//
+// The capture already holds what reached the port while it was taken, the
+// frames of a generator included, and a generator left running would send
+// its frames beside those of the capture as the clock of the sequential
+// pass moves: the counts, the verdicts and the counters would then be of
+// another traffic. A generator keeps its pipelines and its frames; a rate
+// of zero is what stops it, and the snapshot is left as it was captured.
+func silenceGenerators(
+	tb testing.TB,
+	snapshot *yanetsnap.Snapshot,
+	connection grpc.ClientConnInterface,
+	output io.Writer,
+) {
+	tb.Helper()
+
+	client := trafgenpb.NewTrafgenServiceClient(connection)
+	for _, info := range snapshot.Instance.GetDevices() {
+		if info.GetType() != "trafgen" {
+			continue
+		}
+		name := info.GetName()
+		config, _ := snapshot.DeviceResponse("trafgen", name).(*trafgenpb.ShowConfigResponse)
+		if config == nil || config.GetRatePps() == 0 {
+			continue
+		}
+		if _, err := client.SetRate(tb.Context(), &trafgenpb.SetRateRequest{Name: name}); err != nil {
+			tb.Fatalf("stop the generator %s: %v", name, err)
+		}
+		fmt.Fprintf(output, "generator %s stopped for the capture: its frames would run beside those of the capture\n", name)
+	}
+}
+
+// reproduce creates the dataplane of this build and, when the options name
+// a snapshot, replays it onto the dataplane. The snapshot is nil without
+// one.
+func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instance, *yanetsnap.Snapshot) {
+	tb.Helper()
+
+	var snapshot *yanetsnap.Snapshot
+	var plan harnessPlan
+	if options.Snapshot != "" {
+		loaded, err := yanetsnap.Load(options.Snapshot)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		snapshot = loaded
+		for _, issue := range snapshot.Issues {
+			fmt.Fprintln(output, "not captured: "+issue)
+		}
+		plan = planHarness(snapshot, splitList(options.Devices), options.CPMemory)
+	} else {
+		plan = makePlan(
+			splitList(options.Devices), splitList(options.Modules), splitList(options.Adapters),
+			objectsOf(splitList(options.Modules)),
+			func(string) uint64 { return 0 },
+			options.CPMemory,
+		)
+	}
+	for _, note := range plan.Notes {
+		fmt.Fprintln(output, "note: "+note)
+	}
+
+	fmt.Fprintf(output, "creating the dataplane: control plane zone %s, agents %s\n",
+		byteSize(plan.CPMemory), describeAgents(plan))
+	var instanceOptions []instanceOption
+	if options.Verbose {
+		instanceOptions = append(instanceOptions, WithLog(logger()))
+	}
+	replayed := newInstance(tb, plan, options.Serve, instanceOptions...)
+	if snapshot == nil {
+		return replayed, nil
+	}
+
+	// The types without a control plane in this process are left out of
+	// the replay on purpose, so the report names their objects instead of
+	// a failed write per object, and the comparison holds them out: it
+	// still covers the rest of the configuration.
+	serviced := map[string]bool{}
+	for _, objectType := range plan.Serviced {
+		serviced[objectType] = true
+	}
+	heldOut := map[string]bool{}
+	for _, config := range snapshot.Instance.GetCpConfigs() {
+		if serviced[config.GetType()] {
+			continue
+		}
+		object := config.GetType() + "/" + config.GetName()
+		fmt.Fprintf(output, "not replayed: config %s: module type %s has no control plane in this tool\n",
+			object, config.GetType())
+		heldOut["config "+object] = true
+	}
+	progress := func(string) {}
+	if options.Verbose {
+		progress = func(message string) { fmt.Fprintln(output, message) }
+	}
+	report, restoreErr := snapshot.Restore(tb.Context(), replayed.Connection(), yanetsnap.RestoreOptions{
+		ConfigTypes: serviced,
+		DeviceTypes: serviced,
+		KeepGoing:   true,
+		Progress:    progress,
+	})
+	for _, unsupported := range report.Unsupported {
+		fmt.Fprintln(output, "not replayed: "+unsupported)
+	}
+	for _, failure := range report.Failures {
+		fmt.Fprintln(output, "failed: "+failure.String())
+	}
+	if restoreErr != nil {
+		tb.Fatalf("the configuration could not be reproduced: %v", restoreErr)
+	}
+	fmt.Fprintf(output, "replayed %d objects\n", report.Applied)
+
+	verifyReplay(tb, options, snapshot, heldOut, replayed.Connection(), output)
+	return replayed, snapshot
+}
+
+// verifyReplay checks the replayed configuration against the snapshot,
+// holding out the objects the replay said it could not replay.
+func verifyReplay(
+	tb testing.TB,
+	options replayOptions,
+	snapshot *yanetsnap.Snapshot,
+	heldOut map[string]bool,
+	connection grpc.ClientConnInterface,
+	output io.Writer,
+) {
+	tb.Helper()
+
+	var differences []string
+	if options.Verify {
+		temporary := tb.TempDir()
+		writer, err := yanetsnap.NewWriter(temporary, "in-process")
+		if err != nil {
+			tb.Fatal(err)
+		}
+		// A read the replay cannot serve is a difference like any other:
+		// the capture records it and the comparison reports the object.
+		if err := yanetsnap.Dump(tb.Context(), connection, writer, yanetsnap.DumpOptions{}); err != nil {
+			if _, recorded := errors.AsType[*yanetsnap.CaptureProblem](err); !recorded {
+				tb.Fatal(err)
+			}
+		}
+		replayed, err := yanetsnap.Load(temporary)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		differences = yanetsnap.Compare(snapshot, replayed, yanetsnap.CompareOptions{Messages: true, Except: heldOut})
+	} else {
+		live, err := yanetsnap.ReadInstance(tb.Context(), connection)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		differences = yanetsnap.CompareRegistries(snapshot.Instance, live, heldOut)
+	}
+	for _, difference := range differences {
+		fmt.Fprintln(output, "differs from the snapshot: "+difference)
+	}
+	if len(differences) > 0 {
+		tb.Fatal("the replayed configuration differs from the snapshot")
+	}
+	fmt.Fprintln(output, "the replayed configuration matches the snapshot")
+}
+
+// Test_VerdictOf_ClassifiesARound verifies that a packet of a round of
+// its own takes one character: forwarded when the round put anything out,
+// dropped when it put nothing out but dropped something, and retained
+// when it left neither list.
+func Test_VerdictOf_ClassifiesARound(t *testing.T) {
+	cases := []struct {
+		name      string
+		forwarded int
+		dropped   int
+		want      byte
+	}{
+		{name: "forwarded", forwarded: 1, want: 'P'},
+		{name: "put out twice", forwarded: 2, want: 'P'},
+		{name: "dropped", dropped: 1, want: 'D'},
+		{name: "retained", want: 'K'},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, verdictOf(tc.forwarded, tc.dropped))
+		})
+	}
+}
+
+// Test_Counted_ClampsToThePacketsOfTheRun verifies that a round which puts
+// one packet out more than once counts that packet once, that a forwarded
+// packet is never counted among the dropped, and that what is left is
+// what the round retained.
+func Test_Counted_ClampsToThePacketsOfTheRun(t *testing.T) {
+	cases := []struct {
+		name         string
+		packets      int
+		output       int
+		dropped      int
+		want         [2]int
+		wantRetained int
+	}{
+		{name: "one packet put out twice", packets: 1, output: 2, want: [2]int{1, 0}},
+		{name: "every packet dropped", packets: 3, dropped: 3, want: [2]int{0, 3}},
+		{
+			name:    "one of three forwarded, the rest dropped",
+			packets: 3, output: 1, dropped: 2, want: [2]int{1, 2},
+		},
+		{
+			name:    "a forwarded packet among the drops",
+			packets: 2, output: 1, dropped: 2, want: [2]int{1, 1},
+		},
+		{
+			name: "a packet left in neither list", packets: 2, output: 1,
+			want: [2]int{1, 0}, wantRetained: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forwarded, droppedPackets := counted(tc.packets, tc.output, tc.dropped)
+			require.Equal(t, tc.want, [2]int{forwarded, droppedPackets})
+			require.Equal(t, tc.wantRetained, tc.packets-forwarded-droppedPackets)
+		})
+	}
+}
+
+// splitList reads a comma separated flag.
+func splitList(value string) []string {
+	var items []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+// logger logs to the standard error at the debug level.
+func logger() *zap.Logger {
+	configuration := zap.NewDevelopmentEncoderConfig()
+	configuration.EncodeLevel = zapcore.CapitalLevelEncoder
+	return zap.New(zapcore.NewCore(
+		zapcore.NewConsoleEncoder(configuration),
+		zapcore.Lock(os.Stderr),
+		zap.NewAtomicLevelAt(zap.DebugLevel),
+	))
+}
+
+func byteSize(bytes uint64) string {
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	value := float64(bytes)
+	unit := 0
+	for unit < len(units)-1 && value >= 1024 {
+		value /= 1024
+		unit++
+	}
+	if unit == 0 {
+		return fmt.Sprintf("%d %s", bytes, units[0])
+	}
+	return fmt.Sprintf("%.1f %s", value, units[unit])
+}
+
+// capture is what a capture file holds for the replay.
+type capture struct {
+	// Frames are the packets of the capture, placed on the port they
+	// enter.
+	Frames []frame
+	// Skipped says why a packet of the capture is left out.
+	Skipped []error
+	// Choice describes the port the packets enter on.
+	Choice string
+}
+
+// readReplayCapture reads the capture the options name and places its
+// packets on the port they enter.
+func readReplayCapture(
+	tb testing.TB,
+	replayed *instance,
+	snapshot *yanetsnap.Snapshot,
+	options replayOptions,
+) capture {
+	tb.Helper()
+
+	frames, skipped, err := readCapture(options.Pcap, options.Limit)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	registry, err := devices(replayed.dataplane)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	frames, choice, err := assignIngress(snapshot, registry, frames, options.Ingress)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return capture{Frames: frames, Skipped: skipped, Choice: choice}
+}
+
+// replayPcap sends a capture through the replayed dataplane in capture
+// order and writes what it did next to the capture.
+func replayPcap(tb testing.TB, options replayOptions, snapshot *yanetsnap.Snapshot, replayed *instance, output io.Writer) {
+	tb.Helper()
+
+	captured := readReplayCapture(tb, replayed, snapshot, options)
+	for _, problem := range captured.Skipped {
+		fmt.Fprintln(output, "skipped: "+problem.Error())
+	}
+	if len(captured.Frames) == 0 {
+		tb.Fatal("the capture holds no packet")
+	}
+	registry, err := devices(replayed.dataplane)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	describeIngress(registry, output)
+	fmt.Fprintf(output, "ingress: %s; %d packets enter\n", captured.Choice, len(captured.Frames))
+	prefix := filepath.Join(options.Out, filepath.Base(options.Pcap))
+
+	burst := options.Burst
+	if options.PerPacket {
+		burst = 1
+	}
+	outcome, err := replayCapture(replayed.dataplane, captured.Frames, burst, true)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	fmt.Fprintf(output, "sequential replay: %d packets in %d rounds of at most %d\n",
+		outcome.Packets, outcome.Bursts, burst,
+	)
+	fmt.Fprintf(output, "  forwarded %d, dropped %d, retained %d, refused %d; %s in %s\n",
+		outcome.Forwarded, outcome.Dropped, outcome.Retained, outcome.Refused,
+		byteSize(uint64(outcome.Bytes)), outcome.Wall.Round(time.Millisecond),
+	)
+	if err := os.MkdirAll(filepath.Dir(prefix), 0o755); err != nil {
+		tb.Fatalf("create the output directory: %v", err)
+	}
+	if outcome.Verdicts != nil {
+		if err := os.WriteFile(prefix+".verdicts", outcome.Verdicts, 0o644); err != nil {
+			tb.Fatalf("write the verdicts: %v", err)
+		}
+		fmt.Fprintf(output, "  verdicts are in %s.verdicts\n", prefix)
+	}
+	written, err := writeCounters(prefix, replayed.dataplane.Instance(), snapshot.Instance)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	fmt.Fprintf(output, "  counters are in %s\n", written)
+}
+
+// The verdicts the per-packet replay writes, one character per packet in
+// capture order.
+const (
+	verdictForwarded = 'P'
+	verdictDropped   = 'D'
+	verdictRetained  = 'K'
+	verdictRefused   = '?'
+)
+
+// replayOutcome is what a sequential replay of a capture counted.
+type replayOutcome struct {
+	Packets int
+	Bursts  int
+	// Forwarded counts the packets a transmit bucket took, Dropped those
+	// the pipeline dropped and Retained those a module kept beyond the
+	// round.
+	Forwarded int
+	Dropped   int
+	Retained  int
+	// Refused counts the frames the packet parser rejected.
+	Refused int
+	Bytes   int
+	Wall    time.Duration
+	// Verdicts holds one character per packet; nil unless one packet ran
+	// per round.
+	Verdicts []byte
+}
+
+// counted is how many packets of a run a round forwarded and dropped. A
+// module may put one packet out more than once: a packet counts as
+// forwarded at most once, and as dropped only when it was not forwarded.
+func counted(packets, output, dropped int) (forwarded, droppedPackets int) {
+	forwarded = min(output, packets)
+	return forwarded, min(dropped, packets-forwarded)
+}
+
+// verdictOf is the character a packet takes from a round of its own.
+func verdictOf(forwarded, dropped int) byte {
+	switch {
+	case forwarded > 0:
+		return verdictForwarded
+	case dropped > 0:
+		return verdictDropped
+	default:
+		return verdictRetained
+	}
+}
+
+// replayCapture sends the frames through the dataplane, capture order and
+// burst by burst.
+//
+// A burst is a run of frames entering the same device, as a worker
+// deposits the batch it polled. With the clock on, the time of the
+// dataplane follows the capture timestamps, so a stateful module times
+// its state out as it did while the traffic was live. A frame the parser
+// refuses is counted and left out: a receive drops such a frame before
+// the pipeline.
+func replayCapture(
+	dataplane *nativetest.Dataplane,
+	frames []frame,
+	burst int,
+	withClock bool,
+) (replayOutcome, error) {
+	started := time.Now()
+	m := replayOutcome{}
+	if burst == 1 {
+		m.Verdicts = make([]byte, 0, len(frames))
+	}
+	for start := 0; start < len(frames); {
+		end := start + 1
+		for end < len(frames) && end-start < burst && frames[end].DeviceID == frames[start].DeviceID {
+			end++
+		}
+		if err := m.replayBurst(dataplane, frames[start:end], withClock); err != nil {
+			return m, err
+		}
+		start = end
+	}
+	m.Wall = time.Since(started)
+	return m, nil
+}
+
+// replayBurst runs one burst, or its frames one by one when the burst as
+// a whole fails to build.
+//
+// Only a frame the parser refuses is counted as refused: a failure of the
+// helper ends the replay, as every later round would fail the same way.
+func (m *replayOutcome) replayBurst(dataplane *nativetest.Dataplane, run []frame, withClock bool) error {
+	forwarded, dropped, err := runBurst(dataplane, run, withClock)
+	switch {
+	case err == nil:
+		m.Bursts++
+		forwarded, dropped = counted(len(run), forwarded, dropped)
+		m.Forwarded += forwarded
+		m.Dropped += dropped
+		m.Retained += len(run) - forwarded - dropped
+		for _, item := range run {
+			m.Packets++
+			m.Bytes += len(item.Data)
+		}
+		if len(run) == 1 && m.Verdicts != nil {
+			m.Verdicts = append(m.Verdicts, verdictOf(forwarded, dropped))
+		}
+	case len(run) == 1:
+		if !errors.Is(err, nativetest.ErrRefused) {
+			return err
+		}
+		m.Refused++
+		if m.Verdicts != nil {
+			m.Verdicts = append(m.Verdicts, verdictRefused)
+		}
+	default:
+		// The parser refused a frame of the burst, which fails the build of
+		// the whole list; the frames run alone to find it and keep the rest.
+		for _, item := range run {
+			if err := m.replayBurst(dataplane, []frame{item}, withClock); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// runBurst runs one round over a run of frames entering the same device.
+func runBurst(dataplane *nativetest.Dataplane, run []frame, withClock bool) (int, int, error) {
+	if withClock {
+		if err := dataplane.SetTime(run[0].Captured); err != nil {
+			return 0, 0, err
+		}
+	}
+	data := make([][]byte, len(run))
+	for idx := range run {
+		data[idx] = run[idx].Data
+	}
+	result, err := dataplane.Round(0, run[0].DeviceID, data...)
+	if err != nil {
+		return 0, 0, err
+	}
+	return len(result.Output), len(result.Drop), nil
+}
+
+// assignIngress decides the port every frame enters and reports the
+// choice.
+//
+// A device name enters every frame on that port. "auto" takes the port
+// the first worker of the capture polls, then the only port of the
+// instance and then the first device with an input pipeline. Only a port
+// receives: the harness takes a batch as a worker does, and a config
+// reaches any other device through a forward rule.
+func assignIngress(
+	snapshot *yanetsnap.Snapshot,
+	registry []zone.Device,
+	frames []frame,
+	name string,
+) ([]frame, string, error) {
+	if name == "auto" {
+		name = automaticIngress(snapshot, registry)
+	}
+	if name == "" {
+		return nil, "", errors.New("the captured configuration names no port to receive on; pass -ingress PORT")
+	}
+	for _, info := range registry {
+		if info.Name != name {
+			continue
+		}
+		if info.Type != "plain" {
+			return nil, "", fmt.Errorf(
+				"device %s is a %s device, which does not receive: a config reaches it through a forward rule from a port",
+				name, info.Type,
+			)
+		}
+		for idx := range frames {
+			frames[idx].DeviceID = uint16(info.Index)
+		}
+		return frames, fmt.Sprintf("port %s (registry index %d)", name, info.Index), nil
+	}
+	return nil, "", fmt.Errorf("device %q is not in the replayed configuration", name)
+}
+
+// automaticIngress is the port "auto" resolves to.
+//
+// A worker polls the ports of the topology, and the packets of a port
+// enter the plain device of its name: that device is where the capture
+// was taken. The worker counters name that device by its registry index
+// in the capture, which the replay need not repeat, so the index is read
+// through the name of the device it named. Without worker counters a
+// capture is taken on the only port of an instance, as a box of one port
+// has nowhere else to listen.
+func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) string {
+	captured := map[uint32]string{}
+	for _, info := range snapshot.Instance.GetDevices() {
+		if info.GetType() == "plain" {
+			captured[info.GetIndex()] = info.GetName()
+		}
+	}
+	replayed := map[string]bool{}
+	for _, info := range registry {
+		replayed[info.Type+"/"+info.Name] = true
+	}
+	for _, worker := range snapshot.Workers.GetWorkers() {
+		for _, assignment := range worker.GetAssignments() {
+			if name := captured[assignment.GetDeviceId()]; replayed["plain/"+name] {
+				return name
+			}
+		}
+	}
+	var ports []string
+	for _, info := range snapshot.Instance.GetDevices() {
+		if info.GetType() == "plain" {
+			ports = append(ports, info.GetName())
+		}
+	}
+	if len(ports) == 1 {
+		return ports[0]
+	}
+	for _, info := range snapshot.Instance.GetDevices() {
+		if info.GetType() == "plain" && len(info.GetInputPipelines()) > 0 {
+			return info.GetName()
+		}
+	}
+	return ""
+}
+
+// counterValues is one counter summed over the positions and the workers
+// of a module.
+type counterValues struct {
+	Packets uint64
+	Bytes   uint64
+}
+
+// moduleCounters sums the counters of every position a module type sits
+// at, by module name and then counter name: the ones the module declares
+// and the ones its rules expanded.
+//
+// A module has its counters per position: a device, a pipeline, a
+// function and a chain. The same ruleset bound to seven devices keeps
+// seven sets, so a rule's hits are the sum.
+func moduleCounters(
+	instance *zone.Instance,
+	moduleType string,
+) (declared, expanded map[string]map[string]counterValues, err error) {
+	declared, expanded = map[string]map[string]counterValues{}, map[string]map[string]counterValues{}
+	sum := func(modules map[string]map[string]counterValues, moduleName string, counters []zone.Counter) {
+		module := modules[moduleName]
+		if module == nil {
+			module = map[string]counterValues{}
+			modules[moduleName] = module
+		}
+		for _, counter := range counters {
+			values := module[counter.Name]
+			for _, worker := range counter.Values {
+				if len(worker) > 0 {
+					values.Packets += worker[0]
+				}
+				if len(worker) > 1 {
+					values.Bytes += worker[1]
+				}
+			}
+			module[counter.Name] = values
+		}
+	}
+	pinned, err := instance.Pin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("pin the published generation: %w", err)
+	}
+	defer pinned.Release()
+	for position := range pinned.ModulePositions(moduleType) {
+		module, err := pinned.ModuleCounters(position, nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read the counters of %s: %w", position.ModuleName, err)
+		}
+		sum(declared, position.ModuleName, module)
+		// The counters a config's rules expanded are the runtime kind of
+		// its position's storage.
+		runtime, err := pinned.CountersByTags([]zone.CounterTag{
+			{Key: "device", Value: position.Device},
+			{Key: "pipeline", Value: position.Pipeline},
+			{Key: "function", Value: position.Function},
+			{Key: "chain", Value: position.Chain},
+			{Key: "module_type", Value: position.ModuleType},
+			{Key: "module_name", Value: position.ModuleName},
+			{Key: "kind", Value: "runtime"},
+		}, nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read the rule counters of %s: %w", position.ModuleName, err)
+		}
+		for _, group := range runtime {
+			sum(expanded, position.ModuleName, group.Counters)
+		}
+	}
+	return declared, expanded, nil
+}
+
+func moduleTypesOf(instance *ynpb.InstanceInfo) []string {
+	types := make([]string, 0, len(instance.GetDpModules()))
+	for _, module := range instance.GetDpModules() {
+		types = append(types, module.GetName())
+	}
+	sort.Strings(types)
+	return types
+}
+
+// formatRuleHits renders the counters the access control rules expanded,
+// one counter per line sorted by name, as `<counter> <packets>`: the form
+// the rule hits of a replay are diffed in.
+//
+// A ruleset bound at several positions counts its hits at each, so a
+// counter is the sum over the positions of its config.
+func formatRuleHits(modules map[string]map[string]counterValues) string {
+	type hit struct {
+		Config, Counter string
+		Values          counterValues
+	}
+	hits := make([]hit, 0)
+	for config, counters := range modules {
+		for counter, values := range counters {
+			hits = append(hits, hit{Config: config, Counter: counter, Values: values})
+		}
+	}
+	sort.Slice(hits, func(left, right int) bool {
+		if hits[left].Counter != hits[right].Counter {
+			return hits[left].Counter < hits[right].Counter
+		}
+		return hits[left].Config < hits[right].Config
+	})
+	var builder strings.Builder
+	for _, item := range hits {
+		fmt.Fprintf(&builder, "%s %d\n", item.Counter, item.Values.Packets)
+	}
+	return builder.String()
+}
+
+// formatCounters renders the counters of every module of a type, sorted.
+func formatCounters(modules map[string]map[string]counterValues, withModule bool) string {
+	var builder strings.Builder
+	moduleNames := sortedKeys(modules)
+	for _, moduleName := range moduleNames {
+		for _, counterName := range sortedKeys(modules[moduleName]) {
+			values := modules[moduleName][counterName]
+			if withModule {
+				fmt.Fprintf(&builder, "%s\t%s\t%d\t%d\n", moduleName, counterName, values.Packets, values.Bytes)
+			} else {
+				fmt.Fprintf(&builder, "%s\t%d\t%d\n", counterName, values.Packets, values.Bytes)
+			}
+		}
+	}
+	return builder.String()
+}
+
+// writeCounters writes the counters of every module and the rule hits of
+// the access control after a sequential replay, and names the files.
+//
+// The rule hits are their own file in the form they are diffed in; the
+// table of every counter holds the bytes and the names of the configs.
+func writeCounters(prefix string, instance *zone.Instance, captured *ynpb.InstanceInfo) (string, error) {
+	var counters, rules strings.Builder
+	for _, moduleType := range moduleTypesOf(captured) {
+		module, runtime, err := moduleCounters(instance, moduleType)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&counters, "# module type %s: module, counter, packets, bytes\n", moduleType)
+		counters.WriteString(formatCounters(module, true))
+		if moduleType == "acl" {
+			rules.WriteString(formatRuleHits(runtime))
+		}
+	}
+	if err := os.WriteFile(prefix+".counters", []byte(counters.String()), 0o644); err != nil {
+		return "", fmt.Errorf("write the counters: %w", err)
+	}
+	written := prefix + ".counters"
+	if rules.Len() > 0 {
+		if err := os.WriteFile(prefix+".rulehits", []byte(rules.String()), 0o644); err != nil {
+			return "", fmt.Errorf("write the rule hits: %w", err)
+		}
+		written += " and " + prefix + ".rulehits"
+	}
+	return written, nil
+}
+
+// rewritingModules are the module types that change the bytes of a packet
+// in place, so a benchmark over them restores the payload between rounds.
+var rewritingModules = []string{"route", "route-mpls", "nat64", "decap", "dscp"}
+
+// needsPayloadReset reports whether any function of the instance runs a
+// module that rewrites packets.
+func needsPayloadReset(instance *ynpb.InstanceInfo) bool {
+	for _, function := range instance.GetFunctions() {
+		for _, chain := range function.GetChains() {
+			for _, module := range chain.GetModules() {
+				if slices.Contains(rewritingModules, module.GetType()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sortedKeys[Value any](objects map[string]Value) []string {
+	keys := make([]string, 0, len(objects))
+	for key := range objects {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
