@@ -25,6 +25,7 @@ type owner[T any] struct {
 	Context   layout.MemoryContext
 	Field     shm.PerWorker[T]
 	Chunks    shm.PerWorkerChunks[T]
+	Regions   [2]shm.PerWorkerSlice[T]
 }
 
 // mapOwner returns the owner and the start of its arena in a fresh mapping.

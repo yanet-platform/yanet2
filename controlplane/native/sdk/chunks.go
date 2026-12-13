@@ -60,22 +60,16 @@ func BuildZeroedChunks[T any](ctx *layout.MemoryContext, field *shm.PerWorkerChu
 	}
 	shape := shm.PerWorkerChunks[T]{Len: geometry.Len, ChunkLen: geometry.ChunkLen}
 	blocks := chunkBlocks(&shape)
-	if workers > uint64(shmalloc.MaxSize/shm.PtrSize)/blocks.PerWorker {
-		return fmt.Errorf("%w: %d workers with %d chunks exceed one offset table", ErrInvalidArgument, workers, blocks.PerWorker)
-	}
-	table, ok := shmalloc.AllocArray[int64](ctx, workers*blocks.PerWorker)
-	if !ok {
-		return shmalloc.ErrNoMemory
+	table, err := blocks.AllocTable(ctx, workers)
+	if err != nil {
+		return err
 	}
 	for idx := range table {
-		size := blocks.Size(idx)
-		block := shmalloc.ContextAlloc(ctx, size)
+		block, size := blocks.AllocNext(ctx, table, idx)
 		if block == nil {
-			blocks.Free(ctx, table, idx)
 			return shmalloc.ErrNoMemory
 		}
 		clear(unsafe.Slice((*byte)(block), size))
-		table[idx] = int64(uintptr(block) - uintptr(unsafe.Pointer(&table[idx])))
 	}
 	field.Table.Set(&table[0])
 	field.Workers = workers
@@ -95,33 +89,11 @@ func FreeChunks[T any](ctx *layout.MemoryContext, field *shm.PerWorkerChunks[T])
 	*field = shm.PerWorkerChunks[T]{}
 }
 
-type chunkSizes struct {
-	PerWorker uint64
-	Full      uintptr
-	Last      uintptr
-}
-
-func chunkBlocks[T any](field *shm.PerWorkerChunks[T]) chunkSizes {
+func chunkBlocks[T any](field *shm.PerWorkerChunks[T]) blockSizes {
 	count := field.ChunkCount()
-	return chunkSizes{
+	return blockSizes{
 		PerWorker: count,
 		Full:      workerBytes[T](field.ChunkLen),
 		Last:      workerBytes[T](field.Len - (count-1)*field.ChunkLen),
 	}
-}
-
-func (m chunkSizes) Size(idx int) uintptr {
-	if m.Last != m.Full && uint64(idx+1)%m.PerWorker == 0 {
-		return m.Last
-	}
-	return m.Full
-}
-
-// Free follows only initialized offsets but returns the entire table.
-func (m chunkSizes) Free(ctx *layout.MemoryContext, table []int64, built int) {
-	for idx := built - 1; idx >= 0; idx-- {
-		block := unsafe.Add(unsafe.Pointer(&table[idx]), table[idx])
-		shmalloc.ContextFree(ctx, block, m.Size(idx))
-	}
-	shmalloc.FreeArray(ctx, table)
 }

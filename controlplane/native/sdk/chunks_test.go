@@ -45,21 +45,21 @@ func Test_ChunkLen_ByteBudget(t *testing.T) {
 // two-element tail, and requires rounding for odd counts.
 type chunkElement [96]byte
 
-// chunkArena gives two mappings of the same dirty storage and its owner.
-func chunkArena(t *testing.T) (*owner[chunkElement], *owner[chunkElement]) {
+// workerArena gives two mappings of the same dirty storage and its owner.
+func workerArena[T any](t *testing.T) (*owner[T], *owner[T]) {
 	t.Helper()
-	file, err := os.CreateTemp(t.TempDir(), "chunks")
+	file, err := os.CreateTemp(t.TempDir(), "workers")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
 	require.NoError(t, file.Truncate(2*page))
-	writer, arena := mapOwner[chunkElement](t, file)
-	reader, _ := mapOwner[chunkElement](t, file)
+	writer, arena := mapOwner[T](t, file)
+	reader, _ := mapOwner[T](t, file)
 	data := unsafe.Slice((*byte)(arena), page)
 	for idx := range data {
 		data[idx] = 0xa5
 	}
 	shmalloc.Init(&writer.Allocator)
-	shmalloc.ContextInit(&writer.Context, "chunks", &writer.Allocator)
+	shmalloc.ContextInit(&writer.Context, "workers", &writer.Allocator)
 	shmalloc.PutArena(&writer.Allocator, arena, page)
 	return writer, reader
 }
@@ -79,7 +79,7 @@ func Test_BuildZeroedChunks_ExactRows(t *testing.T) {
 		{"one trailing value", 9, 4, []int{384, 384, 128}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writer, reader := chunkArena(t)
+			writer, reader := workerArena[chunkElement](t)
 			ctx := &writer.Context
 			const workers = 2
 			free := shmalloc.FreeSize(&writer.Allocator)
@@ -127,7 +127,7 @@ func Test_BuildZeroedChunks_ExactRows(t *testing.T) {
 // Test_BuildZeroedChunks_Rollback verifies that all seven refusal points
 // leave the field empty and preserve an already constructed sibling.
 func Test_BuildZeroedChunks_Rollback(t *testing.T) {
-	writer, _ := chunkArena(t)
+	writer, _ := workerArena[chunkElement](t)
 	ctx := &writer.Context
 	seed := chunkElement{0: 42}
 	require.NoError(t, sdk.BuildSlots(ctx, &writer.Field, 1, seed))

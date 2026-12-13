@@ -342,21 +342,30 @@ func Test_Stash_ObjectWorkerSlot_CountsPerWorker(t *testing.T) {
 }
 
 // Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress verifies that a live
-// link protects the worker's running value as well as the object's allocation.
+// link protects the worker's slot, region and the object's allocation.
 func Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress(t *testing.T) {
 	bed, object, stash := servedStashInstance(t)
 	bed.run(1, arpFrames(2)...)
 	used := bed.used()
+	ctx := &object.entity.Entity.MemoryContext
+	allocs, frees := ctx.BallocCount, ctx.BfreeCount
+	allocated, freed := ctx.BallocSize, ctx.BfreeSize
 
 	err := object.Free()
 
 	require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
 	require.Equal(t, used, bed.used())
+	require.Equal(t, allocs, ctx.BallocCount)
+	require.Equal(t, frees, ctx.BfreeCount)
+	require.Equal(t, allocated, ctx.BallocSize)
+	require.Equal(t, freed, ctx.BfreeSize)
 	bed.publishModules(bed.forwardInstance())
 	before := bed.counter(stash, "seen")
+	filled := bed.counter(stash, "filled")
 	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(stash, "seen"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 13}), growth)
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 26}), counterGrowth(t, filled, bed.counter(stash, "filled")))
 }
 
 // Test_Stash_ObjectWorkerSlot_SurvivesConfigReplace verifies that the
