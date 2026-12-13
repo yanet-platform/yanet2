@@ -80,7 +80,7 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	functions := drop.Functions(2)
 	require.Equal(t, []string{"drop", "second"}, []string{shm.String(functions[0].Name[:]), shm.String(functions[1].Name[:])})
 	require.Equal(t, map[string]uint64{
-		"input": 2, "output": 2, "drop": 2, "input histogram": 8, "pending_input": 2, "pending_output": 2,
+		"input": 2, "output": 2, "drop": 2, "input histogram": 8, "reschedule": 2,
 	}, registeredCounters(&drop.CounterRegistry))
 	require.Zero(t, publishedPipeline(t, memory, "dummy").Length)
 

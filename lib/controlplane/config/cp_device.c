@@ -254,26 +254,13 @@ cp_device_init(
 		goto err_out;
 	}
 
-	input->counter_packet_pending_input = counter_registry_register(
-		&self->counter_registry, "input_pending_input", 2, err
+	input->counter_packet_reschedule = counter_registry_register(
+		&self->counter_registry, "input_reschedule", 2, err
 	);
-	if (input->counter_packet_pending_input == COUNTER_INVALID) {
+	if (input->counter_packet_reschedule == COUNTER_INVALID) {
 		yanet_error_add(
 			err,
-			"failed to register 'input_pending_input' counter for "
-			"device '%s'",
-			cfg->name
-		);
-		goto err_out;
-	}
-
-	input->counter_packet_pending_output = counter_registry_register(
-		&self->counter_registry, "input_pending_output", 2, err
-	);
-	if (input->counter_packet_pending_output == COUNTER_INVALID) {
-		yanet_error_add(
-			err,
-			"failed to register 'input_pending_output' counter for "
+			"failed to register 'input_reschedule' counter for "
 			"device '%s'",
 			cfg->name
 		);
@@ -345,27 +332,13 @@ cp_device_init(
 		goto err_out;
 	}
 
-	output->counter_packet_pending_input = counter_registry_register(
-		&self->counter_registry, "output_pending_input", 2, err
+	output->counter_packet_reschedule = counter_registry_register(
+		&self->counter_registry, "output_reschedule", 2, err
 	);
-	if (output->counter_packet_pending_input == COUNTER_INVALID) {
+	if (output->counter_packet_reschedule == COUNTER_INVALID) {
 		yanet_error_add(
 			err,
-			"failed to register 'output_pending_input' counter for "
-			"device '%s'",
-			cfg->name
-		);
-		goto err_out;
-	}
-
-	output->counter_packet_pending_output = counter_registry_register(
-		&self->counter_registry, "output_pending_output", 2, err
-	);
-	if (output->counter_packet_pending_output == COUNTER_INVALID) {
-		yanet_error_add(
-			err,
-			"failed to register 'output_pending_output' counter "
-			"for "
+			"failed to register 'output_reschedule' counter for "
 			"device '%s'",
 			cfg->name
 		);

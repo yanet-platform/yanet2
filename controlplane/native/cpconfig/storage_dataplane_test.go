@@ -95,6 +95,112 @@ func requireBehindTheLine(t *testing.T, storage *layout.CounterStorage) {
 	}
 }
 
+// requireOneLine verifies that the counters stand on one line and that
+// the first of them starts it.
+func requireOneLine(t *testing.T, item string, counters ...shm.Local) {
+	t.Helper()
+	for idx, counter := range counters {
+		require.NotZero(
+			t,
+			uint64(counter),
+			"counter %d of %s is not resolved",
+			idx,
+			item,
+		)
+		if idx == 0 {
+			require.Zero(
+				t,
+				uint64(counter)%storageLineSize,
+				"the first counter of %s does not start a line",
+				item,
+			)
+			continue
+		}
+		require.Equal(
+			t,
+			uint64(counters[0])/storageLineSize,
+			uint64(counter)/storageLineSize,
+			"counter %d of %s stands on another line",
+			idx,
+			item,
+		)
+	}
+}
+
+// Test_SpawnStorage_ActiveCountersShareTheirLine verifies that the active
+// counters of an item stand on one line: those a module counts the
+// packets it receives, transmits, drops and reschedules by, and those a
+// pipeline or a function counts the packets it takes in, puts out, drops
+// and reschedules by.
+//
+// A line holds exactly four counters of two values, so the counters fill
+// it from its first byte and the counters behind it take the next line.
+// Every worker's contexts are checked, on both entries of every device.
+func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
+	memory := newRichFixture(t)
+	published := memory.Instance().Cp.CpConfigGen.Get()
+	roots := unsafe.Slice(published.ConfigGenEctxs.Get(), published.ConfigGenEctxCount)
+
+	pipelines, functions, modules := 0, 0, 0
+	for worker := range roots {
+		root := roots[worker].Get()
+		devices := registry.Slice(root.DevicePtrs.Get(), root.DeviceCount)
+		for device := range registry.Pointees(devices) {
+			for _, entry := range []*layout.DeviceEntryEctx{
+				device.InputPipelines.Get(),
+				device.OutputPipelines.Get(),
+			} {
+				for pipeline := range registry.Pointees(registry.EntryPipelines(entry)) {
+					requireOneLine(
+						t,
+						"a pipeline",
+						pipeline.AbsCounterPacketIn,
+						pipeline.AbsCounterPacketOut,
+						pipeline.AbsCounterPacketDrop,
+						pipeline.AbsCounterPacketReschedule,
+					)
+					pipelines++
+
+					listed := registry.Slice(pipeline.FunctionPtrs.Get(), pipeline.Length)
+					for function := range registry.Pointees(listed) {
+						requireOneLine(
+							t,
+							"a function",
+							function.AbsCounterPacketIn,
+							function.AbsCounterPacketOut,
+							function.AbsCounterPacketDrop,
+							function.AbsCounterPacketReschedule,
+						)
+						functions++
+
+						for chain := range registry.Pointees(registry.FunctionChains(function)) {
+							linked := registry.Slice(chain.ModulePtrs.Get(), chain.Length)
+							for module := range registry.Pointees(linked) {
+								requireOneLine(
+									t,
+									"a module",
+									module.RxCounter,
+									module.TxCounter,
+									module.DropCounter,
+									module.RescheduleCounter,
+								)
+								modules++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Each of the two workers runs the pipelines drop and dummy on the
+	// input entry of each of the three devices. The pipeline drop runs
+	// one function, whose two chains run three modules.
+	require.Equal(t, 2*3*2, pipelines, "the pipelines checked")
+	require.Equal(t, 2*3, functions, "the functions checked")
+	require.Equal(t, 2*3*3, modules, "the modules checked")
+}
+
 // Test_SpawnStorage_CountersBehindTheirLine verifies that every counter
 // of the published generation sits behind the line of its pool, and
 // that the storages of replaced configurations take the page their grown

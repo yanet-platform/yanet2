@@ -90,27 +90,13 @@ cp_module_init(
 		);
 		goto fail;
 	}
-	cp_module->pending_input_counter_id = counter_registry_register(
-		&cp_module->counter_registry, "pending_input", 2, err
+	cp_module->reschedule_counter_id = counter_registry_register(
+		&cp_module->counter_registry, "reschedule", 2, err
 	);
-	if (cp_module->pending_input_counter_id == COUNTER_INVALID) {
+	if (cp_module->reschedule_counter_id == COUNTER_INVALID) {
 		yanet_error_add(
 			err,
-			"failed to register 'pending_input' counter for module "
-			"'%s:%s'",
-			module_type,
-			module_name
-		);
-		goto fail;
-	}
-	cp_module->pending_output_counter_id = counter_registry_register(
-		&cp_module->counter_registry, "pending_output", 2, err
-	);
-	if (cp_module->pending_output_counter_id == COUNTER_INVALID) {
-		yanet_error_add(
-			err,
-			"failed to register 'pending_output' counter for "
-			"module "
+			"failed to register 'reschedule' counter for module "
 			"'%s:%s'",
 			module_type,
 			module_name

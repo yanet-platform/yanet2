@@ -504,7 +504,7 @@ func Test_HashDemuxFunction_RunsEachChainOnItsOwnFront(t *testing.T) {
 		zone.CounterTag{Key: "kind", Value: "function"},
 	)
 	require.Equal(t, uint64(rounds*5), byName["input"], "the function counts every packet once")
-	require.Equal(t, uint64(rounds*3), byName["pending_output"], "and routes what the heavy chain routed to the output entry")
+	require.Equal(t, uint64(rounds*3), byName["reschedule"], "and routes what the heavy chain routed to the output entry")
 	require.Equal(t, uint64(rounds*2), byName["drop"], "and drops what the light chain dropped")
 	require.Equal(t, uint64(rounds*3), moduleCounterPackets(t, h, pipeline, function, "heavy", "acl", allowACL, "rx"),
 		"the heavy chain's module sees only the packets listed on the chain")
@@ -590,7 +590,7 @@ func Test_HashDemuxDeviceEntry_RunsEachPipelineOnItsOwnFront(t *testing.T) {
 	passing := pipelineCounters(passPipeline)
 	blocking := pipelineCounters(blockPipeline)
 	require.Equal(t, uint64(rounds*3), passing["input"], "the passing pipeline counts its packets")
-	require.Equal(t, uint64(rounds*3), passing["pending_output"], "and routes them to the output entry")
+	require.Equal(t, uint64(rounds*3), passing["reschedule"], "and routes them to the output entry")
 	require.Equal(t, uint64(rounds*2), blocking["input"], "the blocking pipeline counts its packets")
 	require.Equal(t, uint64(rounds*2), blocking["drop"], "and drops them")
 }

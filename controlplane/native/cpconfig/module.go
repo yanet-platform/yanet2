@@ -148,8 +148,7 @@ func initModuleCounters(module *layout.CpModule) error {
 		{"rx", &module.RxCounterId},
 		{"tx", &module.TxCounterId},
 		{"drop", &module.DropCounterId},
-		{"pending_input", &module.PendingInputCounterId},
-		{"pending_output", &module.PendingOutputCounterId},
+		{"reschedule", &module.RescheduleCounterId},
 	}
 	for _, counter := range counters {
 		id, err := RegisterCounter(&module.CounterRegistry, counter.Name, 2)

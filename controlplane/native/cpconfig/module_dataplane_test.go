@@ -49,8 +49,7 @@ func Test_NewBlackhole_BuildsHeaders(t *testing.T) {
 					{"rx", module.RxCounterId},
 					{"tx", module.TxCounterId},
 					{"drop", module.DropCounterId},
-					{"pending_input", module.PendingInputCounterId},
-					{"pending_output", module.PendingOutputCounterId},
+					{"reschedule", module.RescheduleCounterId},
 				} {
 					require.Less(t, counter.id, module.CounterRegistry.Count, "the %s counter id", counter.name)
 					require.Equal(t, counter.name, shm.String(module.CounterRegistry.Counter(counter.id).Name[:]), "the %s counter id", counter.name)

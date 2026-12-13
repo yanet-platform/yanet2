@@ -33,7 +33,7 @@ Metrics and rule counters are read from one pinned generation per scrape.
 `acl_action_allow`, `acl_action_deny`, `acl_action_check_pass`,
 `acl_action_check_miss`, `acl_action_create_state`, `acl_action_invalid`,
 `acl_action_non_term`, `acl_sync_sent`), `acl_sync_overflow_records`, the
-module's `rx`, `tx`, `drop`, `pending_input` and `pending_output` totals, and
+module's `rx`, `tx`, `drop` and `reschedule` totals, and
 the compile time and rule counts of each configuration. `GetMetricsRules`
 and `GetRulesCounters` serve the per-rule counters.
 

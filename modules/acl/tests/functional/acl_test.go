@@ -141,7 +141,7 @@ func applyACLRules(
 //
 // The input entry point is not allowed to transmit directly, so a catch-all
 // forward rule with ModeOut routes any packet that survives the ACL (i.e. was
-// allowed) to the output stage via pending_output.
+// allowed) to the output stage, which counts as a reschedule.
 //
 // Must be called after applyACLRules, because the ACL module config must exist
 // before UpdatePlainDevices resolves chain module references.

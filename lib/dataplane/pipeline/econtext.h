@@ -64,8 +64,7 @@ struct module_ectx {
 	struct counter_value_handle *rx_counter;
 	struct counter_value_handle *tx_counter;
 	struct counter_value_handle *drop_counter;
-	struct counter_value_handle *pending_input_counter;
-	struct counter_value_handle *pending_output_counter;
+	struct counter_value_handle *reschedule_counter;
 
 	// The module's counter storage, as an absolute address for the packet
 	// hot path.
@@ -219,8 +218,7 @@ struct chain_ectx {
 	// The publishing process derives them from the counter registry ids
 	// of the configuration and the chain's counter storage before the
 	// context is released to workers; they are zero until then.
-	struct counter_value_handle *abs_counter_packet_pending_input;
-	struct counter_value_handle *abs_counter_packet_pending_output;
+	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t length;
 
 	// The final drop list of the owning worker's round, as an absolute
@@ -274,8 +272,7 @@ struct function_ectx {
 	struct counter_value_handle *abs_counter_packet_in;
 	struct counter_value_handle *abs_counter_packet_out;
 	struct counter_value_handle *abs_counter_packet_drop;
-	struct counter_value_handle *abs_counter_packet_pending_input;
-	struct counter_value_handle *abs_counter_packet_pending_output;
+	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t chain_count;
 	uint64_t chain_map_size;
 
@@ -334,8 +331,7 @@ struct pipeline_ectx {
 	struct counter_value_handle *abs_counter_packet_in;
 	struct counter_value_handle *abs_counter_packet_out;
 	struct counter_value_handle *abs_counter_packet_drop;
-	struct counter_value_handle *abs_counter_packet_pending_input;
-	struct counter_value_handle *abs_counter_packet_pending_output;
+	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t length;
 
 	// The pipeline's arrivals while it does not run: its inbox.
@@ -433,8 +429,7 @@ struct device_entry_ectx {
 	struct counter_value_handle *counter_packet_tx;
 	struct counter_value_handle *counter_packet_drop;
 	struct counter_value_handle *counter_packet_recirc_drop;
-	struct counter_value_handle *counter_packet_pending_input;
-	struct counter_value_handle *counter_packet_pending_output;
+	struct counter_value_handle *counter_packet_reschedule;
 	uint64_t pipeline_count;
 	uint64_t pipeline_map_size;
 

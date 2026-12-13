@@ -28,15 +28,8 @@ module_ectx_process(
 	struct packet_front *packet_front
 
 ) {
-	uint64_t pending_input_count =
-		packet_front_pending_input_count(packet_front);
-	uint64_t pending_input_bytes =
-		packet_front_pending_input_bytes(packet_front);
-
-	uint64_t pending_output_count =
-		packet_front_pending_output_count(packet_front);
-	uint64_t pending_output_bytes =
-		packet_front_pending_output_bytes(packet_front);
+	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
+	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
 
 	uint64_t drop_count = packet_front_drop_count(packet_front);
 	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
@@ -61,18 +54,9 @@ module_ectx_process(
 		packet_front_drop_bytes(packet_front) - drop_bytes
 	);
 	counter_add_packets_bytes(
-		module_ectx->pending_input_counter,
-		packet_front_pending_input_count(packet_front) -
-			pending_input_count,
-		packet_front_pending_input_bytes(packet_front) -
-			pending_input_bytes
-	);
-	counter_add_packets_bytes(
-		module_ectx->pending_output_counter,
-		packet_front_pending_output_count(packet_front) -
-			pending_output_count,
-		packet_front_pending_output_bytes(packet_front) -
-			pending_output_bytes
+		module_ectx->reschedule_counter,
+		packet_front_reschedule_count(packet_front) - reschedule_count,
+		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
 }
 
@@ -106,14 +90,9 @@ chain_ectx_process(
 	packet_list_concat(chain_ectx->abs_drop_sink, &packet_front->drop);
 
 	counter_add_packets_bytes(
-		chain_ectx->abs_counter_packet_pending_input,
-		packet_front_pending_input_count(packet_front),
-		packet_front_pending_input_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		chain_ectx->abs_counter_packet_pending_output,
-		packet_front_pending_output_count(packet_front),
-		packet_front_pending_output_bytes(packet_front)
+		chain_ectx->abs_counter_packet_reschedule,
+		packet_front_reschedule_count(packet_front),
+		packet_front_reschedule_bytes(packet_front)
 	);
 }
 
@@ -208,15 +187,8 @@ function_ectx_process(
 	uint64_t drop_count = packet_front_drop_count(packet_front);
 	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
 
-	uint64_t pending_input_count =
-		packet_front_pending_input_count(packet_front);
-	uint64_t pending_input_bytes =
-		packet_front_pending_input_bytes(packet_front);
-
-	uint64_t pending_output_count =
-		packet_front_pending_output_count(packet_front);
-	uint64_t pending_output_bytes =
-		packet_front_pending_output_bytes(packet_front);
+	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
+	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
 
 	counter_add_packets_bytes(
 		function_ectx->abs_counter_packet_in,
@@ -247,18 +219,9 @@ function_ectx_process(
 		packet_front_drop_bytes(packet_front) - drop_bytes
 	);
 	counter_add_packets_bytes(
-		function_ectx->abs_counter_packet_pending_input,
-		packet_front_pending_input_count(packet_front) -
-			pending_input_count,
-		packet_front_pending_input_bytes(packet_front) -
-			pending_input_bytes
-	);
-	counter_add_packets_bytes(
-		function_ectx->abs_counter_packet_pending_output,
-		packet_front_pending_output_count(packet_front) -
-			pending_output_count,
-		packet_front_pending_output_bytes(packet_front) -
-			pending_output_bytes
+		function_ectx->abs_counter_packet_reschedule,
+		packet_front_reschedule_count(packet_front) - reschedule_count,
+		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
 }
 
@@ -292,14 +255,9 @@ pipeline_ectx_process(
 		packet_front_drop_bytes(packet_front)
 	);
 	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_pending_input,
-		packet_front_pending_input_count(packet_front),
-		packet_front_pending_input_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_pending_output,
-		packet_front_pending_output_count(packet_front),
-		packet_front_pending_output_bytes(packet_front)
+		pipeline_ectx->abs_counter_packet_reschedule,
+		packet_front_reschedule_count(packet_front),
+		packet_front_reschedule_bytes(packet_front)
 	);
 }
 
@@ -448,14 +406,9 @@ device_ectx_process_entry(
 		packet_front_drop_bytes(packet_front)
 	);
 	counter_add_packets_bytes(
-		entry_ectx->counter_packet_pending_input,
-		packet_front_pending_input_count(packet_front),
-		packet_front_pending_input_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		entry_ectx->counter_packet_pending_output,
-		packet_front_pending_output_count(packet_front),
-		packet_front_pending_output_bytes(packet_front)
+		entry_ectx->counter_packet_reschedule,
+		packet_front_reschedule_count(packet_front),
+		packet_front_reschedule_bytes(packet_front)
 	);
 }
 

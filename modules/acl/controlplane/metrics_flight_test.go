@@ -109,8 +109,7 @@ func (m *blockingCounterSpyBackend) ModuleCounters(
 		{Name: "rx", Values: [][]uint64{{1, 100}, {2, 200}}},
 		{Name: "tx", Values: [][]uint64{{3, 300}, {4, 400}}},
 		{Name: "drop", Values: [][]uint64{{5, 500}, {6, 600}}},
-		{Name: "pending_input", Values: [][]uint64{{7, 700}, {8, 800}}},
-		{Name: "pending_output", Values: [][]uint64{{9, 900}, {10, 1000}}},
+		{Name: "reschedule", Values: [][]uint64{{7, 700}, {8, 800}}},
 	}, nil
 }
 

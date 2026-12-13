@@ -16,11 +16,16 @@ struct packet_front {
 	struct packet_list output;
 	struct packet_list drop;
 
-	uint64_t pending_input_count;
-	uint64_t pending_input_bytes;
-
-	uint64_t pending_output_count;
-	uint64_t pending_output_bytes;
+	// The packets this stage rescheduled, with their bytes.
+	//
+	// A rescheduled packet was routed to the schedule of a device
+	// entry, the one the stage runs under or another, and so left the
+	// lists of this front for that schedule. A route that a spent
+	// recirculation budget refused counts the same, and the packet is
+	// dropped here instead. A stage that runs stages of its own counts
+	// what they rescheduled.
+	uint64_t reschedule_count;
+	uint64_t reschedule_bytes;
 
 	uint64_t input_count;
 	uint64_t input_bytes;
@@ -52,10 +57,8 @@ packet_front_init(struct packet_front *packet_front) {
 	packet_list_init(&packet_front->output);
 	packet_list_init(&packet_front->drop);
 
-	packet_front->pending_input_count = 0;
-	packet_front->pending_input_bytes = 0;
-	packet_front->pending_output_count = 0;
-	packet_front->pending_output_bytes = 0;
+	packet_front->reschedule_count = 0;
+	packet_front->reschedule_bytes = 0;
 	packet_front->input_count = 0;
 	packet_front->input_bytes = 0;
 	packet_front->output_count = 0;
@@ -69,7 +72,7 @@ packet_front_init(struct packet_front *packet_front) {
 // Only valid on a front whose input and output lists have already been
 // drained to empty by a completed worker round. Resets the spent drop
 // list (its mbufs were already freed by the caller, so only the head needs
-// resetting) and the stale pending/drop accumulator counters, so the front
+// resetting) and the stale reschedule and drop counters, so the front
 // can be handed to the next round without a full packet_front_init.
 static inline void
 packet_front_recycle(struct packet_front *packet_front) {
@@ -77,17 +80,15 @@ packet_front_recycle(struct packet_front *packet_front) {
 
 	packet_front->drop_count = 0;
 	packet_front->drop_bytes = 0;
-	packet_front->pending_input_count = 0;
-	packet_front->pending_input_bytes = 0;
-	packet_front->pending_output_count = 0;
-	packet_front->pending_output_bytes = 0;
+	packet_front->reschedule_count = 0;
+	packet_front->reschedule_bytes = 0;
 }
 
 // Move the whole output and drop lists from src into dst, transferring the
 // counters.
 //
-// Pending packets are routed straight to their target device's schedule, so
-// src never holds pending lists; only the pending tallies are folded into
+// Rescheduled packets are routed straight to their target device's
+// schedule, so src never holds them; only their tallies are folded into
 // dst so per-level accounting still attributes them to the right entry.
 //
 // The move empties the lists of src and leaves its totals as they were:
@@ -97,10 +98,8 @@ packet_front_merge(struct packet_front *dst, struct packet_front *src) {
 	packet_list_concat(&dst->output, &src->output);
 	packet_list_concat(&dst->drop, &src->drop);
 
-	dst->pending_input_count += src->pending_input_count;
-	dst->pending_input_bytes += src->pending_input_bytes;
-	dst->pending_output_count += src->pending_output_count;
-	dst->pending_output_bytes += src->pending_output_bytes;
+	dst->reschedule_count += src->reschedule_count;
+	dst->reschedule_bytes += src->reschedule_bytes;
 	dst->output_count += src->output_count;
 	dst->output_bytes += src->output_bytes;
 	dst->drop_count += src->drop_count;
@@ -382,21 +381,11 @@ packet_front_drop_bytes(struct packet_front *packet_front) {
 }
 
 static inline uint64_t
-packet_front_pending_input_count(struct packet_front *packet_front) {
-	return packet_front->pending_input_count;
+packet_front_reschedule_count(struct packet_front *packet_front) {
+	return packet_front->reschedule_count;
 }
 
 static inline uint64_t
-packet_front_pending_input_bytes(struct packet_front *packet_front) {
-	return packet_front->pending_input_bytes;
-}
-
-static inline uint64_t
-packet_front_pending_output_count(struct packet_front *packet_front) {
-	return packet_front->pending_output_count;
-}
-
-static inline uint64_t
-packet_front_pending_output_bytes(struct packet_front *packet_front) {
-	return packet_front->pending_output_bytes;
+packet_front_reschedule_bytes(struct packet_front *packet_front) {
+	return packet_front->reschedule_bytes;
 }

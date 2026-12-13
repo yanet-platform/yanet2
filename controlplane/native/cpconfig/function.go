@@ -182,8 +182,7 @@ func (m *build) newFunction(config FunctionConfig) (*layout.CpFunction, error) {
 		{"output", 2, &function.CounterPacketOut},
 		{"drop", 2, &function.CounterPacketDrop},
 		{"input histogram", 8, &function.CounterPacketInHist},
-		{"pending_input", 2, &function.CounterPacketPendingInput},
-		{"pending_output", 2, &function.CounterPacketPendingOutput},
+		{"reschedule", 2, &function.CounterPacketReschedule},
 	}
 	for _, counter := range counters {
 		id, err := RegisterCounter(&function.CounterRegistry, counter.Name, counter.Size)
@@ -226,8 +225,7 @@ func newChain(context *layout.MemoryContext, config ChainConfig) (*layout.CpChai
 		Name string
 		ID   *uint64
 	}{
-		{"pending_input", &chain.CounterPacketPendingInput},
-		{"pending_output", &chain.CounterPacketPendingOutput},
+		{"reschedule", &chain.CounterPacketReschedule},
 	}
 	for _, counter := range counters {
 		id, err := RegisterCounter(&chain.CounterRegistry, counter.Name, 2)

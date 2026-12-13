@@ -16,8 +16,8 @@ import {
  * surfaced to the UI (each carries both a rate and an absolute value).
  * `inputEntry` counts everything the device handler emitted into its input
  * pipelines, right after the handler and before dispatch — unlike
- * `inputTx`, it is not zeroed out when a packet leaves via the pending-output
- * list (e.g. a routed packet), which makes it the correct transmit-rate
+ * `inputTx`, it is not zeroed out when a packet is rescheduled onto another
+ * entry (e.g. a routed packet), which makes it the correct transmit-rate
  * source for generators.
  */
 export type DeviceCounterField =

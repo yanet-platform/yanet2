@@ -158,8 +158,7 @@ func initDevice(device *layout.CpDevice, owner *agent.Agent, deviceType string, 
 			{"tx", &entry.Entry.CounterPacketTx},
 			{"drop", &entry.Entry.CounterPacketDrop},
 			{"recirc_drop", &entry.Entry.CounterPacketRecircDrop},
-			{"pending_input", &entry.Entry.CounterPacketPendingInput},
-			{"pending_output", &entry.Entry.CounterPacketPendingOutput},
+			{"reschedule", &entry.Entry.CounterPacketReschedule},
 		}
 		for _, counter := range counters {
 			name := entry.Direction + "_" + counter.Name

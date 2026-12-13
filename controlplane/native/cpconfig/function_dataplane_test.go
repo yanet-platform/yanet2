@@ -114,7 +114,7 @@ func Test_UpdateFunctions_DataplaneRunsGoFunction(t *testing.T) {
 	}
 	require.Equal(t, uint64(5), drops, "the chains' modules count the drops")
 	chainTags := []zone.CounterTag{{Key: "chain", Value: "drop_chain"}, {Key: "kind", Value: "chain"}}
-	require.Equal(t, uint64(2), counterTotal(t, memory, "pending_input", chainTags...), "the chain's storage keeps its values")
+	require.Equal(t, uint64(2), counterTotal(t, memory, "reschedule", chainTags...), "the chain's storage keeps its values")
 }
 
 // Test_UpdateFunctions_RefusesMissingModule verifies that a function whose

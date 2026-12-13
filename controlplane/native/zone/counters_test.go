@@ -261,11 +261,11 @@ func counterGroup(tags []string, hit []string, frameSize uint64, counters ...str
 func publishedCounters(frameSize uint64) map[string]zone.CounterGroup {
 	var device []string
 	for _, direction := range []string{"input", "output"} {
-		for _, name := range []string{"rx", "entry", "tx", "drop", "recirc_drop", "pending_input", "pending_output"} {
+		for _, name := range []string{"rx", "entry", "tx", "drop", "recirc_drop", "reschedule"} {
 			device = append(device, direction+"_"+name)
 		}
 	}
-	flow := []string{"input", "output", "drop", "input histogram", "pending_input", "pending_output"}
+	flow := []string{"input", "output", "drop", "input histogram", "reschedule"}
 	return map[string]zone.CounterGroup{
 		"device": counterGroup(
 			[]string{"device", "port0", "kind", "device"},
@@ -285,14 +285,14 @@ func publishedCounters(frameSize uint64) map[string]zone.CounterGroup {
 		),
 		"chain": counterGroup(
 			[]string{"chain", "drop_chain", "device", "port0", "function", "drop", "kind", "chain", "pipeline", "drop"},
-			nil, frameSize, "pending_input", "pending_output",
+			nil, frameSize, "reschedule",
 		),
 		"module": counterGroup(
 			[]string{
 				"chain", "drop_chain", "device", "port0", "function", "drop", "kind", "module",
 				"module_name", "first", "module_type", "blackhole", "pipeline", "drop",
 			},
-			[]string{"rx", "drop"}, frameSize, "rx", "tx", "drop", "pending_input", "pending_output",
+			[]string{"rx", "drop"}, frameSize, "rx", "tx", "drop", "reschedule",
 		),
 	}
 }
@@ -437,7 +437,7 @@ func Test_Generation_ModuleCountersReadsPositionByName(t *testing.T) {
 		ModuleType: "blackhole",
 		ModuleName: "first",
 	}
-	every := counterGroup(nil, nil, 0, "rx", "tx", "drop", "pending_input", "pending_output").Counters
+	every := counterGroup(nil, nil, 0, "rx", "tx", "drop", "reschedule").Counters
 	unplaced := position
 	unplaced.ModuleName = "second"
 

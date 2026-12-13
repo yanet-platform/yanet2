@@ -40,11 +40,8 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 	module_ectx->drop_counter = counter_get_value_handle(
 		cp_module->drop_counter_id, counter_storage
 	);
-	module_ectx->pending_input_counter = counter_get_value_handle(
-		cp_module->pending_input_counter_id, counter_storage
-	);
-	module_ectx->pending_output_counter = counter_get_value_handle(
-		cp_module->pending_output_counter_id, counter_storage
+	module_ectx->reschedule_counter = counter_get_value_handle(
+		cp_module->reschedule_counter_id, counter_storage
 	);
 
 	struct module_device_target *device_targets =
@@ -185,13 +182,9 @@ chain_ectx_resolve_absolutes(
 	// directly in the final drop list of this worker's round.
 	chain_ectx->abs_drop_sink = &config_gen_ectx->packet_front.drop;
 
-	chain_ectx->abs_counter_packet_pending_input = counter_get_value_handle(
-		cp_chain->counter_packet_pending_input, counter_storage
+	chain_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_chain->counter_packet_reschedule, counter_storage
 	);
-	chain_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_chain->counter_packet_pending_output, counter_storage
-		);
 
 	struct module_ectx **module_ptrs = ADDR_OF(&chain_ectx->module_ptrs);
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
@@ -219,16 +212,9 @@ function_ectx_resolve_absolutes(
 	function_ectx->abs_counter_packet_drop = counter_get_value_handle(
 		cp_function->counter_packet_drop, counter_storage
 	);
-	function_ectx->abs_counter_packet_pending_input =
-		counter_get_value_handle(
-			cp_function->counter_packet_pending_input,
-			counter_storage
-		);
-	function_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_function->counter_packet_pending_output,
-			counter_storage
-		);
+	function_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_function->counter_packet_reschedule, counter_storage
+	);
 
 	// The array of absolute addresses is the allocated one, or the
 	// single pointer a function of one chain keeps in its context: a
@@ -283,16 +269,9 @@ pipeline_ectx_resolve_absolutes(
 	pipeline_ectx->abs_counter_packet_drop = counter_get_value_handle(
 		cp_pipeline->counter_packet_drop, counter_storage
 	);
-	pipeline_ectx->abs_counter_packet_pending_input =
-		counter_get_value_handle(
-			cp_pipeline->counter_packet_pending_input,
-			counter_storage
-		);
-	pipeline_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_pipeline->counter_packet_pending_output,
-			counter_storage
-		);
+	pipeline_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_pipeline->counter_packet_reschedule, counter_storage
+	);
 
 	struct function_ectx **function_ptrs =
 		ADDR_OF(&pipeline_ectx->function_ptrs);
@@ -326,11 +305,8 @@ device_entry_ectx_resolve_absolutes(
 	entry_ectx->counter_packet_recirc_drop = counter_get_value_handle(
 		cp_device_entry->counter_packet_recirc_drop, counter_storage
 	);
-	entry_ectx->counter_packet_pending_input = counter_get_value_handle(
-		cp_device_entry->counter_packet_pending_input, counter_storage
-	);
-	entry_ectx->counter_packet_pending_output = counter_get_value_handle(
-		cp_device_entry->counter_packet_pending_output, counter_storage
+	entry_ectx->counter_packet_reschedule = counter_get_value_handle(
+		cp_device_entry->counter_packet_reschedule, counter_storage
 	);
 	entry_ectx->abs_device_ectx = ADDR_OF(&entry_ectx->device_ectx);
 

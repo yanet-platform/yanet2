@@ -133,8 +133,7 @@ func (m *build) newPipeline(config PipelineConfig) (*layout.CpPipeline, error) {
 		{"output", 2, &pipeline.CounterPacketOut},
 		{"drop", 2, &pipeline.CounterPacketDrop},
 		{"input histogram", 8, &pipeline.CounterPacketInHist},
-		{"pending_input", 2, &pipeline.CounterPacketPendingInput},
-		{"pending_output", 2, &pipeline.CounterPacketPendingOutput},
+		{"reschedule", 2, &pipeline.CounterPacketReschedule},
 	}
 	for _, counter := range counters {
 		id, err := RegisterCounter(&pipeline.CounterRegistry, counter.Name, counter.Size)

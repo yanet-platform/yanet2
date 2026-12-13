@@ -79,10 +79,9 @@ struct cp_module {
 	// Drop packet/byte counter (size 2: [packets, bytes])
 	uint64_t drop_counter_id;
 
-	// Pending-input packet/byte counter (size 2: [packets, bytes])
-	uint64_t pending_input_counter_id;
-	// Pending-output packet/byte counter (size 2: [packets, bytes])
-	uint64_t pending_output_counter_id;
+	// Reschedule packet/byte counter (size 2: [packets, bytes]): what
+	// the module routed to the schedule of a device entry
+	uint64_t reschedule_counter_id;
 
 	// Link to the previous instance of the module configuration
 	struct cp_module *prev;

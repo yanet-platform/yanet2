@@ -76,7 +76,12 @@
 // arrays only for several children; the pipeline, chain and device entry
 // schedules shrank from a packet front to an input inbox, because every
 // stage but the round now runs on a front of its own on the stack.
-#define YANET_MODULE_ABI_VERSION 63
+// 64: the module, chain, function, pipeline and device entry contexts
+// count the packets a stage routes to the schedule of a device entry in
+// one counter, where the routes to an input entry and the routes to an
+// output entry had one each, and the packet front keeps one tally of
+// them.
+#define YANET_MODULE_ABI_VERSION 64
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
