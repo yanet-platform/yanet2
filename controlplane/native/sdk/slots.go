@@ -17,11 +17,11 @@ import (
 // regardless of how much free memory the owner has.
 var ErrInvalidArgument = errors.New("invalid SDK argument")
 
-// slotStride matches PerWorker<T>::STRIDE in yanet-sys. The allocator aligns
-// a block of whole lines to at least one line.
-func slotStride[T any]() uintptr {
-	const line = 128
-	return (unsafe.Sizeof(*new(T)) + line - 1) &^ (line - 1)
+// Worker blocks occupy whole lines so adjacent workers never share one.
+const workerLine = 128
+
+func workerBytes[T any](count uint64) uintptr {
+	return (uintptr(count)*unsafe.Sizeof(*new(T)) + workerLine - 1) &^ (workerLine - 1)
 }
 
 // BuildSlots initializes a fresh field in its final location, giving each
@@ -40,7 +40,7 @@ func BuildSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T], worke
 		field.Workers = workers
 		return nil
 	}
-	stride := slotStride[T]()
+	stride := workerBytes[T](1)
 	if stride < unsafe.Sizeof(seed) || workers > uint64(shmalloc.MaxSize/stride) {
 		return fmt.Errorf("%w: %d worker slots of %d bytes exceed one block", ErrInvalidArgument, workers, unsafe.Sizeof(seed))
 	}
@@ -59,7 +59,7 @@ func BuildSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T], worke
 // FreeSlots releases the block to the context used by BuildSlots and resets
 // the field. The owner must first ensure no worker can still access it.
 func FreeSlots[T any](ctx *layout.MemoryContext, field *shm.PerWorker[T]) {
-	size := uintptr(field.Workers) * slotStride[T]()
+	size := uintptr(field.Workers) * workerBytes[T](1)
 	shmalloc.ContextFree(ctx, unsafe.Pointer(field.Slots.Get()), size)
 	*field = shm.PerWorker[T]{}
 }

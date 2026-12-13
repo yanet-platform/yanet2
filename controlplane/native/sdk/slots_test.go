@@ -24,6 +24,7 @@ type owner[T any] struct {
 	Allocator layout.BlockAllocator
 	Context   layout.MemoryContext
 	Field     shm.PerWorker[T]
+	Chunks    shm.PerWorkerChunks[T]
 }
 
 // mapOwner returns the owner and the start of its arena in a fresh mapping.
