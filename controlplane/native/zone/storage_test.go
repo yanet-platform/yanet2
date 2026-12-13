@@ -62,6 +62,10 @@ func Test_Storage_ReadyMagic(t *testing.T) {
 			fmt.Sprintf("layout counter %d, this build reads %d", (want^1)&0xffff, want&0xffff),
 		},
 		{
+			"equal-length chunk descriptor", 0xDEAD10CC003B0012, zone.ErrVersionMismatch,
+			fmt.Sprintf("ABI version 59, this build reads %d", layout.ModuleABIVersion),
+		},
+		{
 			"magic from before the ABI was carried", 0xDEAD10CC0000000F, zone.ErrVersionMismatch,
 			fmt.Sprintf("ABI version 0, this build reads %d", layout.ModuleABIVersion),
 		},

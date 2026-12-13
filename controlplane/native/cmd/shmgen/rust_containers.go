@@ -45,7 +45,7 @@ var sdkContainers = map[string]sdkContainer{
 	},
 	"yanet_sys::dp::chunks::PerWorkerChunks": {
 		"PerWorkerChunks",
-		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"chunks", count}, {"len", count}},
+		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"len", count}, {"chunk_len", count}},
 	},
 }
 

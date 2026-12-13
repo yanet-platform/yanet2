@@ -11,11 +11,11 @@ use crate::dp::{
     open::{Open, View},
 };
 
-/// `chunks` blocks of `len` values of `T` per dataplane worker, which a
-/// worker's call addresses as one run of `chunks * len` values; the control
-/// plane builds every value from one initial value, a prepare step makes the
-/// handle of its worker's chunks with [`Self::handle`], and the handler's
-/// call opens the handle to a [`ChunksMut`].
+/// A run of `len` values of `T` per worker in blocks of `chunk_len` values.
+/// The last block holds only the remaining values. The control plane chooses
+/// both lengths when building the field. A prepare step makes the handle of
+/// its worker's chunks with [`Self::handle`], and the handler's call opens
+/// the handle to a [`ChunksMut`].
 ///
 /// For per-worker state larger than the allocator's largest block, such as a
 /// session table: a [`PerWorkerSlice`] region is one block, chunks are as many
@@ -28,7 +28,7 @@ use crate::dp::{
 /// block, so no chunk shares a cache line of up to 128 bytes with another
 /// chunk, another worker's chunk or memory outside it.
 ///
-/// The table holds `workers * chunks` entries, a worker's chunks in a row,
+/// The table holds one row per worker with one entry per chunk,
 /// each entry the distance from itself to its chunk's block, as a
 /// [`PerWorkerSlice`]'s table does for its regions.
 ///
@@ -38,8 +38,8 @@ use crate::dp::{
 pub struct PerWorkerChunks<T> {
     table: RelPtr<isize>,
     workers: u64,
-    chunks: u64,
     len: u64,
+    chunk_len: u64,
     // What a chunk holds; the field stores the table and the counts only.
     _element: PhantomData<fn() -> T>,
 }
@@ -62,16 +62,32 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
         PerWorkerSlice::<T>::first_element(block)
     }
 
-    /// Number of chunks of each worker.
+    /// Exact number of values available to each worker.
     #[inline(always)]
-    pub fn chunk_count(&self) -> usize {
-        self.chunks as usize
+    pub fn len(&self) -> usize {
+        if self.table.offset() == 0 { 0 } else { self.len as usize }
     }
 
-    /// Number of values in each chunk.
+    /// Whether a worker's run holds no values.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of chunks per worker, including a short final chunk.
+    #[inline(always)]
+    pub fn chunk_count(&self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            self.len().div_ceil(self.chunk_len())
+        }
+    }
+
+    /// Nominal number of values in a full chunk.
     #[inline(always)]
     pub fn chunk_len(&self) -> usize {
-        self.len as usize
+        self.chunk_len as usize
     }
 
     /// A handle on the chunks of the prepare context's worker, for its
@@ -120,19 +136,16 @@ impl<T: Copy + ShmLayout> PerWorkerChunks<T> {
     }
 
     /// The chunks of the worker of the given index, one of the dataplane's
-    /// workers, none when the field holds no table or its counts overflow.
+    /// workers, none when the field holds no table.
     #[inline(always)]
     fn chunks_of(&self, root: ShmRoot, worker: u64) -> Chunks<T> {
         debug_assert!(
             worker < self.workers,
             "a per-worker field without chunks for the worker"
         );
-        let count = self.chunks as usize;
-        let chunk_len = self.len as usize;
-        let len = match self.table.offset() {
-            0 => 0,
-            _ => count.checked_mul(chunk_len).unwrap_or(0),
-        };
+        let count = self.chunk_count();
+        let chunk_len = self.chunk_len();
+        let len = self.len();
         let field = core::ptr::from_ref(self).addr();
         let row = field
             .wrapping_add_signed(self.table.offset())
@@ -226,33 +239,32 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerChunks<'_, T> {
 
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         let Self { chunks, .. } = self;
-        if chunks.len == 0 {
-            return;
-        }
-        let bytes = chunks.chunk_len.saturating_mul(size_of::<T>());
         for chunk in 0..chunks.count {
+            let len = chunks.chunk_len.min(chunks.len - chunk * chunks.chunk_len);
             // SAFETY: a chunk of the handle's worker, below the field's count.
             let first = unsafe { chunks.first(chunk) };
             debug_assert!(
                 size_of::<T>() == 0 || first.is_multiple_of(128),
                 "per-worker chunk off a 128-byte line"
             );
-            claim(first, bytes);
+            claim(first, len * size_of::<T>());
         }
     }
 }
 
-/// The chunks of a worker opened for the handler's call: `chunks * len`
-/// values, addressed by one index, changed in place.
+/// The chunks of a worker opened for the handler's call, addressed by one
+/// index and changed in place. Padding after the last value is inaccessible.
 ///
 /// What it gives borrows it, mutably for [`Self::get_mut`], so a value is not
 /// given twice at once. [`Self::get_disjoint_mut`] gives several distinct
-/// values at once. It finds the chunk of a value at each access: one read of
-/// the table and a multiply, or a shift when a chunk's length is a power of
-/// two.
+/// values at once. Each lookup reads one table entry. A power-of-two
+/// nominal width selects a shift, even for a short final chunk. Other
+/// widths use reciprocal multiplication for up to 2^32 values per worker
+/// and division for larger runs.
 ///
 /// Host tests and benchmarks build the same view over memory of their own with
-/// [`Self::new`]. Its chunks are then aligned for `T` only.
+/// [`Self::new`] or [`Self::with_chunk_len`]. Its chunks are then aligned
+/// for `T` only.
 ///
 /// A value it gives lives no longer than the view:
 ///
@@ -330,15 +342,29 @@ impl<'a, T> ChunksMut<'a, T> {
         if !len.is_multiple_of(count) {
             return None;
         }
-        let chunk_len = len.checked_div(count).unwrap_or(0);
+        Some(Self::from_parts(values, table, len.checked_div(count).unwrap_or(0)))
+    }
+
+    /// Borrows the caller's storage with a chosen full chunk length and a
+    /// possibly shorter final chunk. Requires a positive length and exactly
+    /// one table entry per chunk, none for empty storage.
+    pub fn with_chunk_len(values: &'a mut [T], table: &'a mut [isize], chunk_len: usize) -> Option<Self> {
+        if chunk_len == 0 || table.len() != values.len().div_ceil(chunk_len) {
+            return None;
+        }
+        Some(Self::from_parts(values, table, chunk_len))
+    }
+
+    fn from_parts(values: &'a mut [T], table: &'a mut [isize], chunk_len: usize) -> Self {
+        let count = table.len();
+        let len = values.len();
         let values = NonNull::from(values).cast::<u8>();
-        let stride = chunk_len * size_of::<T>();
         for (chunk, entry) in table.iter_mut().enumerate() {
-            let first = values.addr().get() + chunk * stride;
+            let first = values.addr().get() + chunk * chunk_len * size_of::<T>();
             *entry = first.wrapping_sub(core::ptr::from_ref(entry).addr()).cast_signed();
         }
         let table = NonNull::from(table).cast::<u8>();
-        Some(Self {
+        Self {
             chunks: Chunks {
                 root: ShmRoot::from_mapping(values),
                 table: ShmRoot::from_mapping(table),
@@ -350,7 +376,7 @@ impl<'a, T> ChunksMut<'a, T> {
                 _element: PhantomData,
             },
             _values: PhantomData,
-        })
+        }
     }
 
     /// Number of values in all chunks.
@@ -466,8 +492,7 @@ struct Chunks<T> {
     row: usize,
     count: usize,
     chunk_len: usize,
-    // Values in all chunks, zero for a field of no table or of counts whose
-    // product overflows.
+    // Exact bound, excluding any padding after the final value.
     len: usize,
     split: Split,
     _element: PhantomData<fn() -> T>,
@@ -580,13 +605,13 @@ unsafe impl<T: Copy + ShmLayout + Send> Sync for PerWorkerChunks<T> {}
 unsafe impl<T: Copy + ShmLayout> ShmLayout for PerWorkerChunks<T> {}
 
 // The field is four raw words, the table offset, then the worker count, the
-// chunk count and the chunk length, and its layout must stay what these
+// value count and the chunk length, and its layout must stay what these
 // assertions state.
 const _: () = {
     assert!(size_of::<PerWorkerChunks<u64>>() == 32);
     assert!(core::mem::offset_of!(PerWorkerChunks<u64>, workers) == size_of::<isize>());
-    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, chunks) == 2 * size_of::<isize>());
-    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, len) == 3 * size_of::<isize>());
+    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, len) == 2 * size_of::<isize>());
+    assert!(core::mem::offset_of!(PerWorkerChunks<u64>, chunk_len) == 3 * size_of::<isize>());
 };
 
 #[cfg(test)]
@@ -629,6 +654,11 @@ mod tests {
     fn test_split_locate_matches_division_for_32_bit_indices() {
         for len in LENGTHS {
             let split = Split::new(len, 1 << 32);
+            if len.is_power_of_two() {
+                assert_matches!(split, Split::Shift(_));
+            } else {
+                assert_matches!(split, Split::Reciprocal(_));
+            }
             for idx in indices(len) {
                 assert_eq!((idx / len, idx % len), split.locate(idx, len), "{idx} / {len}");
             }
@@ -639,7 +669,7 @@ mod tests {
     fn test_split_locate_matches_division_past_32_bit_totals() {
         for len in [3, 100, 645_277] {
             let split = Split::new(len, (1 << 32) + 1);
-            assert!(matches!(split, Split::Divide));
+            assert_matches!(split, Split::Divide);
             for idx in [0, len, u32::MAX as usize + 7, 1 << 40] {
                 assert_eq!((idx / len, idx % len), split.locate(idx, len));
             }
@@ -708,6 +738,53 @@ mod tests {
     #[test]
     fn test_chunks_mut_new_refuses_values_without_table_entries() {
         assert_matches!(ChunksMut::new(&mut [0u64; 2], &mut []).map(drop), None);
+    }
+
+    #[test]
+    fn test_chunks_mut_explicit_width_addresses_only_the_logical_run() {
+        for (len, width, count) in [
+            (3, 8, 1),
+            (8, 4, 2),
+            (11, 4, 3),
+            (8, 3, 3),
+            (9, 4, 3),
+            (1, usize::MAX, 1),
+        ] {
+            let mut values = [0u64; 11];
+            let base = values.as_ptr().addr();
+            let mut table = [0; 3];
+            let mut view = ChunksMut::with_chunk_len(&mut values[..len], &mut table[..count], width).unwrap();
+            assert_reaches(&mut view, base, len);
+            assert_eq!(None, view.get(len));
+            assert_matches!(
+                view.get_disjoint_mut([len - 1, len]),
+                Err(GetDisjointMutError::IndexOutOfBounds)
+            );
+            assert_matches!(
+                view.get_disjoint_mut([len - 1, len - 1]),
+                Err(GetDisjointMutError::OverlappingIndices)
+            );
+            if width < len {
+                let [left, right] = view.get_disjoint_mut([width - 1, len - 1]).unwrap();
+                *left = 7;
+                *right = 19;
+                assert_eq!(Some(&7), view.get(width - 1));
+                assert_eq!(Some(&19), view.get(len - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn test_chunks_mut_explicit_width_requires_one_entry_per_chunk() {
+        let mut values = [0u64; 8];
+        assert_matches!(ChunksMut::with_chunk_len(&mut values, &mut [0; 3], 0).map(drop), None);
+        assert_matches!(ChunksMut::with_chunk_len(&mut values, &mut [0; 2], 3).map(drop), None);
+        assert_matches!(ChunksMut::with_chunk_len(&mut values, &mut [0; 4], 3).map(drop), None);
+        assert!(
+            ChunksMut::<u64>::with_chunk_len(&mut [], &mut [], 3)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

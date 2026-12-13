@@ -455,7 +455,8 @@ func buildSDKFixture(t *testing.T, flags ...string) string {
 	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
 	require.NoError(t, err, string(output))
 	binary := filepath.Join(directory, "sdk")
-	arguments = append(append(slices.Clone(compiler[1:]), common...), "--crate-name", "yanet_sys",
+	arguments = append(slices.Clone(compiler[1:]), common...)
+	arguments = append(append(arguments, flags...), "--crate-name", "yanet_sys",
 		"--extern", "yanet_shm="+filepath.Join(directory, "libyanet_shm.rlib"), "testdata/rust_sdk.rs", "-o", binary,
 	)
 	output, err = exec.Command(compiler[0], arguments...).CombinedOutput()
@@ -557,11 +558,12 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 	}{
 		{"unsigned relative pointer", "unsigned_offset"},
 		{"reordered slice", "reordered_slice"},
+		{"same-size legacy chunk descriptor", "equal_chunks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := fixtureOptions(t, buildSDKFixture(t, "--cfg", tc.flag))
 			options.Language = "rust"
-			require.ErrorIs(t, run(options, []string{"yanet_shm::Holder"}), errUnsupportedStorage)
+			require.ErrorIs(t, run(options, []string{"yanet_shm::Holder", "yanet_sys::Workers"}), errUnsupportedStorage)
 			require.NoFileExists(t, options.Output)
 			require.NoFileExists(t, options.TestOutput)
 		})

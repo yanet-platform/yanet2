@@ -35,8 +35,11 @@ pub mod dp {
         pub struct PerWorkerChunks<T> {
             table: RelPtr<isize>,
             workers: u64,
+            #[cfg(equal_chunks)]
             chunks: u64,
             len: u64,
+            #[cfg(not(equal_chunks))]
+            chunk_len: u64,
             _element: PhantomData<fn() -> T>,
         }
     }
