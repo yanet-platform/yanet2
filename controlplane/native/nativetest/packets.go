@@ -305,9 +305,13 @@ func (m *Dataplane) parseLocked(scratch *arena, packets []*helperproto.Packet) (
 func (m *Dataplane) admitLocked(scratch *arena, packets []*helperproto.Packet) error {
 	accepted, err := m.parseLocked(scratch, packets)
 	if idx := slices.Index(accepted, false); err == nil && idx >= 0 {
-		err = refused(syscall.EINVAL, "packet %d does not parse", idx)
+		return parseFailure(idx)
 	}
 	return err
+}
+
+func parseFailure(idx int) error {
+	return refused(syscall.EINVAL, "packet %d does not parse", idx)
 }
 
 // devicesLocked returns the device of each of count packets: the ids
@@ -690,70 +694,61 @@ func WarnUnoptimized(b *testing.B, optimized bool) {
 	}
 }
 
-// benchBatch is a batch of packets the helper recycles, built of the
-// frames and lent to the harness until released.
-type benchBatch struct {
-	Packets []*helperproto.Packet
-	// Block holds the packets back to back, as a driver's receive ring
-	// keeps them, and then their devices.
-	Block unsafe.Pointer
-	Size  uintptr
-	// Frames are the packets' bytes in place.
-	Frames [][]byte
-}
-
-// prepareBench builds a packet of each frame and lends the batch to the
-// harness.
-func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) (*benchBatch, error) {
+// prepareBench fills the helper's RX slots before it parses the seeds.
+// Only the frame slices survive the request; callbacks may reuse scratch.
+func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	scratch := m.newArena()
+	table := scratchArray[helperproto.DataplaneHelperFrame](&scratch, len(frames))
 	devices, err := m.devicesLocked(&scratch, config.DeviceIDs, len(frames))
 	if err != nil {
 		return nil, err
 	}
-	// One spare device keeps the block for no frames.
-	size := 2 * (len(frames) + 1)
 	for idx, frame := range frames {
 		if err := fit(len(frame), contiguous(len(frame))); err != nil {
 			return nil, fmt.Errorf("packet %d: %w", idx, err)
 		}
-		size += mbufSize + contiguous(len(frame)).Length
+		table[idx].Length = uint64(len(frame))
 	}
-	batch := &benchBatch{Size: uintptr(size)}
-	batch.Block = shmalloc.Alloc(m.packets, batch.Size)
-	if batch.Block == nil {
-		return nil, fmt.Errorf("the packet zone has no %d bytes: %w", size, syscall.ENOMEM)
+	_, err = m.exchangeLocked("reserve benchmark", helperproto.Request{
+		Op: uint64(helperproto.OpBenchReserve), Count: uint64(len(frames)),
+		Frames: uint64(sliceAddress(m, table)), Address: uint64(sliceAddress(m, devices)),
+	})
+	if err != nil {
+		return nil, err
 	}
-	memory := unsafe.Slice((*byte)(batch.Block), size)
-	for _, frame := range frames {
-		shape := contiguous(len(frame))
-		mbuf := m.fill(memory[:mbufSize+shape.Length], frame, shape)
-		memory = memory[mbufSize+shape.Length:]
-		packet := (*helperproto.Packet)(m.local(mbuf.BufAddr))
-		packet.Mbuf = m.address(unsafe.Pointer(mbuf))
-		batch.Packets = append(batch.Packets, packet)
-		batch.Frames = append(batch.Frames, m.segmentData(mbuf))
+	batch := make([][]byte, len(frames))
+	base := uint64(sliceAddress(m, m.batchMemory))
+	const prefix = uint64(mbufSize + headroom)
+	minimum := prefix
+	limit := uint64(len(m.batchMemory))
+	for idx, frame := range frames {
+		entry := table[idx]
+		offset := entry.Data - base
+		length := uint64(len(frame))
+		if offset < minimum || offset >= limit || length > limit-offset ||
+			entry.Length != length || (entry.Data-prefix)%uint64(helperproto.MbufAlign) != 0 {
+			err := fmt.Errorf("benchmark frame %d: invalid helper range %#x+%d", idx, entry.Data, entry.Length)
+			return nil, errors.Join(err, m.releaseBenchLocked())
+		}
+		end := offset + length
+		minimum = max(end+prefix, offset+uint64(helperproto.MbufSize))
+		batch[idx] = m.batchMemory[offset:end:end]
+		copy(batch[idx], frame)
 	}
-	copy(unsafe.Slice((*uint16)(unsafe.Pointer(unsafe.SliceData(memory))), len(frames)), devices)
-	request := helperproto.Request{
-		Op: uint64(helperproto.OpBenchPrepare), Count: uint64(len(frames)),
-		Address: uint64(m.address(unsafe.Pointer(unsafe.SliceData(memory)))),
-	}
+	request := helperproto.Request{Op: uint64(helperproto.OpBenchPrepare)}
 	if config.ResetPayload {
 		request.Flags |= uint64(helperproto.ResetPayload)
 	}
 	if config.ResetGeometry {
 		request.Flags |= uint64(helperproto.ResetGeometry)
 	}
-	err = m.admitLocked(&scratch, batch.Packets)
-	if err == nil {
-		m.link(&request, batch.Packets)
-		_, err = m.exchangeLocked("prepare benchmark", request)
-	}
-	if err != nil {
-		shmalloc.Free(m.packets, batch.Block, batch.Size)
-		return nil, err
+	if report, err := m.exchangeLocked("prepare benchmark", request); err != nil {
+		if errors.Is(err, ErrRefused) && report.Value != 0 {
+			err = parseFailure(int(report.Value - 1))
+		}
+		return nil, errors.Join(err, m.releaseBenchLocked())
 	}
 	return batch, nil
 }
@@ -765,12 +760,14 @@ func (m *Dataplane) runBench(rounds uint64) (time.Duration, error) {
 	return time.Duration(report.Value), err
 }
 
-// releaseBench takes the batch back from the harness and frees it.
-func (m *Dataplane) releaseBench(batch *benchBatch) error {
+func (m *Dataplane) releaseBench() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.releaseBenchLocked()
+}
+
+func (m *Dataplane) releaseBenchLocked() error {
 	_, err := m.exchangeLocked("release benchmark", helperproto.Request{Op: uint64(helperproto.OpBenchRelease)})
-	shmalloc.Free(m.packets, batch.Block, batch.Size)
 	return err
 }
 
@@ -780,7 +777,7 @@ func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchCo
 		return 0, errors.New("a benchmark batch is already prepared")
 	}
 	defer m.benchMu.Unlock()
-	batch, err := m.prepareBench(frames, config)
+	_, err := m.prepareBench(frames, config)
 	if err != nil {
 		return 0, err
 	}
@@ -788,7 +785,7 @@ func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchCo
 	if len(frames) != 0 {
 		elapsed, err = m.runBench(rounds)
 	}
-	return elapsed, errors.Join(err, m.releaseBench(batch))
+	return elapsed, errors.Join(err, m.releaseBench())
 }
 
 // Bench times the worker loop in the helper, excluding request and reply I/O.
@@ -843,11 +840,11 @@ func (m *Dataplane) BenchRewriting(
 		b.Fatal(err)
 	}
 	defer func() {
-		if err := m.releaseBench(batch); err != nil {
+		if err := m.releaseBench(); err != nil {
 			b.Errorf("release benchmark batch: %v", err)
 		}
 	}()
-	frames := slices.Clone(batch.Frames)
+	frames := slices.Clone(batch)
 	var elapsed time.Duration
 	b.ResetTimer()
 	b.StartTimer()
@@ -858,7 +855,7 @@ func (m *Dataplane) BenchRewriting(
 		elapsed += b.Elapsed() - start
 		b.StartTimer()
 		for idx, frame := range frames {
-			if len(frame) != len(batch.Frames[idx]) || unsafe.SliceData(frame) != unsafe.SliceData(batch.Frames[idx]) {
+			if len(frame) != len(batch[idx]) || unsafe.SliceData(frame) != unsafe.SliceData(batch[idx]) {
 				b.Fatalf("round %d: callback replaced benchmark frame %d", round, idx)
 			}
 		}

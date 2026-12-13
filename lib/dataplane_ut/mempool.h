@@ -5,6 +5,7 @@
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,31 +25,172 @@ test_pool_free(struct rte_mempool *mp) {
 	rte_panic("unimplemented: pool's internal data free");
 }
 
-// Objects a pool handed out and not yet returned, so the pool can release
-// whatever a test left behind.
+// One bit per RX slot. The block, including its unused tail, goes back
+// to its allocator as soon as the last live bit clears.
 //
-// Every object is a separate allocation, and only a return frees one, so a
-// test that deliberately ends holding objects would otherwise leak them all.
-struct test_pool_live {
+// Keep bookkeeping outside the block so every slot starts on the same
+// boundary it would have in a populated DPDK pool.
+struct test_rx_block {
+	struct test_rx_block *next;
+	uint8_t *base;
+	size_t size;
+	uint64_t slots;
+	uint64_t live;
+};
+
+struct test_pool {
+	size_t outstanding;
+	bool poison;
+	struct block_allocator *allocator;
+	struct test_rx_block *blocks;
+	size_t stride;
+	// Heap fixtures keep one allocation per object.
 	void **objects;
 	size_t count;
 	size_t capacity;
 };
 
-static inline struct test_pool_live *
-test_pool_live_of(const struct rte_mempool *mp) {
-	return (struct test_pool_live *)((size_t *)mp->pool_data + 2);
+static inline struct test_pool *
+test_pool_of(const struct rte_mempool *mp) {
+	return mp->pool_data;
 }
 
-// The allocator a pool takes its objects from, NULL for the heap.
-static inline struct block_allocator **
-test_pool_allocator_of(const struct rte_mempool *mp) {
-	return (struct block_allocator **)(test_pool_live_of(mp) + 1);
+static inline void
+test_rx_block_free(struct test_pool *pool, struct test_rx_block *block) {
+	if (pool->allocator != NULL) {
+		block_allocator_bfree(
+			pool->allocator, block->base, block->size
+		);
+	} else {
+		free(block->base);
+	}
+	free(block);
+}
+
+static inline struct test_rx_block *
+test_rx_block_new(struct test_pool *pool) {
+	struct test_rx_block *block = calloc(1, sizeof(*block));
+	if (block == NULL) {
+		return NULL;
+	}
+
+	// Prefer the largest buddy block whose slots fit the bitmap. Smaller
+	// arenas and fragmented pools can still supply a partial block.
+	size_t size = MEMORY_BLOCK_ALLOCATOR_MAX_SIZE;
+	while (size / pool->stride > 64) {
+		size >>= 1;
+	}
+	for (; size >= pool->stride; size >>= 1) {
+		block->base =
+			pool->allocator != NULL
+				? block_allocator_balloc(pool->allocator, size)
+				: aligned_alloc(RTE_MEMPOOL_ALIGN, size);
+		if (block->base != NULL) {
+			break;
+		}
+	}
+	if (block->base == NULL) {
+		free(block);
+		return NULL;
+	}
+	block->size = size;
+	if ((uintptr_t)block->base % RTE_MEMPOOL_ALIGN != 0 ||
+	    (uintptr_t)block->base % _Alignof(struct rte_mbuf) != 0) {
+		test_rx_block_free(pool, block);
+		return NULL;
+	}
+	block->slots = UINT64_MAX >> (64 - size / pool->stride);
+	asan_poison_memory_region(block->base, size);
+	block->next = pool->blocks;
+	pool->blocks = block;
+	return block;
+}
+
+static inline void *
+test_rx_take(struct test_pool *pool) {
+	struct test_rx_block *block = pool->blocks;
+	while (block != NULL && block->live == block->slots) {
+		block = block->next;
+	}
+	if (block == NULL) {
+		block = test_rx_block_new(pool);
+		if (block == NULL) {
+			return NULL;
+		}
+	}
+	unsigned idx = __builtin_ctzll(block->slots & ~block->live);
+	block->live |= UINT64_C(1) << idx;
+	return block->base + idx * pool->stride;
+}
+
+static inline void
+test_rx_return(struct test_pool *pool, void *ptr) {
+	for (struct test_rx_block **link = &pool->blocks; *link != NULL;
+	     link = &(*link)->next) {
+		struct test_rx_block *block = *link;
+		uintptr_t offset = (uintptr_t)ptr - (uintptr_t)block->base;
+		if (offset > block->size - pool->stride) {
+			continue;
+		}
+		uint64_t bit = UINT64_C(1) << (offset / pool->stride);
+		if (offset % pool->stride != 0 || !(block->live & bit)) {
+			break;
+		}
+		block->live &= ~bit;
+		if (block->live == 0) {
+			*link = block->next;
+			test_rx_block_free(pool, block);
+		} else {
+			asan_poison_memory_region(ptr, pool->stride);
+		}
+		return;
+	}
+	rte_panic("unexpected RX slot returned to test pool");
+}
+
+// The padding before the object header guards the previous mbuf's tail,
+// even when both neighbors are live.
+static inline struct rte_mempool_objhdr *
+test_pool_header(struct rte_mempool *mp, void *slot) {
+	uint8_t *object = (uint8_t *)slot + mp->header_size;
+	struct rte_mempool_objhdr *header = (void *)(object - sizeof(*header));
+	asan_unpoison_memory_region(header, sizeof(*header) + mp->elt_size);
+	return header;
+}
+
+// RX fills the entire element on every dequeue. A benchmark only needs
+// the descriptor and headroom before the client writes the frame.
+static inline struct rte_mbuf *
+test_pool_init_mbuf(struct rte_mempool *mp, void *slot, size_t fill) {
+	struct test_pool *pool = test_pool_of(mp);
+	struct rte_mempool_objhdr *header = test_pool_header(mp, slot);
+	struct rte_mbuf *mbuf = (void *)(header + 1);
+	memset(header, pool->poison ? 0xA5 : 0, sizeof(*header) + fill);
+	header->mp = mp;
+	header->iova = (rte_iova_t)(uintptr_t)mbuf;
+	rte_pktmbuf_init(mp, NULL, mbuf, 0);
+	++pool->outstanding;
+	return mbuf;
+}
+
+// A cross-process allocator shadow refresh only sees whole blocks.
+// Restore the boundaries of live objects inside each RX block as well.
+static inline void
+test_rx_sync_shadow(struct rte_mempool *mp) {
+	struct test_pool *pool = test_pool_of(mp);
+	for (struct test_rx_block *block = pool->blocks; block != NULL;
+	     block = block->next) {
+		asan_poison_memory_region(block->base, block->size);
+		for (uint64_t live = block->live; live; live &= live - 1) {
+			size_t offset = __builtin_ctzll(live) * pool->stride;
+			test_pool_header(mp, block->base + offset);
+		}
+	}
 }
 
 static inline void
 test_pool_live_add(struct rte_mempool *mp, void *obj) {
-	struct test_pool_live *live = test_pool_live_of(mp);
+	struct test_pool *live = test_pool_of(mp);
 
 	if (live->count == live->capacity) {
 		size_t capacity = live->capacity ? live->capacity * 2 : 64;
@@ -67,7 +209,7 @@ test_pool_live_add(struct rte_mempool *mp, void *obj) {
 
 static inline void
 test_pool_live_remove(struct rte_mempool *mp, void *obj) {
-	struct test_pool_live *live = test_pool_live_of(mp);
+	struct test_pool *live = test_pool_of(mp);
 
 	for (size_t idx = live->count; idx-- > 0;) {
 		if (live->objects[idx] == obj) {
@@ -79,19 +221,17 @@ test_pool_live_remove(struct rte_mempool *mp, void *obj) {
 
 static int
 test_pool_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n) {
-	struct block_allocator *allocator = *test_pool_allocator_of(mp);
+	struct test_pool *pool = test_pool_of(mp);
 	for (unsigned idx = 0; idx < n; idx++) {
 		char *ptr = (char *)obj_table[idx] - mp->header_size;
-		test_pool_live_remove(mp, obj_table[idx]);
-		if (allocator != NULL) {
-			block_allocator_bfree(
-				allocator, ptr, mp->header_size + mp->elt_size
-			);
-			continue;
+		if (pool->stride != 0) {
+			test_rx_return(pool, ptr);
+		} else {
+			test_pool_live_remove(mp, obj_table[idx]);
+			free(ptr);
 		}
-		free(ptr);
 	}
-	*(size_t *)mp->pool_data -= n;
+	pool->outstanding -= n;
 
 	return 0;
 }
@@ -102,51 +242,39 @@ test_pool_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n) {
 	// the allocator still holds: refusing here keeps the reported
 	// occupancy consistent with the capacity. An allocator's pool also
 	// fails when the allocator is full.
-	if (*(size_t *)mp->pool_data + n > mp->size) {
+	struct test_pool *pool = test_pool_of(mp);
+	if (pool->outstanding > mp->size || n > mp->size - pool->outstanding) {
 		return -ENOENT;
 	}
 
-	const size_t poison = ((const size_t *)mp->pool_data)[1];
-	struct block_allocator *allocator = *test_pool_allocator_of(mp);
 	for (unsigned idx = 0; idx < n; idx++) {
-		size_t size = mp->header_size + mp->elt_size;
-		void *ptr = allocator != NULL
-				    ? block_allocator_balloc(allocator, size)
-				    : aligned_alloc(
-					      _Alignof(struct rte_mbuf), size
-				      );
-		if (ptr == NULL && allocator == NULL) {
-			rte_panic("failed to allocate object");
+		void *slot;
+		if (pool->stride != 0) {
+			slot = test_rx_take(pool);
+			if (slot == NULL) {
+				test_pool_enqueue(mp, obj_table, idx);
+				return -ENOENT;
+			}
+		} else {
+			size_t size = mp->header_size + mp->elt_size;
+			slot = aligned_alloc(_Alignof(struct rte_mbuf), size);
+			if (slot == NULL) {
+				rte_panic("failed to allocate object");
+			}
+			memset(slot, pool->poison ? 0xA5 : 0, mp->header_size);
 		}
-		// A full allocator fails the dequeue as an empty pool does.
-		if (ptr == NULL) {
-			test_pool_enqueue(mp, obj_table, idx);
-			*(size_t *)mp->pool_data += idx;
-			return -ENOENT;
+		obj_table[idx] = test_pool_init_mbuf(mp, slot, mp->elt_size);
+		if (pool->stride == 0) {
+			test_pool_live_add(mp, obj_table[idx]);
 		}
-		memset(ptr, poison ? 0xA5 : 0, mp->header_size + mp->elt_size);
-
-		struct rte_mempool_objhdr *hdr =
-			(struct rte_mempool_objhdr
-				 *)((char *)ptr + mp->header_size -
-				    sizeof(struct rte_mempool_objhdr));
-		hdr->mp = mp;
-		hdr->iova =
-			(rte_iova_t)(uintptr_t)((char *)ptr + mp->header_size);
-
-		obj_table[idx] = (char *)ptr + mp->header_size;
-		test_pool_live_add(mp, obj_table[idx]);
-
-		rte_pktmbuf_init(mp, NULL, obj_table[idx], 0);
 	}
-	*(size_t *)mp->pool_data += n;
 
 	return 0;
 }
 
 static unsigned
 test_pool_get_count(const struct rte_mempool *mp) {
-	return (unsigned)(mp->size - *(const size_t *)mp->pool_data);
+	return mp->size - test_pool_of(mp)->outstanding;
 }
 
 static const struct rte_mempool_ops test_pool_ops = {
@@ -158,6 +286,15 @@ static const struct rte_mempool_ops test_pool_ops = {
 	.get_count = test_pool_get_count,
 };
 
+// Standalone fixtures and the harness include this header in different
+// translation units. Register once, before any of them starts threads.
+RTE_INIT(test_pool_register) {
+	struct rte_mempool mp = {0};
+	if (rte_mempool_set_ops_byname(&mp, test_pool_ops.name, NULL) != 0) {
+		rte_mempool_register_ops(&test_pool_ops);
+	}
+}
+
 // The default mock capacity, preserving the occupancy the pool reported
 // before sizing became configurable.
 #define TEST_MEMPOOL_DEFAULT_SIZE 1024
@@ -167,48 +304,75 @@ static const struct rte_mempool_ops test_pool_ops = {
 // too small once the pool enforces its capacity.
 #define TEST_MEMPOOL_TX_FIXTURE_SIZE (1u << 14)
 
-// Create a pool of size mbufs taken from the allocator, or from the heap
-// when it is NULL.
 static inline struct rte_mempool *
-test_mempool_create_in(uint32_t size, struct block_allocator *allocator) {
-	rte_mempool_ops_table.num_ops = 0;
-	rte_mempool_register_ops(&test_pool_ops);
-
-	// The outstanding-object counter, the poison flag, the live-object
-	// table and the allocator live right after the private data.
-	//
-	// The table's entries are allocated separately because their number is
-	// not known in advance, so the pool must be released through its own
-	// teardown rather than a plain free.
+test_mempool_new(uint32_t size) {
 	size_t private_data_size = sizeof(struct rte_pktmbuf_pool_private);
+	size_t bytes = sizeof(struct rte_mempool) + private_data_size +
+		       sizeof(struct test_pool);
+	const size_t align = _Alignof(struct rte_mempool);
 	struct rte_mempool *mp =
-		calloc(1,
-		       sizeof(struct rte_mempool) + private_data_size +
-			       2 * sizeof(size_t) +
-			       sizeof(struct test_pool_live) +
-			       sizeof(struct block_allocator *));
+		aligned_alloc(align, RTE_ALIGN_CEIL(bytes, align));
+	if (mp == NULL) {
+		return NULL;
+	}
+	memset(mp, 0, bytes);
+	if (rte_mempool_set_ops_byname(mp, test_pool_ops.name, NULL) != 0) {
+		free(mp);
+		return NULL;
+	}
 	mp->flags |= RTE_MEMPOOL_F_POOL_CREATED;
 	mp->socket_id = 0;
 	mp->cache_size = 0;
 	mp->size = size;
-	mp->elt_size = sizeof(struct rte_mbuf) + MBUF_MAX_SIZE;
-	mp->header_size = sizeof(struct rte_mempool_objhdr);
-	// The mbuf after the header keeps its own alignment.
-	size_t align = _Alignof(struct rte_mbuf);
-	if (mp->header_size % align != 0) {
-		mp->header_size += align - (mp->header_size % align);
-	}
 	mp->private_data_size = private_data_size;
 	mp->pool_data =
 		(char *)mp + sizeof(struct rte_mempool) + private_data_size;
-	*test_pool_allocator_of(mp) = allocator;
+	return mp;
+}
+
+// RX uses the worker's element size, which includes the mbuf itself.
+static inline struct rte_mempool *
+test_mempool_create_in(uint32_t size, struct block_allocator *allocator) {
+	const uint32_t flags = MEMPOOL_F_SP_PUT | MEMPOOL_F_SC_GET;
+	struct rte_mempool_objsz layout;
+	if (MBUF_MAX_SIZE < sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM ||
+	    MBUF_MAX_SIZE > sizeof(struct rte_mbuf) + UINT16_MAX ||
+	    !rte_mempool_calc_obj_size(MBUF_MAX_SIZE, flags, &layout) ||
+	    layout.elt_size > sizeof(struct rte_mbuf) + UINT16_MAX ||
+	    layout.header_size < sizeof(struct rte_mempool_objhdr) ||
+	    layout.total_size != (size_t)layout.header_size + layout.elt_size +
+					 layout.trailer_size ||
+	    layout.total_size > MEMORY_BLOCK_ALLOCATOR_MAX_SIZE ||
+	    layout.header_size % _Alignof(struct rte_mbuf) != 0 ||
+	    layout.total_size % _Alignof(struct rte_mbuf) != 0) {
+		return NULL;
+	}
+	struct rte_mempool *mp = test_mempool_new(size);
+	if (mp == NULL) {
+		return NULL;
+	}
+	mp->flags |= flags;
+	mp->elt_size = layout.elt_size;
+	mp->header_size = layout.header_size;
+	mp->trailer_size = layout.trailer_size;
+	test_pool_of(mp)->allocator = allocator;
+	test_pool_of(mp)->stride = layout.total_size;
 	rte_pktmbuf_pool_init(mp, NULL);
 	return mp;
 }
 
 static inline struct rte_mempool *
 test_mempool_create_sized(uint32_t size) {
-	return test_mempool_create_in(size, NULL);
+	struct rte_mempool *mp = test_mempool_new(size);
+	if (mp == NULL) {
+		return NULL;
+	}
+	mp->elt_size = sizeof(struct rte_mbuf) + MBUF_MAX_SIZE;
+	mp->header_size = RTE_ALIGN_CEIL(
+		sizeof(struct rte_mempool_objhdr), _Alignof(struct rte_mbuf)
+	);
+	rte_pktmbuf_pool_init(mp, NULL);
+	return mp;
 }
 
 static inline struct rte_mempool *
@@ -221,7 +385,12 @@ static inline void
 test_mempool_free(struct rte_mempool *mp) {
 	// Return whatever a test finished holding: only a return frees an
 	// object, so anything still live here would otherwise leak.
-	struct test_pool_live *live = test_pool_live_of(mp);
+	struct test_pool *live = test_pool_of(mp);
+	while (live->blocks != NULL) {
+		struct test_rx_block *block = live->blocks;
+		live->blocks = block->next;
+		test_rx_block_free(live, block);
+	}
 	while (live->count > 0) {
 		test_pool_enqueue(mp, &live->objects[live->count - 1], 1);
 	}
@@ -235,11 +404,11 @@ test_mempool_free(struct rte_mempool *mp) {
 // Number of mock-pool objects currently dequeued but not yet enqueued back.
 static inline size_t
 test_mempool_outstanding(const struct rte_mempool *mp) {
-	return *(const size_t *)mp->pool_data;
+	return test_pool_of(mp)->outstanding;
 }
 
 // Fill newly dequeued objects with a poison pattern for allocator tests.
 static inline void
 test_mempool_poison(struct rte_mempool *mp, int enabled) {
-	((size_t *)mp->pool_data)[1] = (size_t)enabled;
+	test_pool_of(mp)->poison = enabled != 0;
 }

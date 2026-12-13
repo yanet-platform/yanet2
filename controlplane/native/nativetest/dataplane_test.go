@@ -5,7 +5,12 @@ package nativetest_test
 import (
 	"math"
 	"net"
+	"net/netip"
+	"slices"
+	"syscall"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -18,6 +23,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
+	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
 )
 
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
@@ -89,10 +97,9 @@ func newDataplane(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
 	return dataplane, owner
 }
 
-// Test_Dataplane_Round_DropsThroughPublishedBlackhole verifies that a
-// topology Go published and the helper delivered runs in the helper's
-// rounds: a blackhole on the device's input drops every frame.
-func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
+// blackholeDataplane publishes a sink and returns its input counter path.
+func blackholeDataplane(t *testing.T) (*nativetest.Dataplane, zone.ModulePosition) {
+	t.Helper()
 	dataplane, owner := newDataplane(t)
 	module, err := cpconfig.NewBlackhole(owner, "sink")
 	require.NoError(t, err)
@@ -100,13 +107,216 @@ func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
 		Name:    "drop",
 		Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
 	})
+	return dataplane, zone.ModulePosition{
+		Device: "port0", Pipeline: "input", Function: "drop", Chain: "drop",
+		ModuleType: "blackhole", ModuleName: "sink",
+	}
+}
 
+// Test_Dataplane_Round_DropsThroughPublishedBlackhole verifies that a
+// topology Go published and the helper delivered runs in the helper's
+// rounds: a blackhole on the device's input drops every frame.
+func Test_Dataplane_Round_DropsThroughPublishedBlackhole(t *testing.T) {
+	dataplane, _ := blackholeDataplane(t)
 	frame := udpFrame(t)
 	result, err := dataplane.Round(1, 0, frame, frame)
 
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Equal(t, [][]byte{frame, frame}, result.Drop)
+}
+
+// The pool element includes the mbuf and is rounded to eight bytes.
+const rxPayload = (int(helperproto.MbufSize)+7)&^7 - int(unsafe.Sizeof(helperproto.RteMbuf{})) - int(helperproto.MbufHeadroom)
+
+// Test_Dataplane_Round_RXBoundaries verifies that an exact fit consumes
+// all RX tailroom and a longer frame releases the entire partial round.
+func Test_Dataplane_Round_RXBoundaries(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{})
+	seed := udpFrame(t)
+	frame := make([]byte, rxPayload+1)
+	copy(frame, seed)
+	frame[rxPayload-1] = 42
+	_, err := dataplane.Round(0, 0, seed, frame)
+	require.ErrorIs(t, err, syscall.EMSGSIZE)
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	result, err := dataplane.Round(0, 0, seed, frame[:rxPayload])
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{seed, frame[:rxPayload]}, result.Drop)
+	require.Equal(t, uint16(rxPayload-len(seed)), result.DropDescriptors[0].Tailroom)
+	require.Zero(t, result.DropDescriptors[1].Tailroom)
+	require.Zero(t, result.OutstandingMbufs)
+}
+
+// Test_Dataplane_MeasureRounds_AdmissionRetry verifies that failed batches
+// leave the helper ready for mixed standard and jumbo frames.
+func Test_Dataplane_MeasureRounds_AdmissionRetry(t *testing.T) {
+	dataplane, path := blackholeDataplane(t)
+	seed := udpFrame(t)
+	largest := math.MaxUint16&^(int(helperproto.MbufAlign)-1) - int(helperproto.MbufHeadroom)
+	jumbo := make([]byte, largest+1)
+	copy(jumbo, seed)
+	frames := [][]byte{seed, jumbo[:largest]}
+	// With the largest RX buffers even a one-byte overrun can exceed
+	// the aligned length an mbuf can represent.
+	if rxPayload < largest {
+		frames = append(frames, jumbo[:rxPayload], jumbo[:rxPayload+1])
+	}
+	config := nativetest.BenchConfig{ResetPayload: true}
+
+	elapsed, err := dataplane.MeasureRounds(3, nil, config)
+	require.NoError(t, err)
+	require.Zero(t, elapsed)
+	mixed := append([][]byte{seed}, slices.Repeat([][]byte{jumbo[:largest]}, 14)...)
+	_, err = dataplane.MeasureRounds(0, mixed, config)
+	require.NoError(t, err)
+	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{DeviceIDs: []uint16{0, 1}})
+	require.ErrorIs(t, err, syscall.EINVAL)
+	_, err = dataplane.MeasureRounds(1, [][]byte{seed, jumbo}, config)
+	require.ErrorIs(t, err, syscall.EINVAL)
+	_, err = dataplane.MeasureRounds(0, [][]byte{seed, jumbo[:largest], seed[:1], seed}, config)
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.ErrorIs(t, err, syscall.EINVAL)
+	require.ErrorContains(t, err, "packet 2")
+	tooMany := int(helperproto.BatchMemory)/int(helperproto.MbufSize) + 1
+	_, err = dataplane.MeasureRounds(1, slices.Repeat([][]byte{seed}, tooMany), config)
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.ErrorIs(t, err, syscall.ENOMEM)
+
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	var bytes int
+	for _, frame := range frames {
+		bytes += len(frame)
+	}
+	dataplane.RequireModuleCounter(t, path, "rx", uint64(3*len(frames)), uint64(3*bytes))
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), workers[0].Iterations)
+}
+
+// Test_Dataplane_MeasureRounds_SeparateBudget verifies that a batch larger
+// than the worker pool dispatches every packet with worker allocations closed.
+func Test_Dataplane_MeasureRounds_SeparateBudget(t *testing.T) {
+	dataplane, path := blackholeDataplane(t)
+	seed := udpFrame(t)
+	require.NoError(t, dataplane.SetAllocationBudget(0))
+	_, err := dataplane.Round(0, 0, seed)
+	require.ErrorIs(t, err, syscall.ENOMEM)
+	const rounds, size = 2, 4096
+	frames := slices.Repeat([][]byte{seed}, size)
+	_, err = dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{})
+	require.NoError(t, err)
+	count, err := dataplane.PoolCount()
+	require.NoError(t, err)
+	require.Zero(t, count)
+	_, err = dataplane.Round(0, 0, seed)
+	require.ErrorIs(t, err, syscall.ENOMEM)
+	dataplane.RequireModuleCounter(t, path, "rx", rounds*size, uint64(rounds*size*len(seed)))
+	require.NoError(t, dataplane.SetAllocationBudget(-1))
+	result, err := dataplane.Round(0, 0, seed)
+	require.NoError(t, err)
+	require.Zero(t, result.OutstandingMbufs)
+}
+
+// Test_Dataplane_MeasureRounds_GeometryRetry verifies that decapsulation
+// fails recycling without a geometry reset and succeeds with both resets.
+func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"decap"},
+	})
+	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
+	module, err := decapshm.NewConfig(owner, "tunnel", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")})
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "strip", Modules: []cpconfig.ChainModuleConfig{{Type: "decap", Name: "tunnel"}},
+	})
+	tunnel := ipv6Frame(t, layers.IPProtocolIPv4, gopacket.Payload(udpFrame(t)[14:]))
+	frames := [][]byte{tunnel, tunnel}
+	config := nativetest.BenchConfig{ResetPayload: true}
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.ErrorIs(t, err, syscall.EINVAL)
+	config.ResetGeometry = true
+	_, err = dataplane.MeasureRounds(3, frames, config)
+	require.NoError(t, err)
+	path := zone.ModulePosition{
+		Device: "port0", Pipeline: "input", Function: "strip", Chain: "strip",
+		ModuleType: "decap", ModuleName: "tunnel",
+	}
+	dataplane.RequireModuleCounter(t, path, "rx", 8, uint64(8*len(tunnel)))
+	dataplane.RequireModuleCounter(t, path, "tx", 8, uint64(8*(len(tunnel)-40)))
+}
+
+// Test_Dataplane_BenchRewriting_NestedRequests verifies that callbacks
+// see the previous callback's edits with payload reset, or the worker's
+// edits without it, even when nested requests overwrite scratch.
+func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices: []string{"port0", "port1"}, DeviceTypes: []string{"plain"}, Modules: []string{"dscp"},
+	})
+	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
+	const mark = 46
+	module, err := dscpshm.NewConfig(owner, "mark", dscpshm.Config{
+		Flag: uint8(layout.DscpMarkAlways), Mark: mark,
+		DestinationPrefixes4: []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")},
+	})
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name: "rewrite", Modules: []cpconfig.ChainModuleConfig{{Type: "dscp", Name: "mark"}},
+	})
+	dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+		Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "output", Weight: 1}},
+	})
+	require.NoError(t, dataplane.SetTime(time.Unix(0, 12345)))
+	seed := udpFrame(t)
+	packets := []gopacket.Packet{xpacket.ParseEtherPacket(seed), xpacket.ParseEtherPacket(seed)}
+	var calls, expected int
+	run := func(b *testing.B, reset bool) {
+		expected += b.N
+		config := nativetest.BenchConfig{DeviceIDs: []uint16{1}, ResetPayload: reset}
+		dataplane.BenchRewriting(b, packets, func(round int, frames [][]byte) {
+			calls++
+			if round == 0 {
+				b.StopTimer()
+				first := uintptr(unsafe.Pointer(&frames[0][0]))
+				second := uintptr(unsafe.Pointer(&frames[1][0]))
+				require.NotEqual(b, first%4096, second%4096)
+				require.Equal(b, seed, frames[0])
+				require.Equal(b, seed, frames[1])
+				_, err := dataplane.MeasureRounds(1, frames, config)
+				require.Error(b, err)
+				nested, err := dataplane.Round(0, 1, frames...)
+				require.NoError(b, err)
+				require.Zero(b, nested.OutstandingMbufs)
+				config.DeviceIDs[0] = 0
+			} else {
+				previous := byte(round) & 3
+				require.Equal(b, previous, frames[0][15])
+				if !reset {
+					previous |= mark << 2
+				}
+				require.Equal(b, previous, frames[1][15])
+			}
+			ecn := byte(round+1) & 3
+			frames[0][15], frames[1][15] = ecn, ecn
+		}, config)
+	}
+	result := testing.Benchmark(func(b *testing.B) {
+		run(b, false)
+		run(b, true)
+	})
+	require.Positive(t, result.N)
+	require.Equal(t, expected, calls)
+	dataplane.RequireModuleCounter(t, zone.ModulePosition{
+		Device: "port0", Pipeline: "input", Function: "rewrite", Chain: "rewrite",
+		ModuleType: "dscp", ModuleName: "mark",
+	}, "rx", uint64(calls), uint64(calls*len(seed)))
+	now, ok := dataplane.Instance().CurrentTime()
+	require.True(t, ok)
+	require.Equal(t, uint64(12345), now)
 }
 
 // serializeFrame returns the bytes of the layers with their lengths fixed,
