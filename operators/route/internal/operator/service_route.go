@@ -49,6 +49,10 @@ type RouteService struct {
 	// reads need no lock.
 	configuredModules map[string]struct{}
 
+	// weightCommunity selects the tunnel weight an MPLS lookup reports, the
+	// one the operator publishes.
+	weightCommunity rib.WeightCommunity
+
 	log *zap.Logger
 }
 
@@ -80,6 +84,7 @@ func NewRouteService(
 		onRIBUpdate:       opts.OnRIBUpdate,
 		onRIBSessionEnd:   opts.OnRIBSessionEnd,
 		configuredModules: configuredModules,
+		weightCommunity:   opts.WeightCommunity,
 		log:               opts.Log,
 	}
 }
@@ -378,14 +383,17 @@ func (m *RouteService) LookupMPLSRoute(
 
 	response := &operatorpb.LookupMPLSRouteResponse{
 		Prefix: matched,
-		Routes: make([]*operatorpb.Route, 0, len(paths)),
+		Routes: make([]*operatorpb.MPLSRoute, 0, len(paths)),
 	}
 	for _, path := range paths {
 		route, err := operatorpb.FromRIBRoute(&path.Route, path.IsBest)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to convert route: %v", err)
 		}
-		response.Routes = append(response.Routes, route)
+		response.Routes = append(response.Routes, &operatorpb.MPLSRoute{
+			Route:  route,
+			Weight: path.Route.Weight(m.weightCommunity),
+		})
 	}
 
 	return response, nil

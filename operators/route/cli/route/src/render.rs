@@ -55,7 +55,7 @@ fn format_mpls_count(response: &operatorpb::CountMplsRoutesResponse) -> String {
     text
 }
 
-pub fn lookup_mpls_route(routes: &[operatorpb::Route], addr: IpAddr) {
+pub fn lookup_mpls_route(routes: &[operatorpb::MplsRoute], addr: IpAddr) {
     if routes.is_empty() {
         output::empty(format_args!("No MPLS routes found for {}.", addr));
         return;
@@ -248,8 +248,10 @@ pub struct MplsRouteEntry {
     pub global_id: u32,
 }
 
-impl From<operatorpb::Route> for MplsRouteEntry {
-    fn from(route: operatorpb::Route) -> Self {
+impl From<operatorpb::MplsRoute> for MplsRouteEntry {
+    fn from(mpls_route: operatorpb::MplsRoute) -> Self {
+        let weight = mpls_route.weight;
+        let route = mpls_route.route.unwrap_or_default();
         let prefix = match route.prefix.as_ref().map(Contiguous::<IpNetwork>::try_from) {
             Some(Ok(prefix)) => PrefixValue::Parsed(prefix),
             _ => PrefixValue::Malformed(format!("{:?}", route.prefix)),
@@ -260,8 +262,6 @@ impl From<operatorpb::Route> for MplsRouteEntry {
             .map(|label| label.to_string())
             .collect::<Vec<_>>()
             .join(" ");
-
-        let weight = route_weight(&route);
 
         Self {
             prefix: Prefix(prefix, route.is_best, 1),
@@ -276,16 +276,6 @@ impl From<operatorpb::Route> for MplsRouteEntry {
             global_id: route.global_id,
         }
     }
-}
-
-/// Returns the ECMP weight of a route: its 13238:1 large community, or 1
-/// when it carries none.
-fn route_weight(route: &operatorpb::Route) -> u64 {
-    route
-        .large_communities
-        .iter()
-        .find(|c| c.global_administrator == 13238 && c.local_data_part1 == 1)
-        .map_or(1, |c| u64::from(c.local_data_part2))
 }
 
 /// Best routes with the same prefix share one ECMP width across sources.
@@ -464,39 +454,6 @@ mod test {
     }
 
     #[test]
-    fn test_route_weight_from_first_weight_community() {
-        let communities = [
-            operatorpb::LargeCommunity {
-                global_administrator: 13238,
-                local_data_part1: 2,
-                local_data_part2: 9,
-            },
-            operatorpb::LargeCommunity {
-                global_administrator: 13238,
-                local_data_part1: 1,
-                local_data_part2: 5,
-            },
-            operatorpb::LargeCommunity {
-                global_administrator: 13238,
-                local_data_part1: 1,
-                local_data_part2: 7,
-            },
-        ];
-
-        let route = operatorpb::Route {
-            large_communities: communities.to_vec(),
-            ..Default::default()
-        };
-
-        assert_eq!(5, route_weight(&route));
-    }
-
-    #[test]
-    fn test_route_weight_defaults_to_one_without_weight_community() {
-        assert_eq!(1, route_weight(&operatorpb::Route::default()));
-    }
-
-    #[test]
     fn test_format_mpls_count_lists_each_source() {
         let response = operatorpb::CountMplsRoutesResponse {
             prefixes: 2,
@@ -521,15 +478,18 @@ mod test {
 
     #[test]
     fn test_mpls_route_entry_joins_label_stack() {
-        let entry = MplsRouteEntry::from(operatorpb::Route {
-            mpls_label_stack: vec![100, 200],
-            route_distinguisher: 7,
-            ..Default::default()
+        let entry = MplsRouteEntry::from(operatorpb::MplsRoute {
+            route: Some(operatorpb::Route {
+                mpls_label_stack: vec![100, 200],
+                route_distinguisher: 7,
+                ..Default::default()
+            }),
+            weight: 5,
         });
 
         assert_eq!("100 200", entry.labels);
         assert_eq!(7, entry.route_distinguisher);
-        assert_eq!(1, entry.weight);
+        assert_eq!(5, entry.weight);
     }
 
     #[test]
