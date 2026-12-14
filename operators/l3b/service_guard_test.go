@@ -1,0 +1,126 @@
+package l3boperator
+
+import (
+	"context"
+	"crypto/sha256"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+type parentRemovalClient struct {
+	pb.L3BServiceClient
+	t       *testing.T
+	version *pb.AcceptedVersion
+	fault   string
+	listed  bool
+	deletes int
+}
+
+func (c *parentRemovalClient) GetService(_ context.Context, req *pb.GetServiceRequest, _ ...grpc.CallOption) (*pb.GetServiceResponse, error) {
+	require.Equal(c.t, "parent", req.Name)
+	body, err := pb.EncodeServiceExport(req.Name)
+	require.NoError(c.t, err)
+	p := splitExport(body, req.Cursor, c.version.Incarnation, c.version.Token)
+	if p.Complete && c.fault == "changed during O22" {
+		p.Accepted.Token = []byte("other")
+	}
+	return &pb.GetServiceResponse{Page: p}, nil
+}
+
+func (c *parentRemovalClient) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest, _ ...grpc.CallOption) (*pb.ListVirtualServicesResponse, error) {
+	require.Equal(c.t, "parent", req.GetParent().GetName())
+	require.Equal(c.t, c.version.Incarnation, req.Parent.Incarnation)
+	c.listed = true
+	page := &pb.InventoryPage{Complete: true}
+	switch c.fault {
+	case "unlinked child":
+		page.Members = []*pb.ObjectRef{{Name: "vs", Incarnation: []byte("child")}}
+	case "partial membership":
+		page.Complete = false
+		page.NextCursor = []byte("more")
+	case "membership unavailable":
+		return nil, status.Error(codes.Unavailable, "O05 unavailable")
+	}
+	return &pb.ListVirtualServicesResponse{Page: page}, nil
+}
+
+func (c *parentRemovalClient) DeleteService(_ context.Context, req *pb.DeleteServiceRequest, _ ...grpc.CallOption) (*pb.DeleteServiceResponse, error) {
+	c.deletes++
+	require.True(c.t, c.listed)
+	require.Equal(c.t, "parent", req.Name)
+	require.Equal(c.t, []byte("owned-token"), req.ExpectedToken)
+	switch c.fault {
+	case "concurrent enrollment":
+		return nil, status.Error(codes.FailedPrecondition, "new member")
+	case "CAS conflict":
+		return nil, status.Error(codes.Aborted, "stale token")
+	case "lost reply":
+		return nil, status.Error(codes.Unavailable, "outcome unknown")
+	}
+	return &pb.DeleteServiceResponse{}, nil
+}
+
+func TestDeleteEmptyOwnedService(t *testing.T) {
+	for _, fault := range []string{
+		"empty", "still desired", "partial snapshot", "unowned", "old version", "same version different contents",
+		"owner changed", "A-B-A", "same name recreated", "stale token", "changed during O22", "unlinked child",
+		"partial membership", "membership unavailable", "concurrent enrollment", "CAS conflict", "lost reply",
+	} {
+		t.Run(fault, func(t *testing.T) {
+			decision := ServiceRemoval{
+				Name:    "parent",
+				Owner:   7,
+				Version: 4,
+				Digest:  sha256.Sum256([]byte("full parent inventory")),
+				Owned:   &pb.AcceptedVersion{Incarnation: []byte("original"), Token: []byte("owned-token")},
+			}
+			client := &parentRemovalClient{t: t, version: proto.CloneOf(decision.Owned), fault: fault}
+			latest := decision
+			switch fault {
+			case "unowned":
+				decision.Owned = nil
+			case "old version":
+				latest.Version++
+			case "same version different contents":
+				latest.Digest = sha256.Sum256([]byte("different"))
+			case "same name recreated":
+				client.version.Incarnation = []byte("replacement")
+			case "stale token":
+				client.version.Token = []byte("other")
+			}
+			current := func(d ServiceRemoval) bool {
+				if client.listed {
+					switch fault {
+					case "owner changed":
+						latest.Owner = 8
+					case "A-B-A":
+						latest.Version = 6
+					}
+				}
+				return fault != "partial snapshot" && fault != "still desired" && d.Owner == latest.Owner &&
+					d.Version == latest.Version && d.Digest == latest.Digest && proto.Equal(d.Owned, latest.Owned)
+			}
+			err := DeleteEmptyOwnedService(t.Context(), client, decision, current)
+			want, write := map[string]codes.Code{
+				"empty":                 codes.OK,
+				"concurrent enrollment": codes.FailedPrecondition,
+				"CAS conflict":          codes.Aborted,
+				"lost reply":            codes.Unavailable,
+			}[fault]
+			if write {
+				require.Equal(t, 1, client.deletes)
+				require.Equal(t, want, status.Code(err))
+			} else {
+				require.Error(t, err)
+				require.Zero(t, client.deletes)
+			}
+		})
+	}
+}

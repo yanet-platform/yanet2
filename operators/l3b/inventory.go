@@ -1,0 +1,592 @@
+package l3boperator
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+type acceptedService struct {
+	version    *pb.AcceptedVersion
+	descriptor *pb.VirtualService
+	states     map[string]pb.AcceptedRealState
+	slots      uint32
+}
+
+func endpointKey(key *pb.RealKey) string {
+	address, _ := netip.AddrFromSlice(key.GetDestinationAddress())
+	if key.Port == nil {
+		return address.String()
+	}
+	return netip.AddrPortFrom(address, uint16(key.GetPort())).String()
+}
+
+func (m *process) readVirtual(ctx context.Context, name string) (*acceptedService, error) {
+	body, version, err := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
+		result, err := m.client.GetVirtualService(ctx, &pb.GetVirtualServiceRequest{Name: name, Cursor: cursor})
+		return result.GetPage(), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	service, slots, states, err := pb.DecodeVirtualServiceExport(body)
+	if err != nil || service.GetName() != name || service.Validate() != nil || len(states) != len(service.Reals.Members) {
+		return nil, errIncomplete
+	}
+	index := map[string]pb.AcceptedRealState{}
+	for _, state := range states {
+		if state.Real == nil || state.Real.Validate() != nil || state.AdminEnabled == nil {
+			return nil, errIncomplete
+		}
+		index[endpointKey(state.Real.Key)] = state
+	}
+	for _, member := range service.Reals.Members {
+		if !proto.Equal(index[endpointKey(member.Key)].Real.GetKey(), member.Key) {
+			return nil, errIncomplete
+		}
+	}
+	return &acceptedService{version, service, index, slots}, nil
+}
+
+func (m *process) parentRef(ctx context.Context, name string) (*pb.ObjectRef, error) {
+	body, version, err := acceptedPages(ctx, func(cursor []byte) (*pb.SnapshotPage, error) {
+		result, err := m.client.GetService(ctx, &pb.GetServiceRequest{Name: name, Cursor: cursor})
+		return result.GetPage(), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	observed, err := pb.DecodeServiceExport(body)
+	if err != nil || observed != name {
+		return nil, errIncomplete
+	}
+	m.mu.Lock()
+	id := m.state.Parents[name]
+	m.mu.Unlock()
+	if id != nil && !bytes.Equal(id, version.Incarnation) {
+		return nil, errIncomplete
+	}
+	return &pb.ObjectRef{Name: name, Incarnation: version.Incarnation}, nil
+}
+
+// The export contains resolved TCP classes and cannot distinguish omission from explicit zero.
+func explicitTCP(values *pb.SessionTimeouts) uint8 {
+	if values == nil {
+		return 0
+	}
+	var mask uint8
+	for idx, class := range []*uint32{values.TcpSyn, values.TcpEstablished, values.TcpTimeWait} {
+		if values.Tcp != nil || class != nil {
+			mask |= 1 << idx
+		}
+	}
+	return mask
+}
+
+func (m *process) rememberTCP(name string, mask uint8) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if previous, ok := m.state.ExplicitTCP[name]; ok && previous == mask {
+		return nil
+	}
+	previous := m.state.ExplicitTCP
+	m.state.ExplicitTCP = maps.Clone(previous)
+	m.state.ExplicitTCP[name] = mask
+	if err := m.saveCheckpoint(); err != nil {
+		m.state.ExplicitTCP = previous
+		return err
+	}
+	return nil
+}
+
+// Match resolved values without reapplying a changed global policy to a survivor.
+func (m *acceptedService) matches(want *pb.VirtualService) bool {
+	next := proto.CloneOf(want)
+	if next.SourceBaseIpv4 == nil {
+		next.SourceBaseIpv4 = make([]byte, 4)
+	}
+	if next.SourceBaseIpv6 == nil {
+		next.SourceBaseIpv6 = make([]byte, 16)
+	}
+	if template := next.SourceTemplateIpv6; template != nil && template.PrefixLength == nil {
+		template.PrefixLength = new(uint32(128))
+	}
+	previous := proto.CloneOf(m.descriptor)
+	initial := map[string]*uint32{}
+	for _, member := range previous.Reals.Members {
+		initial[endpointKey(member.Key)] = member.InitialWeight
+	}
+	for _, member := range next.Reals.Members {
+		if value, ok := initial[endpointKey(member.Key)]; ok {
+			member.InitialWeight = value
+		}
+	}
+	for _, service := range []*pb.VirtualService{previous, next} {
+		service.Ops = new(service.GetOps())
+		service.WlcPower = new(service.GetWlcPower())
+		service.Metadata = new(service.GetMetadata())
+		if service.Encapsulation == nil {
+			service.Encapsulation = pb.Encapsulation_ENCAPSULATION_IPIP.Enum()
+		}
+		for _, member := range service.Reals.Members {
+			member.Metadata = new(member.GetMetadata())
+		}
+		if service.SessionTimeouts == nil {
+			service.SessionTimeouts = &pb.SessionTimeouts{}
+		}
+		values := service.SessionTimeouts
+		for idx, field := range []**uint32{&values.TcpSyn, &values.TcpEstablished, &values.TcpTimeWait, &values.Udp, &values.Other} {
+			if *field != nil {
+				continue
+			}
+			switch {
+			case idx < 3 && values.Tcp != nil:
+				*field = values.Tcp
+			case idx < 3 && service == next:
+				old := previous.SessionTimeouts
+				*field = []*uint32{old.TcpSyn, old.TcpEstablished, old.TcpTimeWait}[idx]
+			default:
+				*field = new(uint32(60000))
+			}
+		}
+		values.Tcp = nil
+	}
+	return proto.Equal(previous, next)
+}
+
+func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService, current func() bool) error {
+	want := proto.CloneOf(desired.Descriptor)
+	name := want.Name
+	parent, err := m.parentRef(ctx, want.Parent.Name)
+	if err != nil {
+		return err
+	}
+	want.Parent = parent
+	owned := m.state.Virtual[name]
+	mask := explicitTCP(want.SessionTimeouts)
+	previous, known := m.state.ExplicitTCP[name]
+	resolve := !known || previous&^mask != 0
+	var expected *pb.AcceptedVersion
+	var writer chan struct{}
+	// Each successful step must advance the token and be visible on readback.
+	for range 7 {
+		// Creation can stall independently. Serialize all subsequent changes with lease checks.
+		if owned != nil && writer == nil {
+			address, _ := netip.AddrFromSlice(want.Key.Vip)
+			writer = m.writers[m.config.Managed[address.String()]]
+			if writer == nil {
+				return errIncomplete
+			}
+			select {
+			case writer <- struct{}{}:
+				defer func() { <-writer }()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		actual, err := m.readVirtual(ctx, name)
+		if status.Code(err) == codes.NotFound && expected == nil && owned == nil {
+			permit, err := m.permit(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, current)
+			if err != nil {
+				return err
+			}
+			created, err := m.client.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequest{Vs: want, Permit: permit, InitialSessionSlots: desired.Initial})
+			if err != nil {
+				return err
+			}
+			expected = created.GetAccepted()
+			if expected == nil || expected.Validate() != nil {
+				return errIncomplete
+			}
+			owned = expected.Incarnation
+			resolve = false
+			if err := m.remember(pb.Kind_KIND_VIRTUAL_SERVICE, name, owned); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(owned, actual.version.Incarnation) || expected != nil && !proto.Equal(expected, actual.version) ||
+			!proto.Equal(parent, actual.descriptor.Parent) || !proto.Equal(want.Key, actual.descriptor.Key) || actual.slots > want.GetMaxSessionSlots() {
+			return errIncomplete
+		}
+		token := actual.version.Token
+		var disable, enable []*pb.SetState
+		var weights, reduce []*pb.SetWeight
+		var retained uint64
+		for idx, member := range want.Reals.Members {
+			state, ok := actual.states[endpointKey(member.Key)]
+			if !ok {
+				continue
+			}
+			if *state.AdminEnabled {
+				retained += uint64(state.ConfiguredWeight)
+			}
+			if state.ConfiguredWeight != member.GetInitialWeight() {
+				change := &pb.SetWeight{Real: state.Real, Weight: member.InitialWeight}
+				weights = append(weights, change)
+				if state.ConfiguredWeight > member.GetInitialWeight() {
+					reduce = append(reduce, change)
+				}
+			}
+			if desired.Reals[idx].Enabled != *state.AdminEnabled {
+				change := &pb.SetState{Real: state.Real, Enabled: &desired.Reals[idx].Enabled}
+				if *state.AdminEnabled {
+					disable = append(disable, change)
+				} else {
+					enable = append(enable, change)
+				}
+			}
+		}
+		replace := resolve || !actual.matches(want)
+		if !replace && len(disable)+len(enable)+len(weights) == 0 {
+			return m.rememberTCP(name, mask)
+		}
+		if !current() {
+			return errIncomplete
+		}
+		if replace && want.GetScheduler() != pb.Scheduler_SCHEDULER_WLC && retained > 100*uint64(len(want.Reals.Members)) && len(disable) == 0 {
+			if len(reduce) == 0 {
+				return errIncomplete
+			}
+			replace = false
+			weights = reduce
+		}
+		switch {
+		case len(disable) > 0:
+			response, err := m.client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{Name: name, ExpectedToken: token, Targets: disable})
+			if err != nil {
+				return err
+			}
+			expected = response.GetAccepted()
+		case replace:
+			// A lost reply can leave either set of overrides installed.
+			if known && mask&^previous != 0 {
+				if err := m.rememberTCP(name, previous|mask); err != nil {
+					return err
+				}
+				if !current() {
+					return errIncomplete
+				}
+			}
+			response, err := m.client.UpdateVirtualService(ctx, &pb.UpdateVirtualServiceRequest{Vs: want, ExpectedToken: token})
+			if err != nil {
+				return err
+			}
+			expected = response.GetAccepted()
+			// Clearing an explicit class can resolve to its previous value. Recheck even a no-op.
+			if resolve && proto.Equal(expected, actual.version) && actual.matches(want) {
+				resolve = false
+				continue
+			}
+			resolve = false
+		case len(weights) > 0:
+			response, err := m.client.UpdateRealServerWeight(ctx, &pb.UpdateRealServerWeightRequest{Name: name, ExpectedToken: token, Targets: weights})
+			if err != nil {
+				return err
+			}
+			expected = response.GetAccepted()
+		default:
+			response, err := m.client.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequest{Name: name, ExpectedToken: token, Targets: enable})
+			if err != nil {
+				return err
+			}
+			expected = response.GetAccepted()
+		}
+		if expected == nil || expected.Validate() != nil || bytes.Equal(token, expected.Token) {
+			return errIncomplete
+		}
+	}
+	return errIncomplete
+}
+
+// Only whole previously admitted groups survive a change. New bindings always
+// go through the VIP loop's quorum and worker checks.
+func (m *process) applyModule(ctx context.Context, name string, snapshot *ServicesSnapshot, current func() bool) error {
+	writer := m.writers[name]
+	if writer == nil {
+		return errIncomplete
+	}
+	select {
+	case writer <- struct{}{}:
+		defer func() { <-writer }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	desired, keep := snapshot.modules[name]
+	owned := m.state.Modules[name]
+	module, version, err := acceptedModule(ctx, m.client, name)
+	if status.Code(err) == codes.NotFound {
+		if !keep {
+			return m.remember(pb.Kind_KIND_MODULE_CONFIG, name, nil)
+		}
+		if owned != nil {
+			return errIncomplete
+		}
+		permit, err := m.permit(ctx, pb.Kind_KIND_MODULE_CONFIG, name, current)
+		if err != nil {
+			return err
+		}
+		config := &pb.ModuleConfig{Name: name, Metadata: &desired.Metadata, Bindings: &pb.BindingList{}}
+		created, err := m.client.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequest{Config: config, Permit: permit})
+		if err != nil {
+			return err
+		}
+		if created.GetAccepted() == nil || created.Accepted.Validate() != nil {
+			return errIncomplete
+		}
+		return m.remember(pb.Kind_KIND_MODULE_CONFIG, name, created.Accepted.Incarnation)
+	}
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(owned, version.Incarnation) {
+		return errIncomplete
+	}
+	linked := map[string]*pb.ObjectRef{}
+	removed := map[netip.Addr]bool{}
+	for _, ref := range module.Bindings.Members {
+		if !bytes.Equal(m.state.Virtual[ref.Name], ref.Incarnation) {
+			return errIncomplete
+		}
+		linked[ref.Name] = ref
+		// A shrinking group also needs a fresh admission, even if all survivors remain linked.
+		if snapshot.virtual[ref.Name] == nil {
+			previous, err := m.readVirtual(ctx, ref.Name)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(previous.version.Incarnation, ref.Incarnation) {
+				return errIncomplete
+			}
+			vip, _ := netip.AddrFromSlice(previous.descriptor.Key.Vip)
+			removed[vip] = true
+		}
+	}
+	retain := map[string]bool{}
+	for _, row := range snapshot.Services {
+		if row.Module != name {
+			continue
+		}
+		complete := !removed[row.VIP]
+		for _, member := range row.VirtualServices {
+			complete = complete && linked[member] != nil
+		}
+		if complete {
+			for _, member := range row.VirtualServices {
+				retain[member] = true
+			}
+		}
+	}
+	next := proto.CloneOf(module)
+	if keep {
+		next.Metadata = &desired.Metadata
+	}
+	next.Bindings.Members = nil
+	for _, member := range desired.Order {
+		if retain[member] {
+			next.Bindings.Members = append(next.Bindings.Members, linked[member])
+		}
+	}
+	if !proto.Equal(module, next) {
+		if !current() {
+			return errIncomplete
+		}
+		updated, err := m.client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: next, ExpectedToken: version.Token})
+		if err != nil {
+			return err
+		}
+		version = updated.GetAccepted()
+		if version == nil || version.Validate() != nil || !bytes.Equal(version.Incarnation, owned) {
+			return errIncomplete
+		}
+	}
+	if keep && len(removed) == 0 && len(snapshot.virtual) == len(m.state.Virtual) {
+		return nil
+	}
+	if !keep {
+		confirmed, err := confirmExclusion(ctx, m.client, next, version, current)
+		if err != nil {
+			return err
+		}
+		return m.deleteOwned(ctx, pb.Kind_KIND_MODULE_CONFIG, name, confirmed, current)
+	}
+	observed, err := m.client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: name})
+	if err != nil {
+		return err
+	}
+	page := observed.GetPage()
+	if page.GetObject().GetName() != name || !bytes.Equal(page.Object.Incarnation, owned) || !bytes.Equal(page.AcceptedToken, version.Token) || len(page.TargetPublication) == 0 {
+		return errIncomplete
+	}
+	target := ServingTarget{Module: page.Object, ModuleToken: version.Token, Publication: page.TargetPublication}
+	if page.Adoption == pb.Adoption_ADOPTION_NOT_APPLICABLE {
+		err = target.readDetached(ctx, m.client, page)
+	} else {
+		_, _, err = target.readWorkers(ctx, m.client)
+	}
+	if err != nil {
+		return err
+	}
+	actual, confirmed, err := acceptedModule(ctx, m.client, name)
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(next, actual) || !proto.Equal(version, confirmed) || !current() {
+		return errIncomplete
+	}
+	return nil
+}
+
+func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot, current func() bool) error {
+	// Unlink incomplete groups before a failed create can stall an unrelated VIP.
+	for name := range snapshot.modules {
+		if m.state.Modules[name] != nil {
+			if err := m.applyModule(ctx, name, snapshot, current); err != nil {
+				return fmt.Errorf("module %q: %w", name, err)
+			}
+		}
+	}
+	// An explicitly removed VS holds its global selector until deletion, even when unlinked.
+	for name := range m.state.Modules {
+		if _, keep := snapshot.modules[name]; keep {
+			continue
+		}
+		if err := m.applyModule(ctx, name, snapshot, current); err != nil {
+			return err
+		}
+	}
+	for name, id := range m.state.Virtual {
+		if snapshot.virtual[name] != nil {
+			continue
+		}
+		actual, err := m.readVirtual(ctx, name)
+		if err == nil {
+			if !bytes.Equal(id, actual.version.Incarnation) || !current() {
+				return errIncomplete
+			}
+			if err := m.deleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.version, current); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil && status.Code(err) != codes.NotFound {
+			return err
+		}
+		if err := m.remember(pb.Kind_KIND_VIRTUAL_SERVICE, name, nil); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(snapshot.virtual)) {
+		if err := m.reconcileVirtual(ctx, snapshot.virtual[name], current); err != nil {
+			return fmt.Errorf("virtual service %q: %w", name, err)
+		}
+	}
+	for name := range snapshot.modules {
+		if m.state.Modules[name] != nil {
+			continue
+		}
+		if err := m.applyModule(ctx, name, snapshot, current); err != nil {
+			return fmt.Errorf("module %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, row VIPService) (BindingIdentity, QuorumPolicy, error) {
+	// remember replaces maps rather than changing them in place.
+	m.mu.Lock()
+	owned, virtual, masks := m.state.Modules[row.Module], m.state.Virtual, m.state.ExplicitTCP
+	pending := m.state.DeletePending
+	m.mu.Unlock()
+	if pending != nil && (pending.Kind == pb.Kind_KIND_MODULE_CONFIG && pending.Name == row.Module ||
+		pending.Kind == pb.Kind_KIND_VIRTUAL_SERVICE && slices.Contains(row.VirtualServices, pending.Name)) {
+		return BindingIdentity{}, QuorumPolicy{}, errIncomplete
+	}
+	identity := BindingIdentity{Module: hex.EncodeToString(owned), Services: map[string]string{}, tokens: map[string][]byte{}}
+	policy := m.config.Quorum
+	module, version, err := acceptedModule(ctx, m.client, row.Module)
+	if err != nil {
+		return identity, policy, err
+	}
+	if !bytes.Equal(owned, version.Incarnation) || module.GetMetadata() != snapshot.modules[row.Module].Metadata {
+		return identity, policy, errIncomplete
+	}
+	for _, ref := range module.Bindings.Members {
+		if !bytes.Equal(virtual[ref.Name], ref.Incarnation) {
+			return identity, policy, errIncomplete
+		}
+		if snapshot.virtual[ref.Name] == nil {
+			if identity.retiring == nil {
+				identity.retiring = map[string]bool{}
+			}
+			identity.retiring[ref.Name] = true
+		}
+	}
+	identity.moduleToken = version.Token
+	// Only an exact permutation can coast on the existing lease.
+	if members := module.Bindings.Members; len(members) == len(row.BindingOrder) && len(identity.retiring) == 0 {
+		remaining := make(map[string]bool, len(members))
+		for i, name := range row.BindingOrder {
+			remaining[name] = true
+			identity.reordering = identity.reordering || name != members[i].Name
+		}
+		for _, member := range members {
+			if !remaining[member.Name] {
+				return identity, policy, errIncomplete
+			}
+			delete(remaining, member.Name)
+		}
+	}
+	policy.Weights = map[string]map[string]uint64{}
+	policy.Dynamic = map[string]map[string]QuorumSource{}
+	for _, name := range row.VirtualServices {
+		actual, err := m.readVirtual(ctx, name)
+		if err != nil {
+			return identity, policy, err
+		}
+		desired := snapshot.virtual[name]
+		want := proto.CloneOf(desired.Descriptor)
+		if mask, ok := masks[name]; !ok || mask&^explicitTCP(want.SessionTimeouts) != 0 {
+			return identity, policy, errIncomplete
+		}
+		want.Parent, err = m.parentRef(ctx, want.Parent.Name)
+		if err != nil {
+			return identity, policy, err
+		}
+		if !bytes.Equal(actual.version.Incarnation, virtual[name]) || !actual.matches(want) {
+			return identity, policy, errIncomplete
+		}
+		service := hex.EncodeToString(actual.version.Incarnation)
+		identity.Services[name] = service
+		identity.tokens[name] = actual.version.Token
+		policy.Weights[service] = map[string]uint64{}
+		policy.Dynamic[service] = map[string]QuorumSource{}
+		for idx, member := range want.Reals.Members {
+			state := actual.states[endpointKey(member.Key)]
+			goal := desired.Reals[idx]
+			if state.ConfiguredWeight != member.GetInitialWeight() || *state.AdminEnabled != goal.Enabled {
+				return identity, policy, errIncomplete
+			}
+			real := hex.EncodeToString(state.Real.Incarnation)
+			if goal.Source != nil {
+				policy.Dynamic[service][real] = *goal.Source
+			} else {
+				policy.Weights[service][real] = *goal.Weight
+			}
+		}
+	}
+	return identity, policy, nil
+}

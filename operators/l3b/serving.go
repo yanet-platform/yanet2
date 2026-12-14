@@ -1,0 +1,241 @@
+package l3boperator
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+// One module and its complete set of contributing VSes for the VIP.
+type ServingTarget struct {
+	Module      *pb.ObjectRef
+	ModuleToken []byte
+	Publication []byte
+	Services    []ServingVS
+}
+
+type ServingVS struct {
+	Ref        *pb.ObjectRef
+	Parent     *pb.ObjectRef
+	Token      []byte
+	Activation []byte
+	Scheduler  pb.Scheduler
+	Reals      []*pb.RealRef
+}
+
+var errIncomplete = errors.New("incomplete or inconsistent serving evidence")
+var errPublicationChanged = fmt.Errorf("publication changed: %w", errIncomplete)
+
+// CheckServing returns a local health deadline in the CP clock domain. The caller
+// separately checks intent, VIP admission, quorum and the announcement lease.
+func CheckServing(ctx context.Context, client pb.L3BServiceClient, target ServingTarget, nowMS func() uint64) (uint64, error) {
+	return checkServing(ctx, client, target, nowMS, nil)
+}
+
+func checkServing(ctx context.Context, client pb.L3BServiceClient, target ServingTarget, nowMS func() uint64, observe func(ServingVS, *pb.RealRuntime) error) (uint64, error) {
+	if target.Module == nil || target.Module.Validate() != nil || len(target.ModuleToken) == 0 ||
+		len(target.Publication) == 0 || len(target.Services) == 0 || nowMS == nil {
+		return 0, errIncomplete
+	}
+	workers, cohort, err := target.readWorkers(ctx, client)
+	if err != nil {
+		return 0, fmt.Errorf("initial worker status: %w", err)
+	}
+	until := ^uint64(0)
+	seen := make(map[string]bool)
+	for _, vs := range target.Services {
+		if seen[vs.Ref.GetName()] {
+			return 0, errIncomplete
+		}
+		seen[vs.Ref.GetName()] = true
+		deadline, err := vs.readReals(ctx, client, target.Publication, cohort, observe)
+		if err != nil {
+			return 0, fmt.Errorf("real status for %s: %w", vs.Ref.GetName(), err)
+		}
+		until = min(until, deadline)
+	}
+	last, current, err := target.readWorkers(ctx, client)
+	if err != nil {
+		return 0, fmt.Errorf("final worker status: %w", err)
+	}
+	if !maps.Equal(last, workers) || !bytes.Equal(current, cohort) || (until != 0 && nowMS() >= until) || ctx.Err() != nil {
+		return 0, errIncomplete
+	}
+	return until, nil
+}
+
+func statusPages(read func([]byte) (*pb.PageEnd, error)) error {
+	seen := make(map[string]bool)
+	var cursor []byte
+	for len(seen) < 4096 {
+		end, err := read(cursor)
+		if err != nil {
+			return err
+		}
+		cursor = end.GetNextCursor()
+		if end == nil || end.Complete != (len(cursor) == 0) || len(cursor) > 1024 || seen[string(cursor)] {
+			return errIncomplete
+		}
+		if end.Complete {
+			return nil
+		}
+		seen[string(cursor)] = true
+	}
+	return errIncomplete
+}
+
+func (t ServingTarget) readWorkers(ctx context.Context, client pb.L3BServiceClient) (map[string]bool, []byte, error) {
+	workers := make(map[string]bool)
+	var cohort []byte
+	err := statusPages(func(cursor []byte) (*pb.PageEnd, error) {
+		reply, err := client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{
+			Name:   t.Module.Name,
+			Cursor: cursor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		p := reply.GetPage()
+		if proto.Equal(p.GetObject(), t.Module) && bytes.Equal(p.GetAcceptedToken(), t.ModuleToken) && len(p.GetTargetPublication()) != 0 &&
+			(p.Adoption == pb.Adoption_ADOPTION_PENDING && len(p.Cohort) != 0 || p.Adoption == pb.Adoption_ADOPTION_ADOPTED && !bytes.Equal(p.TargetPublication, t.Publication)) {
+			return nil, errPublicationChanged
+		}
+		if p == nil || !proto.Equal(p.Object, t.Module) || !bytes.Equal(p.AcceptedToken, t.ModuleToken) ||
+			!bytes.Equal(p.TargetPublication, t.Publication) || p.Adoption != pb.Adoption_ADOPTION_ADOPTED ||
+			len(p.Cohort) == 0 || (cohort != nil && !bytes.Equal(cohort, p.Cohort)) {
+			return nil, fmt.Errorf("module adoption %s: %w", p.GetAdoption(), errIncomplete)
+		}
+		cohort = p.Cohort
+		for _, worker := range p.Workers {
+			id := string(worker.GetWorkerId())
+			if id == "" || workers[id] || worker.Adoption != pb.Adoption_ADOPTION_ADOPTED || !bytes.Equal(worker.Publication, t.Publication) {
+				return nil, errIncomplete
+			}
+			workers[id] = true
+		}
+		return p.End, nil
+	})
+	if err == nil && len(workers) == 0 {
+		err = errIncomplete
+	}
+	return workers, cohort, err
+}
+
+func (v ServingVS) readReals(ctx context.Context, client pb.L3BServiceClient, publication, cohort []byte, observe func(ServingVS, *pb.RealRuntime) error) (uint64, error) {
+	if v.Ref == nil || v.Ref.Validate() != nil || v.Parent == nil || v.Parent.Validate() != nil || len(v.Token) == 0 || len(v.Activation) == 0 {
+		return 0, errIncomplete
+	}
+	remaining := make(map[string]*pb.RealRef)
+	for _, ref := range v.Reals {
+		id := string(ref.GetIncarnation())
+		if id == "" || remaining[id] != nil || ref.Validate() != nil {
+			return 0, errIncomplete
+		}
+		remaining[id] = ref
+	}
+	var until uint64
+	var applied *pb.WlcStatus
+	selectable := true
+	err := statusPages(func(cursor []byte) (*pb.PageEnd, error) {
+		reply, err := client.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequest{
+			Name:        v.Ref.Name,
+			Incarnation: v.Ref.Incarnation,
+			Cursor:      cursor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		p := reply.GetPage()
+		if proto.Equal(p.GetVs(), v.Ref) && bytes.Equal(p.GetAcceptedToken(), v.Token) && len(p.GetVsState().GetPublication()) != 0 && !bytes.Equal(p.VsState.Publication, publication) {
+			return nil, errPublicationChanged
+		}
+		if p == nil || !proto.Equal(p.Vs, v.Ref) || !proto.Equal(p.Parent, v.Parent) || !bytes.Equal(p.AcceptedToken, v.Token) ||
+			!v.ready(p.VsState, publication, cohort, &selectable) {
+			return nil, errIncomplete
+		}
+		if v.Scheduler == pb.Scheduler_SCHEDULER_WLC {
+			// Confirming equal weights changes the sample but neither publication.
+			result := p.VsState.Wlc
+			if applied != nil && (!bytes.Equal(applied.InputPublication, result.InputPublication) ||
+				!bytes.Equal(applied.ResultPublication, result.ResultPublication)) {
+				return nil, errIncomplete
+			}
+			applied = result
+		}
+		for _, real := range p.Reals {
+			id := string(real.GetReal().GetIncarnation())
+			if remaining[id] == nil || !proto.Equal(remaining[id], real.Real) || !bytes.Equal(real.Publication, publication) {
+				return nil, errIncomplete
+			}
+			delete(remaining, id)
+			if observe != nil {
+				if err := observe(v, real); err != nil {
+					return nil, err
+				}
+			}
+			if real.Health == pb.Availability_AVAILABILITY_AVAILABLE && real.AdminEnabled && real.GetHealthEligible() &&
+				real.GetEffectiveEnabled() && real.GetSelectorWeight() > 0 {
+				until = max(until, real.GetDeadlineMs())
+			}
+		}
+		return p.End, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(remaining) != 0 {
+		return 0, errIncomplete
+	}
+	// A complete negative observation must update quorum even without a selector.
+	if !selectable || until == 0 {
+		if observe != nil {
+			return 0, nil
+		}
+		return 0, errIncomplete
+	}
+	return until, nil
+}
+
+func (v ServingVS) ready(s *pb.VsRuntime, publication, cohort []byte, selectable *bool) bool {
+	if s == nil || !bytes.Equal(s.Publication, publication) || !bytes.Equal(s.HealthActivationId, v.Activation) ||
+		s.Wlc == nil || s.Wlc.Mode != v.Scheduler {
+		return false
+	}
+	seen := make(map[pb.ReadinessScope]bool)
+	for _, g := range s.Readiness {
+		if g == nil || seen[g.Scope] || g.Availability != pb.Availability_AVAILABILITY_AVAILABLE || g.Ready == nil || !bytes.Equal(g.Provenance, publication) {
+			return false
+		}
+		if !g.GetReady() {
+			if g.Scope != pb.ReadinessScope_READINESS_SCOPE_SELECTION && g.Scope != pb.ReadinessScope_READINESS_SCOPE_SERVING {
+				return false
+			}
+			*selectable = false
+		}
+		seen[g.Scope] = true
+	}
+	if !seen[pb.ReadinessScope_READINESS_SCOPE_SELECTION] || !seen[pb.ReadinessScope_READINESS_SCOPE_SESSION] ||
+		!seen[pb.ReadinessScope_READINESS_SCOPE_PUBLICATION] || !seen[pb.ReadinessScope_READINESS_SCOPE_SERVING] {
+		return false
+	}
+	switch v.Scheduler {
+	case pb.Scheduler_SCHEDULER_HASH, pb.Scheduler_SCHEDULER_WRR:
+		return true
+	case pb.Scheduler_SCHEDULER_WLC:
+		// A retained result can predate the current publication. Only an
+		// unchanged result carries a separate confirmation.
+		result := s.Wlc
+		return seen[pb.ReadinessScope_READINESS_SCOPE_WLC] && result.Availability == pb.Availability_AVAILABILITY_AVAILABLE &&
+			result.GetApplicable() && result.Adoption == pb.Adoption_ADOPTION_ADOPTED && bytes.Equal(result.Cohort, cohort) &&
+			(result.Freshness == pb.WlcFreshness_WLC_FRESHNESS_FRESH || result.Freshness == pb.WlcFreshness_WLC_FRESHNESS_DEGRADED) &&
+			len(result.SampleId) != 0 && len(result.InputPublication) != 0 && len(result.ResultPublication) != 0
+	default:
+		return false
+	}
+}

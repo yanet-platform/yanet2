@@ -1,0 +1,124 @@
+package l3boperator
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+type targetClient struct {
+	*servingClient
+	moduleReads int
+}
+
+func splitExport(body, cursor, incarnation, token []byte) *pb.SnapshotPage {
+	p := &pb.SnapshotPage{
+		Accepted:        &pb.AcceptedVersion{Incarnation: incarnation, Token: token},
+		EncodingVersion: 1,
+		TotalBytes:      uint64(len(body)),
+		Chunk:           body[:1],
+		NextCursor:      []byte("second"),
+	}
+	if len(cursor) != 0 {
+		p.Offset = 1
+		p.Chunk = body[1:]
+		p.NextCursor = nil
+		p.Complete = true
+	}
+	return p
+}
+
+func (c *targetClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfigRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
+	require.Equal(c.t, c.target.Module.Name, req.Name)
+	if len(req.Cursor) == 0 {
+		c.moduleReads++
+	}
+	members := []*pb.ObjectRef{c.target.Services[0].Ref, {Name: "other", Incarnation: []byte("other")}}
+	if c.fault == "membership changed" && c.moduleReads > 1 {
+		members = members[1:]
+	}
+	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: req.Name, Bindings: &pb.BindingList{Members: members}})
+	require.NoError(c.t, err)
+	p := splitExport(body, req.Cursor, c.target.Module.Incarnation, c.target.ModuleToken)
+	if p.Complete && c.fault == "short module" {
+		p.Chunk = p.Chunk[:len(p.Chunk)-1]
+	}
+	if p.Complete && c.fault == "module token" {
+		p.Accepted.Token = []byte("new")
+	}
+	return &pb.GetModuleConfigResponse{Page: p}, nil
+}
+
+func (c *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceResponse, error) {
+	v := c.target.Services[0]
+	addr := []byte{192, 0, 2, 7}
+	if req.Name == "other" && c.fault != "extra contributor" {
+		addr[3]++
+	}
+	vs := &pb.VirtualService{
+		Name:           req.Name,
+		Key:            &pb.VsKey{Vip: addr, Protocol: pb.Transport_TRANSPORT_TCP.Enum()},
+		Parent:         v.Parent,
+		Reals:          &pb.RealList{},
+		Scheduler:      v.Scheduler.Enum(),
+		SourceBaseIpv4: []byte{203, 0, 113, 1},
+	}
+	var states []pb.AcceptedRealState
+	for _, ref := range v.Reals {
+		vs.Reals.Members = append(vs.Reals.Members, &pb.Real{Key: ref.Key})
+		states = append(states, pb.AcceptedRealState{Real: ref, ConfiguredWeight: 1, AdminEnabled: new(true)})
+	}
+	if c.fault == "missing real state" {
+		states = states[:1]
+	}
+	body, err := pb.EncodeVirtualServiceExport(vs, 64, states)
+	require.NoError(c.t, err)
+	p := splitExport(body, req.Cursor, []byte(req.Name), v.Token)
+	if p.Complete {
+		switch c.fault {
+		case "VS gap":
+			p.Offset++
+		case "VS recreated":
+			p.Accepted.Incarnation = []byte("new")
+		case "lost second page":
+			return nil, status.Error(codes.Unavailable, "interrupted")
+		}
+	}
+	return &pb.GetVirtualServiceResponse{Page: p}, nil
+}
+
+func TestReadServingTarget(t *testing.T) {
+	for _, fault := range []string{"valid", "membership changed", "extra contributor", "missing contributor", "missing real state", "VS gap", "VS recreated", "short module", "module token", "lost second page"} {
+		t.Run(fault, func(t *testing.T) {
+			fixture := servingFixture()
+			client := &targetClient{servingClient: &servingClient{t: t, target: fixture, fault: fault}}
+			row := VIPService{VIP: netip.MustParseAddr("192.0.2.7"), Module: fixture.Module.Name, VirtualServices: []string{"vs"}}
+			if fault == "missing contributor" {
+				row.VirtualServices = append(row.VirtualServices, "missing")
+			}
+			target, err := ReadServingTarget(t.Context(), client, row)
+			if fault != "valid" {
+				require.Error(t, err)
+				require.Empty(t, target)
+				if fault == "lost second page" {
+					require.Equal(t, codes.Unavailable, status.Code(err))
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, client.moduleReads)
+			require.Len(t, target.Services, 1)
+			client.virtual = 0
+			until, err := CheckServing(t.Context(), client, target, func() uint64 { return 41 })
+			require.NoError(t, err)
+			require.EqualValues(t, 42, until)
+		})
+	}
+}

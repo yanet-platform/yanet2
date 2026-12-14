@@ -1,0 +1,327 @@
+//go:build linux && (amd64 || arm64)
+
+package l3boperator_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	op "github.com/yanet-platform/yanet2/operators/l3b"
+)
+
+type delayedDelete struct {
+	pb.L3BServiceClient
+	requests []proto.Message
+	deliver  func(context.Context) error
+}
+
+func (m *delayedDelete) DeleteModuleConfig(ctx context.Context, request *pb.DeleteModuleConfigRequest, options ...grpc.CallOption) (*pb.DeleteModuleConfigResponse, error) {
+	copy := proto.CloneOf(request)
+	m.requests = append(m.requests, copy)
+	if len(m.requests) == 1 {
+		m.deliver = func(live context.Context) error {
+			_, err := m.L3BServiceClient.DeleteModuleConfig(live, copy, options...)
+			return err
+		}
+		return nil, status.Error(codes.Unavailable, "delivery delayed")
+	}
+	return m.L3BServiceClient.DeleteModuleConfig(ctx, request, options...)
+}
+
+func (m *delayedDelete) DeleteVirtualService(ctx context.Context, request *pb.DeleteVirtualServiceRequest, options ...grpc.CallOption) (*pb.DeleteVirtualServiceResponse, error) {
+	copy := proto.CloneOf(request)
+	m.requests = append(m.requests, copy)
+	if len(m.requests) == 1 {
+		m.deliver = func(live context.Context) error {
+			_, err := m.L3BServiceClient.DeleteVirtualService(live, copy, options...)
+			return err
+		}
+		return nil, status.Error(codes.Unavailable, "delivery delayed")
+	}
+	return m.L3BServiceClient.DeleteVirtualService(ctx, request, options...)
+}
+
+// deletionPass reopens the same durable state under the next operator owner.
+func deletionPass(ctx context.Context, fixture inventoryGateway, client pb.L3BServiceClient) error {
+	fixture.config.Owner++
+	return op.RunInventoryFixture(ctx, fixture.config, client)
+}
+
+// deletionVersion bypasses the fault injector to observe the accepted object.
+func deletionVersion(fixture inventoryGateway, name string) (*pb.AcceptedVersion, error) {
+	if name == "test" {
+		result, err := fixture.client.GetModuleConfig(fixture.ctx, &pb.GetModuleConfigRequest{Name: name})
+		return result.GetPage().GetAccepted(), err
+	}
+	result, err := fixture.client.GetVirtualService(fixture.ctx, &pb.GetVirtualServiceRequest{Name: name})
+	return result.GetPage().GetAccepted(), err
+}
+
+// deletionFixture removes exactly one eligible object before any sibling.
+func deletionFixture(t *testing.T, name string) (inventoryGateway, *pb.AcceptedVersion) {
+	t.Helper()
+	fixture := newInventoryGateway(t)
+	fixture.publish("A1", "A2", "B1")
+	require.NoError(t, deletionPass(fixture.ctx, fixture, fixture.client))
+	version, err := deletionVersion(fixture, name)
+	require.NoError(t, err)
+	if name == "test" {
+		fixture.publish()
+	} else {
+		fixture.publish("A1", "B1")
+	}
+	return fixture, version
+}
+
+// blockDeletion introduces a real incoming reference without changing the token.
+func blockDeletion(t *testing.T, fixture inventoryGateway, name string, version *pb.AcceptedVersion) func() {
+	t.Helper()
+	if name == "test" {
+		healthPipeline(t, fixture.dataplane)
+		return func() {
+			chain := cpconfig.ChainConfig{
+				Name:    "test",
+				Modules: []cpconfig.ChainModuleConfig{{Type: "forward", Name: "sink"}},
+			}
+			function := cpconfig.FunctionConfig{
+				Name:   "test",
+				Chains: []cpconfig.FunctionChainConfig{{Chain: chain, Weight: 1}},
+			}
+			require.NoError(t, cpconfig.UpdateFunctions(
+				fixture.dataplane.Instance(), []cpconfig.FunctionConfig{function}, cpconfig.WithDelivery(fixture.dataplane.Deliver),
+			))
+		}
+	}
+	grant, err := fixture.client.PrepareCreate(fixture.ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_MODULE_CONFIG.Enum(), Name: "hold"})
+	require.NoError(t, err)
+	created, err := fixture.client.CreateModuleConfig(fixture.ctx, &pb.CreateModuleConfigRequest{
+		Permit: grant.Permit,
+		Config: &pb.ModuleConfig{
+			Name:     "hold",
+			Bindings: &pb.BindingList{Members: []*pb.ObjectRef{{Name: name, Incarnation: version.Incarnation}}},
+		},
+	})
+	require.NoError(t, err)
+	return func() {
+		_, err := fixture.client.DeleteModuleConfig(fixture.ctx, &pb.DeleteModuleConfigRequest{Name: "hold", ExpectedToken: created.Accepted.Token})
+		require.NoError(t, err)
+	}
+}
+
+// Test_Gateway_L3BDeleteLate verifies that a rejected retry cannot settle
+// a request still in transit when intent returns.
+func Test_Gateway_L3BDeleteLate(t *testing.T) {
+	for _, name := range []string{"test", "A2"} {
+		t.Run(name, func(t *testing.T) {
+			fixture, original := deletionFixture(t, name)
+			client := &delayedDelete{L3BServiceClient: fixture.client}
+			pass := func() error { return deletionPass(fixture.ctx, fixture, client) }
+			unchanged := func() {
+				t.Helper()
+				actual, err := deletionVersion(fixture, name)
+				require.NoError(t, err)
+				require.True(t, proto.Equal(original, actual))
+			}
+			require.Equal(t, codes.Unavailable, status.Code(pass()))
+			require.Len(t, client.requests, 1)
+			unchanged()
+			release := blockDeletion(t, fixture, name, original)
+			require.Equal(t, codes.FailedPrecondition, status.Code(pass()))
+			require.Len(t, client.requests, 2)
+			require.True(t, proto.Equal(client.requests[0], client.requests[1]))
+			release()
+			unchanged()
+			fixture.publish("A1", "A2", "B1")
+			assert.Error(t, pass(), "accepted a target still subject to the first delete")
+			unchanged()
+			require.NoError(t, client.deliver(fixture.ctx))
+			_, err := deletionVersion(fixture, name)
+			require.Equal(t, codes.NotFound, status.Code(err))
+			require.NoError(t, pass())
+			restored, err := deletionVersion(fixture, name)
+			require.NoError(t, err)
+			require.NotEqual(t, original.Incarnation, restored.Incarnation)
+			require.NoError(t, pass())
+			stable, err := deletionVersion(fixture, name)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(restored, stable))
+			require.Len(t, client.requests, 2)
+		})
+	}
+}
+
+// Test_Gateway_L3BDeleteRefused verifies that a definitive rejection on
+// the first attempt lets the owner reuse the original object.
+func Test_Gateway_L3BDeleteRefused(t *testing.T) {
+	for _, name := range []string{"test", "A2"} {
+		t.Run(name, func(t *testing.T) {
+			fixture, original := deletionFixture(t, name)
+			release := blockDeletion(t, fixture, name, original)
+			require.Equal(t, codes.FailedPrecondition, status.Code(deletionPass(fixture.ctx, fixture, fixture.client)))
+			release()
+			fixture.publish("A1", "A2", "B1")
+			require.NoError(t, deletionPass(fixture.ctx, fixture, fixture.client))
+			actual, err := deletionVersion(fixture, name)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(original, actual))
+		})
+	}
+}
+
+type delayedParentDelete struct {
+	pb.L3BServiceClient
+	requests []*pb.DeleteServiceRequest
+}
+
+func (m *delayedParentDelete) DeleteService(_ context.Context, request *pb.DeleteServiceRequest, _ ...grpc.CallOption) (*pb.DeleteServiceResponse, error) {
+	m.requests = append(m.requests, request)
+	return nil, status.Error(codes.Unavailable, "delayed O20")
+}
+
+// Test_Gateway_L3BParentDelete checks that a late O20 cannot invalidate a successful reconciliation.
+func Test_Gateway_L3BParentDelete(t *testing.T) {
+	for _, mode := range []string{"parents", "inventory"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := newInventoryGateway(t)
+			fixture.config.ManageInventory = mode == "inventory"
+			client := &delayedParentDelete{L3BServiceClient: fixture.client}
+			pass := func() error {
+				fixture.config.Owner++
+				return op.RunInventoryFixture(fixture.ctx, fixture.config, client)
+			}
+			publish := func(version uint64, body string) {
+				t.Helper()
+				path := fixture.config.Services
+				if fixture.config.ManageInventory {
+					body += "binding_order: {}\nmodules: {}\nvirtual_services: {}\n"
+				}
+				require.NoError(t, os.WriteFile(path+".source", []byte(body), 0600))
+				require.NoError(t, op.PublishServicesSnapshot(path, path+".source", version-1, version, sha256.Sum256([]byte(body))))
+			}
+			publish(1, "version: 1\nparents: [parent]\nservices: []\n")
+			require.NoError(t, pass())
+			publish(2, "version: 2\nparents: []\nservices: []\n")
+			require.Error(t, pass())
+			require.Len(t, client.requests, 1)
+			require.Error(t, pass())
+			require.Len(t, client.requests, 2)
+			require.Equal(t, client.requests[0].ExpectedToken, client.requests[1].ExpectedToken)
+			publish(3, "version: 3\nparents: [parent]\nservices: []\n")
+			require.Error(t, pass())
+			require.Len(t, client.requests, 2)
+			_, err := fixture.client.DeleteService(fixture.ctx, client.requests[0])
+			require.NoError(t, err)
+			require.NoError(t, pass())
+			_, err = fixture.client.DeleteService(fixture.ctx, client.requests[1])
+			require.Equal(t, codes.Aborted, status.Code(err))
+			actual, err := fixture.client.GetService(fixture.ctx, &pb.GetServiceRequest{Name: "parent"})
+			require.NoError(t, err)
+			require.NotEqual(t, client.requests[0].ExpectedToken, actual.Page.Accepted.Token)
+		})
+	}
+}
+
+type deletionTakeover struct {
+	pb.L3BServiceClient
+	observe func(string)
+	fail    bool
+}
+
+func (m *deletionTakeover) GetModuleConfig(ctx context.Context, request *pb.GetModuleConfigRequest, options ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
+	if m.fail {
+		m.observe("unavailable " + request.Name)
+		return nil, status.Error(codes.Unavailable, "read unavailable")
+	}
+	result, err := m.L3BServiceClient.GetModuleConfig(ctx, request, options...)
+	m.observe(status.Code(err).String() + " " + request.Name)
+	return result, err
+}
+
+func (m *deletionTakeover) CreateService(ctx context.Context, request *pb.CreateServiceRequest, options ...grpc.CallOption) (*pb.CreateServiceResponse, error) {
+	m.observe("create " + request.Name)
+	return m.L3BServiceClient.CreateService(ctx, request, options...)
+}
+
+func (m *deletionTakeover) DeleteVirtualService(ctx context.Context, request *pb.DeleteVirtualServiceRequest, options ...grpc.CallOption) (*pb.DeleteVirtualServiceResponse, error) {
+	m.observe("delete " + request.Name)
+	return m.L3BServiceClient.DeleteVirtualService(ctx, request, options...)
+}
+
+// Test_Gateway_L3BDeleteTakeover verifies that even a new parent cannot
+// be created until the new owner resolves the previous deletion.
+func Test_Gateway_L3BDeleteTakeover(t *testing.T) {
+	fixture, original := deletionFixture(t, "test")
+	first := &delayedDelete{L3BServiceClient: fixture.client}
+	require.Equal(t, codes.Unavailable, status.Code(deletionPass(fixture.ctx, fixture, first)))
+	require.Len(t, first.requests, 1)
+	require.NoError(t, first.deliver(fixture.ctx))
+	path := fixture.config.Services
+	body := []byte("version: 3\nparents: [parent, extra]\nservices: []\nbinding_order: {}\nmodules: {}\nvirtual_services: {}\n")
+	require.NoError(t, os.WriteFile(path+".source", body, 0600))
+	require.NoError(t, op.PublishServicesSnapshot(path, path+".source", 2, 3, sha256.Sum256(body)))
+	var events []string
+	client := &deletionTakeover{L3BServiceClient: fixture.client, fail: true}
+	client.observe = func(event string) {
+		t.Helper()
+		events = append(events, event)
+		data, err := os.ReadFile(path + ".state")
+		require.NoError(t, err)
+		require.Greater(t, len(data), sha256.Size)
+		digest := sha256.Sum256(data[sha256.Size:])
+		require.Equal(t, digest[:], data[:sha256.Size])
+		witness, err := os.ReadFile(path + ".lock")
+		require.NoError(t, err)
+		require.True(t, bytes.HasPrefix(witness, digest[:]))
+		var state struct {
+			Owner         uint64
+			Modules       map[string][]byte
+			DeletePending *struct {
+				Kind               pb.Kind
+				Name               string
+				Incarnation, Token []byte
+			}
+		}
+		require.NoError(t, json.Unmarshal(data[sha256.Size:], &state))
+		require.Equal(t, fixture.config.Owner, state.Owner)
+		if event == "create extra" || strings.HasPrefix(event, "delete ") {
+			if state.DeletePending != nil {
+				assert.Equal(t, pb.Kind_KIND_VIRTUAL_SERVICE, state.DeletePending.Kind)
+				assert.Equal(t, "delete "+state.DeletePending.Name, event)
+			}
+			assert.NotContains(t, state.Modules, "test")
+			return
+		}
+		require.Equal(t, original.Incarnation, state.Modules["test"])
+		require.NotNil(t, state.DeletePending)
+		require.Equal(t, pb.Kind_KIND_MODULE_CONFIG, state.DeletePending.Kind)
+		require.Equal(t, "test", state.DeletePending.Name)
+		require.Equal(t, original.Incarnation, state.DeletePending.Incarnation)
+		require.Equal(t, original.Token, state.DeletePending.Token)
+	}
+	require.Equal(t, codes.Unavailable, status.Code(deletionPass(fixture.ctx, fixture, client)))
+	require.Equal(t, []string{"unavailable test"}, events)
+	_, err := fixture.client.GetService(fixture.ctx, &pb.GetServiceRequest{Name: "extra"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	client.fail = false
+	events = nil
+	require.NoError(t, deletionPass(fixture.ctx, fixture, client))
+	require.Len(t, events, 5)
+	require.Equal(t, "NotFound test", events[0])
+	require.ElementsMatch(t, []string{"create extra", "delete A1", "delete A2", "delete B1"}, events[1:])
+	_, err = fixture.client.GetService(fixture.ctx, &pb.GetServiceRequest{Name: "extra"})
+	require.NoError(t, err)
+}

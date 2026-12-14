@@ -1,0 +1,142 @@
+package l3boperator
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"slices"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+)
+
+// BindingIdentity pins the deployment even across an operator restart.
+type BindingIdentity struct {
+	Module   string            `yaml:"module"`
+	Services map[string]string `yaml:"virtual_services"`
+	// Inventory evidence belongs to a single read cycle, never to the YAML.
+	moduleToken []byte
+	reordering  bool
+	retiring    map[string]bool
+	tokens      map[string][]byte
+}
+
+func validID(value string) bool {
+	data, err := hex.DecodeString(value)
+	return err == nil && len(data) == 32 && hex.EncodeToString(data) == value
+}
+
+func (m BindingIdentity) matches(target ServingTarget) bool {
+	if m.Module != hex.EncodeToString(target.Module.Incarnation) || len(m.Services) != len(target.Services) {
+		return false
+	}
+	for _, service := range target.Services {
+		if m.Services[service.Ref.Name] != hex.EncodeToString(service.Ref.Incarnation) ||
+			m.tokens != nil && !bytes.Equal(m.tokens[service.Ref.Name], service.Token) {
+			return false
+		}
+	}
+	return true
+}
+
+// Rebinding changes the module token and publication, but not the contributing services.
+func (m ServingTarget) sameContributors(other ServingTarget) bool {
+	sameReal := func(left, right *pb.RealRef) bool { return proto.Equal(left, right) }
+	return proto.Equal(m.Module, other.Module) && slices.EqualFunc(m.Services, other.Services, func(before, after ServingVS) bool {
+		return proto.Equal(before.Ref, after.Ref) && proto.Equal(before.Parent, after.Parent) &&
+			bytes.Equal(before.Token, after.Token) && bytes.Equal(before.Activation, after.Activation) &&
+			before.Scheduler == after.Scheduler && slices.EqualFunc(before.Reals, after.Reals, sameReal)
+	})
+}
+
+// ReadmitVIPOnce verifies an unlinked projection before CAS and reads the
+// actual publication afterwards. The adapter holds the opposing intent lock.
+func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPService, identity BindingIdentity, quorum *Quorum, policy QuorumPolicy, clock func() uint64, current func() bool) (ServingTarget, error) {
+	if current == nil || !current() || clock == nil || quorum == nil || len(row.VirtualServices) == 0 || len(identity.Services) != len(row.VirtualServices) {
+		return ServingTarget{}, errIncomplete
+	}
+	module, version, err := acceptedModule(ctx, client, row.Module)
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	if identity.Module != hex.EncodeToString(version.Incarnation) || identity.moduleToken != nil && !bytes.Equal(identity.moduleToken, version.Token) {
+		return ServingTarget{}, errIncomplete
+	}
+	next := proto.CloneOf(module)
+	order := row.BindingOrder
+	if len(order) == 0 && len(module.Bindings.Members) == 0 {
+		order = row.VirtualServices
+	}
+	added := map[string]*pb.ObjectRef{}
+	for _, name := range row.VirtualServices {
+		incarnation, err := hex.DecodeString(identity.Services[name])
+		if err != nil || len(incarnation) == 0 || added[name] != nil {
+			return ServingTarget{}, errIncomplete
+		}
+		added[name] = &pb.ObjectRef{Name: name, Incarnation: incarnation}
+	}
+	// Retain the current neighbour references and skip other excluded VIPs.
+	remaining := module.Bindings.Members
+	next.Bindings.Members = nil
+	seen := map[string]bool{}
+	for _, name := range order {
+		if seen[name] || !serviceName.MatchString(name) {
+			return ServingTarget{}, errIncomplete
+		}
+		seen[name] = true
+		if ref := added[name]; ref != nil {
+			next.Bindings.Members = append(next.Bindings.Members, ref)
+			delete(added, name)
+		} else if len(remaining) != 0 && remaining[0].Name == name {
+			next.Bindings.Members = append(next.Bindings.Members, remaining[0])
+			remaining = remaining[1:]
+		}
+	}
+	if len(added) != 0 || len(remaining) != 0 || next.Validate() != nil {
+		return ServingTarget{}, errIncomplete
+	}
+	target, err := readServingTarget(ctx, client, row, module, version, next.Bindings.Members)
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	if !identity.matches(target) {
+		return ServingTarget{}, errIncomplete
+	}
+	deadline, err := quorum.Check(ctx, client, target, policy, clock)
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	if !current() || ctx.Err() != nil || clock() >= deadline {
+		return ServingTarget{}, errIncomplete
+	}
+	result, err := client.UpdateModuleConfig(ctx, &pb.UpdateModuleConfigRequest{Config: next, ExpectedToken: version.Token, ExpectedPublication: target.Publication, AdmitBeforeMs: &deadline})
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	accepted := result.GetAccepted()
+	if accepted == nil || accepted.Validate() != nil || !bytes.Equal(accepted.Incarnation, version.Incarnation) || bytes.Equal(accepted.Token, version.Token) {
+		return ServingTarget{}, errIncomplete
+	}
+	restored, err := ReadServingTarget(ctx, client, row)
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	if !bytes.Equal(accepted.Token, restored.ModuleToken) || !target.sameContributors(restored) {
+		return ServingTarget{}, errIncomplete
+	}
+	actual, observed, err := acceptedModule(ctx, client, row.Module)
+	if err != nil {
+		return ServingTarget{}, err
+	}
+	if !proto.Equal(observed, accepted) || !proto.Equal(actual, next) {
+		return ServingTarget{}, errIncomplete
+	}
+	if _, err := quorum.Check(ctx, client, restored, policy, clock); err != nil {
+		return ServingTarget{}, err
+	}
+	if !current() || ctx.Err() != nil {
+		return ServingTarget{}, errIncomplete
+	}
+	return restored, nil
+}
