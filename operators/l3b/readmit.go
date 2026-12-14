@@ -27,6 +27,21 @@ func validID(value string) bool {
 	return err == nil && len(data) == 32 && hex.EncodeToString(data) == value
 }
 
+func (m *BindingIdentity) SetModuleToken(token []byte) {
+	m.moduleToken = token
+}
+
+func (m *BindingIdentity) PinService(name, incarnation string, token []byte) {
+	if m.Services == nil {
+		m.Services = map[string]string{}
+	}
+	if m.tokens == nil {
+		m.tokens = map[string][]byte{}
+	}
+	m.Services[name] = incarnation
+	m.tokens[name] = token
+}
+
 func (m BindingIdentity) MatchesModuleToken(token []byte) bool {
 	return m.moduleToken == nil || bytes.Equal(m.moduleToken, token)
 }

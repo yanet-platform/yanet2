@@ -535,7 +535,7 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 			identity.retiring[ref.Name] = true
 		}
 	}
-	identity.moduleToken = version.Token
+	identity.SetModuleToken(version.Token)
 	// Only an exact permutation can coast on the existing lease.
 	if members := module.Bindings.Members; len(members) == len(row.BindingOrder) && len(identity.retiring) == 0 {
 		remaining := make(map[string]bool, len(members))
@@ -570,8 +570,7 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 			return identity, policy, errIncomplete
 		}
 		service := hex.EncodeToString(actual.version.Incarnation)
-		identity.Services[name] = service
-		identity.tokens[name] = actual.version.Token
+		identity.PinService(name, service, actual.version.Token)
 		policy.Weights[service] = map[string]uint64{}
 		policy.Dynamic[service] = map[string]QuorumSource{}
 		for idx, member := range want.Reals.Members {
