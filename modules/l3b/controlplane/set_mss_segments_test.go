@@ -87,10 +87,10 @@ func Test_L3BModule_SetMSSSegments(t *testing.T) {
 				}
 				// IPv6 extensions do not contribute to the TCP pseudo-header length.
 				setMSSWireChecksum(frame)
-				for idx := len(tc.extensions) - 1; idx >= 0; idx-- {
+				for _, extension := range slices.Backward(tc.extensions) {
 					header := []byte{frame[20], 0, 0, 0, 0, 0, 0, 0}
 					frame = slices.Concat(frame[:transport], header, frame[transport:])
-					frame[20] = tc.extensions[idx]
+					frame[20] = extension
 				}
 				binary.BigEndian.PutUint16(frame[18:20], uint16(len(frame)-transport))
 				return frame

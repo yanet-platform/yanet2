@@ -3,6 +3,7 @@ package l3b
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -134,6 +135,6 @@ func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption
 		}
 		return nil
 	})
-	options = append(options[:len(options):len(options)], check, cpconfig.WithCurrentWriter(owner))
+	options = append(slices.Clip(options), check, cpconfig.WithCurrentWriter(owner))
 	return cpconfig.UpdateModules(owner.Instance, candidates, options...)
 }

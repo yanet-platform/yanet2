@@ -120,7 +120,7 @@ func checkRoutePair(t *testing.T, refuse bool) {
 				switch cmd.VIP {
 				case removed4, removed6:
 					require.False(t, closing)
-					require.Equal(t, op.RouteCommand{Action: "withdraw", WithdrawalID: op.WithdrawalID{VIP: cmd.VIP, Owner: owner, Serial: 1}}, cmd)
+					require.Equal(t, op.RouteCommand{Action: "withdraw", VIP: cmd.VIP, Owner: owner, Serial: 1}, cmd)
 					require.Nil(t, held[cmd.VIP])
 					if cmd.VIP == removed4 {
 						require.EqualValues(t, 2, owner)

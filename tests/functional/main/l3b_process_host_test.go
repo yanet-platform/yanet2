@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,7 +182,7 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 			return nil, err
 		}
 		var commands []op.RouteCommand
-		for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 			if line == "" {
 				continue
 			}
@@ -200,9 +201,9 @@ func checkInventoryOwners(t *testing.T, machine *framework.TestFramework, dir, r
 			if err != nil || len(all) == 0 {
 				return false
 			}
-			for idx := len(all) - 1; idx >= 0; idx-- {
-				if all[idx].VIP == id.VIP {
-					return all[idx].WithdrawalID == id && all[idx].Action == action
+			for _, cmd := range slices.Backward(all) {
+				if cmd.VIP == id.VIP {
+					return cmd.WithdrawalID == id && cmd.Action == action
 				}
 			}
 			return false

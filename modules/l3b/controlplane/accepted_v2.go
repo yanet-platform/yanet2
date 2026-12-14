@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -436,7 +437,7 @@ func (m *ModulePublisher) publicationOptions(ctx context.Context, generation *zo
 		}
 		return ctx.Err()
 	})
-	return append(m.options[:len(m.options):len(m.options)], check, cpconfig.WithCurrentWriter(m.owner), install)
+	return append(slices.Clip(m.options), check, cpconfig.WithCurrentWriter(m.owner), install)
 }
 
 func (m *ModulePublisher) groupRecord(key string) (*layout.L3bVirtualServiceObject, error) {
