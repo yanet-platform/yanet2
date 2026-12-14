@@ -123,7 +123,21 @@ func transfers(previous, next *layout.UnrdupModuleConfig, retire [][]byte) ([]tr
 	return changes, nil
 }
 
-func (m *transfer) accrue(now uint64) error {
+func (m *transfer) TryLock() bool {
+	return atomic.CompareAndSwapUint32(&m.old.Locked, 0, 1)
+}
+
+func (m *transfer) Unlock() { atomic.StoreUint32(&m.old.Locked, 0) }
+
+func (m *transfer) Install() {
+	if m.next != nil {
+		m.next.Credit = m.credit
+	}
+}
+
+func (m *transfer) Retire() { m.old.Active = 0 }
+
+func (m *transfer) Accrue(now uint64) error {
 	old := m.old
 	capacity := uint64(old.FanoutBurst) * 1000
 	rate := uint64(old.FanoutRate)
@@ -277,7 +291,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 	unlock := func() {
 		for locked > 0 {
 			locked--
-			atomic.StoreUint32(&changes[locked].old.Locked, 0)
+			changes[locked].Unlock()
 		}
 	}
 	var now uint64
@@ -291,7 +305,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 			return status.FromContextError(err).Err()
 		}
 		for idx := range changes {
-			if !atomic.CompareAndSwapUint32(&changes[idx].old.Locked, 0, 1) {
+			if !changes[idx].TryLock() {
 				return errBudget
 			}
 			locked++
@@ -302,7 +316,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 			return errBudget
 		}
 		for idx := range changes {
-			if err := changes[idx].accrue(now); err != nil {
+			if err := changes[idx].Accrue(now); err != nil {
 				return err
 			}
 		}
@@ -314,14 +328,12 @@ func (m *backend) Apply(ctx context.Context, name string, payload *ModuleConfig,
 		for idx := range buckets(next) {
 			buckets(next)[idx].LastMs = now
 		}
-		for _, change := range changes {
-			if change.next != nil {
-				change.next.Credit = change.credit
-			}
+		for idx := range changes {
+			changes[idx].Install()
 		}
 	}), cpconfig.WithPublished(func() {
-		for _, change := range changes {
-			change.old.Active = 0
+		for idx := range changes {
+			changes[idx].Retire()
 		}
 		installed = true
 	}))

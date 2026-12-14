@@ -19,7 +19,7 @@ type PendingDeletion struct {
 	Digest             [32]byte
 }
 
-func (m *PendingDeletion) managed(config *Config) bool {
+func (m *PendingDeletion) Managed(config *Config) bool {
 	return config.ManageParents && (m.Kind == pb.Kind_KIND_SERVICE || config.ManageInventory)
 }
 

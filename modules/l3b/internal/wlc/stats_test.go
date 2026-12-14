@@ -1,11 +1,12 @@
-package wlc
+package wlc_test
 
 import (
 	"math"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 )
 
 // Test_Build_InvalidStatistics verifies that an inconsistent continuation
@@ -18,22 +19,23 @@ func Test_Build_InvalidStatistics(t *testing.T) {
 			if fault == "empty" {
 				weights[0] = 0
 			}
-			previous, _, err := Build(nil, keys, weights)
+			previous, _, err := wlc.Build(nil, keys, weights)
 			require.NoError(t, err)
+			state := previous.Snapshot()
 			switch fault {
 			case "underflow":
-				previous.counts[0] = 0
+				state.Counts[0] = 0
 			case "overflow":
-				previous.counts[1] = math.MaxUint32
+				state.Counts[1] = math.MaxUint32
 			case "empty":
-				previous.invalidCells = 0
+				state.InvalidCells = 0
 			}
-			before := slices.Clone(previous.lookup)
-			next, ring, err := Build(previous, keys, []uint32{0, 1})
+			previous = previous.WithStatistics(state.Counts, state.InvalidCells)
+			next, ring, err := wlc.Build(previous, keys, []uint32{0, 1})
 			require.Error(t, err)
 			require.Nil(t, next)
 			require.Nil(t, ring)
-			require.Equal(t, before, previous.lookup)
+			require.Equal(t, state.Lookup, previous.Snapshot().Lookup)
 		})
 	}
 }

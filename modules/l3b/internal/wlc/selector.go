@@ -29,6 +29,34 @@ type Selector struct {
 	invalidCells       uint32
 }
 
+// Snapshot returns independent copies of the selector geometry and statistics.
+func (m *Selector) Snapshot() Snapshot {
+	heads := make([][]uint32, len(m.heads))
+	for idx := range heads {
+		heads[idx] = slices.Clone(m.heads[idx])
+	}
+	return Snapshot{
+		Heads: heads, Requested: slices.Clone(m.requested), Enabled: slices.Clone(m.enabled),
+		Active: slices.Clone(m.active), Lookup: slices.Clone(m.lookup),
+		Counts: slices.Clone(m.counts), InvalidCells: m.invalidCells,
+	}
+}
+
+type Snapshot struct {
+	Heads              [][]uint32
+	Requested, Enabled []uint32
+	Active             []uint64
+	Lookup, Counts     []uint32
+	InvalidCells       uint32
+}
+
+// WithStatistics keeps the geometry and supplies the prior counts checked on update.
+func (m Selector) WithStatistics(counts []uint32, invalidCells uint32) *Selector {
+	m.counts = slices.Clone(counts)
+	m.invalidCells = invalidCells
+	return &m
+}
+
 // The pinned builder seeds MT19937 with a single word, not a byte string.
 type generator struct {
 	words    [624]uint32
@@ -77,19 +105,19 @@ func sideRing(keys []string, salt uint32) []uint32 {
 	return ring
 }
 
-func makeHeads(keys []string) [][]uint32 {
+func (m generator) Heads(keys []string) [][]uint32 {
 	if len(keys) == 0 {
 		return nil
 	}
-	random := generator{position: 624}
-	random.words[0] = 42
-	for idx := 1; idx < len(random.words); idx++ {
-		previous := random.words[idx-1]
-		random.words[idx] = 1812433253*(previous^previous>>30) + uint32(idx)
+	m.position = len(m.words)
+	m.words[0] = 42
+	for idx := 1; idx < len(m.words); idx++ {
+		previous := m.words[idx-1]
+		m.words[idx] = 1812433253*(previous^previous>>30) + uint32(idx)
 	}
 	var sides [100][]uint32
 	for idx := range sides {
-		sides[idx] = sideRing(keys, random.next())
+		sides[idx] = sideRing(keys, m.next())
 	}
 	heads := make([][]uint32, len(keys))
 	for idx := range heads {
@@ -103,7 +131,7 @@ func makeHeads(keys []string) [][]uint32 {
 		if int(position) >= length {
 			continue
 		}
-		owner := sides[assigned%len(sides)][random.next()%sideLength]
+		owner := sides[assigned%len(sides)][m.next()%sideLength]
 		heads[owner] = append(heads[owner], position)
 		assigned++
 		if assigned%(16*len(keys)) != 0 {
@@ -218,6 +246,14 @@ func Build(previous *Selector, keys []string, weights []uint32) (*Selector, []ui
 // BuildInto writes the authored ring into private candidate storage if supplied.
 // The selector never retains that storage. Discard its contents on error.
 func BuildInto(previous *Selector, keys []string, weights, ring []uint32) (*Selector, []uint32, error) {
+	return new(Selector).Initialize(previous, keys, weights, ring)
+}
+
+// Initialize builds into a fresh candidate without modifying the prior selector.
+func (m *Selector) Initialize(previous *Selector, keys []string, weights, ring []uint32) (*Selector, []uint32, error) {
+	if m == previous || m.lookup != nil {
+		return nil, nil, errors.New("WLC candidate already initialized")
+	}
 	if len(keys) != len(weights) || len(keys) > MaxBindings {
 		return nil, nil, errors.New("invalid WLC geometry")
 	}
@@ -239,96 +275,96 @@ func BuildInto(previous *Selector, keys []string, weights, ring []uint32) (*Sele
 		authored[indices[key]] = uint32(idx)
 	}
 	if previous != nil && slices.Equal(canonical, previous.keys) {
-		return previous.update(authored, weights, ring)
+		return m.update(previous, authored, weights, ring)
 	}
-	next := &Selector{
-		keys: canonical, heads: makeHeads(canonical),
-		requested: make([]uint32, len(keys)), enabled: make([]uint32, len(keys)),
+	*m = Selector{
+		keys: canonical, heads: generator{}.Heads(canonical),
+		requested: make([]uint32, len(canonical)), enabled: make([]uint32, len(canonical)),
 		active: make([]uint64, length/64), lookup: make([]uint32, length),
-		counts: make([]uint32, len(keys)), invalidCells: uint32(length),
+		counts: make([]uint32, len(canonical)), invalidCells: uint32(length),
 	}
-	for idx := range next.lookup {
-		next.lookup[idx] = invalid
+	for idx := range m.lookup {
+		m.lookup[idx] = invalid
 	}
 	var total uint64
 	// Mark all new heads first so adjacent changes never repaint one another.
 	for idx, index := range authored {
 		request := 16 * weights[index]
-		next.enabled[idx], next.requested[idx] = request, request
+		m.enabled[idx], m.requested[idx] = request, request
 		total += uint64(request)
-		for _, position := range next.heads[idx][:request] {
-			next.mark(position, true)
+		for _, position := range m.heads[idx][:request] {
+			m.mark(position, true)
 		}
 	}
 	if total == 0 {
-		return next, nil, nil
+		return m, nil, nil
 	}
-	for idx, count := range next.enabled {
-		for _, position := range next.heads[idx][:count] {
-			if err := next.patch(position, uint32(idx), true); err != nil {
+	for idx, count := range m.enabled {
+		for _, position := range m.heads[idx][:count] {
+			if err := m.patch(position, uint32(idx), true); err != nil {
 				return nil, nil, err
 			}
 		}
 	}
-	if err := next.adjust(total); err != nil {
+	if err := m.adjust(total); err != nil {
 		return nil, nil, err
 	}
 	if ring == nil {
 		ring = make([]uint32, length)
 	}
-	histogram := make([]uint32, len(keys))
-	for idx, owner := range next.lookup {
+	histogram := make([]uint32, len(canonical))
+	for idx, owner := range m.lookup {
 		if owner >= uint32(len(authored)) {
 			return nil, nil, errors.New("invalid WLC lookup owner")
 		}
 		ring[idx] = authored[owner]
 		histogram[owner]++
 	}
-	if next.invalidCells != 0 || !slices.Equal(histogram, next.counts) {
+	if m.invalidCells != 0 || !slices.Equal(histogram, m.counts) {
 		return nil, nil, errors.New("inconsistent WLC lookup counts")
 	}
-	return next, ring, nil
+	return m, ring, nil
 }
 
 // Unchanged weights retain their adjusted prefixes. Only newly enabled heads
 // need a new owner; the other heads still own their original positions.
-func (m *Selector) update(authored, weights, ring []uint32) (*Selector, []uint32, error) {
-	next := &Selector{
-		keys: m.keys, heads: m.heads,
-		requested: slices.Clone(m.requested), enabled: slices.Clone(m.enabled),
-		active: slices.Clone(m.active), lookup: make([]uint32, len(m.lookup)),
-		counts: make([]uint32, len(m.keys)),
+func (m *Selector) update(previous *Selector, authored, weights, ring []uint32) (*Selector, []uint32, error) {
+	*m = Selector{
+		keys: previous.keys, heads: previous.heads,
+		requested: slices.Clone(previous.requested), enabled: slices.Clone(previous.enabled),
+		active: slices.Clone(previous.active), lookup: make([]uint32, len(previous.lookup)),
+		counts: make([]uint32, len(previous.keys)),
 	}
 	var total uint64
 	for idx, index := range authored {
 		request := 16 * weights[index]
 		total += uint64(request)
-		if request == m.requested[idx] {
+		if request == previous.requested[idx] {
 			continue
 		}
-		enabled := m.enabled[idx]
-		for _, position := range m.heads[idx][min(request, enabled):max(request, enabled)] {
-			next.mark(position, request > enabled)
+		enabled := previous.enabled[idx]
+		for _, position := range previous.heads[idx][min(request, enabled):max(request, enabled)] {
+			m.mark(position, request > enabled)
 			if request > enabled {
-				next.lookup[position] = uint32(idx)
+				m.lookup[position] = uint32(idx)
 			}
 		}
-		next.requested[idx], next.enabled[idx] = request, request
+		m.requested[idx], m.enabled[idx] = request, request
 	}
 	if total == 0 {
-		next.invalidCells = uint32(len(next.lookup))
-		for idx := range next.lookup {
-			next.lookup[idx] = invalid
+		m.invalidCells = uint32(len(m.lookup))
+		for idx := range m.lookup {
+			m.lookup[idx] = invalid
 		}
-		return next, nil, nil
+		return m, nil, nil
 	}
 	if ring == nil {
-		ring = make([]uint32, len(next.lookup))
+		ring = make([]uint32, len(m.lookup))
 	}
-	if err := next.writeIntervals(m, authored, ring); err != nil {
+	if err := m.writeIntervals(previous, authored, ring); err != nil {
 		return nil, nil, err
 	}
-	return next, ring, nil
+	return m, ring, nil
 }
 
 // Resolve cyclic predecessors before parallel writes. Each part then reads

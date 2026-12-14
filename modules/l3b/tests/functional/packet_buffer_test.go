@@ -58,7 +58,7 @@ func bufferRequireDelta(
 
 func bufferServiceCounts(t *testing.T, harness *nativetest.Dataplane, service string) map[string][2]uint64 {
 	t.Helper()
-	counts := make(map[string][2]uint64)
+	counts := map[string][2]uint64{}
 	for _, metric := range []string{"incoming", "forwarded", "drop"} {
 		packets, octets := counterOf(t, harness, service, metric)
 		counts[metric] = [2]uint64{packets, octets}

@@ -37,12 +37,12 @@ var icmpFamilies = []icmpFamily{
 	{"IPv6", "2001:db8:c::7", "2001:db8:a::20", "2001:db8:d::1", "::", 40, 58, 128, 129, []byte{1, 2, 3, 4}},
 }
 
-func (family icmpFamily) echo(client, vip string, code byte, payload []byte) []byte {
-	frame := classifyFrame(client, vip, 0, 0, family.protocol, family.request, payload)
-	offset := ethHeaderLen + family.header
+func (m icmpFamily) echo(client, vip string, code byte, payload []byte) []byte {
+	frame := classifyFrame(client, vip, 0, 0, m.protocol, m.request, payload)
+	offset := ethHeaderLen + m.header
 	frame[offset+1] = code
 	binary.BigEndian.PutUint16(frame[offset+6:], 0x5678)
-	sealClassifyICMP(frame, offset, family.protocol)
+	sealClassifyICMP(frame, offset, m.protocol)
 	return frame
 }
 
@@ -210,11 +210,11 @@ func Test_L3b_PacketEcho(t *testing.T) {
 	}
 }
 
-func (family icmpFamily) quotedError(protocol, kind byte, variant string) []byte {
-	reply := classifyFrame(family.vip, family.client, 443, 53001, protocol, 16, []byte("response"))
+func (m icmpFamily) quotedError(protocol, kind byte, variant string) []byte {
+	reply := classifyFrame(m.vip, m.client, 443, 53001, protocol, 16, []byte("response"))
 	quote := reply[ethHeaderLen:]
 	if variant != "full" {
-		if family.header == 20 {
+		if m.header == 20 {
 			fragment := uint16(0x2000)
 			if variant == "noninitial" {
 				fragment = 1
@@ -241,11 +241,11 @@ func (family icmpFamily) quotedError(protocol, kind byte, variant string) []byte
 			quote = quote[:52]
 		}
 	}
-	frame := classifyFrame(family.router, family.vip, 0, 0, family.protocol, kind, quote)
-	offset := ethHeaderLen + family.header
+	frame := classifyFrame(m.router, m.vip, 0, 0, m.protocol, kind, quote)
+	offset := ethHeaderLen + m.header
 	frame[offset+1] = 255
 	binary.BigEndian.PutUint32(frame[offset+4:], 1280)
-	sealClassifyICMP(frame, offset, family.protocol)
+	sealClassifyICMP(frame, offset, m.protocol)
 	return frame
 }
 

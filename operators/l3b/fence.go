@@ -299,20 +299,20 @@ func (m *process) Accept(stamp intent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Only the inventory writer can settle a deletion from a previous owner.
-	if pending := m.state.DeletePending; pending != nil && !pending.managed(m.config) {
+	if pending := m.state.DeletePending; pending != nil && !pending.Managed(m.config) {
 		return errIncomplete
 	}
 	if pending := m.state.CreatePending; pending != nil && !pending.Managed(m.config) {
 		return errIncomplete
 	}
-	if m.failed || !sameFile(m.witnessFile) || !sameFile(m.ownerFile) || !stamp.confirmed(m.witnessFile) || stamp.version < m.state.Version || stamp.version == m.state.Version && stamp.digest != m.state.Digest {
+	if m.failed || !sameFile(m.witnessFile) || !sameFile(m.ownerFile) || !stamp.Confirmed(m.witnessFile) || stamp.Version() < m.state.Version || stamp.Version() == m.state.Version && stamp.Digest() != m.state.Digest {
 		return errIncomplete
 	}
-	if stamp.version == m.state.Version {
+	if stamp.Version() == m.state.Version {
 		return nil
 	}
 	version, digest := m.state.Version, m.state.Digest
-	m.state.Version, m.state.Digest = stamp.version, stamp.digest
+	m.state.Version, m.state.Digest = stamp.Version(), stamp.Digest()
 	if err := m.SaveCheckpoint(); err != nil {
 		m.state.Version, m.state.Digest = version, digest
 		return err

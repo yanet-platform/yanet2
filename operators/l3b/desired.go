@@ -48,7 +48,7 @@ func scalar[T any](m fields, name, tag string, dest **T) error {
 	return nil
 }
 
-func (m fields) address(name string, size int, dest *[]byte) error {
+func (m fields) Address(name string, size int, dest *[]byte) error {
 	node := m.take(name)
 	if node == nil {
 		return nil
@@ -61,11 +61,11 @@ func (m fields) address(name string, size int, dest *[]byte) error {
 	return nil
 }
 
-func (m fields) real() (*pb.Real, desiredReal, error) {
+func (m fields) Real() (*pb.Real, desiredReal, error) {
 	real := &pb.Real{Key: &pb.RealKey{}}
 	var enabled *bool
 	var state desiredReal
-	if m.address("address", 0, &real.Key.DestinationAddress) != nil ||
+	if m.Address("address", 0, &real.Key.DestinationAddress) != nil ||
 		scalar(m, "port", "!!int", &real.Key.Port) != nil ||
 		scalar(m, "enabled", "!!bool", &enabled) != nil || enabled == nil ||
 		scalar(m, "metadata", "!!str", &real.Metadata) != nil ||
@@ -91,7 +91,7 @@ func (m fields) real() (*pb.Real, desiredReal, error) {
 	return real, state, real.Validate()
 }
 
-func (m fields) service(name string) (*desiredService, error) {
+func (m fields) Service(name string) (*desiredService, error) {
 	parent := m.take("parent")
 	reals := m.take("reals")
 	scheduler := m.take("scheduler")
@@ -107,8 +107,8 @@ func (m fields) service(name string) (*desiredService, error) {
 	if encapsulation := m.take("encapsulation"); encapsulation != nil {
 		service.Encapsulation = map[string]pb.Encapsulation{"gre": pb.Encapsulation_ENCAPSULATION_GRE, "ipip": pb.Encapsulation_ENCAPSULATION_IPIP}[encapsulation.Value].Enum()
 	}
-	if m.address("vip", 0, &service.Key.Vip) != nil || m.address("source_base_ipv4", 32, &service.SourceBaseIpv4) != nil ||
-		m.address("source_base_ipv6", 128, &service.SourceBaseIpv6) != nil || m.address("source_override_ipv4", 32, &service.SourceOverrideIpv4) != nil ||
+	if m.Address("vip", 0, &service.Key.Vip) != nil || m.Address("source_base_ipv4", 32, &service.SourceBaseIpv4) != nil ||
+		m.Address("source_base_ipv6", 128, &service.SourceBaseIpv6) != nil || m.Address("source_override_ipv4", 32, &service.SourceOverrideIpv4) != nil ||
 		scalar(m, "port", "!!int", &service.Key.Port) != nil || scalar(m, "ops", "!!bool", &service.Ops) != nil ||
 		scalar(m, "wlc_power", "!!int", &service.WlcPower) != nil || scalar(m, "metadata", "!!str", &service.Metadata) != nil ||
 		scalar(m, "initial_session_slots", "!!int", &out.Initial) != nil ||
@@ -118,7 +118,7 @@ func (m fields) service(name string) (*desiredService, error) {
 	if template := m.take("source_template_ipv6"); template != nil {
 		values := fields(snapshotFields(template))
 		service.SourceTemplateIpv6 = &pb.Ipv6SourceTemplate{}
-		if values.address("address", 128, &service.SourceTemplateIpv6.Address) != nil || scalar(values, "prefix_length", "!!int", &service.SourceTemplateIpv6.PrefixLength) != nil || len(values) != 0 {
+		if values.Address("address", 128, &service.SourceTemplateIpv6.Address) != nil || scalar(values, "prefix_length", "!!int", &service.SourceTemplateIpv6.PrefixLength) != nil || len(values) != 0 {
 			return nil, errIncomplete
 		}
 	}
@@ -140,7 +140,7 @@ func (m fields) service(name string) (*desiredService, error) {
 	}
 	var weight, quorum uint64
 	for idx, node := range reals.Content {
-		real, state, err := fields(snapshotFields(node)).real()
+		real, state, err := fields(snapshotFields(node)).Real()
 		if err != nil {
 			return nil, fmt.Errorf("real %d: %w", idx, err)
 		}
@@ -173,7 +173,7 @@ func (m *ServicesSnapshot) LoadInventory(virtual, modules *yaml.Node, orders map
 	m.virtual = map[string]*desiredService{}
 	m.modules = map[string]desiredModule{}
 	for name, node := range snapshotFields(virtual) {
-		service, err := fields(snapshotFields(node)).service(name)
+		service, err := fields(snapshotFields(node)).Service(name)
 		if err != nil {
 			return fmt.Errorf("virtual_services.%s: %w", name, err)
 		}

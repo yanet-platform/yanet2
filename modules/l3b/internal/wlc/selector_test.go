@@ -1,4 +1,4 @@
-package wlc
+package wlc_test
 
 import (
 	"crypto/sha256"
@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 )
 
 func Test_Build_Reference(t *testing.T) {
@@ -20,7 +22,7 @@ func Test_Build_Reference(t *testing.T) {
 	}
 	keys := []string{"\x04\xc0\x00\x02\x01\x01\x00\x50\x00\x02i1", "\x04\xc0\x00\x02\x02\x01\x00\x50\x00\x02i1"}
 	const mixed = "175902b0469e93db07c4b740ddc8ae3f2ed56bc4fbb42eb0f49d32d891d6e61d"
-	var previous *Selector
+	var previous *wlc.Selector
 	for _, tc := range []struct {
 		weights, counts []uint32
 		digest          string
@@ -32,42 +34,46 @@ func Test_Build_Reference(t *testing.T) {
 		{[]uint32{1, 0}, []uint32{3200, 0}, "59ec91dcb7dc65b5f928091cb0e25c26729a0a4453ebe7d8244fc1ceae7d9712"},
 		{[]uint32{1, 2}, []uint32{1056, 2144}, mixed},
 	} {
-		next, ring, err := Build(previous, keys, tc.weights)
+		next, ring, err := wlc.Build(previous, keys, tc.weights)
 		require.NoError(t, err)
-		require.Equal(t, "1ab7051b9d429e6ca0ceaf3a650e808cdddb3356071c043ebd5bc682c1968da0", checksum(next.heads[0]))
-		require.Equal(t, "49bf4e7965d29ef430d8491699504ed6ddafa6a6da697ee43645878003287446", checksum(next.heads[1]))
-		require.Equal(t, tc.digest, checksum(next.lookup))
-		require.Equal(t, tc.counts, next.counts)
-		require.EqualValues(t, len(next.lookup)-len(ring), next.invalidCells)
+		state := next.Snapshot()
+		require.Equal(t, "1ab7051b9d429e6ca0ceaf3a650e808cdddb3356071c043ebd5bc682c1968da0", checksum(state.Heads[0]))
+		require.Equal(t, "49bf4e7965d29ef430d8491699504ed6ddafa6a6da697ee43645878003287446", checksum(state.Heads[1]))
+		require.Equal(t, tc.digest, checksum(state.Lookup))
+		require.Equal(t, tc.counts, state.Counts)
+		require.EqualValues(t, len(state.Lookup)-len(ring), state.InvalidCells)
 		require.Len(t, ring, int(tc.counts[0]+tc.counts[1]))
 		previous = next
 	}
-	adjusted, _, err := Build(nil, keys, []uint32{1, 3})
+	adjusted, _, err := wlc.Build(nil, keys, []uint32{1, 3})
 	require.NoError(t, err)
-	require.Equal(t, []uint32{16, 48}, adjusted.requested)
-	require.Equal(t, []uint32{14, 48}, adjusted.enabled)
-	require.Equal(t, []uint32{864, 2336}, adjusted.counts)
-	_, _, err = Build(adjusted, keys, []uint32{0, 0})
+	initialState := adjusted.Snapshot()
+	require.Equal(t, []uint32{16, 48}, initialState.Requested)
+	require.Equal(t, []uint32{14, 48}, initialState.Enabled)
+	require.Equal(t, []uint32{864, 2336}, initialState.Counts)
+	_, _, err = wlc.Build(adjusted, keys, []uint32{0, 0})
 	require.NoError(t, err)
-	storage := make([]uint32, len(adjusted.lookup))
-	_, _, err = BuildInto(adjusted, keys, []uint32{3, 1}, storage[:len(storage)-1])
+	storage := make([]uint32, len(initialState.Lookup))
+	_, _, err = wlc.BuildInto(adjusted, keys, []uint32{3, 1}, storage[:len(storage)-1])
 	require.Error(t, err)
-	reordered, ring, err := BuildInto(adjusted, []string{keys[1], keys[0]}, []uint32{3, 1}, storage)
+	reordered, ring, err := wlc.BuildInto(adjusted, []string{keys[1], keys[0]}, []uint32{3, 1}, storage)
 	require.NoError(t, err)
+	reorderedState := reordered.Snapshot()
 	require.Same(t, &storage[0], &ring[0])
-	require.Equal(t, "56c73a787ac1d227fd8a734f8a44b1e5c8bddbe10e305d5cb0be2a476abcb515", checksum(reordered.lookup))
+	require.Equal(t, "56c73a787ac1d227fd8a734f8a44b1e5c8bddbe10e305d5cb0be2a476abcb515", checksum(reorderedState.Lookup))
 	for idx, owner := range ring {
-		require.Equal(t, 1-adjusted.lookup[idx], owner)
+		require.Equal(t, 1-initialState.Lookup[idx], owner)
 	}
 	clear(storage)
-	require.Equal(t, adjusted.lookup, reordered.lookup)
+	require.Equal(t, adjusted.Snapshot().Lookup, reordered.Snapshot().Lookup)
 	// Updating only B must preserve A's adjusted prefix even in reversed order.
-	changed, _, err := Build(reordered, []string{keys[1], keys[0]}, []uint32{2, 1})
+	changed, _, err := wlc.Build(reordered, []string{keys[1], keys[0]}, []uint32{2, 1})
 	require.NoError(t, err)
-	require.Equal(t, []uint32{16, 32}, changed.requested)
-	require.Equal(t, []uint32{14, 32}, changed.enabled)
-	require.Equal(t, []uint32{928, 2272}, changed.counts)
-	require.Equal(t, "54d6c9931c226b6b79daab6fbdaeaaf6cf0d3ec876d91e3b3ba20e677567c995", checksum(changed.lookup))
+	changedState := changed.Snapshot()
+	require.Equal(t, []uint32{16, 32}, changedState.Requested)
+	require.Equal(t, []uint32{14, 32}, changedState.Enabled)
+	require.Equal(t, []uint32{928, 2272}, changedState.Counts)
+	require.Equal(t, "54d6c9931c226b6b79daab6fbdaeaaf6cf0d3ec876d91e3b3ba20e677567c995", checksum(changedState.Lookup))
 }
 
 // Test_Build_IntervalHistory verifies that updates preserve adjusted prefixes
@@ -98,28 +104,31 @@ func Test_Build_PartitionedIntervals(t *testing.T) {
 // Compare the entire ring with a serial walk from the preceding active head.
 func checkHistory(t *testing.T, keys, order []string, initial []uint32, history [][]uint32) {
 	t.Helper()
-	previous, _, err := Build(nil, keys, initial)
+	previous, _, err := wlc.Build(nil, keys, initial)
 	require.NoError(t, err)
 	for _, weights := range history {
-		prior := slices.Clone(previous.lookup)
-		enabled := slices.Clone(previous.enabled)
+		priorState := previous.Snapshot()
+		prior := priorState.Lookup
+		enabled := priorState.Enabled
+		const invalid = ^uint32(0)
 		owners := make([]uint32, len(prior))
 		for idx := range owners {
 			owners[idx] = invalid
 		}
 		for idx, key := range order {
 			position := slices.Index(keys, key)
-			if request := 16 * weights[idx]; request != previous.requested[position] {
+			if request := 16 * weights[idx]; request != priorState.Requested[position] {
 				enabled[position] = request
 			}
-			for _, head := range previous.heads[position][:enabled[position]] {
+			for _, head := range priorState.Heads[position][:enabled[position]] {
 				owners[head] = uint32(position)
 			}
 		}
-		next, ring, err := Build(previous, order, weights)
+		next, ring, err := wlc.Build(previous, order, weights)
 		require.NoError(t, err)
-		require.Equal(t, prior, previous.lookup)
-		require.Equal(t, enabled, next.enabled)
+		state := next.Snapshot()
+		require.Equal(t, prior, previous.Snapshot().Lookup)
+		require.Equal(t, enabled, state.Enabled)
 		counts := make([]uint32, len(keys))
 		owner := uint32(invalid)
 		for idx := range 2 * len(owners) {
@@ -130,8 +139,8 @@ func checkHistory(t *testing.T, keys, order []string, initial []uint32, history 
 			if idx < len(owners) {
 				continue
 			}
-			active := next.active[position/64]&(uint64(1)<<(position%64)) != 0
-			if next.lookup[position] != owner || active != (owners[position] != invalid) {
+			active := state.Active[position/64]&(uint64(1)<<(position%64)) != 0
+			if state.Lookup[position] != owner || active != (owners[position] != invalid) {
 				t.Fatalf("weights %v: wrong interval at %d", weights, position)
 			}
 			if owner != invalid {
@@ -141,8 +150,8 @@ func checkHistory(t *testing.T, keys, order []string, initial []uint32, history 
 				}
 			}
 		}
-		require.Equal(t, counts, next.counts)
-		require.EqualValues(t, len(owners)-len(ring), next.invalidCells)
+		require.Equal(t, counts, state.Counts)
+		require.EqualValues(t, len(owners)-len(ring), state.InvalidCells)
 		previous = next
 	}
 }

@@ -68,7 +68,7 @@ func writeReceipt(file *os.File, data []byte, offset int64) error {
 // A visible ready byte must never authorize an unsynced or torn payload.
 func (m intent) Confirm(file *os.File) error {
 	// Pin the only repairable header before touching the previous receipt.
-	digest := sha256.Sum256(m.header())
+	digest := sha256.Sum256(m.Header())
 	if err := writeReceipt(file, digest[:], readyOffset+1); err != nil {
 		return err
 	}
@@ -82,13 +82,13 @@ func (m intent) Confirm(file *os.File) error {
 	return writeReceipt(file, []byte{1}, readyOffset)
 }
 
-func (m intent) confirmed(file *os.File) bool {
+func (m intent) Confirmed(file *os.File) bool {
 	version, digest, err := receipt(file)
-	return err == nil && version == m.version && digest == sha256.Sum256(m.header())
+	return err == nil && version == m.version && digest == sha256.Sum256(m.Header())
 }
 
 // The header and body share one rename. The file remains a YAML document.
-func (m intent) header() []byte {
+func (m intent) Header() []byte {
 	return fmt.Appendf(nil, "# l3b %d %d %x", m.previous, m.version, m.digest)
 }
 
@@ -111,7 +111,7 @@ func publishedSnapshot(path string) (*ServicesSnapshot, intent, error) {
 	}
 	version, err := strconv.ParseUint(string(fields[3]), 10, 64)
 	stamp := NewIntent(previous, version, sha256.Sum256(body))
-	if err != nil || previous >= version || !bytes.Equal(header, stamp.header()) {
+	if err != nil || previous >= version || !bytes.Equal(header, stamp.Header()) {
 		return nil, intent{}, errIncomplete
 	}
 	snapshot, err := ReadServicesSnapshot(bytes.NewReader(body), int64(len(body)), snapshotLimit, version)
@@ -169,11 +169,11 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 		return err
 	}
 	last, digest, err := receipt(lock)
-	if errors.Is(err, errPendingReceipt) && (last == 0 || last == previous) && current == next && digest == sha256.Sum256(next.header()) {
+	if errors.Is(err, errPendingReceipt) && (last == 0 || last == previous) && current == next && digest == sha256.Sum256(next.Header()) {
 		// Only the independently verified exact retry may repair an interrupted receipt.
 		return next.Confirm(lock)
 	}
-	if err != nil || current.version < last || last != 0 && current.version == last && digest != sha256.Sum256(current.header()) {
+	if err != nil || current.Version() < last || last != 0 && current.Version() == last && digest != sha256.Sum256(current.Header()) {
 		return errIncomplete
 	}
 	if current == next {
@@ -188,10 +188,10 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 		}
 		return next.Confirm(lock)
 	}
-	if current.version != previous || last != previous {
-		return fmt.Errorf("services.yaml: expected version %d, found %d", previous, current.version)
+	if current.Version() != previous || last != previous {
+		return fmt.Errorf("services.yaml: expected version %d, found %d", previous, current.Version())
 	}
-	if err := replaceFile(path, append(append(next.header(), '\n'), body...)); err != nil {
+	if err := replaceFile(path, append(append(next.Header(), '\n'), body...)); err != nil {
 		return err
 	}
 	return next.Confirm(lock)
