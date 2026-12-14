@@ -33,38 +33,21 @@ func testRouteMPLS(t *testing.T, fw *framework.TestFramework) {
 	})
 
 	fw.Run("Create_RouteMPLS_Config", func(fw *framework.TestFramework, t *testing.T) {
-		// Updates change an existing config only, so create it first.
-		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " create --name route-mpls")
+		// One rule per inner and outer family pair, in the shape show prints.
+		require.NoError(t, fw.CreateConfigFile("route-mpls.yaml", `rules:
+  - prefix: "5.0.0.0/9"
+    nexthop: {source_ip: "4.2.4.2", destination_ip: "10.12.1.1", label: 45, weight: 5, counter: "4-4"}
+  - prefix: "6.0.0.0/10"
+    nexthop: {source_ip: "2424::1212", destination_ip: "ccee::11", label: 45, weight: 5, counter: "4-6"}
+  - prefix: "66::/17"
+    nexthop: {source_ip: "4.2.4.2", destination_ip: "10.12.1.1", label: 45, weight: 5, counter: "6-4"}
+  - prefix: "88::/19"
+    nexthop: {source_ip: "2424::1212", destination_ip: "ccee::11", label: 45, weight: 5, counter: "6-6"}
+`), "Failed to create route-mpls rules file")
+
+		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " create --name route-mpls /mnt/config/route-mpls.yaml")
 		require.NoError(t, err, "Failed to create route-mpls config")
 		t.Logf("Create config output: %s", output)
-	})
-
-	fw.Run("Insert_Static_RouteMPLS-4-4", func(fw *framework.TestFramework, t *testing.T) {
-		// Insert route with the nexthop (do_flush is automatic in insert command)
-		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " update --name route-mpls -p 5.0.0.0/9 --dst 10.12.1.1 --src 4.2.4.2 --label 45 --weight 5 --counter 4-4")
-		require.NoError(t, err, "Failed to insert route")
-		t.Logf("Insert route output: %s", output)
-	})
-
-	fw.Run("Insert_Static_RouteMPLS-4-6", func(fw *framework.TestFramework, t *testing.T) {
-		// Insert route with the nexthop (do_flush is automatic in insert command)
-		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " update --name route-mpls -p 6.0.0.0/10 --dst ccee::11 --src 2424::1212 --label 45 --weight 5 --counter 4-6")
-		require.NoError(t, err, "Failed to insert route")
-		t.Logf("Insert route output: %s", output)
-	})
-
-	fw.Run("Insert_Static_RouteMPLS-6-4", func(fw *framework.TestFramework, t *testing.T) {
-		// Insert route with the nexthop (do_flush is automatic in insert command)
-		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " update --name route-mpls -p 0066::0/17 --dst 10.12.1.1 --src 4.2.4.2 --label 45 --weight 5 --counter 6-4")
-		require.NoError(t, err, "Failed to insert route")
-		t.Logf("Insert route output: %s", output)
-	})
-
-	fw.Run("Insert_Static_RouteMPLS-6-6", func(fw *framework.TestFramework, t *testing.T) {
-		// Insert route with the nexthop (do_flush is automatic in insert command)
-		output, err := fw.ExecuteCommand(framework.CLIRouteMPLS + " update --name route-mpls -p 0088::0/19 --dst ccee::11 --src 2424::1212 --label 45 --weight 5 --counter 6-6")
-		require.NoError(t, err, "Failed to insert route")
-		t.Logf("Insert route output: %s", output)
 	})
 
 	fw.Run("Configure_RouteMPLS_Module", func(fw *framework.TestFramework, t *testing.T) {
