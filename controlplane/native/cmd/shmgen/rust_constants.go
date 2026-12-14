@@ -109,12 +109,13 @@ func (m *elfImage) Pointer(address uint64) (uint64, error) {
 	return m.Integer(address, 8)
 }
 
-// rustConstant retains the registration attached to a module type string
+// rustConstant retains the registration attached to a type string
 // until all definitions of its static have been compared.
 type rustConstant struct {
 	Constant        constant
 	Field, Identity string
 	Root            *recordType
+	Links           []objectLink
 }
 
 // staticConstants reads a static of integers, string slices and bindings.
@@ -162,8 +163,8 @@ func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]rust
 				return nil, fmt.Errorf("constant %s: %w", field.Name, err)
 			}
 		case *dwarf.StructType:
-			if m.modules[field.Name] != "" {
-				err = m.moduleBinding(&item, at, fieldType)
+			if request, ok := m.bindings[field.Name]; ok {
+				err = m.readBinding(&item, at, fieldType, request.Kind)
 			} else {
 				value.Text, err = m.text(at, fieldType)
 			}

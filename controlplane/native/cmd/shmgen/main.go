@@ -41,6 +41,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/build/constraint"
 	"go/token"
 	"go/types"
 	"maps"
@@ -64,17 +65,22 @@ func main() {
 		"comma-separated struct.field pointers to pointers that C stores relative to absolute elements")
 	constants := flag.String("constants", "",
 		"comma-separated enums whose enumerators become typed constants, or Rust statics whose fields do")
-	modules := map[string]string{}
-	flag.Func("module", "FIELD=NAME Rust module binding in the constants static and its Go root name; repeatable",
-		func(value string) error {
-			field, name, ok := strings.Cut(value, "=")
-			if !ok || field == "" || modules[field] != "" || !token.IsIdentifier(name) || !token.IsExported(name) {
-				return fmt.Errorf("%w: expected a unique FIELD=GoName, got %q", errInvalidRootName, value)
-			}
-			modules[field] = name
-			return nil
-		},
-	)
+	tag := flag.String("tag", "", "additional Go build tag of the package defining the roots' cleanup methods")
+	bindings := map[string]bindingRequest{}
+	for _, kind := range []string{"Module", "Object"} {
+		flag.Func(strings.ToLower(kind), "FIELD=Root[,Handle] Rust registration, Go root and optional owner alias; repeatable",
+			func(value string) error {
+				field, names, ok := strings.Cut(value, "=")
+				root, handle, alias := strings.Cut(names, ",")
+				if !ok || field == "" || bindings[field].Root != "" || !token.IsIdentifier(root) || !token.IsExported(root) ||
+					alias && (!token.IsIdentifier(handle) || !token.IsExported(handle)) {
+					return fmt.Errorf("%w: expected a unique FIELD=Root[,Handle], got %q", errInvalidRootName, value)
+				}
+				bindings[field] = bindingRequest{Kind: kind, Root: root, Handle: handle}
+				return nil
+			},
+		)
+	}
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
@@ -86,7 +92,7 @@ func main() {
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
 			"[-language c|rust] [-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
-			"[-constants ENUM,...] [-module FIELD=NAME] [STRUCT...]",
+			"[-constants ENUM,...] [-module FIELD=Root[,Handle]] [-object FIELD=Root[,Handle]] [-tag TAG] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -100,7 +106,8 @@ func main() {
 		Locals:      map[string]bool{},
 		Relatives:   map[string]bool{},
 		Externs:     externs,
-		Modules:     modules,
+		Bindings:    bindings,
+		Tag:         *tag,
 	}
 	for local := range strings.SplitSeq(*locals, ",") {
 		if local != "" {
@@ -140,10 +147,15 @@ type options struct {
 	// Constants holds the enumerations whose enumerators become typed
 	// constants, and the Rust statics whose fields do.
 	Constants []string
-	// Modules maps fields of Rust constants statics to nominal Go roots.
-	Modules map[string]string
+	// Bindings maps fields of Rust constants statics to nominal Go roots.
+	Bindings map[string]bindingRequest
+	Tag      string
 	// Externs maps each type another package has a view of to that view.
 	Externs map[string]externView
+}
+
+type bindingRequest struct {
+	Kind, Root, Handle string
 }
 
 // externView is the view another package declares of a type.
@@ -290,13 +302,21 @@ func run(options options, roots []string) error {
 	if !ok {
 		return fmt.Errorf("%s: unsupported machine %v", binary, file.Machine)
 	}
-	constraint := "//go:build linux && " + goarch
+	buildConstraint := "//go:build linux && " + goarch
+	if options.Tag != "" {
+		expr, err := constraint.Parse("//go:build " + options.Tag)
+		tag, ok := expr.(*constraint.TagExpr)
+		if err != nil || !ok || tag.Tag != options.Tag {
+			return fmt.Errorf("invalid Go build tag %q", options.Tag)
+		}
+		buildConstraint += " && " + options.Tag
+	}
 
 	var input frontend
 	switch options.Language {
 	case "", "c":
-		if len(options.Modules) != 0 {
-			return fmt.Errorf("-module requires -language rust")
+		if len(options.Bindings) != 0 {
+			return fmt.Errorf("-module and -object require -language rust")
 		}
 		input, err = newCFrontend(data, file.ByteOrder, options)
 	case "rust":
@@ -315,7 +335,7 @@ func run(options options, roots []string) error {
 	if err != nil {
 		return err
 	}
-	source, test, err := emitter.Generate(packageName, importPath, filepath.Base(binary), constraint, testOutput != "")
+	source, test, err := emitter.Generate(packageName, importPath, filepath.Base(binary), buildConstraint, testOutput != "")
 	if err != nil {
 		return err
 	}

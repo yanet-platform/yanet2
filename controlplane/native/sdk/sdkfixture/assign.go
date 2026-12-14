@@ -134,7 +134,7 @@ func transportJoint(node *transport) joint[layout.ClassifyAttrLine, layout.Class
 // Nodes are allocated parent first, so a failure frees what the build
 // took through the configuration's own free; an exhausted agent fails
 // with the allocator's out-of-memory error.
-func NewAssignConfig(owner *agent.Agent, name string, rules []AssignRule) (*sdk.Module, error) {
+func NewAssignConfig(owner *agent.Agent, name string, rules []AssignRule) (*AssignHandle, error) {
 	for idx, rule := range rules {
 		if err := checkAssignRule(rule); err != nil {
 			return nil, fmt.Errorf("rule %d of assign module %q: %w", idx, name, err)

@@ -9,7 +9,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
@@ -34,48 +33,22 @@ const (
 // refused before anything is allocated. A failure frees what the build
 // took through the object's own free; an exhausted agent fails with the
 // allocator's out-of-memory error.
-func NewStateObject(owner *agent.Agent, name string, seed, count uint64) (*layout.CpObject, error) {
-	if err := cpconfig.CheckObjectNames(StateType, name); err != nil {
+func NewStateObject(owner *agent.Agent, name string, seed, count uint64) (*StateHandle, error) {
+	if err := cpconfig.CheckObjectName(name); err != nil {
 		return nil, err
 	}
 	if count > uint64(shmalloc.MaxSize)/uint64(unsafe.Sizeof(atomic.Uint64{})) {
 		return nil, fmt.Errorf("state object %q of %d slots, past the largest block: %w", name, count, ErrInvalidArgument)
 	}
 
-	context := &owner.Agent.MemoryContext
-	object := shmalloc.AllocNode[ObjectConfigStateConfig](context, 0)
-	if object == nil {
-		return nil, fmt.Errorf("allocate state object %q: %w", name, shmalloc.ErrNoMemory)
-	}
-	object.Body = StateConfig{}
-	if err := cpconfig.InitObject(&object.Header, owner, StateType, name); err != nil {
-		shmalloc.FreeNode(context, object, 0)
-		return nil, err
-	}
-	if err := buildState(object, owner.Instance.Dp.WorkerCount, seed, count); err != nil {
-		destroyState(object)
-		return nil, fmt.Errorf("build state object %q: %w", name, err)
-	}
-	return &object.Header, nil
-}
-
-// FreeStateObject frees a state object no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeStateObject(object *layout.CpObject) error {
-	if err := cpconfig.TryDestroyObject(object); err != nil {
-		return err
-	}
-	owner := object.Entity.Agent.Get()
-	destroyState((*ObjectConfigStateConfig)(unsafe.Pointer(object)))
-	cpconfig.DestroyReleased(owner)
-	return nil
+	return sdk.BuildObject(owner, name, func(object *StateObject) error {
+		return buildState(object, owner.Instance.Dp.WorkerCount, seed, count)
+	})
 }
 
 // buildState builds the body in the SDK's order: the seed, the slots,
 // the slot per worker, the regions, the gauge and the locked count.
-func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) error {
+func buildState(object *StateObject, workers, seed, count uint64) error {
 	context := &object.Header.Entity.MemoryContext
 	body := &object.Body
 	body.Seed = seed
@@ -101,18 +74,12 @@ func buildState(object *ObjectConfigStateConfig, workers, seed, count uint64) er
 	return nil
 }
 
-// destroyState frees what the body holds in the SDK's release order,
-// field by field, then the header and the block.
-func destroyState(object *ObjectConfigStateConfig) {
-	context := &object.Header.Entity.MemoryContext
-	body := &object.Body
-	freeSlice(context, &body.Slots)
-	sdk.FreeSlots(context, &body.Workers)
-	sdk.FreeRegions(context, &body.Regions)
-
-	owner := object.Header.Entity.Agent.Get()
-	cpconfig.FiniObject(&object.Header)
-	shmalloc.FreeNode(&owner.MemoryContext, object, 0)
+// ReleaseBody releases the object's children, not the header or root.
+func (m *StateObject) ReleaseBody() {
+	context := &m.Header.Entity.MemoryContext
+	freeSlice(context, &m.Body.Slots)
+	sdk.FreeSlots(context, &m.Body.Workers)
+	sdk.FreeRegions(context, &m.Body.Regions)
 }
 
 // StateShape is the shape of a state object, as one query reads it: its
@@ -125,11 +92,6 @@ type StateShape struct {
 	RegionLen uint64
 }
 
-// stateOf returns the body of a state object.
-func stateOf(object *layout.CpObject) *StateConfig {
-	return &(*ObjectConfigStateConfig)(unsafe.Pointer(object)).Body
-}
-
 // stateSlots returns the slots of a state object.
 func stateSlots(state *StateConfig) []atomic.Uint64 {
 	return unsafe.Slice(state.Slots.Ptr.Get(), state.Slots.Len)
@@ -137,8 +99,8 @@ func stateSlots(state *StateConfig) []atomic.Uint64 {
 
 // stateSlot returns slot index of a state object, which may be
 // published; an index past the slots is refused.
-func stateSlot(object *layout.CpObject, index uint64) (*atomic.Uint64, error) {
-	slots := stateSlots(stateOf(object))
+func stateSlot(state *StateConfig, index uint64) (*atomic.Uint64, error) {
+	slots := stateSlots(state)
 	if index >= uint64(len(slots)) {
 		return nil, fmt.Errorf("slot %d of a state object of %d slots: %w", index, len(slots), ErrInvalidArgument)
 	}
@@ -147,8 +109,8 @@ func stateSlot(object *layout.CpObject, index uint64) (*atomic.Uint64, error) {
 
 // StateSlot returns the value of slot index of a state object, which may
 // be published.
-func StateSlot(object *layout.CpObject, index uint64) (uint64, error) {
-	slot, err := stateSlot(object, index)
+func StateSlot(state *StateConfig, index uint64) (uint64, error) {
+	slot, err := stateSlot(state, index)
 	if err != nil {
 		return 0, err
 	}
@@ -157,8 +119,8 @@ func StateSlot(object *layout.CpObject, index uint64) (uint64, error) {
 
 // StateAdd adds delta to slot index of a state object, which may be
 // published, and returns the sum, wrapping.
-func StateAdd(object *layout.CpObject, index, delta uint64) (uint64, error) {
-	slot, err := stateSlot(object, index)
+func StateAdd(state *StateConfig, index, delta uint64) (uint64, error) {
+	slot, err := stateSlot(state, index)
 	if err != nil {
 		return 0, err
 	}
@@ -167,36 +129,25 @@ func StateAdd(object *layout.CpObject, index, delta uint64) (uint64, error) {
 
 // StateLocked returns the locked count of a state object, which may be
 // published, read under its lock.
-func StateLocked(object *layout.CpObject) uint64 {
-	return StateLockedAdd(object, 0)
+func StateLocked(state *StateConfig) uint64 {
+	return StateLockedAdd(state, 0)
 }
 
 // StateLockedAdd adds delta to the locked count of a state object, which
 // may be published, under its lock, as the stash adds to it, and returns
 // the sum, wrapping.
-func StateLockedAdd(object *layout.CpObject, delta uint64) uint64 {
-	locked := &stateOf(object).Locked
+func StateLockedAdd(state *StateConfig, delta uint64) uint64 {
+	locked := &state.Locked
 	shm.Lock(&locked.Lock.Word)
 	defer shm.Unlock(&locked.Lock.Word)
 	locked.Value += delta
 	return locked.Value
 }
 
-// StateSeed returns the seed a state object was built from.
-func StateSeed(object *layout.CpObject) uint64 {
-	return stateOf(object).Seed
-}
-
 // StateValues writes the values of a state object's slots, from the
 // first, into as many places as values has, and returns the number of
 // slots; the places past the slots end up zero.
-func StateValues(object *layout.CpObject, values []uint64) uint64 {
-	return readSlots(stateOf(object), values)
-}
-
-// readSlots writes the values of the slots into the places and returns
-// the number of slots, zeroing the places past them.
-func readSlots(state *StateConfig, values []uint64) uint64 {
+func StateValues(state *StateConfig, values []uint64) uint64 {
 	slots := stateSlots(state)
 	clear(values)
 	for idx := range min(len(values), len(slots)) {
@@ -208,8 +159,7 @@ func readSlots(state *StateConfig, values []uint64) uint64 {
 // ReadStateShape writes the shape of a state object into shape and
 // returns its number of slots, the length of the places StateValues fills
 // whole.
-func ReadStateShape(object *layout.CpObject, shape *StateShape) uint64 {
-	state := stateOf(object)
+func ReadStateShape(state *StateConfig, shape *StateShape) uint64 {
 	*shape = StateShape{
 		Seed:      state.Seed,
 		Slots:     state.Slots.Len,

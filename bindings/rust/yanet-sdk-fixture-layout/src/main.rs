@@ -11,13 +11,13 @@ use core::{hint::black_box, ptr};
 
 use yanet_sdk::{
     Module, ModuleConfig, Object, ObjectConfig, ShmLayout,
-    layout::{ModuleBinding, module},
+    layout::{ModuleBinding, ObjectBinding, module, object},
 };
 use yanet_sdk_fixture::{
     FIXTURE_MODE_ALLOC_PREPEND, FIXTURE_MODE_CLONE, FIXTURE_MODE_EMIT, FIXTURE_MODE_FORGET, FIXTURE_MODE_FORWARD,
     FIXTURE_MODE_FREE, FIXTURE_MODE_PARITY, FIXTURE_MODE_PASS, FIXTURE_MODE_REENTER, FIXTURE_MODE_RESOLVE,
-    FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture, Stash, State, StateConfig,
-    Tally, assign::Assign, hosts::Hosts, sweep::Sweep,
+    FIXTURE_MODE_RESOLVE_INPUT, FIXTURE_MODE_SHUFFLE, FIXTURE_MODE_WORKER, Fib, Fixture, Stash, State, Tally,
+    assign::Assign, hosts::Hosts, sweep::Sweep,
 };
 use yanet_sys::bindings::{RTE_PKTMBUF_HEADROOM, packet};
 
@@ -35,7 +35,7 @@ struct ShmRoots {
     hosts: ModuleConfig<<Hosts as Module>::Config>,
     stash: ModuleConfig<<Stash as Module>::Config>,
     sweep: ModuleConfig<<Sweep as Module>::Config>,
-    state: ObjectConfig<StateConfig>,
+    state: ObjectConfig<<State as Object>::Config>,
 }
 
 /// The values the control plane takes as Go constants, one field each.
@@ -52,7 +52,7 @@ pub struct Constants {
     stash_type: ModuleBinding<Stash>,
     sweep_type: ModuleBinding<Sweep>,
     tally_body_offset: usize,
-    state_type: &'static str,
+    state_type: ObjectBinding<State>,
     fixture_mode_pass: u64,
     fixture_mode_forget: u64,
     fixture_mode_shuffle: u64,
@@ -87,7 +87,7 @@ pub static CONSTANTS: Constants = Constants {
     stash_type: module::<Stash>(),
     sweep_type: module::<Sweep>(),
     tally_body_offset: ModuleConfig::<<Tally as Module>::Config>::BODY_OFFSET,
-    state_type: State::TYPE,
+    state_type: object::<State>(),
     fixture_mode_pass: FIXTURE_MODE_PASS,
     fixture_mode_forget: FIXTURE_MODE_FORGET,
     fixture_mode_shuffle: FIXTURE_MODE_SHUFFLE,

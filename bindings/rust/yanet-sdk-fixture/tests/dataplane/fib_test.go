@@ -16,7 +16,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -439,10 +438,10 @@ func Test_Fib_Build_NameWithNUL_IsInvalidName(t *testing.T) {
 // Each build that fails must be refused as exhausted memory and leave the
 // agent's free memory as it was; the one that fits is freed, which must
 // restore it as well. The agents live as long as the harness does.
-func sweep(
+func sweep[H interface{ Free() error }](
 	t *testing.T,
 	bed *bed,
-	build func(owner *agent.Agent) (*sdk.Module, error),
+	build func(owner *agent.Agent) (H, error),
 	start, end, stride int,
 ) int {
 	t.Helper()
@@ -473,12 +472,12 @@ func sweep(
 
 // buildFib builds a FIB named fib of the input over the agent, without
 // registering it for cleanup.
-func buildFib(owner *agent.Agent, input sdkfixture.Fib) (*sdk.Module, error) {
+func buildFib(owner *agent.Agent, input sdkfixture.Fib) (*sdkfixture.FibHandle, error) {
 	return sdkfixture.NewFibConfig(owner, "fib", input)
 }
 
 // buildTestFib builds the test FIB over the agent for a sweep.
-func buildTestFib(owner *agent.Agent) (*sdk.Module, error) {
+func buildTestFib(owner *agent.Agent) (*sdkfixture.FibHandle, error) {
 	return buildFib(owner, fibInput())
 }
 

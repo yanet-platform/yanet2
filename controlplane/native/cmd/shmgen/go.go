@@ -96,6 +96,13 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 		}
 	}
 	externs := map[string]string{}
+	for _, typ := range graph.Roots {
+		if root, ok := typ.(*recordType); ok && root.Registration != nil {
+			if err := m.emitRegistration(root, externs); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for key, external := range m.externals {
 		externs[key] = external.Package
 	}
@@ -349,6 +356,52 @@ func integerLiteral(value, size int64, signed bool) (string, error) {
 	return strconv.FormatUint(unsigned, 10), nil
 }
 
+// emitRegistration runs after the layout declarations so an owner alias
+// cannot silently replace a view, even one reached through another root.
+func (m *goEmitter) emitRegistration(root *recordType, imports map[string]string) error {
+	reg := root.Registration
+	name := m.names[root]
+	header, err := m.expression(root.Fields[0].Type)
+	if err != nil {
+		return err
+	}
+	body, err := m.expression(root.Fields[1].Type)
+	if err != nil {
+		return err
+	}
+	m.methods = append(m.methods, fmt.Sprintf(
+		"// %[1]sHeader returns the native header and registration.\n"+
+			"func (m *%[2]s) %[1]sHeader() (*%[3]s, string) { return &m.Header, %[4]s }\n"+
+			"func (m *%[2]s) ConfigBody() *%[5]s { return &m.Body }\n",
+		reg.Kind, name, header, reg.Type, body,
+	))
+	const native = "github.com/yanet-platform/yanet2/controlplane/native/"
+	if reg.Handle != "" {
+		if m.views[reg.Handle] != nil {
+			return fmt.Errorf("%w: owner alias %s", errNameTaken, reg.Handle)
+		}
+		imports["sdk"] = native + "sdk"
+		m.views[reg.Handle] = &view{fmt.Sprintf("type %s = sdk.%s[%s, %s, *%s]\n", reg.Handle, reg.Kind, name, body, name)}
+	}
+	for _, link := range reg.Links {
+		imports["cpconfig"] = native + "cpconfig"
+		selector := "m.Body"
+		if link.Field != "" {
+			selector += "." + link.Field
+		}
+		m.methods = append(m.methods, fmt.Sprintf(
+			"// Link%[1]s records a named link during construction, without acquiring the object.\n"+
+				"func (m *%[2]s) Link%[1]s(name string) error {\n"+
+				"index, err := cpconfig.LinkObject(&m.Header, %[3]s, name)\n"+
+				"if err != nil { return err }\n"+
+				"%[4]s.Index = index\n"+
+				"return nil\n}\n",
+			link.Field, name, link.Target, selector,
+		))
+	}
+	return nil
+}
+
 // emitRecord renders a structure's view and the checks of its size and
 // offsets.
 //
@@ -356,17 +409,6 @@ func integerLiteral(value, size int64, signed bool) (string, error) {
 // would place elsewhere is kept as raw bytes, and a flexible array, which
 // has no bytes of its own, gets an accessor sized by the caller.
 func (m *goEmitter) emitRecord(name string, typ *recordType) error {
-	if typ.ModuleType != "" {
-		header, err := m.expression(typ.Fields[0].Type)
-		if err != nil {
-			return err
-		}
-		m.methods = append(m.methods, fmt.Sprintf(
-			"// ModuleHeader returns the native header and the registered module type.\n"+
-				"func (m *%s) ModuleHeader() (*%s, string) { return &m.Header, %s }\n",
-			name, header, typ.ModuleType,
-		))
-	}
 	var body strings.Builder
 	fmt.Fprintf(&body, "// %s is the %s, %d bytes.\ntype %s struct {\n", name, typ.Description, typ.Size, name)
 	if typ.Alignment > 0 && goAlignment(typ) > 1 {

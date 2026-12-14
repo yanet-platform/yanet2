@@ -5,7 +5,6 @@ package sdkfixture_test
 import (
 	"strings"
 	"testing"
-	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
@@ -100,9 +99,9 @@ func Test_NewStateObject_PerWorkerFieldsHoldEveryWorker(t *testing.T) {
 	owner := newOwner(t, perWorkerWorkers)
 	object, err := sdkfixture.NewStateObject(owner, "state", 10, 4)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, sdkfixture.FreeStateObject(object)) })
+	t.Cleanup(func() { require.NoError(t, object.Free()) })
 
-	state := &(*sdkfixture.ObjectConfigStateConfig)(unsafe.Pointer(object)).Body
+	state := object.Body()
 
 	require.Equal(t, owner.Instance.Dp.WorkerCount, state.Workers.Workers)
 	require.False(t, state.Workers.Slots.IsNil(), "no slot block")

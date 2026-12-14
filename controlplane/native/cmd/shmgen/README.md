@@ -88,20 +88,33 @@ shmgen -language rust \
     -out controlplane/internal/view/layout_arm64.go \
     -test controlplane/internal/view/layout_arm64_test.go \
     -constants module_layout::CONSTANTS \
-    -module module_type=MyModuleRoot \
+    -module module_type=MyModuleRoot,MyHandle \
     -extern 'github.com/yanet-platform/yanet2/controlplane/native/layout:yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_module>=CpModule' \
     my_module::Runtime=Runtime \
     my_module::Mailbox=Mailbox
 ```
 
-Repeat `-module FIELD=GoName` for each module binding. The left side
-selects a field of the retained constants static, not a string or the
-body's type name. The right side names the complete allocation. Its
-`ModuleHeader` method returns `&m.Header` and the generated `ModuleType`
-constant in this example. Distinct modules with the same body get distinct
-Go types. Missing bindings, duplicate identities and unsupported formats
-fail generation before either output changes. Ordinary strings still
-generate constants, not module registrations.
+Repeat `-module FIELD=Root[,Handle]` or `-object FIELD=Root[,Handle]`
+for each registration. `FIELD` selects a field of the retained constants
+static, not a string or the body's type name. `Root` names the complete
+allocation. Its `ModuleHeader` or `ObjectHeader` method returns the header
+address and registered type. `ConfigBody` returns the in-place body. The
+optional name after the comma declares a local SDK owner alias. Implement
+`ReleaseBody` on the root in that package. If the package requires a build
+tag, pass `-tag TAG` to give both generated files the same constraint.
+
+For an object, retain `ObjectConfig<<State as Object>::Config>` and add
+`state_type: ObjectBinding<State>` initialized by `object::<State>()`.
+Use `-object state_type=StateObject,StateHandle` and map
+`yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>` to `CpObject`
+in the native layout package. A direct `state: ObjectLink<State>` in a
+bound module body gets a `LinkState(name)` method on the root. The
+generator matches `State` by the Rust type argument, not its payload.
+Collections still use the producer's batch linking logic.
+
+Distinct registrations with the same body get distinct Go types. Missing
+targets, duplicate registrations and unsupported formats fail generation
+before either output changes. Ordinary strings still generate constants.
 
 The generator runs on the build host and does not execute the target ELF.
 The shipping plugin needs no new exports, runtime calls or debuginfo.

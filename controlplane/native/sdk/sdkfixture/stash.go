@@ -23,8 +23,8 @@ import (
 // A name its field cannot hold, the state's included, is refused before
 // anything is allocated. A failure frees what the build took; an
 // exhausted agent fails with the allocator's out-of-memory error.
-func NewStashConfig(owner *agent.Agent, name, state string) (*sdk.Module, error) {
-	if err := cpconfig.CheckObjectNames(StateType, state); err != nil {
+func NewStashConfig(owner *agent.Agent, name, state string) (*StashHandle, error) {
+	if err := cpconfig.CheckObjectName(state); err != nil {
 		return nil, err
 	}
 	return sdk.BuildModule(owner, name, func(config *StashModule) error {
@@ -40,10 +40,10 @@ func (*StashModule) ReleaseBody() {}
 func buildStash(config *StashModule, state string) error {
 	module := &config.Header
 	body := &config.Body
-	var err error
-	if body.State.Index, err = cpconfig.LinkObject(module, StateType, state); err != nil {
+	if err := config.LinkState(state); err != nil {
 		return fmt.Errorf("state %q: %w", state, err)
 	}
+	var err error
 	if body.Seen.Id, err = cpconfig.RegisterCounter(&module.CounterRegistry, "seen", countValues); err != nil {
 		return fmt.Errorf("counter seen: %w", err)
 	}
@@ -77,7 +77,7 @@ func PublishedSeed(instance *zone.Instance, name string) (uint64, error) {
 func PublishedValues(instance *zone.Instance, name string, values []uint64) (uint64, error) {
 	var count uint64
 	err := readStash(instance, name, func(generation *zone.Generation, stash *StashModule) {
-		count = readSlots(linkedState(generation, stash), values)
+		count = StateValues(linkedState(generation, stash), values)
 	})
 	return count, err
 }
@@ -119,7 +119,8 @@ func readStash(
 // whose linked object it lacks.
 func linkedState(generation *zone.Generation, stash *StashModule) *StateConfig {
 	link := moduleLinks(&stash.Header)[stash.Body.State.Index]
-	return stateOf(generation.LookupObject(shm.String(link.Type[:]), shm.String(link.Name[:])))
+	header := generation.LookupObject(shm.String(link.Type[:]), shm.String(link.Name[:]))
+	return &(*StateObject)(unsafe.Pointer(header)).Body
 }
 
 // moduleLinks returns the objects a module links, in link order.
