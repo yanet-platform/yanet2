@@ -17,6 +17,16 @@ dataplane_ut_batch_take_bursts(
 	uint64_t burst_time_step_ns
 );
 
+// The caller excludes delivery and gives each lane a distinct worker.
+void
+dataplane_ut_run_locked(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+);
+
 struct dataplane_ut_stage_round {
 	uint64_t generation;
 	uint64_t iteration;

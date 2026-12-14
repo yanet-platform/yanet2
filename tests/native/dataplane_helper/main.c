@@ -44,6 +44,7 @@ static int spins = 32768;
 // The harness and what it holds between requests.
 static struct dataplane_ut *ut;
 static struct dataplane_ut_round_result result;
+static struct dataplane_ut_lane lanes[2];
 static uint8_t *scratch;
 static uint8_t *batch_memory;
 
@@ -502,11 +503,55 @@ run(const struct dataplane_helper_request *req,
 	case dataplane_helper_op_round:
 		status = input(req, req->flags != 0, &list);
 		if (status == 0) {
-			dataplane_ut_run(
-				ut, req->worker, address, &list, &result
+			report->value = dataplane_ut_run_timed(
+				ut,
+				req->worker,
+				address,
+				&list,
+				&result,
+				(const uint64_t *)req->value
 			);
 		}
 		return status;
+	case dataplane_helper_op_round_pair: {
+		const struct dataplane_helper_request *requests = address;
+		struct dataplane_helper_report *reports = (void *)req->value;
+		for (unsigned idx = 0; idx < 2; idx++) {
+			lanes[idx] = (struct dataplane_ut_lane){
+				.script = (void *)requests[idx].value,
+				.gate = requests[idx].flags,
+			};
+			// Parse both before starting either. input frees a refused
+			// list, so only assign successfully transferred packets.
+			struct packet_list parsed;
+			int err = input(&requests[idx], false, &parsed);
+			if (err == 0) {
+				lanes[idx].input = parsed;
+			} else {
+				status = err;
+			}
+		}
+		// A stuck handler cannot safely be cancelled inside a round.
+		// Bound the entire helper operation as well as the gate waits.
+		if (status == 0) {
+			alarm(10);
+			status = dataplane_ut_run_pair(
+				ut, (uint16_t)req->device, lanes
+			);
+			alarm(0);
+		}
+		for (unsigned idx = 0; idx < 2; idx++) {
+			struct dataplane_ut_lane *lane = &lanes[idx];
+			// Setup failure or a cancelled start can leave input intact.
+			free_list(lane->input);
+			reports[idx] = (struct dataplane_helper_report){
+				.value = lane->reads,
+				.output = (uint64_t)lane->result.output.first,
+				.drop = (uint64_t)lane->result.drop.first,
+			};
+		}
+		return status;
+	}
 	case dataplane_helper_op_begin_round:
 		return dataplane_ut_begin_round(ut, req->worker);
 	case dataplane_helper_op_stage: {
@@ -526,6 +571,9 @@ run(const struct dataplane_helper_request *req,
 	}
 	case dataplane_helper_op_release:
 		dataplane_ut_round_result_free(ut, &result);
+		for (unsigned idx = 0; idx < 2; idx++) {
+			dataplane_ut_round_result_free(ut, &lanes[idx].result);
+		}
 		return 0;
 	case dataplane_helper_op_free:
 		free_list(list);

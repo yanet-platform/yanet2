@@ -10,6 +10,7 @@ if yanet_go_binaries and native_layout_enabled
     'dataplane-helper',
     files('dataplane_helper/main.c'),
     native_layout_gen[1],
+    link_args: ['-Wl,--wrap=clock_gettime'],
     dependencies: [
       lib_dataplane_ut_dep,
       lib_logging_dep,
