@@ -416,6 +416,14 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 // fixture, running the checks only when the target is native.
 func checkRustViews(t *testing.T, options options, behavior, arch string, externals ...options) {
 	t.Helper()
+	output, err := runRustViews(t, options, behavior, arch, externals...)
+	require.NoError(t, err, string(output))
+}
+
+// runRustViews requires compilation for every target. Only native builds
+// run the generated checks and return their output and exit status.
+func runRustViews(t *testing.T, options options, behavior, arch string, externals ...options) ([]byte, error) {
+	t.Helper()
 	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust"
 	root, err := filepath.Abs(filepath.Join("testdata", "compiled", "rust"))
 	require.NoError(t, err)
@@ -458,12 +466,11 @@ func checkRustViews(t *testing.T, options options, behavior, arch string, extern
 	output, err := build.CombinedOutput()
 	require.NoError(t, err, string(output))
 	if arch != runtime.GOARCH {
-		return
+		return nil, nil
 	}
 	command := exec.Command(binary, "-test.v")
 	command.Dir = directory
-	output, err = command.CombinedOutput()
-	require.NoError(t, err, string(output))
+	return command.CombinedOutput()
 }
 
 // buildSDKFixture builds testdata/rust_relptr.rs as the yanet_shm crate,

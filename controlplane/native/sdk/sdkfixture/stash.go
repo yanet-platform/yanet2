@@ -4,7 +4,6 @@ package sdkfixture
 
 import (
 	"fmt"
-	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -32,9 +31,8 @@ func NewStashConfig(owner *agent.Agent, name, state string) (*StashHandle, error
 	})
 }
 
-// ReleaseBody has no owned storage to release. The header owns the link,
-// not the object it names.
-func (*StashModule) ReleaseBody() {}
+// ReleaseResources leaves the linked object with its independent owner.
+func (*StashModule) ReleaseResources() {}
 
 // buildStash builds the body in its order: the link, then the counters.
 func buildStash(config *StashModule, state string) error {
@@ -106,11 +104,11 @@ func readStash(
 		return err
 	}
 	defer generation.Release()
-	module := generation.LookupModule(StashType, name)
+	module := sdk.LookupModule[StashModule](generation, name)
 	if module == nil {
 		return fmt.Errorf("stash module %q: %w", name, cpconfig.ErrNotFound)
 	}
-	read(generation, (*StashModule)(unsafe.Pointer(module)))
+	read(generation, module)
 	return nil
 }
 
@@ -119,8 +117,8 @@ func readStash(
 // whose linked object it lacks.
 func linkedState(generation *zone.Generation, stash *StashModule) *StateConfig {
 	link := moduleLinks(&stash.Header)[stash.Body.State.Index]
-	header := generation.LookupObject(shm.String(link.Type[:]), shm.String(link.Name[:]))
-	return &(*StateObject)(unsafe.Pointer(header)).Body
+	state := sdk.LookupObject[StateObject](generation, shm.String(link.Name[:]))
+	return &state.Body
 }
 
 // moduleLinks returns the objects a module links, in link order.

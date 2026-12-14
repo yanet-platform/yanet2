@@ -4,6 +4,10 @@ package shm
 // checks each physical descriptor against its Go layout and takes the
 // element type from the descriptor, even when it stores only offsets.
 
+// Registration ties a native type name to one complete Go root. Layout-only
+// packages can declare keys without importing the native builder.
+type Registration[R any] string
+
 // Box is one value of T in a block of its own, the SDK's ShmBox<T>.
 type Box[T any] struct {
 	Ptr Ptr[T]

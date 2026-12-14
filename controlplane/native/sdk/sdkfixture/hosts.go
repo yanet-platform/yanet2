@@ -148,8 +148,8 @@ func home(key [4]byte, slots int) uint64 {
 	return uint64(binary.BigEndian.Uint32(key[:])) * fibonacci >> shift
 }
 
-// ReleaseBody frees the index before unlinking its memory context.
-func (m *HostsModule) ReleaseBody() {
+// ReleaseResources frees the index before unlinking its memory context.
+func (m *HostsModule) ReleaseResources() {
 	body := &m.Body
 	if slots := body.Hosts.Slots.Ptr.Get(); slots != nil {
 		shmalloc.FreeArray(&body.Hosts.MemoryContext, unsafe.Slice(slots, body.Hosts.Slots.Len))

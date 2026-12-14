@@ -116,8 +116,8 @@ func buildFib(config *FibModule, fib Fib) error {
 	return nil
 }
 
-// ReleaseBody frees both prefix tables and their route lists.
-func (m *FibModule) ReleaseBody() {
+// ReleaseResources frees both prefix tables and their route lists.
+func (m *FibModule) ReleaseResources() {
 	context := &m.Header.Entity.MemoryContext
 	body := &m.Body
 	freeLpm(&body.LpmV6)

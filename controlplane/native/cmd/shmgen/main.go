@@ -4,12 +4,12 @@
 // The layout is read from what the compiler emitted for the binary: each
 // field of a view sits at the offset the compiler chose, gaps become
 // explicit padding, and every definition the binary carries of one
-// structure must agree. A generated test pins each size and offset, so a
-// view the Go compiler lays out differently fails before it touches
-// shared memory. For C, the build runs it on a binary the meson target
-// native-layout compiles from the structures' headers with the project's
-// arguments. The structures reach DPDK through pointers only, which the
-// views keep opaque, so DPDK's headers take no part in their layouts.
+// structure must agree. Generated checks pin the source sizes and offsets,
+// including the boundary before any Go-only extension. For C, the
+// native-layout target compiles a binary from the structures' headers with
+// the project's arguments. The structures reach DPDK through pointers
+// only, which the views keep opaque, so DPDK's headers take no part in
+// their layouts.
 //
 // The enumerators of the enumerations named as constants become typed
 // unsigned Go constants as wide as their enumeration, so values the headers
@@ -69,18 +69,12 @@ func main() {
 	bindings := map[string]bindingRequest{}
 	for _, kind := range []string{"Module", "Object"} {
 		flag.Func(strings.ToLower(kind), "FIELD=Root[,Handle] Rust registration, Go root and optional owner alias; repeatable",
-			func(value string) error {
-				field, names, ok := strings.Cut(value, "=")
-				root, handle, alias := strings.Cut(names, ",")
-				if !ok || field == "" || bindings[field].Root != "" || !token.IsIdentifier(root) || !token.IsExported(root) ||
-					alias && (!token.IsIdentifier(handle) || !token.IsExported(handle)) {
-					return fmt.Errorf("%w: expected a unique FIELD=Root[,Handle], got %q", errInvalidRootName, value)
-				}
-				bindings[field] = bindingRequest{Kind: kind, Root: root, Handle: handle}
-				return nil
-			},
+			func(value string) error { return addBinding(bindings, kind, value) },
 		)
 	}
+	flag.Func("suffix", "FIELD=GoType control-plane extension of a module or object registration; repeatable",
+		func(value string) error { return addSuffix(bindings, value) },
+	)
 	externs := map[string]externView{}
 	flag.Func("extern", "PACKAGE:TYPE[=NAME],... types whose views that package declares as NAME; repeatable",
 		func(value string) error {
@@ -92,7 +86,7 @@ func main() {
 	if *binary == "" || *output == "" || (flag.NArg() == 0 && *constants == "") {
 		fmt.Fprintln(os.Stderr, "usage: shmgen -binary FILE -out FILE [-test FILE -import PATH] "+
 			"[-language c|rust] [-local STRUCT.FIELD,...] [-relative STRUCT.FIELD,...] [-extern PACKAGE:STRUCT,...] "+
-			"[-constants ENUM,...] [-module FIELD=Root[,Handle]] [-object FIELD=Root[,Handle]] [-tag TAG] [STRUCT...]",
+			"[-constants ENUM,...] [-module FIELD=Root[,Handle]] [-object FIELD=Root[,Handle]] [-suffix FIELD=GoType] [-tag TAG] [STRUCT...]",
 		)
 		os.Exit(2)
 	}
@@ -155,7 +149,32 @@ type options struct {
 }
 
 type bindingRequest struct {
-	Kind, Root, Handle string
+	Kind, Root, Handle, Suffix string
+}
+
+func addBinding(bindings map[string]bindingRequest, kind, value string) error {
+	field, names, ok := strings.Cut(value, "=")
+	root, handle, alias := strings.Cut(names, ",")
+	binding := bindings[field]
+	if !ok || field == "" || binding.Root != "" || !token.IsIdentifier(root) || !token.IsExported(root) ||
+		alias && (!token.IsIdentifier(handle) || !token.IsExported(handle)) {
+		return fmt.Errorf("%w: expected a unique FIELD=Root[,Handle], got %q", errInvalidRootName, value)
+	}
+	binding.Kind, binding.Root, binding.Handle = kind, root, handle
+	bindings[field] = binding
+	return nil
+}
+
+// The suffix can precede its registration on the command line.
+func addSuffix(bindings map[string]bindingRequest, value string) error {
+	field, name, ok := strings.Cut(value, "=")
+	binding := bindings[field]
+	if !ok || field == "" || !token.IsIdentifier(name) || name == "_" || binding.Suffix != "" {
+		return fmt.Errorf("%w: expected a unique -suffix FIELD=GoType, got %q", errInvalidRootName, value)
+	}
+	binding.Suffix = name
+	bindings[field] = binding
+	return nil
 }
 
 // externView is the view another package declares of a type.
@@ -283,6 +302,14 @@ func run(options options, roots []string) error {
 	output, testOutput := options.Output, options.TestOutput
 	if testOutput != "" && importPath == "" {
 		return fmt.Errorf("-test needs -import")
+	}
+	for field, binding := range options.Bindings {
+		if binding.Suffix == "" {
+			continue
+		}
+		if binding.Root == "" || testOutput == "" {
+			return fmt.Errorf("%w: -suffix %s needs a registration and -test", errInvalidRootName, field)
+		}
 	}
 	file, err := elf.Open(binary)
 	if err != nil {

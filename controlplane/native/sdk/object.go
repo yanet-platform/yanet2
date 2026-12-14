@@ -3,14 +3,38 @@
 package sdk
 
 import (
+	"unsafe"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
+type objectLayout[R any] interface {
+	*R
+	ObjectKey() Registration[R]
+}
+
 type objectRoot[R, B any] interface {
+	objectLayout[R]
 	allocation[R, B]
-	ObjectHeader() (*layout.CpObject, string)
+	ObjectHeader() *layout.CpObject
+}
+
+// LookupObject borrows a published object until the caller releases the
+// generation. An absent or invalid name returns nil.
+//
+// The root must match the complete allocation with its header at offset
+// zero. The pin grants neither release rights nor access to worker-private
+// data. Reading live state still requires its synchronization protocol.
+func LookupObject[R any, P objectLayout[R]](generation *zone.Generation, name string) *R {
+	if cpconfig.CheckObjectName(name) != nil {
+		return nil
+	}
+	var binding P
+	header := generation.LookupObject(string(binding.ObjectKey()), name)
+	return (*R)(unsafe.Pointer(header))
 }
 
 // Object owns one native object independently of the modules linking it.
@@ -32,7 +56,8 @@ func BuildObject[R, B any, P objectRoot[R, B]](owner *agent.Agent, name string, 
 		return nil, err
 	}
 	m := new(Object[R, B, P])
-	if err := m.build(owner, name, fill, P.ObjectHeader, cpconfig.InitObject, cpconfig.FiniObject); err != nil {
+	var binding P
+	if err := m.build(owner, name, fill, binding.ObjectKey(), P.ObjectHeader, cpconfig.InitObject, cpconfig.FiniObject); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -43,8 +68,7 @@ func (m *Object[R, B, P]) Header() *layout.CpObject {
 	if m.root == nil {
 		return nil
 	}
-	header, _ := m.root.ObjectHeader()
-	return header
+	return m.root.ObjectHeader()
 }
 
 // Free retires the object once no generation holds it. A refusal leaves
