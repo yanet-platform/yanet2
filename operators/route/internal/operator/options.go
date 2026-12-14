@@ -6,6 +6,8 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+
+	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
 type options struct {
@@ -78,6 +80,7 @@ type routeServiceOptions struct {
 	OnRIBUpdate       func(n int)
 	OnRIBSessionEnd   func(name string, sessionID uint64)
 	ConfiguredModules []string
+	WeightCommunity   rib.WeightCommunity
 	Log               *zap.Logger
 }
 
@@ -133,6 +136,14 @@ func WithRouteServiceOnChanged(fn func()) RouteServiceOption {
 func WithRouteServiceOnMPLSChanged(fn func()) RouteServiceOption {
 	return func(o *routeServiceOptions) {
 		o.OnMPLSChanged = fn
+	}
+}
+
+// WithRouteServiceWeightCommunity sets the large community that carries the
+// tunnel weight an MPLS lookup reports. Unset, every tunnel weighs 1.
+func WithRouteServiceWeightCommunity(community rib.WeightCommunity) RouteServiceOption {
+	return func(o *routeServiceOptions) {
+		o.WeightCommunity = community
 	}
 }
 

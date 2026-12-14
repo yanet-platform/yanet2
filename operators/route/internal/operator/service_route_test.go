@@ -1418,8 +1418,8 @@ func Test_RouteService_LookupMPLSRoute_LongestMatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.1.0.0/16"), prefix)
 	require.Len(t, response.GetRoutes(), 1)
-	require.Equal(t, []uint32{200}, response.GetRoutes()[0].GetMplsLabelStack())
-	require.True(t, response.GetRoutes()[0].GetIsBest())
+	require.Equal(t, []uint32{200}, response.GetRoutes()[0].GetRoute().GetMplsLabelStack())
+	require.True(t, response.GetRoutes()[0].GetRoute().GetIsBest())
 
 	response, err = svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
 		Name:   "route0",
@@ -1428,4 +1428,45 @@ func Test_RouteService_LookupMPLSRoute_LongestMatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, response.GetPrefix())
 	require.Empty(t, response.GetRoutes())
+}
+
+// Test_RouteService_LookupMPLSRoute_Weight verifies that a lookup reports the
+// tunnel weight the configured weight community selects, and 1 without one.
+func Test_RouteService_LookupMPLSRoute_Weight(t *testing.T) {
+	path := vpnPath("10.0.0.0/8", "192.0.2.1", "198.51.100.1", 100)
+	path.LargeCommunities = []rib.LargeCommunity{
+		{GlobalAdministrator: 13238, LocalDataPart1: 1, LocalDataPart2: 5},
+		{GlobalAdministrator: 65000, LocalDataPart1: 7, LocalDataPart2: 3},
+	}
+
+	cases := []struct {
+		name     string
+		options  []RouteServiceOption
+		expected uint64
+	}{
+		{name: "no weight community", expected: 1},
+		{
+			name: "configured weight community",
+			options: []RouteServiceOption{
+				WithRouteServiceWeightCommunity(rib.WeightCommunity{GlobalAdministrator: 65000, LocalDataPart1: 7}),
+			},
+			expected: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := append([]RouteServiceOption{WithRouteServiceConfiguredModules("route0")}, tc.options...)
+			svc := NewRouteService(neigh.NewNeighTable(), options...)
+			feedMPLSPaths(t, svc, path)
+
+			response, err := svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+				Name:   "route0",
+				IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
+			})
+			require.NoError(t, err)
+			require.Len(t, response.GetRoutes(), 1)
+			require.Equal(t, tc.expected, response.GetRoutes()[0].GetWeight())
+		})
+	}
 }

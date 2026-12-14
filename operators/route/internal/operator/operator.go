@@ -152,6 +152,7 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		WithRouteServiceOnMPLSChanged(invalidateMPLS),
 		WithRouteServiceLog(log),
 		WithRouteServiceConfiguredModules(moduleName),
+		WithRouteServiceWeightCommunity(cfg.MPLS.WeightCommunity.Community()),
 		WithRouteServiceOnRIBSessionStart(func(name string, sessionID uint64) {
 			ribHelper.OnSessionStart(name, sessionID)
 			metrics.OnRIBSessionStart(name, sessionID)

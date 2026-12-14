@@ -154,7 +154,15 @@ message LookupMPLSRouteResponse {
   // Prefix is the prefix that matched with the IP address.
   common.commonpb.v1.IPPrefix prefix = 1;
   // Routes of the matched prefix, the selected ones first.
-  repeated Route routes = 2;
+  repeated MPLSRoute routes = 2;
+}
+
+// MPLSRoute is a route of the MPLS RIB with the weight of its tunnel.
+message MPLSRoute {
+  Route route = 1;
+  // Weight is the ECMP weight the operator publishes for the tunnel, as the
+  // configured weight community selects it.
+  uint64 weight = 2;
 }
 
 // Update represents a message in the stream for inserting one route
