@@ -4,7 +4,7 @@
 
 use core::net::Ipv4Addr;
 
-use yanet_sdk::{Batch, CommitCx, Counter, Cx, HashIndex, Module, ShmLayout, ShmSlice, Traffic, Verdict};
+use yanet_sdk::{Batch, CommitCx, Counter, Cx, HashIndex, Module, ShmBox, ShmLayout, Traffic, Verdict};
 
 /// The configuration of [`Hosts`]: the index of the destination addresses,
 /// each naming its position, and a counter per position.
@@ -12,7 +12,7 @@ use yanet_sdk::{Batch, CommitCx, Counter, Cx, HashIndex, Module, ShmLayout, ShmS
 #[repr(C)]
 pub struct HostsConfig {
     pub hosts: HashIndex<Ipv4Addr>,
-    pub counters: ShmSlice<Counter<Traffic>>,
+    pub counters: ShmBox<[Counter<Traffic>]>,
 }
 
 /// Passes an IPv4 packet whose destination address the index holds and counts
@@ -29,7 +29,7 @@ impl Module for Hosts {
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let config = cx.config();
         let hosts = config.hosts.resolve(cx);
-        let counters = config.counters.as_slice(cx);
+        let counters = config.counters.resolve(cx);
         batch.dispatch(|packet| {
             let data = packet.data();
             let dst = usize::from(packet.network_offset()) + 16;

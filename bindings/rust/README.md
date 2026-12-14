@@ -283,7 +283,7 @@ the target's own crate alone, and runs shmgen on it:
   its generic arguments (`JoinNet4AttrNet4Attr`, `Lpm4`);
   more of the path, then a hash, is added only where two types would take one
   name;
-- `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmSlice<T>`,
+- `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmBox<[T]>`,
   `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` the `shm`
   package's `Box[T]`, `Slice[T]`, `PerWorker[T]`, `PerWorkerSlice[T]` and
   `PerWorkerChunks[T]`, so a control plane's
@@ -331,6 +331,13 @@ and safe `add(&Storage, Value)` replace unsafe `add_to(Value, *mut u64)`, and
 Other configuration and prepared-handle generic domains are unchanged.
 
 ## Graph resolution
+
+`ShmBox<T>` owns a single block. `ShmBox<[T; N]>` resolves to `&[T; N]`
+and stores only a relative pointer. `ShmBox<[T]>` also stores a runtime
+count and resolves to `&[T]`. Index the borrowed slice as usual:
+`config.entries.resolve(cx).get(i)`. `ObjectLink<O>::resolve(cx)` borrows
+`O::Config` from the module's generation, without owning the object.
+Use `prepared` or `handle` for its worker state.
 
 `Resolve<'g>` is a safe delegation trait returning an invariant `Graph<'g>`
 token. Existing module code taking `&impl Resolve<'g>` is unchanged. A custom

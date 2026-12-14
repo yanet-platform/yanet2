@@ -129,7 +129,10 @@ impl<L: Node, R: Node> Node for Join<L, R> {
 
     #[inline(always)]
     fn class<'g>(&'g self, cx: &impl Resolve<'g>, (left, right): Self::Key) -> u32 {
-        let (left, right) = (self.left.get(cx).class(cx, left), self.right.get(cx).class(cx, right));
+        let (left, right) = (
+            self.left.resolve(cx).class(cx, left),
+            self.right.resolve(cx).class(cx, right),
+        );
         self.pair(cx, left, right)
     }
 
@@ -143,8 +146,8 @@ impl<L: Node, R: Node> Node for Join<L, R> {
     ) {
         let (mut left, mut right) = ([0; BURST], [0; BURST]);
         sides(
-            self.left.get(cx),
-            self.right.get(cx),
+            self.left.resolve(cx),
+            self.right.resolve(cx),
             cx,
             items,
             &key,
@@ -170,7 +173,10 @@ impl<L: Node, R: Node> Rules<L, R> {
     /// The first rule a key matches, [`Rule::NONE`] for none.
     #[inline(always)]
     pub fn lookup<'g>(&'g self, cx: &impl Resolve<'g>, (left, right): (L::Key, R::Key)) -> Rule {
-        let (left, right) = (self.left.get(cx).class(cx, left), self.right.get(cx).class(cx, right));
+        let (left, right) = (
+            self.left.resolve(cx).class(cx, left),
+            self.right.resolve(cx).class(cx, right),
+        );
         self.pair(cx, left, right)
     }
 
@@ -198,8 +204,8 @@ impl<L: Node, R: Node> Rules<L, R> {
             let keys = &keys[..items.len()];
             let (mut left, mut right) = ([0; BURST], [0; BURST]);
             sides(
-                self.left.get(cx),
-                self.right.get(cx),
+                self.left.resolve(cx),
+                self.right.resolve(cx),
                 cx,
                 keys,
                 &|&key| key,
@@ -242,10 +248,10 @@ where
         right_key: impl Fn(&T) -> (C::Key, D::Key),
         mut write: impl FnMut(&T, Rule),
     ) {
-        let left = self.left.get(cx);
-        let right = self.right.get(cx);
-        let (a, b) = (left.left.get(cx), left.right.get(cx));
-        let (c, d) = (right.left.get(cx), right.right.get(cx));
+        let left = self.left.resolve(cx);
+        let right = self.right.resolve(cx);
+        let (a, b) = (left.left.resolve(cx), left.right.resolve(cx));
+        let (c, d) = (right.left.resolve(cx), right.right.resolve(cx));
         let mut classes = [(0, 0); BURST];
         for chunk in items.chunks(BURST) {
             for (pair, item) in classes.iter_mut().zip(chunk) {
@@ -295,7 +301,7 @@ impl<N: Node> Decode<N> {
     /// The first rule a key matches, [`Rule::NONE`] for none.
     #[inline(always)]
     pub fn lookup<'g>(&'g self, cx: &impl Resolve<'g>, key: N::Key) -> Rule {
-        let class = self.input.get(cx).class(cx, key);
+        let class = self.input.resolve(cx).class(cx, key);
         self.rule(cx, class)
     }
 
@@ -319,7 +325,7 @@ impl<N: Node> Decode<N> {
             let mut classes = [0; BURST];
             let classes = &mut classes[..items.len()];
             self.input
-                .get(cx)
+                .resolve(cx)
                 .classes(cx, &keys[..items.len()], |&key| key, classes);
             for (rule, &class) in rules.iter_mut().zip(&*classes) {
                 *rule = self.rule(cx, class);

@@ -55,7 +55,7 @@ pub mod dp {
             #[cfg(not(slice_as_slot))]
             type Layout = Slot<T>;
             #[cfg(slice_as_slot)]
-            type Layout = yanet_shm::rel::ShmSlice<T>;
+            type Layout = yanet_shm::rel::shape::Slice<T>;
         }
 
         impl<T> WorkerShape for [T] {
@@ -146,6 +146,8 @@ pub struct Workers {
     region: Group<PerWorker<[u64]>>,
     rows: Group<PerWorker<[[u32; 4]]>>,
     marker: Group<core::marker::PhantomData<[u8]>>,
+    #[cfg(not(stale_box))]
+    callback: Group<core::marker::PhantomData<fn() -> yanet_shm::rel::ShmBox<[u64]>>>,
     #[cfg(stale_slot)]
     stale: dp::fields::PerWorker<Budget>,
     #[cfg(stale_region)]

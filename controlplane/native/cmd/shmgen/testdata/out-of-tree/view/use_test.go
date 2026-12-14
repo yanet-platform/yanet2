@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 
 	view "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/out-of-tree/view"
 )
@@ -14,13 +15,19 @@ import (
 // Test_Config_BuildInPlace verifies that generated relative pointers and
 // atomics can build a graph inside aligned backing storage.
 func Test_Config_BuildInPlace(t *testing.T) {
-	storage := make([]byte, view.ConfigSize+view.ConfigAlign+2*view.RouteSize)
+	type Families = [2]shm.Slice[view.Route]
+	storage := make([]byte, view.ConfigSize+view.ConfigAlign+unsafe.Sizeof(Families{})+3*view.RouteSize)
 	base := unsafe.Pointer(unsafe.SliceData(storage))
 	padding := -uintptr(base) & (view.ConfigAlign - 1)
 	config := (*view.Config)(unsafe.Add(base, padding))
-	routes := unsafe.Slice((*view.Route)(unsafe.Add(unsafe.Pointer(config), view.ConfigSize)), 2)
+	families := (*Families)(unsafe.Add(unsafe.Pointer(config), view.ConfigSize))
+	routes := unsafe.Slice((*view.Route)(unsafe.Add(unsafe.Pointer(families), unsafe.Sizeof(*families))), 3)
 	routes[0].Port = 443
 	routes[1].Port = 8443
+	routes[2].Port = 9443
+	families[1].Ptr.Set(&routes[2])
+	families[1].Len = 1
+	config.Fallbacks.Ptr.Set(families)
 	config.Enabled = 1
 	config.Generation.Store(7)
 	config.Routes.Ptr.Set(&routes[0])
@@ -32,6 +39,9 @@ func Test_Config_BuildInPlace(t *testing.T) {
 	require.Equal(t, uint64(7), config.Generation.Load())
 	require.Equal(t, uint32(443), config.Routes.Ptr.Get().Port)
 	require.Equal(t, uint64(2), config.Routes.Len)
+	fallbacks := config.Fallbacks.Ptr.Get()
+	require.Zero(t, fallbacks[0].Len)
+	require.Equal(t, uint32(9443), fallbacks[1].Ptr.Get().Port)
 	require.Nil(t, config.Action.AsDrop())
 	require.Equal(t, uint32(443), config.Action.AsForward().Port)
 }

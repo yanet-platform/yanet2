@@ -32,13 +32,18 @@ type namedContainerField struct {
 	Kind containerField
 }
 
-const workerPath = "yanet_sys::dp::worker::"
+const (
+	boxPath      = "yanet_shm::rel::ShmBox"
+	boxShapePath = "yanet_shm::rel::shape::"
+	oldSlicePath = "yanet_shm::rel::ShmSlice"
+	workerPath   = "yanet_sys::dp::worker::"
+)
 
 // sdkContainers holds the SDK containers by their paths without generic
 // arguments.
 var sdkContainers = map[string]sdkContainer{
-	"yanet_shm::rel::ShmBox":   {"Box", []namedContainerField{{"ptr", elementPointer}}},
-	"yanet_shm::rel::ShmSlice": {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
+	boxShapePath + "Single": {"Box", []namedContainerField{{"ptr", elementPointer}}},
+	boxShapePath + "Slice":  {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
 	workerPath + "Slot": {
 		"PerWorker", []namedContainerField{{"slots", elementPointer}, {"workers", count}},
 	},
@@ -51,54 +56,85 @@ var sdkContainers = map[string]sdkContainer{
 	},
 }
 
-// workerField follows the concrete descriptor, not the logical shape.
-// A slice or chunk shape has no fixed-size storage of its own.
-func (m *rustFrontend) workerField(typ *dwarf.StructType, info *rustType) (storageType, error) {
+// shapedField follows the wrapper's concrete descriptor. The logical
+// shape may be unsized, and different families have equal-sized layouts.
+func (m *rustFrontend) shapedField(typ *dwarf.StructType, info *rustType, family string, external *externalType) (storageType, error) {
 	if typ.Kind != "struct" || info.Variant || len(info.Arguments) != 1 || len(typ.Field) != 1 {
-		return nil, fmt.Errorf("%w: unexpected worker wrapper %s", errUnsupportedStorage, info.Name)
+		return nil, fmt.Errorf("%w: unexpected SDK wrapper %s", errUnsupportedStorage, info.Name)
 	}
 	field := typ.Field[0]
-	inner := m.types.Metadata[field.Type]
-	if field.Name != "layout" || field.ByteOffset != 0 || field.Type.Size() != typ.ByteSize || inner == nil || inner.Align != info.Align {
-		return nil, fmt.Errorf("%w: unexpected worker layout in %s", errUnsupportedStorage, info.Name)
+	descriptor, ok := unalias(field.Type).(*dwarf.StructType)
+	inner := m.types.Metadata[descriptor]
+	if !ok || field.Name != "layout" || field.ByteOffset != 0 || field.Type.Size() != typ.ByteSize || inner == nil || inner.Align != info.Align {
+		return nil, fmt.Errorf("%w: unexpected layout in %s", errUnsupportedStorage, info.Name)
 	}
 	base, _, _ := strings.Cut(inner.Name, "<")
-	if _, ok := sdkContainers[base]; !ok || !strings.HasPrefix(base, workerPath) {
-		return nil, fmt.Errorf("%w: unexpected worker descriptor %s", errUnsupportedStorage, inner.Name)
+	sdk, ok := sdkContainers[base]
+	if !ok || !strings.HasPrefix(base, family) {
+		return nil, fmt.Errorf("%w: unexpected descriptor %s in %s", errUnsupportedStorage, inner.Name, info.Name)
 	}
-	value, err := m.lower(field.Type)
+	// The descriptor selects the storage. The wrapper must name the same
+	// payload: the pointer and count alone cannot detect a wrong stride.
+	if family == boxShapePath {
+		_, args := splitGeneric(inner.Name)
+		if len(args) != 1 {
+			return nil, fmt.Errorf("%w: unexpected box descriptor %s", errUnsupportedStorage, inner.Name)
+		}
+		// Both descriptors point to sized elements. Single<[T]> spells
+		// the right outer shape but leaves nowhere to store the length.
+		if _, rest, ok := cutRustSlice(args[0]); ok && rest == "" {
+			return nil, fmt.Errorf("%w: unsized box element in %s", errUnsupportedStorage, inner.Name)
+		}
+		shape := args[0]
+		if base == boxShapePath+"Slice" {
+			shape = "[" + shape + "]"
+		}
+		if info.Name != boxPath+"<"+shape+">" {
+			return nil, fmt.Errorf("%w: %s does not describe %s", errUnsupportedStorage, inner.Name, info.Name)
+		}
+	}
+	if external != nil {
+		// An external view owns the payload representation, but its size
+		// alone cannot distinguish swapped pointer and length words.
+		if err := m.checkContainer(descriptor, inner, sdk, true); err != nil {
+			return nil, err
+		}
+		m.remember(typ, external)
+		return external, nil
+	}
+	value, err := m.lower(descriptor)
 	if err != nil {
 		return nil, err
 	}
 	if _, ok := value.(*containerType); !ok {
-		return nil, fmt.Errorf("%w: expected a worker container in %s", errUnsupportedStorage, info.Name)
+		return nil, fmt.Errorf("%w: expected an SDK container in %s", errUnsupportedStorage, info.Name)
 	}
 	m.remember(typ, value)
 	return value, nil
 }
 
-// container lowers an instance of an SDK container to the shared-memory
-// package's container of its element, after checking that the instance
-// holds the container's words at their offsets.
+// container records the declaration before following a possibly recursive element.
 func (m *rustFrontend) container(typ *dwarf.StructType, info *rustType, layout memoryLayout, sdk sdkContainer) (storageType, error) {
-	var fields []*dwarf.StructField
-	for _, field := range typ.Field {
-		if field.Type.Size() != 0 {
-			fields = append(fields, field)
-		}
-	}
-	size := int64(8 * len(sdk.Fields))
-	if len(info.Arguments) != 1 || typ.ByteSize != size || info.Align != 8 || len(fields) != len(sdk.Fields) {
-		return nil, fmt.Errorf("%w: unexpected representation of %s", errUnsupportedStorage, info.Name)
-	}
 	value := &containerType{memoryLayout: layout, Name: sdk.Name}
 	m.remember(typ, value)
+	if err := m.checkContainer(typ, info, sdk, false); err != nil {
+		return nil, err
+	}
 	original, err := m.types.Read(info.Arguments[0])
 	if err != nil {
 		return nil, err
 	}
 	if value.Element, err = m.lower(original); err != nil {
 		return nil, err
+	}
+	return value, nil
+}
+
+// checkContainer checks the descriptor words without following pointers
+// into payloads supplied by another package.
+func (m *rustFrontend) checkContainer(typ *dwarf.StructType, info *rustType, sdk sdkContainer, external bool) error {
+	if typ.Kind != "struct" || typ.Incomplete || info.Variant || len(info.Arguments) != 1 || typ.ByteSize != int64(8*len(sdk.Fields)) || info.Align != 8 {
+		return fmt.Errorf("%w: unexpected representation of %s", errUnsupportedStorage, info.Name)
 	}
 	// A pointer is matched to the element by its Rust type: the element can
 	// have another definition still being lowered, which Load compares.
@@ -107,25 +143,66 @@ func (m *rustFrontend) container(typ *dwarf.StructType, info *rustType, layout m
 		elementPointer: "yanet_shm::rel::RelPtr<" + argument + ">",
 		offsetPointer:  "yanet_shm::rel::RelPtr<isize>",
 	}
-	for idx, want := range sdk.Fields {
-		field := fields[idx]
-		if field.Name != want.Name || field.ByteOffset != int64(8*idx) {
-			return nil, fmt.Errorf("%w: %s holds %s at %d, not %s", errUnsupportedStorage, info.Name, field.Name, field.ByteOffset, want.Name)
+	idx := 0
+	for _, field := range typ.Field {
+		if field.Type.Size() == 0 {
+			continue
 		}
-		lowered, err := m.lower(field.Type)
+		if idx == len(sdk.Fields) || field.ByteOffset != int64(8*idx) || field.Name != sdk.Fields[idx].Name {
+			return fmt.Errorf("%w: %s holds %s at %d", errUnsupportedStorage, info.Name, field.Name, field.ByteOffset)
+		}
+		kind := sdk.Fields[idx].Kind
+		idx++
+		word := unalias(field.Type)
+		if kind == count {
+			if _, ok := word.(*dwarf.UintType); !ok || word.Size() != 8 {
+				return fmt.Errorf("%w: expected an unsigned count in %s.%s", errUnsupportedStorage, info.Name, field.Name)
+			}
+			continue
+		}
+		pointer, ok := word.(*dwarf.StructType)
+		identity := m.types.Metadata[word]
+		if !ok || identity == nil || identity.Name != pointers[kind] {
+			return fmt.Errorf("%w: unexpected pointer in %s.%s", errUnsupportedStorage, info.Name, field.Name)
+		}
+		if external {
+			if err := checkRelativePointer(pointer, identity); err != nil {
+				return err
+			}
+			continue
+		}
+		lowered, err := m.lower(pointer)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		_, isPointer := lowered.(*relativePointer)
-		word, isWord := lowered.(*integerType)
-		matches := isWord && word.Size == 8 && !word.Signed
-		if want.Kind != count {
-			identity := m.types.Metadata[field.Type]
-			matches = isPointer && identity != nil && identity.Name == pointers[want.Kind]
-		}
-		if !matches {
-			return nil, fmt.Errorf("%w: %s.%s of unexpected storage", errUnsupportedStorage, info.Name, field.Name)
+		if _, ok := lowered.(*relativePointer); !ok {
+			return fmt.Errorf("%w: expected a relative pointer in %s.%s", errUnsupportedStorage, info.Name, field.Name)
 		}
 	}
-	return value, nil
+	if idx != len(sdk.Fields) {
+		return fmt.Errorf("%w: missing words in %s", errUnsupportedStorage, info.Name)
+	}
+	return nil
+}
+
+// checkRelativePointer checks the signed slot independently of its target.
+func checkRelativePointer(typ *dwarf.StructType, info *rustType) error {
+	if typ.Kind != "struct" || typ.Incomplete || info.Variant || len(info.Arguments) != 1 || typ.ByteSize != 8 || info.Align != 8 {
+		return fmt.Errorf("%w: unexpected SDK relative pointer representation", errUnsupportedStorage)
+	}
+	found := false
+	for _, field := range typ.Field {
+		if field.Type.Size() == 0 {
+			continue
+		}
+		_, signed := unalias(field.Type).(*dwarf.IntType)
+		if found || !signed || field.ByteOffset != 0 || field.Type.Size() != 8 {
+			return fmt.Errorf("%w: unexpected SDK relative pointer storage", errUnsupportedStorage)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("%w: missing SDK relative pointer storage", errUnsupportedStorage)
+	}
+	return nil
 }

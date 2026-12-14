@@ -1,7 +1,7 @@
 //! [`Sweep`], a module over a slice of linked [`State`] objects.
 
 use yanet_sdk::{
-    Batch, CommitCx, Counter, Cx, Module, ObjectLink, ObjectSlice, ObjectsMut, Open, ShmLayout, ShmSlice, Verdict,
+    Batch, CommitCx, Counter, Cx, Module, ObjectLink, ObjectSlice, ObjectsMut, Open, ShmBox, ShmLayout, Verdict,
 };
 
 use crate::{State, StateView};
@@ -11,7 +11,7 @@ use crate::{State, StateView};
 #[derive(ShmLayout)]
 #[repr(C)]
 pub struct SweepConfig {
-    pub states: ShmSlice<ObjectLink<State>>,
+    pub states: ShmBox<[ObjectLink<State>]>,
     pub picked: Counter,
     pub swept: Counter,
 }

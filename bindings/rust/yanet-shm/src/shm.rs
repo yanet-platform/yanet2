@@ -18,7 +18,7 @@ use core::{
     sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64},
 };
 
-use crate::rel::{RelPtr, ShmBox, ShmSlice};
+use crate::rel::{RelPtr, ShmBox};
 
 /// Largest alignment a shared-memory type may require: a cache line.
 ///
@@ -109,7 +109,7 @@ unsafe impl<T: ShmLayout> ShmLayout for ShmBox<T> {}
 
 // SAFETY: as for the box, over the whole element range; an empty slice is
 // NULL with a zero count.
-unsafe impl<T: ShmLayout> ShmLayout for ShmSlice<T> {}
+unsafe impl<T: ShmLayout> ShmLayout for ShmBox<[T]> {}
 
 // SAFETY: an offset accepts every bit pattern, needs no drop and is aligned
 // to 8; whoever follows it checks the target.

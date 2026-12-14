@@ -40,7 +40,7 @@ use crate::{
 /// # use yanet_shm::rel::ShmBox;
 /// # use yanet_sys::dp::{Cx, Module};
 /// fn cross<'a, 'b, M: Module<Config = ShmBox<u64>>>(a: &mut Cx<'a, M>, b: &mut Cx<'b, M>) -> u64 {
-///     *a.config().get(b)
+///     *a.config().resolve(b)
 /// }
 /// ```
 ///
@@ -50,7 +50,7 @@ use crate::{
 /// # use yanet_shm::rel::ShmBox;
 /// # use yanet_sys::dp::{Cx, Module};
 /// fn own<'a, M: Module<Config = ShmBox<u64>>>(a: &mut Cx<'a, M>) -> u64 {
-///     *a.config().get(a)
+///     *a.config().resolve(a)
 /// }
 /// ```
 ///
@@ -1296,9 +1296,19 @@ impl<O: Object> ObjectLink<O> {
     /// Always there: the link was recorded by the build of this configuration,
     /// and C installs no configuration whose link the generation does not
     /// resolve to an object of the type and name.
+    ///
+    /// A graph token alone cannot select the module's link table:
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_shm::resolve::Graph;
+    /// use yanet_sys::dp::{Object, ObjectLink};
+    /// fn read<'g, O: Object>(link: &'g ObjectLink<O>, graph: &Graph<'g>) -> &'g O::Config {
+    ///     link.resolve(graph)
+    /// }
+    /// ```
     #[doc(alias = "object_link_get_address")]
     #[inline(always)]
-    pub fn get<'id>(&'id self, cx: &impl ModuleCx<'id>) -> &'id O::Config {
+    pub fn resolve<'id>(&'id self, cx: &impl ModuleCx<'id>) -> &'id O::Config {
         cx.linked_config(self)
     }
 

@@ -3,6 +3,23 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Rust SDK configuration fields use `resolve`
+
+Replace `ShmSlice<T>` with `ShmBox<[T]>`. Change `as_slice(cx)` on these
+fields and `get(cx)` on single boxes and object links to `resolve(cx)`.
+Keep `get(i)` on the resulting Rust slice. A fixed array in `ShmBox<[T; N]>`
+is still a single value.
+
+Rebuild Rust layout targets and regenerate views with the matching `shmgen`.
+The Go fields remain `shm.Box[T]` and `shm.Slice[T]`. This API change does
+not change the shared-memory representation.
+
+If you use `shmgen -extern` for owned blocks, remove the old `ShmSlice`
+mapping. A bare `yanet_shm::rel::ShmBox` now matches both the 8-byte and
+16-byte descriptors. Use the full Rust names for custom views, for example
+`-extern 'example.org/views:yanet_shm::rel::ShmBox<u64>=Box,yanet_shm::rel::ShmBox<[u64]>=Slice'`.
+For the standard Go views, remove both overrides.
+
 ## route-mpls no longer applies incremental changes
 
 The route-mpls `UpdateConfig` RPC is deprecated and answers `Unimplemented`.

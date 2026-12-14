@@ -6,7 +6,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use yanet_shm::rel::ShmSlice;
+use yanet_shm::rel::ShmBox;
 
 use crate::dp::{
     attach::{ObjectEctx, ObjectLinks},
@@ -67,7 +67,7 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 /// ```
 /// use yanet_sdk::{
 ///     AsObjectLink, Batch, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx, ObjectLink,
-///     ObjectSlice, ObjectsMut, Open, PerWorker, ShmLayout, ShmSlice, Verdict,
+///     ObjectSlice, ObjectsMut, Open, PerWorker, ShmBox, ShmLayout, Verdict,
 /// };
 ///
 /// #[derive(ShmLayout)]
@@ -105,7 +105,7 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 /// #[derive(ShmLayout)]
 /// #[repr(C)]
 /// struct Config {
-///     entries: ShmSlice<Entry>,
+///     entries: ShmBox<[Entry]>,
 /// }
 ///
 /// #[derive(Open)]
@@ -122,7 +122,7 @@ impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
 ///
 ///     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
 ///         let (config, View { mut tables }, cx) = cx.split();
-///         let entries = config.entries.as_slice(cx);
+///         let entries = config.entries.resolve(cx);
 ///         batch.dispatch(|packet| {
 ///             let picked = packet.data().first().map(|&byte| usize::from(byte));
 ///             let Some((table, seen)) = picked.and_then(|idx| tables.get_mut(idx)) else {
@@ -189,8 +189,8 @@ impl<'p, O: Object, E: AsObjectLink<O>> ObjectSlice<'p, O, E> {
     /// When an entry holds its link outside itself or elsewhere than the
     /// first entry: see [`AsObjectLink`].
     #[inline]
-    pub fn new<M: Module>(entries: &'p ShmSlice<E>, cx: &CommitCx<'p, M>) -> Self {
-        let entries = entries.as_slice(cx);
+    pub fn new<M: Module>(entries: &'p ShmBox<[E]>, cx: &CommitCx<'p, M>) -> Self {
+        let entries = entries.resolve(cx);
         let link = match entries.split_first() {
             Some((first, rest)) => {
                 let link = link_offset(first);
@@ -307,15 +307,10 @@ unsafe impl<'p, O: Object, E: AsObjectLink<O>> Open for ObjectSlice<'p, O, E> {
 /// commit proved that no two of the objects' values, nor any block they lend,
 /// overlap.
 ///
-/// The object's configuration it gives lives for the view, not for the
-/// call's invocation: its plain fields are read in place, but a relative
-/// field resolves only through a configuration of the invocation's lifetime,
-/// as [`ShmSlice::as_slice`] or [`ShmBox::get`](yanet_shm::rel::ShmBox::get)
-/// takes it. That configuration, like anything else that takes a module's
-/// entry with the invocation's lifetime, such as a counter's add, comes from
-/// the entry itself, read from the module's slice with
-/// [`ShmSlice::as_slice`]: the entry's [`ObjectLink::get`] gives the object's
-/// configuration of that lifetime.
+/// The object's configuration borrows this view, not the whole invocation.
+/// Read plain fields in place. To resolve a relative field, borrow the
+/// configuration for the invocation instead: use [`ShmBox::resolve`] on
+/// the module's slice, then [`ObjectLink::resolve`] on the entry's link.
 ///
 /// The opened value of one object is given once at a time:
 ///

@@ -14,7 +14,7 @@ use core::net::Ipv4Addr;
 
 use yanet_sdk::{
     Batch, BoundCounter, CommitCx, Counter, Cx, Module, Object, ObjectCommitCx, ObjectCounter, ObjectLink, Open,
-    PerWorker, ShmLayout, ShmSlice, Traffic, Verdict,
+    PerWorker, ShmBox, ShmLayout, Traffic, Verdict,
 };
 
 /// A destination network, as the control plane writes it.
@@ -93,7 +93,7 @@ impl Object for SessionTable {
 #[repr(C)]
 pub struct Config {
     /// Networks packets may go to.
-    pub networks: ShmSlice<Network>,
+    pub networks: ShmBox<[Network]>,
     /// Packets each worker passes.
     pub budget: u64,
     /// Packets each worker has passed.
@@ -146,7 +146,7 @@ impl Module for Limiter {
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> LimitsPrepared<'p> {
         let config = cx.config();
         LimitsPrepared {
-            networks: config.networks.as_slice(cx),
+            networks: config.networks.resolve(cx),
             budget: config.budget,
             used: config.used.handle(cx),
             passed: config.passed.resolve(cx),

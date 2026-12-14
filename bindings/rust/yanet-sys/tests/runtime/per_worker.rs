@@ -11,7 +11,7 @@ use core::{assert_matches, cell::Cell, marker::PhantomData, mem::offset_of};
 use yanet_sdk::Open;
 use yanet_sdk_testing::BlockArena;
 use yanet_shm::{
-    rel::{RelPtr, ShmSlice},
+    rel::{RelPtr, ShmBox},
     shm::ShmLayout,
 };
 use yanet_sys::{
@@ -376,7 +376,7 @@ impl Module for LinkHeld {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        cx.config().get(cx).handle(cx)
+        cx.config().resolve(cx).handle(cx)
     }
 }
 
@@ -594,7 +594,7 @@ impl Module for Overlap {
     }
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
-        (cx.config().get(cx).handle(cx), cx.config().handle(cx))
+        (cx.config().resolve(cx).handle(cx), cx.config().handle(cx))
     }
 }
 
@@ -1076,7 +1076,7 @@ fn test_derived_view_of_handles_on_two_objects_of_one_type_is_accepted() {
 /// budgets, by entries of type `E`.
 #[repr(C)]
 struct Fleet<E = ObjectLink<Budgets>> {
-    budgets: ShmSlice<E>,
+    budgets: ShmBox<[E]>,
 }
 
 // SAFETY: a slice field, an offset and a count, which accept every bit
@@ -1291,7 +1291,7 @@ fn test_object_slice_opens_every_object_at_once_and_in_two_parts() {
 /// budgets and one more such object.
 #[repr(C)]
 struct Mix {
-    budgets: ShmSlice<ObjectLink<Budgets>>,
+    budgets: ShmBox<[ObjectLink<Budgets>]>,
     extra: ObjectLink<Budgets>,
 }
 
@@ -1365,7 +1365,10 @@ impl Module for SlotMixer {
 
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
         let config = cx.config();
-        (ObjectSlice::new(&config.budgets, cx), config.extra.get(cx).handle(cx))
+        (
+            ObjectSlice::new(&config.budgets, cx),
+            config.extra.resolve(cx).handle(cx),
+        )
     }
 }
 
@@ -1393,8 +1396,8 @@ fn test_object_slice_next_to_a_handle_on_another_objects_slot_is_accepted() {
 /// budgets, the second by weighted entries.
 #[repr(C)]
 struct Parted {
-    all: ShmSlice<ObjectLink<Budgets>>,
-    weighted: ShmSlice<Weighted>,
+    all: ShmBox<[ObjectLink<Budgets>]>,
+    weighted: ShmBox<[Weighted]>,
 }
 
 // SAFETY: two slice fields, offsets and counts, which accept every bit
@@ -1420,7 +1423,7 @@ impl Module for Parting {
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let (config, Parts { mut all, weighted: [mut weighted] }, cx) = cx.split();
-        let entries = config.weighted.as_slice(cx);
+        let entries = config.weighted.resolve(cx);
         batch.dispatch(|_| {
             for (_, seen) in all.iter_mut().flat_map(ObjectsMut::iter_mut) {
                 *seen += 1;
@@ -1496,7 +1499,7 @@ impl Object for Seedless {
 /// value, and a slot per worker.
 #[repr(C)]
 struct Seeded {
-    seeds: ShmSlice<ObjectLink<Seedless>>,
+    seeds: ShmBox<[ObjectLink<Seedless>]>,
     total: PerWorker<u64>,
 }
 

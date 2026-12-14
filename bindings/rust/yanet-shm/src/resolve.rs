@@ -2,10 +2,8 @@
 //!
 //! Edges resolve only through a context that holds the provenance root of
 //! the mapping a published graph lives in. The edge types take the context
-//! as an argument
-//! ([`ShmBox::get`](crate::rel::ShmBox::get),
-//! [`ShmSlice::as_slice`](crate::rel::ShmSlice::as_slice) and the lookups of
-//! the crates that bind C data structures). A result lives for the
+//! as an argument ([`ShmBox::resolve`](crate::rel::ShmBox::resolve) and the
+//! lookups of the crates that bind C data structures). A result lives for the
 //! context's lifetime `'g`, and an edge reference must live for `'g` too.
 //!
 //! The lifetime does not prove that the slot belongs to this context's

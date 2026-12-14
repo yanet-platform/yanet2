@@ -7,7 +7,7 @@ use core::mem::{offset_of, size_of};
 use yanet_sdk_testing::{BlockArena, View};
 use yanet_shm::{
     opaque::Opaque,
-    rel::{ShmBox, ShmSlice},
+    rel::ShmBox,
     resolve::{Graph as Token, Resolve},
 };
 
@@ -45,7 +45,7 @@ struct Item {
 #[repr(C)]
 struct Graph {
     boxed: ShmBox<Item>,
-    items: ShmSlice<Item>,
+    items: ShmBox<[Item]>,
 }
 
 struct Delegated<'g>(Token<'g>);
@@ -98,7 +98,7 @@ fn build(arena: &'static BlockArena, boxed_value: u64) -> usize {
         point(arena, body + offset_of!(Graph, items), items);
     }
     // SAFETY: the length word of the slice slot in the configuration block.
-    unsafe { write(arena, body + offset_of!(Graph, items) + ShmSlice::<Item>::LEN_OFFSET, 4) };
+    unsafe { write(arena, body + offset_of!(Graph, items) + ShmBox::<[Item]>::LEN_OFFSET, 4) };
     header
 }
 
@@ -120,17 +120,84 @@ fn test_provenance_resolution_through_the_root() {
 
     let config = body(arena, header);
 
-    assert_eq!(7, config.boxed.get(&delegated).value);
-    assert_eq!(11, body(arena, sibling).boxed.get(&delegated.graph()).value);
+    assert_eq!(7, config.boxed.resolve(&delegated).value);
+    assert_eq!(11, body(arena, sibling).boxed.resolve(&delegated.graph()).value);
     assert_eq!(
         vec![0, 1, 2, 3],
         config
             .items
-            .as_slice(&delegated)
+            .resolve(&delegated)
             .iter()
             .map(|item| item.value)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn test_provenance_fixed_array_of_nested_slices() {
+    fn fixed<'g, T, const N: usize>(edge: &'g ShmBox<[T; N]>, cx: &impl Resolve<'g>) -> &'g [T; N] {
+        ShmBox::resolve(edge, cx)
+    }
+
+    fn slice<'g, T>(edge: &'g ShmBox<[T]>, cx: &impl Resolve<'g>) -> &'g [T] {
+        edge.resolve(cx)
+    }
+
+    type Row = ShmBox<[[u64; 2]]>;
+    type Table = ShmBox<[Row]>;
+    type Tables = ShmBox<[Table; 2]>;
+
+    let arena = BlockArena::new();
+    let pairs = arena.alloc(size_of::<[[u64; 2]; 2]>()).as_ptr().addr();
+    let rows = arena.alloc(size_of::<[Row; 2]>()).as_ptr().addr();
+    let last = rows + size_of::<Row>();
+    let edge = arena.alloc(size_of::<Tables>()).as_ptr().addr();
+    let tables = arena.alloc(size_of::<[Table; 2]>()).as_ptr().addr();
+
+    // SAFETY: all writes are to aligned words of the fresh blocks. The
+    // first row and second table stay zeroed, representing empty slices.
+    unsafe {
+        write(arena, pairs + 3 * size_of::<u64>(), 42);
+        point(arena, last, pairs);
+        write(arena, last + Row::LEN_OFFSET, 2);
+        point(arena, tables, rows);
+        write(arena, tables + Table::LEN_OFFSET, 2);
+        point(arena, edge, tables);
+    }
+    // SAFETY: the initialized graph belongs to the arena and stays frozen.
+    let (config, view) = unsafe { (&*arena.root().ptr::<Tables>(edge), View::new(arena.root())) };
+
+    let outer = fixed(config, &view);
+    assert_eq!(tables, outer.as_ptr().addr());
+    assert!(outer[1].is_empty());
+    assert!(outer[1].resolve(&view).is_empty());
+
+    let inner = slice(&outer[0], &view);
+    assert_eq!(rows, inner.as_ptr().addr());
+    assert!(inner[0].resolve(&view).is_empty());
+    assert_eq!(2, inner[1].len());
+    assert_eq!(pairs, last.wrapping_add_signed(inner[1].offset()));
+    let values = ShmBox::resolve(&inner[1], &view);
+    assert_eq!(pairs, values.as_ptr().addr());
+    assert_eq!(Some(&[0, 42]), values.get(1));
+}
+
+/// verifies that a null slice does not use its descriptor as an element
+/// pointer.
+#[test]
+fn test_provenance_empty_slice_of_cache_aligned_elements() {
+    #[repr(C, align(64))]
+    struct Line([u8; 64]);
+    type Chunk = ShmBox<[Line]>;
+
+    let arena = BlockArena::new();
+    let chunks = arena.alloc(size_of::<[Chunk; 2]>());
+    // SAFETY: the two zeroed descriptors are frozen empty slices. Only the
+    // first slot is aligned for Line, just as in an array of worker chunks.
+    let (slots, view) = unsafe { (&*chunks.cast::<[Chunk; 2]>().as_ptr(), View::new(arena.root())) };
+    let empty = slots[1].resolve(&view);
+    assert!(empty.is_empty());
+    assert!(empty.as_ptr().is_aligned());
 }
 
 /// Reads a block's body while C writes into its object.
@@ -140,7 +207,7 @@ fn test_provenance_resolution_through_the_root() {
 #[inline(never)]
 fn read_while_c_writes<'g>(block: &'g Block<Graph>, view: &View<'g>, write_c: impl FnOnce()) -> u64 {
     write_c();
-    block.body.boxed.get(view).value
+    block.body.boxed.resolve(view).value
 }
 
 /// verifies that a C write to the opaque C object while Rust holds a
