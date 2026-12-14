@@ -72,27 +72,30 @@ type ModulePublisher struct {
 
 // NewModulePublisher starts a new permit domain on a matching native layout.
 func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
-	return newPublisher().Attach(owner, nil, options)
+	return newPublisher(owner, nil, options).Recover()
 }
 
-func (m *ModulePublisher) Attach(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
-	m.owner, m.options, m.health = owner, options, health
+// Only a pending publisher can bind an owner or recover its inventory.
+type pendingPublisher struct{ *ModulePublisher }
+
+func (m pendingPublisher) Recover() *ModulePublisher {
 	if err := m.recoverInventories(); err != nil {
 		m.recoveryFailed.Store(true)
 	} else if err := m.FinishGrowth(); err != nil {
 		m.recoveryFailed.Store(true)
 	}
-	return m
+	return m.ModulePublisher
 }
 
-func newPublisher() *ModulePublisher {
+func newPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) pendingPublisher {
 	defaults, _ := (PolicyConfig{}).Resolve()
-	return &ModulePublisher{
+	return pendingPublisher{&ModulePublisher{
+		owner: owner, health: health, options: options,
 		permits: map[string]modulePermit{}, permitOrigin: time.Now(),
 		selectors: map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
 		cursorKey: newIdentity(), cursorSigner: ed25519.NewKeyFromSeed(newIdentity()), sessionDefault: uint32(layout.L3sIndexSize),
 		mu: semaphore.NewWeighted(1), admissionWait: 100 * time.Millisecond, policy: defaults,
-	}
+	}}
 }
 
 // Recovery failure takes precedence over request validation and lookup.
@@ -132,7 +135,7 @@ func NewHealthPublisher(owner *agent.Agent, assignments []HealthAssignment, opti
 	if err != nil {
 		return nil, err
 	}
-	return newPublisher().Attach(owner, health, options), nil
+	return newPublisher(owner, health, options).Recover(), nil
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.

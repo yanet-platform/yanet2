@@ -107,7 +107,7 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 	if opts.Err != nil {
 		return nil, opts.Err
 	}
-	prepared := newPublisher()
+	prepared := newPublisher(nil, nil, nil)
 	if opts.NewV2Backend == nil {
 		if wait := config.Policy.AdmissionWaitMs; wait != nil && *wait == 0 {
 			return nil, errors.New("admission_wait_ms must be positive")
@@ -169,15 +169,18 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 	return module, nil
 }
 
-func (m *ModulePublisher) Factory(health map[string]*healthStream, wait *uint32, initial, ceiling uint32) func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2 {
+func (m *pendingPublisher) Factory(health map[string]*healthStream, wait *uint32, initial, ceiling uint32) func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2 {
 	m.health = health
 	return func(owner *agent.Agent, updates ...cpconfig.UpdateOption) BackendV2 {
+		if m.owner != nil {
+			return nil
+		}
 		m.owner, m.options = owner, updates
 		if wait != nil {
 			m.admissionWait = time.Duration(*wait) * time.Millisecond
 		}
 		m.sessionDefault, m.sessionCeiling = initial, ceiling
-		return m
+		return m.ModulePublisher
 	}
 }
 

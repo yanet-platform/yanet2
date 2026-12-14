@@ -208,7 +208,7 @@ func (m *sampleContext) Check() error {
 	return m.CheckLocked()
 }
 
-// collectSample issues a single generation-bound request to each worker.
+// CollectSample issues a single generation-bound request to each worker.
 // A canceled running writer keeps its slot until it publishes completion.
 func (m *sampleContext) CollectSample(ctx context.Context, ticket uint64) ([]big.Int, error) {
 	gen, record := m.generation, m.prior.Record()

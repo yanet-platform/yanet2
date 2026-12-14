@@ -3,6 +3,7 @@
 package l3b_test
 
 import (
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +18,53 @@ import (
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
+
+func Test_ModulePublisher_SuccessorIsolation(t *testing.T) {
+	ctx := t.Context()
+	dp := nativeDataplane(t)
+	instance := dp.Instance()
+	delivery := cpconfig.WithDelivery(dp.Deliver)
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery))
+	attach := func() *l3b.ModulePublisher {
+		t.Helper()
+		owner, err := agent.Attach(instance, "l3b", 16<<20)
+		require.NoError(t, err)
+		return l3b.NewModulePublisher(owner, delivery)
+	}
+	prepare := func(p *l3b.ModulePublisher, name string) *pb.CreateServiceRequest {
+		t.Helper()
+		grant, err := p.PrepareCreate(ctx, &pb.PrepareCreateRequest{Kind: pb.Kind_KIND_SERVICE.Enum(), Name: name})
+		require.NoError(t, err)
+		return &pb.CreateServiceRequest{Name: name, Permit: grant.Permit}
+	}
+	previous := attach()
+	old := prepare(previous, "pending")
+	created, err := previous.CreateService(ctx, prepare(previous, "retired"))
+	require.NoError(t, err)
+	reader, err := instance.Pin()
+	require.NoError(t, err)
+	defer reader.Release()
+	_, err = previous.DeleteService(ctx, &pb.DeleteServiceRequest{Name: "retired", ExpectedToken: created.Accepted.Token})
+	require.NoError(t, err)
+	current := attach()
+	// Release the predecessor's arena before the successor runs write cleanup.
+	reader.Release()
+	for _, method := range []string{"Attach", "Factory"} {
+		_, exposed := reflect.TypeOf(previous).MethodByName(method)
+		require.False(t, exposed, "live publisher exposes %s", method)
+	}
+	before := instance.Cp.CpConfigGen.Load()
+	_, err = current.CreateService(ctx, old)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Same(t, before, instance.Cp.CpConfigGen.Load())
+	fresh, err := current.CreateService(ctx, prepare(current, old.Name))
+	require.NoError(t, err)
+	_, err = previous.CreateService(ctx, old)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	read, err := current.GetService(ctx, &pb.GetServiceRequest{Name: old.Name})
+	require.NoError(t, err)
+	require.Equal(t, fresh.Accepted.Token, read.Page.Accepted.Token)
+}
 
 // Test_ModulePublisher_OwnerLifetime verifies that a retired publisher stays
 // readable to its pinned readers without regaining publication authority.
