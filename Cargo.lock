@@ -2823,22 +2823,21 @@ dependencies = [
 name = "yanet-cli-l3b"
 version = "0.8.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "http-body",
  "log",
  "prost",
  "serde",
  "serde_ignored",
  "serde_json",
  "serde_yaml",
- "tabled",
  "tempfile",
  "tokio",
  "tonic",
  "unsafe-libyaml",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
- "yanet-filterpb",
 ]
 
 [[package]]

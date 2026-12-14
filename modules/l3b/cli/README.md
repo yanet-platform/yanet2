@@ -1,88 +1,47 @@
-# Configuration Documents
+# Управление L3B v2
 
-`create-service`, `update-service` and `update-module-config` retain their
-current YAML documents and `--file` option. This is not a migration to a new
-protobuf API or ProtoJSON format. Existing field names and native network
-parsing remain unchanged. Default values and wire requests keep their shape;
-the meaning of the numbers in `session_timeouts` changes to milliseconds, see
-below.
-
-Unknown fields at L3B-owned nesting levels are ignored by default, including
-null values and entire unknown subtrees. Warnings on stderr identify their
-field paths, never their values; paths are escaped and truncated after 256
-characters, and at most 16 paths plus a summary are reported per document.
-Machine-readable stdout is unchanged. An ignored field is not sent to the
-server. Existing snake_case names remain the supported names; camelCase
-spellings are not aliases.
-
-Known fields still reject invalid types and values. Duplicate keys, YAML merge
-keys, custom tags and alias references are rejected throughout the document,
-including ignored subtrees. Mapping keys must be scalars. Null members of known
-lists remain invalid. Unknown values have no known field schema and are not
-subject to the integer rules below. Comments, quoted values and native network
-values are not scanned as YAML syntax.
-
-Known integer fields require unquoted nonnegative decimal scalars made of ASCII
-digits and within the field's existing range. Hexadecimal, octal, binary,
-signed, floating-point, boolean and quoted numeric forms are rejected. Leading
-zero forms that YAML treats as strings remain invalid for integer fields.
-Service names in destination rules must be string scalars, not numbers or
-booleans implicitly converted to strings. This does not impose new service-name
-or address restrictions.
-
-Existing optional nulls remain supported: `dscp: null` means no marking, and
-null protocol subtype endpoints select their existing defaults. In contrast,
-`session_timeouts: null` is not a valid structure; omit it or use `{}` for the
-current defaults. Imported native network semantics are unchanged.
-
-L3B v1 `session_timeouts` values are unsigned integers in milliseconds. Each
-omitted or zero field uses 60000 ms (60 seconds). Omit the entire map or use `{}`
-to select all defaults. For example, `session_timeouts: {udp: 500}` sets the UDP
-lifetime to half a second.
-
-Multiply old nonzero values in seconds by 1000. The largest supported value is
-4,294,967,295 ms. Leave omitted and zero fields unchanged. Update gRPC clients
-that send seconds as well.
-
-Upgrade and restart the control plane and dataplane together. Do not reuse L3B
-state published by a different version. Apply converted values only to the
-upgraded service. On rollback, restore the original values in seconds.
-
-Invalid documents produce an invalid-input failure with their source file and
-location or field path and do not send a mutation RPC. A connection may already
-have been opened before parsing by an operational command.
-
-## Strict Configuration CI
-
-Use the explicit offline validation commands to reject unknown fields:
+Запустите обе службы на одной версии общей памяти. Затем создайте группу Service, виртуальный сервис и конфигурацию модуля.
+Перед созданием каждого объекта запросите разрешение для его типа и имени. Сохраните `planned_incarnation` и передайте только `permit` в параметре `--permit`.
 
 ```sh
-yanet-cli l3b validate-service service.yaml
-yanet-cli l3b validate-module-config module.yaml
+yanet-cli-l3b v2 prepare-create service dns
+yanet-cli-l3b v2 service create --name dns --permit "$SERVICE_PERMIT"
+yanet-cli-l3b v2 service get --name dns
+yanet-cli-l3b v2 prepare-create virtual-service dns-udp
+yanet-cli-l3b v2 vs create --name dns-udp --file vs.yaml --permit "$VS_PERMIT"
+yanet-cli-l3b v2 vs status --name dns-udp
 ```
 
-These commands require a document and use the same loaders and wire conversion
-as the operational commands. They do not read connection configuration files,
-resolve endpoints, contact a Gateway or send any RPC. The shared CLI parser
-still requires valid flag and environment-variable syntax: for example,
-`--timeout 0` or `YANET_TIMEOUT=garbage` is a usage error (exit 2) before document
-validation. Valid connection options are otherwise unused. Success exits 0;
-invalid documents exit 1, with the usual human or `--format json` output. This
-checks local document validity, not server state or deployment readiness. CI
-must use a binary/schema that knows the fields being introduced.
+Если ответ на создание потерян, проверьте исход по сохранённому идентификатору. Используйте тот же тип и имя.
 
-## Configuration-First Rollout
+```sh
+yanet-cli-l3b v2 prepare-create service dns --resolve-incarnation "$PLANNED_ID"
+```
 
-Additive configuration can precede supporting binaries only after this
-compatibility policy has reached the binaries applying it. Already released
-strict binaries still reject unknown fields until upgraded; this change does
-not fix them retroactively.
+Команда отменяет неиспользованное разрешение этой попытки. Поле `current_incarnation` содержит текущий идентификатор или `absent`. Только совпадение с `planned_incarnation` подтверждает ваш экземпляр. После потери ответа на проверку повторите проверку.
 
-An unsupported field is ignored when the configuration is applied, not stored
-for later activation. It takes effect only when a supporting binary reapplies
-the configuration. Ignoring a security- or routing-critical requirement is not
-proof that it is enforced: verify enforcement before relying on it.
+В файле `vs.yaml` укажите идентификатор экземпляра группы из ответа `service get`. Замените значение `PARENT_ID` на этот идентификатор в формате Base64.
 
-Renaming or removing existing fields, or changing their meaning, is not made
-compatible by ignoring additions. Compatibility between a new CLI and an old
-backend is a separate concern; this policy does not negotiate backend features.
+```yaml
+parent: {name: dns, incarnation: PARENT_ID}
+key: {vip: 192.0.2.53, protocol: udp, port: 53}
+scheduler: wrr
+source_base_ipv4: 198.51.100.1
+max_session_slots: 131072
+session_timeouts: {udp: 30000}
+reals:
+  - destination: 203.0.113.1
+    initial_weight: 1
+```
+
+Поле `session_timeouts` задаёт сроки в миллисекундах. Для UDP служба выбирает 60000 мс, если вы пропустили значение. Явный ноль отключает сохранение живой привязки.
+
+В файле конфигурации модуля укажите список `bindings`. Для каждого элемента задайте имя и идентификатор экземпляра виртуального сервиса.
+
+```sh
+yanet-cli-l3b v2 prepare-create module-config edge
+yanet-cli-l3b v2 module-config create --name edge --file module.yaml --permit "$MODULE_PERMIT"
+yanet-cli-l3b v2 module-config status --name edge
+```
+
+Для изменения объекта используйте последний токен. Если служба вернула `Aborted`, прочитайте объект заново. Для допуска сервера включите его через `vs set-real-state`. Служба также требует успешных результатов всех обязательных проверок.
