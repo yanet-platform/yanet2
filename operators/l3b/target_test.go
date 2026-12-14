@@ -35,31 +35,31 @@ func splitExport(body, cursor, incarnation, token []byte) *pb.SnapshotPage {
 	return p
 }
 
-func (c *targetClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfigRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
-	require.Equal(c.t, c.target.Module.Name, req.Name)
+func (m *targetClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfigRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
+	require.Equal(m.t, m.target.Module.Name, req.Name)
 	if len(req.Cursor) == 0 {
-		c.moduleReads++
+		m.moduleReads++
 	}
-	members := []*pb.ObjectRef{c.target.Services[0].Ref, {Name: "other", Incarnation: []byte("other")}}
-	if c.fault == "membership changed" && c.moduleReads > 1 {
+	members := []*pb.ObjectRef{m.target.Services[0].Ref, {Name: "other", Incarnation: []byte("other")}}
+	if m.fault == "membership changed" && m.moduleReads > 1 {
 		members = members[1:]
 	}
 	body, err := pb.EncodeModuleConfigExport(&pb.ModuleConfig{Name: req.Name, Bindings: &pb.BindingList{Members: members}})
-	require.NoError(c.t, err)
-	p := splitExport(body, req.Cursor, c.target.Module.Incarnation, c.target.ModuleToken)
-	if p.Complete && c.fault == "short module" {
+	require.NoError(m.t, err)
+	p := splitExport(body, req.Cursor, m.target.Module.Incarnation, m.target.ModuleToken)
+	if p.Complete && m.fault == "short module" {
 		p.Chunk = p.Chunk[:len(p.Chunk)-1]
 	}
-	if p.Complete && c.fault == "module token" {
+	if p.Complete && m.fault == "module token" {
 		p.Accepted.Token = []byte("new")
 	}
 	return &pb.GetModuleConfigResponse{Page: p}, nil
 }
 
-func (c *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceResponse, error) {
-	v := c.target.Services[0]
+func (m *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceResponse, error) {
+	v := m.target.Services[0]
 	addr := []byte{192, 0, 2, 7}
-	if req.Name == "other" && c.fault != "extra contributor" {
+	if req.Name == "other" && m.fault != "extra contributor" {
 		addr[3]++
 	}
 	vs := &pb.VirtualService{
@@ -75,14 +75,14 @@ func (c *targetClient) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		vs.Reals.Members = append(vs.Reals.Members, &pb.Real{Key: ref.Key})
 		states = append(states, pb.AcceptedRealState{Real: ref, ConfiguredWeight: 1, AdminEnabled: new(true)})
 	}
-	if c.fault == "missing real state" {
+	if m.fault == "missing real state" {
 		states = states[:1]
 	}
 	body, err := pb.EncodeVirtualServiceExport(vs, 64, states)
-	require.NoError(c.t, err)
+	require.NoError(m.t, err)
 	p := splitExport(body, req.Cursor, []byte(req.Name), v.Token)
 	if p.Complete {
-		switch c.fault {
+		switch m.fault {
 		case "VS gap":
 			p.Offset++
 		case "VS recreated":

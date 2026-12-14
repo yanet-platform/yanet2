@@ -19,27 +19,27 @@ type quorumRead struct {
 	selection bool
 }
 
-func (c quorumRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
-	r, err := c.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
+func (m quorumRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
+	r, err := m.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
 	if err != nil {
 		return nil, err
 	}
-	i := c.virtual - 1
+	i := m.virtual - 1
 	row := r.Page.Reals[0]
-	row.HealthEligible = &c.healthy[i]
-	row.AdminEnabled = c.selection
-	row.EffectiveEnabled = new(c.selection && c.healthy[i])
+	row.HealthEligible = &m.healthy[i]
+	row.AdminEnabled = m.selection
+	row.EffectiveEnabled = new(m.selection && m.healthy[i])
 	row.SelectorWeight = new(uint32(0))
 	if row.GetEffectiveEnabled() {
 		row.SelectorWeight = new(uint32(1))
 	}
 	row.DeadlineMs = nil
-	if c.healthy[i] {
+	if m.healthy[i] {
 		row.DeadlineMs = new(uint64(42))
 	}
 	for _, g := range r.Page.VsState.Readiness {
 		if g.Scope == pb.ReadinessScope_READINESS_SCOPE_SELECTION || g.Scope == pb.ReadinessScope_READINESS_SCOPE_SERVING {
-			g.Ready = &c.selection
+			g.Ready = &m.selection
 		}
 	}
 	return r, nil

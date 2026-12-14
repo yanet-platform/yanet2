@@ -61,8 +61,8 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 			if !agent.IsCurrent(control, m.owner.Agent) || control.CpConfigGen.Load() != generation.Gen {
 				return status.Error(codes.Unavailable, "session growth lost authority")
 			}
-			for i := range workers {
-				atomic.CompareAndSwapUint32(&workers[i].Get().GrowthFence, growthArming, growthRequested)
+			for idx := range workers {
+				atomic.CompareAndSwapUint32(&workers[idx].Get().GrowthFence, growthArming, growthRequested)
 			}
 			return nil
 		default:

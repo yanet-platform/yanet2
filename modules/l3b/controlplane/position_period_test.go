@@ -80,7 +80,7 @@ func Test_L3BModule_PositionCounterPeriod(t *testing.T) {
 			require.Equal(t, pb.Availability_AVAILABILITY_AVAILABLE, group.Availability)
 			require.Equal(t, page.TargetPublication, group.Provenance)
 			require.NotEmpty(t, group.AccumulationId)
-			metrics := make(map[string]*pb.CounterValue)
+			metrics := map[string]*pb.CounterValue{}
 			for _, value := range group.Values {
 				metrics[value.Metric] = value
 			}

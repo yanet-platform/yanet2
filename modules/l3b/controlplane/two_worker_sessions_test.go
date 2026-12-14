@@ -130,8 +130,8 @@ func Test_L3B_TwoWorkerSessions(t *testing.T) {
 						return
 					}
 					require.NoError(t, err, "port %d", device)
-					for i, frame := range frames {
-						forward(results[i], frame)
+					for idx, frame := range frames {
+						forward(results[idx], frame)
 					}
 				}
 			}

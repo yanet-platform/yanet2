@@ -24,8 +24,8 @@ func Test_L3b_HashVectors(t *testing.T) {
 	a := attachTestAgent(t, h, "hash", l3bMemSize)
 	env := compatEnv{h: h, agent: a}
 	servers := make([]objectshm.RealServer, 2)
-	for i := range servers {
-		servers[i] = objectshm.RealServer{Type: objectshm.IPv4, DestinationAddress: netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")}
+	for idx := range servers {
+		servers[idx] = objectshm.RealServer{Type: objectshm.IPv4, DestinationAddress: netip.AddrFrom4([4]byte{203, 0, 113, byte(idx + 1)}), SourceNet: xnetip.MustParseNetwork("192.0.2.0/24")}
 	}
 	create := func(name string, flags uint32) *testService {
 		svc, _ := newVirtualService(t, a, name, objectshm.VirtualServiceConfig{SourceFilterRules: []objectshm.SourceFilterRule{{Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}, Net6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}, PortRanges: filter.PortRanges{{From: 0, To: 65535}}}}, RealServers: servers, Flags: flags | objectshm.UDPOps, HashMask: math.MaxUint32, IndexMask: math.MaxUint32, RingCapacity: 113})

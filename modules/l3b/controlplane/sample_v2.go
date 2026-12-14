@@ -34,20 +34,20 @@ type adaptiveState struct {
 }
 
 // UpdateRing advances a non-wrapping sequence even for an equal replacement.
-func (s *adaptiveState) matches(record *layout.L3bVirtualServiceObject, selector *wlc.Selector) bool {
-	if s == nil || s.record != record || selector == nil || s.selector != selector {
+func (m *adaptiveState) matches(record *layout.L3bVirtualServiceObject, selector *wlc.Selector) bool {
+	if m == nil || m.record != record || selector == nil || m.selector != selector {
 		return false
 	}
 	ring := &record.VirtualService.RealRing
-	return s.ringVersion&1 == 0 && s.ringCount == atomic.LoadUint32(&ring.Count) && s.ringCapacity == ring.Capacity && s.indexes == ring.ServerIndexes.Get() && s.ringVersion == atomic.LoadUint32(&ring.Sequence)
+	return m.ringVersion&1 == 0 && m.ringCount == atomic.LoadUint32(&ring.Count) && m.ringCapacity == ring.Capacity && m.indexes == ring.ServerIndexes.Get() && m.ringVersion == atomic.LoadUint32(&ring.Sequence)
 }
 
-func (s *adaptiveState) checkDeadline() error {
-	if s.until == 0 {
+func (m *adaptiveState) checkDeadline() error {
+	if m.until == 0 {
 		return nil
 	}
 	now, err := objectshm.MonotonicMillis()
-	if err != nil || now >= s.until {
+	if err != nil || now >= m.until {
 		return errIncomplete
 	}
 	return nil
@@ -248,9 +248,9 @@ func (m *sampleContext) collectSample(ctx context.Context, ticket uint64) ([]big
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-admission.C:
-				for i := range slots {
-					if atomic.CompareAndSwapUint64(&slots[i].Ticket, ticket, ticket+3) {
-						atomic.CompareAndSwapUint64(&m.roots[i].PendingObject, index, 0)
+				for idx := range slots {
+					if atomic.CompareAndSwapUint64(&slots[idx].Ticket, ticket, ticket+3) {
+						atomic.CompareAndSwapUint64(&m.roots[idx].PendingObject, index, 0)
 						return nil, errIncomplete
 					}
 				}

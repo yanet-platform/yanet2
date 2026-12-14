@@ -17,12 +17,12 @@ type interruptedRead struct {
 	changeIntent func()
 }
 
-func (c interruptedRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
-	r, err := c.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
+func (m interruptedRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
+	r, err := m.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
 	if err != nil || len(req.Cursor) == 0 {
 		return r, err
 	}
-	switch c.fault {
+	switch m.fault {
 	case "other VS":
 		r.Page.Vs = &pb.ObjectRef{Name: "other", Incarnation: req.Incarnation}
 	case "recreated VS":
@@ -32,17 +32,17 @@ func (c interruptedRead) GetVirtualServiceStatus(ctx context.Context, req *pb.Ge
 	case "connection lost":
 		return nil, status.Error(codes.Unavailable, "O16 interrupted")
 	case "new intent":
-		c.changeIntent()
+		m.changeIntent()
 	}
 	return r, nil
 }
 
-func (c interruptedRead) GetModuleConfigStatus(ctx context.Context, req *pb.GetModuleConfigStatusRequest, opts ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
-	r, err := c.servingClient.GetModuleConfigStatus(ctx, req, opts...)
-	if err != nil || c.modules != 4 {
+func (m interruptedRead) GetModuleConfigStatus(ctx context.Context, req *pb.GetModuleConfigStatusRequest, opts ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
+	r, err := m.servingClient.GetModuleConfigStatus(ctx, req, opts...)
+	if err != nil || m.modules != 4 {
 		return r, err
 	}
-	switch c.fault {
+	switch m.fault {
 	case "replacement worker":
 		r.Page.Workers[0].WorkerId = []byte("replacement")
 	case "missing worker":

@@ -539,9 +539,9 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 	// Only an exact permutation can coast on the existing lease.
 	if members := module.Bindings.Members; len(members) == len(row.BindingOrder) && len(identity.retiring) == 0 {
 		remaining := make(map[string]bool, len(members))
-		for i, name := range row.BindingOrder {
+		for idx, name := range row.BindingOrder {
 			remaining[name] = true
-			identity.reordering = identity.reordering || name != members[i].Name
+			identity.reordering = identity.reordering || name != members[idx].Name
 		}
 		for _, member := range members {
 			if !remaining[member.Name] {

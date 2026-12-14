@@ -19,28 +19,28 @@ type servingClient struct {
 	virtual int
 }
 
-func (c *servingClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModuleConfigStatusRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
-	require.Equal(c.t, c.target.Module.Name, req.Name)
-	idx := c.modules % 2
-	c.modules++
-	require.Equal(c.t, []string{"", "workers"}[idx], string(req.Cursor))
+func (m *servingClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModuleConfigStatusRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
+	require.Equal(m.t, m.target.Module.Name, req.Name)
+	idx := m.modules % 2
+	m.modules++
+	require.Equal(m.t, []string{"", "workers"}[idx], string(req.Cursor))
 	p := &pb.PublicationStatusPage{
-		Object:            c.target.Module,
-		AcceptedToken:     c.target.ModuleToken,
-		TargetPublication: c.target.Publication,
+		Object:            m.target.Module,
+		AcceptedToken:     m.target.ModuleToken,
+		TargetPublication: m.target.Publication,
 		Cohort:            []byte("cohort"),
 		Adoption:          pb.Adoption_ADOPTION_ADOPTED,
 		Workers: []*pb.WorkerStatus{{
 			WorkerId:    []byte{byte(idx + 1)},
 			Adoption:    pb.Adoption_ADOPTION_ADOPTED,
-			Publication: c.target.Publication,
+			Publication: m.target.Publication,
 		}},
 		End: &pb.PageEnd{Complete: true},
 	}
 	if idx == 0 {
 		p.End = &pb.PageEnd{NextCursor: []byte("workers")}
 	} else {
-		switch c.fault {
+		switch m.fault {
 		case "mixed module":
 			p.TargetPublication = []byte("other")
 			p.Workers[0].Publication = p.TargetPublication
@@ -49,7 +49,7 @@ func (c *servingClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModu
 		case "missing end":
 			p.End = nil
 		case "new cohort":
-			if c.modules == 4 {
+			if m.modules == 4 {
 				p.Cohort = []byte("replacement")
 			}
 		}
@@ -57,16 +57,16 @@ func (c *servingClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModu
 	return &pb.GetModuleConfigStatusResponse{Page: p}, nil
 }
 
-func (c *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
-	v := c.target.Services[0]
-	require.Equal(c.t, v.Ref.Name, req.Name)
-	require.Equal(c.t, v.Ref.Incarnation, req.Incarnation)
-	idx := c.virtual
-	c.virtual++
-	require.Less(c.t, idx, 2)
-	require.Equal(c.t, []string{"", "reals"}[idx], string(req.Cursor))
-	pub := c.target.Publication
-	if idx == 1 && c.fault == "mixed VS" {
+func (m *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
+	v := m.target.Services[0]
+	require.Equal(m.t, v.Ref.Name, req.Name)
+	require.Equal(m.t, v.Ref.Incarnation, req.Incarnation)
+	idx := m.virtual
+	m.virtual++
+	require.Less(m.t, idx, 2)
+	require.Equal(m.t, []string{"", "reals"}[idx], string(req.Cursor))
+	pub := m.target.Publication
+	if idx == 1 && m.fault == "mixed VS" {
 		pub = []byte("other")
 	}
 	s := &pb.VsRuntime{Publication: pub, HealthActivationId: v.Activation, Wlc: &pb.WlcStatus{Mode: v.Scheduler}}
@@ -97,7 +97,7 @@ func (c *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVi
 			Scope: pb.ReadinessScope_READINESS_SCOPE_WLC, Availability: pb.Availability_AVAILABILITY_AVAILABLE,
 			Ready: new(true), Provenance: pub,
 		})
-		switch c.fault {
+		switch m.fault {
 		case "equal weights":
 			result.ConfirmationId = []byte("confirmed")
 		case "retained weights":
@@ -127,7 +127,7 @@ func (c *servingClient) GetVirtualServiceStatus(_ context.Context, req *pb.GetVi
 	if idx == 1 {
 		p.End = &pb.PageEnd{Complete: true}
 		p.Reals[0].DeadlineMs = new(uint64(42))
-		switch c.fault {
+		switch m.fault {
 		case "cursor loop":
 			p.End = &pb.PageEnd{NextCursor: req.Cursor}
 		case "missing Ready":

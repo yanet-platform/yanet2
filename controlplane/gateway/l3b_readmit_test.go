@@ -28,13 +28,13 @@ type readmitClient struct {
 	loseResponse bool
 }
 
-func (c readmitClient) UpdateModuleConfig(ctx context.Context, req *pb.UpdateModuleConfigRequest, opts ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
-	c.before(req)
-	response, err := c.L3BServiceClient.UpdateModuleConfig(ctx, req, opts...)
-	if c.after != nil && err == nil {
-		c.after(response.Accepted)
+func (m readmitClient) UpdateModuleConfig(ctx context.Context, req *pb.UpdateModuleConfigRequest, opts ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
+	m.before(req)
+	response, err := m.L3BServiceClient.UpdateModuleConfig(ctx, req, opts...)
+	if m.after != nil && err == nil {
+		m.after(response.Accepted)
 	}
-	if c.loseResponse && err == nil {
+	if m.loseResponse && err == nil {
 		return nil, status.Error(codes.Unavailable, "lost response after commit")
 	}
 	return response, err

@@ -4,7 +4,6 @@ package l3boperator
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"math"
@@ -65,7 +64,7 @@ func Test_Process_CreationLimit(t *testing.T) {
 		require.Nil(t, seed.state.CreatePending)
 	}
 	config.Owner++
-	require.NoError(t, RunInventoryFixture(context.Background(), config, client))
+	require.NoError(t, RunInventoryFixture(t.Context(), config, client))
 	var saved checkpoint
 	require.NoError(t, json.Unmarshal(inventoryBytes(t, path+".state")[sha256.Size:], &saved))
 	require.Nil(t, saved.CreatePending)

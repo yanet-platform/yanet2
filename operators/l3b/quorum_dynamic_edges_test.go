@@ -16,10 +16,10 @@ type dynamicQuorumReader struct {
 	observation *pb.QuorumObservation
 }
 
-func (c dynamicQuorumReader) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
-	result, err := c.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
+func (m dynamicQuorumReader) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirtualServiceStatusRequest, opts ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
+	result, err := m.servingClient.GetVirtualServiceStatus(ctx, req, opts...)
 	if err == nil && len(req.Cursor) != 0 {
-		result.Page.Reals[0].Quorum = c.observation
+		result.Page.Reals[0].Quorum = m.observation
 	}
 	return result, err
 }
@@ -77,11 +77,11 @@ func TestDynamicWeightBoundaries(t *testing.T) {
 	})
 	t.Run("explicit zero resets hysteresis", func(t *testing.T) {
 		var q Quorum
-		for i, step := range []struct {
+		for idx, step := range []struct {
 			weight uint32
 			until  uint64
 		}{{12, 40}, {8, 40}, {0, 0}, {10, 0}, {12, 40}} {
-			check(t, &q, policy(), value(step.weight), uint64(i+1), step.until)
+			check(t, &q, policy(), value(step.weight), uint64(idx+1), step.until)
 		}
 	})
 	for _, fault := range []string{"no observation", "no value", "no weight", "no deadline", "old revision", "next revision", "other checker", "other assignment", "two sources", "static fallback"} {

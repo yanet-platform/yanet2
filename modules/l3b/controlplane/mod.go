@@ -188,7 +188,7 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 				case tick := <-load.C:
 					if time.Since(tick) < interval {
 						if err := publisher.RecomputeWLC(ctx); err != nil {
-							base.Log().Debug("WLC round deferred", zap.Error(err))
+							base.Log().Debug("wlc round deferred", zap.Error(err))
 						}
 					}
 				case <-ticker.C:

@@ -106,7 +106,7 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 			return ServingTarget{}, errIncomplete
 		}
 	}
-	want := make(map[string]bool)
+	want := map[string]bool{}
 	for _, name := range service.VirtualServices {
 		if want[name] || !serviceName.MatchString(name) {
 			return ServingTarget{}, errIncomplete
@@ -141,7 +141,7 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 		}
 		delete(want, ref.Name)
 		s := ServingVS{Ref: ref, Parent: vs.Parent, Token: ver.Token, Scheduler: vs.GetScheduler()}
-		keys := make(map[string]bool)
+		keys := map[string]bool{}
 		for _, member := range vs.Reals.Members {
 			key, err := proto.Marshal(member.Key)
 			if err != nil || keys[string(key)] {

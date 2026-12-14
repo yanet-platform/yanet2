@@ -59,86 +59,86 @@ func NewRouteController(vip string) *RouteController {
 
 // Serialize input and bounded delivery per VIP. Supply a trusted current owner,
 // a monotonic clock and a tick at expiry. Send success is not confirmation.
-func (c *RouteController) Step(in RouteInput, send func(RouteCommand) error) error {
-	if c.id.VIP == "" || in.Owner == 0 || in.Owner < c.id.Owner {
+func (m *RouteController) Step(in RouteInput, send func(RouteCommand) error) error {
+	if m.id.VIP == "" || in.Owner == 0 || in.Owner < m.id.Owner {
 		return nil
 	}
-	takeover := in.Owner > c.id.Owner
-	if in.Now < c.last {
-		in.Now = c.last
+	takeover := in.Owner > m.id.Owner
+	if in.Now < m.last {
+		in.Now = m.last
 		in.Emergency = true
 		in.Confirmed = nil
 	}
-	c.last = in.Now
+	m.last = in.Now
 	if takeover {
-		c.id = WithdrawalID{VIP: c.id.VIP, Owner: in.Owner}
-		c.sequence = 0
-		c.pending = false
+		m.id = WithdrawalID{VIP: m.id.VIP, Owner: in.Owner}
+		m.sequence = 0
+		m.pending = false
 	}
 	block := false
-	if in.Generation != 0 && in.Generation >= c.generation {
+	if in.Generation != 0 && in.Generation >= m.generation {
 		switch {
 		case in.Planned || in.BlockPublished:
-			c.generation = in.Generation
-			c.admitted = false
+			m.generation = in.Generation
+			m.admitted = false
 			block = in.BlockPublished
-		case in.Admitted && (in.Generation > c.generation || c.admitted && c.admissionOwner != in.Owner):
-			c.generation = in.Generation
-			c.admitted = true
-			c.admissionOwner = in.Owner
-			c.barrier = in.Now
+		case in.Admitted && (in.Generation > m.generation || m.admitted && m.admissionOwner != in.Owner):
+			m.generation = in.Generation
+			m.admitted = true
+			m.admissionOwner = in.Owner
+			m.barrier = in.Now
 		}
 	}
 	if in.Emergency {
-		c.barrier = in.Now
+		m.barrier = in.Now
 	}
-	if takeover || (c.until != 0 && (in.Emergency || block || in.Now >= c.until)) {
-		if err := c.startWithdrawal(); err != nil {
+	if takeover || (m.until != 0 && (in.Emergency || block || in.Now >= m.until)) {
+		if err := m.startWithdrawal(); err != nil {
 			return err
 		}
 	}
-	if c.pending {
-		if c.sent && in.Confirmed != nil && *in.Confirmed == c.id {
-			c.pending = false
-			c.barrier = in.Now
+	if m.pending {
+		if m.sent && in.Confirmed != nil && *in.Confirmed == m.id {
+			m.pending = false
+			m.barrier = in.Now
 			return nil
 		}
-		err := send(RouteCommand{WithdrawalID: c.id, Action: "withdraw"})
-		c.sent = c.sent || err == nil
+		err := send(RouteCommand{WithdrawalID: m.id, Action: "withdraw"})
+		m.sent = m.sent || err == nil
 		return err
 	}
 	r := in.Ready
-	if c.id.Serial == ^uint64(0) {
+	if m.id.Serial == ^uint64(0) {
 		return errOwnerExhausted
 	}
-	if in.Emergency || !c.admitted || r == nil || r.WithdrawalID != c.id ||
-		r.Generation != c.generation || r.Sequence <= c.sequence || r.Issued <= c.barrier ||
+	if in.Emergency || !m.admitted || r == nil || r.WithdrawalID != m.id ||
+		r.Generation != m.generation || r.Sequence <= m.sequence || r.Issued <= m.barrier ||
 		r.Issued > in.Now || in.Now >= r.Until {
 		return nil
 	}
 	action := "announce"
-	if c.until != 0 {
+	if m.until != 0 {
 		action = "renew"
 	}
-	if err := send(RouteCommand{c.id, action, r.Sequence, r.Until}); err != nil {
+	if err := send(RouteCommand{m.id, action, r.Sequence, r.Until}); err != nil {
 		// An error can follow partial delivery. Fence that attempt on the next tick.
-		if failure := c.startWithdrawal(); failure != nil {
+		if failure := m.startWithdrawal(); failure != nil {
 			return errors.Join(err, failure)
 		}
 		return err
 	}
-	c.until = r.Until
-	c.sequence = r.Sequence
+	m.until = r.Until
+	m.sequence = r.Sequence
 	return nil
 }
 
-func (c *RouteController) startWithdrawal() error {
-	if c.id.Serial == ^uint64(0) {
+func (m *RouteController) startWithdrawal() error {
+	if m.id.Serial == ^uint64(0) {
 		return errOwnerExhausted
 	}
-	c.id.Serial++
-	c.pending = true
-	c.sent = false
-	c.until = 0
+	m.id.Serial++
+	m.pending = true
+	m.sent = false
+	m.until = 0
 	return nil
 }

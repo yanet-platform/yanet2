@@ -17,8 +17,8 @@ import (
 
 type snapshotSwitch struct{ change func() }
 
-func (s snapshotSwitch) Read([]byte) (int, error) {
-	s.change()
+func (m snapshotSwitch) Read([]byte) (int, error) {
+	m.change()
 	return 0, io.EOF
 }
 

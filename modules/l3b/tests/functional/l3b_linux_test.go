@@ -427,8 +427,8 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				require.True(t, proto.Equal(ref, members.Page.Members[0]))
 				preserved := list()
 				require.Len(t, preserved, len(sessions))
-				for i, row := range sessions {
-					require.True(t, proto.Equal(row, preserved[i]))
+				for idx, row := range sessions {
+					require.True(t, proto.Equal(row, preserved[idx]))
 				}
 				require.Equal(t, "172.16.0.10", outerDestination(t, harness, flow))
 				require.Equal(t, "172.16.0.10", outerDestination(t, harness, servicePacket(t, uint16(20000+idx))))

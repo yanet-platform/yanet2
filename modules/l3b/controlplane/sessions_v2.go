@@ -38,13 +38,13 @@ func sessionLayers(table *layout.Fwtable, instance uint32, incarnation []byte) (
 	if front == nil {
 		return scan, status.Error(codes.Unavailable, "no active session layer")
 	}
-	for i, layer := 0, front; layer != nil; i, layer = i+1, layer.Next.Load() {
-		if i >= len(scan.layers) || layer.IndexSize == 0 || layer.IndexSize > 1<<30 || (i != 0 && layer.IndexSize >= front.IndexSize) {
+	for idx, layer := 0, front; layer != nil; idx, layer = idx+1, layer.Next.Load() {
+		if idx >= len(scan.layers) || layer.IndexSize == 0 || layer.IndexSize > 1<<30 || (idx != 0 && layer.IndexSize >= front.IndexSize) {
 			return scan, status.Error(codes.Unavailable, "inconsistent session layers")
 		}
 		id := sha256.Sum256(binary.BigEndian.AppendUint32(scope, layer.IndexSize))
-		scan.layers[i], scan.ids[i] = layer, id[:]
-		scan.end[i] = min(layer.IndexSize, atomic.LoadUint32(&layer.KeyCursor))
+		scan.layers[idx], scan.ids[idx] = layer, id[:]
+		scan.end[idx] = min(layer.IndexSize, atomic.LoadUint32(&layer.KeyCursor))
 		chain.Write(id[:])
 	}
 	scan.chain = chain.Sum(nil)
@@ -53,32 +53,32 @@ func sessionLayers(table *layout.Fwtable, instance uint32, incarnation []byte) (
 
 const sessionCursorBody = 12 + sha256.Size
 
-func (s *sessionScan) resume(cursor []byte) error {
+func (m *sessionScan) resume(cursor []byte) error {
 	if len(cursor) == 0 {
 		return nil
 	}
-	if !bytes.Equal(s.chain, cursor[12:]) {
+	if !bytes.Equal(m.chain, cursor[12:]) {
 		return status.Error(codes.Aborted, "session chain changed")
 	}
-	for i, end := range s.end {
-		bound := binary.BigEndian.Uint32(cursor[4*i:])
+	for idx, end := range m.end {
+		bound := binary.BigEndian.Uint32(cursor[4*idx:])
 		if bound > end {
 			return status.Error(codes.Aborted, "session layer changed")
 		}
-		s.end[i] = bound
+		m.end[idx] = bound
 	}
-	s.position = binary.BigEndian.Uint32(cursor[8:])
-	if s.position == 0 || s.position >= s.end[0]+s.end[1] {
+	m.position = binary.BigEndian.Uint32(cursor[8:])
+	if m.position == 0 || m.position >= m.end[0]+m.end[1] {
 		return status.Error(codes.Aborted, "invalid session position")
 	}
 	return nil
 }
 
-func (s *sessionScan) cursorBody() []byte {
-	body := binary.BigEndian.AppendUint32(nil, s.end[0])
-	body = binary.BigEndian.AppendUint32(body, s.end[1])
-	body = binary.BigEndian.AppendUint32(body, s.position)
-	return append(body, s.chain...)
+func (m *sessionScan) cursorBody() []byte {
+	body := binary.BigEndian.AppendUint32(nil, m.end[0])
+	body = binary.BigEndian.AppendUint32(body, m.end[1])
+	body = binary.BigEndian.AppendUint32(body, m.position)
+	return append(body, m.chain...)
 }
 
 func sessionAddress(family byte, address [16]byte) []byte {
@@ -93,12 +93,12 @@ func sessionAddress(family byte, address [16]byte) []byte {
 	return nil
 }
 
-func (s *sessionScan) record(now uint64) (*pb.SessionRecord, error) {
-	i, slot, role := 0, s.position, pb.LayerRole_LAYER_ROLE_FRONT
-	if slot >= s.end[0] {
-		i, slot, role = 1, slot-s.end[0], pb.LayerRole_LAYER_ROLE_BACK
+func (m *sessionScan) record(now uint64) (*pb.SessionRecord, error) {
+	i, slot, role := 0, m.position, pb.LayerRole_LAYER_ROLE_FRONT
+	if slot >= m.end[0] {
+		i, slot, role = 1, slot-m.end[0], pb.LayerRole_LAYER_ROLE_BACK
 	}
-	k, v, err := objectshm.ReadSlot(s.layers[i], slot)
+	k, v, err := objectshm.ReadSlot(m.layers[i], slot)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
@@ -123,7 +123,7 @@ func (s *sessionScan) record(now uint64) (*pb.SessionRecord, error) {
 	} else if v.PortPresent != 0 || v.Port != 0 {
 		return nil, status.Error(codes.Unavailable, "invalid real port")
 	}
-	row := &pb.SessionRecord{Key: key, Real: &pb.RealRef{Key: real, Incarnation: v.Incarnation[:]}, ExpiresAtMs: v.ExpiresAt, LayerId: s.ids[i], LayerRole: role}
+	row := &pb.SessionRecord{Key: key, Real: &pb.RealRef{Key: real, Incarnation: v.Incarnation[:]}, ExpiresAtMs: v.ExpiresAt, LayerId: m.ids[i], LayerRole: role}
 	if v.Incarnation == [32]byte{} || k.Reserved != 0 || row.Validate() != nil {
 		return nil, status.Error(codes.Unavailable, "invalid session record")
 	}

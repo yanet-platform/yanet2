@@ -29,11 +29,11 @@ type growthServer struct {
 	writes   atomic.Int32
 }
 
-func (s *growthServer) client(t *testing.T) pb.L3BServiceClient {
+func (m *growthServer) client(t *testing.T) pb.L3BServiceClient {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	pb.RegisterL3BServiceServer(server, s)
+	pb.RegisterL3BServiceServer(server, m)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	conn, err := grpc.NewClient("passthrough:///growth",
@@ -47,19 +47,19 @@ func (s *growthServer) client(t *testing.T) pb.L3BServiceClient {
 	return pb.NewL3BServiceClient(conn)
 }
 
-func (s *growthServer) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
+func (m *growthServer) GetVirtualServiceStatus(_ context.Context, req *pb.GetVirtualServiceStatusRequest) (*pb.GetVirtualServiceStatusResponse, error) {
 	if req.Name != "vs" || string(req.Incarnation) != "inc" {
 		return nil, status.Error(codes.Internal, "incorrect status identity")
 	}
-	token := []byte{byte(s.reads.Add(1))}
+	token := []byte{byte(m.reads.Add(1))}
 	return &pb.GetVirtualServiceStatusResponse{Page: &pb.VsStatusPage{
 		Vs:            &pb.ObjectRef{Name: "vs", Incarnation: []byte("inc")},
 		AcceptedToken: token,
-		VsState:       s.runtime,
+		VsState:       m.runtime,
 	}}, nil
 }
 
-func (s *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest) (*pb.GetVirtualServiceResponse, error) {
+func (m *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest) (*pb.GetVirtualServiceResponse, error) {
 	if req.Name != "vs" {
 		return nil, status.Error(codes.Internal, "incorrect export name")
 	}
@@ -70,12 +70,12 @@ func (s *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		Reals:           &pb.RealList{},
 		SessionTimeouts: &pb.SessionTimeouts{},
 		Scheduler:       pb.Scheduler_SCHEDULER_WRR.Enum(),
-		MaxSessionSlots: &s.ceiling,
+		MaxSessionSlots: &m.ceiling,
 	}
-	version := &pb.AcceptedVersion{Incarnation: []byte("inc"), Token: []byte{byte(s.reads.Load())}}
-	slots := s.runtime.FrontSlots
-	if s.readback != nil && s.writes.Load() != 0 {
-		slots = s.readback(vs, version)
+	version := &pb.AcceptedVersion{Incarnation: []byte("inc"), Token: []byte{byte(m.reads.Load())}}
+	slots := m.runtime.FrontSlots
+	if m.readback != nil && m.writes.Load() != 0 {
+		slots = m.readback(vs, version)
 	}
 	body, err := pb.EncodeVirtualServiceExport(vs, slots, nil)
 	if err != nil {
@@ -94,7 +94,7 @@ func (s *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 		p.Offset = 1
 		p.Chunk = body[1:]
 		p.Complete = true
-		if s.changed {
+		if m.changed {
 			p.Accepted.Token = []byte("changed")
 		}
 	default:
@@ -103,13 +103,13 @@ func (s *growthServer) GetVirtualService(_ context.Context, req *pb.GetVirtualSe
 	return &pb.GetVirtualServiceResponse{Page: p}, nil
 }
 
-func (s *growthServer) ResizeVirtualServiceSessions(_ context.Context, req *pb.ResizeVirtualServiceSessionsRequest) (*pb.ResizeVirtualServiceSessionsResponse, error) {
-	n := s.writes.Add(1)
-	if req.Name != "vs" || string(req.ExpectedToken) != string([]byte{byte(s.reads.Load())}) || req.GetNewSlots() != 2*s.runtime.FrontSlots {
+func (m *growthServer) ResizeVirtualServiceSessions(_ context.Context, req *pb.ResizeVirtualServiceSessionsRequest) (*pb.ResizeVirtualServiceSessionsResponse, error) {
+	n := m.writes.Add(1)
+	if req.Name != "vs" || string(req.ExpectedToken) != string([]byte{byte(m.reads.Load())}) || req.GetNewSlots() != 2*m.runtime.FrontSlots {
 		return nil, status.Error(codes.Internal, "incorrect O14 request")
 	}
-	if n == 1 && s.failure != codes.OK {
-		return nil, status.Error(s.failure, "first growth declined")
+	if n == 1 && m.failure != codes.OK {
+		return nil, status.Error(m.failure, "first growth declined")
 	}
 	return &pb.ResizeVirtualServiceSessionsResponse{
 		Accepted: &pb.AcceptedVersion{Incarnation: []byte("inc"), Token: []byte("grown")},

@@ -175,7 +175,7 @@ func checkStatusBudget(t *testing.T, steps, limit uint32) {
 	})
 	t.Run("module", func(t *testing.T) {
 		request := &pb.GetModuleConfigStatusRequest{Name: "test", Limit: limit}
-		participants := make(map[string]bool)
+		participants := map[string]bool{}
 		var cohort []byte
 		seen, pages, largest := 0, 0, 0
 		for {

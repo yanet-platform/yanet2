@@ -45,9 +45,9 @@ func checkNode(n *yaml.Node) error {
 		return fmt.Errorf("services.yaml:%d: unexpected tag, anchor, alias or null", n.Line)
 	}
 	if n.Kind == yaml.MappingNode {
-		seen := make(map[string]bool)
-		for i := 0; i < len(n.Content); i += 2 {
-			key := n.Content[i]
+		seen := map[string]bool{}
+		for idx := 0; idx < len(n.Content); idx += 2 {
+			key := n.Content[idx]
 			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || key.Value == "" || seen[key.Value] {
 				return fmt.Errorf("services.yaml:%d: invalid or duplicate key", key.Line)
 			}

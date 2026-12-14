@@ -72,7 +72,11 @@ async fn test_document_commands_reject_before_mutation_rpc() {
             ("module-config", "create", "CreateModuleConfig", "bindings: []\n"),
             ("module-config", "update", "UpdateModuleConfig", "bindings: []\n"),
         ] {
-            let identity = if command == "create" { "--permit" } else { "--expected-token" };
+            let identity = if command == "create" {
+                "--permit"
+            } else {
+                "--expected-token"
+            };
             let cases = [
                 format!("{valid}{valid}"),
                 format!("!custom\n{valid}"),
@@ -142,10 +146,7 @@ async fn test_invalid_documents_are_rejected_offline() {
     // A listener without a server makes any accidental connection wait or fail.
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("document.yaml");
-    for (kind, invalid) in [
-        ("vs", "reals: null\n"),
-        ("module-config", "bindings: null\n"),
-    ] {
+    for (kind, invalid) in [("vs", "reals: null\n"), ("module-config", "bindings: null\n")] {
         for document in ["future: null", invalid] {
             fs::write(&file, document).unwrap();
             let output = timeout(

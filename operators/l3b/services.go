@@ -66,24 +66,24 @@ func ReadServicesSnapshot(r io.Reader, size, limit int64, expected uint64) (*Ser
 			out.Parents[name.Value] = true
 		}
 	}
-	vips := make(map[netip.Addr]bool)
-	names := make(map[string]bool)
-	for i, row := range rows.Content {
+	vips := map[netip.Addr]bool{}
+	names := map[string]bool{}
+	for idx, row := range rows.Content {
 		f := snapshotFields(row)
 		vip, module, vs := f["vip"], f["module"], f["virtual_services"]
 		if len(f) != 3 || vip == nil || vip.Tag != "!!str" || module == nil || module.Tag != "!!str" ||
 			!serviceName.MatchString(module.Value) || vs == nil || vs.Kind != yaml.SequenceNode || len(vs.Content) == 0 {
-			return nil, fmt.Errorf("services.yaml: invalid services[%d]", i)
+			return nil, fmt.Errorf("services.yaml: invalid services[%d]", idx)
 		}
 		addr, err := netip.ParseAddr(vip.Value)
 		if err != nil || addr.Zone() != "" || vips[addr.Unmap()] {
-			return nil, fmt.Errorf("services.yaml: invalid or duplicate VIP at services[%d]", i)
+			return nil, fmt.Errorf("services.yaml: invalid or duplicate VIP at services[%d]", idx)
 		}
 		vips[addr.Unmap()] = true
 		entry := VIPService{VIP: addr.Unmap(), Module: module.Value, Parents: out.Parents}
 		for j, name := range vs.Content {
 			if name.Tag != "!!str" || !serviceName.MatchString(name.Value) || names[name.Value] {
-				return nil, fmt.Errorf("services.yaml: invalid or duplicate services[%d].virtual_services[%d]", i, j)
+				return nil, fmt.Errorf("services.yaml: invalid or duplicate services[%d].virtual_services[%d]", idx, j)
 			}
 			names[name.Value] = true
 			entry.VirtualServices = append(entry.VirtualServices, name.Value)
@@ -134,9 +134,9 @@ func snapshotFields(n *yaml.Node) map[string]*yaml.Node {
 	if n.Kind != yaml.MappingNode {
 		return nil
 	}
-	fields := make(map[string]*yaml.Node)
-	for i := 0; i < len(n.Content); i += 2 {
-		fields[n.Content[i].Value] = n.Content[i+1]
+	fields := map[string]*yaml.Node{}
+	for idx := 0; idx < len(n.Content); idx += 2 {
+		fields[n.Content[idx].Value] = n.Content[idx+1]
 	}
 	return fields
 }

@@ -249,7 +249,8 @@ pub struct PrepareCreateCmd {
     pub kind: KindArg,
     /// Name the create will use.
     pub name: String,
-    /// Close this attempt and read the current incarnation instead of issuing a permit.
+    /// Close this attempt and read the current incarnation instead of issuing a
+    /// permit.
     #[arg(long, value_name = "BASE64")]
     pub resolve_incarnation: Option<String>,
 }
@@ -1499,7 +1500,10 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                     .unwrap_or_else(|| "absent".into());
                 output::success(
                     action,
-                    format_args!("resolved_incarnation={} current_incarnation={current}", encode_bytes(&planned)),
+                    format_args!(
+                        "resolved_incarnation={} current_incarnation={current}",
+                        encode_bytes(&planned)
+                    ),
                 );
             } else {
                 if !(1..=256).contains(&response.permit.len())
@@ -1522,8 +1526,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             }
         }
         Operation::CreateVirtualService(cmd) => {
-            let document =
-                read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let request = pb::CreateVirtualServiceRequest {
                 vs: Some(
@@ -1545,8 +1548,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             accepted(action, response.accepted);
         }
         Operation::UpdateVirtualService(cmd) => {
-            let document =
-                read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let request = pb::UpdateVirtualServiceRequest {
                 vs: Some(
@@ -1719,8 +1721,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             sessions(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
         }
         Operation::CreateModuleConfig(cmd) => {
-            let document =
-                read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let request = pb::CreateModuleConfigRequest {
                 config: Some(
@@ -1741,8 +1742,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             accepted(action, response.accepted);
         }
         Operation::UpdateModuleConfig(cmd) => {
-            let document =
-                read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let request = pb::UpdateModuleConfigRequest {
                 expected_publication: None,
@@ -1854,8 +1854,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             publication_status(action, response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
         }
         Operation::UpdateRealServerState(cmd) => {
-            let document =
-                read_document::<StateTargetsDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<StateTargetsDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let targets = document
                 .targets
@@ -1885,8 +1884,7 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             accepted(action, response.accepted);
         }
         Operation::UpdateRealServerWeight(cmd) => {
-            let document =
-                read_document::<WeightTargetsDocument>(&cmd.file).map_err(invalid)?;
+            let document = read_document::<WeightTargetsDocument>(&cmd.file).map_err(invalid)?;
             let mut service = connect.await?;
             let targets = document
                 .targets

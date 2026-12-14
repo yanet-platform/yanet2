@@ -380,7 +380,7 @@ func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error
 			err = m.cycle(ctx)
 		}
 		if err != nil {
-			m.log.Warn("VIP reconciliation failed", zap.String("vip", m.vip.String()), zap.Error(err))
+			m.log.Warn("vip reconciliation failed", zap.String("vip", m.vip.String()), zap.Error(err))
 		}
 		wait := m.config.Interval
 		if m.route.until != 0 {

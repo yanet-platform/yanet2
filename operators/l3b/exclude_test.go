@@ -23,13 +23,13 @@ type exclusionClient struct {
 	fault  string
 }
 
-func (c *exclusionClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfigRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
-	body, err := pb.EncodeModuleConfigExport(c.mod)
-	require.NoError(c.t, err)
-	return &pb.GetModuleConfigResponse{Page: splitExport(body, req.Cursor, []byte("module"), c.token)}, nil
+func (m *exclusionClient) GetModuleConfig(_ context.Context, req *pb.GetModuleConfigRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigResponse, error) {
+	body, err := pb.EncodeModuleConfigExport(m.mod)
+	require.NoError(m.t, err)
+	return &pb.GetModuleConfigResponse{Page: splitExport(body, req.Cursor, []byte("module"), m.token)}, nil
 }
 
-func (c *exclusionClient) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceResponse, error) {
+func (m *exclusionClient) GetVirtualService(_ context.Context, req *pb.GetVirtualServiceRequest, _ ...grpc.CallOption) (*pb.GetVirtualServiceResponse, error) {
 	vip := []byte{192, 0, 2, 7}
 	if req.Name == "keep1" || req.Name == "keep2" {
 		vip[3] = 8
@@ -46,32 +46,32 @@ func (c *exclusionClient) GetVirtualService(_ context.Context, req *pb.GetVirtua
 		Scheduler: pb.Scheduler_SCHEDULER_HASH.Enum(),
 	}
 	body, err := pb.EncodeVirtualServiceExport(vs, 64, nil)
-	require.NoError(c.t, err)
+	require.NoError(m.t, err)
 	p := splitExport(body, req.Cursor, []byte(req.Name), []byte("vs"))
-	if c.fault == "recreated VS" {
+	if m.fault == "recreated VS" {
 		p.Accepted.Incarnation = []byte("replacement")
 	}
 	return &pb.GetVirtualServiceResponse{Page: p}, nil
 }
 
-func (c *exclusionClient) UpdateModuleConfig(_ context.Context, req *pb.UpdateModuleConfigRequest, _ ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
-	c.writes++
-	require.Equal(c.t, c.token, req.ExpectedToken)
-	if c.fault == "conflict" {
+func (m *exclusionClient) UpdateModuleConfig(_ context.Context, req *pb.UpdateModuleConfigRequest, _ ...grpc.CallOption) (*pb.UpdateModuleConfigResponse, error) {
+	m.writes++
+	require.Equal(m.t, m.token, req.ExpectedToken)
+	if m.fault == "conflict" {
 		return nil, status.Error(codes.Aborted, "stale token")
 	}
-	c.mod = proto.CloneOf(req.Config)
-	c.token = []byte("after")
-	if c.fault == "lost reply" {
+	m.mod = proto.CloneOf(req.Config)
+	m.token = []byte("after")
+	if m.fault == "lost reply" {
 		return nil, status.Error(codes.Unavailable, "lost reply")
 	}
-	return &pb.UpdateModuleConfigResponse{Accepted: &pb.AcceptedVersion{Incarnation: []byte("module"), Token: c.token}}, nil
+	return &pb.UpdateModuleConfigResponse{Accepted: &pb.AcceptedVersion{Incarnation: []byte("module"), Token: m.token}}, nil
 }
 
-func (c *exclusionClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModuleConfigStatusRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
+func (m *exclusionClient) GetModuleConfigStatus(_ context.Context, req *pb.GetModuleConfigStatusRequest, _ ...grpc.CallOption) (*pb.GetModuleConfigStatusResponse, error) {
 	p := &pb.PublicationStatusPage{
 		Object:            &pb.ObjectRef{Name: req.Name, Incarnation: []byte("module")},
-		AcceptedToken:     c.token,
+		AcceptedToken:     m.token,
 		TargetPublication: []byte("published"),
 		Cohort:            []byte("pair"),
 		Adoption:          pb.Adoption_ADOPTION_ADOPTED,
@@ -81,7 +81,7 @@ func (c *exclusionClient) GetModuleConfigStatus(_ context.Context, req *pb.GetMo
 	if len(req.Cursor) != 0 {
 		w.WorkerId = req.Cursor
 		p.End = &pb.PageEnd{Complete: true}
-		switch c.fault {
+		switch m.fault {
 		case "lagging worker":
 			w.Publication = nil
 		case "publication changed":

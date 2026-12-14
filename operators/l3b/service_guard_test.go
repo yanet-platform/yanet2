@@ -23,23 +23,23 @@ type parentRemovalClient struct {
 	deletes int
 }
 
-func (c *parentRemovalClient) GetService(_ context.Context, req *pb.GetServiceRequest, _ ...grpc.CallOption) (*pb.GetServiceResponse, error) {
-	require.Equal(c.t, "parent", req.Name)
+func (m *parentRemovalClient) GetService(_ context.Context, req *pb.GetServiceRequest, _ ...grpc.CallOption) (*pb.GetServiceResponse, error) {
+	require.Equal(m.t, "parent", req.Name)
 	body, err := pb.EncodeServiceExport(req.Name)
-	require.NoError(c.t, err)
-	p := splitExport(body, req.Cursor, c.version.Incarnation, c.version.Token)
-	if p.Complete && c.fault == "changed during O22" {
+	require.NoError(m.t, err)
+	p := splitExport(body, req.Cursor, m.version.Incarnation, m.version.Token)
+	if p.Complete && m.fault == "changed during O22" {
 		p.Accepted.Token = []byte("other")
 	}
 	return &pb.GetServiceResponse{Page: p}, nil
 }
 
-func (c *parentRemovalClient) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest, _ ...grpc.CallOption) (*pb.ListVirtualServicesResponse, error) {
-	require.Equal(c.t, "parent", req.GetParent().GetName())
-	require.Equal(c.t, c.version.Incarnation, req.Parent.Incarnation)
-	c.listed = true
+func (m *parentRemovalClient) ListVirtualServices(_ context.Context, req *pb.ListVirtualServicesRequest, _ ...grpc.CallOption) (*pb.ListVirtualServicesResponse, error) {
+	require.Equal(m.t, "parent", req.GetParent().GetName())
+	require.Equal(m.t, m.version.Incarnation, req.Parent.Incarnation)
+	m.listed = true
 	page := &pb.InventoryPage{Complete: true}
-	switch c.fault {
+	switch m.fault {
 	case "unlinked child":
 		page.Members = []*pb.ObjectRef{{Name: "vs", Incarnation: []byte("child")}}
 	case "partial membership":
@@ -51,12 +51,12 @@ func (c *parentRemovalClient) ListVirtualServices(_ context.Context, req *pb.Lis
 	return &pb.ListVirtualServicesResponse{Page: page}, nil
 }
 
-func (c *parentRemovalClient) DeleteService(_ context.Context, req *pb.DeleteServiceRequest, _ ...grpc.CallOption) (*pb.DeleteServiceResponse, error) {
-	c.deletes++
-	require.True(c.t, c.listed)
-	require.Equal(c.t, "parent", req.Name)
-	require.Equal(c.t, []byte("owned-token"), req.ExpectedToken)
-	switch c.fault {
+func (m *parentRemovalClient) DeleteService(_ context.Context, req *pb.DeleteServiceRequest, _ ...grpc.CallOption) (*pb.DeleteServiceResponse, error) {
+	m.deletes++
+	require.True(m.t, m.listed)
+	require.Equal(m.t, "parent", req.Name)
+	require.Equal(m.t, []byte("owned-token"), req.ExpectedToken)
+	switch m.fault {
 	case "concurrent enrollment":
 		return nil, status.Error(codes.FailedPrecondition, "new member")
 	case "CAS conflict":
