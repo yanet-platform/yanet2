@@ -27,6 +27,24 @@ func validID(value string) bool {
 	return err == nil && len(data) == 32 && hex.EncodeToString(data) == value
 }
 
+func (m *BindingIdentity) MarkRetiring(name string) {
+	if m.retiring == nil {
+		m.retiring = map[string]bool{}
+	}
+	m.retiring[name] = true
+}
+
+func (m BindingIdentity) HasRetiring() bool { return len(m.retiring) != 0 }
+func (m *BindingIdentity) MarkReordering()  { m.reordering = true }
+func (m BindingIdentity) Reordering() bool  { return m.reordering }
+
+func (m BindingIdentity) ApplyTransition(row *VIPService) {
+	row.SetRetiring(m.retiring)
+	if m.reordering {
+		row.BindingOrder = nil
+	}
+}
+
 func (m *BindingIdentity) SetModuleToken(token []byte) {
 	m.moduleToken = token
 }

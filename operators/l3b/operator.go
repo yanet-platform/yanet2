@@ -88,13 +88,25 @@ func (m *process) NewVIPLoop(vip netip.Addr, module string, route *RouteControll
 
 func (m *process) Snapshot() (*ServicesSnapshot, intent, error) { return m.config.Snapshot() }
 
+type options struct{ Log *zap.Logger }
+
+type Option func(*options)
+
+func WithLog(log *zap.Logger) Option {
+	return func(opts *options) { opts.Log = log }
+}
+
 // NewOperator uses the local gateway's boot clock and mutual TLS.
-func NewOperator(config *Config, log *zap.Logger) (operator.Runnable, error) {
+func NewOperator(config *Config, opts ...Option) (operator.Runnable, error) {
+	settings := options{Log: zap.NewNop()}
+	for _, apply := range opts {
+		apply(&settings)
+	}
 	if config.Owner == 0 || config.Services == "" || config.Socket == "" || len(config.Managed) == 0 || config.Gateway.TLS == nil || len(config.Gateway.TLS.KeyPairs) == 0 ||
 		config.GrowPercent == 0 || config.GrowPercent > 100 || config.Interval < time.Millisecond || config.Timeout < time.Millisecond || config.Lease > time.Hour || config.Lease <= config.Interval || config.Timeout >= config.Lease-config.Interval {
 		return nil, errors.New("invalid L3B operator configuration")
 	}
-	if err := config.Quorum.validate(); err != nil {
+	if err := config.Quorum.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid quorum policy: %w", err)
 	}
 	if config.ManageInventory {
@@ -125,7 +137,7 @@ func NewOperator(config *Config, log *zap.Logger) (operator.Runnable, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &process{config: config, connection: connection, client: pb.NewL3BServiceClient(connection), log: log}, nil
+	return &process{config: config, connection: connection, client: pb.NewL3BServiceClient(connection), log: settings.Log}, nil
 }
 
 func (m *process) Close() error {
@@ -155,7 +167,7 @@ func (m *process) Run(ctx context.Context) error {
 		module := m.config.Managed[address]
 		group.Go(func() error {
 			loop := vipLoop{process: m, vip: vip, module: module, route: NewRouteController(netip.PrefixFrom(vip, vip.BitLen()).String())}
-			return loop.run(ctx, confirmed)
+			return loop.Run(ctx, confirmed)
 		})
 	}
 	return group.Wait()
@@ -168,11 +180,12 @@ func (m *process) withdrawAll(routes map[string]bool) error {
 	for address := range routes {
 		group.Go(func() error {
 			vip := netip.MustParseAddr(address)
-			loop := vipLoop{process: m, vip: vip, route: NewRouteController(netip.PrefixFrom(vip, vip.BitLen()).String())}
+			route := NewRouteController(netip.PrefixFrom(vip, vip.BitLen()).String())
+			loop := vipLoop{process: m, vip: vip, route: route}
 			var err error
 			for range 2 {
-				err = loop.step(context.Background(), RouteInput{Emergency: true})
-				if err == nil && !loop.route.pending {
+				err = loop.Step(context.Background(), RouteInput{Emergency: true})
+				if err == nil && !route.WithdrawalPending() {
 					if _, managed := m.config.Managed[address]; !managed {
 						confirmed <- address
 					}
@@ -249,12 +262,12 @@ func (m *Config) Snapshot() (*ServicesSnapshot, intent, error) {
 		for _, name := range m.Managed {
 			allowed[name] = true
 		}
-		for name, module := range snapshot.modules {
+		for name, module := range snapshot.Modules() {
 			if !allowed[name] {
 				return nil, intent{}, errIncomplete
 			}
 			for _, member := range module.Order {
-				vip, _ := netip.AddrFromSlice(snapshot.virtual[member].Descriptor.Key.Vip)
+				vip, _ := netip.AddrFromSlice(snapshot.VirtualServices()[member].Descriptor.Key.Vip)
 				if m.Managed[vip.String()] != name {
 					return nil, intent{}, errIncomplete
 				}
@@ -346,7 +359,7 @@ func (m *vipLoop) send(ctx context.Context, command RouteCommand) error {
 	return nil
 }
 
-func (m *vipLoop) step(ctx context.Context, input RouteInput) error {
+func (m *vipLoop) Step(ctx context.Context, input RouteInput) error {
 	return m.stepWithRelease(ctx, input, nil)
 }
 
@@ -354,7 +367,7 @@ func (m *vipLoop) stepWithRelease(ctx context.Context, input RouteInput, release
 	now, err := BootTime()
 	if err != nil {
 		input = RouteInput{Emergency: true}
-		now = m.route.last
+		now = m.route.LastTick()
 	}
 	input.Now, input.Owner = now, m.config.Owner
 	var confirmation *WithdrawalID
@@ -390,19 +403,19 @@ func (m *vipLoop) stepWithRelease(ctx context.Context, input RouteInput, release
 	return m.route.Step(RouteInput{Now: now, Owner: m.config.Owner, Confirmed: confirmation}, func(RouteCommand) error { return errIncomplete })
 }
 
-func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error) {
+func (m *vipLoop) Run(ctx context.Context, confirmed chan string) (failure error) {
 	defer func() {
-		if err := m.step(context.WithoutCancel(ctx), RouteInput{Emergency: true}); err != nil {
+		if err := m.Step(context.WithoutCancel(ctx), RouteInput{Emergency: true}); err != nil {
 			m.log.Error("withdrawal failed on shutdown", zap.Error(err))
 			failure = errors.Join(failure, err)
 		}
 	}()
 	for ctx.Err() == nil {
-		err := m.step(ctx, RouteInput{})
+		err := m.Step(ctx, RouteInput{})
 		if errors.Is(err, errOwnerExhausted) {
 			return err
 		}
-		if err == nil && !m.route.pending {
+		if err == nil && !m.route.WithdrawalPending() {
 			if m.module == "" {
 				// No configuration or serving RPC is valid for a withdrawn former VIP.
 				confirmed <- m.vip.String()
@@ -417,12 +430,12 @@ func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error
 			m.log.Warn("vip reconciliation failed", zap.String("vip", m.vip.String()), zap.Error(err))
 		}
 		wait := m.config.Interval
-		if m.route.until != 0 {
+		if m.route.LeaseUntil() != 0 {
 			now, err := BootTime()
 			if err != nil {
 				wait = 0
 			} else {
-				wait = min(wait, m.route.until-now)
+				wait = min(wait, m.route.LeaseUntil()-now)
 			}
 		}
 		select {
@@ -437,11 +450,11 @@ func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error
 func (m *vipLoop) Cycle(parent context.Context) error {
 	now, err := BootTime()
 	if err != nil {
-		return m.step(parent, RouteInput{Emergency: true})
+		return m.Step(parent, RouteInput{Emergency: true})
 	}
 	budget := m.config.Timeout
-	if m.route.until != 0 {
-		budget = min(budget, m.route.until-now)
+	if m.route.LeaseUntil() != 0 {
+		budget = min(budget, m.route.LeaseUntil()-now)
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
@@ -480,7 +493,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		identity.Module = hex.EncodeToString(m.state.Modules[m.module])
 		m.mu.Unlock()
 		if identity.Module == "" {
-			if _, present := snapshot.modules[m.module]; !present && m.route.until == 0 {
+			if _, present := snapshot.Modules()[m.module]; !present && m.route.LeaseUntil() == 0 {
 				return nil
 			}
 			return errIncomplete
@@ -492,7 +505,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		}
 		// Establish the generation barrier before collecting any evidence.
 		withdrawn := false
-		if err := m.stepWithRelease(parent, RouteInput{Admitted: true, Generation: stamp.version}, func() {
+		if err := m.stepWithRelease(parent, RouteInput{Admitted: true, Generation: stamp.Version()}, func() {
 			withdrawn = true
 			release()
 		}); err != nil || withdrawn {
@@ -509,11 +522,8 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		stage := "inventory"
 		if m.config.ManageInventory {
 			identity, policy, err = m.projection(ctx, snapshot, row)
-			if m.route.until != 0 {
-				row.retiring = identity.retiring
-				if identity.reordering {
-					row.BindingOrder = nil
-				}
+			if m.route.LeaseUntil() != 0 {
+				identity.ApplyTransition(&row)
 			}
 		}
 		if err == nil {
@@ -524,7 +534,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			}
 		}
 		if errors.Is(err, errUnbound) {
-			if m.route.until != 0 {
+			if m.route.LeaseUntil() != 0 {
 				// Confirm the old group's withdrawal before publishing its replacement.
 				incarnation, decodeErr := hex.DecodeString(identity.Module)
 				if decodeErr != nil {
@@ -534,7 +544,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 					return failure
 				}
 				release()
-				return m.step(parent, RouteInput{Emergency: true})
+				return m.Step(parent, RouteInput{Emergency: true})
 			}
 			stage = "readmission"
 			target, err = ReadmitVIPOnce(ctx, m.client, row, identity, &m.quorum, policy, clock, current)
@@ -560,7 +570,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			deadline, err = m.quorum.Check(ctx, m.client, target, policy, clock)
 			// A neighbour can publish within one status RPC or between two pages.
 			changed := errors.Is(err, errPublicationChanged) || errors.Is(err, pb.ErrPublicationChanged)
-			if changed && m.route.until != 0 && current() {
+			if changed && m.route.LeaseUntil() != 0 && current() {
 				fresh, failure := ReadServingTarget(ctx, m.client, row)
 				if failure == nil && identity.Matches(fresh) && bytes.Equal(target.ModuleToken, fresh.ModuleToken) && target.SameContributors(fresh) {
 					deadline, err = m.quorum.Check(ctx, m.client, fresh, policy, clock)
@@ -568,15 +578,18 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			}
 			if err == nil && current() && ctx.Err() == nil {
 				// Check live health during removal, but never extend a lease on the old order.
-				if len(row.retiring) != 0 || identity.reordering {
+				if row.HasRetiring() || identity.Reordering() {
 					return nil
 				}
 				issued, err := BootTime()
-				if err != nil || issued > math.MaxInt64-m.config.Lease || deadline > math.MaxInt64/uint64(time.Millisecond) || m.route.sequence == math.MaxUint64 {
-					release()
-					return m.step(parent, RouteInput{Emergency: true})
+				var ready *RouteReady
+				if err == nil && issued <= math.MaxInt64-m.config.Lease && deadline <= math.MaxInt64/uint64(time.Millisecond) {
+					ready = m.route.NextReady(stamp.Version(), issued, min(time.Duration(deadline)*time.Millisecond, issued+m.config.Lease))
 				}
-				ready := &RouteReady{WithdrawalID: m.route.id, Generation: stamp.version, Sequence: m.route.sequence + 1, Issued: issued, Until: min(time.Duration(deadline)*time.Millisecond, issued+m.config.Lease)}
+				if ready == nil {
+					release()
+					return m.Step(parent, RouteInput{Emergency: true})
+				}
 				return m.stepWithRelease(ctx, RouteInput{Ready: ready}, release)
 			}
 		}
@@ -584,11 +597,11 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			return errIncomplete
 		}
 		release()
-		return errors.Join(fmt.Errorf("%s (generation %d): %w", stage, stamp.version, err), m.step(parent, RouteInput{Emergency: true}))
+		return errors.Join(fmt.Errorf("%s (generation %d): %w", stage, stamp.Version(), err), m.Step(parent, RouteInput{Emergency: true}))
 	}
 	m.quorum = Quorum{}
 	withdrawn := false
-	if err := m.stepWithRelease(parent, RouteInput{Planned: true, Generation: stamp.version}, func() {
+	if err := m.stepWithRelease(parent, RouteInput{Planned: true, Generation: stamp.Version()}, func() {
 		withdrawn = true
 		release()
 	}); err != nil || withdrawn {
@@ -603,5 +616,5 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		return err
 	}
 	release()
-	return m.step(parent, RouteInput{BlockPublished: true, Generation: stamp.version})
+	return m.Step(parent, RouteInput{BlockPublished: true, Generation: stamp.Version()})
 }

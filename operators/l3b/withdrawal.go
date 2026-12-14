@@ -61,6 +61,17 @@ func ResumeRouteController(id WithdrawalID, until time.Duration) *RouteControlle
 	return &RouteController{id: id, until: until}
 }
 
+func (m *RouteController) LastTick() time.Duration   { return m.last }
+func (m *RouteController) LeaseUntil() time.Duration { return m.until }
+func (m *RouteController) WithdrawalPending() bool   { return m.pending }
+
+func (m *RouteController) NextReady(generation uint64, issued, until time.Duration) *RouteReady {
+	if m.sequence == ^uint64(0) {
+		return nil
+	}
+	return &RouteReady{WithdrawalID: m.id, Generation: generation, Sequence: m.sequence + 1, Issued: issued, Until: until}
+}
+
 // Serialize input and bounded delivery per VIP. Supply a trusted current owner,
 // a monotonic clock and a tick at expiry. Send success is not confirmation.
 func (m *RouteController) Step(in RouteInput, send func(RouteCommand) error) error {

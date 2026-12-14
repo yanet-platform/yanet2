@@ -17,10 +17,10 @@ import (
 )
 
 type acceptedService struct {
-	version    *pb.AcceptedVersion
-	descriptor *pb.VirtualService
-	states     map[string]pb.AcceptedRealState
-	slots      uint32
+	Version    *pb.AcceptedVersion
+	Descriptor *pb.VirtualService
+	States     map[string]pb.AcceptedRealState
+	Slots      uint32
 }
 
 func endpointKey(key *pb.RealKey) string {
@@ -110,7 +110,7 @@ func (m *process) rememberTCP(name string, mask uint8) error {
 }
 
 // Match resolved values without reapplying a changed global policy to a survivor.
-func (m *acceptedService) matches(want *pb.VirtualService) bool {
+func (m *acceptedService) Matches(want *pb.VirtualService) bool {
 	next := proto.CloneOf(want)
 	if next.SourceBaseIpv4 == nil {
 		next.SourceBaseIpv4 = make([]byte, 4)
@@ -121,7 +121,7 @@ func (m *acceptedService) matches(want *pb.VirtualService) bool {
 	if template := next.SourceTemplateIpv6; template != nil && template.PrefixLength == nil {
 		template.PrefixLength = new(uint32(128))
 	}
-	previous := proto.CloneOf(m.descriptor)
+	previous := proto.CloneOf(m.Descriptor)
 	initial := map[string]*uint32{}
 	for _, member := range previous.Reals.Members {
 		initial[endpointKey(member.Key)] = member.InitialWeight
@@ -218,16 +218,16 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(owned, actual.version.Incarnation) || expected != nil && !proto.Equal(expected, actual.version) ||
-			!proto.Equal(parent, actual.descriptor.Parent) || !proto.Equal(want.Key, actual.descriptor.Key) || actual.slots > want.GetMaxSessionSlots() {
+		if !bytes.Equal(owned, actual.Version.Incarnation) || expected != nil && !proto.Equal(expected, actual.Version) ||
+			!proto.Equal(parent, actual.Descriptor.Parent) || !proto.Equal(want.Key, actual.Descriptor.Key) || actual.Slots > want.GetMaxSessionSlots() {
 			return errIncomplete
 		}
-		token := actual.version.Token
+		token := actual.Version.Token
 		var disable, enable []*pb.SetState
 		var weights, reduce []*pb.SetWeight
 		var retained uint64
 		for idx, member := range want.Reals.Members {
-			state, ok := actual.states[endpointKey(member.Key)]
+			state, ok := actual.States[endpointKey(member.Key)]
 			if !ok {
 				continue
 			}
@@ -250,7 +250,7 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 				}
 			}
 		}
-		replace := resolve || !actual.matches(want)
+		replace := resolve || !actual.Matches(want)
 		if !replace && len(disable)+len(enable)+len(weights) == 0 {
 			return m.rememberTCP(name, mask)
 		}
@@ -287,7 +287,7 @@ func (m *process) reconcileVirtual(ctx context.Context, desired *desiredService,
 			}
 			expected = response.GetAccepted()
 			// Clearing an explicit class can resolve to its previous value. Recheck even a no-op.
-			if resolve && proto.Equal(expected, actual.version) && actual.matches(want) {
+			if resolve && proto.Equal(expected, actual.Version) && actual.Matches(want) {
 				resolve = false
 				continue
 			}
@@ -325,7 +325,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	desired, keep := snapshot.modules[name]
+	desired, keep := snapshot.Modules()[name]
 	owned := m.state.Modules[name]
 	module, version, err := acceptedModule(ctx, m.client, name)
 	if status.Code(err) == codes.NotFound {
@@ -363,15 +363,15 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		}
 		linked[ref.Name] = ref
 		// A shrinking group also needs a fresh admission, even if all survivors remain linked.
-		if snapshot.virtual[ref.Name] == nil {
+		if snapshot.VirtualServices()[ref.Name] == nil {
 			previous, err := m.readVirtual(ctx, ref.Name)
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(previous.version.Incarnation, ref.Incarnation) {
+			if !bytes.Equal(previous.Version.Incarnation, ref.Incarnation) {
 				return errIncomplete
 			}
-			vip, _ := netip.AddrFromSlice(previous.descriptor.Key.Vip)
+			vip, _ := netip.AddrFromSlice(previous.Descriptor.Key.Vip)
 			removed[vip] = true
 		}
 	}
@@ -413,7 +413,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 			return errIncomplete
 		}
 	}
-	if keep && len(removed) == 0 && len(snapshot.virtual) == len(m.state.Virtual) {
+	if keep && len(removed) == 0 && len(snapshot.VirtualServices()) == len(m.state.Virtual) {
 		return nil
 	}
 	if !keep {
@@ -433,7 +433,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	}
 	target := ServingTarget{Module: page.Object, ModuleToken: version.Token, Publication: page.TargetPublication}
 	if page.Adoption == pb.Adoption_ADOPTION_NOT_APPLICABLE {
-		err = target.readDetached(ctx, m.client, page)
+		err = target.ReadDetached(ctx, m.client, page)
 	} else {
 		_, _, err = target.ReadWorkers(ctx, m.client)
 	}
@@ -452,7 +452,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 
 func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot, current func() bool) error {
 	// Unlink incomplete groups before a failed create can stall an unrelated VIP.
-	for name := range snapshot.modules {
+	for name := range snapshot.Modules() {
 		if m.state.Modules[name] != nil {
 			if err := m.applyModule(ctx, name, snapshot, current); err != nil {
 				return fmt.Errorf("module %q: %w", name, err)
@@ -461,7 +461,7 @@ func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot,
 	}
 	// An explicitly removed VS holds its global selector until deletion, even when unlinked.
 	for name := range m.state.Modules {
-		if _, keep := snapshot.modules[name]; keep {
+		if _, keep := snapshot.Modules()[name]; keep {
 			continue
 		}
 		if err := m.applyModule(ctx, name, snapshot, current); err != nil {
@@ -469,15 +469,15 @@ func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot,
 		}
 	}
 	for name, id := range m.state.Virtual {
-		if snapshot.virtual[name] != nil {
+		if snapshot.VirtualServices()[name] != nil {
 			continue
 		}
 		actual, err := m.readVirtual(ctx, name)
 		if err == nil {
-			if !bytes.Equal(id, actual.version.Incarnation) || !current() {
+			if !bytes.Equal(id, actual.Version.Incarnation) || !current() {
 				return errIncomplete
 			}
-			if err := m.DeleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.version, current); err != nil {
+			if err := m.DeleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.Version, current); err != nil {
 				return err
 			}
 			continue
@@ -489,12 +489,12 @@ func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot,
 			return err
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(snapshot.virtual)) {
-		if err := m.reconcileVirtual(ctx, snapshot.virtual[name], current); err != nil {
+	for _, name := range slices.Sorted(maps.Keys(snapshot.VirtualServices())) {
+		if err := m.reconcileVirtual(ctx, snapshot.VirtualServices()[name], current); err != nil {
 			return fmt.Errorf("virtual service %q: %w", name, err)
 		}
 	}
-	for name := range snapshot.modules {
+	for name := range snapshot.Modules() {
 		if m.state.Modules[name] != nil {
 			continue
 		}
@@ -521,27 +521,26 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 	if err != nil {
 		return identity, policy, err
 	}
-	if !bytes.Equal(owned, version.Incarnation) || module.GetMetadata() != snapshot.modules[row.Module].Metadata {
+	if !bytes.Equal(owned, version.Incarnation) || module.GetMetadata() != snapshot.Modules()[row.Module].Metadata {
 		return identity, policy, errIncomplete
 	}
 	for _, ref := range module.Bindings.Members {
 		if !bytes.Equal(virtual[ref.Name], ref.Incarnation) {
 			return identity, policy, errIncomplete
 		}
-		if snapshot.virtual[ref.Name] == nil {
-			if identity.retiring == nil {
-				identity.retiring = map[string]bool{}
-			}
-			identity.retiring[ref.Name] = true
+		if snapshot.VirtualServices()[ref.Name] == nil {
+			identity.MarkRetiring(ref.Name)
 		}
 	}
 	identity.SetModuleToken(version.Token)
 	// Only an exact permutation can coast on the existing lease.
-	if members := module.Bindings.Members; len(members) == len(row.BindingOrder) && len(identity.retiring) == 0 {
+	if members := module.Bindings.Members; len(members) == len(row.BindingOrder) && !identity.HasRetiring() {
 		remaining := make(map[string]bool, len(members))
 		for idx, name := range row.BindingOrder {
 			remaining[name] = true
-			identity.reordering = identity.reordering || name != members[idx].Name
+			if name != members[idx].Name {
+				identity.MarkReordering()
+			}
 		}
 		for _, member := range members {
 			if !remaining[member.Name] {
@@ -557,7 +556,7 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 		if err != nil {
 			return identity, policy, err
 		}
-		desired := snapshot.virtual[name]
+		desired := snapshot.VirtualServices()[name]
 		want := proto.CloneOf(desired.Descriptor)
 		if mask, ok := masks[name]; !ok || mask&^explicitTCP(want.SessionTimeouts) != 0 {
 			return identity, policy, errIncomplete
@@ -566,15 +565,15 @@ func (m *process) projection(ctx context.Context, snapshot *ServicesSnapshot, ro
 		if err != nil {
 			return identity, policy, err
 		}
-		if !bytes.Equal(actual.version.Incarnation, virtual[name]) || !actual.matches(want) {
+		if !bytes.Equal(actual.Version.Incarnation, virtual[name]) || !actual.Matches(want) {
 			return identity, policy, errIncomplete
 		}
-		service := hex.EncodeToString(actual.version.Incarnation)
-		identity.PinService(name, service, actual.version.Token)
+		service := hex.EncodeToString(actual.Version.Incarnation)
+		identity.PinService(name, service, actual.Version.Token)
 		policy.Weights[service] = map[string]uint64{}
 		policy.Dynamic[service] = map[string]QuorumSource{}
 		for idx, member := range want.Reals.Members {
-			state := actual.states[endpointKey(member.Key)]
+			state := actual.States[endpointKey(member.Key)]
 			goal := desired.Reals[idx]
 			if state.ConfiguredWeight != member.GetInitialWeight() || *state.AdminEnabled != goal.Enabled {
 				return identity, policy, errIncomplete

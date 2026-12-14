@@ -23,7 +23,7 @@ type QuorumSource struct {
 	Checker    string `yaml:"checker"`
 }
 
-func (m QuorumPolicy) validate() error {
+func (m QuorumPolicy) Validate() error {
 	threshold := max(m.Threshold, 1)
 	if m.Hysteresis > threshold || threshold > math.MaxUint64-m.Hysteresis {
 		return errIncomplete

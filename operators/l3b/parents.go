@@ -21,18 +21,18 @@ type PendingCreation struct {
 	Incarnation []byte
 }
 
-func (m *PendingCreation) managed(config *Config) bool {
+func (m *PendingCreation) Managed(config *Config) bool {
 	return config.ManageParents && (m.Kind == pb.Kind_KIND_SERVICE || config.ManageInventory)
 }
 
-func (m *PendingCreation) request() *pb.PrepareCreateRequest {
+func (m *PendingCreation) Request() *pb.PrepareCreateRequest {
 	return &pb.PrepareCreateRequest{Kind: m.Kind.Enum(), Name: m.Name, ResolveIncarnation: bytes.Clone(m.Incarnation)}
 }
 
 func (m *process) StageCreation(pending *PendingCreation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.CreatePending != nil || m.state.DeletePending != nil || !pending.managed(m.config) {
+	if m.state.CreatePending != nil || m.state.DeletePending != nil || !pending.Managed(m.config) {
 		return errIncomplete
 	}
 	m.state.CreatePending = pending
@@ -71,7 +71,7 @@ func (m *process) resolveCreation(ctx context.Context, current func() bool) erro
 	if !current() {
 		return errIncomplete
 	}
-	result, err := m.client.PrepareCreate(ctx, pending.request())
+	result, err := m.client.PrepareCreate(ctx, pending.Request())
 	if err != nil {
 		return err
 	}
@@ -176,7 +176,7 @@ func (m *process) parent(ctx context.Context, name string, owned []byte, desired
 	if desired {
 		return nil
 	}
-	decision := ServiceRemoval{Name: name, Owner: m.config.Owner, Version: stamp.version, Digest: stamp.digest, Owned: version}
+	decision := ServiceRemoval{Name: name, Owner: m.config.Owner, Version: stamp.Version(), Digest: stamp.Digest(), Owned: version}
 	if err := checkEmptyOwnedService(ctx, m.client, decision, func(ServiceRemoval) bool { return current() }); err != nil {
 		return err
 	}

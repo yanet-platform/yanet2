@@ -95,7 +95,7 @@ func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapsho
 	if pending == nil {
 		return nil
 	}
-	if pending.Kind != pb.Kind_KIND_SERVICE && snapshot.modules == nil {
+	if pending.Kind != pb.Kind_KIND_SERVICE && !snapshot.HasInventory() {
 		return errIncomplete
 	}
 	if pending.Version == 0 || pending.Version > version || pending.Version == version && pending.Digest != digest ||
@@ -117,17 +117,17 @@ func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapsho
 		if !bytes.Equal(m.state.Modules[name], pending.Incarnation) {
 			return errIncomplete
 		}
-		_, keep = snapshot.modules[name]
+		_, keep = snapshot.Modules()[name]
 		_, actual, err = acceptedModule(ctx, m.client, name)
 	case pb.Kind_KIND_VIRTUAL_SERVICE:
 		if !bytes.Equal(m.state.Virtual[name], pending.Incarnation) {
 			return errIncomplete
 		}
-		_, keep = snapshot.virtual[name]
+		_, keep = snapshot.VirtualServices()[name]
 		var service *acceptedService
 		service, err = m.readVirtual(ctx, name)
 		if err == nil {
-			actual = service.version
+			actual = service.Version
 		}
 	default:
 		return errIncomplete

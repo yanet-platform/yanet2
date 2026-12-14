@@ -79,7 +79,7 @@ func confirmExclusion(ctx context.Context, client pb.L3BServiceClient, next *pb.
 		if page.Adoption != pb.Adoption_ADOPTION_NOT_APPLICABLE || len(next.Bindings.Members) != 0 {
 			return target.ReadWorkers(ctx, client)
 		}
-		return nil, nil, target.readDetached(ctx, client, first)
+		return nil, nil, target.ReadDetached(ctx, client, first)
 	}
 	workers, cohort, err := read(page)
 	if err != nil {
@@ -103,7 +103,7 @@ func confirmExclusion(ctx context.Context, client pb.L3BServiceClient, next *pb.
 }
 
 // Counter groups can span pages even when no workers are relevant.
-func (m ServingTarget) readDetached(ctx context.Context, client pb.L3BServiceClient, first *pb.PublicationStatusPage) error {
+func (m ServingTarget) ReadDetached(ctx context.Context, client pb.L3BServiceClient, first *pb.PublicationStatusPage) error {
 	return statusPages(func(cursor []byte) (*pb.PageEnd, error) {
 		page := first
 		if page == nil || len(cursor) != 0 {

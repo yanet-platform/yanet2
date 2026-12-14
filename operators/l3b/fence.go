@@ -217,7 +217,7 @@ func (m *process) loadCheckpoint() error {
 		return errIncomplete
 	}
 	if pending := m.state.CreatePending; pending != nil {
-		if m.state.DeletePending != nil || !serviceName.MatchString(pending.Name) || pending.request().Validate() != nil || len(pending.Incarnation) != 32 {
+		if m.state.DeletePending != nil || !serviceName.MatchString(pending.Name) || pending.Request().Validate() != nil || len(pending.Incarnation) != 32 {
 			return errIncomplete
 		}
 	}
@@ -302,7 +302,7 @@ func (m *process) Accept(stamp intent) error {
 	if pending := m.state.DeletePending; pending != nil && !pending.managed(m.config) {
 		return errIncomplete
 	}
-	if pending := m.state.CreatePending; pending != nil && !pending.managed(m.config) {
+	if pending := m.state.CreatePending; pending != nil && !pending.Managed(m.config) {
 		return errIncomplete
 	}
 	if m.failed || !sameFile(m.witnessFile) || !sameFile(m.ownerFile) || !stamp.confirmed(m.witnessFile) || stamp.version < m.state.Version || stamp.version == m.state.Version && stamp.digest != m.state.Digest {
