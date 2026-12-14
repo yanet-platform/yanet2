@@ -92,14 +92,14 @@ func readServingTarget(ctx context.Context, client pb.L3BServiceClient, service 
 		remaining := members
 		for _, name := range service.BindingOrder {
 			// Only renewals may skip owned neighbours awaiting removal from the order.
-			for len(remaining) > 0 && service.retiring[remaining[0].Name] {
+			for len(remaining) > 0 && service.Retiring(remaining[0].Name) {
 				remaining = remaining[1:]
 			}
 			if len(remaining) != 0 && remaining[0].Name == name {
 				remaining = remaining[1:]
 			}
 		}
-		for len(remaining) > 0 && service.retiring[remaining[0].Name] {
+		for len(remaining) > 0 && service.Retiring(remaining[0].Name) {
 			remaining = remaining[1:]
 		}
 		if len(remaining) != 0 {

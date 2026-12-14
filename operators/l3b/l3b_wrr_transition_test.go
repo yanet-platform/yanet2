@@ -111,7 +111,7 @@ virtual_services:
 			}
 			pass := func(client pb.L3BServiceClient) error {
 				fixture.config.Owner++
-				return op.RunInventoryFixture(fixture.ctx, fixture.config, client)
+				return RunInventoryFixture(fixture.ctx, fixture.config, client)
 			}
 			publish(1, "wlc", 199, 7, false)
 			require.NoError(t, pass(fixture.client))

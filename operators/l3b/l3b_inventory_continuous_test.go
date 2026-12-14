@@ -129,7 +129,7 @@ func checkInventoryTransition(t *testing.T, fixture inventoryGateway, via pb.L3B
 	}
 	go func() {
 		defer close(done)
-		failure = op.RunInventoryCycles(ctx, config, observed, before)
+		failure = RunInventoryCycles(ctx, config, observed, before)
 	}()
 	defer func() {
 		cancel()

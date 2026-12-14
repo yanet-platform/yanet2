@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Process_CheckpointLimit verifies that takeover preserves outstanding withdrawals at the size limit.
@@ -37,31 +39,31 @@ func checkCheckpointLimit(t *testing.T, count int) {
 	t.Helper()
 	const old, next = "192.0.2.1", "192.0.2.2"
 	directory := t.TempDir()
-	config := &Config{Owner: 9, Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"),
+	config := &op.Config{Owner: 9, Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"),
 		Managed: map[string]string{old: "test"}, Timeout: 2 * time.Second}
-	first := &process{config: config}
-	lock, err := first.claim()
+	first := op.ProcessFixture{Config: config}.New()
+	lock, err := first.Claim()
 	require.NoError(t, err)
-	first.state.Version = 17
-	first.state.Digest = sha256.Sum256([]byte("intent"))
-	worst := first.state
+	first.Checkpoint().Version = 17
+	first.Checkpoint().Digest = sha256.Sum256([]byte("intent"))
+	worst := *first.Checkpoint()
 	worst.Owner = math.MaxUint64
 	for idx := range worst.Previous {
 		worst.Previous[idx] = 255
 	}
 	padding := func(length int) {
-		first.state.Parents = map[string][]byte{strings.Repeat("a", length): {1}}
+		first.Checkpoint().Parents = map[string][]byte{strings.Repeat("a", length): {1}}
 	}
 	padding(0)
-	worst.Parents = first.state.Parents
+	worst.Parents = first.Checkpoint().Parents
 	body, err := json.Marshal(worst)
 	require.NoError(t, err)
 	length := (4 << 20) - sha256.Size - len(body)
 	padding(length + 1)
-	require.ErrorIs(t, first.saveCheckpoint(), errCheckpointFull)
+	require.ErrorIs(t, first.SaveCheckpoint(), op.ErrCheckpointFull)
 	padding(length)
-	require.NoError(t, first.saveCheckpoint())
-	require.NoError(t, first.witnessFile.Close())
+	require.NoError(t, first.SaveCheckpoint())
+	require.NoError(t, first.CloseWitness())
 	require.NoError(t, lock.Close())
 
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: config.Socket, Net: "unix"})
@@ -90,21 +92,21 @@ func checkCheckpointLimit(t *testing.T, count int) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		done := make(chan error, 1)
-		go func() { done <- (&process{config: config}).Run(ctx) }()
-		accept := func() (net.Conn, WithdrawalID) {
+		go func() { done <- (op.ProcessFixture{Config: config}.New()).Run(ctx) }()
+		accept := func() (net.Conn, op.WithdrawalID) {
 			t.Helper()
 			require.NoError(t, listener.SetDeadline(time.Now().Add(max(5*time.Second, config.Timeout))))
 			connection, err := listener.Accept()
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = connection.Close() })
 			require.NoError(t, connection.SetDeadline(time.Now().Add(config.Timeout)))
-			var command RouteCommand
+			var command op.RouteCommand
 			require.NoError(t, json.NewDecoder(connection).Decode(&command))
-			id := WithdrawalID{VIP: command.VIP, Owner: owner, Serial: 1}
-			require.Equal(t, RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
+			id := op.WithdrawalID{VIP: command.VIP, Owner: owner, Serial: 1}
+			require.Equal(t, op.RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
 			return connection, id
 		}
-		connections := map[WithdrawalID]net.Conn{}
+		connections := map[op.WithdrawalID]net.Conn{}
 		var addresses []string
 		if owner < 12 {
 			addresses = append(addresses, old)
@@ -120,7 +122,7 @@ func checkCheckpointLimit(t *testing.T, count int) {
 		}
 		t.Logf("owner=%d pending=%d before first ACK", owner, len(connections))
 		for _, address := range addresses {
-			id := WithdrawalID{VIP: address + "/32", Owner: owner, Serial: 1}
+			id := op.WithdrawalID{VIP: address + "/32", Owner: owner, Serial: 1}
 			connection := connections[id]
 			require.NotNil(t, connection)
 			if address == old {
@@ -134,14 +136,14 @@ func checkCheckpointLimit(t *testing.T, count int) {
 			}
 			require.NoError(t, connection.Close())
 		}
-		require.ErrorIs(t, <-done, errCheckpointFull)
+		require.ErrorIs(t, <-done, op.ErrCheckpointFull)
 		data, err := os.ReadFile(config.Services + ".state")
 		require.NoError(t, err)
-		var saved checkpoint
+		var saved op.Checkpoint
 		require.NoError(t, json.Unmarshal(data[sha256.Size:], &saved))
 		require.Equal(t, owner, saved.Owner)
-		require.Equal(t, first.state.Version, saved.Version)
-		require.Equal(t, first.state.Digest, saved.Digest)
+		require.Equal(t, first.Checkpoint().Version, saved.Version)
+		require.Equal(t, first.Checkpoint().Digest, saved.Digest)
 		require.Equal(t, owner == 10, saved.Routes[old])
 		if owner > 10 {
 			require.Empty(t, saved.Routes)
@@ -149,11 +151,11 @@ func checkCheckpointLimit(t *testing.T, count int) {
 	}
 	config.Managed = map[string]string{next: "other"}
 	config.Owner = math.MaxUint64
-	restarted := &process{config: config}
-	lock, err = restarted.claim()
+	restarted := op.ProcessFixture{Config: config}.New()
+	lock, err = restarted.Claim()
 	require.NoError(t, err)
 	defer lock.Close()
-	defer restarted.witnessFile.Close()
-	require.Equal(t, map[string]bool{next: true}, restarted.state.Routes)
-	require.Equal(t, first.state.Parents, restarted.state.Parents)
+	defer restarted.CloseWitness()
+	require.Equal(t, map[string]bool{next: true}, restarted.Checkpoint().Routes)
+	require.Equal(t, first.Checkpoint().Parents, restarted.Checkpoint().Parents)
 }

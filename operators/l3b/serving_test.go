@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -8,12 +8,14 @@ import (
 	"google.golang.org/grpc"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type servingClient struct {
 	pb.L3BServiceClient
 	t       *testing.T
-	target  ServingTarget
+	target  op.ServingTarget
 	fault   string
 	modules int
 	virtual int
@@ -177,27 +179,27 @@ func Test_CheckServing_WLC(t *testing.T) {
 			target := servingFixture()
 			target.Services[0].Scheduler = pb.Scheduler_SCHEDULER_WLC
 			client := &servingClient{t: t, target: target, fault: tc.name}
-			until, err := CheckServing(t.Context(), client, target, func() uint64 { return 41 })
+			until, err := op.CheckServing(t.Context(), client, target, func() uint64 { return 41 })
 			if tc.ready {
 				require.NoError(t, err)
 				require.EqualValues(t, 42, until)
 			} else {
-				require.ErrorIs(t, err, errIncomplete)
+				require.ErrorIs(t, err, op.ErrIncomplete)
 				require.Zero(t, until)
 			}
 		})
 	}
 }
 
-func servingFixture() ServingTarget {
+func servingFixture() op.ServingTarget {
 	ref := func(name string) *pb.ObjectRef {
 		return &pb.ObjectRef{Name: name, Incarnation: []byte(name)}
 	}
-	return ServingTarget{
+	return op.ServingTarget{
 		Module:      ref("module"),
 		ModuleToken: []byte("mt"),
 		Publication: []byte("p"),
-		Services: []ServingVS{{
+		Services: []op.ServingVS{{
 			Ref:        ref("vs"),
 			Parent:     ref("service"),
 			Token:      []byte("vt"),
@@ -216,9 +218,9 @@ func TestCheckServingPages(t *testing.T) {
 	for _, fault := range []string{"valid", "mixed module", "mixed VS", "new cohort", "worker duplicate", "missing end", "cursor loop", "missing Ready", "missing real", "expired"} {
 		t.Run(fault, func(t *testing.T) {
 			client := &servingClient{t: t, target: target, fault: fault}
-			deadline, err := CheckServing(t.Context(), client, target, func() uint64 { return 41 })
+			deadline, err := op.CheckServing(t.Context(), client, target, func() uint64 { return 41 })
 			if fault != "valid" {
-				require.ErrorIs(t, err, errIncomplete)
+				require.ErrorIs(t, err, op.ErrIncomplete)
 				require.Zero(t, deadline)
 				return
 			}

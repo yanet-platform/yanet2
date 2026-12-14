@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type exclusionClient struct {
@@ -135,7 +137,7 @@ func Test_ExcludeVIPOnce_Detached(t *testing.T) {
 					{Name: "drop1", Incarnation: []byte("drop1")},
 				}}},
 			}}
-			confirmed, err := ExcludeVIPOnce(t.Context(), client, module, netip.MustParseAddr("192.0.2.7"), func() bool { return true })
+			confirmed, err := op.ExcludeVIPOnce(t.Context(), client, module, netip.MustParseAddr("192.0.2.7"), func() bool { return true })
 			require.Equal(t, 1, client.writes)
 			if fault == "complete" {
 				require.NoError(t, err)
@@ -151,18 +153,18 @@ func Test_ExcludeVIPOnce_Detached(t *testing.T) {
 
 func TestExcludeVIPAcrossProjections(t *testing.T) {
 	vip := netip.MustParseAddr("192.0.2.7")
-	controller := NewRouteController(vip.String() + "/32")
-	id := WithdrawalID{vip.String() + "/32", 1, 1}
-	var log []RouteCommand
-	step := func(in RouteInput) {
+	controller := op.NewRouteController(vip.String() + "/32")
+	id := op.WithdrawalID{vip.String() + "/32", 1, 1}
+	var log []op.RouteCommand
+	step := func(in op.RouteInput) {
 		t.Helper()
 		in.Owner = 1
-		require.NoError(t, controller.Step(in, func(cmd RouteCommand) error { log = append(log, cmd); return nil }))
+		require.NoError(t, controller.Step(in, func(cmd op.RouteCommand) error { log = append(log, cmd); return nil }))
 	}
-	step(RouteInput{Now: 1, Generation: 1, Admitted: true})
-	step(RouteInput{Now: 2, Confirmed: &id})
-	step(RouteInput{Now: 3, Ready: &RouteReady{id, 1, 1, 3, 20}})
-	step(RouteInput{Now: 4, Generation: 2, Planned: true})
+	step(op.RouteInput{Now: 1, Generation: 1, Admitted: true})
+	step(op.RouteInput{Now: 2, Confirmed: &id})
+	step(op.RouteInput{Now: 3, Ready: &op.RouteReady{id, 1, 1, 3, 20}})
+	step(op.RouteInput{Now: 4, Generation: 2, Planned: true})
 	var projections []*exclusionClient
 	for _, name := range []string{"east", "west"} {
 		mod := &pb.ModuleConfig{Name: name, Bindings: &pb.BindingList{Members: []*pb.ObjectRef{{Name: "drop1", Incarnation: []byte("drop1")}, {Name: "keep1", Incarnation: []byte("keep1")}}}}
@@ -173,7 +175,7 @@ func TestExcludeVIPAcrossProjections(t *testing.T) {
 		complete := true
 		for _, c := range projections {
 			ref := &pb.ObjectRef{Name: c.mod.Name, Incarnation: []byte("module")}
-			_, err := ExcludeVIPOnce(t.Context(), c, ref, vip, func() bool { return true })
+			_, err := op.ExcludeVIPOnce(t.Context(), c, ref, vip, func() bool { return true })
 			if err != nil {
 				complete = false
 			}
@@ -182,11 +184,11 @@ func TestExcludeVIPAcrossProjections(t *testing.T) {
 			require.Equal(t, "keep1", c.mod.Bindings.Members[0].Name)
 		}
 		require.Equal(t, attempt == 1, complete)
-		step(RouteInput{Now: 5, Generation: 2, BlockPublished: complete})
+		step(op.RouteInput{Now: 5, Generation: 2, BlockPublished: complete})
 		require.Len(t, log, 2+attempt)
 		projections[1].fault = ""
 	}
-	require.Equal(t, RouteCommand{WithdrawalID: WithdrawalID{id.VIP, 1, 2}, Action: "withdraw"}, log[2])
+	require.Equal(t, op.RouteCommand{WithdrawalID: op.WithdrawalID{id.VIP, 1, 2}, Action: "withdraw"}, log[2])
 }
 
 func TestExcludeVIPOnce(t *testing.T) {
@@ -202,7 +204,7 @@ func TestExcludeVIPOnce(t *testing.T) {
 			ref := &pb.ObjectRef{Name: mod.Name, Incarnation: []byte("module")}
 			checks := 0
 			apply := func() (*pb.AcceptedVersion, error) {
-				return ExcludeVIPOnce(t.Context(), c, ref, netip.MustParseAddr("192.0.2.7"), func() bool {
+				return op.ExcludeVIPOnce(t.Context(), c, ref, netip.MustParseAddr("192.0.2.7"), func() bool {
 					checks++
 					return c.fault != "intent changed" || checks == 1
 				})

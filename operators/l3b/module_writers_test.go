@@ -93,7 +93,7 @@ func Test_Gateway_L3BModuleWriters(t *testing.T) {
 		require.NoError(t, op.PublishServicesSnapshot(path, path+".source", version-1, version, sha256.Sum256(body)))
 	}
 	publish(2, []byte(separate))
-	require.NoError(t, op.RunInventoryFixture(fixture.ctx, config, client))
+	require.NoError(t, RunInventoryFixture(fixture.ctx, config, client))
 	healthPipeline(t, fixture.dataplane)
 	chain := cpconfig.ChainConfig{Name: "test", Modules: []cpconfig.ChainModuleConfig{
 		{Type: "l3b", Name: "test"}, {Type: "l3b", Name: "other"}, {Type: "forward", Name: "sink"},
@@ -119,7 +119,7 @@ func Test_Gateway_L3BModuleWriters(t *testing.T) {
 	var failure error
 	go func() {
 		defer close(done)
-		failure = op.RunInventoryRoutes(ctx, config, probe)
+		failure = RunInventoryRoutes(ctx, config, probe)
 	}()
 	defer func() {
 		cancel()

@@ -60,7 +60,7 @@ func Test_Gateway_L3BInventoryDefaults(t *testing.T) {
 			pass := func() {
 				t.Helper()
 				fixture.config.Owner++
-				require.NoError(t, op.RunInventoryFixture(fixture.ctx, fixture.config, client))
+				require.NoError(t, RunInventoryFixture(fixture.ctx, fixture.config, client))
 			}
 			publish := func(version uint64) {
 				t.Helper()

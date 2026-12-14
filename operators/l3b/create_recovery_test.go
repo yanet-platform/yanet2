@@ -16,7 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type creationProbe struct {
@@ -135,7 +134,7 @@ func checkCreationRecovery(t *testing.T, kind pb.Kind, name string, foreign bool
 	pass := func(attempt context.Context, stop context.CancelFunc) (*creationProbe, error) {
 		fixture.config.Owner++
 		probe := &creationProbe{L3BServiceClient: client, name: name, stop: stop}
-		return probe, op.RunInventoryFixture(attempt, fixture.config, probe)
+		return probe, RunInventoryFixture(attempt, fixture.config, probe)
 	}
 	ownership := func() []byte {
 		t.Helper()

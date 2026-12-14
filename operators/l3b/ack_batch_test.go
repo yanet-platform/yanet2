@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Process_EmergencyBatch verifies that the checkpoint drops only acknowledged former routes.
@@ -24,14 +26,14 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			directory := t.TempDir()
 			const count = 128
-			config := &Config{Owner: 1, Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"), Timeout: 5 * time.Second, Managed: map[string]string{}}
+			config := &op.Config{Owner: 1, Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"), Timeout: 5 * time.Second, Managed: map[string]string{}}
 			for idx := range count {
 				config.Managed[fmt.Sprintf("192.0.2.%d", idx+1)] = "test"
 			}
-			seed := &process{config: config}
-			lock, err := seed.claim()
+			seed := op.ProcessFixture{Config: config}.New()
+			lock, err := seed.Claim()
 			require.NoError(t, err)
-			worst := seed.state
+			worst := *seed.Checkpoint()
 			worst.Owner = math.MaxUint64
 			for idx := range worst.Previous {
 				worst.Previous[idx] = 255
@@ -39,9 +41,9 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 			worst.Parents = map[string][]byte{"": {1}}
 			body, err := json.Marshal(worst)
 			require.NoError(t, err)
-			seed.state.Parents = map[string][]byte{strings.Repeat("x", (4<<20)-sha256.Size-len(body)): {1}}
-			require.NoError(t, seed.saveCheckpoint())
-			require.NoError(t, seed.witnessFile.Close())
+			seed.Checkpoint().Parents = map[string][]byte{strings.Repeat("x", (4<<20)-sha256.Size-len(body)): {1}}
+			require.NoError(t, seed.SaveCheckpoint())
+			require.NoError(t, seed.CloseWitness())
 			require.NoError(t, lock.Close())
 			config.Owner++
 			config.Managed = map[string]string{"198.51.100.10": "new"}
@@ -52,7 +54,7 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			done := make(chan error, 1)
-			go func() { done <- (&process{config: config}).Run(ctx) }()
+			go func() { done <- (op.ProcessFixture{Config: config}.New()).Run(ctx) }()
 			lost := map[string]string{"lost new ACK": "198.51.100.10/32", "lost old ACK": "192.0.2.1/32"}[scenario]
 			total := count + 1
 			if lost != "" {
@@ -63,7 +65,7 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 				connection, err := listener.Accept()
 				require.NoError(t, err)
 				require.NoError(t, connection.SetDeadline(time.Now().Add(3*time.Second)))
-				var command RouteCommand
+				var command op.RouteCommand
 				require.NoError(t, json.NewDecoder(connection).Decode(&command))
 				require.Equal(t, "withdraw", command.Action)
 				require.EqualValues(t, 2, command.Owner)
@@ -78,7 +80,7 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 				}
 				require.NoError(t, connection.Close())
 			}
-			require.ErrorIs(t, <-done, errCheckpointFull)
+			require.ErrorIs(t, <-done, op.ErrCheckpointFull)
 			require.Len(t, seen, count+1)
 			if lost != "" {
 				require.Equal(t, 2, seen[lost])
@@ -87,7 +89,7 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 			if scenario == "state unavailable" {
 				suffix = ".saved"
 			}
-			var saved checkpoint
+			var saved op.Checkpoint
 			data := inventoryBytes(t, config.Services+suffix)
 			digest := sha256.Sum256(data[sha256.Size:])
 			require.Equal(t, digest[:], data[:sha256.Size])
@@ -95,7 +97,7 @@ func Test_Process_EmergencyBatch(t *testing.T) {
 			require.Equal(t, config.Owner, saved.Owner)
 			switch scenario {
 			case "state unavailable":
-				require.Equal(t, seed.state.Routes, saved.Routes)
+				require.Equal(t, seed.Checkpoint().Routes, saved.Routes)
 			case "lost old ACK":
 				require.Equal(t, map[string]bool{"192.0.2.1": true}, saved.Routes)
 			default:

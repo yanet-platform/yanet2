@@ -102,7 +102,7 @@ func (m *process) rememberTCP(name string, mask uint8) error {
 	previous := m.state.ExplicitTCP
 	m.state.ExplicitTCP = maps.Clone(previous)
 	m.state.ExplicitTCP[name] = mask
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		m.state.ExplicitTCP = previous
 		return err
 	}
@@ -421,7 +421,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 		if err != nil {
 			return err
 		}
-		return m.deleteOwned(ctx, pb.Kind_KIND_MODULE_CONFIG, name, confirmed, current)
+		return m.DeleteOwned(ctx, pb.Kind_KIND_MODULE_CONFIG, name, confirmed, current)
 	}
 	observed, err := m.client.GetModuleConfigStatus(ctx, &pb.GetModuleConfigStatusRequest{Name: name})
 	if err != nil {
@@ -435,7 +435,7 @@ func (m *process) applyModule(ctx context.Context, name string, snapshot *Servic
 	if page.Adoption == pb.Adoption_ADOPTION_NOT_APPLICABLE {
 		err = target.readDetached(ctx, m.client, page)
 	} else {
-		_, _, err = target.readWorkers(ctx, m.client)
+		_, _, err = target.ReadWorkers(ctx, m.client)
 	}
 	if err != nil {
 		return err
@@ -477,7 +477,7 @@ func (m *process) inventoryOnce(ctx context.Context, snapshot *ServicesSnapshot,
 			if !bytes.Equal(id, actual.version.Incarnation) || !current() {
 				return errIncomplete
 			}
-			if err := m.deleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.version, current); err != nil {
+			if err := m.DeleteOwned(ctx, pb.Kind_KIND_VIRTUAL_SERVICE, name, actual.version, current); err != nil {
 				return err
 			}
 			continue

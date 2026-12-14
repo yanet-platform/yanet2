@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // TestAdapterSelectedHeaderRollback preserves the committed version when only the selected checksum rolls back with YAML.
@@ -18,6 +20,7 @@ func TestAdapterSelectedHeaderRollback(t *testing.T) {
 	old, prior := inventoryBytes(t, path), inventoryBytes(t, path+".lock")
 	require.NoError(t, publishInventory(t, path, 3, 9, "parent"))
 	mixed := inventoryBytes(t, path+".lock")
+	const readyOffset = sha256.Size + 8 + sha256.Size
 	copy(mixed[readyOffset+1:], prior[readyOffset+1:])
 	require.NoError(t, os.WriteFile(path+".lock", mixed, 0600))
 	require.NoError(t, os.WriteFile(path, old, 0600))
@@ -41,7 +44,7 @@ func Test_Adapter_PendingRollback(t *testing.T) {
 			publish := func(previous, version uint64, body []byte) error {
 				t.Helper()
 				require.NoError(t, os.WriteFile(path+".source", body, 0600))
-				return PublishServicesSnapshot(path, path+".source", previous, version, sha256.Sum256(body))
+				return op.PublishServicesSnapshot(path, path+".source", previous, version, sha256.Sum256(body))
 			}
 			old := []byte("version: 3\nparents: [parent]\nservices: []\n")
 			next := []byte("version: 265\nparents: []\nservices: []\n")

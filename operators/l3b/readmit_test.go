@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type blockedClient struct {
@@ -85,23 +87,23 @@ func TestReadmitVIPOnce(t *testing.T) {
 			if fault == "unlinked WLC" || fault == "still unready" || fault == "WLC without quorum" {
 				client.target.Services[0].Scheduler = pb.Scheduler_SCHEDULER_WLC
 			}
-			identity := BindingIdentity{Module: "6d6f64756c65", Services: map[string]string{"vs": "7673"}}
+			identity := op.BindingIdentity{Module: "6d6f64756c65", Services: map[string]string{"vs": "7673"}}
 			if fault == "wrong module" {
 				identity.Module = "01"
 			}
-			policy := QuorumPolicy{Weights: map[string]map[string]uint64{"7673": {"61": 1, "62": 1}}}
+			policy := op.QuorumPolicy{Weights: map[string]map[string]uint64{"7673": {"61": 1, "62": 1}}}
 			if fault == "new real" {
 				policy.Weights["7673"]["63"] = 1
 			}
 			if fault == "no quorum" || fault == "WLC without quorum" {
 				policy.Threshold = 2
 			}
-			row := VIPService{VIP: netip.MustParseAddr("192.0.2.7"), Module: "module", VirtualServices: []string{"vs"}}
+			row := op.VIPService{VIP: netip.MustParseAddr("192.0.2.7"), Module: "module", VirtualServices: []string{"vs"}}
 			row.BindingOrder = []string{"other", "vs"}
 			row.Parents = map[string]bool{"service": fault != "absent parent"}
 			checks := 0
 			current := func() bool { checks++; return checks == 1 || fault != "intent changed" }
-			target, err := ReadmitVIPOnce(t.Context(), client, row, identity, &Quorum{}, policy, func() uint64 { return 41 }, current)
+			target, err := op.ReadmitVIPOnce(t.Context(), client, row, identity, &op.Quorum{}, policy, func() uint64 { return 41 }, current)
 			switch fault {
 			case "valid", "lost adoption", "new VS token", "new activation", "new real", "new scheduler", "unlinked WLC", "still unready":
 				require.True(t, client.installed)

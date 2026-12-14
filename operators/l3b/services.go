@@ -29,6 +29,9 @@ type VIPService struct {
 
 var serviceName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,255}$`)
 
+func (m *ServicesSnapshot) VirtualServices() map[string]*desiredService { return m.virtual }
+func (m VIPService) Retiring(name string) bool                          { return m.retiring[name] }
+
 // ReadServicesSnapshot never returns a partial inventory on validation failure.
 func ReadServicesSnapshot(r io.Reader, size, limit int64, expected uint64) (*ServicesSnapshot, error) {
 	doc, err := ReadServicesDocument(r, size, limit)
@@ -119,10 +122,10 @@ func ReadServicesSnapshot(r io.Reader, size, limit int64, expected uint64) (*Ser
 			}
 		}
 		if virtual != nil || modules != nil {
-			if err := out.inventory(virtual, modules, orders); err != nil {
+			if err := out.LoadInventory(virtual, modules, orders); err != nil {
 				return nil, err
 			}
-			if len(owner) != len(out.virtual) {
+			if len(owner) != len(out.VirtualServices()) {
 				return nil, errIncomplete
 			}
 		}

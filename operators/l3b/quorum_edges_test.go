@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type quorumRead struct {
@@ -56,11 +58,11 @@ func TestQuorumReturnToBand(t *testing.T) {
 		{"admin disable only", [2]bool{true, true}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var q Quorum
+			var q op.Quorum
 			target := servingFixture()
 			vs := target.Services[0]
 			key := hex.EncodeToString(vs.Ref.Incarnation)
-			policy := QuorumPolicy{Threshold: 10, Hysteresis: 2, Weights: map[string]map[string]uint64{
+			policy := op.QuorumPolicy{Threshold: 10, Hysteresis: 2, Weights: map[string]map[string]uint64{
 				key: {hex.EncodeToString(vs.Reals[0].Incarnation): 2, hex.EncodeToString(vs.Reals[1].Incarnation): 10},
 			}}
 			check := func(healthy [2]bool, selection bool) bool {
@@ -101,10 +103,10 @@ func TestQuorumStaticBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			target := servingFixture()
 			client := quorumRead{&servingClient{t: t, target: target}, [2]bool{true, true}, true}
-			policy := QuorumPolicy{Threshold: tc.q, Hysteresis: tc.h, Weights: map[string]map[string]uint64{
+			policy := op.QuorumPolicy{Threshold: tc.q, Hysteresis: tc.h, Weights: map[string]map[string]uint64{
 				"7673": {"61": tc.a, "62": tc.b},
 			}}
-			var q Quorum
+			var q op.Quorum
 			until, err := q.Check(t.Context(), client, target, policy, func() uint64 { return tc.now })
 			if tc.ok {
 				require.NoError(t, err)

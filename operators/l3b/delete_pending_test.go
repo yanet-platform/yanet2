@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type interruptedDeletion struct {
@@ -78,7 +77,7 @@ func Test_Gateway_L3BDeletePending(t *testing.T) {
 			client := &interruptedDeletion{L3BServiceClient: fixture.client, scenario: scenario, path: fixture.config.Services + ".state"}
 			pass := func() error {
 				fixture.config.Owner++
-				return op.RunInventoryFixture(fixture.ctx, fixture.config, client)
+				return RunInventoryFixture(fixture.ctx, fixture.config, client)
 			}
 			fixture.publish("A1", "B1")
 			require.NoError(t, pass())

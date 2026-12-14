@@ -66,7 +66,7 @@ func writeReceipt(file *os.File, data []byte, offset int64) error {
 }
 
 // A visible ready byte must never authorize an unsynced or torn payload.
-func (m intent) confirm(file *os.File) error {
+func (m intent) Confirm(file *os.File) error {
 	// Pin the only repairable header before touching the previous receipt.
 	digest := sha256.Sum256(m.header())
 	if err := writeReceipt(file, digest[:], readyOffset+1); err != nil {
@@ -110,7 +110,7 @@ func publishedSnapshot(path string) (*ServicesSnapshot, intent, error) {
 		return nil, intent{}, errIncomplete
 	}
 	version, err := strconv.ParseUint(string(fields[3]), 10, 64)
-	stamp := intent{previous, version, sha256.Sum256(body)}
+	stamp := NewIntent(previous, version, sha256.Sum256(body))
 	if err != nil || previous >= version || !bytes.Equal(header, stamp.header()) {
 		return nil, intent{}, errIncomplete
 	}
@@ -163,7 +163,7 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 	if !sameFile(lock) {
 		return errIncomplete
 	}
-	next := intent{previous, version, digest}
+	next := NewIntent(previous, version, digest)
 	_, current, err := publishedSnapshot(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -171,7 +171,7 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 	last, digest, err := receipt(lock)
 	if errors.Is(err, errPendingReceipt) && (last == 0 || last == previous) && current == next && digest == sha256.Sum256(next.header()) {
 		// Only the independently verified exact retry may repair an interrupted receipt.
-		return next.confirm(lock)
+		return next.Confirm(lock)
 	}
 	if err != nil || current.version < last || last != 0 && current.version == last && digest != sha256.Sum256(current.header()) {
 		return errIncomplete
@@ -186,7 +186,7 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 		if last == version {
 			return lock.Sync()
 		}
-		return next.confirm(lock)
+		return next.Confirm(lock)
 	}
 	if current.version != previous || last != previous {
 		return fmt.Errorf("services.yaml: expected version %d, found %d", previous, current.version)
@@ -194,7 +194,7 @@ func PublishServicesSnapshot(path, source string, previous, version uint64, dige
 	if err := replaceFile(path, append(append(next.header(), '\n'), body...)); err != nil {
 		return err
 	}
-	return next.confirm(lock)
+	return next.Confirm(lock)
 }
 
 func syncSnapshotDirectory(path string) error {

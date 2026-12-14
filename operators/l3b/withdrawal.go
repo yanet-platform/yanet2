@@ -57,6 +57,10 @@ func NewRouteController(vip string) *RouteController {
 	return &RouteController{id: WithdrawalID{VIP: vip}}
 }
 
+func ResumeRouteController(id WithdrawalID, until time.Duration) *RouteController {
+	return &RouteController{id: id, until: until}
+}
+
 // Serialize input and bounded delivery per VIP. Supply a trusted current owner,
 // a monotonic clock and a tick at expiry. Send success is not confirmation.
 func (m *RouteController) Step(in RouteInput, send func(RouteCommand) error) error {

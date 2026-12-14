@@ -36,7 +36,7 @@ func checkRoutePair(t *testing.T, refuse bool) {
 	config.Owner = 1
 	config.Managed[first], config.Managed[second] = "test", "test"
 	fixture.publish("A1", "B1")
-	require.NoError(t, op.RunInventoryFixture(fixture.ctx, config, fixture.client))
+	require.NoError(t, RunInventoryFixture(fixture.ctx, config, fixture.client))
 	delete(config.Managed, first)
 	delete(config.Managed, second)
 	healthPipeline(t, fixture.dataplane)
@@ -84,7 +84,7 @@ func checkRoutePair(t *testing.T, refuse bool) {
 		var failure error
 		go func() {
 			defer close(done)
-			failure = op.RunInventoryRoutes(ctx, config, fixture.client)
+			failure = RunInventoryRoutes(ctx, config, fixture.client)
 		}()
 		func() {
 			defer func() {

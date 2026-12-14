@@ -166,7 +166,7 @@ func (m fields) service(name string) (*desiredService, error) {
 	return out, err
 }
 
-func (m *ServicesSnapshot) inventory(virtual, modules *yaml.Node, orders map[string][]string) error {
+func (m *ServicesSnapshot) LoadInventory(virtual, modules *yaml.Node, orders map[string][]string) error {
 	if virtual == nil || modules == nil || m.Parents == nil || virtual.Kind != yaml.MappingNode || modules.Kind != yaml.MappingNode {
 		return errIncomplete
 	}

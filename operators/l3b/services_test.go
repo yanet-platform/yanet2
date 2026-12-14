@@ -1,10 +1,12 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 func TestReadServicesSnapshot(t *testing.T) {
@@ -13,8 +15,8 @@ services:
   - {vip: 192.0.2.1, module: m, virtual_services: [a, A]}
   - {vip: '2001:0db8::1', module: m, virtual_services: [b]}
 `
-	read := func(data string, version uint64) (*ServicesSnapshot, error) {
-		return ReadServicesSnapshot(strings.NewReader(data), int64(len(data)), 4096, version)
+	read := func(data string, version uint64) (*op.ServicesSnapshot, error) {
+		return op.ReadServicesSnapshot(strings.NewReader(data), int64(len(data)), 4096, version)
 	}
 	s, err := read(valid, 7)
 	if err != nil || s.Version != 7 || len(s.Services) != 2 || s.Services[1].VIP.String() != "2001:db8::1" || strings.Join(s.Services[0].VirtualServices, ",") != "a,A" {
@@ -82,17 +84,17 @@ virtual_services:
 // Test_ReadServicesSnapshot_Inventory verifies that an excluded VIP remains
 // configured and invalid references or missing state reject the whole document.
 func Test_ReadServicesSnapshot_Inventory(t *testing.T) {
-	read := func(data string) (*ServicesSnapshot, error) {
-		return ReadServicesSnapshot(strings.NewReader(data), int64(len(data)), 4096, 1)
+	read := func(data string) (*op.ServicesSnapshot, error) {
+		return op.ReadServicesSnapshot(strings.NewReader(data), int64(len(data)), 4096, 1)
 	}
 	snapshot, err := read(desiredFixture)
 	require.NoError(t, err)
 	require.Len(t, snapshot.Services, 1)
-	require.Len(t, snapshot.virtual, 2)
-	require.Equal(t, new(uint32(0)), snapshot.virtual["a"].Descriptor.SessionTimeouts.TcpSyn)
-	require.Nil(t, snapshot.virtual["a"].Descriptor.SessionTimeouts.Tcp)
-	require.Equal(t, new(uint64(0)), snapshot.virtual["a"].Reals[0].Weight)
-	require.Equal(t, "probe", snapshot.virtual["b"].Reals[0].Source.Checker)
+	require.Len(t, snapshot.VirtualServices(), 2)
+	require.Equal(t, new(uint32(0)), snapshot.VirtualServices()["a"].Descriptor.SessionTimeouts.TcpSyn)
+	require.Nil(t, snapshot.VirtualServices()["a"].Descriptor.SessionTimeouts.Tcp)
+	require.Equal(t, new(uint64(0)), snapshot.VirtualServices()["a"].Reals[0].Weight)
+	require.Equal(t, "probe", snapshot.VirtualServices()["b"].Reals[0].Source.Checker)
 	for _, tc := range [][2]string{
 		{"modules:", "unknown:"}, {"[a, b]", "[a]"}, {"[a, b]", "[a, a]"}, {"[a, b]", "[a, c]"},
 		{"parent: p", "parent: external"}, {"enabled: true, ", ""}, {"true", "yes"}, {"weight: 0, ", ""},

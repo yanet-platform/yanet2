@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Gateway_L3BRename verifies that an explicitly retired name releases
@@ -22,7 +21,7 @@ func Test_Gateway_L3BRename(t *testing.T) {
 	fixture := newInventoryGateway(t)
 	pass := func() error {
 		fixture.config.Owner++
-		return op.RunInventoryFixture(fixture.ctx, fixture.config, fixture.client)
+		return RunInventoryFixture(fixture.ctx, fixture.config, fixture.client)
 	}
 	fixture.publish("A1", "B1")
 	require.NoError(t, pass())
@@ -76,7 +75,7 @@ func Test_Gateway_L3BLateParent(t *testing.T) {
 	probe := &delayedParent{L3BServiceClient: fixture.client}
 	pass := func() error {
 		fixture.config.Owner++
-		return op.RunInventoryFixture(fixture.ctx, fixture.config, probe)
+		return RunInventoryFixture(fixture.ctx, fixture.config, probe)
 	}
 	fixture.publish("A1", "B1")
 	require.Error(t, pass())

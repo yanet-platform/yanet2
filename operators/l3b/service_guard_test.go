@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type parentRemovalClient struct {
@@ -74,7 +76,7 @@ func TestDeleteEmptyOwnedService(t *testing.T) {
 		"partial membership", "membership unavailable", "concurrent enrollment", "CAS conflict", "lost reply",
 	} {
 		t.Run(fault, func(t *testing.T) {
-			decision := ServiceRemoval{
+			decision := op.ServiceRemoval{
 				Name:    "parent",
 				Owner:   7,
 				Version: 4,
@@ -95,7 +97,7 @@ func TestDeleteEmptyOwnedService(t *testing.T) {
 			case "stale token":
 				client.version.Token = []byte("other")
 			}
-			current := func(d ServiceRemoval) bool {
+			current := func(d op.ServiceRemoval) bool {
 				if client.listed {
 					switch fault {
 					case "owner changed":
@@ -107,7 +109,7 @@ func TestDeleteEmptyOwnedService(t *testing.T) {
 				return fault != "partial snapshot" && fault != "still desired" && d.Owner == latest.Owner &&
 					d.Version == latest.Version && d.Digest == latest.Digest && proto.Equal(d.Owned, latest.Owned)
 			}
-			err := DeleteEmptyOwnedService(t.Context(), client, decision, current)
+			err := op.DeleteEmptyOwnedService(t.Context(), client, decision, current)
 			want, write := map[string]codes.Code{
 				"empty":                 codes.OK,
 				"concurrent enrollment": codes.FailedPrecondition,

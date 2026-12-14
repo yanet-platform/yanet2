@@ -14,12 +14,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var errCheckpointFull = errors.New("operator checkpoint exceeds 4 MiB including restart reserve")
+var ErrCheckpointFull = errors.New("operator checkpoint exceeds 4 MiB including restart reserve")
 
 // An empty owner file belongs to an established operator, never a new one.
 var initialOwner = sha256.Sum256([]byte("l3b: first operator registration"))
 
-type checkpoint struct {
+type Checkpoint struct {
 	Previous      [32]byte
 	Owner         uint64
 	Routes        map[string]bool
@@ -29,8 +29,8 @@ type checkpoint struct {
 	Virtual       map[string][]byte
 	ExplicitTCP   map[string]uint8
 	Modules       map[string][]byte
-	CreatePending *pendingCreation `json:",omitempty"`
-	DeletePending *pendingDeletion `json:",omitempty"`
+	CreatePending *PendingCreation `json:",omitempty"`
+	DeletePending *PendingDeletion `json:",omitempty"`
 }
 
 func sameFile(file *os.File) bool {
@@ -40,6 +40,9 @@ func sameFile(file *os.File) bool {
 }
 
 // Keep the target on the locked owner inode until the receipt is durable.
+func (m *process) Checkpoint() *Checkpoint { return &m.state }
+func (m *process) CloseWitness() error     { return m.witnessFile.Close() }
+
 func (m *process) witness() error {
 	if !sameFile(m.witnessFile) || !sameFile(m.ownerFile) {
 		return errIncomplete
@@ -67,7 +70,7 @@ func interruptedWitness(last, previous, target [sha256.Size]byte) bool {
 }
 
 // Persist the high-water mark before any effect. The lock inode survives replacement.
-func (m *process) claim() (*os.File, error) {
+func (m *process) Claim() (*os.File, error) {
 	path := m.config.Services
 	// A failed first open must not leave a spurious owner without a checkpoint.
 	file, err := os.OpenFile(path+".lock", os.O_RDWR, 0600)
@@ -132,12 +135,12 @@ func (m *process) claim() (*os.File, error) {
 	for address := range m.config.Managed {
 		m.state.Routes[address] = true
 	}
-	err = m.saveCheckpoint()
-	if errors.Is(err, errCheckpointFull) {
+	err = m.SaveCheckpoint()
+	if errors.Is(err, ErrCheckpointFull) {
 		// Persist the new fence without admitting any additional routes.
 		routes := m.state.Routes
 		m.state.Routes = prior
-		if failure := m.saveCheckpoint(); failure != nil {
+		if failure := m.SaveCheckpoint(); failure != nil {
 			err = errors.Join(err, failure)
 		} else {
 			err = errors.Join(err, m.withdrawAll(routes))
@@ -177,7 +180,7 @@ func (m *process) loadCheckpoint() error {
 	}
 	untouched := (length == 0 || length == sha256.Size) && last == [32]byte{}
 	if untouched && bytes.Equal(marker, initialOwner[:]) && errors.Is(err, os.ErrNotExist) {
-		m.state = checkpoint{Routes: map[string]bool{}, Parents: map[string][]byte{}, Virtual: map[string][]byte{}, Modules: map[string][]byte{}, ExplicitTCP: map[string]uint8{}}
+		m.state = Checkpoint{Routes: map[string]bool{}, Parents: map[string][]byte{}, Virtual: map[string][]byte{}, Modules: map[string][]byte{}, ExplicitTCP: map[string]uint8{}}
 		return nil
 	}
 	if err != nil {
@@ -234,7 +237,7 @@ func (m *process) loadCheckpoint() error {
 	return nil
 }
 
-func (m *process) saveCheckpoint() error {
+func (m *process) SaveCheckpoint() error {
 	if m.failed || !sameFile(m.witnessFile) || !sameFile(m.ownerFile) {
 		return errIncomplete
 	}
@@ -249,7 +252,7 @@ func (m *process) saveCheckpoint() error {
 		reserve += 3 - len(strconv.Itoa(int(value)))
 	}
 	if len(body)+reserve > 4<<20-sha256.Size {
-		return errCheckpointFull
+		return ErrCheckpointFull
 	}
 	digest := sha256.Sum256(body)
 	m.failed = true
@@ -292,7 +295,7 @@ func installFile(path string, data []byte, publish func(string, string) error) e
 	return directory.Sync()
 }
 
-func (m *process) accept(stamp intent) error {
+func (m *process) Accept(stamp intent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Only the inventory writer can settle a deletion from a previous owner.
@@ -310,7 +313,7 @@ func (m *process) accept(stamp intent) error {
 	}
 	version, digest := m.state.Version, m.state.Digest
 	m.state.Version, m.state.Digest = stamp.version, stamp.digest
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		m.state.Version, m.state.Digest = version, digest
 		return err
 	}
@@ -318,7 +321,7 @@ func (m *process) accept(stamp intent) error {
 }
 
 // Never lock the inode that rename replaces.
-func lockIntent(path string) (*os.File, error) {
+func LockIntent(path string) (*os.File, error) {
 	lock, err := os.Open(path + ".lock")
 	if err != nil {
 		return nil, err

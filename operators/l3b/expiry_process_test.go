@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -16,6 +16,8 @@ import (
 	"google.golang.org/grpc"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type expiryClient struct {
@@ -37,7 +39,7 @@ func (m *expiryClient) GetModuleConfig(ctx context.Context, request *pb.GetModul
 func (m *expiryClient) GetVirtualServiceStatus(ctx context.Context, request *pb.GetVirtualServiceStatusRequest, options ...grpc.CallOption) (*pb.GetVirtualServiceStatusResponse, error) {
 	response, err := m.blockedClient.GetVirtualServiceStatus(ctx, request, options...)
 	if err == nil && response.Page.Reals[0].DeadlineMs != nil {
-		now, err := bootTime()
+		now, err := op.BootTime()
 		if err != nil {
 			return nil, err
 		}
@@ -52,35 +54,35 @@ func Test_Process_Expiry(t *testing.T) {
 	for _, answer := range []string{"confirmed", "foreign", "silent"} {
 		t.Run(answer, func(t *testing.T) {
 			dir := t.TempDir()
-			config := &Config{
+			config := &op.Config{
 				Owner: 7, Services: filepath.Join(dir, "services.yaml"), Socket: filepath.Join(dir, "out"),
 				Managed:  map[string]string{"192.0.2.7": "module"},
-				Bindings: map[string]BindingIdentity{"192.0.2.7": {Module: "6d6f64756c65", Services: map[string]string{"vs": "7673"}}},
-				Quorum:   QuorumPolicy{Weights: map[string]map[string]uint64{"7673": {"61": 1, "62": 1}}},
+				Bindings: map[string]op.BindingIdentity{"192.0.2.7": {Module: "6d6f64756c65", Services: map[string]string{"vs": "7673"}}},
+				Quorum:   op.QuorumPolicy{Weights: map[string]map[string]uint64{"7673": {"61": 1, "62": 1}}},
 				Timeout:  time.Second, Interval: 80 * time.Millisecond, Lease: 3 * time.Second, GrowPercent: 100,
 			}
 			source := filepath.Join(dir, "source")
 			data := []byte("version: 1\nservices: [{vip: 192.0.2.7, module: module, virtual_services: [vs]}]\n")
 			require.NoError(t, os.WriteFile(source, data, 0600))
-			require.NoError(t, PublishServicesSnapshot(config.Services, source, 0, 1, sha256.Sum256(data)))
+			require.NoError(t, op.PublishServicesSnapshot(config.Services, source, 0, 1, sha256.Sum256(data)))
 			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: config.Socket, Net: "unix"})
 			require.NoError(t, err)
 			defer listener.Close()
 			client := &expiryClient{blockedClient: &blockedClient{installed: true, targetClient: &targetClient{servingClient: &servingClient{t: t, target: servingFixture()}}}, expired: make(chan error, 1), freshFor: 400 * time.Millisecond}
-			operator := &process{config: config, client: client, log: zap.NewNop()}
+			operator := op.ProcessFixture{Config: config, Client: client, Log: zap.NewNop()}.New()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- operator.Run(ctx) }()
-			id := WithdrawalID{"192.0.2.7/32", 7, 1}
-			accept := func(action string) (net.Conn, RouteCommand) {
+			id := op.WithdrawalID{"192.0.2.7/32", 7, 1}
+			accept := func(action string) (net.Conn, op.RouteCommand) {
 				t.Helper()
 				require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 				connection, err := listener.Accept()
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = connection.Close() })
 				require.NoError(t, connection.SetDeadline(time.Now().Add(3*time.Second)))
-				var command RouteCommand
+				var command op.RouteCommand
 				require.NoError(t, json.NewDecoder(connection).Decode(&command))
 				require.Equal(t, action, command.Action)
 				require.Equal(t, id, command.WithdrawalID)
@@ -94,7 +96,7 @@ func Test_Process_Expiry(t *testing.T) {
 			require.NoError(t, connection.Close())
 			id.Serial++
 			pending, withdrawal := accept("withdraw")
-			now, err := bootTime()
+			now, err := op.BootTime()
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, now, announcement.Until)
 			require.Less(t, now-announcement.Until, config.Timeout/2)
@@ -121,7 +123,7 @@ func Test_Process_Expiry(t *testing.T) {
 				case "confirmed":
 					require.NoError(t, err)
 				case "foreign":
-					require.ErrorIs(t, err, errIncomplete)
+					require.ErrorIs(t, err, op.ErrIncomplete)
 				case "silent":
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				}

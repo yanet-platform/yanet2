@@ -77,7 +77,7 @@ func confirmExclusion(ctx context.Context, client pb.L3BServiceClient, next *pb.
 	// An empty module detached from every path can only attest exclusion, never admission.
 	read := func(first *pb.PublicationStatusPage) (map[string]bool, []byte, error) {
 		if page.Adoption != pb.Adoption_ADOPTION_NOT_APPLICABLE || len(next.Bindings.Members) != 0 {
-			return target.readWorkers(ctx, client)
+			return target.ReadWorkers(ctx, client)
 		}
 		return nil, nil, target.readDetached(ctx, client, first)
 	}

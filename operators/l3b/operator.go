@@ -54,7 +54,7 @@ type process struct {
 	checksum    [32]byte
 	failed      bool
 	mu          sync.Mutex
-	state       checkpoint
+	state       Checkpoint
 	writers     map[string]chan struct{}
 	advertised  map[netip.Addr]bool
 	config      *Config
@@ -62,6 +62,31 @@ type process struct {
 	client      pb.L3BServiceClient
 	log         *zap.Logger
 }
+
+type ProcessFixture struct {
+	Config      *Config
+	Client      pb.L3BServiceClient
+	BeforeCycle func(string)
+	Log         *zap.Logger
+}
+
+func (m ProcessFixture) New() *process {
+	return &process{config: m.Config, client: m.Client, log: m.Log, beforeCycle: m.BeforeCycle, writers: newWriters(m.Config.Managed)}
+}
+
+func newWriters(managed map[string]string) map[string]chan struct{} {
+	writers := map[string]chan struct{}{}
+	for _, module := range managed {
+		writers[module] = make(chan struct{}, 1)
+	}
+	return writers
+}
+
+func (m *process) NewVIPLoop(vip netip.Addr, module string, route *RouteController) *vipLoop {
+	return &vipLoop{process: m, vip: vip, module: module, route: route}
+}
+
+func (m *process) Snapshot() (*ServicesSnapshot, intent, error) { return m.config.Snapshot() }
 
 // NewOperator uses the local gateway's boot clock and mutual TLS.
 func NewOperator(config *Config, log *zap.Logger) (operator.Runnable, error) {
@@ -103,20 +128,22 @@ func NewOperator(config *Config, log *zap.Logger) (operator.Runnable, error) {
 	return &process{config: config, connection: connection, client: pb.NewL3BServiceClient(connection), log: log}, nil
 }
 
-func (m *process) Close() error { return m.connection.Close() }
+func (m *process) Close() error {
+	if m.connection == nil {
+		return nil
+	}
+	return m.connection.Close()
+}
 
 func (m *process) Run(ctx context.Context) error {
-	lock, err := m.claim()
+	lock, err := m.Claim()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
 	defer m.witnessFile.Close()
-	m.writers = map[string]chan struct{}{}
+	m.writers = newWriters(m.config.Managed)
 	m.advertised = map[netip.Addr]bool{}
-	for _, module := range m.config.Managed {
-		m.writers[module] = make(chan struct{}, 1)
-	}
 	routes := maps.Clone(m.state.Routes)
 	confirmed := make(chan string, len(routes)-len(m.config.Managed))
 	group, ctx := errgroup.WithContext(ctx)
@@ -173,7 +200,7 @@ func (m *process) retireRoutes(confirmed <-chan string) error {
 	for range count {
 		delete(m.state.Routes, <-confirmed)
 	}
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		m.state.Routes = previous
 		return err
 	}
@@ -185,6 +212,13 @@ type intent struct {
 	version  uint64
 	digest   [32]byte
 }
+
+func NewIntent(previous, version uint64, digest [32]byte) intent {
+	return intent{previous, version, digest}
+}
+
+func (m intent) Version() uint64  { return m.version }
+func (m intent) Digest() [32]byte { return m.digest }
 
 func readBounded(path string, limit int64) ([]byte, error) {
 	file, err := os.Open(path)
@@ -202,7 +236,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func (m *Config) snapshot() (*ServicesSnapshot, intent, error) {
+func (m *Config) Snapshot() (*ServicesSnapshot, intent, error) {
 	snapshot, stamp, err := publishedSnapshot(m.Services)
 	if err != nil {
 		return nil, intent{}, err
@@ -250,7 +284,7 @@ type vipLoop struct {
 	quorum Quorum
 }
 
-func bootTime() (time.Duration, error) {
+func BootTime() (time.Duration, error) {
 	// Admission and issuance may occur within the same millisecond.
 	var now unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil || now.Sec < 0 || now.Sec > (math.MaxInt64-now.Nsec)/1_000_000_000 {
@@ -284,7 +318,7 @@ func (m *vipLoop) send(ctx context.Context, command RouteCommand) error {
 		return err
 	}
 	if command.Action != "withdraw" {
-		now, err := bootTime()
+		now, err := BootTime()
 		if err != nil || now >= command.Until {
 			return errIncomplete
 		}
@@ -317,7 +351,7 @@ func (m *vipLoop) step(ctx context.Context, input RouteInput) error {
 }
 
 func (m *vipLoop) stepWithRelease(ctx context.Context, input RouteInput, release func()) error {
-	now, err := bootTime()
+	now, err := BootTime()
 	if err != nil {
 		input = RouteInput{Emergency: true}
 		now = m.route.last
@@ -349,7 +383,7 @@ func (m *vipLoop) stepWithRelease(ctx context.Context, input RouteInput, release
 	if err != nil || confirmation == nil {
 		return err
 	}
-	now, err = bootTime()
+	now, err = BootTime()
 	if err != nil {
 		return err
 	}
@@ -377,14 +411,14 @@ func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error
 			if m.beforeCycle != nil {
 				m.beforeCycle(m.vip.String())
 			}
-			err = m.cycle(ctx)
+			err = m.Cycle(ctx)
 		}
 		if err != nil {
 			m.log.Warn("vip reconciliation failed", zap.String("vip", m.vip.String()), zap.Error(err))
 		}
 		wait := m.config.Interval
 		if m.route.until != 0 {
-			now, err := bootTime()
+			now, err := BootTime()
 			if err != nil {
 				wait = 0
 			} else {
@@ -400,8 +434,8 @@ func (m *vipLoop) run(ctx context.Context, confirmed chan string) (failure error
 	return nil
 }
 
-func (m *vipLoop) cycle(parent context.Context) error {
-	now, err := bootTime()
+func (m *vipLoop) Cycle(parent context.Context) error {
+	now, err := BootTime()
 	if err != nil {
 		return m.step(parent, RouteInput{Emergency: true})
 	}
@@ -417,7 +451,7 @@ func (m *vipLoop) cycle(parent context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	lock, err := lockIntent(m.config.Services)
+	lock, err := LockIntent(m.config.Services)
 	if err != nil {
 		<-writer
 		return err
@@ -428,16 +462,16 @@ func (m *vipLoop) cycle(parent context.Context) error {
 		<-writer
 	})
 	defer release()
-	snapshot, stamp, err := m.config.snapshot()
+	snapshot, stamp, err := m.config.Snapshot()
 	if err != nil {
 		return err
 	}
-	if err := m.accept(stamp); err != nil {
+	if err := m.Accept(stamp); err != nil {
 		return err
 	}
 	current := func() bool {
-		_, latest, err := m.config.snapshot()
-		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.accept(stamp) == nil
+		_, latest, err := m.config.Snapshot()
+		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.Accept(stamp) == nil
 	}
 	identity := m.config.Bindings[m.vip.String()]
 	policy := m.config.Quorum
@@ -537,7 +571,7 @@ func (m *vipLoop) cycle(parent context.Context) error {
 				if len(row.retiring) != 0 || identity.reordering {
 					return nil
 				}
-				issued, err := bootTime()
+				issued, err := BootTime()
 				if err != nil || issued > math.MaxInt64-m.config.Lease || deadline > math.MaxInt64/uint64(time.Millisecond) || m.route.sequence == math.MaxUint64 {
 					release()
 					return m.step(parent, RouteInput{Emergency: true})

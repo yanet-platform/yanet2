@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"bytes"
@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 func publishInventory(t *testing.T, path string, previous, version uint64, parents string) error {
@@ -23,7 +25,7 @@ func publishInventory(t *testing.T, path string, previous, version uint64, paren
 	body := fmt.Appendf(nil, "version: %d\nparents: [%s]\nservices: []\n", version, parents)
 	source := path + ".source"
 	require.NoError(t, os.WriteFile(source, body, 0600))
-	return PublishServicesSnapshot(path, source, previous, version, sha256.Sum256(body))
+	return op.PublishServicesSnapshot(path, source, previous, version, sha256.Sum256(body))
 }
 
 func inventoryBytes(t *testing.T, path string) []byte {
@@ -67,9 +69,9 @@ func TestAdapterRecovery(t *testing.T) {
 					t.Helper()
 					ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 					defer cancel()
-					operator := &process{config: &Config{
+					operator := op.ProcessFixture{Config: &op.Config{
 						Services: path, Owner: owner, ManageParents: true, Timeout: time.Second, Interval: 10 * time.Millisecond,
-					}, client: client, log: zap.NewNop()}
+					}, Client: client, Log: zap.NewNop()}.New()
 					return operator.Run(ctx)
 				}
 				require.NoError(t, publishInventory(t, path, 0, 3, ""))

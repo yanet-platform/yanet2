@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"bytes"
@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type parentClient struct {
@@ -44,14 +46,14 @@ func (m *parentClient) PrepareCreate(_ context.Context, request *pb.PrepareCreat
 		return result, nil
 	}
 	if m.exists || request.GetKind() != pb.Kind_KIND_SERVICE || request.Name != "parent" {
-		return nil, errIncomplete
+		return nil, op.ErrIncomplete
 	}
 	return &pb.PrepareCreateResponse{Permit: []byte("permit"), ValidForMs: 300000, PlannedIncarnation: m.version.Incarnation}, nil
 }
 
 func (m *parentClient) CreateService(_ context.Context, request *pb.CreateServiceRequest, _ ...grpc.CallOption) (*pb.CreateServiceResponse, error) {
 	if m.exists || string(request.Permit) != "permit" || request.Name != "parent" {
-		return nil, errIncomplete
+		return nil, op.ErrIncomplete
 	}
 	m.exists = true
 	if m.fault == "creation response lost" {
@@ -86,11 +88,11 @@ func checkParentInventory(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "# l3b 0 %d %x\n%s", version, sha256.Sum256([]byte(body)), body), 0600))
 		file, err := os.OpenFile(path+".lock", os.O_RDWR, 0600)
 		require.NoError(t, err)
-		require.NoError(t, (intent{version: uint64(version), digest: sha256.Sum256([]byte(body))}).confirm(file))
+		require.NoError(t, op.NewIntent(0, uint64(version), sha256.Sum256([]byte(body))).Confirm(file))
 		require.NoError(t, file.Close())
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
-		operator := &process{config: &Config{Services: path, Owner: uint64(owner), ManageParents: true, Timeout: time.Second, Interval: 10 * time.Millisecond}, client: client, log: zap.NewNop()}
+		operator := op.ProcessFixture{Config: &op.Config{Services: path, Owner: uint64(owner), ManageParents: true, Timeout: time.Second, Interval: 10 * time.Millisecond}, Client: client, Log: zap.NewNop()}.New()
 		return operator.Run(ctx)
 	}
 	require.NoError(t, run(1, 8, "parents: [parent]"))

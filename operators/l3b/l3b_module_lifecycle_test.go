@@ -110,7 +110,7 @@ func checkModuleLifecycle(t *testing.T, detachFirst bool) {
 	config, client := fixture.config, fixture.client
 	config.Owner = 1
 	fixture.publish("A1", "B1")
-	require.NoError(t, op.RunInventoryFixture(fixture.ctx, config, client))
+	require.NoError(t, RunInventoryFixture(fixture.ctx, config, client))
 	healthPipeline(t, fixture.dataplane)
 	fixture.health("A1")
 	fixture.health("B1")
@@ -134,7 +134,7 @@ func checkModuleLifecycle(t *testing.T, detachFirst bool) {
 	var failure error
 	go func() {
 		defer close(done)
-		failure = op.RunInventoryRoutes(ctx, config, via)
+		failure = RunInventoryRoutes(ctx, config, via)
 	}()
 	defer func() {
 		cancel()

@@ -150,7 +150,7 @@ func checkPublicationQuorum(t *testing.T, phase int) {
 	config.Interval, config.Timeout, config.Lease = 250*time.Millisecond, 3*time.Second, 10*time.Second
 	config.Quorum = op.QuorumPolicy{Threshold: 2, Hysteresis: 1}
 	fixture.publish("A1", "B1")
-	require.NoError(t, op.RunInventoryFixture(fixture.ctx, config, fixture.client))
+	require.NoError(t, RunInventoryFixture(fixture.ctx, config, fixture.client))
 	healthPipeline(t, fixture.dataplane)
 	neighbour := publicationHealth(t, fixture, "A1")
 	weight := publicationHealth(t, fixture, "B1")
@@ -171,7 +171,7 @@ func checkPublicationQuorum(t *testing.T, phase int) {
 	var failure error
 	go func() {
 		defer close(done)
-		failure = op.RunInventoryRoutes(ctx, config, via)
+		failure = RunInventoryRoutes(ctx, config, via)
 	}()
 	defer func() {
 		cancel()

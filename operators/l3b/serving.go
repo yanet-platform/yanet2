@@ -30,7 +30,8 @@ type ServingVS struct {
 	beforeBind bool
 }
 
-var errIncomplete = errors.New("incomplete or inconsistent serving evidence")
+var ErrIncomplete = errors.New("incomplete or inconsistent serving evidence")
+var errIncomplete = ErrIncomplete
 var errPublicationChanged = fmt.Errorf("publication changed: %w", errIncomplete)
 
 // CheckServing returns a local health deadline in the CP clock domain. The caller
@@ -44,7 +45,7 @@ func checkServing(ctx context.Context, client pb.L3BServiceClient, target Servin
 		len(target.Publication) == 0 || len(target.Services) == 0 || nowMS == nil {
 		return 0, errIncomplete
 	}
-	workers, cohort, err := target.readWorkers(ctx, client)
+	workers, cohort, err := target.ReadWorkers(ctx, client)
 	if err != nil {
 		return 0, fmt.Errorf("initial worker status: %w", err)
 	}
@@ -55,13 +56,13 @@ func checkServing(ctx context.Context, client pb.L3BServiceClient, target Servin
 			return 0, errIncomplete
 		}
 		seen[vs.Ref.GetName()] = true
-		deadline, err := vs.readReals(ctx, client, target.Publication, cohort, observe)
+		deadline, err := vs.ReadReals(ctx, client, target.Publication, cohort, observe)
 		if err != nil {
 			return 0, fmt.Errorf("real status for %s: %w", vs.Ref.GetName(), err)
 		}
 		until = min(until, deadline)
 	}
-	last, current, err := target.readWorkers(ctx, client)
+	last, current, err := target.ReadWorkers(ctx, client)
 	if err != nil {
 		return 0, fmt.Errorf("final worker status: %w", err)
 	}
@@ -91,7 +92,7 @@ func statusPages(read func([]byte) (*pb.PageEnd, error)) error {
 	return errIncomplete
 }
 
-func (m ServingTarget) readWorkers(ctx context.Context, client pb.L3BServiceClient) (map[string]bool, []byte, error) {
+func (m ServingTarget) ReadWorkers(ctx context.Context, client pb.L3BServiceClient) (map[string]bool, []byte, error) {
 	workers := map[string]bool{}
 	var cohort []byte
 	err := statusPages(func(cursor []byte) (*pb.PageEnd, error) {
@@ -128,7 +129,7 @@ func (m ServingTarget) readWorkers(ctx context.Context, client pb.L3BServiceClie
 	return workers, cohort, err
 }
 
-func (m ServingVS) readReals(ctx context.Context, client pb.L3BServiceClient, publication, cohort []byte, observe func(ServingVS, *pb.RealRuntime) error) (uint64, error) {
+func (m ServingVS) ReadReals(ctx context.Context, client pb.L3BServiceClient, publication, cohort []byte, observe func(ServingVS, *pb.RealRuntime) error) (uint64, error) {
 	if m.Ref == nil || m.Ref.Validate() != nil || m.Parent == nil || m.Parent.Validate() != nil || len(m.Token) == 0 || len(m.Activation) == 0 {
 		return 0, errIncomplete
 	}

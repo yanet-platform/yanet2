@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -13,6 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type snapshotSwitch struct{ change func() }
@@ -31,7 +33,7 @@ func TestFullSnapshotChangesAtEOF(t *testing.T) {
 	} {
 		current := a
 		r := io.MultiReader(strings.NewReader(a), snapshotSwitch{func() { current = replacement }})
-		got, err := ReadServicesSnapshot(r, int64(len(a)), 4096, 1)
+		got, err := op.ReadServicesSnapshot(r, int64(len(a)), 4096, 1)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, got.Version)
 		require.NotEqual(t, current, a, "do not publish the completed but superseded read")
@@ -39,30 +41,30 @@ func TestFullSnapshotChangesAtEOF(t *testing.T) {
 }
 
 func TestRouteSnapshotABA(t *testing.T) {
-	first := WithdrawalID{"192.0.2.7/32", 1, 1}
-	second := WithdrawalID{first.VIP, 1, 2}
-	c := NewRouteController(first.VIP)
-	var log []RouteCommand
-	step := func(in RouteInput) {
+	first := op.WithdrawalID{"192.0.2.7/32", 1, 1}
+	second := op.WithdrawalID{first.VIP, 1, 2}
+	c := op.NewRouteController(first.VIP)
+	var log []op.RouteCommand
+	step := func(in op.RouteInput) {
 		t.Helper()
 		in.Owner = 1
-		require.NoError(t, c.Step(in, func(cmd RouteCommand) error {
+		require.NoError(t, c.Step(in, func(cmd op.RouteCommand) error {
 			log = append(log, cmd)
 			return nil
 		}))
 	}
-	step(RouteInput{Now: 1, Generation: 1, Admitted: true})
-	step(RouteInput{Now: 2, Confirmed: &first})
-	step(RouteInput{Now: 3, Ready: &RouteReady{first, 1, 1, 3, 10}})
-	step(RouteInput{Now: 4, Generation: 2, Planned: true})
-	step(RouteInput{Now: 5, Generation: 2, BlockPublished: true})
-	step(RouteInput{Now: 6, Generation: 3, Admitted: true, Confirmed: &first})
-	step(RouteInput{Now: 7, Confirmed: &second})
-	step(RouteInput{Now: 8, Ready: &RouteReady{second, 3, 9, 6, 20}})
-	step(RouteInput{Now: 9, Ready: &RouteReady{second, 1, 10, 9, 20}})
-	step(RouteInput{Now: 10, Generation: 2, BlockPublished: true})
-	step(RouteInput{Now: 11, Ready: &RouteReady{second, 3, 2, 11, 20}})
-	require.Equal(t, []RouteCommand{
+	step(op.RouteInput{Now: 1, Generation: 1, Admitted: true})
+	step(op.RouteInput{Now: 2, Confirmed: &first})
+	step(op.RouteInput{Now: 3, Ready: &op.RouteReady{first, 1, 1, 3, 10}})
+	step(op.RouteInput{Now: 4, Generation: 2, Planned: true})
+	step(op.RouteInput{Now: 5, Generation: 2, BlockPublished: true})
+	step(op.RouteInput{Now: 6, Generation: 3, Admitted: true, Confirmed: &first})
+	step(op.RouteInput{Now: 7, Confirmed: &second})
+	step(op.RouteInput{Now: 8, Ready: &op.RouteReady{second, 3, 9, 6, 20}})
+	step(op.RouteInput{Now: 9, Ready: &op.RouteReady{second, 1, 10, 9, 20}})
+	step(op.RouteInput{Now: 10, Generation: 2, BlockPublished: true})
+	step(op.RouteInput{Now: 11, Ready: &op.RouteReady{second, 3, 2, 11, 20}})
+	require.Equal(t, []op.RouteCommand{
 		{WithdrawalID: first, Action: "withdraw"},
 		{first, "announce", 1, 10},
 		{WithdrawalID: second, Action: "withdraw"},
@@ -72,25 +74,25 @@ func TestRouteSnapshotABA(t *testing.T) {
 }
 
 func TestRouteUnavailableRPCAtExpiry(t *testing.T) {
-	id := WithdrawalID{"192.0.2.7/32", 1, 1}
-	c := NewRouteController(id.VIP)
-	var log []RouteCommand
-	send := func(cmd RouteCommand) error {
+	id := op.WithdrawalID{"192.0.2.7/32", 1, 1}
+	c := op.NewRouteController(id.VIP)
+	var log []op.RouteCommand
+	send := func(cmd op.RouteCommand) error {
 		log = append(log, cmd)
 		return nil
 	}
-	require.NoError(t, c.Step(RouteInput{Owner: 1, Now: 1, Generation: 1, Admitted: true}, send))
-	require.NoError(t, c.Step(RouteInput{Owner: 1, Now: 2, Confirmed: &id}, send))
-	require.NoError(t, c.Step(RouteInput{Owner: 1, Now: 3, Ready: &RouteReady{id, 1, 1, 3, 5}}, send))
-	_, err := ReadServingTarget(t.Context(), unavailableProjection{}, VIPService{
+	require.NoError(t, c.Step(op.RouteInput{Owner: 1, Now: 1, Generation: 1, Admitted: true}, send))
+	require.NoError(t, c.Step(op.RouteInput{Owner: 1, Now: 2, Confirmed: &id}, send))
+	require.NoError(t, c.Step(op.RouteInput{Owner: 1, Now: 3, Ready: &op.RouteReady{id, 1, 1, 3, 5}}, send))
+	_, err := op.ReadServingTarget(t.Context(), unavailableProjection{}, op.VIPService{
 		VIP: netip.MustParseAddr("192.0.2.7"), Module: "m", VirtualServices: []string{"vs"},
 	})
 	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.NoError(t, c.Step(RouteInput{Owner: 1, Now: 4}, send))
+	require.NoError(t, c.Step(op.RouteInput{Owner: 1, Now: 4}, send))
 	require.Len(t, log, 2)
-	require.NoError(t, c.Step(RouteInput{Owner: 1, Now: 5}, send))
+	require.NoError(t, c.Step(op.RouteInput{Owner: 1, Now: 5}, send))
 	require.Len(t, log, 3)
-	require.Equal(t, RouteCommand{WithdrawalID: WithdrawalID{id.VIP, 1, 2}, Action: "withdraw"}, log[2])
+	require.Equal(t, op.RouteCommand{WithdrawalID: op.WithdrawalID{id.VIP, 1, 2}, Action: "withdraw"}, log[2])
 }
 
 type unavailableProjection struct{ pb.L3BServiceClient }
@@ -100,10 +102,9 @@ func (unavailableProjection) GetModuleConfig(context.Context, *pb.GetModuleConfi
 }
 
 func TestRouteSerialExhaustion(t *testing.T) {
-	c := NewRouteController("192.0.2.7/32")
-	c.id.Owner, c.id.Serial, c.until = 1, ^uint64(0), 5
-	var log []RouteCommand
-	err := c.Step(RouteInput{Owner: 1, Now: 5}, func(cmd RouteCommand) error {
+	c := op.ResumeRouteController(op.WithdrawalID{VIP: "192.0.2.7/32", Owner: 1, Serial: ^uint64(0)}, 5)
+	var log []op.RouteCommand
+	err := c.Step(op.RouteInput{Owner: 1, Now: 5}, func(cmd op.RouteCommand) error {
 		log = append(log, cmd)
 		return nil
 	})

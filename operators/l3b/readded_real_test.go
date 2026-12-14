@@ -11,7 +11,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Gateway_L3BReaddedReal uses the current VS token with an obsolete real reference.
@@ -20,7 +19,7 @@ func Test_Gateway_L3BReaddedReal(t *testing.T) {
 	fixture.publish("A1", "B1")
 	fixture.config.Owner = 1
 	ctx, client := fixture.ctx, fixture.client
-	require.NoError(t, op.RunInventoryFixture(ctx, fixture.config, client))
+	require.NoError(t, RunInventoryFixture(ctx, fixture.config, client))
 	page := fixture.read("A1")
 	service, slots, states, err := pb.DecodeVirtualServiceExport(page.Chunk)
 	require.NoError(t, err)

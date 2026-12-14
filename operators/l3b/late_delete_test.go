@@ -58,7 +58,7 @@ func (m *delayedDelete) DeleteVirtualService(ctx context.Context, request *pb.De
 // deletionPass reopens the same durable state under the next operator owner.
 func deletionPass(ctx context.Context, fixture inventoryGateway, client pb.L3BServiceClient) error {
 	fixture.config.Owner++
-	return op.RunInventoryFixture(ctx, fixture.config, client)
+	return RunInventoryFixture(ctx, fixture.config, client)
 }
 
 // deletionVersion bypasses the fault injector to observe the accepted object.
@@ -201,7 +201,7 @@ func Test_Gateway_L3BParentDelete(t *testing.T) {
 			client := &delayedParentDelete{L3BServiceClient: fixture.client}
 			pass := func() error {
 				fixture.config.Owner++
-				return op.RunInventoryFixture(fixture.ctx, fixture.config, client)
+				return RunInventoryFixture(fixture.ctx, fixture.config, client)
 			}
 			publish := func(version uint64, body string) {
 				t.Helper()

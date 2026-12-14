@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type targetClient struct {
@@ -99,11 +101,11 @@ func TestReadServingTarget(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			fixture := servingFixture()
 			client := &targetClient{servingClient: &servingClient{t: t, target: fixture, fault: fault}}
-			row := VIPService{VIP: netip.MustParseAddr("192.0.2.7"), Module: fixture.Module.Name, VirtualServices: []string{"vs"}}
+			row := op.VIPService{VIP: netip.MustParseAddr("192.0.2.7"), Module: fixture.Module.Name, VirtualServices: []string{"vs"}}
 			if fault == "missing contributor" {
 				row.VirtualServices = append(row.VirtualServices, "missing")
 			}
-			target, err := ReadServingTarget(t.Context(), client, row)
+			target, err := op.ReadServingTarget(t.Context(), client, row)
 			if fault != "valid" {
 				require.Error(t, err)
 				require.Empty(t, target)
@@ -116,7 +118,7 @@ func TestReadServingTarget(t *testing.T) {
 			require.Equal(t, 2, client.moduleReads)
 			require.Len(t, target.Services, 1)
 			client.virtual = 0
-			until, err := CheckServing(t.Context(), client, target, func() uint64 { return 41 })
+			until, err := op.CheckServing(t.Context(), client, target, func() uint64 { return 41 })
 			require.NoError(t, err)
 			require.EqualValues(t, 42, until)
 		})

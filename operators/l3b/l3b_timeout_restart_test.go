@@ -57,7 +57,7 @@ func Test_Gateway_L3BTimeoutRestart(t *testing.T) {
 			client := &timeoutReplies{L3BServiceClient: fixture.client}
 			pass := func() error {
 				fixture.config.Owner++
-				return op.RunInventoryFixture(fixture.ctx, fixture.config, client)
+				return RunInventoryFixture(fixture.ctx, fixture.config, client)
 			}
 			var version uint64
 			publish := func(explicit bool) {

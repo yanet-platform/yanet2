@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"google.golang.org/grpc"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type dynamicQuorumReader struct {
@@ -30,13 +32,13 @@ func TestDynamicWeightBoundaries(t *testing.T) {
 	key := hex.EncodeToString(vs.Ref.Incarnation)
 	a := hex.EncodeToString(vs.Reals[0].Incarnation)
 	b := hex.EncodeToString(vs.Reals[1].Incarnation)
-	source := QuorumSource{Assignment: "edge", Checker: "http", Revision: "r1"}
-	policy := func() QuorumPolicy {
-		return QuorumPolicy{
+	source := op.QuorumSource{Assignment: "edge", Checker: "http", Revision: "r1"}
+	policy := func() op.QuorumPolicy {
+		return op.QuorumPolicy{
 			Threshold:  10,
 			Hysteresis: 2,
 			Weights:    map[string]map[string]uint64{key: {a: 0}},
-			Dynamic:    map[string]map[string]QuorumSource{key: {b: source}},
+			Dynamic:    map[string]map[string]op.QuorumSource{key: {b: source}},
 		}
 	}
 	value := func(weight uint32) *pb.QuorumObservation {
@@ -48,7 +50,7 @@ func TestDynamicWeightBoundaries(t *testing.T) {
 			DeadlineMs:     new(uint64(40)),
 		}
 	}
-	check := func(t *testing.T, q *Quorum, p QuorumPolicy, observation *pb.QuorumObservation, now, want uint64) {
+	check := func(t *testing.T, q *op.Quorum, p op.QuorumPolicy, observation *pb.QuorumObservation, now, want uint64) {
 		t.Helper()
 		reader := dynamicQuorumReader{
 			servingClient: &servingClient{t: t, target: target},
@@ -56,27 +58,27 @@ func TestDynamicWeightBoundaries(t *testing.T) {
 		}
 		until, err := q.Check(t.Context(), reader, target, p, func() uint64 { return now })
 		if want == 0 {
-			require.ErrorIs(t, err, errIncomplete)
+			require.ErrorIs(t, err, op.ErrIncomplete)
 		} else {
 			require.NoError(t, err)
 		}
 		require.Equal(t, want, until)
 	}
 	t.Run("weight expires before health", func(t *testing.T) {
-		var q Quorum
+		var q op.Quorum
 		check(t, &q, policy(), value(12), 39, 40)
 		check(t, &q, policy(), value(12), 40, 0)
 		check(t, &q, policy(), value(12), 41, 0)
 	})
 	t.Run("health expires before weight", func(t *testing.T) {
-		var q Quorum
+		var q op.Quorum
 		obs := value(12)
 		obs.DeadlineMs = new(uint64(50))
 		check(t, &q, policy(), obs, 41, 42)
 		check(t, &q, policy(), obs, 42, 0)
 	})
 	t.Run("explicit zero resets hysteresis", func(t *testing.T) {
-		var q Quorum
+		var q op.Quorum
 		for idx, step := range []struct {
 			weight uint32
 			until  uint64
@@ -86,7 +88,7 @@ func TestDynamicWeightBoundaries(t *testing.T) {
 	})
 	for _, fault := range []string{"no observation", "no value", "no weight", "no deadline", "old revision", "next revision", "other checker", "other assignment", "two sources", "static fallback"} {
 		t.Run(fault, func(t *testing.T) {
-			var q Quorum
+			var q op.Quorum
 			p := policy()
 			check(t, &q, p, value(12), 1, 40)
 			obs := value(12)

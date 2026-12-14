@@ -11,7 +11,7 @@ import (
 )
 
 // The inventory writer stops at the first uncertain deletion, so one slot suffices.
-type pendingDeletion struct {
+type PendingDeletion struct {
 	Kind               pb.Kind
 	Name               string
 	Incarnation, Token []byte
@@ -19,11 +19,11 @@ type pendingDeletion struct {
 	Digest             [32]byte
 }
 
-func (m *pendingDeletion) managed(config *Config) bool {
+func (m *PendingDeletion) managed(config *Config) bool {
 	return config.ManageParents && (m.Kind == pb.Kind_KIND_SERVICE || config.ManageInventory)
 }
 
-func (m *process) stageDeletion(pending *pendingDeletion) error {
+func (m *process) StageDeletion(pending *PendingDeletion) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	previous := m.state.DeletePending
@@ -43,23 +43,23 @@ func (m *process) stageDeletion(pending *pendingDeletion) error {
 		pending.Version, pending.Digest = m.state.Version, m.state.Digest
 	}
 	m.state.DeletePending = pending
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		m.state.DeletePending = previous
 		return err
 	}
 	return nil
 }
 
-func (m *process) deleteOwned(ctx context.Context, kind pb.Kind, name string, version *pb.AcceptedVersion, current func() bool) error {
+func (m *process) DeleteOwned(ctx context.Context, kind pb.Kind, name string, version *pb.AcceptedVersion, current func() bool) error {
 	// A rejected retry says nothing about the first request still in transit.
 	retry := m.state.DeletePending != nil
-	pending := &pendingDeletion{Kind: kind, Name: name, Incarnation: bytes.Clone(version.Incarnation), Token: bytes.Clone(version.Token)}
-	if err := m.stageDeletion(pending); err != nil {
+	pending := &PendingDeletion{Kind: kind, Name: name, Incarnation: bytes.Clone(version.Incarnation), Token: bytes.Clone(version.Token)}
+	if err := m.StageDeletion(pending); err != nil {
 		return err
 	}
 	if !current() || ctx.Err() != nil {
 		if !retry {
-			if err := m.stageDeletion(nil); err != nil {
+			if err := m.StageDeletion(nil); err != nil {
 				return err
 			}
 		}
@@ -78,7 +78,7 @@ func (m *process) deleteOwned(ctx context.Context, kind pb.Kind, name string, ve
 	}
 	if err != nil {
 		if !retry && status.Code(err) == codes.FailedPrecondition {
-			if failure := m.stageDeletion(nil); failure != nil {
+			if failure := m.StageDeletion(nil); failure != nil {
 				return failure
 			}
 		}
@@ -145,7 +145,7 @@ func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapsho
 		return errIncomplete
 	}
 	if !bytes.Equal(actual.Token, pending.Token) {
-		return m.stageDeletion(nil)
+		return m.StageDeletion(nil)
 	}
 	// An unchanged token cannot rule out a late commit after a lost response.
 	if keep {
@@ -160,5 +160,5 @@ func (m *process) resolveDeletion(ctx context.Context, snapshot *ServicesSnapsho
 	if pending.Kind == pb.Kind_KIND_MODULE_CONFIG {
 		return m.applyModule(ctx, name, snapshot, current)
 	}
-	return m.deleteOwned(ctx, pending.Kind, name, actual, current)
+	return m.DeleteOwned(ctx, pending.Kind, name, actual, current)
 }

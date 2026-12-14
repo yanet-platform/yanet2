@@ -15,28 +15,28 @@ import (
 )
 
 // The inventory writer persists one planned identity before sending a create.
-type pendingCreation struct {
+type PendingCreation struct {
 	Kind        pb.Kind
 	Name        string
 	Incarnation []byte
 }
 
-func (m *pendingCreation) managed(config *Config) bool {
+func (m *PendingCreation) managed(config *Config) bool {
 	return config.ManageParents && (m.Kind == pb.Kind_KIND_SERVICE || config.ManageInventory)
 }
 
-func (m *pendingCreation) request() *pb.PrepareCreateRequest {
+func (m *PendingCreation) request() *pb.PrepareCreateRequest {
 	return &pb.PrepareCreateRequest{Kind: m.Kind.Enum(), Name: m.Name, ResolveIncarnation: bytes.Clone(m.Incarnation)}
 }
 
-func (m *process) stageCreation(pending *pendingCreation) error {
+func (m *process) StageCreation(pending *PendingCreation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state.CreatePending != nil || m.state.DeletePending != nil || !pending.managed(m.config) {
 		return errIncomplete
 	}
 	m.state.CreatePending = pending
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		m.state.CreatePending = nil
 		return err
 	}
@@ -52,8 +52,8 @@ func (m *process) permit(ctx context.Context, kind pb.Kind, name string, current
 		grant.ValidForMs == 0 || grant.ResolvedIncarnation != nil || grant.CurrentIncarnation != nil || !current() {
 		return nil, errIncomplete
 	}
-	pending := &pendingCreation{Kind: kind, Name: name, Incarnation: bytes.Clone(grant.PlannedIncarnation)}
-	if err := m.stageCreation(pending); err != nil {
+	pending := &PendingCreation{Kind: kind, Name: name, Incarnation: bytes.Clone(grant.PlannedIncarnation)}
+	if err := m.StageCreation(pending); err != nil {
 		return nil, err
 	}
 	if !current() {
@@ -130,7 +130,7 @@ func (m *process) remember(kind pb.Kind, name string, incarnation []byte) error 
 	} else {
 		(*index)[name] = bytes.Clone(incarnation)
 	}
-	if err := m.saveCheckpoint(); err != nil {
+	if err := m.SaveCheckpoint(); err != nil {
 		*index = previous
 		m.state.ExplicitTCP = previousTCP
 		m.state.DeletePending = pending
@@ -180,28 +180,28 @@ func (m *process) parent(ctx context.Context, name string, owned []byte, desired
 	if err := checkEmptyOwnedService(ctx, m.client, decision, func(ServiceRemoval) bool { return current() }); err != nil {
 		return err
 	}
-	return m.deleteOwned(ctx, pb.Kind_KIND_SERVICE, name, version, current)
+	return m.DeleteOwned(ctx, pb.Kind_KIND_SERVICE, name, version, current)
 }
 
 // A missing parent inventory never authorizes removal, even if the VIP list is empty.
-func (m *process) parentsOnce(parent context.Context) error {
+func (m *process) ReconcileOnce(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, m.config.Timeout)
 	defer cancel()
-	lock, err := lockIntent(m.config.Services)
+	lock, err := LockIntent(m.config.Services)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	snapshot, stamp, err := m.config.snapshot()
+	snapshot, stamp, err := m.config.Snapshot()
 	if err != nil || snapshot.Parents == nil {
 		return err
 	}
-	if err := m.accept(stamp); err != nil {
+	if err := m.Accept(stamp); err != nil {
 		return err
 	}
 	current := func() bool {
-		_, latest, err := m.config.snapshot()
-		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.accept(stamp) == nil
+		_, latest, err := m.config.Snapshot()
+		return ctx.Err() == nil && err == nil && latest == stamp && sameFile(lock) && m.Accept(stamp) == nil
 	}
 	if err := m.resolveCreation(ctx, current); err != nil {
 		return err
@@ -245,7 +245,7 @@ func (m *process) parentsOnce(parent context.Context) error {
 
 func (m *process) reconcileParents(ctx context.Context) error {
 	for ctx.Err() == nil {
-		if err := m.parentsOnce(ctx); err != nil {
+		if err := m.ReconcileOnce(ctx); err != nil {
 			m.log.Warn("service reconciliation failed", zap.Error(err))
 		}
 		select {

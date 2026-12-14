@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"bytes"
@@ -10,11 +10,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 // Test_Operator_FirstPublication verifies that registration and publication
 // can finish in either order without overwriting each other's evidence.
 func Test_Operator_FirstPublication(t *testing.T) {
+	initialOwner := sha256.Sum256([]byte("l3b: first operator registration"))
 	for _, scenario := range []string{
 		"operator first", "adapter first", "simultaneous", "retry registration", "lost checkpoint",
 		"torn operator", "torn adapter", "rolled back snapshot", "rollback during partial write",
@@ -30,14 +33,14 @@ func Test_Operator_FirstPublication(t *testing.T) {
 				return data
 			}
 			register := func(owner uint64) error {
-				return (&process{config: &Config{Owner: owner, Services: path}}).Run(t.Context())
+				return (op.ProcessFixture{Config: &op.Config{Owner: owner, Services: path}}.New()).Run(t.Context())
 			}
 			publish := func(previous, version uint64) error {
 				body := fmt.Appendf(nil, "version: %d\nparents: []\nservices: []\n", version)
 				if err := os.WriteFile(path+".source", body, 0600); err != nil {
 					return err
 				}
-				return PublishServicesSnapshot(path, path+".source", previous, version, sha256.Sum256(body))
+				return op.PublishServicesSnapshot(path, path+".source", previous, version, sha256.Sum256(body))
 			}
 			check := func(version uint64) []byte {
 				t.Helper()
@@ -72,7 +75,7 @@ func Test_Operator_FirstPublication(t *testing.T) {
 					copy(marker[:count], committed)
 					require.NoError(t, os.WriteFile(lock, before, 0600))
 					require.NoError(t, os.WriteFile(owner, marker[:], 0600))
-					require.ErrorIs(t, register(7), errIncomplete)
+					require.ErrorIs(t, register(7), op.ErrIncomplete)
 					require.Equal(t, committed, check(3))
 					require.Empty(t, read(owner))
 				}
@@ -94,10 +97,10 @@ func Test_Operator_FirstPublication(t *testing.T) {
 				before := read(lock)
 				if scenario == "short first receipt" {
 					require.NoError(t, os.WriteFile(lock, before[:16], 0600))
-					require.ErrorIs(t, register(8), errIncomplete)
+					require.ErrorIs(t, register(8), op.ErrIncomplete)
 					require.Equal(t, before[:16], read(lock))
 					require.NoError(t, os.WriteFile(path+".owner", before, 0600))
-					require.ErrorIs(t, register(7), errIncomplete)
+					require.ErrorIs(t, register(7), op.ErrIncomplete)
 					require.Equal(t, before, read(lock))
 					require.Empty(t, read(path+".owner"))
 				}
@@ -131,7 +134,7 @@ func Test_Operator_FirstPublication(t *testing.T) {
 				clear(cleared[:sha256.Size])
 				require.NoError(t, os.WriteFile(lock, cleared, 0600))
 				require.NoError(t, os.WriteFile(path+".owner", initialOwner[:], 0600))
-				require.ErrorIs(t, register(9), errIncomplete, "a successor needs its predecessor")
+				require.ErrorIs(t, register(9), op.ErrIncomplete, "a successor needs its predecessor")
 				require.Equal(t, cleared, read(lock))
 			case "pending operator":
 				checkpoint := read(path + ".state")
@@ -146,7 +149,7 @@ func Test_Operator_FirstPublication(t *testing.T) {
 						require.NoError(t, os.WriteFile(lock, partial, 0600))
 						require.NoError(t, os.WriteFile(path+".owner", marker, 0600))
 						// Repair must precede rejection of an already used epoch.
-						require.ErrorIs(t, register(8), errIncomplete)
+						require.ErrorIs(t, register(8), op.ErrIncomplete)
 						require.Equal(t, latest, check(9))
 						require.Empty(t, read(path+".owner"))
 						require.Equal(t, checkpoint, read(path+".state"))
@@ -162,7 +165,7 @@ func Test_Operator_FirstPublication(t *testing.T) {
 						corrupt[idx]++
 					}
 					require.NoError(t, os.WriteFile(lock, corrupt, 0600))
-					require.ErrorIs(t, register(9), errIncomplete)
+					require.ErrorIs(t, register(9), op.ErrIncomplete)
 					require.Equal(t, corrupt, read(lock))
 					require.Equal(t, checkpoint, read(path+".state"))
 				}

@@ -1,4 +1,4 @@
-package l3boperator
+package l3boperator_test
 
 import (
 	"context"
@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+
+	op "github.com/yanet-platform/yanet2/operators/l3b"
 )
 
 type processProbe struct {
@@ -43,10 +45,10 @@ func Test_Process_Shutdown(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			const address = "192.0.2.7"
-			config := &Config{
+			config := &op.Config{
 				Services: filepath.Join(dir, "services.yaml"), Socket: filepath.Join(dir, "out"),
 				Managed: map[string]string{address: "m"}, Owner: 7,
-				Bindings: map[string]BindingIdentity{address: {Module: "01", Services: map[string]string{"vs": "02"}}},
+				Bindings: map[string]op.BindingIdentity{address: {Module: "01", Services: map[string]string{"vs": "02"}}},
 				Timeout:  500 * time.Millisecond, Interval: 10 * time.Second,
 			}
 			if scenario == "blocked RPC" {
@@ -56,17 +58,17 @@ func Test_Process_Shutdown(t *testing.T) {
 			data := []byte("version: 1\nservices: [{vip: 192.0.2.7, module: m, virtual_services: [vs]}]\n")
 			source := filepath.Join(dir, "desired")
 			require.NoError(t, os.WriteFile(source, data, 0600))
-			require.NoError(t, PublishServicesSnapshot(config.Services, source, 0, 1, sha256.Sum256(data)))
+			require.NoError(t, op.PublishServicesSnapshot(config.Services, source, 0, 1, sha256.Sum256(data)))
 			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: config.Socket, Net: "unix"})
 			require.NoError(t, err)
 			defer listener.Close()
 			probe := &processProbe{started: make(chan struct{})}
-			operator := &process{config: config, client: probe, log: zap.NewNop()}
+			operator := op.ProcessFixture{Config: config, Client: probe, Log: zap.NewNop()}.New()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- operator.Run(ctx) }()
-			id := WithdrawalID{VIP: address + "/32", Owner: 7, Serial: 1}
+			id := op.WithdrawalID{VIP: address + "/32", Owner: 7, Serial: 1}
 			accept := func(limit time.Duration) net.Conn {
 				t.Helper()
 				require.NoError(t, listener.SetDeadline(time.Now().Add(limit)))
@@ -74,9 +76,9 @@ func Test_Process_Shutdown(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = connection.Close() })
 				require.NoError(t, connection.SetDeadline(time.Now().Add(2*time.Second)))
-				var command RouteCommand
+				var command op.RouteCommand
 				require.NoError(t, json.NewDecoder(connection).Decode(&command))
-				require.Equal(t, RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
+				require.Equal(t, op.RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
 				return connection
 			}
 			first := accept(10 * time.Second)
@@ -107,7 +109,7 @@ func Test_Process_Shutdown(t *testing.T) {
 			case err := <-done:
 				switch scenario {
 				case "foreign":
-					require.ErrorIs(t, err, errIncomplete)
+					require.ErrorIs(t, err, op.ErrIncomplete)
 				case "silent":
 					require.Error(t, err)
 				default:
@@ -122,11 +124,11 @@ func Test_Process_Shutdown(t *testing.T) {
 
 func TestProcessWithdrawalAndSnapshot(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &Config{
+	cfg := &op.Config{
 		Services: filepath.Join(dir, "services.yaml"),
 		Socket:   filepath.Join(dir, "out"),
 		Managed:  map[string]string{"192.0.2.7": "m"},
-		Bindings: map[string]BindingIdentity{"192.0.2.7": {Module: "01", Services: map[string]string{"vs": "02"}}},
+		Bindings: map[string]op.BindingIdentity{"192.0.2.7": {Module: "01", Services: map[string]string{"vs": "02"}}},
 		Owner:    7,
 		Interval: 25 * time.Millisecond,
 		Timeout:  300 * time.Millisecond,
@@ -140,7 +142,7 @@ func TestProcessWithdrawalAndSnapshot(t *testing.T) {
 	data := "version: 8\nservices: [{vip: 192.0.2.7, module: m, virtual_services: [vs]}]\n"
 	source := filepath.Join(dir, "desired")
 	publish(source, data)
-	require.NoError(t, PublishServicesSnapshot(cfg.Services, source, 0, 8, sha256.Sum256([]byte(data))))
+	require.NoError(t, op.PublishServicesSnapshot(cfg.Services, source, 0, 8, sha256.Sum256([]byte(data))))
 	accepted, err := os.ReadFile(cfg.Services)
 	require.NoError(t, err)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Socket, Net: "unix"})
@@ -148,7 +150,7 @@ func TestProcessWithdrawalAndSnapshot(t *testing.T) {
 	defer listener.Close()
 	probe := &processProbe{}
 	core, logs := observer.New(zap.ErrorLevel)
-	p := &process{config: cfg, client: probe, log: zap.New(core)}
+	p := op.ProcessFixture{Config: cfg, Client: probe, Log: zap.New(core)}.New()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -160,15 +162,15 @@ func TestProcessWithdrawalAndSnapshot(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
 		require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
-		var cmd RouteCommand
+		var cmd op.RouteCommand
 		require.NoError(t, json.NewDecoder(conn).Decode(&cmd))
-		require.Equal(t, RouteCommand{WithdrawalID: WithdrawalID{"192.0.2.7/32", 7, 1}, Action: "withdraw"}, cmd)
+		require.Equal(t, op.RouteCommand{WithdrawalID: op.WithdrawalID{"192.0.2.7/32", 7, 1}, Action: "withdraw"}, cmd)
 		return conn
 	}
-	id := WithdrawalID{"192.0.2.7/32", 7, 1}
+	id := op.WithdrawalID{"192.0.2.7/32", 7, 1}
 	require.NoError(t, accept().Close())
 	wrong := accept()
-	require.NoError(t, json.NewEncoder(wrong).Encode(WithdrawalID{id.VIP, 6, 1}))
+	require.NoError(t, json.NewEncoder(wrong).Encode(op.WithdrawalID{id.VIP, 6, 1}))
 	require.NoError(t, wrong.Close())
 	silent := accept()
 	correct := accept() // The previous reader must time out without an ACK.
@@ -192,16 +194,16 @@ func TestProcessWithdrawalAndSnapshot(t *testing.T) {
 
 func TestProcessShutdownWithoutConfirmation(t *testing.T) {
 	core, logs := observer.New(zap.ErrorLevel)
-	p := &process{
-		config: &Config{
+	p := op.ProcessFixture{
+		Config: &op.Config{
 			Services: filepath.Join(t.TempDir(), "services.yaml"),
 			Managed:  map[string]string{"192.0.2.7": "m"},
 			Owner:    7,
 			Socket:   filepath.Join(t.TempDir(), "absent"),
 			Timeout:  time.Second,
 		},
-		log: zap.New(core),
-	}
+		Log: zap.New(core),
+	}.New()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := p.Run(ctx)
@@ -213,14 +215,14 @@ func TestProcessShutdownWithoutConfirmation(t *testing.T) {
 // withdrawal is confirmed, even when the desired snapshot is unavailable.
 func Test_Process_RemovedVIP(t *testing.T) {
 	directory := t.TempDir()
-	config := &Config{Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"),
+	config := &op.Config{Services: filepath.Join(directory, "services.yaml"), Socket: filepath.Join(directory, "out"),
 		Timeout: time.Second, Interval: 10 * time.Millisecond, Owner: 1,
 		Managed: map[string]string{"192.0.2.7": "m", "2001:db8::1": "m"}}
-	first := &process{config: config}
-	lock, err := first.claim()
+	first := op.ProcessFixture{Config: config}.New()
+	lock, err := first.Claim()
 	require.NoError(t, err)
 	require.NoError(t, lock.Close())
-	require.NoError(t, first.witnessFile.Close())
+	require.NoError(t, first.CloseWitness())
 	config.Managed = map[string]string{"2001:db8::1": "other"}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: config.Socket, Net: "unix"})
 	require.NoError(t, err)
@@ -230,22 +232,22 @@ func Test_Process_RemovedVIP(t *testing.T) {
 	for _, owner := range []uint64{2, 3, 4} {
 		config.Owner = owner
 		core, logs := observer.New(zap.WarnLevel)
-		operator := &process{config: config, log: zap.New(core)}
+		operator := op.ProcessFixture{Config: config, Log: zap.New(core)}.New()
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- operator.Run(ctx) }()
-		accept := func() (net.Conn, WithdrawalID) {
+		accept := func() (net.Conn, op.WithdrawalID) {
 			t.Helper()
 			require.NoError(t, listener.SetDeadline(time.Now().Add(2*time.Second)))
 			connection, err := listener.Accept()
 			require.NoError(t, err, "owner %d", owner)
 			t.Cleanup(func() { _ = connection.Close() })
 			require.NoError(t, connection.SetDeadline(time.Now().Add(time.Second)))
-			var command RouteCommand
+			var command op.RouteCommand
 			require.NoError(t, json.NewDecoder(connection).Decode(&command))
-			id := WithdrawalID{VIP: command.VIP, Owner: owner, Serial: 1}
-			require.Equal(t, RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
+			id := op.WithdrawalID{VIP: command.VIP, Owner: owner, Serial: 1}
+			require.Equal(t, op.RouteCommand{WithdrawalID: id, Action: "withdraw"}, command)
 			return connection, id
 		}
 		seen := map[string]bool{}
