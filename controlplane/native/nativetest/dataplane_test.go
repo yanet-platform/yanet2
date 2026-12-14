@@ -3,6 +3,7 @@
 package nativetest_test
 
 import (
+	"encoding/binary"
 	"math"
 	"net"
 	"net/netip"
@@ -26,6 +27,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	"github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // udpFrame returns an Ethernet frame of an IPv4 UDP datagram without
@@ -178,6 +181,9 @@ func Test_Dataplane_MeasureRounds_AdmissionRetry(t *testing.T) {
 		require.ErrorIs(t, err, nativetest.ErrRefused)
 		require.ErrorIs(t, err, syscall.EINVAL)
 	}
+	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{BurstTimeStep: -time.Nanosecond})
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.ErrorIs(t, err, syscall.EINVAL)
 	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{DeviceIDs: []uint16{0, 1}})
 	require.ErrorIs(t, err, syscall.EINVAL)
 	_, err = dataplane.MeasureRounds(1, [][]byte{seed, jumbo}, config)
@@ -288,6 +294,64 @@ func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	const total = plainCount + tunnelCount
 	dataplane.RequireModuleCounter(t, path, "rx", total, uint64(plainCount*len(plain)+tunnelCount*len(tunnel)))
 	dataplane.RequireModuleCounter(t, path, "tx", total, uint64(total*len(plain)))
+}
+
+// Test_Dataplane_MeasureRounds_TimeOverflow verifies that an overflowing
+// step skips dispatch and a retry continues from the last successful step.
+func Test_Dataplane_MeasureRounds_TimeOverflow(t *testing.T) {
+	dataplane, _ := blackholeDataplane(t)
+	frames := [][]byte{udpFrame(t)}
+	require.NoError(t, dataplane.SetTime(time.Unix(0, 1)))
+
+	_, err := dataplane.MeasureRounds(3, frames, nativetest.BenchConfig{BurstTimeStep: math.MaxInt64})
+	require.ErrorIs(t, err, syscall.EOVERFLOW)
+	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{})
+	require.NoError(t, err)
+	now, ok := dataplane.Instance().CurrentTime()
+	require.True(t, ok)
+	require.Equal(t, uint64(math.MaxUint64), now)
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), workers[0].Iterations)
+}
+
+// Test_Dataplane_BenchRewriting_BurstTime verifies that each burst sees
+// one clock step from the callback's time, continuing across passes.
+func Test_Dataplane_BenchRewriting_BurstTime(t *testing.T) {
+	capture := pdumptest.NewCapture(t, nativetest.Config{})
+	ring := capture.NewRing("capture-ring", 4096, ringshm.DefaultPublishBatch)
+	capture.Link("capture-ring", 64)
+	readers, err := ring.OpenReaders()
+	require.NoError(t, err)
+	packets := slices.Repeat([]gopacket.Packet{xpacket.ParseEtherPacket(udpFrame(t))}, 5)
+	const start = 12345
+	const step = 7 * time.Nanosecond
+	var completed bool
+	testing.Benchmark(func(b *testing.B) {
+		// Limit the capture to two passes, independent of calibration.
+		b.N = 2
+		capture.BenchRewriting(b, packets, func(round int, _ [][]byte) {
+			if round == 0 {
+				require.NoError(b, capture.SetTime(time.Unix(0, start)))
+			}
+		}, nativetest.BenchConfig{BurstSize: 2, BurstTimeStep: step})
+		completed = !b.Failed()
+		b.SkipNow()
+	})
+	require.True(t, completed)
+
+	records := readers[0].Read(4096)
+	ticks := []uint64{1, 1, 2, 2, 3, 4, 4, 5, 5, 6}
+	require.Len(t, records, len(ticks))
+	for idx, record := range records {
+		var header layout.PdumpRecordHdr
+		_, err := binary.Decode(record.Bytes, binary.LittleEndian, &header)
+		require.NoError(t, err)
+		require.Equal(t, start+ticks[idx]*uint64(step), header.Timestamp, "packet %d", idx)
+	}
+	now, ok := capture.Instance().CurrentTime()
+	require.True(t, ok)
+	require.Equal(t, start+6*uint64(step), now)
 }
 
 // Test_Dataplane_BenchRewriting_RXLayout verifies that a short final burst

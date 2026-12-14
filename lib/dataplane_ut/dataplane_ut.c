@@ -884,6 +884,7 @@ struct saved_packet {
 struct dataplane_ut_batch {
 	size_t count;
 	size_t burst_size;
+	uint64_t burst_time_step_ns;
 	size_t registered;
 	int reset;
 	bool failed;
@@ -989,7 +990,8 @@ int
 dataplane_ut_batch_take_bursts(
 	struct dataplane_ut_batch *batch,
 	struct packet_list *input,
-	size_t burst_size
+	size_t burst_size,
+	uint64_t burst_time_step_ns
 ) {
 	if (burst_size > WORKER_RX_BURST_SIZE) {
 		return -EINVAL;
@@ -999,6 +1001,7 @@ dataplane_ut_batch_take_bursts(
 		return rc;
 	}
 	packet_list_init(input);
+	batch->burst_time_step_ns = burst_time_step_ns;
 	if (burst_size == 0 || burst_size >= batch->count) {
 		return 0;
 	}
@@ -1116,6 +1119,12 @@ run_burst(
 	}
 	if (first != 0) {
 		device_ids += first;
+	}
+	if (batch->burst_time_step_ns != 0) {
+		if (batch->burst_time_step_ns > UINT64_MAX - ut->mock_time_ns) {
+			return -EOVERFLOW;
+		}
+		ut->mock_time_ns += batch->burst_time_step_ns;
 	}
 	struct dataplane_ut_round_result output;
 	dataplane_ut_run(ut, worker, device_ids, &input, &output);
