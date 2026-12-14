@@ -29,26 +29,25 @@ type sessionScan struct {
 
 // Capacity grows strictly within one incarnation, so a layer retains its ID
 // across demotion and removing the back changes the chain ID.
-func sessionLayers(table *layout.Fwtable, instance uint32, incarnation []byte) (sessionScan, error) {
-	var scan sessionScan
+func (m *sessionScan) Start(table *layout.Fwtable, instance uint32, incarnation, cursor []byte) error {
 	scope := binary.BigEndian.AppendUint32([]byte("l3b-layer:"), instance)
 	scope = append(scope, incarnation...)
 	chain := sha256.New()
 	front := table.Head.Load()
 	if front == nil {
-		return scan, status.Error(codes.Unavailable, "no active session layer")
+		return status.Error(codes.Unavailable, "no active session layer")
 	}
 	for idx, layer := 0, front; layer != nil; idx, layer = idx+1, layer.Next.Load() {
-		if idx >= len(scan.layers) || layer.IndexSize == 0 || layer.IndexSize > 1<<30 || (idx != 0 && layer.IndexSize >= front.IndexSize) {
-			return scan, status.Error(codes.Unavailable, "inconsistent session layers")
+		if idx >= len(m.layers) || layer.IndexSize == 0 || layer.IndexSize > 1<<30 || (idx != 0 && layer.IndexSize >= front.IndexSize) {
+			return status.Error(codes.Unavailable, "inconsistent session layers")
 		}
 		id := sha256.Sum256(binary.BigEndian.AppendUint32(scope, layer.IndexSize))
-		scan.layers[idx], scan.ids[idx] = layer, id[:]
-		scan.end[idx] = min(layer.IndexSize, atomic.LoadUint32(&layer.KeyCursor))
+		m.layers[idx], m.ids[idx] = layer, id[:]
+		m.end[idx] = min(layer.IndexSize, atomic.LoadUint32(&layer.KeyCursor))
 		chain.Write(id[:])
 	}
-	scan.chain = chain.Sum(nil)
-	return scan, nil
+	m.chain = chain.Sum(nil)
+	return m.resume(cursor)
 }
 
 const sessionCursorBody = 12 + sha256.Size
@@ -74,7 +73,7 @@ func (m *sessionScan) resume(cursor []byte) error {
 	return nil
 }
 
-func (m *sessionScan) cursorBody() []byte {
+func (m *sessionScan) CursorBody() []byte {
 	body := binary.BigEndian.AppendUint32(nil, m.end[0])
 	body = binary.BigEndian.AppendUint32(body, m.end[1])
 	body = binary.BigEndian.AppendUint32(body, m.position)
@@ -135,7 +134,7 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	limit, err := m.policy.records(request.GetLimit())
+	limit, err := m.policy.Records(request.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -163,11 +162,8 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 		return nil, status.Error(codes.Unavailable, "inconsistent session table")
 	}
 	ref := &pb.ObjectRef{Name: name, Incarnation: accepted.GetAccepted().GetIncarnation()}
-	scan, err := sessionLayers(&table.Table, m.owner.Instance.Dp.InstanceIdx, ref.Incarnation)
-	if err != nil {
-		return nil, err
-	}
-	if err := scan.resume(cursor); err != nil {
+	var scan sessionScan
+	if err := scan.Start(&table.Table, m.owner.Instance.Dp.InstanceIdx, ref.Incarnation, cursor); err != nil {
 		return nil, err
 	}
 	domain, err := objectshm.ClockDomain()
@@ -178,36 +174,44 @@ func (m *ModulePublisher) ListSessions(ctx context.Context, request *pb.ListSess
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	page := &pb.SessionPage{Vs: ref, ChainId: scan.chain, ClockDomain: []byte(domain), NowMs: now}
-	end := scan.end[0] + scan.end[1]
-	remaining := m.policy.ResponseBytes - proto.Size(page) - cursorOverhead - sessionCursorBody - 16
-	for steps := 0; steps < m.policy.ScanSteps && scan.position < end && len(page.Records) < limit; steps++ {
+	page := &pb.SessionPage{Vs: ref, ClockDomain: []byte(domain), NowMs: now}
+	if err := scan.ReadPage(ctx, &table.Table, page, m.policy, limit); err != nil {
+		return nil, err
+	}
+	if !page.Complete {
+		page.NextCursor = m.signCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.CursorBody())
+	}
+	return &pb.ListSessionsResponse{Page: page}, nil
+}
+
+func (m *sessionScan) ReadPage(ctx context.Context, table *layout.Fwtable, page *pb.SessionPage, policy operationPolicy, limit int) error {
+	page.ChainId = m.chain
+	end := m.end[0] + m.end[1]
+	remaining := policy.ResponseBytes - proto.Size(page) - cursorOverhead - sessionCursorBody - 16
+	for steps := 0; steps < policy.ScanSteps && m.position < end && len(page.Records) < limit; steps++ {
 		if err := ctx.Err(); err != nil {
-			return nil, status.FromContextError(err).Err()
+			return status.FromContextError(err).Err()
 		}
-		row, err := scan.record(now)
+		row, err := m.record(page.NowMs)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if row != nil {
 			size := protowire.SizeTag(5) + protowire.SizeBytes(proto.Size(row))
 			if size > remaining {
 				if len(page.Records) == 0 {
-					return nil, status.Error(codes.ResourceExhausted, "session exceeds page budget")
+					return status.Error(codes.ResourceExhausted, "session exceeds page budget")
 				}
 				break
 			}
 			remaining -= size
 			page.Records = append(page.Records, row)
 		}
-		scan.position++
+		m.position++
 	}
-	if table.Table.Head.Load() != scan.layers[0] || scan.layers[0].Next.Load() != scan.layers[1] {
-		return nil, status.Error(codes.Aborted, "session chain changed")
+	if table.Head.Load() != m.layers[0] || m.layers[0].Next.Load() != m.layers[1] {
+		return status.Error(codes.Aborted, "session chain changed")
 	}
-	page.Complete = scan.position == end
-	if !page.Complete {
-		page.NextCursor = m.signCursor(sessionCursor, pb.Kind_KIND_VIRTUAL_SERVICE, scan.cursorBody())
-	}
-	return &pb.ListSessionsResponse{Page: page}, nil
+	page.Complete = m.position == end
+	return nil
 }

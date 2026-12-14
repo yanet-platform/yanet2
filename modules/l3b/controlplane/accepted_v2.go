@@ -121,7 +121,7 @@ func (m *ModulePublisher) GetVirtualService(ctx context.Context, request *pb.Get
 }
 
 func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent *pb.ObjectRef, cursor []byte, limit uint32) (*pb.InventoryPage, error) {
-	records, err := m.policy.records(limit)
+	records, err := m.policy.Records(limit)
 	if err != nil {
 		return nil, err
 	}

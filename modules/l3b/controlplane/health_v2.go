@@ -189,7 +189,7 @@ func (m *healthStream) observe(checks []*pb.CheckerEvidence, incarnation []byte,
 	return nil
 }
 
-func (m *healthStream) quorum(real endpointKey, activation []byte, now uint64) *pb.QuorumObservation {
+func (m *healthStream) Quorum(real endpointKey, activation []byte, now uint64) *pb.QuorumObservation {
 	if m == nil || m.Sources[real] == "" {
 		return nil
 	}

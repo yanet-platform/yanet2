@@ -158,7 +158,7 @@ retry:
 }
 
 // The generic counter reader fills missing handles with zeros. Status must preserve absence.
-func (m counterSource) group(semantic string, metrics ...string) *pb.CounterGroup {
+func (m counterSource) Group(semantic string, metrics ...string) *pb.CounterGroup {
 	group := missingCounters(semantic, m.publication)
 	if len(m.storages) == 0 || len(metrics) == 0 || m.registry.NameChunks.Get() == nil {
 		return group
@@ -237,14 +237,14 @@ func (m counterSource) group(semantic string, metrics ...string) *pb.CounterGrou
 
 var realMetrics = objectshm.RealMetrics()
 
-func (m counterSource) real(real *pb.RealRef) *pb.CounterGroup {
+func (m counterSource) Real(real *pb.RealRef) *pb.CounterGroup {
 	name := fmt.Sprintf("real/%x", real.Incarnation)
 	names := make([]string, len(realMetrics))
 	names[0] = name
 	for idx, metric := range realMetrics[1:] {
 		names[idx+1] = name + "/" + metric
 	}
-	group := m.group("real:"+selectorIdentity(real), names...)
+	group := m.Group("real:"+selectorIdentity(real), names...)
 	for idx, value := range group.Values {
 		value.Metric = realMetrics[idx]
 	}
@@ -252,7 +252,7 @@ func (m counterSource) real(real *pb.RealRef) *pb.CounterGroup {
 }
 
 // Echo belongs to a distinct family/VIP within the module, not to an arbitrary matching VS.
-func (m counterSource) echo(echo *layout.L3bEchoGroup) *pb.CounterGroup {
+func (m counterSource) Echo(echo *layout.L3bEchoGroup) *pb.CounterGroup {
 	address := echo.Address[:]
 	if echo.Family == 4 {
 		address = address[:4]
@@ -262,7 +262,7 @@ func (m counterSource) echo(echo *layout.L3bEchoGroup) *pb.CounterGroup {
 		return missingCounters(key, m.publication)
 	}
 	m.bindingEpoch = echo.BindingEpoch
-	group := m.group(key, l3bshm.EchoCounter(address))
+	group := m.Group(key, l3bshm.EchoCounter(address))
 	if len(group.Values) == 1 {
 		group.Values[0].Metric = "replied"
 	}

@@ -42,6 +42,10 @@ func (m *adaptiveState) matches(record *layout.L3bVirtualServiceObject, selector
 	return m.ringVersion&1 == 0 && m.ringCount == atomic.LoadUint32(&ring.Count) && m.ringCapacity == ring.Capacity && m.indexes == ring.ServerIndexes.Get() && m.ringVersion == atomic.LoadUint32(&ring.Sequence)
 }
 
+func (m *adaptiveState) MatchesInput(record *layout.L3bVirtualServiceObject, selector *wlc.Selector, view *virtualView, now uint64) bool {
+	return m.matches(record, selector) && view.AcceptsInput(m.input, now)
+}
+
 func (m *adaptiveState) checkDeadline() error {
 	if m.until == 0 {
 		return nil

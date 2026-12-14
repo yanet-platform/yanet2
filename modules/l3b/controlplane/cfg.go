@@ -135,7 +135,7 @@ func (m PolicyConfig) resolve() (operationPolicy, error) {
 	return policy, nil
 }
 
-func (m operationPolicy) records(requested uint32) (int, error) {
+func (m operationPolicy) Records(requested uint32) (int, error) {
 	if int(requested) > m.MaxRecords {
 		return 0, status.Errorf(codes.InvalidArgument, "limit must be at most %d", m.MaxRecords)
 	}

@@ -70,16 +70,16 @@ func statusField(size int) int { return 1 + protowire.SizeBytes(size) }
 
 // Reserve a whole group before sampling. A group that cannot fit even on
 // an empty page is unavailable; a smaller one can wait for the next page.
-func (m operationPolicy) reserveCounters(left *int, source counterSource, width int) (counterSource, bool) {
-	if len(source.storages) > m.CounterCells/width {
-		return counterSource{publication: source.publication}, true
+func (m counterSource) Reserve(left *int, policy operationPolicy, width int) (counterSource, bool) {
+	if len(m.storages) > policy.CounterCells/width {
+		return counterSource{publication: m.publication}, true
 	}
-	cost := len(source.storages) * width
+	cost := len(m.storages) * width
 	if cost > *left {
 		return counterSource{}, false
 	}
 	*left -= cost
-	return source, true
+	return m, true
 }
 
 func (m *ModulePublisher) statusFits(size, end, total int) bool {
@@ -120,7 +120,7 @@ func (m *ModulePublisher) GetModuleConfigStatus(ctx context.Context, request *pb
 }
 
 func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []byte, requested uint32) (*pb.PublicationStatusPage, error) {
-	limit, err := m.policy.records(requested)
+	limit, err := m.policy.Records(requested)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []
 	var counters counterSource
 	left := m.policy.CounterCells
 	if needCounters {
-		counters.publication = publication
+		counters = counterSource{publication: publication}
 		if count > 0 && len(positions) <= left/count {
 			counters = nativeCounters(generation, &module.CpModule.CounterRegistry, accepted.Incarnation, publication, "", positions)
 		}
@@ -218,11 +218,11 @@ func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []
 			if position == 1 {
 				semantic, metrics = "module:reasons", l3bshm.ReasonNames(module)
 			}
-			source, fits := m.policy.reserveCounters(&left, counters, len(metrics))
+			source, fits := counters.Reserve(&left, m.policy, len(metrics))
 			if !fits {
 				break
 			}
-			page.Groups = append(page.Groups, source.group(semantic, metrics...))
+			page.Groups = append(page.Groups, source.Group(semantic, metrics...))
 			position++
 		}
 	}
@@ -232,11 +232,11 @@ func (m *ModulePublisher) publicationStatus(kind pb.Kind, name string, cursor []
 	for position >= header && end < stop {
 		var group *pb.CounterGroup
 		if end < len(echoes) {
-			source, fits := m.policy.reserveCounters(&left, counters, 1)
+			source, fits := counters.Reserve(&left, m.policy, 1)
 			if !fits {
 				break
 			}
-			group = source.echo(&echoes[end])
+			group = source.Echo(&echoes[end])
 			used += statusField(proto.Size(group))
 		}
 		if end-start < len(workers) {
@@ -273,7 +273,7 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	limit, err := m.policy.records(request.GetLimit())
+	limit, err := m.policy.Records(request.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -302,9 +302,9 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if request.Incarnation != nil && !bytes.Equal(accepted.GetIncarnation(), request.GetIncarnation()) {
 		return nil, status.Error(codes.Aborted, "virtual service replaced")
 	}
-	slots, states := view.slots, view.states
+	slots, total := view.Geometry()
 	revision := m.objectRevision(name, accepted, 0)
-	position, err := cursorPosition(cursor, revision, 1+len(states))
+	position, err := cursorPosition(cursor, revision, 1+total)
 	start := max(0, position-1)
 	if err != nil {
 		return nil, err
@@ -322,14 +322,13 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}
 	adoption, cohort := observeWorkers(m.owner.Instance.Dp, generation.Gen, nil)
 	result := m.adaptive[name]
-	if result != nil && (!result.matches(object, m.selectors[name]) || result.input != view.input || (view.inputUntil != 0 && now >= view.inputUntil) ||
+	if result != nil && (!result.MatchesInput(object, m.selectors[name], view, now) ||
 		adoption == pb.Adoption_ADOPTION_UNAVAILABLE || !validSessionLayers(table, front, m.owner.Instance.Dp.WorkerCount, slots) ||
-		sampleIndex(generation.Gen, object, nil) == 0 || (result.weights != nil && !bytes.Equal(result.cohort, cohort))) {
+		sampleIndex(generation.Gen, object, nil) == 0 || !result.MatchesCohort(cohort)) {
 		result = nil
 	}
-	runtime := &pb.VsRuntime{Publication: publication, FrontSlots: slots, HealthActivationId: bytes.Clone(view.activation),
-		Cleanup: &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE},
-		Wlc:     &pb.WlcStatus{Mode: view.scheduler, Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE}}
+	page := view.StatusPage(name, accepted, publication)
+	runtime := page.VsState
 	// Physical allocations include expired slots awaiting reuse. A failed
 	// concurrent allocation can temporarily overshoot the capacity.
 	if occupied := atomic.LoadUint32(&front.KeyCursor); occupied <= slots {
@@ -338,7 +337,6 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if back := front.Next.Load(); back != nil {
 		runtime.BackSlots = new(back.IndexSize)
 	}
-	page := &pb.VsStatusPage{Vs: &pb.ObjectRef{Name: name, Incarnation: accepted.GetIncarnation()}, Parent: proto.CloneOf(view.parent), AcceptedToken: accepted.GetToken(), VsState: runtime}
 	left := m.policy.CounterCells
 	counters := counterSource{publication: publication}
 	if generation.Gen.ConfigGenEctxCount <= uint64(left) {
@@ -346,46 +344,27 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}
 	if position == 0 {
 		metrics := objectshm.ServiceMetrics()
-		source, _ := m.policy.reserveCounters(&left, counters, len(metrics))
-		page.Groups = append(page.Groups, source.group("vs", metrics...))
+		source, _ := counters.Reserve(&left, m.policy, len(metrics))
+		page.Groups = append(page.Groups, source.Group("vs", metrics...))
 	}
-	selection := view.selectionUntil > now
-	setReadiness(runtime, result, selection, adoption)
+	result.SetReadiness(runtime, view.SelectionActive(now), adoption)
 	end, used := start, proto.Size(page)
-	for end < len(states) && end-start < min(limit, m.policy.ScanSteps) {
-		source, fits := m.policy.reserveCounters(&left, counters, len(realMetrics))
+	for end < total && end-start < min(limit, m.policy.ScanSteps) {
+		source, fits := counters.Reserve(&left, m.policy, len(realMetrics))
 		if !fits {
 			break
 		}
-		state := states[end]
-		deadline := view.deadlines[end]
-		healthy := deadline > now
-		enabled := healthy && *state.AdminEnabled
-		weight := uint32(0)
-		if enabled {
-			weight = state.ConfiguredWeight
-		}
-		if view.scheduler == pb.Scheduler_SCHEDULER_WLC {
-			weight = min(weight, 100)
-			if result != nil && result.weights != nil {
-				weight = result.weights[selectorIdentity(state.Real)]
-			}
-		}
-		row := &pb.RealRuntime{Real: proto.CloneOf(state.Real), AdminEnabled: *state.AdminEnabled, Health: pb.Availability_AVAILABILITY_AVAILABLE, HealthEligible: &healthy, EffectiveEnabled: &enabled, ConfiguredWeight: state.ConfiguredWeight, SelectorWeight: &weight, Publication: publication}
-		if healthy {
-			row.DeadlineMs = &deadline
-		}
-		row.Quorum = m.health[name].quorum(endpoint(row.Real.Key), view.activation, now)
-		group := source.real(row.Real)
+		row := view.RealStatus(end, now, publication, result, m.health[name])
+		group := source.Real(row.Real)
 		used += statusField(proto.Size(row)) + statusField(proto.Size(group))
-		if !m.statusFits(used, end+1, len(states)) {
+		if !m.statusFits(used, end+1, total) {
 			break
 		}
 		page.Reals = append(page.Reals, row)
 		page.Groups = append(page.Groups, group)
 		end++
 	}
-	page.End = &pb.PageEnd{Complete: end == len(states)}
+	page.End = &pb.PageEnd{Complete: end == total}
 	if !page.End.Complete {
 		if end == start && len(page.Groups) == 0 {
 			return nil, status.Error(codes.ResourceExhausted, "real status exceeds page budget")
@@ -401,7 +380,53 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	return &pb.GetVirtualServiceStatusResponse{Page: page}, nil
 }
 
-func setReadiness(runtime *pb.VsRuntime, result *adaptiveState, selection bool, adoption pb.Adoption) {
+func (m *virtualView) Geometry() (uint32, int) { return m.slots, len(m.states) }
+
+func (m *virtualView) AcceptsInput(input [32]byte, now uint64) bool {
+	return m.input == input && (m.inputUntil == 0 || now < m.inputUntil)
+}
+
+func (m *virtualView) SelectionActive(now uint64) bool { return m.selectionUntil > now }
+
+func (m *adaptiveState) MatchesCohort(cohort []byte) bool {
+	return m.weights == nil || bytes.Equal(m.cohort, cohort)
+}
+
+func (m *adaptiveState) SelectorWeight(real *pb.RealRef, configured uint32) uint32 {
+	if m != nil && m.weights != nil {
+		return m.weights[selectorIdentity(real)]
+	}
+	return min(configured, 100)
+}
+
+func (m *virtualView) StatusPage(name string, accepted *pb.AcceptedVersion, publication []byte) *pb.VsStatusPage {
+	runtime := &pb.VsRuntime{Publication: publication, FrontSlots: m.slots, HealthActivationId: bytes.Clone(m.activation),
+		Cleanup: &pb.CleanupStatus{Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE},
+		Wlc:     &pb.WlcStatus{Mode: m.scheduler, Availability: pb.Availability_AVAILABILITY_NOT_APPLICABLE}}
+	return &pb.VsStatusPage{Vs: &pb.ObjectRef{Name: name, Incarnation: accepted.GetIncarnation()}, Parent: proto.CloneOf(m.parent), AcceptedToken: accepted.GetToken(), VsState: runtime}
+}
+
+func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result *adaptiveState, health *healthStream) *pb.RealRuntime {
+	state := m.states[idx]
+	deadline := m.deadlines[idx]
+	healthy := deadline > now
+	enabled := healthy && *state.AdminEnabled
+	weight := uint32(0)
+	if enabled {
+		weight = state.ConfiguredWeight
+	}
+	if m.scheduler == pb.Scheduler_SCHEDULER_WLC {
+		weight = result.SelectorWeight(state.Real, weight)
+	}
+	row := &pb.RealRuntime{Real: proto.CloneOf(state.Real), AdminEnabled: *state.AdminEnabled, Health: pb.Availability_AVAILABILITY_AVAILABLE, HealthEligible: &healthy, EffectiveEnabled: &enabled, ConfiguredWeight: state.ConfiguredWeight, SelectorWeight: &weight, Publication: publication}
+	if healthy {
+		row.DeadlineMs = &deadline
+	}
+	row.Quorum = health.Quorum(endpoint(row.Real.Key), m.activation, now)
+	return row
+}
+
+func (m *adaptiveState) SetReadiness(runtime *pb.VsRuntime, selection bool, adoption pb.Adoption) {
 	publication := runtime.Publication
 	adopted := adoption == pb.Adoption_ADOPTION_ADOPTED
 	ready := func(scope pb.ReadinessScope, value bool) {
@@ -411,19 +436,19 @@ func setReadiness(runtime *pb.VsRuntime, result *adaptiveState, selection bool, 
 	ready(pb.ReadinessScope_READINESS_SCOPE_SESSION, true)
 	ready(pb.ReadinessScope_READINESS_SCOPE_PUBLICATION, adopted)
 	adaptive := runtime.Wlc.Mode == pb.Scheduler_SCHEDULER_WLC
-	applicable := result != nil && result.weights != nil
-	wlcReady := applicable && !result.activationFailed && adopted
+	applicable := m != nil && m.weights != nil
+	wlcReady := applicable && !m.activationFailed && adopted
 	if adaptive {
 		runtime.Wlc.Availability = pb.Availability_AVAILABILITY_UNAVAILABLE
-		if result != nil {
+		if m != nil {
 			freshness := pb.WlcFreshness_WLC_FRESHNESS_FALLBACK
 			if applicable {
 				freshness = pb.WlcFreshness_WLC_FRESHNESS_FRESH
-				if result.invalid > 0 || result.activationFailed {
+				if m.invalid > 0 || m.activationFailed {
 					freshness = pb.WlcFreshness_WLC_FRESHNESS_DEGRADED
 				}
 			}
-			runtime.Wlc = &pb.WlcStatus{Availability: pb.Availability_AVAILABILITY_AVAILABLE, Mode: runtime.Wlc.Mode, Freshness: freshness, Applicable: &applicable, SampleId: bytes.Clone(result.sample), ConfirmationId: bytes.Clone(result.confirmation), InputPublication: bytes.Clone(result.inputPublication), ResultPublication: bytes.Clone(result.publication), Cohort: bytes.Clone(result.cohort), Adoption: adoption}
+			runtime.Wlc = &pb.WlcStatus{Availability: pb.Availability_AVAILABILITY_AVAILABLE, Mode: runtime.Wlc.Mode, Freshness: freshness, Applicable: &applicable, SampleId: bytes.Clone(m.sample), ConfirmationId: bytes.Clone(m.confirmation), InputPublication: bytes.Clone(m.inputPublication), ResultPublication: bytes.Clone(m.publication), Cohort: bytes.Clone(m.cohort), Adoption: adoption}
 		}
 		ready(pb.ReadinessScope_READINESS_SCOPE_WLC, wlcReady)
 	}
