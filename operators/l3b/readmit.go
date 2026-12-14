@@ -27,7 +27,11 @@ func validID(value string) bool {
 	return err == nil && len(data) == 32 && hex.EncodeToString(data) == value
 }
 
-func (m BindingIdentity) matches(target ServingTarget) bool {
+func (m BindingIdentity) MatchesModuleToken(token []byte) bool {
+	return m.moduleToken == nil || bytes.Equal(m.moduleToken, token)
+}
+
+func (m BindingIdentity) Matches(target ServingTarget) bool {
 	if m.Module != hex.EncodeToString(target.Module.Incarnation) || len(m.Services) != len(target.Services) {
 		return false
 	}
@@ -41,7 +45,7 @@ func (m BindingIdentity) matches(target ServingTarget) bool {
 }
 
 // Rebinding changes the module token and publication, but not the contributing services.
-func (m ServingTarget) sameContributors(other ServingTarget) bool {
+func (m ServingTarget) SameContributors(other ServingTarget) bool {
 	sameReal := func(left, right *pb.RealRef) bool { return proto.Equal(left, right) }
 	return proto.Equal(m.Module, other.Module) && slices.EqualFunc(m.Services, other.Services, func(before, after ServingVS) bool {
 		return proto.Equal(before.Ref, after.Ref) && proto.Equal(before.Parent, after.Parent) &&
@@ -60,7 +64,7 @@ func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPServ
 	if err != nil {
 		return ServingTarget{}, err
 	}
-	if identity.Module != hex.EncodeToString(version.Incarnation) || identity.moduleToken != nil && !bytes.Equal(identity.moduleToken, version.Token) {
+	if identity.Module != hex.EncodeToString(version.Incarnation) || !identity.MatchesModuleToken(version.Token) {
 		return ServingTarget{}, errIncomplete
 	}
 	next := proto.CloneOf(module)
@@ -100,13 +104,13 @@ func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPServ
 	if err != nil {
 		return ServingTarget{}, err
 	}
-	if !identity.matches(target) {
+	if !identity.Matches(target) {
 		return ServingTarget{}, errIncomplete
 	}
 	// Only the pre-CAS projection lacks worker contexts. The restored target
 	// must pass the full serving check before any route can be announced.
 	for idx := range target.Services {
-		target.Services[idx].beforeBind = true
+		target.Services[idx].MarkBeforeBind()
 	}
 	deadline, err := quorum.Check(ctx, client, target, policy, clock)
 	if err != nil {
@@ -127,7 +131,7 @@ func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPServ
 	if err != nil {
 		return ServingTarget{}, err
 	}
-	if !bytes.Equal(accepted.Token, restored.ModuleToken) || !target.sameContributors(restored) {
+	if !bytes.Equal(accepted.Token, restored.ModuleToken) || !target.SameContributors(restored) {
 		return ServingTarget{}, errIncomplete
 	}
 	actual, observed, err := acceptedModule(ctx, client, row.Module)

@@ -226,7 +226,7 @@ func (m *process) ReconcileOnce(parent context.Context) error {
 	if failures != nil {
 		return failures
 	}
-	if snapshot.modules != nil {
+	if snapshot.HasInventory() {
 		if err := m.inventoryOnce(ctx, snapshot, current); err != nil {
 			return err
 		}

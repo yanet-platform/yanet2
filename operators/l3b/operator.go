@@ -241,7 +241,7 @@ func (m *Config) Snapshot() (*ServicesSnapshot, intent, error) {
 	if err != nil {
 		return nil, intent{}, err
 	}
-	if m.ManageParents != (snapshot.Parents != nil) || m.ManageInventory != (snapshot.modules != nil) {
+	if m.ManageParents != (snapshot.Parents != nil) || m.ManageInventory != snapshot.HasInventory() {
 		return nil, intent{}, errIncomplete
 	}
 	if m.ManageInventory {
@@ -519,7 +519,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 		if err == nil {
 			stage = "serving target"
 			target, err = ReadServingTarget(ctx, m.client, row)
-			if err == nil && identity.moduleToken != nil && !bytes.Equal(identity.moduleToken, target.ModuleToken) {
+			if err == nil && !identity.MatchesModuleToken(target.ModuleToken) {
 				err = errIncomplete
 			}
 		}
@@ -539,7 +539,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			stage = "readmission"
 			target, err = ReadmitVIPOnce(ctx, m.client, row, identity, &m.quorum, policy, clock, current)
 		}
-		if err == nil && !identity.matches(target) {
+		if err == nil && !identity.Matches(target) {
 			err = errIncomplete
 		}
 		if err == nil {
@@ -562,7 +562,7 @@ func (m *vipLoop) Cycle(parent context.Context) error {
 			changed := errors.Is(err, errPublicationChanged) || errors.Is(err, pb.ErrPublicationChanged)
 			if changed && m.route.until != 0 && current() {
 				fresh, failure := ReadServingTarget(ctx, m.client, row)
-				if failure == nil && identity.matches(fresh) && bytes.Equal(target.ModuleToken, fresh.ModuleToken) && target.sameContributors(fresh) {
+				if failure == nil && identity.Matches(fresh) && bytes.Equal(target.ModuleToken, fresh.ModuleToken) && target.SameContributors(fresh) {
 					deadline, err = m.quorum.Check(ctx, m.client, fresh, policy, clock)
 				}
 			}

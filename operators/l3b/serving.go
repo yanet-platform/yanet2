@@ -34,6 +34,8 @@ var ErrIncomplete = errors.New("incomplete or inconsistent serving evidence")
 var errIncomplete = ErrIncomplete
 var errPublicationChanged = fmt.Errorf("publication changed: %w", errIncomplete)
 
+func (m *ServingVS) MarkBeforeBind() { m.beforeBind = true }
+
 // CheckServing returns a local health deadline in the CP clock domain. The caller
 // separately checks intent, VIP admission, quorum and the announcement lease.
 func CheckServing(ctx context.Context, client pb.L3BServiceClient, target ServingTarget, nowMS func() uint64) (uint64, error) {

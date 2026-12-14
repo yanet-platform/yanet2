@@ -29,6 +29,8 @@ type VIPService struct {
 
 var serviceName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,255}$`)
 
+func (m *ServicesSnapshot) HasInventory() bool { return m.modules != nil }
+
 func (m *ServicesSnapshot) VirtualServices() map[string]*desiredService { return m.virtual }
 func (m VIPService) Retiring(name string) bool                          { return m.retiring[name] }
 
