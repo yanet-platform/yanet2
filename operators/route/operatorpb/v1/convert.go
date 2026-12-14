@@ -44,7 +44,21 @@ func FromRIBRoute(route *rib.Route, isBest bool) (*Route, error) {
 		GlobalId:           route.GlobalID,
 		Ifindex:            route.Ifindex,
 		MplsLabelStack:     route.MplsLabelStack,
+		Tunnel:             fromRIBTunnel(route.Tunnel),
 	}, nil
+}
+
+// fromRIBTunnel converts the tunnel of a manual MPLS rule, nil for any other
+// route.
+func fromRIBTunnel(tunnel *rib.MPLSTunnel) *MPLSTunnel {
+	if tunnel == nil {
+		return nil
+	}
+	return &MPLSTunnel{
+		Source:  commonpb.NewIPAddressFromAddr(tunnel.Source),
+		Weight:  tunnel.Weight,
+		Counter: tunnel.Counter,
+	}
 }
 
 func convertLargeCommunity(community rib.LargeCommunity) *LargeCommunity {

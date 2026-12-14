@@ -44,6 +44,14 @@ service RouteService {
   // LookupMPLSRoute looks up the MPLS routes of the longest prefix covering
   // the given IP address.
   rpc LookupMPLSRoute(LookupMPLSRouteRequest) returns (LookupMPLSRouteResponse);
+
+  // InsertMPLSRoute inserts a manual rule into the MPLS RIB, or replaces
+  // the rule with the same destination and label.
+  rpc InsertMPLSRoute(InsertMPLSRouteRequest) returns (InsertMPLSRouteResponse);
+
+  // DeleteMPLSRoute deletes a manual rule from the MPLS RIB.
+  // A rule the RIB does not hold is NotFound.
+  rpc DeleteMPLSRoute(DeleteMPLSRouteRequest) returns (DeleteMPLSRouteResponse);
 }
 
 // ShowRoutesRequest contains filters for route listing.
@@ -165,6 +173,47 @@ message MPLSRoute {
   uint64 weight = 2;
 }
 
+// InsertMPLSRouteRequest is the request to insert a manual MPLS rule.
+message InsertMPLSRouteRequest {
+  string name = 1;
+  // The destination prefix of the route. Host bits below the prefix
+  // length are masked off by the server.
+  common.commonpb.v1.IPPrefix prefix = 2;
+  // Destination is the tunnel destination.
+  common.commonpb.v1.IPAddress destination = 3;
+  // Label is the MPLS label to push. Accepted range: 0..1048575 (20 bits).
+  uint32 label = 4;
+  // Source is the tunnel source, of the destination's family.
+  common.commonpb.v1.IPAddress source = 5;
+  // Weight is the ECMP weight of the tunnel. It must be positive.
+  uint64 weight = 6;
+  // Counter is the nexthop counter name.
+  string counter = 7;
+  // Indicates whether the MPLS RIB should be published after this request.
+  bool do_flush = 8;
+}
+
+// InsertMPLSRouteResponse is the response of "InsertMPLSRoute" request.
+message InsertMPLSRouteResponse {}
+
+// DeleteMPLSRouteRequest deletes the manual MPLS rule matching its prefix,
+// destination and label.
+message DeleteMPLSRouteRequest {
+  string name = 1;
+  // The destination prefix of the route. Host bits below the prefix
+  // length are masked off by the server.
+  common.commonpb.v1.IPPrefix prefix = 2;
+  // Destination is the tunnel destination.
+  common.commonpb.v1.IPAddress destination = 3;
+  // Label is the MPLS label of the tunnel.
+  uint32 label = 4;
+  // Indicates whether the MPLS RIB should be published after this request.
+  bool do_flush = 5;
+}
+
+// DeleteMPLSRouteResponse is the response of "DeleteMPLSRoute" request.
+message DeleteMPLSRouteResponse {}
+
 // Update represents a message in the stream for inserting one route
 // into the operator's RIB.
 message Update {
@@ -221,6 +270,15 @@ message Route {
   // field, sends a route to the MPLS RIB, where the outermost label and the
   // nexthop identify the tunnel.
   repeated uint32 mpls_label_stack = 15;
+  // Tunnel is set for a manual MPLS rule only.
+  MPLSTunnel tunnel = 16;
+}
+
+// MPLSTunnel is the source, weight and counter of a manual MPLS rule.
+message MPLSTunnel {
+  common.commonpb.v1.IPAddress source = 1;
+  uint64 weight = 2;
+  string counter = 3;
 }
 
 // LargeCommunity represents a BGP Large Community value.

@@ -12,8 +12,8 @@ import (
 // rules, one per route, and returns why each skipped route was left out.
 //
 // A tunnel starts at the source of its nexthop's family, not the prefix's.
-// BIRD hands over an IPv4 nexthop as an IPv4-mapped address. The rules carry
-// no counter name.
+// BIRD hands over an IPv4 nexthop as an IPv4-mapped address. A manual rule
+// brings its own source and counter, the others carry no counter name.
 func BuildMPLSRules(routes []rib.Route, sources MPLSConfig) ([]*routemplspb.Rule, []error) {
 	rules := make([]*routemplspb.Rule, 0, len(routes))
 	var skipped []error
@@ -34,6 +34,11 @@ func mplsRule(route *rib.Route, sources MPLSConfig) (*routemplspb.Rule, error) {
 	if destination.Is4() {
 		source = sources.SourceV4
 	}
+	var counter string
+	if route.Tunnel != nil {
+		source = route.Tunnel.Source
+		counter = route.Tunnel.Counter
+	}
 
 	prefix, err := commonpb.NewIPPrefixFromPrefix(route.Prefix)
 	if err != nil {
@@ -48,6 +53,7 @@ func mplsRule(route *rib.Route, sources MPLSConfig) (*routemplspb.Rule, error) {
 			DestinationIp: commonpb.NewIPAddressFromAddr(destination),
 			SourceIp:      commonpb.NewIPAddressFromAddr(source),
 			Weight:        route.Weight(sources.WeightCommunity.Community()),
+			Counter:       counter,
 		},
 	}, nil
 }

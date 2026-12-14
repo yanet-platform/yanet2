@@ -32,14 +32,17 @@ func newMPLSPathKey(route Route) mplsPathKey {
 	}
 }
 
-// mplsPathList holds the paths of one prefix.
+// mplsPathList holds the paths of one prefix and its manual rules.
 type mplsPathList struct {
 	paths map[mplsPathKey]Route
+	// rules are the tunnels set by hand, one per destination and label,
+	// ordered by tunnel.
+	rules []Route
 }
 
-// IsEmpty reports whether the prefix has no paths.
+// IsEmpty reports whether the prefix has neither paths nor rules.
 func (m mplsPathList) IsEmpty() bool {
-	return len(m.paths) == 0
+	return len(m.paths) == 0 && len(m.rules) == 0
 }
 
 // MPLSPath is a path of the MPLS RIB and whether it is published.
@@ -53,6 +56,10 @@ type MPLSPath struct {
 // An MPLS nexthop is a tunnel endpoint, so it needs no neighbour
 // resolution. The ECMP set of a prefix is selected when the table is read,
 // not stored. Feed sessions work as in the plain RIB.
+//
+// Manual rules are kept apart from the BGP paths and outlive feed sessions.
+// They extend the BGP tunnels of their prefix, and a rule replaces the BGP
+// tunnel with its destination and label.
 type MPLSRIB struct {
 	mu       sync.RWMutex
 	prefixes maptrie.MapTrie[netip.Prefix, netip.Addr, mplsPathList]
@@ -156,6 +163,46 @@ func (m mplsPathList) Withdraw(route Route, size *mplsSize) (mplsPathList, bool)
 	return m, size.AddPublished(before, m.AppendBest(nil))
 }
 
+// UpdateRule records the rule, replacing the one with its destination and
+// label, or withdraws that one when the rule is marked for removal. It
+// moves size by the change and reports whether the published tunnels of
+// the prefix changed.
+func (m mplsPathList) UpdateRule(rule Route, size *mplsSize) (mplsPathList, bool) {
+	before := m.AppendBest(nil)
+
+	idx, found := m.findRule(&rule)
+	switch {
+	case rule.ToRemove && !found:
+		return m, false
+	case rule.ToRemove:
+		m.rules = slices.Delete(slices.Clone(m.rules), idx, idx+1)
+		size.RemoveRoute(rule.SourceID)
+	case !found:
+		m.rules = slices.Insert(slices.Clone(m.rules), idx, rule)
+		size.AddRoute(rule.SourceID)
+	default:
+		m.rules = slices.Clone(m.rules)
+		m.rules[idx] = rule
+	}
+
+	return m, size.AddPublished(before, m.AppendBest(nil))
+}
+
+// HasRule reports whether the prefix holds a rule with the destination and
+// label of rule.
+func (m mplsPathList) HasRule(rule Route) bool {
+	_, found := m.findRule(&rule)
+	return found
+}
+
+// findRule returns where the rule with the tunnel of rule is or would be
+// inserted, and whether it is there.
+func (m mplsPathList) findRule(rule *Route) (int, bool) {
+	return slices.BinarySearchFunc(m.rules, rule, func(route Route, rule *Route) int {
+		return compareTunnels(&route, rule)
+	})
+}
+
 // Stale returns the paths stored by sessionID and older sessions.
 func (m mplsPathList) Stale(sessionID uint64) []Route {
 	var stale []Route
@@ -187,11 +234,36 @@ func (m mplsPathList) Update(route Route, size *mplsSize) (mplsPathList, bool) {
 // The set holds every path that ties for the best of the prefix. route-mpls
 // tells tunnels apart by destination and label only, so of several paths
 // reaching one tunnel the one with the lowest RD, then peer and GlobalID is
-// kept.
+// kept. The rules join the set, each replacing the path of its tunnel.
+//
+// The tied paths and the rules are both ordered by tunnel, so one merge
+// pass builds the set.
 //
 // The appended routes share their slices with the RIB, which replaces a
 // stored route whole and never writes into them.
 func (m mplsPathList) AppendBest(routes []Route) []Route {
+	tied := m.tied()
+	slices.SortFunc(tied, compareTunnelRoutes)
+
+	rules := m.rules
+	for idx, route := range tied {
+		if idx > 0 && sameTunnel(tied[idx-1], route) {
+			continue
+		}
+		for len(rules) > 0 && compareTunnels(&rules[0], route) < 0 {
+			routes = append(routes, rules[0])
+			rules = rules[1:]
+		}
+		if len(rules) > 0 && compareTunnels(&rules[0], route) == 0 {
+			continue
+		}
+		routes = append(routes, *route)
+	}
+	return append(routes, rules...)
+}
+
+// tied returns every path that ties for the best of the prefix.
+func (m mplsPathList) tied() []*Route {
 	var best *Route
 	tied := make([]*Route, 0, len(m.paths))
 	for key := range m.paths {
@@ -204,15 +276,7 @@ func (m mplsPathList) AppendBest(routes []Route) []Route {
 			tied = append(tied, &route)
 		}
 	}
-	slices.SortFunc(tied, compareTunnelRoutes)
-
-	for idx, route := range tied {
-		if idx > 0 && sameTunnel(tied[idx-1], route) {
-			continue
-		}
-		routes = append(routes, *route)
-	}
-	return routes
+	return tied
 }
 
 // AppendPaths appends every path of the prefix to paths, the published
@@ -239,12 +303,23 @@ func (m mplsPathList) AppendPaths(paths []MPLSPath) []MPLSPath {
 }
 
 // samePublished reports whether two ECMP sets of a prefix publish the same
-// route-mpls rules. Any large community change counts, weight included.
+// route-mpls rules. Any large community change counts, weight included,
+// and so does any change to the tunnel of a manual rule.
 func samePublished(first []Route, second []Route) bool {
 	return slices.EqualFunc(first, second, func(first Route, second Route) bool {
 		return sameTunnel(&first, &second) &&
-			slices.Equal(first.LargeCommunities, second.LargeCommunities)
+			slices.Equal(first.LargeCommunities, second.LargeCommunities) &&
+			sameRuleTunnel(first.Tunnel, second.Tunnel)
 	})
+}
+
+// sameRuleTunnel reports whether two routes set the same source, weight
+// and counter of their tunnel.
+func sameRuleTunnel(first *MPLSTunnel, second *MPLSTunnel) bool {
+	if first == nil || second == nil {
+		return first == second
+	}
+	return *first == *second
 }
 
 // sameTunnel reports whether two routes reach the same route-mpls tunnel.
@@ -254,12 +329,20 @@ func sameTunnel(first *Route, second *Route) bool {
 		first.Label() == second.Label()
 }
 
-// compareTunnelRoutes orders routes by destination and label, then by the
-// RD, peer and GlobalID that pick one path of a tunnel.
-func compareTunnelRoutes(first *Route, second *Route) int {
+// compareTunnels orders routes by the tunnel they reach: destination, then
+// label. An IPv4-mapped destination ranks with its IPv4 one.
+func compareTunnels(first *Route, second *Route) int {
 	return cmp.Or(
 		first.NextHop.Unmap().Compare(second.NextHop.Unmap()),
 		cmp.Compare(first.Label(), second.Label()),
+	)
+}
+
+// compareTunnelRoutes orders routes by tunnel, then by the RD, peer and
+// GlobalID that pick one path of a tunnel.
+func compareTunnelRoutes(first *Route, second *Route) int {
+	return cmp.Or(
+		compareTunnels(first, second),
 		cmp.Compare(first.RD, second.RD),
 		first.Peer.Compare(second.Peer),
 		cmp.Compare(first.GlobalID, second.GlobalID),
@@ -328,6 +411,57 @@ func (m *MPLSRIB) size(prefix netip.Prefix) *mplsSize {
 		return &m.sizes[0]
 	}
 	return &m.sizes[1]
+}
+
+// UpdateRule records a manual rule, replacing the one with its destination
+// and label, or withdraws that one when the rule is marked for removal.
+//
+// It reports false when a withdraw finds no rule with that destination and
+// label, and true otherwise.
+func (m *MPLSRIB) UpdateRule(rule Route) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sizeMu.Lock()
+	defer m.sizeMu.Unlock()
+	size := m.size(rule.Prefix)
+
+	found := true
+	changed := false
+	if rule.ToRemove {
+		found = false
+		m.prefixes.UpdateOrDelete(
+			rule.Prefix,
+			func(list mplsPathList) (mplsPathList, bool) {
+				found = list.HasRule(rule)
+				list, changed = list.UpdateRule(rule, size)
+				if list.IsEmpty() {
+					size.RemovePrefix()
+				}
+				return list, list.IsEmpty()
+			},
+		)
+	} else {
+		m.prefixes.InsertOrUpdate(
+			rule.Prefix,
+			func() mplsPathList {
+				changed = true
+				size.AddPrefix(rule)
+				return mplsPathList{
+					paths: map[mplsPathKey]Route{},
+					rules: []Route{rule},
+				}
+			},
+			func(list mplsPathList) mplsPathList {
+				list, changed = list.UpdateRule(rule, size)
+				return list
+			},
+		)
+	}
+
+	if changed {
+		m.touch()
+	}
+	return found
 }
 
 // ChangedAt returns when the best routes last changed, or the zero time
