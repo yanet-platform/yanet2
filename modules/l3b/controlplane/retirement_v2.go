@@ -19,9 +19,9 @@ import (
 )
 
 // Reclamation can start without a generation change between validation and takeover.
-func (m *ModulePublisher) retirementSettled() bool {
+func (m *ModulePublisher) RetirementSettled() bool {
 	for _, view := range m.views {
-		table := view.record.VirtualService.SessionTable.Get()
+		table := view.Record().VirtualService.SessionTable.Get()
 		if table == nil || !objectshm.Settled(table) {
 			return false
 		}

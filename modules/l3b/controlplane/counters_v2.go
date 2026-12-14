@@ -39,6 +39,15 @@ func nativeCounters(generation *zone.Generation, registry *layout.CounterRegistr
 		return missing
 	}
 	source := counterSource{registry: registry, incarnation: incarnation, publication: publication, base: uintptr(unsafe.Pointer(config)), generation: root}
+	if !source.LoadWorkers(object, positions) {
+		return missing
+	}
+	return source
+}
+
+func (m *counterSource) LoadWorkers(object string, positions []zone.ModulePosition) bool {
+	root, registry := m.generation, m.registry
+	config := root.DpConfig.Get()
 	workers := unsafe.Slice(config.Workers.Get(), config.WorkerCount)
 	roots := unsafe.Slice(root.ConfigGenEctxs.Get(), root.ConfigGenEctxCount)
 	seen := map[*layout.CounterStorage]bool{}
@@ -46,33 +55,33 @@ func nativeCounters(generation *zone.Generation, registry *layout.CounterRegistr
 		worker := roots[idx].Get()
 		writer := workers[idx].Get()
 		if worker == nil || worker.CpConfigGen.Get() != root || writer == nil || atomic.LoadUint64(&writer.Idx) != uint64(idx) {
-			return missing
+			return false
 		}
-		source.workers = append(source.workers, writer)
+		m.workers = append(m.workers, writer)
 		if object != "" {
 			storage := cpconfig.LookupObjectStorage(worker, acceptedType, object)
 			if storage == nil || storage.Registry.Get() != registry || seen[storage] {
-				return missing
+				return false
 			}
 			seen[storage] = true
-			source.storages = append(source.storages, storage)
+			m.storages = append(m.storages, storage)
 		}
 		for _, position := range positions {
 			item := cpconfig.LookupModuleStorage(worker, position)
 			if item == nil || !validCounterEpoch(root, item.PositionEpoch) || item.PositionCount != uint64(len(positions)) ||
-				(source.positionEpoch != 0 && source.positionEpoch != item.PositionEpoch) {
-				return missing
+				(m.positionEpoch != 0 && m.positionEpoch != item.PositionEpoch) {
+				return false
 			}
-			source.positionEpoch = item.PositionEpoch
+			m.positionEpoch = item.PositionEpoch
 			storage := item.Storage.Get()
 			if storage == nil || storage.Registry.Get() != registry || seen[storage] {
-				return missing
+				return false
 			}
 			seen[storage] = true
-			source.storages = append(source.storages, storage)
+			m.storages = append(m.storages, storage)
 		}
 	}
-	return source
+	return true
 }
 
 func missingCounters(semantic string, publication []byte) *pb.CounterGroup {
@@ -84,8 +93,8 @@ func validCounterEpoch(generation *layout.CpConfigGen, epoch uint64) bool {
 }
 
 type counterCell struct {
-	pair   *[layout.CounterManagedWords]uint64
-	metric int
+	Pair   *[layout.CounterManagedWords]uint64
+	Metric int
 }
 
 // Every reset advances all contributing heads. A zero pair can be skipped
@@ -100,11 +109,11 @@ func (m counterSource) sample(cells []counterCell, totals [][2]uint64) ([]uint64
 	sequences := make([]uint64, len(heads))
 	periods := make([]uint64, len(heads))
 	for idx, head := range heads {
-		periods[idx] = atomic.LoadUint64(&head.pair[3])
+		periods[idx] = atomic.LoadUint64(&head.Pair[3])
 	}
 	active := 0
 	for idx, cell := range cells {
-		if atomic.LoadUint64(&cell.pair[0]) != 0 || atomic.LoadUint64(&cell.pair[1]) != 0 {
+		if atomic.LoadUint64(&cell.Pair[0]) != 0 || atomic.LoadUint64(&cell.Pair[1]) != 0 {
 			cells[active], cells[idx] = cell, cells[active]
 			active++
 		}
@@ -113,14 +122,14 @@ func (m counterSource) sample(cells []counterCell, totals [][2]uint64) ([]uint64
 retry:
 	for range 64 {
 		for idx, head := range heads {
-			sequences[idx] = atomic.LoadUint64(&head.pair[2])
+			sequences[idx] = atomic.LoadUint64(&head.Pair[2])
 			if sequences[idx]&1 != 0 {
 				continue retry
 			}
 		}
 		for idx, cell := range cells[:active] {
-			values[idx][0] = atomic.LoadUint64(&cell.pair[0])
-			values[idx][1] = atomic.LoadUint64(&cell.pair[1])
+			values[idx][0] = atomic.LoadUint64(&cell.Pair[0])
+			values[idx][1] = atomic.LoadUint64(&cell.Pair[1])
 		}
 		for idx, head := range heads {
 			period := periods[idx]
@@ -131,20 +140,20 @@ retry:
 				}
 				inverse = 0
 			}
-			if atomic.LoadUint64(&head.pair[4]) != inverse || atomic.LoadUint64(&head.pair[5]) != period || atomic.LoadUint64(&head.pair[3]) != period {
+			if atomic.LoadUint64(&head.Pair[4]) != inverse || atomic.LoadUint64(&head.Pair[5]) != period || atomic.LoadUint64(&head.Pair[3]) != period {
 				return nil, false
 			}
-			if sequences[idx] != atomic.LoadUint64(&head.pair[2]) {
+			if sequences[idx] != atomic.LoadUint64(&head.Pair[2]) {
 				continue retry
 			}
 		}
 		for _, cell := range cells[active:] {
-			if atomic.LoadUint64(&cell.pair[0]) != 0 || atomic.LoadUint64(&cell.pair[1]) != 0 {
+			if atomic.LoadUint64(&cell.Pair[0]) != 0 || atomic.LoadUint64(&cell.Pair[1]) != 0 {
 				return nil, false
 			}
 		}
 		for idx, cell := range cells[:active] {
-			total := &totals[cell.metric]
+			total := &totals[cell.Metric]
 			for word, value := range values[idx] {
 				if value > math.MaxUint64-total[word] {
 					return nil, false
@@ -199,7 +208,7 @@ func (m counterSource) Group(semantic string, metrics ...string) *pb.CounterGrou
 			}
 			seen[offset] = true
 			offsets = append(offsets, offset)
-			cells = append(cells, counterCell{pair: (*[layout.CounterManagedWords]uint64)(unsafe.Pointer(cell)), metric: position})
+			cells = append(cells, counterCell{Pair: (*[layout.CounterManagedWords]uint64)(unsafe.Pointer(cell)), Metric: position})
 		}
 		if position == 0 {
 			headOffsets = slices.Clone(offsets)

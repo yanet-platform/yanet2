@@ -89,7 +89,7 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := config.Policy.resolve()
+	policy, err := config.Policy.Resolve()
 	if err != nil {
 		return nil, err
 	}
@@ -129,27 +129,18 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 		if err != nil {
 			return nil, err
 		}
-		prepared.health = health
-		opts.NewV2Backend = func(owner *agent.Agent, updates ...cpconfig.UpdateOption) BackendV2 {
-			publisher := prepared
-			publisher.owner, publisher.options = owner, updates
-			if wait := config.Policy.AdmissionWaitMs; wait != nil {
-				publisher.admissionWait = time.Duration(*wait) * time.Millisecond
-			}
-			publisher.sessionDefault, publisher.sessionCeiling = initial, ceiling
-			return publisher
-		}
+		opts.NewV2Backend = prepared.Factory(health, config.Policy.AdmissionWaitMs, initial, ceiling)
 	}
 	// The native attachment rechecks the pinned generation before takeover.
 	opts.Base = append(opts.Base, modulebase.WithAttachCheck(func(generation *zone.Generation) error {
-		if err := steps.check(generation); err != nil {
+		if err := steps.Check(generation); err != nil {
 			return err
 		}
-		if err := policy.checkRetainedPolicy(generation); err != nil {
+		if err := policy.CheckRetainedPolicy(generation); err != nil {
 			return err
 		}
-		return prepared.indexGeneration(generation)
-	}, prepared.retirementSettled))
+		return prepared.IndexGeneration(generation)
+	}, prepared.RetirementSettled))
 	base, err := modulebase.NewNativeBase(config.AttachConfig, "l3b", config.Endpoint.Unwrap(), opts.Base...)
 	if err != nil {
 		return nil, err
@@ -159,45 +150,63 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 		return nil, errors.Join(errors.New("l3b v2 requires a backend"), base.Close())
 	}
 	if publisher, ok := backend.(*ModulePublisher); ok {
-		if err := publisher.finishGrowth(); err != nil {
+		if err := publisher.FinishGrowth(); err != nil {
 			return nil, errors.Join(err, base.Close())
 		}
 	}
-	if err := steps.install(base.NativeAgent(), opts.UpdateOptions); err != nil {
+	if err := steps.Install(base.NativeAgent(), opts.UpdateOptions); err != nil {
 		return nil, errors.Join(err, base.Close())
 	}
 	if publisher, ok := backend.(*ModulePublisher); ok {
-		publisher.policy = policy
+		publisher.SetPolicy(policy)
 	}
 	service := NewServiceV2(backend, opts.Identity)
 	base.AddService(service.ServicesNames()[0], service.RegisterService)
 	module := &L3BModule{Base: base}
 	if publisher, ok := backend.(*ModulePublisher); ok && !base.NativeAgent().Instance.Dp.ExternalWorkerRounds {
-		ctx, stop := context.WithCancel(context.Background())
-		module.stop, module.done = stop, make(chan struct{})
-		go func() {
-			defer close(module.done)
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			load := time.NewTicker(interval)
-			defer load.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case tick := <-load.C:
-					if time.Since(tick) < interval {
-						if err := publisher.RecomputeWLC(ctx); err != nil {
-							base.Log().Debug("wlc round deferred", zap.Error(err))
-						}
-					}
-				case <-ticker.C:
-					if err := publisher.ReclaimSessions(ctx); err != nil {
-						base.Log().Debug("session maintenance deferred", zap.Error(err))
-					}
-				}
-			}
-		}()
+		module.StartMaintenance(publisher, interval)
 	}
 	return module, nil
+}
+
+func (m *ModulePublisher) Factory(health map[string]*healthStream, wait *uint32, initial, ceiling uint32) func(*agent.Agent, ...cpconfig.UpdateOption) BackendV2 {
+	m.health = health
+	return func(owner *agent.Agent, updates ...cpconfig.UpdateOption) BackendV2 {
+		m.owner, m.options = owner, updates
+		if wait != nil {
+			m.admissionWait = time.Duration(*wait) * time.Millisecond
+		}
+		m.sessionDefault, m.sessionCeiling = initial, ceiling
+		return m
+	}
+}
+
+func (m *ModulePublisher) SetPolicy(policy operationPolicy) { m.policy = policy }
+
+func (m *L3BModule) StartMaintenance(publisher *ModulePublisher, interval time.Duration) {
+	ctx, stop := context.WithCancel(context.Background())
+	m.stop, m.done = stop, make(chan struct{})
+	go func() {
+		defer close(m.done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		load := time.NewTicker(interval)
+		defer load.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case tick := <-load.C:
+				if time.Since(tick) < interval {
+					if err := publisher.RecomputeWLC(ctx); err != nil {
+						m.Base.Log().Debug("wlc round deferred", zap.Error(err))
+					}
+				}
+			case <-ticker.C:
+				if err := publisher.ReclaimSessions(ctx); err != nil {
+					m.Base.Log().Debug("session maintenance deferred", zap.Error(err))
+				}
+			}
+		}
+	}()
 }

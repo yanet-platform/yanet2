@@ -238,10 +238,10 @@ func (m *ModulePublisher) recoverMembers(generation *zone.Generation, kind pb.Ki
 				if viewErr != nil {
 					return viewErr
 				}
-				if !view.matchesReals(&record.VirtualService) {
+				if !view.MatchesReals(&record.VirtualService) {
 					return status.Error(codes.Unavailable, "inconsistent retained real servers")
 				}
-				view.bind(record)
+				view.Bind(record)
 				m.views[name] = view
 			}
 		}
@@ -401,10 +401,10 @@ func (m *ModulePublisher) checkCreate(generation *zone.Generation, kind pb.Kind,
 		return status.Error(codes.AlreadyExists, name)
 	}
 	permit, ok := m.permits[string(grant)]
-	if !ok || permit.kind != kind || permit.name != name {
+	if !ok || permit.Kind != kind || permit.Name != name {
 		return status.Error(codes.Aborted, "invalid create permit")
 	}
-	return m.checkExpiry(permit.expires)
+	return m.checkExpiry(permit.Expires)
 }
 
 func publicationError(err error) error {
@@ -430,7 +430,7 @@ func (m *ModulePublisher) publicationOptions(ctx context.Context, generation *zo
 	// The writer owns the permit through the final generation-locked check.
 	install := cpconfig.WithInstallCheck(func() error {
 		if grant != nil {
-			if err := m.checkExpiry(m.permits[string(grant)].expires); err != nil {
+			if err := m.checkExpiry(m.permits[string(grant)].Expires); err != nil {
 				return err
 			}
 		}
@@ -509,7 +509,7 @@ func workingConfig(service *pb.VirtualService, view *virtualView) (objectshm.Vir
 		if err != nil {
 			return config, status.Error(codes.Unavailable, err.Error())
 		}
-		state := view.states[view.order[idx]]
+		state := view.OrderedState(idx)
 		real := objectshm.RealServer{
 			Type: family, DestinationAddress: address, SourceNet: network,
 			Incarnation: [32]byte(state.Real.GetIncarnation()),
@@ -584,24 +584,22 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			return nil, buildErr
 		}
 		config.RingCapacity = cells
+		input, until := view.InputWindow()
 		if service.GetScheduler() == pb.Scheduler_SCHEDULER_WLC {
-			input := view.input
-			if sample != nil && input != sample.input {
+			if sample != nil && !sample.HasInput(input) {
 				return nil, status.Error(codes.Aborted, "sample inputs changed")
 			}
 			adaptive = sample
 			if adaptive == nil {
 				adaptive = m.adaptive[name]
 			}
-			if adaptive == nil || adaptive.input != input {
+			if adaptive == nil || !adaptive.HasInput(input) {
 				adaptive = &adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen)}
 			}
 		}
-		identities, weights := view.selectorWeights(&config, adaptive)
+		identities, weights := view.SelectorWeights(&config, adaptive)
 		if adaptive != nil {
-			copyState := *adaptive
-			adaptive = &copyState
-			adaptive.until = view.inputUntil
+			adaptive = adaptive.WithDeadline(until)
 			options = append(options, cpconfig.WithInstallCheck(adaptive.CheckDeadline))
 		}
 		var working *objectshm.VirtualService
@@ -704,7 +702,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		indexes, selector, buildErr = configureSelector(previous, service, identities, weights, storage)
 		if attempt != nil {
 			_ = m.mu.Acquire(context.Background(), 1)
-			if m.adaptive[name] != attempt.prior || m.selectors[name] != previous || attempt.Check() != nil {
+			if m.adaptive[name] != attempt.Prior() || m.selectors[name] != previous || attempt.Check() != nil {
 				return nil, errIncomplete
 			}
 		}
@@ -717,8 +715,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			}
 		}
 		if adaptive != nil {
-			adaptive.ringVersion, adaptive.ringCount, adaptive.ringCapacity = ring.Sequence, ring.Count, ring.Capacity
-			adaptive.indexes = ring.ServerIndexes.Get()
+			adaptive.CaptureRing(ring)
 		}
 	}
 	storage := &record.CpObject.Entity.MemoryContext
@@ -738,7 +735,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	}
 	accepted := m.version(incarnation, record.MutationToken[:])
 	if view != nil {
-		view.bind(record)
+		view.Bind(record)
 	}
 	objects = append(objects, &record.CpObject)
 	if err := cpconfig.UpdateObjects(m.owner.Instance, objects, options...); err != nil {
@@ -753,15 +750,13 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	}
 	if selector != nil {
 		m.selectors[name] = selector
-		adaptive.selector = selector
-		adaptive.publication = nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen)
-		adaptive.record = record
+		adaptive.Bind(selector, nextPublicationID(m.owner.Instance.Dp.InstanceIdx, generation.Gen), record)
 		m.adaptive[name] = adaptive
 	} else if kind == pb.Kind_KIND_VIRTUAL_SERVICE {
 		delete(m.selectors, name)
 		delete(m.adaptive, name)
 	}
-	maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool { return permit.kind == kind && permit.name == name })
+	maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool { return permit.Kind == kind && permit.Name == name })
 	return accepted, nil
 }
 
@@ -786,7 +781,7 @@ func (m *ModulePublisher) CreateService(ctx context.Context, request *pb.CreateS
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	planned := m.permits[string(request.Permit)].planned
+	planned := m.permits[string(request.Permit)].Planned
 	accepted, err := m.publishAccepted(ctx, generation, pb.Kind_KIND_SERVICE, name, planned, body, request.GetPermit())
 	if err != nil {
 		return nil, err
@@ -817,7 +812,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	}
 	service := proto.CloneOf(request.GetVs())
 	resolveSourceDefaults(service)
-	m.policy.inheritTCP(service)
+	m.policy.InheritTCP(service)
 	parentName := service.GetParent().GetName()
 	parent, err := m.acceptedPage(generation, pb.Kind_KIND_SERVICE, parentName)
 	if err != nil && status.Code(err) != codes.NotFound {
@@ -870,7 +865,7 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	planned := m.permits[string(request.Permit)].planned
+	planned := m.permits[string(request.Permit)].Planned
 	accepted, err := m.publishAccepted(ctx, generation, pb.Kind_KIND_VIRTUAL_SERVICE, name, planned, body, request.GetPermit())
 	if err != nil {
 		return nil, err
@@ -917,7 +912,7 @@ func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, requ
 
 // Freeze inherited overrides at acceptance. Absent stored classes always
 // denote the fixed 60 s fallback, independent of the next owner's policy.
-func (m operationPolicy) inheritTCP(service *pb.VirtualService) {
+func (m operationPolicy) InheritTCP(service *pb.VirtualService) {
 	if service.GetSessionTimeouts() != nil && service.SessionTimeouts.Tcp != nil {
 		return
 	}
@@ -991,7 +986,7 @@ func (m *ModulePublisher) replaceVirtualService(base RealUpdateBase, request *pb
 	}
 	next := proto.CloneOf(request.GetVs())
 	resolveSourceDefaults(next)
-	m.policy.inheritTCP(next)
+	m.policy.InheritTCP(next)
 	if next.GetMaxSessionSlots() < slots {
 		return nil, status.Error(codes.FailedPrecondition, "ceiling below current capacity")
 	}
@@ -1086,4 +1081,20 @@ func (m *ModulePublisher) UpdateRealServerWeight(ctx context.Context, request *p
 		return nil, err
 	}
 	return &pb.UpdateRealServerWeightResponse{Accepted: accepted}, nil
+}
+
+func (m adaptiveState) WithDeadline(until uint64) *adaptiveState {
+	m.until = until
+	return &m
+}
+
+func (m *sampleContext) Prior() *adaptiveState { return m.prior }
+
+func (m *adaptiveState) CaptureRing(ring *layout.RealRing) {
+	m.ringVersion, m.ringCount, m.ringCapacity = ring.Sequence, ring.Count, ring.Capacity
+	m.indexes = ring.ServerIndexes.Get()
+}
+
+func (m *adaptiveState) Bind(selector *wlc.Selector, publication []byte, record *layout.L3bVirtualServiceObject) {
+	m.selector, m.publication, m.record = selector, publication, record
 }

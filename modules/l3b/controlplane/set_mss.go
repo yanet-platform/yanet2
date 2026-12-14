@@ -60,7 +60,7 @@ func mssLimits(steps []MSSStep) (mssSettings, error) {
 }
 
 // A restart must not silently change a step already serving traffic.
-func (m mssSettings) check(generation *zone.Generation) error {
+func (m mssSettings) Check(generation *zone.Generation) error {
 	for _, entry := range generation.Modules() {
 		if entry.Type != "set_mss" {
 			continue
@@ -94,7 +94,7 @@ func checkStartupOwner(owner *agent.Agent) error {
 	return nil
 }
 
-func (m mssSettings) install(owner *agent.Agent, options []cpconfig.UpdateOption) (err error) {
+func (m mssSettings) Install(owner *agent.Agent, options []cpconfig.UpdateOption) (err error) {
 	if len(m) == 0 {
 		return checkStartupOwner(owner)
 	}
@@ -104,7 +104,7 @@ func (m mssSettings) install(owner *agent.Agent, options []cpconfig.UpdateOption
 	}
 	defer cpconfig.DestroyReleased(owner.Agent)
 	defer generation.Release()
-	if err := m.check(generation); err != nil {
+	if err := m.Check(generation); err != nil {
 		return err
 	}
 	var candidates []*layout.CpModule

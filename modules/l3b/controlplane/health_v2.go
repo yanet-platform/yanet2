@@ -121,7 +121,7 @@ func (m *ModulePublisher) activation(instance uint32, stream *healthStream, inca
 	return digest.Sum(nil)
 }
 
-func (m *healthStream) deadlines(now uint64) map[endpointKey]uint64 {
+func (m *healthStream) Deadlines(now uint64) map[endpointKey]uint64 {
 	deadlines := map[endpointKey]uint64{}
 	if m == nil || m.Sequence == 0 || now >= m.Deadline {
 		return deadlines
@@ -139,7 +139,7 @@ func (m *healthStream) deadlines(now uint64) map[endpointKey]uint64 {
 	return deadlines
 }
 
-func (m *healthStream) observe(checks []*pb.CheckerEvidence, incarnation []byte, states []pb.AcceptedRealState, now uint64) error {
+func (m *healthStream) Observe(checks []*pb.CheckerEvidence, incarnation []byte, states []pb.AcceptedRealState, now uint64) error {
 	if len(checks) == 0 {
 		return nil
 	}
@@ -222,7 +222,8 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if len(view.activation) == 0 || !hmac.Equal(activation, view.activation) {
+	states, valid := view.HealthStates(activation)
+	if !valid {
 		return nil, nil, 0, status.Error(codes.Aborted, "health activation changed")
 	}
 	domain, err := objectshm.ClockDomain()
@@ -234,7 +235,7 @@ func (m *ModulePublisher) healthSnapshot(generation *zone.Generation, stream *he
 		return nil, nil, 0, status.Error(codes.Unavailable, "invalid checker clock")
 	}
 	page := &pb.SnapshotPage{Accepted: m.version(record.Incarnation[:], record.MutationToken[:]), Chunk: unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize)}
-	return page, view.states, now, nil
+	return page, states, now, nil
 }
 
 // OpenHealthStream fences the old stream with a disabled publication.
@@ -360,7 +361,7 @@ func (m *ModulePublisher) submitHealth(ctx context.Context, identity ResolvedIde
 		}
 	}
 	next := *stream
-	if err := next.observe(checks, page.GetAccepted().GetIncarnation(), states, now); err != nil {
+	if err := next.Observe(checks, page.GetAccepted().GetIncarnation(), states, now); err != nil {
 		return nil, err
 	}
 	next.Sequence, next.Deadline = sequence, now+uint64(next.Lease)
@@ -414,4 +415,8 @@ func (m *ModulePublisher) GetHealthOutcome(ctx context.Context, identity Resolve
 		return nil, err
 	}
 	return &pb.GetHealthOutcomeResponse{Outcome: outcome}, nil
+}
+
+func (m *virtualView) HealthStates(activation []byte) ([]pb.AcceptedRealState, bool) {
+	return m.states, len(m.activation) != 0 && hmac.Equal(activation, m.activation)
 }

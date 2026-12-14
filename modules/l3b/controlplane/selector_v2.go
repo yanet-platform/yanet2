@@ -80,7 +80,7 @@ func selectorIdentity(real *pb.RealRef) string {
 
 // Resolve eligibility before filling the shared descriptor. Materialize the
 // selector only after its contiguous storage and worker scratch are allocated.
-func (m *virtualView) selectorWeights(config *objectshm.VirtualServiceConfig, result *adaptiveState) ([]string, []uint32) {
+func (m *virtualView) SelectorWeights(config *objectshm.VirtualServiceConfig, result *adaptiveState) ([]string, []uint32) {
 	adaptive := m.scheduler == pb.Scheduler_SCHEDULER_WLC
 	var identities []string
 	if adaptive {

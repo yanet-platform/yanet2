@@ -83,7 +83,7 @@ func (m *PolicyConfig) UnmarshalYAML(node *yaml.Node) error {
 
 // Validate checks resource limits before attaching to shared memory.
 func (m PolicyConfig) Validate() error {
-	_, err := m.resolve()
+	_, err := m.Resolve()
 	return err
 }
 
@@ -104,7 +104,7 @@ func durationMillis(values ...*uint32) uint32 {
 	return 60_000
 }
 
-func (m PolicyConfig) resolve() (operationPolicy, error) {
+func (m PolicyConfig) Resolve() (operationPolicy, error) {
 	value := func(setting *uint32, fallback int) int {
 		if setting != nil {
 			return int(*setting)

@@ -37,10 +37,10 @@ import (
 )
 
 type modulePermit struct {
-	kind    pb.Kind
-	name    string
-	expires uint64
-	planned []byte
+	Kind    pb.Kind
+	Name    string
+	Expires uint64
+	Planned []byte
 }
 
 // ModulePublisher serializes L3B updates on one native attachment.
@@ -72,22 +72,21 @@ type ModulePublisher struct {
 
 // NewModulePublisher starts a new permit domain on a matching native layout.
 func NewModulePublisher(owner *agent.Agent, options ...cpconfig.UpdateOption) *ModulePublisher {
-	return attachPublisher(owner, nil, options)
+	return newPublisher().Attach(owner, nil, options)
 }
 
-func attachPublisher(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
-	publisher := newPublisher()
-	publisher.owner, publisher.options, publisher.health = owner, options, health
-	if err := publisher.recoverInventories(); err != nil {
-		publisher.recoveryFailed.Store(true)
-	} else if err := publisher.finishGrowth(); err != nil {
-		publisher.recoveryFailed.Store(true)
+func (m *ModulePublisher) Attach(owner *agent.Agent, health map[string]*healthStream, options []cpconfig.UpdateOption) *ModulePublisher {
+	m.owner, m.options, m.health = owner, options, health
+	if err := m.recoverInventories(); err != nil {
+		m.recoveryFailed.Store(true)
+	} else if err := m.FinishGrowth(); err != nil {
+		m.recoveryFailed.Store(true)
 	}
-	return publisher
+	return m
 }
 
 func newPublisher() *ModulePublisher {
-	defaults, _ := (PolicyConfig{}).resolve()
+	defaults, _ := (PolicyConfig{}).Resolve()
 	return &ModulePublisher{
 		permits: map[string]modulePermit{}, permitOrigin: time.Now(),
 		selectors: map[string]*wlc.Selector{}, adaptive: map[string]*adaptiveState{},
@@ -133,7 +132,7 @@ func NewHealthPublisher(owner *agent.Agent, assignments []HealthAssignment, opti
 	if err != nil {
 		return nil, err
 	}
-	return attachPublisher(owner, health, options), nil
+	return newPublisher().Attach(owner, health, options), nil
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.
@@ -317,10 +316,10 @@ func (m *ModulePublisher) resolveCreation(kind pb.Kind, name string, planned []b
 		}
 	}
 	for key, permit := range m.permits {
-		if !bytes.Equal(permit.planned, planned) {
+		if !bytes.Equal(permit.Planned, planned) {
 			continue
 		}
-		if permit.kind != kind || permit.name != name {
+		if permit.Kind != kind || permit.Name != name {
 			return nil, status.Error(codes.Aborted, "planned creation belongs to a different target")
 		}
 		delete(m.permits, key)
@@ -364,13 +363,13 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 		return nil, status.Error(codes.Unavailable, "permit expiry overflow")
 	}
 	if len(m.permits) >= 16384 {
-		maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool { return now >= permit.expires })
+		maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool { return now >= permit.Expires })
 	}
 	if len(m.permits) >= 16384 {
 		return nil, status.Error(codes.ResourceExhausted, "permit registry full")
 	}
 	grant, planned := newIdentity(), newIdentity()
-	m.permits[string(grant)] = modulePermit{kind: kind, name: name, expires: now + uint64(lifetime), planned: planned}
+	m.permits[string(grant)] = modulePermit{Kind: kind, Name: name, Expires: now + uint64(lifetime), Planned: planned}
 	return &pb.PrepareCreateResponse{Permit: grant, ValidForMs: lifetime, PlannedIncarnation: bytes.Clone(planned)}, nil
 }
 
@@ -395,7 +394,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := m.checkCreate(generation, pb.Kind_KIND_MODULE_CONFIG, name, request.GetPermit()); err != nil {
 		return nil, err
 	}
-	if err := m.policy.checkModuleSize(config); err != nil {
+	if err := m.policy.CheckModuleSize(config); err != nil {
 		return nil, err
 	}
 	incarnations, rules, err := m.resolveBindings(generation, config.GetBindings())
@@ -405,7 +404,7 @@ func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.Cr
 	if err := CheckModuleBindings(config.GetBindings(), incarnations); err != nil {
 		return nil, err
 	}
-	planned := m.permits[string(request.Permit)].planned
+	planned := m.permits[string(request.Permit)].Planned
 	accepted, err := m.publishModule(ctx, generation, config, planned, rules, request.GetPermit(), 0)
 	if err != nil {
 		return nil, err
@@ -526,7 +525,7 @@ func (m *ModulePublisher) publishModule(ctx context.Context, generation *zone.Ge
 	}
 	m.retireModule(generation.LookupModule("l3b", name))
 	maps.DeleteFunc(m.permits, func(key string, permit modulePermit) bool {
-		return permit.kind == pb.Kind_KIND_MODULE_CONFIG && permit.name == name
+		return permit.Kind == pb.Kind_KIND_MODULE_CONFIG && permit.Name == name
 	})
 	return accepted, nil
 }
@@ -648,7 +647,7 @@ func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.Up
 			return nil, err
 		}
 	}
-	if err := m.policy.checkModuleSize(config); err != nil {
+	if err := m.policy.CheckModuleSize(config); err != nil {
 		return nil, err
 	}
 	incarnations, rules, err := m.resolveBindings(generation, config.GetBindings())
@@ -681,7 +680,7 @@ func (m *ModulePublisher) ListModuleConfigs(ctx context.Context, request *pb.Lis
 	return &pb.ListModuleConfigsResponse{Page: page}, nil
 }
 
-func (m operationPolicy) checkModuleSize(config *pb.ModuleConfig) error {
+func (m operationPolicy) CheckModuleSize(config *pb.ModuleConfig) error {
 	if len(config.GetBindings().GetMembers()) > m.MaxBindings {
 		return status.Error(codes.ResourceExhausted, "module binding budget exceeded")
 	}
@@ -698,7 +697,7 @@ func (m operationPolicy) checkModuleSize(config *pb.ModuleConfig) error {
 	return nil
 }
 
-func (m operationPolicy) checkRetainedPolicy(generation *zone.Generation) error {
+func (m operationPolicy) CheckRetainedPolicy(generation *zone.Generation) error {
 	if generation.Gen == nil {
 		return nil
 	}
@@ -719,7 +718,7 @@ func (m operationPolicy) checkRetainedPolicy(generation *zone.Generation) error 
 		if err != nil {
 			return err
 		}
-		if err := m.checkModuleSize(config); err != nil {
+		if err := m.CheckModuleSize(config); err != nil {
 			return err
 		}
 	}
@@ -748,8 +747,8 @@ type inventoryScope struct {
 }
 
 type nameInventory struct {
-	members  []*pb.ObjectRef
-	revision []byte
+	Members  []*pb.ObjectRef
+	Revision []byte
 }
 
 // Rebuild the owner's derived name indexes once, before serving any RPC.
@@ -759,7 +758,7 @@ func (m *ModulePublisher) recoverInventories() error {
 		return err
 	}
 	defer generation.Release()
-	return m.indexGeneration(generation)
+	return m.IndexGeneration(generation)
 }
 
 const (
@@ -781,7 +780,7 @@ func switchGrowthHead(config *layout.DpConfig, table *layout.L3bSessionTableObje
 }
 
 // Reacquire all borrowed pointers after the read-only attachment check.
-func (m *ModulePublisher) finishGrowth() error {
+func (m *ModulePublisher) FinishGrowth() error {
 	key := m.pendingGrowth
 	if key == "" {
 		return nil
@@ -791,7 +790,7 @@ func (m *ModulePublisher) finishGrowth() error {
 		return err
 	}
 	defer m.finishWrite(generation)
-	if err := m.indexGeneration(generation); err != nil {
+	if err := m.IndexGeneration(generation); err != nil {
 		return err
 	}
 	if m.pendingGrowth != key {
@@ -830,7 +829,7 @@ func (m *ModulePublisher) finishGrowth() error {
 	return nil
 }
 
-func (m *ModulePublisher) indexGeneration(generation *zone.Generation) error {
+func (m *ModulePublisher) IndexGeneration(generation *zone.Generation) error {
 	if !cpconfig.CheckModulePositions(generation, "l3b") {
 		return status.Error(codes.Unavailable, "inconsistent L3B module position index")
 	}
@@ -865,8 +864,8 @@ func (m *ModulePublisher) indexGeneration(generation *zone.Generation) error {
 		}
 	}
 	for _, index := range m.inventories {
-		slices.SortFunc(index.members, func(left, right *pb.ObjectRef) int { return strings.Compare(left.Name, right.Name) })
-		index.revision = newIdentity()
+		slices.SortFunc(index.Members, func(left, right *pb.ObjectRef) int { return strings.Compare(left.Name, right.Name) })
+		index.Revision = newIdentity()
 	}
 	return nil
 }
@@ -878,7 +877,7 @@ func (m *ModulePublisher) addRecovered(kind pb.Kind, parent *pb.ObjectRef, name 
 			m.inventories[scope] = &nameInventory{}
 		}
 		index := m.inventories[scope]
-		index.members = append(index.members, member)
+		index.Members = append(index.Members, member)
 	}
 }
 
@@ -899,20 +898,20 @@ func (m *ModulePublisher) changeMembership(kind pb.Kind, parent *pb.ObjectRef, n
 			index = &nameInventory{}
 			m.inventories[scope] = index
 		}
-		position, found := slices.BinarySearchFunc(index.members, name, func(member *pb.ObjectRef, target string) int { return strings.Compare(member.Name, target) })
+		position, found := slices.BinarySearchFunc(index.Members, name, func(member *pb.ObjectRef, target string) int { return strings.Compare(member.Name, target) })
 		if found != (incarnation == nil) {
 			m.recoveryFailed.Store(true)
 			return
 		}
 		if found {
-			index.members = slices.Delete(index.members, position, position+1)
+			index.Members = slices.Delete(index.Members, position, position+1)
 		} else {
-			index.members = slices.Insert(index.members, position, &pb.ObjectRef{Name: name, Incarnation: bytes.Clone(incarnation)})
+			index.Members = slices.Insert(index.Members, position, &pb.ObjectRef{Name: name, Incarnation: bytes.Clone(incarnation)})
 		}
-		if len(index.members) == 0 {
+		if len(index.Members) == 0 {
 			delete(m.inventories, scope)
 		} else {
-			index.revision = newIdentity()
+			index.Revision = newIdentity()
 		}
 	}
 }
@@ -921,7 +920,7 @@ func (m *ModulePublisher) inventory(kind pb.Kind, parent *pb.ObjectRef, cursor [
 	var members []*pb.ObjectRef
 	var revision []byte
 	if index := m.inventories[inventoryScope{kind: kind, parent: string(parent.GetIncarnation())}]; index != nil {
-		members, revision = index.members, index.revision
+		members, revision = index.Members, index.Revision
 	}
 	start, err := cursorPosition(cursor, revision, len(members))
 	if err != nil {

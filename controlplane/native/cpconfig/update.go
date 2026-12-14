@@ -97,8 +97,8 @@ type updateOptions struct {
 }
 
 type installReservation struct {
-	acquire func() error
-	release func()
+	Acquire func() error
+	Release func()
 }
 
 // WithInstallReservation reserves mutable inputs after all read-only checks.
@@ -502,12 +502,12 @@ func commitGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen, opts updateO
 		defer func() {
 			for attempted > 0 {
 				attempted--
-				opts.Reservations[attempted].release()
+				opts.Reservations[attempted].Release()
 			}
 		}()
 		for _, reservation := range opts.Reservations {
 			attempted++
-			if err := reservation.acquire(); err != nil {
+			if err := reservation.Acquire(); err != nil {
 				return err
 			}
 		}

@@ -29,11 +29,11 @@ type virtualView struct {
 	input                      [32]byte
 }
 
-func (m *virtualView) bind(record *layout.L3bVirtualServiceObject) {
+func (m *virtualView) Bind(record *layout.L3bVirtualServiceObject) {
 	m.record, m.incarnation, m.revision, m.exportSize = record, record.Incarnation, record.MutationToken, record.ExportSize
 }
 
-func (m *virtualView) matchesReals(service *layout.VirtualService) bool {
+func (m *virtualView) MatchesReals(service *layout.VirtualService) bool {
 	if uint64(len(m.order)) != uint64(service.RealServerCount) || service.RealServers.IsNil() != (len(m.order) == 0) {
 		return false
 	}
@@ -81,8 +81,7 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 		return nil, nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-	if record == nil || view == nil || view.record != record || view.incarnation != record.Incarnation || view.revision != record.MutationToken ||
-		record.AcceptedExport.IsNil() || view.exportSize != record.ExportSize || uint64(len(view.states)) != uint64(record.VirtualService.RealServerCount) {
+	if !view.MatchesRecord(record) {
 		return nil, nil, status.Error(codes.Unavailable, "virtual service projection unavailable")
 	}
 	table := generation.LookupObject(objectshm.SessionTableObjectType, key)
@@ -99,8 +98,13 @@ func (m *ModulePublisher) projectVirtual(instance uint32, service *pb.VirtualSer
 	}
 	view := &virtualView{parent: service.Parent, scheduler: service.GetScheduler(), power: service.GetWlcPower(), slots: slots,
 		states: states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
-	view.activation = m.activation(instance, m.health[service.Name], incarnation, byKey)
-	if stream != nil && (len(view.activation) == 0 || !bytes.Equal(stream.Activation, view.activation)) {
+	return view.Project(service, byKey, stream, m.activation(instance, m.health[service.Name], incarnation, byKey))
+}
+
+func (m *virtualView) Project(service *pb.VirtualService, byKey map[endpointKey]*pb.AcceptedRealState, stream *healthStream, activation []byte) (*virtualView, error) {
+	m.activation = activation
+	states := m.states
+	if stream != nil && (len(m.activation) == 0 || !bytes.Equal(stream.Activation, m.activation)) {
 		stream = nil
 	}
 	var now uint64
@@ -114,20 +118,20 @@ func (m *ModulePublisher) projectVirtual(instance uint32, service *pb.VirtualSer
 			return nil, publicationError(err)
 		}
 	}
-	deadlines := stream.deadlines(now)
+	deadlines := stream.Deadlines(now)
 	positions := make(map[*pb.AcceptedRealState]int, len(states))
 	for idx := range states {
 		state := &states[idx]
 		positions[state] = idx
 		deadline := deadlines[endpoint(state.Real.Key)]
-		view.deadlines[idx] = deadline
+		m.deadlines[idx] = deadline
 		if deadline == 0 || !*state.AdminEnabled || state.ConfiguredWeight == 0 {
 			continue
 		}
 		// Selection lasts until the last expiry. The first expiry changes WLC input.
-		view.selectionUntil = max(view.selectionUntil, deadline)
-		if view.inputUntil == 0 || deadline < view.inputUntil {
-			view.inputUntil = deadline
+		m.selectionUntil = max(m.selectionUntil, deadline)
+		if m.inputUntil == 0 || deadline < m.inputUntil {
+			m.inputUntil = deadline
 		}
 	}
 	for idx, member := range service.GetReals().GetMembers() {
@@ -135,10 +139,21 @@ func (m *ModulePublisher) projectVirtual(instance uint32, service *pb.VirtualSer
 		if state == nil || len(state.Real.Incarnation) != 32 {
 			return nil, status.Error(codes.Unavailable, "missing native real identity")
 		}
-		view.order[idx] = positions[state]
+		m.order[idx] = positions[state]
 	}
-	if view.scheduler == pb.Scheduler_SCHEDULER_WLC {
-		view.input = view.wlcInput(now)
+	if m.scheduler == pb.Scheduler_SCHEDULER_WLC {
+		m.input = m.wlcInput(now)
 	}
-	return view, nil
+	return m, nil
 }
+
+func (m *virtualView) MatchesRecord(record *layout.L3bVirtualServiceObject) bool {
+	return record != nil && m != nil && m.record == record && m.incarnation == record.Incarnation && m.revision == record.MutationToken &&
+		!record.AcceptedExport.IsNil() && m.exportSize == record.ExportSize && uint64(len(m.states)) == uint64(record.VirtualService.RealServerCount)
+}
+
+func (m *virtualView) Record() *layout.L3bVirtualServiceObject { return m.record }
+
+func (m *virtualView) OrderedState(idx int) *pb.AcceptedRealState { return &m.states[m.order[idx]] }
+
+func (m *virtualView) InputWindow() ([32]byte, uint64) { return m.input, m.inputUntil }
