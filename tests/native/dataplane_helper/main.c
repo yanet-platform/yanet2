@@ -444,7 +444,10 @@ prepare_benchmark(
 		return -ENOMEM;
 	}
 	return dataplane_ut_batch_take_bursts(
-		benchmark.batch, &benchmark.input, req->count
+		benchmark.batch,
+		&benchmark.input,
+		req->count,
+		req->burst_time_step_ns
 	);
 }
 

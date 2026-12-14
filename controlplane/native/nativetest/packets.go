@@ -678,7 +678,7 @@ func (m *Dataplane) packetRound(worker int, hashes []uint32, packets []gopacket.
 // BenchConfig controls dispatch and recycling of a fixed set of frames.
 //
 // The helper prepares the set once and submits it in input order to worker
-// zero each round. Bursts share the worker state and simulated time. Each
+// zero each round. Bursts share the worker state and simulated clock. Each
 // frame keeps its ingress device and seed hash. For example, passing 8192
 // packets with a burst size of 32 gives 256 worker calls per iteration
 // over the same 8192 resident buffers.
@@ -691,6 +691,14 @@ type BenchConfig struct {
 	// Zero sends the entire set in one call, even if larger than 32.
 	// A short final burst avoids padding or repeating frames.
 	BurstSize int
+	// BurstTimeStep advances simulated time before the first worker call
+	// and every subsequent one, including a short final burst.
+	//
+	// Each step starts from the current time, including any time set by
+	// the rewrite callback. The final time persists after batch release.
+	// Zero leaves the clock unchanged. Negative steps are invalid.
+	// Overflow stops the run before dispatching the affected burst.
+	BurstTimeStep time.Duration
 }
 
 var warnUnoptimizedOnce sync.Once
@@ -712,6 +720,9 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 			syscall.EINVAL, "benchmark burst size %d outside [0, %d]",
 			config.BurstSize, helperproto.MaxBurstSize,
 		)
+	}
+	if config.BurstTimeStep < 0 {
+		return nil, refused(syscall.EINVAL, "negative benchmark burst time step %s", config.BurstTimeStep)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -767,8 +778,9 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 		copy(batch[idx], frame)
 	}
 	request := helperproto.Request{
-		Op:    uint64(helperproto.OpBenchPrepare),
-		Count: uint64(config.BurstSize),
+		Op:              uint64(helperproto.OpBenchPrepare),
+		Count:           uint64(config.BurstSize),
+		BurstTimeStepNs: uint64(config.BurstTimeStep),
 	}
 	if config.ResetPayload {
 		request.Flags |= uint64(helperproto.ResetPayload)

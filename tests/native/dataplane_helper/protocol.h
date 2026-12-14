@@ -87,8 +87,9 @@ enum dataplane_helper_request_op {
 	// Parse the seeds and split the batch into worker calls.
 	//
 	// The requested count caps each burst. Zero keeps one burst for
-	// the entire batch. The flags select the reset policy. A parse
-	// failure reports the first refused packet's one-based position.
+	// the entire batch. The time step precedes every worker call.
+	// The flags select the reset policy. A parse failure reports the
+	// first refused packet's one-based position.
 	dataplane_helper_op_bench_prepare,
 	// Time the requested number of complete passes on worker zero.
 	dataplane_helper_op_bench_run,
@@ -108,6 +109,7 @@ struct dataplane_helper_request {
 	uint64_t first;
 	uint64_t last;
 	uint64_t frames;
+	uint64_t burst_time_step_ns;
 };
 
 // A frame of a round's frame table: the address and length of its bytes.
@@ -140,8 +142,10 @@ struct dataplane_helper_channel {
 	uint64_t version;
 	uint64_t base;
 	uint64_t optimized;
+	// Fit the report in the startup cache line so a larger request
+	// does not move the handshake words before the version check.
+	struct dataplane_helper_report report;
 	_Alignas(64) uint32_t request_sequence;
 	_Alignas(64) uint32_t reply_sequence;
 	struct dataplane_helper_request request;
-	struct dataplane_helper_report report;
 };
