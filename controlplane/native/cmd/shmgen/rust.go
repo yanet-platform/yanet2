@@ -450,7 +450,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		layout.Alignment = info.Align
 		base, _, _ := strings.Cut(info.Name, "<")
 		// An external view cannot make an obsolete SDK layout current.
-		if base == oldSlicePath || (base == boxPath && len(typ.Field) == 1 && typ.Field[0].Name == "ptr") {
+		if base == oldSlicePath || base == oldBoxPath {
 			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
 		}
 		var external *externalType
@@ -460,7 +460,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		}
 		switch base {
 		case boxPath:
-			return m.shapedField(typ, info, boxShapePath, external)
+			return m.shapedField(typ, info, ownedPath, external)
 		case workerPath + "PerWorker":
 			return m.shapedField(typ, info, workerPath, external)
 		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks":

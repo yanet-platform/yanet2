@@ -126,7 +126,7 @@ func (m *rustNamer) name(identity string) string {
 	return name
 }
 
-// namingIdentity preserves the original spelling of owned slices in Go
+// namingIdentity preserves the original spelling of owned blocks in Go
 // names and collision suffixes without changing DWARF lookup keys.
 func namingIdentity(text string) string {
 	const prefix = boxPath + "<"
@@ -139,6 +139,7 @@ func namingIdentity(text string) string {
 		if element, rest, ok := cutRustSlice(tail); ok && strings.HasPrefix(rest, ">") {
 			return before + oldSlicePath + "<" + namingIdentity(element) + namingIdentity(rest)
 		}
+		return before + oldBoxPath + "<" + namingIdentity(tail)
 	}
 	return before + prefix + namingIdentity(tail)
 }

@@ -14,10 +14,14 @@ Rebuild Rust layout targets and regenerate views with the matching `shmgen`.
 The Go fields remain `shm.Box[T]` and `shm.Slice[T]`. This API change does
 not change the shared-memory representation.
 
-If you use `shmgen -extern` for owned blocks, remove the old `ShmSlice`
-mapping. A bare `yanet_shm::rel::ShmBox` now matches both the 8-byte and
-16-byte descriptors. Use the full Rust names for custom views, for example
-`-extern 'example.org/views:yanet_shm::rel::ShmBox<u64>=Box,yanet_shm::rel::ShmBox<[u64]>=Slice'`.
+Rust code still imports `yanet_shm::rel::ShmBox`. In `shmgen` roots and
+`-extern` rules, use the defining DWARF path `yanet_shm::rel::owned::ShmBox`,
+including inside generic arguments. For example, the generator's test
+fixture uses the root `'yanet_shm::Group<yanet_shm::rel::owned::ShmBox<[u64]>>'`.
+
+Remove the old `ShmSlice` mapping. For custom Go views, use full type
+names to distinguish the 8-byte and 16-byte descriptors, for example
+`-extern 'example.org/views:yanet_shm::rel::owned::ShmBox<u64>=Box,yanet_shm::rel::owned::ShmBox<[u64]>=Slice'`.
 For the standard Go views, remove both overrides.
 
 ## route-mpls no longer applies incremental changes

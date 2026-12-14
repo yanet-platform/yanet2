@@ -16,8 +16,21 @@ pub mod rel {
         _target: PhantomData<T>,
     }
 
-    pub mod shape {
+    #[cfg(not(stale_box))]
+    pub use owned::ShmBox;
+    #[cfg(slice_as_slot)]
+    pub use owned::Slice;
+
+    mod owned {
         use super::RelPtr;
+
+        #[repr(C)]
+        #[cfg_attr(aligned_box, repr(align(16)))]
+        pub struct ShmBox<S: ?Sized + BoxShape> {
+            layout: S::Layout,
+            #[cfg(extra_box_field)]
+            extra: u64,
+        }
 
         pub trait BoxShape {
             type Layout;
@@ -57,15 +70,6 @@ pub mod rel {
     #[repr(C)]
     pub struct ShmBox<T> {
         ptr: RelPtr<T>,
-    }
-
-    #[cfg(not(stale_box))]
-    #[repr(C)]
-    #[cfg_attr(aligned_box, repr(align(16)))]
-    pub struct ShmBox<S: ?Sized + shape::BoxShape> {
-        layout: S::Layout,
-        #[cfg(extra_box_field)]
-        extra: u64,
     }
 
     #[cfg(stale_slice)]

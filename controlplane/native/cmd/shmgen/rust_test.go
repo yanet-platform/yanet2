@@ -536,7 +536,7 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 			require.NoError(t, err)
 			types := frontend.types
 			for name, offsets := range types.Definitions {
-				if !strings.HasPrefix(name, "yanet_shm::rel::RelPtr<") && !strings.HasPrefix(name, boxPath+"<") && !strings.HasPrefix(name, boxShapePath) {
+				if !strings.HasPrefix(name, "yanet_shm::rel::RelPtr<") && !strings.HasPrefix(name, ownedPath) {
 					continue
 				}
 				for _, offset := range offsets {
@@ -610,7 +610,7 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		{"unsized single", "unsized_single", "yanet_shm::Holder"},
 		{"wrong slice element", "wrong_element", "yanet_shm::Holder"},
 		// A slice still takes 16 bytes with the wrong alignment.
-		{"overaligned box", "aligned_box", "yanet_shm::Group<yanet_shm::rel::ShmBox<[u64]>>"},
+		{"overaligned box", "aligned_box", "yanet_shm::Group<yanet_shm::rel::owned::ShmBox<[u64]>>"},
 		{"extra box field", "extra_box_field", "yanet_shm::Holder"},
 		{"same-size legacy chunk descriptor", "equal_chunks", "yanet_sys::Workers"},
 		{"stale slot", "stale_slot", "yanet_sys::Workers"},
@@ -630,7 +630,7 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 			require.NoFileExists(t, options.Output)
 			require.NoFileExists(t, options.TestOutput)
 			if tc.flag == "stale_box" || tc.flag == "stale_slice" {
-				options = rustExternOptions(t, binary, map[string]string{boxPath: "Box", oldSlicePath: "Slice"})
+				options = rustExternOptions(t, binary, map[string]string{oldBoxPath: "Box", oldSlicePath: "Slice"})
 				require.ErrorIs(t, run(options, []string{tc.root}), errUnsupportedStorage)
 				require.NoFileExists(t, options.Output)
 				require.NoFileExists(t, options.TestOutput)
@@ -642,7 +642,7 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 // Test_Rust_ExternalBox verifies that an external view stops traversal
 // at the box, but does not hide a different descriptor of the same size.
 func Test_Rust_ExternalBox(t *testing.T) {
-	const slice = "yanet_shm::rel::ShmBox<[yanet_shm::Payload]>"
+	const slice = "yanet_shm::rel::owned::ShmBox<[yanet_shm::Payload]>"
 	const root = "yanet_shm::Group<" + slice + ">"
 	for _, tc := range []struct {
 		name string
@@ -846,25 +846,29 @@ func Test_RustFrontend_NameTypes(t *testing.T) {
 			"x::ab": "XAb" + hashSuffix("x::ab"),
 			"x::Ab": "XAb" + hashSuffix("x::Ab"),
 		}},
-		{"aliased declaration with an owned slice", []string{"Group<yanet_shm::rel::ShmBox<[u64]>>", "Outer<Group<yanet_shm::rel::ShmBox<[u64]>>>"},
-			map[string]string{"Group<yanet_shm::rel::ShmBox<[u64]>>": "Entries"}, map[string]string{
-				"Group<yanet_shm::rel::ShmBox<[u64]>>":        "Entries",
-				"Outer<Group<yanet_shm::rel::ShmBox<[u64]>>>": "OuterEntries",
+		{"aliased declaration with an owned slice", []string{"Group<yanet_shm::rel::owned::ShmBox<[u64]>>", "Outer<Group<yanet_shm::rel::owned::ShmBox<[u64]>>>"},
+			map[string]string{"Group<yanet_shm::rel::owned::ShmBox<[u64]>>": "Entries"}, map[string]string{
+				"Group<yanet_shm::rel::owned::ShmBox<[u64]>>":        "Entries",
+				"Outer<Group<yanet_shm::rel::owned::ShmBox<[u64]>>>": "OuterEntries",
 			}},
 		{"unrelated paths ending in the SDK path", []string{
-			"Group<other::yanet_shm::rel::ShmBox<[u64]>>", "Group<other::yanet_shm::rel::ShmSlice<u64>>",
-			"Marker<my_yanet_shm::rel::ShmBox<[u64]>>",
+			"Group<other::yanet_shm::rel::owned::ShmBox<[u64]>>", "Group<other::yanet_shm::rel::ShmSlice<u64>>",
+			"Marker<my_yanet_shm::rel::owned::ShmBox<[u64]>>",
 		}, nil, map[string]string{
-			"Group<other::yanet_shm::rel::ShmBox<[u64]>>": "GroupShmBoxU64",
-			"Group<other::yanet_shm::rel::ShmSlice<u64>>": "GroupShmSliceU64",
-			"Marker<my_yanet_shm::rel::ShmBox<[u64]>>":    "MarkerShmBoxU64",
+			"Group<other::yanet_shm::rel::owned::ShmBox<[u64]>>": "GroupShmBoxU64",
+			"Group<other::yanet_shm::rel::ShmSlice<u64>>":        "GroupShmSliceU64",
+			"Marker<my_yanet_shm::rel::owned::ShmBox<[u64]>>":    "MarkerShmBoxU64",
 		}},
-		{"owned slice inside an unsized marker", []string{"Group<core::marker::PhantomData<[yanet_shm::rel::ShmBox<[u64]>]>>"}, nil, map[string]string{
-			"Group<core::marker::PhantomData<[yanet_shm::rel::ShmBox<[u64]>]>>": "GroupPhantomDataShmSliceU64",
+		{"owned slice inside an unsized marker", []string{"Group<core::marker::PhantomData<[yanet_shm::rel::owned::ShmBox<[u64]>]>>"}, nil, map[string]string{
+			"Group<core::marker::PhantomData<[yanet_shm::rel::owned::ShmBox<[u64]>]>>": "GroupPhantomDataShmSliceU64",
 		}},
-		{"owned slice collision", []string{"Group<yanet_shm::rel::ShmBox<[[u32; 12]]>>", "Group<yanet_shm::rel::ShmBox<[[[u32; 2]; 1]]>>"}, nil, map[string]string{
-			"Group<yanet_shm::rel::ShmBox<[[u32; 12]]>>":     "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[u32; 12]>>"),
-			"Group<yanet_shm::rel::ShmBox<[[[u32; 2]; 1]]>>": "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[[u32; 2]; 1]>>"),
+		{"fixed array box collision", []string{"Group<yanet_shm::rel::owned::ShmBox<[u32; 12]>>", "Group<yanet_shm::rel::owned::ShmBox<[[u32; 2]; 1]>>"}, nil, map[string]string{
+			"Group<yanet_shm::rel::owned::ShmBox<[u32; 12]>>":     "GroupShmBox12U32" + hashSuffix("Group<yanet_shm::rel::ShmBox<[u32; 12]>>"),
+			"Group<yanet_shm::rel::owned::ShmBox<[[u32; 2]; 1]>>": "GroupShmBox12U32" + hashSuffix("Group<yanet_shm::rel::ShmBox<[[u32; 2]; 1]>>"),
+		}},
+		{"owned slice collision", []string{"Group<yanet_shm::rel::owned::ShmBox<[[u32; 12]]>>", "Group<yanet_shm::rel::owned::ShmBox<[[[u32; 2]; 1]]>>"}, nil, map[string]string{
+			"Group<yanet_shm::rel::owned::ShmBox<[[u32; 12]]>>":     "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[u32; 12]>>"),
+			"Group<yanet_shm::rel::owned::ShmBox<[[[u32; 2]; 1]]>>": "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[[u32; 2]; 1]>>"),
 		}},
 		{"root name kept", []string{"a::Root", "b::Same"}, map[string]string{"a::Root": "Same"}, map[string]string{
 			"a::Root": "Same",

@@ -173,9 +173,10 @@ DWARF size at compile time, so a view of another size never builds; Rust
 asserts its mirrors against bindgen on its side. Sizes and body offsets are
 generated for the complete allocations.
 
-For an external view of a specific owned block, use its full name. A rule
-for the bare `yanet_shm::rel::ShmBox` path covers both single values and
-slices, whose descriptors have different sizes.
+For an external view of an owned block, use the full DWARF name, for
+example `yanet_shm::rel::owned::ShmBox<[u64]>`. Rust code imports the
+re-export `yanet_shm::rel::ShmBox`. A bare DWARF path covers both single
+values and slices, whose descriptors have different sizes.
 
 ## Out-of-tree example
 

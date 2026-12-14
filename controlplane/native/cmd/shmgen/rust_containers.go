@@ -33,8 +33,9 @@ type namedContainerField struct {
 }
 
 const (
-	boxPath      = "yanet_shm::rel::ShmBox"
-	boxShapePath = "yanet_shm::rel::shape::"
+	ownedPath    = "yanet_shm::rel::owned::"
+	boxPath      = ownedPath + "ShmBox"
+	oldBoxPath   = "yanet_shm::rel::ShmBox"
 	oldSlicePath = "yanet_shm::rel::ShmSlice"
 	workerPath   = "yanet_sys::dp::worker::"
 )
@@ -42,8 +43,8 @@ const (
 // sdkContainers holds the SDK containers by their paths without generic
 // arguments.
 var sdkContainers = map[string]sdkContainer{
-	boxShapePath + "Single": {"Box", []namedContainerField{{"ptr", elementPointer}}},
-	boxShapePath + "Slice":  {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
+	ownedPath + "Single": {"Box", []namedContainerField{{"ptr", elementPointer}}},
+	ownedPath + "Slice":  {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
 	workerPath + "Slot": {
 		"PerWorker", []namedContainerField{{"slots", elementPointer}, {"workers", count}},
 	},
@@ -75,7 +76,7 @@ func (m *rustFrontend) shapedField(typ *dwarf.StructType, info *rustType, family
 	}
 	// The descriptor selects the storage. The wrapper must name the same
 	// payload: the pointer and count alone cannot detect a wrong stride.
-	if family == boxShapePath {
+	if family == ownedPath {
 		_, args := splitGeneric(inner.Name)
 		if len(args) != 1 {
 			return nil, fmt.Errorf("%w: unexpected box descriptor %s", errUnsupportedStorage, inner.Name)
@@ -86,7 +87,7 @@ func (m *rustFrontend) shapedField(typ *dwarf.StructType, info *rustType, family
 			return nil, fmt.Errorf("%w: unsized box element in %s", errUnsupportedStorage, inner.Name)
 		}
 		shape := args[0]
-		if base == boxShapePath+"Slice" {
+		if base == ownedPath+"Slice" {
 			shape = "[" + shape + "]"
 		}
 		if info.Name != boxPath+"<"+shape+">" {

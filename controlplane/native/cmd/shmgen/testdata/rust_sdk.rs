@@ -55,7 +55,7 @@ pub mod dp {
             #[cfg(not(slice_as_slot))]
             type Layout = Slot<T>;
             #[cfg(slice_as_slot)]
-            type Layout = yanet_shm::rel::shape::Slice<T>;
+            type Layout = yanet_shm::rel::Slice<T>;
         }
 
         impl<T> WorkerShape for [T] {
