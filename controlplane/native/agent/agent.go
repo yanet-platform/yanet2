@@ -4,7 +4,7 @@
 // without cgo, sharing one registry with the C control plane.
 //
 // An attach allocates as the C one does, in the same order, so the storage
-// ends byte-identical; it registers the agent, superseding one of the same
+// differs only by the native attachment identity; it registers the agent, superseding one of the same
 // name, and frees superseded agents no configuration holds. The agent lock
 // is always taken outside the allocator's, as in C. An attach checks the
 // name, the instance's readiness and that the generation it pins lies in
@@ -12,6 +12,7 @@
 package agent
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -40,8 +41,9 @@ var ErrNoMemory = fmt.Errorf("control-plane zone: %w", shmalloc.ErrNoMemory)
 
 // Agent is an agent this process attached.
 type Agent struct {
-	Instance *zone.Instance
-	Agent    *layout.Agent
+	Instance    *zone.Instance
+	Agent       *layout.Agent
+	incarnation [16]byte
 }
 
 // FreeSize returns the bytes currently available in the agent's arenas.
@@ -101,6 +103,9 @@ func AttachGuarded(instance *zone.Instance, name string, memoryLimit uint64, che
 	if agent == nil {
 		return nil, fmt.Errorf("allocate agent: %w", ErrNoMemory)
 	}
+	var incarnation [16]byte
+	rand.Read(incarnation[:])
+	agent.Incarnation = incarnation
 	shm.CopyString(agent.Name[:], name)
 	agent.MemoryLimit = memoryLimit
 	agent.DpConfig.Set(instance.Dp)
@@ -123,7 +128,7 @@ func AttachGuarded(instance *zone.Instance, name string, memoryLimit uint64, che
 		teardown.FreeAgent(agent)
 		return nil, err
 	}
-	return &Agent{Instance: instance, Agent: agent}, nil
+	return &Agent{Instance: instance, Agent: agent, incarnation: incarnation}, nil
 }
 
 // stampAndRegister stamps the agent with the published generation and
@@ -291,12 +296,19 @@ func sweep(cp *layout.CpConfig) {
 	teardown.SweepAgentsLocked(cp)
 }
 
-// IsCurrent reports whether the agent heads the registry slot of its
-// name, as agent_is_current does.
-//
-// One a later attach of the same name superseded is not current. The
-// caller holds the agent lock.
-func IsCurrent(cp *layout.CpConfig, agent *layout.Agent) bool {
+// IsCurrent checks the attachment identity under the agent lock. A swept
+// agent's address may already belong to another writer of the same name.
+func IsCurrent(cp *layout.CpConfig, owner *Agent) bool {
+	return IsCurrentEntityOwner(cp, owner.Agent) && owner.MatchesIncarnation(owner.Agent.Incarnation)
+}
+
+func (m *Agent) MatchesIncarnation(id [16]byte) bool {
+	return m.incarnation != [16]byte{} && m.incarnation == id
+}
+
+// IsCurrentEntityOwner requires the agent lock and a live entity that keeps
+// its owner allocated. Detached writer handles must use IsCurrent instead.
+func IsCurrentEntityOwner(cp *layout.CpConfig, agent *layout.Agent) bool {
 	agents := cp.AgentRegistry.Get()
 	if agents == nil {
 		return false

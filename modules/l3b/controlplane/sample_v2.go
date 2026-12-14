@@ -34,7 +34,7 @@ type adaptiveState struct {
 }
 
 // UpdateRing advances a non-wrapping sequence even for an equal replacement.
-func (m *adaptiveState) matches(record *layout.L3bVirtualServiceObject, selector *wlc.Selector) bool {
+func (m *adaptiveState) Matches(record *layout.L3bVirtualServiceObject, selector *wlc.Selector) bool {
 	if m == nil || m.record != record || selector == nil || m.selector != selector {
 		return false
 	}
@@ -43,10 +43,10 @@ func (m *adaptiveState) matches(record *layout.L3bVirtualServiceObject, selector
 }
 
 func (m *adaptiveState) MatchesInput(record *layout.L3bVirtualServiceObject, selector *wlc.Selector, view *virtualView, now uint64) bool {
-	return m.matches(record, selector) && view.AcceptsInput(m.input, now)
+	return m.Matches(record, selector) && view.AcceptsInput(m.input, now)
 }
 
-func (m *adaptiveState) checkDeadline() error {
+func (m *adaptiveState) CheckDeadline() error {
 	if m.until == 0 {
 		return nil
 	}
@@ -139,50 +139,50 @@ func sampleIndex(generation *layout.CpConfigGen, record *layout.L3bVirtualServic
 	return index
 }
 
-func captureSample(owner *agent.Agent, generation *layout.CpConfigGen, prior *adaptiveState, frontSize uint32) (*sampleContext, error) {
+func (m *sampleContext) Capture(owner *agent.Agent, generation *layout.CpConfigGen, prior *adaptiveState, frontSize uint32) error {
 	dp := owner.Instance.Dp
-	table := prior.record.VirtualService.SessionTable.Get()
+	table := prior.Record().VirtualService.SessionTable.Get()
 	if table == nil || table.WorkerCount == 0 || uint64(table.WorkerCount) != dp.WorkerCount ||
-		uint64(prior.record.SampleCount) != dp.WorkerCount {
-		return nil, errIncomplete
+		uint64(prior.Record().SampleCount) != dp.WorkerCount {
+		return errIncomplete
 	}
 	front := table.Table.Head.Load()
 	if !validSessionLayers(table, front, dp.WorkerCount, frontSize) {
-		return nil, errIncomplete
+		return errIncomplete
 	}
-	attempt := &sampleContext{owner: owner, generation: generation, prior: prior, table: table, front: front, back: front.Next.Load(),
+	*m = sampleContext{owner: owner, generation: generation, prior: prior, table: table, front: front, back: front.Next.Load(),
 		frontSize: frontSize, entries: make([]*layout.ObjectEctx, dp.WorkerCount),
 		workers: make([]*layout.DpWorker, dp.WorkerCount), roots: make([]*layout.ConfigGenEctx, dp.WorkerCount)}
-	if attempt.back != nil {
-		attempt.backSize = attempt.back.IndexSize
+	if m.back != nil {
+		m.backSize = m.back.IndexSize
 	}
-	attempt.index = sampleIndex(generation, prior.record, attempt.entries)
-	if attempt.index == 0 {
-		return nil, errIncomplete
+	m.index = sampleIndex(generation, prior.Record(), m.entries)
+	if m.index == 0 {
+		return errIncomplete
 	}
-	attempt.slots = unsafe.Slice(prior.record.Samples.Get(), prior.record.SampleCount)
+	m.slots = unsafe.Slice(prior.Record().Samples.Get(), prior.Record().SampleCount)
 	cohort := sha256.New()
 	adoption := workerAdoption(dp, generation, func(idx int, worker *layout.DpWorker, state pb.Adoption) {
-		attempt.workers[idx], attempt.roots[idx] = worker, worker.ConfigGenEctx.Load()
+		m.workers[idx], m.roots[idx] = worker, worker.ConfigGenEctx.Load()
 		identity := workerIdentity(dp, idx, worker)
 		cohort.Write(identity[:])
 	})
 	if adoption != pb.Adoption_ADOPTION_ADOPTED {
-		return nil, errIncomplete
+		return errIncomplete
 	}
-	attempt.cohort = cohort.Sum(nil)
-	return attempt, attempt.check()
+	m.cohort = cohort.Sum(nil)
+	return m.Check()
 }
 
 // Both confirmation and installation call this with AgentLock then GenLock held.
-func (m *sampleContext) checkLocked() error {
+func (m *sampleContext) CheckLocked() error {
 	control, dp := m.owner.Instance.Cp, m.owner.Instance.Dp
-	if !agent.IsCurrent(control, m.owner.Agent) || control.CpConfigGen.Load() != m.generation ||
-		!m.prior.matches(m.prior.record, m.prior.selector) || m.prior.record.VirtualService.SessionTable.Get() != m.table ||
+	if !agent.IsCurrent(control, m.owner) || control.CpConfigGen.Load() != m.generation ||
+		!m.prior.RingCurrent() || m.prior.Record().VirtualService.SessionTable.Get() != m.table ||
 		m.table.Table.Head.Load() != m.front || m.front.Next.Load() != m.back || (m.back != nil && m.back.IndexSize != m.backSize) ||
 		dp.WorkerCount != uint64(len(m.workers)) || m.generation.ConfigGenEctxCount != dp.WorkerCount ||
 		dp.Workers.IsNil() || m.generation.ConfigGenEctxs.IsNil() || !validSessionLayers(m.table, m.front, dp.WorkerCount, m.frontSize) ||
-		uint64(m.prior.record.SampleCount) != dp.WorkerCount || m.prior.record.Samples.Get() != unsafe.SliceData(m.slots) {
+		uint64(m.prior.Record().SampleCount) != dp.WorkerCount || m.prior.Record().Samples.Get() != unsafe.SliceData(m.slots) {
 		return errIncomplete
 	}
 	workers := unsafe.Slice(dp.Workers.Get(), dp.WorkerCount)
@@ -192,26 +192,26 @@ func (m *sampleContext) checkLocked() error {
 		if worker != m.workers[idx] || root != m.roots[idx] || root == nil || root.CpConfigGen.Get() != m.generation ||
 			atomic.LoadUint64(&worker.Idx) != uint64(idx) || !workerAdopted(dp, worker, root, m.generation) ||
 			root.ObjectCount != m.generation.ObjectRegistry.EntityRegistry.Registry.Capacity ||
-			sampleEntry(root, m.index, idx, &m.prior.record.CpObject) != m.entries[idx] {
+			sampleEntry(root, m.index, idx, &m.prior.Record().CpObject) != m.entries[idx] {
 			return errIncomplete
 		}
 	}
 	return nil
 }
 
-func (m *sampleContext) check() error {
+func (m *sampleContext) Check() error {
 	control := m.owner.Instance.Cp
 	shm.LockSpin(&control.AgentLock.Locked)
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	shm.LockSpin(&control.GenLock.Locked)
 	defer shm.UnlockSpin(&control.GenLock.Locked)
-	return m.checkLocked()
+	return m.CheckLocked()
 }
 
 // collectSample issues a single generation-bound request to each worker.
 // A canceled running writer keeps its slot until it publishes completion.
-func (m *sampleContext) collectSample(ctx context.Context, ticket uint64) ([]big.Int, error) {
-	gen, record := m.generation, m.prior.record
+func (m *sampleContext) CollectSample(ctx context.Context, ticket uint64) ([]big.Int, error) {
+	gen, record := m.generation, m.prior.Record()
 	slots, index := m.slots, m.index
 	for idx, root := range m.roots {
 		if atomic.LoadUint64(&root.PendingObject) != 0 {
@@ -292,7 +292,7 @@ func (m *ModulePublisher) RecomputeWLC(ctx context.Context) error {
 	}
 	var names []string
 	for name, view := range m.views {
-		if view.scheduler == pb.Scheduler_SCHEDULER_WLC {
+		if view.Scheduler() == pb.Scheduler_SCHEDULER_WLC {
 			names = append(names, name)
 		}
 	}
@@ -320,17 +320,14 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if view.scheduler != pb.Scheduler_SCHEDULER_WLC {
+	if view.Scheduler() != pb.Scheduler_SCHEDULER_WLC {
 		return nil
 	}
 	now, err := objectshm.MonotonicMillis()
 	if err != nil {
 		return err
 	}
-	input := view.input
-	if view.inputUntil != 0 && now >= view.inputUntil {
-		input = view.wlcInput(now)
-	}
+	input := view.InputAt(now)
 	var attempt *sampleContext
 	publish := func(next *adaptiveState) error {
 		body := unsafe.Slice(record.AcceptedExport.Get(), record.ExportSize)
@@ -338,23 +335,25 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 		return err
 	}
 	prior := m.adaptive[name]
-	if !prior.matches(record, m.selectors[name]) || prior.input != input || record.CpObject.Entity.Agent.Get() != m.owner.Agent {
+	if !prior.Matches(record, m.selectors[name]) || !prior.HasInput(input) || record.CpObject.Entity.Agent.Get() != m.owner.Agent {
 		return publish(&adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, gen)})
 	}
 	if m.serial >= math.MaxUint64>>2 {
 		return errors.New("WLC attempt serial exhausted")
 	}
-	attempt, err = captureSample(m.owner, gen, prior, view.slots)
+	slots, _ := view.Geometry()
+	attempt = new(sampleContext)
+	err = attempt.Capture(m.owner, gen, prior, slots)
 	if err != nil {
 		return err
 	}
-	if prior.weights != nil && !slices.Equal(prior.cohort, attempt.cohort) {
+	if !prior.MatchesCohort(attempt.Cohort()) {
 		return publish(&adaptiveState{input: input, inputPublication: nextPublicationID(m.owner.Instance.Dp.InstanceIdx, gen)})
 	}
 	// Sampling excludes other issuers until the result is adjudicated.
 	ticket := (m.serial + 1) << 2
 	m.mu.Release(1)
-	counts, sampleErr := attempt.collectSample(ctx, ticket)
+	counts, sampleErr := attempt.CollectSample(ctx, ticket)
 	// Restore exclusion before releasing the pinned generation and retired objects.
 	_ = m.mu.Acquire(context.Background(), 1)
 	// A busy preflight issues nothing. Even a partial dispatch consumes a serial.
@@ -362,7 +361,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	if !busy {
 		m.serial++
 	}
-	if m.adaptive[name] != prior || !prior.matches(record, m.selectors[name]) || attempt.check() != nil {
+	if m.adaptive[name] != prior || !prior.Matches(record, m.selectors[name]) || attempt.Check() != nil {
 		return errIncomplete
 	}
 	if err := ctx.Err(); err != nil {
@@ -375,54 +374,96 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if (view.inputUntil != 0 && now >= view.inputUntil) || m.owner.Instance.Cp.CpConfigGen.Load() != gen {
+	if view.InputExpired(now) || m.owner.Instance.Cp.CpConfigGen.Load() != gen {
 		return errIncomplete
 	}
-	next := *prior
 	if sampleErr != nil {
-		next.invalid = min(3, next.invalid+1)
-		if next.invalid == 3 && prior.weights != nil {
-			next.weights = nil
-			next.sample, next.confirmation, next.cohort = nil, nil, nil
-			if err := publish(&next); err != nil {
-				prior.invalid, prior.activationFailed = next.invalid, true
+		next, fallback := prior.InvalidSample()
+		if fallback {
+			if err := publish(next); err != nil {
+				prior.FallbackFailed()
 				return err
 			}
-		} else if err := m.confirm(ctx, attempt, name, &next); err != nil {
+		} else if err := m.confirm(ctx, attempt, name, next); err != nil {
 			return err
 		}
 		return sampleErr
 	}
-	eligible := make([]wlc.Real, 0, len(prior.weights))
-	for idx, position := range view.order {
-		state := view.states[position]
-		if *state.AdminEnabled && view.deadlines[position] > now && state.ConfiguredWeight > 0 {
-			eligible = append(eligible, wlc.Real{Identity: selectorIdentity(state.Real), Weight: state.ConfiguredWeight, Count: &counts[idx]})
-		}
-	}
-	result, err := wlc.Calculate(eligible, view.power)
+	result, err := view.Calculate(counts, now)
 	if err != nil {
 		return err
 	}
 	// Adjudication resets the streak once, even if installation fails. The
 	// prior observation and committed builder stay in place until success.
-	if err := attempt.check(); err != nil {
+	if err := attempt.Check(); err != nil {
 		return err
 	}
-	prior.invalid, prior.activationFailed = 0, true
-	next.invalid, next.activationFailed = 0, false
-	next.sample = newIdentity()
-	next.cohort = attempt.cohort
-	if sameWeights(prior.weights, result.Weights) {
-		next.confirmation = newIdentity()
-		return m.confirm(ctx, attempt, name, &next)
+	next, unchanged := prior.ValidSample(result, attempt.Cohort())
+	prior.BeginActivation()
+	if unchanged {
+		return m.confirm(ctx, attempt, name, next)
 	}
-	next.weights = make(map[string]uint32, len(result.Weights))
+	return publish(next)
+}
+
+func (m *adaptiveState) Record() *layout.L3bVirtualServiceObject { return m.record }
+
+func (m *adaptiveState) RingCurrent() bool { return m.Matches(m.record, m.selector) }
+
+func (m *adaptiveState) HasInput(input [32]byte) bool { return m.input == input }
+
+func (m *sampleContext) Cohort() []byte { return m.cohort }
+
+func (m *virtualView) Scheduler() pb.Scheduler { return m.scheduler }
+
+func (m *virtualView) InputExpired(now uint64) bool { return m.inputUntil != 0 && now >= m.inputUntil }
+
+func (m *virtualView) InputAt(now uint64) [32]byte {
+	if m.InputExpired(now) {
+		return m.wlcInput(now)
+	}
+	return m.input
+}
+
+func (m *virtualView) Calculate(counts []big.Int, now uint64) (*wlc.Result, error) {
+	eligible := make([]wlc.Real, 0, len(m.order))
+	for idx, position := range m.order {
+		state := m.states[position]
+		if *state.AdminEnabled && m.deadlines[position] > now && state.ConfiguredWeight > 0 {
+			eligible = append(eligible, wlc.Real{Identity: selectorIdentity(state.Real), Weight: state.ConfiguredWeight, Count: &counts[idx]})
+		}
+	}
+	return wlc.Calculate(eligible, m.power)
+}
+
+func (m adaptiveState) InvalidSample() (*adaptiveState, bool) {
+	m.invalid = min(3, m.invalid+1)
+	fallback := m.invalid == 3 && m.weights != nil
+	if fallback {
+		m.weights = nil
+		m.sample, m.confirmation, m.cohort = nil, nil, nil
+	}
+	return &m, fallback
+}
+
+func (m *adaptiveState) BeginActivation() { m.invalid, m.activationFailed = 0, true }
+
+func (m *adaptiveState) FallbackFailed() { m.invalid, m.activationFailed = 3, true }
+
+func (m adaptiveState) ValidSample(result *wlc.Result, cohort []byte) (*adaptiveState, bool) {
+	m.invalid, m.activationFailed = 0, false
+	m.sample = newIdentity()
+	m.cohort = cohort
+	if sameWeights(m.weights, result.Weights) {
+		m.confirmation = newIdentity()
+		return &m, true
+	}
+	m.weights = make(map[string]uint32, len(result.Weights))
 	for _, real := range result.Weights {
-		next.weights[real.Identity] = real.Weight
+		m.weights[real.Identity] = real.Weight
 	}
-	next.confirmation = nil
-	return publish(&next)
+	m.confirmation = nil
+	return &m, false
 }
 
 // Calculated identities are unique. A missing result is not an empty result.
@@ -444,13 +485,13 @@ func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, n
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
 	shm.LockSpin(&control.GenLock.Locked)
 	defer shm.UnlockSpin(&control.GenLock.Locked)
-	if attempt.checkLocked() != nil || !next.matches(m.adaptive[name].record, m.selectors[name]) {
+	if attempt.CheckLocked() != nil || !next.Matches(m.adaptive[name].Record(), m.selectors[name]) {
 		return errIncomplete
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := next.checkDeadline(); err != nil {
+	if err := next.CheckDeadline(); err != nil {
 		return err
 	}
 	m.adaptive[name] = next

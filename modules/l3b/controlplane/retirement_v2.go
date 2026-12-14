@@ -58,7 +58,7 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 			defer shm.UnlockSpin(&control.AgentLock.Locked)
 			shm.LockSpin(&control.GenLock.Locked)
 			defer shm.UnlockSpin(&control.GenLock.Locked)
-			if !agent.IsCurrent(control, m.owner.Agent) || control.CpConfigGen.Load() != generation.Gen {
+			if !agent.IsCurrent(control, m.owner) || control.CpConfigGen.Load() != generation.Gen {
 				return status.Error(codes.Unavailable, "session growth lost authority")
 			}
 			for idx := range workers {
@@ -130,7 +130,7 @@ func (m *ModulePublisher) releaseDetached(generation *zone.Generation, table *la
 	lock := shm.LockPid(&control.ConfigLock, int32(os.Getpid()))
 	defer lock.Unlock()
 	shm.LockSpin(&control.AgentLock.Locked)
-	current := agent.IsCurrent(control, m.owner.Agent) && control.CpConfigGen.Load() == generation.Gen
+	current := agent.IsCurrent(control, m.owner) && control.CpConfigGen.Load() == generation.Gen
 	// Each live generation holds one registry reference. The only remaining
 	// generation was installed after detachment, so none of its pins saw back.
 	stale := table.Table.Stale.Load()

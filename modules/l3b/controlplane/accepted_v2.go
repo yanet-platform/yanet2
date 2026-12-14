@@ -436,7 +436,7 @@ func (m *ModulePublisher) publicationOptions(ctx context.Context, generation *zo
 		}
 		return ctx.Err()
 	})
-	return append(m.options[:len(m.options):len(m.options)], check, cpconfig.WithCurrentWriter(m.owner.Agent), install)
+	return append(m.options[:len(m.options):len(m.options)], check, cpconfig.WithCurrentWriter(m.owner), install)
 }
 
 func (m *ModulePublisher) groupRecord(key string) (*layout.L3bVirtualServiceObject, error) {
@@ -546,7 +546,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 	var view *virtualView
 	options := m.publicationOptions(ctx, generation, grant)
 	if attempt != nil {
-		options = append(options, cpconfig.WithInstallCheck(attempt.checkLocked))
+		options = append(options, cpconfig.WithInstallCheck(attempt.CheckLocked))
 	}
 	if kind == pb.Kind_KIND_SERVICE {
 		record, err = m.groupRecord(key)
@@ -602,7 +602,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 			copyState := *adaptive
 			adaptive = &copyState
 			adaptive.until = view.inputUntil
-			options = append(options, cpconfig.WithInstallCheck(adaptive.checkDeadline))
+			options = append(options, cpconfig.WithInstallCheck(adaptive.CheckDeadline))
 		}
 		var working *objectshm.VirtualService
 		if generation.LookupObject(acceptedType, key) == nil {
@@ -704,7 +704,7 @@ func (m *ModulePublisher) publishRecord(ctx context.Context, generation *zone.Ge
 		indexes, selector, buildErr = configureSelector(previous, service, identities, weights, storage)
 		if attempt != nil {
 			_ = m.mu.Acquire(context.Background(), 1)
-			if m.adaptive[name] != attempt.prior || m.selectors[name] != previous || attempt.check() != nil {
+			if m.adaptive[name] != attempt.prior || m.selectors[name] != previous || attempt.Check() != nil {
 				return nil, errIncomplete
 			}
 		}

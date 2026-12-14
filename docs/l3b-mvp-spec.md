@@ -630,9 +630,10 @@ second writer or hidden aliases. Attach state only after identity and ABI versio
 checks. If migration requires draining and recreation, document session loss.
 The exact schema and migration matrix remain technical work.
 
-The implementation inventory includes `modules/l3b/controlplane/l3bpb/v1/l3b.proto`,
-`service.go`, `backend.go`, `modules/l3b/controlplane/l3bshm/`, `modules/l3b/dataplane/`,
-`objects/l3b/controlplane/l3bshm/` and the CLI.
+The implementation inventory includes `modules/l3b/controlplane/l3bpb/v2/l3b.proto`,
+`modules/l3b/controlplane/service_v2.go`, `modules/l3b/controlplane/module_publisher.go`,
+`modules/l3b/controlplane/l3bshm/`, `modules/l3b/dataplane/`,
+`objects/l3b/controlplane/l3bshm/` and `modules/l3b/cli/`.
 Final versioned package/tags and shared layout require an explicit reviewed schema
 and migration matrix; no implicit reuse of old tags, old mutation bypass, rolling
 upgrade or transparent fallback is allowed. Record field presence, full-key and

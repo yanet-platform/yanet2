@@ -63,8 +63,8 @@ func Test_ModulePublisher_OwnerLifetime(t *testing.T) {
 		shm.LockSpin(&control.AgentLock.Locked)
 		defer shm.UnlockSpin(&control.AgentLock.Locked)
 		require.Same(t, first.Agent, second.Agent.Prev.Get())
-		require.True(t, agent.IsCurrent(control, second.Agent))
-		require.False(t, agent.IsCurrent(control, first.Agent))
+		require.True(t, agent.IsCurrent(control, second))
+		require.False(t, agent.IsCurrent(control, first))
 		registry := control.AgentRegistry.Get()
 		slots := registry.Agents(int(registry.Count))
 		for idx := range slots {
@@ -72,7 +72,7 @@ func Test_ModulePublisher_OwnerLifetime(t *testing.T) {
 				defer slots[idx].Set(second.Agent)
 				slots[idx].Set(second.Agent.Prev.Get())
 				require.Same(t, first.Agent, slots[idx].Get())
-				require.False(t, agent.IsCurrent(control, first.Agent))
+				require.False(t, agent.IsCurrent(control, first))
 				return
 			}
 		}

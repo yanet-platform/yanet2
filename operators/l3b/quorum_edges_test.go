@@ -43,8 +43,36 @@ func (m quorumRead) GetVirtualServiceStatus(ctx context.Context, req *pb.GetVirt
 		if g.Scope == pb.ReadinessScope_READINESS_SCOPE_SELECTION || g.Scope == pb.ReadinessScope_READINESS_SCOPE_SERVING {
 			g.Ready = &m.selection
 		}
+		if m.fault == "bound fallback" && (g.Scope == pb.ReadinessScope_READINESS_SCOPE_WLC || g.Scope == pb.ReadinessScope_READINESS_SCOPE_SERVING) {
+			g.Ready = new(false)
+			r.Page.VsState.Wlc.Freshness = pb.WlcFreshness_WLC_FRESHNESS_FALLBACK
+			r.Page.VsState.Wlc.Applicable = new(false)
+		}
 	}
 	return r, nil
+}
+
+func TestQuorumBoundWLCFallback(t *testing.T) {
+	var q op.Quorum
+	target := servingFixture()
+	target.Services[0].Scheduler = pb.Scheduler_SCHEDULER_WLC
+	vs := target.Services[0]
+	policy := op.QuorumPolicy{Threshold: 10, Hysteresis: 2, Weights: map[string]map[string]uint64{
+		hex.EncodeToString(vs.Ref.Incarnation): {
+			hex.EncodeToString(vs.Reals[0].Incarnation): 3,
+			hex.EncodeToString(vs.Reals[1].Incarnation): 9,
+		},
+	}}
+	check := func(healthy [2]bool, fault string) bool {
+		client := quorumRead{&servingClient{t: t, target: target, fault: fault}, healthy, healthy[0] || healthy[1]}
+		_, err := q.Check(t.Context(), client, target, policy, func() uint64 { return 41 })
+		return err == nil
+	}
+	require.True(t, check([2]bool{true, true}, ""))
+	require.False(t, check([2]bool{true, true}, "bound fallback"))
+	require.False(t, check([2]bool{}, "bound fallback"))
+	require.False(t, check([2]bool{false, true}, ""))
+	require.True(t, check([2]bool{true, true}, ""))
 }
 
 func TestQuorumReturnToBand(t *testing.T) {

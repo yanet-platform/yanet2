@@ -88,7 +88,7 @@ func checkStartupOwner(owner *agent.Agent) error {
 		time.Sleep(time.Millisecond)
 	}
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	if !agent.IsCurrent(control, owner.Agent) {
+	if !agent.IsCurrent(control, owner) {
 		return cpconfig.ErrSupersededOwner
 	}
 	return nil
@@ -134,6 +134,6 @@ func (m mssSettings) install(owner *agent.Agent, options []cpconfig.UpdateOption
 		}
 		return nil
 	})
-	options = append(options[:len(options):len(options)], check, cpconfig.WithCurrentWriter(owner.Agent))
+	options = append(options[:len(options):len(options)], check, cpconfig.WithCurrentWriter(owner))
 	return cpconfig.UpdateModules(owner.Instance, candidates, options...)
 }

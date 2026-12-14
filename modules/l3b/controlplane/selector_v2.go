@@ -98,10 +98,7 @@ func (m *virtualView) selectorWeights(config *objectshm.VirtualServiceConfig, re
 		config.RealServers[idx].EligibleUntilMs = m.deadlines[position]
 		weights[idx] = state.ConfiguredWeight
 		if adaptive {
-			weights[idx] = min(weights[idx], 100)
-			if result.weights != nil {
-				weights[idx] = result.weights[identities[idx]]
-			}
+			weights[idx] = result.SelectorWeight(state.Real, weights[idx])
 		}
 	}
 	return identities, weights

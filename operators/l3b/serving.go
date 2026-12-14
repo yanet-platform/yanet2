@@ -214,6 +214,7 @@ func (m ServingVS) ready(s *pb.VsRuntime, publication, cohort []byte, selectable
 	// An unlinked WLC service cannot collect a sample until it is bound.
 	waiting := m.beforeBind && m.Scheduler == pb.Scheduler_SCHEDULER_WLC &&
 		s.Wlc.Availability == pb.Availability_AVAILABILITY_UNAVAILABLE
+	wlcUnready := false
 	seen := map[pb.ReadinessScope]bool{}
 	for _, g := range s.Readiness {
 		if g == nil || seen[g.Scope] || g.Availability != pb.Availability_AVAILABILITY_AVAILABLE || g.Ready == nil || !bytes.Equal(g.Provenance, publication) {
@@ -223,6 +224,10 @@ func (m ServingVS) ready(s *pb.VsRuntime, publication, cohort []byte, selectable
 			if g.GetReady() {
 				return false
 			}
+		} else if !m.beforeBind && m.Scheduler == pb.Scheduler_SCHEDULER_WLC && g.Scope == pb.ReadinessScope_READINESS_SCOPE_WLC && !g.GetReady() {
+			// A bound fallback still supplies health observations for hysteresis.
+			wlcUnready = true
+			*selectable = false
 		} else if !g.GetReady() {
 			if g.Scope != pb.ReadinessScope_READINESS_SCOPE_SELECTION && g.Scope != pb.ReadinessScope_READINESS_SCOPE_SERVING {
 				return false
@@ -239,7 +244,7 @@ func (m ServingVS) ready(s *pb.VsRuntime, publication, cohort []byte, selectable
 	case pb.Scheduler_SCHEDULER_HASH, pb.Scheduler_SCHEDULER_WRR:
 		return true
 	case pb.Scheduler_SCHEDULER_WLC:
-		if waiting {
+		if waiting || wlcUnready {
 			return seen[pb.ReadinessScope_READINESS_SCOPE_WLC]
 		}
 		// A retained result can predate the current publication. Only an

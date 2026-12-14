@@ -97,7 +97,7 @@ func newPublisher() *ModulePublisher {
 }
 
 // Recovery failure takes precedence over request validation and lookup.
-func (m *ModulePublisher) recoveryError() error {
+func (m *ModulePublisher) RecoveryError() error {
 	if m.recoveryFailed.Load() {
 		return status.Error(codes.Unavailable, "accepted inventory unavailable")
 	}
@@ -105,7 +105,7 @@ func (m *ModulePublisher) recoveryError() error {
 }
 
 func (m *ModulePublisher) validateRequest(request interface{ Validate() error }) error {
-	if err := m.recoveryError(); err != nil {
+	if err := m.RecoveryError(); err != nil {
 		return err
 	}
 	if err := request.Validate(); err != nil {
@@ -186,7 +186,7 @@ func (m *ModulePublisher) pinCurrent() (*zone.Generation, error) {
 }
 
 func (m *ModulePublisher) pinPublished(writing bool) (*zone.Generation, error) {
-	if err := m.recoveryError(); err != nil {
+	if err := m.RecoveryError(); err != nil {
 		return nil, err
 	}
 	if descriptor, supervised := os.LookupEnv("YANET_L3B_DATAPLANE_PIDFD"); supervised {
@@ -208,7 +208,7 @@ func pinOwner(owner *agent.Agent, writing bool) (*zone.Generation, error) {
 	}
 	control := owner.Instance.Cp
 	shm.LockSpin(&control.AgentLock.Locked)
-	current := agent.IsCurrent(control, owner.Agent)
+	current := agent.IsCurrent(control, owner)
 	if current && writing {
 		atomic.AddUint64(&owner.Agent.LoadedEntityCount, 1)
 	}
@@ -816,7 +816,7 @@ func (m *ModulePublisher) finishGrowth() error {
 	}
 	shm.LockSpin(&control.AgentLock.Locked)
 	defer shm.UnlockSpin(&control.AgentLock.Locked)
-	if !agent.IsCurrent(control, m.owner.Agent) {
+	if !agent.IsCurrent(control, m.owner) {
 		return changed
 	}
 	shm.LockSpin(&control.GenLock.Locked)

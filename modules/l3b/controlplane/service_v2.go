@@ -47,8 +47,8 @@ func (m *ServiceV2) Name() string { return "l3b" }
 
 // BeforeRequestValidation preserves recovery error precedence at the Gateway.
 func (m *ServiceV2) BeforeRequestValidation() error {
-	if publisher, ok := m.backend.(interface{ recoveryError() error }); ok {
-		return publisher.recoveryError()
+	if publisher, ok := m.backend.(interface{ RecoveryError() error }); ok {
+		return publisher.RecoveryError()
 	}
 	return nil
 }

@@ -91,7 +91,7 @@ type updateOptions struct {
 	GenerationCheck GenerationCheck
 	InstallCheck    func() error
 	Reservations    []installReservation
-	Writer          *layout.Agent
+	Writer          *agent.Agent
 	Install         func()
 	Published       func()
 }
@@ -157,7 +157,7 @@ func WithPublished(commit func()) UpdateOption {
 
 // WithCurrentWriter fences updates and deletes against concurrent attachment.
 // The caller keeps the writer alive through publication and cleanup.
-func WithCurrentWriter(writer *layout.Agent) UpdateOption {
+func WithCurrentWriter(writer *agent.Agent) UpdateOption {
 	return func(m *updateOptions) { m.Writer = writer }
 }
 
@@ -432,7 +432,7 @@ func holdEntities(cp *layout.CpConfig, kind string, count int, entityOf func(idx
 	}
 	owners := make([]*layout.Agent, 0, count)
 	for _, entity := range entities {
-		if entity.Owner != nil && !agent.IsCurrent(cp, entity.Owner) {
+		if entity.Owner != nil && !agent.IsCurrentEntityOwner(cp, entity.Owner) {
 			releaseOwners(owners)
 			return nil, fmt.Errorf("%s %s: %w", kind, entity, ErrSupersededOwner)
 		}

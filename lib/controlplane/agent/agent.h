@@ -85,6 +85,8 @@ struct agent {
 
 	uint64_t arena_count;
 	struct agent_arena *arenas;
+	// Native writers retain this identity across registry slot reuse.
+	uint8_t incarnation[16];
 };
 
 struct dp_config *

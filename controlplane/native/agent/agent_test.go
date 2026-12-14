@@ -136,6 +136,22 @@ func Test_AttachChecked_ChangedGeneration(t *testing.T) {
 	require.Same(t, previous.Agent, registered(instance, "probe"))
 }
 
+func Test_Attach_RejectsRecycledWriter(t *testing.T) {
+	dp := newDataplane(t, 0)
+	instance := dp.Instance()
+	first := attach(t, instance, "probe", datasize.MB)
+	attach(t, instance, "probe", datasize.MB)
+	current := attach(t, instance, "probe", datasize.MB)
+	require.Same(t, first.Agent, current.Agent)
+
+	delivery := cpconfig.WithDelivery(dp.Deliver)
+	before := instance.Cp.CpConfigGen.Load()
+	err := cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(first))
+	require.ErrorIs(t, err, cpconfig.ErrSupersededOwner)
+	require.Same(t, before, instance.Cp.CpConfigGen.Load())
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, delivery, cpconfig.WithCurrentWriter(current)))
+}
+
 // Test_Attach_RegistersOverPredecessor verifies that an attach registers
 // the new agent, stamped with the published generation, over the
 // predecessor it must keep, and drops its generation pin.

@@ -115,8 +115,8 @@ func Test_L3BModule_SetMSSConfig(t *testing.T) {
 		check()
 	}
 	shm.LockSpin(&instance.Cp.AgentLock.Locked)
-	current := agent.IsCurrent(instance.Cp, first.NativeAgent().Agent)
-	otherCurrent := agent.IsCurrent(instance.Cp, other.Agent)
+	current := agent.IsCurrent(instance.Cp, first.NativeAgent())
+	otherCurrent := agent.IsCurrent(instance.Cp, other)
 	shm.UnlockSpin(&instance.Cp.AgentLock.Locked)
 	require.True(t, current)
 	require.True(t, otherCurrent)
