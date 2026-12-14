@@ -103,6 +103,11 @@ func ReadmitVIPOnce(ctx context.Context, client pb.L3BServiceClient, row VIPServ
 	if !identity.matches(target) {
 		return ServingTarget{}, errIncomplete
 	}
+	// Only the pre-CAS projection lacks worker contexts. The restored target
+	// must pass the full serving check before any route can be announced.
+	for idx := range target.Services {
+		target.Services[idx].beforeBind = true
+	}
 	deadline, err := quorum.Check(ctx, client, target, policy, clock)
 	if err != nil {
 		return ServingTarget{}, err
