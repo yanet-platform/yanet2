@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Option configures the Base constructor.
@@ -22,8 +23,10 @@ type Option func(*options)
 // options holds the optional parameters of the Base constructor.
 type options struct {
 	// The zero deadline leaves a native attach its default bound.
-	ReadyDeadline time.Time
-	Log           *zap.Logger
+	ReadyDeadline     time.Time
+	CheckGeneration   func(*zone.Generation) error
+	RegistrationGuard func() bool
+	Log               *zap.Logger
 }
 
 func newOptions() *options {
@@ -49,6 +52,11 @@ func WithReadyDeadline(deadline time.Time) Option {
 	return func(o *options) {
 		o.ReadyDeadline = deadline
 	}
+}
+
+// WithAttachCheck rejects incompatible retained state before replacing the agent.
+func WithAttachCheck(check func(*zone.Generation) error, guard func() bool) Option {
+	return func(o *options) { o.CheckGeneration, o.RegistrationGuard = check, guard }
 }
 
 // registeredService is one gRPC service of a module: its
@@ -93,7 +101,7 @@ func NewNativeBase(cfg agent.AttachConfig, name, endpoint string, options ...Opt
 	opts := moduleOptions(name, options)
 	log := opts.Log
 
-	native, err := attachNative(cfg, name, opts.ReadyDeadline, log)
+	native, err := attachNative(cfg, name, opts)
 	if err != nil {
 		return nil, err
 	}

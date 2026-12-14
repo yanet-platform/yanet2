@@ -285,6 +285,12 @@ counter_registry_free_slot_push(
 	return 0;
 }
 
+static inline uint64_t
+counter_slot_words(const struct counter *name) {
+	return (name->flags & COUNTER_FLAG_MANAGED_PAIR) ? COUNTER_MANAGED_WORDS
+							 : name->size;
+}
+
 int
 counter_registry_link(
 	struct counter_registry *dst,
@@ -336,7 +342,9 @@ counter_registry_link(
 			if (dst_idx != (uint64_t)-1) {
 				struct counter *dst_name =
 					counter_registry_get(dst, dst_idx);
-				if (dst_name->size != src_name->size) {
+				if (dst_name->size != src_name->size ||
+				    counter_slot_words(dst_name) !=
+					    counter_slot_words(src_name)) {
 					yanet_error_add(
 						err,
 						"counter redeclared with "
@@ -355,7 +363,9 @@ counter_registry_link(
 			if (src_name->age >= COUNTER_MAX_AGE) {
 				if (counter_registry_free_slot_push(
 					    dst,
-					    uint64_log_up(src_name->size),
+					    uint64_log_up(
+						    counter_slot_words(src_name)
+					    ),
 					    src_name->offset,
 					    err
 				    )) {
@@ -378,6 +388,8 @@ counter_registry_link(
 			struct counter *dst_name =
 				counter_registry_get(dst, dst_idx);
 			dst_name->offset = src_name->offset;
+			dst_name->flags =
+				src_name->flags & COUNTER_FLAG_MANAGED_PAIR;
 		}
 	}
 	for (uint64_t dst_idx = 0; dst_idx < dst->count; ++dst_idx) {
@@ -387,7 +399,7 @@ counter_registry_link(
 			continue;
 		}
 
-		uint64_t pool_idx = uint64_log_up(dst_name->size);
+		uint64_t pool_idx = uint64_log_up(counter_slot_words(dst_name));
 		if (dst->free_counts[pool_idx] > 0) {
 			uint64_t *free_slots =
 				ADDR_OF(&dst->free_slots[pool_idx]);
@@ -564,7 +576,7 @@ counter_storage_spawn(
 		struct counter *name =
 			counter_registry_get(counter_registry, idx);
 
-		uint64_t pool_idx = uint64_log_up(name->size);
+		uint64_t pool_idx = uint64_log_up(counter_slot_words(name));
 
 		struct counter_storage_pool *pool =
 			new_counter_storage->pools + pool_idx;
@@ -581,7 +593,14 @@ counter_storage_spawn(
 			// The slot last served a name that left the registry a
 			// replacement ago, so no worker of a published
 			// generation writes it; the new name starts from zero.
-			memset(base + offset, 0, name->size * sizeof(uint64_t));
+			// Readers can still hold a retired generation.
+			uint64_t *words = (uint64_t *)(base + offset);
+			for (uint64_t word = 0; word < (1ULL << pool_idx);
+			     ++word) {
+				__atomic_store_n(
+					words + word, 0, __ATOMIC_RELAXED
+				);
+			}
 		}
 
 		SET_OFFSET_OF(

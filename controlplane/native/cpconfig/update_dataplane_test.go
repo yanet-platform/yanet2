@@ -859,6 +859,54 @@ func Test_UpdateModules_GenerationCheckRefusalFreesCopy(t *testing.T) {
 	requireLeftAsFound(t, before, memory, module)
 }
 
+// Test_UpdateModules_InstallReservations verifies that even partial reservations
+// unwind before delivery and that a failed reservation cannot publish.
+func Test_UpdateModules_InstallReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail string
+		want string
+	}{
+		{"check refused", "c", "c"},
+		{"second reservation refused", "b", "cabBA"},
+		{"published before release", "", "cabipBAd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+			before := sharedState(memory)
+			module := newBlackhole(t, memory, "late")
+			refused := errors.New("reservation refused")
+			trace := make([]byte, 0, 8)
+			step := func(event byte) error {
+				trace = append(trace, event)
+				if tc.fail == string(event) {
+					return refused
+				}
+				return nil
+			}
+			err := cpconfig.UpdateModules(memory.Instance(), []*layout.CpModule{module},
+				cpconfig.WithInstallReservation(func() error { return step('a') }, func() { step('A') }),
+				cpconfig.WithInstallReservation(func() error { return step('b') }, func() { step('B') }),
+				cpconfig.WithInstallCheck(func() error { return step('c') }),
+				cpconfig.WithInstall(func() { step('i') }),
+				cpconfig.WithPublished(func() { step('p') }),
+				cpconfig.WithDelivery(func(dataplane *layout.DpConfig, generation *layout.CpConfigGen) {
+					step('d')
+					memory.Deliver(dataplane, generation)
+				}),
+			)
+			require.Equal(t, tc.want, string(trace))
+			if tc.fail != "" {
+				require.ErrorIs(t, err, refused)
+				requireLeftAsFound(t, before, memory, module)
+				return
+			}
+			require.NoError(t, err)
+			requireWorkersRunPublished(t, memory)
+		})
+	}
+}
+
 // newBlackhole returns a blackhole configuration of the name with extra
 // own counters of one value each.
 func newBlackhole(t testing.TB, memory *publishedFixture, name string, extra ...string) *layout.CpModule {

@@ -45,7 +45,7 @@ func Calculate(reals []Real, requestedPower uint32) (*Result, error) {
 	}
 
 	var totalWeight, totalCount, configuredWeight big.Int
-	identities := map[string]struct{}{}
+	identities := make(map[string]struct{}, len(reals))
 	for idx, real := range reals {
 		if real.Identity == "" {
 			return nil, fmt.Errorf("real %d: missing identity", idx)

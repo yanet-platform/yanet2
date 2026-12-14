@@ -67,7 +67,25 @@
 // 60: Rust SDK worker chunks store the total element count and the
 // nominal chunk length instead of the chunk count and equal length.
 // 61: counter registries store names in chunks.
-#define YANET_MODULE_ABI_VERSION 61
+// L3B sessions store the inner flow and the exact real incarnation.
+// 61: L3B publishes sequenced records with monotonic millisecond deadlines.
+// 62: L3B session and eligibility deadlines include host suspend time.
+// 63: The L3B session table owns each worker's WRR position.
+// 64: Per-worker object requests and L3B sample storage.
+// 65-67: L3B bindings, Echo groups and packet admission reasons.
+// 68-69: Counter periods and the module position index.
+// 70: Worker stamp for coherent counter reads.
+// 71: Managed packet counters reserve private words in the native pool.
+// 72: L3B reals carry a resolved source and IPv6 splice offset.
+// 73: L3B counts encapsulation refusals per module, VS and real.
+// 74: L3B registers contiguous forwarding outcomes for each scope.
+// 75: adjacent placements and incarnation-bound error distribution.
+// 76: per-service clone ingress and worker-shared fanout credit.
+// 77: retired configurations retain management state without placement.
+// 78: recoverable session growth and per-worker round acknowledgement.
+// 79: session layer retirement state.
+// 86: written L3B counter heads store the inverse even for period zero.
+#define YANET_MODULE_ABI_VERSION 87
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

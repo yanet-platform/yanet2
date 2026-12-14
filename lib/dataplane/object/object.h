@@ -19,6 +19,11 @@
 struct object_ectx;
 struct cp_object;
 
+// Run an explicit request on the owning worker, including idle rounds.
+typedef void (*object_request_handler)(
+	struct object_ectx *context, uint64_t generation
+);
+
 // Execution-context commit handler: a per-worker derivation hook,
 // run once per object execution context on every assignment pass of
 // a published generation.
@@ -39,6 +44,7 @@ typedef void (*object_commit_ectx_handler)(
 
 struct object {
 	char name[OBJECT_TYPE_LEN];
+	object_request_handler request_handler;
 	object_commit_ectx_handler commit_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
 	// object needs none. The control plane allocates a zeroed buffer

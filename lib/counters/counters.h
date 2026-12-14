@@ -45,6 +45,9 @@ struct counter {
 // still holds the values of the name that left; a storage spawned for the
 // registry zeroes it before any worker can count into it.
 #define COUNTER_FLAG_CLEAR_SLOT 1
+// Keep the public pair width while reserving private accounting words.
+#define COUNTER_FLAG_MANAGED_PAIR 2
+#define COUNTER_MANAGED_WORDS 8
 
 struct counter_registry {
 	struct memory_context *memory_context;

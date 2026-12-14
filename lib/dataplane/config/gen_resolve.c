@@ -194,6 +194,10 @@ chain_ectx_resolve_absolutes(
 		struct module_ectx *module_ectx = ADDR_OF(module_ptrs + idx);
 		chain_ectx->modules[idx] = module_ectx;
 		module_ectx_resolve_absolutes(module_ectx);
+		module_ectx->abs_next = NULL;
+		if (idx) {
+			chain_ectx->modules[idx - 1]->abs_next = module_ectx;
+		}
 	}
 }
 

@@ -38,7 +38,7 @@ dp_worker_ectx_and_gen_observed(
 	struct dp_worker *worker, struct config_gen_ectx *expected, uint64_t gen
 ) {
 	return ATOMIC_ADDR_OF(&worker->config_gen_ectx) == expected &&
-	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) >= gen;
+	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) == gen;
 }
 
 // Waits for a single worker to take the expected context and acknowledge
@@ -194,7 +194,8 @@ dp_config_commit_gen(
 	const uint64_t gen_seq = config_gen->gen + 1;
 
 	pthread_mutex_lock(&commit_lock);
-	if (dp_config->committed_gen_seq == gen_seq) {
+	if (dp_config->committed_gen_seq == gen_seq &&
+	    ADDR_OF(&dp_config->committed_gen) == config_gen) {
 		pthread_mutex_unlock(&commit_lock);
 		return;
 	}

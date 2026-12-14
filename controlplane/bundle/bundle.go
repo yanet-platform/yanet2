@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	// protobuf registry so the gateway HTTP/gRPC proxy can resolve
 	// operatorpb services.
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
+	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
 	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
@@ -33,6 +35,15 @@ import (
 )
 
 type serviceConstructor func() (gateway.Service, error)
+
+// L3BIdentity distinguishes resolved accounts from audit-only certificate subjects.
+func L3BIdentity(ctx context.Context) l3b.ResolvedIdentity {
+	p := core.FromContext(ctx)
+	if p == nil || !p.AccountResolved || p.IsAnonymous || p.AuthMethod != l3b.AuthMethodX509 {
+		return l3b.ResolvedIdentity{Anonymous: true}
+	}
+	return l3b.ResolvedIdentity{Username: p.User, AuthMethod: p.AuthMethod}
+}
 
 type serviceFactory struct {
 	Name string
@@ -228,6 +239,7 @@ func buildServices(
 					modulesCfg.L3B.Unwrap(),
 					l3b.WithLog(log),
 					l3b.WithReadyDeadline(opts.ReadyDeadline),
+					l3b.WithIdentityResolver(L3BIdentity),
 				)
 			},
 		},

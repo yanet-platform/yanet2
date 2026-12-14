@@ -7,7 +7,7 @@ import (
 
 // MaxModuleNameLen mirrors the C module config name buffer size, including the
 // terminating NUL.
-const MaxModuleNameLen = 80
+const MaxModuleNameLen = 256
 
 // ValidateModuleName checks that a module config name is present and fits the
 // C name buffer.

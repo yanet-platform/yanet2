@@ -341,27 +341,27 @@ func Test_GetMetricsRulesRequest_Validate(t *testing.T) {
 		{
 			name:    "config reaches byte limit",
 			request: &aclpb.GetMetricsRulesRequest{Config: overlong},
-			message: "config must be shorter than 80 bytes",
+			message: "config must be shorter than 256 bytes",
 		},
 		{
 			name:    "device reaches byte limit",
 			request: &aclpb.GetMetricsRulesRequest{Device: overlong},
-			message: "device must be shorter than 80 bytes",
+			message: "device must be shorter than 256 bytes",
 		},
 		{
 			name:    "pipeline reaches byte limit",
 			request: &aclpb.GetMetricsRulesRequest{Pipeline: overlong},
-			message: "pipeline must be shorter than 80 bytes",
+			message: "pipeline must be shorter than 256 bytes",
 		},
 		{
 			name:    "function reaches byte limit",
 			request: &aclpb.GetMetricsRulesRequest{Function: overlong},
-			message: "function must be shorter than 80 bytes",
+			message: "function must be shorter than 256 bytes",
 		},
 		{
 			name:    "chain reaches byte limit",
 			request: &aclpb.GetMetricsRulesRequest{Chain: overlong},
-			message: "chain must be shorter than 80 bytes",
+			message: "chain must be shorter than 256 bytes",
 		},
 		{
 			name: "wildcard selectors",

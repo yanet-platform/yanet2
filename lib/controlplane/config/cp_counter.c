@@ -240,6 +240,13 @@ cp_config_counter_storage_registry_insert(
 			struct cp_counter_storage *src = prev_items + i;
 			memcpy(dst->tags, src->tags, sizeof(dst->tags));
 			dst->tag_count = src->tag_count;
+			dst->position_epoch = src->position_epoch;
+			dst->position_count = src->position_count;
+			dst->position_bucket = src->position_bucket;
+			dst->position_next = src->position_next;
+			EQUATE_OFFSET(
+				&dst->position_context, &src->position_context
+			);
 			EQUATE_OFFSET(&dst->storage, &src->storage);
 		}
 		memory_bfree(
@@ -267,6 +274,11 @@ cp_config_counter_storage_registry_insert(
 		ADDR_OF(&registry->items) + registry->count;
 	SET_OFFSET_OF(&dst->storage, storage);
 	dst->tag_count = tag_count;
+	dst->position_epoch = 0;
+	dst->position_count = 0;
+	dst->position_bucket = 0;
+	dst->position_next = 0;
+	SET_OFFSET_OF(&dst->position_context, NULL);
 	for (size_t i = 0; i < tag_count; ++i) {
 		dst->tags[i] = tags[i];
 	}
@@ -366,6 +378,17 @@ cp_config_counter_storage_registry_find(
 	list[cnt] = NULL;
 
 	return list;
+}
+
+struct cp_counter_storage *
+cp_counter_storage_previous(
+	struct cp_config_counter_storage_registry *registry,
+	const struct cp_counter_storage *current
+) {
+	uint32_t idx =
+		tag_index_lookup(registry, current->tags, current->tag_count);
+	return idx == HASH_INDEX_INVALID ? NULL
+					 : ADDR_OF(&registry->items) + idx;
 }
 
 struct counter_storage *

@@ -72,7 +72,8 @@ fill_outer_ip4_from_inner(struct rte_ipv4_hdr *outer, struct packet *inner) {
 		);
 		outer->type_of_service = inner_hdr->type_of_service;
 		outer->packet_id = inner_hdr->packet_id;
-		outer->fragment_offset = inner_hdr->fragment_offset;
+		outer->fragment_offset =
+			inner_hdr->fragment_offset & rte_cpu_to_be_16(0x7fff);
 		outer->time_to_live = inner_hdr->time_to_live;
 		outer->next_proto_id = IPPROTO_IPIP;
 		return rte_be_to_cpu_16(inner_hdr->total_length);
@@ -156,7 +157,8 @@ packet_ip4_encap(
 	outer_hdr.version_ihl = 0x45;
 
 	int inner_size = fill_outer_ip4_from_inner(&outer_hdr, packet);
-	if (inner_size < 0) {
+	if (inner_size < 0 ||
+	    (size_t)inner_size > UINT16_MAX - sizeof(outer_hdr)) {
 		return -1;
 	}
 	if (dscp_flag != DSCP_MARK_ALWAYS) {
@@ -188,7 +190,7 @@ packet_ip6_encap(
 	rte_memcpy(&outer_hdr.dst_addr, dst, NET6_LEN);
 
 	int inner_size = fill_outer_ip6_from_inner(&outer_hdr, packet);
-	if (inner_size < 0) {
+	if (inner_size < 0 || inner_size > UINT16_MAX) {
 		return -1;
 	}
 	if (dscp_flag != DSCP_MARK_ALWAYS) {
@@ -385,7 +387,7 @@ packet_ip4_encap_gre(
 	outer.ip.version_ihl = 0x45;
 
 	int inner_size = fill_outer_ip4_from_inner(&outer.ip, packet);
-	if (inner_size < 0) {
+	if (inner_size < 0 || (size_t)inner_size > UINT16_MAX - sizeof(outer)) {
 		return -1;
 	}
 	outer.ip.total_length = rte_cpu_to_be_16(sizeof(outer) + inner_size);
@@ -419,7 +421,8 @@ packet_ip6_encap_gre(
 	rte_memcpy(&outer.ip.dst_addr, dst, NET6_LEN);
 
 	int inner_size = fill_outer_ip6_from_inner(&outer.ip, packet);
-	if (inner_size < 0) {
+	if (inner_size < 0 ||
+	    (size_t)inner_size > UINT16_MAX - sizeof(outer.gre)) {
 		return -1;
 	}
 	outer.ip.payload_len = rte_cpu_to_be_16(sizeof(outer.gre) + inner_size);

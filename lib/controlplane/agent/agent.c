@@ -360,6 +360,9 @@ agent_attach(
 			ADDR_OF(&old_registry->agents[agent_idx]);
 		if (!strncmp(old_agent->name, agent_name, AGENT_NAME_LEN)) {
 			found = true;
+			__atomic_store_n(
+				&old_agent->superseded, 1, __ATOMIC_RELEASE
+			);
 			SET_OFFSET_OF(
 				&old_registry->agents[agent_idx], new_agent
 			);

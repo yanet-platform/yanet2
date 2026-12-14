@@ -12,6 +12,31 @@ struct worker_round {
 	struct config_gen_ectx *config_gen_ectx;
 };
 
+static inline void
+worker_object_request(struct worker_round round) {
+	struct config_gen_ectx *root = round.config_gen_ectx;
+	if (!__atomic_load_n(&root->pending_object, __ATOMIC_RELAXED)) {
+		return;
+	}
+	uint64_t request =
+		__atomic_exchange_n(&root->pending_object, 0, __ATOMIC_ACQUIRE);
+	struct object_ectx *context =
+		config_gen_ectx_get_object(root, request - 1);
+	if (!context || !context->abs_cp_object) {
+		return;
+	}
+	struct dp_config *config = ADDR_OF(&round.cp_config_gen->dp_config);
+	uint64_t idx = context->abs_cp_object->dp_object_idx;
+	if (idx < config->object_count) {
+		struct dp_object *objects = ADDR_OF(&config->dp_objects);
+		if (objects[idx].request_handler) {
+			objects[idx].request_handler(
+				context, round.cp_config_gen->gen
+			);
+		}
+	}
+}
+
 // Prepare the worker state that precedes packet processing.
 //
 // The caller evaluates current_time_ns before entering this helper. The
@@ -19,6 +44,19 @@ struct worker_round {
 // ordering.
 static inline struct worker_round
 worker_round_prepare(struct dp_worker *dp_worker, uint64_t current_time_ns) {
+	// Only the request issued after the head store can be acknowledged.
+	uint32_t requested = 1;
+	if (__atomic_load_n(&dp_worker->growth_fence, __ATOMIC_RELAXED) ==
+	    requested) {
+		__atomic_compare_exchange_n(
+			&dp_worker->growth_fence,
+			&requested,
+			0,
+			false,
+			__ATOMIC_SEQ_CST,
+			__ATOMIC_RELAXED
+		);
+	}
 	__atomic_store_n(
 		&dp_worker->current_time, current_time_ns, __ATOMIC_RELAXED
 	);
@@ -49,6 +87,7 @@ worker_round_prepare(struct dp_worker *dp_worker, uint64_t current_time_ns) {
 	// worklists itself.
 	if (round.config_gen_ectx != NULL) {
 		config_gen_ectx_schedules_prepare(round.config_gen_ectx);
+		worker_object_request(round);
 	}
 
 	return round;

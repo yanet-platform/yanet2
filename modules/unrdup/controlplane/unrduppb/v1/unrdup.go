@@ -29,11 +29,35 @@ func (m *UpdateConfigRequest) Validate() error {
 		return fmt.Errorf("config: %w", err)
 	}
 
-	return nil
+	return validateRevision(m.GetExpectedRevision(), m.GetRetire(), true)
 }
 
 func (m *DeleteConfigRequest) Validate() error {
-	return commonpb.ValidateModuleName("name", m.GetName())
+	if err := commonpb.ValidateModuleName("name", m.GetName()); err != nil {
+		return err
+	}
+	return validateRevision(m.GetExpectedRevision(), m.GetRetire(), false)
+}
+
+func validIdentity(value []byte) bool {
+	return len(value) == 32 && [32]byte(value) != [32]byte{}
+}
+
+func validateRevision(revision []byte, retire [][]byte, create bool) error {
+	if create && len(revision) == 0 && len(retire) == 0 {
+		return nil
+	}
+	if !validIdentity(revision) {
+		return errors.New("expected_revision must be a nonzero 32-byte value")
+	}
+	seen := map[string]bool{}
+	for _, identity := range retire {
+		if !validIdentity(identity) || seen[string(identity)] {
+			return errors.New("invalid or duplicate retirement")
+		}
+		seen[string(identity)] = true
+	}
+	return nil
 }
 
 func (m *Config) Validate() error {
@@ -47,8 +71,8 @@ func (m *Config) Validate() error {
 }
 
 func (m *Service) Validate() error {
-	if len(m.GetPeers()) == 0 {
-		return errors.New("peers must contain at least one peer")
+	if m.GetPeers() == nil {
+		return errors.New("peers are required")
 	}
 	if len(m.GetEndpoints()) == 0 {
 		return errors.New("endpoints must contain at least one endpoint")
@@ -67,6 +91,12 @@ func (m *Service) Validate() error {
 		}
 		seenEndpoints[key] = struct{}{}
 	}
+	if m.Locals == nil || m.Ingress == "" || m.FanoutRate == 0 || m.FanoutBurst == 0 {
+		return errors.New("locals, ingress and positive rate and burst are required")
+	}
+	if !validIdentity(m.Incarnation) || !validIdentity(m.ModuleIncarnation) {
+		return errors.New("invalid service or module incarnation")
+	}
 
 	return nil
 }
@@ -79,6 +109,9 @@ func (m *Endpoint) Validate() error {
 
 	switch m.GetProtocol() {
 	case Protocol_PROTOCOL_TCP, Protocol_PROTOCOL_UDP:
+		if !validIdentity(m.VsIncarnation) {
+			return errors.New("invalid VS incarnation")
+		}
 		return nil
 	default:
 		return fmt.Errorf("protocol unknown value %d", m.GetProtocol())

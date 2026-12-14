@@ -45,6 +45,7 @@ struct dp_device {
  */
 struct dp_object {
 	char name[OBJECT_TYPE_LEN];
+	object_request_handler request_handler;
 	object_commit_ectx_handler commit_ectx_handler;
 	// Size of the object's private per-context buffer, zero when the
 	// object needs none; mirrors the loaded object's declaration.
@@ -141,6 +142,8 @@ struct dp_worker {
 	// is appended to dp_config->workers, so a reader bounded by
 	// worker_count only ever observes live assignments.
 	uint32_t assignment_count;
+	// 2 blocks acknowledgement, 1 requests a round boundary, 0 is idle.
+	uint32_t growth_fence;
 	struct dp_worker_assignment *assignments;
 
 	// Offset pointer to the execution context this worker runs,
@@ -152,6 +155,8 @@ struct dp_worker {
 	// first generation carrying execution contexts is assigned, which
 	// keeps the worker on the pre-configuration drop path.
 	struct config_gen_ectx *config_gen_ectx;
+	// Single-writer stamp for the counters changed by a module invocation.
+	uint64_t counter_sequence;
 };
 
 // Value written to dp_config.ready_magic by dp_config_mark_ready once the

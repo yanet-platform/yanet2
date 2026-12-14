@@ -14,28 +14,28 @@
 #include "lookup.h"
 
 void
-l3s_key_of_packet(struct packet *packet, struct l3s_key *key) {
+l3s_key_of_packet(
+	struct packet *packet, bool ports_present, struct l3s_key *key
+) {
 	memset(key, 0, sizeof(*key));
 
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
-	uint16_t src_port = 0;
-	if (packet->transport_header.type == IPPROTO_TCP) {
-		struct rte_tcp_hdr *tcp_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_tcp_hdr *,
-			packet->transport_header.offset
-		);
-		src_port = rte_be_to_cpu_16(tcp_hdr->src_port);
-	} else {
-		struct rte_udp_hdr *udp_hdr = rte_pktmbuf_mtod_offset(
-			mbuf,
-			struct rte_udp_hdr *,
-			packet->transport_header.offset
-		);
-		src_port = rte_be_to_cpu_16(udp_hdr->src_port);
+	key->transport = packet->transport_header.type;
+	key->ports_present = ports_present;
+	if (ports_present) {
+		// Both transports begin with the two network-order ports.
+		rte_be16_t ports[2];
+		memcpy(ports,
+		       rte_pktmbuf_mtod_offset(
+			       mbuf,
+			       const void *,
+			       packet->transport_header.offset
+		       ),
+		       sizeof(ports));
+		key->src_port = rte_be_to_cpu_16(ports[0]);
+		key->dst_port = rte_be_to_cpu_16(ports[1]);
 	}
-	key->src_port = src_port;
 
 	if (packet->network_header.type ==
 	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
@@ -46,6 +46,7 @@ l3s_key_of_packet(struct packet *packet, struct l3s_key *key) {
 		);
 		key->family = 4;
 		memcpy(key->src_addr, &ipv4_hdr->src_addr, 4);
+		memcpy(key->dst_addr, &ipv4_hdr->dst_addr, 4);
 	} else {
 		struct rte_ipv6_hdr *ipv6_hdr = rte_pktmbuf_mtod_offset(
 			mbuf,
@@ -54,5 +55,6 @@ l3s_key_of_packet(struct packet *packet, struct l3s_key *key) {
 		);
 		key->family = 6;
 		memcpy(key->src_addr, ipv6_hdr->src_addr, 16);
+		memcpy(key->dst_addr, ipv6_hdr->dst_addr, 16);
 	}
 }
