@@ -195,6 +195,19 @@ other hard domains cannot be raised through this section. Collection resource fa
 `ResourceExhausted` even below a representation ceiling; there is no
 workload-fit guarantee.
 
+`l3b.policy.status_max_counter_cells` is a restart-required positive uint32.
+Absent or null selects the provisional default 65536; zero is invalid. Each O16
+or O17 page reserves one packet/byte pair per metric per contributing storage,
+including zero pairs. Count shared physical pairs only once in the sum. Defer a
+whole group to the next page if only the remaining budget is insufficient.
+If the group exceeds a fresh page's budget, report that group as `UNAVAILABLE`
+with provenance and no values or accumulation ID. This is distinct from a
+collection resource failure. O17 cursors track totals and reasons separately
+before the first worker/Echo row. O17 also uses this limit independently for
+position-index probes, including collisions. It does not bound sampling retries
+or elapsed time. Check accepted configuration readability and required group
+availability before reducing the budget.
+
 All operational timeouts, intervals and freshness budgets are configurable at
 their owner. Numerical durations are defaults or explicit targets, not hidden
 implementation constants. This includes create-permit lifetime(default300000ms)
@@ -344,6 +357,9 @@ retain authored-order target failures and all-or-nothing application.
   authorization, a mutation token, a deduplication key nor a payload binding.
   One accepted creation invalidates every permit from the preceding absence
   interval, and deletion never restores old authorization.
+- O01: сервер выдаёт отдельный случайный идентификатор будущего экземпляра `planned_incarnation` длиной 32 байта. При создании сервер использует этот идентификатор. Поле `permit` остаётся непрозрачным.
+  В запросе O01 с полем `resolve_incarnation` укажите идентификатор `planned_incarnation`, вид и имя исходной попытки. Неверная длина даёт `InvalidArgument`. Если действующая запись содержит другой вид или имя, сервер возвращает `Aborted` и сохраняет разрешение.
+  Под блокировкой писателя сервер отменяет только указанное разрешение и читает текущий экземпляр. Ответ содержит `resolved_incarnation` и, при наличии объекта, `current_incarnation`. Сервер не выдаёт разрешение и не меняет публикацию. Проверку можно повторить после смены владельца. Отсутствие объекта не доказывает, что объект никогда не существовал.
 - Each permit is bound to its issuance's exact object kind, name, dataplane
   instance and owner context, including owner epoch. A well-shaped token unknown
   to the authoritative permit registry or bound to another such context is

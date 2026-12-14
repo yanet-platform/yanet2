@@ -73,7 +73,8 @@ remain unchanged. This selects no new configuration transport or message schema.
 ### Desired snapshot delivery
 
 Desired snapshots contain the full managed inventory.
-CP,not adapter,assigns Service incarnation on creation.
+Перед созданием оператор сохраняет вид, имя и идентификатор `planned_incarnation` в `CreatePending`. Если запись не удалась, оператор не отправляет запрос. Оператор проверяет исход через O01 до согласования нового состава, даже если имя исчезло из снимка. Оператор сохраняет владение только при точном совпадении идентификаторов. Оператор удаляет намерение той же записью. При смене имени оператор сначала снимает привязки и удаляет выбывшую собственную VS. Новая VS получает отдельную таблицу сеансов.
+
 The operator rereads snapshots on start and reconciles accepted CP state.
 GetService/ListServices are not desired inventory. Atomic snapshot publication
 does not imply simultaneous application. A read failure is not empty inventory
