@@ -41,7 +41,7 @@ func servedSweep(t *testing.T) (*bed, *instance) {
 		config.CPMemory = uint64(64 * datasize.MB)
 	})
 	names := make([]string, 0, sweptStates)
-	objects := make([]*stateObject, 0, sweptStates)
+	objects := make([]*sdkfixture.StateHandle, 0, sweptStates)
 	for idx := range sweptStates {
 		name := fmt.Sprintf("state %d", idx)
 		names = append(names, name)
@@ -67,8 +67,8 @@ func Test_Sweep_Free_ReleasesLinksOnly(t *testing.T) {
 	require.NoError(t, sweep.config.Free())
 
 	require.Equal(t, free, bed.agent.FreeSize())
-	require.Equal(t, uint64(11), sdkfixture.StateSeed(left.entity))
-	require.Equal(t, uint64(22), sdkfixture.StateSeed(right.entity))
+	require.Equal(t, uint64(11), left.Body().Seed)
+	require.Equal(t, uint64(22), right.Body().Seed)
 }
 
 // Test_Sweep_Run_CountsInThePickedObject verifies that the module counts each

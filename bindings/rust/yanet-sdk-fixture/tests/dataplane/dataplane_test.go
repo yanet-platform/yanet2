@@ -483,7 +483,7 @@ func Test_Tally_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *testing.T
 		if err != nil {
 			return nil, err
 		}
-		seen := &sdkfixture.TallyBody(config.Header()).Seen
+		seen := &config.Body().Seen
 		require.Equal(t, owner.Instance.Dp.WorkerCount, seen.Workers)
 		require.False(t, seen.Slots.IsNil())
 		return config.Free, nil

@@ -184,11 +184,11 @@ type rustFrontend struct {
 	file  *elf.File
 	// image reads the statics whose fields are constants, made when the
 	// first is named.
-	image   *elfImage
-	externs map[string]externView
-	modules map[string]string
-	lowered map[dwarf.Type]storageType
-	reached map[string]storageType
+	image    *elfImage
+	externs  map[string]externView
+	bindings map[string]bindingRequest
+	lowered  map[dwarf.Type]storageType
+	reached  map[string]storageType
 	// symbols holds every named declaration of each Rust type, one per
 	// definition lowered, so that all of them take one Go name.
 	symbols map[string][]*typeSymbol
@@ -217,7 +217,7 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 	}
 	types.Prepare()
 	return &rustFrontend{
-		types: types, file: file, externs: options.Externs, modules: options.Modules,
+		types: types, file: file, externs: options.Externs, bindings: options.Bindings,
 		lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
 		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
 	}, nil
@@ -233,7 +233,8 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
 	aliases := map[string]string{}
 	bindings := map[string]bool{}
-	registered := map[string]bool{}
+	registered := map[[2]string]bool{}
+	objects := map[string]string{}
 	var enums []string
 	for _, name := range constants {
 		path, _, renamed := strings.Cut(name, "=")
@@ -270,25 +271,40 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			if value.Root == nil {
 				continue
 			}
-			moduleType := value.Constant.Text
-			if bindings[value.Field] || registered[moduleType] || aliases[value.Identity] != "" {
-				return nil, fmt.Errorf("%w: duplicate module binding %s.%s (%q)", errDefinitionsDisagree, path, value.Field, moduleType)
+			request := m.bindings[value.Field]
+			key := [2]string{request.Kind, value.Constant.Text}
+			identity := request.Kind + "<" + value.Identity + ">"
+			if bindings[value.Field] || registered[key] || aliases[identity] != "" {
+				return nil, fmt.Errorf("%w: duplicate %s binding %s.%s (%q)", errDefinitionsDisagree, request.Kind, path, value.Field, value.Constant.Text)
 			}
 			bindings[value.Field] = true
-			registered[moduleType] = true
-			// A registration is nominal even when another module uses the
-			// same body. Share the storage graph, not the declaration.
+			registered[key] = true
+			if request.Kind == "Object" {
+				objects[value.Identity] = value.Constant.Name
+			}
+			// Two registrations can share storage, never the declaration.
 			root := *value.Root
-			root.Identity = value.Identity
-			root.ModuleType = value.Constant.Name
-			aliases[root.Identity] = m.modules[value.Field]
+			root.Identity = identity
+			root.Registration = &registration{Kind: request.Kind, Type: value.Constant.Name, Handle: request.Handle, Links: value.Links}
+			aliases[root.Identity] = request.Root
 			m.track(root.Symbol())
 			graph.Roots = append(graph.Roots, &root)
 		}
 	}
-	for _, field := range sortedKeys(m.modules) {
+	for _, field := range sortedKeys(m.bindings) {
 		if !bindings[field] {
-			return nil, fmt.Errorf("%w: expected a module binding for %s", errNoDefinition, field)
+			return nil, fmt.Errorf("%w: expected a %s binding for %s", errNoDefinition, m.bindings[field].Kind, field)
+		}
+	}
+	// A target can be declared after the module, even in another static.
+	for _, root := range graph.Roots {
+		reg := root.(*recordType).Registration
+		for idx, link := range reg.Links {
+			name, ok := objects[link.Target]
+			if !ok {
+				return nil, fmt.Errorf("%w: %s.%s requires an object binding for %s", errNoDefinition, reg.Type, link.Field, link.Target)
+			}
+			reg.Links[idx].Target = name
 		}
 	}
 	for _, root := range append(slices.Clone(roots), enums...) {

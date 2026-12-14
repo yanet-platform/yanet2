@@ -47,7 +47,7 @@ type FibRoute struct {
 // a range that ends before it starts are refused before anything is
 // allocated. A failure frees what the build took; an exhausted agent
 // fails with the allocator's out-of-memory error.
-func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*sdk.Module, error) {
+func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*FibHandle, error) {
 	for idx, route := range fib.Routes {
 		if route.Device < 0 || route.Device >= len(fib.Devices) {
 			return nil, fmt.Errorf(

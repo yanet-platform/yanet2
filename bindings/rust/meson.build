@@ -69,14 +69,15 @@ if sdk_rust_fixtures.enabled()
     'yanet_shm::opaque::Opaque<yanet_sys::bindings::memory_context>=MemoryContext',
   ]
   rust_sdk_fixture_layout_roots = [
-    '-module', 'fixture_type=FixtureModule',
-    '-module', 'tally_type=TallyModule',
-    '-module', 'fib_type=FibModule',
-    '-module', 'assign_type=AssignModule',
-    '-module', 'hosts_type=HostsModule',
-    '-module', 'stash_type=StashModule',
-    '-module', 'sweep_type=SweepModule',
-    'yanet_sys::dp::object::ObjectConfig<yanet_sdk_fixture::StateConfig>',
+    '-tag', 'sdk_rust_fixtures',
+    '-module', 'fixture_type=FixtureModule,FixtureHandle',
+    '-module', 'tally_type=TallyModule,TallyHandle',
+    '-module', 'fib_type=FibModule,FibHandle',
+    '-module', 'assign_type=AssignModule,AssignHandle',
+    '-module', 'hosts_type=HostsModule,HostsHandle',
+    '-module', 'stash_type=StashModule,StashHandle',
+    '-module', 'sweep_type=SweepModule,SweepHandle',
+    '-object', 'state_type=StateObject,StateHandle',
   ]
   rust_sdk_fixture_layout = custom_target(
     'sdk-fixture-layout',

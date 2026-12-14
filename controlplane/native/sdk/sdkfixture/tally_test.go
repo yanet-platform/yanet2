@@ -56,7 +56,7 @@ func Test_NewTallyConfig_PerWorkerFieldHoldsEveryWorker(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, module.Free()) })
 
-	seen := &sdkfixture.TallyBody(module.Header()).Seen
+	seen := &module.Body().Seen
 
 	require.Equal(t, owner.Instance.Dp.WorkerCount, seen.Workers)
 	require.False(t, seen.Slots.IsNil(), "no slot block")
@@ -71,7 +71,7 @@ func Test_BuildModule_AlignedBody(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, module.Free()) })
 
 	base := uintptr(unsafe.Pointer(module.Header()))
-	body := uintptr(unsafe.Pointer(sdkfixture.TallyBody(module.Header())))
+	body := uintptr(unsafe.Pointer(module.Body()))
 	require.Zero(t, base%sdkfixture.TallyModuleAlign)
 	require.Zero(t, body%sdkfixture.TallyConfigAlign)
 	require.Greater(t, body-base, unsafe.Sizeof(layout.CpModule{}))
@@ -98,11 +98,11 @@ func Test_BuildModule_BlockLimit(t *testing.T) {
 	require.Nil(t, module)
 	require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 
-	module, err = sdk.BuildModule(owner, "oversized", func(*oversized) error {
+	tooLarge, err := sdk.BuildModule(owner, "oversized", func(*oversized) error {
 		t.Fatal("the root exceeds the block limit")
 		return nil
 	})
-	require.Nil(t, module)
+	require.Nil(t, tooLarge)
 	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 	require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
 	require.NotErrorIs(t, err, shmalloc.ErrNoMemory)

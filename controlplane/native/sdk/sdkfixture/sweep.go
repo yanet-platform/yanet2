@@ -19,7 +19,7 @@ import (
 // twice, whose commit would panic in the dataplane and abort it, are
 // refused before anything is allocated. A failure frees what the build
 // took; an exhausted agent fails with the allocator's out-of-memory error.
-func NewSweepConfig(owner *agent.Agent, name string, states []string) (*sdk.Module, error) {
+func NewSweepConfig(owner *agent.Agent, name string, states []string) (*SweepHandle, error) {
 	if err := checkStates(states); err != nil {
 		return nil, fmt.Errorf("states of module %q: %w", name, err)
 	}

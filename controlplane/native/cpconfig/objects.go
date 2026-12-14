@@ -72,17 +72,21 @@ func FiniObjects(objects []*layout.CpObject) {
 	shmalloc.ContextFiniMany(contexts)
 }
 
+// CheckObjectName checks the instance name before a typed builder allocates.
+func CheckObjectName(name string) error {
+	return checkNames("object", nameField{"name", name, len(layout.CpObject{}.Name)})
+}
+
 // CheckObjectNames refuses an object type or name its field cannot hold
 // whole.
 //
 // A typed build checks them before it allocates its object, so a refused
 // name leaves the agent untouched.
 func CheckObjectNames(objectType, name string) error {
-	return checkNames(
-		"object",
-		nameField{"type", objectType, len(layout.CpObject{}.Type)},
-		nameField{"name", name, len(layout.CpObject{}.Name)},
-	)
+	if err := checkNames("object", nameField{"type", objectType, len(layout.CpObject{}.Type)}); err != nil {
+		return err
+	}
+	return CheckObjectName(name)
 }
 
 // lookupDataplaneObject returns the index of the dataplane's object type

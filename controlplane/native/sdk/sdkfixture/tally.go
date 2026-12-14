@@ -4,7 +4,6 @@ package sdkfixture
 
 import (
 	"fmt"
-	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -33,15 +32,10 @@ const parityValues = 2 * trafficValues
 // A name its field cannot hold is refused before anything is allocated.
 // A failure frees what the build took; an exhausted agent fails with the
 // allocator's out-of-memory error.
-func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool) (*sdk.Module, error) {
+func NewTallyConfig(owner *agent.Agent, name string, word uint64, withLanes bool) (*TallyHandle, error) {
 	return sdk.BuildModule(owner, name, func(config *TallyModule) error {
 		return buildTally(config, owner.Instance.Dp.WorkerCount, word, withLanes)
 	})
-}
-
-// TallyBody returns the body of a tally configuration.
-func TallyBody(module *layout.CpModule) *TallyConfig {
-	return &(*TallyModule)(unsafe.Pointer(module)).Body
 }
 
 // tallyCounter is a counter a tally build registers: in the registry of

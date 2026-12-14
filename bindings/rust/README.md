@@ -20,7 +20,7 @@ builds, publishes and reads the configurations is the native Go one
 | `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`) and `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), and the object type `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
 | `yanet-packet` | `no_std` | packet header views, extractable to its own repository |
 
-## Module configurations
+## Building modules and linked objects
 
 In the [layout target](../../controlplane/native/cmd/shmgen/README.md#rust-layout-target),
 retain `ModuleConfig<<MyModule as Module>::Config>` and declare a
@@ -28,7 +28,16 @@ retain `ModuleConfig<<MyModule as Module>::Config>` and declare a
 by `yanet_sdk::layout::module::<MyModule>()`. The module impl supplies
 both the registered name and the configuration. The binding lives only
 in the layout ELF. Generate the complete allocation, including any gap
-between header and body, with `-module module_type=MyModuleRoot`.
+between header and body, with `-module module_type=MyModuleRoot,MyHandle`.
+For state, retain `ObjectConfig<<State as Object>::Config>` and use
+`ObjectBinding<State>`, `object::<State>()` and
+`-object state_type=StateObject,StateHandle`. A direct `state: ObjectLink<State>`
+gives the module root a `LinkState(name)` method. It records a link to the
+registered type by name, not a pointer to a particular allocation.
+For `type Config = ObjectLink<State>` the method is `Link(name)`.
+Initialize each link during fill; zero is a valid index, not an unset marker.
+As with `cpconfig.LinkObject`, repeated names reuse their index. A different
+name adds another dependency; assigning the index never removes the old one.
 
 In the package containing the generated Go root, implement
 `func (m *MyModuleRoot) ReleaseBody()` for the resources its body owns.
@@ -37,10 +46,21 @@ The header is initialized and the body starts empty. Attach each resource
 as soon as acquired: a failed fill calls the same `ReleaseBody` as normal
 retirement. Do not copy relative pointers or free the header or root.
 
-Publish the returned owner's `Header()` through `cpconfig.UpdateModules`.
-Keep the owner until `Free()` succeeds, including when publication fails.
-A live generation prevents release; retry after it drains. A successful
-free invalidates the borrowed header and makes further frees harmless.
+`sdk.BuildObject` has the same contract with its own `ReleaseBody`.
+Once a build succeeds, even before publication, treat `Body()` as a
+read-only loan. Only explicit synchronization protocols permit updates
+to live state. Never change geometry, links or worker-owned data through
+the loan. Go cannot revoke a pointer or enforce deep immutability.
+
+Publish the two owners' `Header()` values independently with
+`cpconfig.UpdateObjects` and `cpconfig.UpdateModules`. The object must
+exist when publishing the module, not when constructing it. Replacing a
+module does not retire the object. Keep each owner until `Free()` succeeds,
+including when publication fails. A live generation prevents release;
+retry after it drains. A successful free invalidates all loans, makes
+both accessors return nil and makes further frees harmless.
+Keep the mapping and agent valid throughout. Neither the owner nor its
+loans protect the arena against another attachment under the same name.
 
 ## Objects
 
@@ -63,15 +83,11 @@ plugin of a module that lists it,
 module's plugin carries its object types, or in a plugin of its own through
 `export_object!`: every plugin exports one `yanet_module_abi_version`.
 
-Generate an object's complete allocation by retaining `ObjectConfig<StateConfig>`
-in the layout target and naming it as a root instead of its body alone.
-The generated Go view, `ObjectConfigStateConfig`, contains
-`Header layout.CpObject` and `Body StateConfig`, with the padding, total size
-and body offset taken from Rust. Allocate it through the shared-memory
-allocator, which provides the alignment Rust requires (its `Align` constant),
-and pass its `Header` to publication. Go's own struct alignment is not
-sufficient for bodies aligned above eight bytes. The fixture's native builder
-in `controlplane/native/sdk/sdkfixture/state.go` uses this path.
+The [state builder](../../controlplane/native/sdk/sdkfixture/state.go) fills
+a generated `StateObject` in place and returns a `*StateHandle`. Use
+`sdk.BuildObject` rather than allocating a Go value: the body offset comes
+from Rust and the shared-memory allocator satisfies alignments above eight
+bytes. Never infer the body address from the size of `layout.CpObject`.
 
 Choose the shape of one worker's state in Rust. `PerWorker<[T; N]>` is a
 single fixed-size slot, `PerWorker<[T]>` is a runtime-length slice and

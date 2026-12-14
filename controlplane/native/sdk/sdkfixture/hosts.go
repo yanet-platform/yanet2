@@ -41,7 +41,7 @@ type Host struct {
 // twice and an index past the largest block are refused before anything
 // is allocated. A failure frees what the build took; an exhausted agent
 // fails with the allocator's out-of-memory error.
-func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*sdk.Module, error) {
+func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*HostsHandle, error) {
 	if err := checkHosts(hosts); err != nil {
 		return nil, fmt.Errorf("hosts of module %q: %w", name, err)
 	}

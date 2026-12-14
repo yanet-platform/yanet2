@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/elf"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,12 +41,25 @@ func Test_Rust_ModuleBindings(t *testing.T) {
 	opts.ImportPath = "example.com/view"
 	opts.Language = "rust"
 	opts.Constants = []string{"yanet_sdk::layout::GOOD"}
-	opts.Modules = map[string]string{"first_type": "FirstModule", "second_type": "SecondModule"}
-	opts.Externs = map[string]externView{moduleHeader: {Package: "github.com/yanet-platform/yanet2/controlplane/native/layout", Name: "CpModule"}}
+	opts.Bindings = map[string]bindingRequest{
+		"first_type": {Kind: "Module", Root: "FirstModule"}, "second_type": {Kind: "Module", Root: "SecondModule"},
+	}
+	opts.Externs = map[string]externView{moduleHeader: {Package: nativeLayout, Name: "CpModule"}}
 	one := opts
 	one.Constants = []string{"yanet_sdk::layout::ONE"}
-	one.Modules = map[string]string{"first_type": "FirstModule"}
+	one.Bindings = map[string]bindingRequest{"first_type": {Kind: "Module", Root: "FirstModule"}}
 	require.NoError(t, run(one, nil))
+	tagged := one
+	tagged.Tag = "amd64.v3"
+	require.NoError(t, run(tagged, nil))
+	tagged.Tag = "linux || windows"
+	require.Error(t, run(tagged, nil))
+	objects := map[string]bindingRequest{
+		"left_type": {Kind: "Object", Root: "LeftObject"}, "right_type": {Kind: "Object", Root: "RightObject"},
+	}
+	opts.Constants = append(opts.Constants, "yanet_sdk::layout::OBJECTS")
+	maps.Copy(opts.Bindings, objects)
+	opts.Externs[objectHeader] = externView{Package: nativeLayout, Name: "CpObject"}
 	require.NoError(t, run(opts, nil))
 
 	// Pin the generated registrations against the fixture's own header,
@@ -54,7 +68,7 @@ func Test_Rust_ModuleBindings(t *testing.T) {
 	header.Language = "rust"
 	header.ImportPath = opts.Externs[moduleHeader].Package
 	header.TestOutput = ""
-	require.NoError(t, run(header, []string{"yanet_sys::bindings::cp_module=CpModule"}))
+	require.NoError(t, run(header, []string{"yanet_sys::bindings::cp_module=CpModule", "yanet_sys::bindings::cp_object=CpObject"}))
 	file, err := elf.Open(binary)
 	require.NoError(t, err)
 	defer file.Close()
@@ -72,10 +86,52 @@ func TestRegistrations(t *testing.T) {
 	if header, name := second.ModuleHeader(); header != &second.Header || name != "second" {
 		t.Fatal("wrong second module registration")
 	}
+	var left layout.LeftObject
+	var right layout.RightObject
+	if _, alias := any(&left).(*layout.RightObject); alias {
+		t.Fatal("object registrations collapsed")
+	}
+	if header, name := left.ObjectHeader(); header != &left.Header || name != "first" {
+		t.Fatal("module and object with the same name must be independent")
+	}
+	if header, name := right.ObjectHeader(); header != &right.Header || name != "right" {
+		t.Fatal("wrong right object registration")
+	}
+	if first.ConfigBody() != &first.Body || right.ConfigBody() != &right.Body || unsafe.Offsetof(left.Body) != 64 {
+		t.Fatal("wrong body loan")
+	}
 	if unsafe.Offsetof(first.Body) != 64 || unsafe.Offsetof(second.Body) != 64 || unsafe.Sizeof(first) != 128 {
 		t.Fatal("lost body alignment or tail padding")
 	}
 }`, arch, header)
+	// Both object registrations share all their bytes. Only the generic
+	// argument distinguishes which registered object a link must resolve.
+	for _, tc := range []struct{ constant, field string }{{"UNBOUND", "State"}, {"DIRECT", ""}} {
+		t.Run(tc.constant, func(t *testing.T) {
+			linked := opts
+			linked.Bindings = maps.Clone(one.Bindings)
+			maps.Copy(linked.Bindings, objects)
+			linked.Constants = []string{"yanet_sdk::layout::" + tc.constant, "yanet_sdk::layout::OBJECTS"}
+			data, err := file.DWARF()
+			require.NoError(t, err)
+			frontend, err := newRustFrontend(file, data, linked)
+			require.NoError(t, err)
+			graph, err := frontend.Load(nil, linked.Constants)
+			require.NoError(t, err)
+			links := graph.Roots[0].(*recordType).Registration.Links
+			require.Equal(t, []objectLink{{Field: tc.field, Target: "RightType"}}, links)
+
+			delete(linked.Bindings, "right_type")
+			linked.Constants[1] = "yanet_sdk::layout::LEFT"
+			require.ErrorIs(t, run(linked, nil), errNoDefinition)
+		})
+	}
+	for _, path := range []string{"yanet_sys::dp::fields::ObjectLink", "yanet_sdk::layout::Linked"} {
+		hidden := one
+		hidden.Constants = []string{"yanet_sdk::layout::UNBOUND"}
+		hidden.Externs = map[string]externView{moduleHeader: opts.Externs[moduleHeader], path: {Package: "example.com/hidden", Name: "Hidden"}}
+		require.ErrorIs(t, run(hidden, nil), errExternalPackage, path)
+	}
 	view, err := os.ReadFile(opts.Output)
 	require.NoError(t, err)
 	checks, err := os.ReadFile(opts.TestOutput)
@@ -83,6 +139,36 @@ func TestRegistrations(t *testing.T) {
 	packed := opts
 	packed.Binary = buildModuleFixture(t, "--cfg", "packed_header")
 	require.ErrorIs(t, run(packed, nil), errUnsupportedStorage)
+	for _, tc := range []struct {
+		name, constant string
+		want           error
+	}{
+		{"duplicate object identity", "REPEATED", errDefinitionsDisagree},
+		{"duplicate object name", "CLASH", errDefinitionsDisagree},
+		{"module as object", "WRONG_KIND", errUnsupportedStorage},
+		{"wrong object root", "WRONG_ROOT", errUnsupportedStorage},
+		{"missing link target", "UNBOUND", errNoDefinition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := opts
+			bad.Constants = []string{"yanet_sdk::layout::" + tc.constant}
+			bad.Bindings = objects
+			if tc.constant == "UNBOUND" {
+				bad.Bindings = one.Bindings
+			}
+			require.ErrorIs(t, run(bad, nil), tc.want)
+			for path, want := range map[string][]byte{opts.Output: view, opts.TestOutput: checks} {
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		})
+	}
+	alias := opts
+	alias.Bindings = map[string]bindingRequest{"first_type": {Kind: "Module", Root: "FirstModule", Handle: "FirstModule"}}
+	alias.Constants = one.Constants
+	alias.Externs = map[string]externView{moduleHeader: opts.Externs[moduleHeader]}
+	require.ErrorIs(t, run(alias, nil), errNameTaken)
 	for _, tc := range []struct {
 		name, constant, second string
 		want                   error
@@ -98,10 +184,11 @@ func TestRegistrations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := opts
 			bad.Constants = []string{"yanet_sdk::layout::" + tc.constant}
-			bad.Modules = map[string]string{"first_type": "FirstModule"}
+			bad.Bindings = map[string]bindingRequest{"first_type": {Kind: "Module", Root: "FirstModule"}}
 			if tc.second != "" {
-				bad.Modules["second_type"] = tc.second
+				bad.Bindings["second_type"] = bindingRequest{Kind: "Module", Root: tc.second}
 			}
+			bad.Externs = map[string]externView{moduleHeader: opts.Externs[moduleHeader]}
 			require.ErrorIs(t, run(bad, nil), tc.want)
 			for path, want := range map[string][]byte{opts.Output: view, opts.TestOutput: checks} {
 				got, err := os.ReadFile(path)

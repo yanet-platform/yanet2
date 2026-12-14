@@ -15,7 +15,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -104,7 +103,7 @@ func fixtureOf(mode uint64) fixtureOptions {
 
 // buildFixture builds the configuration the options describe over the agent,
 // without registering it for cleanup.
-func buildFixture(owner *agent.Agent, options fixtureOptions) (*sdk.Module, error) {
+func buildFixture(owner *agent.Agent, options fixtureOptions) (*sdkfixture.FixtureHandle, error) {
 	return sdkfixture.NewFixtureConfig(owner, options.name, sdkfixture.Fixture{
 		Mode:    options.mode,
 		Arg:     options.arg,
@@ -116,19 +115,19 @@ func buildFixture(owner *agent.Agent, options fixtureOptions) (*sdk.Module, erro
 
 // buildFixture builds the configuration the options describe over the bed's
 // agent, without registering it for cleanup.
-func (m *bed) buildFixture(options fixtureOptions) (*sdk.Module, error) {
+func (m *bed) buildFixture(options fixtureOptions) (*sdkfixture.FixtureHandle, error) {
 	return buildFixture(m.agent, options)
 }
 
 // freeAtEnd frees the configuration when the test ends, before the harness
 // goes.
-func (m *bed) freeAtEnd(config *sdk.Module) {
+func (m *bed) freeAtEnd(config interface{ Free() error }) {
 	m.t.Cleanup(func() { _ = config.Free() })
 }
 
 // fixture builds the fixture configuration the options describe, which must
 // succeed.
-func (m *bed) fixture(options fixtureOptions) *sdk.Module {
+func (m *bed) fixture(options fixtureOptions) *sdkfixture.FixtureHandle {
 	m.t.Helper()
 
 	config, err := m.buildFixture(options)
@@ -137,12 +136,17 @@ func (m *bed) fixture(options fixtureOptions) *sdk.Module {
 	return config
 }
 
+type moduleHandle interface {
+	Header() *layout.CpModule
+	Free() error
+}
+
 // instance is a module configuration of the bed and, once published in a
 // route, where its counters are.
 type instance struct {
 	moduleType string
 	name       string
-	config     *sdk.Module
+	config     moduleHandle
 	path       zone.ModulePosition
 }
 

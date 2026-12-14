@@ -35,7 +35,7 @@ type Fixture struct {
 // A name its field cannot hold and a range that ends before it starts are
 // refused before anything is allocated. A failure frees what the build
 // took; an exhausted agent fails with the allocator's out-of-memory error.
-func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*sdk.Module, error) {
+func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*FixtureHandle, error) {
 	if err := checkRanges(fixture.Routes); err != nil {
 		return nil, fmt.Errorf("routes of fixture module %q: %w", name, err)
 	}
