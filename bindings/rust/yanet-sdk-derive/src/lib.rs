@@ -63,12 +63,12 @@ use syn::{DeriveInput, parse_macro_input};
 /// Field requirements constrain the implementation, not the struct declaration.
 ///
 /// ```
-/// use yanet_sdk::{ShmLayout, ShmSlice};
+/// use yanet_sdk::{ShmBox, ShmLayout};
 ///
 /// #[derive(ShmLayout)]
 /// #[repr(C)]
 /// struct Table<T, const N: usize> {
-///     slots: ShmSlice<T>,
+///     slots: ShmBox<[T]>,
 ///     heads: [u32; N],
 /// }
 ///

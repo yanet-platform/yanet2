@@ -237,6 +237,9 @@ func splitTopLevel(list string) []string {
 func cutTopLevel(list string, separator rune) (string, string, bool) {
 	depth := 0
 	for idx, letter := range list {
+		if depth == 0 && letter == separator {
+			return list[:idx], list[idx+1:], true
+		}
 		switch letter {
 		case '<', '(', '[':
 			depth++
@@ -246,10 +249,6 @@ func cutTopLevel(list string, separator rune) (string, string, bool) {
 			// The arrow of a function type closes nothing.
 			if idx == 0 || list[idx-1] != '-' {
 				depth--
-			}
-		case separator:
-			if depth == 0 {
-				return list[:idx], list[idx+1:], true
 			}
 		}
 	}

@@ -16,7 +16,7 @@ use core::{
 use yanet_shm::{
     index::{HashIndexKey, HashIndexRef, HashIndexSlot},
     opaque::Opaque,
-    rel::ShmSlice,
+    rel::ShmBox,
     resolve::Resolve,
     shm::{MAX_ALIGN, ShmLayout},
 };
@@ -31,7 +31,7 @@ pub struct HashIndex<K> {
     /// link after publish when another context under the same parent is
     /// finalised.
     _memory_context: Opaque<bindings::memory_context>,
-    slots: ShmSlice<HashIndexSlot<K>>,
+    slots: ShmBox<[HashIndexSlot<K>]>,
 }
 
 const _: () = {
@@ -40,7 +40,7 @@ const _: () = {
     assert!(offset_of!(Rust, slots) == size_of::<bindings::memory_context>());
     // The fields leave no padding.
     assert!(
-        size_of::<Rust>() == size_of::<bindings::memory_context>() + size_of::<ShmSlice<HashIndexSlot<Ipv4Addr>>>()
+        size_of::<Rust>() == size_of::<bindings::memory_context>() + size_of::<ShmBox<[HashIndexSlot<Ipv4Addr>]>>()
     );
     assert!(align_of::<Rust>() <= MAX_ALIGN);
 };
@@ -48,7 +48,7 @@ const _: () = {
 impl<K: HashIndexKey> HashIndex<K> {
     /// The index as a handler call reads it.
     pub fn resolve<'g>(&'g self, cx: &impl Resolve<'g>) -> HashIndexRef<'g, K> {
-        HashIndexRef::new(self.slots.as_slice(cx))
+        HashIndexRef::new(self.slots.resolve(cx))
     }
 }
 

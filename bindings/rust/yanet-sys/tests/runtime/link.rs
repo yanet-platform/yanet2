@@ -11,7 +11,7 @@ use core::{
 };
 
 use yanet_sdk_testing::BlockArena;
-use yanet_shm::rel::{RelPtr, ShmSlice};
+use yanet_shm::rel::{RelPtr, ShmBox};
 use yanet_sys::{
     bindings,
     dp::{
@@ -27,11 +27,11 @@ struct Slots;
 
 impl Object for Slots {
     const TYPE: &'static str = "slots";
-    type Config = ShmSlice<AtomicU64>;
+    type Config = ShmBox<[AtomicU64]>;
     type Prepared<'p> = &'p [AtomicU64];
 
     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> &'p [AtomicU64] {
-        cx.config().as_slice(cx)
+        cx.config().resolve(cx)
     }
 }
 
@@ -40,7 +40,7 @@ struct Plain;
 
 impl Object for Plain {
     const TYPE: &'static str = "plain";
-    type Config = ShmSlice<AtomicU64>;
+    type Config = ShmBox<[AtomicU64]>;
     type Prepared<'p> = ();
 
     fn prepare(_: &ObjectCommitCx<'_, Self>) {}
@@ -58,7 +58,7 @@ impl Module for Linker {
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let (config, (_, slots), cx) = cx.split();
-        let first = &config.get(cx).as_slice(cx)[0];
+        let first = &config.resolve(cx).resolve(cx)[0];
         batch.dispatch(|_| {
             first.fetch_add(slots.len() as u64, Ordering::Relaxed);
             Verdict::Pass
@@ -92,7 +92,7 @@ impl Module for PlainLinker {
     fn prepare<'p>(cx: &CommitCx<'p, Self>) -> Self::Prepared<'p> {
         let link = cx.config();
         let () = *link.prepared(cx);
-        (link.get(cx).as_slice(cx), link.handle(cx))
+        (link.resolve(cx).resolve(cx), link.handle(cx))
     }
 }
 
@@ -107,7 +107,7 @@ impl Module for PlainLinker {
 ///
 /// The context is the one of a module whose configuration names link 0 of
 /// type `O`.
-unsafe fn link<O: Object<Config = ShmSlice<AtomicU64>>>(
+unsafe fn link<O: Object<Config = ShmBox<[AtomicU64]>>>(
     arena: &'static BlockArena,
     context: &mut bindings::module_ectx,
 ) -> usize {
@@ -115,7 +115,7 @@ unsafe fn link<O: Object<Config = ShmSlice<AtomicU64>>>(
     let alloc = |size: usize| arena.alloc(size).as_ptr().addr();
     let (slots, object, object_ectx, links) = (
         alloc(2 * size_of::<u64>()),
-        alloc(size_of::<ObjectConfig<ShmSlice<AtomicU64>>>()),
+        alloc(size_of::<ObjectConfig<ShmBox<[AtomicU64]>>>()),
         alloc(size_of::<bindings::object_ectx>()),
         alloc(size_of::<bindings::module_object_link_ectx>()),
     );
@@ -123,10 +123,10 @@ unsafe fn link<O: Object<Config = ShmSlice<AtomicU64>>>(
     // SAFETY: every write lands in a block just allocated for its value.
     unsafe {
         write(arena, slots, [5u64, 6]);
-        let body = object + ObjectConfig::<ShmSlice<AtomicU64>>::BODY_OFFSET;
+        let body = object + ObjectConfig::<ShmBox<[AtomicU64]>>::BODY_OFFSET;
         // A self-relative slice stores the offset to its elements.
         write(arena, body, slots as isize - body as isize);
-        write(arena, body + ShmSlice::<AtomicU64>::LEN_OFFSET, 2u64);
+        write(arena, body + ShmBox::<[AtomicU64]>::LEN_OFFSET, 2u64);
         let mut object_context = bindings::object_ectx {
             abs_cp_object: root.ptr(object),
             ..Default::default()

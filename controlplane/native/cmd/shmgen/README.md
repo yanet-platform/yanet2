@@ -173,6 +173,11 @@ DWARF size at compile time, so a view of another size never builds; Rust
 asserts its mirrors against bindgen on its side. Sizes and body offsets are
 generated for the complete allocations.
 
+For an external view of an owned block, use the full DWARF name, for
+example `yanet_shm::rel::owned::ShmBox<[u64]>`. Rust code imports the
+re-export `yanet_shm::rel::ShmBox`. A bare DWARF path covers both single
+values and slices, whose descriptors have different sizes.
+
 ## Out-of-tree example
 
 [testdata/out-of-tree](testdata/out-of-tree) is an independent Cargo
@@ -231,11 +236,12 @@ arguments, would be taken by another type.
   representation and resolving its DWARF template argument. The SDK's
   containers become the `shm` package's generic containers of their
   element, each once its words are checked against the container's
-  layout: `ShmBox<T>` is `shm.Box[T]`, `ShmSlice<T>` `shm.Slice[T]`,
+  layout: `ShmBox<T>` is `shm.Box[T]`, `ShmBox<[T]>` `shm.Slice[T]`,
   `PerWorker<T>` `shm.PerWorker[T]`, `PerWorker<[T]>` `shm.PerWorkerSlice[T]`
   and `PerWorker<Chunks<T>>` `shm.PerWorkerChunks[T]`. A fixed array is one
-  slot. The generator checks the worker field's single descriptor and uses
-  its DWARF template argument for the element, not the logical shape.
+  value, so `ShmBox<[T; N]>` is `shm.Box[[N]T]`. The generator checks
+  the box or worker field's single descriptor and uses its DWARF template
+  argument for the element, not the logical shape.
   Other SDK types are ordinary concrete structures from DWARF. Raw Rust
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.

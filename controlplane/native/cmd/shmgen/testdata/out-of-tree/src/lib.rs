@@ -2,7 +2,7 @@
 
 use core::{marker::PhantomData, sync::atomic::AtomicU64};
 
-use yanet_shm::rel::ShmSlice;
+use yanet_shm::rel::ShmBox;
 
 /// One routing decision in the configuration's owned slice.
 #[repr(C)]
@@ -24,7 +24,8 @@ pub enum Action {
 pub struct Config {
     enabled: u32,
     generation: AtomicU64,
-    routes: ShmSlice<Route>,
+    routes: ShmBox<[Route]>,
+    fallbacks: ShmBox<[ShmBox<[Route]>; 2]>,
     action: Action,
     marker: PhantomData<Route>,
 }

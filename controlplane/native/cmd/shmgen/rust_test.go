@@ -532,10 +532,11 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 			defer file.Close()
 			data, err := file.DWARF()
 			require.NoError(t, err)
-			types, err := newRustTypes(data)
+			frontend, err := newRustFrontend(file, data, options{})
 			require.NoError(t, err)
+			types := frontend.types
 			for name, offsets := range types.Definitions {
-				if !strings.HasPrefix(name, "yanet_shm::rel::RelPtr<") {
+				if !strings.HasPrefix(name, "yanet_shm::rel::RelPtr<") && !strings.HasPrefix(name, ownedPath) {
 					continue
 				}
 				for _, offset := range offsets {
@@ -545,8 +546,6 @@ func Test_Rust_RelativePointerAliases(t *testing.T) {
 					field.Type = &dwarf.TypedefType{Type: field.Type}
 				}
 			}
-			frontend, err := newRustFrontend(file, data, options{})
-			require.NoError(t, err)
 			_, err = frontend.Load([]string{"yanet_shm::Holder"}, nil)
 			require.ErrorIs(t, err, tc.want)
 		})
@@ -567,6 +566,13 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Boxed\s+shm\.Box\[Node\]\n`,
 		`Child\s+shm\.Box\[Node\]\n`,
 		`Items\s+shm\.Slice\[uint64\]\n`,
+		`Fixed\s+shm\.Box\[\[4\]uint64\]\n`,
+		`NestedOwned\s+shm\.Slice\[shm\.Slice\[uint32\]\]\n`,
+		`RowsOwned\s+GroupShmSlice4U32\n`,
+		`ScalarGroup\s+GroupShmBoxU64\n`,
+		`FixedGroup\s+GroupShmBox4U64\n`,
+		`SliceGroup\s+GroupShmSliceU64\n`,
+		`Value\s+shm\.Slice\[\[4\]uint32\]\n`,
 		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
 		`Fixed\s+shm\.PerWorker\[\[8\]uint64\]\n`,
 		`Nested\s+Counters\n`,
@@ -575,6 +581,7 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Region\s+GroupPerWorkerSliceU64\n`,
 		`Rows\s+GroupPerWorkerSlice4U32\n`,
 		`Marker\s+GroupPhantomDataU8\n`,
+		`Callback\s+GroupPhantomDataShmSliceU64\n`,
 		`Value\s+shm\.PerWorkerSlice\[\[4\]uint32\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
@@ -583,7 +590,7 @@ func Test_Rust_SDKContainers(t *testing.T) {
 	} {
 		require.Regexp(t, pattern, string(source))
 	}
-	require.NotContains(t, string(source), "type ShmSlice")
+	require.NotContains(t, string(source), "type ShmBox")
 	runRustViewChecks(t, options, "")
 }
 
@@ -597,6 +604,14 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 	}{
 		{"unsigned relative pointer", "unsigned_offset", "yanet_shm::Holder"},
 		{"reordered slice", "reordered_slice", "yanet_shm::Holder"},
+		{"stale slice", "stale_slice", "yanet_shm::Holder"},
+		{"stale box without slices", "stale_box", "yanet_shm::Node"},
+		{"single instead of slice", "single_for_slice", "yanet_shm::Holder"},
+		{"unsized single", "unsized_single", "yanet_shm::Holder"},
+		{"wrong slice element", "wrong_element", "yanet_shm::Holder"},
+		// A slice still takes 16 bytes with the wrong alignment.
+		{"overaligned box", "aligned_box", "yanet_shm::Group<yanet_shm::rel::owned::ShmBox<[u64]>>"},
+		{"extra box field", "extra_box_field", "yanet_shm::Holder"},
 		{"same-size legacy chunk descriptor", "equal_chunks", "yanet_sys::Workers"},
 		{"stale slot", "stale_slot", "yanet_sys::Workers"},
 		{"stale region", "stale_region", "yanet_sys::Workers"},
@@ -608,9 +623,52 @@ func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 		{"same-size unrelated descriptor", "other_container", "yanet_sys::Workers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			options := fixtureOptions(t, buildSDKFixture(t, "--cfg", tc.flag))
+			binary := buildSDKFixture(t, "--cfg", tc.flag)
+			options := fixtureOptions(t, binary)
 			options.Language = "rust"
 			require.ErrorIs(t, run(options, []string{tc.root}), errUnsupportedStorage)
+			require.NoFileExists(t, options.Output)
+			require.NoFileExists(t, options.TestOutput)
+			if tc.flag == "stale_box" || tc.flag == "stale_slice" {
+				options = rustExternOptions(t, binary, map[string]string{oldBoxPath: "Box", oldSlicePath: "Slice"})
+				require.ErrorIs(t, run(options, []string{tc.root}), errUnsupportedStorage)
+				require.NoFileExists(t, options.Output)
+				require.NoFileExists(t, options.TestOutput)
+			}
+		})
+	}
+}
+
+// Test_Rust_ExternalBox verifies that an external view stops traversal
+// at the box, but does not hide a different descriptor of the same size.
+func Test_Rust_ExternalBox(t *testing.T) {
+	const slice = "yanet_shm::rel::owned::ShmBox<[yanet_shm::Payload]>"
+	const root = "yanet_shm::Group<" + slice + ">"
+	for _, tc := range []struct {
+		name string
+		flag string
+		want error
+	}{
+		{"matching", "", nil},
+		{"swapped words", "reordered_slice", errUnsupportedStorage},
+		{"missing slice length", "unsized_single", errUnsupportedStorage},
+		{"unsigned offset", "unsigned_offset", errUnsupportedStorage},
+		{"wrong element", "wrong_element", errUnsupportedStorage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := []string{"--cfg", "external_payload"}
+			if tc.flag != "" {
+				flags = append(flags, "--cfg", tc.flag)
+			}
+			options := rustExternOptions(t, buildSDKFixture(t, flags...), map[string]string{slice: "Slice"})
+			err := run(options, []string{root})
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				source, err := os.ReadFile(options.Output)
+				require.NoError(t, err)
+				require.Regexp(t, `Value\s+mirrors\.Slice\n`, string(source))
+				return
+			}
 			require.NoFileExists(t, options.Output)
 			require.NoFileExists(t, options.TestOutput)
 		})
@@ -787,6 +845,30 @@ func Test_RustFrontend_NameTypes(t *testing.T) {
 		{"whole path taken", []string{"x::ab", "x::Ab"}, nil, map[string]string{
 			"x::ab": "XAb" + hashSuffix("x::ab"),
 			"x::Ab": "XAb" + hashSuffix("x::Ab"),
+		}},
+		{"aliased declaration with an owned slice", []string{"Group<yanet_shm::rel::owned::ShmBox<[u64]>>", "Outer<Group<yanet_shm::rel::owned::ShmBox<[u64]>>>"},
+			map[string]string{"Group<yanet_shm::rel::owned::ShmBox<[u64]>>": "Entries"}, map[string]string{
+				"Group<yanet_shm::rel::owned::ShmBox<[u64]>>":        "Entries",
+				"Outer<Group<yanet_shm::rel::owned::ShmBox<[u64]>>>": "OuterEntries",
+			}},
+		{"unrelated paths ending in the SDK path", []string{
+			"Group<other::yanet_shm::rel::owned::ShmBox<[u64]>>", "Group<other::yanet_shm::rel::ShmSlice<u64>>",
+			"Marker<my_yanet_shm::rel::owned::ShmBox<[u64]>>",
+		}, nil, map[string]string{
+			"Group<other::yanet_shm::rel::owned::ShmBox<[u64]>>": "GroupShmBoxU64",
+			"Group<other::yanet_shm::rel::ShmSlice<u64>>":        "GroupShmSliceU64",
+			"Marker<my_yanet_shm::rel::owned::ShmBox<[u64]>>":    "MarkerShmBoxU64",
+		}},
+		{"owned slice inside an unsized marker", []string{"Group<core::marker::PhantomData<[yanet_shm::rel::owned::ShmBox<[u64]>]>>"}, nil, map[string]string{
+			"Group<core::marker::PhantomData<[yanet_shm::rel::owned::ShmBox<[u64]>]>>": "GroupPhantomDataShmSliceU64",
+		}},
+		{"fixed array box collision", []string{"Group<yanet_shm::rel::owned::ShmBox<[u32; 12]>>", "Group<yanet_shm::rel::owned::ShmBox<[[u32; 2]; 1]>>"}, nil, map[string]string{
+			"Group<yanet_shm::rel::owned::ShmBox<[u32; 12]>>":     "GroupShmBox12U32" + hashSuffix("Group<yanet_shm::rel::ShmBox<[u32; 12]>>"),
+			"Group<yanet_shm::rel::owned::ShmBox<[[u32; 2]; 1]>>": "GroupShmBox12U32" + hashSuffix("Group<yanet_shm::rel::ShmBox<[[u32; 2]; 1]>>"),
+		}},
+		{"owned slice collision", []string{"Group<yanet_shm::rel::owned::ShmBox<[[u32; 12]]>>", "Group<yanet_shm::rel::owned::ShmBox<[[[u32; 2]; 1]]>>"}, nil, map[string]string{
+			"Group<yanet_shm::rel::owned::ShmBox<[[u32; 12]]>>":     "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[u32; 12]>>"),
+			"Group<yanet_shm::rel::owned::ShmBox<[[[u32; 2]; 1]]>>": "GroupShmSlice12U32" + hashSuffix("Group<yanet_shm::rel::ShmSlice<[[u32; 2]; 1]>>"),
 		}},
 		{"root name kept", []string{"a::Root", "b::Same"}, map[string]string{"a::Root": "Same"}, map[string]string{
 			"a::Root": "Same",

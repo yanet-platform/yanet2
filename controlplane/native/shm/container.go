@@ -13,7 +13,7 @@ type Box[T any] struct {
 	Ptr Ptr[T]
 }
 
-// Slice is Len values of T in one block, the SDK's ShmSlice<T>.
+// Slice is Len values of T in one block, the SDK's ShmBox<[T]>.
 type Slice[T any] struct {
 	Ptr Ptr[T]
 	Len uint64

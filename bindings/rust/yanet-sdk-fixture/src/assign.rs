@@ -11,7 +11,7 @@
 
 use yanet_sdk::{
     Batch, CommitCx, Counter, Cx, Decode, Join, LineAttr, Module, Net4Attr, Net6Attr, PortAttr, Rules, ShmBox,
-    ShmLayout, ShmSlice, Traffic, Verdict, results_min,
+    ShmLayout, Traffic, Verdict, results_min,
 };
 
 /// The protocol and the destination port of a packet, joined.
@@ -44,7 +44,7 @@ pub struct AssignConfig {
     pub v4: ShmBox<Assign4>,
     pub v6: ShmBox<Assign6>,
     pub any: ShmBox<AssignAny>,
-    pub actions: ShmSlice<Action>,
+    pub actions: ShmBox<[Action]>,
 }
 
 /// Passes or drops each IP packet by the action of the first rule it
@@ -61,7 +61,7 @@ impl Module for Assign {
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let config = cx.config();
-        let actions = config.actions.as_slice(cx);
+        let actions = config.actions.resolve(cx);
         batch.dispatch(|packet| {
             let (data, network) = (packet.data(), usize::from(packet.network_offset()));
             let port = (packet.transport_header_available() && matches!(packet.transport_protocol(), 6 | 17))
@@ -71,11 +71,11 @@ impl Module for Assign {
             let proto = packet.transport_protocol();
             let family = match packet.network_type() {
                 0x0800 => match (bytes(data, network + 12), bytes(data, network + 16)) {
-                    (Some(src), Some(dst)) => Some(config.v4.get(cx).lookup(cx, ((src, dst), (proto, port)))),
+                    (Some(src), Some(dst)) => Some(config.v4.resolve(cx).lookup(cx, ((src, dst), (proto, port)))),
                     _ => None,
                 },
                 0x86dd => match (bytes(data, network + 8), bytes(data, network + 24)) {
-                    (Some(src), Some(dst)) => Some(config.v6.get(cx).lookup(cx, ((src, dst), (proto, port)))),
+                    (Some(src), Some(dst)) => Some(config.v6.resolve(cx).lookup(cx, ((src, dst), (proto, port)))),
                     _ => None,
                 },
                 _ => None,
@@ -84,7 +84,7 @@ impl Module for Assign {
                 return Verdict::Drop;
             };
             let mut rule = [family];
-            results_min(&mut rule, &[config.any.get(cx).lookup(cx, (proto, port))]);
+            results_min(&mut rule, &[config.any.resolve(cx).lookup(cx, (proto, port))]);
             let [rule] = rule;
             let Some(action) = rule.index().and_then(|rule| actions.get(rule)) else {
                 return Verdict::Drop;

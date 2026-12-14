@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use yanet_sdk::{
     Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, Cx, Device, Gauge, Lpm4, Lpm6, Module, Mutex, Object,
-    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, ShmLayout, ShmSlice, TaggedCounter,
+    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, ShmBox, ShmLayout, TaggedCounter,
     TaggedCounters, Traffic, Verdict,
 };
 
@@ -86,7 +86,7 @@ pub struct Config {
     pub counter: Counter,
     pub device: Device,
     pub routes: Lpm4,
-    pub weights: ShmSlice<u64>,
+    pub weights: ShmBox<[u64]>,
 }
 
 pub struct Fixture;
@@ -354,7 +354,7 @@ pub struct RouteList {
 /// A FIB with the fields of C's `route_fib`, in its order: two LPM tables
 /// mapping a destination to a route list, and the routes the lists select from.
 ///
-/// The bytes differ from C's: a `ShmSlice` is a pointer then a length, where
+/// The bytes differ from C's: a `ShmBox<[T]>` is a pointer then a length, where
 /// `route_fib` keeps a count then a pointer.
 #[doc(alias = "route_fib")]
 #[derive(ShmLayout)]
@@ -362,9 +362,9 @@ pub struct RouteList {
 pub struct RouteFib {
     pub lpm_v6: Lpm6,
     pub lpm_v4: Lpm4,
-    pub routes: ShmSlice<Route>,
-    pub route_lists: ShmSlice<RouteList>,
-    pub route_indexes: ShmSlice<u64>,
+    pub routes: ShmBox<[Route]>,
+    pub route_lists: ShmBox<[RouteList]>,
+    pub route_indexes: ShmBox<[u64]>,
 }
 
 /// Forwards an untagged Ethernet frame by its destination address: counts it
@@ -384,7 +384,7 @@ impl Module for Fib {
             let Some(indexes) = route_indexes(cx, fib, packet.data()) else {
                 return Verdict::Drop;
             };
-            let table = fib.routes.as_slice(cx);
+            let table = fib.routes.resolve(cx);
             let routes = indexes
                 .iter()
                 .filter_map(|&index| table.get(usize::try_from(index).ok()?));
@@ -418,9 +418,9 @@ fn route_indexes<'id>(cx: &Cx<'id, Fib>, fib: &'id RouteFib, frame: &[u8]) -> Op
         }
         _ => return None,
     };
-    let list = fib.route_lists.as_slice(cx).get(usize::try_from(list).ok()?)?;
+    let list = fib.route_lists.resolve(cx).get(usize::try_from(list).ok()?)?;
     fib.route_indexes
-        .as_slice(cx)
+        .resolve(cx)
         .get(usize::try_from(list.start).ok()?..)?
         .get(..usize::try_from(list.count).ok()?)
 }
@@ -434,7 +434,7 @@ fn route_indexes<'id>(cx: &Cx<'id, Fib>, fib: &'id RouteFib, frame: &[u8]) -> Op
 #[repr(C, align(64))]
 pub struct StateConfig {
     pub seed: u64,
-    pub slots: ShmSlice<AtomicU64>,
+    pub slots: ShmBox<[AtomicU64]>,
     pub workers: PerWorker<u64>,
     pub regions: PerWorker<[u64]>,
     pub held: ObjectCounter<Gauge>,
@@ -499,8 +499,8 @@ impl Module for Stash {
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         let (config, StateView { seed, worker, region, held }, cx) = cx.split();
-        let state = config.state.get(cx);
-        let slots = state.slots.as_slice(cx);
+        let state = config.state.resolve(cx);
+        let slots = state.slots.resolve(cx);
         let locked = &state.locked;
         let seen = &config.seen;
         let filled = &config.filled;

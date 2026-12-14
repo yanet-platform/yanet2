@@ -16,10 +16,7 @@ use std::{env, fs};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use yanet_sdk_testing::View;
-use yanet_shm::{
-    rel::{ShmBox, ShmSlice},
-    root::ShmRoot,
-};
+use yanet_shm::{rel::ShmBox, root::ShmRoot};
 use yanet_sys::classify::{Decode, Join, LineAttr, Net4Attr, Net6Attr, Node, PortAttr, Rule, Rules};
 
 /// The environment variable that names the file of the trees.
@@ -84,7 +81,7 @@ struct Head {
     any: ShmBox<TreeAny>,
     /// The actions of the assign configuration the trees are built for, which
     /// the block leaves empty.
-    _actions: ShmSlice<u8>,
+    _actions: ShmBox<[u8]>,
     keys4: [Key4; KEYS],
     want4: [i32; KEYS],
     keys6: [Key6; KEYS],
@@ -220,7 +217,7 @@ fn lookup(criterion: &mut Criterion) {
     // SAFETY: the root covers the whole leaked copy of the block, whose
     // trees the Go builder completed and nothing writes again.
     let view = unsafe { View::new(root) };
-    let (tree4, tree6, decode) = (head.v4.get(&view), head.v6.get(&view), head.any.get(&view));
+    let (tree4, tree6, decode) = (head.v4.resolve(&view), head.v6.resolve(&view), head.any.resolve(&view));
     let keys4 = head
         .keys4
         .iter()

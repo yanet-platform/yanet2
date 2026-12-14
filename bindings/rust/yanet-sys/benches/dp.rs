@@ -33,7 +33,7 @@ use core::{
 use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime};
 use yanet_sdk_testing::BlockArena;
 use yanet_shm::{
-    rel::{RelPtr, ShmSlice},
+    rel::{RelPtr, ShmBox},
     shm::ShmLayout,
 };
 use yanet_sys::{
@@ -696,7 +696,7 @@ const STATES: usize = BATCH;
 /// Configuration of the slice figure: links to the state objects.
 #[repr(C)]
 struct SliceConfig {
-    states: ShmSlice<ObjectLink<State>>,
+    states: ShmBox<[ObjectLink<State>]>,
 }
 
 // SAFETY: a slice field, an offset and a count, which accept every bit

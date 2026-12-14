@@ -9,7 +9,7 @@
 //! that uses it holds its index:
 //!
 //! ```
-//! use yanet_sdk::{Device, Lpm4, ShmBox, ShmLayout, ShmSlice};
+//! use yanet_sdk::{Device, Lpm4, ShmBox, ShmLayout};
 //!
 //! #[derive(ShmLayout)]
 //! #[repr(C)]
@@ -22,7 +22,7 @@
 //! #[repr(C)]
 //! struct Config {
 //!     default: ShmBox<Entry>,
-//!     entries: ShmSlice<Entry>,
+//!     entries: ShmBox<[Entry]>,
 //!     routes: Lpm4,
 //! }
 //! ```
@@ -34,19 +34,19 @@
 //! ```
 //! use core::net::Ipv4Addr;
 //!
-//! use yanet_sdk::{Cx, HashIndex, Module, ShmLayout, ShmSlice};
+//! use yanet_sdk::{Cx, HashIndex, Module, ShmBox, ShmLayout};
 //!
 //! #[derive(ShmLayout)]
 //! #[repr(C)]
 //! struct Config {
 //!     hosts: HashIndex<Ipv4Addr>,
-//!     weights: ShmSlice<u64>,
+//!     weights: ShmBox<[u64]>,
 //! }
 //!
 //! fn weight<'id, M: Module<Config = Config>>(cx: &Cx<'id, M>, host: Ipv4Addr) -> Option<u64> {
 //!     let config = cx.config();
 //!     let position = config.hosts.resolve(cx).get(host)?;
-//!     config.weights.as_slice(cx).get(position as usize).copied()
+//!     config.weights.resolve(cx).get(position as usize).copied()
 //! }
 //! ```
 //!
@@ -84,13 +84,13 @@
 //! use core::sync::atomic::{AtomicU64, Ordering};
 //!
 //! use yanet_sdk::{
-//!     Cx, Module, Object, ObjectCommitCx, ObjectLink, ObjectRef, Open, ShmLayout, ShmSlice,
+//!     Cx, Module, Object, ObjectCommitCx, ObjectLink, ObjectRef, Open, ShmBox, ShmLayout,
 //! };
 //!
 //! #[derive(ShmLayout)]
 //! #[repr(C)]
 //! struct StateConfig {
-//!     slots: ShmSlice<AtomicU64>,
+//!     slots: ShmBox<[AtomicU64]>,
 //! }
 //!
 //! struct State;
@@ -106,9 +106,7 @@
 //!     type Prepared<'p> = StateViewPrepared<'p>;
 //!
 //!     fn prepare<'p>(cx: &ObjectCommitCx<'p, Self>) -> StateViewPrepared<'p> {
-//!         StateViewPrepared {
-//!             slots: cx.config().slots.as_slice(cx),
-//!         }
+//!         StateViewPrepared { slots: cx.config().slots.resolve(cx) }
 //!     }
 //! }
 //!
@@ -145,7 +143,7 @@ pub use yanet_sdk_derive::{Open, ShmLayout};
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
     mutex::{Mutex, MutexGuard},
-    rel::{ShmBox, ShmSlice},
+    rel::ShmBox,
     resolve::{Graph, Resolve},
     shm::ShmLayout,
 };
@@ -168,7 +166,7 @@ pub use yanet_sys::{
 pub mod prelude {
     pub use crate::{
         Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        PrepareCx, ShmBox, ShmLayout, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     };
 }
 
@@ -187,11 +185,11 @@ mod doctests {
     /// not `Copy`, so a configuration with one does not build.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PerWorker, ShmLayout, ShmSlice};
+    /// use yanet_sdk::{PerWorker, ShmBox, ShmLayout};
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     edges: PerWorker<ShmSlice<u64>>,
+    ///     edges: PerWorker<ShmBox<[u64]>>,
     /// }
     /// ```
     struct PerWorkerEdgeRefused;
@@ -218,11 +216,11 @@ mod doctests {
     /// A per-worker region holds plain values only, as a slot does.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PerWorker, ShmLayout, ShmSlice};
+    /// use yanet_sdk::{PerWorker, ShmBox, ShmLayout};
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     edges: PerWorker<[ShmSlice<u64>]>,
+    ///     edges: PerWorker<[ShmBox<[u64]>]>,
     /// }
     /// ```
     struct PerWorkerRegionEdgeRefused;
@@ -231,11 +229,11 @@ mod doctests {
     /// stores only offsets.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{Chunks, PerWorker, ShmLayout, ShmSlice};
+    /// use yanet_sdk::{Chunks, PerWorker, ShmBox, ShmLayout};
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     edges: PerWorker<Chunks<ShmSlice<u64>>>,
+    ///     edges: PerWorker<Chunks<ShmBox<[u64]>>>,
     /// }
     /// ```
     struct PerWorkerChunkEdgeRefused;

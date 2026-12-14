@@ -26,6 +26,9 @@ func (m *rustFrontend) nameTypes(fixed map[string]string) error {
 type rustNamer struct {
 	symbols map[string][]*typeSymbol
 	fixed   map[string]string
+	// declarations maps a stable argument spelling back to its DWARF
+	// identity, so nested types keep their explicit or disambiguated names.
+	declarations map[string]string
 	// levels holds how many segments of its path beyond the last a type's
 	// name takes.
 	levels map[string]int
@@ -38,6 +41,14 @@ type rustNamer struct {
 // each declaration its type's name. The payloads take part in no
 // collision.
 func (m *rustNamer) Assign(payloads map[string]bool) error {
+	for identity := range m.symbols {
+		if spelling := namingIdentity(identity); spelling != identity {
+			if m.declarations == nil {
+				m.declarations = map[string]string{}
+			}
+			m.declarations[spelling] = identity
+		}
+	}
 	for {
 		m.names = map[string]string{}
 		owners := map[string][]string{}
@@ -95,7 +106,8 @@ func (m *rustNamer) name(identity string) string {
 	}
 	name, ok := m.fixed[identity]
 	if !ok {
-		path, arguments := splitGeneric(identity)
+		spelling := namingIdentity(identity)
+		path, arguments := splitGeneric(spelling)
 		segments := strings.Split(path, "::")
 		var builder strings.Builder
 		for _, segment := range segments[len(segments)-1-m.levels[identity]:] {
@@ -106,12 +118,42 @@ func (m *rustNamer) name(identity string) string {
 		}
 		name = goIdentifier(builder.String())
 		if m.hashed[identity] {
-			digest := sha256.Sum256([]byte(identity))
+			digest := sha256.Sum256([]byte(spelling))
 			name += fmt.Sprintf("%x", digest[:4])
 		}
 	}
 	m.names[identity] = name
 	return name
+}
+
+// namingIdentity preserves the original spelling of owned blocks in Go
+// names and collision suffixes without changing DWARF lookup keys.
+func namingIdentity(text string) string {
+	const prefix = boxPath + "<"
+	before, tail, found := strings.Cut(text, prefix)
+	if !found {
+		return text
+	}
+	// The SDK path must start a type, not end another crate's path.
+	if before == "" || strings.ContainsAny(before[len(before)-1:], "<([,&; ") {
+		if element, rest, ok := cutRustSlice(tail); ok && strings.HasPrefix(rest, ">") {
+			return before + oldSlicePath + "<" + namingIdentity(element) + namingIdentity(rest)
+		}
+		return before + oldBoxPath + "<" + namingIdentity(tail)
+	}
+	return before + prefix + namingIdentity(tail)
+}
+
+// cutRustSlice consumes [T], but not [T; N]. An array nested inside T
+// does not make the outer shape a fixed array.
+func cutRustSlice(text string) (element, rest string, ok bool) {
+	body, bracketed := strings.CutPrefix(text, "[")
+	if !bracketed {
+		return "", text, false
+	}
+	element, rest, closed := cutTopLevel(body, ']')
+	_, _, fixed := cutTopLevel(element, ';')
+	return element, rest, closed && !fixed
 }
 
 // argument names a generic argument as it is written in a Rust type name:
@@ -122,12 +164,15 @@ func (m *rustNamer) argument(parent, text string) string {
 	if _, ok := m.symbols[text]; ok {
 		return m.name(text)
 	}
+	if identity, ok := m.declarations[text]; ok {
+		return m.name(identity)
+	}
 	if strings.HasPrefix(text, "[") && strings.HasSuffix(text, "]") {
 		element, count, array := cutTopLevel(text[1:len(text)-1], ';')
 		if array {
 			return strings.TrimSpace(count) + m.argument("", element)
 		}
-		// Only a worker region needs the old PerWorkerSlice spelling.
+		// A worker region keeps the PerWorkerSlice spelling.
 		if parent == workerPath+"PerWorker" {
 			return "Slice" + m.argument("", element)
 		}

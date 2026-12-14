@@ -449,18 +449,27 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 		}
 		layout.Alignment = info.Align
 		base, _, _ := strings.Cut(info.Name, "<")
+		// An external view cannot make an obsolete SDK layout current.
+		if base == oldSlicePath || base == oldBoxPath {
+			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
+		}
+		var external *externalType
 		if view, key, ok := m.external(info.Name, base); ok {
 			m.externals[key] = true
-			value := &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
-			m.lowered[typ] = value
-			return value, nil
+			external = &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
 		}
 		switch base {
+		case boxPath:
+			return m.shapedField(typ, info, ownedPath, external)
 		case workerPath + "PerWorker":
-			return m.workerField(typ, info)
+			return m.shapedField(typ, info, workerPath, external)
 		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks":
 			// A stale layout binary must not turn a worker field into an ordinary record.
 			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
+		}
+		if external != nil {
+			m.lowered[typ] = external
+			return external, nil
 		}
 		label := typeSymbol{Identity: info.Name, Description: "Rust " + typ.Kind + " " + info.Name}
 		if info.Variant {
@@ -516,17 +525,8 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			return m.container(typ, info, layout, sdk)
 		}
 		if strings.HasPrefix(info.Name, "yanet_shm::rel::RelPtr<") {
-			var fields []*dwarf.StructField
-			for _, field := range typ.Field {
-				if field.Type.Size() != 0 {
-					fields = append(fields, field)
-				}
-			}
-			if len(info.Arguments) != 1 || typ.ByteSize != 8 || info.Align != 8 || len(fields) != 1 || fields[0].ByteOffset != 0 || fields[0].Type.Size() != 8 {
-				return nil, fmt.Errorf("%w: unexpected SDK relative pointer representation", errUnsupportedStorage)
-			}
-			if _, signed := unalias(fields[0].Type).(*dwarf.IntType); !signed {
-				return nil, fmt.Errorf("%w: unexpected SDK relative pointer storage", errUnsupportedStorage)
+			if err := checkRelativePointer(typ, info); err != nil {
+				return nil, err
 			}
 			value := &relativePointer{memoryLayout: layout}
 			m.remember(typ, value)
