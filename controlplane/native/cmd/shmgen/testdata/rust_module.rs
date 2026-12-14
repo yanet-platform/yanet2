@@ -121,7 +121,12 @@ pub mod layout {
         name: &'static str,
         marker: PhantomData<fn() -> O>,
     }
-    type State<O> = Binding<ObjectConfig<Body>, ObjectIdentityV1<O>>;
+    // A one-byte body after the header leaves seven bytes of tail padding.
+    #[repr(C)]
+    struct StateBody {
+        word: u8,
+    }
+    type State<O, B = Body> = Binding<ObjectConfig<B>, ObjectIdentityV1<O>>;
     const fn object<S, O>(name: &'static str) -> Binding<S, ObjectIdentityV1<O>> {
         Binding {
             facts: ObjectIdentityV1 { name, marker: PhantomData },
@@ -138,6 +143,10 @@ pub mod layout {
         state: ObjectLink<Second>,
     }
     static OBJECTS: Pair<State<First>, State<Second>> = Pair {
+        left_type: object("first"),
+        right_type: object("right"),
+    };
+    static PADDED: Pair<State<First, StateBody>, State<Second, StateBody>> = Pair {
         left_type: object("first"),
         right_type: object("right"),
     };
@@ -171,7 +180,7 @@ pub mod layout {
     pub extern "C" fn retain() {
         core::hint::black_box((&GOOD, &DUPLICATE, &ONE, &BARE, &WRONG, &INVALID, &UNKNOWN));
         core::hint::black_box((&OBJECTS, &REPEATED, &CLASH, &WRONG_KIND, &WRONG_ROOT, &UNBOUND));
-        core::hint::black_box((&DIRECT, &LEFT));
+        core::hint::black_box((&DIRECT, &LEFT, &PADDED));
     }
 }
 

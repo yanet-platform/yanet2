@@ -97,11 +97,27 @@ shmgen -language rust \
 Repeat `-module FIELD=Root[,Handle]` or `-object FIELD=Root[,Handle]`
 for each registration. `FIELD` selects a field of the retained constants
 static, not a string or the body's type name. `Root` names the complete
-allocation. Its `ModuleHeader` or `ObjectHeader` method returns the header
-address and registered type. `ConfigBody` returns the in-place body. The
-optional name after the comma declares a local SDK owner alias. Implement
-`ReleaseBody` on the root in that package. If the package requires a build
-tag, pass `-tag TAG` to give both generated files the same constraint.
+allocation. `ModuleKey` or `ObjectKey` identifies the registration without
+reading an instance. `ModuleHeader` or `ObjectHeader` returns the native
+address. `ConfigBody` returns the in-place body. Pass `-tag TAG` to give
+both generated files the same build tag.
+
+For a producer, implement `ReleaseResources` on the root to release its
+children. The optional `,Handle` declares a local SDK owner alias and
+requires this method. For a lookup-only package, omit the alias, for
+example `-module module_type=MyModuleRoot`. No cleanup method is needed.
+
+Use `-suffix module_type=metadata` to append a package-local Go type as
+`Root.Suffix` after the complete Rust layout, including trailing padding.
+The same option applies to object registrations. Declare the suffix type
+outside the generated file, using a name distinct from its declarations
+and imports. For extended roots, `RootPrefixSize` is the Rust extent and
+`RootSize` is the full allocation as a `uintptr` constant from
+`unsafe.Sizeof`. Do not copy relative pointers.
+Run the required generated tests to catch process-local fields, including
+those nested in arrays and structs. They cannot validate integer contents
+or relative targets. All readers must agree on the complete layout before
+attaching, even when only the suffix changes.
 
 For an object, retain `ObjectConfig<<State as Object>::Config>` and add
 `state_type: ObjectBinding<State>` initialized by `object::<State>()`.

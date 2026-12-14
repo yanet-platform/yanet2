@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -80,10 +81,10 @@ func TestRegistrations(t *testing.T) {
 	if _, alias := any(&first).(*layout.SecondModule); alias {
 		t.Fatal("two registrations became aliases")
 	}
-	if header, name := first.ModuleHeader(); header != &first.Header || name != "first" {
+	if first.ModuleHeader() != &first.Header || (*layout.FirstModule)(nil).ModuleKey() != "first" {
 		t.Fatal("wrong first module registration")
 	}
-	if header, name := second.ModuleHeader(); header != &second.Header || name != "second" {
+	if second.ModuleHeader() != &second.Header || second.ModuleKey() != "second" {
 		t.Fatal("wrong second module registration")
 	}
 	var left layout.LeftObject
@@ -91,10 +92,10 @@ func TestRegistrations(t *testing.T) {
 	if _, alias := any(&left).(*layout.RightObject); alias {
 		t.Fatal("object registrations collapsed")
 	}
-	if header, name := left.ObjectHeader(); header != &left.Header || name != "first" {
+	if left.ObjectHeader() != &left.Header || (*layout.LeftObject)(nil).ObjectKey() != "first" {
 		t.Fatal("module and object with the same name must be independent")
 	}
-	if header, name := right.ObjectHeader(); header != &right.Header || name != "right" {
+	if right.ObjectHeader() != &right.Header || right.ObjectKey() != "right" {
 		t.Fatal("wrong right object registration")
 	}
 	if first.ConfigBody() != &first.Body || right.ConfigBody() != &right.Body || unsafe.Offsetof(left.Body) != 64 {
@@ -104,6 +105,53 @@ func TestRegistrations(t *testing.T) {
 		t.Fatal("lost body alignment or tail padding")
 	}
 }`, arch, header)
+	t.Run("control-plane extensions", func(t *testing.T) {
+		extended := opts
+		extended.Constants = []string{"yanet_sdk::layout::GOOD", "yanet_sdk::layout::PADDED"}
+		extended.Bindings = maps.Clone(opts.Bindings)
+		delete(extended.Bindings, "second_type")
+		require.NoError(t, addSuffix(extended.Bindings, "second_type=metadata"))
+		require.NoError(t, addBinding(extended.Bindings, "Module", "second_type=SecondModule"))
+		require.ErrorIs(t, addBinding(extended.Bindings, "Object", "second_type=Other"), errInvalidRootName)
+		require.NoError(t, addSuffix(extended.Bindings, "left_type=capacity"))
+		require.ErrorIs(t, addSuffix(extended.Bindings, "left_type=other"), errInvalidRootName)
+		require.ErrorIs(t, addSuffix(extended.Bindings, "right_type=[]byte"), errInvalidRootName)
+		require.NoError(t, run(extended, nil))
+		view, err := os.ReadFile(extended.Output)
+		require.NoError(t, err)
+		local := `
+type metadata struct { ids shm.Slice[uint32]; next uint32 }
+type capacity struct { sizes [4]uint32 }
+`
+		require.NoError(t, os.WriteFile(extended.Output, append(view, local...), 0o600))
+		checkRustViews(t, extended, `
+func TestExtensions(t *testing.T) {
+	var plain layout.FirstModule
+	var module layout.SecondModule
+	var object layout.LeftObject
+	if unsafe.Offsetof(module.Suffix) != unsafe.Sizeof(plain) || layout.SecondModulePrefixSize != 128 ||
+		layout.SecondModuleSize != 152 || unsafe.Sizeof(module) != 152 || layout.FirstModuleSize != 128 {
+		t.Fatal("extension displaced a shared module layout")
+	}
+	if unsafe.Offsetof(object.Suffix) != unsafe.Sizeof(layout.RightObject{}) || layout.LeftObjectPrefixSize != 48 ||
+		layout.LeftObjectSize != 64 || unsafe.Sizeof(object) != 64 || layout.RightObjectSize != 48 {
+		t.Fatal("object extension did not follow its padded prefix")
+	}
+}`, arch, header)
+		if arch == runtime.GOARCH {
+			bad := `
+type metadata struct { entries [2]struct { name string; address shm.Local; bytes []byte } }
+type capacity struct { hook *uint64; raw unsafe.Pointer; index map[int]int; callback func(); queue chan int; value any }
+`
+			require.NoError(t, os.WriteFile(extended.Output, append(view, bad...), 0o600))
+			output, err := runRustViews(t, extended, "", arch, header)
+			require.Error(t, err)
+			for _, field := range []string{"entries[].name", "entries[].address", "entries[].bytes", "hook", "raw", "index", "callback", "queue", "value"} {
+				require.Contains(t, string(output), ".Suffix."+field+": process-local type")
+			}
+		}
+		require.NoError(t, run(opts, nil))
+	})
 	// Both object registrations share all their bytes. Only the generic
 	// argument distinguishes which registered object a link must resolve.
 	for _, tc := range []struct{ constant, field string }{{"UNBOUND", "State"}, {"DIRECT", ""}} {
@@ -136,6 +184,39 @@ func TestRegistrations(t *testing.T) {
 	require.NoError(t, err)
 	checks, err := os.ReadFile(opts.TestOutput)
 	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		suffixes []string
+		omitTest bool
+		want     error
+	}{
+		{"unbound", []string{"unknown=metadata"}, false, errInvalidRootName},
+		{"no layout test", []string{"left_type=metadata"}, true, errInvalidRootName},
+		{"recursive", []string{"left_type=LeftObject"}, false, errNameTaken},
+		{"cycle", []string{"first_type=SecondModule", "second_type=FirstModule"}, false, errNameTaken},
+		{"size", []string{"first_type=FirstModuleSize"}, false, errNameTaken},
+		{"another prefix", []string{"first_type=LeftObjectPrefixSize", "left_type=metadata"}, false, errNameTaken},
+		{"registration", []string{"first_type=RightType"}, false, errNameTaken},
+		{"import", []string{"left_type=shm"}, false, errNameTaken},
+		{"external import", []string{"left_type=layout"}, false, errNameTaken},
+	} {
+		t.Run("suffix/"+tc.name, func(t *testing.T) {
+			bad := opts
+			bad.Bindings = maps.Clone(opts.Bindings)
+			for _, suffix := range tc.suffixes {
+				require.NoError(t, addSuffix(bad.Bindings, suffix))
+			}
+			if tc.omitTest {
+				bad.TestOutput = ""
+			}
+			require.ErrorIs(t, run(bad, nil), tc.want)
+			for path, want := range map[string][]byte{opts.Output: view, opts.TestOutput: checks} {
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		})
+	}
 	packed := opts
 	packed.Binary = buildModuleFixture(t, "--cfg", "packed_header")
 	require.ErrorIs(t, run(packed, nil), errUnsupportedStorage)

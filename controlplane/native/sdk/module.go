@@ -3,14 +3,37 @@
 package sdk
 
 import (
+	"unsafe"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
+type moduleLayout[R any] interface {
+	*R
+	ModuleKey() Registration[R]
+}
+
 type moduleRoot[R, B any] interface {
+	moduleLayout[R]
 	allocation[R, B]
-	ModuleHeader() (*layout.CpModule, string)
+	ModuleHeader() *layout.CpModule
+}
+
+// LookupModule borrows a published module until the caller releases the
+// generation. An absent or invalid name returns nil.
+//
+// Use only a matching root with the header at offset zero, including any
+// control-plane extension. Never modify or release the borrowed root.
+func LookupModule[R any, P moduleLayout[R]](generation *zone.Generation, name string) *R {
+	if cpconfig.CheckModuleName(name) != nil {
+		return nil
+	}
+	var binding P
+	header := generation.LookupModule(string(binding.ModuleKey()), name)
+	return (*R)(unsafe.Pointer(header))
 }
 
 // Module owns one native configuration, not the objects it links.
@@ -26,15 +49,15 @@ type Module[R, B any, P moduleRoot[R, B]] struct {
 // BuildModule lends the builder an initialized header and an empty body
 // in the final allocation. A successful build freezes the configuration.
 //
-// Do not retain the root. Attach every resource before the next fallible
-// step so ReleaseBody can release the body's children on rollback as well
-// as retirement.
+// Do not retain the root. Attach each owned resource before the next
+// fallible step so rollback can release it just as retirement does.
 func BuildModule[R, B any, P moduleRoot[R, B]](owner *agent.Agent, name string, fill func(P) error) (*Module[R, B, P], error) {
 	if err := cpconfig.CheckModuleName(name); err != nil {
 		return nil, err
 	}
 	m := new(Module[R, B, P])
-	if err := m.build(owner, name, fill, P.ModuleHeader, cpconfig.InitModule, cpconfig.FiniModule); err != nil {
+	var binding P
+	if err := m.build(owner, name, fill, binding.ModuleKey(), P.ModuleHeader, cpconfig.InitModule, cpconfig.FiniModule); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -45,8 +68,7 @@ func (m *Module[R, B, P]) Header() *layout.CpModule {
 	if m.root == nil {
 		return nil
 	}
-	header, _ := m.root.ModuleHeader()
-	return header
+	return m.root.ModuleHeader()
 }
 
 // Free retires the module once no generation holds it. A refusal leaves

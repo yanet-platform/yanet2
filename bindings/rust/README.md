@@ -40,13 +40,14 @@ As with `cpconfig.LinkObject`, repeated names reuse their index. A different
 name adds another dependency; assigning the index never removes the old one.
 
 In the package containing the generated Go root, implement
-`func (m *MyModuleRoot) ReleaseBody()` for the resources its body owns.
+`func (m *MyModuleRoot) ReleaseResources()` for children owned by the body
+and any control-plane suffix.
 Build in place with `sdk.BuildModule(owner, name, func(m *MyModuleRoot) error { ... })`.
 The header is initialized and the body starts empty. Attach each resource
-as soon as acquired: a failed fill calls the same `ReleaseBody` as normal
+as soon as acquired: a failed fill calls the same `ReleaseResources` as normal
 retirement. Do not copy relative pointers or free the header or root.
 
-`sdk.BuildObject` has the same contract with its own `ReleaseBody`.
+`sdk.BuildObject` has the same contract with its own `ReleaseResources`.
 Once a build succeeds, even before publication, treat `Body()` as a
 read-only loan. Only explicit synchronization protocols permit updates
 to live state. Never change geometry, links or worker-owned data through
@@ -61,6 +62,15 @@ retry after it drains. A successful free invalidates all loans, makes
 both accessors return nil and makes further frees harmless.
 Keep the mapping and agent valid throughout. Neither the owner nor its
 loans protect the arena against another attachment under the same name.
+
+To read a published pair, pin a generation once and pass it to
+`sdk.LookupModule[MyModuleRoot](gen, name)` and
+`sdk.LookupObject[StateObject](gen, stateName)`. Either returns nil if the
+name is absent or invalid. Both borrow the original allocation, including
+any [control-plane suffix](../../controlplane/native/cmd/shmgen/README.md).
+Use only matching layouts. Keep the pin through the last read or guarded
+publication. Never run construction or cleanup through a borrowed root.
+Reattaching does not recover the previous publisher's release rights.
 
 ## Objects
 

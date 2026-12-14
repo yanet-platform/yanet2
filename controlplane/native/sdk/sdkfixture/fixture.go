@@ -72,8 +72,8 @@ func buildFixture(config *FixtureModule, fixture Fixture) error {
 	return nil
 }
 
-// ReleaseBody frees the route table and weights.
-func (m *FixtureModule) ReleaseBody() {
+// ReleaseResources frees the route table and weights.
+func (m *FixtureModule) ReleaseResources() {
 	freeLpm(&m.Body.Routes)
 	freeSlice(&m.Header.Entity.MemoryContext, &m.Body.Weights)
 }

@@ -285,7 +285,10 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 			// Two registrations can share storage, never the declaration.
 			root := *value.Root
 			root.Identity = identity
-			root.Registration = &registration{Kind: request.Kind, Type: value.Constant.Name, Handle: request.Handle, Links: value.Links}
+			root.Registration = &registration{
+				Kind: request.Kind, Type: value.Constant.Name, Handle: request.Handle,
+				Suffix: request.Suffix, Links: value.Links,
+			}
 			aliases[root.Identity] = request.Root
 			m.track(root.Symbol())
 			graph.Roots = append(graph.Roots, &root)

@@ -59,6 +59,7 @@ type goEmitter struct {
 	typedConstants []typedConstant
 	methods        []string
 	checks         []check
+	extendedRoots  []*recordType
 	externals      map[string]*externalType
 	// pins holds the external views whose sizes the views check, by
 	// view and size.
@@ -126,6 +127,22 @@ func newGoEmitter(graph *typeGraph, packageName, importPath string) (*goEmitter,
 	}
 	if len(collisions) > 0 {
 		return nil, fmt.Errorf("%w: %s, each both a view and a generated constant (a view's Size or Align, a tag or a value)", errNameTaken, strings.Join(collisions, ", "))
+	}
+	// An extension belongs to the consumer. Check its name only after
+	// all roots, owner aliases, constants and imports are known.
+	for _, root := range m.extendedRoots {
+		suffix := root.Registration.Suffix
+		if m.constantNames[suffix] || m.views[suffix] != nil {
+			return nil, fmt.Errorf("%w: suffix of %s uses generated name %s", errNameTaken, m.names[root], suffix)
+		}
+		if suffix == "shm" || suffix == "unsafe" || m.usesAtomic && suffix == "atomic" {
+			return nil, fmt.Errorf("%w: suffix of %s uses import name %s", errNameTaken, m.names[root], suffix)
+		}
+		for _, name := range packages {
+			if suffix == name {
+				return nil, fmt.Errorf("%w: suffix of %s uses import name %s", errNameTaken, m.names[root], suffix)
+			}
+		}
 	}
 	return m, nil
 }
@@ -248,8 +265,7 @@ func goAlignment(typ storageType) int64 {
 	}
 }
 
-// addConstant declares an untyped constant; a name already taken fails,
-// as two Go declarations of one name would not compile.
+// addConstant rejects names already used by another layout or source constant.
 func (m *goEmitter) addConstant(name, value string) error {
 	if m.constantNames[name] {
 		return fmt.Errorf("%w: constant %s of a view (its Size or Align, a tag or a value), which a constant of the source or of another view takes", errNameTaken, name)
@@ -263,7 +279,14 @@ func (m *goEmitter) addConstant(name, value string) error {
 // when the source gives an alignment, and its view.
 func (m *goEmitter) emit(name string, typ storageType) error {
 	if layout := typ.Layout(); layout.Alignment > 0 {
-		if err := m.addConstant(name+"Size", fmt.Sprintf("%sSize = %d", name, layout.Size)); err != nil {
+		size := fmt.Sprintf("%sSize = %d", name, layout.Size)
+		if root, ok := typ.(*recordType); ok && root.Registration != nil && root.Registration.Suffix != "" {
+			if err := m.addConstant(name+"PrefixSize", fmt.Sprintf("%sPrefixSize = %d", name, layout.Size)); err != nil {
+				return err
+			}
+			size = fmt.Sprintf("%sSize = unsafe.Sizeof(%s{})", name, name)
+		}
+		if err := m.addConstant(name+"Size", size); err != nil {
 			return err
 		}
 		if err := m.addConstant(name+"Align", fmt.Sprintf("%sAlign = %d", name, layout.Alignment)); err != nil {
@@ -370,8 +393,9 @@ func (m *goEmitter) emitRegistration(root *recordType, imports map[string]string
 		return err
 	}
 	m.methods = append(m.methods, fmt.Sprintf(
-		"// %[1]sHeader returns the native header and registration.\n"+
-			"func (m *%[2]s) %[1]sHeader() (*%[3]s, string) { return &m.Header, %[4]s }\n"+
+		"// %[1]sKey identifies this registration even on a nil receiver.\n"+
+			"func (*%[2]s) %[1]sKey() shm.Registration[%[2]s] { return shm.Registration[%[2]s](%[4]s) }\n"+
+			"func (m *%[2]s) %[1]sHeader() *%[3]s { return &m.Header }\n"+
 			"func (m *%[2]s) ConfigBody() *%[5]s { return &m.Body }\n",
 		reg.Kind, name, header, reg.Type, body,
 	))
@@ -410,7 +434,16 @@ func (m *goEmitter) emitRegistration(root *recordType, imports map[string]string
 // has no bytes of its own, gets an accessor sized by the caller.
 func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 	var body strings.Builder
-	fmt.Fprintf(&body, "// %s is the %s, %d bytes.\ntype %s struct {\n", name, typ.Description, typ.Size, name)
+	var suffix string
+	if typ.Registration != nil {
+		suffix = typ.Registration.Suffix
+	}
+	if suffix == "" {
+		fmt.Fprintf(&body, "// %s is the %s, %d bytes.\n", name, typ.Description, typ.Size)
+	} else {
+		fmt.Fprintf(&body, "// %s extends the %d-byte %s with control-plane data.\n", name, typ.Size, typ.Description)
+	}
+	fmt.Fprintf(&body, "type %s struct {\n", name)
 	if typ.Alignment > 0 && goAlignment(typ) > 1 {
 		fmt.Fprintf(&body, "\t_ [0]uint%d\n", goAlignment(typ)*8)
 	}
@@ -490,6 +523,10 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 		return fmt.Errorf("struct %s: fields exceed size %d", typ.Identity, typ.Size)
 	}
 	pad(typ.Size)
+	if suffix != "" {
+		fmt.Fprintf(&body, "\tSuffix %s\n", suffix)
+		m.extendedRoots = append(m.extendedRoots, typ)
+	}
 	body.WriteString("}\n")
 	for _, accessor := range accessors {
 		if used[accessor] {
@@ -497,8 +534,12 @@ func (m *goEmitter) emitRecord(name string, typ *recordType) error {
 		}
 		used[accessor] = true
 	}
+	if suffix != "" {
+		fmt.Fprintf(&body, "var _ [%[1]sPrefixSize]struct{} = [unsafe.Offsetof(%[1]s{}.Suffix)]struct{}{}\n", name)
+	} else {
+		m.checks = append(m.checks, check{Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(layout.%s{})", name), Want: typ.Size})
+	}
 	m.views[name] = &view{body.String()}
-	m.checks = append(m.checks, check{Name: name + " size", Expression: fmt.Sprintf("unsafe.Sizeof(layout.%s{})", name), Want: typ.Size})
 	return nil
 }
 
@@ -589,8 +630,42 @@ func (m *goEmitter) render(packageName, binary, constraint string) ([]byte, erro
 	return format.Source(out.Bytes())
 }
 
-// renderTest writes the test that pins each view's size and offsets and
-// each typed constant's value.
+// Go alone knows the extension's fields. Walk their storage types in the
+// consumer's test binary, including unexported fields and empty arrays.
+func (m *goEmitter) renderSuffixTest(out *bytes.Buffer) {
+	out.WriteString(`// Test_Layout_PortableSuffix verifies that control-plane extensions
+// contain no fields of process-local types.
+func Test_Layout_PortableSuffix(t *testing.T) {
+	var check func(string, reflect.Type)
+	check = func(path string, typ reflect.Type) {
+		switch typ.Kind() {
+		case reflect.Struct:
+			for field := range typ.Fields() {
+				check(path+"."+field.Name, field.Type)
+			}
+		case reflect.Array:
+			check(path+"[]", typ.Elem())
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr, reflect.String,
+			reflect.Slice, reflect.Map, reflect.Chan, reflect.Func, reflect.Interface:
+			t.Errorf("%s: process-local type %s", path, typ)
+		}
+	}
+	for _, root := range []reflect.Type{
+`)
+	for _, root := range m.extendedRoots {
+		fmt.Fprintf(out, "\t\treflect.TypeFor[layout.%s](),\n", m.names[root])
+	}
+	out.WriteString(`	} {
+		field, _ := root.FieldByName("Suffix")
+		check(root.Name()+".Suffix", field.Type)
+	}
+}
+
+`)
+}
+
+// renderTest checks source layouts and constants. Extended roots pin
+// their prefix size at compile time, since only Go knows the full size.
 func (m *goEmitter) renderTest(packageName, importPath, binary, constraint string) ([]byte, error) {
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "// Code generated by shmgen from the DWARF of %s. DO NOT EDIT.\n\n", binary)
@@ -603,16 +678,23 @@ func (m *goEmitter) renderTest(packageName, importPath, binary, constraint strin
 	if len(m.checks) > 0 {
 		unsafeImport = "\t\"unsafe\"\n"
 	}
+	reflectImport := ""
+	if len(m.extendedRoots) != 0 {
+		reflectImport = "\t\"reflect\"\n"
+	}
 	layoutImport := strconv.Quote(importPath)
 	if packageName != "layout" {
 		layoutImport = "layout " + layoutImport
 	}
-	fmt.Fprintf(&out, "import (\n\t\"testing\"\n%s\n\t\"github.com/stretchr/testify/require\"\n\n\t%s\n)\n\n",
-		unsafeImport, layoutImport,
+	fmt.Fprintf(&out, "import (\n%s\t\"testing\"\n%s\n\t\"github.com/stretchr/testify/require\"\n\n\t%s\n)\n\n",
+		reflectImport, unsafeImport, layoutImport,
 	)
+	if len(m.extendedRoots) != 0 {
+		m.renderSuffixTest(&out)
+	}
 	if len(m.checks) > 0 {
-		out.WriteString("// Test_Layout_MatchesDWARF verifies that every view has the size and\n")
-		out.WriteString("// field offsets recorded in the source layout.\n")
+		out.WriteString("// Test_Layout_MatchesDWARF verifies that sizes and offsets match\n")
+		out.WriteString("// the source layout, excluding any Go-only extensions.\n")
 		out.WriteString("func Test_Layout_MatchesDWARF(t *testing.T) {\n")
 		out.WriteString("\tcases := []struct {\n\t\tname string\n\t\tgot  uintptr\n\t\twant uintptr\n\t}{\n")
 		for _, check := range m.checks {

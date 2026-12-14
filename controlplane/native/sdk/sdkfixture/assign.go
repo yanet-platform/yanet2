@@ -405,8 +405,8 @@ func newNode[T any](context *layout.MemoryContext, box *shm.Box[T]) (*T, error) 
 	return node, nil
 }
 
-// ReleaseBody frees the classifiers and their actions.
-func (m *AssignModule) ReleaseBody() {
+// ReleaseResources frees the classifiers and their actions.
+func (m *AssignModule) ReleaseResources() {
 	context := &m.Header.Entity.MemoryContext
 	body := &m.Body
 	freeFamily(context, &body.V4, assignV4)

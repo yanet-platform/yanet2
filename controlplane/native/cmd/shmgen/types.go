@@ -86,8 +86,8 @@ type recordType struct {
 }
 
 type registration struct {
-	Kind, Type, Handle string
-	Links              []objectLink
+	Kind, Type, Handle, Suffix string
+	Links                      []objectLink
 }
 
 type objectLink struct {

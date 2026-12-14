@@ -78,17 +78,20 @@ func Test_BuildModule_AlignedBody(t *testing.T) {
 	require.Equal(t, uintptr(sdkfixture.TallyBodyOffset), body-base)
 }
 
+type extendedTally[S any] struct {
+	sdkfixture.TallyModule
+	Suffix S
+}
+
+func (*extendedTally[S]) ModuleKey() sdk.Registration[extendedTally[S]] {
+	return sdk.Registration[extendedTally[S]](sdkfixture.TallyType)
+}
+
 // Test_BuildModule_BlockLimit verifies that a small arena can exhaust a
 // valid request, but more memory could never fit an oversized root.
 func Test_BuildModule_BlockLimit(t *testing.T) {
-	type largest struct {
-		sdkfixture.TallyModule
-		_ [shmalloc.MaxSize - sdkfixture.TallyModuleSize]byte
-	}
-	type oversized struct {
-		largest
-		_ byte
-	}
+	type largest = extendedTally[[shmalloc.MaxSize - sdkfixture.TallyModuleSize]byte]
+	type oversized = extendedTally[[shmalloc.MaxSize - sdkfixture.TallyModuleSize + 1]byte]
 
 	owner := newOwner(t, 1)
 	module, err := sdk.BuildModule(owner, "largest", func(*largest) error {
@@ -106,6 +109,30 @@ func Test_BuildModule_BlockLimit(t *testing.T) {
 	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
 	require.ErrorIs(t, err, cpconfig.ErrInvalidInput)
 	require.NotErrorIs(t, err, shmalloc.ErrNoMemory)
+}
+
+type shiftedTally struct {
+	prefix uint64
+	sdkfixture.TallyModule
+}
+
+func (*shiftedTally) ModuleKey() sdk.Registration[shiftedTally] {
+	return sdk.Registration[shiftedTally](sdkfixture.TallyType)
+}
+
+// Test_BuildModule_RejectsShiftedHeader verifies that a custom binding
+// cannot publish a header that lookup would mistake for the root address.
+func Test_BuildModule_RejectsShiftedHeader(t *testing.T) {
+	owner := newOwner(t, 1)
+	free := owner.FreeSize()
+	module, err := sdk.BuildModule(owner, "shifted", func(*shiftedTally) error {
+		t.Fatal("an invalid projection must fail before fill")
+		return nil
+	})
+	require.ErrorIs(t, err, sdk.ErrInvalidArgument)
+	require.Nil(t, module)
+	require.Equal(t, free, owner.FreeSize())
+	require.Zero(t, owner.Agent.LoadedEntityCount)
 }
 
 // Test_BuildModule_ReusedBlock verifies that stale fields are cleared before

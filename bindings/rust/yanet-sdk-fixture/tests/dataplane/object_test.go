@@ -166,7 +166,11 @@ func Test_StateObject_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *tes
 // A rejected header has no memory context for a user destructor to use.
 type uninitializedState struct{ sdkfixture.StateObject }
 
-func (*uninitializedState) ReleaseBody() { panic("released state without an initialized header") }
+func (*uninitializedState) ObjectKey() sdk.Registration[uninitializedState] {
+	return sdk.Registration[uninitializedState](sdkfixture.StateType)
+}
+
+func (*uninitializedState) ReleaseResources() { panic("released state without an initialized header") }
 
 // Test_StateObject_Build_TypeNotLoaded_IsUnknownType verifies that the
 // refusal of an object type the dataplane has not loaded reaches the caller

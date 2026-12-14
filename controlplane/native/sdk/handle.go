@@ -9,13 +9,20 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
+
+// Registration identifies the root, not just its possibly shared body.
+//
+// Use the generated key method: it must have a pointer receiver and
+// return a constant when called on nil, before any storage exists.
+type Registration[R any] = shm.Registration[R]
 
 type allocation[R, B any] interface {
 	*R
 	ConfigBody() *B
-	ReleaseBody()
+	ReleaseResources()
 }
 
 // A copy would give two owners the right to free the same block.
@@ -43,7 +50,8 @@ func (m *handle[R, B, P]) Body() *B {
 
 func (m *handle[R, B, P]) build[H any](
 	owner *agent.Agent, name string, fill func(P) error,
-	project func(P) (*H, string), initHeader func(*H, *agent.Agent, string, string) error, fini func(*H),
+	key Registration[R], project func(P) *H,
+	initHeader func(*H, *agent.Agent, string, string) error, fini func(*H),
 ) error {
 	if size := unsafe.Sizeof(*new(R)); size > shmalloc.MaxSize {
 		return fmt.Errorf("%w: %w: root %q needs %d bytes in one block, limit is %d",
@@ -56,21 +64,25 @@ func (m *handle[R, B, P]) build[H any](
 		return fmt.Errorf("allocate root %q: %w", name, shmalloc.ErrNoMemory)
 	}
 	*root = *new(R)
-	header, kind := project(root)
-	if err := initHeader(header, owner, kind, name); err != nil {
+	header := project(root)
+	if unsafe.Pointer(header) != unsafe.Pointer(root) {
+		shmalloc.FreeNode[R](context, root, 0)
+		return fmt.Errorf("%w: %w: root %q must start with its native header", cpconfig.ErrInvalidInput, ErrInvalidArgument, name)
+	}
+	if err := initHeader(header, owner, string(key), name); err != nil {
 		shmalloc.FreeNode[R](context, root, 0)
 		return err
 	}
 	m.root = root
 	if err := fill(root); err != nil {
 		m.destroy(owner.Agent, header, fini)
-		return fmt.Errorf("build %s %q: %w", kind, name, err)
+		return fmt.Errorf("build %s %q: %w", key, name, err)
 	}
 	return nil
 }
 
 func (m *handle[R, B, P]) destroy[H any](owner *layout.Agent, header *H, fini func(*H)) {
-	m.root.ReleaseBody()
+	m.root.ReleaseResources()
 	fini(header)
 	shmalloc.FreeNode[R](&owner.MemoryContext, m.root, 0)
 	m.root = nil

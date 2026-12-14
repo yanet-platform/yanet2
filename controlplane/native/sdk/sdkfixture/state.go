@@ -74,8 +74,8 @@ func buildState(object *StateObject, workers, seed, count uint64) error {
 	return nil
 }
 
-// ReleaseBody releases the object's children, not the header or root.
-func (m *StateObject) ReleaseBody() {
+// ReleaseResources releases the object's children, not the header or root.
+func (m *StateObject) ReleaseResources() {
 	context := &m.Header.Entity.MemoryContext
 	freeSlice(context, &m.Body.Slots)
 	sdk.FreeSlots(context, &m.Body.Workers)

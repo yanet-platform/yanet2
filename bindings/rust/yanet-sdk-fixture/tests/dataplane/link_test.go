@@ -45,6 +45,63 @@ func (m *bed) stashInstance(name, state string) *instance {
 	return &instance{moduleType: "stash", name: name, config: config}
 }
 
+// Test_Stash_Lookup_ExactNames verifies that malformed names cannot
+// resolve to a valid prefix, even at the native field limit.
+func Test_Stash_Lookup_ExactNames(t *testing.T) {
+	bed := newBed(t)
+	moduleName := strings.Repeat("m", len(layout.CpModule{}.Name)-1)
+	objectName := strings.Repeat("s", len(layout.CpObject{}.Name)-1)
+	state := bed.state(objectName, 10)
+	bed.publishObjects(state, bed.state("target", 20))
+	stash := bed.stashInstance(moduleName, "target")
+	bed.publishModules(stash)
+	generation, err := bed.instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+
+	module := sdk.LookupModule[sdkfixture.StashModule](generation, moduleName)
+	object := sdk.LookupObject[sdkfixture.StateObject](generation, objectName)
+	require.Same(t, stash.config.Header(), &module.Header)
+	require.Same(t, state.Header(), &object.Header)
+	for _, suffix := range []string{"x", "\x00extra"} {
+		require.Nil(t, sdk.LookupModule[sdkfixture.StashModule](generation, moduleName+suffix))
+		require.Nil(t, sdk.LookupObject[sdkfixture.StateObject](generation, objectName+suffix))
+	}
+	require.Nil(t, sdk.LookupObject[sdkfixture.StateObject](generation, "target\x00suffix"))
+	require.Nil(t, sdk.LookupModule[sdkfixture.StashModule](generation, "missing"))
+	require.Nil(t, sdk.LookupObject[sdkfixture.StateObject](generation, "missing"))
+	require.Nil(t, sdk.LookupModule[sdkfixture.TallyModule](generation, moduleName))
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		sdk.LookupModule[sdkfixture.StashModule](generation, moduleName)
+		sdk.LookupObject[sdkfixture.StateObject](generation, objectName)
+		sdk.LookupModule[sdkfixture.StashModule](generation, "missing")
+		sdk.LookupObject[sdkfixture.StateObject](generation, "missing")
+	}))
+}
+
+// Test_Stash_Lookup_HeldGeneration verifies that both reads use the
+// caller's pin across independent replacements.
+func Test_Stash_Lookup_HeldGeneration(t *testing.T) {
+	bed, state, stash := servedStashInstance(t)
+	before, err := bed.instance.Pin()
+	require.NoError(t, err)
+	defer before.Release()
+	require.Nil(t, sdk.LookupModule[sdkfixture.StashModule](before, "stash\x00suffix"))
+	replacement := bed.state("state", 21)
+	bed.publishObjects(replacement)
+	current := bed.stashInstance("stash", "state")
+	bed.publishModules(current)
+
+	require.Same(t, stash.config.Header(), &sdk.LookupModule[sdkfixture.StashModule](before, "stash").Header)
+	require.Same(t, state.Body(), &sdk.LookupObject[sdkfixture.StateObject](before, "state").Body)
+	require.ErrorIs(t, state.Free(), cpconfig.ErrStillReferenced)
+	after, err := bed.instance.Pin()
+	require.NoError(t, err)
+	defer after.Release()
+	require.Same(t, current.config.Header(), &sdk.LookupModule[sdkfixture.StashModule](after, "stash").Header)
+	require.Same(t, replacement.Body(), &sdk.LookupObject[sdkfixture.StateObject](after, "state").Body)
+}
+
 // Test_Stash_LinkState_RefusalPreservesTheTarget verifies that a refusal
 // leaves the second index intact and relinking the first reuses index zero.
 func Test_Stash_LinkState_RefusalPreservesTheTarget(t *testing.T) {
