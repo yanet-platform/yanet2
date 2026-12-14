@@ -188,12 +188,8 @@ yanet_get_counter(struct counter_handle_list *counters, uint64_t idx);
 uint64_t
 yanet_get_counter_value(const uint64_t *values, uint64_t value_idx);
 
-// Copy all values of a counter into a flat caller-supplied buffer in a
-// single call.
-//
-// values_out must have room for size uint64 elements. Performs the same
-// reads as the single-value accessor but batched into one call, avoiding
-// per-value CGO overhead when reading counters from Go.
+// Copy counter values into a caller-supplied buffer in one call.
+// The buffer must hold the requested number of 64-bit values.
 void
 yanet_get_counter_values(
 	const uint64_t *values, uint64_t size, uint64_t *values_out

@@ -15,7 +15,7 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
 - **Multi-segment mbufs**: `rte_pktmbuf_data_len()` is head-only. Whole-packet work walks `mbuf->next`/uses `rte_pktmbuf_pkt_len()`, or rejects chained packets.
 - **Zero config limits mean unset/no clamp.** Never use the sentinel in min/subtraction arithmetic; clamp accepted degenerate values below internal header deltas.
 - **Write recycled wire fields at their declared width.** A partial write retains stale bytes.
-- **`memory_balloc` does not zero.** `memset` allocations whenever a sentinel, CGO-visible field, or index depends on zero/NULL.
+- **`memory_balloc` does not zero.** `memset` allocations whenever a sentinel, shared field, or index depends on zero/NULL.
 - **Layout headers stay DPDK-free.** `<rte_*.h>` in `packet.h`, `packet_front.h`, `lib/utils/packet.h`, or another header the native layout's translation unit (`controlplane/native/layout/c/types.c`) reaches is blocking: it compiles without DPDK.
 - **Packet data access checks `rte_pktmbuf_data_len` before reading.** An unchecked read past the buffer is a security-critical overflow.
 - **`cp_module` MUST be the first field of every config struct.** `container_of()` correctness depends on it.

@@ -73,10 +73,16 @@ jobs:
     timeout-minutes: 90
     env:
       PKG_VERSION: ${{ inputs.pkg_version }}
-      # Ubuntu 22.04 ships meson 0.61, below the project minimum, so its
-      # build takes meson from PyPI and the profile drops the apt package
-      # from Build-Depends.
-      DEB_BUILD_PROFILES: ${{ matrix.unbtver == '22.04' && 'pkg.yanet2.pipmeson' || '' }}
+      # Ubuntu 22.04 builds take meson from PyPI, and a release run from here
+      # leaves the probes out of a tag that still ships them.
+      #
+      # Ubuntu 22.04 ships meson 0.61, below the project minimum, so that
+      # build takes meson from PyPI and its profile drops the apt package from
+      # Build-Depends. The no-probe profile matches no package of this branch;
+      # a manual release from here builds the tag of a line that still packages
+      # the probes without that package, because the prebuilt runtime it
+      # downloads is no longer published.
+      DEB_BUILD_PROFILES: ${{ matrix.unbtver == '22.04' && 'pkg.yanet2.pipmeson pkg.yanet2.nouprobe' || 'pkg.yanet2.nouprobe' }}
     strategy:
       fail-fast: false
       # Ubuntu 22.04 joins only when a caller or a manual run asks for it.

@@ -3,6 +3,8 @@
 package registry
 
 import (
+	"math/bits"
+
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -52,18 +54,8 @@ func StrLookup(index *layout.StrIndex, key string, keySize int, read KeyReader) 
 	return values[slot]
 }
 
-// StrInsert stores a value under a key, first growing an index a quarter
-// full and placing the keys it holds anew, as str_index_insert does.
-func StrInsert(index *layout.StrIndex, key string, keySize int, value uint32, read KeyReader) bool {
-	if index.Size >= index.Capacity/sparseFactor && !strExpand(index, keySize, read) {
-		return false
-	}
-	strPlace(index, key, keySize, value)
-	return true
-}
-
-// strPlace stores a value under a key in an index with room for it.
-func strPlace(index *layout.StrIndex, key string, keySize int, value uint32) {
+// StrPlace stores a new key in an index with room reserved for it.
+func StrPlace(index *layout.StrIndex, key string, keySize int, value uint32) {
 	values := strValues(index)
 	slot := strSlot(index, key, keySize)
 	for values[slot] != Invalid {
@@ -73,11 +65,24 @@ func strPlace(index *layout.StrIndex, key string, keySize int, value uint32) {
 	index.Size++
 }
 
-// strExpand moves a string index to twice the room its size asks for.
-func strExpand(index *layout.StrIndex, keySize int, read KeyReader) bool {
-	capacity := max(index.Size, 1) * sparseFactor * 2
+// StrReserve makes room for a total number of entries, leaving the index
+// untouched on failure.
+//
+// Round up to the capacity reached by successive doublings from two
+// entries, keeping at most a quarter of the slots occupied.
+func StrReserve(index *layout.StrIndex, count uint64, keySize int, read KeyReader) bool {
+	if count <= uint64(index.Capacity)/sparseFactor {
+		return true
+	}
+	if count > maxIndexCapacity {
+		return false
+	}
+	capacity := uint64(sparseFactor) << bits.Len64(max(count, 2)-1)
+	if capacity > Invalid {
+		return false
+	}
 	context := index.MemoryContext.Get()
-	fresh, ok := shmalloc.AllocArray[uint32](context, uint64(capacity))
+	fresh, ok := shmalloc.AllocArray[uint32](context, capacity)
 	if !ok {
 		return false
 	}
@@ -86,11 +91,11 @@ func strExpand(index *layout.StrIndex, keySize int, read KeyReader) bool {
 	}
 	old := strValues(index)
 	index.Values.Set(&fresh[0])
-	index.Capacity = capacity
+	index.Capacity = uint32(capacity)
 	index.Size = 0
 	for _, value := range old {
 		if value != Invalid {
-			strPlace(index, string(read(value)), keySize, value)
+			StrPlace(index, string(read(value)), keySize, value)
 		}
 	}
 	shmalloc.FreeArray(context, old)

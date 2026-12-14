@@ -64,18 +64,20 @@ if sdk_rust_fixtures.enabled()
     'yanet_sys::classify::Joint=ValueTable',
     'yanet_sys::classify::RuleTable=RuleTable',
     'yanet_sys::classify::RuleMap=Vline',
+    'yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_module>=CpModule',
     'yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>=CpObject',
     'yanet_shm::opaque::Opaque<yanet_sys::bindings::memory_context>=MemoryContext',
   ]
   rust_sdk_fixture_layout_roots = [
-    'yanet_sdk_fixture::Config',
-    'yanet_sdk_fixture::TallyConfig',
-    'yanet_sdk_fixture::RouteFib',
-    'yanet_sdk_fixture::assign::AssignConfig',
-    'yanet_sdk_fixture::hosts::HostsConfig',
-    'yanet_sdk_fixture::StashConfig',
-    'yanet_sdk_fixture::sweep::SweepConfig',
-    'yanet_sys::dp::object::ObjectConfig<yanet_sdk_fixture::StateConfig>',
+    '-tag', 'sdk_rust_fixtures',
+    '-module', 'fixture_type=FixtureModule,FixtureHandle',
+    '-module', 'tally_type=TallyModule,TallyHandle',
+    '-module', 'fib_type=FibModule,FibHandle',
+    '-module', 'assign_type=AssignModule,AssignHandle',
+    '-module', 'hosts_type=HostsModule,HostsHandle',
+    '-module', 'stash_type=StashModule,StashHandle',
+    '-module', 'sweep_type=SweepModule,SweepHandle',
+    '-object', 'state_type=StateObject,StateHandle',
   ]
   rust_sdk_fixture_layout = custom_target(
     'sdk-fixture-layout',

@@ -84,40 +84,6 @@ func (m *bed) deliver() cpconfig.UpdateOption {
 	return cpconfig.WithDelivery(m.harness.Deliver)
 }
 
-// handle is a configuration a native builder made and the free of its kind.
-//
-// A free that succeeded makes later ones do nothing, so that a test and its
-// cleanup may both free the configuration.
-type handle[T any] struct {
-	entity *T
-	free   func(*T) error
-	freed  bool
-}
-
-// Free frees the configuration, or reports that a live generation holds it.
-func (m *handle[T]) Free() error {
-	if m.freed {
-		return nil
-	}
-	if err := m.free(m.entity); err != nil {
-		return err
-	}
-	m.freed = true
-	return nil
-}
-
-// moduleConfig is a module configuration a native builder made.
-type moduleConfig = handle[layout.CpModule]
-
-// moduleHandle returns the handle of a configuration the build returned, or
-// its refusal.
-func moduleHandle(module *layout.CpModule, err error, free func(*layout.CpModule) error) (*moduleConfig, error) {
-	if err != nil {
-		return nil, err
-	}
-	return &moduleConfig{entity: module, free: free}, nil
-}
-
 // fixtureOptions describes a fixture configuration.
 type fixtureOptions struct {
 	name    string
@@ -137,32 +103,31 @@ func fixtureOf(mode uint64) fixtureOptions {
 
 // buildFixture builds the configuration the options describe over the agent,
 // without registering it for cleanup.
-func buildFixture(owner *agent.Agent, options fixtureOptions) (*moduleConfig, error) {
-	module, err := sdkfixture.NewFixtureConfig(owner, options.name, sdkfixture.Fixture{
+func buildFixture(owner *agent.Agent, options fixtureOptions) (*sdkfixture.FixtureHandle, error) {
+	return sdkfixture.NewFixtureConfig(owner, options.name, sdkfixture.Fixture{
 		Mode:    options.mode,
 		Arg:     options.arg,
 		Counter: options.counter,
 		Device:  options.device,
 		Routes:  options.ranges,
 	})
-	return moduleHandle(module, err, sdkfixture.FreeFixtureConfig)
 }
 
 // buildFixture builds the configuration the options describe over the bed's
 // agent, without registering it for cleanup.
-func (m *bed) buildFixture(options fixtureOptions) (*moduleConfig, error) {
+func (m *bed) buildFixture(options fixtureOptions) (*sdkfixture.FixtureHandle, error) {
 	return buildFixture(m.agent, options)
 }
 
 // freeAtEnd frees the configuration when the test ends, before the harness
 // goes.
-func (m *bed) freeAtEnd(config *moduleConfig) {
+func (m *bed) freeAtEnd(config interface{ Free() error }) {
 	m.t.Cleanup(func() { _ = config.Free() })
 }
 
 // fixture builds the fixture configuration the options describe, which must
 // succeed.
-func (m *bed) fixture(options fixtureOptions) *moduleConfig {
+func (m *bed) fixture(options fixtureOptions) *sdkfixture.FixtureHandle {
 	m.t.Helper()
 
 	config, err := m.buildFixture(options)
@@ -171,12 +136,17 @@ func (m *bed) fixture(options fixtureOptions) *moduleConfig {
 	return config
 }
 
+type moduleHandle interface {
+	Header() *layout.CpModule
+	Free() error
+}
+
 // instance is a module configuration of the bed and, once published in a
 // route, where its counters are.
 type instance struct {
 	moduleType string
 	name       string
-	config     *moduleConfig
+	config     moduleHandle
 	path       zone.ModulePosition
 }
 
@@ -210,8 +180,7 @@ func (m *bed) tallyInstance(name string, word uint64) *instance {
 func (m *bed) tallyInstanceOf(name string, word uint64, withLanes bool) *instance {
 	m.t.Helper()
 
-	module, err := sdkfixture.NewTallyConfig(m.agent, name, word, withLanes)
-	config, err := moduleHandle(module, err, sdkfixture.FreeTallyConfig)
+	config, err := sdkfixture.NewTallyConfig(m.agent, name, word, withLanes)
 	require.NoError(m.t, err)
 	m.freeAtEnd(config)
 	return &instance{moduleType: "tally", name: name, config: config}
@@ -248,7 +217,7 @@ func (m *bed) publishModules(instances ...*instance) {
 func (m *bed) updateModules(instances ...*instance) error {
 	modules := make([]*layout.CpModule, 0, len(instances))
 	for _, inst := range instances {
-		modules = append(modules, inst.config.entity)
+		modules = append(modules, inst.config.Header())
 	}
 	return cpconfig.UpdateModules(m.instance, modules, m.deliver())
 }

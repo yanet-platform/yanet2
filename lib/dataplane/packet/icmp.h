@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <rte_byteorder.h>
+#include <rte_ip.h>
 
 /* ICMPv6 packed header for safe unaligned mbuf access.
  * Based on system struct icmp6_hdr but with packed attribute.
@@ -67,3 +68,65 @@ struct yanet_icmp_hdr {
 #define yanet_icmp_nextmtu icmp_hun.ih_pmtu.ipm_nextmtu
 #define yanet_icmp_id icmp_hun.ih_idseq.icd_id
 #define yanet_icmp_seq icmp_hun.ih_idseq.icd_seq
+
+static inline int
+yanet_icmp_checksum_sum(
+	const struct rte_mbuf *mbuf,
+	uint32_t offset,
+	uint32_t len,
+	uint16_t *sum
+) {
+	uint32_t combined = 0;
+	uint32_t done = 0;
+	for (; mbuf != NULL && done < len; mbuf = mbuf->next) {
+		uint32_t size = rte_pktmbuf_data_len(mbuf);
+		if (offset >= size) {
+			offset -= size;
+			continue;
+		}
+		uint32_t chunk = RTE_MIN(size - offset, len - done);
+		uint16_t part = rte_raw_cksum(
+			rte_pktmbuf_mtod_offset(mbuf, const void *, offset),
+			chunk
+		);
+		combined += (done & 1) ? rte_bswap16(part) : part;
+		done += chunk;
+		offset = 0;
+	}
+	combined = (combined & UINT16_MAX) + (combined >> 16);
+	*sum = (combined & UINT16_MAX) + (combined >> 16);
+	return done == len;
+}
+
+static inline int
+yanet_icmp4_checksum_valid(
+	const struct rte_mbuf *mbuf, uint32_t ip, uint32_t icmp, uint32_t end
+) {
+	uint16_t sum;
+	return ip <= icmp && icmp <= end &&
+	       end - icmp >= sizeof(struct yanet_icmp_hdr) &&
+	       yanet_icmp_checksum_sum(mbuf, ip, icmp - ip, &sum) &&
+	       sum == UINT16_MAX &&
+	       yanet_icmp_checksum_sum(mbuf, icmp, end - icmp, &sum) &&
+	       sum == UINT16_MAX;
+}
+
+static inline int
+yanet_icmp6_checksum_valid(
+	const struct rte_mbuf *mbuf,
+	const struct rte_ipv6_hdr *ip,
+	uint32_t icmp,
+	uint32_t end
+) {
+	uint16_t sum;
+	if (icmp > end || end - icmp < sizeof(struct yanet_icmp6_hdr) ||
+	    end - icmp > UINT16_MAX ||
+	    !yanet_icmp_checksum_sum(mbuf, icmp, end - icmp, &sum)) {
+		return 0;
+	}
+	struct rte_ipv6_hdr pseudo = *ip;
+	pseudo.proto = IPPROTO_ICMPV6;
+	pseudo.payload_len = rte_cpu_to_be_16(end - icmp);
+	uint32_t combined = (uint32_t)sum + rte_ipv6_phdr_cksum(&pseudo, 0);
+	return ((combined & UINT16_MAX) + (combined >> 16)) == UINT16_MAX;
+}

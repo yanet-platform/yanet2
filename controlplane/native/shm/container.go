@@ -1,9 +1,8 @@
 package shm
 
-// The generic containers of the Rust module SDK, laid out as the SDK lays
-// them out. shmgen maps each SDK type to the container of its name once
-// the type's DWARF matches the layout; the element type is the SDK type's
-// own.
+// Go views of the Rust module SDK's generic containers. The generator
+// checks each physical descriptor against its Go layout and takes the
+// element type from the descriptor, even when it stores only offsets.
 
 // Box is one value of T in a block of its own, the SDK's ShmBox<T>.
 type Box[T any] struct {
@@ -26,9 +25,8 @@ type PerWorker[T any] struct {
 	Workers uint64
 }
 
-// PerWorkerSlice is a region of Len values of T for each of Workers
-// dataplane workers, each region a block of its own, the SDK's
-// PerWorkerSlice<T>.
+// PerWorkerSlice is the Go view of Rust's PerWorker<[T]>: one contiguous
+// block of Len values for each worker.
 //
 // Regions points at a table of one relative offset per worker, each the
 // distance from its own entry to the worker's region, as a Ptr stores it.
@@ -39,17 +37,22 @@ type PerWorkerSlice[T any] struct {
 	Len     uint64
 }
 
-// PerWorkerChunks is Chunks blocks of Len values of T for each of Workers
-// dataplane workers, each chunk a block of its own, the SDK's
-// PerWorkerChunks<T>.
+// PerWorkerChunks is the Go view of Rust's PerWorker<Chunks<T>>.
+// Each block holds ChunkLen elements except for a possibly shorter last one.
 //
-// Table points at a table of Workers*Chunks relative offsets, a worker's
-// chunks in a row, each the distance from its own entry to the chunk's
-// block, as a Ptr stores it. Each chunk's values start on its first line.
-// T is the type of a chunk's values, which the table does not hold.
+// Each worker has one row of offsets, each relative to its own table entry.
 type PerWorkerChunks[T any] struct {
-	Table   Ptr[int64]
-	Workers uint64
-	Chunks  uint64
-	Len     uint64
+	Table    Ptr[int64]
+	Workers  uint64
+	Len      uint64
+	ChunkLen uint64
+}
+
+// ChunkCount computes the number of blocks per row from Len and ChunkLen,
+// independently of whether the offset table has been allocated yet.
+func (m *PerWorkerChunks[T]) ChunkCount() uint64 {
+	if m.Len == 0 {
+		return 0
+	}
+	return 1 + (m.Len-1)/m.ChunkLen
 }

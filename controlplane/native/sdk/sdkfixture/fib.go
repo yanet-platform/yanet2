@@ -7,7 +7,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // fibSource is the byte of the source address every route of a FIB
@@ -47,7 +47,7 @@ type FibRoute struct {
 // a range that ends before it starts are refused before anything is
 // allocated. A failure frees what the build took; an exhausted agent
 // fails with the allocator's out-of-memory error.
-func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*layout.CpModule, error) {
+func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*FibHandle, error) {
 	for idx, route := range fib.Routes {
 		if route.Device < 0 || route.Device >= len(fib.Devices) {
 			return nil, fmt.Errorf(
@@ -62,23 +62,14 @@ func NewFibConfig(owner *agent.Agent, name string, fib Fib) (*layout.CpModule, e
 	if err := checkRanges(fib.V4); err != nil {
 		return nil, fmt.Errorf("IPv4 ranges of fib module %q: %w", name, err)
 	}
-	build := func(config *moduleBlock[RouteFib]) error {
+	return sdk.BuildModule(owner, name, func(config *FibModule) error {
 		return buildFib(config, fib)
-	}
-	return newModule(owner, FibType, name, build, destroyFib)
-}
-
-// FreeFibConfig frees a FIB configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeFibConfig(module *layout.CpModule) error {
-	return freeModule(module, destroyFib)
+	})
 }
 
 // buildFib builds the body in its order: the devices, the routes, the
 // lists, the route index, then the prefix trees.
-func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
+func buildFib(config *FibModule, fib Fib) error {
 	module := &config.Header
 	context := &module.Entity.MemoryContext
 	body := &config.Body
@@ -125,15 +116,13 @@ func buildFib(config *moduleBlock[RouteFib], fib Fib) error {
 	return nil
 }
 
-// destroyFib frees what the body holds, field by field, then the header
-// and the block.
-func destroyFib(config *moduleBlock[RouteFib]) {
-	context := &config.Header.Entity.MemoryContext
-	body := &config.Body
+// ReleaseBody frees both prefix tables and their route lists.
+func (m *FibModule) ReleaseBody() {
+	context := &m.Header.Entity.MemoryContext
+	body := &m.Body
 	freeLpm(&body.LpmV6)
 	freeLpm(&body.LpmV4)
 	freeSlice(context, &body.Routes)
 	freeSlice(context, &body.RouteLists)
 	freeSlice(context, &body.RouteIndexes)
-	finiModule(config)
 }

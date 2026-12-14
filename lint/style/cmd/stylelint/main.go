@@ -39,7 +39,7 @@
 //
 // Each check's scope (which files and declarations it applies to) is
 // documented at the check's own declaration, since the scopes are not
-// uniform: some checks skip _test.go files, cgo sources, or generated code
+// uniform: some checks skip _test.go files or generated code
 // for reasons specific to that check.
 package main
 
@@ -96,8 +96,6 @@ type fileContext struct {
 	Fset *token.FileSet
 	// IsTest reports whether Path is a _test.go file.
 	IsTest bool
-	// IsCgo reports whether the file imports the pseudo-package "C".
-	IsCgo bool
 	// ZapAlias is the local identifier bound to the zap import, or the
 	// default "zap" when this file has no zap import of its own but
 	// ZapEligible is true — see the package-scoped eligibility note below.
@@ -244,7 +242,6 @@ func lintParsedFile(path string, file *ast.File, fset *token.FileSet, zapEligibl
 		Path:         path,
 		Fset:         fset,
 		IsTest:       strings.HasSuffix(path, "_test.go"),
-		IsCgo:        importsC(file),
 		ZapAlias:     zapAlias,
 		HasZap:       hasZap,
 		ZapEligible:  zapEligible,
@@ -282,7 +279,7 @@ func lintParsedFile(path string, file *ast.File, fset *token.FileSet, zapEligibl
 // only check whose replacement (t.Context()) does not exist elsewhere.
 // handlerblank is the opposite exemption, scoped to production methods
 // only; see its own declaration for why. The logger and private checks are
-// scoped to production, non-cgo code; see their own declarations for why.
+// scoped to production code; see their own declarations for why.
 func lintFuncDecl(decl *ast.FuncDecl, fileCtx *fileContext) []violation {
 	var violations []violation
 
@@ -301,7 +298,7 @@ func lintFuncDecl(decl *ast.FuncDecl, fileCtx *fileContext) []violation {
 	}
 
 	exemptParams := map[string]bool{}
-	if !fileCtx.IsTest && !fileCtx.IsCgo {
+	if !fileCtx.IsTest {
 		exemptParams = sameTypeParamNames(decl)
 		violations = append(violations, scanPrivateSelectors(decl, name, exemptParams, fileCtx)...)
 	}
@@ -324,7 +321,7 @@ func lintGenDecl(decl *ast.GenDecl, fileCtx *fileContext) []violation {
 				continue
 			}
 			name := valueSpec.Names[0].Name
-			if !fileCtx.IsTest && !fileCtx.IsCgo {
+			if !fileCtx.IsTest {
 				violations = append(violations, scanPrivateSelectors(valueSpec, name, nil, fileCtx)...)
 			}
 			violations = append(violations, inspectBody(valueSpec, name, fileCtx)...)
@@ -378,18 +375,6 @@ func inspectBody(node ast.Node, enclosing string, fileCtx *fileContext) []violat
 	})
 
 	return violations
-}
-
-// importsC reports whether file imports the pseudo-package "C", marking it
-// as CGO source whose private field names are C identifiers, not Go ones.
-func importsC(file *ast.File) bool {
-	for _, imp := range file.Imports {
-		path, err := strconv.Unquote(imp.Path.Value)
-		if err == nil && path == "C" {
-			return true
-		}
-	}
-	return false
 }
 
 // enclosingName returns the display name of decl for use as the enclosing

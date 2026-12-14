@@ -1,0 +1,184 @@
+// Three small crates with SDK paths. This input deliberately permits records
+// that the SDK's private fields and const constructor prevent in real code.
+#![no_std]
+#![allow(dead_code)]
+
+#[cfg(shm)]
+pub mod opaque {
+    #[repr(C)]
+    pub struct Opaque<T>(T);
+}
+
+#[cfg(sys)]
+pub mod bindings {
+    #[allow(non_camel_case_types)]
+    #[repr(C)]
+    pub struct cp_module([u64; 3]);
+    #[allow(non_camel_case_types)]
+    #[repr(C)]
+    pub struct cp_object([u64; 5]);
+}
+
+#[cfg(sys)]
+pub mod dp {
+    pub mod object {
+        #[repr(C)]
+        pub struct ObjectConfig<B> {
+            header: yanet_shm::opaque::Opaque<crate::bindings::cp_object>,
+            body: B,
+        }
+    }
+
+    pub mod fields {
+        #[repr(C)]
+        pub struct ObjectLink<O> {
+            index: u64,
+            marker: core::marker::PhantomData<fn() -> O>,
+        }
+    }
+
+    pub mod module {
+        #[repr(C)]
+        #[cfg_attr(packed_header, repr(packed))]
+        pub struct ModuleConfig<B> {
+            header: yanet_shm::opaque::Opaque<crate::bindings::cp_module>,
+            body: B,
+        }
+    }
+}
+
+#[cfg(sdk)]
+pub mod layout {
+    use core::marker::PhantomData;
+
+    use yanet_sys::dp::{fields::ObjectLink, module::ModuleConfig, object::ObjectConfig};
+
+    #[repr(C)]
+    pub struct Binding<S, F> {
+        facts: F,
+        marker: PhantomData<fn() -> S>,
+    }
+
+    #[repr(C)]
+    pub struct ModuleIdentityV1<M> {
+        name: &'static str,
+        marker: PhantomData<fn() -> M>,
+    }
+
+    #[repr(C)]
+    #[cfg_attr(not(packed_header), repr(align(64)))]
+    pub struct Body {
+        word: u8,
+    }
+
+    trait Module {
+        type Config;
+    }
+    struct First;
+    struct Second;
+    impl Module for First {
+        type Config = Body;
+    }
+    impl Module for Second {
+        type Config = Body;
+    }
+    type Registration<M> = Binding<ModuleConfig<<M as Module>::Config>, ModuleIdentityV1<M>>;
+
+    const fn record<S, M>(name: &'static str) -> Binding<S, ModuleIdentityV1<M>> {
+        Binding {
+            facts: ModuleIdentityV1 { name, marker: PhantomData },
+            marker: PhantomData,
+        }
+    }
+
+    #[repr(C)]
+    struct Constants {
+        first_type: Registration<First>,
+        second_type: Registration<Second>,
+    }
+    #[repr(C)]
+    struct Single<T> {
+        first_type: T,
+    }
+    static GOOD: Constants = Constants {
+        first_type: record("first"),
+        second_type: record("second"),
+    };
+    static DUPLICATE: Constants = Constants {
+        first_type: record("first"),
+        second_type: record("first"),
+    };
+    static ONE: Single<Registration<First>> = Single { first_type: record("first") };
+    static BARE: Single<&str> = Single { first_type: "first" };
+    static WRONG: Single<Binding<Body, ModuleIdentityV1<First>>> = Single { first_type: record("wrong") };
+    static INVALID: Single<Registration<First>> = Single { first_type: record("first\0tail") };
+    static UNKNOWN: Single<Binding<ModuleConfig<Body>, &str>> = Single {
+        first_type: Binding { facts: "first", marker: PhantomData },
+    };
+
+    #[repr(C)]
+    struct ObjectIdentityV1<O> {
+        name: &'static str,
+        marker: PhantomData<fn() -> O>,
+    }
+    type State<O> = Binding<ObjectConfig<Body>, ObjectIdentityV1<O>>;
+    const fn object<S, O>(name: &'static str) -> Binding<S, ObjectIdentityV1<O>> {
+        Binding {
+            facts: ObjectIdentityV1 { name, marker: PhantomData },
+            marker: PhantomData,
+        }
+    }
+    #[repr(C)]
+    struct Pair<A, B> {
+        left_type: A,
+        right_type: B,
+    }
+    #[repr(C)]
+    struct Linked {
+        state: ObjectLink<Second>,
+    }
+    static OBJECTS: Pair<State<First>, State<Second>> = Pair {
+        left_type: object("first"),
+        right_type: object("right"),
+    };
+    static REPEATED: Pair<State<First>, State<First>> = Pair {
+        left_type: object("a"),
+        right_type: object("b"),
+    };
+    static CLASH: Pair<State<First>, State<Second>> = Pair {
+        left_type: object("a"),
+        right_type: object("a"),
+    };
+    static WRONG_KIND: Pair<Registration<First>, State<Second>> = Pair {
+        left_type: record("a"),
+        right_type: object("b"),
+    };
+    static WRONG_ROOT: Pair<Binding<ModuleConfig<Body>, ObjectIdentityV1<First>>, State<Second>> = Pair {
+        left_type: object("a"),
+        right_type: object("b"),
+    };
+    static UNBOUND: Single<Binding<ModuleConfig<Linked>, ModuleIdentityV1<First>>> =
+        Single { first_type: record("linked") };
+    static DIRECT: Single<Binding<ModuleConfig<ObjectLink<Second>>, ModuleIdentityV1<First>>> =
+        Single { first_type: record("direct") };
+    static LEFT: SingleObject<State<First>> = SingleObject { left_type: object("first") };
+    #[repr(C)]
+    struct SingleObject<T> {
+        left_type: T,
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn retain() {
+        core::hint::black_box((&GOOD, &DUPLICATE, &ONE, &BARE, &WRONG, &INVALID, &UNKNOWN));
+        core::hint::black_box((&OBJECTS, &REPEATED, &CLASH, &WRONG_KIND, &WRONG_ROOT, &UNBOUND));
+        core::hint::black_box((&DIRECT, &LEFT));
+    }
+}
+
+#[cfg(sdk)]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop()
+    }
+}

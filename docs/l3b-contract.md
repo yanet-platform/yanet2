@@ -39,26 +39,23 @@ the [observation companion](l3b-observations-contract.md) refines health provena
   - [Adoption And Fanout Boundary Conformance](#adoption-and-fanout-boundary-conformance)
   - [MSS And Ordinary Encapsulation](#mss-and-ordinary-encapsulation)
   - [l3b-To-Real Outer Headers](#l3b-to-real-outer-headers)
-- [13. Service Policy Boundary](#13-service-policy-boundary)
-- [14. Native Policy Mapping](#14-native-policy-mapping)
-  - [Native Path Consequences](#native-path-consequences)
-  - [Equality, Counters And Empty Policy](#equality-counters-and-empty-policy)
-- [15. Policy Identity And Revision](#15-policy-identity-and-revision)
-- [16. Format Contract](#16-format-contract)
+- [13. Service Boundary](#13-service-boundary)
+  - [Service And Membership](#service-and-membership)
+- [14. Format Contract](#14-format-contract)
   - [Complete Field Presence Matrix](#complete-field-presence-matrix)
   - [Byte-Page Framing, Cursor Errors And Read-Only Identities](#byte-page-framing-cursor-errors-and-read-only-identities)
-- [17. Counter Identity](#17-counter-identity)
-- [18. Conformance Obligations](#18-conformance-obligations)
+- [15. Counter Identity](#15-counter-identity)
+- [16. Conformance Obligations](#16-conformance-obligations)
   - [Validation And Retained-Behavior Boundaries](#validation-and-retained-behavior-boundaries)
   - [Multi-Fault Counter Vectors](#multi-fault-counter-vectors)
-- [19. Downstream Boundaries](#19-downstream-boundaries)
+- [17. Downstream Boundaries](#17-downstream-boundaries)
 
 ## Reading This Contract
 
 The main contract covers configuration, operations, session authority and
 readback. The [packet companion](l3b-packet-contract.md) contains the complete
 section 12 packet rules and its embedded vectors. Section 12 below preserves
-the original entry anchors; section 18 retains its independent conformance cases.
+the original entry anchors; section 16 retains its independent conformance cases.
 
 ### Normative Language
 
@@ -75,7 +72,7 @@ the packet companion.
 
 | Term | Meaning here |
 | --- | --- |
-| Service | One named API object grouping VSes and owning their single shared ACL binding; not a VS or a ModuleConfig. |
+| Service | One named API object grouping VSes; not a VS or a ModuleConfig. |
 | VS | One virtual service with an immutable network selector, one incarnation and exactly one immutable parent Service reference. |
 | Real binding | One configured full real key belonging to one VS incarnation. |
 | Binding charge | One configured real-to-VS binding: the same endpoint in two VSes counts twice; several ModuleConfig links to one VS count once. Disabled, zero-weight, unhealthy and unlinked members still count. |
@@ -125,16 +122,15 @@ and deleted versions and all still-accessible resources (sections 6–9).
   [#2726](https://github.com/yanet-platform/yanet2/issues/2726) owns
   implementation with mandatory tests;
   [#2727](https://github.com/yanet-platform/yanet2/issues/2727) owns the
-  independent evidence audit. Safe internal ACL invocation, compiler ownership,
-  activation and lifetime proof are part of that downstream work.
-- Every conformance obligation in section 18 is **NOT RUN**. This document
+  independent evidence audit.
+- Every conformance obligation in section 16 is **NOT RUN**. This document
   makes no implementation, ABI, compatibility, qualification or production
   claim.
 
 ## 2. Configuration And Observation Inventory (F01-F41)
 
 Each field carries its omitted/present/zero/empty/default/range semantics.
-Section 16 adds the per-field binary protobuf, ProtoJSON and CLI YAML
+Section 14 adds the per-field binary protobuf, ProtoJSON and CLI YAML
 representation and the protobuf/C consequences.
 
 L3B v1 also takes session timeouts in milliseconds. Unlike F13–F18, v1 takes
@@ -167,7 +163,6 @@ for migration from seconds.
 | F19 | VS source bases M4 and M6 | VS-owned; omission materializes 0.0.0.0 and ::, with no interface or link fallback; supplied dormant values are retained; full replacement omission resets them. A partial real update preserves the materialized bases. Structural validation applies even to dormant families. |
 | F20 | Optional IPv4 source override | Absent differs from explicit 0; a native bare IPv4 host address with no prefix metadata; the literal override or M4 supplies the outer source. A present zero override is structurally valid and fails output admission for a configured IPv4 outer family. |
 | F21 | Optional IPv6 source template | Absent differs from present; present requires a raw address, omitted prefix means 128, prefix domain 0..128 including non-byte lengths, host bits preserved, the byte-splice algorithm of section 11, and SourceSet admission for every derivation input in each configured outer family. Preserve template presence and raw address bits; normalize an omitted prefix to 128 before equality/readback, not to a canonical network. Per-real override remains deferred; class restrictions follow the role matrix, not a generic unicast blacklist. |
-| F22 | Service policy binding | Required on Service create and full policy replacement: source-scoped identity (source namespace plus policy key), immutable revision and complete native ACL content, or an explicit empty-policy choice with the same metadata. Missing/null binding, identity, revision, or content without the explicit empty choice is `InvalidArgument`; omission never means KEEP or allow-all. Explicit empty is deny-all. All member VSes resolve this one binding; VS requests cannot override or replace it. Sections 13–16 define comparison, acceptance and retention. |
 | F23 | Destination bindings | Nonempty ordered exact VS name and incarnation bindings, or explicit empty that unlinks without deleting the VS; duplicates reject; order affects accepted equality; the VIP, optional protocol and optional port come from the immutable VS identity; selector conflicts use section 10's global intersection rule, not a prohibition on the permitted wildcards. Separate ICMP paths are not ordinary TCP/UDP bindings. |
 | F24 | Removed embedded MSS processing | Reject l3b `mss_fix`/`fix_mss`, including false and null, without aliases. A separate `set_mss <conf>` step before l3b applies only to TCP/IPv6 SYN without RST, reduces an existing MSS to a configurable limit(default1220), and never inserts a missing option. See the [packet companion](l3b-packet-contract.md#mss-and-ordinary-encapsulation). |
 | F25 | DSCP ownership | Per-VS DSCP policy is outside the l3b API. l3b inherits the inner traffic class and ECN into the outer header; the `dscp` module after l3b owns optional marking with its own configuration and readback, no shared VS token and no atomic two-module update. Destination-prefix marking cannot distinguish two VSes sharing a real, so this is pipeline and real-prefix scope, not per-VS equivalence. Marking must preserve ECN in both families and update the IPv4 checksum. Old packed or per-VS DSCP inputs reject even as null or 0. |
@@ -179,14 +174,14 @@ for migration from seconds.
 | F31 | Name-list responses | ASCII lexical inventory with a membership-revision, instance, epoch and position cursor; names, revision, completion and next cursor come from one coherent protected membership state per RPC (section 6), not necessarily newest at reply. Create and delete invalidate subsequent continuation requests; content changes alone do not. Bounded output and work, and authoritative recovery gating; an empty response is not recovery success. |
 | F32 | `ListSessions` request | VS name plus limit and opaque cursor; omitted or 0 limit uses the centralized default (initially 100), a positive value up to the maximum (initially 1000) is accepted, a larger value is `InvalidArgument` rather than clamped. An empty cursor starts; an opaque continuation binds purpose, instance, VS incarnation, owner epoch, observed chain generation, finite initial layer watermarks and position. No cursor registry, TTL or between-RPC pin. A changed record limit shapes the next page, not the identity of the query, so it does not invalidate an in-flight continuation. |
 | F33 | `SessionRecord` and `ListSessions` response | Coherent physical records with the flow key including actual TCP/UDP even in a mixed VS, the stored real key and incarnation, the expiry and the layer identity and role; a portless session reports both ports absent rather than fabricated 0. Expiry and the one page clock reading are uint64 milliseconds in the same identified dataplane clock domain; that reading serves both the expiry predicate and the response. The page reports the VS and chain identity. Cross-page duplicates are allowed and no unique-flow or snapshot guarantee is given; `complete` means the captured traversal end, and the next cursor is empty exactly when complete. A successful sparse page may return zero rows and still advance. |
-| F34 | Network, range and transport presence | Decoded family identity, independently optional VS protocol and port, actual session transport, source rules, and explicit-empty top-level collections. F02/F03 bare hosts, F19-F21 raw sources and the native ACL networks and ranges of section 14 are deliberately different types; generic network normalization must not erase raw source-template bits. Section 16 carries the per-field binary, ProtoJSON and YAML null, empty and missing matrix. |
-| F35 | Centralized operational policy | One authoritative location, the `l3b.policy` section of the control-plane configuration, for constants and suitable configurable limits; the CLI uses server defaults and lower layers receive the resolved budget. The initial read limits of 100 default records, 1000 maximum records, 4096 scan steps, a 256 KiB response and a 1024-byte cursor are provisional; the reviewed 4 MiB export cap and 16384 module-binding cap are unqualified. Policy changes are initially restart-required, hard API domains are not adjustable upward, no cap is bypassed automatically, ACL-owned limits are not duplicated in l3b, and lowering a limit must not make accepted configuration unreadable. |
-| F36 | VS runtime status | Separate read-only O16 observations: VS identity/configuration context, per-real health/effective enablement/weight, WLC provenance, readiness and cleanup; parent Service and observed policy context remain distinct. Bounded live pages, not an accepted export or cross-page snapshot; accepted VS-config changes abort continuation, runtime-only changes do not. Pending deleted-VS cleanup is incarnation-scoped. Section 6 defines the surface. |
+| F34 | Network, range and transport presence | Decoded family identity, independently optional VS protocol and port, actual session transport, source rules, and explicit-empty top-level collections. F02/F03 bare hosts and F19-F21 raw sources are deliberately different types; generic network normalization must not erase raw source-template bits. Section 14 carries the per-field binary, ProtoJSON and YAML null, empty and missing matrix. |
+| F35 | Centralized operational policy | One authoritative location, the `l3b.policy` section of the control-plane configuration, for constants and suitable configurable limits; the CLI uses server defaults and lower layers receive the resolved budget. The initial read limits of 100 default records, 1000 maximum records, 4096 scan steps, a 256 KiB response and a 1024-byte cursor are provisional; the reviewed 4 MiB export cap and 16384 module-binding cap are unqualified. Policy changes are initially restart-required, hard API domains are not adjustable upward, no cap is bypassed automatically, and lowering a limit must not make accepted configuration unreadable. |
+| F36 | VS runtime status | Separate read-only O16 observations: VS identity/configuration context, per-real health/effective enablement/weight, WLC provenance, readiness and cleanup; parent Service remains distinct. Bounded live pages, not an accepted export or cross-page snapshot; accepted VS-config changes abort continuation, runtime-only changes do not. Pending deleted-VS cleanup is incarnation-scoped. Section 6 defines the surface. |
 | F37 | ModuleConfig runtime status | Read-only `GetModuleConfigStatus`: accepted incarnation/token, target publication, authoritative relevant worker cohort and adoption `ADOPTED`, `PENDING`, `UNAVAILABLE` or `NOT_APPLICABLE`; idle workers count. Separate from accepted export, WLC readiness, reader drain and latest-VS acquisition. Section 6 defines availability and provenance. |
 | F38 | Counter observation groups | Full semantic catalogue in section 6, including every counted-drop path, whether implemented or not. Read-only current-binding projection in O16 (VS and full-key/incarnation real groups) and O17 (module totals/reasons and ModuleConfig/family/VIP Echo), with semantic identity, accumulation identity, values and observation provenance. Shared cells read once; no sum of independent retained versions. Retain accumulation identity iff the complete contributing cell set and accumulated state continue without reset. External-owner counters stay external. |
 | F39 | Operator metadata | Independent optional `metadata` strings on VS, each real and ModuleConfig: 0..256 decoded UTF-8 bytes, valid UTF-8, no NUL. Omission, textual null and empty normalize to empty, including on replacement; no trim, case or Unicode normalization, interpretation, uniqueness or parent inheritance. O02/O03/O06/O07 write them through full configuration; all metadata participates in normalized equality after survivor preservation. Real metadata belongs to the owning VS token; ModuleConfig has its own token. Metadata-only changes publish normally and advance the owning token once; equal candidates no-op, stale tokens remain `Aborted`. Partial operations, resize, runtime and recovery preserve all strings; recreation uses only newly supplied/default strings. No extra setter, numeric ordering or adoption proof. |
-| F40 | VS parent Service | Required exact F01 name plus incarnation (1..256 bytes), in all VS create/full replacement formats. Exactly one parent, immutable during the VS incarnation; missing/null rejects, no implicit singleton Service. A live-parent change is `FailedPrecondition` after current VS-token validation. At creation, unknown parent is `NotFound`; same name with a different incarnation is `Aborted`. Partial operations preserve it. No per-VS ACL payload or override is accepted. |
-| F41 | Service identity and membership | Independent F01 name namespace, incarnation and policy mutation token; F22 belongs to this object. Membership is the authoritative set of live VS parent references, including unlinked/disabled VSes, not a separately writable list. O05 enumerates it with an optional exact Service name/incarnation filter and membership-bound pagination. O22 exports policy configuration; O23 observes policy publication/adoption. Membership changes do not change the policy token or its export bytes. Empty Services are valid; deleting a nonempty Service fails without cascade. |
+| F40 | VS parent Service | Required exact F01 name plus incarnation (1..256 bytes), in all VS create/full replacement formats. Exactly one parent, immutable during the VS incarnation; missing/null rejects, no implicit singleton Service. A live-parent change is `FailedPrecondition` after current VS-token validation. At creation, unknown parent is `NotFound`; same name with a different incarnation is `Aborted`. Partial operations preserve it. |
+| F41 | Service identity and membership | Independent F01 name namespace, incarnation and mutation token. Membership is the authoritative set of live VS parent references, including unlinked/disabled VSes, not a separately writable list. O05 enumerates it with an optional exact Service name/incarnation filter and membership-bound pagination. O22 exports the Service name; O23 observes Service publication/adoption. Membership changes do not change the Service token or its export bytes. Empty Services are valid; deleting a nonempty Service fails without cascade. |
 
 F35 configurable domains: `session_default_slots` is 1..1073741824 resolved
 with F26 rounding; `list_default_records`, `list_max_records`,
@@ -195,9 +190,8 @@ and `module_max_bindings` are positive uint32 with defaults 100, 1000, 4096,
 262144, 4194304 and 16384 respectively, and `session_default_slots` defaults
 to 65536. Default records must not exceed max records; page framing and at
 least a usable chunk or record must fit; incompatible reductions reject
-activation. Cursor 1024, permit 256 bytes/16384 records, policy metadata 256, operator metadata 256, weight and
-other hard domains cannot be raised through this section. Native ACL limits
-are not configurable l3b quota copies. Rule and collection resource failure is
+activation. Cursor 1024, permit 256 bytes/16384 records, operator metadata 256, weight and
+other hard domains cannot be raised through this section. Collection resource failure is
 `ResourceExhausted` even below a representation ceiling; there is no
 workload-fit guarantee.
 
@@ -238,7 +232,7 @@ are engineering work.
 
 ## 3. Operation Inventory (O01-O23)
 
-One public l3b API exposes twenty-three operations; there is no second
+One public l3b API exposes twenty-two operations; there is no second
 session-table service. The names are contract inventory, not a protobuf
 package, tag or C ABI freeze.
 
@@ -252,31 +246,30 @@ or permit-kind reinterpretation is allowed under C05.
 | ID | Operation | Selected semantics |
 | --- | --- | --- |
 | O01 | `PrepareCreate` | Explicit absence preparation, not a `Get` side effect; a distinct bounded grant, no name or resource reservation, no payload binding. An existing target is `AlreadyExists` without a new grant; fixed expiry and invalidation of all permits from the preceding absence interval apply. An unrepresentable server-side expiry returns `Unavailable` with no grant under section 5's order. A lost response may retain a record; no deduplication and no invisible extension. |
-| O02 | `CreateVirtualService` | Full VS configuration with required F40 parent reference, optional F39 VS/real strings and a VIRTUAL_SERVICE create permit. Validate the parent and enroll authoritative membership in the same recoverable acceptance as the VS, ordered against parent deletion. New reals are administratively disabled. Return the VS incarnation/token; no upsert, implicit parent creation or F22 payload. Other create error/uncertain-outcome rules remain unchanged. O02 takes explicit `max_session_slots` or resolves it from the deployment profile. |
-| O03 | `UpdateVirtualService` | Full VS replacement with required unchanged F40 parent and expected VS token. Absent is `NotFound`; stale token is `Aborted` even for equal input. Preserve survivor weights, administrative state, incarnations, pins, session deadlines and capacity; apply F39 defaults/equality. Equal normalized input is a no-op; changes advance only the VS token once. Network identity and parent are immutable. No F22 payload or per-VS policy update. `max_session_slots` is mandatory. Changing it does not resize or change sessions. |
+| O02 | `CreateVirtualService` | Full VS configuration with required F40 parent reference, optional F39 VS/real strings and a VIRTUAL_SERVICE create permit. Validate the parent and enroll authoritative membership in the same recoverable acceptance as the VS, ordered against parent deletion. New reals are administratively disabled. Return the VS incarnation/token; no upsert or implicit parent creation. Other create error/uncertain-outcome rules remain unchanged. O02 takes explicit `max_session_slots` or resolves it from the deployment profile. |
+| O03 | `UpdateVirtualService` | Full VS replacement with required unchanged F40 parent and expected VS token. Absent is `NotFound`; stale token is `Aborted` even for equal input. Preserve survivor weights, administrative state, incarnations, pins, session deadlines and capacity; apply F39 defaults/equality. Equal normalized input is a no-op; changes advance only the VS token once. Network identity and parent are immutable. `max_session_slots` is mandatory. Changing it does not resize or change sessions. |
 | O04 | `DeleteVirtualService` | The current VS token; absent is `NotFound`; accepted incoming links are `FailedPrecondition` with no cascade. Accepted deletion atomically removes live parent membership and owns session cleanup; old configurations and readers delay reclamation. No operator state-delete command or resurrection through delayed create/link; same-name recreation gets fresh incarnation and sessions. |
 | O05 | `ListVirtualServices` | Bounded authoritative lexical VS inventory with section 6 membership coherence, continuation and recovery rules. Optional F40 Service filter: both name/incarnation required together; an absent parent is `NotFound`, wrong incarnation or stale member-set cursor is `Aborted`. Filtered pages expose exact member names/incarnations and bind the filter, parent incarnation and member-set revision. No usable partial page on failure or permit/token issuance side effect. |
-| O06 | `CreateModuleConfig` | A distinct create with the complete explicit members or empty binding collection, optional F39 ModuleConfig string and a create token, no upsert; every link is validated by target incarnation and any invalid link rejects the whole operation. No internal common-policy field. |
-| O07 | `UpdateModuleConfig` | Full replacement including optional F39 ModuleConfig string with its own expected token; absent is `NotFound`, an equal normalized state including metadata is a no-op, a stale token is `Aborted`. Omitted metadata resets to empty; metadata-only changes take normal preparation/admission/atomic publication and advance its token once. Unlink before VS delete; a delete-first link is `NotFound` or `Aborted` after recreation. Ordered exact bindings replace arbitrary destination rules; no internal common policy. |
+| O06 | `CreateModuleConfig` | A distinct create with the complete explicit members or empty binding collection, optional F39 ModuleConfig string and a create token, no upsert; every link is validated by target incarnation and any invalid link rejects the whole operation. |
+| O07 | `UpdateModuleConfig` | Full replacement including optional F39 ModuleConfig string with its own expected token; absent is `NotFound`, an equal normalized state including metadata is a no-op, a stale token is `Aborted`. Omitted metadata resets to empty; metadata-only changes take normal preparation/admission/atomic publication and advance its token once. Unlink before VS delete; a delete-first link is `NotFound` or `Aborted` after recreation. Ordered exact bindings replace arbitrary destination rules. |
 | O08 | `ListModuleConfigs` | The same bounded lexical membership inventory and recovery semantics as unfiltered O05; it is not a substitute for the full ModuleConfig snapshot. |
 | O09 | `UpdateRealServerState` | Atomic nonempty target vector for one VS under one expected token and one publication; each target requires full key, incarnation and explicit enabled bool. All-or-nothing partial administrative mutation, not health control; preserves other fields including source bases and F39. Missing/null/empty vector or duplicate normalized full keys (even different incarnations) is `InvalidArgument` before token validation. After token validation, first target failure in authored order wins; validate final-candidate weights, not sequential intermediate states. All-equal valid vector is a no-op; any change advances the token once. |
 | O10 | `UpdateRealServerWeight` | Atomic nonempty target vector for one VS under one expected token and one publication; each target requires full key, incarnation and explicit weight in F05's domain for all three modes. Same structural, target-order, final-candidate and all-or-nothing rules as O09; no clamping, implicit splitting or full replacement. Preserves source bases and F39; surviving-real replacement preserves these weights. All-equal valid vector is a no-op; any change advances the token once. No new target cap; bounded transport/resource framing remains downstream. |
-| O11 | `GetVirtualService` | Full coherent accepted VS snapshot including F39 VS/real strings, F40 parent and VS token under F30 byte paging. F22 is read through O22, not copied into this token-stable export. Fresh absent is `NotFound`, stale continuation `Aborted`, recovery `Unavailable`. No permit allocation, mixed accepted/runtime snapshot or guarantee the returned token stays current. |
+| O11 | `GetVirtualService` | Full coherent accepted VS snapshot including F39 VS/real strings, F40 parent and VS token under F30 byte paging. Fresh absent is `NotFound`, stale continuation `Aborted`, recovery `Unavailable`. No permit allocation, mixed accepted/runtime snapshot or guarantee the returned token stays current. |
 | O12 | `ListSessions` | Bounded physical-record inspection with no refresh and no logical-dedup promise, under the selected page, identity, clock and continuation rules. |
 | O13 | `GetModuleConfig` | Full accepted typed snapshot including ordered identity-bound links, F39 ModuleConfig string and its own token, under F30 byte paging. The state must be recoverable rather than reconstructed from an empty local map. |
 | O14 | `ResizeVirtualServiceSessions` | Name, the existing VS token and a required positive size. After domain, existence and token checks, a raw target below the accepted size is `FailedPrecondition` before rounding, an exactly equal target is a no-op even with a back, growth while a back physically exists is `FailedPrecondition`, and a larger target without a back proceeds to preparation and admission. A stale token is `Aborted` before target checks. Accepted growth advances the VS token; traffic and back retirement do not. All F39 strings and F40 are preserved. One recoverable capacity, chain, token and export outcome; no second independent acceptance and no public state token. |
 | O15 | `DeleteModuleConfig` | Name and expected token under the existing-object ordering; absent is `NotFound` and any accepted incoming reference, including a detached function, is `FailedPrecondition`. No cascade and an empty success response; accepted deletion removes outgoing VS links while old readers delay physical reclamation. A late cleanup failure does not undo the accepted deletion. |
-| O16 | `GetVirtualServiceStatus` | Read-only bounded live status, separate from O11's immutable accepted export. Observe the current VS or pending cleanup identified by VS incarnation, with F36 and F38 VS/real groups and section 6 consistency rules; each real group carries full key and incarnation. Identify the parent Service incarnation and observed policy publication separately from VS context. Policy-only changes do not advance the VS token; policy-sensitive groups carry their own provenance, not a fabricated token-stable ACL snapshot. |
+| O16 | `GetVirtualServiceStatus` | Read-only bounded live status, separate from O11's immutable accepted export. Observe the current VS or pending cleanup identified by VS incarnation, with F36 and F38 VS/real groups and section 6 consistency rules; each real group carries full key and incarnation. Identify the parent Service incarnation separately from VS context. |
 | O17 | `GetModuleConfigStatus` | Read-only bounded live ModuleConfig adoption and F38 module totals/reasons and Echo counter groups under F37 and section 6. O13 remains the accepted export. This adds no counter-specific RPC or synchronous publication barrier. |
-| O18 | `CreateService` | F01 name, complete F22 and SERVICE create permit; initially no members. Same create validation, admission, tuple comparison, uncertain-outcome and recovery rules as other objects. Return a new Service incarnation and policy token. No VS, session table or ModuleConfig is created implicitly. |
-| O19 | `UpdateService` | Replace the complete F22 binding under the expected Service policy token. Validate/compile/admit the whole policy before one authoritative root switch. Equal normalized binding with current token is a no-op; stale token is `Aborted`; changed binding advances only the Service policy token. No per-member configuration mutations, VS token advances/rebuilds or partial policy success; preparing new policy counter contexts is not a VS configuration mutation. |
-| O20 | `DeleteService` | Name and expected Service policy token. Absent is `NotFound`, stale token `Aborted`, then any live member makes deletion `FailedPrecondition`. No cascade. Serialize against O02 enrollment; accepted deletion removes the live object but retained VS readers/policy rights delay reclamation. Same-name recreation gets a fresh incarnation and cannot capture old VS references. |
+| O18 | `CreateService` | F01 name and SERVICE create permit; initially no members. Same create validation, admission, uncertain-outcome and recovery rules as other objects. Return a new Service incarnation and mutation token. No VS, session table or ModuleConfig is created implicitly. |
+| O20 | `DeleteService` | Name and expected Service token. Absent is `NotFound`, stale token `Aborted`, then any live member makes deletion `FailedPrecondition`. No cascade. Serialize against O02 enrollment; accepted deletion removes the live object but retained VS readers delay reclamation. Same-name recreation gets a fresh incarnation and cannot capture old VS references. |
 | O21 | `ListServices` | Bounded lexical Service-group inventory, with its own purpose/kind-bound membership revision and section 6 pagination/recovery rules. Does not list VSes. |
-| O22 | `GetService` | Coherent token-stable accepted Service incarnation and complete F22 export, under F30 byte paging. The member set is obtained separately through Service-filtered O05, never attached as unversioned bytes to this export. Fresh absent is `NotFound`, stale cursor `Aborted`, uncertain authority `Unavailable`. |
-| O23 | `GetServiceStatus` | Bounded live Service policy publication/adoption observation, distinct from O22. Identify Service incarnation, accepted policy token, target policy publication and authoritative relevant worker cohort. Reuse F37 adoption states and idle-worker rules for the shared Service root, not ModuleConfig adoption or a sum of VS statuses. Report NOT_APPLICABLE only with authoritative evidence of no relevant workers. Accepted-policy changes abort continuation; runtime-only changes do not. No new counter ownership or synchronous barrier. |
+| O22 | `GetService` | Coherent token-stable accepted Service incarnation and name export, under F30 byte paging. The member set is obtained separately through Service-filtered O05, never attached as unversioned bytes to this export. Fresh absent is `NotFound`, stale cursor `Aborted`, uncertain authority `Unavailable`. |
+| O23 | `GetServiceStatus` | Bounded live Service publication/adoption observation, distinct from O22. Identify Service incarnation, accepted token, target publication and authoritative relevant worker cohort. Reuse F37 adoption states and idle-worker rules for the Service root, not ModuleConfig adoption or a sum of VS statuses. Report NOT_APPLICABLE only with authoritative evidence of no relevant workers. Accepted-configuration changes abort continuation; runtime-only changes do not. No new counter ownership or synchronous barrier. |
 
 Successful O02/O06/O18 creation returns the created object's incarnation and
-first mutation token (the policy token for O18). O03/O07 replacement returns
+first mutation token. O03/O07 replacement returns
 that object's incarnation/token for the accepted version; O09/O10/O14 returns
 the owning VS incarnation/token.
 For these pair-returning mutations, a normalized no-op returns the same pair
@@ -287,9 +280,7 @@ Another writer may already have made the token stale; conditional mutations stil
 validate it. Full configuration and actual session capacity use existing readback,
 not a mandatory full snapshot in every mutation response.
 
-O19 returns the Service incarnation and policy token of its accepted result.
-A request with the current token and an equal F22 binding returns the same pair. The response
-does not acknowledge worker adoption. O20 returns empty success for accepted
+O20 returns empty success for accepted
 deletion, not a reclamation acknowledgement. S1 still approves the wire schema.
 
 All existing-object mutations use the complete [section 5 error order](#5-management-surface-permits-and-error-order).
@@ -299,18 +290,18 @@ Create, prepare and read continuations retain their separate rules there.
 
 | ID | Obligation |
 | --- | --- |
-| C01 Presence and parsing | Optional text null or omission maps to absence before the field default; a required null or absent value rejects; a required boolean or weight retains false or 0; collections are explicit; read-only metadata is rejected as a writable field. Writable F39 strings are distinct: omission/null/empty normalize to empty, strict string types and decoded UTF-8 byte limits apply. Binary protobuf uses presence and oneof where required, not textual null. A full replacement omission is not KEEP. Section 16 carries the field-by-field matrix; F36-F38/O16-O17 semantic states and errors are selected in section 6, while exact binary/text schema and cursor codecs remain preimplementation work, not completed format coverage. |
-| C02 Identity and equality | Exact names, decoded addresses, independently optional VS protocol and ports, actual session transport, incarnations, authored real order, ModuleConfig binding order, the raw requested power and accepted no-op equality agree across clients and C. F39 strings participate in full normalized equality after survivor preservation; the same strings with changed content and arbitrary earlier/new strings are allowed under current CAS, subject to all other rules. The F22 equality compares source-scoped identity, revision and the native normalized accepted content including order and counter-relevant identity; same identity/revision with changed content rejects against the current binding or any retained occurrence under section 15's acceptance ordering, and changed identity or revision changes configuration even for equal behavior. Stale-token precedence survives, and semantic equality is not inferred from serialization bytes. |
+| C01 Presence and parsing | Optional text null or omission maps to absence before the field default; a required null or absent value rejects; a required boolean or weight retains false or 0; collections are explicit; read-only metadata is rejected as a writable field. Writable F39 strings are distinct: omission/null/empty normalize to empty, strict string types and decoded UTF-8 byte limits apply. Binary protobuf uses presence and oneof where required, not textual null. A full replacement omission is not KEEP. Section 14 carries the field-by-field matrix; F36-F38/O16-O17 semantic states and errors are selected in section 6, while exact binary/text schema and cursor codecs remain preimplementation work, not completed format coverage. |
+| C02 Identity and equality | Exact names, decoded addresses, independently optional VS protocol and ports, actual session transport, incarnations, authored real order, ModuleConfig binding order, the raw requested power and accepted no-op equality agree across clients and C. F39 strings participate in full normalized equality after survivor preservation; the same strings with changed content and arbitrary earlier/new strings are allowed under current CAS, subject to all other rules. Stale-token precedence survives, and semantic equality is not inferred from serialization bytes. |
 | C03 Errors and uncertain outcomes | The complete [section 5 error order](#5-management-surface-permits-and-error-order) keeps error classes distinct and create, prepare and read rules separate. A timeout or lost reply is not non-application; there is no auto-renewal, deduplication or exactly-once promise. |
 | C04 Deadline and publication boundary | Admission and preparation are cancellable; the final section is bounded with no mid-commit rollback; success need not await worker adoption or reclamation. |
-| C05 Protobuf and C boundary | A separate versioned incompatible service and package keeps the product, module and CLI identity; there is no silent old-server fallback and no old mutation bypass. Removed fields and tags are reserved, the creation-envelope size is not the old VirtualService tag 6, and real and session identities and shared-memory changes need explicit ABI treatment. The common filter types (`Device`, `VlanRange`, `Fragment`) stay imported common definitions, never redeclared as l3b predicates. Exact package and tags, generated types, C widths, layout and attach migration stay downstream; no freeze, implicit legacy compatibility, guessed shared-memory layout, rolling upgrade or transparent downgrade promise. |
+| C05 Protobuf and C boundary | A separate versioned incompatible service and package keeps the product, module and CLI identity; there is no silent old-server fallback and no old mutation bypass. Removed fields and tags are reserved, the creation-envelope size is not the old VirtualService tag 6, and real and session identities and shared-memory changes need explicit ABI treatment. Exact package and tags, generated types, C widths, layout and attach migration stay downstream; no freeze, implicit legacy compatibility, guessed shared-memory layout, rolling upgrade or transparent downgrade promise. |
 | C06 CLI and direct-client parity | Both use the authoritative permits, tokens, names, timeout and power semantics and the centralized defaults; a complete document or an error is returned, never a partial replacement. O09/O10 target vectors keep their complete atomic, authored-order semantics through both: one request per vector, no splitting into sequential single-target calls and no partial success. An external DSCP conversion must not mask invalid input or merge conflicting shared-real policies. |
 | C07 Readback and query scope | Accepted, intended or effective, and active observations stay distinct; output and scan work are bounded; record lifetime is preserved. F39 is accepted writable configuration, not worker-adoption proof; its changes invalidate configuration-bound export/status cursors, not name membership or session traversal solely by the label. Administrative readiness, WLC freshness and worker convergence are different. There is no requirement to persist confirmation history or expose every internal version. |
-| C08 Acceptance evidence | The service, CLI and conversion boundary cases and the failure, identity and readback examples of section 18 are required obligations, **NOT RUN**; unrelated executions do not verify this contract. Downstream work remains subject to section 19. |
+| C08 Acceptance evidence | The service, CLI and conversion boundary cases and the failure, identity and readback examples of section 16 are required obligations, **NOT RUN**; unrelated executions do not verify this contract. Downstream work remains subject to section 17. |
 
 ## 5. Management Surface, Permits And Error Order
 
-The Service policy token covers F22 and Service deletion; membership has its
+The Service token covers Service deletion; membership has its
 own revision and is read separately through O05. Group names, VS names and
 ModuleConfig names use distinct kind-scoped registries. All three use F01 and
 the existing complete error order, permit non-reuse, epoch and recovery rules.
@@ -401,7 +392,7 @@ retain authored-order target failures and all-or-nothing application.
   equality succeeds without changing the accepted token or triggering publication, rebuild or
   deadline rewrite.
 - Mutation-owner recovery starts a new management epoch. Every preceding-epoch
-  Service policy, VS or ModuleConfig mutation token becomes stale even if configuration is
+  Service, VS or ModuleConfig mutation token becomes stale even if configuration is
   unchanged: after recovery, an otherwise valid request for an existing object
   with that token returns `Aborted` and the client must reread state. Stable Service, VS
   and session identities are not recreated. Restarting only a CLI, operator or
@@ -412,9 +403,8 @@ retain authored-order target failures and all-or-nothing application.
   than invented empty state), then request-local structural and domain
   validation, then owning-object lookup, then the expected token, then target
   resolution and state-dependent preconditions, then normalized equality, then
-  resource admission and acceptance. A compiler error is not automatically an
-  out-of-memory condition. For Service, VirtualService and ModuleConfig alike,
-  an otherwise valid create request
+  resource admission and acceptance. For Service, VirtualService and
+  ModuleConfig alike, an otherwise valid create request
   whose target exists returns `AlreadyExists` before checking whether its
   bounded permit is unknown, expired, consumed or invalidated. When the target is absent,
   such a permit returns `Aborted`. Thus a competing create loses with
@@ -424,12 +414,10 @@ retain authored-order target failures and all-or-nothing application.
   define precedence for every combination of malformed request fields. A read
   continuation has its own identity rules rather than a mutation-token stage.
   Local text syntax errors can precede a connection and do not prove that the
-  server passed recovery. A no-op never waives validation. Identity/revision
-  conflict with retained state is a precondition comparison after the expected
-  token, not a reason to replace stale-request `Aborted` with `InvalidArgument`.
-  Compiler grammar errors, allocation exhaustion and authoritative unavailability
-  stay distinct, as do `InvalidArgument`, `NotFound`, `AlreadyExists`, `Aborted`,
-  `FailedPrecondition`, `ResourceExhausted` and `Unavailable`.
+  server passed recovery. A no-op never waives validation. Allocation exhaustion
+  and authoritative unavailability stay distinct, as do `InvalidArgument`,
+  `NotFound`, `AlreadyExists`, `Aborted`, `FailedPrecondition`,
+  `ResourceExhausted` and `Unavailable`.
 - Cancellation and a deadline do not prove that a change was not accepted.
   There is no automatic create or update replay with a fresh token after an
   uncertain result, and no automatic permit renewal. An uncertain, cancelled
@@ -462,8 +450,8 @@ ModuleConfig. Each is 0..256 decoded UTF-8 bytes, valid UTF-8 with no NUL.
 Omission, textual null and empty string normalize to empty. Preserve whitespace,
 case and Unicode without trimming or normalization. Do not parse numbers, epochs,
 hashes or JSON; no uniqueness or parent inheritance is required. The spelling is
-semantic, not a final wire name, tag or ABI. F22 policy identity/revision and
-read-only systemic metadata remain separate and unchanged.
+semantic, not a final wire name, tag or ABI. Read-only systemic metadata remains
+separate and unchanged.
 
 O02/O03 write VS and real metadata; O06/O07 write ModuleConfig metadata through
 full configuration, with no extra setter or RPC. Full replacement omission resets
@@ -691,11 +679,11 @@ changes do not. A fresh absent ModuleConfig is `NotFound`, stale context `Aborte
 
 F38 adds VS and real counter groups to O16, module totals/reasons and Echo groups
 to O17, not more counter RPCs. Real groups carry full key and incarnation.
-Project the current binding only. Semantic identity remains VS-incarnation/tag
-for policy counters and ModuleConfig/family/VIP for Echo; do not arbitrarily
-attribute a shared-VIP reply to one VS. Shared contributing cells are read once,
-and independent old-version cells are never added to the current series. Values
-need not belong exclusively to traffic under the current configuration.
+Project the current binding only. Semantic identity remains
+ModuleConfig/family/VIP for Echo; do not arbitrarily attribute a shared-VIP
+reply to one VS. Shared contributing cells are read once, and independent
+old-version cells are never added to the current series. Values need not
+belong exclusively to traffic under the current configuration.
 
 Every available series includes an accumulation identity. Retain it iff the full
 contributing cell set and its accumulated state survive without reset. New cells,
@@ -708,8 +696,8 @@ remain downstream; the semantic states and outcomes above are selected.
 
 The full counter-series identity is `(instance, parent-object incarnation,
 semantic key, accumulation identity)`. The semantic key distinguishes module
-totals/reasons, VS totals/reasons, full-real-key/incarnation totals/reasons, native
-policy tags and `(family, VIP)` for Echo within a ModuleConfig incarnation,
+totals/reasons, VS totals/reasons, full-real-key/incarnation totals/reasons and
+`(family, VIP)` for Echo within a ModuleConfig incarnation,
 never merely a name.
 An accumulation identity MUST NOT repeat in that domain throughout the entire
 parent incarnation, including after a binding disappears and reappears. Issuance
@@ -745,8 +733,8 @@ The [packet drop precedence](l3b-packet-contract.md#packet-drop-precedence) is n
 packet-owner invocation: the first terminal fault in that sequence supplies its
 single primary drop reason. Do not evaluate later dependent checks or increment
 their drop reasons. This is attribution among existing outcomes, not additional
-rejection or rollback of earlier native COUNT, consumed WRR positions, packet
-preparation or committed session effects. Existing no-partial-session rules
+rejection or rollback of earlier consumed WRR positions, packet preparation or
+committed session effects. Existing no-partial-session rules
 remain. Funded peer attempts are separate units and continue independently.
 Stage labels below are documentation references, not counter tags or wire fields.
 Shared failure reasons have branch-scoped rows; repeating a reason in S4/S5/S6
@@ -777,7 +765,7 @@ and real views apply only after their identity is safely established.
 | Malformed/truncated packet or invalid length at base-IP validation | S1 | Detecting owner; module only in l3b, external envelope parser stays external. |
 | Malformed/truncated ICMP header or invalid ICMP message length | S3 | Same structural-failure family, at the detecting ICMP owner before dependent checksum/type access; no invented child. |
 | Missing required TCP/UDP transport fields or invalid transport bounds | S5 | Same structural-failure family, before dependent lookup; module only in l3b. |
-| Bad ordinary IPv4 header checksum | S5 | l3b module only, after required transport structure/length checks but before lookup, policy, session or selector effects; no invented VS/real. No ordinary TCP/UDP checksum drop reason is introduced. |
+| Bad ordinary IPv4 header checksum | S5 | l3b module only, after required transport structure/length checks but before lookup, session or selector effects; no invented VS/real. No ordinary TCP/UDP checksum drop reason is introduced. |
 | Real IPv4/IPv6 fragment | S2 | Detecting owner before transport/VS lookup; module only in l3b. |
 | Unsupported upper protocol, live AH, ESP or No Next Header | S2 | Detecting owner before dispatch; distinct unsupported reasons, no fabricated VS. |
 | IPv4 LSRR/SSRR option with a remaining route; malformed IPv4 source-route option length/pointer | S2 | Detecting l3b invocation before dispatch; module only, two distinct reasons; quoted options stay structural quote reasons. |
@@ -788,7 +776,6 @@ and real views apply only after their identity is safely established.
 | Echo-inactive (every linked VS at the family/VIP has an empty real set; dedicated reason, not no matching VS), forbidden Echo VIP source, forbidden Echo client source/destination role | S4 | Module totals/reasons; no reply increment or arbitrary VS/real attribution. |
 | Echo eligibility acquisition failure; unclaimed Echo destination; Echo reply construction/buffer failure | S4 | Existing acquisition, no-matching-VS and preparation-failure reasons on the Echo branch, respectively; module only, no reply or invented VS/real. |
 | Descriptor acquisition exhaustion | S5 | Pre-provisioned l3b acquisition-failure accounting, module and only safely known child context; never fabricated session miss. |
-| Service-policy denial/no match/empty or COUNT-only terminal actions; runtime policy unavailable | S5 | l3b module and known VS; denial and unavailable distinct; native COUNT remains separate. |
 | Session lookup/read failure; selector/coherent selection failure; no eligible real/empty selector; invalid live pin not authorized to reschedule | S5 | l3b module and VS, plus real only when safely resolved; distinct causes, not ordinary miss. |
 | Deadline arithmetic failure; required insertion, refresh, copy-forward or rebind failure; suppression-resource admission failure; bounded authority revalidation/repreparation failure | S5 | l3b module/VS and safely established real, distinguish each required operation/cause; no partial session/suppression changes. |
 | Malformed applicable MSS option/tail; MSS buffer failure | Before l3b | Separate set_mss, no VS/real drop counter or l3b session access. |
@@ -807,9 +794,6 @@ not count original consumption as a drop. External input/drop byte snapshots are
 likewise per-owner entry; clone output uses each prepared clone at handoff. External
 fanout totals/reasons remain in external-owner readback, not O16/O17.
 
-Native policy COUNT packets/bytes retain native action semantics and are separate
-from forwarding input/output/drop totals. Repeated COUNT before a terminal action
-counts repeatedly; no deduplication or additive reconciliation with drop totals.
 Echo reply packets/bytes belong to ModuleConfig/family/VIP and module output, not
 an arbitrary VS. Ordinary and reverse-delivery successes have the safely resolved
 VS/real context; an unknown child never gets a synthetic zero-key series. O16/O17
@@ -863,9 +847,9 @@ from the network key and is not reconstructed by current real lookup.
   Read-only inspection of a VS's session records remains public through
   `ListSessions` (O12).
 - Timeouts are configured independently for each VS's logical table through its
-  existing full replacement. Parent Service shares an ACL, not session timeouts.
-  Front/back are layers of one logical table with one policy. Changes affect
-  subsequent permitted writes without rewriting saved deadlines.
+  existing full replacement. Front/back are layers of one logical table with one
+  policy. Changes affect subsequent permitted writes without rewriting saved
+  deadlines.
 - `tcp` is a common fallback, not a fourth TCP class. For each of tcp_syn,
   tcp_established and tcp_time_wait select the first present value:
   1. The class field in the VS.
@@ -878,7 +862,7 @@ from the network key and is not reconstructed by current real lookup.
   time_wait. Per-VS tcp overrides even global class settings. Pass concrete
   resolved durations to C, not inheritance markers. Global tcp=60000,tcp_syn=5000
   and per-VS tcp=10000 give10000ms to all three; per-VS tcp_syn=0 changes only SYN.
-- After ordinary VS/policy admission choose the branch before session lookup:
+- After ordinary VS admission choose the branch before session lookup:
   - TCP `SYN && !ACK && !RST` is initial SYN, including a repeat. Select an eligible
     real anew without reading or using existing affinity. After successful packet
     preparation atomically write the new pin with tcp_syn. The target may equal
@@ -1295,10 +1279,8 @@ cross-process proof and the implementation remain downstream (#2725, #2726).
   ownership and synchronized reference changes.
 - Readers protect the handle, then safely acquire and validate the descriptor
   before dereferencing it, and hold that protection through every use of its
-  pin resolution, eligibility, selection, counters and forwarding. Section 13
-  additionally requires protected acquisition of the parent's current policy
-  root; a VS descriptor does not pin the Service to an old ACL revision. The
-  selected starting point is fixed instance and worker-incarnation hazard
+  pin resolution, eligibility, selection, counters and forwarding. The selected
+  starting point is fixed instance and worker-incarnation hazard
   slots and a bounded stable control-plane guard-slot pool provisioned before
   readers use them, with one guard exclusively owning a slot. The initial
   dataplane scope is one complete VS-processing invocation, and the guard
@@ -1489,7 +1471,7 @@ are not exit/re-entry.
   Selected BIRD `protocol monalive` independently removes unconfirmed routes;
   announcer sends only fresh final operator readiness. An include-only backend
   without such removal is insufficient. Reannouncement requires fresh health,
-  serving readiness and required ACL; failed/unknown withdrawal is not successful
+  serving readiness; failed/unknown withdrawal is not successful
   withdrawal. Integration and failure injection are NOT RUN.
 - l3b operator owns Q/H calculation, hysteresis state, contributing ports/VS and
   final VIP readiness. Monalive supplies checker/real results, retry history and
@@ -1635,12 +1617,12 @@ are not exit/re-entry.
   this does not require every in-flight packet to adopt the newest configuration.
   During OPS old records only undergo ordinary expiry and independent other
   permitted paths. On exit a still-live authoritative record may again supply
-  ordinary lookup. OPS does not bypass VS,Service ACL or current target eligibility.
+  ordinary lookup. OPS does not bypass VS or current target eligibility.
   Table fullness or unavailable session lookup alone does not block UDP OPS.
 - The WRR cursor belongs to each worker and VS pair, is shared by links to
   the same VS on that worker, and advances once after a successful coherent
   read of the selected slot from a nonempty ring. It does not advance for a
-  live pinned hit, a policy rejection, an empty ring, a failed coherent read,
+  live pinned hit, an empty ring, a failed coherent read,
   Echo or a separate ICMP delivery, and a later readiness or packet-processing
   failure does not roll back the consumed position. It survives replacement, a
   selector rebuild, switching away from WRR and back, and a control-plane
@@ -1899,16 +1881,15 @@ remain unchanged; this is not a global martian filter or a change to DHCP.
 
 [l3b-To-Real Outer Headers](l3b-packet-contract.md#l3b-to-real-outer-headers).
 
-## 13. Service Policy Boundary
+## 13. Service Boundary
 
-### Service, Membership And Shared Policy
+### Service And Membership
 
 A Service is a first-class l3b API object. For example, Service S can contain
 TCP `192.0.2.1:80`, TCP `192.0.2.1:443` and TCP `192.0.2.2:80`. These are
-three VSes with one shared Service ACL, not three independently replaceable
-ACL bindings. F02 still defines the complete family/optional-protocol/port
-selector; membership is explicit, never inferred from equal VIPs, names,
-policy contents or endpoint overlap.
+three VSes. F02 still defines the complete family/optional-protocol/port
+selector; membership is explicit, never inferred from equal VIPs, names or
+endpoint overlap.
 
 Each VS has exactly one parent Service name/incarnation, immutable for that
 VS lifetime. Create the Service before the VS. There is no implicit group,
@@ -1925,325 +1906,34 @@ parent delete either wins before enrollment, causing create to fail, or
 observes the member and fails; it cannot leave a live orphan. Accepted VS
 deletion removes live membership but not retained reader rights. A Service
 may be empty; it cannot be deleted while any live VS belongs to it, including
-an unlinked or disabled VS. Policy mutation tokens do not version membership:
+an unlinked or disabled VS. Service mutation tokens do not version membership:
 Service-filtered O05 binds the parent incarnation and a separate member-set
 revision. Recreating the Service aborts old continuations, even if names agree.
 
-Service policy update replaces the complete F22 binding once at the Service
-root. All member VSes resolve that same root; neither a VS replacement nor
-worker adoption of an old VS descriptor may freeze a private policy revision
-or bypass a later root acquisition. A packet safely acquires and protects one
-complete immutable Service policy revision before ACL evaluation and uses it
-through that evaluation, with the matched VS counter context. It never mixes
-rules from two revisions. An acquisition validated before the root switch may
-finish on the old revision; an acquisition validated after it must use the new
-revision or fail closed. A stale VS descriptor is not permission to reacquire
-the old policy. This is not a wall-time TX cutoff, simultaneous completion on
-all workers or immediate drainage of already acquired readers.
+Sharing a Service does not share scheduler, real pool, session table, health
+stream, WRR cursor or mutable VS counters. Echo, ICMP delivery and ownership
+queries retain their separate packet contracts.
 
-The Service root is the one recoverable acceptance decision for policy/token;
-there is no fanout of per-VS commits or post-accept policy rollback. Prepare
-compiler output, retained memory and counter-context compatibility before
-acceptance. Recheck enrollment/deletion races at the final serialized boundary:
-a newly accepted member must be able to use whichever Service revision wins,
-without later per-member installation. Existing reader protection, admission,
-bounded acquisition and crash/owner fencing rules apply also to Service handles
-and policy roots. The concrete cross-root guard representation, compiler call
-boundary, enrollment ordering and recovery proof remain D01 work, not a claim
-of an implemented shared-policy API.
+In the selected operator integration, l3b operator owns Service Create/Delete and
+VS/reals/ModuleConfig, health and resize; it receives the CP-created parent
+incarnation and binds VSes to it. The local l3b adapter desired snapshot carries
+Services, not a predetermined CP incarnation.
 
-Sharing ACL does not share scheduler, real pool, session table, health stream,
-WRR cursor or mutable VS counters. Equal ACL content in different Services
-does not merge the objects. The common rules can contain destination-address
-or destination-port predicates, so one ACL may legitimately make different
-decisions for member VSes. Echo, ICMP delivery and ownership queries retain
-their separate packet contracts, not a newly implied ordinary ACL path.
+Accepted O21/O22 state is required for reconciliation but does not replace
+desired inventory. Snapshot formats and generation fencing are not selected by
+this Service API.
 
-In the selected operator integration, ACL operator owns Service Create/Update/
-Delete and builds the complete native O18/O19 payload from a separate rule source.
-l3b operator owns VS/reals/ModuleConfig, health and resize; it receives the
-CP-created parent incarnation and binds VSes to it. The shared local l3b adapter
-desired snapshot carries Service→`policyRef`(source namespace/key), not native
-payload, selected rule revision or a predetermined CP incarnation. ACL operator
-tracks rule revisions. This operator-side source reference is neither CP policy
-lookup by name nor implicit latest revision. Direct clients retain the same full
-O18/O19 contract below.
+- A separate ACL module in the pipeline is outside the l3b contract: it shares
+  no token, no commit and no atomicity with an l3b change, and ordinary module
+  composition does not imply one. Per-VS device and pipeline fanout remain
+  deferred; per-VS fanout is not part of this contract.
 
-Accepted O21/O22 state is required for reconciliation but does not replace desired
-inventory. The local ACL-result publication candidate and required-policy check
-before first/repeated announcement are in the [operator overview](l3b-operator-overview.md#acl-intent-and-result-delivery)
-and [integration specification](l3b-mvp-spec.md#operator-acl-integration).
-Snapshot formats,generation fencing and recovery across the CP-apply/result-
-publication gap are not selected by this Service API.
-
-- The operator or direct client supplies identity (source namespace plus
-  policy key), immutable revision and complete native ACL content in the Service
-  create or full replacement request, or explicitly chooses empty policy with
-  the same metadata. Identity and revision are nonempty opaque source
-  provenance, not authorization, addresses, allocation IDs or executable
-  text. The named Service owns the binding; no standalone ACL registry,
-  fetch-by-policy-name or implicit latest revision is introduced.
-- Missing or null binding, identity or revision, or missing or null content
-  without the explicit empty choice, is `InvalidArgument`; omission never
-  means KEEP or allow-all. Explicit empty is deny-all through the ACL-owned
-  unconditional DENY adapter of section 14. Native content requires nonempty
-  rules; zero-rule content rejects, and nested empty lists never imply the
-  empty choice. Partial real state/weight operations preserve the binding.
-- Equality compares identity, revision and the native normalized accepted
-  content, including order and counter-relevant identity. Equal normalized
-  content under the same identity/revision is equal; changed content under
-  that identity/revision is `InvalidArgument` against the current accepted
-  binding or any retained occurrence of that tuple. Different identity
-  or revision is a configuration change even for equal packet behavior. This
-  requires no global revision ledger, transaction mutating several VS configurations or
-  counter-continuity guarantee. It does require the instance-wide tuple
-  comparison and acceptance ordering of section 15, even when compiled policy
-  allocations are not shared.
-- Existing validation and expected-token ordering applies: a stale token is
-  `Aborted` even for equal content. Only an unchanged full accepted result
-  under the current token is a no-op, preserving the token without
-  republication or counter/deadline reset. A changed binding advances the Service
-  policy token with coherent descriptor/readback, not the member VS tokens. The descriptor retains the
-  immutable compiled revision and protected lifetime; shared policy content
-  never shares VS scheduler, real or session state.
-- The service policy reuses the native ACL implementation for its grammar,
-  parser and normalization, actions, matching order, defaults, compilation
-  and rule counters. l3b binds the matched VS and its parent Service and passes the original packet
-  into the bound check before session creation and real selection, and it does
-  not re-interpret addresses and ports with its own engine. IPIP, GRE and
-  source-template rules are not mixed with the ACL language, and not every
-  standalone ACL capability is automatically a valid action inside l3b.
-- Source-address and source-port predicates are the required minimum supported
-  policy dimensions: both must be demonstrable on the reused ACL boundary, and
-  a destination-port filter cannot substitute for source-port matching. An
-  omitted source-port restriction keeps the required wildcard. Source and
-  destination ports are not interchangeable.
-- Unsupported internal actions reject rather than silently translate. Missing
-  or invalid policy rejects the whole candidate and preserves accepted and
-  active state; unavailable runtime checking fails closed. Query, Echo and
-  error delivery retain their separate contracts.
-- Empty lists are not blanket-rewritten into wildcard or none; the verified
-  ACL contract for the relevant field and protocol path is used, and the
-  absent-network, absent-port and absent-protocol cases, address families and
-  ranges follow section 14.
-- Validate input size, identity/revision representation bounds, grammar,
-  actions and native compilation/resource limits before acceptance, with
-  checked C count/length conversions and accounted retained policy memory. Use
-  ACL-owned limits and existing request/export budgets, not duplicate l3b
-  quotas. Source namespace, key and revision are each 1..256 opaque decoded
-  bytes with base64 text (section 15). Invalid input, resource exhaustion and
-  unavailable authoritative state retain the existing error order.
-- The versioned public contract carries required presence, identity/revision
-  and the native payload or explicit-empty choice, and returns the coherent
-  accepted binding. Protobuf/C ABI consequences are presence-safe
-  alternatives, lossless metadata, checked lengths, owned copied input and
-  protected compiled-policy references; exact tags, layout and attach
-  mechanics stay downstream.
-- There is no instance-wide policy shared across all Services in l3b. Such common rules use a
-  separate ACL module in the pipeline, which is outside the l3b contract: it
-  shares no token, no commit and no atomicity with an l3b change, and ordinary
-  module composition does not imply one. Per-VS device and pipeline fanout
-  remain deferred; neither a second policy engine inside l3b nor per-VS
-  fanout is part of this contract.
-
-## 14. Native Policy Mapping
-
-The native message vocabulary is defined by the public
-[ACL schema](https://github.com/yanet-platform/yanet2/blob/ea506c95b08681e3a333ed44175273bf5bca35ee/modules/acl/controlplane/aclpb/v1/acl.proto)
-and [common filter schema](https://github.com/yanet-platform/yanet2/blob/ea506c95b08681e3a333ed44175273bf5bca35ee/common/filterpb/v1/filter.proto)
-at commit `ea506c95b08681e3a333ed44175273bf5bca35ee`.
-The complete accepted subset and its behavior are specified below.
-
-This pin is fixed, not a reference to the repository's latest schema. Changing
-it requires explicit review of the accepted subset, defaults, normalization,
-equality and conformance vectors, with synchronized contract and translation
-updates. New upstream fields are not implicitly accepted. A change to accepted
-meaning requires an explicit compatibility decision under C05; a pin update
-MUST NOT silently reinterpret an existing policy tuple. This selects no new
-schema version, wire tag or migration mechanism.
-
-The content branch of the F22 binding contains an ordered sequence of the
-existing native ACL rule messages, not a standalone ACL update request. No ACL
-config name, fwtable name, sync configuration or independent mutation endpoint
-is accepted. The other branch is the explicit empty policy. Native content
-requires at least one rule: `{}`, omitted rules and `rules: []` reject. No
-zero-rule compilation is promised through an API whose public validator
-rejects it. Every list element must be a non-null complete native message.
-Lists remain ordered; numeric ranges are inclusive.
-
-YAML native networks are strings `address[/prefix-or-same-family-mask]`.
-Omitted mask means a host mask. Permit at most one slash with nonempty segments;
-reject zones, brackets, whitespace and hostnames. IPv4 uses decimal octets without
-ambiguous leading zeros; IPv6 accepts compressed or uncompressed notation and
-retains its family, never unmapping. Normalize address AND mask. IPv4 masks are
-contiguous; the already selected IPv6 domain permits an independent prefix mask
-in each 64-bit half. Canonical output uses `/prefix` for globally contiguous masks,
-including explicit `/0` and host prefixes. Other valid IPv6 masks render as
-`address/maskaddress`. Render IPv6 in lowercase hex, compress the longest zero
-run with leftmost tie-breaking, and never emit a dotted IPv4 tail. Parsing that
-output must recover the same family and normalized network. F19-F21 raw source
-fields are not this grammar and must not lose host bits through normalization.
-
-| Native field | Selected mapping, defaults, ranges and errors |
-| --- | --- |
-| actions | Ordered 0..8; absent, null and `[]` normalize to empty. Only PASS, DENY and COUNT are accepted; CHECK_STATE, CREATE_STATE, LOG and unknown values reject even after a terminal action. No unsupported action is silently ignored. |
-| Action.kind | Native zero PASS is retained, including `{}`; omitted or null kind is PASS. PASS=0, DENY=1, COUNT=2. `actions: []` drops on match; `actions: [{}]` passes. No UNSPECIFIED value is invented. YAML deliberately adapts to this default. |
-| counter | Required: 1..127 UTF-8 bytes, no NUL, unique within the binding even without COUNT. Missing, null or empty rejects; no trimming or case folding. No positional default and no duplicate sharing. Native counter actions and storage stay ACL-owned. |
-| devices / Device.name | A nonempty list rejects: service intent cannot depend on linking device context. Absent, null and `[]` normalize to empty. Even `Device{}` or an empty name rejects; no lookup or namespace is added. |
-| vlan_ranges / VlanRange.from,to | A nonempty list rejects rather than silently dropping a deprecated predicate; absent, null and `[]` normalize to empty. No l3b VLAN semantics or limits are added. |
-| sources4, destinations4 | Missing, null or `[]` is an empty list, not 0.0.0.0/0. Both lists empty disables the family except the native all-network-empty catch-all. Exactly one nonempty list rejects instead of accepting an inert family. Source-only IPv4 restriction needs an explicit destination 0.0.0.0/0. |
-| sources6, destinations6 | Same independent family pairing; source-only needs an explicit destination ::/0. The family is never inferred from the VS family. A valid policy may match only the other family and deny this VS. |
-| Network addr, mask | Both nested messages are required; absent or null address or mask and network `{}` reject. Present zero address and mask messages are valid numeric zeros, so `{addr:{},mask:{}}` is the explicit /0 network in ProtoJSON. IPv4 masks are contiguous, IPv6 masks are bi-contiguous; wrong family, zone suffix and malformed length or mask reject before C. Native conversion masks host bits; the family is preserved and IPv6 is never unmapped. |
-| proto_ranges / ProtoRange.from,to | Absent, null and `[]` stay empty, not wildcard protocol. Endpoints are 0..65535 with from <= to; a missing or null endpoint is 0; `{}` is 0..0. The packed value is (IP protocol << 8) OR subtype: the TCP full range is 1536..1791, the UDP full range is 4352..4607; 6..6 is not TCP. No l3b protocol DSL or VS substitution. |
-| src_port_ranges / PortRange.from,to | Absent, null and `[]` are wildcard source port on the native transport path. `{}` is port 0 only; a missing or null endpoint defaults 0, then from <= to is checked. Domain 0..65535. Never a destination-port substitution. |
-| dst_port_ranges / PortRange.from,to | Same mapping, destination direction only. |
-| fragment / Fragment.kind | Absent, null, `{}` or omitted/null kind means Any=0; None=1; Frag=2; other numbers reject. Frag is valid native intent but cannot admit real fragments through the earlier l3b fragment-drop floor. |
-| Standalone name, fwtable_name_v4/v6, sync_config, rule counter values, compile metadata | Not binding input; textual keys reject even when null or default-valued. No state attach or creation, no log promise, no runtime-counter setter. |
-
-Native network child representation is exhaustive: IPv4 addr.addr and mask.addr
-are uint32 in 0..4294967295; IPv6 addr.hi/lo and mask.hi/lo are uint64 in
-0..18446744073709551615. Missing or null scalar children default to zero, but
-their containing address and mask messages must be present. ProtoJSON uses
-nested messages with decimal-string uint64 output. YAML native family network
-strings accept a bare host (full mask), CIDR (/0../32 or /0../128), or an
-explicit same-family address/mask. IPv4 masks are high-one prefixes; IPv6
-allows an independent prefix in each 64-bit half, not arbitrary holey masks. C
-receives the native-masked network-byte-order address/mask, never host-endian
-protobuf storage. These rules do not apply to the raw F19-F21 source
-templates.
-
-### Native Path Consequences
-
-Native full-port side means an empty list OR a list whose first range is
-[0,65535]. Path selection does not compute union coverage: [[1,2],[0,65535]]
-is not full-port for that decision, while the reverse order is. The terms
-wildcard and constrained below use that native predicate, not set equivalence.
-
-| Networks and transport predicates | Consequence |
-| --- | --- |
-| All four network lists empty, no protocol or port restriction, fragment Any | Accept the native unconditional L2 catch-all with an empty device set; first match actions govern. Explicit /0 family rules remain distinct accepted content even if behavior agrees. |
-| All networks empty but protocol or ports nonempty, or fragment None/Frag | Reject predicates the device-only path would ignore; do not widen or rewrite. Use explicit paired networks. |
-| One complete family pair, the other absent | Only the explicit family participates; no missing-family wildcard. |
-| Complete family, protocols empty, both port sides full | Native plain path has a vacuous protocol constraint, subject to fragment. |
-| Complete family, protocols empty, a constrained port side | With Any/None fragment there is no ordinary TCP/UDP path. Frag may choose the plain fragment path without port checks, but l3b drops real fragments earlier. Accept this authored no-match rule; do not fill TCP/UDP or equate it to empty policy. |
-| Complete family, TCP coverage | The TCP flag interval is tested as well as both ports; full subtype 0..255 is not a particular flag mask. |
-| Complete family, UDP subtype excludes zero | No UDP membership or match; never widen to all UDP. |
-| No match, or matched empty/COUNT-only actions | Drop; COUNT-only does not continue to the next rule. COUNT before a terminal action counts packets and bytes; COUNT after the first terminal action is not executed. Repeated COUNT actions are retained, not deduplicated. |
-
-These restrictions adapt input safety, not the matcher. Native destination,
-protocol and fragment matches are explicitly selected; device, VLAN and
-fwstate/log contexts are excluded.
-
-### Equality, Counters And Empty Policy
-
-Validation and native address/mask conversion produce the normalized accepted
-rule sequence. Scalar defaults are materialized, nil and empty repeated fields
-normalize to empty, fragment absence normalizes to Any, and a network address
-is masked with its mask. Every rule, action and list position, duplicate
-range/network entry, counter string, mask, endpoint and protocol interval is
-preserved. No sorting or merging of unions, no discarding of inert rules, no
-removal of trailing actions, and no equation of policies by packet behavior.
-Explicit full-range ports and omitted lists match as wildcard but remain
-distinct authored lists. Equality uses native values, not compiler layout,
-YAML spelling, wire bytes, allocator identity or hashes; the standalone ACL
-request equality is not evidence for it.
-
-The caller's exact (source, key, revision) tuple denotes immutable normalized
-content; reclamation does not authorize redefining it. Section 15 defines the
-server's comparison, acceptance ordering and retained lifetime, without a
-permanent revision ledger. A different tuple changes configuration even with
-equal rules. Equal policy alone is not full-VS or full-Service equality. Provenance bytes grant
-no authorization and no token substitute.
-
-Counter identity is VS-incarnation scoped plus the native counter tag, under
-the collision checks of section 17 and protected descriptor/storage binding.
-Shared compiled policy never merges mutable counters across VSes. The invocation
-resolves the acquired revision's tags against the protected matched-VS counter
-context; it cannot use a stale layout or require a later VS policy installation.
-New/retained contexts must be prepared/accounted before acceptance. All tags
-participate in equality. No continuity across changed revisions is added; a
-current-token full-result no-op rebuilds or resets nothing. A required
-allocation or collision failure rejects the candidate.
-
-The explicit-empty branch normalizes only to explicit empty, never to an
-arbitrary all-deny user ruleset. Its ACL-owned adapter compiles a single
-unconditional native DENY rule with no user predicate and no COUNT action,
-using a private adapter counter identity disjoint from user rules. Readback
-stays explicit empty with the supplied metadata; the synthetic rule is not
-user intent. The native L2 catch-all and DENY action supply the source basis;
-safe internal invocation, counter binding and lifetime still require proof and
-tests downstream. This is not a claim that such an embedded callable API
-exists today.
-
-Native limits remain ACL-owned: at most 8 actions, counter bytes below 128,
-native numeric domains and checked rule/list counts fitting the native uint32
-counts, including derived intervals and multiplication before allocation or
-narrowing. No `acl_max_rules` or `acl_max_entries` quota is reintroduced.
-Common request/export budgets and accounted compiler/retained memory bound
-accepted work; inability to fit is `ResourceExhausted`, never truncation.
-Grammar and domain errors are `InvalidArgument`; unavailable authoritative
-state is `Unavailable`. Downstream allocator and publisher proof does not
-excuse unbounded preparation.
-
-## 15. Policy Identity And Revision
-
-Source namespace, policy key and revision are each opaque byte strings of
-1..256 decoded bytes, with exact tuple equality, binary bytes on the wire and
-textual base64. This is a uniform representation policy, not a native quota or
-measured capacity. No parsing, charset or Unicode normalization, separators,
-naming authority, namespace registration or hash-as-authorization is
-introduced.
-
-The caller MUST NOT associate different normalized content with the same tuple,
-including after deletion, reclamation or owner takeover. New content requires a
-different revision (or a different source/key). The server's mandatory detection
-is bounded by retained state; it is not a permanent historical guarantee.
-
-Within one actual dataplane instance, compare the candidate with the current
-binding and every retained occurrence of that tuple across all Services and mutation
-owners. Changed normalized content is `InvalidArgument`, independent of whether
-the implementation shares compiled allocations. The final comparison and making
-the new binding authoritative are one serialized acceptance decision: two cold
-creates or replacements of different Services cannot both accept conflicting content
-while that tuple remains retained. Apply section 5's error order at the final
-coordinated recheck, including target existence, create-permit and expected-token
-checks. Rejection does not change accepted state or tokens or consume the create
-permit. There is no post-accept rollback or second authoritative commit.
-
-A revision is retained while any of these rights or states survives:
-- a current accepted Service binding;
-- an old, retiring or deleted descriptor still protected by structural roots or
-  reader rights, including a worker processing its packet;
-- a preparation holding a protected reference to an already accepted revision;
-- an unsettled recoverable operation whose policy rights or outcome have not
-  been reconciled, or a shared entry still available for reuse.
-
-Removing the last current binding does not end retention. Final release and
-new acceptance are ordered so that protected old content cannot disappear from
-the comparison early. A new unaccepted request or private compilation alone
-establishes no authoritative tuple/content association; cold candidates recheck
-at acceptance, and rejected or cancelled work releases only its own temporary
-rights. Existing physical accounting and bounded-work rules cover these rights;
-uncertain authoritative recovery remains `Unavailable`, never an assumed empty
-set of revisions.
-
-Once all such rights and reusable entries have ended safely, the server need not
-look up that tuple's history. Submitting changed content under it is still a
-caller violation, even if the server can no longer detect it; it is not a lawful
-redefinition or proof that an old observer's tuple denotes new content. This
-requires no permanent ledger or distributed comparison between independent
-dataplane instances. Coordination by tuple does not atomically mutate several
-VS configurations; the shared Service policy replacement is nevertheless one
-acceptance, not several VS updates. Its concrete index, locking and lifetime
-representation remain downstream.
-
-## 16. Format Contract
+## 14. Format Contract
 
 Binary protobuf keeps optional scalar and explicit collection
 presence; ProtoJSON uses the selected protobuf schema, not custom Go
-`encoding/json` methods. CLI YAML uses semantic fields and the native
-address/network string adapters identified below. Serde JSON accepted as YAML
-has YAML semantics and must not be advertised as ProtoJSON.
+`encoding/json` methods. CLI YAML uses semantic fields. Serde JSON accepted
+as YAML has YAML semantics and must not be advertised as ProtoJSON.
 
 | Code | Binary protobuf | ProtoJSON | CLI YAML | Empty and zero meaning |
 | --- | --- | --- | --- | --- |
@@ -2251,15 +1941,12 @@ has YAML semantics and must not be advertised as ProtoJSON.
 | D(x) | Absent optional field means x | Missing or null means x | Missing or null means x | Explicit zero or false is retained unless the row states a zero default; empty string, object or list is not scalar absence. |
 | OPT | Absent differs from present zero | Missing or null means absent | Missing or null means absent | Zero is retained; a malformed empty wrapper rejects. |
 | COL | Required oneof: nonempty members wrapper or empty message | `{members:{items:[...]}}` or `{empty:{}}`; missing, null or unselected rejects | Same semantic branches | `members:{}`, missing, null or `[]` items and null elements reject. Only the explicit empty branch clears; `empty: null` is unselected, not clear. |
-| NL | Native repeated field: absent and empty indistinguishable | Missing, null and `[]` mean empty; null elements reject | Missing, null and `[]` mean empty; null elements reject | Applies only to native rule lists, subject to section 14 validation. |
 | RO | Not a writable message field | Any known read-only key supplied in input rejects, even null | Same | An observation, not a setter; binary unknown tags are not a general read-only detection mechanism. |
 | X | Removed or unsupported | A known removed key rejects even null or 0 | Same | Separate service version and old-endpoint isolation prevent binary compatibility bypass; no blanket unknown-wire-field rejection promise. |
 
 `members`, `items` and `empty` are semantic spellings for examples, not
-reserved tags or a generated schema. An empty message for a typed fixed-width
-native address is numeric zero, unlike an empty length-delimited raw host
-address. The field table specifies which representation applies; no generic
-`{}` ban overrides the native zero defaults. Binary has no null; a direct Go
+reserved tags or a generated schema. An empty length-delimited raw host
+address is not numeric zero. Binary has no null; a direct Go
 caller's nil element is rejected before conversion, never dereferenced.
 
 Parser discipline: reject unknown textual keys (including null), duplicate
@@ -2276,12 +1963,6 @@ they decode to the same typed value. Multiple raw occurrences in binary
 protobuf follow protobuf decoding and oneof rules; the service validates the
 resulting selected value, not a fictitious history of discarded fields. The
 duplicate-key and branch rejection above applies to text adapters.
-
-Native YAML deviations are explicit: NL null lists mean empty; a native
-action `{}` and null or omitted kind mean PASS as in protobuf; known numeric
-enum values are accepted; native common range null endpoints remain zero. The
-new adapter performs these mappings deliberately; no silent legacy CLI
-fallback is allowed.
 
 ### Complete Field Presence Matrix
 
@@ -2314,7 +1995,6 @@ qualification.
 | F19 source bases M4 and M6 | D(0.0.0.0) and D(::); bare host strings in YAML, raw family address bytes on the wire; an empty string or bytes when present rejects. A native v4 or v6 family is required; no prefix. Dormant values retained. | No host-bit masking. The selected-family generated-output admission of section 11 still applies. |
 | F20 IPv4 source override | OPT bare native IPv4 host; a present 0.0.0.0 is structurally valid and the selected-family output admission rejects it. A prefix suffix or an empty wrapper rejects. | Presence bit plus 4 raw bytes; absent differs from zero. |
 | F21 IPv6 source template | OPT wrapper; a present wrapper requires a raw IPv6 host address R and prefix D(128) in 0..128; explicit 0 retained; `{}` rejects. Non-byte prefixes accepted; host bits kept. | Raw 16 bytes plus the resolved prefix, not common network normalization. Dormant structural validity and the configured-family all-output admission are unchanged. |
-| F22 policy envelope | Binding R; source, key and revision R bytes, each 1..256 decoded bytes, base64 in text; empty string or bytes rejects. Exactly one of native nonempty rules or the explicit empty choice; section 14 covers every nested native field. | Owned length-delimited bytes, checked counts, a protected immutable ACL reference and tuple equality. |
 | F23 ModuleConfig bindings | COL; each member has R name and R VS incarnation bytes 1..256; duplicates reject; order retained; empty unlinks only. No VIP, protocol or range fields on a link. | One atomic all-target validation; name and incarnation are separate, not token parsing. |
 | F24 removed mss_fix/fix_mss | X, including false,0 and null; numeric MSS in VS is also X. | No embedded MSS processing or alias in l3b. Separate set_mss applies its configurable uint16 limit(default1220) only to TCP/IPv6 SYN without RST and never inserts a missing MSS. |
 | F25 DSCP | All old packed or per-VS DSCP inputs are X even null or 0; the separate `dscp` module owns marking. | No field in the new descriptor or C config; no shared token. |
@@ -2322,15 +2002,15 @@ qualification.
 | F27 encapsulation mode | D(IPIP) optional enum; explicit unspecified, unknown or NAT rejects; GRE is supported with the fixed minimal header; key, checksum and sequence inputs are excluded. | Presence is distinct from enum zero; checked C mode mapping. |
 | F28 expected token, real target vector/incarnation, returned identities | Expected token R bytes 1..256. O09/O10 vector R nonempty, no null members; each full F03 key, incarnation R bytes 1..256 and operation value R. Duplicate normalized full keys reject even with different incarnations. Returned object incarnation and token are RO bytes 1..256; link-target incarnations use the same width. | Copied length plus bytes. Structural vector errors precede token checks. Owner absence `NotFound`; stale token `Aborted` before target lookup; then first target error in authored order: missing real `NotFound`, wrong incarnation `Aborted`. Final candidate validated and published atomically; no new vector cap. |
 | F29 prepare kind and name; create token; valid_for_ms | Kind R SERVICE, VIRTUAL_SERVICE or MODULE_CONFIG; name per F01; create token R bytes1..256 bound to exact kind/name/instance/owner context; valid_for_ms RO uint32 milliseconds reports the issuance-fixed configurable duration(default300000). The16384 permit count covers all kinds/issuers. | Missing/empty/oversized token is InvalidArgument; well-shaped unknown/expired/consumed/context-mismatched permit is Aborted for an absent target. Valid existing target is AlreadyExists; recovery or unrepresentable expiry is Unavailable without a grant. Kind is never inferred or migrated implicitly; policy changes do not extend issued permits. |
-| F30 GetVirtualService, GetService and GetModuleConfig request and snapshot | Request R name; cursor D(empty) bytes 0..1024. Response: incarnation and token R nonempty bytes; encoding version R positive uint32; total and offset uint64 with offset <= total; chunk bytes; complete bool; next cursor bytes 0..1024. All response fields are RO. An empty chunk is valid only at completion; an incomplete success must advance the offset. | total <= the configured export cap (initial 4194304); chunk plus envelope <= the response cap (262144); checked size_t copies. Bind object kind as well as identity/context. No mixed snapshot, gap, overlap or overflow. Unknown encoding rejects assembly. O11 contains F40, not F22; O22 contains F22, not a live member list. |
+| F30 GetVirtualService, GetService and GetModuleConfig request and snapshot | Request R name; cursor D(empty) bytes 0..1024. Response: incarnation and token R nonempty bytes; encoding version R positive uint32; total and offset uint64 with offset <= total; chunk bytes; complete bool; next cursor bytes 0..1024. All response fields are RO. An empty chunk is valid only at completion; an incomplete success must advance the offset. | total <= the configured export cap (initial 4194304); chunk plus envelope <= the response cap (262144); checked size_t copies. Bind object kind as well as identity/context. No mixed snapshot, gap, overlap or overflow. Unknown encoding rejects assembly. O11 contains F40; O22 contains the Service name, not a live member list. |
 | F31 list names request and response | No owner name; cursor D(empty); limit D(server default); 0 also means the default; a positive value at most the server maximum. Response names per F01 in ASCII lexical order; an empty page is permitted with an advancing cursor; complete if and only if the next cursor is empty. Names, membership revision, complete and next cursor obey section 6's per-RPC coherent-state rule. Membership identity, instance, epoch and position are RO and carried inside the opaque cursor, not a new revision field. | Uses the F32 bounds for lists; no caller position or revision setter; checked counts and bytes; membership invalidation only on create and delete. Bounded coherence failure is Unavailable with no usable partial page/cursor. |
 | F32 ListSessions request | R VS name; cursor D(empty) bytes 0..1024, empty starts; limit D(100 initially); 0 means the default; 1..1000 initially; above the maximum rejects, no clamp. | An opaque cursor, not the old uint64 cursor. The server resolves one policy snapshot per page; an unchanged limit is not required on continuation. |
 | F33 SessionRecord and response | The entire response is RO. Each row exposes the full network key: actual semantic IPv4/IPv6 family, actual TCP/UDP protocol even in a mixed VS, client and VIP addresses, and both ports absent for Portless or both present for Specific, including 0. Mandatory page VS-incarnation context disambiguates logical scope; no per-row scope duplication is required. The separately stored real key and incarnation 1..256 are required, not reconstructed from current real lookup. Decode with record plus page, without GetService or current VS state. expires_at and page_now are uint64 milliseconds in the same identified dataplane clock domain, with no UTC claim; layer identity and front or back role are required; a zero numeric time is representable. Rows may be empty on an incomplete advancing page. | Complete if and only if the next cursor is empty; uint64 clocks and lossless typed identities; no public memory address. An unsafe read is `Unavailable`, an oversized record is `ResourceExhausted`, and a failure yields no usable partial page. |
-| F34 networks, ranges, transport presence | F02 independently optional VS protocol/port, F03 optional real port and mandatory actual session transport stay distinct. F02 and F03 bare hosts, F19-F21 raw sources and the section 14 native networks and ranges are deliberately different types; no blanket normalization. | The per-field matrix above applies to every field rather than copying old l3b network semantics. |
+| F34 networks, ranges, transport presence | F02 independently optional VS protocol/port, F03 optional real port and mandatory actual session transport stay distinct. F02 and F03 bare hosts and F19-F21 raw sources are deliberately different types; no blanket normalization. | The per-field matrix above applies to every field rather than copying old l3b network semantics. |
 | F35 l3b.policy configuration | Not an RPC mutation surface. Missing/null/empty selects defaults, except class TTLs remain unset until inheritance. Optional fields missing/null select defaults or inherit as defined in section2; explicit0 is invalid for positive budgets but valid for global TCP TTLs. Unknown keys reject. | Checked arithmetic, restart-required activation and all-accepted-object readability before reductions. The CLI's absence/0 request convention does not permit0 in positive policy budgets; TTL0 remains valid independently. |
-| F36 GetVirtualServiceStatus | Read-only VS observation groups and incarnation-scoped pending cleanup; accepted VS-token context distinct from parent policy provenance. | Section 6 bounded live pages; exact schema/cursor before implementation; no fabricated defaults/history. O23 is the distinct Service policy observation. |
-| F40 parent Service | R message with R F01 name and R incarnation bytes 1..256, base64 in text; no null/empty/multiple parent, no inference from policy tuple. Required unchanged on O03. | Copy and retain the exact identity-bound Service handle; checked lengths before C. Missing/invalid is InvalidArgument; live parent change is FailedPrecondition after VS CAS. |
-| F41 Service and filtered membership | Service uses F01 name, F28 incarnation/token and F22 policy. O05 filter is OPT; if present, both F40 identity fields R. O05 rows include VS name/incarnation, not mutable config. O23 observations RO under the existing F37 identity/enum/provenance domains. | Purpose/kind/parent/member-revision-bound bounded pages. Service export excludes membership; VS export excludes F22. Exact schema and status cursor codec remain preimplementation work. |
+| F36 GetVirtualServiceStatus | Read-only VS observation groups and incarnation-scoped pending cleanup; accepted VS-token context distinct from the parent Service. | Section 6 bounded live pages; exact schema/cursor before implementation; no fabricated defaults/history. O23 is the distinct Service publication observation. |
+| F40 parent Service | R message with R F01 name and R incarnation bytes 1..256, base64 in text; no null/empty/multiple parent. Required unchanged on O03. | Copy and retain the exact identity-bound Service handle; checked lengths before C. Missing/invalid is InvalidArgument; live parent change is FailedPrecondition after VS CAS. |
+| F41 Service and filtered membership | Service uses F01 name and F28 incarnation/token. O05 filter is OPT; if present, both F40 identity fields R. O05 rows include VS name/incarnation, not mutable config. O23 observations RO under the existing F37 identity/enum/provenance domains. | Purpose/kind/parent/member-revision-bound bounded pages. Service export excludes membership. Exact schema and status cursor codec remain preimplementation work. |
 | F37 GetModuleConfigStatus | RO accepted incarnation/token, target publication, authoritative worker cohort and typed adoption state under section 6. | No input default/setter, no exclusion of idle workers; codecs/layout remain downstream. |
 | F38 Counter observations | RO semantic identity, accumulation identity, values and provenance in O16 VS/full-key-and-incarnation real groups and O17 module totals/reasons/Echo groups, typed available/unavailable/not-applicable. Full section 6 catalogue includes unimplemented paths; external counters stay external. | Current binding only, shared cells once; no fabricated zero or unknown child attribution, historical aggregation or continuity promise; codecs, layout and implementation of section 6 accumulation-period rollover are technical work under #3121. |
 | F39 VS, real and ModuleConfig metadata | D(empty) protobuf string; ProtoJSON/YAML string, 0..256 decoded UTF-8 bytes, valid UTF-8, no NUL. Missing, textual null and empty normalize to empty on create/full replacement. Reject numeric/bool/object/list coercion; YAML `"10"` is text, 10 rejects. Preserve whitespace, case and Unicode without trim/normalization; no interpretation, uniqueness or inheritance. | Check decoded UTF-8 byte length before C; owned length-delimited data, no truncation or selected physical layout. All strings enter normalized equality after survivor preservation; real strings use owning VS CAS, ModuleConfig its own CAS. Coherent accepted readback, normal admission/publication and existing budgets apply. Partial/runtime/resize/recovery preserve strings; recreation uses newly supplied/default strings. Final wire names/tags/ABI remain downstream. |
@@ -2362,7 +2042,7 @@ owner `NotFound`. A fresh empty-cursor read of a missing named object is
 `NotFound`. Recovery or inability to establish authoritative validation state
 is `Unavailable`, not fabricated invalidity or an empty successful page. These
 are status dispositions, not an implemented cursor codec or a claim that
-policy provenance or content hashes authenticate cursors.
+content hashes authenticate cursors.
 
 For name lists, current membership validation follows section 6's protected-state
 rule, not a newest-at-reply requirement. A valid stale incoming continuation is
@@ -2387,12 +2067,12 @@ lossless nonnegative decimal integer scalars, not quoted numeric strings or
 floating-point values, matching its integer input rules through `UINT64_MAX`.
 Both formats emit bytes as canonical padded base64; input accepts ProtoJSON
 base64 variants and normalizes them to
-decoded bytes. YAML tokens, cursors and policy metadata use the same base64
+decoded bytes. YAML tokens and cursors use the same base64
 convention. Host-address YAML uses unzoned bare IPv4 and IPv6 strings; wire
 host fields carry raw 4 or 16 bytes (ProtoJSON base64), not network messages.
 Raw IPv6 templates preserve every bit and render without unmapping.
 
-## 17. Counter Identity
+## 15. Counter Identity
 
 The counter namespace has no public collision-bucket knob. The naming constraint
 is `b2/<kind>/<sha256>` over a versioned, length-prefixed canonical typed
@@ -2410,7 +2090,7 @@ identity rejects the whole candidate instead of being spread into another
 bucket, and a generated name mapped to different bytes is rejected before
 allocation. Unchanged identity and size retain the name.
 
-## 18. Conformance Obligations
+## 16. Conformance Obligations
 
 The following policy-boundary vectors are **NOT RUN**. Use otherwise valid input
 and inject each listed fault independently; assert semantic outcomes, not final
@@ -2427,36 +2107,23 @@ cases below and the packet companion's embedded cases.
   `svc.example.` remain distinct without DNS resolution or normalization at any
   language boundary.
 - Service S with the three TCP selectors in section 13, then add a mixed or
-  portless member without a global selector intersection. All resolve one ACL;
-  destination-port predicates may admit one member and deny another. A VS without
-  F40 or with a per-VS ACL payload rejects. Same policy tuple/content in Service T
-  does not merge S/T membership, policy tokens, counters or sessions.
-- Replace S policy R1 with R2 through O19: one accepted policy/token outcome,
-  no per-VS replacement/token advance/session reset. Pause one reader after
-  validated R1 acquisition: it may finish entirely under R1. After the root switch,
-  acquire through every member, including a retained old VS descriptor and idle
-  worker: each gets R2 or counted-fails closed, never cached R1 or mixed rules.
-  Assert matched-VS counter attribution for changed rule tags/layouts. Compilation,
-  allocation/admission and definite pre-accept failure preserve R1 and its token;
-  lost reply/takeover reconciles the same accepted R2, not rollback/republication.
-  Equal R2 with current token is a no-op; stale token is Aborted.
-- Gateway reply vectors (**NOT RUN**): O19 returns the accepted pair. An equal
-  F22 binding with the current token returns that same pair. A revision-only
-  change returns a new token, and a stale expected token returns `Aborted`.
-  O20 returns empty success while a retained reader still delays reclamation.
-  Neither response reports worker adoption.
-- Race O02 with O19 and O20, then crash at enrollment/acceptance boundaries.
-  No accepted orphan, absent member-index entry or member requiring later policy
-  installation is allowed. O20 rejects for even an unlinked/disabled live member.
-  After O04, old readers retain their exact parent incarnation/policy rights while
+  portless member without a global selector intersection. A VS without
+  F40 rejects.
+- Gateway reply vectors (**NOT RUN**): O20 returns empty success while a
+  retained reader still delays reclamation. The response does not report worker
+  adoption.
+- Race O02 with O20, then crash at enrollment/acceptance boundaries.
+  No accepted orphan or absent member-index entry is allowed. O20 rejects for
+  even an unlinked/disabled live member.
+  After O04, old readers retain their exact parent incarnation while
   live membership no longer contains that VS. Recreated Service cannot capture
   those references. Recovery uncertainty is Unavailable, not an empty member set.
 - Change F40 on O03: current VS token gives FailedPrecondition, stale gives
   Aborted first. Transfer by unlink/delete/create uses the target Service and new
   VS/real incarnations, new sessions and admin-disabled reals; no affinity revival.
   Service-filtered O05 pagination aborts after member create/delete or parent
-  recreation; O22 byte continuation remains valid across membership-only change,
-  and aborts across policy mutation. Inject cross-kind permits/cursors/tokens and
+  recreation; O22 byte continuation remains valid across membership-only change.
+  Inject cross-kind permits/cursors/tokens and
   identical group/VS names; no kind confusion or legacy endpoint bypass.
 - O03/O04 with an accepted unpublished health disable on i1: removing i1 or
   deleting its VS yields FailedPrecondition under current CAS, including explicit
@@ -2591,7 +2258,7 @@ cases below and the packet companion's embedded cases.
   topology/generation, WLC input generation and retained-result applicability,
   session state/deadlines and WRR cursor. Check all three scopes without treating
   labels as worker-adoption evidence or changing rules for systemic owner epochs,
-  tokens, incarnations, internal publication versions or F22 policy identity/revision.
+  tokens, incarnations, internal publication versions.
   The owning CAS still advances on an accepted metadata change as specified above.
 - O11 exports VS/real strings and O13 the ModuleConfig string, each coherently
   paired with accepted CAS through byte pages and recovery. Metadata-only changes
@@ -2696,8 +2363,7 @@ cases below and the packet companion's embedded cases.
   while a create accepted before expiry remains alive afterward. Preparation
   reserves neither name nor resources. OPS is the only VS flag; required enabled
   booleans remain. mss_fix/fix_mss and pure_l3 reject; portless mode is derived.
-  Native ACL limits (8 versus9 actions, counter127 versus128 bytes) remain native,
-  not new l3b quotas. A trusted received clone never refans, even on not-owned;
+  A trusted received clone never refans, even on not-owned;
   packet-asserted provenance is not trusted enforcement proof.
 
 Counter delta vectors are **NOT RUN**. Start from known non-overflowing values and
@@ -2732,7 +2398,6 @@ transition, verify `UNAVAILABLE` without a numeric value or a new identity.
 | Echo-inactive (every linked VS at the family/VIP has an empty real set); forbidden Echo VIP; forbidden Echo client | Module reason only; Echo-inactive is distinct from no matching VS; zero Echo reply count, no arbitrary VS attribution. |
 | Live IPv4 LSRR/SSRR with a remaining route; malformed IPv4 source-route length/pointer | Two distinct reasons at the detecting l3b invocation before dispatch; exhausted LSRR/SSRR, Record Route and Timestamp are non-drop controls; quoted options stay structural. |
 | Exhaust descriptor acquisition budget | Reachable pre-provisioned counter, no session-miss substitution or cursor advance. |
-| Policy DENY; no match; explicit empty; matched empty actions; COUNT-only; runtime policy unavailable | Denial versus unavailable remain distinct; native actions do not replace terminal accounting. |
 | Session read failure; coherent selector failure; no eligible real/empty selector; unauthorized invalid-live-pin reschedule | Distinguish causes, not an ordinary miss; real attribution only when safely resolved. |
 | Deadline overflow; required insertion; refresh; copy-forward; rebind; suppression admission; bounded revalidation; repreparation failure | Independently fail each required step; no partial operation-owned session/suppression effect. |
 | Malformed applicable MSS option/tail; required MSS buffer failure | Separate set_mss drops without partial modification, before l3b or its session/cursor effects. |
@@ -2755,8 +2420,7 @@ transition, verify `UNAVAILABLE` without a numeric value or a new identity.
   An unobservable group is UNAVAILABLE, not fabricated zero. O16 carries full
   real key/incarnation; O17 carries module reasons and Echo family/VIP. Apply the
   existing current-binding/shared-cell/accumulation-ID vectors to every group.
-- `[COUNT,COUNT,DENY]` increments the native tag twice, one terminal drop and no
-  output; `[PASS,COUNT]` does not execute COUNT. Successful ordinary/reverse handoff
+- Successful ordinary/reverse handoff
   counts the known VS/real output; Echo increments one module/family/VIP reply
   and module output, never an arbitrary VS. With three funded peers, fail the
   first allocation and second encapsulation, hand off the third: two distinct
@@ -2767,8 +2431,8 @@ transition, verify `UNAVAILABLE` without a numeric value or a new identity.
 
 All vectors below are **NOT RUN**. For each original terminal drop, assert one
 input/drop entry-byte increment, exactly the named primary reason, zero output
-and no later reason increment or dependent processing. Prior permitted COUNT,
-cursor/preparation effects are not undone. Unmentioned prerequisites pass.
+and no later reason increment or dependent processing. Prior cursor/preparation
+effects are not undone. Unmentioned prerequisites pass.
 Armed later failures are not permission to execute checks after the terminal fault.
 
 | Vector | Combined faults and required attribution |
@@ -2782,7 +2446,7 @@ Armed later failures are not permission to execute checks after the terminal fau
 | MF07 Integrity before branch | Bad enclosing IPv4 and ICMP checksums plus forbidden Echo client -> enclosing-checksum only. Valid enclosing checksum plus bad ICMP checksum and malformed quote -> message-checksum only. In both families, structurally valid unsupported ICMP type plus bad complete-message checksum (IPv4 enclosing checksum valid; IPv6 pseudo-header correctly formed) -> message-checksum only, zero unsupported-type reason and no later dependent processing. |
 | MF08 Echo ties | Forbidden VIP and client plus all linked real sets empty -> forbidden-VIP only; valid VIP plus forbidden client and empty sets -> forbidden-client only. No Echo-inactive/reply count. Valid roles but unclaimed VIP plus armed reply-construction failure -> no-matching-VS only, no reply preparation. |
 | MF09 Acquisition before absence | Required descriptor acquisition fails while a lookup without authoritative context would appear absent -> acquisition-failure, not no-matching-VS or session miss; no cursor advance. Repeat for required Echo eligibility-authority acquisition before deciding VIP membership, with no reply. |
-| MF10 Ordinary dependencies | Policy DENY plus armed session-read failure -> policy-denial only, no session read. A preceding set_mss drop never reaches l3b, with no encapsulation,session or WRR advance. S5 itself has no MSS check. |
+| MF10 Ordinary dependencies | A preceding set_mss drop never reaches l3b, with no encapsulation,session or WRR advance. S5 itself has no MSS check. |
 | MF11 Encapsulation ties | Unrepresentable encapsulated length plus insufficient headroom -> length only, no headroom acquisition or commit. Repeat on reverse delivery after a valid owned query and live pin; no required refresh/copy-forward commit, requery or refanout. |
 | MF12 External admission | Stale association plus armed ownership/readiness faults -> stale-association only, no query/tokens. A not-owned original with unknown peers plus missing source/burst/credit faults -> unknown-peers only; known peers with the latter three -> missing-source only, no reservation. A not-owned received clone counts only the clone miss, without checking fanout readiness or reserving credit. |
 | MF13 Independent clones | Funded A allocation failure plus latent encapsulation fault -> allocation only. After successful allocation, complete-copy failure plus unrepresentable length -> copy only. After successful copy, unrepresentable length plus insufficient headroom -> length only. In each case B is valid and still attempted; no later A operation/reason, extra original terminal-drop reason or refund. |
@@ -2867,10 +2531,6 @@ The following additional bounded vectors are **NOT RUN**:
   once; independent retained cells stay excluded. Same-name recreated ModuleConfig
   has a distinct visible incarnation: identical Echo family/VIP and local ID must
   still produce a different full series identity, with no automatic rollover.
-- YAML native /0, host default, IPv6 global prefix and bi-contiguous mask round
-  trips retain family and normalized bits; canonical zero-run ties and hex tails,
-  rejected extra slash/empty segment/zones/brackets/space/hostnames/ambiguous IPv4
-  leading zeros, and unchanged raw F19-F21 host bits.
 - External stale expected revision preserves complete state; valid empty versus
   absent/unknown peers, dedup/local exclusion, missing family source and generation
   change preserve coherent n/attempts. Replacement/restart/takeover/reattach retain
@@ -2903,7 +2563,7 @@ Selector admission vectors (all **NOT RUN**):
 Packet disposition vectors (all **NOT RUN**):
 
 - Live AH on TCP/UDP, Echo and error/fanout paths counted-drops before transport,
-  ACL, sessions, selectors, responses, queries, clones or tokens. Separate set_mss
+  sessions, selectors, responses, queries, clones or tokens. Separate set_mss
   does not bypass this admission. Include IPv4 protocol51.
   Quoted AH instead permits structural parsing with encoded length/minimum12;
   truncated AH before required ports rejects, absent original payload alone does not.
@@ -2930,7 +2590,7 @@ Packet disposition vectors (all **NOT RUN**):
 - IPv4 source-route vectors (**NOT RUN**): on live IPv4 TCP, UDP and Echo
   Requests, separately for LSRR (131) and SSRR (137) with option length 11,
   pointers 4 and 8 are remaining routes: counted-drop with the source-route
-  reason before dispatch, with no VS lookup, ACL, session, selector or cursor
+  reason before dispatch, with no VS lookup, session, selector or cursor
   effect, Echo reply, reply count or encapsulation. Pointer 12 is exhausted:
   processing continues under the other checks, the option bytes stay unchanged
   and no source-route reason increments. Test pointer 3, misaligned live
@@ -2967,7 +2627,7 @@ Packet disposition vectors (all **NOT RUN**):
   zero/nonzero length, missing PadN length and overrun length; unknown nonpadding
   options with each action `00/01/10/11`, both HBH and Destination Options.
   Live valid00 continues only after complete TLV validation; malformed00 and
-  valid01/10/11 counted-drop before transport/ACL/session/selector/Echo/fanout,
+  valid01/10/11 counted-drop before transport/session/selector/Echo/fanout,
   without Parameter Problem (including multicast destinations). Put malformed
   padding after a valid00 option to prove validation is not stopped early.
   In a quote, structurally valid versions of all four actions permit required-field
@@ -2978,7 +2638,7 @@ Packet disposition vectors (all **NOT RUN**):
   HBH-position/fragment rules; ordinary TCP/UDP checksum behavior is unchanged.
 - Authentication/MSS vectors (NOT RUN): valid MD5 length18 and AO length4 or
   longer before/after the first MSS, and without MSS, leave the entire segment
-  unchanged at the MSS step, while normal ACL/session/encapsulation still applies.
+  unchanged at the MSS step, while normal session/encapsulation still applies.
   Wrong MD5 lengths, AO<4, truncated options and malformed tails after first MSS
   counted-drop in applicable set_mss before reaching l3b,with no partial mutation.
   Include TCP/IPv6 SYN-ACK,duplicates,unattached step,IPv4,UDP and ineligible flags
@@ -3149,38 +2809,6 @@ Required discriminating vectors include:
   expiry after it remains eligible for physical inspection, including duplicate
   copies. Expired-only scan work consumes budget and advances an incomplete
   empty page rather than returning expired rows or stalling.
-- F22 concurrency (**NOT RUN**): two otherwise valid cold creates of different
-  Services, or two valid policy replacements of different Services,
-  submit the same tuple with different normalized content. While the first
-  accepted revision remains retained, at most one conflicting candidate accepts;
-  the other returns `InvalidArgument` before acceptance, preserving its accepted
-  state/token and unconsumed create permit. Repeat with separate compiled
-  allocations and different mutation owners in the same instance. Same tuple
-  and equal normalized content has no tuple conflict; each operation still
-  passes its own checks, without a transaction across different Services.
-- F22 retention (**NOT RUN**): move the last current binding to another revision
-  while a reader, retiring/deleted descriptor or preparation still protects the
-  old accepted revision. Conflicting content under the old tuple still rejects.
-  Repeat through owner takeover and unsettled recoverable outcomes; uncertain
-  authority is `Unavailable`, not permission to accept a conflicting revision.
-  Order last release with a new acceptance; no protected old occurrence is
-  omitted merely because its last current binding disappeared.
-  Also leave only a shared entry available for reuse after every other holder
-  ends: conflicting content still returns `InvalidArgument`, preserving the
-  rejected operation's accepted state/token/permit until that entry safely ends.
-- Cancelling a cold, never-accepted preparation establishes no permanent tuple
-  association. Concurrent candidates recheck current authoritative content at
-  acceptance; failure releases only that preparation's temporary rights, never
-  another accepted revision's protection (**NOT RUN**).
-- After all holders and reusable entries are safely gone, no historical lookup
-  is required. A diagnostic fixture submitting T/X, full reclamation, then T/Y
-  with X != Y violates the caller contract; it cannot require acceptance or
-  historical conflict detection. Valid callers always choose a new revision
-  for changed content. No permanent ledger is required (**NOT RUN**).
-- F22 error precedence (**NOT RUN**): conflict plus stale expected token remains
-  `Aborted`; an otherwise valid create against an existing target remains
-  `AlreadyExists`; an absent target with invalid/expired permit remains `Aborted`.
-  Recovery remains `Unavailable`; no conflict bypasses section 5's ordering.
 - Resize boundaries (**NOT RUN**): with a current token and accepted size 1024,
   raw 1000 is `FailedPrecondition`, 1024 no-ops even with a back, and 1025 is
   `FailedPrecondition` while the back physically exists, including after logical
@@ -3214,12 +2842,13 @@ Required discriminating vectors include:
 - Q/H ownership (**NOT RUN**): Monalive supplies checker/real results, not a ready
   quorum decision; operator computes transitions and keeps hysteresis for current
   contributing membership. Old configuration or legacy quorum flags cannot
-  replace calculation. Announcer/BIRD do not recalculate Q/H or bypass serving/ACL.
+  replace calculation. Announcer/BIRD do not recalculate Q/H or bypass serving
+  readiness.
   Preserve formula,weights and CP health-expiry ownership. Exercise W=0,Q−H,Q+H,
   both prior states inside the band, and dynamic weight with unchanged scheduling
   weight. Preserve current input provenance; schema,domains,absence and validity
   remain observation-contract approval gates, not invented defaults.
-- Owner-epoch change (**NOT RUN**): old Service policy,VS and ModuleConfig tokens
+- Owner-epoch change (**NOT RUN**): old Service,VS and ModuleConfig tokens
   yield Aborted even for equal bytes. Reread tokens without recreating Service/VS/
   session identity. Incomplete recovery gives Unavailable for mutations,accepted
   readback/lists. Separate CLI/operator/Gateway restart with a live owner does not
@@ -3250,37 +2879,15 @@ Required discriminating vectors include:
 - IPv4 override absent versus 0.0.0.0; raw IPv6 host bits with prefixes 0, 1,
   80, 81, 127 and 128; dormant-family validation and selected-family
   generated-output rejection.
-- Native rules missing, null and `[]` versus the explicit empty policy;
-  `actions: []` versus `[{}]`; COUNT-only; COUNT then PASS versus PASS then
-  COUNT; duplicate COUNT; an unsupported trailing action; 8 versus 9 actions;
-  unknown kind; zero PASS.
-- Each family-pair presence combination; the all-network-empty catch-all
-  versus the no-network port-constrained rejection; contiguous IPv4 and
-  bi-contiguous IPv6 mask boundaries; explicit zero address and mask versus
-  missing nested messages.
-- Empty protocol with full ports versus constrained ports; TCP flags; UDP
-  subtype zero versus nonzero; independent source and destination addresses
-  and ports with source-port omission preserved as wildcard; a `{}` range
-  0..0; reversed and 65536 endpoints. With empty protocols, compare port lists
-  [[0,65535],[1,2]] and [[1,2],[0,65535]]: native path selection differs
-  despite equal port unions.
-- Required unique native counter tags including UTF-8 byte length 127 and 128,
-  NUL and duplicates; the empty policy's private adapter identity cannot
-  collide with a user rule.
-- Metadata decoded byte lengths 0, 1, 256 and 257 for each component; base64
-  variants; tuple-separator ambiguity; the same identity/revision with changed
-  normalized content; current-token full-result equality and stale-token
-  equality; differing metadata with equal packet behavior. Readback carries
-  the complete accepted binding.
 - Read cursors empty, maximum, overlong, malformed, wrong purpose, wrong owner
   and wrong epoch; bounded sparse advancing pages; an oversized single record;
   rejected partial export; unknown encoding; uint64 precision; byte-page
   contiguity and the empty terminal page. Assert each cursor status of
-  section 16 plus early and late completion, an inconsistent next cursor,
+  section 14 plus early and late completion, an inconsistent next cursor,
   checked end arithmetic and total = 0 framing independently.
 - Every operation's missing target, duplicate, stale token, no-op, link race,
   cancellation or unknown outcome and cleanup obligation, and whole-candidate
-  preservation on parse, compile, allocation, counter and publication failure.
+  preservation on parse, allocation, counter and publication failure.
 - Mutation-owner recovery with unchanged configuration still invalidates old
   VS and ModuleConfig tokens without recreating session identity; a CLI,
   operator or Gateway-only restart does not. Recovery gating precedes absence
@@ -3435,19 +3042,18 @@ Required discriminating vectors include:
 
 All obligations above are specification obligations, **NOT RUN**.
 
-## 19. Downstream Boundaries
+## 17. Downstream Boundaries
 
 - [#2725](https://github.com/yanet-platform/yanet2/issues/2725) owns the
   concrete publisher, session-chain, recovery and lifetime proof of section 9.
 - [#2726](https://github.com/yanet-platform/yanet2/issues/2726) owns the
-  implementation with the mandatory tests of section 18.
+  implementation with the mandatory tests of section 16.
 - [#2727](https://github.com/yanet-platform/yanet2/issues/2727) owns the
   independent evidence audit.
 - [#2719](https://github.com/yanet-platform/yanet2/issues/2719) owns final
   public naming; [#2904](https://github.com/yanet-platform/yanet2/issues/2904)
   owns the deferred standalone CHASH decision.
-- Safe internal ACL invocation, compiler ownership, activation and lifetime
-  proof, the exact protobuf package, tags, generated types, C widths, layout
+- The exact protobuf package, tags, generated types, C widths, layout
   and attach migration, and the client inventory and migration remain open
   downstream work. Health transport and freshness ownership and scale
   qualification keep their own scopes. Performance work must establish its

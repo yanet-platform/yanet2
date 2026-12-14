@@ -11,14 +11,56 @@ builds, publishes and reads the configurations is the native Go one
 | Crate | Environment | Role |
 |-------|-------------|------|
 | `yanet-shm` | `no_std`, no `alloc` | the provenance root, relative-pointer field types, `Opaque`, `Mutex` with guard-bound access to plain shared state, the slots of an exact-match index and the `HashIndexRef` lookup, `ShmLayout` leaves (the fixed-width integers and their atomics, `isize`, and the IPv4 and IPv6 addresses of `core::net`, whose layout the build checks) |
-| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker` slots and `PerWorkerSlice` regions, one block per worker, and `PerWorkerChunks`, chunks of one length per worker, each a block of its own, addressed by one index, reached only through the `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles a prepare step makes through `PrepareCx` and the handler opens with `Cx::split`, the chunks to a `ChunksMut`, which gives one value by index or several distinct ones at once through `ChunksMut::get_disjoint_mut` and which `ChunksMut::new` also builds over a caller's values and table, split evenly into chunks; `Open`, what a call opens a prepared value to, with the commit hook's log and panic, which aborts the dataplane, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
+| `yanet-sys` | `no_std`, no `alloc` | the C bindings of the SDK, modules mirroring the C tree, one bindgen output (generated into `OUT_DIR`, only here) and one module per C library: `common` (LPM type with its lookup by an array, a `core::net` address of the key's length or a key type of a module, and the exact-match `HashIndex`, whose slots a memory context of its own holds), `counters` (the counter value address), `dp` (bindings of `lib/dataplane`, the `Module` trait, `Cx`/`CommitCx`/`ObjectCommitCx`, `Batch`/`Packet` with the packet operations (allocation, copy, freeing, resizing, parsing, tunnels), counters, devices and object links (`ObjectLink`, resolved through `ModuleCx`), slices of linked objects (`ObjectSlice`, which a prepare step makes over configuration entries naming their link through `AsObjectLink` and a call opens to `ObjectsMut`, each object's configuration and opened value by index, in turn or in two parts), an object's own counters (`ObjectCounter`, resolved by the object's prepare step through `ObjectCommitCx`), counter layouts, which declare whether a counter counts or holds a level (`u64` and `Traffic` counts, a `Gauge` level and `[T; N]` values under one name), and the `BoundCounter` view a call opens to read and add, which also takes from a gauge, picks a value of `[T; N]` by a constant index and binds to a caller's cells through `BoundCounter::new`, per-worker state (`PerWorker<T>` slots and `PerWorker<[T]>` regions, one block per worker, and `PerWorker<Chunks<T>>`, one block per chunk with a possibly shorter final block per worker, addressed by one index, reached only through the `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles a prepare step makes through `PrepareCx` and the handler opens with `Cx::split`, the chunks to a `ChunksMut`, which gives one value by index or several distinct ones at once through `ChunksMut::get_disjoint_mut` and which `ChunksMut::new` also builds over a caller's values and table, split evenly into chunks; `Open`, what a call opens a prepared value to, with the commit hook's log and panic, which aborts the dataplane, on a value two of whose handles lend one block, found with a fixed buffer of 512 claims on the stack, in one walk and `O(C log C)` for `C` claims up to it, and beyond in `⌈C / 512⌉` passes, each walking every claim; a module's prepare finds its worker through the dp shim's `yanet_sys_dp_module_worker_idx`, an object's reads its context's; no author API names a worker index or count), the `Object` trait, the handler runtime, `export_module!` and `export_object!`); the C shim of the dataplane |
 | `yanet-sdk-derive` | proc macro | `#[derive(ShmLayout)]`: the layout contract check; `#[derive(Open)]`: the prepared twin of a call view |
-| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker`, `PerWorkerSlice` and `PerWorkerChunks` with their prepared `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles, `ChunksMut`, which host tests and benchmarks also build over memory of their own, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout` and `Open` |
+| `yanet-sdk` | `no_std`, `forbid(unsafe_code)` | the module-crate surface: `Module`, `Object`, contexts, batches, field types (`Mutex` and its `MutexGuard`, `HashIndex` with its `HashIndexRef`, `Counter`, `TaggedCounter`, `TaggedCounters` with its prepared `TaggedCountersRef` handle, `ObjectCounter`, `Device`, `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` with their prepared `WorkerSlot`, `WorkerSlice` and `WorkerChunks` handles, `ChunksMut`, which host tests and benchmarks also build over memory of their own, `ObjectRef`, `ObjectSlice` with its `ObjectsMut` view and `AsObjectLink`, `Open`, `BoundCounter`, also over a caller's cells, ...) and the derives `ShmLayout` and `Open` |
 | `yanet-sdk-fixture-layout` | `std` | the layout target of the fixture modules: an executable that retains their roots, whose DWARF shmgen generates the Go views from |
 | `yanet-sdk-plugin` | `no_std` | a dataplane plugin's runtime: the panic handler (C `abort`), `export_module!` and `export_object!`, so a plugin is a `#![no_std]` cdylib of one line (a module's line lists the object types its plugin carries; an object type that ships without a module is a plugin of its own), built under `--profile plugin` (`panic = "abort"`) |
 | `yanet-sdk-testing` | `std`, dev-only | the block arena (one region, as one mapping) and resolving context of the tests that lay dataplane memory by hand, Miri included |
 | `yanet-sdk-fixture` | library `no_std`, `forbid(unsafe_code)` | minimal modules, `Fixture` (a test program whose mode word selects what it does with a batch), `Tally` (a prepared value and counters, those of tagged registries included, by id among them), `Fib` (forwards by a route FIB of two C LPM tables), `Assign` (classify), `Hosts` (counts by an exact-match `HashIndex`), `Stash` (writes a linked `State`) and `Sweep` (writes a slice of linked `State`s, past the claims the commit's check keeps at once), and the object type `State` (atomic slots and their prepared seed, and a counter of its own that `Stash` keeps as a gauge), with no Rust tests: its Go tests are in `tests/dataplane`; their plugins `lib{fixture,tally,fib,assign,hosts,fixture_state,stash,sweep}_dp.so` and `libstash_state_plugin.so` (`Stash` with `State`, named outside the loader's pattern) are examples of one line over `yanet-sdk-plugin`, built on request (`--features plugin`, `--profile plugin`) |
 | `yanet-packet` | `no_std` | packet header views, extractable to its own repository |
+
+## Building modules and linked objects
+
+In the [layout target](../../controlplane/native/cmd/shmgen/README.md#rust-layout-target),
+retain `ModuleConfig<<MyModule as Module>::Config>` and declare a
+`yanet_sdk::layout::ModuleBinding<MyModule>` constant field initialized
+by `yanet_sdk::layout::module::<MyModule>()`. The module impl supplies
+both the registered name and the configuration. The binding lives only
+in the layout ELF. Generate the complete allocation, including any gap
+between header and body, with `-module module_type=MyModuleRoot,MyHandle`.
+For state, retain `ObjectConfig<<State as Object>::Config>` and use
+`ObjectBinding<State>`, `object::<State>()` and
+`-object state_type=StateObject,StateHandle`. A direct `state: ObjectLink<State>`
+gives the module root a `LinkState(name)` method. It records a link to the
+registered type by name, not a pointer to a particular allocation.
+For `type Config = ObjectLink<State>` the method is `Link(name)`.
+Initialize each link during fill; zero is a valid index, not an unset marker.
+As with `cpconfig.LinkObject`, repeated names reuse their index. A different
+name adds another dependency; assigning the index never removes the old one.
+
+In the package containing the generated Go root, implement
+`func (m *MyModuleRoot) ReleaseBody()` for the resources its body owns.
+Build in place with `sdk.BuildModule(owner, name, func(m *MyModuleRoot) error { ... })`.
+The header is initialized and the body starts empty. Attach each resource
+as soon as acquired: a failed fill calls the same `ReleaseBody` as normal
+retirement. Do not copy relative pointers or free the header or root.
+
+`sdk.BuildObject` has the same contract with its own `ReleaseBody`.
+Once a build succeeds, even before publication, treat `Body()` as a
+read-only loan. Only explicit synchronization protocols permit updates
+to live state. Never change geometry, links or worker-owned data through
+the loan. Go cannot revoke a pointer or enforce deep immutability.
+
+Publish the two owners' `Header()` values independently with
+`cpconfig.UpdateObjects` and `cpconfig.UpdateModules`. The object must
+exist when publishing the module, not when constructing it. Replacing a
+module does not retire the object. Keep each owner until `Free()` succeeds,
+including when publication fails. A live generation prevents release;
+retry after it drains. A successful free invalidates all loans, makes
+both accessors return nil and makes further frees harmless.
+Keep the mapping and agent valid throughout. Neither the owner nor its
+loans protect the arena against another attachment under the same name.
 
 ## Objects
 
@@ -41,15 +83,76 @@ plugin of a module that lists it,
 module's plugin carries its object types, or in a plugin of its own through
 `export_object!`: every plugin exports one `yanet_module_abi_version`.
 
-Generate an object's complete allocation by retaining `ObjectConfig<StateConfig>`
-in the layout target and naming it as a root instead of its body alone.
-The generated Go view, `ObjectConfigStateConfig`, contains
-`Header layout.CpObject` and `Body StateConfig`, with the padding, total size
-and body offset taken from Rust. Allocate it through the shared-memory
-allocator, which provides the alignment Rust requires (its `Align` constant),
-and pass its `Header` to publication. Go's own struct alignment is not
-sufficient for bodies aligned above eight bytes. The fixture's native builder
-in `controlplane/native/sdk/sdkfixture/state.go` uses this path.
+The [state builder](../../controlplane/native/sdk/sdkfixture/state.go) fills
+a generated `StateObject` in place and returns a `*StateHandle`. Use
+`sdk.BuildObject` rather than allocating a Go value: the body offset comes
+from Rust and the shared-memory allocator satisfies alignments above eight
+bytes. Never infer the body address from the size of `layout.CpObject`.
+
+Choose the shape of one worker's state in Rust. `PerWorker<[T; N]>` is a
+single fixed-size slot, `PerWorker<[T]>` is a runtime-length slice and
+`PerWorker<Chunks<T>>` spans separate allocations. The last two replace
+the old slice and chunk field types. Regenerate views with the matching
+`shmgen`; the Go field types and builder calls stay the same.
+
+For a Rust `PerWorker<T>`, call `sdk.BuildSlots(ctx, &body.Workers, workers, seed)`
+from `controlplane/native/sdk` on the fresh field in its final location. Use
+the instance's worker count and a valid initial value of the matching Go type.
+Each worker gets a private copy. The payload must be plain `Copy + ShmLayout + Send`
+data without pointers, relative links or owned storage. A zero-sized payload
+uses no block: Rust opens it at the field's own address. With workers present,
+place that field at an address aligned for the **Rust payload**, not just the
+Go view.
+
+If all-zero bytes are a valid initial state and the whole block must start
+clear, use `sdk.BuildZeroedSlots(ctx, &body.Workers, workers)` instead.
+It also clears padding within and between slots, which assigning a typed
+zero does not guarantee. For either builder, on rollback or after the last
+reader releases the owner, call `sdk.FreeSlots(ctx, &body.Workers)` with
+the same memory context.
+
+Import `PerWorker` and `Chunks` from `yanet_sdk` or its prelude. Low-level
+callers use `yanet_sys::dp`, not `yanet_sys::dp::fields`. Rebuild the layout
+target and plugins together before generating views.
+
+For a Rust `PerWorker<[T]>`, use the instance's actual worker count
+and a fresh field in its final location. Each worker gets `count` contiguous
+copies of `seed` in one block. Propagate a build failure before publication:
+
+```go
+if err := sdk.BuildRegions(ctx, &body.Regions, workers, count, seed); err != nil {
+    return err
+}
+```
+
+The same payload rules apply as for slots, but a nonempty slice needs a
+nonzero-sized element. The offset table and each worker's block must fit
+individually. Only the whole block rounds up to 128 bytes. With zero workers
+or zero elements the field holds no storage. Keep the field and table fixed
+until `sdk.FreeRegions(ctx, &body.Regions)` on rollback or after the last
+reader releases the owner.
+
+For a Rust `PerWorker<Chunks<T>>`, choose the exact number of elements per
+worker and the nominal number per block independently. For example, eight
+values at width three use blocks of three, three and two values per worker:
+
+```go
+geometry := sdk.ChunkGeometry{Len: 8, ChunkLen: 3}
+if err := sdk.BuildZeroedChunks(ctx, &body.Records, workers, geometry); err != nil {
+    return err
+}
+```
+
+Use a plain, nonzero-sized element for which zero bytes are valid empty state.
+The allocator must support its Rust alignment. To choose a width from a byte
+budget, use `sdk.MaxChunkLen[T](budget)` for density or
+`sdk.Pow2ChunkLen[T](budget)` for shift-based indexing. The budget limits the
+request rounded up to 128 bytes, not the allocator's potentially larger size
+class. Use the actual stored type, including any slot metadata. Keep the
+descriptor fixed until
+`sdk.FreeChunks(ctx, &body.Records)` on rollback or retirement. For host tests,
+`ChunksMut::with_chunk_len(&mut values, &mut offsets, 3)` borrows the same
+geometry without the shared-memory allocator.
 
 ## Build
 
@@ -171,7 +274,7 @@ the target's own crate alone, and runs shmgen on it:
   more of the path, then a hash, is added only where two types would take one
   name;
 - `RelPtr<T>` becomes `shm.Ptr[T]`, and `ShmBox<T>`, `ShmSlice<T>`,
-  `PerWorker<T>`, `PerWorkerSlice<T>` and `PerWorkerChunks<T>` the `shm`
+  `PerWorker<T>`, `PerWorker<[T]>` and `PerWorker<Chunks<T>>` the `shm`
   package's `Box[T]`, `Slice[T]`, `PerWorker[T]`, `PerWorkerSlice[T]` and
   `PerWorkerChunks[T]`, so a control plane's
   helpers over them are generic; atomics of 32 and 64 bits become
@@ -193,7 +296,7 @@ in a build directory configured on arm64.
 
 `PhantomData<T>` is permitted as a zero-sized shared-memory marker for a `'static` type argument, including unsized arguments. It stores no value of `T`, needs no drop and has alignment one. The Go generator omits zero-sized fields, so a trailing marker does not introduce Go's extra struct padding or a control-plane field to initialize.
 
-`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. Every type argument and variant field must implement `ShmLayout`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
+`#[derive(ShmLayout)]` accepts type-generic enums with `repr(C)` or `repr(C, u8)` and the other supported integer tag representations. A fieldless enum may also take the integer alone, as `repr(u8)`, which makes it one byte, while `repr(C)` alone gives it the size of a C `int`. Every type argument and variant field must implement `ShmLayout`. The enum must have no destructor and must include a variant with tag zero. Variants remain named-field or unit variants. Lifetime and const parameters are not supported for enums.
 
 ## Worker counter cells
 

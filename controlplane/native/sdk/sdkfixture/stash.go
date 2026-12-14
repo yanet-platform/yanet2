@@ -10,6 +10,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
@@ -22,32 +23,27 @@ import (
 // A name its field cannot hold, the state's included, is refused before
 // anything is allocated. A failure frees what the build took; an
 // exhausted agent fails with the allocator's out-of-memory error.
-func NewStashConfig(owner *agent.Agent, name, state string) (*layout.CpModule, error) {
-	if err := cpconfig.CheckObjectNames(StateType, state); err != nil {
+func NewStashConfig(owner *agent.Agent, name, state string) (*StashHandle, error) {
+	if err := cpconfig.CheckObjectName(state); err != nil {
 		return nil, err
 	}
-	build := func(config *moduleBlock[StashConfig]) error {
+	return sdk.BuildModule(owner, name, func(config *StashModule) error {
 		return buildStash(config, state)
-	}
-	return newModule(owner, StashType, name, build, finiModule[StashConfig])
+	})
 }
 
-// FreeStashConfig frees a stash configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeStashConfig(module *layout.CpModule) error {
-	return freeModule(module, finiModule[StashConfig])
-}
+// ReleaseBody has no owned storage to release. The header owns the link,
+// not the object it names.
+func (*StashModule) ReleaseBody() {}
 
 // buildStash builds the body in its order: the link, then the counters.
-func buildStash(config *moduleBlock[StashConfig], state string) error {
+func buildStash(config *StashModule, state string) error {
 	module := &config.Header
 	body := &config.Body
-	var err error
-	if body.State.Index, err = cpconfig.LinkObject(module, StateType, state); err != nil {
+	if err := config.LinkState(state); err != nil {
 		return fmt.Errorf("state %q: %w", state, err)
 	}
+	var err error
 	if body.Seen.Id, err = cpconfig.RegisterCounter(&module.CounterRegistry, "seen", countValues); err != nil {
 		return fmt.Errorf("counter seen: %w", err)
 	}
@@ -70,7 +66,7 @@ type LinkedObject struct {
 // A configuration the generation does not hold is not found.
 func PublishedSeed(instance *zone.Instance, name string) (uint64, error) {
 	var seed uint64
-	err := readStash(instance, name, func(generation *zone.Generation, stash *moduleBlock[StashConfig]) {
+	err := readStash(instance, name, func(generation *zone.Generation, stash *StashModule) {
 		seed = linkedState(generation, stash).Seed
 	})
 	return seed, err
@@ -80,8 +76,8 @@ func PublishedSeed(instance *zone.Instance, name string) (uint64, error) {
 // into values, as StateValues does, and returns the number of slots.
 func PublishedValues(instance *zone.Instance, name string, values []uint64) (uint64, error) {
 	var count uint64
-	err := readStash(instance, name, func(generation *zone.Generation, stash *moduleBlock[StashConfig]) {
-		count = readSlots(linkedState(generation, stash), values)
+	err := readStash(instance, name, func(generation *zone.Generation, stash *StashModule) {
+		count = StateValues(linkedState(generation, stash), values)
 	})
 	return count, err
 }
@@ -90,7 +86,7 @@ func PublishedValues(instance *zone.Instance, name string, values []uint64) (uin
 // links in the generation the instance publishes, in link order.
 func PublishedLinks(instance *zone.Instance, name string) ([]LinkedObject, error) {
 	var objects []LinkedObject
-	err := readStash(instance, name, func(_ *zone.Generation, stash *moduleBlock[StashConfig]) {
+	err := readStash(instance, name, func(_ *zone.Generation, stash *StashModule) {
 		for _, link := range moduleLinks(&stash.Header) {
 			objects = append(objects, LinkedObject{Type: shm.String(link.Type[:]), Name: shm.String(link.Name[:])})
 		}
@@ -103,7 +99,7 @@ func PublishedLinks(instance *zone.Instance, name string) ([]LinkedObject, error
 func readStash(
 	instance *zone.Instance,
 	name string,
-	read func(generation *zone.Generation, stash *moduleBlock[StashConfig]),
+	read func(generation *zone.Generation, stash *StashModule),
 ) error {
 	generation, err := instance.Pin()
 	if err != nil {
@@ -114,16 +110,17 @@ func readStash(
 	if module == nil {
 		return fmt.Errorf("stash module %q: %w", name, cpconfig.ErrNotFound)
 	}
-	read(generation, (*moduleBlock[StashConfig])(unsafe.Pointer(module)))
+	read(generation, (*StashModule)(unsafe.Pointer(module)))
 	return nil
 }
 
 // linkedState returns the state object a published stash configuration
 // links, as the generation holds it: a generation publishes no module
 // whose linked object it lacks.
-func linkedState(generation *zone.Generation, stash *moduleBlock[StashConfig]) *StateConfig {
+func linkedState(generation *zone.Generation, stash *StashModule) *StateConfig {
 	link := moduleLinks(&stash.Header)[stash.Body.State.Index]
-	return stateOf(generation.LookupObject(shm.String(link.Type[:]), shm.String(link.Name[:])))
+	header := generation.LookupObject(shm.String(link.Type[:]), shm.String(link.Name[:]))
+	return &(*StateObject)(unsafe.Pointer(header)).Body
 }
 
 // moduleLinks returns the objects a module links, in link order.

@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
@@ -29,9 +30,8 @@ func withRing(config *nativetest.Config) {
 
 // buildStash builds a stash configuration named name linking the state object
 // named state over the agent, without registering it for cleanup.
-func buildStash(owner *agent.Agent, name, state string) (*moduleConfig, error) {
-	module, err := sdkfixture.NewStashConfig(owner, name, state)
-	return moduleHandle(module, err, sdkfixture.FreeStashConfig)
+func buildStash(owner *agent.Agent, name, state string) (*sdkfixture.StashHandle, error) {
+	return sdkfixture.NewStashConfig(owner, name, state)
 }
 
 // stashInstance builds a stash configuration named name linking the state
@@ -45,9 +45,31 @@ func (m *bed) stashInstance(name, state string) *instance {
 	return &instance{moduleType: "stash", name: name, config: config}
 }
 
+// Test_Stash_LinkState_RefusalPreservesTheTarget verifies that a refusal
+// leaves the second index intact and relinking the first reuses index zero.
+func Test_Stash_LinkState_RefusalPreservesTheTarget(t *testing.T) {
+	bed := newBed(t)
+	config, err := sdk.BuildModule(bed.agent, "stash", func(root *sdkfixture.StashModule) error {
+		if err := root.LinkState("first"); err != nil {
+			return err
+		}
+		if err := root.LinkState("second"); err != nil {
+			return err
+		}
+		require.ErrorIs(t, root.LinkState("bad\x00name"), cpconfig.ErrInvalidName)
+		require.EqualValues(t, 1, root.Body.State.Index)
+		return root.LinkState("first")
+	})
+	require.NoError(t, err)
+	require.Zero(t, config.Body().State.Index)
+	require.EqualValues(t, 2, config.Header().ObjectCount)
+	require.NoError(t, config.Free())
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
+}
+
 // servedStash publishes a state object named state from seed 10 and serves a
 // stash linking it before a forwarding instance.
-func servedStash(t *testing.T) (*bed, *stateObject) {
+func servedStash(t *testing.T) (*bed, *sdkfixture.StateHandle) {
 	t.Helper()
 
 	bed, object, _ := servedStashInstance(t)
@@ -55,7 +77,7 @@ func servedStash(t *testing.T) (*bed, *stateObject) {
 }
 
 // servedStashInstance is servedStash that also returns the stash instance.
-func servedStashInstance(t *testing.T) (*bed, *stateObject, *instance) {
+func servedStashInstance(t *testing.T) (*bed, *sdkfixture.StateHandle, *instance) {
 	t.Helper()
 
 	bed := newBed(t)
@@ -209,7 +231,7 @@ func Test_Stash_Run_AddsToTheLockedCount(t *testing.T) {
 
 	bed.run(0, arpFrames(3)...)
 
-	require.Equal(t, uint64(13), sdkfixture.StateLocked(object.entity))
+	require.Equal(t, uint64(13), sdkfixture.StateLocked(object.Body()))
 }
 
 // Test_Stash_Run_LockedCount_CountsEveryAddUnderContention verifies that
@@ -224,6 +246,7 @@ func Test_Stash_Run_AddsToTheLockedCount(t *testing.T) {
 func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
 	const goroutines, minRounds, packets = 4, 1000, 32
 	bed, object := servedStash(t)
+	body := object.Body()
 	frames := make([][][]byte, 0, packets)
 	for _, frame := range arpFrames(packets) {
 		frames = append(frames, [][]byte{frame})
@@ -249,7 +272,7 @@ func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
 		group.Go(func() error {
 			<-start
 			for !stopped.Load() {
-				sdkfixture.StateLockedAdd(object.entity, 1)
+				sdkfixture.StateLockedAdd(body, 1)
 				adds.Add(1)
 			}
 			return nil
@@ -259,7 +282,7 @@ func Test_Stash_Run_LockedCount_CountsEveryAddUnderContention(t *testing.T) {
 	require.NoError(t, group.Wait())
 
 	want := 10 + adds.Load() + uint64(rounds*packets)
-	require.Equal(t, want, sdkfixture.StateLocked(object.entity))
+	require.Equal(t, want, sdkfixture.StateLocked(body))
 }
 
 // Test_Stash_Run_ObjectWithoutSlots_PassesEveryPacket verifies that the
@@ -341,6 +364,33 @@ func Test_Stash_ObjectWorkerSlot_CountsPerWorker(t *testing.T) {
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 11 + 12, 2: 11}), bed.counter(stash, "seen"))
 }
 
+// Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress verifies that a live
+// link protects the worker's slot, region and the object's allocation.
+func Test_Stash_ObjectWorkerSlot_RefusedFreeKeepsProgress(t *testing.T) {
+	bed, object, stash := servedStashInstance(t)
+	bed.run(1, arpFrames(2)...)
+	used := bed.used()
+	ctx := &object.Header().Entity.MemoryContext
+	allocs, frees := ctx.BallocCount, ctx.BfreeCount
+	allocated, freed := ctx.BallocSize, ctx.BfreeSize
+
+	err := object.Free()
+
+	require.ErrorIs(t, err, cpconfig.ErrStillReferenced)
+	require.Equal(t, used, bed.used())
+	require.Equal(t, allocs, ctx.BallocCount)
+	require.Equal(t, frees, ctx.BfreeCount)
+	require.Equal(t, allocated, ctx.BallocSize)
+	require.Equal(t, freed, ctx.BfreeSize)
+	bed.publishModules(bed.forwardInstance())
+	before := bed.counter(stash, "seen")
+	filled := bed.counter(stash, "filled")
+	bed.run(1, arpFrames(1)...)
+	growth := counterGrowth(t, before, bed.counter(stash, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 13}), growth)
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 26}), counterGrowth(t, filled, bed.counter(stash, "filled")))
+}
+
 // Test_Stash_ObjectWorkerSlot_SurvivesConfigReplace verifies that the
 // object's slot of a worker outlives the configuration linking it: after a
 // replacement, two more packets on worker 1 go on from 12 to 13 and 14, and
@@ -353,8 +403,11 @@ func Test_Stash_ObjectWorkerSlot_SurvivesConfigReplace(t *testing.T) {
 	bed.publishModules(replacement)
 	before := bed.counter(replacement, "seen")
 
-	bed.run(1, arpFrames(2)...)
+	bed.run(1, arpFrames(1)...)
 
+	first := counterGrowth(t, before, bed.counter(replacement, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 13}), first)
+	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(replacement, "seen"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 13 + 14}), growth)
 }
@@ -400,8 +453,11 @@ func Test_Stash_ObjectWorkerSlot_RestartsWithANewObject(t *testing.T) {
 	bed.publishObjects(bed.state("state", 20))
 	before := bed.counter(stash, "seen")
 
-	bed.run(1, arpFrames(2)...)
+	bed.run(1, arpFrames(1)...)
 
+	first := counterGrowth(t, before, bed.counter(stash, "seen"))
+	require.Equal(t, perWorkerValues(map[int]uint64{1: 21}), first)
+	bed.run(1, arpFrames(1)...)
 	growth := counterGrowth(t, before, bed.counter(stash, "seen"))
 	require.Equal(t, perWorkerValues(map[int]uint64{1: 21 + 22}), growth)
 }

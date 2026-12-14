@@ -34,9 +34,8 @@ import (
 
 // packetMemory sizes the packet zone after the control-plane zone.
 //
-// It holds the harness's pool, 1024 mbufs in blocks of 32 KiB, about
-// 32 MiB at most, and the packets and benchmark batches this process
-// builds; the storage is sparse, so pages no packet touches cost nothing.
+// It holds the worker's pool and custom packets. Benchmark batches have
+// their own sparse arena beyond the request scratch space.
 const packetMemory = 64 << 20
 
 // scratchMemory sizes the arena after the packet zone that each request's
@@ -211,6 +210,8 @@ type Dataplane struct {
 	abandoned atomic.Bool
 	// scratch is the arena each request's arrays are staged in.
 	scratch []byte
+	// batchMemory holds helper-owned frames across callback requests.
+	batchMemory []byte
 
 	// mu orders the requests, one at a time.
 	mu sync.Mutex
@@ -279,7 +280,7 @@ func StartDataplane(t testing.TB, config Config) (*Dataplane, error) {
 		config.DPMemory = uint64(4 * datasize.MB)
 	}
 	cpEnd := config.CPMemory + config.DPMemory
-	size := cpEnd + packetMemory + scratchMemory
+	size := cpEnd + packetMemory + scratchMemory + uint64(helperproto.BatchMemory)
 	if cpEnd < config.DPMemory || size < cpEnd || size > math.MaxInt64 {
 		return nil, errors.New("dataplane storage exceeds address space")
 	}
@@ -337,11 +338,12 @@ func (m *Dataplane) initialize(options *Config) error {
 	m.helperBase, m.buildOptimized = m.channel.Base, m.channel.Optimized != 0
 
 	// The packet zone starts at the next 64-byte boundary after the
-	// control-plane zone, whatever its size; the scratch arena follows it
-	// up to the channel.
+	// control-plane zone, whatever its size.
 	channelOffset := uint64(uintptr(unsafe.Pointer(m.channel)) - uintptr(unsafe.Pointer(&m.memory.Bytes[0])))
+	batchOffset := channelOffset - uint64(helperproto.BatchMemory)
 	zoneMemory := m.memory.Bytes[(m.cpEnd+63)&^63 : m.cpEnd+packetMemory]
-	m.scratch = m.memory.Bytes[(m.cpEnd+packetMemory+63)&^63 : channelOffset]
+	m.scratch = m.memory.Bytes[(m.cpEnd+packetMemory+63)&^63 : batchOffset]
+	m.batchMemory = m.memory.Bytes[batchOffset:channelOffset:channelOffset]
 	m.packets = (*layout.BlockAllocator)(unsafe.Pointer(&zoneMemory[0]))
 	shmalloc.Init(m.packets)
 	arena := zoneMemory[unsafe.Sizeof(*m.packets):]

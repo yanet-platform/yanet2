@@ -7,6 +7,16 @@
 struct dp_worker;
 struct config_gen_ectx;
 
+// Take the helper's packet list and split it once for all subsequent
+// rounds. A zero burst size keeps the whole list in one worker call.
+int
+dataplane_ut_batch_take_bursts(
+	struct dataplane_ut_batch *batch,
+	struct packet_list *input,
+	size_t burst_size,
+	uint64_t burst_time_step_ns
+);
+
 struct dataplane_ut_stage_round {
 	uint64_t generation;
 	uint64_t iteration;

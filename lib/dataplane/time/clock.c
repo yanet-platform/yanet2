@@ -35,8 +35,5 @@ tsc_clock_adjust(struct tsc_clock *clock) {
 
 uint64_t
 tsc_clock_get_time_ns(struct tsc_clock *clock) {
-	uint64_t tsc = rte_rdtsc();
-
-	return clock->real_time_ns +
-	       tsc_clock_ticks_to_ns(tsc, clock->tsc_to_ns_mult);
+	return tsc_clock_ticks_to_time_ns(clock, rte_rdtsc());
 }

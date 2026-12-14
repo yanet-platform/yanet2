@@ -1,11 +1,9 @@
-// The SDK's per-worker fields, laid out as yanet-sys declares them, under
-// the crate and module paths the Rust frontend maps to shm.PerWorker,
-// shm.PerWorkerSlice and shm.PerWorkerChunks; linked with the yanet_shm
-// fixture, whose relative pointer they hold. Its main retains the roots of
-// both crates.
+// Mirror the SDK paths and descriptors so the fixture can vary the wrapper
+// and its physical storage independently of the installed SDK.
 #![allow(dead_code)]
 
 pub mod dp {
+    #[cfg(any(stale_slot, stale_region))]
     pub mod fields {
         use core::marker::PhantomData;
 
@@ -26,17 +24,92 @@ pub mod dp {
         }
     }
 
+    #[cfg(stale_chunks)]
     pub mod chunks {
+        use core::marker::PhantomData;
+
+        #[repr(C)]
+        pub struct PerWorkerChunks<T> {
+            table: yanet_shm::rel::RelPtr<isize>,
+            workers: u64,
+            len: u64,
+            chunk_len: u64,
+            _element: PhantomData<fn() -> T>,
+        }
+    }
+
+    pub mod worker {
         use core::marker::PhantomData;
 
         use yanet_shm::rel::RelPtr;
 
+        pub struct Chunks<T> {
+            _shape: [T],
+        }
+
+        pub trait WorkerShape {
+            type Layout;
+        }
+
+        impl<T> WorkerShape for T {
+            #[cfg(not(slice_as_slot))]
+            type Layout = Slot<T>;
+            #[cfg(slice_as_slot)]
+            type Layout = yanet_shm::rel::ShmSlice<T>;
+        }
+
+        impl<T> WorkerShape for [T] {
+            type Layout = Region<T>;
+        }
+
+        impl<T> WorkerShape for Chunks<T> {
+            #[cfg(not(other_container))]
+            type Layout = ChunkTable<T>;
+            #[cfg(other_container)]
+            type Layout = Other<T>;
+        }
+
         #[repr(C)]
-        pub struct PerWorkerChunks<T> {
+        #[cfg_attr(aligned_worker, repr(align(16)))]
+        pub struct PerWorker<S: ?Sized + WorkerShape> {
+            layout: S::Layout,
+            #[cfg(extra_worker_field)]
+            extra: u64,
+        }
+
+        #[repr(C)]
+        pub struct Slot<T> {
+            slots: RelPtr<T>,
+            workers: u64,
+        }
+
+        #[repr(C)]
+        pub struct Region<T> {
+            regions: RelPtr<isize>,
+            workers: u64,
+            len: u64,
+            _element: PhantomData<fn() -> T>,
+        }
+
+        #[cfg(other_container)]
+        #[repr(C)]
+        pub struct Other<T> {
             table: RelPtr<isize>,
             workers: u64,
+            len: u64,
+            chunk_len: u64,
+            _element: PhantomData<fn() -> T>,
+        }
+
+        #[repr(C)]
+        pub struct ChunkTable<T> {
+            table: RelPtr<isize>,
+            workers: u64,
+            #[cfg(equal_chunks)]
             chunks: u64,
             len: u64,
+            #[cfg(not(equal_chunks))]
+            chunk_len: u64,
             _element: PhantomData<fn() -> T>,
         }
     }
@@ -60,11 +133,36 @@ pub struct Record {
     flow: [u32; 3],
 }
 
+use dp::worker::{Chunks, PerWorker};
+
 #[repr(C)]
 pub struct Workers {
-    budgets: dp::fields::PerWorker<Budget>,
-    buckets: dp::fields::PerWorkerSlice<Bucket>,
-    records: dp::chunks::PerWorkerChunks<Record>,
+    budgets: PerWorker<Budget>,
+    fixed: PerWorker<[u64; 8]>,
+    buckets: PerWorker<[Bucket]>,
+    records: PerWorker<Chunks<Record>>,
+    nested: Counters,
+    slot: Group<PerWorker<u64>>,
+    region: Group<PerWorker<[u64]>>,
+    rows: Group<PerWorker<[[u32; 4]]>>,
+    marker: Group<core::marker::PhantomData<[u8]>>,
+    #[cfg(stale_slot)]
+    stale: dp::fields::PerWorker<Budget>,
+    #[cfg(stale_region)]
+    stale: dp::fields::PerWorkerSlice<Bucket>,
+    #[cfg(stale_chunks)]
+    stale: dp::chunks::PerWorkerChunks<Record>,
+}
+
+#[repr(C)]
+pub struct Group<T> {
+    count: u64,
+    value: T,
+}
+
+#[repr(C)]
+pub struct Counters {
+    layout: PerWorker<u64>,
 }
 
 fn main() {

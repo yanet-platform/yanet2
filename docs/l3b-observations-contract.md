@@ -18,12 +18,11 @@ dynamic source weights, distinct from scheduling weights.
 
 ## Ownership and eligibility
 
-- The first-class Service group and its shared ACL are defined in the
-  [representation contract](l3b-contract.md#service-membership-and-shared-policy).
+- The first-class Service group is defined in the
+  [representation contract](l3b-contract.md#service-and-membership).
   Each VS retains its own real/session/health identities; Service membership
-  is not a merged checker set or a shared session owner. A Service ACL update
-  changes neither VS/real incarnations nor accepted observation deadlines or
-  pending-disable publication obligations. Transfer by delete/recreate follows
+  is not a merged checker set or a shared session owner.
+  Transfer by delete/recreate follows
   the existing incarnation fencing and removal/recreation obligations; a new
   Service or VS name does not discharge old accepted obligations.
 - An external source submits observations for assigned objects only. It cannot
@@ -68,7 +67,7 @@ Zero configured weight is separate and is not itself an invalid-pin reason.
 
 l3b operator owns Q/H, hysteresis state and the contributing ports/VS. Monalive
 supplies checker/real results, failure history and freshness, not authoritative
-announcement quorum. The operator combines quorum with current serving/ACL
+announcement quorum. The operator combines quorum with current serving
 gates. Announcer/BIRD do not recalculate Q/H. Neither the formula nor quorum-
 weight composition changes; scheduling weights and administrative state remain
 separate. CP retains authoritative health expiry and effective-state publication;
@@ -80,7 +79,7 @@ mechanism is BIRD `protocol monalive`: periodic state requests and prefix
 confirmation over Unix datagram sockets; BIRD independently removes unconfirmed
 routes without relying on sender liveness. Announcer, not Monalive, is the sender
 in the target integration: only announcer applies current final operator
-readiness including health and required ACL.
+readiness including health.
 
 On lost/stale Monalive or operator state, announcer stops confirming every managed
 VIP and initiates withdrawal. On announcer failure, confirmations cease without
@@ -92,7 +91,7 @@ is not implemented.
 Even a restart shorter than TTL requires withdrawal before reannouncement.
 Distinguish process incarnations, fence the old sender and prove
 withdraw→reannounce ordering. BIRD's periodic timer alone does not prove it.
-Fresh health/serving readiness and required ACL confirmation are mandatory after
+Fresh health/serving readiness is mandatory after
 restart. Revalidate those gates after confirmed BIRD removal and export; do not
 carry old Ready over. Unknown withdrawal outcome blocks
 reannouncement. The fencing/confirmation protocol remains engineering work, not

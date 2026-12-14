@@ -320,7 +320,7 @@ func Test_FixtureConfig_Free_Busy_KeepsHandle(t *testing.T) {
 
 	_ = inst.config.Free()
 
-	require.Same(t, bed.agent.Agent, inst.config.entity.Entity.Agent.Get())
+	require.Same(t, bed.agent.Agent, inst.config.Header().Entity.Agent.Get())
 }
 
 // Test_FixtureConfig_Free_Busy_KeepsMemory verifies that a refused free takes
@@ -371,11 +371,21 @@ func retire(t *testing.T, bed *bed, inst *instance) {
 // configuration whose free was refused is freed once the generation that held
 // it is gone.
 func Test_FixtureConfig_Free_AfterGenerationRetired_Succeeds(t *testing.T) {
-	bed, inst := publishedFixture(t)
-	require.ErrorIs(t, inst.config.Free(), cpconfig.ErrStillReferenced)
+	bed := newBed(t)
+	config := bed.fixture(fixtureOf(sdkfixture.FixtureModePass))
+	inst := &instance{moduleType: "fixture", name: "config", config: config}
+	bed.publishModules(inst)
+	header, body := config.Header(), config.Body()
+	require.ErrorIs(t, config.Free(), cpconfig.ErrStillReferenced)
+	require.Same(t, header, config.Header())
+	require.Same(t, body, config.Body())
 	retire(t, bed, inst)
 
-	require.NoError(t, inst.config.Free())
+	require.NoError(t, config.Free())
+	require.Nil(t, config.Header())
+	require.Nil(t, config.Body())
+	require.NoError(t, config.Free())
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_FixtureConfig_Free_AfterGenerationRetired_ReturnsMemoryToBaseline

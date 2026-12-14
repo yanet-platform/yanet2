@@ -7,7 +7,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 )
 
 // fixtureWeights is the count of the weights of a fixture configuration,
@@ -35,27 +35,18 @@ type Fixture struct {
 // A name its field cannot hold and a range that ends before it starts are
 // refused before anything is allocated. A failure frees what the build
 // took; an exhausted agent fails with the allocator's out-of-memory error.
-func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*layout.CpModule, error) {
+func NewFixtureConfig(owner *agent.Agent, name string, fixture Fixture) (*FixtureHandle, error) {
 	if err := checkRanges(fixture.Routes); err != nil {
 		return nil, fmt.Errorf("routes of fixture module %q: %w", name, err)
 	}
-	build := func(config *moduleBlock[Config]) error {
+	return sdk.BuildModule(owner, name, func(config *FixtureModule) error {
 		return buildFixture(config, fixture)
-	}
-	return newModule(owner, FixtureType, name, build, destroyFixture)
-}
-
-// FreeFixtureConfig frees a fixture configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeFixtureConfig(module *layout.CpModule) error {
-	return freeModule(module, destroyFixture)
+	})
 }
 
 // buildFixture builds the body in its order: the weights, the counter,
 // the device, then the prefix tree.
-func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
+func buildFixture(config *FixtureModule, fixture Fixture) error {
 	context := &config.Header.Entity.MemoryContext
 	body := &config.Body
 	body.Mode = fixture.Mode
@@ -81,11 +72,8 @@ func buildFixture(config *moduleBlock[Config], fixture Fixture) error {
 	return nil
 }
 
-// destroyFixture frees what the body holds, field by field, then the
-// header and the block.
-func destroyFixture(config *moduleBlock[Config]) {
-	body := &config.Body
-	freeLpm(&body.Routes)
-	freeSlice(&config.Header.Entity.MemoryContext, &body.Weights)
-	finiModule(config)
+// ReleaseBody frees the route table and weights.
+func (m *FixtureModule) ReleaseBody() {
+	freeLpm(&m.Body.Routes)
+	freeSlice(&m.Header.Entity.MemoryContext, &m.Body.Weights)
 }

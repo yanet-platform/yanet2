@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/sdk/sdkfixture"
 )
 
@@ -25,26 +26,13 @@ func withoutObjects(config *nativetest.Config) {
 	config.ObjectTypes = nil
 }
 
-// stateObject is a state object a native builder made.
-type stateObject = handle[layout.CpObject]
-
-// buildState builds a state object named name of count slots from seed over
-// the agent, without registering it for cleanup.
-func buildState(owner *agent.Agent, name string, seed, count uint64) (*stateObject, error) {
-	object, err := sdkfixture.NewStateObject(owner, name, seed, count)
-	if err != nil {
-		return nil, err
-	}
-	return &stateObject{entity: object, free: sdkfixture.FreeStateObject}, nil
-}
-
 // stateOf builds a state object named name of count slots from seed over the
 // bed's agent, which must succeed, and frees it when the test ends, before
 // the harness goes.
-func (m *bed) stateOf(name string, seed, count uint64) *stateObject {
+func (m *bed) stateOf(name string, seed, count uint64) *sdkfixture.StateHandle {
 	m.t.Helper()
 
-	object, err := buildState(m.agent, name, seed, count)
+	object, err := sdkfixture.NewStateObject(m.agent, name, seed, count)
 	require.NoError(m.t, err)
 	m.t.Cleanup(func() { _ = object.Free() })
 	return object
@@ -52,14 +40,14 @@ func (m *bed) stateOf(name string, seed, count uint64) *stateObject {
 
 // state builds a state object named name of stateSlots slots from seed, as
 // stateOf does.
-func (m *bed) state(name string, seed uint64) *stateObject {
+func (m *bed) state(name string, seed uint64) *sdkfixture.StateHandle {
 	m.t.Helper()
 
 	return m.stateOf(name, seed, stateSlots)
 }
 
 // publishObjects publishes the objects as one generation.
-func (m *bed) publishObjects(objects ...*stateObject) {
+func (m *bed) publishObjects(objects ...*sdkfixture.StateHandle) {
 	m.t.Helper()
 
 	require.NoError(m.t, m.updateObjects(objects...))
@@ -67,10 +55,10 @@ func (m *bed) publishObjects(objects ...*stateObject) {
 
 // updateObjects publishes the objects as one generation and returns the
 // refusal of the update.
-func (m *bed) updateObjects(objects ...*stateObject) error {
+func (m *bed) updateObjects(objects ...*sdkfixture.StateHandle) error {
 	configs := make([]*layout.CpObject, 0, len(objects))
 	for _, object := range objects {
-		configs = append(configs, object.entity)
+		configs = append(configs, object.Header())
 	}
 	return cpconfig.UpdateObjects(m.instance, configs, m.deliver())
 }
@@ -82,12 +70,12 @@ func (m *bed) deleteState(name string) error {
 }
 
 // slots returns the values of every slot of the object.
-func slots(t *testing.T, object *stateObject) []uint64 {
+func slots(t *testing.T, object *sdkfixture.StateHandle) []uint64 {
 	t.Helper()
 
 	values := make([]uint64, 0, stateSlots)
 	for index := range uint64(stateSlots) {
-		value, err := sdkfixture.StateSlot(object.entity, index)
+		value, err := sdkfixture.StateSlot(object.Body(), index)
 		require.NoError(t, err)
 		values = append(values, value)
 	}
@@ -122,11 +110,11 @@ func Test_StateObject_Publish_IsAccepted(t *testing.T) {
 func Test_StateObject_Build_AlignsBody(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
-	root := (*sdkfixture.ObjectConfigStateConfig)(unsafe.Pointer(object.entity))
+	body := object.Body()
 
 	require.Equal(t, 64, sdkfixture.StateConfigAlign)
-	require.Zero(t, uintptr(unsafe.Pointer(&root.Body))%sdkfixture.StateConfigAlign)
-	require.Equal(t, uint64(10), root.Body.Seed)
+	require.Zero(t, uintptr(unsafe.Pointer(body))%sdkfixture.StateConfigAlign)
+	require.Equal(t, uint64(10), body.Seed)
 }
 
 // Test_StateObject_Build_Failure_PreservesCause verifies that a builder
@@ -136,7 +124,7 @@ func Test_StateObject_Build_Failure_PreservesCause(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t, tc.adjust...)
 
-			_, err := buildState(bed.agent, tc.object, 10, stateSlots)
+			_, err := sdkfixture.NewStateObject(bed.agent, tc.object, 10, stateSlots)
 			require.ErrorIs(t, err, tc.wantError)
 		})
 	}
@@ -149,7 +137,7 @@ func Test_StateObject_Build_Failure_ReturnsMemoryToBaseline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bed := newBed(t, tc.adjust...)
 
-			_, err := buildState(bed.agent, tc.object, 10, stateSlots)
+			_, err := sdkfixture.NewStateObject(bed.agent, tc.object, 10, stateSlots)
 
 			require.Error(t, err)
 			require.Equal(t, bed.baseline, bed.agent.FreeSize())
@@ -164,13 +152,21 @@ func Test_StateObject_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *tes
 	bed := newBed(t)
 
 	sweepAllocations(t, bed.agent, func(owner *agent.Agent) (func() error, error) {
-		object, err := buildState(owner, "state", 10, stateSlots)
+		object, err := sdkfixture.NewStateObject(owner, "state", 10, stateSlots)
 		if err != nil {
 			return nil, err
 		}
+		body := object.Body()
+		require.Equal(t, owner.Instance.Dp.WorkerCount, body.Workers.Workers)
+		require.False(t, body.Workers.Slots.IsNil())
 		return object.Free, nil
 	})
 }
+
+// A rejected header has no memory context for a user destructor to use.
+type uninitializedState struct{ sdkfixture.StateObject }
+
+func (*uninitializedState) ReleaseBody() { panic("released state without an initialized header") }
 
 // Test_StateObject_Build_TypeNotLoaded_IsUnknownType verifies that the
 // refusal of an object type the dataplane has not loaded reaches the caller
@@ -178,9 +174,11 @@ func Test_StateObject_Build_EachAllocationRefused_ReturnsMemoryToBaseline(t *tes
 func Test_StateObject_Build_TypeNotLoaded_IsUnknownType(t *testing.T) {
 	bed := newBed(t, withoutObjects)
 
-	_, err := buildState(bed.agent, "state", 10, stateSlots)
-
+	_, err := sdk.BuildObject(bed.agent, "state", func(*uninitializedState) error {
+		panic("filled state without an initialized header")
+	})
 	require.ErrorIs(t, err, cpconfig.ErrUnknownType)
+	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
 // Test_StateObject_Slot_ReadsTheBuiltValues verifies that the control plane
@@ -199,7 +197,7 @@ func Test_StateObject_Slot_OutOfRange_IsInvalidArgument(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 
-	_, err := sdkfixture.StateSlot(object.entity, stateSlots)
+	_, err := sdkfixture.StateSlot(object.Body(), stateSlots)
 
 	require.ErrorIs(t, err, sdkfixture.ErrInvalidArgument)
 }
@@ -211,7 +209,7 @@ func Test_StateObject_Add_ChangesThePublishedObject(t *testing.T) {
 	object := bed.state("state", 10)
 	bed.publishObjects(object)
 
-	_, err := sdkfixture.StateAdd(object.entity, 1, 5)
+	_, err := sdkfixture.StateAdd(object.Body(), 1, 5)
 	require.NoError(t, err)
 
 	require.Equal(t, []uint64{10, 16, 12, 13}, slots(t, object))
@@ -224,7 +222,7 @@ func Test_StateObject_State_OutlivesModuleUpdates(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 	bed.publishObjects(object)
-	_, err := sdkfixture.StateAdd(object.entity, 0, 7)
+	_, err := sdkfixture.StateAdd(object.Body(), 0, 7)
 	require.NoError(t, err)
 
 	bed.publishModules(bed.tallyInstance("tally", 1))
@@ -277,7 +275,7 @@ func Test_StateObject_Free_Unpublished_LeavesLoadedCountUnchanged(t *testing.T) 
 
 // publishedState builds a state object and publishes it, which a generation
 // holds until a later one drops it.
-func publishedState(t *testing.T) (*bed, *stateObject) {
+func publishedState(t *testing.T) (*bed, *sdkfixture.StateHandle) {
 	t.Helper()
 
 	bed := newBed(t)
@@ -290,8 +288,11 @@ func publishedState(t *testing.T) (*bed, *stateObject) {
 // an object a live generation holds is refused as still referenced.
 func Test_StateObject_Free_Published_ReportsStillReferenced(t *testing.T) {
 	_, object := publishedState(t)
+	header, body := object.Header(), object.Body()
 
 	require.ErrorIs(t, object.Free(), cpconfig.ErrStillReferenced)
+	require.Same(t, header, object.Header())
+	require.Same(t, body, object.Body())
 }
 
 // Test_StateObject_Free_Published_KeepsMemory verifies that a refused free
@@ -359,7 +360,9 @@ func Test_StateObject_Free_AfterDelete_ReturnsMemoryToBaseline(t *testing.T) {
 	require.NoError(t, bed.deleteState("state"))
 
 	require.NoError(t, object.Free())
-
+	require.Nil(t, object.Header())
+	require.Nil(t, object.Body())
+	require.NoError(t, object.Free())
 	require.Equal(t, bed.baseline, bed.agent.FreeSize())
 }
 
@@ -383,7 +386,7 @@ func Test_StateObject_Seed_ReadsTheSeed(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 
-	require.Equal(t, uint64(10), sdkfixture.StateSeed(object.entity))
+	require.Equal(t, uint64(10), object.Body().Seed)
 }
 
 // Test_StateObject_LockedAdd_ChangesThePublishedCount verifies that the
@@ -392,9 +395,9 @@ func Test_StateObject_Seed_ReadsTheSeed(t *testing.T) {
 func Test_StateObject_LockedAdd_ChangesThePublishedCount(t *testing.T) {
 	_, object := publishedState(t)
 
-	sum := sdkfixture.StateLockedAdd(object.entity, 5)
+	sum := sdkfixture.StateLockedAdd(object.Body(), 5)
 
-	require.Equal(t, []uint64{15, 15}, []uint64{sum, sdkfixture.StateLocked(object.entity)})
+	require.Equal(t, []uint64{15, 15}, []uint64{sum, sdkfixture.StateLocked(object.Body())})
 }
 
 // Test_StateObject_Values_ReadsEverySlotInOneCall verifies that a query fills
@@ -404,7 +407,7 @@ func Test_StateObject_Values_ReadsEverySlotInOneCall(t *testing.T) {
 	object := bed.state("state", 10)
 	values := make([]uint64, stateSlots)
 
-	sdkfixture.StateValues(object.entity, values)
+	sdkfixture.StateValues(object.Body(), values)
 
 	require.Equal(t, []uint64{10, 11, 12, 13}, values)
 }
@@ -416,7 +419,7 @@ func Test_StateObject_Values_ShortSlice_ReadsTheFirstSlots(t *testing.T) {
 	object := bed.state("state", 10)
 	values := make([]uint64, 2)
 
-	sdkfixture.StateValues(object.entity, values)
+	sdkfixture.StateValues(object.Body(), values)
 
 	require.Equal(t, []uint64{10, 11}, values)
 }
@@ -428,7 +431,7 @@ func Test_StateObject_Values_LongSlice_ZeroesThePlacesPastTheSlots(t *testing.T)
 	object := bed.state("state", 10)
 	values := []uint64{0xdead, 0xdead, 0xdead, 0xdead, 0xdead, 0xdead}
 
-	sdkfixture.StateValues(object.entity, values)
+	sdkfixture.StateValues(object.Body(), values)
 
 	require.Equal(t, []uint64{10, 11, 12, 13, 0, 0}, values)
 }
@@ -440,7 +443,7 @@ func Test_StateObject_Values_NoPlaces_ReturnsTheSlotCount(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 
-	count := sdkfixture.StateValues(object.entity, nil)
+	count := sdkfixture.StateValues(object.Body(), nil)
 
 	require.Equal(t, uint64(stateSlots), count)
 }
@@ -452,7 +455,7 @@ func Test_StateObject_Shape_FillsTheRecord(t *testing.T) {
 	object := bed.state("state", 10)
 	shape := sdkfixture.StateShape{Seed: 0xdead, Slots: 0xdead, Workers: 0xdead, RegionLen: 0xdead}
 
-	sdkfixture.ReadStateShape(object.entity, &shape)
+	sdkfixture.ReadStateShape(object.Body(), &shape)
 
 	require.Equal(t, sdkfixture.StateShape{Seed: 10, Slots: stateSlots, Workers: workerCount, RegionLen: 2}, shape)
 }
@@ -464,7 +467,7 @@ func Test_StateObject_Shape_ReturnsTheSlotCount(t *testing.T) {
 	object := bed.state("state", 10)
 	var shape sdkfixture.StateShape
 
-	count := sdkfixture.ReadStateShape(object.entity, &shape)
+	count := sdkfixture.ReadStateShape(object.Body(), &shape)
 
 	require.Equal(t, uint64(stateSlots), count)
 }
@@ -475,7 +478,7 @@ func Test_StateObject_Add_Unpublished_ChangesTheSlot(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 
-	_, err := sdkfixture.StateAdd(object.entity, 3, 4)
+	_, err := sdkfixture.StateAdd(object.Body(), 3, 4)
 	require.NoError(t, err)
 
 	require.Equal(t, []uint64{10, 11, 12, 17}, slots(t, object))
@@ -487,7 +490,7 @@ func Test_StateObject_Add_Wrapping_WrapsTheSum(t *testing.T) {
 	bed := newBed(t)
 	object := bed.state("state", 10)
 
-	sum, err := sdkfixture.StateAdd(object.entity, 0, ^uint64(0))
+	sum, err := sdkfixture.StateAdd(object.Body(), 0, ^uint64(0))
 
 	require.NoError(t, err)
 	require.Equal(t, uint64(9), sum)
@@ -498,12 +501,13 @@ func Test_StateObject_Add_Wrapping_WrapsTheSum(t *testing.T) {
 func Test_StateObject_Add_Concurrent_CountsEveryAdd(t *testing.T) {
 	const goroutines, adds = 8, 1000
 	_, object := publishedState(t)
+	body := object.Body()
 
 	var group errgroup.Group
 	for range goroutines {
 		group.Go(func() error {
 			for range adds {
-				if _, err := sdkfixture.StateAdd(object.entity, 2, 1); err != nil {
+				if _, err := sdkfixture.StateAdd(body, 2, 1); err != nil {
 					return err
 				}
 			}
@@ -512,7 +516,7 @@ func Test_StateObject_Add_Concurrent_CountsEveryAdd(t *testing.T) {
 	}
 	require.NoError(t, group.Wait())
 
-	value, err := sdkfixture.StateSlot(object.entity, 2)
+	value, err := sdkfixture.StateSlot(body, 2)
 	require.NoError(t, err)
 	require.Equal(t, uint64(12+goroutines*adds), value)
 }

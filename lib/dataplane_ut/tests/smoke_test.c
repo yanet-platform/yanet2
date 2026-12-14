@@ -1,3 +1,8 @@
+// Harness lifetime, worker rounds and RX pool ownership.
+//
+// Small, bounded arenas force reuse and physical exhaustion independently
+// of the worker's logical allocation budget.
+
 #include "api/agent.h"
 #include "common/memory_address.h"
 #include "common/test_assert.h"
@@ -6,10 +11,254 @@
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/dataplane_ut/mempool.h"
+#include "lib/dataplane_ut/stages.h"
 
 #include <string.h>
 
 #include <rte_mbuf.h>
+
+// Verifies that returning a middle slot restores only that slot, including
+// its pool identity, while another pool can use the same allocator.
+static int
+run_rx_reuse_test(void) {
+	struct rte_mempool_objsz layout;
+	size_t stride = rte_mempool_calc_obj_size(
+		MBUF_MAX_SIZE, MEMPOOL_F_SP_PUT | MEMPOOL_F_SC_GET, &layout
+	);
+	struct block_allocator allocator;
+	block_allocator_init(&allocator);
+	size_t size = block_allocator_pool_size(
+		&allocator, block_allocator_pool_index(&allocator, 3 * stride)
+	);
+	void *arena = aligned_alloc(size, 2 * size);
+	TEST_ASSERT_NOT_NULL(arena, "RX arena allocation failed");
+	block_allocator_put_arena(&allocator, arena, size);
+	struct rte_mempool *pool = test_mempool_create_in(3, &allocator);
+	TEST_ASSERT_NOT_NULL(pool, "RX pool creation failed");
+	TEST_ASSERT_EQUAL(pool->header_size, layout.header_size, "RX header");
+	TEST_ASSERT_EQUAL(pool->elt_size, layout.elt_size, "RX element");
+	TEST_ASSERT_EQUAL(
+		pool->trailer_size, layout.trailer_size, "RX trailer"
+	);
+	struct rte_mbuf *mbufs[3];
+	TEST_ASSERT_SUCCESS(rte_pktmbuf_alloc_bulk(pool, mbufs, 3), "RX bulk");
+	for (size_t idx = 0; idx < 3; ++idx) {
+		struct rte_mbuf *mbuf = mbufs[idx];
+		TEST_ASSERT_EQUAL(
+			(uintptr_t)mbuf,
+			(uintptr_t)arena + layout.header_size + idx * stride,
+			"RX object placement"
+		);
+		TEST_ASSERT_EQUAL(
+			mbuf->buf_len,
+			layout.elt_size - sizeof(*mbuf),
+			"RX room"
+		);
+		TEST_ASSERT_EQUAL(
+			rte_pktmbuf_tailroom(mbuf),
+			layout.elt_size - sizeof(*mbuf) - RTE_PKTMBUF_HEADROOM,
+			"RX payload"
+		);
+		*rte_pktmbuf_mtod(mbuf, uint8_t *) = (uint8_t)(idx + 1);
+#if defined(HAVE_ASAN)
+		TEST_ASSERT(
+			__asan_address_is_poisoned(
+				(uint8_t *)mbuf + layout.elt_size
+			),
+			"live neighbor removed the RX tail guard"
+		);
+#endif
+	}
+	TEST_ASSERT(
+		(uintptr_t)mbufs[0] % 4096 != (uintptr_t)mbufs[1] % 4096,
+		"adjacent mbufs share a page offset"
+	);
+
+	block_allocator_put_arena(&allocator, (uint8_t *)arena + size, size);
+	struct rte_mempool *other = test_mempool_create_in(1, &allocator);
+	TEST_ASSERT_NOT_NULL(other, "second RX pool creation failed");
+	struct rte_mbuf *foreign = rte_pktmbuf_alloc(other);
+	TEST_ASSERT_NOT_NULL(foreign, "second RX pool allocation failed");
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator), 0, "both blocks in use"
+	);
+
+	struct rte_mbuf *middle = mbufs[1];
+	for (int poison = 1; poison >= 0; --poison) {
+		TEST_ASSERT_NOT_NULL(
+			rte_pktmbuf_append(middle, 8), "append before reuse"
+		);
+		middle->port = 17;
+		rte_pktmbuf_free(middle);
+#if defined(HAVE_ASAN)
+		TEST_ASSERT(
+			__asan_address_is_poisoned(middle),
+			"returned slot accessible"
+		);
+		asan_unpoison_memory_region(arena, size);
+		test_rx_sync_shadow(pool);
+		TEST_ASSERT(
+			__asan_address_is_poisoned(middle),
+			"shadow lost after sync"
+		);
+#endif
+		test_mempool_poison(pool, poison);
+		struct rte_mbuf *again = rte_pktmbuf_alloc(pool);
+		TEST_ASSERT(again == middle, "middle slot not reused");
+		TEST_ASSERT(
+			again->pool == pool &&
+				rte_mempool_from_obj(again) == pool,
+			"reused slot lost its owner"
+		);
+		TEST_ASSERT_EQUAL(
+			rte_mempool_virt2iova(again),
+			(uintptr_t)again,
+			"object IOVA"
+		);
+		TEST_ASSERT_EQUAL(
+			again->port, RTE_MBUF_PORT_INVALID, "stale port"
+		);
+		TEST_ASSERT_EQUAL(again->data_len, 0, "stale length");
+		TEST_ASSERT_EQUAL(
+			rte_mbuf_refcnt_read(again), 1, "stale refcount"
+		);
+		TEST_ASSERT_EQUAL(
+			*rte_pktmbuf_mtod(again, uint8_t *),
+			poison ? 0xA5 : 0,
+			"wrong fill on reuse"
+		);
+		TEST_ASSERT_EQUAL(
+			*rte_pktmbuf_mtod(mbufs[0], uint8_t *),
+			1,
+			"left neighbor"
+		);
+		TEST_ASSERT_EQUAL(
+			*rte_pktmbuf_mtod(mbufs[2], uint8_t *),
+			3,
+			"right neighbor"
+		);
+	}
+	rte_pktmbuf_free(mbufs[2]);
+	rte_pktmbuf_free(mbufs[0]);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator), 0, "live slot released"
+	);
+	rte_pktmbuf_free(middle);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator),
+		size,
+		"empty block retained"
+	);
+	test_mempool_free(pool);
+	TEST_ASSERT_EQUAL(
+		test_mempool_outstanding(other), 1, "foreign count changed"
+	);
+	TEST_ASSERT(
+		rte_mempool_from_obj(foreign) == other, "foreign owner changed"
+	);
+	test_mempool_free(other);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator), 2 * size, "teardown leak"
+	);
+	block_allocator_fini(&allocator);
+	free(arena);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a failed bulk rolls back both slots taken beside a live
+// packet and a whole newly acquired block, leaving room for a retry.
+static int
+run_rx_bulk_rollback_test(void) {
+	struct block_allocator allocator;
+	block_allocator_init(&allocator);
+	size_t stride = rte_mempool_calc_obj_size(
+		MBUF_MAX_SIZE, MEMPOOL_F_SP_PUT | MEMPOOL_F_SC_GET, NULL
+	);
+	size_t size = block_allocator_pool_size(
+		&allocator, block_allocator_pool_index(&allocator, 3 * stride)
+	);
+	unsigned slots = size / stride;
+	void *arena = aligned_alloc(size, 2 * size);
+	TEST_ASSERT_NOT_NULL(arena, "RX arena allocation failed");
+	block_allocator_put_arena(&allocator, arena, size);
+	struct rte_mempool *pool =
+		test_mempool_create_in(2 * slots + 1, &allocator);
+	TEST_ASSERT_NOT_NULL(pool, "RX pool creation failed");
+	struct rte_mbuf *held = rte_pktmbuf_alloc(pool);
+	TEST_ASSERT_NOT_NULL(held, "initial RX allocation");
+	*rte_pktmbuf_mtod(held, uint8_t *) = 42;
+	block_allocator_put_arena(&allocator, (uint8_t *)arena + size, size);
+	void *objects[2 * slots];
+	int status = rte_mempool_get_bulk(pool, objects, 2 * slots);
+	TEST_ASSERT_EQUAL(status, -ENOENT, "physical exhaustion");
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator),
+		size,
+		"bulk stranded a block"
+	);
+	TEST_ASSERT_EQUAL(
+		test_mempool_outstanding(pool), 1, "bulk changed outstanding"
+	);
+	TEST_ASSERT_EQUAL(
+		rte_mempool_avail_count(pool), 2 * slots, "bulk changed budget"
+	);
+	TEST_ASSERT_SUCCESS(
+		rte_mempool_get_bulk(pool, objects, 2 * slots - 1), "bulk retry"
+	);
+	TEST_ASSERT_EQUAL(
+		*rte_pktmbuf_mtod(held, uint8_t *), 42, "bulk reused live slot"
+	);
+	rte_mempool_put_bulk(pool, objects, 2 * slots - 1);
+	rte_pktmbuf_free(held);
+	TEST_ASSERT_EQUAL(
+		block_allocator_free_size(&allocator), 2 * size, "retry leaked"
+	);
+	test_mempool_free(pool);
+	block_allocator_fini(&allocator);
+	free(arena);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a changing worker budget counts live objects, not blocks.
+static int
+run_rx_budget_test(struct dataplane_ut *ut) {
+	struct rte_mbuf *held = dataplane_ut_alloc_mbuf(ut);
+	TEST_ASSERT_NOT_NULL(held, "initial worker allocation");
+	struct rte_mempool *pool = held->pool;
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_set_allocation_budget(ut, 1), "set budget"
+	);
+	TEST_ASSERT_EQUAL(pool->size, 2, "capacity must include live packet");
+	void *objects[2];
+	int status = rte_mempool_get_bulk(pool, objects, 2);
+	TEST_ASSERT_EQUAL(status, -ENOENT, "logical exhaustion");
+	TEST_ASSERT_EQUAL(rte_mempool_avail_count(pool), 1, "bulk took a slot");
+	struct rte_mbuf *second = dataplane_ut_alloc_mbuf(ut);
+	TEST_ASSERT_NOT_NULL(second, "remaining allocation");
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_set_allocation_budget(ut, 0), "close budget"
+	);
+	TEST_ASSERT_NULL(
+		dataplane_ut_alloc_mbuf(ut), "closed budget accepted a packet"
+	);
+	rte_pktmbuf_free(held);
+	TEST_ASSERT_EQUAL(
+		rte_mempool_avail_count(pool), 1, "return did not reopen slot"
+	);
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_set_allocation_budget(ut, -1), "reset budget"
+	);
+	TEST_ASSERT_EQUAL(
+		pool->size, TEST_MEMPOOL_DEFAULT_SIZE, "reset capacity"
+	);
+	TEST_ASSERT_EQUAL(
+		rte_mempool_avail_count(pool),
+		TEST_MEMPOOL_DEFAULT_SIZE - 1,
+		"reset lost outstanding packet"
+	);
+	rte_pktmbuf_free(second);
+	return TEST_SUCCESS;
+}
 
 // Verifies that result cleanup returns packets to their owning DPDK pool.
 static int
@@ -79,6 +328,10 @@ int
 main(void) {
 	log_enable_name("debug");
 
+	TEST_ASSERT_SUCCESS(run_rx_reuse_test(), "RX reuse test failed");
+	TEST_ASSERT_SUCCESS(
+		run_rx_bulk_rollback_test(), "RX rollback test failed"
+	);
 	TEST_ASSERT_SUCCESS(
 		run_caller_storage_test(), "caller storage test failed"
 	);
@@ -100,6 +353,7 @@ main(void) {
 
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
 	TEST_ASSERT_NOT_NULL(ut, "dataplane_ut_new returned NULL");
+	TEST_ASSERT_SUCCESS(run_rx_budget_test(ut), "RX budget test failed");
 	TEST_ASSERT_SUCCESS(
 		run_round_result_foreign_pool_test(ut),
 		"foreign-pool result cleanup test failed"

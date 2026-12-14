@@ -41,8 +41,8 @@ use yanet_sys::{
     dp::{
         __private::check_claims_with, Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, CounterLayout,
         CounterRef, Cx, Gauge, Module, Object, ObjectCommitCx, ObjectConfig, ObjectCounter, ObjectLink, ObjectRef,
-        ObjectSlice, Open, PerWorker, PerWorkerSlice, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic,
-        Verdict, WorkerSlice, WorkerSlot,
+        ObjectSlice, Open, PerWorker, TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, Verdict, WorkerSlice,
+        WorkerSlot,
     },
 };
 
@@ -179,7 +179,7 @@ unsafe impl ShmLayout for Config {}
 #[repr(C)]
 struct StateConfig {
     workers: PerWorker<u64>,
-    regions: PerWorkerSlice<u64>,
+    regions: PerWorker<[u64]>,
     gauge: ObjectCounter<Gauge>,
 }
 
@@ -771,7 +771,7 @@ fn link_state(arena: &'static BlockArena, context: &mut bindings::module_ectx) -
         alloc(size_of::<bindings::module_object_link_ectx>()),
     );
     let region_blocks: [usize; WORKERS] =
-        core::array::from_fn(|_| alloc(PerWorkerSlice::<u64>::region_block(LEN).expect("region block size")));
+        core::array::from_fn(|_| alloc(PerWorker::<[u64]>::region_block(LEN).expect("region block size")));
     let storage = storage(arena, &[Gauge::VALUES]);
     let body = object + ObjectConfig::<StateConfig>::BODY_OFFSET;
     let (workers, regions, gauge) = (

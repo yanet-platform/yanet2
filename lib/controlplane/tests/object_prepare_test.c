@@ -7,7 +7,10 @@
 // pass, sees its own context, object config and allocated buffer, and
 // repeats on a later pass without error; an object declaring no buffer
 // size gets none allocated; an object declaring a size without a hook
-// gets its buffer allocated and absolutized but no call.
+// gets its buffer allocated and absolutized but no call. Only the
+// objects a module configuration links get a context: the setup links
+// its three, and an object left unlinked gets neither a context nor a
+// call until a module links it.
 
 #include <errno.h>
 #include <stdint.h>
@@ -25,6 +28,7 @@
 #include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
+#include "lib/controlplane/tests/bare_module.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/object/object.h"
 #include "lib/dataplane/pipeline/econtext.h"
@@ -143,11 +147,14 @@ struct object_prepare_test_env {
 	struct cp_config_gen *gen;
 };
 
-// Installs the objects (hook:hook-a, hook:hook-b, inert:no-buffer) into
-// a fresh generation. The hook dataplane slot is patched to the
-// counting hook with a declared buffer size before the install, so the
-// ectx build and the delivery pass run the real allocation and hook
-// paths; the inert slot keeps its zero declared size.
+// Installs the fixture's three objects and the module linking them.
+//
+// The objects are hook:hook-a, hook:hook-b and inert:no-buffer, installed
+// first; the module decap:holder follows in its own update and runs in no
+// chain: a link alone gives an object its context. Before the install, the
+// hook dataplane slot is patched to the counting hook with a declared
+// buffer size, so the ectx build and the delivery pass run the real
+// allocation and hook paths; the inert slot keeps its zero declared size.
 static int
 object_prepare_test_setup(
 	struct object_prepare_test_env *env, struct dataplane_ut *ut
@@ -214,9 +221,53 @@ object_prepare_test_setup(
 		err ? yanet_error_message(err) : "?"
 	);
 
+	// Only the objects a module configuration links get a context.
+	struct cp_module *holder =
+		bare_module_new(env->agent, "decap", "holder", &err);
+	TEST_ASSERT_NOT_NULL(
+		holder,
+		"building the module linking the objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	const char *const linked_types[] = {"hook", "hook", "inert"};
+	const char *const linked_names[] = {"hook-a", "hook-b", "no-buffer"};
+	for (uint64_t idx = 0; idx < 3; ++idx) {
+		uint64_t link_idx;
+		TEST_ASSERT_SUCCESS(
+			cp_module_link_object(
+				holder,
+				linked_types[idx],
+				linked_names[idx],
+				&link_idx,
+				&err
+			),
+			"linking object '%s:%s' failed",
+			linked_types[idx],
+			linked_names[idx]
+		);
+	}
+	struct cp_module *modules[] = {holder};
+	TEST_ASSERT_SUCCESS(
+		agent_update_modules(env->agent, 1, modules, &err),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
 	env->gen = cp_config_current_gen(env->cp_config);
 
 	return TEST_SUCCESS;
+}
+
+// Returns how many recorded hook calls carried the object.
+static uint64_t
+object_prepare_test_calls_of(const struct cp_object *cp_object) {
+	uint64_t count = 0;
+	for (uint64_t idx = 0; idx < object_prepare_test_call_count; ++idx) {
+		if (object_prepare_test_calls[idx].cp_object == cp_object) {
+			++count;
+		}
+	}
+	return count;
 }
 
 // Verifies that the hook runs once per object execution context on the
@@ -416,6 +467,87 @@ run_object_prepare_null_handler_buffer_without_call_test(
 	return TEST_SUCCESS;
 }
 
+// Verifies that an object no module configuration links gets no context
+// and no hook call, and that a module linking it gives it both.
+static int
+run_object_prepare_unlinked_object_no_context_test(
+	struct object_prepare_test_env *env
+) {
+	yanet_error *err = NULL;
+	struct cp_object *unlinked = object_prepare_test_new_object(
+		env->agent, "hook", "unlinked", &err
+	);
+	TEST_ASSERT_NOT_NULL(
+		unlinked,
+		"object 'hook:unlinked' failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct cp_object *objects[] = {unlinked};
+	TEST_ASSERT_SUCCESS(
+		agent_update_objects(env->agent, 1, objects, &err),
+		"update_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	env->gen = cp_config_current_gen(env->cp_config);
+	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
+	TEST_ASSERT_NULL(
+		object_prepare_test_find_object_ectx(
+			env->gen, ectx, "hook", "unlinked"
+		),
+		"an object no module links must get no context"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)object_prepare_test_calls_of(unlinked),
+		0L,
+		"an object no module links must get no hook call"
+	);
+	TEST_ASSERT_NOT_NULL(
+		object_prepare_test_find_object_ectx(
+			env->gen, ectx, "hook", "hook-a"
+		),
+		"a linked object keeps its context"
+	);
+
+	struct cp_module *holder =
+		bare_module_new(env->agent, "decap", "late-holder", &err);
+	TEST_ASSERT_NOT_NULL(
+		holder,
+		"building the module linking the object failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	uint64_t link_idx;
+	TEST_ASSERT_SUCCESS(
+		cp_module_link_object(
+			holder, "hook", "unlinked", &link_idx, &err
+		),
+		"linking the object failed"
+	);
+	struct cp_module *modules[] = {holder};
+	TEST_ASSERT_SUCCESS(
+		agent_update_modules(env->agent, 1, modules, &err),
+		"update_modules failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	env->gen = cp_config_current_gen(env->cp_config);
+	ectx = cp_config_gen_worker_ectx(env->gen, 0);
+	TEST_ASSERT_NOT_NULL(
+		object_prepare_test_find_object_ectx(
+			env->gen, ectx, "hook", "unlinked"
+		),
+		"an object a module links must get a context"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)object_prepare_test_calls_of(unlinked),
+		1L,
+		"the hook must run once for the newly linked object"
+	);
+
+	return TEST_SUCCESS;
+}
+
 // Constructor of the "hook" object type, which the harness resolves from
 // this executable: the test setup installs its hook and prepared buffer.
 struct object *
@@ -445,6 +577,7 @@ main(void) {
 	log_enable_name("info");
 
 	const char *port_names[] = {"01:00.0"};
+	const char *mods_to_load[] = {"decap"};
 	const char *devs_to_load[] = {"plain"};
 	const char *objs_to_load[] = {"hook", "inert"};
 
@@ -454,6 +587,8 @@ main(void) {
 		.worker_count = 1,
 		.devices = port_names,
 		.device_count = 1,
+		.modules = mods_to_load,
+		.module_count = 1,
 		.devices_to_load = devs_to_load,
 		.devices_to_load_count = 1,
 		.objects_to_load = objs_to_load,
@@ -488,6 +623,8 @@ main(void) {
 		 run_object_prepare_zero_size_no_buffer_test},
 		{"object_prepare_null_handler_buffer_without_call",
 		 run_object_prepare_null_handler_buffer_without_call_test},
+		{"object_prepare_unlinked_object_no_context",
+		 run_object_prepare_unlinked_object_no_context_test},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

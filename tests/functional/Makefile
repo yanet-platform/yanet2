@@ -92,7 +92,7 @@ else
 clean:
 	@echo "Cleaning test artifacts..."
 	rm -f $(QEMU_IMAGE)
-	rm -f yanet-test-booted*.qcow2 yanet-test-baseline*.qcow2
+	rm -f yanet-test-booted*.qcow2 yanet-test-provisioned*.qcow2 yanet-test-baseline*.qcow2
 	rm -f $(CLOUD_INIT_AUTOLOGIN_ISO)
 	rm -f qemu_debug.log qemu.log test_output*.log test_run.log
 	rm -rf /tmp/yanet-test-vm

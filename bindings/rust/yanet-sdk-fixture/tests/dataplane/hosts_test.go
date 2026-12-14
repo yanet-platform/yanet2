@@ -17,9 +17,8 @@ import (
 
 // buildHosts builds a hosts configuration named hosts of the hosts over the
 // agent, without registering it for cleanup.
-func buildHosts(owner *agent.Agent, hosts []sdkfixture.Host) (*moduleConfig, error) {
-	module, err := sdkfixture.NewHostsConfig(owner, "hosts", hosts)
-	return moduleHandle(module, err, sdkfixture.FreeHostsConfig)
+func buildHosts(owner *agent.Agent, hosts []sdkfixture.Host) (*sdkfixture.HostsHandle, error) {
+	return sdkfixture.NewHostsConfig(owner, "hosts", hosts)
 }
 
 // hostsOf returns count hosts of 10.0.0.0/16, host n at 10.0.n/256.n%256

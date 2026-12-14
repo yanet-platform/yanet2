@@ -109,10 +109,17 @@ func (m *elfImage) Pointer(address uint64) (uint64, error) {
 	return m.Integer(address, 8)
 }
 
-// staticConstants reads a static whose fields are constants: each named
-// field becomes a constant of its name, an integer of its integer type or
-// the text of a string slice.
-func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]constant, error) {
+// rustConstant retains the registration attached to a type string
+// until all definitions of its static have been compared.
+type rustConstant struct {
+	Constant        constant
+	Field, Identity string
+	Root            *recordType
+	Links           []objectLink
+}
+
+// staticConstants reads a static of integers, string slices and bindings.
+func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]rustConstant, error) {
 	reader := m.types.Data.Reader()
 	reader.Seek(offset)
 	entry, err := reader.Next()
@@ -139,13 +146,14 @@ func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]cons
 	if !ok || record.Kind != "struct" {
 		return nil, fmt.Errorf("%w: static %s is no structure of constants", errUnsupportedStorage, name)
 	}
-	var values []constant
+	var values []rustConstant
 	for _, field := range record.Field {
 		// A tuple structure names its fields by position.
 		if strings.HasPrefix(field.Name, "__") {
 			return nil, fmt.Errorf("%w: constant %s.%s has no name", errUnsupportedStorage, name, field.Name)
 		}
-		value := constant{Name: camel(field.Name)}
+		item := rustConstant{Constant: constant{Name: camel(field.Name)}, Field: field.Name}
+		value := &item.Constant
 		at := address + uint64(field.ByteOffset)
 		switch fieldType := unalias(field.Type).(type) {
 		case *dwarf.IntType, *dwarf.UintType:
@@ -155,13 +163,18 @@ func (m *rustFrontend) staticConstants(name string, offset dwarf.Offset) ([]cons
 				return nil, fmt.Errorf("constant %s: %w", field.Name, err)
 			}
 		case *dwarf.StructType:
-			if value.Text, err = m.text(at, fieldType); err != nil {
+			if request, ok := m.bindings[field.Name]; ok {
+				err = m.readBinding(&item, at, fieldType, request.Kind)
+			} else {
+				value.Text, err = m.text(at, fieldType)
+			}
+			if err != nil {
 				return nil, fmt.Errorf("constant %s: %w", field.Name, err)
 			}
 		default:
 			return nil, fmt.Errorf("%w: constant %s.%s of type %s", errUnsupportedStorage, name, field.Name, field.Type)
 		}
-		values = append(values, value)
+		values = append(values, item)
 	}
 	return values, nil
 }

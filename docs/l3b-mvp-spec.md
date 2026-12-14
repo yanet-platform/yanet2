@@ -40,11 +40,11 @@ traffic-share, progress or churn guarantees.
 | M02 | Atomic structural publication, last-valid state, recoverable ownership and reader-safe retirement. Given failure before acceptance, no candidate becomes authoritative; after acceptance, recovery settles that same outcome without a second publication. | #2723–#2727, #2729/#2730, #3243 |
 | M03 | VS-owned sessions,complete transport-aware keys,concurrent authority,grow-only front/back,no resurrection and bounded inspection. l3b operator initiates autogrow through O14 with CAS/admission/back limits; parameters remain open. Front supersession followed by expiry/reuse never restores old back authority. | #2724/#2728,#2743–#2747,#2623 |
 | M04 | WRR/HASH/WLC, zero-weight and health eligibility, complete all-worker WLC samples and guarded publication/confirmation. Given one missing required worker, no partial sample is published. | #2762–#2765; reuse calculator #3125 |
-| M05 | External common ACL and one internal ACL per first-class Service grouping VSes; one immutable parent per VS. ACL operator owns Service/ACL. Whole-policy replacement,native COUNT/terminal semantics,compiler ownership and retained identity. Unavailable runtime policy fails closed; no independent member-VS ACL updates. | #2736–#2740 |
+| M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. l3b operator owns Service create,delete. | #2736–#2740 |
 | M06 | Ordinary packets,sources,IPIP/GRE,Echo/ICMP,safe buffers,lengths,metadata and explicit RFC deviations. Separate set_mss before l3b clamps an existing TCP/IPv6 MSS(default1220),never inserts. Preparation failure writes no session. | #2742/#2748/#2749/#2750–#2755/#2760/#2761 |
 | M07 | Read-only ownership query, unique ingress/service association and bounded unrdup fanout. Given indeterminate ownership, no clone or token spend occurs. | #2756–#2759; shared #2011 |
 | M08 | Accepted readback versus live status,all-worker adoption,counter identity/arithmetic and cleanup visibility. An idle lagging relevant worker prevents ADOPTED. | #2731–#2734/#2746/#3121 |
-| M09 | Actual-hop authorization,health fencing/freshness,operator lifecycle and announcement/withdrawal. Both operators consume l3b adapter desired snapshots; ACL operator publishes a separate result. First/repeated announcement requires confirmed required ACL for current Service/cohort. Delayed A→B→A input cannot certify later A. | #2735/#2775/#2776 |
+| M09 | Actual-hop authorization,health fencing/freshness,operator lifecycle and announcement/withdrawal. The l3b operator consumes l3b adapter desired snapshots. Delayed A→B→A input cannot certify later A. | #2735/#2775/#2776 |
 | M10 | Installed CLI and versioned incompatible migration, not merely a workspace build. Given a packaged installation, the l3b command is discoverable and rejects unsupported legacy input. | #2719/#2720/#2771–#2773 |
 | M11 | Reusable Lab reports, protected scenario, reset/cleanup and authorized stand/load automation. Given failed preparation, cleanup releases only resources owned by that run and produces a failure artifact. | #2716/#2766–#2769/#2717 |
 | M12 | Full compatibility/source-assertion mapping, predeclared qualification and accountable launch verdict. Given missing evidence or an unapproved metric, launch remains unqualified. | #2770–#2774/#2717 |
@@ -145,10 +145,10 @@ Important assertion-level qualifications:
 - 048 has 21 CLI blocks and 27 allocator scalar assertions at nine checkpoints.
   Preserve semantic admin/state/output counters; numeric ID capacity and 90-second
   old allocator retirement are not target guarantees. Empty legacy service-list
-  removal is not target ModuleConfig unlink, empty Service ACL or VS replacement.
+  removal is not target ModuleConfig unlink or VS replacement.
 - 049_metabalancer 003's comment claims both source and destination disallowed,
   but sources match the allowed prefixes; it tests destination nonmatch. 007 asserts
-  one external ACL drop, not shared-Service policy publication.
+  one external ACL drop.
 - Stored ping 002's second IPv6 request/reply uses ID/sequence1/1; gen.py specifies2/2.
   Both are source artifacts; never silently regenerate one and claim identical evidence.
 - Source-template /126 and /128 splice zero bytes; /119's unchanged result is due
@@ -169,8 +169,7 @@ not just selected fields; truncated captures are zero-filled to original length.
 `step_sendPackets` binds expectations per port, and per-unit setup clears legacy
 balancer state. CLI prose/sorting, exact legacy connection presentation, numeric
 allocator IDs and reload latches migrate to the target bounded readback/identity
-interfaces, not golden target strings. Neither these fixtures nor standalone ACL
-topology proves shared-Service ACL identity/retention/atomic publication. This is
+interfaces, not golden target strings. This is
 source reconciliation of the stated denominator, not passing new target tests or
 a claim to have exhaustively reviewed every RFC or every unrelated NAT subsystem.
 
@@ -258,14 +257,14 @@ primitive semantics, memory ordering and crash cut-points before implementation.
 Reuse the instance registry and C/shared-memory ownership boundary. Do not add a
 second Go-map authority or a second health publisher. A VS handle survives
 same-incarnation replacement and points at a coherent descriptor; accepted inputs,
-tokens, policy and publication provenance must be recoverable with that descriptor.
+tokens and publication provenance must be recoverable with that descriptor.
 
 The proposed implementation sequence is:
 
 1. Safely enroll mutation ownership and acquire the current protected handle and
    descriptor. Validate recovery, structure, existence, CAS and target predicates
    in the contract's order; normalized equality exits without preparation.
-2. Privately prepare descriptor/selector/policy and reserve all retained resources,
+2. Privately prepare descriptor/selector and reserve all retained resources,
    including session suppression, staging, guard/cursor and retirement obligations.
    No active resource is rollback scratch.
 3. Publish recoverable ready intent, then under the fenced final ordering recheck
@@ -314,14 +313,14 @@ immutable payload initialization precedes publication and acquisition precedes u
 | --- | --- |
 | Instance header | ABI/incarnation, fixed participant/guard rosters, pool geometry, non-reused identity high-watermarks and admission epoch. No process-local map is authoritative. |
 | Typed handle | Kind/name/incarnation, immutable VS parent reference, atomic descriptor locator, domain gate and fixed mutation-slot roster. Deletion freezes rather than reuses a reachable handle. |
-| Descriptor | Allocation/predecessor/operation identities, accepted configuration/token, runtime input/sample/result context, protected resource references and outcome provenance. Service descriptor owns compiled ACL/catalogue; VS descriptor owns matching session/cursor/counter references. |
+| Descriptor | Allocation/predecessor/operation identities, accepted configuration/token, runtime input/sample/result context, protected resource references and outcome provenance. VS descriptor owns matching session/cursor/counter references. |
 | Mutation slot | Pre-associated participant incarnation, domain/owner epoch, operation/predecessor, reserved block set, sealed READY intent and settlement obligations. No reuse while any former claimant/helper can write it. |
 | Observation authority | Exact activation/stream, sequence high-watermark, checker history/deadlines, pending-disable serials and protected publication receipts, independently of outcome cache. |
 | Pool block | Fixed pool/block identity and sole atomic claim token, FREE or a non-reused immutable claim-record locator. RESERVED/OWNED/RETIRED are derived from protected operation/root evidence, not independently written authority. |
 
 Use bounded preallocated block pools for the new seam, not an assertion of crash
 repair for general `memory_balloc`. Attach-time checked geometry supplies descriptor,
-selector, ACL, session-growth and retirement capacity; this is not a new public VS
+selector, session-growth and retirement capacity; this is not a new public VS
 knob. Publish an immutable claim record binding participant/slot incarnation,
 allocation identity and operation, then CAS the block token from FREE to that
 record before writing the block. The slot's block list is reconstructible from
@@ -347,7 +346,7 @@ and helpers, never timeout/PID reuse. Interrupted state is reconciled before reo
 unknown ownership keeps the domain unavailable without stopping unrelated ready VSes.
 
 One bounded VS final section serializes observation acceptance, publisher settlement
-and destructive O03/O04. Allocate/compile outside it; inside, recheck owner epoch,
+and destructive O03/O04. Allocate outside it; inside, recheck owner epoch,
 exact protected predecessor allocation, CAS/targets, sample/observation applicability
 and every removal obligation. No network call, worker wait or hazard scan occurs
 inside. Cross-domain creation/deletion acquires Service before VS, with immutable
@@ -362,34 +361,7 @@ lock and use protected catalogue acquisition plus their own domains instead.
 A single immutable catalogue root contains live typed references and member-set
 revisions. Its switch accepts create/delete/parent enrollment; a prepared handle is
 not a created VS. Membership remains the projection of live VS parent references,
-not an independently authoritative list. O19 switches only the Service policy root.
-
-Policy-tuple arbitration is instance-wide, not Service-local. Provision a bounded
-protected tuple/content index in fixed pools with its own enrolled recovery domain
-and final section. Lock order is tuple arbitration, catalogue (when needed),
-Service, then VS; final retained-entry release takes the same tuple section.
-Final release must acquire tuple arbitration without holding catalogue, Service or
-VS sections; defer release until those sections are dropped, never acquire in reverse.
-Compilation and index-space reservation precede final sections. Creation and O19
-recheck section 5's permits/targets/tokens, then compare exact tuple bytes and
-normalized content against every retained occurrence under this section. Hold it
-through the actual catalogue-create or Service-root acceptance CAS and settlement;
-competing acceptance/final release cannot pass between comparison and CAS.
-Unaccepted reservations establish no tuple association. The index is a recoverable
-projection of accepted bindings/retained rights, not a second policy acceptance
-root. Sealed intent names its reserved entry and exact candidate/predecessor:
-before acceptance release only temporary claims; after acceptance finish indexing
-and retention before reopening arbitration. Uncertain intent/root/index evidence
-means Unavailable, never an empty comparison set. Current bindings, protected old
-descriptors/readers, preparations referencing accepted content, unsettled operations
-and reusable entries retain the occurrence. Remove it only after all these rights
-end, ordered against new acceptance; no permanent historical ledger is required.
-Capacity/scans are bounded by admitted retained-policy geometry; exhaustion rejects
-before acceptance without changing state/token/permit. Required vector: concurrent
-replacements of two existing Services using one cold tuple and different normalized
-content cannot both accept; the loser retains state/token. Interrupt comparison→CAS
-and CAS→index settlement; recovery preserves the outcome and old-reader retention.
-These obligations are NOT RUN.
+not an independently authoritative list.
 
 Live update: reserve resources; publish sealed READY intent; enter the final section
 and recheck; SC-CAS the exact protected predecessor locator to the candidate root.
@@ -436,8 +408,8 @@ allocation, resolve a typed handle while that protection remains held, then prot
 the handle before dropping the catalogue guard. A generation-held handle reference
 is an alternative structural starting right, not an unprotected pointer. Retain the
 handle guard through root access and overlap VS-descriptor acquisition with it.
-The immutable parent reference holds a structural Service-handle right; overlap its
-guard with Service-descriptor acquisition. Reserve all simultaneous guards before
+The immutable parent reference holds a structural Service-handle right.
+Reserve all simultaneous guards before
 entry. For each replaceable allocation: load root locator; publish it in an exclusively owned stable
 guard; reread root; dereference only if equal. Mismatch clears the guard and consumes
 an attempt. Read allocation identity only after protection. Location ABA may acquire
@@ -446,10 +418,8 @@ candidates before a complete SC roster scan and frees only absent locations with
 all structural/dependency rights ended; validate allocation identity before freeing
 reused blocks. A validated old reader is visible to the scan; a later reader must
 observe root change or acquire a newer allocation. Reuse/abnormal guard cleanup needs
-non-resumption proof. Acquire the parent Service handle/root the same way while
-protecting VS; keep its guard through ACL evaluation and matched-VS counter use.
-No cached old VS descriptor freezes policy; mutable VS indices are not shared ACL
-counter storage. Catalogue and frozen-handle references are structural rights too.
+non-resumption proof. Catalogue and frozen-handle references are structural
+rights too.
 
 Bootstrap uses a fixed control record at an ABI-defined mapping offset outside
 all allocators. Exclusive instance creation initializes it and fixed pool/roster
@@ -651,7 +621,7 @@ alongside tables, including retained old descriptors. Conformance must interrupt
 each READY/write/COMMITTED/unlock boundary, collide same key across workers, expire
 and reuse front, and race resize/retirement with back-hit copy. All are **NOT RUN**.
 
-### API, ABI, ACL and installed clients
+### API, ABI and installed clients
 
 Keep module `l3b`, CLI `yanet-cli-l3b` and one new incompatible Gateway service.
 Coordinate CLI, CP and dataplane migration. Use a separate protobuf package
@@ -668,10 +638,7 @@ and migration matrix; no implicit reuse of old tags, old mutation bypass, rollin
 upgrade or transparent fallback is allowed. Record field presence, full-key and
 incarnation representation, allocation/cursor widths and errors before codegen.
 
-Preserve imported common filter types. Trace native compiler ownership, retained
-policy content and invocation before selecting the shared-Service adapter with
-matched-VS counter context. External common ACL precedes l3b; internal service
-policy belongs to the Service root, not independent VS revision bindings. DSCP after l3b
+External common ACL precedes l3b. DSCP after l3b
 has separate configuration and no shared atomic update. Shared-real conflicting
 marks require a migration decision, not a silent prefix-policy conversion.
 
@@ -680,79 +647,49 @@ Debian install manifest as well as the Rust command. Validate the installed pack
 not just `cargo build`. Direct and CLI clients send one complete atomic vector;
 uncertain mutation results use readback, never implicit retry or destructive recreate.
 
-### Service groups and shared ACL publication
+### Service groups
 
 Service is a public API object distinct from VS and ModuleConfig. One Service
-owns one complete ACL and groups explicitly referenced member VSes, for example
+groups explicitly referenced member VSes, for example
 TCP `192.0.2.1:80`, TCP `192.0.2.1:443` and TCP `192.0.2.2:80`. A VS belongs
 to exactly one Service for its entire incarnation. Moving requires unlink,
 delete and create, not an in-place parent change; sessions do not migrate.
 Member schedulers, real pools, health and sessions remain independent.
 
-F40/F41 and O18–O23 in the representation contract define identity, policy CAS,
-whole-policy replacement, readback, deletion and observation. O02–O05/O09–O12/O14/O16
-operate on VSes, not Service groups. The Service policy token versions policy,
-not the separately paginated membership inventory. A policy change switches
-one shared root, not several per-VS roots; post-switch acquisition through an
-old VS descriptor cannot freeze the old ACL. Already validated old-policy readers
-may finish under that complete revision. No simultaneous wall-time TX cutoff
-or all-worker acknowledgement barrier is inferred.
+F40/F41 and O18–O23 in the representation contract define identity,
+readback, deletion and observation. O02–O05/O09–O12/O14/O16
+operate on VSes, not Service groups.
 
-D01 must prove safe Service-root acquisition alongside VS protection, independent
-VS counter contexts for changed policy layouts, create/delete enrollment ordering,
-bounded retained memory and crash recovery of the one policy/token decision.
+D01 must prove create/delete enrollment ordering,
+bounded retained memory and crash recovery of the one Service/token decision.
 The existing per-VS root sketches do not supply these additional proofs. Empty
 Services and old readers after last-member deletion must be included. This is a
-selected target model, not evidence of an implemented Service object or compiler
-entry point. The ordinary packet policy path remains separate from Echo, ICMP
+selected target model, not evidence of an implemented Service object.
+The ordinary packet path remains separate from Echo, ICMP
 delivery and the external distributor's projected-service budget identity.
 
 <a id="operator-acl-integration"></a>
-#### Operator integration of Service and ACL
+#### Operator integration of Service
 
 The selected local integration has one writer: l3b adapter atomically publishes
-a complete,durable,versioned desired snapshot containing Service→`policyRef`,
-VS/reals and balancing settings for two independent readers. policyRef is source
-namespace/key, not native ACL payload,chosen rule revision or CP incarnation.
-ACL operator chooses the revision; CP assigns incarnation on CreateService.
-Both readers consume whole snapshots but apply independently,without a shared
-transaction.
+a complete,durable,versioned desired snapshot containing Service,
+VS/reals and balancing settings for one reader, the l3b operator.
+CP assigns incarnation on CreateService.
 
-ACL operator continuously receives,validates and translates the separate ACL
-Adapter rule publication and owns O18/O19/O20(Service creation,ACL replacement,
-deletion). Rule sources retain the historical integration's scope. l3b operator
-obtains the created parent incarnation and owns VS/reals/ModuleConfig,health,
-table growth and final readiness. It unlinks/deletes VSes before ACL operator
+l3b operator owns O18/O20(Service creation,
+deletion), obtains the created parent incarnation and owns VS/reals/ModuleConfig,
+health,table growth and final readiness. It unlinks/deletes VSes before it
 deletes an unwanted empty Service. O20's live-member prohibition does not solve
 every new-intent race.
 
-Both operators reread desired snapshots on startup and reconcile CP readback.
+The l3b operator rereads desired snapshots on startup and reconciles CP readback.
 O21/O22 are accepted state,not desired inventory. Source read failure is not an
-empty set or deletion; cold start without publication waits. No mandatory mutual
-operator RPC is introduced.
-
-ACL operator atomically publishes a durable local result
-snapshot containing processed intent revision,Service/policyRef,rule revision,
-Service incarnation/policy token,and required-policy versus protective-deny
-outcome. l3b operator matches current intent and independently confirms that ACL
-through CP for the current worker cohort. A file,successful RPC or old Ready is
-not readiness. NOT_APPLICABLE for an empty Service cannot authorize announcement
-after VS creation; ADOPTED protective deny is not required-policy readiness.
-
-Rule delivery/validation failure preserves last confirmed ACL and does not alone
-remove readiness if other gates hold. No age-only rule TTL is introduced.
-Confirmed disappearance of a required section from a valid full publication
-installs protective deny without deleting Service/VS; this is not readiness of
-the required policy. Intentional valid denying policy is distinct. ACL operator
-outage alone does not require withdrawal while previously agreed active ACL is
-independently confirmed; old results cannot confirm a different/unknown policy
-or incarnation. First and repeated announcements require current-membership ACL
-readiness,including idle relevant workers.
+empty set or deletion; cold start without publication waits.
 
 l3b operator owns Q/H,hysteresis state,contributing ports/VS and final VIP readiness.
 Monalive supplies check results,failure history and freshness; a legacy quorum
 flag cannot replace operator calculation. Announcer/BIRD execute,not recalculate.
-Formula,W composition and serving/ACL gates remain unchanged; scheduling weight
+Formula,W composition and serving gates remain unchanged; scheduling weight
 does not substitute for quorum weight. CP keeps authoritative health expiry and
 effective publication; no operator health timer/active-state cache is added.
 
@@ -780,21 +717,18 @@ processing for that VIP and withdraw its route. The block covers ordinary traffi
 Echo replies and ICMP error delivery and fanout. Preserve other VIPs of the same
 Service. A failed read or validation does not change the last decision. CP
 publishes VIP admission covering every path, including external ICMP distribution.
-Do not use ordinary Service ACL as that gate. Publish a planned block before
+Publish a planned block before
 withdrawing the route. Emergency withdrawal does not wait for CP. Before activation, approve the maximum reader lag, record it in the verification
 manifest together with its start event, and verify the cutoff on each affected path. Detection and propagation still need design.
-Independent ACL destination predicates remain. Full historical BGP-agent-failure behavior is
+Full historical BGP-agent-failure behavior is
 not established here.
 
 Follow the [operator overview](l3b-operator-overview.md) for reinstatement:
 confirm local prerequisites before unblocking and confirm worker admission
 before Ready and announcement.
 
-Bind intent acceptance and result publication to the same generation. In
-A → B → A, the two A intents have distinct generations, including across restart. Delayed
-results cannot supersede current intent or grant readiness. Verify recovery
-between CP apply and result publication. Rereading inventory or checking only
-the current object token is not enough. Snapshot formats, scope, generation
+In A → B → A, the two A intents have distinct generations, including across
+restart. Snapshot formats, scope, generation
 encoding and the recovery mechanism remain technical work. No age-only snapshot
 TTL is selected. See the [overview and four scenarios](l3b-operator-overview.md).
 These are target requirements, not evidence of delivered integration.
@@ -1294,16 +1228,14 @@ remain engineering work, not solved merely by selecting this ordering.
 
 ### Required emergency VIP withdrawal
 
-Before first/repeated announcement confirm required Service ACL against current
-intent,policy binding,Service incarnation and relevant worker cohort including
-idle workers. Health,publication/serving readiness and ACL are joint gates;
-successful RPC,old Ready,protective deny or empty-Service NOT_APPLICABLE is insufficient.
+Health and publication/serving readiness are joint gates; successful RPC or old
+Ready is insufficient.
 
 MVP requires withdrawal on Monalive,l3b operator or announcer crash/hang/restart,
 and no reannouncement before confirmed withdrawal and fresh final readiness.
 Selected BIRD `protocol monalive` periodically requests prefix confirmation and
 independently removes unconfirmed routes. Announcer sends according to operator
-Ready covering current health,l3b and required ACL. Include-only does not provide
+Ready covering current health and l3b. Include-only does not provide
 this guarantee; no separate watchdog process is mandatory. Fast restart before
 expiry still requires incarnation fencing and confirmed withdraw→reannounce.
 
@@ -1319,12 +1251,12 @@ Failure-injection acceptance(**NOT RUN**):
 | Stimulus | Required outcome | Timing and recovery evidence |
 | --- | --- | --- |
 | Monalive crash/hang | Old health cannot renew; withdraw every managed VIP | Configured health/stream freshness and total bound; new trusted evidence before recovery |
-| Operator crash/hang or RPC serving stale Ready | Announcer stops all managed confirmations; withdraw every managed VIP | Ready timeout/staleness and total bound; current l3b/health/ACL result |
+| Operator crash/hang or RPC serving stale Ready | Announcer stops all managed confirmations; withdraw every managed VIP | Ready timeout/staleness and total bound; current l3b/health result |
 | Announcer crash/hang with BIRD alive | BIRD independently removes all managed VIPs and exports withdrawal | Configured scan/check and measured cleanup bound,not BGP hold time |
 | Fast restart of any of the three before expiry | Withdraw all managed VIPs before reannounce; old process cannot restore them | Incarnation,fencing,removal confirmation; TTL alone is no proof |
 | Lost protocol requests/confirmations | Unconfirmed routes expire; datagram is not application ACK | Include BIRD cadence/application; unproved outcome blocks recovery |
 | Delayed,duplicate,reordered confirmations across restart | Old messages cannot renew/restore withdrawn routes | Fence already-sent messages,not only live senders |
-| CP unavailable or disable publication fails | Emergency withdrawal/expiry proceeds; disable obligation persists | Independent BIRD cleanup; recovery waits for publication/serving/ACL |
+| CP unavailable or disable publication fails | Emergency withdrawal/expiry proceeds; disable obligation persists | Independent BIRD cleanup; recovery waits for publication/serving |
 | BIRD/BGP-peer loss with GR/LLGR | Peer removes within agreed budget without unaccounted stale retention | Check hold separately; disable GR/LLGR for VIPs or include retention in bound; no stale restoration |
 
 Capture stimulus and route removal at BIRD and peer,configuration revisions,
@@ -1345,7 +1277,7 @@ reset result and owned-resource cleanup. A packet reaching any backend is not pr
 that it reached the intended eligible real under the intended generation.
 
 Exercise management races/restart, active traffic during structural updates and
-resize, expiry and health flaps, session authority, ACL decisions, every inner/outer
+resize, expiry and health flaps, session authority, every inner/outer
 family and tunnel pair, Echo and ICMP/fanout, WLC validity/publication failures,
 readback/adoption/counters and installed clients. Include sanitizer/race/functional
 lanes where applicable. A narrow smoke does not qualify the full lifecycle.
@@ -1371,7 +1303,7 @@ cannot produce the verdict.
 
 | ID | Supplied specification and remaining acceptance boundary | Owner boundary |
 | --- | --- | --- |
-| D01 | Concrete authority/block-claim/history/catalogue/bootstrap/guard and session-journal/suppression/helpable-resize constructions supplied, with crash predicates and Service counter/parent rights. Required new primitives and ABI/attach migration are explicit; approved wire schema, implementation and executable cross-process proof remain downstream, not established by these documents. | #2725/#2728/#2719/#2736 |
+| D01 | Concrete authority/block-claim/history/catalogue/bootstrap/guard and session-journal/suppression/helpable-resize constructions supplied, with crash predicates and Service parent rights. Required new primitives and ABI/attach migration are explicit; approved wire schema, implementation and executable cross-process proof remain downstream, not established by these documents. | #2725/#2728/#2719/#2736 |
 | D02 | HASH bytes/CRC/metadata, pinned-source WLC builder/ties/statistics repair, bounded all-worker sampler and producer-counter arithmetic supplied with reference vectors. Port implementation, independent vector reproduction and runtime/timing qualification remain unverified. | #2764/#2765/#3121 |
 | D03 | Ordinary checksum/UDP-length semantics selected; verify S5 IPv4-header checking, structural bounds, preservation, counter attribution and measured cost. | #2742 and packet owner |
 | D04 | Activation/stream/history acceptance, builtin authenticated-context assignment enforcement and bounded retention/challenge construction supplied. Protocol approval, deployment principals/grants and implementation proof remain outstanding; remote proxy metadata is not certified principal delivery. | #2735/#2775 |

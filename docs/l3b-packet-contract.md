@@ -3,30 +3,15 @@
 Normative packet companion to the [main l3b contract](l3b-contract.md).
 This is the complete normative content formerly in its section 12, including
 the vectors embedded there. The main contract retains section 12's navigation
-anchors and all independent [section 18 conformance obligations](l3b-contract.md#18-conformance-obligations).
+anchors and all independent [section 16 conformance obligations](l3b-contract.md#16-conformance-obligations).
 Its [normative-language convention](l3b-contract.md#normative-language), numeric
 domains, identity, session authority and publisher rules apply here unchanged.
 This specifies target behavior, not implementation or executed evidence.
 Every conformance vector is **NOT RUN**. Ordinary forwarding validates the IPv4
 header checksum, not the complete TCP/UDP checksum; the selected policy is below.
 
-Ordinary service-policy evaluation uses the matched VS's one parent Service
-and its protected shared ACL root, as defined in
-[Service, Membership And Shared Policy](l3b-contract.md#service-membership-and-shared-policy).
-A policy update is one whole-Service replacement, not one update per VS.
-Already validated old-policy readers may finish; later validated acquisitions
-use the new revision or fail closed, including through an old VS descriptor.
-This adds no ordinary ACL check to Echo, ICMP delivery or ownership queries.
 The external distributor's projected-service budget remains its own identity;
 it is not automatically the new l3b Service incarnation or a group-wide session.
-
-Required vectors (**NOT RUN**): send valid ordinary packets to three member
-VSes on two VIPs/two ports, change their Service ACL once and verify the root
-acquisition boundary on every member without VS replacements. Include a live
-session pin, a retained old VS descriptor, a paused old-policy reader and
-changed native counter tags. No pin bypass, mixed-rule evaluation, stale-policy
-reacquisition or counter misattribution; native destination predicates may
-legitimately give different decisions under the one ACL. Preserve S5 precedence.
 
 ## Contents
 
@@ -42,8 +27,7 @@ legitimately give different decisions under the one ACL. Preserve S5 precedence.
 
 In the [operator integration](l3b-operator-overview.md), confirmed VIP exclusion
 blocks ordinary forwarding, Echo replies and ICMP error delivery or peer fanout
-for that VIP, even if its VS remains. Bypassing ordinary Service ACL does not
-bypass exclusion. CP publishes one VIP admission decision, including for
+for that VIP, even if its VS remains. CP publishes one VIP admission decision, including for
 `unrdup`. Planned withdrawal follows block publication. Emergency withdrawal
 does not wait for CP. Once the approved reader-lag bound expires, a pending
 delivery or clone emission must not use an older allow. This does not recall
@@ -65,15 +49,15 @@ it does not add drop reasons. Management RPC precedence is unchanged.
 | S1 Live base structure | Validate the fixed IP header, declared lengths and the complete IPv4 option-region bounds against the available packet. Do not scan individual options or access transport here. |
 | S2 Family admission | IPv4: real-fragment floor, then options in wire order, then upper-protocol dispatch (including unsupported AH/ESP). In one option, bounds/length/pointer validation precedes remaining-route semantics. IPv6: walk the chain in wire order; a ninth supported extension is rejected without reading its body. Within each supported header, bounds/length precede HBH-position and applicable Fragment, Routing or TLV semantics; TLVs follow wire order. Encountered AH/ESP/No Next Header or unsupported upper protocol rejects using the validated protocol tag, without inspecting an unsupported body. Then dispatch the admitted upper protocol. |
 | S3 ICMP integrity | Bounds-check the required ICMP header/message first; for IPv4 validate the enclosing IPv4 header checksum, then the complete ICMP message checksum. ICMPv6 validates its complete message/pseudo-header checksum. Integrity precedes type, Echo roles and quote parsing. |
-| S4 Branch admission | Reject unsupported ICMP types. Echo: addressed-VIP reply-source role, then request-source/reply-destination role, then acquire required coherent eligibility authority before deciding whether the VIP is linked and active/inactive; acquisition failure is not no-match, an unclaimed VIP uses no-matching-VS, and an all-empty linked set uses Echo-inactive. Only then prepare and hand off the reply, counting any construction failure without a partial reply. No ordinary TCP/UDP VS or service-policy admission, session resolution, real selection or MSS. Error: bounded quote parsing, including structural headers and required fields in wire order, before association/query. Quoted action bits and remaining routes retain their nonexecuting rules. |
-| S5 Ordinary forwarding | Bounds-check required TCP/UDP fields and UDP declared length, then validate applicable IPv4 header checksum before dependent lookup. Do not validate the complete ordinary TCP/UDP checksum. Acquire descriptor/configuration authority before establishing VS match/absence: inability to evaluate is not no-match. Then service-policy availability/evaluation, session-branch choice and eligible-real selection, encapsulation representable length then headroom/buffer, required atomic session commit, handoff. Initial SYN bypasses lookup but requires a pin write; UDP OPS accesses no sessions. MSS belongs to a separate preceding step. Preserve operation-specific dependencies, bounded revalidation/repreparation and no-rollback rules. |
-| S6 External association and delivery | Preserve trusted ingress binding. Complete quote validation and compare the quoted source with the IP destination carrying the ICMP error before association/query. For clones use the post-decapsulation header. Count and drop a mismatch. If association authority cannot be established, classify unprovable rather than fabricate multiple/stale/absent. With established authority, distinguish multiple candidates, a stale-only association, or no association. Query only a valid unique association; indeterminate counted-drops before delivery/fanout. Owned uses local l3b delivery: acquire required authority, resolve the session and validate its live pin, prepare encapsulation with representable length before headroom/buffer, then any required atomic permitted refresh/copy-forward commit and handoff. Preserve operation-specific deadline, suppression and bounded revalidation/repreparation rules; no creation, ordinary service-policy/MSS, reselection, rebind, requery or refanout. Fanout readiness is not a delivery gate. Not-owned counts and drops a received clone without reservation. Only a not-owned original checks unknown peer configuration, missing needed source, peers-above-burst, then credit/reservation. |
+| S4 Branch admission | Reject unsupported ICMP types. Echo: addressed-VIP reply-source role, then request-source/reply-destination role, then acquire required coherent eligibility authority before deciding whether the VIP is linked and active/inactive; acquisition failure is not no-match, an unclaimed VIP uses no-matching-VS, and an all-empty linked set uses Echo-inactive. Only then prepare and hand off the reply, counting any construction failure without a partial reply. No ordinary TCP/UDP VS admission, session resolution, real selection or MSS. Error: bounded quote parsing, including structural headers and required fields in wire order, before association/query. Quoted action bits and remaining routes retain their nonexecuting rules. |
+| S5 Ordinary forwarding | Bounds-check required TCP/UDP fields and UDP declared length, then validate applicable IPv4 header checksum before dependent lookup. Do not validate the complete ordinary TCP/UDP checksum. Acquire descriptor/configuration authority before establishing VS match/absence: inability to evaluate is not no-match. Then session-branch choice and eligible-real selection, encapsulation representable length then headroom/buffer, required atomic session commit, handoff. Initial SYN bypasses lookup but requires a pin write; UDP OPS accesses no sessions. MSS belongs to a separate preceding step. Preserve operation-specific dependencies, bounded revalidation/repreparation and no-rollback rules. |
+| S6 External association and delivery | Preserve trusted ingress binding. Complete quote validation and compare the quoted source with the IP destination carrying the ICMP error before association/query. For clones use the post-decapsulation header. Count and drop a mismatch. If association authority cannot be established, classify unprovable rather than fabricate multiple/stale/absent. With established authority, distinguish multiple candidates, a stale-only association, or no association. Query only a valid unique association; indeterminate counted-drops before delivery/fanout. Owned uses local l3b delivery: acquire required authority, resolve the session and validate its live pin, prepare encapsulation with representable length before headroom/buffer, then any required atomic permitted refresh/copy-forward commit and handoff. Preserve operation-specific deadline, suppression and bounded revalidation/repreparation rules; no creation, MSS, reselection, rebind, requery or refanout. Fanout readiness is not a delivery gate. Not-owned counts and drops a received clone without reservation. Only a not-owned original checks unknown peer configuration, missing needed source, peers-above-burst, then credit/reservation. |
 | S7 Funded peer attempts | Independently for each funded peer: allocation, complete-copy, representable length, then headroom. Stop that failed attempt only; attempt all remaining funded peers without retries/refunds. These failures are not original terminal drops. |
 
 **Selected ordinary integrity and UDP-length policy:**
 
 - At S5 validate the complete IPv4 header, including admitted options. Invalid
-  header checksum counted-drops before lookup, policy, session or selector effects.
+  header checksum counted-drops before lookup, session or selector effects.
   A hardware result substitutes only with trusted evidence that it covers this
   exact admitted header; otherwise validate it in software. There is no IPv6
   header checksum. S1/S2 and the separate S3 ICMP checks retain their precedence.
@@ -100,7 +84,7 @@ it does not add drop reasons. Management RPC precedence is unchanged.
 Conformance vectors (NOT RUN): invalid IPv4 header checksum plus unknown VS gives
 the module-only IPv4-header-checksum reason; invalid transport length plus bad
 IPv4 checksum gives transport-structure failure. With valid structure/header,
-bad TCP/nonzero UDP checksum alone does not reject or bypass ordinary policy and
+bad TCP/nonzero UDP checksum alone does not reject or bypass ordinary
 session processing. Test zero UDP checksums in both families; UDP lengths 7, 8,
 equal to and greater than IP transport extent; shorter UDP length preserves the
 complete IP bytes. Include admitted IPv4 options, segmented headers, forged or
@@ -108,7 +92,7 @@ unavailable hardware evidence and MSS checksum adjustment without full repair.
 
 On the first terminal fault, stop later dependent processing and count only that
 primary terminal reason at this owner, with the entry byte snapshot. Earlier
-native COUNT, successful WRR consumption or preparation are not rolled back;
+successful WRR consumption or preparation are not rolled back;
 session atomicity and postcommit behavior remain as specified. Funded clones use
 their separate S7 attempts, not a global stop after the first failed peer.
 
@@ -120,7 +104,7 @@ their separate S7 attempts, not a global stop after the first failed peer.
   IPv4 upper protocols counted-drop, preserving separate TCP/UDP admission,
   Echo and supported ICMP-error paths rather than rejecting all IPv4 ICMP.
 - Bounded validation and real-fragment rejection precede dispatch. Ordinary
-  TCP/UDP traffic alone follows VS lookup, bound service-policy admission,
+  TCP/UDP traffic alone follows VS lookup,
   session-branch choice and eligible-real selection, then
   encapsulation, then, only if session mutation is needed, the required atomic
   session insert/refresh/copy-forward or authorized rebind commit before handoff.
@@ -134,7 +118,7 @@ their separate S7 attempts, not a global stop after the first failed peer.
   successful commit, later transmission loss does not roll the session back.
   Lookup/selection alone is not a session commit; the same late-commit boundary
   applies to permitted reverse-session delivery refresh. Echo and ICMP errors use the separate paths below,
-  not ordinary TCP/UDP VS or service-policy admission.
+  not ordinary TCP/UDP VS admission.
 - Before Echo reply generation, apply SourceSet separately to the addressed VIP
   as future reply source and to the request source as a valid request source and
   future reply destination. A forbidden address on either leg consumes and
@@ -207,9 +191,9 @@ their separate S7 attempts, not a global stop after the first failed peer.
   All linked VSes at that family/VIP share the counter; equal VIPs in different
   ModuleConfigs do not merge counters. All-empty and other no-response outcomes
   are not reply-counter events; existing counted-drop accounting still applies.
-  This binding is distinct from VS-scoped native policy counters; F38 selects
-  current-binding readback and accumulation identity, not continuity. The remaining
-  counter naming and protected-lifetime implementation remain downstream.
+  F38 selects current-binding readback and accumulation identity, not
+  continuity. The remaining counter naming and protected-lifetime implementation
+  remain downstream.
 - Supported incoming Echo Request and error types accept every code in 0..255;
   code alone is never grounds for rejection. Length, fragment, quote and
   ownership validation still apply, including the incoming real-fragment floor.
@@ -517,13 +501,13 @@ The following vectors are required and **NOT RUN**:
   the current mode set and is rejected rather than mapped to GRE.
 - Packet parsing floor: every real IPv4 packet with MF or a nonzero fragment
   offset and every IPv6 packet with M or a nonzero fragment offset receives a
-  dedicated counted drop before transport access, VS lookup, ACL evaluation,
+  dedicated counted drop before transport access, VS lookup,
   session, selector, or encapsulation.
 - IPv4 source-route options: on live IPv4 packets, an LSRR (type 131) or SSRR
   (type 137) option with a remaining route, meaning a well-formed option whose
   pointer is not greater than its length, counted-drops before dispatch with a
   dedicated source-route reason: no transport-dependent processing, VS lookup,
-  ACL evaluation, session/selector effects, Echo reply or encapsulation. A
+  session/selector effects, Echo reply or encapsulation. A
   malformed option counted-drops under a distinct malformed-option reason,
   never the remaining-route reason for that option. Before classifying the
   route, require length of at least 3 within the IPv4 option area and
@@ -546,7 +530,7 @@ The following vectors are required and **NOT RUN**:
 - Live IPv6 processing walks at most eight bounds-checked Hop-by-Hop, Routing,
   Destination Options and Fragment headers. A ninth supported extension
   counted-drops before transport access or state effects. Encountered live AH
-  counted-drops as unsupported before transport-dependent processing, ACL,
+  counted-drops as unsupported before transport-dependent processing,
   session/selector effects, Echo or fanout; separate set_mss does not bypass this
   admission. This is not
   an authentication-failure claim. IPv4 protocol51 also follows unsupported drop.
@@ -568,7 +552,7 @@ The following vectors are required and **NOT RUN**:
   header counts toward the extension bound. There is no separate repeated-Fragment
   rejection. The live parsing floor still rejects any non-atomic Fragment header;
   quote structure and transport availability checks remain separate. Exact-port
-  VS and ACL port predicates require an available transport header; missing
+  VS port predicates require an available transport header; missing
   fields fail closed. These TCP/UDP port predicates do not precede Echo or
   the separate ICMP-error path; no second error parser is introduced in l3b.
   Hop-by-Hop is permitted only immediately after the corresponding IPv6 base
@@ -578,7 +562,7 @@ The following vectors are required and **NOT RUN**:
   ordering for all extensions nor an ICMP Parameter Problem response promise.
   Live incoming packets on these l3b paths validate every Hop-by-Hop and
   Destination Options TLV completely within its validated extension-header
-  boundary before transport-dependent processing, ACL evaluation, session/selector
+  boundary before transport-dependent processing, session/selector
   effects, Echo response or fanout. Pad1 occupies one byte; PadN requires a present
   length and all declared bytes within the header. Padding is the only explicitly
   supported option; all others are unknown for this admission policy. Unknown

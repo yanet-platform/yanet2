@@ -50,6 +50,8 @@ l3b_handle_packets(
 	struct packet *ip4_packets[input_count];
 	uint32_t ip4_result[input_count];
 	uint64_t ip4_idx = 0;
+	uint8_t packet_admitted[input_count];
+	uint32_t packet_idx = 0;
 
 	struct packet *ip6_packets[input_count];
 	uint32_t ip6_result[input_count];
@@ -58,10 +60,11 @@ l3b_handle_packets(
 	for (struct packet *packet = packet_list_first(&packet_front->input);
 	     packet != NULL;
 	     packet = packet->next) {
-		// Real fragments never reach the classifiers or the virtual
-		// services: they are dropped in the consuming loop below,
-		// before any lookup.
-		if ((packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0) {
+		bool admitted =
+			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) == 0 &&
+			l3b_packet_admission_is_valid(packet);
+		packet_admitted[packet_idx++] = admitted;
+		if (!admitted) {
 			continue;
 		}
 
@@ -108,22 +111,24 @@ l3b_handle_packets(
 	ip6_idx = 0;
 
 	struct packet *packet;
+	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
+		if (!packet_admitted[packet_idx++]) {
+			packet_front_drop(packet_front, packet);
+			continue;
+		}
+
 		uint16_t type = packet->network_header.type;
-		bool fragmented =
-			(packet->flags & (1 << PACKET_FLAG_FRAGMENTED)) != 0;
 		bool headers_resident =
 			l3b_packet_headers_are_head_resident(packet);
 		bool classified =
-			!fragmented && headers_resident &&
+			headers_resident &&
 			(type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4) ||
 			 type == rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) &&
 			l3b_packet_has_transport(packet);
 
 		if (!classified) {
-			if (fragmented || !headers_resident) {
-				// Fragments and nonresident required headers
-				// counted-drop before any lookup.
+			if (!headers_resident) {
 				packet_front_drop(packet_front, packet);
 			} else {
 				packet_front_output(packet_front, packet);
@@ -193,7 +198,6 @@ l3b_handle_packets(
 				l3b_module_ectx_service_counters(
 					module_ectx, link_idx
 				);
-
 			int result = l3b_virtual_service_process(
 				dp_worker,
 				virtual_service,

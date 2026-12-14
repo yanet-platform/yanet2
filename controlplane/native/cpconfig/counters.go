@@ -3,7 +3,10 @@
 package cpconfig
 
 import (
+	"bytes"
 	"fmt"
+	"strconv"
+	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -63,33 +66,59 @@ func counterLookup(counters *layout.CounterRegistry, name string) uint32 {
 	return registry.StrLookup(&counters.StrIndex, name, counterNameSize, counterName(counters))
 }
 
-// counterRegistryExpand moves a registry's names to an array of that
-// capacity, as counter_registry_expand does.
-func counterRegistryExpand(counters *layout.CounterRegistry, capacity uint64) error {
-	context := counters.MemoryContext.Get()
-	grown, ok := shmalloc.AllocArray[layout.Counter](context, capacity)
-	if !ok {
-		return fmt.Errorf("allocate counter names: %w", shmalloc.ErrNoMemory)
-	}
+func replaceCounterNames(counters *layout.CounterRegistry, grown []layout.Counter) {
 	old := counterNames(counters)
-	copy(grown, old)
+	copy(grown, old[:counters.Count])
 	counters.Names.Set(&grown[0])
-	counters.Capacity = capacity
-	shmalloc.FreeArray(context, old)
+	counters.Capacity = uint64(len(grown))
+	shmalloc.FreeArray(counters.MemoryContext.Get(), old)
+}
+
+// reserveCounterRange keeps the old names live until both allocations
+// have succeeded, so a failed range leaves the registry intact.
+func reserveCounterRange(counters *layout.CounterRegistry, count, capacity uint64) error {
+	context := counters.MemoryContext.Get()
+	var grown []layout.Counter
+	if count > counters.Capacity {
+		var ok bool
+		grown, ok = shmalloc.AllocArray[layout.Counter](context, capacity)
+		if !ok {
+			return fmt.Errorf("allocate counter names: %w", shmalloc.ErrNoMemory)
+		}
+	}
+	if !registry.StrReserve(&counters.StrIndex, count, counterNameSize, counterName(counters)) {
+		shmalloc.FreeArray(context, grown)
+		return fmt.Errorf("allocate counter index: %w", shmalloc.ErrNoMemory)
+	}
+	if grown != nil {
+		replaceCounterNames(counters, grown)
+	}
 	return nil
 }
 
-// counterInsert adds a counter name to a registry, growing it as
-// counter_registry_insert does, and returns its index.
+// counterInsert frees the old names before growing the index so that
+// the index can use their block, as in C.
 func counterInsert(counters *layout.CounterRegistry, name string, size uint64, age uint32) (uint64, error) {
 	if counters.Count >= counters.Capacity {
-		if err := counterRegistryExpand(counters, max(counters.Capacity*2, 8)); err != nil {
-			return counterUnplaced, err
+		capacity := counters.Capacity * 2
+		if capacity == 0 {
+			capacity = 8
 		}
+		grown, ok := shmalloc.AllocArray[layout.Counter](counters.MemoryContext.Get(), capacity)
+		if !ok {
+			return counterUnplaced, fmt.Errorf("allocate counter names: %w", shmalloc.ErrNoMemory)
+		}
+		replaceCounterNames(counters, grown)
 	}
-	if !registry.StrInsert(&counters.StrIndex, name, counterNameSize, uint32(counters.Count), counterName(counters)) {
+	if !registry.StrReserve(&counters.StrIndex, counters.Count+1, counterNameSize, counterName(counters)) {
 		return counterUnplaced, fmt.Errorf("index counter %q: %w", name, shmalloc.ErrNoMemory)
 	}
+	return placeCounter(counters, name, size, age), nil
+}
+
+// placeCounter appends a known-unique name after reservation.
+func placeCounter(counters *layout.CounterRegistry, name string, size uint64, age uint32) uint64 {
+	registry.StrPlace(&counters.StrIndex, name, counterNameSize, uint32(counters.Count))
 	counter := &counterNames(counters)[counters.Count]
 	shm.CopyString(counter.Name[:], name)
 	counter.Size = size
@@ -97,7 +126,7 @@ func counterInsert(counters *layout.CounterRegistry, name string, size uint64, a
 	counter.Offset = counterUnplaced
 	counter.Flags = 0
 	counters.Count++
-	return counters.Count - 1, nil
+	return counters.Count - 1
 }
 
 // CheckCounterName refuses a counter name a counter registry cannot hold
@@ -109,19 +138,23 @@ func CheckCounterName(name string) error {
 	return checkNames("counter", nameField{"name", name, counterNameSize})
 }
 
+func checkCounter(name string, size uint64) error {
+	switch {
+	case size == 0:
+		return fmt.Errorf("counter %q: zero size", name)
+	case size > counterMaxSize:
+		return fmt.Errorf("counter %q: size %d, at most %d", name, size, counterMaxSize)
+	}
+	return CheckCounterName(name)
+}
+
 // RegisterCounter registers a counter of that many values in a module's
 // or an object's counter registry, as counter_registry_register does.
 //
 // It returns the counter's index. A name registered already restarts its
 // age and returns its index, or is refused when its size differs.
 func RegisterCounter(counters *layout.CounterRegistry, name string, size uint64) (uint64, error) {
-	switch {
-	case size == 0:
-		return counterUnplaced, fmt.Errorf("counter %q: zero size", name)
-	case size > counterMaxSize:
-		return counterUnplaced, fmt.Errorf("counter %q: size %d, at most %d", name, size, counterMaxSize)
-	}
-	if err := CheckCounterName(name); err != nil {
+	if err := checkCounter(name, size); err != nil {
 		return counterUnplaced, err
 	}
 	if index := counterLookup(counters, name); index != registry.Invalid {
@@ -134,6 +167,89 @@ func RegisterCounter(counters *layout.CounterRegistry, name string, size uint64)
 		return uint64(index), nil
 	}
 	return counterInsert(counters, name, size, 0)
+}
+
+// RegisterCounterRange registers independent counters with consecutive
+// IDs and returns the first ID.
+//
+// Each name is the prefix followed by its zero-based decimal index in
+// the range. An existing name rejects the entire range. An empty range
+// returns the next ID without reserving any space.
+func RegisterCounterRange(counters *layout.CounterRegistry, prefix string, count int, size uint64) (uint64, error) {
+	base := counters.Count
+	if count == 0 {
+		return base, nil
+	}
+	const counterBytes = uint64(unsafe.Sizeof(layout.Counter{}))
+	const maxCounters = shmalloc.MaxSize / counterBytes
+	if count < 0 || base > maxCounters || uint64(count) > maxCounters-base {
+		return counterUnplaced, fmt.Errorf("cannot add %d counters to %d existing counters", count, base)
+	}
+	if len(prefix) >= counterNameSize-len(strconv.Itoa(count-1)) {
+		return counterUnplaced, fmt.Errorf("%w: counter range name exceeds %d bytes", ErrInvalidName, counterNameSize-1)
+	}
+	if err := checkCounter(prefix, size); err != nil {
+		return counterUnplaced, err
+	}
+	var buffer [counterNameSize]byte
+	start := buffer[:len(prefix)]
+	copy(start, prefix)
+	if err := checkCounterCollisions(counters, start, count); err != nil {
+		return counterUnplaced, err
+	}
+
+	// Use every whole slot in the allocator's power-of-two block so a
+	// following scalar insertion can consume the spare space.
+	total := base + uint64(count)
+	capacity := (uint64(1) << logUp(total*counterBytes)) / counterBytes
+	if err := reserveCounterRange(counters, total, capacity); err != nil {
+		return counterUnplaced, err
+	}
+	for idx := range count {
+		name := strconv.AppendUint(start, uint64(idx), 10)
+		placeCounter(counters, string(name), size, 0)
+	}
+	return base, nil
+}
+
+// checkCounterCollisions walks the smaller of the two sets of names.
+func checkCounterCollisions(counters *layout.CounterRegistry, prefix []byte, count int) error {
+	if counters.Count < uint64(count) {
+		names := counterNames(counters)
+		for idx := range counters.Count {
+			name := shm.Bytes(names[idx].Name[:])
+			if suffix, ok := bytes.CutPrefix(name, prefix); ok && counterSuffixInRange(suffix, count) {
+				return fmt.Errorf("counter %q already registered", name)
+			}
+		}
+		return nil
+	}
+	for idx := range count {
+		name := strconv.AppendUint(prefix, uint64(idx), 10)
+		if counterLookup(counters, string(name)) != registry.Invalid {
+			return fmt.Errorf("counter %q already registered", string(name))
+		}
+	}
+	return nil
+}
+
+// counterSuffixInRange accepts only canonical decimal indices. Stopping
+// at the registry limit bounds the arithmetic even on a long suffix.
+func counterSuffixInRange(suffix []byte, count int) bool {
+	if len(suffix) == 0 || len(suffix) > 1 && suffix[0] == '0' {
+		return false
+	}
+	value := 0
+	for _, digit := range suffix {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+		value = value*10 + int(digit-'0')
+		if value >= count {
+			return false
+		}
+	}
+	return true
 }
 
 // LookupCounter returns a counter's index, or the invalid counter id for

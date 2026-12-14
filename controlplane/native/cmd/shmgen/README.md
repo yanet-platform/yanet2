@@ -37,25 +37,25 @@ A module owns a small executable that retains its configuration roots:
 
 ```rust
 use core::{hint::black_box, ptr};
-use my_module::{Config, Mailbox, MyModule, NO_SLOT, Runtime};
-use yanet_sdk::{Module, ShmLayout};
+use my_module::{Mailbox, MyModule, NO_SLOT, Runtime};
+use yanet_sdk::{Module, ModuleConfig, ShmLayout, layout::{ModuleBinding, module}};
 
 #[derive(ShmLayout)]
 #[repr(C)]
 struct ShmRoots {
-    config: Config,
+    config: ModuleConfig<<MyModule as Module>::Config>,
     runtime: Runtime,
     mailbox: Mailbox,
 }
 
 #[repr(C)]
 pub struct Constants {
-    module_type: &'static str,
+    module_type: ModuleBinding<MyModule>,
     no_slot: u32,
 }
 
 pub static CONSTANTS: Constants = Constants {
-    module_type: <MyModule as Module>::NAME,
+    module_type: module::<MyModule>(),
     no_slot: NO_SLOT,
 };
 
@@ -88,9 +88,33 @@ shmgen -language rust \
     -out controlplane/internal/view/layout_arm64.go \
     -test controlplane/internal/view/layout_arm64_test.go \
     -constants module_layout::CONSTANTS \
-    my_module::Config=Config my_module::Runtime=Runtime \
+    -module module_type=MyModuleRoot,MyHandle \
+    -extern 'github.com/yanet-platform/yanet2/controlplane/native/layout:yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_module>=CpModule' \
+    my_module::Runtime=Runtime \
     my_module::Mailbox=Mailbox
 ```
+
+Repeat `-module FIELD=Root[,Handle]` or `-object FIELD=Root[,Handle]`
+for each registration. `FIELD` selects a field of the retained constants
+static, not a string or the body's type name. `Root` names the complete
+allocation. Its `ModuleHeader` or `ObjectHeader` method returns the header
+address and registered type. `ConfigBody` returns the in-place body. The
+optional name after the comma declares a local SDK owner alias. Implement
+`ReleaseBody` on the root in that package. If the package requires a build
+tag, pass `-tag TAG` to give both generated files the same constraint.
+
+For an object, retain `ObjectConfig<<State as Object>::Config>` and add
+`state_type: ObjectBinding<State>` initialized by `object::<State>()`.
+Use `-object state_type=StateObject,StateHandle` and map
+`yanet_shm::opaque::Opaque<yanet_sys::bindings::cp_object>` to `CpObject`
+in the native layout package. A direct `state: ObjectLink<State>` in a
+bound module body gets a `LinkState(name)` method on the root. The
+generator matches `State` by the Rust type argument, not its payload.
+Collections still use the producer's batch linking logic.
+
+Distinct registrations with the same body get distinct Go types. Missing
+targets, duplicate registrations and unsupported formats fail generation
+before either output changes. Ordinary strings still generate constants.
 
 The generator runs on the build host and does not execute the target ELF.
 The shipping plugin needs no new exports, runtime calls or debuginfo.
@@ -117,7 +141,7 @@ with `-binary`. No execution or C++ compiler is needed for generation.
 SDK modules still need their normal C build for bindgen and the C shim.
 
 The SDK's containers carry their element types into Go, so a root's
-`PerWorkerSlice<Bucket>` gives `Bucket` a view even though the field
+`PerWorker<[Bucket]>` gives `Bucket` a view even though the field
 stores only a table of offsets. The roots structure can hold the module
 allocation, the object allocations and any other type a control plane
 writes as fields.
@@ -192,8 +216,10 @@ arguments, would be taken by another type.
   containers become the `shm` package's generic containers of their
   element, each once its words are checked against the container's
   layout: `ShmBox<T>` is `shm.Box[T]`, `ShmSlice<T>` `shm.Slice[T]`,
-  `PerWorker<T>` `shm.PerWorker[T]` and `PerWorkerSlice<T>`
-  `shm.PerWorkerSlice[T]`, the element from the DWARF template argument.
+  `PerWorker<T>` `shm.PerWorker[T]`, `PerWorker<[T]>` `shm.PerWorkerSlice[T]`
+  and `PerWorker<Chunks<T>>` `shm.PerWorkerChunks[T]`. A fixed array is one
+  slot. The generator checks the worker field's single descriptor and uses
+  its DWARF template argument for the element, not the logical shape.
   Other SDK types are ordinary concrete structures from DWARF. Raw Rust
   pointers become opaque `shm.Local` words; they are not inferred to be
   relative pointers.
@@ -204,26 +230,11 @@ arguments, would be taken by another type.
 - A module's constants come from one static of a `#[repr(C)]` structure in
   the layout target, named through `-constants qualified::STATIC`. Each
   field becomes a Go constant of its name: an integer of its width and
-  signedness, or a `&'static str` as a `string`. shmgen reads the values
-  from the binary's data, following the relocation of each string's
-  pointer, and refuses a field of another type. The static must be
-  located by its address (`DW_OP_addr`, as DWARF 4 writes it); a DWARF 5
-  address index fails generation:
-
-  ```rust
-  #[repr(C)]
-  pub struct Constants {
-      module_type: &'static str,
-      no_slot: u32,
-  }
-
-  pub static CONSTANTS: Constants = Constants {
-      module_type: <MyModule as Module>::NAME,
-      no_slot: NO_SLOT,
-  };
-  ```
-
-  Retain the static with the roots, as the layout target above does.
+  signedness, a `&'static str` as a `string`, or the name of a module
+  binding selected by `-module`. shmgen follows each string's relocation
+  and refuses other field types. The static must be located by its address
+  (`DW_OP_addr`, as DWARF 4 writes it); a DWARF 5 address index fails
+  generation.
 - Explicit tagged enums expose `Tag`, raw `Payload`, per-variant tag
   constants and `AsVariant` accessors. Set the tag before obtaining the
   payload view. Accessors return nil for an inactive variant. A variant's

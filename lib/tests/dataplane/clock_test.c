@@ -119,6 +119,50 @@ test_nine_hour_uptime_within_bound(void) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that a timestamp counter reading converts to the base real
+// time plus the elapsed nanoseconds, at a frequency where the
+// multiplier divides evenly and the result is exact.
+static int
+test_ticks_to_time_ns_adds_elapsed(void) {
+	// Chosen so that only the exact conversion passes.
+	//
+	// The counter the clock was set at is non-zero and the reading is
+	// above 32 bits and no multiple of 1024, so a conversion that
+	// subtracts that counter again, resolves only the high half of the
+	// reading or drops its low bits is caught.
+	struct tsc_clock clock = {
+		.tsc_to_ns_mult = tsc_clock_mult_from_hz(2000000000ULL),
+		.real_time_ns = 1700000000123456789ULL,
+		.timestamp_counter = 9876543210ULL,
+	};
+
+	TEST_ASSERT_EQUAL(
+		tsc_clock_ticks_to_time_ns(&clock, 4419424084ULL),
+		1700000000123456789ULL + 2209712042ULL,
+		"reading above 32 bits at 2GHz"
+	);
+
+	return TEST_SUCCESS;
+}
+
+// Verifies that a clock left with a zero multiplier by an uncalibrated
+// TSC reads its base real time.
+static int
+test_ticks_to_time_ns_zero_multiplier(void) {
+	struct tsc_clock clock = {
+		.tsc_to_ns_mult = tsc_clock_mult_from_hz(0),
+		.real_time_ns = 1700000000000000000ULL,
+	};
+
+	TEST_ASSERT_EQUAL(
+		tsc_clock_ticks_to_time_ns(&clock, 123456789ULL),
+		1700000000000000000ULL,
+		"uncalibrated clock stays at its base time"
+	);
+
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -134,6 +178,10 @@ main(void) {
 		{"exact_frequencies", test_exact_frequencies},
 		{"nine_hour_uptime_within_bound",
 		 test_nine_hour_uptime_within_bound},
+		{"ticks_to_time_ns_adds_elapsed",
+		 test_ticks_to_time_ns_adds_elapsed},
+		{"ticks_to_time_ns_zero_multiplier",
+		 test_ticks_to_time_ns_zero_multiplier},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

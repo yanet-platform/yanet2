@@ -72,17 +72,21 @@ func FiniObjects(objects []*layout.CpObject) {
 	shmalloc.ContextFiniMany(contexts)
 }
 
+// CheckObjectName checks the instance name before a typed builder allocates.
+func CheckObjectName(name string) error {
+	return checkNames("object", nameField{"name", name, len(layout.CpObject{}.Name)})
+}
+
 // CheckObjectNames refuses an object type or name its field cannot hold
 // whole.
 //
 // A typed build checks them before it allocates its object, so a refused
 // name leaves the agent untouched.
 func CheckObjectNames(objectType, name string) error {
-	return checkNames(
-		"object",
-		nameField{"type", objectType, len(layout.CpObject{}.Type)},
-		nameField{"name", name, len(layout.CpObject{}.Name)},
-	)
+	if err := checkNames("object", nameField{"type", objectType, len(layout.CpObject{}.Type)}); err != nil {
+		return err
+	}
+	return CheckObjectName(name)
 }
 
 // lookupDataplaneObject returns the index of the dataplane's object type
@@ -367,6 +371,10 @@ func deleteObjects(instance *zone.Instance, objectType string, names []string, e
 
 // linkingModule returns the first module of the generation that links an
 // object of a type and one of the names given, and that name, or nil.
+//
+// It is the delete's side of the rule linkedObjectSlots applies to the
+// build: an object has an execution context exactly while a delete refuses
+// it as linked.
 func linkingModule(gen *layout.CpConfigGen, objectType string, names map[string]struct{}) (*layout.CpModule, string) {
 	for _, item := range registry.Items(&gen.ModuleRegistry.EntityRegistry.Registry) {
 		module := registry.Container[layout.CpModule](item, 0)
@@ -381,4 +389,26 @@ func linkingModule(gen *layout.CpConfigGen, objectType string, names map[string]
 		}
 	}
 	return nil, ""
+}
+
+// linkedObjectSlots reports, per slot of the generation's object registry,
+// whether a module configuration of the generation links the object in it.
+//
+// It is the build's side of the rule linkingModule applies to a delete: an
+// object gets an execution context exactly while a delete refuses it as
+// linked, whichever module links it, reached by a device or not. Each link
+// is looked up in the object registry, as the build of a module's context
+// looks it up, so a link naming no published object marks nothing.
+func linkedObjectSlots(gen *layout.CpConfigGen) []bool {
+	linked := make([]bool, gen.ObjectRegistry.EntityRegistry.Registry.Capacity)
+	for _, item := range registry.Items(&gen.ModuleRegistry.EntityRegistry.Registry) {
+		module := registry.Container[layout.CpModule](item, 0)
+		for _, link := range registry.Slice(module.Objects.Get(), module.ObjectCount) {
+			objectType, objectName := shm.String(link.Type[:]), shm.String(link.Name[:])
+			if index, ok := registry.LookupObjectIndex(&gen.ObjectRegistry, objectType, objectName); ok {
+				linked[index] = true
+			}
+		}
+	}
+	return linked
 }

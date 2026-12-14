@@ -11,7 +11,7 @@ use yanet_sdk::Open;
 use yanet_sdk_testing::BlockArena;
 use yanet_shm::shm::ShmLayout;
 use yanet_sys::dp::{
-    __private::ClaimOverlap, Batch, ChunksMut, CommitCx, Cx, Module, PerWorkerChunks, Verdict, WorkerChunks,
+    __private::ClaimOverlap, Batch, Chunks, ChunksMut, CommitCx, Cx, Module, PerWorker, Verdict, WorkerChunks,
 };
 
 use crate::common::{Ectx, numbered, write};
@@ -19,17 +19,13 @@ use crate::common::{Ectx, numbered, write};
 /// Workers the chunks are laid out for.
 const WORKERS: usize = 3;
 
-/// Chunks of each worker.
-const CHUNKS: usize = 3;
-
-/// Values in a chunk, not a power of two, so an index splits by its
-/// reciprocal.
-const LEN: usize = 3;
+/// A nonbinary width and a short final chunk in each row.
+const ROW: [usize; 3] = [3, 3, 2];
 
 /// Configuration of a chunk-counting module: chunks of `u64`s per worker.
 #[repr(C)]
 struct Chunked {
-    values: PerWorkerChunks<u64>,
+    values: PerWorker<Chunks<u64>>,
 }
 
 // SAFETY: a per-worker chunks field, an offset and three counts, which accept
@@ -43,19 +39,26 @@ struct Counts<'cx, T> {
     values: ChunksMut<'cx, T>,
 }
 
-/// Lays out the table and the [`WORKERS`] rows of `chunks` zeroed chunks of
-/// `len` values of a per-worker chunks field at an address, and returns each
-/// worker's chunk blocks.
+/// Lays out a table with independent zeroed blocks of the requested lengths.
 ///
 /// # Safety
 ///
-/// The address is a per-worker chunks field in a block of the arena that
-/// nothing references.
-unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, chunks: usize, len: usize) -> Vec<Vec<usize>> {
+/// The address is a per-worker chunks field in an unreferenced arena block.
+/// Each row must have at least one block. All but the last must contain
+/// the full positive width, and the last must hold one to that many values.
+unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, width: usize, lengths: &[usize]) -> Vec<Vec<usize>> {
+    let chunks = lengths.len();
     let table = arena.alloc(WORKERS * chunks * size_of::<isize>()).as_ptr().addr();
-    let size = PerWorkerChunks::<u64>::chunk_block(len).expect("chunk size");
     let blocks: Vec<Vec<usize>> = (0..WORKERS)
-        .map(|_| (0..chunks).map(|_| arena.alloc(size).as_ptr().addr()).collect())
+        .map(|_| {
+            lengths
+                .iter()
+                .map(|&len| {
+                    let size = PerWorker::<Chunks<u64>>::chunk_block(len).expect("chunk size");
+                    arena.alloc(size).as_ptr().addr()
+                })
+                .collect()
+        })
         .collect();
     // SAFETY: the table holds a word per chunk of every worker, just
     // allocated, and the field its four words (caller contract).
@@ -72,8 +75,8 @@ unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, chunks: usize
             [
                 table as isize - field as isize,
                 WORKERS as isize,
-                chunks as isize,
-                len as isize,
+                lengths.iter().sum::<usize>() as isize,
+                width as isize,
             ],
         );
     }
@@ -81,13 +84,14 @@ unsafe fn lay_out_chunks(arena: &'static BlockArena, field: usize, chunks: usize
 }
 
 /// The values in each chunk of each worker's blocks.
-fn values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>], len: usize) -> Vec<Vec<Vec<u64>>> {
+fn values<M: Module>(ectx: &Ectx<M>, blocks: &[Vec<usize>], lengths: &[usize]) -> Vec<Vec<Vec<u64>>> {
     blocks
         .iter()
         .map(|row| {
             row.iter()
-                .map(|&block| {
-                    let first = PerWorkerChunks::<u64>::first_element(block);
+                .zip(lengths)
+                .map(|(&block, &len)| {
+                    let first = PerWorker::<Chunks<u64>>::first_element(block);
                     (0..len)
                         // SAFETY: each value lies in its chunk, aligned, and
                         // was zeroed by the arena or written by a handler that
@@ -135,18 +139,18 @@ fn test_per_worker_chunks_opened_values_change_in_place_across_calls() {
     // packet.
     let mut ectx = unsafe {
         Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, CHUNKS, LEN);
+            blocks = lay_out_chunks(arena, body, 3, &ROW);
         })
     };
 
-    // First bytes 0 to 9, the last past the nine values, then 0 to 3.
+    // Include both the first padding index and the start of a missing block.
     ectx.run(&mut numbered(10));
     ectx.run(&mut numbered(4));
 
-    let zero = vec![vec![0; LEN]; CHUNKS];
+    let zero = vec![vec![0; 3], vec![0; 3], vec![0; 2]];
     assert_eq!(
-        vec![zero.clone(), vec![vec![2, 2, 2], vec![2, 1, 1], vec![1, 1, 1]], zero],
-        values(&ectx, &blocks, LEN)
+        vec![zero.clone(), vec![vec![2, 2, 2], vec![2, 1, 1], vec![1, 1]], zero],
+        values(&ectx, &blocks, &ROW)
     );
 }
 
@@ -156,7 +160,7 @@ fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
     // SAFETY: as above.
     let ectx = unsafe {
         Ectx::<Tally>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, CHUNKS, LEN);
+            blocks = lay_out_chunks(arena, body, 3, &ROW);
         })
     };
 
@@ -165,7 +169,8 @@ fn test_per_worker_chunks_handle_claims_each_chunk_of_its_worker() {
     assert_eq!(
         blocks[1]
             .iter()
-            .map(|&block| (PerWorkerChunks::<u64>::first_element(block), LEN * size_of::<u64>()))
+            .zip(ROW)
+            .map(|(&block, len)| (PerWorker::<Chunks<u64>>::first_element(block), len * size_of::<u64>()))
             .collect::<Vec<_>>(),
         claims
     );
@@ -177,7 +182,7 @@ fn test_per_worker_chunks_of_a_power_of_two_length_split_by_shift() {
     // SAFETY: as above, with chunks of four values.
     let mut ectx = unsafe {
         Ectx::<Tally>::on_worker(2, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, 2, 4);
+            blocks = lay_out_chunks(arena, body, 4, &[4, 4]);
         })
     };
 
@@ -186,17 +191,15 @@ fn test_per_worker_chunks_of_a_power_of_two_length_split_by_shift() {
     let zero = vec![vec![0; 4]; 2];
     assert_eq!(
         vec![zero.clone(), zero, vec![vec![1, 1, 1, 1], vec![1, 1, 1, 1]]],
-        values(&ectx, &blocks, 4)
+        values(&ectx, &blocks, &[4, 4])
     );
 }
 
 #[test]
 fn test_per_worker_chunks_of_no_table_claim_and_give_nothing() {
-    // SAFETY: the words are a field of no table, three workers and three
-    // chunks of three values; the module counts no counter and redirects no
-    // packet.
-    let mut ectx =
-        unsafe { Ectx::<Tally>::on_worker(2, &[0, WORKERS as u64, CHUNKS as u64, LEN as u64], |_, _, _| {}) };
+    // SAFETY: a null table exposes no blocks to any worker, even with
+    // nonzero length and width. The module needs no counters or redirects.
+    let mut ectx = unsafe { Ectx::<Tally>::on_worker(2, &[0, WORKERS as u64, 9, 3], |_, _, _| {}) };
 
     ectx.run(&mut numbered(3));
 
@@ -235,23 +238,44 @@ impl Module for Carry {
 }
 
 #[test]
-fn test_per_worker_chunks_disjoint_values_change_together_within_and_across_chunks() {
+fn test_per_worker_chunks_only_block_can_be_short() {
     let mut blocks = Vec::new();
-    // SAFETY: as above.
+    // SAFETY: the single block contains the three values the field declares.
     let mut ectx = unsafe {
         Ectx::<Carry>::on_worker(1, &[], |arena, body, _| {
-            blocks = lay_out_chunks(arena, body, CHUNKS, LEN);
+            blocks = lay_out_chunks(arena, body, 8, &[3]);
         })
     };
 
-    // First bytes 0 to 8: pairs within a chunk, pairs across each boundary
-    // and the last value with one past the values.
+    let mut claims = Vec::new();
+    ectx.prepared().claims(&mut |first, bytes| claims.push((first, bytes)));
+    let first = PerWorker::<Chunks<u64>>::first_element(blocks[1][0]);
+    assert_eq!(vec![(first, 3 * size_of::<u64>())], claims);
+
+    // Pairs (0, 1) and (1, 2) succeed. Accepting (2, 3) would increment
+    // the final real value once more, even though its neighbour is padding.
+    ectx.run(&mut numbered(3));
+    assert_eq!(vec![1, 3, 2], values(&ectx, &blocks, &[3])[1][0]);
+}
+
+#[test]
+fn test_per_worker_chunks_disjoint_values_change_together_within_and_across_chunks() {
+    let mut blocks = Vec::new();
+    // SAFETY: each worker has two full blocks of three and a tail of two
+    // in the field at the start of the configuration.
+    let mut ectx = unsafe {
+        Ectx::<Carry>::on_worker(1, &[], |arena, body, _| {
+            blocks = lay_out_chunks(arena, body, 3, &ROW);
+        })
+    };
+
+    // Include pairs straddling a boundary and the end of the short tail.
     ectx.run(&mut numbered(9));
 
-    let zero = vec![vec![0; LEN]; CHUNKS];
+    let zero = vec![vec![0; 3], vec![0; 3], vec![0; 2]];
     assert_eq!(
-        vec![zero.clone(), vec![vec![1, 3, 3], vec![3, 3, 3], vec![3, 3, 2]], zero],
-        values(&ectx, &blocks, LEN)
+        vec![zero.clone(), vec![vec![1, 3, 3], vec![3, 3, 3], vec![3, 2]], zero],
+        values(&ectx, &blocks, &ROW)
     );
 }
 
@@ -279,7 +303,7 @@ fn test_per_worker_chunks_handles_of_one_field_resolved_twice_are_refused() {
     // chunks for every worker; the module redirects no packet.
     let committed = unsafe {
         Ectx::<Twice>::try_on_worker(0, &[], |arena, body, _| {
-            lay_out_chunks(arena, body, CHUNKS, LEN);
+            lay_out_chunks(arena, body, 3, &ROW);
         })
     };
 

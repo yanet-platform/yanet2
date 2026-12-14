@@ -33,12 +33,10 @@ var ErrInvalidPrefix = errors.New("invalid prefix")
 // NewConfig builds a decap configuration in the agent's memory whose
 // module decapsulates packets with an outer destination in a prefix.
 //
-// It takes the cgo control plane's steps: the configuration with empty
-// prefix trees, an add per prefix, and the configuration's free when an
-// add fails. A name its field cannot hold whole and a prefix naming no
-// network are refused before anything is allocated. A failure frees what
-// the build took and unlinks its memory contexts; an exhausted agent
-// fails with the allocator's out-of-memory error.
+// It builds empty prefix trees and adds each prefix. A name its field cannot
+// hold whole and a prefix naming no network are refused before allocation.
+// A failure frees what the build took and unlinks its memory contexts; an
+// exhausted agent fails with the allocator's out-of-memory error.
 func NewConfig(owner *agent.Agent, name string, prefixes []netip.Prefix) (*layout.CpModule, error) {
 	if err := cpconfig.CheckModuleNames(moduleType, name); err != nil {
 		return nil, err

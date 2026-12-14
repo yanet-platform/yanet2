@@ -69,3 +69,16 @@ static inline uint64_t
 tsc_clock_ticks_to_ns(uint64_t ticks, uint64_t mult) {
 	return (uint64_t)(((__uint128_t)ticks * mult) >> 32);
 }
+
+// Convert a timestamp counter reading to real time in nanoseconds.
+//
+// The reading arrives as an argument because a translation unit of the
+// native layout reaches this header and compiles without DPDK, so it
+// cannot read the counter itself. A per-round caller reads the counter
+// on the DPDK side and converts here, so the whole read inlines into
+// the caller.
+static inline uint64_t
+tsc_clock_ticks_to_time_ns(const struct tsc_clock *clock, uint64_t tsc) {
+	return clock->real_time_ns +
+	       tsc_clock_ticks_to_ns(tsc, clock->tsc_to_ns_mult);
+}

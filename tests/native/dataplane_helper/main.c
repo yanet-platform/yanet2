@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <linux/futex.h>
+#include <linux/mman.h>
 #include <sched.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -26,7 +27,10 @@
 #include "common/memory_block.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/zone.h"
-#include "lib/dataplane_ut/dataplane_ut.h"
+#include "lib/dataplane/packet/data.h"
+#include "lib/dataplane/worker/counters.h"
+#include "lib/dataplane_ut/dataplane_ut.inc.h"
+#include "lib/dataplane_ut/mempool.h"
 #include "lib/dataplane_ut/stages.h"
 #include "lib/logging/log.h"
 
@@ -40,8 +44,18 @@ static int spins = 32768;
 // The harness and what it holds between requests.
 static struct dataplane_ut *ut;
 static struct dataplane_ut_round_result result;
-static struct dataplane_ut_batch *batch;
-static const uint16_t *batch_devices;
+static uint8_t *scratch;
+static uint8_t *batch_memory;
+
+// The worker can relink packets and a callback can overwrite scratch.
+// All original slots live and die together, independently of their links.
+static struct {
+	struct rte_mempool *pool;
+	size_t used;
+	struct packet_list input;
+	uint16_t *devices;
+	struct dataplane_ut_batch *batch;
+} benchmark;
 
 static void
 futex(uint32_t *word, int op, uint32_t value) {
@@ -140,6 +154,9 @@ sync_zone(struct zone *zone) {
 				block = next;
 			}
 		}
+		if (zone == &zones[1]) {
+			test_rx_sync_shadow(ut->mempool);
+		}
 	}
 	spinlock_unlock(&allocator->lock);
 }
@@ -159,8 +176,7 @@ mark_zone(struct zone *zone) {
 // client built, past its buffer rounded up to the mbuf alignment.
 //
 // The parser may read up to that alignment. The client builds each such
-// segment, its mbuf and buffer, in a block of its own; a benchmark batch
-// packs its packets into one block.
+// segment, its mbuf and buffer, in a block of its own.
 static void
 poison_tails(struct packet *packet) {
 #if defined(HAVE_ASAN)
@@ -240,6 +256,201 @@ input(const struct dataplane_helper_request *req,
 	return 0;
 }
 
+static void
+release_benchmark(void) {
+	if (benchmark.batch != NULL) {
+		dataplane_ut_batch_free(benchmark.batch);
+	}
+	if (benchmark.pool != NULL) {
+		asan_poison_memory_region(batch_memory, benchmark.used);
+		test_mempool_free(benchmark.pool);
+	}
+	free(benchmark.devices);
+	memset(&benchmark, 0, sizeof(benchmark));
+}
+
+// Lay out one dequeue in ring order, recording slots at delivery indices.
+//
+// A refill pops from the end, leaving any unused low slots in the cache.
+// Advance the cursor only on success so a failed refill consumes no space.
+static int
+place_benchmark_bulk(
+	uint8_t **cursor,
+	struct dataplane_helper_frame *frames,
+	size_t count,
+	size_t missing,
+	size_t cache
+) {
+	const size_t page = RTE_PGSIZE_2M;
+	const size_t align = _Alignof(struct rte_mbuf);
+	const size_t max_room = RTE_ALIGN_FLOOR((size_t)UINT16_MAX, align);
+	struct rte_mempool *pool = benchmark.pool;
+	const size_t stride = test_pool_of(pool)->stride;
+	uint8_t *end = RTE_PTR_ALIGN_FLOOR(
+		batch_memory + DATAPLANE_HELPER_BATCH_MEMORY, page
+	);
+	uint8_t *slot = *cursor;
+	size_t slots = cache + missing;
+	for (size_t pos = 0; pos < slots; ++pos) {
+		size_t idx = cache ? slots - 1 - pos : pos;
+		size_t length = idx < count ? frames[idx].length : 0;
+		if (length > max_room - RTE_PKTMBUF_HEADROOM) {
+			return -EINVAL;
+		}
+		size_t room = RTE_PKTMBUF_HEADROOM + length;
+		size_t size = stride;
+		if (room > pool->elt_size - sizeof(struct rte_mbuf)) {
+			size = rte_mempool_calc_obj_size(
+				sizeof(struct rte_mbuf) +
+					RTE_ALIGN_CEIL(room, align),
+				pool->flags,
+				NULL
+			);
+		}
+		if (size > page - (uintptr_t)slot % page) {
+			slot = RTE_PTR_ALIGN_CEIL(slot, page);
+		}
+		if (size > (size_t)(end - slot)) {
+			return -ENOMEM;
+		}
+		if (idx < count) {
+			frames[idx].data = (uintptr_t)slot;
+		}
+		slot += size;
+	}
+	*cursor = slot;
+	return 0;
+}
+
+static int
+place_benchmark_slots(struct dataplane_helper_frame *frames, size_t count) {
+	const size_t burst = WORKER_RX_BURST_SIZE;
+	uint8_t *cursor = RTE_PTR_ALIGN_CEIL(batch_memory, RTE_PGSIZE_2M);
+	size_t cache = RTE_MEMPOOL_CACHE_MAX_SIZE;
+	for (size_t first = 0; first < count;) {
+		size_t missing = RTE_MIN(count - first, burst - first % burst);
+		int status = place_benchmark_bulk(
+			&cursor, frames + first, count - first, missing, cache
+		);
+		if (status == -ENOMEM && cache != 0) {
+			// DPDK retries only the outstanding burst directly
+			// from the ring, in forward order.
+			cache = 0;
+			continue;
+		}
+		if (status != 0) {
+			return status;
+		}
+		first += cache + missing;
+		cache = RTE_MEMPOOL_CACHE_MAX_SIZE;
+	}
+	benchmark.used = cursor - batch_memory;
+	return 0;
+}
+
+static int
+reserve_benchmark(const struct dataplane_helper_request *req) {
+	struct dataplane_helper_frame *frames = (void *)req->frames;
+	const uint16_t *devices = (void *)req->address;
+	size_t count = req->count;
+	size_t available = batch_memory - scratch;
+	if (count > UINT32_MAX ||
+	    count > available / (sizeof(*frames) + sizeof(*devices))) {
+		return -EINVAL;
+	}
+	// The client stages the frame table first, then the device IDs.
+	if (count && (frames != (void *)scratch ||
+		      devices != (void *)(frames + count))) {
+		return -EINVAL;
+	}
+	struct rte_mempool *pool = test_mempool_create_in(count, NULL);
+	if (pool == NULL) {
+		return -ENOMEM;
+	}
+	benchmark.pool = pool;
+	if (count == 0) {
+		return 0;
+	}
+	int status = place_benchmark_slots(frames, count);
+	if (status != 0) {
+		return status;
+	}
+	benchmark.devices = malloc(count * sizeof(*devices));
+	if (benchmark.devices == NULL) {
+		return -ENOMEM;
+	}
+	memcpy(benchmark.devices, devices, count * sizeof(*devices));
+
+	// Guard the gaps and the last slot before opening any live objects.
+	size_t guarded =
+		RTE_MIN((size_t)DATAPLANE_HELPER_BATCH_MEMORY,
+			benchmark.used + RTE_MEMPOOL_ALIGN);
+	asan_poison_memory_region(batch_memory, guarded);
+	const size_t align = _Alignof(struct rte_mbuf);
+	const size_t prefix = sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM;
+	void *last_page = NULL;
+	for (size_t idx = 0; idx < count; ++idx) {
+		size_t length = frames[idx].length;
+		size_t end = RTE_PKTMBUF_HEADROOM + length;
+		size_t padded = RTE_ALIGN_CEIL(end, align);
+		void *slot = (void *)frames[idx].data;
+		struct rte_mbuf *mbuf = test_pool_init_mbuf(pool, slot, prefix);
+		if (end > mbuf->buf_len) {
+			mbuf->buf_len = padded;
+			asan_unpoison_memory_region(mbuf->buf_addr, padded);
+		}
+		// The parser may read through the last alignment boundary.
+		size_t limit = RTE_MIN(padded, (size_t)mbuf->buf_len);
+		memset((uint8_t *)mbuf->buf_addr + end, 0, limit - end);
+		mbuf->data_len = length;
+		mbuf->pkt_len = length;
+		struct packet *packet = mbuf_to_packet(mbuf);
+		packet->mbuf = mbuf;
+		packet_list_add(&benchmark.input, packet);
+		frames[idx].data = (uintptr_t)packet_data(packet);
+
+		// Collapse needs a resident page. Ask only for populated RX
+		// pages; older kernels can still run with base pages.
+		void *page = RTE_PTR_ALIGN_FLOOR(slot, RTE_PGSIZE_2M);
+		if (page != last_page) {
+#ifdef MADV_COLLAPSE
+			(void)madvise(page, RTE_PGSIZE_2M, MADV_COLLAPSE);
+#else
+			(void)madvise(page, RTE_PGSIZE_2M, MADV_HUGEPAGE);
+#endif
+			last_page = page;
+		}
+	}
+	return 0;
+}
+
+static int
+prepare_benchmark(
+	const struct dataplane_helper_request *req,
+	struct dataplane_helper_report *report
+) {
+	if (benchmark.pool == NULL || benchmark.batch != NULL) {
+		return -EINVAL;
+	}
+	size_t count = benchmark.pool->size;
+	// The client has consumed the frame table; reuse it for verdicts.
+	if (dataplane_ut_parse(&benchmark.input, scratch) != count) {
+		uint8_t *bad = memchr(scratch, 0, count);
+		report->value = bad - scratch + 1;
+		return -EINVAL;
+	}
+	benchmark.batch = dataplane_ut_batch_new(count, (int)req->flags);
+	if (benchmark.batch == NULL) {
+		return -ENOMEM;
+	}
+	return dataplane_ut_batch_take_bursts(
+		benchmark.batch,
+		&benchmark.input,
+		req->count,
+		req->burst_time_step_ns
+	);
+}
+
 // Runs the request on the harness and returns its status.
 static int
 run(const struct dataplane_helper_request *req,
@@ -250,10 +461,16 @@ run(const struct dataplane_helper_request *req,
 	int status = 0;
 	switch (req->op) {
 	case dataplane_helper_op_quit:
+		release_benchmark();
 		dataplane_ut_free(ut);
 		ut = NULL;
 		return 0;
 	case dataplane_helper_op_start:
+		if (batch_memory == NULL ||
+		    (uintptr_t)address >= (uintptr_t)batch_memory) {
+			return -EINVAL;
+		}
+		scratch = address;
 		ut = dataplane_ut_new(address);
 		return ut == NULL ? -EINVAL : 0;
 	case dataplane_helper_op_deliver:
@@ -313,24 +530,25 @@ run(const struct dataplane_helper_request *req,
 	case dataplane_helper_op_free:
 		free_list(list);
 		return 0;
-	case dataplane_helper_op_bench_prepare:
-		batch = dataplane_ut_batch_new(req->count, (int)req->flags);
-		if (batch == NULL) {
-			return -ENOMEM;
+	case dataplane_helper_op_bench_reserve:
+		if (benchmark.pool != NULL) {
+			return -EBUSY;
 		}
-		status = dataplane_ut_batch_add_list(batch, &list);
+		status = reserve_benchmark(req);
 		if (status != 0) {
-			dataplane_ut_batch_free(batch);
-			batch = NULL;
-			return status;
+			release_benchmark();
 		}
-		batch_devices = address;
-		return 0;
+		return status;
+	case dataplane_helper_op_bench_prepare:
+		return prepare_benchmark(req, report);
 	case dataplane_helper_op_bench_run: {
+		if (benchmark.batch == NULL) {
+			return -EINVAL;
+		}
 		struct timespec start, end;
 		clock_gettime(CLOCK_MONOTONIC, &start);
 		status = dataplane_ut_batch_run(
-			ut, batch, 0, batch_devices, req->value
+			ut, benchmark.batch, 0, benchmark.devices, req->value
 		);
 		clock_gettime(CLOCK_MONOTONIC, &end);
 		report->value =
@@ -339,8 +557,7 @@ run(const struct dataplane_helper_request *req,
 		return status;
 	}
 	case dataplane_helper_op_bench_release:
-		dataplane_ut_batch_free(batch);
-		batch = NULL;
+		release_benchmark();
 		return 0;
 	}
 	return 0;
@@ -362,6 +579,11 @@ main(void) {
 	close(dataplane_helper_storage_FD);
 	struct dataplane_helper_channel *channel =
 		(void *)(storage + ((size - sizeof(*channel)) & ~(size_t)63));
+	if ((size_t)((uint8_t *)channel - storage) >=
+	    DATAPLANE_HELPER_BATCH_MEMORY) {
+		batch_memory =
+			(uint8_t *)channel - DATAPLANE_HELPER_BATCH_MEMORY;
+	}
 
 	// A spinning helper pinned to the client's only CPU would starve it.
 	cpu_set_t cpus;
@@ -412,7 +634,7 @@ main(void) {
 			zones[1] = (struct zone){
 				.allocator = config->packet_allocator,
 				.start = (uint8_t *)config->packet_allocator,
-				.end = (uint8_t *)channel,
+				.end = batch_memory,
 			};
 			// A fresh zone has no sums yet, so it syncs whole.
 			sync_zone(&zones[0]);

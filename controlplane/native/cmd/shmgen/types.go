@@ -81,6 +81,17 @@ type recordType struct {
 	memoryLayout
 	typeSymbol
 	Fields []storageField
+	// Registration is set only on nominal SDK roots, not their storage.
+	Registration *registration
+}
+
+type registration struct {
+	Kind, Type, Handle string
+	Links              []objectLink
+}
+
+type objectLink struct {
+	Field, Target string
 }
 
 // opaqueType is storage of a known size whose members the views do not

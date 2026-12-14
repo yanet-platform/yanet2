@@ -42,12 +42,14 @@ type poolResult struct {
 }
 
 func guestPathsForTemplate(snapshotName string) GuestPaths {
-	if snapshotName != BootedSnapshotName {
-		// Baseline templates are captured after PrepareLocalStorage, so their
-		// binaries and configuration live in guest tmpfs rather than on 9P.
-		return LocalGuestPaths()
+	// The booted and provisioned templates are captured before any build
+	// is copied into the guest, so their guests reach it over 9P.
+	if snapshotName == BootedSnapshotName || snapshotName == provisionedSnapshotName {
+		return DefaultGuestPaths()
 	}
-	return DefaultGuestPaths()
+	// Baseline templates are captured after PrepareLocalStorage, so their
+	// binaries and configuration live in guest tmpfs rather than on 9P.
+	return LocalGuestPaths()
 }
 
 // configureTemplate prepares every pool slot for the template it will start.

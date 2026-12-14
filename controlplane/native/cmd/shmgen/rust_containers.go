@@ -32,21 +32,49 @@ type namedContainerField struct {
 	Kind containerField
 }
 
+const workerPath = "yanet_sys::dp::worker::"
+
 // sdkContainers holds the SDK containers by their paths without generic
 // arguments.
 var sdkContainers = map[string]sdkContainer{
 	"yanet_shm::rel::ShmBox":   {"Box", []namedContainerField{{"ptr", elementPointer}}},
 	"yanet_shm::rel::ShmSlice": {"Slice", []namedContainerField{{"ptr", elementPointer}, {"len", count}}},
-	"yanet_sys::dp::fields::PerWorker": {
+	workerPath + "Slot": {
 		"PerWorker", []namedContainerField{{"slots", elementPointer}, {"workers", count}},
 	},
-	"yanet_sys::dp::fields::PerWorkerSlice": {
+	workerPath + "Region": {
 		"PerWorkerSlice", []namedContainerField{{"regions", offsetPointer}, {"workers", count}, {"len", count}},
 	},
-	"yanet_sys::dp::chunks::PerWorkerChunks": {
+	workerPath + "ChunkTable": {
 		"PerWorkerChunks",
-		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"chunks", count}, {"len", count}},
+		[]namedContainerField{{"table", offsetPointer}, {"workers", count}, {"len", count}, {"chunk_len", count}},
 	},
+}
+
+// workerField follows the concrete descriptor, not the logical shape.
+// A slice or chunk shape has no fixed-size storage of its own.
+func (m *rustFrontend) workerField(typ *dwarf.StructType, info *rustType) (storageType, error) {
+	if typ.Kind != "struct" || info.Variant || len(info.Arguments) != 1 || len(typ.Field) != 1 {
+		return nil, fmt.Errorf("%w: unexpected worker wrapper %s", errUnsupportedStorage, info.Name)
+	}
+	field := typ.Field[0]
+	inner := m.types.Metadata[field.Type]
+	if field.Name != "layout" || field.ByteOffset != 0 || field.Type.Size() != typ.ByteSize || inner == nil || inner.Align != info.Align {
+		return nil, fmt.Errorf("%w: unexpected worker layout in %s", errUnsupportedStorage, info.Name)
+	}
+	base, _, _ := strings.Cut(inner.Name, "<")
+	if _, ok := sdkContainers[base]; !ok || !strings.HasPrefix(base, workerPath) {
+		return nil, fmt.Errorf("%w: unexpected worker descriptor %s", errUnsupportedStorage, inner.Name)
+	}
+	value, err := m.lower(field.Type)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := value.(*containerType); !ok {
+		return nil, fmt.Errorf("%w: expected a worker container in %s", errUnsupportedStorage, info.Name)
+	}
+	m.remember(typ, value)
+	return value, nil
 }
 
 // container lowers an instance of an SDK container to the shared-memory
@@ -100,11 +128,4 @@ func (m *rustFrontend) container(typ *dwarf.StructType, info *rustType, layout m
 		}
 	}
 	return value, nil
-}
-
-// sdkContainerOf returns the SDK container a Rust type is an instance of.
-func sdkContainerOf(name string) (sdkContainer, bool) {
-	base, _, _ := strings.Cut(name, "<")
-	sdk, ok := sdkContainers[base]
-	return sdk, ok
 }

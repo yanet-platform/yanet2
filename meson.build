@@ -403,7 +403,10 @@ if not dataplane_only
   subdir('controlplane')
   subdir('operators')
   # Test-only binaries the Go tests start and the filter compiler they load.
-  native_test_deps = [lib_pdump_bpf]
+  native_test_deps = []
+  if yanet_go_binaries
+    native_test_deps += lib_pdump_bpf
+  endif
   subdir('tests')
   alias_target('go-test-prepare', go_proto_targets + native_test_deps)
 endif

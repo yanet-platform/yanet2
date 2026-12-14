@@ -3,15 +3,22 @@
 package cpconfig_test
 
 import (
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shm"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 // Test_RegisterCounter_RefusesNameItsFieldCannotHold verifies that a
@@ -25,7 +32,322 @@ func Test_RegisterCounter_RefusesNameItsFieldCannotHold(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := cpconfig.RegisterCounter(&layout.CounterRegistry{}, tc.value, 1)
 			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
+			_, err = cpconfig.RegisterCounterRange(&layout.CounterRegistry{}, tc.value, 1, 1)
+			require.ErrorIs(t, err, cpconfig.ErrInvalidName)
 		})
+	}
+}
+
+// Test_RegisterCounter_GrowsWithinOneBlock verifies that doubling the
+// names leaves enough room to grow the index from the released block.
+func Test_RegisterCounter_GrowsWithinOneBlock(t *testing.T) {
+	cases := []struct {
+		name  string
+		count int
+		bulk  bool
+		block uintptr
+	}{
+		{"ninth scalar counter with only one 4 KiB block", 8, false, 4 * kilobyte},
+		{"second counter after a range of one", 1, true, kilobyte / 2},
+		{"fourth counter after a range of three", 3, true, kilobyte},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newModuleMemory()
+			counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+			require.NoError(t, err)
+			if tc.bulk {
+				_, err = cpconfig.RegisterCounterRange(counters, "real/", tc.count, 2)
+				require.NoError(t, err)
+			} else {
+				for idx := range tc.count {
+					_, err := cpconfig.RegisterCounter(counters, "real/"+strconv.Itoa(idx), 2)
+					require.NoError(t, err)
+				}
+			}
+			nativetest.LeaveOnly(t, &memory.Allocator, tc.block)
+
+			id, err := cpconfig.RegisterCounter(counters, "next", 2)
+
+			require.NoError(t, err)
+			require.Equal(t, uint64(tc.count), id)
+			requireIndexed(t, counters)
+		})
+	}
+}
+
+// Test_RegisterCounterRange_ContiguousIDs verifies that scalar growth
+// preserves the IDs on both sides of a decimal digit boundary.
+func Test_RegisterCounterRange_ContiguousIDs(t *testing.T) {
+	cases := []struct {
+		name     string
+		prefix   string
+		existing []string
+	}{
+		{name: "bare numbers in an empty registry"},
+		{
+			name:     "similar names outside the range",
+			prefix:   "real/",
+			existing: []string{"real/", "real/01", "real/+1", "real/-0", "real/11", "real/1a", "real/12345678901234567890"},
+		},
+		{name: "last name fills its field", prefix: strings.Repeat("x", len(layout.Counter{}.Name)-3)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newModuleMemory()
+			counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+			require.NoError(t, err)
+			for _, name := range tc.existing {
+				_, err := cpconfig.RegisterCounter(counters, name, 1)
+				require.NoError(t, err)
+			}
+
+			base, err := cpconfig.RegisterCounterRange(counters, tc.prefix, 11, 2)
+			require.NoError(t, err)
+			require.Equal(t, uint64(len(tc.existing)), base)
+			next, err := cpconfig.RegisterCounterRange(counters, "other/", 0, 1)
+			require.NoError(t, err)
+			require.Equal(t, base+11, next)
+			second, err := cpconfig.RegisterCounterRange(counters, "other/", 2, 1)
+			require.NoError(t, err)
+			require.Equal(t, next, second)
+			names := registry.Slice(counters.Names.Get(), counters.Count)
+			for idx := range 2 {
+				id := next + uint64(idx)
+				require.Equal(t, id, cpconfig.LookupCounter(counters, "other/"+strconv.Itoa(idx)))
+				require.Equal(t, uint64(1), names[id].Size)
+			}
+			for idx := range 12 {
+				id, err := cpconfig.RegisterCounter(counters, "extra/"+strconv.Itoa(idx), 1)
+				require.NoError(t, err)
+				require.Equal(t, next+2+uint64(idx), id)
+			}
+			for idx, name := range tc.existing {
+				require.Equal(t, uint64(idx), cpconfig.LookupCounter(counters, name))
+			}
+			for idx := range 11 {
+				name := tc.prefix + strconv.Itoa(idx)
+				require.Equal(t, base+uint64(idx), cpconfig.LookupCounter(counters, name))
+				id, err := cpconfig.RegisterCounter(counters, name, 2)
+				require.NoError(t, err)
+				require.Equal(t, base+uint64(idx), id)
+			}
+			requireIndexed(t, counters)
+		})
+	}
+}
+
+// Test_RegisterCounterRange_Empty verifies that an empty range consumes
+// neither an ID nor shared memory.
+func Test_RegisterCounterRange_Empty(t *testing.T) {
+	memory := newModuleMemory()
+	counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+	require.NoError(t, err)
+	before := counters.MemoryContext.Get().BallocCount
+	_, err = cpconfig.RegisterCounterRange(counters, "real/", 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, before, counters.MemoryContext.Get().BallocCount)
+	require.Zero(t, counters.Count)
+	requireIndexed(t, counters)
+}
+
+// Test_RegisterCounterRange_Refused verifies that validation and late
+// name conflicts leave prior registrations intact and no partial range.
+func Test_RegisterCounterRange_Refused(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		count  int
+		size   uint64
+	}{
+		{"negative count", "", -1, 1},
+		{"index would narrow", "", 1 << 32, 1},
+		{"name array byte size would overflow", "", math.MaxInt, 1},
+		{"zero words", "", 1, 0},
+		{"too many words", "", 1, 1<<(len(layout.CounterRegistry{}.Counts)-1) + 1},
+		{"embedded NUL", "a\x00b", 1, 1},
+		{"prefix exceeds field", strings.Repeat("x", len(layout.Counter{}.Name)), 1, 1},
+		{"only final name exceeds field", strings.Repeat("x", len(layout.Counter{}.Name)-2), 11, 1},
+		{"zero suffix already registered", "real/", 11, 2},
+		{"last of many names already registered", "late/", 11, 2},
+		{"last of few names already registered", "other/", 2, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newModuleMemory()
+			counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+			require.NoError(t, err)
+			existing := []string{"real/0", "late/10", "other/1"}
+			for _, name := range existing {
+				_, err := cpconfig.RegisterCounter(counters, name, 2)
+				require.NoError(t, err)
+			}
+			before := counters.MemoryContext.Get().BallocCount
+
+			base, err := cpconfig.RegisterCounterRange(counters, tc.prefix, tc.count, tc.size)
+
+			require.Error(t, err)
+			require.Equal(t, uint64(layout.CounterInvalid), base)
+			require.Equal(t, before, counters.MemoryContext.Get().BallocCount)
+			require.Equal(t, uint64(len(existing)), counters.Count)
+			for idx, name := range existing {
+				require.Equal(t, uint64(idx), cpconfig.LookupCounter(counters, name))
+			}
+			requireIndexed(t, counters)
+		})
+	}
+}
+
+// Test_RegisterCounterRange_Exhausted verifies that failure at either
+// allocation returns all borrowed memory and permits retry in place.
+func Test_RegisterCounterRange_Exhausted(t *testing.T) {
+	const count = 15
+	cases := []struct {
+		name string
+		kept []uintptr
+	}{
+		{"no free block", nil},
+		{"room for names only", []uintptr{(count + 1) * unsafe.Sizeof(layout.Counter{})}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newModuleMemory()
+			counters, _, err := cpconfig.ModuleCounterRegistry(&memory.Module, "rules")
+			require.NoError(t, err)
+			_, err = cpconfig.RegisterCounter(counters, "fixed", 1)
+			require.NoError(t, err)
+			restore := nativetest.LeaveOnly(t, &memory.Allocator, tc.kept...)
+			free := shmalloc.FreeSize(&memory.Allocator)
+
+			_, err = cpconfig.RegisterCounterRange(counters, "real/", count, 2)
+
+			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
+			require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+			require.Equal(t, uint64(1), counters.Count)
+			require.Zero(t, cpconfig.LookupCounter(counters, "fixed"))
+			requireIndexed(t, counters)
+			restore()
+			base, err := cpconfig.RegisterCounterRange(counters, "real/", count, 2)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), base)
+			requireIndexed(t, counters)
+		})
+	}
+}
+
+// Test_RegisterCounterRange_Replacement verifies that each worker keeps
+// values by name across reordered IDs and clears only an expired slot.
+func Test_RegisterCounterRange_Replacement(t *testing.T) {
+	memory := newPublishedFixture(t)
+	first := newBlackhole(t, memory, "a")
+	base, err := cpconfig.RegisterCounterRange(&first.CounterRegistry, "real/", 3, 2)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, first))
+	names := registry.Slice(first.CounterRegistry.Names.Get(), first.CounterRegistry.Count)
+	offsets := []uint64{names[base].Offset, names[base+1].Offset, names[base+2].Offset}
+	require.NotEqual(t, offsets[0], offsets[1])
+	require.NotEqual(t, offsets[0], offsets[2])
+	require.NotEqual(t, offsets[1], offsets[2])
+	workers := map[string]uint64{}
+	for counter, values := range publishedValues(memory.Instance().Cp.CpConfigGen.Get()) {
+		name := shm.String(counter.Name[:])
+		if strings.HasPrefix(name, "real/") {
+			workers[name]++
+			values[0], values[1] = counter.Offset+1, workers[name]
+		}
+	}
+
+	// Each worker has a distinct second word, and each name a distinct first.
+	check := func(name string, offset uint64, age uint32, cleared bool) {
+		t.Helper()
+		seen := uint64(0)
+		for counter, values := range publishedValues(memory.Instance().Cp.CpConfigGen.Get()) {
+			if !shm.Equal(counter.Name[:], name) {
+				continue
+			}
+			seen++
+			require.Equal(t, offset, counter.Offset, name)
+			require.Equal(t, age, counter.Age, name)
+			want := []uint64{offset + 1, seen}
+			if cleared {
+				clear(want)
+			}
+			require.Equal(t, want, values, name)
+		}
+		require.Equal(t, uint64(2), seen, name)
+	}
+
+	second := newBlackhole(t, memory, "a")
+	for _, name := range []string{"real/1", "real/0"} {
+		_, err := cpconfig.RegisterCounter(&second.CounterRegistry, name, 2)
+		require.NoError(t, err)
+	}
+	require.NoError(t, updateModules(t, memory, second))
+	requireIndexed(t, &second.CounterRegistry)
+	check("real/0", offsets[0], 0, false)
+	check("real/1", offsets[1], 0, false)
+	check("real/2", offsets[2], 1, false)
+
+	third := newBlackhole(t, memory, "a")
+	_, err = cpconfig.RegisterCounterRange(&third.CounterRegistry, "real/", 2, 2)
+	require.NoError(t, err)
+	_, err = cpconfig.RegisterCounter(&third.CounterRegistry, "fresh", 2)
+	require.NoError(t, err)
+	require.NoError(t, updateModules(t, memory, third))
+	requireIndexed(t, &third.CounterRegistry)
+	require.Equal(t, uint64(layout.CounterInvalid), cpconfig.LookupCounter(&third.CounterRegistry, "real/2"))
+	check("real/0", offsets[0], 0, false)
+	check("real/1", offsets[1], 0, false)
+	check("fresh", offsets[2], 0, true)
+}
+
+// Benchmark_RegisterCounterRange measures generating and registering
+// two-word names after a module's five fixed counters.
+func Benchmark_RegisterCounterRange(b *testing.B) {
+	modes := []struct {
+		name     string
+		register func(*layout.CounterRegistry, int) error
+	}{
+		{"scalar", func(counters *layout.CounterRegistry, count int) error {
+			for idx := range count {
+				if _, err := cpconfig.RegisterCounter(counters, "real/"+strconv.Itoa(idx), 2); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{"bulk", func(counters *layout.CounterRegistry, count int) error {
+			_, err := cpconfig.RegisterCounterRange(counters, "real/", count, 2)
+			return err
+		}},
+	}
+	for _, mode := range modes {
+		for _, count := range []int{1000, 100000} {
+			b.Run(fmt.Sprintf("%s/count=%d", mode.name, count), func(b *testing.B) {
+				dataplane := nativetest.NewDataplane(b, nativetest.Config{
+					Modules:  []string{"blackhole"},
+					CPMemory: 256 << 20,
+				})
+				owner := dataplane.AttachAgent(b, "owner", 128<<20)
+				b.ReportAllocs()
+				var agentBytes uint64
+				for b.Loop() {
+					b.StopTimer()
+					module, err := cpconfig.NewBlackhole(owner, "a")
+					require.NoError(b, err)
+					before := owner.FreeSize()
+					b.StartTimer()
+					err = mode.register(&module.CounterRegistry, count)
+					b.StopTimer()
+					require.NoError(b, err)
+					agentBytes = before - owner.FreeSize()
+					require.NoError(b, cpconfig.FreeBlackhole(module))
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(agentBytes), "agent-B/op")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*count), "ns/counter")
+			})
+		}
 	}
 }
 

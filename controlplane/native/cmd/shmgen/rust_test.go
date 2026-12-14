@@ -409,6 +409,13 @@ func Test_Rust_GenericMethods(t *testing.T) {
 // runRustViewChecks compiles the generated views and executes their assertions.
 func runRustViewChecks(t *testing.T, options options, behavior string) {
 	t.Helper()
+	checkRustViews(t, options, behavior, runtime.GOARCH)
+}
+
+// checkRustViews compiles a view and any external views from the same
+// fixture, running the checks only when the target is native.
+func checkRustViews(t *testing.T, options options, behavior, arch string, externals ...options) {
+	t.Helper()
 	const module = "github.com/yanet-platform/yanet2/controlplane/native/cmd/shmgen/testdata/compiled/rust"
 	root, err := filepath.Abs(filepath.Join("testdata", "compiled", "rust"))
 	require.NoError(t, err)
@@ -423,6 +430,18 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 		filepath.Join(root, "layout.go"):      options.Output,
 		filepath.Join(root, "layout_test.go"): testPath,
 	}
+	if len(externals) != 0 {
+		view, err := os.ReadFile(options.Output)
+		require.NoError(t, err)
+		source := string(view)
+		for _, external := range externals {
+			source = strings.ReplaceAll(source, external.ImportPath, module+"/"+external.PackageName)
+			replacements[filepath.Join(root, external.PackageName, "view.go")] = external.Output
+		}
+		path := filepath.Join(directory, "view.go")
+		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+		replacements[filepath.Join(root, "layout.go")] = path
+	}
 	if behavior != "" {
 		behaviorPath := filepath.Join(directory, "behavior_test.go")
 		source := fmt.Sprintf("package %s_test\nimport (\"testing\"; \"unsafe\"; layout %q)\n%s", options.PackageName, module, behavior)
@@ -434,8 +453,13 @@ func runRustViewChecks(t *testing.T, options options, behavior string) {
 	overlayPath := filepath.Join(directory, "overlay.json")
 	require.NoError(t, os.WriteFile(overlayPath, overlay, 0o600))
 	binary := filepath.Join(directory, "layout.test")
-	output, err := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module).CombinedOutput()
+	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", overlayPath, "-o", binary, module)
+	build.Env = append(os.Environ(), "GOARCH="+arch)
+	output, err := build.CombinedOutput()
 	require.NoError(t, err, string(output))
+	if arch != runtime.GOARCH {
+		return
+	}
 	command := exec.Command(binary, "-test.v")
 	command.Dir = directory
 	output, err = command.CombinedOutput()
@@ -455,7 +479,8 @@ func buildSDKFixture(t *testing.T, flags ...string) string {
 	output, err := exec.Command(compiler[0], arguments...).CombinedOutput()
 	require.NoError(t, err, string(output))
 	binary := filepath.Join(directory, "sdk")
-	arguments = append(append(slices.Clone(compiler[1:]), common...), "--crate-name", "yanet_sys",
+	arguments = append(slices.Clone(compiler[1:]), common...)
+	arguments = append(append(arguments, flags...), "--crate-name", "yanet_sys",
 		"--extern", "yanet_shm="+filepath.Join(directory, "libyanet_shm.rlib"), "testdata/rust_sdk.rs", "-o", binary,
 	)
 	output, err = exec.Command(compiler[0], arguments...).CombinedOutput()
@@ -536,6 +561,14 @@ func Test_Rust_SDKContainers(t *testing.T) {
 		`Child\s+shm\.Box\[Node\]\n`,
 		`Items\s+shm\.Slice\[uint64\]\n`,
 		`Budgets\s+shm\.PerWorker\[Budget\]\n`,
+		`Fixed\s+shm\.PerWorker\[\[8\]uint64\]\n`,
+		`Nested\s+Counters\n`,
+		`Layout\s+shm\.PerWorker\[uint64\]\n`,
+		`Slot\s+GroupPerWorkerU64\n`,
+		`Region\s+GroupPerWorkerSliceU64\n`,
+		`Rows\s+GroupPerWorkerSlice4U32\n`,
+		`Marker\s+GroupPhantomDataU8\n`,
+		`Value\s+shm\.PerWorkerSlice\[\[4\]uint32\]\n`,
 		`Buckets\s+shm\.PerWorkerSlice\[Bucket\]\n`,
 		`type Bucket struct`,
 		`Records\s+shm\.PerWorkerChunks\[Record\]\n`,
@@ -553,15 +586,24 @@ func Test_Rust_SDKContainers(t *testing.T) {
 // anything is written.
 func Test_Rust_RejectsSDKStorageOfAnotherRepresentation(t *testing.T) {
 	for _, tc := range []struct {
-		name, flag string
+		name, flag, root string
 	}{
-		{"unsigned relative pointer", "unsigned_offset"},
-		{"reordered slice", "reordered_slice"},
+		{"unsigned relative pointer", "unsigned_offset", "yanet_shm::Holder"},
+		{"reordered slice", "reordered_slice", "yanet_shm::Holder"},
+		{"same-size legacy chunk descriptor", "equal_chunks", "yanet_sys::Workers"},
+		{"stale slot", "stale_slot", "yanet_sys::Workers"},
+		{"stale region", "stale_region", "yanet_sys::Workers"},
+		{"stale chunks", "stale_chunks", "yanet_sys::Workers"},
+		// The slot stays 16 bytes even with the wrong alignment.
+		{"overaligned worker field", "aligned_worker", "yanet_sys::Counters"},
+		{"extra worker field", "extra_worker_field", "yanet_sys::Counters"},
+		{"slice in place of a slot", "slice_as_slot", "yanet_sys::Counters"},
+		{"same-size unrelated descriptor", "other_container", "yanet_sys::Workers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := fixtureOptions(t, buildSDKFixture(t, "--cfg", tc.flag))
 			options.Language = "rust"
-			require.ErrorIs(t, run(options, []string{"yanet_shm::Holder"}), errUnsupportedStorage)
+			require.ErrorIs(t, run(options, []string{tc.root}), errUnsupportedStorage)
 			require.NoFileExists(t, options.Output)
 			require.NoFileExists(t, options.TestOutput)
 		})

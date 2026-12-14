@@ -103,6 +103,12 @@ func TestConfigureTemplateSetsGuestPathsForSelectedSnapshot(t *testing.T) {
 			expectedPaths:    DefaultGuestPaths(),
 			expectedCommands: []string{"/mnt/config/forward.yaml", "/mnt/config/route0.yaml"},
 		},
+		{
+			name:             "provisioned template before local storage",
+			snapshotName:     provisionedSnapshotName,
+			expectedPaths:    DefaultGuestPaths(),
+			expectedCommands: []string{"/mnt/config/forward.yaml", "/mnt/config/route0.yaml"},
+		},
 	}
 
 	for _, testCase := range testCases {

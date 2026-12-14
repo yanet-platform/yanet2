@@ -882,8 +882,9 @@ struct saved_packet {
 };
 
 struct dataplane_ut_batch {
-	struct packet_list original;
 	size_t count;
+	size_t burst_size;
+	uint64_t burst_time_step_ns;
 	size_t registered;
 	int reset;
 	bool failed;
@@ -900,6 +901,7 @@ dataplane_ut_batch_new(size_t count, int reset) {
 		calloc(1, sizeof(*batch) + count * sizeof(*batch->saved));
 	if (batch != NULL) {
 		batch->count = count;
+		batch->burst_size = count;
 		batch->reset = reset;
 	}
 	return batch;
@@ -981,7 +983,36 @@ dataplane_ut_batch_add_list(
 		batch->failed = true;
 		return -EINVAL;
 	}
-	batch->original = *input;
+	return 0;
+}
+
+int
+dataplane_ut_batch_take_bursts(
+	struct dataplane_ut_batch *batch,
+	struct packet_list *input,
+	size_t burst_size,
+	uint64_t burst_time_step_ns
+) {
+	if (burst_size > WORKER_RX_BURST_SIZE) {
+		return -EINVAL;
+	}
+	int rc = dataplane_ut_batch_add_list(batch, input);
+	if (rc != 0) {
+		return rc;
+	}
+	packet_list_init(input);
+	batch->burst_time_step_ns = burst_time_step_ns;
+	if (burst_size == 0 || burst_size >= batch->count) {
+		return 0;
+	}
+	// Cut each link in both the first dispatch and its restored image.
+	// The timed loop never has to walk the list to find a boundary.
+	batch->burst_size = burst_size;
+	for (size_t end = burst_size; end < batch->count; end += burst_size) {
+		struct saved_packet *tail = &batch->saved[end - 1];
+		tail->pkt->next = NULL;
+		tail->state.next = NULL;
+	}
 	return 0;
 }
 
@@ -1071,6 +1102,43 @@ snapshot_payload(struct saved_packet *saved) {
 	return offset == saved->data_len ? 0 : -EINVAL;
 }
 
+static int
+run_burst(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	size_t first,
+	size_t count
+) {
+	struct saved_packet *saved = batch->saved + first;
+	struct packet_list input = {0};
+	if (count != 0) {
+		input.first = saved->pkt;
+		input.last = &saved[count - 1].pkt->next;
+	}
+	if (first != 0) {
+		device_ids += first;
+	}
+	if (batch->burst_time_step_ns != 0) {
+		if (batch->burst_time_step_ns > UINT64_MAX - ut->mock_time_ns) {
+			return -EOVERFLOW;
+		}
+		ut->mock_time_ns += batch->burst_time_step_ns;
+	}
+	struct dataplane_ut_round_result output;
+	dataplane_ut_run(ut, worker, device_ids, &input, &output);
+	dispose_benchmark_result(ut, &output, saved, count);
+	int result = 0;
+	for (size_t idx = 0; idx < count; ++idx) {
+		int rc = saved_packet_restore(&saved[idx], batch->reset);
+		if (result == 0) {
+			result = rc;
+		}
+	}
+	return result;
+}
+
 int
 dataplane_ut_batch_run(
 	struct dataplane_ut *ut,
@@ -1094,25 +1162,24 @@ dataplane_ut_batch_run(
 			}
 		}
 	}
-	int result = 0;
-	for (uint64_t round = 0; round < rounds && result == 0; ++round) {
-		struct packet_list input = batch->original;
-		struct dataplane_ut_round_result output;
-		dataplane_ut_run(ut, worker, device_ids, &input, &output);
-		dispose_benchmark_result(
-			ut, &output, batch->saved, batch->count
-		);
-		for (size_t idx = 0; idx < batch->count; ++idx) {
-			int rc = saved_packet_restore(
-				&batch->saved[idx], batch->reset
+	for (uint64_t round = 0; round < rounds; ++round) {
+		// An empty prepared batch still polls the worker once.
+		size_t first = 0;
+		do {
+			size_t count =
+				RTE_MIN(batch->burst_size,
+					batch->count - first);
+			int rc = run_burst(
+				ut, batch, worker, device_ids, first, count
 			);
-			if (result == 0) {
-				result = rc;
+			if (rc != 0) {
+				batch->failed = true;
+				return rc;
 			}
-		}
+			first += count;
+		} while (first < batch->count);
 	}
-	batch->failed = result != 0;
-	return result;
+	return 0;
 }
 
 int

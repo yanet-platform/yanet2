@@ -28,8 +28,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use yanet_sdk::{
     Batch, BoundCounter, BoundTaggedCounters, CommitCx, Counter, Cx, Device, Gauge, Lpm4, Lpm6, Module, Mutex, Object,
-    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, PerWorkerSlice, ShmLayout, ShmSlice,
-    TaggedCounter, TaggedCounters, Traffic, Verdict,
+    ObjectCommitCx, ObjectCounter, ObjectLink, ObjectRef, Open, PerWorker, ShmLayout, ShmSlice, TaggedCounter,
+    TaggedCounters, Traffic, Verdict,
 };
 
 // What the fixture module does with a batch, as values of its mode word. The
@@ -231,7 +231,7 @@ impl Module for Fixture {
 /// is even and odd, one held by a handle and the counters of packets and bytes
 /// of another registry, picked by id.
 #[derive(ShmLayout)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct TallyConfig {
     pub word: u64,
     pub by_value: [Counter; 3],
@@ -436,7 +436,7 @@ pub struct StateConfig {
     pub seed: u64,
     pub slots: ShmSlice<AtomicU64>,
     pub workers: PerWorker<u64>,
-    pub regions: PerWorkerSlice<u64>,
+    pub regions: PerWorker<[u64]>,
     pub held: ObjectCounter<Gauge>,
     pub locked: Mutex<u64>,
 }

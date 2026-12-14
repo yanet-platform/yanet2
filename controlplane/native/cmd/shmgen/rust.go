@@ -184,10 +184,11 @@ type rustFrontend struct {
 	file  *elf.File
 	// image reads the statics whose fields are constants, made when the
 	// first is named.
-	image   *elfImage
-	externs map[string]externView
-	lowered map[dwarf.Type]storageType
-	reached map[string]storageType
+	image    *elfImage
+	externs  map[string]externView
+	bindings map[string]bindingRequest
+	lowered  map[dwarf.Type]storageType
+	reached  map[string]storageType
 	// symbols holds every named declaration of each Rust type, one per
 	// definition lowered, so that all of them take one Go name.
 	symbols map[string][]*typeSymbol
@@ -216,7 +217,8 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 	}
 	types.Prepare()
 	return &rustFrontend{
-		types: types, file: file, externs: options.Externs, lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
+		types: types, file: file, externs: options.Externs, bindings: options.Bindings,
+		lowered: map[dwarf.Type]storageType{}, reached: map[string]storageType{},
 		symbols: map[string][]*typeSymbol{}, payloads: map[string]bool{}, externals: map[string]bool{},
 	}, nil
 }
@@ -229,6 +231,10 @@ func newRustFrontend(file *elf.File, data *dwarf.Data, options options) (*rustFr
 // constants of their own names.
 func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 	graph := &typeGraph{}
+	aliases := map[string]string{}
+	bindings := map[string]bool{}
+	registered := map[[2]string]bool{}
+	objects := map[string]string{}
 	var enums []string
 	for _, name := range constants {
 		path, _, renamed := strings.Cut(name, "=")
@@ -260,9 +266,47 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 				return nil, fmt.Errorf("%w: static %s", errDefinitionsDisagree, path)
 			}
 		}
-		graph.Constants = append(graph.Constants, values...)
+		for _, value := range values {
+			graph.Constants = append(graph.Constants, value.Constant)
+			if value.Root == nil {
+				continue
+			}
+			request := m.bindings[value.Field]
+			key := [2]string{request.Kind, value.Constant.Text}
+			identity := request.Kind + "<" + value.Identity + ">"
+			if bindings[value.Field] || registered[key] || aliases[identity] != "" {
+				return nil, fmt.Errorf("%w: duplicate %s binding %s.%s (%q)", errDefinitionsDisagree, request.Kind, path, value.Field, value.Constant.Text)
+			}
+			bindings[value.Field] = true
+			registered[key] = true
+			if request.Kind == "Object" {
+				objects[value.Identity] = value.Constant.Name
+			}
+			// Two registrations can share storage, never the declaration.
+			root := *value.Root
+			root.Identity = identity
+			root.Registration = &registration{Kind: request.Kind, Type: value.Constant.Name, Handle: request.Handle, Links: value.Links}
+			aliases[root.Identity] = request.Root
+			m.track(root.Symbol())
+			graph.Roots = append(graph.Roots, &root)
+		}
 	}
-	aliases := map[string]string{}
+	for _, field := range sortedKeys(m.bindings) {
+		if !bindings[field] {
+			return nil, fmt.Errorf("%w: expected a %s binding for %s", errNoDefinition, m.bindings[field].Kind, field)
+		}
+	}
+	// A target can be declared after the module, even in another static.
+	for _, root := range graph.Roots {
+		reg := root.(*recordType).Registration
+		for idx, link := range reg.Links {
+			name, ok := objects[link.Target]
+			if !ok {
+				return nil, fmt.Errorf("%w: %s.%s requires an object binding for %s", errNoDefinition, reg.Type, link.Field, link.Target)
+			}
+			reg.Links[idx].Target = name
+		}
+	}
 	for _, root := range append(slices.Clone(roots), enums...) {
 		name, alias, renamed := strings.Cut(root, "=")
 		if renamed && (!token.IsIdentifier(alias) || !token.IsExported(alias)) {
@@ -338,11 +382,10 @@ func (m *rustFrontend) Load(roots, constants []string) (*typeGraph, error) {
 // external finds the view another package declares of a Rust type: the
 // one named by its full name, else the one named by its path without
 // generic arguments, which then stands for every instance.
-func (m *rustFrontend) external(name string) (externView, string, bool) {
+func (m *rustFrontend) external(name, base string) (externView, string, bool) {
 	if view, ok := m.externs[name]; ok {
 		return view, name, true
 	}
-	base, _, _ := strings.Cut(name, "<")
 	view, ok := m.externs[base]
 	return view, base, ok
 }
@@ -402,11 +445,19 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			return nil, fmt.Errorf("%w: missing or invalid alignment for %s", errMalformedDWARF, info.Name)
 		}
 		layout.Alignment = info.Align
-		if view, key, ok := m.external(info.Name); ok {
+		base, _, _ := strings.Cut(info.Name, "<")
+		if view, key, ok := m.external(info.Name, base); ok {
 			m.externals[key] = true
 			value := &externalType{memoryLayout: layout, Identity: info.Name, Name: view.Name, Package: view.Package, Pinned: true}
 			m.lowered[typ] = value
 			return value, nil
+		}
+		switch base {
+		case workerPath + "PerWorker":
+			return m.workerField(typ, info)
+		case "yanet_sys::dp::fields::PerWorker", "yanet_sys::dp::fields::PerWorkerSlice", "yanet_sys::dp::chunks::PerWorkerChunks":
+			// A stale layout binary must not turn a worker field into an ordinary record.
+			return nil, fmt.Errorf("%w: obsolete %s; rebuild the SDK layout target", errUnsupportedStorage, info.Name)
 		}
 		label := typeSymbol{Identity: info.Name, Description: "Rust " + typ.Kind + " " + info.Name}
 		if info.Variant {
@@ -458,7 +509,7 @@ func (m *rustFrontend) lower(original dwarf.Type) (storageType, error) {
 			m.remember(typ, atomic)
 			return atomic, nil
 		}
-		if sdk, ok := sdkContainerOf(info.Name); ok {
+		if sdk, ok := sdkContainers[base]; ok {
 			return m.container(typ, info, layout, sdk)
 		}
 		if strings.HasPrefix(info.Name, "yanet_shm::rel::RelPtr<") {

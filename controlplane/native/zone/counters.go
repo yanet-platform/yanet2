@@ -32,7 +32,7 @@ type CounterGroup struct {
 
 // Counter is a counter's values, indexed by worker, then by value; a
 // worker without the counter, or with a counter of another size than the
-// first worker that has it, reads zeroes, as the cgo reader reports it.
+// first worker that has it, reads zeroes.
 type Counter struct {
 	Name   string     `json:"name"`
 	Values [][]uint64 `json:"values"`
@@ -230,11 +230,10 @@ func (m *Generation) counters(
 }
 
 // ModuleCounters returns a module position's counters of the names asked,
-// every counter for no names, as the cgo agent's module counter reader does.
+// every counter for no names.
 //
 // The read selects the module's own storage by the position's tags and
-// picks the names exactly: the counter-name patterns of the cgo reader's
-// query are not supported. Counters keep the storage's order.
+// picks the names exactly. Counters keep the storage's order.
 func (m *Generation) ModuleCounters(position ModulePosition, names []string) ([]Counter, error) {
 	return m.pickCounters([]CounterTag{
 		{Key: "device", Value: position.Device},

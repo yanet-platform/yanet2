@@ -219,6 +219,49 @@ impl<L: Node, R: Node> Rules<L, R> {
     }
 }
 
+impl<A, B, C, D> Rules<Join<A, B>, Join<C, D>>
+where
+    A: Node,
+    B: Node,
+    C: Node,
+    D: Node,
+{
+    /// Emits each item with its first matching rule, or [`Rule::NONE`],
+    /// in input order.
+    ///
+    /// For each chunk of up to [`BURST`] items, the first pass classifies
+    /// the left pair so independent table reads can overlap. The second
+    /// takes the right pair and combines the results. Each pair is read
+    /// once per item, without buffering full keys or rules.
+    #[inline(always)]
+    pub fn lookup_pairs<'g, T>(
+        &'g self,
+        cx: &impl Resolve<'g>,
+        items: &[T],
+        left_key: impl Fn(&T) -> (A::Key, B::Key),
+        right_key: impl Fn(&T) -> (C::Key, D::Key),
+        mut write: impl FnMut(&T, Rule),
+    ) {
+        let left = self.left.get(cx);
+        let right = self.right.get(cx);
+        let (a, b) = (left.left.get(cx), left.right.get(cx));
+        let (c, d) = (right.left.get(cx), right.right.get(cx));
+        let mut classes = [(0, 0); BURST];
+        for chunk in items.chunks(BURST) {
+            for (pair, item) in classes.iter_mut().zip(chunk) {
+                let (x, y) = left_key(item);
+                *pair = (a.class(cx, x), b.class(cx, y));
+            }
+            for (&(x, y), item) in classes.iter().zip(chunk) {
+                let (u, v) = right_key(item);
+                let first = left.pair(cx, x, y);
+                let second = right.pair(cx, c.class(cx, u), d.class(cx, v));
+                write(item, self.pair(cx, first, second));
+            }
+        }
+    }
+}
+
 impl RuleTable {
     #[inline(always)]
     fn rule<'g>(&'g self, cx: &impl Resolve<'g>, left: u32, right: u32) -> Rule {

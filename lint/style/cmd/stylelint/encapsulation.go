@@ -32,19 +32,10 @@ func checkTestPackage(file *ast.File, fileCtx *fileContext) []violation {
 	}}
 }
 
-// scanPrivateSelectors walks node and returns a violation for every
-// *ast.SelectorExpr whose selector is unexported and whose base is neither
-// the bare identifier m nor a name in exemptParams.
+// scanPrivateSelectors reports private-member access through another owner.
 //
-// Reaching a private field or method through anything but the receiver m
-// lets code elsewhere in the package bypass whatever invariant or mutex
-// the owning type's own methods maintain over it. Scope: production,
-// non-cgo, non-test code, gated by its callers lintFuncDecl and
-// lintGenDecl. A file that imports "C" is exempt, since C struct fields
-// are syntactically indistinguishable from Go private fields without type
-// information. A _test.go file is exempt too: it is checked by
-// checkTestPackage instead, which enforces the external-test-package rule
-// that keeps a test file from reaching into private fields at all.
+// The check applies to production code, excluding the receiver and
+// same-type parameters. Test files instead follow the external-package rule.
 func scanPrivateSelectors(node ast.Node, enclosing string, exemptParams map[string]bool, fileCtx *fileContext) []violation {
 	var violations []violation
 

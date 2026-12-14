@@ -20,7 +20,7 @@ use yanet_shm::{
     rel::{ShmBox, ShmSlice},
     root::ShmRoot,
 };
-use yanet_sys::classify::{Decode, Join, LineAttr, Net4Attr, Net6Attr, PortAttr, Rule, Rules};
+use yanet_sys::classify::{Decode, Join, LineAttr, Net4Attr, Net6Attr, Node, PortAttr, Rule, Rules};
 
 /// The environment variable that names the file of the trees.
 const TREES: &str = "YANET_CLASSIFY_LOOKUP_TREES";
@@ -44,6 +44,9 @@ type Tree6 = Rules<Join<Net6Attr, Net6Attr>, Transport>;
 
 /// The tree of the rules of either family, by protocol and port only.
 type TreeAny = Decode<Transport>;
+
+/// Source and destination addresses paired with protocol and port.
+type RuleKey<A> = ((A, A), (u8, u16));
 
 /// An IPv4 key: the addresses, the protocol and the destination port.
 #[repr(C)]
@@ -163,6 +166,55 @@ fn measure<K: Copy>(
     group.finish();
 }
 
+/// Checks the order and rule of each item across a burst boundary, then
+/// times a single burst with results written by packet position.
+fn measure_pairs<'g, N>(
+    criterion: &mut Criterion,
+    name: &str,
+    view: &View<'g>,
+    tree: &'g Rules<Join<N, N>, Transport>,
+    keys: &[RuleKey<N::Key>],
+    want: &[i32],
+) where
+    N: Node,
+{
+    let positions = (0..keys.len()).rev().collect::<Vec<_>>();
+    let addresses = |&i: &usize| keys[i].0;
+    let transport = |&i: &usize| keys[i].1;
+    let mut items = positions.clone();
+    items.extend([2, 0, 1]);
+    let expected = indices(want);
+    let mut actual = Vec::new();
+    tree.lookup_pairs(view, &items, addresses, transport, |&i, rule| {
+        actual.push((i, rule.index()))
+    });
+    assert_eq!(items.iter().map(|&i| (i, expected[i])).collect::<Vec<_>>(), actual);
+
+    let mut output = vec![Rule::NONE; keys.len()];
+    let mut rules = [Rule::NONE; KEYS];
+    let mut group = criterion.benchmark_group(format!("{name}/positions"));
+    group.throughput(Throughput::Elements(keys.len() as u64));
+    group.bench_function("burst", |bench| {
+        bench.iter(|| {
+            let items = black_box(&positions);
+            tree.lookup_burst(view, items, |&i| keys[i], &mut rules);
+            for (&i, &rule) in items.iter().zip(&rules) {
+                output[i] = rule;
+            }
+            black_box(&output);
+        });
+    });
+    group.bench_function("pairs", |bench| {
+        bench.iter(|| {
+            tree.lookup_pairs(view, black_box(&positions), addresses, transport, |&i, rule| {
+                output[i] = rule
+            });
+            black_box(&output);
+        });
+    });
+    group.finish();
+}
+
 fn lookup(criterion: &mut Criterion) {
     let (root, head) = load();
     // SAFETY: the root covers the whole leaked copy of the block, whose
@@ -193,6 +245,7 @@ fn lookup(criterion: &mut Criterion) {
         |key| tree4.lookup(&view, key),
         |keys, output| tree4.lookup_burst(&view, keys, |&key| key, output),
     );
+    measure_pairs(criterion, "rules4", &view, tree4, &keys4, &head.want4);
     measure(
         criterion,
         "rules6",
@@ -201,6 +254,7 @@ fn lookup(criterion: &mut Criterion) {
         |key| tree6.lookup(&view, key),
         |keys, output| tree6.lookup_burst(&view, keys, |&key| key, output),
     );
+    measure_pairs(criterion, "rules6", &view, tree6, &keys6, &head.want6);
     measure(
         criterion,
         "decode",

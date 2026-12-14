@@ -23,8 +23,7 @@ const sweptStates = 200
 func (m *bed) sweepInstance(name string, states []string) *instance {
 	m.t.Helper()
 
-	module, err := sdkfixture.NewSweepConfig(m.agent, name, states)
-	config, err := moduleHandle(module, err, sdkfixture.FreeSweepConfig)
+	config, err := sdkfixture.NewSweepConfig(m.agent, name, states)
 	require.NoError(m.t, err)
 	m.freeAtEnd(config)
 	return &instance{moduleType: "sweep", name: name, config: config}
@@ -42,7 +41,7 @@ func servedSweep(t *testing.T) (*bed, *instance) {
 		config.CPMemory = uint64(64 * datasize.MB)
 	})
 	names := make([]string, 0, sweptStates)
-	objects := make([]*stateObject, 0, sweptStates)
+	objects := make([]*sdkfixture.StateHandle, 0, sweptStates)
 	for idx := range sweptStates {
 		name := fmt.Sprintf("state %d", idx)
 		names = append(names, name)
@@ -52,6 +51,24 @@ func servedSweep(t *testing.T) (*bed, *instance) {
 	sweep := bed.sweepInstance("sweep", names)
 	bed.serveBeforeForward(sweep)
 	return bed, sweep
+}
+
+// Test_Sweep_Free_ReleasesLinksOnly verifies that retirement returns the
+// link array without reclaiming the state objects it points to.
+func Test_Sweep_Free_ReleasesLinksOnly(t *testing.T) {
+	bed := newBed(t)
+	left, right := bed.state("left", 11), bed.state("right", 22)
+	bed.publishObjects(left, right)
+	free := bed.agent.FreeSize()
+	sweep := bed.sweepInstance("sweep", []string{"left", "right"})
+	bed.publishModules(sweep)
+
+	retire(t, bed, sweep)
+	require.NoError(t, sweep.config.Free())
+
+	require.Equal(t, free, bed.agent.FreeSize())
+	require.Equal(t, uint64(11), left.Body().Seed)
+	require.Equal(t, uint64(22), right.Body().Seed)
 }
 
 // Test_Sweep_Run_CountsInThePickedObject verifies that the module counts each

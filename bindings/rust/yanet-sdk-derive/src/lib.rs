@@ -27,6 +27,24 @@ use syn::{DeriveInput, parse_macro_input};
 /// type not valid for every bit pattern: its producers write only the
 /// variants' tags, as the methods of its Go view do.
 ///
+/// A fieldless enum may instead name its tag's integer alone, as
+/// `#[repr(u8)]`, which makes the enum that integer: the compiler refuses `C`
+/// beside an integer on a fieldless enum, and `#[repr(C)]` alone gives it the
+/// size of a C `int`.
+///
+/// ```
+/// use yanet_sdk::ShmLayout;
+///
+/// #[derive(ShmLayout)]
+/// #[repr(u8)]
+/// enum Fin {
+///     NotReceived,
+///     Received,
+/// }
+///
+/// assert_eq!(size_of::<Fin>(), 1);
+/// ```
+///
 /// Enums may take type parameters, but no const parameters or lifetimes.
 ///
 /// ```
@@ -346,15 +364,17 @@ mod doctests {
     struct CopiedValuesViewAccepted;
 
     /// Mutable payload requirements belong to `Open`, not to either generic
-    /// declaration. Safe preparation works for a slot and a slice together.
+    /// declaration. Fixed arrays remain slots alongside slices and chunks.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PerWorkerSlice, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Chunks, ChunksMut, Open, PerWorker, PrepareCx, ShmLayout};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T> {
     ///     slot: &'cx mut T,
+    ///     fixed: &'cx mut [T; 8],
     ///     slice: &'cx mut [T],
+    ///     chunks: ChunksMut<'cx, T>,
     /// }
     ///
     /// fn declarations<T>() {
@@ -364,12 +384,16 @@ mod doctests {
     ///
     /// fn prepare<'p, T: Copy + ShmLayout>(
     ///     slot: &'p PerWorker<T>,
-    ///     slice: &'p PerWorkerSlice<T>,
+    ///     fixed: &'p PerWorker<[T; 8]>,
+    ///     slice: &'p PerWorker<[T]>,
+    ///     chunks: &'p PerWorker<Chunks<T>>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> ViewPrepared<'p, T> {
     ///     ViewPrepared {
     ///         slot: slot.handle(cx),
+    ///         fixed: fixed.handle(cx),
     ///         slice: slice.handle(cx),
+    ///         chunks: chunks.handle(cx),
     ///     }
     /// }
     ///
@@ -523,7 +547,7 @@ mod doctests {
     /// preparation, with payload bounds only on the preparing function.
     ///
     /// ```
-    /// use yanet_sdk::{Open, PerWorker, PerWorkerSlice, PrepareCx, ShmLayout};
+    /// use yanet_sdk::{Open, PerWorker, PrepareCx, ShmLayout};
     ///
     /// #[derive(Open)]
     /// struct View<'cx, T>(&'cx mut T, &'cx mut [T]);
@@ -535,7 +559,7 @@ mod doctests {
     ///
     /// fn prepare<'p, T: Copy + ShmLayout>(
     ///     slot: &'p PerWorker<T>,
-    ///     slice: &'p PerWorkerSlice<T>,
+    ///     slice: &'p PerWorker<[T]>,
     ///     cx: &impl PrepareCx<'p>,
     /// ) -> ViewPrepared<'p, T> {
     ///     ViewPrepared(slot.handle(cx), slice.handle(cx))
@@ -633,6 +657,60 @@ mod doctests {
     /// }
     /// ```
     struct EnumWithoutReprCRefused;
+
+    /// A fieldless enum without a representation is refused: only `C` or
+    /// its tag's integer fixes its size.
+    ///
+    /// ```compile_fail
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// enum State {
+    ///     Off,
+    ///     On,
+    /// }
+    /// ```
+    struct FieldlessEnumWithoutReprRefused;
+
+    /// A fieldless enum with its tag's integer alone is accepted, and is that
+    /// integer.
+    ///
+    /// ```
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(u8)]
+    /// enum State {
+    ///     Off,
+    ///     On,
+    /// }
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(i16)]
+    /// enum Level {
+    ///     Low = -1,
+    ///     Zero = 0,
+    /// }
+    ///
+    /// assert_eq!((size_of::<State>(), align_of::<State>()), (1, 1));
+    /// assert_eq!((size_of::<Level>(), align_of::<Level>()), (2, 2));
+    /// ```
+    struct FieldlessPrimitiveEnumAccepted;
+
+    /// A fieldless enum with its tag's integer alone still needs a variant
+    /// whose tag is 0.
+    ///
+    /// ```compile_fail,E0080
+    /// use yanet_sdk::ShmLayout;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(u8)]
+    /// enum State {
+    ///     Off = 1,
+    ///     On = 2,
+    /// }
+    /// ```
+    struct FieldlessPrimitiveEnumWithoutZeroTagRefused;
 
     /// A `#[repr(C)]` enum, with its tag's integer or without, is accepted.
     ///
@@ -773,13 +851,13 @@ mod doctests {
     /// to the enum declaration.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// enum Config<T> {
     ///     Off,
-    ///     Values { slots: PerWorkerSlice<T> },
+    ///     Values { slots: PerWorker<[T]> },
     /// }
     ///
     /// fn is_layout<T: ShmLayout>() {}
@@ -920,12 +998,12 @@ mod doctests {
     /// the generic declaration, including through another derived container.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config<T> {
-    ///     slots: PerWorkerSlice<T>,
+    ///     slots: PerWorker<[T]>,
     /// }
     ///
     /// #[derive(ShmLayout)]
@@ -950,7 +1028,7 @@ mod doctests {
     /// `Copy` when its containing type is used as shared-memory data.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     ///
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
@@ -961,7 +1039,7 @@ mod doctests {
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config<T> {
-    ///     slots: PerWorkerSlice<T>,
+    ///     slots: PerWorker<[T]>,
     /// }
     ///
     /// fn is_layout<T: ShmLayout>() {}

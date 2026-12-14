@@ -13,6 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/sdk"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
@@ -40,22 +41,13 @@ type Host struct {
 // twice and an index past the largest block are refused before anything
 // is allocated. A failure frees what the build took; an exhausted agent
 // fails with the allocator's out-of-memory error.
-func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*layout.CpModule, error) {
+func NewHostsConfig(owner *agent.Agent, name string, hosts []Host) (*HostsHandle, error) {
 	if err := checkHosts(hosts); err != nil {
 		return nil, fmt.Errorf("hosts of module %q: %w", name, err)
 	}
-	build := func(config *moduleBlock[HostsConfig]) error {
+	return sdk.BuildModule(owner, name, func(config *HostsModule) error {
 		return buildHosts(config, hosts)
-	}
-	return newModule(owner, HostsType, name, build, destroyHosts)
-}
-
-// FreeHostsConfig frees a hosts configuration no generation holds.
-//
-// One a generation holds is refused as still referenced, and nothing is
-// freed.
-func FreeHostsConfig(module *layout.CpModule) error {
-	return freeModule(module, destroyHosts)
+	})
 }
 
 // checkHosts refuses an address that is not IPv4, an address given twice,
@@ -78,7 +70,7 @@ func checkHosts(hosts []Host) error {
 }
 
 // buildHosts builds the body in its order: the counters, then the index.
-func buildHosts(config *moduleBlock[HostsConfig], hosts []Host) error {
+func buildHosts(config *HostsModule, hosts []Host) error {
 	module := &config.Header
 	body := &config.Body
 	counters, err := newSlice(&module.Entity.MemoryContext, &body.Counters, uint64(len(hosts)))
@@ -156,14 +148,12 @@ func home(key [4]byte, slots int) uint64 {
 	return uint64(binary.BigEndian.Uint32(key[:])) * fibonacci >> shift
 }
 
-// destroyHosts frees what the body holds, field by field, then the header
-// and the block.
-func destroyHosts(config *moduleBlock[HostsConfig]) {
-	body := &config.Body
+// ReleaseBody frees the index before unlinking its memory context.
+func (m *HostsModule) ReleaseBody() {
+	body := &m.Body
 	if slots := body.Hosts.Slots.Ptr.Get(); slots != nil {
 		shmalloc.FreeArray(&body.Hosts.MemoryContext, unsafe.Slice(slots, body.Hosts.Slots.Len))
 		shmalloc.ContextFini(&body.Hosts.MemoryContext)
 	}
-	freeSlice(&config.Header.Entity.MemoryContext, &body.Counters)
-	finiModule(config)
+	freeSlice(&m.Header.Entity.MemoryContext, &body.Counters)
 }

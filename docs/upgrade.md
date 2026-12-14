@@ -13,6 +13,24 @@ rules: a client that sent `UpdateConfig` sends the whole rule set instead.
 - `yanet-cli-route-mpls create` takes a YAML file in the shape `show`
   prints and refuses to run without one.
 
+## Worker chunk storage requires a coordinated restart
+
+Module ABI 60 changes the meaning of the two length words in the Rust SDK's
+worker chunk descriptor without changing its size. Regenerate Go views and
+rebuild the dataplane, plugins and all processes that attach to shared memory.
+Stop the old processes together and recreate shared memory before starting the
+new versions. Do not reuse existing worker tables or mix old and new binaries.
+
+For capacity per worker, replace Go's `Chunks * Len` with `Len` and Rust's
+`chunk_count() * chunk_len()` with `len()`. Multiplying block count by width
+would expose nine slots in a row of `3 + 3 + 2`. For block count alone use
+`ChunkCount()` in Go. The old Go `Len` (block width) is now `ChunkLen`.
+
+Release SDK-built rows with `sdk.FreeChunks`. A custom allocator must size
+block `i` for `min(ChunkLen, Len - i*ChunkLen)` elements on both allocation
+and release. Freeing a short tail as a full block can return it to the wrong
+size class.
+
 ## Go code builds without cgo
 
 The dataplane test helper is a C program, and no Go code of the repository

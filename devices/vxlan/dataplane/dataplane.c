@@ -195,11 +195,13 @@ vxlan_input_handle(
 
 		// Re-run the standard parse so downstream pipelines see the
 		// inner frame's headers, hash and length; a malformed inner
-		// frame is dropped. parse_packet never overwrites the vlan id
-		// and the transport header of a frame that carries neither (an
-		// untagged non-IP inner frame), so reset both to the
-		// fresh-packet state — a stripped outer VLAN tag and the outer
-		// UDP header must not leak into the inner pipelines' filters.
+		// frame is dropped.
+		//
+		// The parser never overwrites the VLAN id and the transport
+		// header of a frame that carries neither (an untagged non-IP
+		// inner frame), so reset both to the fresh-packet state — the
+		// VLAN id the packet carried in and the outer UDP header must
+		// not leak into the inner pipelines' filters.
 		packet->vlan = 0;
 		packet->transport_header.type = PACKET_HEADER_TYPE_UNKNOWN;
 		packet->transport_header.offset = 0;

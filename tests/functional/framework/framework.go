@@ -1564,6 +1564,12 @@ func (f *TestFramework) SaveSnapshotKeepUnmounted(name string) error {
 	return nil
 }
 
+// DeleteSnapshot removes the named snapshot from the VM's overlay, so an
+// exported overlay no longer carries its saved memory.
+func (f *TestFramework) DeleteSnapshot(name string) error {
+	return f.qemu.DeleteSnapshot(name)
+}
+
 // ExportCurrentOverlay copies the VM's current qcow2 overlay to dst.
 //
 // A successful export leaves the VM paused. Callers must stop it or explicitly

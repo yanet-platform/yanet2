@@ -1,0 +1,4 @@
+interface:
+  display_name: "New YANET2 Module"
+  short_description: "Create and integrate a YANET2 dataplane module"
+  default_prompt: "Use $yanet-module-new to create and integrate a new YANET2 dataplane module."

@@ -25,6 +25,11 @@ func Test_Containers_SDKLayout(t *testing.T) {
 		{"per-worker slice size", unsafe.Sizeof(shm.PerWorkerSlice[[3]byte]{}), 24},
 		{"per-worker slice workers", unsafe.Offsetof(shm.PerWorkerSlice[[3]byte]{}.Workers), 8},
 		{"per-worker slice length", unsafe.Offsetof(shm.PerWorkerSlice[[3]byte]{}.Len), 16},
+		{"per-worker chunks size", unsafe.Sizeof(shm.PerWorkerChunks[[3]byte]{}), 32},
+		{"per-worker chunks table", unsafe.Offsetof(shm.PerWorkerChunks[[3]byte]{}.Table), 0},
+		{"per-worker chunks workers", unsafe.Offsetof(shm.PerWorkerChunks[[3]byte]{}.Workers), 8},
+		{"per-worker chunks length", unsafe.Offsetof(shm.PerWorkerChunks[[3]byte]{}.Len), 16},
+		{"per-worker chunks width", unsafe.Offsetof(shm.PerWorkerChunks[[3]byte]{}.ChunkLen), 24},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

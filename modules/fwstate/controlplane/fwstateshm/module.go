@@ -1,7 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
 // Package fwstateshm builds fwstate module configurations in shared memory
-// without cgo, as the fwstate module api did.
+// without cgo.
 //
 // A configuration holds the sync settings with its endpoint and listener
 // arrays, a stash read position per dataplane worker, the ids of its

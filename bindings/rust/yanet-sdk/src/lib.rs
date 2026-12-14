@@ -63,11 +63,11 @@
 //! slots live as long as the configuration: one rebuilt on an update starts
 //! them again from that value; an object's slots outlive the modules linking
 //! it. State too large for one block of [`PerWorker`] slots, which all workers
-//! share, such as a flow table, is a [`PerWorkerSlice`] field: a region of
+//! share, such as a flow table, is a `PerWorker<[T]>` field: a region of
 //! values per worker, each its own block, built from one value repeated over a
 //! length chosen at build time, which the handler opens in place through the
 //! [`WorkerSlice`] handle its prepare step keeps. State too large for one
-//! block, such as a session table, is a [`PerWorkerChunks`] field: chunks of
+//! block, such as a session table, is a `PerWorker<Chunks<T>>` field: chunks of
 //! values per worker, each its own block, which the handler opens through the
 //! [`WorkerChunks`] handle to a [`ChunksMut`] addressing them by one index.
 //!
@@ -137,6 +137,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod layout;
+
 /// Packet header views, the `yanet-packet` crate.
 pub use yanet_packet as packet;
 pub use yanet_sdk_derive::{Open, ShmLayout};
@@ -154,21 +156,19 @@ pub use yanet_sys::{
         lpm::{Lpm4, Lpm6, LpmKey},
     },
     dp::{
-        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, ChunksMut, CommitCx, Counter, CounterLayout,
-        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleCx, Object, ObjectCommitCx, ObjectConfig,
-        ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet, PacketMeta, PacketView,
-        ParseError, PerWorker, PerWorkerChunks, PerWorkerSlice, PhysicalPort, PrepareCx, ResizeError, Rss,
-        TaggedCounter, TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice,
-        WorkerSlot,
+        AsObjectLink, Batch, BoundCounter, BoundTaggedCounters, Chunks, ChunksMut, CommitCx, Counter, CounterLayout,
+        CounterRef, Cx, Device, DeviceRef, Gauge, Lend, Module, ModuleConfig, ModuleCx, Object, ObjectCommitCx,
+        ObjectConfig, ObjectCounter, ObjectLink, ObjectRef, ObjectSlice, ObjectsMut, Open, OuterDscp, Packet,
+        PacketMeta, PacketView, ParseError, PerWorker, PhysicalPort, PrepareCx, ResizeError, Rss, TaggedCounter,
+        TaggedCounters, TaggedCountersRef, Traffic, TunnelError, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     },
 };
 
 /// Everything a module crate usually imports.
 pub mod prelude {
     pub use crate::{
-        Batch, BoundCounter, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PerWorkerChunks, PerWorkerSlice, PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerChunks,
-        WorkerSlice, WorkerSlot,
+        Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
+        PrepareCx, ShmBox, ShmLayout, ShmSlice, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     };
 }
 
@@ -218,20 +218,32 @@ mod doctests {
     /// A per-worker region holds plain values only, as a slot does.
     ///
     /// ```compile_fail,E0277
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout, ShmSlice};
+    /// use yanet_sdk::{PerWorker, ShmLayout, ShmSlice};
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     edges: PerWorkerSlice<ShmSlice<u64>>,
+    ///     edges: PerWorker<[ShmSlice<u64>]>,
     /// }
     /// ```
-    struct PerWorkerSliceEdgeRefused;
+    struct PerWorkerRegionEdgeRefused;
 
-    /// A per-worker region of plain values builds, the accepted twin of the
-    /// refusal above.
+    /// A chunked field must reject owned edges too, even though its table
+    /// stores only offsets.
+    ///
+    /// ```compile_fail,E0277
+    /// use yanet_sdk::{Chunks, PerWorker, ShmLayout, ShmSlice};
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct Config {
+    ///     edges: PerWorker<Chunks<ShmSlice<u64>>>,
+    /// }
+    /// ```
+    struct PerWorkerChunkEdgeRefused;
+
+    /// A per-worker region accepts plain values.
     ///
     /// ```
-    /// use yanet_sdk::{PerWorkerSlice, ShmLayout};
+    /// use yanet_sdk::{PerWorker, ShmLayout};
     /// #[derive(Clone, Copy, ShmLayout)]
     /// #[repr(C)]
     /// struct Bucket {
@@ -241,10 +253,47 @@ mod doctests {
     /// #[derive(ShmLayout)]
     /// #[repr(C)]
     /// struct Config {
-    ///     buckets: PerWorkerSlice<Bucket>,
+    ///     buckets: PerWorker<[Bucket]>,
     /// }
     /// ```
-    struct PerWorkerSlicePlainAccepted;
+    struct PerWorkerRegionPlainAccepted;
+
+    /// A helper can infer the payload from a single field, without bounds
+    /// on the enclosing type or an expected return type at the call site.
+    ///
+    /// ```
+    /// use yanet_sdk::prelude::*;
+    ///
+    /// #[derive(ShmLayout)]
+    /// #[repr(C)]
+    /// struct State<T> {
+    ///     slot: PerWorker<T>,
+    ///     fixed: PerWorker<[T; 17]>,
+    ///     region: PerWorker<[T]>,
+    ///     chunks: PerWorker<Chunks<T>>,
+    /// }
+    ///
+    /// fn stride<T: Copy + ShmLayout>(_: &PerWorker<T>) -> usize {
+    ///     PerWorker::<T>::STRIDE
+    /// }
+    ///
+    /// fn prepare<'p>(state: &'p State<u64>, cx: &impl PrepareCx<'p>) {
+    ///     let _ = stride(&state.slot);
+    ///     let _ = stride(&state.fixed);
+    ///     let _: WorkerSlot<'p, u64> = state.slot.handle(cx);
+    ///     let _: WorkerSlot<'p, [u64; 17]> = state.fixed.handle(cx);
+    ///     let _: WorkerSlice<'p, u64> = state.region.handle(cx);
+    ///     let _: WorkerChunks<'p, u64> = state.chunks.handle(cx);
+    /// }
+    ///
+    /// assert_eq!(128, PerWorker::<u64>::STRIDE);
+    /// assert_eq!(256, PerWorker::<[u64; 17]>::STRIDE);
+    ///
+    /// fn publish<T: ShmLayout + Sync>() {}
+    /// let _: Option<State<String>> = None;
+    /// publish::<State<u64>>();
+    /// ```
+    struct PerWorkerInferred;
 
     /// A caller's replacement alignment limit cannot admit over-aligned
     /// storage.

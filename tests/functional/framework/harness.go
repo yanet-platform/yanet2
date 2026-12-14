@@ -3,6 +3,7 @@ package framework
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,8 +20,10 @@ import (
 )
 
 const (
-	baselineSnapshotName    = "baseline"
-	baselineTemplateVersion = "v10"
+	baselineSnapshotName       = "baseline"
+	baselineTemplateVersion    = "v10"
+	provisionedSnapshotName    = "provisioned"
+	provisionedTemplateVersion = "v1"
 )
 
 // baselineTemplatePath returns the versioned overlay path for a baseline
@@ -40,6 +43,17 @@ func baselineTemplatePath(qemuImage, baselineTag string) string {
 // glob with this one.
 func baselineTemplatePathFor(qemuImage, baselineTag string, vmSize VMSize) string {
 	return SnapshotImagePath(qemuImage, baselineTag+"-"+baselineTemplateVersion+vmSize.machineSuffix())
+}
+
+// provisionedTemplatePathFor returns the overlay path of the provisioned
+// template with fingerprint for a VM of size.
+//
+// The name opens with the provisioned snapshot's name rather than a
+// baseline tag, and its version suffix differs from a baseline's. Pruning
+// superseded baselines never matches it, even for a baseline tagged with
+// that snapshot's name.
+func provisionedTemplatePathFor(qemuImage, fingerprint string, vmSize VMSize) string {
+	return SnapshotImagePath(qemuImage, provisionedSnapshotName+"-"+fingerprint[:16]+"-"+provisionedTemplateVersion+vmSize.machineSuffix())
 }
 
 // DataplaneOptions customizes the baseline dataplane configuration a Harness
@@ -292,6 +306,14 @@ entries:
 // when empty, defaults to the shared functional-test image resolved from the
 // project root. The YAML fields default to the Default*/DataplaneConfig
 // builders when left empty.
+//
+// Provision, when set, runs once on a guest restored from the booted
+// template with no host shares mounted, for setup that does not depend on
+// the build, such as installing packages. The harness caches its result as
+// a provisioned template keyed by the image, the VM size and ProvisionKey,
+// and builds the baseline on top of it, so a rebuilt binary or plugin
+// rebuilds only the baseline. ProvisionKey names what Provision does, such
+// as its command list, and is set exactly when Provision is.
 type HarnessConfig struct {
 	PoolName         string
 	PoolSize         int
@@ -303,6 +325,8 @@ type HarnessConfig struct {
 	Forward          string
 	Route            string
 	EnableSSHForward bool
+	Provision        func(*TestFramework) error
+	ProvisionKey     string
 	Prepare          func(*TestFramework) error
 	AfterStart       func(*TestFramework) error
 	ProfileReady     func(*TestFramework) error
@@ -369,7 +393,8 @@ func newHarnessLogger() (*zap.SugaredLogger, func(), error) {
 // SetupHarness prepares a baseline VM pool for a functional-test package.
 //
 // It ensures the baseline template overlay exists (bootstrapping it from the
-// booted template when missing), starts the pool, waits for readiness, and
+// provisioned template when the package provisions its guest, or from the
+// booted template otherwise), starts the pool, waits for readiness, and
 // pauses idle VM CPUs. The returned cleanup releases the harness logger; the
 // caller owns Shutdown of the returned Harness.
 func SetupHarness(config HarnessConfig) (_ *Harness, cleanup func(), err error) {
@@ -399,10 +424,14 @@ func SetupHarness(config HarnessConfig) (_ *Harness, cleanup func(), err error) 
 	customConfig := config.Dataplane != "" || config.Controlplane != "" ||
 		config.Forward != "" || config.Route != "" || config.Prepare != nil ||
 		config.AfterStart != nil || config.ProfileReady != nil ||
-		config.SkipCommonConfig ||
+		config.Provision != nil || config.SkipCommonConfig ||
 		len(config.FingerprintFiles) != 0
 	if config.BaselineTag == "" && customConfig {
 		return nil, nil, fmt.Errorf("failed to set up harness: a custom YAML configuration requires a non-empty BaselineTag so it does not reuse the shared baseline cache")
+	}
+	// Only the key tells a changed hook from the cached template it built.
+	if (config.Provision == nil) != (config.ProvisionKey == "") {
+		return nil, nil, fmt.Errorf("failed to set up harness: Provision and ProvisionKey must be set together so the provisioned template is keyed by what Provision does")
 	}
 
 	dataplane := config.Dataplane
@@ -433,27 +462,39 @@ func SetupHarness(config HarnessConfig) (_ *Harness, cleanup func(), err error) 
 	}
 
 	bootedTemplate := BootedImagePathFor(qemuImage, vmSize)
-	fingerprint, err := baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route, config.FingerprintFiles, config.SkipCommonConfig, vmSize)
+	provisionFingerprint := ""
+	provisionedTemplate := ""
+	if config.Provision != nil {
+		provisionFingerprint, err = provisionedTemplateFingerprint(qemuImage, config.ProvisionKey, vmSize)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fingerprint provisioned template: %w", err)
+		}
+		provisionedTemplate = provisionedTemplatePathFor(qemuImage, provisionFingerprint, vmSize)
+	}
+	fingerprint, err := baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route, config.FingerprintFiles, config.SkipCommonConfig, vmSize, provisionFingerprint)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fingerprint baseline: %w", err)
 	}
 	baselineTemplate := baselineTemplatePathFor(qemuImage, baselineTag+"-"+fingerprint[:16], vmSize)
 
 	baseline := &baselineSetup{
-		dataplane:        dataplane,
-		controlplane:     controlplane,
-		forward:          forward,
-		route:            route,
-		poolName:         config.PoolName,
-		fingerprint:      fingerprint,
-		vmSize:           vmSize,
-		projectRoot:      projectRoot,
-		log:              logger,
-		prepare:          config.Prepare,
-		afterStart:       config.AfterStart,
-		profileReady:     config.ProfileReady,
-		skipCommonConfig: config.SkipCommonConfig,
-		forceStop:        config.ForceStop,
+		dataplane:            dataplane,
+		controlplane:         controlplane,
+		forward:              forward,
+		route:                route,
+		poolName:             config.PoolName,
+		fingerprint:          fingerprint,
+		provisionFingerprint: provisionFingerprint,
+		provisionedTemplate:  provisionedTemplate,
+		vmSize:               vmSize,
+		projectRoot:          projectRoot,
+		log:                  logger,
+		provision:            config.Provision,
+		prepare:              config.Prepare,
+		afterStart:           config.AfterStart,
+		profileReady:         config.ProfileReady,
+		skipCommonConfig:     config.SkipCommonConfig,
+		forceStop:            config.ForceStop,
 	}
 	if err = baseline.ensureTemplate(qemuImage, bootedTemplate, baselineTemplate, baselineTag); err != nil {
 		return nil, nil, fmt.Errorf("failed to prepare baseline template: %w", err)
@@ -606,28 +647,33 @@ func runProfileHooks(fw *TestFramework, afterStart, profileReady func(*TestFrame
 }
 
 // baselineSetup captures the YANET configuration used while baking a baseline
-// template overlay.
+// template overlay, and the guest provisioning baked into the provisioned
+// template below it.
 type baselineSetup struct {
-	dataplane        string
-	controlplane     string
-	forward          string
-	route            string
-	poolName         string
-	fingerprint      string
-	vmSize           VMSize
-	log              *zap.SugaredLogger
-	prepare          func(*TestFramework) error
-	afterStart       func(*TestFramework) error
-	profileReady     func(*TestFramework) error
-	skipCommonConfig bool
-	forceStop        bool
-	projectRoot      string
+	dataplane            string
+	controlplane         string
+	forward              string
+	route                string
+	poolName             string
+	fingerprint          string
+	provisionFingerprint string
+	provisionedTemplate  string
+	vmSize               VMSize
+	log                  *zap.SugaredLogger
+	provision            func(*TestFramework) error
+	prepare              func(*TestFramework) error
+	afterStart           func(*TestFramework) error
+	profileReady         func(*TestFramework) error
+	skipCommonConfig     bool
+	forceStop            bool
+	projectRoot          string
 }
 
 // ensureTemplate makes sure baselineTemplate holds a "baseline" snapshot,
-// bootstrapping it from the booted template when the cache is cold.
+// bootstrapping it on a cold cache from the provisioned template, or from
+// the booted template for a guest that is not provisioned.
 func (m *baselineSetup) ensureTemplate(qemuImage, bootedTemplate, baselineTemplate, baselineTag string) error {
-	lock, err := acquireBaselineLock(baselineTemplate)
+	lock, err := acquireTemplateLock(baselineTemplate)
 	if err != nil {
 		return err
 	}
@@ -637,31 +683,38 @@ func (m *baselineSetup) ensureTemplate(qemuImage, bootedTemplate, baselineTempla
 		return nil
 	}
 
-	m.log.Infof("Baseline template %s not found; bootstrapping from booted template", baselineTemplate)
-
-	prepPool, err := newVMPool(1, "baseline-prep-"+m.poolName, qemuImage, bootedTemplate, "", "", false, m.log, m.projectRoot)
-	if err != nil {
-		return fmt.Errorf("failed to create baseline prep pool: %w", err)
-	}
-	if m.forceStop {
-		prepPool.ForceStop()
-	}
-	defer func() {
-		if err := prepPool.Shutdown(); err != nil {
-			m.log.Errorf("Failed to shut down baseline prep pool: %v", err)
+	sourceTemplate, sourceSnapshot := "", ""
+	if m.provision != nil {
+		if err := m.ensureProvisionedTemplate(qemuImage, bootedTemplate); err != nil {
+			return fmt.Errorf("failed to prepare provisioned template: %w", err)
 		}
-	}()
+		sourceTemplate, sourceSnapshot = m.provisionedTemplate, provisionedSnapshotName
+		m.log.Infof("Baseline template %s not found; bootstrapping from provisioned template %s", baselineTemplate, sourceTemplate)
+	} else {
+		m.log.Infof("Baseline template %s not found; bootstrapping from booted template", baselineTemplate)
+	}
 
-	if err := prepPool.StartAll(); err != nil {
-		return fmt.Errorf("failed to start baseline prep pool: %w", err)
+	prepPool, err := m.startPrepPool("baseline", qemuImage, bootedTemplate, sourceTemplate, sourceSnapshot)
+	if err != nil {
+		// A provisioned template that fails to start is rebuilt next time.
+		if sourceTemplate != "" {
+			err = errors.Join(err, invalidateFingerprint(m.provisionedTemplate))
+		}
+		return err
 	}
-	if err := prepPool.WaitAllReady(VMReadyTimeout()); err != nil {
-		return fmt.Errorf("baseline prep pool not ready: %w", err)
-	}
+	defer m.shutdownPrepPool("baseline", prepPool)
 
 	prepFW := prepPool.Acquire()
 	defer prepPool.Release(prepFW)
 
+	// No restore returns a baseline guest to its provisioned state, so the
+	// baseline drops that snapshot rather than carry its memory into every
+	// pool slot's copy.
+	if sourceSnapshot != "" {
+		if err := prepFW.DeleteSnapshot(sourceSnapshot); err != nil {
+			return fmt.Errorf("failed to drop %s snapshot: %w", sourceSnapshot, err)
+		}
+	}
 	if err := prepFW.PrepareLocalStorage(); err != nil {
 		return fmt.Errorf("failed to prepare local storage: %w", err)
 	}
@@ -679,25 +732,114 @@ func (m *baselineSetup) ensureTemplate(qemuImage, bootedTemplate, baselineTempla
 	}
 	m.log.Info("Baseline snapshot saved successfully")
 
-	temporary := baselineTemplate + ".tmp.qcow2"
-	_ = os.Remove(temporary)
-	if err := prepFW.ExportCurrentOverlay(temporary); err != nil {
-		return fmt.Errorf("failed to export baseline template: %w", err)
+	if err := exportTemplate(prepFW, baselineTemplate, baselineSnapshotName, m.fingerprint); err != nil {
+		return fmt.Errorf("failed to cache baseline template: %w", err)
 	}
-	defer os.Remove(temporary)
-	if !OverlayHasSnapshot(temporary, baselineSnapshotName) {
-		return fmt.Errorf("exported baseline template %s is missing snapshot %q", temporary, baselineSnapshotName)
-	}
-	if err := os.Rename(temporary, baselineTemplate); err != nil {
-		return fmt.Errorf("replace baseline template: %w", err)
-	}
-	if err := writeFingerprint(baselineTemplate, m.fingerprint); err != nil {
-		return fmt.Errorf("write baseline fingerprint: %w", err)
-	}
-
 	m.log.Infof("Baseline template cached at %s", baselineTemplate)
 
 	pruneSupersededBaselines(baselineTemplate, m.fingerprint, m.vmSize, m.log)
+	return nil
+}
+
+// ensureProvisionedTemplate makes sure the provisioned template holds a
+// "provisioned" snapshot, provisioning a guest restored from the booted
+// template when the cache is cold.
+//
+// The lock serializes the suites that share one provisioned template. It is
+// taken under a baseline lock and never the other way round.
+func (m *baselineSetup) ensureProvisionedTemplate(qemuImage, bootedTemplate string) error {
+	lock, err := acquireTemplateLock(m.provisionedTemplate)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if OverlayHasSnapshot(m.provisionedTemplate, provisionedSnapshotName) && fingerprintMatches(m.provisionedTemplate, m.provisionFingerprint) {
+		m.log.Infof("Using cached provisioned template: %s", m.provisionedTemplate)
+		return nil
+	}
+
+	m.log.Infof("Provisioned template %s not found; provisioning from booted template", m.provisionedTemplate)
+
+	prepPool, err := m.startPrepPool("provision", qemuImage, bootedTemplate, "", "")
+	if err != nil {
+		return err
+	}
+	defer m.shutdownPrepPool("provision", prepPool)
+
+	prepFW := prepPool.Acquire()
+	defer prepPool.Release(prepFW)
+
+	if err := m.provision(prepFW); err != nil {
+		return fmt.Errorf("failed to provision guest: %w", err)
+	}
+	if err := prepFW.SaveSnapshotKeepUnmounted(provisionedSnapshotName); err != nil {
+		return fmt.Errorf("failed to save provisioned snapshot: %w", err)
+	}
+	if err := exportTemplate(prepFW, m.provisionedTemplate, provisionedSnapshotName, m.provisionFingerprint); err != nil {
+		return fmt.Errorf("failed to cache provisioned template: %w", err)
+	}
+	m.log.Infof("Provisioned template cached at %s", m.provisionedTemplate)
+	return nil
+}
+
+// startPrepPool starts a one-VM pool from the snapshot of template, or from
+// the booted template when template is empty, and returns it once its guest
+// is ready.
+//
+// The caller shuts the returned pool down.
+func (m *baselineSetup) startPrepPool(stage, qemuImage, bootedTemplate, template, snapshotName string) (_ *VMPool, err error) {
+	prepPool, err := newVMPool(1, stage+"-prep-"+m.poolName, qemuImage, bootedTemplate, template, snapshotName, false, m.log, m.projectRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create %s prep pool: %w", stage, err)
+	}
+	if m.forceStop {
+		prepPool.ForceStop()
+	}
+	defer func() {
+		if err != nil {
+			m.shutdownPrepPool(stage, prepPool)
+		}
+	}()
+
+	if err := prepPool.StartAll(); err != nil {
+		return nil, fmt.Errorf("failed to start %s prep pool: %w", stage, err)
+	}
+	if err := prepPool.WaitAllReady(VMReadyTimeout()); err != nil {
+		return nil, fmt.Errorf("%s prep pool not ready: %w", stage, err)
+	}
+	return prepPool, nil
+}
+
+// shutdownPrepPool stops a prep pool, logging a failure rather than
+// failing the template it prepared.
+func (m *baselineSetup) shutdownPrepPool(stage string, prepPool *VMPool) {
+	if err := prepPool.Shutdown(); err != nil {
+		m.log.Errorf("Failed to shut down %s prep pool: %v", stage, err)
+	}
+}
+
+// exportTemplate caches the overlay of the guest fw runs on at template,
+// then records its fingerprint.
+//
+// The overlay is copied beside template and renamed over it only once the
+// copy holds snapshotName, so a reader never sees a partial template. The
+// export leaves the guest paused.
+func exportTemplate(fw *TestFramework, template, snapshotName, fingerprint string) error {
+	temporary := template + ".tmp.qcow2"
+	_ = os.Remove(temporary)
+	if err := fw.ExportCurrentOverlay(temporary); err != nil {
+		return fmt.Errorf("export overlay: %w", err)
+	}
+	defer os.Remove(temporary)
+	if !OverlayHasSnapshot(temporary, snapshotName) {
+		return fmt.Errorf("exported overlay %s is missing snapshot %q", temporary, snapshotName)
+	}
+	if err := os.Rename(temporary, template); err != nil {
+		return fmt.Errorf("replace template: %w", err)
+	}
+	if err := writeFingerprint(template, fingerprint); err != nil {
+		return fmt.Errorf("write fingerprint: %w", err)
+	}
 	return nil
 }
 
@@ -731,8 +873,8 @@ func pruneSupersededBaselines(baselineTemplate, fingerprint string, vmSize VMSiz
 	}
 }
 
-func acquireBaselineLock(baselineTemplate string) (*os.File, error) {
-	lock, err := os.OpenFile(baselineTemplate+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+func acquireTemplateLock(template string) (*os.File, error) {
+	lock, err := os.OpenFile(template+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +898,10 @@ func CoreGuestArtifacts(projectRoot string) []string {
 	}
 }
 
-func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route string, extraFiles []string, skipCommonConfig bool, vmSize VMSize) (string, error) {
+// baselineFingerprint keys a baseline template by everything its guest
+// state captures: the configuration, the image, the build and, when the
+// guest is provisioned, the provisioned template it starts from.
+func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forward, route string, extraFiles []string, skipCommonConfig bool, vmSize VMSize, provisionFingerprint string) (string, error) {
 	hash := sha256.New()
 	for _, value := range []string{"dataplane", dataplane, "controlplane", controlplane, "forward", forward, "route", route, "skipCommonConfig", strconv.FormatBool(skipCommonConfig)} {
 		_, _ = io.WriteString(hash, value)
@@ -766,17 +911,14 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 	if sizeFingerprint := vmSize.fingerprint(); sizeFingerprint != "" {
 		_, _ = io.WriteString(hash, "vmSize\x00"+sizeFingerprint+"\x00")
 	}
-
-	image, err := os.Stat(qemuImage)
-	if err != nil {
+	// An unprovisioned guest adds no bytes either, so its baseline keeps
+	// the fingerprint it had before provisioning existed.
+	if provisionFingerprint != "" {
+		_, _ = io.WriteString(hash, "provision\x00"+provisionFingerprint+"\x00")
+	}
+	if err := imageFingerprint(hash, qemuImage); err != nil {
 		return "", err
 	}
-	imagePath, err := filepath.EvalSymlinks(qemuImage)
-	if err != nil {
-		return "", err
-	}
-	_, _ = io.WriteString(hash, imagePath)
-	_, _ = io.WriteString(hash, fmt.Sprintf("\x00%d\x00%d", image.Size(), image.ModTime().UnixNano()))
 
 	paths := CoreGuestArtifacts(projectRoot)
 	for _, path := range extraFiles {
@@ -800,6 +942,42 @@ func baselineFingerprint(projectRoot, qemuImage, dataplane, controlplane, forwar
 		}
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// provisionedTemplateFingerprint keys a provisioned template by the guest
+// image, the VM size, the provision key and the template versions alone.
+//
+// The build, its plugins and the baseline configuration stay out of it, so
+// rebuilding them reuses the cached template. A new image or provision key
+// replaces it, and so does a new booted or provisioned template version,
+// since the template is captured from a booted guest.
+func provisionedTemplateFingerprint(qemuImage, provisionKey string, vmSize VMSize) (string, error) {
+	hash := sha256.New()
+	_, _ = io.WriteString(hash, "provisionKey\x00"+provisionKey+"\x00")
+	_, _ = io.WriteString(hash, "booted\x00"+filepath.Base(BootedImagePathFor(qemuImage, vmSize))+"\x00")
+	_, _ = io.WriteString(hash, "provisionedVersion\x00"+provisionedTemplateVersion+"\x00")
+	if sizeFingerprint := vmSize.fingerprint(); sizeFingerprint != "" {
+		_, _ = io.WriteString(hash, "vmSize\x00"+sizeFingerprint+"\x00")
+	}
+	if err := imageFingerprint(hash, qemuImage); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// imageFingerprint records the guest image's resolved path, size and mtime.
+func imageFingerprint(hash io.Writer, qemuImage string) error {
+	image, err := os.Stat(qemuImage)
+	if err != nil {
+		return err
+	}
+	imagePath, err := filepath.EvalSymlinks(qemuImage)
+	if err != nil {
+		return err
+	}
+	_, _ = io.WriteString(hash, imagePath)
+	_, _ = fmt.Fprintf(hash, "\x00%d\x00%d", image.Size(), image.ModTime().UnixNano())
+	return nil
 }
 
 // statFingerprint records path, size, and mtime for O(1) fingerprint cost.
