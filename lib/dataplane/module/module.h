@@ -67,34 +67,24 @@
 // 60: Rust SDK worker chunks store the total element count and the
 // nominal chunk length instead of the chunk count and equal length.
 // 61: counter registries store names in chunks.
-// 62: L3B sessions store the inner flow and the exact real incarnation.
-// 63: L3B publishes sequenced records with monotonic millisecond deadlines.
-// 64: L3B session and eligibility deadlines include host suspend time.
-// 65: the L3B session table owns each worker's WRR position.
-// 66: per-worker object requests.
-// 67: L3B sample storage.
-// 68: L3B bindings.
-// 69: L3B Echo groups.
-// 70: L3B packet admission reasons.
-// 71: counter periods.
-// 72: the module position index.
-// 73: worker stamp for coherent counter reads.
-// 74: managed packet counters reserve private words in the native pool.
-// 75: L3B reals carry a resolved source.
-// 76: L3B reals carry the IPv6 splice offset.
-// 77: L3B counts encapsulation refusals per module, VS and real.
-// 78: L3B registers contiguous forwarding outcomes for each scope.
-// 79: adjacent placements.
-// 80: incarnation-bound error distribution.
-// 81: per-service clone ingress.
-// 82: worker-shared fanout credit.
-// 83: retired configurations retain management state without placement.
-// 84: recoverable session growth.
-// 85: per-worker round acknowledgement.
-// 86: session layer retirement state.
-// 87: written L3B counter heads store the inverse even for period zero.
-// 88: L3B v2 and fixed-size counter name chunks land together.
-#define YANET_MODULE_ABI_VERSION 88
+// 62: the L3B v2 landing. Session tables store the inner flow and the
+// exact real incarnation; sequenced records carry monotonic millisecond
+// deadlines that include host suspend time; the session table owns each
+// worker's WRR position; per-worker object requests and sample storage
+// are introduced; L3B bindings and Echo groups extend the objects;
+// packet admission reasons and contiguous forwarding outcomes per scope
+// join the counters; counter periods, the module position index and the
+// worker stamp for coherent counter reads extend the counter layer;
+// managed packet counters reserve private words in the native pool;
+// L3B reals carry a resolved source and an IPv6 splice offset;
+// encapsulation refusals are counted per module, VS and real; adjacent
+// placements carry incarnation-bound error distribution, per-service
+// clone ingress and worker-shared fanout credit; retired configurations
+// retain management state without placement; session growth is
+// recoverable with per-worker round acknowledgement; the session layer
+// keeps retirement state; written L3B counter heads store the inverse
+// even for period zero.
+#define YANET_MODULE_ABI_VERSION 62
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.
