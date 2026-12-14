@@ -223,6 +223,7 @@ func TestNewManagerEnabled(t *testing.T) {
 		assert.Equal(t, "alice", principal.User)
 		assert.Equal(t, []string{"operators"}, principal.Groups)
 		assert.Equal(t, "basic", principal.AuthMethod)
+		assert.True(t, principal.AccountResolved)
 		assert.False(t, principal.IsAnonymous)
 
 		require.NoError(t, manager.Authorize(t.Context(), principal, "/test.Service/Method"))
@@ -237,6 +238,7 @@ func TestNewManagerEnabled(t *testing.T) {
 		principal, err := manager.Authenticate(t.Context(), core.Credential{Token: "bearer whatever"}, requestInfo)
 		require.NoError(t, err)
 		assert.True(t, principal.IsAnonymous)
+		assert.False(t, principal.AccountResolved)
 		assert.Equal(t, "none", principal.AuthMethod)
 
 		err = manager.Authorize(t.Context(), principal, requestInfo.FullMethod)

@@ -372,11 +372,12 @@ func (m *Manager) buildPrincipal(
 	}
 
 	return &core.Principal{
-		User:        ident.Username,
-		Groups:      ident.Groups,
-		AuthMethod:  authInfo.AuthMethod,
-		AuthTime:    time.Now(),
-		IsAnonymous: false,
+		User:            ident.Username,
+		AccountResolved: m.mode == ModeEnabled,
+		Groups:          ident.Groups,
+		AuthMethod:      authInfo.AuthMethod,
+		AuthTime:        time.Now(),
+		IsAnonymous:     false,
 	}, nil
 }
 
