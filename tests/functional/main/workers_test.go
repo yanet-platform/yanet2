@@ -24,6 +24,8 @@ type workerAssignmentSnapshot struct {
 type workerCounterSnapshot struct {
 	WorkerIdx   uint32                     `json:"worker_idx"`
 	RxPackets   uint64                     `json:"rx_packets"`
+	Disposed    uint64                     `json:"disposed"`
+	Chained     uint64                     `json:"rx_chained_drops"`
 	RxBursts    []uint64                   `json:"rx_bursts"`
 	Assignments []workerAssignmentSnapshot `json:"assignments"`
 }
