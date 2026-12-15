@@ -499,6 +499,41 @@ func (sc *SocketClient) SendAndReceivePacket(budget *ReplyBudget, packet []byte,
 	return responseData, nil
 }
 
+// CaptureDuring collects replies until the action finishes and the socket goes idle.
+//
+// An unread output socket can stall QEMU while the action waits for the
+// guest agent. The action must stop its senders before returning.
+func (m *SocketClient) CaptureDuring(action func()) ([][]byte, error) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var frames [][]byte
+	var captureErr error
+	go func() {
+		defer close(done)
+		for {
+			frame, err := m.ReceivePacket(200*time.Millisecond, "")
+			if errors.Is(err, ErrCaptureTimeout) {
+				select {
+				case <-stop:
+					return
+				default:
+					continue
+				}
+			}
+			if err != nil {
+				captureErr = err
+				return
+			}
+			frames = append(frames, frame)
+		}
+	}()
+	func() {
+		defer func() { close(stop); <-done }()
+		action()
+	}()
+	return frames, captureErr
+}
+
 // ReceiveAllPackets receives all packets available on the socket within the timeout.
 func (sc *SocketClient) ReceiveAllPackets(timeout time.Duration, dumpPath string) ([][]byte, error) {
 	if sc.inner.conn == nil {
