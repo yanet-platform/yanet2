@@ -5,12 +5,12 @@
 // executing device entry, the headroom growth of a frame, the packet parser and
 // the packet encapsulation routines, whose sources the build compiles in. It is
 // compiled into each module plugin with hidden visibility, so the routing logic
-// (recirculation budget, device entry scheduling, pending counters), the parser
-// and the encapsulation stay the C code every C module runs, and a plugin
-// exports and imports none of it: the symbols are hidden, so a call resolves
-// inside the plugin at load time. A Rust call site still reaches the function
-// through a plugin-local global offset table slot, one extra load per call,
-// because stable rustc emits a non-relaxable GOT-relative reference.
+// (recirculation budget, device entry scheduling, reschedule counters), the
+// parser and the encapsulation stay the C code every C module runs, and a
+// plugin exports and imports none of it: the symbols are hidden, so a call
+// resolves inside the plugin at load time. A Rust call site still reaches the
+// function through a plugin-local global offset table slot, one extra load per
+// call, because stable rustc emits a non-relaxable GOT-relative reference.
 #pragma once
 
 #include <stddef.h>
@@ -109,9 +109,10 @@ yanet_sys_dp_physical_port(
 // Routes a packet to a module device target, to its input entry when the
 // selector is non-zero and to its output entry otherwise.
 //
-// The packet lands on the schedule of the target entry and counts as pending
-// input or output on the packet front. An exhausted recirculation budget
-// drops the packet on the front instead and counts the drop on the entry.
+// The packet lands on the schedule of the target entry and counts as one
+// reschedule on the packet front. An exhausted recirculation budget drops
+// the packet on the front instead, counted as rescheduled all the same,
+// and counts the drop on the entry.
 YANET_SYS_HIDDEN void
 yanet_sys_dp_redirect(
 	struct module_ectx *module_ectx,

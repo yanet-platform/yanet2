@@ -7,6 +7,7 @@
 // views keep opaque, so DPDK's own headers take no part in the layouts.
 
 #include "lib/fwstate/types.h"
+#include "common/cache.h"
 #include "common/lpm.h"
 #include "common/token_bucket.h"
 #include "common/value.h"
@@ -51,7 +52,8 @@
 #include "objects/ring/api/ring_object.h"
 #include "yanet_build_config.h"
 
-// The versions a native attach expects, which become typed Go constants.
+// The values the native control plane builds with, which become typed Go
+// constants.
 //
 // Enumerators ride the debug information the views are read from, so the
 // constants come from the same compilation as the layouts. The compiler
@@ -61,6 +63,7 @@
 // module_ABI_version becomes ModuleABIVersion.
 enum native_layout_u64 {
 	native_layout_dp_config_ready_magic = DP_CONFIG_READY_MAGIC,
+	native_layout_cache_line_size = YANET_CACHE_LINE_SIZE,
 };
 
 enum native_layout_u32 {

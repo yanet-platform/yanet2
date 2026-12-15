@@ -36,23 +36,40 @@ _Static_assert(
 	"struct packet size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct packet_front) == 128,
+	sizeof(struct packet_front) == 112,
 	"struct packet_front size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct cp_module) == 704,
+	sizeof(struct cp_module) == 696,
 	"struct cp_module size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct module_ectx) == 208,
+	sizeof(struct module_ectx) == 192,
 	"struct module_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct object_ectx) == 48,
+	sizeof(struct module_object_link_ectx) == 32,
+	"struct module_object_link_ectx size changed, bump "
+	"YANET_MODULE_ABI_VERSION"
+);
+_Static_assert(
+	sizeof(struct object_ectx) == 56,
 	"struct object_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct device_entry_ectx) == 280,
+	sizeof(struct pipeline_ectx) == 96,
+	"struct pipeline_ectx size changed, bump YANET_MODULE_ABI_VERSION"
+);
+_Static_assert(
+	sizeof(struct function_ectx) == 104,
+	"struct function_ectx size changed, bump YANET_MODULE_ABI_VERSION"
+);
+_Static_assert(
+	sizeof(struct chain_ectx) == 80,
+	"struct chain_ectx size changed, bump YANET_MODULE_ABI_VERSION"
+);
+_Static_assert(
+	sizeof(struct device_entry_ectx) == 192,
 	"struct device_entry_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
@@ -60,7 +77,7 @@ _Static_assert(
 	"struct device_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct config_gen_ectx) == 304,
+	sizeof(struct config_gen_ectx) == 296,
 	"struct config_gen_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(

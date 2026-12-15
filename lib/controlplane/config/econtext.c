@@ -699,7 +699,8 @@ function_ectx_free(
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
-	struct chain_ectx **chain_ptrs = ADDR_OF(&function_ectx->chain_ptrs);
+	struct chain_ectx **chain_ptrs =
+		function_ectx_chain_slots(function_ectx);
 	if (chain_ptrs != NULL) {
 		for (uint64_t idx = 0; idx < function_ectx->chain_count;
 		     ++idx) {
@@ -711,11 +712,16 @@ function_ectx_free(
 
 			chain_ectx_free(cp_config_gen, chain_ectx);
 		}
-		memory_bfree(
-			memory_context,
-			chain_ptrs,
-			sizeof(struct chain_ectx *) * function_ectx->chain_count
-		);
+		// The array exists for a real hash demux only: a function of
+		// one chain keeps the chain in the context itself.
+		if (function_ectx->chain_count > 1) {
+			memory_bfree(
+				memory_context,
+				chain_ptrs,
+				sizeof(struct chain_ectx *) *
+					function_ectx->chain_count
+			);
+		}
 	}
 
 	struct chain_ectx **abs_chains = ADDR_OF(&function_ectx->chains);
@@ -804,45 +810,57 @@ function_ectx_create(
 	// still frees the first at its real size.
 	function_ectx->chain_count = cp_function->chain_count;
 
-	struct chain_ectx **chains = (struct chain_ectx **)memory_balloc(
-		memory_context,
-		sizeof(struct chain_ectx *) * cp_function->chain_count
-	);
-	if (chains == NULL) {
+	// A chain is what runs a function's packets.
+	if (cp_function->chain_count == 0) {
 		yanet_error_add(
-			err,
-			"failed to allocate memory for chains array in "
-			"function '%s'",
-			cp_function->name
+			err, "function '%s' has no chains", cp_function->name
 		);
 		goto error;
 	}
-	if (cp_function->chain_count > 0) {
+
+	// The pointer arrays exist for a real hash demux only: a function of
+	// one chain keeps the chain in its context itself.
+	if (cp_function->chain_count > 1) {
+		struct chain_ectx **chains =
+			(struct chain_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct chain_ectx *) *
+					cp_function->chain_count
+			);
+		if (chains == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for chains array "
+				"in function '%s'",
+				cp_function->name
+			);
+			goto error;
+		}
 		memset(chains,
 		       0,
 		       sizeof(struct chain_ectx *) * cp_function->chain_count);
-	}
-	SET_OFFSET_OF(&function_ectx->chain_ptrs, chains);
+		SET_OFFSET_OF(&function_ectx->chain_ptrs, chains);
 
-	struct chain_ectx **abs_chains = (struct chain_ectx **)memory_balloc(
-		memory_context,
-		sizeof(struct chain_ectx *) * cp_function->chain_count
-	);
-	if (abs_chains == NULL && cp_function->chain_count > 0) {
-		yanet_error_add(
-			err,
-			"failed to allocate memory for the chain "
-			"addresses of function '%s'",
-			cp_function->name
-		);
-		goto error;
-	}
-	if (cp_function->chain_count > 0) {
+		struct chain_ectx **abs_chains =
+			(struct chain_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct chain_ectx *) *
+					cp_function->chain_count
+			);
+		if (abs_chains == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the chain "
+				"addresses of function '%s'",
+				cp_function->name
+			);
+			goto error;
+		}
 		memset(abs_chains,
 		       0,
 		       sizeof(struct chain_ectx *) * cp_function->chain_count);
+		SET_OFFSET_OF(&function_ectx->chains, abs_chains);
 	}
-	SET_OFFSET_OF(&function_ectx->chains, abs_chains);
 
 	struct cp_device *cp_device = ADDR_OF(&device_ectx->cp_device);
 	struct cp_pipeline *cp_pipeline = ADDR_OF(&pipeline_ectx->cp_pipeline);
@@ -910,7 +928,10 @@ function_ectx_create(
 		if (chain_ectx == NULL) {
 			goto error;
 		}
-		SET_OFFSET_OF(chains + idx, chain_ectx);
+		SET_OFFSET_OF(
+			function_ectx_chain_slots(function_ectx) + idx,
+			chain_ectx
+		);
 
 		for (uint64_t weight_idx = 0;
 		     weight_idx < cp_function->chains[idx].weight;
@@ -1116,7 +1137,7 @@ device_entry_ectx_free(
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
 	struct pipeline_ectx **pipeline_ptrs =
-		ADDR_OF(&device_entry_ectx->pipeline_ptrs);
+		device_entry_ectx_pipeline_slots(device_entry_ectx);
 	if (pipeline_ptrs != NULL) {
 		for (uint64_t idx = 0; idx < device_entry_ectx->pipeline_count;
 		     ++idx) {
@@ -1128,12 +1149,16 @@ device_entry_ectx_free(
 			pipeline_ectx_free(cp_config_gen, pipeline_ectx);
 		}
 
-		memory_bfree(
-			memory_context,
-			pipeline_ptrs,
-			sizeof(struct pipeline_ectx *) *
-				device_entry_ectx->pipeline_count
-		);
+		// The array exists for a real hash demux only: an entry of one
+		// pipeline keeps the pipeline in the context itself.
+		if (device_entry_ectx->pipeline_count > 1) {
+			memory_bfree(
+				memory_context,
+				pipeline_ptrs,
+				sizeof(struct pipeline_ectx *) *
+					device_entry_ectx->pipeline_count
+			);
+		}
 	}
 
 	struct pipeline_ectx **abs_pipelines =
@@ -1222,55 +1247,55 @@ device_entry_ectx_create(
 	// entry at the size it was allocated with.
 	device_entry_ectx->pipeline_map_size = weight_sum;
 
-	struct pipeline_ectx **pipelines =
-		(struct pipeline_ectx **)memory_balloc(
-			memory_context,
-			sizeof(struct pipeline_ectx *) *
-				cp_device_entry->pipeline_count
-		);
-	if (pipelines == NULL && cp_device_entry->pipeline_count > 0) {
-		yanet_error_add(
-			err,
-			"failed to allocate memory for pipelines "
-			"array in device entry"
-		);
-		goto error;
-	}
 	device_entry_ectx->pipeline_count = cp_device_entry->pipeline_count;
 
 	if (!device_entry_ectx->pipeline_count) {
 		return device_entry_ectx;
 	}
 
-	if (cp_device_entry->pipeline_count > 0) {
+	// The pointer arrays exist for a real hash demux only: an entry of
+	// one pipeline keeps the pipeline in the context itself.
+	if (cp_device_entry->pipeline_count > 1) {
+		struct pipeline_ectx **pipelines =
+			(struct pipeline_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct pipeline_ectx *) *
+					cp_device_entry->pipeline_count
+			);
+		if (pipelines == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for pipelines "
+				"array in device entry"
+			);
+			goto error;
+		}
 		memset(pipelines,
 		       0,
 		       sizeof(struct pipeline_ectx *) *
 			       cp_device_entry->pipeline_count);
-	}
-	SET_OFFSET_OF(&device_entry_ectx->pipeline_ptrs, pipelines);
+		SET_OFFSET_OF(&device_entry_ectx->pipeline_ptrs, pipelines);
 
-	struct pipeline_ectx **abs_pipelines =
-		(struct pipeline_ectx **)memory_balloc(
-			memory_context,
-			sizeof(struct pipeline_ectx *) *
-				cp_device_entry->pipeline_count
-		);
-	if (abs_pipelines == NULL && cp_device_entry->pipeline_count > 0) {
-		yanet_error_add(
-			err,
-			"failed to allocate memory for the pipeline "
-			"addresses in device entry"
-		);
-		goto error;
-	}
-	if (cp_device_entry->pipeline_count > 0) {
+		struct pipeline_ectx **abs_pipelines =
+			(struct pipeline_ectx **)memory_balloc(
+				memory_context,
+				sizeof(struct pipeline_ectx *) *
+					cp_device_entry->pipeline_count
+			);
+		if (abs_pipelines == NULL) {
+			yanet_error_add(
+				err,
+				"failed to allocate memory for the pipeline "
+				"addresses in device entry"
+			);
+			goto error;
+		}
 		memset(abs_pipelines,
 		       0,
 		       sizeof(struct pipeline_ectx *) *
 			       cp_device_entry->pipeline_count);
+		SET_OFFSET_OF(&device_entry_ectx->pipelines, abs_pipelines);
 	}
-	SET_OFFSET_OF(&device_entry_ectx->pipelines, abs_pipelines);
 
 	uint64_t pos = 0;
 	for (uint64_t idx = 0; idx < cp_device_entry->pipeline_count; ++idx) {
@@ -1299,7 +1324,11 @@ device_entry_ectx_create(
 			goto error;
 		}
 
-		SET_OFFSET_OF(pipelines + idx, pipeline_ectx);
+		SET_OFFSET_OF(
+			device_entry_ectx_pipeline_slots(device_entry_ectx) +
+				idx,
+			pipeline_ectx
+		);
 
 		for (uint64_t weight_idx = 0;
 		     weight_idx < cp_device_entry->pipelines[idx].weight;
@@ -1653,8 +1682,9 @@ config_gen_ectx_free(
 		memory_bfree(
 			memory_context,
 			tx_buckets,
-			sizeof(struct packet_list) *
+			config_gen_ectx_tx_buckets_size(
 				config_gen_ectx->tx_bucket_count
+			)
 		);
 	}
 
@@ -1853,7 +1883,8 @@ link_function_ectx(
 	struct function_ectx *function_ectx,
 	yanet_error **err
 ) {
-	struct chain_ectx **chain_ptrs = ADDR_OF(&function_ectx->chain_ptrs);
+	struct chain_ectx **chain_ptrs =
+		function_ectx_chain_slots(function_ectx);
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
 		struct chain_ectx *chain_ectx = ADDR_OF(chain_ptrs + idx);
 		if (chain_ectx == NULL) {
@@ -1926,7 +1957,7 @@ link_device_entry_ectx(
 	yanet_error **err
 ) {
 	struct pipeline_ectx **pipeline_ptrs =
-		ADDR_OF(&device_entry_ectx->pipeline_ptrs);
+		device_entry_ectx_pipeline_slots(device_entry_ectx);
 	for (uint64_t idx = 0; idx < device_entry_ectx->pipeline_count; ++idx) {
 		struct pipeline_ectx *pipeline_ectx =
 			ADDR_OF(pipeline_ptrs + idx);
@@ -2080,6 +2111,7 @@ config_gen_ectx_create(
 	packet_front_init(&config_gen_ectx->packet_front);
 
 	SET_OFFSET_OF(&config_gen_ectx->cp_config_gen, cp_config_gen);
+	config_gen_ectx->gen = cp_config_gen->gen;
 
 	config_gen_ectx->device_count = device_count;
 	config_gen_ectx->object_count =
@@ -2124,12 +2156,15 @@ config_gen_ectx_create(
 
 	// One transmit bucket per physical port: every egress the backing
 	// table can name has a bucket to land in.
+	//
+	// The array takes whole cache lines whatever the port count, so no
+	// worker's buckets share a line with what another worker writes.
 	struct dp_config *dp_config = ADDR_OF(&cp_config->dp_config);
 	uint32_t tx_bucket_count =
 		(uint32_t)dp_config->dp_topology.device_count;
 	config_gen_ectx->tx_bucket_count = tx_bucket_count;
 	struct packet_list *tx_buckets = (struct packet_list *)memory_balloc(
-		memory_context, sizeof(struct packet_list) * tx_bucket_count
+		memory_context, config_gen_ectx_tx_buckets_size(tx_bucket_count)
 	);
 	if (tx_buckets == NULL && tx_bucket_count > 0) {
 		yanet_error_add(

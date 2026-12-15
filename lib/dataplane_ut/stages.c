@@ -32,8 +32,8 @@ dataplane_ut_stage_worker(
 	if (opened->iteration == 0 || *context == NULL) {
 		return -EINVAL;
 	}
-	struct cp_config_gen *generation = ADDR_OF(&(*context)->cp_config_gen);
-	if (opened->generation != generation->gen ||
+	// The round recorded the generation of the context it acknowledged.
+	if (opened->generation != (*context)->gen ||
 	    opened->iteration != *(*worker)->iterations) {
 		return -ESTALE;
 	}
@@ -55,7 +55,7 @@ dataplane_ut_begin_round(struct dataplane_ut *ut, size_t worker_idx) {
 	if (round.config_gen_ectx != NULL) {
 		ut->stage_rounds[worker_idx] =
 			(struct dataplane_ut_stage_round){
-				.generation = round.cp_config_gen->gen,
+				.generation = round.gen,
 				.iteration = *worker->iterations,
 			};
 		result = 0;
@@ -101,11 +101,10 @@ dataplane_ut_run_stage(
 		rlist_add(&context->entry_list, &entry->schedule_node);
 		entry->schedule_list = device_entry_schedule_home;
 	}
-	struct packet_front *front = &entry->schedule;
 	struct packet *packet;
 	while ((packet = packet_list_pop(input)) != NULL) {
 		packet->flags |= stage->packet_flags;
-		packet_front_input(front, packet);
+		packet_inbox_input(&entry->schedule, packet);
 	}
 	bool tx_buckets_filled = worker_run_entry(
 		worker, context, entry, &context->packet_front

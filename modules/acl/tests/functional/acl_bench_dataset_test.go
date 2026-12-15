@@ -752,7 +752,7 @@ func assignDatasetTopoDevices(rules []aclshm.ACLRule) {
 //
 // The input entry point is not allowed to transmit directly, so a forward
 // sink with per-device ModeOut rules routes allowed packets to their
-// ingress device's output stage via pending_output.
+// ingress device's output stage, which counts as a reschedule.
 func wireACLTopoPipeline(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent, configName string) {
 	tb.Helper()
 

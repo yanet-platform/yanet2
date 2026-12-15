@@ -4,11 +4,11 @@
 //
 // The scenarios pin that a dequeued batch leaves the rest of the input
 // listed and appendable, that a run lands in list order with the byte
-// totals of its packets, that a routed run reaches the entry's schedule
-// as pending on the originating front with every packet spending one
-// redirect, that a packet out of redirect budget inside a run is dropped
-// alone while its neighbours reach the entry, and that a run of no packet
-// routes nothing.
+// totals of its packets, that a routed run or a routed packet reaches
+// the entry's schedule, spends one redirect and is counted as
+// rescheduled on the originating front, that a route the redirect
+// budget refuses drops the packet on that front and counts it as
+// rescheduled all the same, and that a run of no packet routes nothing.
 
 #include "common/rlist.h"
 #include "common/test_assert.h"
@@ -73,7 +73,7 @@ packet_run_test_target_init(
 	memset(entry, 0, sizeof(*entry));
 	rlist_init(&gen->entry_list);
 	rlist_init(&gen->ready_list);
-	packet_front_init(&entry->schedule);
+	packet_inbox_init(&entry->schedule);
 	rlist_add(&gen->entry_list, &entry->schedule_node);
 	entry->schedule_list = device_entry_schedule_home;
 	entry->counter_packet_recirc_drop =
@@ -360,7 +360,7 @@ run_packet_run_input_test(void) {
 }
 
 // A run routed to an output entry moves the entry onto the ready list
-// and lands on its schedule in order, counted as pending on the
+// and lands on its schedule in order, counted as rescheduled on the
 // originating front and as input on the schedule.
 static int
 run_packet_run_route_output_test(void) {
@@ -395,19 +395,15 @@ run_packet_run_route_output_test(void) {
 	TEST_ASSERT_EQUAL(
 		3, packet_list_count(&entry.schedule.input), "with every packet"
 	);
-	TEST_ASSERT_EQUAL(
-		3, packet_front_input_count(&entry.schedule), "counted as input"
-	);
-	TEST_ASSERT_EQUAL(
-		60, packet_front_input_bytes(&entry.schedule), "with its bytes"
-	);
+	TEST_ASSERT_EQUAL(3, entry.schedule.input_count, "counted as input");
+	TEST_ASSERT_EQUAL(60, entry.schedule.input_bytes, "with its bytes");
 	TEST_ASSERT_EQUAL(
 		3,
-		packet_front_pending_output_count(&front),
-		"pending on the origin"
+		packet_front_reschedule_count(&front),
+		"rescheduled on the origin"
 	);
 	TEST_ASSERT_EQUAL(
-		60, packet_front_pending_output_bytes(&front), "with its bytes"
+		60, packet_front_reschedule_bytes(&front), "with its bytes"
 	);
 	TEST_ASSERT_EQUAL(
 		0, packet_front_drop_count(&front), "nothing is dropped"
@@ -420,8 +416,8 @@ run_packet_run_route_output_test(void) {
 	return TEST_SUCCESS;
 }
 
-// A run routed to an input entry counts as pending input on the
-// originating front.
+// A run routed to an input entry counts a reschedule on the originating
+// front too.
 static int
 run_packet_run_route_input_test(void) {
 	struct packet_front front;
@@ -445,19 +441,16 @@ run_packet_run_route_input_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		5,
-		packet_front_input_count(&entry.schedule),
+		entry.schedule.input_count,
 		"counted as input on the schedule"
 	);
 	TEST_ASSERT_EQUAL(
 		5,
-		packet_front_pending_input_count(&front),
-		"pending on the origin"
+		packet_front_reschedule_count(&front),
+		"rescheduled on the origin"
 	);
 	TEST_ASSERT_EQUAL(
-		150, packet_front_pending_input_bytes(&front), "with its bytes"
-	);
-	TEST_ASSERT_EQUAL(
-		0, packet_front_pending_output_count(&front), "not as output"
+		150, packet_front_reschedule_bytes(&front), "with its bytes"
 	);
 	TEST_ASSERT_SUCCESS(
 		packet_run_test_assert_redirected(
@@ -469,7 +462,7 @@ run_packet_run_route_input_test(void) {
 }
 
 // A run of no packet, given as no array at all, routes nothing: the
-// entry stays on its home list and the front counts nothing pending.
+// entry stays on its home list and the front counts no reschedule.
 static int
 run_packet_run_route_empty_test(void) {
 	struct packet_front front;
@@ -494,11 +487,11 @@ run_packet_run_route_empty_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		0,
-		packet_front_pending_output_count(&front),
-		"nothing is pending"
+		packet_front_reschedule_count(&front),
+		"nothing is rescheduled"
 	);
 	TEST_ASSERT_EQUAL(
-		0, packet_front_pending_output_bytes(&front), "and no byte"
+		0, packet_front_reschedule_bytes(&front), "and no byte"
 	);
 	return TEST_SUCCESS;
 }
@@ -539,9 +532,7 @@ run_packet_run_route_exhausted_test(void) {
 	TEST_ASSERT_EQUAL(
 		3, packet_list_count(&entry.schedule.input), "three packets"
 	);
-	TEST_ASSERT_EQUAL(
-		80, packet_front_input_bytes(&entry.schedule), "their bytes"
-	);
+	TEST_ASSERT_EQUAL(80, entry.schedule.input_bytes, "their bytes");
 	// Every routed packet spent one redirect, the dropped one kept none.
 	TEST_ASSERT_SUCCESS(
 		packet_run_test_assert_redirected(&target, packets, 1),
@@ -577,13 +568,132 @@ run_packet_run_route_exhausted_test(void) {
 	);
 	TEST_ASSERT_EQUAL(
 		4,
-		packet_front_pending_output_count(&front),
-		"every packet is pending"
+		packet_front_reschedule_count(&front),
+		"every packet is rescheduled"
 	);
 	TEST_ASSERT_EQUAL(
-		100,
-		packet_front_pending_output_bytes(&front),
-		"with every byte"
+		100, packet_front_reschedule_bytes(&front), "with every byte"
+	);
+	return TEST_SUCCESS;
+}
+
+// A packet routed on its own to an output entry reaches the schedule of
+// the entry, spends one redirect and counts as rescheduled on the
+// originating front, with its bytes.
+static int
+run_packet_route_output_test(void) {
+	struct packet_front front;
+	struct packet_run_test_packet packets[PACKET_RUN_TEST_PACKETS];
+	packet_run_test_fill(&front, packets);
+	struct config_gen_ectx gen;
+	struct device_entry_ectx entry;
+	struct packet_run_test_target target;
+	packet_run_test_target_init(&target, &gen, &entry);
+	struct packet *batch[1];
+	TEST_ASSERT_EQUAL(
+		1,
+		packet_front_dequeue_input(&front, batch, 1),
+		"the batch holds one packet"
+	);
+
+	module_ectx_route_output(&target.module, &front, &entry, batch[0]);
+
+	TEST_ASSERT_EQUAL(
+		device_entry_schedule_ready,
+		entry.schedule_list,
+		"the entry is ready for the round"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)packet_list_first(&entry.schedule.input),
+		(long)batch[0],
+		"the packet starts the schedule"
+	);
+	TEST_ASSERT_EQUAL(1, entry.schedule.input_count, "counted as input");
+	TEST_ASSERT_EQUAL(10, entry.schedule.input_bytes, "with its bytes");
+	TEST_ASSERT_EQUAL(
+		1,
+		packet_front_reschedule_count(&front),
+		"rescheduled on the origin"
+	);
+	TEST_ASSERT_EQUAL(
+		10, packet_front_reschedule_bytes(&front), "with its bytes"
+	);
+	TEST_ASSERT_EQUAL(
+		0, packet_front_drop_count(&front), "nothing is dropped"
+	);
+	TEST_ASSERT_EQUAL(0, target.drop_counter[0], "no recirculation drop");
+	TEST_ASSERT_SUCCESS(
+		packet_run_test_assert_redirected(&target, packets, 1),
+		"the packet spent one redirect"
+	);
+	return TEST_SUCCESS;
+}
+
+// A packet routed on its own with no redirect left is dropped on the
+// originating front and counted for the target entry, which it does not
+// reach, and counts as rescheduled on the front all the same, with its
+// bytes.
+static int
+run_packet_route_input_exhausted_test(void) {
+	struct packet_front front;
+	struct packet_run_test_packet packets[PACKET_RUN_TEST_PACKETS];
+	packet_run_test_fill(&front, packets);
+	struct config_gen_ectx gen;
+	struct device_entry_ectx entry;
+	struct packet_run_test_target target;
+	packet_run_test_target_init(&target, &gen, &entry);
+	struct packet *batch[1];
+	TEST_ASSERT_EQUAL(
+		1,
+		packet_front_dequeue_input(&front, batch, 1),
+		"the batch holds one packet"
+	);
+
+	packets[0].packet.recirc_initialized = 1;
+	packets[0].packet.recirc_remaining = 0;
+
+	module_ectx_route_input(&target.module, &front, &entry, batch[0]);
+
+	TEST_ASSERT_EQUAL(
+		device_entry_schedule_home,
+		entry.schedule_list,
+		"the entry stays on its home list"
+	);
+	TEST_ASSERT(rlist_empty(&gen.ready_list), "nothing is ready");
+	TEST_ASSERT(
+		packet_list_first(&entry.schedule.input) == NULL,
+		"the schedule holds no packet"
+	);
+	TEST_ASSERT_EQUAL(
+		0,
+		packets[0].packet.recirc_remaining,
+		"the packet spent no redirect"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)packet_list_first(&front.drop),
+		(long)batch[0],
+		"the exhausted packet is dropped on the origin"
+	);
+	TEST_ASSERT_EQUAL(
+		1, packet_front_drop_count(&front), "and only that one"
+	);
+	TEST_ASSERT_EQUAL(
+		1,
+		target.drop_counter[0],
+		"the entry counts the recirculation drop"
+	);
+	TEST_ASSERT_EQUAL(
+		10,
+		target.drop_counter[1],
+		"with the bytes of the dropped packet"
+	);
+	TEST_ASSERT_EQUAL(
+		1,
+		packet_front_reschedule_count(&front),
+		"rescheduled on the origin"
+	);
+	TEST_ASSERT_EQUAL(
+		10, packet_front_reschedule_bytes(&front), "with its bytes"
 	);
 	return TEST_SUCCESS;
 }
@@ -618,6 +728,12 @@ main(void) {
 	}
 	if (res == TEST_SUCCESS) {
 		res = run_packet_run_route_empty_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_packet_route_output_test();
+	}
+	if (res == TEST_SUCCESS) {
+		res = run_packet_route_input_exhausted_test();
 	}
 	if (res != TEST_SUCCESS) {
 		LOG(ERROR, "test packet_run failed");

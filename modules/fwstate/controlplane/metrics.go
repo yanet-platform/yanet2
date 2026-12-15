@@ -63,7 +63,7 @@ var fwstateStructuralCounters = []string{
 	"fwstate_sync_v4_suppressed", "fwstate_sync_v6_suppressed",
 	"fwstate_external_dropped", "fwstate_internal_forwarded",
 	"fwstate_sync_alloc_failed",
-	"rx", "tx", "drop", "pending_input", "pending_output",
+	"rx", "tx", "drop", "reschedule",
 }
 
 // Metrics returns FWState module metrics matching tags: dataplane counters
@@ -135,8 +135,8 @@ func (m *FWStateService) collectDataplaneMetrics(tags []*commonpb.MetricTag) ([]
 // emitCounterMetrics converts a single dataplane counter into metric series.
 //
 // The configuration registers a set of well-known fwstate counters plus the
-// generic counters every module registers: rx, tx, drop, pending_input,
-// pending_output (each a size-2 [packets, bytes] vector). Each known counter
+// generic counters every module registers: rx, tx, drop, reschedule (each
+// a size-2 [packets, bytes] vector). Each known counter
 // is exported under a dedicated metric name with the correct semantic
 // suffix (_packets, _bytes or _entries). Any other counter (one added in the future) is exported
 // through a generic pair labelled with the counter name so it is never
@@ -233,15 +233,10 @@ func emitCounterMetrics(counter zone.Counter, baseLabels []*commonpb.Label) []*c
 			commonpb.NewMetricCounter("fwstate_drop_packets", packets, baseLabels...),
 			commonpb.NewMetricCounter("fwstate_drop_bytes", bytes, baseLabels...),
 		}
-	case "pending_input":
+	case "reschedule":
 		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_pending_input_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_pending_input_bytes", bytes, baseLabels...),
-		}
-	case "pending_output":
-		return []*commonpb.Metric{
-			commonpb.NewMetricCounter("fwstate_pending_output_packets", packets, baseLabels...),
-			commonpb.NewMetricCounter("fwstate_pending_output_bytes", bytes, baseLabels...),
+			commonpb.NewMetricCounter("fwstate_reschedule_packets", packets, baseLabels...),
+			commonpb.NewMetricCounter("fwstate_reschedule_bytes", bytes, baseLabels...),
 		}
 	default:
 		// Any counter not listed above (e.g. one added in the future) is

@@ -29,7 +29,13 @@ func FreeWorkerContext(cp *layout.CpConfig, root *layout.ConfigGenEctx) {
 	}
 	shmalloc.FreeArray(context, devices)
 	shmalloc.FreeArray(context, registry.Slice(root.EgressBacking.Get(), root.DeviceCount))
-	shmalloc.FreeArray(context, registry.Slice(root.TxBuckets.Get(), uint64(root.TxBucketCount)))
+	shmalloc.FreeArray(
+		context,
+		registry.Slice(
+			root.TxBuckets.Get(),
+			registry.TransmitBucketCapacity(uint64(root.TxBucketCount)),
+		),
+	)
 	shmalloc.FreeArray(context, registry.Slice(root.BackingRegistry.Get(), root.BackingRegistryCount))
 	objects := registry.Slice(root.Objects.Get(), root.ObjectCount)
 	for object := range registry.Pointees(objects) {
@@ -71,13 +77,15 @@ func FreeDeviceContext(cp *layout.CpConfig, device *layout.DeviceEctx) {
 
 // FreeDeviceEntryContext frees a device entry's context and its
 // pipelines, as device_entry_ectx_free does.
+//
+// An entry of one pipeline keeps the pipeline in its context and has no
+// pointer arrays, so the arrays go back only when they exist.
 func FreeDeviceEntryContext(cp *layout.CpConfig, entry *layout.DeviceEntryEctx) {
 	context := &cp.EctxMemoryContext
-	pipelines := registry.Slice(entry.PipelinePtrs.Get(), entry.PipelineCount)
-	for pipeline := range registry.Pointees(pipelines) {
+	for pipeline := range registry.Pointees(registry.EntryPipelines(entry)) {
 		FreePipelineContext(cp, pipeline)
 	}
-	shmalloc.FreeArray(context, pipelines)
+	shmalloc.FreeArray(context, registry.Slice(entry.PipelinePtrs.Get(), entry.PipelineCount))
 	shmalloc.FreeArray(context, registry.Slice(entry.Pipelines.Get(), entry.PipelineCount))
 	shmalloc.FreeNode(context, entry, shm.PtrSize*uintptr(entry.PipelineMapSize))
 }
@@ -97,13 +105,15 @@ func FreePipelineContext(cp *layout.CpConfig, pipeline *layout.PipelineEctx) {
 
 // FreeFunctionContext frees a function's context and its chains, as
 // function_ectx_free does.
+//
+// A function of one chain keeps the chain in its context and has no
+// pointer arrays, so the arrays go back only when they exist.
 func FreeFunctionContext(cp *layout.CpConfig, function *layout.FunctionEctx) {
 	context := &cp.EctxMemoryContext
-	chains := registry.Slice(function.ChainPtrs.Get(), function.ChainCount)
-	for chain := range registry.Pointees(chains) {
+	for chain := range registry.Pointees(registry.FunctionChains(function)) {
 		FreeChainContext(cp, chain)
 	}
-	shmalloc.FreeArray(context, chains)
+	shmalloc.FreeArray(context, registry.Slice(function.ChainPtrs.Get(), function.ChainCount))
 	shmalloc.FreeArray(context, registry.Slice(function.Chains.Get(), function.ChainCount))
 	FreeCounterStorage(function.CounterStorage.Get())
 	shmalloc.FreeNode(context, function, shm.PtrSize*uintptr(function.ChainMapSize))

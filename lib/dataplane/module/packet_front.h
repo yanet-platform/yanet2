@@ -16,11 +16,16 @@ struct packet_front {
 	struct packet_list output;
 	struct packet_list drop;
 
-	uint64_t pending_input_count;
-	uint64_t pending_input_bytes;
-
-	uint64_t pending_output_count;
-	uint64_t pending_output_bytes;
+	// The packets this stage rescheduled, with their bytes.
+	//
+	// A rescheduled packet was routed to the schedule of a device
+	// entry, the one the stage runs under or another, and so left the
+	// lists of this front for that schedule. A route that a spent
+	// recirculation budget refused counts the same, and the packet is
+	// dropped here instead. A stage that runs stages of its own counts
+	// what they rescheduled.
+	uint64_t reschedule_count;
+	uint64_t reschedule_bytes;
 
 	uint64_t input_count;
 	uint64_t input_bytes;
@@ -32,16 +37,28 @@ struct packet_front {
 	uint64_t drop_bytes;
 };
 
+// What a stage is entered by while it does not run: a list of packets and
+// its packet and byte totals.
+//
+// A device entry a module routes to, and the pipeline or chain a hash demux
+// selects, hold their arrivals here. The stage moves the list onto a packet
+// front of its own when it runs, onto the side of it that its consumer
+// reads, so a run never mixes its results with what arrives meanwhile, and
+// nothing but the arrivals is ever stored.
+struct packet_inbox {
+	struct packet_list input;
+	uint64_t input_count;
+	uint64_t input_bytes;
+};
+
 static inline void
 packet_front_init(struct packet_front *packet_front) {
 	packet_list_init(&packet_front->input);
 	packet_list_init(&packet_front->output);
 	packet_list_init(&packet_front->drop);
 
-	packet_front->pending_input_count = 0;
-	packet_front->pending_input_bytes = 0;
-	packet_front->pending_output_count = 0;
-	packet_front->pending_output_bytes = 0;
+	packet_front->reschedule_count = 0;
+	packet_front->reschedule_bytes = 0;
 	packet_front->input_count = 0;
 	packet_front->input_bytes = 0;
 	packet_front->output_count = 0;
@@ -55,7 +72,7 @@ packet_front_init(struct packet_front *packet_front) {
 // Only valid on a front whose input and output lists have already been
 // drained to empty by a completed worker round. Resets the spent drop
 // list (its mbufs were already freed by the caller, so only the head needs
-// resetting) and the stale pending/drop accumulator counters, so the front
+// resetting) and the stale reschedule and drop counters, so the front
 // can be handed to the next round without a full packet_front_init.
 static inline void
 packet_front_recycle(struct packet_front *packet_front) {
@@ -63,36 +80,30 @@ packet_front_recycle(struct packet_front *packet_front) {
 
 	packet_front->drop_count = 0;
 	packet_front->drop_bytes = 0;
-	packet_front->pending_input_count = 0;
-	packet_front->pending_input_bytes = 0;
-	packet_front->pending_output_count = 0;
-	packet_front->pending_output_bytes = 0;
+	packet_front->reschedule_count = 0;
+	packet_front->reschedule_bytes = 0;
 }
 
 // Move the whole output and drop lists from src into dst, transferring the
-// counters, and leave src empty.
+// counters.
 //
-// Pending packets are routed straight to their target device's schedule, so
-// src never holds pending lists; only the pending tallies are folded into
+// Rescheduled packets are routed straight to their target device's
+// schedule, so src never holds them; only their tallies are folded into
 // dst so per-level accounting still attributes them to the right entry.
-// Zeroing src lets a scratch front be reused across rounds without a
-// separate per-round reset: merge moves every packet and counter out, so
-// nothing stale survives into the next round.
+//
+// The move empties the lists of src and leaves its totals as they were:
+// every caller merges a front of its own call and reads it no more.
 static inline void
 packet_front_merge(struct packet_front *dst, struct packet_front *src) {
 	packet_list_concat(&dst->output, &src->output);
 	packet_list_concat(&dst->drop, &src->drop);
 
-	dst->pending_input_count += src->pending_input_count;
-	dst->pending_input_bytes += src->pending_input_bytes;
-	dst->pending_output_count += src->pending_output_count;
-	dst->pending_output_bytes += src->pending_output_bytes;
+	dst->reschedule_count += src->reschedule_count;
+	dst->reschedule_bytes += src->reschedule_bytes;
 	dst->output_count += src->output_count;
 	dst->output_bytes += src->output_bytes;
 	dst->drop_count += src->drop_count;
 	dst->drop_bytes += src->drop_bytes;
-
-	packet_front_init(src);
 }
 
 static inline void
@@ -155,6 +166,68 @@ packet_front_drop_run(
 	packet_list_add_run(&packet_front->drop, packets, count);
 	packet_front->drop_count += count;
 	packet_front->drop_bytes += packet_run_bytes(packets, count);
+}
+
+static inline void
+packet_inbox_init(struct packet_inbox *inbox) {
+	packet_list_init(&inbox->input);
+
+	inbox->input_count = 0;
+	inbox->input_bytes = 0;
+}
+
+static inline void
+packet_inbox_input(struct packet_inbox *inbox, struct packet *packet) {
+	packet_list_add(&inbox->input, packet);
+	inbox->input_count += 1;
+	inbox->input_bytes += packet->data_len;
+}
+
+// Schedules a run of consecutive packets onto an inbox, counting it as the
+// single-packet entry does.
+//
+// The packets sit in an array in list order, linked one to the next, and
+// belong to no list yet.
+static inline void
+packet_inbox_input_run(
+	struct packet_inbox *inbox, struct packet **packets, uint32_t count
+) {
+	packet_list_add_run(&inbox->input, packets, count);
+	inbox->input_count += count;
+	inbox->input_bytes += packet_run_bytes(packets, count);
+}
+
+// Move what an inbox holds onto the input side of an initialized front, and
+// leave the inbox empty.
+//
+// The stage then runs on the front: what it routes back to itself lands in
+// the emptied inbox and waits for the next run.
+static inline void
+packet_front_take_inbox(
+	struct packet_front *packet_front, struct packet_inbox *inbox
+) {
+	packet_list_concat(&packet_front->input, &inbox->input);
+
+	packet_front->input_count = inbox->input_count;
+	packet_front->input_bytes = inbox->input_bytes;
+	packet_inbox_init(inbox);
+}
+
+// Move what an inbox holds onto the output side of an initialized front,
+// and leave the inbox empty.
+//
+// A stage that runs stages of its own starts from the output side: each
+// of them takes for input what the stage before it left in the output
+// list, so a parent listing packets for it hands them over as output.
+static inline void
+packet_front_take_inbox_output(
+	struct packet_front *packet_front, struct packet_inbox *inbox
+) {
+	packet_list_concat(&packet_front->output, &inbox->input);
+
+	packet_front->output_count = inbox->input_count;
+	packet_front->output_bytes = inbox->input_bytes;
+	packet_inbox_init(inbox);
 }
 
 // Collects up to the given number of packets from the front's input
@@ -308,21 +381,11 @@ packet_front_drop_bytes(struct packet_front *packet_front) {
 }
 
 static inline uint64_t
-packet_front_pending_input_count(struct packet_front *packet_front) {
-	return packet_front->pending_input_count;
+packet_front_reschedule_count(struct packet_front *packet_front) {
+	return packet_front->reschedule_count;
 }
 
 static inline uint64_t
-packet_front_pending_input_bytes(struct packet_front *packet_front) {
-	return packet_front->pending_input_bytes;
-}
-
-static inline uint64_t
-packet_front_pending_output_count(struct packet_front *packet_front) {
-	return packet_front->pending_output_count;
-}
-
-static inline uint64_t
-packet_front_pending_output_bytes(struct packet_front *packet_front) {
-	return packet_front->pending_output_bytes;
+packet_front_reschedule_bytes(struct packet_front *packet_front) {
+	return packet_front->reschedule_bytes;
 }

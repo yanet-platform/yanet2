@@ -14,8 +14,8 @@ export interface DisplayRates {
  *
  * Traffic-generator devices (manifest `generator: true`) never transmit on
  * the wire, so their `outputTx` is legitimately always zero. A generator's
- * frames also leave the input pipeline via the pending-output list when
- * routed elsewhere, which zeroes `inputTx` too — so generators display TX
+ * frames are also rescheduled onto another entry when routed elsewhere,
+ * which zeroes `inputTx` too — so generators display TX
  * from `inputEntry` instead, which counts every frame the handler emitted
  * into its input pipelines regardless of how it later left; RX stays
  * inputRx (an honest zero). All other devices, including plain/vlan

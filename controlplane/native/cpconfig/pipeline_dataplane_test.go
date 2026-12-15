@@ -80,7 +80,7 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	functions := drop.Functions(2)
 	require.Equal(t, []string{"drop", "second"}, []string{shm.String(functions[0].Name[:]), shm.String(functions[1].Name[:])})
 	require.Equal(t, map[string]uint64{
-		"input": 2, "output": 2, "drop": 2, "input histogram": 8, "pending_input": 2, "pending_output": 2,
+		"input": 2, "output": 2, "drop": 2, "input histogram": 8, "reschedule": 2,
 	}, registeredCounters(&drop.CounterRegistry))
 	require.Zero(t, publishedPipeline(t, memory, "dummy").Length)
 
@@ -92,7 +92,7 @@ func Test_UpdatePipelines_DataplaneRunsGoPipelines(t *testing.T) {
 	}
 	require.NotNil(t, device, "port0 has a context")
 	input := device.InputPipelines.Get()
-	context := unsafe.Slice(input.PipelinePtrs.Get(), input.PipelineCount)[0].Get()
+	context := registry.EntryPipelines(input)[0].Get()
 	var order []string
 	for function := range registry.Pointees(registry.Slice(context.FunctionPtrs.Get(), context.Length)) {
 		order = append(order, shm.String(function.CpFunction.Get().Name[:]))

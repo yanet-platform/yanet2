@@ -3,6 +3,30 @@
 Manual steps required when upgrading an existing deployment. The packaging
 does not perform these automatically.
 
+## Pipeline contexts change shape and the pending counters become `reschedule`
+
+The module ABI version goes from 61 to 64 and the layout counter of the
+ready magic from `0x0012` to `0x0014`, so the dataplane, the control plane
+and the plugins are upgraded and restarted together, as the section on the
+ready magic below describes.
+
+The counters `pending_input` and `pending_output` of a module, a chain, a
+function and a pipeline are gone. One counter, `reschedule`, counts every
+packet a stage routes to the schedule of a device entry and its bytes,
+whichever entry it is bound for and also when the recirculation budget of
+the packet refuses the route. The input entry of a device counts
+`input_reschedule` and its output entry `output_reschedule`, in place of
+`input_pending_input`, `input_pending_output`, `output_pending_input` and
+`output_pending_output`. A query by one of the old names matches no
+counter: a dashboard, an alert or a script on one of them has to move to
+the new name.
+
+The Prometheus exporter of ACL publishes `acl_reschedule_packets` and
+`acl_reschedule_bytes` in place of `acl_pending_input_packets`,
+`acl_pending_input_bytes`, `acl_pending_output_packets` and
+`acl_pending_output_bytes`. The exporter of fwstate does the same with the
+prefix `fwstate_`.
+
 ## Rust SDK configuration fields use `resolve`
 
 Replace `ShmSlice<T>` with `ShmBox<[T]>`. Change `as_slice(cx)` on these

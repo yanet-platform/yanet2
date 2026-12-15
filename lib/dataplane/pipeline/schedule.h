@@ -104,7 +104,7 @@ device_entry_ectx_schedule(
 ) {
 	device_entry_ectx_move_ready(config_gen_ectx, device_entry_ectx);
 
-	packet_front_input(&device_entry_ectx->schedule, packet);
+	packet_inbox_input(&device_entry_ectx->schedule, packet);
 }
 
 /*
@@ -127,7 +127,7 @@ device_entry_ectx_schedule_run(
 	}
 	device_entry_ectx_move_ready(config_gen_ectx, device_entry_ectx);
 
-	packet_front_input_run(&device_entry_ectx->schedule, packets, count);
+	packet_inbox_input_run(&device_entry_ectx->schedule, packets, count);
 }
 
 // Arm an entry's time-driven invocation.
@@ -173,15 +173,15 @@ module_ectx_current_entry(struct module_ectx *module_ectx) {
 	return config_gen_ectx == NULL ? NULL : config_gen_ectx->current_entry;
 }
 
-// Route a packet to a target device's input entry, counting it as
-// pending_input on the originating schedule.
+// Route a packet to a target device's input entry, counting a reschedule
+// on the originating schedule.
 //
 // The entry comes from the module's device target table, so it is never
 // NULL here; the packet lands on its schedule input so the next round
 // picks it up. Input and output routes share the packet lineage budget;
 // an exhausted budget drops on the originating schedule and increments
-// the target entry's input_recirc_drop counter. The pending counters
-// count every route attempt, including dropped packets.
+// the target entry's input_recirc_drop counter. The reschedule tally
+// counts every route attempt, including dropped packets.
 static inline void
 module_ectx_route_input(
 	struct module_ectx *module_ectx,
@@ -189,8 +189,8 @@ module_ectx_route_input(
 	struct device_entry_ectx *entry_ectx,
 	struct packet *packet
 ) {
-	packet_front->pending_input_count += 1;
-	packet_front->pending_input_bytes += packet->data_len;
+	packet_front->reschedule_count += 1;
+	packet_front->reschedule_bytes += packet->data_len;
 
 	if (!packet_recirc_try_redirect(
 		    packet, module_ectx->packet_recirc_limit
@@ -204,8 +204,8 @@ module_ectx_route_input(
 	);
 }
 
-// Route a packet to a target device's output entry, counting it as
-// pending_output on the originating schedule.
+// Route a packet to a target device's output entry, counting a
+// reschedule on the originating schedule.
 //
 // Symmetric to module_ectx_route_input: the packet is placed on the
 // target device's output-pipelines schedule.
@@ -216,8 +216,8 @@ module_ectx_route_output(
 	struct device_entry_ectx *entry_ectx,
 	struct packet *packet
 ) {
-	packet_front->pending_output_count += 1;
-	packet_front->pending_output_bytes += packet->data_len;
+	packet_front->reschedule_count += 1;
+	packet_front->reschedule_bytes += packet->data_len;
 
 	if (!packet_recirc_try_redirect(
 		    packet, module_ectx->packet_recirc_limit
@@ -233,16 +233,15 @@ module_ectx_route_output(
 
 /*
  * Routes a run of consecutive packets to the target device entry, and
- * counts them as pending on the originating schedule.
+ * counts a reschedule on the originating schedule.
  *
  * Every packet keeps the budget of the single-packet routing: one whose
  * budget is exhausted is dropped on the originating schedule and counted
  * in the target entry's recirculation drop counter, and the packets
  * still routable reach the entry in the stretches between the dropped
- * ones. The pending counters count every packet of the run. The flag
- * selects which pending counter counts it, the output one for a run
- * bound for an output entry, as the single-packet routing counts. The
- * entry scheduled is the one given, with the pipelines it holds.
+ * ones. The reschedule tally counts every packet of the run, as the
+ * single-packet routing counts. The entry scheduled is the one given,
+ * with the pipelines it holds.
  */
 static inline void
 module_ectx_route_run(
@@ -250,8 +249,7 @@ module_ectx_route_run(
 	struct packet_front *packet_front,
 	struct device_entry_ectx *entry_ectx,
 	struct packet **packets,
-	uint32_t count,
-	bool output
+	uint32_t count
 ) {
 	// An empty run may come as a null array, and no offset may be taken
 	// from a null pointer.
@@ -259,12 +257,8 @@ module_ectx_route_run(
 		return;
 	}
 
-	uint64_t *pending_count = output ? &packet_front->pending_output_count
-					 : &packet_front->pending_input_count;
-	uint64_t *pending_bytes = output ? &packet_front->pending_output_bytes
-					 : &packet_front->pending_input_bytes;
-	*pending_count += count;
-	*pending_bytes += packet_run_bytes(packets, count);
+	packet_front->reschedule_count += count;
+	packet_front->reschedule_bytes += packet_run_bytes(packets, count);
 
 	uint32_t stretch = 0;
 	for (uint32_t idx = 0; idx < count; ++idx) {
@@ -305,7 +299,7 @@ module_ectx_route_input_run(
 	uint32_t count
 ) {
 	module_ectx_route_run(
-		module_ectx, packet_front, entry_ectx, packets, count, false
+		module_ectx, packet_front, entry_ectx, packets, count
 	);
 }
 
@@ -320,6 +314,6 @@ module_ectx_route_output_run(
 	uint32_t count
 ) {
 	module_ectx_route_run(
-		module_ectx, packet_front, entry_ectx, packets, count, true
+		module_ectx, packet_front, entry_ectx, packets, count
 	);
 }

@@ -213,8 +213,8 @@ func TestForward_ModeOut_IPv4(t *testing.T) {
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
-	// The packet is queued via pending_output -> device_ectx_process_output on
-	// port1 -> dummy output pipeline -> packet_front.output.
+	// The packet is rescheduled onto the output entry of port1, passes
+	// the output pipeline of that port and leaves through it.
 	require.Len(t, result.Output, 1, "ModeOut packet must reach output after egress pipeline")
 	require.Empty(t, result.Drop, "ModeOut packet with valid device must not be dropped")
 
@@ -282,9 +282,9 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 	}
 	h.RequireModuleCounter(t, path, "to_port1", 1, pktSize)
 
-	// A nil query returns every counter the module registers, including the
-	// generic rx/tx/drop/pending_*/hist_* counters from cp_module_init. None
-	// of those are empty either.
+	// A nil query returns every counter the module registers, including
+	// the generic counters of received, transmitted, dropped and
+	// rescheduled packets. None of them is unnamed.
 	registered := h.ModuleCounters(
 		t,
 		path,
@@ -456,8 +456,8 @@ func TestForward_ModeIn_IPv4(t *testing.T) {
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
-	// The packet traverses: pending_input -> device_ectx_process_input on
-	// port1 -> dummy_extra_in_port1 pipeline -> packet_front.output.
+	// The packet is rescheduled onto the input entry of port1, passes the
+	// input pipeline of that port and leaves through it.
 	require.Len(t, result.Output, 1, "ModeIn packet must reach output after ingress re-route")
 	require.Empty(t, result.Drop, "ModeIn packet with valid device must not be dropped")
 

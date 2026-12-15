@@ -40,11 +40,8 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 	module_ectx->drop_counter = counter_get_value_handle(
 		cp_module->drop_counter_id, counter_storage
 	);
-	module_ectx->pending_input_counter = counter_get_value_handle(
-		cp_module->pending_input_counter_id, counter_storage
-	);
-	module_ectx->pending_output_counter = counter_get_value_handle(
-		cp_module->pending_output_counter_id, counter_storage
+	module_ectx->reschedule_counter = counter_get_value_handle(
+		cp_module->reschedule_counter_id, counter_storage
 	);
 
 	struct module_device_target *device_targets =
@@ -84,6 +81,8 @@ module_ectx_resolve_absolutes(struct module_ectx *module_ectx) {
 	for (uint64_t idx = 0; idx < module_ectx->object_link_count; ++idx) {
 		object_links[idx].abs_object_ectx =
 			ADDR_OF(&object_links[idx].object_ectx);
+		object_links[idx].abs_counter_storage =
+			ADDR_OF(&object_links[idx].counter_storage);
 	}
 
 	module_ectx->abs_module_prepared =
@@ -132,6 +131,8 @@ object_ectx_resolve_absolutes(
 ) {
 	struct cp_object *cp_object = ADDR_OF(&object_ectx->cp_object);
 	object_ectx->abs_cp_object = cp_object;
+	object_ectx->abs_counter_storage =
+		ADDR_OF(&object_ectx->counter_storage);
 
 	object_ectx->abs_object_prepared =
 		ADDR_OF(&object_ectx->object_prepared);
@@ -181,13 +182,9 @@ chain_ectx_resolve_absolutes(
 	// directly in the final drop list of this worker's round.
 	chain_ectx->abs_drop_sink = &config_gen_ectx->packet_front.drop;
 
-	chain_ectx->abs_counter_packet_pending_input = counter_get_value_handle(
-		cp_chain->counter_packet_pending_input, counter_storage
+	chain_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_chain->counter_packet_reschedule, counter_storage
 	);
-	chain_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_chain->counter_packet_pending_output, counter_storage
-		);
 
 	struct module_ectx **module_ptrs = ADDR_OF(&chain_ectx->module_ptrs);
 	for (uint64_t idx = 0; idx < chain_ectx->length; ++idx) {
@@ -215,23 +212,25 @@ function_ectx_resolve_absolutes(
 	function_ectx->abs_counter_packet_drop = counter_get_value_handle(
 		cp_function->counter_packet_drop, counter_storage
 	);
-	function_ectx->abs_counter_packet_pending_input =
-		counter_get_value_handle(
-			cp_function->counter_packet_pending_input,
-			counter_storage
-		);
-	function_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_function->counter_packet_pending_output,
-			counter_storage
-		);
+	function_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_function->counter_packet_reschedule, counter_storage
+	);
 
-	struct chain_ectx **chain_ptrs = ADDR_OF(&function_ectx->chain_ptrs);
-	struct chain_ectx **chains = ADDR_OF(&function_ectx->chains);
-	function_ectx->abs_chains = chains;
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer a function of one chain keeps in its context: a
+	// walk over the chains by index reads the same either way.
+	struct chain_ectx **chain_slots =
+		function_ectx_chain_slots(function_ectx);
+	if (function_ectx->chain_count == 1) {
+		function_ectx->abs_chains = &function_ectx->abs_chain;
+	} else {
+		function_ectx->abs_chains = ADDR_OF(&function_ectx->chains);
+	}
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
-		chains[idx] = ADDR_OF(chain_ptrs + idx);
-		chain_ectx_resolve_absolutes(chains[idx], config_gen_ectx);
+		function_ectx->abs_chains[idx] = ADDR_OF(chain_slots + idx);
+		chain_ectx_resolve_absolutes(
+			function_ectx->abs_chains[idx], config_gen_ectx
+		);
 	}
 
 	// Recode the chain map to absolute addresses in place.
@@ -246,7 +245,7 @@ function_ectx_resolve_absolutes(
 		     weight_idx < cp_function->chains[idx].weight;
 		     ++weight_idx) {
 			function_ectx->chain_map[pos] =
-				ADDR_OF(chain_ptrs + idx);
+				ADDR_OF(chain_slots + idx);
 			++pos;
 		}
 	}
@@ -270,16 +269,9 @@ pipeline_ectx_resolve_absolutes(
 	pipeline_ectx->abs_counter_packet_drop = counter_get_value_handle(
 		cp_pipeline->counter_packet_drop, counter_storage
 	);
-	pipeline_ectx->abs_counter_packet_pending_input =
-		counter_get_value_handle(
-			cp_pipeline->counter_packet_pending_input,
-			counter_storage
-		);
-	pipeline_ectx->abs_counter_packet_pending_output =
-		counter_get_value_handle(
-			cp_pipeline->counter_packet_pending_output,
-			counter_storage
-		);
+	pipeline_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
+		cp_pipeline->counter_packet_reschedule, counter_storage
+	);
 
 	struct function_ectx **function_ptrs =
 		ADDR_OF(&pipeline_ectx->function_ptrs);
@@ -313,22 +305,25 @@ device_entry_ectx_resolve_absolutes(
 	entry_ectx->counter_packet_recirc_drop = counter_get_value_handle(
 		cp_device_entry->counter_packet_recirc_drop, counter_storage
 	);
-	entry_ectx->counter_packet_pending_input = counter_get_value_handle(
-		cp_device_entry->counter_packet_pending_input, counter_storage
-	);
-	entry_ectx->counter_packet_pending_output = counter_get_value_handle(
-		cp_device_entry->counter_packet_pending_output, counter_storage
+	entry_ectx->counter_packet_reschedule = counter_get_value_handle(
+		cp_device_entry->counter_packet_reschedule, counter_storage
 	);
 	entry_ectx->abs_device_ectx = ADDR_OF(&entry_ectx->device_ectx);
 
-	struct pipeline_ectx **pipeline_ptrs =
-		ADDR_OF(&entry_ectx->pipeline_ptrs);
-	struct pipeline_ectx **pipelines = ADDR_OF(&entry_ectx->pipelines);
-	entry_ectx->abs_pipelines = pipelines;
+	// The array of absolute addresses is the allocated one, or the
+	// single pointer an entry of one pipeline keeps in its context: a
+	// walk over the pipelines by index reads the same either way.
+	struct pipeline_ectx **pipeline_slots =
+		device_entry_ectx_pipeline_slots(entry_ectx);
+	if (entry_ectx->pipeline_count == 1) {
+		entry_ectx->abs_pipelines = &entry_ectx->abs_pipeline;
+	} else {
+		entry_ectx->abs_pipelines = ADDR_OF(&entry_ectx->pipelines);
+	}
 	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
-		pipelines[idx] = ADDR_OF(pipeline_ptrs + idx);
+		entry_ectx->abs_pipelines[idx] = ADDR_OF(pipeline_slots + idx);
 		pipeline_ectx_resolve_absolutes(
-			pipelines[idx], config_gen_ectx
+			entry_ectx->abs_pipelines[idx], config_gen_ectx
 		);
 	}
 
@@ -344,7 +339,7 @@ device_entry_ectx_resolve_absolutes(
 		     weight_idx < cp_device_entry->pipelines[idx].weight;
 		     ++weight_idx) {
 			entry_ectx->pipeline_map[pos] =
-				ADDR_OF(pipeline_ptrs + idx);
+				ADDR_OF(pipeline_slots + idx);
 			++pos;
 		}
 	}

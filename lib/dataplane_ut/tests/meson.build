@@ -39,6 +39,19 @@ entry_deadline_test = executable(
 )
 test('entry_deadline', entry_deadline_test, suite: 'dataplane_ut')
 
+zero_weight_test = executable(
+  'zero_weight_test',
+  ['zero_weight_test.c'],
+  dependencies: [
+    lib_dataplane_ut_dep,
+    lib_blackhole_dp_dep,
+    lib_dev_plain_dp_dep,
+    libdpdk_test_dep,
+  ],
+  include_directories: yanet_rootdir,
+)
+test('zero_weight', zero_weight_test, suite: 'dataplane_ut')
+
 worker_execution_context_test = executable(
   'worker_execution_context_test',
   ['worker_execution_context_test.c'],

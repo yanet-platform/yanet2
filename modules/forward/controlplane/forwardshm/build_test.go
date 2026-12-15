@@ -256,14 +256,14 @@ func Test_NewConfig_RegistersRuleCounters(t *testing.T) {
 	config := newConfig(t, newOwner(), mixedRules())
 
 	require.Equal(t, []string{
-		"rx/2", "tx/2", "drop/2", "pending_input/2", "pending_output/2",
+		"rx/2", "tx/2", "drop/2", "reschedule/2",
 		"vlan/2", "web/2", "web6/2", "tunnels/2", "one side/2",
 	}, counterNames(&config.CpModule.CounterRegistry))
 	var ids []uint64
 	for _, target := range unsafe.Slice(config.Targets.Get(), config.TargetCount) {
 		ids = append(ids, target.CounterId)
 	}
-	require.Equal(t, []uint64{5, 6, 6, 7, 8, 9}, ids)
+	require.Equal(t, []uint64{4, 5, 5, 6, 7, 8}, ids)
 }
 
 // moduleDevices returns the names of the devices a module links, in index

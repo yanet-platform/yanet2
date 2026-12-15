@@ -799,7 +799,6 @@ dataplane_ut_run(
 
 	struct worker_round round =
 		worker_round_prepare(dp_worker, ut->mock_time_ns);
-	struct cp_config_gen *cp_config_gen = round.cp_config_gen;
 	struct config_gen_ectx *config_gen_ectx = round.config_gen_ectx;
 
 	packet_list_init(&result->output);
@@ -842,9 +841,8 @@ dataplane_ut_run(
 		);
 	}
 
-	bool tx_buckets_filled = worker_pipeline_round(
-		dp_worker, cp_config_gen, config_gen_ectx
-	);
+	bool tx_buckets_filled =
+		worker_pipeline_round(dp_worker, config_gen_ectx);
 
 	packet_list_concat(&result->output, &packet_front->output);
 	packet_list_concat(&result->drop, &packet_front->drop);

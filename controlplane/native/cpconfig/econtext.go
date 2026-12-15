@@ -82,6 +82,7 @@ func (m *build) root() (_ *layout.ConfigGenEctx, err error) {
 	}()
 	m.tree = tree
 	tree.CpConfigGen.Set(m.gen)
+	tree.Gen = m.gen.Gen
 	tree.DeviceCount = deviceCount
 	tree.ObjectCount = m.gen.ObjectRegistry.EntityRegistry.Registry.Capacity
 
@@ -103,12 +104,20 @@ func (m *build) root() (_ *layout.ConfigGenEctx, err error) {
 	if deviceCount > 0 {
 		tree.EgressBacking.Set(&egress[0])
 	}
+	// The array takes whole cache lines whatever the port count, so no
+	// worker's buckets share a line with what another worker writes.
+	//
+	// Only the lists of the ports start empty; the rest of the block
+	// stays as the allocator left it.
 	ports := m.dp.DpTopology.DeviceCount
 	tree.TxBucketCount = uint32(ports)
-	buckets, ok := allocArray[layout.PacketList](context, uint64(tree.TxBucketCount), zeroed)
+	buckets, ok := allocArray[layout.PacketList](
+		context, registry.TransmitBucketCapacity(ports), stale,
+	)
 	if !ok {
 		return nil, fmt.Errorf("allocate transmit buckets: %w", errZoneMemory)
 	}
+	clear(buckets[:ports])
 	if len(buckets) > 0 {
 		tree.TxBuckets.Set(&buckets[0])
 	}
@@ -310,20 +319,24 @@ func (m *build) entry(
 	built.Handler = handler
 	built.PipelineMapSize = sum
 	count := entry.PipelineCount
-	pipelines, ok := allocArray[shm.Ptr[layout.PipelineEctx]](context, count, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate pipelines of device %q: %w", path.Device, errZoneMemory)
-	}
 	built.PipelineCount = count
 	if count == 0 {
 		return built, nil
 	}
-	built.PipelinePtrs.Set(&pipelines[0])
-	absolute, ok := allocArray[shm.Local](context, count, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate pipeline addresses of device %q: %w", path.Device, errZoneMemory)
+	// The pointer arrays exist for a real hash demux only: an entry of
+	// one pipeline keeps the pipeline in its context itself.
+	if count > 1 {
+		pipelines, ok := allocArray[shm.Ptr[layout.PipelineEctx]](context, count, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate pipelines of device %q: %w", path.Device, errZoneMemory)
+		}
+		built.PipelinePtrs.Set(&pipelines[0])
+		absolute, ok := allocArray[shm.Local](context, count, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate pipeline addresses of device %q: %w", path.Device, errZoneMemory)
+		}
+		built.Pipelines.Set(&absolute[0])
 	}
-	built.Pipelines.Set(&absolute[0])
 
 	pipelineMap := built.PipelineMap(int(sum))
 	position := 0
@@ -337,7 +350,7 @@ func (m *build) entry(
 		if err != nil {
 			return nil, err
 		}
-		pipelines[idx].Set(context)
+		registry.EntryPipelines(built)[idx].Set(context)
 		for range named[idx].Weight {
 			pipelineMap[position].Set(context)
 			position++
@@ -411,8 +424,8 @@ func (m *build) function(
 		}
 		sum += weighted[idx].Weight
 	}
-	// C fails a function without chains, its empty chain array reading as
-	// a failed allocation.
+	// A chain is what runs a function's packets, and C refuses a function
+	// without one.
 	if function.ChainCount == 0 {
 		return nil, fmt.Errorf("function %q has no chains", path.Function)
 	}
@@ -429,16 +442,20 @@ func (m *build) function(
 	built.CpFunction.Set(function)
 	built.ChainMapSize = sum
 	built.ChainCount = function.ChainCount
-	chains, ok := allocArray[shm.Ptr[layout.ChainEctx]](context, function.ChainCount, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate chains of function %q: %w", path.Function, errZoneMemory)
+	// The pointer arrays exist for a real hash demux only: a function of
+	// one chain keeps the chain in its context itself.
+	if function.ChainCount > 1 {
+		chains, ok := allocArray[shm.Ptr[layout.ChainEctx]](context, function.ChainCount, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate chains of function %q: %w", path.Function, errZoneMemory)
+		}
+		built.ChainPtrs.Set(&chains[0])
+		absolute, ok := allocArray[shm.Local](context, function.ChainCount, zeroed)
+		if !ok {
+			return nil, fmt.Errorf("allocate chain addresses of function %q: %w", path.Function, errZoneMemory)
+		}
+		built.Chains.Set(&absolute[0])
 	}
-	built.ChainPtrs.Set(&chains[0])
-	absolute, ok := allocArray[shm.Local](context, function.ChainCount, zeroed)
-	if !ok {
-		return nil, fmt.Errorf("allocate chain addresses of function %q: %w", path.Function, errZoneMemory)
-	}
-	built.Chains.Set(&absolute[0])
 	tags := functionTags(path.Device, path.Pipeline, path.Function)
 	if err := m.storageFor(&built.CounterStorage, tags, &function.CounterRegistry); err != nil {
 		return nil, err
@@ -452,7 +469,7 @@ func (m *build) function(
 		if err != nil {
 			return nil, err
 		}
-		chains[idx].Set(context)
+		registry.FunctionChains(built)[idx].Set(context)
 		for range weighted[idx].Weight {
 			chainMap[position].Set(context)
 			position++
@@ -630,7 +647,7 @@ func (m *build) objectLinks(built *layout.ModuleEctx, modulePath tagSet, module 
 //
 // It runs once every device context exists.
 func (m *build) linkEntry(devices []shm.Ptr[layout.DeviceEctx], device *layout.DeviceEctx, entry *layout.DeviceEntryEctx) error {
-	for pipeline := range pointees(entry.PipelinePtrs.Get(), entry.PipelineCount) {
+	for pipeline := range registry.Pointees(registry.EntryPipelines(entry)) {
 		for function := range pointees(pipeline.FunctionPtrs.Get(), pipeline.Length) {
 			if err := m.linkFunction(devices, device, function); err != nil {
 				return err
@@ -646,7 +663,7 @@ func (m *build) linkEntry(devices []shm.Ptr[layout.DeviceEctx], device *layout.D
 // It walks apart from the entry's pipelines and functions, so no walk
 // nests more than two iterators and their loop bodies stay off the heap.
 func (m *build) linkFunction(devices []shm.Ptr[layout.DeviceEctx], device *layout.DeviceEctx, function *layout.FunctionEctx) error {
-	for chain := range pointees(function.ChainPtrs.Get(), function.ChainCount) {
+	for chain := range registry.Pointees(registry.FunctionChains(function)) {
 		for module := range pointees(chain.ModulePtrs.Get(), chain.Length) {
 			if err := m.linkModule(devices, device, module); err != nil {
 				return err

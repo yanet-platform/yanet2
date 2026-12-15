@@ -8,8 +8,10 @@
 
 // State shared by the preparation and processing parts of one worker round.
 struct worker_round {
-	struct cp_config_gen *cp_config_gen;
+	// The context the round snapshotted, and the generation it
+	// acknowledges: the number of the generation the context belongs to.
 	struct config_gen_ectx *config_gen_ectx;
+	uint64_t gen;
 };
 
 // Prepare the worker state that precedes packet processing.
@@ -29,16 +31,16 @@ worker_round_prepare(struct dp_worker *dp_worker, uint64_t current_time_ns) {
 	// The release store orders the previous round's uses of a retired
 	// context before the acknowledgement that permits its reclamation;
 	// a NULL context acknowledges zero, the pre-configuration state.
+	// The number is the context's own, so the round does not reach into
+	// the control-plane generation for it.
 	struct config_gen_ectx *config_gen_ectx =
 		ATOMIC_ADDR_OF(&dp_worker->config_gen_ectx);
-	struct cp_config_gen *cp_config_gen = NULL;
 	uint64_t acknowledged_gen = 0;
 	if (config_gen_ectx != NULL) {
-		cp_config_gen = ADDR_OF(&config_gen_ectx->cp_config_gen);
-		acknowledged_gen = cp_config_gen->gen;
+		acknowledged_gen = config_gen_ectx->gen;
 	}
 	struct worker_round round = {
-		.cp_config_gen = cp_config_gen,
+		.gen = acknowledged_gen,
 		.config_gen_ectx = config_gen_ectx,
 	};
 	__atomic_store_n(&dp_worker->gen, acknowledged_gen, __ATOMIC_RELEASE);

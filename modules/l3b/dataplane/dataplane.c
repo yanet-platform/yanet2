@@ -36,9 +36,7 @@ l3b_handle_packets(
 	struct packet_front *packet_front
 ) {
 	struct module_config *config = container_of(
-		ADDR_OF(&module_ectx->cp_module),
-		struct module_config,
-		cp_module
+		module_ectx->abs_cp_module, struct module_config, cp_module
 	);
 
 	// An empty front must not declare zero-length arrays.

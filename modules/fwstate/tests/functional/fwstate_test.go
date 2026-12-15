@@ -142,7 +142,7 @@ func configureFWState(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.
 //
 // The input entry point is not allowed to transmit directly, so a catch-all
 // forward rule with ModeOut routes packets that pass through fwstate to the
-// device output stage via pending_output.
+// device output stage, which counts as a reschedule.
 func wireFWSPipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.Agent, name string) {
 	t.Helper()
 

@@ -10,6 +10,13 @@
 #define COUNTER_POOL_SIZE (COUNTER_MAX_SIZE_EXP + 1)
 #define COUNTER_STORAGE_PAGE_SIZE 4096
 
+// The unit a pool of counter values is staggered by inside its pages.
+//
+// A property of what is stored rather than of the machine: the control
+// plane builds storages in C and without cgo in Go, on either cache line
+// size, and both must place a counter identically.
+#define COUNTER_STORAGE_LINE_SIZE 64
+
 #ifndef CP_MODULE_DATA_NAME_LEN
 #define CP_MODULE_DATA_NAME_LEN 80
 #define CP_PIPELINE_NAME_LEN 80

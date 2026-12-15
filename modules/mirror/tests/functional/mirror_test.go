@@ -206,8 +206,9 @@ func TestMirror_ModeOut_IPv4(t *testing.T) {
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
-	// The packet is queued via pending_output -> device_ectx_process_output on
-	// port1 -> dummy output pipeline -> packet_front.output.
+	// The packet is rescheduled onto the output entry of port1, passes
+	// the output pipeline of that port and leaves through it together
+	// with its mirrored copy.
 	require.Len(t, result.Output, 2, "re-routed ModeOut packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "ModeOut packet with valid device must not be dropped")
 	count, err := h.PoolCount()
@@ -249,8 +250,9 @@ func TestMirror_ModeIn_IPv4(t *testing.T) {
 
 	result, err := h.HandlePackets(pkt)
 	require.NoError(t, err)
-	// The packet traverses: pending_input -> device_ectx_process_input on
-	// port1 -> dummy_extra_in_port1 pipeline -> packet_front.output.
+	// The packet is rescheduled onto the input entry of port1, passes the
+	// input pipeline of that port and leaves through it together with
+	// its mirrored copy.
 	require.Len(t, result.Output, 2, "re-routed ModeIn packet plus its mirror copy must reach output")
 	require.Empty(t, result.Drop, "ModeIn packet with valid device must not be dropped")
 

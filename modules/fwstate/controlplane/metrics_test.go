@@ -156,8 +156,8 @@ func TestEmitCounterMetricsKnownCounters(t *testing.T) {
 }
 
 // TestEmitCounterMetricsGenericModuleCounters checks that the generic
-// per-module counters registered by cp_module_init (rx, tx, drop,
-// pending_input, pending_output) are exported under their own dedicated metric
+// per-module counters every module registers (rx, tx, drop, reschedule)
+// are exported under their own dedicated metric
 // names as [packets, bytes] pairs and without a "counter" label.
 func TestEmitCounterMetricsGenericModuleCounters(t *testing.T) {
 	cases := []struct {
@@ -189,18 +189,11 @@ func TestEmitCounterMetricsGenericModuleCounters(t *testing.T) {
 			wantNames:   []string{"fwstate_drop_packets", "fwstate_drop_bytes"},
 		},
 		{
-			name:        "pending_input",
-			counterName: "pending_input",
+			name:        "reschedule",
+			counterName: "reschedule",
 			packets:     5,
 			bytes:       500,
-			wantNames:   []string{"fwstate_pending_input_packets", "fwstate_pending_input_bytes"},
-		},
-		{
-			name:        "pending_output",
-			counterName: "pending_output",
-			packets:     6,
-			bytes:       600,
-			wantNames:   []string{"fwstate_pending_output_packets", "fwstate_pending_output_bytes"},
+			wantNames:   []string{"fwstate_reschedule_packets", "fwstate_reschedule_bytes"},
 		},
 	}
 
@@ -276,7 +269,7 @@ func TestEmitCounterMetricsZeroSuppression(t *testing.T) {
 		"fwstate_sync",
 		"rx",
 		"drop",
-		"pending_input",
+		"reschedule",
 		"fwstate_some_future",
 	}
 

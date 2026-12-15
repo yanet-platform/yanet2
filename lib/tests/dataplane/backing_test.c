@@ -33,6 +33,9 @@
 // crossed order, plus headroom for a hole.
 #define BACKING_TEST_REGISTRY_CAPACITY 4
 
+// Workers whose transmit buckets one scenario tells apart.
+#define BACKING_TEST_BUCKET_WORKERS 8
+
 // Wires the controlplane side the execution-context build reads: the
 // three memory contexts on the fixture allocator, the dataplane config
 // back reference, and one port-backed device type for the registry
@@ -449,12 +452,28 @@ test_terminal_egress_resolves_per_entry(void) {
 		0, packet_front_output_count(&front), "the output list drains"
 	);
 	TEST_ASSERT_EQUAL(
+		0,
+		packet_front_output_bytes(&front),
+		"the output byte total drains with the list"
+	);
+	TEST_ASSERT_EQUAL(
 		0, packet_front_drop_count(&front), "nothing drops on a port"
 	);
 	TEST_ASSERT_EQUAL(
 		packet_list_first(ectx->abs_tx_buckets + 0),
 		&first,
 		"the entry's finishers land in its port's bucket in order"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_count(ectx->abs_tx_buckets + 0),
+		2,
+		"the whole output list lands"
+	);
+	TEST_ASSERT_EQUAL(
+		first.next, &second, "the finishers keep their order"
+	);
+	TEST_ASSERT_EQUAL(
+		second.next, NULL, "the bucket ends at the last finisher"
 	);
 	TEST_ASSERT_EQUAL(
 		packet_list_first(ectx->abs_tx_buckets + 1),
@@ -505,6 +524,57 @@ test_terminal_egress_resolves_per_entry(void) {
 		0,
 		"the transmit accounting gave the dropped packet back"
 	);
+
+	// A later finisher joins the drop list behind the drop the entry
+	// made itself, and the entry's drop counter counts the finisher
+	// only.
+	struct packet earlier;
+	memset(&earlier, 0, sizeof(earlier));
+	earlier.data_len = 10;
+	packet_front_init(&front);
+	packet_front_drop(&front, &earlier);
+	packet_front_output(&front, &third);
+	dangling_tx[0] = 1;
+	dangling_tx[1] = 40;
+
+	worker_entry_terminal_egress(ectx, dangling, &front);
+
+	TEST_ASSERT_EQUAL(
+		0, packet_front_output_count(&front), "the output list drains"
+	);
+	TEST_ASSERT_EQUAL(
+		2, packet_front_drop_count(&front), "the drop list keeps both"
+	);
+	TEST_ASSERT_EQUAL(
+		50,
+		packet_front_drop_bytes(&front),
+		"the dropped bytes add up over both drops"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_first(&front.drop),
+		&earlier,
+		"the earlier drop leads"
+	);
+	TEST_ASSERT_EQUAL(
+		earlier.next, &third, "the finisher follows the earlier drop"
+	);
+	TEST_ASSERT_EQUAL(
+		third.next, NULL, "the drop list ends at the finisher"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_drop[0], 2, "the drop counter counts both finishers"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_drop[1],
+		80,
+		"the drop counter counts both finishers' bytes"
+	);
+	TEST_ASSERT_EQUAL(
+		dangling_tx[0],
+		0,
+		"the transmit accounting gave both packets back"
+	);
+	TEST_ASSERT_EQUAL(dangling_tx[1], 0, "the transmit bytes balance");
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -593,6 +663,30 @@ test_terminal_egress_reports_bucketed_packets(void) {
 		"the finishers land in the entry's port bucket"
 	);
 
+	// A later run of the entry lands its finishers behind the ones
+	// still waiting for the write stage.
+	struct packet late;
+	memset(&late, 0, sizeof(late));
+	late.data_len = 10;
+	packet_front_init(&front);
+	packet_front_output(&front, &late);
+	TEST_ASSERT(
+		worker_entry_terminal_egress(ectx, backed, &front),
+		"a terminal that lands behind earlier packets reports it"
+	);
+	TEST_ASSERT_EQUAL(
+		packet_list_count(ectx->abs_tx_buckets + 0),
+		3,
+		"the bucket holds the finishers of both runs"
+	);
+	TEST_ASSERT_EQUAL(
+		first.next, &second, "the earlier finishers keep their order"
+	);
+	TEST_ASSERT_EQUAL(
+		second.next, &late, "the later finisher follows them"
+	);
+	TEST_ASSERT_EQUAL(late.next, NULL, "the bucket ends at the last one");
+
 	// After the write stage's walk the buckets are empty; a round that
 	// only drops still reports nothing.
 	packet_list_init(ectx->abs_tx_buckets + 0);
@@ -602,6 +696,82 @@ test_terminal_egress_reports_bucketed_packets(void) {
 		!worker_entry_terminal_egress(ectx, dangling, &front),
 		"a drop-only round after a transmit reports no packet"
 	);
+
+	dataplane_test_fixture_fini(&fixture);
+	return TEST_SUCCESS;
+}
+
+// The transmit buckets of every worker start on a cache line of their
+// own.
+//
+// A one-port topology gives each worker a single bucket, far shorter
+// than a cache line, and the allocator hands the blocks of the workers
+// out back to back. The buckets stay clear of their neighbours only
+// when the array takes a whole line.
+static int
+test_tx_buckets_own_their_cache_lines(void) {
+	struct dataplane_test_fixture fixture;
+	TEST_ASSERT_SUCCESS(
+		dataplane_test_fixture_init(&fixture, "backing_test", 1),
+		"fixture init failed"
+	);
+	struct dp_config *cfg = &fixture.dp_config;
+
+	struct dp_port *ports = ADDR_OF(&cfg->dp_topology.devices);
+	snprintf(
+		ports[0].device_name,
+		sizeof(ports[0].device_name),
+		"%s",
+		"portA"
+	);
+
+	struct cp_config cp_config;
+	struct cp_config_gen gen;
+	struct cp_device port_a;
+	TEST_ASSERT_SUCCESS(
+		backing_test_cp_config_init(&fixture, &cp_config),
+		"cp_config init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		backing_test_gen_init(cfg, &cp_config, &gen), "gen init failed"
+	);
+	TEST_ASSERT_SUCCESS(
+		backing_test_add_device(&fixture, &gen, &port_a, "portA"),
+		"add portA failed"
+	);
+
+	yanet_error *err = NULL;
+	struct config_gen_ectx **ectxs = config_gen_ectxs_create(
+		&gen, NULL, BACKING_TEST_BUCKET_WORKERS, &err
+	);
+	TEST_ASSERT_NOT_NULL(ectxs, "execution context build failed");
+
+	uintptr_t line_mask = YANET_CACHE_LINE_SIZE - 1;
+	uintptr_t lines[BACKING_TEST_BUCKET_WORKERS];
+	for (uint32_t worker_idx = 0; worker_idx < BACKING_TEST_BUCKET_WORKERS;
+	     ++worker_idx) {
+		struct config_gen_ectx *ectx = ADDR_OF(ectxs + worker_idx);
+		TEST_ASSERT_EQUAL(
+			ectx->tx_bucket_count, 1, "one port gives one bucket"
+		);
+		uintptr_t buckets = (uintptr_t)ADDR_OF(&ectx->tx_buckets);
+		TEST_ASSERT_EQUAL(
+			buckets & line_mask,
+			0,
+			"the buckets of worker %u start on a cache line",
+			worker_idx
+		);
+		lines[worker_idx] = buckets & ~line_mask;
+		for (uint32_t other = 0; other < worker_idx; ++other) {
+			TEST_ASSERT(
+				lines[worker_idx] != lines[other],
+				"the buckets of workers %u and %u share a "
+				"cache line",
+				other,
+				worker_idx
+			);
+		}
+	}
 
 	dataplane_test_fixture_fini(&fixture);
 	return TEST_SUCCESS;
@@ -617,6 +787,9 @@ main(void) {
 		return 1;
 	}
 	if (test_terminal_egress_reports_bucketed_packets() != TEST_SUCCESS) {
+		return 1;
+	}
+	if (test_tx_buckets_own_their_cache_lines() != TEST_SUCCESS) {
 		return 1;
 	}
 	printf("backing tests passed\n");
