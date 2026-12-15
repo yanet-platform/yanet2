@@ -121,10 +121,12 @@ func CompilePort(rules []PortRule) *Port {
 	return &Port{starts: starts, values: values, stage: stage}
 }
 
-// portRuleIsAny reports whether a rule matches the whole domain, judged
-// as C judges it: by its first interval alone.
+// portRuleIsAny reports whether a rule matches the whole domain,
+// judged as C judges it: by its first interval alone. A rule without
+// intervals matches nothing - the whole domain must be spelled
+// explicitly.
 func portRuleIsAny(ranges []PortRange) bool {
-	return len(ranges) == 0 || (ranges[0].From == 0 && ranges[0].To == PortDomain-1)
+	return len(ranges) > 0 && ranges[0].From == 0 && ranges[0].To == PortDomain-1
 }
 
 // Commit writes the attribute into shared memory as C's commit leaves

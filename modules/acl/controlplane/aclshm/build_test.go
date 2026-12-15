@@ -61,6 +61,14 @@ func protocol(proto uint8) filter.ProtoRanges {
 	return filter.ProtoRanges{filter.NewProtoRange(proto, filter.AnySubtype())}
 }
 
+// anyPorts is the explicit whole port domain of an unrestricted side:
+// an empty side matches nothing.
+var anyPorts = filter.PortRanges{{From: 0, To: 65535}}
+
+// anyProtos is the explicit whole encoded protocol domain of a rule
+// leaving the protocols unconstrained: an empty set matches nothing.
+var anyProtos = filter.ProtoRanges{{From: 0, To: 0xffff}}
+
 // mixedRules returns a ruleset of every path the build tells apart.
 //
 // It holds an l2 rule, IPv4 and IPv6 rules with restricted and vacuous
@@ -73,31 +81,44 @@ func mixedRules() []aclshm.ACLRule {
 		{
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Devices: filter.Devices{{Name: "port0"}},
 			Src4s: clients4, Dst4s: servers4, ProtoRanges: protocol(protoTCP),
+			SrcPortRanges: anyPorts,
 			DstPortRanges: filter.PortRanges{{From: 80, To: 80}},
 		},
 		{
 			Actions: counted(aclshm.ActionAllow), Src4s: any4, Dst4s: resolver4,
-			ProtoRanges: append(protocol(protoUDP), filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))),
+			ProtoRanges:   append(protocol(protoUDP), filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))),
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Actions: counted(aclshm.ActionAllow), Counter: "web", Src4s: any4, Dst4s: servers4,
-			ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(protoICMPv4, filter.ExactSubtype(8))},
+			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoICMPv4, filter.ExactSubtype(8))},
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Actions: counted(aclshm.ActionDeny), Devices: filter.Devices{{Name: "port0"}, {Name: "port2"}},
 			Src6s: clients6, Dst6s: servers6,
-			ProtoRanges: filter.ProtoRanges{filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))},
+			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoTCP, filter.ExactSubtype(0x02))},
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Actions: counted(aclshm.ActionAllow), Counter: "dns6", Src6s: any6, Dst6s: servers6, ProtoRanges: protocol(protoUDP),
-			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}},
+			SrcPortRanges: filter.PortRanges{{From: 53, To: 53}}, DstPortRanges: anyPorts,
 		},
 		{
 			Actions: counted(aclshm.ActionAllow), Counter: "tunnels", Src4s: clients4, Dst4s: servers4,
 			Src6s: clients6, Dst6s: servers6, ProtoRanges: protocol(protoGRE),
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
-		{Actions: counted(aclshm.ActionDeny), Counter: "fragments", Src4s: any4, Dst4s: any4, Fragment: filter.FragmentFrag},
-		{Actions: counted(aclshm.ActionDeny), Counter: "rest", Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6},
+		{
+			Actions: counted(aclshm.ActionDeny), Counter: "fragments",
+			Src4s: any4, Dst4s: any4, ProtoRanges: anyProtos,
+			Fragment: filter.FragmentFrag,
+		},
+		{
+			Actions: counted(aclshm.ActionDeny), Counter: "rest",
+			Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+			ProtoRanges: anyProtos, SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
+		},
 	}
 }
 

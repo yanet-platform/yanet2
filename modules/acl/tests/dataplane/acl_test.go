@@ -513,17 +513,36 @@ func deny(name string) aclshm.ACLRule {
 /*
  * A rule of an address family names both of its address sides: the other
  * side of a rule matching one network, and both sides of a rule matching
- * any address, take the unspecified network of the family.
+ * any address, take the unspecified network of the family. The protocol
+ * and the port conditions absent from a rule are the explicit whole
+ * domains: an empty condition set matches nothing.
  */
 var (
 	anySource4 = []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
 	anySource6 = []xnetip.BiContiguous{filter.UnspecifiedIPv6}
+	anyProtos  = filter.ProtoRanges{{From: 0, To: 0xffff}}
+	anyPorts   = filter.PortRanges{{From: 0, To: 65535}}
 )
+
+// anyTransport leaves the protocols and the ports of a rule
+// unconstrained through their explicit whole domains.
+func anyTransport(item *aclshm.ACLRule) {
+	if len(item.ProtoRanges) == 0 {
+		item.ProtoRanges = anyProtos
+	}
+	if len(item.SrcPortRanges) == 0 {
+		item.SrcPortRanges = anyPorts
+	}
+	if len(item.DstPortRanges) == 0 {
+		item.DstPortRanges = anyPorts
+	}
+}
 
 // src4Rule returns an allow rule of the IPv4 family matching one source
 // network and any destination.
 func src4Rule(name, network string) aclshm.ACLRule {
 	item := allow(name)
+	anyTransport(&item)
 	item.Src4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(network)}
 	item.Dst4s = anySource4
 	return item
@@ -533,6 +552,7 @@ func src4Rule(name, network string) aclshm.ACLRule {
 // destination network and any source.
 func dst4Rule(name, network string) aclshm.ACLRule {
 	item := allow(name)
+	anyTransport(&item)
 	item.Src4s = anySource4
 	item.Dst4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(network)}
 	return item
@@ -542,6 +562,7 @@ func dst4Rule(name, network string) aclshm.ACLRule {
 // network and any destination.
 func src6Rule(name, network string) aclshm.ACLRule {
 	item := allow(name)
+	anyTransport(&item)
 	item.Src6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(network)}
 	item.Dst6s = anySource6
 	return item
@@ -551,6 +572,7 @@ func src6Rule(name, network string) aclshm.ACLRule {
 // destination network and any source.
 func dst6Rule(name, network string) aclshm.ACLRule {
 	item := allow(name)
+	anyTransport(&item)
 	item.Src6s = anySource6
 	item.Dst6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(network)}
 	return item
@@ -560,6 +582,7 @@ func dst6Rule(name, network string) aclshm.ACLRule {
 // and any destination.
 func src4Deny(name, network string) aclshm.ACLRule {
 	item := deny(name)
+	anyTransport(&item)
 	item.Src4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4(network)}
 	item.Dst4s = anySource4
 	return item
@@ -569,6 +592,7 @@ func src4Deny(name, network string) aclshm.ACLRule {
 // and any destination.
 func src6Deny(name, network string) aclshm.ACLRule {
 	item := deny(name)
+	anyTransport(&item)
 	item.Src6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(network)}
 	item.Dst6s = anySource6
 	return item
@@ -597,6 +621,7 @@ func protoRule(name string, proto uint8) aclshm.ACLRule {
 	item := allow(name)
 	anyFamily(&item)
 	item.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(proto, filter.AnySubtype())}
+	anyTransport(&item)
 	return item
 }
 
@@ -609,6 +634,7 @@ func Test_AclHandle_InterleavedBatchChargesEachRuleItsOwnPackets(t *testing.T) {
 	tcpHttps.DstPortRanges = filter.PortRanges{{From: 443, To: 443}}
 	udpPort := protoRule("udpPort", 17)
 	udpPort.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
+	_ = anyPorts
 	icmpEcho := protoRule("icmp4echo", 1)
 	icmpEcho.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(1, filter.ExactSubtype(8))}
 	gre4 := protoRule("gre4", 47)
@@ -733,6 +759,7 @@ func Test_AclHandle_FirstMatchAcrossPlainAndPathRules(t *testing.T) {
 	ports := deny("udp6ports")
 	anyFamily(&ports)
 	ports.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(17, filter.AnySubtype())}
+	anyTransport(&ports)
 	ports.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
 	plain := protoRule("udp6any", 17)
 
@@ -968,6 +995,11 @@ func Test_AclHandle_ActionsOfAMatchedRuleApplyInOrder(t *testing.T) {
 	logged := acting("logged", aclshm.ActionLog, aclshm.ActionAllow)
 	logged.Src4s = anySource4
 	logged.Dst4s = []xnetip.Contiguous[xnetip.Network4]{xnetip.MustParseContiguous4("10.6.0.0/16")}
+	for _, item := range []*aclshm.ACLRule{
+		&counted, &countedDeny, &checked, &unterminated, &created, &logged,
+	} {
+		anyTransport(item)
+	}
 	harness, _ := newAclHarness(t, counted, countedDeny, checked, unterminated, created, logged)
 
 	countedPacket := gre(t, 4, "10.9.0.1", "10.1.0.1", 1)
@@ -1085,8 +1117,10 @@ func Test_AclHandle_ICMPTypeChecksRequireMatchingIPFamily(t *testing.T) {
 		filter.NewProtoRange(uint8(layers.IPProtocolICMPv4), types),
 		filter.NewProtoRange(uint8(layers.IPProtocolICMPv6), types),
 	}
+	anyTransport(&typed)
 	untyped := allow("untyped")
 	anyFamily(&untyped)
+	anyTransport(&untyped)
 
 	harness, _ := newAclHarness(t, typed, untyped)
 

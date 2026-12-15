@@ -144,11 +144,17 @@ func Test_Join_TellsHashAlikePairSetsApart(t *testing.T) {
 }
 
 // splitLines compiles two lines of one ruleset over domains of the given
-// points: a first rule matching each side's cover, every point when it
-// is empty, then a rule per point of each side, absent from the other,
-// so every point is a class of its own.
+// points: a first rule matching each side's cover, the whole domain
+// spelled out when it is empty, then a rule per point of each side,
+// absent from the other, so every point is a class of its own.
 func splitLines(t *testing.T, leftPoints, rightPoints uint32, leftCover, rightCover []classify.LineRange) (*classify.Line, *classify.Line) {
 	t.Helper()
+	if leftCover == nil {
+		leftCover = []classify.LineRange{{From: 0, To: leftPoints - 1}}
+	}
+	if rightCover == nil {
+		rightCover = []classify.LineRange{{From: 0, To: rightPoints - 1}}
+	}
 	count := 1 + int(leftPoints) + int(rightPoints)
 	leftRules := make([]classify.LineRule, count)
 	rightRules := make([]classify.LineRule, count)

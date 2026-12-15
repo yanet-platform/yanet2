@@ -91,10 +91,12 @@ func CompileLine(rules []LineRule, size uint32) (*Line, error) {
 	return &Line{values: values, stage: stage}, nil
 }
 
-// lineRuleIsAny reports whether a rule matches the whole domain, judged
-// as C judges it: by its first interval alone.
+// lineRuleIsAny reports whether a rule matches the whole domain,
+// judged as C judges it: by its first interval alone. A rule without
+// intervals matches nothing - the whole domain must be spelled
+// explicitly.
 func lineRuleIsAny(ranges []LineRange, size uint32) bool {
-	return len(ranges) == 0 || (ranges[0].From == 0 && ranges[0].To >= size-1)
+	return len(ranges) > 0 && ranges[0].From == 0 && ranges[0].To >= size-1
 }
 
 // Commit writes the line into a line attribute in shared memory as C's

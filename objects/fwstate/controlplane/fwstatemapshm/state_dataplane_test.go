@@ -61,14 +61,17 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{memory.fwMap.Object()}, deliver))
 	udp := filter.ProtoRanges{filter.NewProtoRange(uint8(layers.IPProtocolUDP), filter.AnySubtype())}
+	anyPorts := filter.PortRanges{{From: 0, To: 65535}}
 	acl, err := aclshm.NewConfig(owner, "acl0", []aclshm.ACLRule{
 		{
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionAllow}},
 			Src4s:   host("10.0.0.1"), Dst4s: host("10.0.0.2"), ProtoRanges: udp,
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 		{
 			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCheckState}, {Kind: aclshm.ActionDeny}},
 			Src4s:   host("10.0.0.2"), Dst4s: host("10.0.0.1"), ProtoRanges: udp,
+			SrcPortRanges: anyPorts, DstPortRanges: anyPorts,
 		},
 	}, "fw4", "")
 	require.NoError(t, err)

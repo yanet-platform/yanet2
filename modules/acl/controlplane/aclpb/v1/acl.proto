@@ -93,6 +93,25 @@ message Rule {
   repeated common.filterpb.v1.PortRange src_port_ranges = 8;
   repeated common.filterpb.v1.PortRange dst_port_ranges = 9;
   common.filterpb.v1.Fragment fragment = 10;
+  // Declares the network layers the rule speaks about: which
+  // conditions are defined for it. UNSPECIFIED keeps the historical
+  // inference out of the authored conditions themselves.
+  RuleKind kind = 18;
+}
+
+// The network layers an ACL rule speaks about.
+enum RuleKind {
+  RULE_KIND_UNSPECIFIED = 0;
+  // L2 matches the packets of the rule's devices regardless of the
+  // protocol family, the non-IP ones included: every condition but
+  // the devices must stay absent.
+  RULE_KIND_L2 = 1;
+  // L3 matches the IP layer: the network, the protocol and the
+  // fragment conditions are defined, the ports and the transport
+  // specific bytes are not.
+  RULE_KIND_L3 = 2;
+  // L4 matches the transport layer on top of the L3 conditions.
+  RULE_KIND_L4 = 3;
 }
 
 message Action { ActionKind kind = 1; }

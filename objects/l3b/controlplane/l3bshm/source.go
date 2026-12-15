@@ -17,6 +17,13 @@ func buildSource(value *layout.VirtualService, context *layout.MemoryContext, ru
 			for _, span := range rule.PortRanges {
 				ports[idx].Ranges = append(ports[idx].Ranges, classify.PortRange(span))
 			}
+			if members[idx] && len(ports[idx].Ranges) == 0 {
+				// The service ports a source filter rule leaves
+				// absent are unrestricted: the wildcard is spelled
+				// explicitly, since an empty range set matches
+				// nothing.
+				ports[idx].Ranges = []classify.PortRange{{From: 0, To: 65535}}
+			}
 		}
 		var stage *classify.Stage
 		var port *layout.ClassifyAttrPort

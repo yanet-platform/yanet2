@@ -604,14 +604,18 @@ func aclPortRules() []aclshm.ACLRule {
 			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
 			ProtoRanges:   filter.ProtoRanges{filter.NewProtoRange(protoUDP, filter.AnySubtype())},
+			SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 			DstPortRanges: filter.PortRanges{{From: 9, To: 9}},
 		},
 		{
-			Actions: []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
-			Src4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Dst4s:   []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
-			Src6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
-			Dst6s:   []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Actions:       []aclshm.ACLAction{{Kind: aclshm.ActionDeny}},
+			Src4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Dst4s:         []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
+			Src6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			Dst6s:         []xnetip.BiContiguous{filter.UnspecifiedIPv6},
+			ProtoRanges:   filter.ProtoRanges{{From: 0, To: 0xffff}},
+			SrcPortRanges: filter.PortRanges{{From: 0, To: 65535}},
+			DstPortRanges: filter.PortRanges{{From: 0, To: 65535}},
 		},
 	}
 }

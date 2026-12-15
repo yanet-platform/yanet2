@@ -305,8 +305,20 @@ func buildTransport(
 	lines := make([]classify.LineRule, len(rules))
 	ports := make([]classify.PortRule, len(rules))
 	for idx, rule := range rules {
-		lines[idx] = classify.LineRule{Ranges: rule.Protos, Absent: !members[idx]}
-		ports[idx] = classify.PortRule{Ranges: rule.Ports, Absent: !members[idx]}
+		// The conditions a member rule leaves absent are the whole
+		// domains spelled explicitly: an empty range set matches
+		// nothing.
+		protos, portsOfRule := rule.Protos, rule.Ports
+		if members[idx] {
+			if len(protos) == 0 {
+				protos = []classify.LineRange{{From: 0, To: protoDomain - 1}}
+			}
+			if len(portsOfRule) == 0 {
+				portsOfRule = []classify.PortRange{{From: 0, To: 65535}}
+			}
+		}
+		lines[idx] = classify.LineRule{Ranges: protos, Absent: !members[idx]}
+		ports[idx] = classify.PortRule{Ranges: portsOfRule, Absent: !members[idx]}
 	}
 	line, err := classify.CompileLine(lines, protoDomain)
 	if err != nil {
