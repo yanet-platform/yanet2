@@ -34,8 +34,9 @@ type Manifest struct {
 }
 
 type Boot struct {
-	Dataplane    string `yaml:"dataplane,omitempty" json:"dataplane,omitempty"`
-	Controlplane string `yaml:"controlplane,omitempty" json:"controlplane,omitempty"`
+	ControlplaneFilter string `yaml:"controlplane_filter,omitempty" json:"controlplane_filter,omitempty"`
+	Dataplane          string `yaml:"dataplane,omitempty" json:"dataplane,omitempty"`
+	Controlplane       string `yaml:"controlplane,omitempty" json:"controlplane,omitempty"`
 }
 
 type File struct {
@@ -169,7 +170,10 @@ func validateManifestSemantics(manifest *Manifest, baseDir string) error {
 		}
 	}
 
-	paths := []string{manifest.Boot.Dataplane, manifest.Boot.Controlplane}
+	if manifest.Boot.ControlplaneFilter != "" && manifest.Boot.Controlplane == "" {
+		return errors.New("controlplane_filter requires boot.controlplane")
+	}
+	paths := []string{manifest.Boot.ControlplaneFilter, manifest.Boot.Dataplane, manifest.Boot.Controlplane}
 	for _, file := range manifest.Files {
 		paths = append(paths, file.Source)
 	}

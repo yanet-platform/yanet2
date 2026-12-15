@@ -121,10 +121,182 @@ route FIB) is still applied after the custom boot.
   IPv4-in-IPv4 transformation.
 - `nat64` configures an unmanaged prefix and mapping and verifies an exact
   IPv4-to-IPv6 transformation.
+- `l3b-options` boots L3B with a bound virtual service and verifies IPv4
+  source-route, Record Route, and Timestamp option admission: admitted echo
+  requests get an Echo Reply, while malformed and remaining-route vectors are
+  dropped.
+- `unrdup-a7` boots L3B and unrdup, binds an unrdup service to its adjacent
+  L3B module, and verifies that a mismatched ICMP-error carrier drops and a
+  matching carrier clones as IPv4-in-IPv4 to peer egress.
+- `unrdup-a7-samepath` runs the A7 checks on the same unrdup -> L3B chain and
+  adds a plain echo answered by L3B and a remaining-LSRR echo dropped at the
+  first admission.
+- `l3b-five-reals` starts live IPv4 and IPv6 HTTP VIPs backed by five reals and
+  compares hash and weighted round-robin scheduling on IPv6.
+- `l3b-ha` tests manual BIRD withdrawal and recovery with continuous HTTP.
 
 Run `reset` between unrelated experiments. Scenario execution is fail-fast and
 writes its latest structured report to the session runtime directory under the
 system temporary directory.
+
+### Try the L3B VIP
+
+Start a new session or stop a session that was started by an older build before
+running this scenario.
+
+```bash
+just lab --session l3b-demo scenario run l3b-five-reals
+just lab --session l3b-demo shell
+```
+
+For a one-command walkthrough of the live service, distribution bars, weight
+tuning, a drain drill, and IPv4 hash vs IPv6 WRR comparison, run this in the
+guest shell. Each run refreshes health on all three VIPs, enables the five
+reals and sets equal weights before tuning. Success requires all three
+selectors to return to equal weights with every real live. You can repeat
+the walkthrough without rebooting.
+
+Run the short check first. Use the guest shell for the long run (10,000
+fresh connections per phase, 40,000 total) to avoid the `exec` timeout:
+
+```bash
+ROUNDS=1000 bash /tmp/yanet/l3b-demo/show.sh
+bash /tmp/yanet/l3b-demo/show.sh
+```
+
+The drain and recovery checks count HTTP responses, not forwarded packets.
+Recovery requires a response from real-1 for runs of at least 20 connections
+per phase (one weighted cycle). To test locally without a VM, run
+`python3 -B lab/scenarios/l3b-five-reals/test_demo.py` on a host with Bash 4+ and jq.
+
+Run the requests manually in the guest shell to inspect individual responses.
+The response identifies the real and its local port. The original IPv4 VIP
+still uses flow hashing.
+
+```bash
+curl --noproxy '*' -fsS --max-time 5 http://198.51.100.10:18080/
+yanet-cli-l3b v2 vs status --name l3b-demo
+yanet-cli-l3b v2 vs list-sessions --name l3b-demo
+demo=/tmp/yanet/l3b-demo/demo.py
+python3 "$demo" snapshot l3b-demo
+python3 "$demo" disable l3b-demo 192.0.2.11
+curl --noproxy '*' -fsS --max-time 5 http://198.51.100.10:18080/
+python3 "$demo" enable l3b-demo 192.0.2.11
+python3 "$demo" weights l3b-demo-v6-wrr \
+    192.0.2.11=10 192.0.2.12=5 192.0.2.13=3 192.0.2.14=1 192.0.2.15=1
+```
+
+The helper reads the current accepted token and real incarnation before each
+`v2 vs set-real-state` or `v2 vs set-real-weight`. The IPv6 VIPs use `hash`
+(::10) and `wrr` (::11).
+V2 has no zero hash mask. Both VIPs can reach multiple reals across fresh flows.
+
+```bash
+for vip in 2001:db8:10::10 2001:db8:10::11; do
+    for request in {1..10}; do
+        curl --noproxy '*' -gfsS --max-time 5 "http://[$vip]:18080/"
+    done
+done
+```
+
+Each `curl` opens a new connection. Compare the answering reals and their
+forwarded packet counts before and after the requests:
+
+```bash
+for service in l3b-demo-v6-hash l3b-demo-v6-wrr; do
+    yanet-cli-l3b v2 vs status --name "$service"
+    yanet-cli-l3b v2 vs list-sessions --name "$service"
+    python3 /tmp/yanet/l3b-demo/demo.py snapshot "$service"
+done
+```
+
+The guest boot filter creates a local checker certificate and fills in the
+VM clock domain. The checker probes each HTTP listener once per VIP over the
+real namespace and submits the results via the gateway's HTTPS API. Health
+expires after one hour. Recheck a VIP with `python3 /tmp/yanet/l3b-demo/demo.py health l3b-demo`.
+
+The host does not have a route to the VIPs. To run one request without an
+interactive shell, use `just lab --session l3b-demo exec -- curl` with the
+same arguments. The reals listen on `127.0.0.1`, `2001:db8:20::1`, and
+`2001:db8:20::2` on ports `18081`–`18085` in the guest's `l3b-reals` namespace.
+The two IPv6 VIPs use distinct listener addresses so a client can reuse
+its source port. L3B sends IPv6
+traffic inside IPv4 (protocol 41) to the same IPv4 real endpoints. Linux SIT
+decapsulates it there, and guest-local DNAT maps each tunnel to its listener.
+A request such as `ip netns exec l3b-reals curl http://127.0.0.1:18081/` checks
+the listener directly and bypasses L3B. The guest needs IPIP and SIT support,
+`iptables`, `ip6tables`, `ip`, `jq`, `curl`, `openssl`, `python3`, and `systemd-run`. If an
+older image lacks `iptables` or `ip6tables`, prepare an image at a new path so
+the lab does not reuse an old boot snapshot:
+
+```bash
+env -u YANET_QEMU_IMAGE make -C tests/functional QEMU_IMAGE=yanet-l3b.qcow2 prepare-vm
+export YANET_QEMU_IMAGE="$PWD/tests/functional/yanet-l3b.qcow2"
+```
+
+The scenario boots a custom dataplane, so `status` still checks for the
+operator profile and does not report `READY`. The scenario's own checks
+report readiness. Use `just lab --session l3b-demo report` to locate the
+runtime reports. Exit the guest shell, then use
+`just lab --session l3b-demo reset` to restore the baseline and remove the
+demo or `just lab --session l3b-demo down` to stop the VM. Reset before
+rerunning the scenario in the same session.
+
+### Manual L3B routing drill
+
+Run from the root of a full checkout: the guest reads `l3b-five-reals`
+files from the mounted tree. In addition to the five-real prerequisites
+above, the guest needs `bird`, `birdc` and Python 3.12+. Keep
+`YANET_QEMU_IMAGE` set to the image prepared above, or leave it unset for
+`tests/functional/yanet-test.qcow2`. Use a fresh session. If `l3b-ha` is
+already in use, replace only the `--session` value throughout this drill.
+
+```bash
+export YANET_VM_READY_TIMEOUT=300s
+just lab --session l3b-ha scenario run l3b-ha
+just lab --session l3b-ha shell
+```
+
+Two guest BIRD instances exchange the three host prefixes over eBGP on a
+control veth. The `client` namespace imports them with the YANET next hop
+on `kni0`. There is no client default or static VIP route. The scenario
+exercises listener faults, withdraws both families, then restores them.
+In the guest, run the dashboard in the background to keep sending traffic:
+
+```bash
+cd /tmp/yanet/l3b-ha
+./show.sh & dashboard=$!
+./real.sh stop 1
+./real.sh delay 3 2000
+./real.sh error 4 500
+./real.sh restore-all
+./show.sh up
+./export.sh withdraw
+./show.sh down
+./export.sh announce
+./show.sh up
+kill "$dashboard"
+bash smoke.sh
+```
+
+Wait for each check to pass before continuing. `down` checks that all three
+VIP routes disappear and requests fail with `Network is unreachable`.
+`up` checks the BIRD routes and sends a fresh HTTP request to each VIP.
+If interrupted, run `./real.sh restore-all` and `./export.sh announce`
+in the guest and stop the dashboard if it is still running.
+
+`start N` clears a fault and starts missing listeners. Counts are cumulative
+per VIP, with a one-second HTTP socket timeout. `traffic.log` records the
+latest automated drill. Recovery time runs from observed kernel route loss
+to the first sample with a restored route and new successful response.
+Inspect `ip -n client route` and `ip -n client -6 route` in the guest.
+The host session directory contains `last-report.json` for the scenario run.
+Exit the guest and run `just lab --session l3b-ha down` to stop this VM.
+
+Export is manual. Listener faults do not change admin state, selector weights
+or the one-hour demo health observations. Restore listeners before refreshing
+health with the demo helper above for each VS. Operator reconciliation,
+Monalive, quorum, lease expiry and automatic announcement are pending.
 
 ## Operator baseline
 
