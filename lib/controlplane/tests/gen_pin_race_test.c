@@ -10,6 +10,12 @@
  * own final release — dropping registry references at once — and that
  * the sweep inside the release reclaims the superseded agent as soon as
  * no update holds the configuration lock.
+ *
+ * The in-place-delete scenario drives an owner's publish-then-delete of
+ * one object against readers that pin the generation and look the object
+ * up twice around a yield, and checks that a pinned generation is never
+ * mutated whichever way each delete goes, and that the race reaches the
+ * in-place path.
  */
 
 #include "api/agent.h"
@@ -18,18 +24,23 @@
 #include "common/memory_address.h"
 #include "common/test_assert.h"
 #include "lib/controlplane/agent/agent.h"
+#include "lib/controlplane/config/cp_object.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/controlplane/tests/bare_device.h"
 #include "lib/controlplane/tests/counter_surface.h"
+#include "lib/dataplane/object/object.h"
 #include "lib/dataplane_ut/dataplane_ut.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PIN_RACE_CP_MEMORY (256u * 1024u * 1024u)
 #define PIN_RACE_DP_MEMORY (16u * 1024u * 1024u)
@@ -42,6 +53,9 @@
 #define PIN_RACE_WRITERS 2
 #define PIN_RACE_READERS 4
 #define PIN_RACE_WRITES_PER_THREAD 800
+// How long a reader of the in-place-delete race idles between two pins,
+// in nanoseconds: the writer's deletes then often find no pin.
+#define PIN_RACE_READER_IDLE_NS 2000
 
 struct pin_race_state {
 	struct agent *agent;
@@ -50,6 +64,9 @@ struct pin_race_state {
 	atomic_bool stop;
 	atomic_bool writer_failed;
 	atomic_bool reader_failed;
+	// Deletes that took the object out of the published generation
+	// itself; written by one writer, read once every thread is reaped.
+	atomic_uint deletes_in_place;
 };
 
 // Publish one device under the given name, the way a module update does.
@@ -342,6 +359,255 @@ run_delayed_release_free_test(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
+// Constructor of the "test" object type, which the harness resolves from
+// this executable: it declares no hook and no prepared buffer.
+struct object *
+new_object_test(void) {
+	struct object *object =
+		(struct object *)calloc(1, sizeof(struct object));
+	if (object != NULL) {
+		strtcpy(object->name, "test", sizeof(object->name));
+	}
+	return object;
+}
+
+// Looks the race object up in the registry through its index and
+// through a scan of its slots: the two ways a reader reaches an object.
+//
+// Returns 0 when both ways agree, the registry holds nothing but the
+// race object, and the output says whether it holds it; -1 otherwise.
+static int
+race_object_lookup(struct cp_config_gen *gen, bool *found) {
+	struct cp_object_registry *registry = &gen->object_registry;
+	uint64_t index;
+	bool indexed = cp_object_registry_lookup_index(
+			       registry, "test", "race-object", &index
+		       ) == 0;
+
+	size_t held = 0;
+	bool scanned = false;
+	for (uint64_t idx = 0;
+	     idx < registry->entity_registry.registry.capacity;
+	     ++idx) {
+		struct cp_object *object =
+			cp_object_registry_get(registry, idx);
+		if (object == NULL) {
+			continue;
+		}
+		++held;
+		scanned =
+			strncmp(object->type, "test", CP_OBJECT_TYPE_LEN) ==
+				0 &&
+			strncmp(object->name, "race-object", CP_OBJECT_NAME_LEN
+			) == 0;
+	}
+	if (held > 1 || indexed != scanned) {
+		return -1;
+	}
+	*found = indexed;
+	return 0;
+}
+
+// Publish a fresh object under one name, then delete it, the way an
+// owner does.
+//
+// Like displaced devices, every object stays in the agent's arena until
+// teardown reclaims it. A delete that leaves the published generation as
+// it is took the object out of that generation itself.
+static int
+race_delete_once(struct pin_race_state *state) {
+	static const char *const names[] = {"race-object"};
+	yanet_error *err = NULL;
+	struct cp_object *object = (struct cp_object *)memory_balloc(
+		&state->agent->memory_context, sizeof(*object)
+	);
+	TEST_ASSERT_NOT_NULL(object, "object allocation failed");
+	TEST_ASSERT_SUCCESS(
+		cp_object_init(object, state->agent, "test", names[0], &err),
+		"cp_object_init failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	struct cp_object *objects[] = {object};
+	TEST_ASSERT_SUCCESS(
+		cp_config_update_objects(
+			state->dp_config, state->cp_config, 1, objects, &err
+		),
+		"update_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	// Read without the configuration lock, as the dataplane's assigner
+	// does: only this thread publishes, and the pointer is compared,
+	// never followed.
+	struct cp_config_gen *before = cp_config_current_gen(state->cp_config);
+	TEST_ASSERT_SUCCESS(
+		cp_config_delete_objects(
+			state->dp_config,
+			state->cp_config,
+			"test",
+			1,
+			names,
+			&err
+		),
+		"delete_objects failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	if (cp_config_current_gen(state->cp_config) == before) {
+		atomic_fetch_add_explicit(
+			&state->deletes_in_place, 1, memory_order_relaxed
+		);
+	}
+	return TEST_SUCCESS;
+}
+
+static void *
+race_delete_writer_thread(void *arg) {
+	struct pin_race_state *state = (struct pin_race_state *)arg;
+	for (unsigned i = 0; i < PIN_RACE_WRITES_PER_THREAD; ++i) {
+		if (race_delete_once(state) != TEST_SUCCESS) {
+			atomic_store_explicit(
+				&state->writer_failed,
+				true,
+				memory_order_release
+			);
+			break;
+		}
+	}
+	return NULL;
+}
+
+// Pin the current generation, look the race object up, yield to the
+// writer, and look it up again.
+//
+// A pinned generation is never mutated, so the two lookups of a cycle
+// must agree: an object found first is found again, whichever way the
+// delete between them went. The idle time after the release leaves the
+// writer deletes that find no pin.
+static void *
+race_delete_reader_thread(void *arg) {
+	struct pin_race_state *state = (struct pin_race_state *)arg;
+	static const struct timespec idle = {
+		.tv_nsec = PIN_RACE_READER_IDLE_NS,
+	};
+	while (!atomic_load_explicit(&state->stop, memory_order_acquire)) {
+		struct cp_config_gen *gen =
+			cp_config_gen_acquire(state->cp_config);
+		bool found = false;
+		bool again = false;
+		bool sound = race_object_lookup(gen, &found) == 0;
+		sched_yield();
+		sound = sound && race_object_lookup(gen, &again) == 0 &&
+			again == found;
+		cp_config_gen_release(state->cp_config, gen);
+		if (!sound) {
+			atomic_store_explicit(
+				&state->reader_failed,
+				true,
+				memory_order_release
+			);
+			break;
+		}
+		nanosleep(&idle, NULL);
+	}
+	return NULL;
+}
+
+// Starts the requested number of threads of the routine on the state.
+//
+// Returns how many started. When one fails to start, it stops the state
+// and reaps the threads started before it, so the caller joins none of
+// them.
+static size_t
+race_start_threads(
+	pthread_t *threads,
+	size_t count,
+	void *(*routine)(void *),
+	struct pin_race_state *state
+) {
+	size_t started = 0;
+	for (; started < count; ++started) {
+		if (pthread_create(&threads[started], NULL, routine, state) ==
+		    0) {
+			continue;
+		}
+		atomic_store_explicit(&state->stop, true, memory_order_release);
+		for (size_t idx = 0; idx < started; ++idx) {
+			pthread_join(threads[idx], NULL);
+		}
+		return 0;
+	}
+	return count;
+}
+
+// Verifies that deletes racing readers that pin the published generation
+// and look its object up never mutate a pinned generation, whichever way
+// each delete goes, and that the race reaches the in-place path.
+static int
+run_delete_in_place_vs_pin_race_test(struct yanet_shm *shm) {
+	yanet_error *err = NULL;
+	struct agent *agent = agent_attach(
+		shm, 0, "pin-race-delete", PIN_RACE_AGENT_MEMORY, &err
+	);
+	TEST_ASSERT_NOT_NULL(
+		agent,
+		"agent_attach failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	struct pin_race_state state = {
+		.agent = agent,
+		.dp_config = agent_dp_config(agent),
+		.cp_config = ADDR_OF(&agent->cp_config),
+	};
+
+	pthread_t readers[PIN_RACE_READERS];
+	size_t readers_started = race_start_threads(
+		readers, PIN_RACE_READERS, race_delete_reader_thread, &state
+	);
+	pthread_t writer;
+	size_t writer_started = 0;
+	if (readers_started == PIN_RACE_READERS) {
+		writer_started = race_start_threads(
+			&writer, 1, race_delete_writer_thread, &state
+		);
+	}
+	if (writer_started == 1) {
+		pthread_join(writer, NULL);
+	}
+	atomic_store_explicit(&state.stop, true, memory_order_release);
+	for (size_t idx = 0; idx < readers_started; ++idx) {
+		pthread_join(readers[idx], NULL);
+	}
+
+	TEST_ASSERT_EQUAL(
+		readers_started, PIN_RACE_READERS, "a reader did not start"
+	);
+	TEST_ASSERT_EQUAL(writer_started, 1, "the writer did not start");
+	TEST_ASSERT(
+		!atomic_load_explicit(
+			&state.writer_failed, memory_order_acquire
+		),
+		"a racing delete failed while readers held only brief pins"
+	);
+	TEST_ASSERT(
+		!atomic_load_explicit(
+			&state.reader_failed, memory_order_acquire
+		),
+		"a reader saw a pinned generation change under its pin"
+	);
+	TEST_ASSERT(
+		atomic_load_explicit(
+			&state.deletes_in_place, memory_order_acquire
+		) > 0,
+		"no delete found the published generation unpinned: the race "
+		"did "
+		"not reach the in-place path"
+	);
+
+	agent_detach(agent);
+	return TEST_SUCCESS;
+}
+
 // Runs a test function against a fresh harness instance so one scenario's
 // generation history never strains another's slot budget.
 static int
@@ -379,11 +645,17 @@ main(void) {
 		.module_count = 0,
 		.devices_to_load = (const char *[]){"plain"},
 		.devices_to_load_count = 1,
+		.objects_to_load = (const char *[]){"test"},
+		.objects_to_load_count = 1,
 	};
 
 	int rc = run_with_harness(&cfg, run_acquire_vs_publish_race_test);
 	if (rc != 0) {
 		return rc;
 	}
-	return run_with_harness(&cfg, run_delayed_release_free_test);
+	rc = run_with_harness(&cfg, run_delayed_release_free_test);
+	if (rc != 0) {
+		return rc;
+	}
+	return run_with_harness(&cfg, run_delete_in_place_vs_pin_race_test);
 }

@@ -63,8 +63,8 @@ func (m *bed) updateObjects(objects ...*sdkfixture.StateHandle) error {
 	return cpconfig.UpdateObjects(m.instance, configs, m.deliver())
 }
 
-// deleteState publishes a generation without the state object named name
-// and returns the refusal of the delete.
+// deleteState deletes the state object of the given name and returns
+// the refusal of the delete.
 func (m *bed) deleteState(name string) error {
 	return cpconfig.DeleteObject(m.instance, sdkfixture.StateType, name, m.deliver())
 }
@@ -277,8 +277,8 @@ func Test_StateObject_Free_Unpublished_LeavesLoadedCountUnchanged(t *testing.T) 
 	require.Equal(t, before, loadedCount(bed.agent))
 }
 
-// publishedState builds a state object and publishes it, which a generation
-// holds until a later one drops it.
+// publishedState builds a state object and publishes it; the published
+// generation holds it until a delete drops it.
 func publishedState(t *testing.T) (*bed, *sdkfixture.StateHandle) {
 	t.Helper()
 

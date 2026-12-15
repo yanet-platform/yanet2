@@ -1523,6 +1523,53 @@ cp_config_delete_objects(
 		}
 	}
 
+	// An object no module links has no execution context, so the workers
+	// run nothing its delete changes. While no reader pins the published
+	// generation its registry alone loses the objects, and nothing is
+	// built.
+	//
+	// A reader names the generation and takes its pin under the
+	// publication lock, which is held from the observation on: a
+	// generation holding only its publication's pin has no reader, and
+	// none takes one before the lock is released, into a generation
+	// without the objects. The count is read acquiring, as a reader
+	// drops its pin releasing: the one pin left orders every walk a
+	// reader finished before the removals.
+	spinlock_lock(&cp_config->gen_lock);
+	if (__atomic_load_n(&old_config_gen->refcnt, __ATOMIC_ACQUIRE) == 1) {
+		// A release build's removals allocate and free nothing, as the
+		// publication lock's contract asks; a debug build's registry
+		// checks alone hold the lock longer. Every name was found
+		// above, under this same hold of the configuration lock: none
+		// is missing.
+		int failed = 0;
+		for (uint64_t idx = 0; idx < name_count; ++idx) {
+			if (cp_object_registry_delete(
+				    &old_config_gen->object_registry,
+				    object_type,
+				    object_names[idx]
+			    )) {
+				failed = 1;
+				break;
+			}
+		}
+		spinlock_unlock(&cp_config->gen_lock);
+		if (failed) {
+			yanet_error_add(err, "failed to delete object");
+			goto error_unlock;
+		}
+
+		// Every completed hold of the configuration lock sweeps.
+		spinlock_lock(&cp_config->agent_lock);
+		cp_config_reclaim_unused_agents_locked(cp_config);
+		spinlock_unlock(&cp_config->agent_lock);
+		cp_config_unlock(cp_config);
+		free(copy);
+
+		return 0;
+	}
+	spinlock_unlock(&cp_config->gen_lock);
+
 	struct cp_config_gen *new_config_gen =
 		cp_config_gen_new_from(cp_config, old_config_gen, err);
 	if (new_config_gen == NULL) {

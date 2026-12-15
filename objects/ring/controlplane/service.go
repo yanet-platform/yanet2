@@ -429,7 +429,7 @@ func (m *RingService) DeleteRing(
 	// leaves the registry, so no read joins it in between.
 	entry.EndReads()
 
-	// The delete published a generation without this ring.
+	// The ring is out of the published generation.
 	//
 	// The old generation may still be live. First try again to free the
 	// deferred rings. Then free this one, or defer it too.

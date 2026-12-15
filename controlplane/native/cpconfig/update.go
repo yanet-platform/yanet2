@@ -200,6 +200,14 @@ type change struct {
 	Check func(old *layout.CpConfigGen) error
 	// Put puts the change into the copy of the published generation.
 	Put func(m *build) error
+	// Cut takes the change out of the published generation itself, in
+	// place of a generation published without it.
+	//
+	// Only a delete of configurations no execution context reaches can
+	// give one: the workers' contexts then stay as they are. It runs
+	// while no reader pins the generation and no generation check is
+	// asked, as a check reads the generation a delete would build.
+	Cut func(old *layout.CpConfigGen) error
 }
 
 // publish publishes a generation that carries a change, in C's lock
@@ -211,7 +219,8 @@ type change struct {
 // the result, then installs it. A failed step frees the generation it
 // built and publishes nothing. Like every hold of the configuration lock
 // in C, it sweeps the superseded agents before leaving, failed builds
-// included.
+// included. A change that can be cut and finds no reader leaves the
+// published generation instead, and nothing is built.
 func publish(instance *zone.Instance, options []UpdateOption, update change) error {
 	var opts updateOptions
 	for _, option := range options {
@@ -241,6 +250,12 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 			return err
 		}
 	}
+	if update.Cut != nil && opts.GenerationCheck == nil {
+		cut, err := unpinned(cp, old, update.Cut)
+		if cut || err != nil {
+			return err
+		}
+	}
 	m := newBuild(cp, old)
 	if err := m.generation(update.Put); err != nil {
 		releaseOwners(owners)
@@ -259,6 +274,25 @@ func publish(instance *zone.Instance, options []UpdateOption, update change) err
 	releaseOwners(owners)
 	install(cp, dp, m.gen, old, opts.Deliver)
 	return nil
+}
+
+// unpinned runs a cut on the published generation when no reader pins
+// it, and reports whether it ran.
+//
+// A reader names the generation and takes its pin under the publication
+// lock, which is held from the observation on: a generation holding only
+// its publication's pin has no reader, and none can take one before the
+// lock is released, into a generation without what the cut took out. A
+// pin dropped meanwhile only makes the observation late. A cut allocates
+// and frees nothing, so the lock is held for it alone. The caller holds
+// the configuration lock.
+func unpinned(cp *layout.CpConfig, gen *layout.CpConfigGen, cut func(*layout.CpConfigGen) error) (bool, error) {
+	shm.LockSpin(&cp.GenLock.Locked)
+	defer shm.UnlockSpin(&cp.GenLock.Locked)
+	if atomic.LoadUint64(&gen.Refcnt) != 1 {
+		return false, nil
+	}
+	return true, cut(gen)
 }
 
 // generation copies the published generation, puts a change into the

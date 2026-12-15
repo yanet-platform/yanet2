@@ -431,8 +431,8 @@ func (m *FWStateMapService) DeleteMap(
 		return nil, status.Errorf(codes.Internal, "failed to delete fwstate-map: %v", err)
 	}
 
-	// The delete retired the generation holding the published object;
-	// retry the deferred ones, then retire this one.
+	// The object is out of the published generation; a pinned one may
+	// still hold it. Retry the deferred ones, then retire this one.
 	m.reclaimDeferred()
 	if err := fwMap.Config().Free(); errors.Is(err, cpconfig.ErrStillReferenced) {
 		m.deferred = append(m.deferred, fwMap.Config())

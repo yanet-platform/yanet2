@@ -101,6 +101,11 @@ gen_pin_race_thread_dep = dependency('threads')
 gen_pin_race_test = executable(
   'gen_pin_race_test',
   ['gen_pin_race_test.c'],
+  # The object loader looks up the test's own constructor by name in the
+  # executable.
+  link_args: [
+    '-Wl,--export-dynamic-symbol=new_object_test',
+  ],
   dependencies: [
     lib_dataplane_ut_dep,
     lib_logging_dep,
@@ -117,7 +122,9 @@ gen_pin_race_test = executable(
 test(
   'gen_pin_race',
   gen_pin_race_test,
-  suite: ['lib'],
+  # In the race suite for the thread sanitizer target: a wrong ordering
+  # of the pin protocol shows in no assertion, only to the detector.
+  suite: ['lib', 'race'],
   timeout: 90,
 )
 

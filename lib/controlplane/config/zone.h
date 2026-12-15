@@ -67,8 +67,10 @@ struct cp_config_gen {
 	// itself, so a pin taken by an unlocked reader keeps a racing update
 	// from tearing the generation down until the pin is released too.
 	// Gaining a reference happens only under the publication lock;
-	// dropping one is a relaxed-atomic decrement that the last dropper
-	// follows with the generation's own teardown.
+	// dropping one is an acquire-release decrement, which orders the
+	// dropper's walk of the generation before whoever reads the drop:
+	// the last dropper, which follows it with the generation's own
+	// teardown, or a delete reading the count acquiring.
 	uint64_t refcnt;
 };
 
@@ -124,10 +126,12 @@ struct cp_config {
 	/*
 	 * Publication lock: serialises reading the published generation
 	 * together with gaining its first reference, and serialises the
-	 * pointer swap of a publish against that. Held for a handful of
-	 * instructions only — never across generation builds, worker
-	 * round-trips or teardown. A publish takes the configuration lock
-	 * first and this one second; readers take this one alone.
+	 * pointer swap of a publish, and a delete's removal of objects from
+	 * the published generation itself while it holds no reader's pin,
+	 * against that. Held for a handful of instructions only — never
+	 * across generation builds, worker round-trips or teardown. A
+	 * publish takes the configuration lock first and this one second;
+	 * readers take this one alone.
 	 */
 	struct spinlock gen_lock;
 
@@ -281,13 +285,17 @@ cp_config_delete_object(
 	yanet_error **err
 );
 
-// Publishes one generation without the objects of a type and the names
-// given.
+// Removes the objects of a type and the names given from the published
+// generation.
 //
-// Names compare as their fields keep them. A name the published generation
-// does not hold is refused as not found, one a published module links as
-// busy, and one given twice as a failed precondition, and a refusal
-// deletes none of the objects. No names publishes nothing.
+// An object no module links has no execution context: with no reader
+// pinning the generation the objects leave its registry as it is and
+// nothing is built, and a pinning reader has one generation published
+// without them. Names compare as their fields keep them. A name the
+// published generation does not hold is refused as not found, one a
+// published module links as busy, and one given twice as a failed
+// precondition, and a refusal deletes none of the objects. No names
+// removes nothing.
 int
 cp_config_delete_objects(
 	struct dp_config *dp_config,
@@ -367,9 +375,13 @@ cp_config_gen_release(
 // Number of pins currently held on the generation, counting the
 // publication pin of a generation that is still current.
 //
-// An observation snapshot for tests and diagnostics; nothing may branch
-// on it, because a pin may appear or drain at any moment. Valid only
-// while holding a pin on the generation or the config lock.
+// An observation snapshot for tests and diagnostics, read relaxed;
+// nothing may branch on it, because a pin may appear or drain at any
+// moment. Valid only while holding a pin on the generation or the config
+// lock. A delete that takes objects out of the published generation
+// branches on the count, never through this function: under the
+// publication lock it reads the count itself, acquiring, so the walk of
+// a reader that has just dropped its pin ends before the removals.
 static inline uint64_t
 cp_config_gen_pin_count(
 	const struct cp_config *cp_config,

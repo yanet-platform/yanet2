@@ -56,8 +56,8 @@ func Test_Generation_Objects_ReportsPublishedInRegistryOrder(t *testing.T) {
 }
 
 // Test_Generation_Objects_SkipsDeleted verifies that an object deleted
-// after its publication is not reported by a later generation, while the
-// objects around its freed slot are.
+// after its publication is no longer reported, while the objects around
+// its freed slot are.
 func Test_Generation_Objects_SkipsDeleted(t *testing.T) {
 	memory := newPublished(t)
 	for _, name := range []string{"first", "gone", "last"} {
