@@ -1,9 +1,10 @@
-//! `#[derive(Open)]`.
+//! Call views, with or without a persistent worker descriptor.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
-    Data, DeriveInput, Fields, GenericArgument, Generics, Ident, Lifetime, PathArguments, Token, Type, WherePredicate,
+    Data, DeriveInput, Fields, GenericArgument, Generics, Ident, Lifetime, PathArguments, Token, Type, TypeParamBound,
+    WherePredicate,
     parse::Parse,
     spanned::Spanned,
     visit::{self, Visit},
@@ -24,18 +25,20 @@ impl VisitMut for Rename<'_> {
     }
 }
 
+struct Names<'a> {
+    lifetime: &'a Lifetime,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for Names<'_> {
+    fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
+        self.found |= lifetime.ident == self.lifetime.ident;
+        visit::visit_lifetime(self, lifetime);
+    }
+}
+
 /// Whether a type names the lifetime.
 fn names(ty: &Type, lifetime: &Lifetime) -> bool {
-    struct Names<'a> {
-        lifetime: &'a Lifetime,
-        found: bool,
-    }
-    impl<'ast> Visit<'ast> for Names<'_> {
-        fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
-            self.found |= lifetime.ident == self.lifetime.ident;
-            visit::visit_lifetime(self, lifetime);
-        }
-    }
     let mut names = Names { lifetime, found: false };
     names.visit_type(ty);
     names.found
@@ -54,8 +57,8 @@ fn optional(ty: &Type) -> bool {
     named(ty, "Option")
 }
 
-/// The type arguments of the last segment of a path type.
-fn type_arguments(ty: &Type) -> impl Iterator<Item = &Type> {
+/// The generic arguments of the last segment of a path type.
+fn arguments(ty: &Type) -> impl Iterator<Item = &GenericArgument> {
     let arguments = match ty {
         Type::Path(path) => path.path.segments.last().map(|last| &last.arguments),
         _ => None,
@@ -67,17 +70,30 @@ fn type_arguments(ty: &Type) -> impl Iterator<Item = &Type> {
             _ => None,
         })
         .flatten()
-        .filter_map(|arg| match arg {
-            GenericArgument::Type(ty) => Some(ty),
-            _ => None,
-        })
+}
+
+fn type_arguments(ty: &Type) -> impl Iterator<Item = &Type> {
+    arguments(ty).filter_map(|arg| match arg {
+        GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+/// Parentheses and invisible groups around macro arguments preserve the shape.
+fn ungroup(ty: &Type) -> &Type {
+    match ty {
+        Type::Paren(paren) => ungroup(&paren.elem),
+        Type::Group(group) => ungroup(&group.elem),
+        _ => ty,
+    }
 }
 
 /// Infers payload bounds only where the field syntax names worker memory.
 fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
+    let ty = ungroup(ty);
     match ty {
         Type::Reference(reference) if reference.mutability.is_some() => {
-            let payload = match &*reference.elem {
+            let payload = match ungroup(&reference.elem) {
                 Type::Slice(slice) => &*slice.elem,
                 payload => payload,
             };
@@ -92,8 +108,6 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
                 bound_payloads(elem, sdk, generics);
             }
         }
-        Type::Paren(paren) => bound_payloads(&paren.elem, sdk, generics),
-        Type::Group(group) => bound_payloads(&group.elem, sdk, generics),
         Type::Path(_) if optional(ty) => {
             for ty in type_arguments(ty) {
                 bound_payloads(ty, sdk, generics);
@@ -112,7 +126,90 @@ fn bound_payloads(ty: &Type, sdk: &Ident, generics: &mut Generics) {
     }
 }
 
-pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
+/// A call can combine arbitrary prepared values. Only worker borrows
+/// determine their own persistent representation.
+pub enum Derive {
+    Open,
+    Storage,
+}
+
+/// Maps a direct worker borrow to the shape its handle opens.
+fn worker_shape(ty: &Type, call: &Lifetime, sdk: &Ident) -> syn::Result<TokenStream> {
+    let ty = ungroup(ty);
+    let unsupported = || {
+        syn::Error::new_spanned(
+            ty,
+            "Storage expects &'a mut T, &'a mut [T] or ChunksMut<'a, T> with the call lifetime; use Open for other views",
+        )
+    };
+    let (lifetime, payload, shape) = match ty {
+        Type::Reference(reference) if reference.mutability.is_some() => {
+            let payload = ungroup(&reference.elem);
+            (
+                reference.lifetime.as_ref().ok_or_else(unsupported)?,
+                payload,
+                quote!(#payload),
+            )
+        }
+        _ if named(ty, "ChunksMut") => {
+            let mut args = arguments(ty);
+            let (Some(GenericArgument::Lifetime(lt)), Some(GenericArgument::Type(payload)), None) =
+                (args.next(), args.next(), args.next())
+            else {
+                return Err(unsupported());
+            };
+            (lt, payload, quote!(#sdk::Chunks<#payload>))
+        }
+        _ => return Err(unsupported()),
+    };
+    if lifetime.ident != call.ident || names(payload, call) {
+        return Err(unsupported());
+    }
+    Ok(shape)
+}
+
+/// Outliving the call constrains borrowing, not the persistent descriptor.
+///
+/// Preserve unrelated bounds, including those needed to name a field's
+/// associated type. A trait parameterized by the call has no such spelling
+/// outside the call.
+fn storage_generics(input: &Generics, call: &Lifetime) -> syn::Result<Generics> {
+    let keep = |bound: &TypeParamBound| !matches!(bound, TypeParamBound::Lifetime(lt) if lt.ident == call.ident);
+    let mut layout = input.clone();
+    layout.params = layout.params.into_iter().skip(1).collect();
+    for ty in layout.type_params_mut() {
+        ty.bounds = core::mem::take(&mut ty.bounds).into_iter().filter(keep).collect();
+    }
+    if let Some(clause) = &mut layout.where_clause {
+        clause.predicates = core::mem::take(&mut clause.predicates)
+            .into_iter()
+            .filter_map(|mut predicate| {
+                match &mut predicate {
+                    WherePredicate::Lifetime(_) => return None,
+                    WherePredicate::Type(ty) => {
+                        ty.bounds = core::mem::take(&mut ty.bounds).into_iter().filter(keep).collect();
+                        if ty.bounds.is_empty() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+                Some(predicate)
+            })
+            .collect();
+    }
+    let mut names = Names { lifetime: call, found: false };
+    names.visit_generics(&layout);
+    if names.found {
+        return Err(syn::Error::new_spanned(
+            input,
+            "Storage cannot persist a type that depends on the call lifetime",
+        ));
+    }
+    Ok(layout)
+}
+
+pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
     let name = &input.ident;
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new(name.span(), "Open can only be derived for a struct"));
@@ -166,6 +263,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let (_, opened_generics, _) = opened.split_for_impl();
     let (view_impl_generics, view_generics, view_where) = input.generics.split_for_impl();
 
+    if matches!(derive, Derive::Storage) && !matches!(data.fields, Fields::Named(_)) {
+        return Err(syn::Error::new_spanned(&data.fields, "Storage requires named fields"));
+    }
+    let mut descriptors = Vec::new();
     let mut stored_fields = Vec::new();
     let mut opens = Vec::new();
     let mut claims = Vec::new();
@@ -236,15 +337,50 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let separator = (!docs.is_empty()).then(|| quote!(#[doc = ""]));
         let field_vis = &field.vis;
         let prefix = field.ident.as_ref().map(|ident| quote!(#ident:));
+        if matches!(derive, Derive::Storage) {
+            let shape = worker_shape(&field.ty, call, &sdk)?;
+            let doc = format!("Worker storage for {viewed}.");
+            descriptors.push(quote!(#[doc = #doc] #field_vis #prefix #sdk::PerWorker<#shape>));
+        }
         stored_fields.push(quote!(#[doc = #about] #separator #(#docs)* #field_vis #prefix #stored));
         opens.push(quote!(#prefix #value));
         bindings.push(quote!(#member: #binding));
     }
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
+    let storage = match derive {
+        Derive::Open => None,
+        Derive::Storage => {
+            let layout = format_ident!("{name}Storage");
+            let layout_doc = format!("Persistent worker storage for [`{name}`].");
+            let layout_generics = storage_generics(&input.generics, call)?;
+            let (params, args, layout_where) = layout_generics.split_for_impl();
+            let members = data.fields.iter().map(|field| &field.ident);
+
+            // The same payload bounds suffice for selecting handles and
+            // opening them. Neither data declaration needs those bounds.
+            Some(quote! {
+                #[doc = #layout_doc]
+                #[derive(#sdk::ShmLayout)]
+                #[repr(C)]
+                #vis struct #layout #layout_generics #layout_where {
+                    #(#descriptors,)*
+                }
+
+                impl #params #layout #args #layout_where {
+                    /// Selects this worker's handles without opening its data.
+                    #[inline]
+                    #vis fn prepare<#p, __YanetCx: #sdk::PrepareCx<#p>>(&#p self, cx: &__YanetCx) -> #prepared #ty_generics
+                    #where_clause
+                    {
+                        #prepared { #(#members: self.#members.handle(cx),)* }
+                    }
+                }
+            })
+        }
+    };
     let doc = format!(
-        "What [`{name}`] opens from: the value a prepare step makes and its context keeps, generated by \
-         `#[derive(Open)]`, one field per field of the view."
+        "What [`{name}`] opens from: the value a prepare step makes and its context keeps, one field per field of the view."
     );
     let (body, construct) = match &data.fields {
         Fields::Named(_) => (
@@ -260,6 +396,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         #[allow(non_snake_case)]
         extern crate yanet_sdk as #sdk;
+
+        #storage
 
         #[doc = #doc]
         #vis struct #prepared #stored_impl #body

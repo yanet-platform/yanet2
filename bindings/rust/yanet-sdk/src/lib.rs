@@ -71,6 +71,11 @@
 //! values per worker, each its own block, which the handler opens through the
 //! [`WorkerChunks`] handle to a [`ChunksMut`] addressing them by one index.
 //!
+//! For a component made entirely of worker slots, slices and chunks,
+//! [`macro@Storage`] derives the persistent descriptor and preparation
+//! together with the call view's opening. A larger `#[derive(Open)]` view
+//! can include that component alongside counters and links.
+//!
 //! State that outlives the configurations, rebuilt whole on every update, is
 //! an [`Object`]: built the same way, with counters of the object's own,
 //! [`ObjectCounter`] fields its prepare step resolves, published by name
@@ -139,7 +144,7 @@ pub mod layout;
 
 /// Packet header views, the `yanet-packet` crate.
 pub use yanet_packet as packet;
-pub use yanet_sdk_derive::{Open, ShmLayout};
+pub use yanet_sdk_derive::{Open, ShmLayout, Storage};
 pub use yanet_shm::{
     index::{HashIndexKey, HashIndexRef},
     mutex::{Mutex, MutexGuard},
@@ -166,7 +171,7 @@ pub use yanet_sys::{
 pub mod prelude {
     pub use crate::{
         Batch, BoundCounter, Chunks, ChunksMut, Counter, CounterRef, Cx, Device, Module, Open, Packet, PerWorker,
-        PrepareCx, ShmBox, ShmLayout, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
+        PrepareCx, ShmBox, ShmLayout, Storage, Traffic, Verdict, WorkerChunks, WorkerSlice, WorkerSlot,
     };
 }
 
