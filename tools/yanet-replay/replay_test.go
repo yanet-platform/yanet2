@@ -20,9 +20,11 @@ package replay_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,6 +32,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -131,6 +134,8 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 
 	var snapshot *yanetsnap.Snapshot
 	var plan harnessPlan
+	// heldOut names the objects the comparison leaves out, on both sides.
+	heldOut := map[string]bool{}
 	if options.Snapshot != "" {
 		loaded, err := yanetsnap.Load(options.Snapshot)
 		if err != nil {
@@ -144,6 +149,23 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 			tb.Fatal(err)
 		}
 		plan = planHarness(snapshot, splitList(options.Devices), options.CPMemory)
+		// A port the plan holds beyond the capture was added for the
+		// scenario. Nothing of the snapshot describes it, so the
+		// comparison leaves it out.
+		captured := map[string]bool{}
+		for _, info := range snapshot.Instance.GetDevices() {
+			if info.GetType() == "plain" {
+				captured[info.GetName()] = true
+			}
+		}
+		for _, port := range plan.Ports {
+			if !captured[port] {
+				heldOut["device plain/"+port] = true
+				plan.Notes = append(plan.Notes, fmt.Sprintf(
+					"port %s is not in the snapshot: it is added for the scenario and is left out of the comparison", port,
+				))
+			}
+		}
 	} else {
 		plan = makePlan(
 			splitList(options.Devices), splitList(options.Modules), splitList(options.Adapters),
@@ -175,7 +197,6 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 	for _, objectType := range plan.Serviced {
 		serviced[objectType] = true
 	}
-	heldOut := map[string]bool{}
 	for _, config := range snapshot.Instance.GetCpConfigs() {
 		if serviced[config.GetType()] {
 			continue
@@ -297,20 +318,148 @@ func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	require.ErrorContains(t, whole(snapshot), "3 objects of the configuration were not captured")
 }
 
-// refusedTB is the testing handle of a replay that is run to be refused:
-// it keeps the message of the failure and ends its goroutine, as a
-// failure ends a test. It holds no handle of a test, so a replay that is
-// not refused and goes on to its dataplane fails on the spot.
+// refusedTB is the testing handle of a run that is made where a test
+// cannot fail: it keeps the message of the first fatal failure and ends
+// its goroutine, as a failure ends a test, and hands everything else to
+// the test that made it.
 type refusedTB struct {
 	testing.TB
 	message string
 }
 
-func (m *refusedTB) Helper() {}
-
 func (m *refusedTB) Fatal(arguments ...any) {
 	m.message = fmt.Sprint(arguments...)
 	runtime.Goexit()
+}
+
+func (m *refusedTB) Fatalf(format string, arguments ...any) {
+	m.message = fmt.Sprintf(format, arguments...)
+	runtime.Goexit()
+}
+
+// countingInspect answers the instance description of an empty gateway
+// and counts the calls it is asked.
+type countingInspect struct {
+	ynpb.UnimplementedInspectServiceServer
+	calls atomic.Int64
+}
+
+func (m *countingInspect) Inspect(
+	ctx context.Context,
+	request *ynpb.InspectRequest,
+) (*ynpb.InspectResponse, error) {
+	m.calls.Add(1)
+	return &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}, nil
+}
+
+// Test_NewInstance_RefusesAnAddressAnotherServerHolds verifies that an
+// instance asked to serve an address another server holds is refused
+// before it is created. The replay makes its own calls to the address it
+// serves, so a listener bound after the first call would carry the writes
+// of a snapshot to that server.
+func Test_NewInstance_RefusesAnAddressAnotherServerHolds(t *testing.T) {
+	// A server of another gateway holds the address and counts the calls
+	// it is asked.
+	foreign := grpc.NewServer()
+	inspected := &countingInspect{}
+	ynpb.RegisterInspectServiceServer(foreign, inspected)
+	holding, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- foreign.Serve(holding) }()
+	t.Cleanup(func() {
+		foreign.Stop()
+		<-served
+	})
+	address := holding.Addr().String()
+	_, port, err := net.SplitHostPort(address)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name   string
+		listen string
+	}{
+		{name: "the address itself", listen: address},
+		{name: "the wildcard address over it", listen: "0.0.0.0:" + port},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failed := &refusedTB{TB: t, message: "the instance was created"}
+			var created *instance
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				created = newInstance(failed, planHarness(&yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{},
+				}, nil, 0), tc.listen)
+			}()
+			<-done
+
+			require.ErrorContains(t, errors.New(failed.message), "address already in use")
+			if created == nil {
+				// Nothing was created, so nothing could call.
+				require.Zero(t, inspected.calls.Load())
+				return
+			}
+			// Only an instance that was not refused gets here. One call
+			// through its connection shows where the calls of a replay go.
+			_, err := yanetsnap.ReadInstance(t.Context(), created.Connection())
+			require.NoError(t, err)
+			require.Zero(t, inspected.calls.Load(),
+				"the calls of the replay reached the server that holds the address")
+		})
+	}
+}
+
+// Test_Replay_AddsAPortTheCaptureLacks verifies that a port the plan
+// holds beyond the capture is created and left out of the comparison, by
+// names and by whole messages: nothing of the snapshot describes it.
+func Test_Replay_AddsAPortTheCaptureLacks(t *testing.T) {
+	cases := []struct {
+		name     string
+		devices  string   // the ports added on the command line
+		captured []string // the ports of the capture
+		added    string   // the port the plan holds beyond the capture
+	}{
+		{
+			name:     "a port beside the captured one",
+			devices:  "port1",
+			captured: []string{"port0"},
+			added:    "port1",
+		},
+		{
+			name:  "the port of a capture that holds none",
+			added: "port0",
+		},
+	}
+	for _, tc := range cases {
+		for _, verify := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, whole messages %t", tc.name, verify), func(t *testing.T) {
+				instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+				if len(tc.captured) > 0 {
+					instance.InstanceInfo.Devices = []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}}
+				}
+				snapshot := writeSnapshot(t, instance, unboundPort)
+				var output bytes.Buffer
+
+				replayed, _ := reproduce(t, replayOptions{
+					Snapshot: snapshot.Dir, Devices: tc.devices, Verify: verify,
+				}, &output)
+
+				require.Contains(t, output.String(), "note: port "+tc.added+
+					" is not in the snapshot: it is added for the scenario and is left out of the comparison\n")
+				live, err := yanetsnap.ReadInstance(t.Context(), replayed.Connection())
+				require.NoError(t, err)
+				var ports []string
+				for _, device := range live.GetDevices() {
+					if device.GetType() == "plain" {
+						ports = append(ports, device.GetName())
+					}
+				}
+				require.Equal(t, append(tc.captured, tc.added), ports)
+			})
+		}
+	}
 }
 
 // Test_Reproduce_RefusesASnapshotThatMissesAnObject verifies that the
@@ -330,7 +479,7 @@ func Test_Reproduce_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	_, err = writer.Finish()
 	require.NoError(t, err)
 
-	failed := &refusedTB{message: "the replay was not refused"}
+	failed := &refusedTB{TB: t, message: "the replay was not refused"}
 	var output bytes.Buffer
 	done := make(chan struct{})
 	go func() {

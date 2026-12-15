@@ -28,6 +28,15 @@ import (
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
+// The classes of objects a capture lists before it reads their objects
+// one by one.
+const (
+	// ClassMaps is the class of the fwstate maps.
+	ClassMaps = "fwstate maps"
+	// ClassRings is the class of the rings.
+	ClassRings = "rings"
+)
+
 // Format is the layout revision a manifest carries.
 const Format = 1
 

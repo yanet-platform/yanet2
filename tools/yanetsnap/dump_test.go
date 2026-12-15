@@ -84,11 +84,14 @@ func (m *fakeRegistries) Workers(
 	return &ynpb.WorkerCountersResponse{}, nil
 }
 
-// fakeMaps refuses to list the maps as the test says, with the trailer the
-// test gives.
+// fakeMaps answers the listing with the maps the test gives or with the
+// refusal the test gives, beside the trailer the test gives, and refuses
+// to read a map with the refusal of its own.
 type fakeMaps struct {
 	fwstatemappb.UnimplementedFWStateMapServiceServer
+	listed  *fwstatemappb.ListMapsResponse
 	refusal error
+	unread  error
 	trailer metadata.MD
 }
 
@@ -99,7 +102,14 @@ func (m *fakeMaps) ListMaps(
 	if m.trailer != nil {
 		grpc.SetTrailer(ctx, m.trailer)
 	}
-	return nil, m.refusal
+	return m.listed, m.refusal
+}
+
+func (m *fakeMaps) GetMapStats(
+	ctx context.Context,
+	request *fwstatemappb.GetMapStatsRequest,
+) (*fwstatemappb.GetMapStatsResponse, error) {
+	return nil, m.unread
 }
 
 // fakeRings refuses to list the rings as the test says.
@@ -319,6 +329,34 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 				yanetsnap.Compare(empty, snapshot, yanetsnap.CompareOptions{Messages: true}))
 		})
 	}
+}
+
+// Test_Dump_NamesAMapItCouldNotRead verifies that a map the gateway
+// lists and then refuses to read is named in the manifest with the
+// reason. The snapshot then says what it does not hold, so a replay
+// refuses it and a comparison reports the map, where one left out would
+// pass for a gateway that holds none.
+func Test_Dump_NamesAMapItCouldNotRead(t *testing.T) {
+	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+	snapshot, _ := captureFrom(t, inspected, func(server *grpc.Server) {
+		fwstatemappb.RegisterFWStateMapServiceServer(server, &fakeMaps{
+			listed: &fwstatemappb.ListMapsResponse{
+				Maps:  []string{"fw9"},
+				Kinds: map[string]fwstatemappb.Kind{"fw9": fwstatemappb.Kind_V4},
+			},
+			unread: status.Error(codes.Unavailable, "away"),
+		})
+	})
+
+	require.Empty(t, snapshot.Maps)
+	require.Equal(t, []string{"fwstatemap fw9: Unavailable: away"}, snapshot.Missed())
+	empty := &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}
+	// Nothing vouches for a map the capture could not read: a gateway that
+	// holds none does not match the snapshot.
+	require.Equal(t, []string{"fwstate map fw9 is missing"},
+		yanetsnap.Compare(snapshot, empty, yanetsnap.CompareOptions{Messages: true}))
+	require.Equal(t, []string{"fwstate map fw9 is not in the snapshot"},
+		yanetsnap.Compare(empty, snapshot, yanetsnap.CompareOptions{Messages: true}))
 }
 
 // Test_Dump_TellsAnUnservedServiceFromARefusedRead verifies that a service

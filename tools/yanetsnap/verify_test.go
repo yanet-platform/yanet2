@@ -15,6 +15,7 @@ import (
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -259,6 +260,87 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			require.Empty(t, compare(tc.unread(), tc.holds(), false), "by names alone both hold the object")
 			require.Equal(t, []string{tc.object + " was not captured"}, compare(tc.unread(), tc.holds(), true))
 			require.Equal(t, []string{tc.object + " could not be read from the target"}, compare(tc.holds(), tc.unread(), true))
+		})
+	}
+}
+
+// Test_Compare_ReportsAnObjectOneSideCouldNotRead verifies that a map or
+// a ring whose read failed takes part in the comparison by its name
+// alone: the target holds one the snapshot does not name, it lacks one
+// the snapshot could not read, and one both name is reported as unread
+// on the side that could not read it. A capture that could not list a
+// class says nothing of what the other side holds.
+func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
+	cases := []struct {
+		name   string
+		object string
+		class  string
+		read   func() *yanetsnap.Snapshot
+		unread func() *yanetsnap.Snapshot
+	}{
+		{
+			name:   "a map",
+			object: "fwstate map fw9",
+			class:  yanetsnap.ClassMaps,
+			read: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{},
+					Maps: []yanetsnap.Map{{
+						Name: "fw9", Kind: fwstatemappb.Kind_V4,
+						Stats: &fwstatemappb.GetMapStatsResponse{Stats: &fwstatemappb.MapStats{IndexSize: 1024}},
+					}},
+				}
+			},
+			unread: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{},
+					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
+						Kind: yanetsnap.KindMap, Name: "fw9", Path: "objects/fwstatemap/fw9.json",
+						Error: "fwstate map fw9: away",
+					}}},
+				}
+			},
+		},
+		{
+			name:   "a ring",
+			object: "ring r9",
+			class:  yanetsnap.ClassRings,
+			read: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{},
+					Rings:    []*ringpb.RingInfo{{Name: "r9", Capacity: 4096}},
+				}
+			},
+			unread: func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance: &ynpb.InstanceInfo{},
+					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
+						Kind: yanetsnap.KindRing, Name: "r9", Path: "objects/ring/r9.json",
+						Error: "ring r9: away",
+					}}},
+				}
+			},
+		},
+	}
+	namesNone := func() *yanetsnap.Snapshot { return &yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}} }
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, []string{tc.object + " is not in the snapshot"}, compare(namesNone(), tc.unread(), true))
+			require.Equal(t, []string{tc.object + " is missing"}, compare(tc.unread(), namesNone(), true))
+			require.Equal(t, []string{tc.object + " was not captured"}, compare(tc.unread(), tc.read(), true))
+			require.Equal(t, []string{tc.object + " was not captured"}, compare(tc.unread(), tc.unread(), true))
+			require.Equal(t, []string{tc.object + " could not be read from the target"}, compare(tc.read(), tc.unread(), true))
+
+			// A capture that could not list the class says nothing of what
+			// the other side holds: the listing alone is reported.
+			unlisted := func() *yanetsnap.Snapshot {
+				return &yanetsnap.Snapshot{
+					Instance:      &ynpb.InstanceInfo{},
+					ListingMisses: []yanetsnap.ListingMiss{{Class: tc.class, Reason: "away"}},
+				}
+			}
+			require.Equal(t, []string{tc.class + " were not captured: away"}, compare(unlisted(), tc.unread(), true))
+			require.Equal(t, []string{tc.class + " could not be listed on the target: away"}, compare(tc.unread(), unlisted(), true))
 		})
 	}
 }
