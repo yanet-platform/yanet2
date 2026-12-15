@@ -32,6 +32,51 @@ func validVirtualService() *l3bpb.VirtualService {
 	}
 }
 
+// Test_Validate_VirtualService_IPv4Source checks the selected source for configured tunnel families.
+func Test_Validate_VirtualService_IPv4Source(t *testing.T) {
+	ipv4 := []byte{192, 0, 2, 1}
+	ipv6 := []byte{15: 1}
+	zero := []byte{0, 0, 0, 0}
+	for _, tc := range []struct {
+		name           string
+		base, override []byte
+		members        [][]byte
+		valid          bool
+	}{
+		{"missing base", nil, nil, [][]byte{ipv4}, false},
+		{"zero network", []byte{0, 255, 255, 255}, nil, [][]byte{ipv4}, false},
+		{"first multicast", []byte{224, 0, 0, 0}, nil, [][]byte{ipv4}, false},
+		{"last multicast", []byte{239, 255, 255, 255}, nil, [][]byte{ipv4}, false},
+		{"below multicast", []byte{223, 255, 255, 255}, nil, [][]byte{ipv4}, true},
+		{"above multicast", []byte{240, 0, 0, 0}, nil, [][]byte{ipv4}, true},
+		{"limited broadcast", ipv4, []byte{255, 255, 255, 255}, [][]byte{ipv4}, false},
+		{"zero override", ipv4, zero, [][]byte{ipv6, ipv4}, false},
+		{"unused base", zero, []byte{127, 0, 0, 1}, [][]byte{ipv4}, true},
+		{"unused family", zero, zero, [][]byte{ipv6}, true},
+		{"no members", zero, zero, nil, true},
+		{"malformed unused base", []byte{0}, ipv4, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := validVirtualService()
+			service.SourceBaseIpv4 = tc.base
+			service.SourceBaseIpv6 = []byte{0: 0x20, 1: 1, 15: 1}
+			service.SourceOverrideIpv4 = tc.override
+			for _, destination := range tc.members {
+				service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+					Key:           &l3bpb.RealKey{DestinationAddress: destination},
+					InitialWeight: proto.Uint32(0),
+				})
+			}
+			err := service.Validate()
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "ipv4")
+			}
+		})
+	}
+}
+
 // Test_Validate_UnknownField_Rejected verifies that a message carrying a
 // field the reader does not know is refused instead of silently applied.
 func Test_Validate_UnknownField_Rejected(t *testing.T) {
@@ -43,6 +88,85 @@ func Test_Validate_UnknownField_Rejected(t *testing.T) {
 
 	err := request.Validate()
 	require.ErrorContains(t, err, "unknown fields")
+}
+
+// Test_Validate_VirtualService_IPv6Source verifies that even a zero-weight
+// IPv6 member activates the check for every possible client contribution.
+func Test_Validate_VirtualService_IPv6Source(t *testing.T) {
+	loopback := []byte{15: 1}
+	multicast := []byte{0: 0xff, 15: 1}
+	unicast := []byte{0: 0x20, 1: 1, 15: 1}
+	for _, tc := range []struct {
+		name          string
+		base, address []byte
+		prefix        *uint32
+		wantError     string
+	}{
+		{"omitted base can produce zero", nil, nil, nil, "unspecified"},
+		{"base can produce a mapped address", loopback, nil, nil, "IPv4-mapped"},
+		{"base fixes the first byte", unicast, nil, nil, ""},
+		{"multicast base", multicast, nil, nil, "multicast"},
+		{"first spliced byte", []byte{8: 1, 15: 0}, nil, nil, "unspecified"},
+		{"before splice", []byte{7: 1, 15: 0}, nil, nil, ""},
+		{"zero prefix can produce multicast", unicast, unicast, proto.Uint32(0), "multicast"},
+		{"one bit retains the first byte", multicast, unicast, proto.Uint32(1), ""},
+		{"selected multicast", unicast, multicast, nil, "multicast"},
+		{"last byte replaced", nil, []byte{15: 2}, proto.Uint32(120), "unspecified"},
+		{"last byte retained", nil, loopback, proto.Uint32(121), ""},
+		{"explicit literal", nil, loopback, proto.Uint32(128), ""},
+		{"omitted prefix selects literal", nil, loopback, nil, ""},
+		{"base suffix prevents zero", loopback, []byte{15: 0}, proto.Uint32(48), ""},
+		{"high suffix byte prevents zero", []byte{14: 1, 15: 0}, []byte{15: 0}, proto.Uint32(48), ""},
+		{"mapped marker ends outside splice", nil, []byte{11: 255, 15: 0}, proto.Uint32(56), "IPv4-mapped"},
+		{"fixed byte prevents mapping", nil, []byte{11: 254, 15: 0}, proto.Uint32(56), ""},
+		{"mapped marker starts outside splice", nil, []byte{10: 255, 15: 0}, proto.Uint32(88), "IPv4-mapped"},
+		{"fixed first byte prevents mapping", nil, []byte{10: 254, 15: 0}, proto.Uint32(88), ""},
+		{"base suffix cannot prevent mapped output", loopback, []byte{15: 0}, proto.Uint32(80), "IPv4-mapped"},
+		{"base suffix ignored", loopback, []byte{15: 0}, proto.Uint32(81), "unspecified"},
+		{"mapped literal", nil, []byte{10: 255, 11: 255, 15: 1}, nil, "IPv4-mapped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := validVirtualService()
+			service.SourceBaseIpv4 = []byte{192, 0, 2, 1}
+			service.Reals.Members = []*l3bpb.Real{{Key: &l3bpb.RealKey{DestinationAddress: []byte{192, 0, 2, 2}}}}
+			service.SourceBaseIpv6 = tc.base
+			if tc.address != nil {
+				service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{
+					Address:      tc.address,
+					PrefixLength: tc.prefix,
+				}
+			}
+			require.NoError(t, service.Validate())
+			service.Reals.Members = append(service.Reals.Members, &l3bpb.Real{
+				Key:           &l3bpb.RealKey{DestinationAddress: unicast},
+				InitialWeight: proto.Uint32(0),
+			})
+			before := proto.CloneOf(service)
+			err := service.Validate()
+			require.True(t, proto.Equal(before, service))
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			service.Reals.Members = service.Reals.Members[:1]
+			require.NoError(t, service.Validate())
+		})
+	}
+}
+
+// Test_Validate_DormantIPv6Source verifies that omitting all IPv6 members
+// only skips output checks, not the shape of the configured inputs.
+func Test_Validate_DormantIPv6Source(t *testing.T) {
+	service := validVirtualService()
+	service.SourceBaseIpv6 = []byte{1}
+	require.ErrorContains(t, service.Validate(), "source_base_ipv6")
+	service.SourceBaseIpv6 = nil
+	service.SourceTemplateIpv6 = &l3bpb.Ipv6SourceTemplate{}
+	require.ErrorContains(t, service.Validate(), "source_template_ipv6")
+	service.SourceTemplateIpv6.Address = []byte{15: 1}
+	service.SourceTemplateIpv6.PrefixLength = proto.Uint32(129)
+	require.ErrorContains(t, service.Validate(), "prefix_length")
 }
 
 // Test_Validate_VirtualService_RequiredParts verifies that a virtual service
@@ -372,14 +496,14 @@ func Test_Validate_ModuleConfigBindings_Unique(t *testing.T) {
 	require.NoError(t, config.Validate())
 }
 
-// Test_Validate_ListSessions_LimitBound verifies that the record limit is
-// bounded rather than clamped.
+// Test_Validate_ListSessions_LimitBound verifies that a deployment can raise
+// its record budget above the initial default.
 func Test_Validate_ListSessions_LimitBound(t *testing.T) {
 	accepted := &l3bpb.ListSessionsRequest{Name: "vs-1", Limit: 1000}
 	require.NoError(t, accepted.Validate())
 
-	refused := &l3bpb.ListSessionsRequest{Name: "vs-1", Limit: 1001}
-	require.ErrorContains(t, refused.Validate(), "limit must be at most 1000")
+	accepted.Limit = 1001
+	require.NoError(t, accepted.Validate())
 }
 
 // Test_Validate_Cursor_LengthBound verifies that a cursor above the published
@@ -499,7 +623,7 @@ func Test_Validate_CheckerEvidence_WindowOrder(t *testing.T) {
 }
 
 // Test_Validate_NameDomain verifies that v2 names use the F01 ASCII alphabet
-// and accept both endpoints of the 1..79 byte range.
+// and accept both endpoints of the 1..255 byte range.
 func Test_Validate_NameDomain(t *testing.T) {
 	cases := []struct {
 		name string
@@ -522,9 +646,9 @@ func Test_Validate_NameDomain(t *testing.T) {
 			want: "must match",
 		},
 		{
-			name: "80 bytes exceeds current name storage",
-			vs:   string(makeName(80)),
-			want: "must be at most 79 bytes",
+			name: "256 bytes exceeds the public name limit",
+			vs:   string(makeName(256)),
+			want: "must be at most 255 bytes",
 		},
 	}
 
@@ -536,15 +660,15 @@ func Test_Validate_NameDomain(t *testing.T) {
 		})
 	}
 
-	for _, length := range []int{1, 79} {
+	for _, length := range []int{1, 79, 80, 255} {
 		accepted := validVirtualService()
 		accepted.Name = string(makeName(length))
 		require.NoError(t, accepted.Validate(), "name length %d", length)
 	}
 }
 
-// Test_Validate_RPCNameStorageLimit verifies that each RPC rejects names that
-// the current registry cannot store without truncation.
+// Test_Validate_RPCNameStorageLimit verifies that each RPC enforces the
+// public name limit independently of the native registry key.
 func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	identity := []byte("id")
 	real := &l3bpb.RealRef{
@@ -553,11 +677,11 @@ func Test_Validate_RPCNameStorageLimit(t *testing.T) {
 	type validator interface{ Validate() error }
 	check := func(label, fieldError string, request validator, name *string) {
 		t.Run(label, func(t *testing.T) {
-			for _, length := range []int{1, 79, 80} {
+			for _, length := range []int{1, 79, 80, 255, 256} {
 				t.Run(strconv.Itoa(length), func(t *testing.T) {
 					*name = string(makeName(length))
-					if length == 80 {
-						require.EqualError(t, request.Validate(), fieldError+"name must be at most 79 bytes")
+					if length == 256 {
+						require.EqualError(t, request.Validate(), fieldError+"name must be at most 255 bytes")
 						return
 					}
 					require.NoError(t, request.Validate())
@@ -861,11 +985,10 @@ func Test_Validate_SessionKey_OneFamilyAndPortPair(t *testing.T) {
 	require.ErrorContains(t, halfPorts.Validate(), "both present or both absent")
 }
 
-// Test_Validate_ListLimits verifies that list page bounds reject rather than
-// clamp.
+// Test_Validate_ListLimits verifies that the wire accepts larger policy limits.
 func Test_Validate_ListLimits(t *testing.T) {
-	tooLarge := &l3bpb.ListServicesRequest{Limit: 1001}
-	require.ErrorContains(t, tooLarge.Validate(), "limit must be at most 1000")
+	request := &l3bpb.ListServicesRequest{Limit: 1001}
+	require.NoError(t, request.Validate())
 
 	withParent := &l3bpb.ListVirtualServicesRequest{
 		Parent: &l3bpb.ObjectRef{
@@ -874,7 +997,7 @@ func Test_Validate_ListLimits(t *testing.T) {
 		},
 		Limit: 1001,
 	}
-	require.ErrorContains(t, withParent.Validate(), "limit must be at most 1000")
+	require.NoError(t, withParent.Validate())
 }
 
 // Test_Validate_ListVirtualServices_OptionalParent verifies that an optional
