@@ -135,11 +135,11 @@ dataplane_ut_round_result_free(
 	struct dataplane_ut *ut, struct dataplane_ut_round_result *result
 );
 
-// Parse every packet of the list, as a worker receiving it does, and set
-// one verdict byte per packet, unless verdicts is NULL: 1 when it parses,
-// 0 when it does not.
+// A chained mbuf refuses the entire list before parsing, with all verdicts
+// zero. Otherwise each packet gets its own parse verdict.
 //
-// Returns how many parse. Each packet holds nothing but its mbuf.
+// Returns how many parse and optionally writes one byte per packet, 1 for
+// success and 0 for failure. Each packet holds nothing but its mbuf.
 size_t
 dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts);
 
@@ -194,16 +194,19 @@ dataplane_ut_probe_calls(
 int
 dataplane_ut_reassign(struct dataplane_ut *ut);
 
-// Run one pipeline round on worker_idx with the given input.
+// Run one pipeline round on worker_idx with parsed input.
 //
 // input is drained to empty on return; result->output and result->drop
 // hold the post-pipeline packets, whose mbuf ownership transfers to the caller.
+// Returns -EINVAL for a chained mbuf, freeing the whole input and leaving
+// both results empty without advancing the worker. Otherwise returns 0,
+// including when an out-of-range worker_idx sends all input to drop.
 //
 // The harness is single-threaded with one pairing: an install
 // running concurrently with a round serializes with it on the harness
 // round lock. Every other concurrent pairing on the same handle races
 // on dp_worker state and the shared mempool.
-void
+int
 dataplane_ut_run(
 	struct dataplane_ut *ut,
 	size_t worker_idx,
@@ -241,7 +244,10 @@ dataplane_ut_batch_new(size_t count, int reset);
 void
 dataplane_ut_batch_free(struct dataplane_ut_batch *batch);
 
-// Lend a complete list to an empty batch. Its links remain intact on failure.
+// Lend a complete list to an empty batch. A chained mbuf returns -EINVAL.
+// The list's links remain intact on failure. Until the batch is freed,
+// the caller must not change mbuf geometry or segment links, even between
+// calls to dataplane_ut_batch_run.
 int
 dataplane_ut_batch_add_list(
 	struct dataplane_ut_batch *batch, const struct packet_list *input
@@ -259,8 +265,9 @@ dataplane_ut_batch_run(
 	uint64_t rounds
 );
 
-// Run the worker repeatedly on the caller's packet list. Each round restores
-// the original metadata and links after reclaiming any newly emitted packets.
+// Run the worker repeatedly on the caller's packet list. Zero rounds are
+// a no-op, even for chained input. Each round restores the original metadata
+// and links after reclaiming any newly emitted packets.
 //
 // Mbuf geometry is validated after every round, after any requested
 // restoration. The payload reset also snapshots and restores
@@ -271,9 +278,9 @@ dataplane_ut_batch_run(
 // chain or another segment is unsupported.
 //
 // Returns 0 on success, -ENOMEM when a snapshot cannot be allocated, and
-// -EINVAL when a handler changes mbuf geometry that the run does not put
-// back. Allocation failures leave input intact; every other return leaves it
-// rebuilt from the fixed packet set.
+// -EINVAL for a chained input or when a handler changes mbuf geometry that
+// the run does not put back. Failures before dispatch leave input intact;
+// every other return leaves it rebuilt from the fixed packet set.
 //
 // Handlers must not free or replicate the fixed packet set. Any newly emitted
 // packet is reclaimed from the discarded per-round result before the next

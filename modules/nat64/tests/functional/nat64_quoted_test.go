@@ -214,19 +214,13 @@ func setupNAT64HarnessOfMTU(t *testing.T, ipv4, ipv6 uint32) *nativetest.Datapla
 	return harness
 }
 
-// runNAT64Segments runs one frame through the harness in the segments given,
-// its first leaving the tailroom asked, and checks that the round leaves no
-// mbuf behind.
-func runNAT64Segments(t *testing.T, harness *nativetest.Dataplane, tailroom uint16, segments ...[]byte) *nativetest.RoundResult {
+// runNAT64WithTailroom leaves exactly the requested growth space behind
+// one frame and checks that the round releases every pool allocation.
+func runNAT64WithTailroom(t *testing.T, harness *nativetest.Dataplane, tailroom uint16, frame []byte) *nativetest.RoundResult {
 	t.Helper()
 	outstanding, err := harness.PoolCount()
 	require.NoError(t, err)
-	var result *nativetest.RoundResult
-	if tailroom > 0 {
-		result, err = harness.SegmentedRoundWithTailroom(0, 0, []uint16{tailroom}, segments)
-	} else {
-		result, err = harness.SegmentedRound(0, 0, segments)
-	}
+	result, err := harness.SegmentedRoundWithTailroom(0, 0, []uint16{tailroom}, [][]byte{frame})
 	require.NoError(t, err)
 	require.Equal(t, outstanding, result.OutstandingMbufs)
 	return result
@@ -777,11 +771,9 @@ func Test_NAT64_TranslatesASmallErrorWhateverTheMTU(t *testing.T) {
 	}
 }
 
-// Test_NAT64_TranslatesAnErrorEndingInTheFirstSegment verifies that an ICMP
-// error whose message ends within the first segment is translated while
-// bytes follow it in a second segment: none of them is read into the
-// message.
-func Test_NAT64_TranslatesAnErrorEndingInTheFirstSegment(t *testing.T) {
+// Test_NAT64_TranslatesPaddedShortQuote verifies that padding follows the
+// translated UDP quotation intact and stays outside the ICMP checksum.
+func Test_NAT64_TranslatesPaddedShortQuote(t *testing.T) {
 	for _, direction := range bothDirections {
 		t.Run(direction.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
@@ -801,45 +793,44 @@ func Test_NAT64_TranslatesAnErrorEndingInTheFirstSegment(t *testing.T) {
 				message, translated = direction.error.timeExceededOverIPv6(t, whole6[:48]), direction.error.timeExceededOverIPv4(t, whole4[:28])
 			}
 
-			requireRawTranslated(t, message, runNAT64Segments(t, harness, tailroom, message, trailing), translated)
+			input := slices.Concat(message, trailing)
+			result := runNAT64WithTailroom(t, harness, tailroom, input)
+			requireRawTranslated(t, input, result, slices.Concat(translated, trailing))
 			require.Zero(t, readNAT64MalformedPackets(t, harness), "the malformed-packet count")
 		})
 	}
 }
 
-// Test_NAT64_DropsAQuotationSplitOverSegments verifies that an ICMP error
-// whose quotation reaches into a second segment is dropped and counted as
-// malformed, the quotation being rewritten within the first segment, while
-// the same error whole is translated.
-func Test_NAT64_DropsAQuotationSplitOverSegments(t *testing.T) {
+// Test_NAT64_DropsShortUDPQuotation verifies that a quotation missing the
+// last UDP header byte counts as malformed even with room to grow.
+func Test_NAT64_DropsShortUDPQuotation(t *testing.T) {
 	for _, direction := range bothDirections {
 		t.Run(direction.name, func(t *testing.T) {
 			harness, _ := setupNAT64EmbeddedHarness(t)
 
-			var frame, translated []byte
+			var frame, translated, short []byte
 			if direction.error.fromIPv4 {
 				whole4 := quotedV4(t, layers.IPProtocolUDP, quoteHost4, nat64EmbeddedOuterIPv4, quotePayloadLen)
 				whole6 := quotedV6(t, layers.IPProtocolUDP, quoteHost6, quoteOuter6, nil, quotePayloadLen)
 				frame, translated = direction.error.timeExceededOverIPv4(t, whole4), direction.error.timeExceededOverIPv6(t, whole6)
+				short = direction.error.timeExceededOverIPv4(t, whole4[:20+7])
 			} else {
 				whole6 := quotedV6(t, layers.IPProtocolUDP, quoteOuter6, quoteHost6, nil, quotePayloadLen)
 				whole4 := quotedV4(t, layers.IPProtocolUDP, nat64EmbeddedOuterIPv4, quoteHost4, quotePayloadLen)
 				frame, translated = direction.error.timeExceededOverIPv6(t, whole6), direction.error.timeExceededOverIPv4(t, whole4)
+				short = direction.error.timeExceededOverIPv6(t, whole6[:40+7])
 			}
 			requireTranslated(t, harness, frame, translated)
-
-			// All but the last eight bytes of the quotation lie in the first
-			// segment, with every header of it: the split alone drops it.
-			requireRawDroppedAsMalformed(t, harness, runNAT64Segments(t, harness, 20, frame[:len(frame)-8], frame[len(frame)-8:]))
+			require.Zero(t, readNAT64MalformedPackets(t, harness))
+			requireRawDroppedAsMalformed(t, harness, runNAT64WithTailroom(t, harness, 20, short))
 		})
 	}
 }
 
-// Test_NAT64_DropsATransportHeaderSplitOverSegments verifies that a packet
-// whose transport header reaches into a second segment is dropped and counted
-// as malformed, the header being rewritten within the first segment, while
-// the same packet whole is translated.
-func Test_NAT64_DropsATransportHeaderSplitOverSegments(t *testing.T) {
+// Test_NAT64_ShortTransportHeaders verifies that only a short Echo reaches
+// translation and counts as malformed. Ingress already requires full TCP
+// and UDP headers for the port hash.
+func Test_NAT64_ShortTransportHeaders(t *testing.T) {
 	for _, protocol := range []struct {
 		name     string
 		protocol layers.IPProtocol // over IPv4; the echo is the ICMPv6 one over IPv6
@@ -867,12 +858,30 @@ func Test_NAT64_DropsATransportHeaderSplitOverSegments(t *testing.T) {
 					translated = datagram4(t, protocol.protocol, quoteHost4, nat64EmbeddedOuterIPv4, 0, append(quoteTransport(protocol.protocol), quotedData())...)
 				}
 				requireTranslated(t, harness, frame, translated)
+				require.Zero(t, readNAT64MalformedPackets(t, harness))
 
-				// The first segment ends four bytes into the transport
-				// header.
-				requireRawDroppedAsMalformed(t, harness,
-					runNAT64Segments(t, harness, tailroom, frame[:headerOffset+4], frame[headerOffset+4:]),
-				)
+				header := gopacket.Payload(frame[headerOffset : headerOffset+4])
+				var short []byte
+				if direction.error.fromIPv4 {
+					short = frame4(t, protocol.protocol, nat64EmbeddedOuterIPv4, quoteHost4, header)
+					if protocol.protocol == layers.IPProtocolICMPv4 {
+						// Only the type and code remain to sum.
+						binary.BigEndian.PutUint16(short[headerOffset+2:], ^binary.BigEndian.Uint16(header))
+					}
+				} else if overIPv6 == layers.IPProtocolICMPv6 {
+					echo := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0)}
+					short = frame6(t, overIPv6, quoteHost6, quoteOuter6, echo)
+				} else {
+					short = frame6(t, overIPv6, quoteHost6, quoteOuter6, header)
+				}
+				if protocol.protocol == layers.IPProtocolICMPv4 {
+					requireRawDroppedAsMalformed(t, harness, runNAT64WithTailroom(t, harness, tailroom, short))
+					return
+				}
+				result, err := harness.Round(0, 0, short)
+				require.ErrorIs(t, err, nativetest.ErrRefused)
+				require.Nil(t, result)
+				require.Zero(t, readNAT64MalformedPackets(t, harness))
 			})
 		}
 	}
@@ -929,7 +938,7 @@ func Test_NAT64_GrowsAQuotationOnlyWithinTheRoomBehindIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness := setupNAT64HarnessOfMTU(t, 1450, tc.limit6)
-			result := runNAT64Segments(t, harness, tc.tailroom, fromIPv4.timeExceededOverIPv4(t, whole4[:tc.quoted]))
+			result := runNAT64WithTailroom(t, harness, tc.tailroom, fromIPv4.timeExceededOverIPv4(t, whole4[:tc.quoted]))
 
 			if !tc.translated {
 				requireRawDroppedAsMalformed(t, harness, result)
@@ -1041,7 +1050,7 @@ func Test_NAT64_DropsAFirstFragmentOfAUDPDatagramWithoutAChecksum(t *testing.T) 
 				frame = datagram6(t, layers.IPProtocolUDP, quoteHost6, quoteOuter6, firstFragment, gopacket.Payload(withoutChecksum))
 			}
 
-			requireRawDroppedAsMalformed(t, harness, runNAT64Segments(t, harness, 0, frame))
+			requireRawDroppedAsMalformed(t, harness, runNAT64WithTailroom(t, harness, 0, frame))
 		})
 	}
 }

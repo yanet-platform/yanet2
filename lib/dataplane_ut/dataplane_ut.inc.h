@@ -7,6 +7,14 @@
 struct dp_worker;
 struct config_gen_ectx;
 
+// On refusal, release the entire input and leave both result lists empty.
+bool
+dataplane_ut_admit_round(
+	struct dataplane_ut *ut,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+);
+
 // Take the helper's packet list and split it once for all subsequent
 // rounds. A zero burst size keeps the whole list in one worker call.
 int

@@ -103,10 +103,11 @@ worker_ectx_round(struct dataplane_ut *ut) {
 	packet_list_add(&input, packet);
 	const uint16_t devices[] = {0};
 	struct dataplane_ut_round_result result;
-	dataplane_ut_run(ut, 0, devices, &input, &result);
+	int rc = dataplane_ut_run(ut, 0, devices, &input, &result);
 	size_t output = packet_list_count(&result.output);
 	size_t dropped = packet_list_count(&result.drop);
 	dataplane_ut_round_result_free(ut, &result);
+	TEST_ASSERT_SUCCESS(rc, "worker round failed");
 	TEST_ASSERT_EQUAL((long)output, 0L, "the round puts the frame out");
 	TEST_ASSERT_EQUAL((long)dropped, 1L, "the round drops the frame");
 	return TEST_SUCCESS;

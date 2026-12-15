@@ -35,8 +35,11 @@
 
 #include "lib/logging/log.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+
+#include <rte_mbuf.h>
 
 #define ENTRY_DEADLINE_TEST_MEMORY_LIMIT (8u * 1024u * 1024u)
 
@@ -196,32 +199,35 @@ entry_deadline_publish(struct dataplane_ut *ut) {
 }
 
 // Runs a full round on the worker at the time, of the frame or of nothing.
-static void
+static int
 entry_deadline_round(struct dataplane_ut *ut, uint64_t now, bool frame) {
 	dataplane_ut_set_time_ns(ut, now);
 	struct packet_list input;
 	packet_list_init(&input);
 	if (frame) {
 		struct packet *packet;
-		if (dataplane_ut_frame_packet(
-			    ut,
-			    entry_deadline_test_frame,
-			    sizeof(entry_deadline_test_frame),
-			    &packet
-		    ) == 0) {
-			packet_list_add(&input, packet);
-		}
+		TEST_ASSERT_SUCCESS(
+			dataplane_ut_frame_packet(
+				ut,
+				entry_deadline_test_frame,
+				sizeof(entry_deadline_test_frame),
+				&packet
+			),
+			"the round input was not built"
+		);
+		packet_list_add(&input, packet);
 	}
 	const uint16_t devices[] = {0};
 	struct dataplane_ut_round_result result;
-	dataplane_ut_run(ut, 0, devices, &input, &result);
+	int rc = dataplane_ut_run(ut, 0, devices, &input, &result);
 	dataplane_ut_round_result_free(ut, &result);
+	return rc;
 }
 
 // Runs the input entry of dev0 on the frame in the round the worker has
 // open.
 static int
-entry_deadline_stage(struct dataplane_ut *ut) {
+entry_deadline_stage(struct dataplane_ut *ut, bool chained) {
 	struct packet_list input;
 	packet_list_init(&input);
 	TEST_ASSERT_SUCCESS(
@@ -232,9 +238,32 @@ entry_deadline_stage(struct dataplane_ut *ut) {
 		),
 		"the stage input was not built"
 	);
+	if (chained) {
+		struct rte_mbuf *tail = dataplane_ut_alloc_mbuf(ut);
+		TEST_ASSERT_NOT_NULL(tail, "stage tail allocation");
+		TEST_ASSERT_NOT_NULL(rte_pktmbuf_append(tail, 1), "tail byte");
+		TEST_ASSERT_SUCCESS(
+			rte_pktmbuf_chain(input.first->mbuf, tail),
+			"chain stage input"
+		);
+	}
 	struct dataplane_ut_stage stage = {.worker_idx = 0};
 	struct dataplane_ut_round_result result;
 	int rc = dataplane_ut_run_stage(ut, &stage, &input, &result);
+	if (chained) {
+		TEST_ASSERT_EQUAL(
+			rc, -EINVAL, "accepted a chained stage input"
+		);
+		TEST_ASSERT_NULL(input.first, "stage did not drain input");
+		TEST_ASSERT_NULL(result.output.first, "output on refusal");
+		TEST_ASSERT_NULL(result.drop.first, "drop on refusal");
+		TEST_ASSERT_EQUAL(
+			dataplane_ut_mempool_outstanding(ut),
+			0,
+			"stage tail leak"
+		);
+		return TEST_SUCCESS;
+	}
 	dataplane_ut_round_result_free(ut, &result);
 	TEST_ASSERT_SUCCESS(rc, "the stage failed");
 	return TEST_SUCCESS;
@@ -290,7 +319,7 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	// An invocation by a packet far before the deadline consumes it, and
 	// the module sees the entry it runs in.
 	device_entry_ectx_arm(context, input, now + 100000);
-	if (entry_deadline_stage(ut) != TEST_SUCCESS) {
+	if (entry_deadline_stage(ut, false) != TEST_SUCCESS) {
 		return TEST_FAILED;
 	}
 	TEST_ASSERT(
@@ -327,7 +356,9 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	);
 
 	// A round past every deadline runs both entries and arms none.
-	entry_deadline_round(ut, now + 2000, false);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 2000, false), "due round failed"
+	);
 	TEST_ASSERT(
 		input->deadline_ns == DEVICE_ENTRY_DEADLINE_NEVER,
 		"a due invocation does not consume the lowered deadline"
@@ -344,7 +375,10 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 
 	// Rounds with no packets and no armed deadline skip the entry.
 	for (int round = 0; round < 3; ++round) {
-		entry_deadline_round(ut, now + 2000, false);
+		TEST_ASSERT_SUCCESS(
+			entry_deadline_round(ut, now + 2000, false),
+			"idle round failed"
+		);
 	}
 	TEST_ASSERT_EQUAL(
 		(long)entry_deadline_take(NULL),
@@ -355,7 +389,10 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	// A round before an armed deadline neither invokes the entry nor
 	// clears the earliest deadline.
 	device_entry_ectx_arm(context, input, now + 3000);
-	entry_deadline_round(ut, now + 2500, false);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 2500, false),
+		"early round failed"
+	);
 	TEST_ASSERT_EQUAL(
 		(long)entry_deadline_take(NULL),
 		0L,
@@ -400,8 +437,17 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		"the sweep does not recompute the earliest deadline"
 	);
 
+	// Refusal must leave the ready entry for the next stage.
+	TEST_ASSERT_SUCCESS(entry_deadline_stage(ut, true), "stage refusal");
+	TEST_ASSERT(
+		input->schedule_list == device_entry_schedule_ready &&
+			input->deadline_ns == now + 3000,
+		"refusal consumed the ready entry"
+	);
+	TEST_ASSERT_EQUAL(entry_deadline_take(NULL), 0, "probe ran on refusal");
+
 	// A stage runs the ready entry once and consumes its deadline.
-	if (entry_deadline_stage(ut) != TEST_SUCCESS) {
+	if (entry_deadline_stage(ut, false) != TEST_SUCCESS) {
 		return TEST_FAILED;
 	}
 	TEST_ASSERT(
@@ -416,7 +462,9 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	TEST_ASSERT(call.entry == input, "another entry runs");
 
 	// A packet wakes an idle entry without an armed deadline.
-	entry_deadline_round(ut, now + 3000, true);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 3000, true), "wake round failed"
+	);
 	TEST_ASSERT_EQUAL(
 		(long)entry_deadline_take(&call),
 		1L,

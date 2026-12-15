@@ -29,6 +29,7 @@
 #include "lib/dataplane/worker/counters.h"
 #include "lib/dataplane/worker/pipeline_round.h"
 #include "lib/dataplane/worker/round.h"
+#include "lib/dataplane/worker/rx_service.h"
 #include "lib/dataplane_ut/mempool.h"
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
@@ -670,8 +671,36 @@ dataplane_ut_round_result_free(
 	dataplane_ut_packet_list_free(ut, &result->drop);
 }
 
+// When requested, count the whole list even on refusal to cover all verdicts.
+static bool
+dataplane_ut_admits(const struct packet_list *list, size_t *count) {
+	bool admitted = true;
+	size_t n = 0;
+	for (const struct packet *packet = list->first; packet != NULL;
+	     packet = packet->next) {
+		if (!worker_rx_admits(packet_to_mbuf(packet))) {
+			if (count == NULL) {
+				return false;
+			}
+			admitted = false;
+		}
+		++n;
+	}
+	if (count != NULL) {
+		*count = n;
+	}
+	return admitted;
+}
+
 size_t
 dataplane_ut_parse(const struct packet_list *list, uint8_t *verdicts) {
+	size_t count;
+	if (!dataplane_ut_admits(list, verdicts != NULL ? &count : NULL)) {
+		if (verdicts != NULL) {
+			memset(verdicts, 0, count);
+		}
+		return 0;
+	}
 	size_t accepted = 0;
 	size_t idx = 0;
 	for (struct packet *packet = list->first; packet != NULL;
@@ -760,8 +789,25 @@ dataplane_ut_reassign(struct dataplane_ut *ut) {
 	return 0;
 }
 
-void
-dataplane_ut_run(
+// Direct C callers can supply a list without going through the helper.
+bool
+dataplane_ut_admit_round(
+	struct dataplane_ut *ut,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
+	if (dataplane_ut_admits(input, NULL)) {
+		return true;
+	}
+	dataplane_ut_packet_list_free(ut, input);
+	packet_list_init(&result->output);
+	packet_list_init(&result->drop);
+	return false;
+}
+
+// Recycled batches have already passed admission at registration.
+static void
+run_admitted(
 	struct dataplane_ut *ut,
 	size_t worker_idx,
 	const uint16_t *device_ids,
@@ -868,6 +914,21 @@ dataplane_ut_run(
 	pthread_mutex_unlock(dp_config_external_round_lock(ut->dp_config));
 }
 
+int
+dataplane_ut_run(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
+	if (!dataplane_ut_admit_round(ut, input, result)) {
+		return -EINVAL;
+	}
+	run_admitted(ut, worker_idx, device_ids, input, result);
+	return 0;
+}
+
 // Metadata to restore after dispatch, with optional storage for payload reset.
 struct saved_packet {
 	struct packet *pkt;
@@ -964,7 +1025,8 @@ int
 dataplane_ut_batch_add_list(
 	struct dataplane_ut_batch *batch, const struct packet_list *input
 ) {
-	if (batch->registered != 0 || batch->failed) {
+	if (batch->registered != 0 || batch->failed ||
+	    !dataplane_ut_admits(input, NULL)) {
 		return -EINVAL;
 	}
 	// Borrow the complete list as-is. A failed capture must leave every
@@ -1125,7 +1187,7 @@ run_burst(
 		ut->mock_time_ns += batch->burst_time_step_ns;
 	}
 	struct dataplane_ut_round_result output;
-	dataplane_ut_run(ut, worker, device_ids, &input, &output);
+	run_admitted(ut, worker, device_ids, &input, &output);
 	dispose_benchmark_result(ut, &output, saved, count);
 	int result = 0;
 	for (size_t idx = 0; idx < count; ++idx) {
@@ -1189,9 +1251,12 @@ dataplane_ut_run_rounds(
 	uint64_t rounds,
 	int reset
 ) {
-	size_t count = packet_list_count(input);
-	if (rounds == 0 || count == 0) {
+	if (rounds == 0 || input->first == NULL) {
 		return 0;
+	}
+	size_t count;
+	if (!dataplane_ut_admits(input, &count)) {
+		return -EINVAL;
 	}
 	struct dataplane_ut_batch *batch = dataplane_ut_batch_new(count, reset);
 	if (batch == NULL) {

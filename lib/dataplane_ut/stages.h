@@ -20,7 +20,9 @@ struct dataplane_ut_stage {
 //
 // The round must have been opened against the current generation and must
 // not have been advanced since by a round. Input is always drained,
-// including on validation failure, and the result owns all packets.
+// including on validation failure. A chained mbuf frees the whole input
+// and returns -EINVAL with empty results. Otherwise the result owns all
+// packets.
 int
 dataplane_ut_run_stage(
 	struct dataplane_ut *ut,

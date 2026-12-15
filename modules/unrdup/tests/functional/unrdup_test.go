@@ -3,7 +3,6 @@ package unrdup_test
 import (
 	"cmp"
 	"encoding/binary"
-	"math"
 	"net"
 	"net/netip"
 	"testing"
@@ -405,34 +404,37 @@ func sealCarrierIPv6(frame []byte) {
 	binary.BigEndian.PutUint16(frame[56:58], checksum(append(pseudo, frame[54:]...)))
 }
 
-// Test_Unrdup_ClonesDeclaredExtent verifies that padding spanning multiple
-// clone buffers is excluded, independently of quote segmentation.
+// Test_Unrdup_ClonesDeclaredExtent verifies that the clone ends at the
+// declared IP length while the consumed frame retains its padding.
 func Test_Unrdup_ClonesDeclaredExtent(t *testing.T) {
 	harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
 	frame := icmpError(t, net.IP(vip.AsSlice()), servicePort).Data()
-	// Exceed the default 16 KiB clone buffer without relying on input splits.
-	result, err := harness.SegmentedRound(0, 0, [][]byte{
-		frame, make([]byte, 12000), make([]byte, 12000), make([]byte, 12000),
-	})
-	require.NoError(t, err)
+	padded := append(frame, 0xde, 0xad, 0xbe, 0xef)
+	result := runFrame(t, harness, padded)
 	require.Len(t, result.Output, 1)
-	require.Len(t, result.Drop, 1)
+	require.Equal(t, [][]byte{padded}, result.Drop)
+	require.Zero(t, result.OutstandingMbufs)
 	outer := result.Output[0][etherHeaderLen:]
 	require.Equal(t, len(outer), int(binary.BigEndian.Uint16(outer[2:4])))
-	require.Equal(t, frame[etherHeaderLen:], outer[20:])
+	require.Equal(t, frame[etherHeaderLen:], outer[ipv4HeaderLen:])
+	require.Equal(t, []uint64{1, uint64(len(frame) + ipv4HeaderLen)}, moduleCounters(t, harness)["unrdup_clones_sent"])
 }
 
-// Test_Unrdup_LooksUpSegmentedQuote verifies that the service source port
-// can straddle segments without changing peer selection or the input byte count.
-func Test_Unrdup_LooksUpSegmentedQuote(t *testing.T) {
+// Test_Unrdup_LooksUpQuotedPort verifies that changing only the low port
+// byte bypasses redistribution and leaves the clone counters untouched.
+func Test_Unrdup_LooksUpQuotedPort(t *testing.T) {
 	harness := setupHarness(t, bothSources(), []netip.Addr{peerV4})
 	frame := icmpError(t, net.IP(vip.AsSlice()), servicePort).Data()
-	const split = etherHeaderLen + 20 + 8 + 20 + 1
-	result, err := harness.SegmentedRound(0, 0, [][]byte{frame[:split], frame[split:]})
+	other := icmpError(t, net.IP(vip.AsSlice()), servicePort+1).Data()
+	result, err := harness.Round(0, 0, frame, other)
 	require.NoError(t, err)
-	require.Len(t, result.Output, 1)
+	require.Equal(t, [][]byte{frame}, result.Drop)
+	require.Len(t, result.Output, 2)
+	require.Equal(t, other, result.Output[1])
+	require.Equal(t, peerV4.AsSlice(), result.Output[0][etherHeaderLen+16:etherHeaderLen+20])
 	require.Equal(t, frame[etherHeaderLen:], result.Output[0][etherHeaderLen+20:])
 	counters := moduleCounters(t, harness)
+	require.Equal(t, []uint64{1}, counters["unrdup_unserved"])
 	require.Equal(t, []uint64{1, uint64(len(frame))}, counters["unrdup_redistributed"])
 	require.Equal(t, []uint64{1, uint64(len(result.Output[0]))}, counters["unrdup_clones_sent"])
 }
@@ -1887,47 +1889,71 @@ func Test_Unrdup_ValidatesBaseBeforeFragment(t *testing.T) {
 	}
 }
 
-// Test_Unrdup_CopiesBeforeCheckingTunnelLength verifies that only a copied
-// packet reports a length failure, without costing later peers redirect credits.
-func Test_Unrdup_CopiesBeforeCheckingTunnelLength(t *testing.T) {
-	const innerLength = math.MaxUint16 - ipv4HeaderLen + 1
-	frame := make([]byte, etherHeaderLen+innerLength)
+// Test_Unrdup_JumboPeerCredits verifies that a skipped IPv4 peer leaves
+// the IPv6 clone its full redirect budget and only complete clones count.
+func Test_Unrdup_JumboPeerCredits(t *testing.T) {
+	frame := make([]byte, 9000)
 	copy(frame, servedError().frame())
-	binary.BigEndian.PutUint16(frame[outer4At+2:], innerLength)
+	frame[len(frame)-1] = 0xab
+	binary.BigEndian.PutUint16(frame[outer4At+2:], uint16(len(frame)-etherHeaderLen))
 	sealCarrierIPv4(frame)
-	segments := [][]byte{frame[:32768], frame[32768:]}
-	baseline := setupHarness(t, bothSources(), []netip.Addr{peerV6})
-	baselineResult, err := baseline.SegmentedRound(0, 0, segments)
-	require.NoError(t, err)
-	require.Len(t, baselineResult.OutputDescriptors, 1)
-	baselineCredits := baselineResult.OutputDescriptors[0].RecircRemaining
-	require.Positive(t, baselineCredits)
 
+	source6 := netip.MustParsePrefix("2001:db8:a::1/128")
+	sources := []xnetip.Network{mustNetwork(netip.PrefixFrom(tunnelSource, 32)), mustNetwork(source6)}
+	inner := frame[etherHeaderLen:]
+	const ipip = uint8(layers.IPProtocolIPv4)
+	want4 := ethernetFrame(layers.EthernetTypeIPv4, ipv4Packet(tunnelSource, peerV4, ipip, inner))
+	binary.BigEndian.PutUint16(want4[outer4At+4:], 1)
+	sealCarrierIPv4(want4)
+	want6 := ethernetFrame(layers.EthernetTypeIPv6, ipv6Packet(source6.Addr(), peerV6, ipip, inner))
+
+	baseline := setupHarness(t, sources, []netip.Addr{peerV6})
+	baselineResult := runFrame(t, baseline, frame)
+	require.Equal(t, [][]byte{want6}, baselineResult.Output)
+	require.Len(t, baselineResult.OutputDescriptors, 1)
+	require.Len(t, baselineResult.DropDescriptors, 1)
+	baselineCredits := baselineResult.OutputDescriptors[0].RecircRemaining
+	remaining := baselineResult.DropDescriptors[0].RecircRemaining
+	require.Positive(t, baselineCredits)
+	require.Zero(t, baselineResult.OutstandingMbufs)
+
+	// Round takes one buffer for the input before the module can clone.
 	for _, tc := range []struct {
 		name             string
+		sources          []xnetip.Network
 		budget           int
 		allocationFailed uint64
-		lengthFailed     uint64
-		output           int
+		noSource         uint64
+		output           [][]byte
 	}{
-		{"no buffer for the copy", 0, 2, 0, 0},
-		{"copied packet too long for the ipv4 tunnel", -1, 0, 1, 1},
+		{"no buffer for either copy", sources, 1, 2, 0, nil},
+		{"only IPv6 has a source", sources[1:], 2, 0, 1, [][]byte{want6}},
+		{"both peers receive a copy", sources, 3, 0, 0, [][]byte{want4, want6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			harness := errorCase{Peers: 2, Source6: true}.setup(t)
+			harness := setupHarness(t, tc.sources, []netip.Addr{peerV4, peerV6})
 			require.NoError(t, harness.SetAllocationBudget(tc.budget))
-			result, err := harness.SegmentedRound(0, 0, segments)
-			require.NoError(t, err)
-			require.Len(t, result.Output, tc.output)
-			if tc.output != 0 {
-				require.Equal(t, peerV6.AsSlice(), result.Output[0][etherHeaderLen+24:etherHeaderLen+40])
-				require.Len(t, result.OutputDescriptors, 1)
+			result := runFrame(t, harness, frame)
+			require.Equal(t, tc.output, result.Output)
+			require.Len(t, result.OutputDescriptors, len(tc.output))
+			if len(tc.output) != 0 {
 				require.Equal(t, baselineCredits, result.OutputDescriptors[0].RecircRemaining)
 			}
-			require.Len(t, result.Drop, 1)
+			if len(tc.output) == 2 {
+				// The second clone takes half the source's remaining credits
+				// and spends one on the forward sink's output redirect.
+				require.Equal(t, remaining/2-1, result.OutputDescriptors[1].RecircRemaining)
+			}
+			require.Equal(t, [][]byte{frame}, result.Drop)
+			var cloneBytes uint64
+			for _, clone := range tc.output {
+				cloneBytes += uint64(len(clone))
+			}
 			counters := moduleCounters(t, harness)
+			require.Equal(t, []uint64{uint64(len(tc.output)), cloneBytes}, counters["unrdup_clones_sent"])
 			require.Equal(t, []uint64{tc.allocationFailed}, counters["unrdup_clone_failed"])
-			require.Equal(t, []uint64{tc.lengthFailed}, counters["unrdup_encap_failed"])
+			require.Equal(t, []uint64{tc.noSource}, counters["unrdup_peer_no_source"])
+			require.Equal(t, []uint64{0}, counters["unrdup_encap_failed"])
 			require.Zero(t, result.OutstandingMbufs)
 		})
 	}
